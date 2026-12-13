@@ -64,6 +64,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             cmd_verify_cuda()
         }
+        "verify-fpga" => cmd_verify_fpga(&args[1..]),
         "verify-split" => {
             if args.len() > 1 {
                 return Err("usage: fwe verify-split".into());
@@ -98,6 +99,9 @@ fn print_usage() {
     );
     println!(
         "  verify-cuda                        Verify all 7 CUDA warp kernels against fwe-core"
+    );
+    println!(
+        "  verify-fpga [--dev /dev/xdma0] [--rows N] [--cols N]  Verify bit-exact FPGA XDMA hardware"
     );
     println!(
         "  verify-split                       Verify bit-exact K=3 CPU+FPGA split vs CPU-only"
@@ -928,6 +932,208 @@ fn cmd_verify_cuda() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "All 7 CUDA warp-parallel kernels verified (VRAM used: {:.2} MiB).",
         gpu.vram_allocated_bytes() as f64 / (1024.0 * 1024.0)
+    );
+    Ok(())
+}
+
+fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut dev_prefix = "/dev/xdma0".to_owned();
+    let mut rows: usize = 128;
+    let mut cols: usize = 5120;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dev" => {
+                i += 1;
+                dev_prefix = args.get(i).ok_or("missing value for `--dev`")?.clone();
+            }
+            "--rows" => {
+                i += 1;
+                rows = args.get(i).ok_or("missing value for `--rows`")?.parse()?;
+            }
+            "--cols" => {
+                i += 1;
+                cols = args.get(i).ok_or("missing value for `--cols`")?.parse()?;
+            }
+            other => {
+                return Err(format!(
+                    "unknown flag `{other}` (usage: fwe verify-fpga [--dev /dev/xdma0] [--rows N] [--cols N])"
+                )
+                .into());
+            }
+        }
+        i += 1;
+    }
+
+    if rows < 8 || !rows.is_multiple_of(8) {
+        return Err(
+            "--rows must be a multiple of 8 (at least 8) so half-split rows stay 4-aligned".into(),
+        );
+    }
+    let shape = MatrixShape::new(rows, cols)?;
+    let sb = shape.super_blocks_per_row();
+
+    let profile = FpgaBoardProfile::kintex_ku5p(false)?;
+    let mut fpga = FpgaBackend::open_xdma(&dev_prefix, profile, rows)?;
+    println!(
+        "Opened FPGA `{}` via {} (poll_mode={:?}, weight_region={:.1} MiB)",
+        fpga.profile().capabilities().name(),
+        dev_prefix,
+        fpga.poll_mode(),
+        fpga.profile().weight_region_bytes() as f64 / (1024.0 * 1024.0)
+    );
+
+    const SCALE_CASES: [u16; 4] = [0x3800, 0xbc00, 0x0040, 0x3400];
+    let mut all_weights = Vec::with_capacity(rows * sb);
+    for r in 0..rows {
+        let d_f16 = SCALE_CASES[r % SCALE_CASES.len()];
+        for b in 0..sb {
+            let mut qs = [0u8; 128];
+            for (idx, byte) in qs.iter_mut().enumerate() {
+                let lo = ((r * 7 + b * 11 + idx * 3) & 0x0f) as u8;
+                let hi = ((r * 13 + b * 5 + idx * 9 + 1) & 0x0f) as u8;
+                *byte = lo | (hi << 4);
+            }
+            all_weights.push(Iq4XsBlock::from_parts(
+                d_f16,
+                ((r * 257 + b * 19) & 0xffff) as u16,
+                [
+                    (r as u8).wrapping_mul(5),
+                    (b as u8).wrapping_mul(11),
+                    ((r + b) as u8).wrapping_mul(3),
+                    ((r ^ b) as u8).wrapping_add(0x21),
+                ],
+                qs,
+            ));
+        }
+    }
+
+    let k3 = ColumnBatch::new(3)?;
+    let mut acts = Vec::with_capacity(k3.get() * sb);
+    for c in 0..k3.get() {
+        for b in 0..sb {
+            let mut raw = [0.0_f32; QK_K];
+            for (idx, v) in raw.iter_mut().enumerate() {
+                *v = (((idx + c * 29 + b * 17) as f32) - 120.0) * 0.015;
+            }
+            acts.push(Q8KBlock::quantize(&raw)?);
+        }
+    }
+
+    // 1. Direct upload + K=1 (cold activation), K=1 (cached activation reuse), and K=3.
+    let full_slice = fpga.upload_iq4_xs_slice(&all_weights, sb, rows)?;
+    let mut out_k1 = vec![0.0_f32; rows];
+    let st_cold =
+        fpga.execute_uploaded_slice(full_slice, &acts[..sb], ColumnBatch::new(1)?, &mut out_k1)?;
+    if st_cold.act_loads != 1 {
+        return Err(format!(
+            "expected 1 activation load on cold K=1, got {}",
+            st_cold.act_loads
+        )
+        .into());
+    }
+    let mut out_k1_cached = vec![0.0_f32; rows];
+    let st_cached = fpga.execute_uploaded_slice(
+        full_slice,
+        &acts[..sb],
+        ColumnBatch::new(1)?,
+        &mut out_k1_cached,
+    )?;
+    if st_cached.act_loads != 0 {
+        return Err(format!(
+            "expected 0 activation loads on cached K=1, got {}",
+            st_cached.act_loads
+        )
+        .into());
+    }
+    let mut out_k3 = vec![0.0_f32; k3.get() * rows];
+    let st_k3 = fpga.execute_uploaded_slice(full_slice, &acts, k3, &mut out_k3)?;
+
+    for c in 0..k3.get() {
+        let a_col = &acts[c * sb..(c + 1) * sb];
+        for r in 0..rows {
+            let w_row = &all_weights[r * sb..(r + 1) * sb];
+            let expected = fwe_core::quant::vec_dot_iq4_xs_q8_k(w_row, a_col)?;
+            let actual_k3 = out_k3[c * rows + r];
+            if expected.to_bits() != actual_k3.to_bits() {
+                return Err(format!(
+                    "FPGA K=3 bit mismatch at col={c}, row={r}: expected 0x{:08x} ({expected}), got 0x{:08x} ({actual_k3})",
+                    expected.to_bits(),
+                    actual_k3.to_bits()
+                )
+                .into());
+            }
+            if c == 0
+                && (expected.to_bits() != out_k1[r].to_bits()
+                    || expected.to_bits() != out_k1_cached[r].to_bits())
+            {
+                return Err(format!(
+                    "FPGA K=1 bit mismatch at row={r}: expected 0x{:08x}, cold=0x{:08x}, cached=0x{:08x}",
+                    expected.to_bits(),
+                    out_k1[r].to_bits(),
+                    out_k1_cached[r].to_bits()
+                )
+                .into());
+            }
+        }
+    }
+
+    let eng_ns = st_cold.engine_time_ns();
+    let eff_gbps = if eng_ns > 0.0 {
+        (full_slice.byte_len() as f64) / eng_ns
+    } else {
+        0.0
+    };
+    println!(
+        "  Direct {rows}x{cols} IQ4_XS: PASS bit-exact (0 differing bits across K=1 cold, K=1 cached, K=3)"
+    );
+    println!(
+        "    K=1 cold: {} cycles ({:.1} us, {:.2} GB/s), K=1 cached act_loads={}, K=3 total cycles={}",
+        st_cold.cycles,
+        eng_ns / 1000.0,
+        eff_gbps,
+        st_cached.act_loads,
+        st_k3.cycles
+    );
+
+    // 2. Live heterogeneous CPU + FPGA overlapped split via SplitMatMulScheduler.
+    let fpga_n = rows / 2;
+    let fpga_rows = RowRange::new(0, fpga_n, rows)?;
+    let cpu_rows = RowRange::new(fpga_n, rows, rows)?;
+    let fpga_w = &all_weights[..fpga_n * sb];
+    let cpu_w = &all_weights[fpga_n * sb..];
+    let split_slice = fpga.upload_iq4_xs_slice(fpga_w, sb, fpga_n)?;
+    fpga.bind_uploaded_slice(split_slice)?;
+
+    let mut cpu = CpuBackend::host_ddr5_profile(rows)?;
+    let mut arena = DecodeArena::new_boxed(&ModelConfig::qwen3_8_27b()?);
+    let mut split_out = vec![0.0_f32; k3.get() * rows];
+    SplitMatMulScheduler::execute_split(
+        &mut cpu,
+        &mut fpga,
+        &mut arena,
+        shape,
+        fpga_rows,
+        cpu_rows,
+        k3,
+        fpga_w,
+        cpu_w,
+        &acts,
+        &mut split_out,
+    )?;
+    for (idx, (&expected, &actual)) in out_k3.iter().zip(split_out.iter()).enumerate() {
+        if expected.to_bits() != actual.to_bits() {
+            return Err(format!(
+                "Live CPU+FPGA split mismatch at idx={idx}: expected 0x{:08x}, got 0x{:08x}",
+                expected.to_bits(),
+                actual.to_bits()
+            )
+            .into());
+        }
+    }
+    println!(
+        "  Live CPU+FPGA SplitMatMulScheduler ({fpga_n} FPGA + {} CPU rows, K=3): PASS bit-exact",
+        rows - fpga_n
     );
     Ok(())
 }
