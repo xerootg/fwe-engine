@@ -35,11 +35,21 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     match cmd {
-        "inspect-spec" => cmd_inspect_spec(),
+        "inspect-spec" => {
+            if args.len() > 1 {
+                return Err("usage: fwe inspect-spec".into());
+            }
+            cmd_inspect_spec()
+        }
         "inspect-gguf" => cmd_inspect_gguf(&args[1..]),
         "plan" => cmd_plan(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
-        "verify-split" => cmd_verify_split(),
+        "verify-split" => {
+            if args.len() > 1 {
+                return Err("usage: fwe verify-split".into());
+            }
+            cmd_verify_split()
+        }
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -72,15 +82,17 @@ fn cmd_inspect_spec() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_inspect_gguf(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(path) = args.first() else {
+    if args.len() != 1 {
         return Err("usage: fwe inspect-gguf <path.gguf>".into());
-    };
-    let gguf = GgufFile::open(Path::new(path))?;
+    }
+    let gguf = GgufFile::open(Path::new(&args[0]))?;
     let cfg = gguf.extract_qwen35_config()?;
     let model_name = gguf
         .metadata()
         .get("general.name")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("Qwen3.8 GGUF");
     print_model_config(model_name, &cfg);
 
@@ -112,7 +124,18 @@ fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let gguf_path = Path::new(&args[0]);
     let out_dir = Path::new(&args[1]);
-    let use_u200 = args[2..].iter().any(|f| f == "--u200");
+    let mut use_u200 = false;
+    for flag in &args[2..] {
+        match flag.as_str() {
+            "--u200" => use_u200 = true,
+            other => {
+                return Err(format!(
+                    "unknown flag `{other}` (usage: fwe pack <in.gguf> <out-dir> [--u200])"
+                )
+                .into());
+            }
+        }
+    }
 
     let mut gguf = GgufFile::open(gguf_path)?;
     let cfg = gguf.extract_qwen35_config()?;
@@ -120,10 +143,12 @@ fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .metadata()
         .get("general.name")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("Qwen3.8-27B")
         .to_owned();
 
-    let cpu = CpuBackend::host_ddr5_profile(cfg.intermediate_size().max(cfg.hidden_size()))?;
+    let cpu_caps = CpuBackend::host_ddr5_capabilities()?;
     let gpu = CudaDeviceProfile::discrete_ampere_6gb()?;
     let fpga = if use_u200 {
         FpgaBoardProfile::alveo_u200(false)?
@@ -131,12 +156,14 @@ fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         FpgaBoardProfile::kintex_ku5p(false)?
     };
     let inv = DeviceInventory::new(
-        cpu.capabilities().clone(),
+        cpu_caps,
         Some(gpu.capabilities().clone()),
         Some(fpga.capabilities().clone()),
     )?;
     let plan = PlacementPlanner::plan(&cfg, &inv, PlacementPolicy::RoleSplit)?;
 
+    let hidden = cfg.hidden_size() as u64;
+    let intermediate = cfg.intermediate_size() as u64;
     let mut directives = Vec::new();
     for layer in plan.layers() {
         let idx = layer.index.get();
@@ -148,8 +175,9 @@ fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 format!("blk.{idx}.ffn_gate.weight"),
                 format!("blk.{idx}.ffn_gate"),
                 TensorRole::FfnGate,
+                (hidden, intermediate),
                 split,
-            );
+            )?;
             push_ffn_directives(
                 &gguf,
                 &mut directives,
@@ -157,8 +185,9 @@ fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 format!("blk.{idx}.ffn_up.weight"),
                 format!("blk.{idx}.ffn_up"),
                 TensorRole::FfnUp,
+                (hidden, intermediate),
                 split,
-            );
+            )?;
         }
         if let Some(split) = layer.ffn_down_split {
             push_ffn_directives(
@@ -168,8 +197,9 @@ fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 format!("blk.{idx}.ffn_down.weight"),
                 format!("blk.{idx}.ffn_down"),
                 TensorRole::FfnDown,
+                (intermediate, hidden),
                 split,
-            );
+            )?;
         }
     }
 
@@ -189,6 +219,7 @@ fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_ffn_directives(
     gguf: &GgufFile,
     directives: &mut Vec<PackDirective>,
@@ -196,13 +227,27 @@ fn push_ffn_directives(
     gguf_name: String,
     slice_prefix: String,
     role: TensorRole,
+    expected_dims: (u64, u64),
     split: FfnSplitPlan,
-) {
-    let Some(info) = gguf.tensor(&gguf_name) else {
-        return;
-    };
+) -> Result<(), Box<dyn std::error::Error>> {
+    let info = gguf
+        .tensor(&gguf_name)
+        .ok_or_else(|| format!("planned FFN tensor `{gguf_name}` missing from GGUF"))?;
     if info.ggml_type() != GgmlType::Iq4Xs {
-        return;
+        return Err(format!(
+            "planned FFN tensor `{gguf_name}` has type {:?}; IQ4_XS bundle packer requires Iq4Xs",
+            info.ggml_type()
+        )
+        .into());
+    }
+    if info.dims() != [expected_dims.0, expected_dims.1] {
+        return Err(format!(
+            "planned FFN tensor `{gguf_name}` dims {:?} do not match model config [{}, {}]",
+            info.dims(),
+            expected_dims.0,
+            expected_dims.1
+        )
+        .into());
     }
     if let (Some(fpga_rows), Some(fpga_fmt)) = (split.fpga_rows, split.fpga_format) {
         directives.push(PackDirective {
@@ -222,6 +267,7 @@ fn push_ffn_directives(
         rows: split.cpu_rows,
         target_format: WeightFormat::CpuTiledIq4Xs,
     });
+    Ok(())
 }
 
 fn print_model_config(label: &str, cfg: &ModelConfig) {
@@ -263,11 +309,22 @@ fn print_model_config(label: &str, cfg: &ModelConfig) {
 }
 
 fn cmd_plan(flags: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let use_u200 = flags.iter().any(|f| f == "--u200");
-    let use_cptc = flags.iter().any(|f| f == "--cptc");
+    let mut use_u200 = false;
+    let mut use_cptc = false;
+    for flag in flags {
+        match flag.as_str() {
+            "--u200" => use_u200 = true,
+            "--cptc" => use_cptc = true,
+            other => {
+                return Err(
+                    format!("unknown flag `{other}` (usage: fwe plan [--u200] [--cptc])").into(),
+                );
+            }
+        }
+    }
 
     let cfg = ModelConfig::qwen3_8_27b()?;
-    let cpu = CpuBackend::host_ddr5_profile(cfg.intermediate_size())?;
+    let cpu_caps = CpuBackend::host_ddr5_capabilities()?;
     let gpu = CudaDeviceProfile::discrete_ampere_6gb()?;
     let fpga = if use_u200 {
         FpgaBoardProfile::alveo_u200(use_cptc)?
@@ -276,7 +333,7 @@ fn cmd_plan(flags: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let inv = DeviceInventory::new(
-        cpu.capabilities().clone(),
+        cpu_caps,
         Some(gpu.capabilities().clone()),
         Some(fpga.capabilities().clone()),
     )?;

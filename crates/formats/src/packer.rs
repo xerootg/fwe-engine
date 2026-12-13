@@ -1,6 +1,7 @@
 //! Streaming offline packer from GGUF v3 into hardware-native aligned weight bundles.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -37,15 +38,21 @@ pub struct PackDirective {
     pub target_format: WeightFormat,
 }
 
-struct BlobWriter {
+struct StagedBlobWriter {
+    tmp_path: PathBuf,
+    final_path: PathBuf,
     writer: BufWriter<File>,
     cursor: u64,
 }
 
-impl BlobWriter {
-    fn create(path: &Path) -> Result<Self, PackError> {
-        let file = File::create(path).map_err(PackError::Io)?;
+impl StagedBlobWriter {
+    fn create(output_dir: &Path, blob_name: &str) -> Result<Self, PackError> {
+        let final_path = output_dir.join(blob_name);
+        let tmp_path = output_dir.join(format!("{blob_name}.tmp"));
+        let file = File::create(&tmp_path).map_err(PackError::Io)?;
         Ok(Self {
+            tmp_path,
+            final_path,
             writer: BufWriter::new(file),
             cursor: 0,
         })
@@ -54,17 +61,17 @@ impl BlobWriter {
     fn align_to(&mut self, align: u64) -> Result<u64, PackError> {
         let rem = self.cursor % align;
         if rem != 0 {
-            let pad = (align - rem) as usize;
+            let pad = align - rem;
             const ZEROS: [u8; 4096] = [0u8; 4096];
             let mut left = pad;
             while left > 0 {
-                let n = left.min(ZEROS.len());
+                let n = left.min(ZEROS.len() as u64) as usize;
                 self.writer.write_all(&ZEROS[..n]).map_err(PackError::Io)?;
-                left -= n;
+                left -= n as u64;
             }
             self.cursor = self
                 .cursor
-                .checked_add(pad as u64)
+                .checked_add(pad)
                 .ok_or(PackError::SizeOverflow)?;
         }
         Ok(self.cursor)
@@ -79,18 +86,27 @@ impl BlobWriter {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(), PackError> {
+    fn commit(mut self) -> Result<(), PackError> {
         self.writer.flush().map_err(PackError::Io)?;
         self.writer
             .into_inner()
             .map_err(|e| PackError::Io(e.into_error()))?
             .sync_all()
-            .map_err(PackError::Io)
+            .map_err(PackError::Io)?;
+        fs::rename(&self.tmp_path, &self.final_path).map_err(PackError::Io)
+    }
+
+    fn abort(self) {
+        drop(self.writer);
+        let _ = fs::remove_file(&self.tmp_path);
     }
 }
 
 /// Streams IQ4_XS tensor row slices from `gguf` into aligned per-device blobs under `output_dir`
-/// and writes a validated `manifest.json`.
+/// and writes a validated `manifest.json` atomically.
+///
+/// Pre-validates all metadata, directive names, layers, and non-overlapping row ranges before
+/// touching disk, and stages blobs in `.tmp` files so failures leave no half-written artifacts.
 pub fn pack_iq4_xs_bundle(
     gguf: &mut GgufFile,
     model_id: impl Into<String>,
@@ -98,13 +114,32 @@ pub fn pack_iq4_xs_bundle(
     directives: &[PackDirective],
     output_dir: &Path,
 ) -> Result<NativeBundleManifest, PackError> {
+    let model_id = model_id.into();
+    if model_id.trim().is_empty() {
+        return Err(PackError::Bundle(BundleError::EmptyModelId));
+    }
     if directives.is_empty() {
         return Err(PackError::EmptyPackPlan);
     }
 
-    // Pre-validate every directive against GGUF metadata before creating or writing files.
+    let mut seen_slice_names: HashSet<&str> = HashSet::with_capacity(directives.len());
+    let mut tensor_row_ranges: HashMap<&str, Vec<(usize, usize, &str)>> = HashMap::new();
     let mut validated = Vec::with_capacity(directives.len());
+
     for dir in directives {
+        if dir.slice_name.trim().is_empty() {
+            return Err(PackError::Bundle(BundleError::EmptyTensorName));
+        }
+        if !seen_slice_names.insert(dir.slice_name.as_str()) {
+            return Err(PackError::Bundle(BundleError::DuplicateSliceName(
+                dir.slice_name.clone(),
+            )));
+        }
+        if let Some(layer) = dir.layer {
+            model_config
+                .layer_index(layer.get())
+                .map_err(BundleError::from)?;
+        }
         match dir.target_format {
             WeightFormat::CpuTiledIq4Xs
             | WeightFormat::GpuWarpIq4Xs
@@ -148,57 +183,99 @@ pub fn pack_iq4_xs_bundle(
         let byte_len = (dir.rows.len() as u64)
             .checked_mul(row_bytes)
             .ok_or(PackError::SizeOverflow)?;
+
+        tensor_row_ranges
+            .entry(dir.gguf_tensor_name.as_str())
+            .or_default()
+            .push((dir.rows.start(), dir.rows.end(), dir.slice_name.as_str()));
         validated.push((dir, shape, src_offset, byte_len));
+    }
+
+    for (tensor_name, mut ranges) in tensor_row_ranges {
+        ranges.sort_unstable_by_key(|&(start, _, _)| start);
+        for win in ranges.windows(2) {
+            if win[1].0 < win[0].1 {
+                return Err(PackError::OverlappingRowDirectives {
+                    tensor: tensor_name.to_owned(),
+                    first: win[0].2.to_owned(),
+                    second: win[1].2.to_owned(),
+                });
+            }
+        }
     }
 
     fs::create_dir_all(output_dir).map_err(PackError::Io)?;
 
-    let mut writers: HashMap<&'static str, BlobWriter> = HashMap::new();
+    let mut writers: HashMap<&'static str, StagedBlobWriter> = HashMap::new();
     let mut slices = Vec::with_capacity(validated.len());
     let mut chunk_buf = vec![0u8; STREAM_CHUNK_BYTES];
 
-    for (dir, shape, src_offset, byte_len) in validated {
-        let blob_name = default_blob_filename(dir.target_format);
-        if !writers.contains_key(blob_name) {
-            let blob_path = output_dir.join(blob_name);
-            writers.insert(blob_name, BlobWriter::create(&blob_path)?);
-        }
-        let writer = writers
-            .get_mut(blob_name)
-            .ok_or(PackError::InternalWriterMissing)?;
-        let align = dir.target_format.required_alignment() as u64;
-        let dst_offset = writer.align_to(align)?;
+    let stream_res = (|| -> Result<(), PackError> {
+        for (dir, shape, src_offset, byte_len) in validated {
+            let blob_name = default_blob_filename(dir.target_format);
+            let writer = match writers.entry(blob_name) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(StagedBlobWriter::create(output_dir, blob_name)?)
+                }
+            };
+            let align = dir.target_format.required_alignment() as u64;
+            let dst_offset = writer.align_to(align)?;
 
-        let mut remaining = byte_len;
-        let mut cursor = src_offset;
-        while remaining > 0 {
-            let n = (remaining as usize).min(chunk_buf.len());
-            gguf.read_tensor_slice(&dir.gguf_tensor_name, cursor, &mut chunk_buf[..n])?;
-            writer.write_bytes(&chunk_buf[..n])?;
-            cursor = cursor
-                .checked_add(n as u64)
-                .ok_or(PackError::SizeOverflow)?;
-            remaining -= n as u64;
-        }
+            let mut remaining = byte_len;
+            let mut cursor = src_offset;
+            while remaining > 0 {
+                let n = remaining.min(chunk_buf.len() as u64) as usize;
+                gguf.read_tensor_slice(&dir.gguf_tensor_name, cursor, &mut chunk_buf[..n])?;
+                writer.write_bytes(&chunk_buf[..n])?;
+                cursor = cursor
+                    .checked_add(n as u64)
+                    .ok_or(PackError::SizeOverflow)?;
+                remaining -= n as u64;
+            }
 
-        slices.push(PackedTensorSlice::new(
-            dir.slice_name.clone(),
-            dir.layer,
-            dir.role,
-            dir.target_format,
-            shape,
-            dir.rows,
-            PathBuf::from(blob_name),
-            dst_offset,
-            byte_len,
-        )?);
+            slices.push(PackedTensorSlice::new(
+                dir.slice_name.clone(),
+                dir.layer,
+                dir.role,
+                dir.target_format,
+                shape,
+                dir.rows,
+                PathBuf::from(blob_name),
+                dst_offset,
+                byte_len,
+            )?);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = stream_res {
+        for (_, writer) in writers {
+            writer.abort();
+        }
+        return Err(err);
     }
 
-    for (_, writer) in writers {
-        writer.finish()?;
+    let manifest = match NativeBundleManifest::new(model_id, model_config, slices) {
+        Ok(m) => m,
+        Err(err) => {
+            for (_, writer) in writers {
+                writer.abort();
+            }
+            return Err(PackError::Bundle(err));
+        }
+    };
+
+    let mut remaining_writers: Vec<StagedBlobWriter> = writers.into_values().collect();
+    while let Some(writer) = remaining_writers.pop() {
+        if let Err(err) = writer.commit() {
+            for w in remaining_writers {
+                w.abort();
+            }
+            return Err(err);
+        }
     }
 
-    let manifest = NativeBundleManifest::new(model_id, model_config, slices)?;
     manifest.write_json(&output_dir.join("manifest.json"))?;
     Ok(manifest)
 }
@@ -207,6 +284,11 @@ pub fn pack_iq4_xs_bundle(
 #[derive(Debug)]
 pub enum PackError {
     EmptyPackPlan,
+    OverlappingRowDirectives {
+        tensor: String,
+        first: String,
+        second: String,
+    },
     UnsupportedSourceType {
         tensor: String,
         actual: GgmlType,
@@ -225,7 +307,6 @@ pub enum PackError {
         tensor_rows: usize,
     },
     SizeOverflow,
-    InternalWriterMissing,
     Gguf(GgufError),
     Bundle(BundleError),
     Tensor(TensorError),
@@ -254,6 +335,14 @@ impl fmt::Display for PackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyPackPlan => write!(f, "pack plan contains no directives"),
+            Self::OverlappingRowDirectives {
+                tensor,
+                first,
+                second,
+            } => write!(
+                f,
+                "overlapping row slices `{first}` and `{second}` for tensor `{tensor}`"
+            ),
             Self::UnsupportedSourceType { tensor, actual } => write!(
                 f,
                 "tensor `{tensor}` has GGML type {actual:?}; IQ4_XS packer requires Iq4Xs"
@@ -274,7 +363,6 @@ impl fmt::Display for PackError {
                 "row slice end {row_end} exceeds tensor `{tensor}` row count {tensor_rows}"
             ),
             Self::SizeOverflow => write!(f, "pack byte size arithmetic overflow"),
-            Self::InternalWriterMissing => write!(f, "internal blob writer lookup failed"),
             Self::Gguf(err) => write!(f, "GGUF error: {err}"),
             Self::Bundle(err) => write!(f, "bundle error: {err}"),
             Self::Tensor(err) => write!(f, "tensor error: {err}"),
@@ -288,6 +376,7 @@ impl std::error::Error for PackError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bundle::DEFAULT_MAX_SLICE_READ_BYTES;
     use crate::gguf::test_helpers::{SyntheticKv, SyntheticTensor, write_synthetic_gguf};
     use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock};
 
@@ -298,7 +387,6 @@ mod tests {
         let gguf_path = dir.path().join("model.gguf");
         let bundle_dir = dir.path().join("bundle");
 
-        // 8 rows x 256 cols IQ4_XS tensor (8 * 136 bytes)
         let mut expected_blocks = Vec::with_capacity(8);
         let mut payload = Vec::with_capacity(8 * IQ4_XS_BLOCK_BYTES);
         for row in 0..8usize {
@@ -372,15 +460,44 @@ mod tests {
             },
         ];
 
-        let manifest = pack_iq4_xs_bundle(&mut gguf, "MiniQwen", cfg, &directives, &bundle_dir)?;
+        let manifest =
+            pack_iq4_xs_bundle(&mut gguf, "MiniQwen", cfg.clone(), &directives, &bundle_dir)?;
         let reloaded = NativeBundleManifest::read_json(&bundle_dir.join("manifest.json"))?;
         assert_eq!(reloaded, manifest);
         assert_eq!(reloaded.slices().len(), 2);
 
-        let fpga_blocks = reloaded.slices()[0].read_iq4_xs_blocks(&bundle_dir)?;
-        let cpu_blocks = reloaded.slices()[1].read_iq4_xs_blocks(&bundle_dir)?;
+        let fpga_blocks =
+            reloaded.slices()[0].read_iq4_xs_blocks(&bundle_dir, DEFAULT_MAX_SLICE_READ_BYTES)?;
+        let cpu_blocks =
+            reloaded.slices()[1].read_iq4_xs_blocks(&bundle_dir, DEFAULT_MAX_SLICE_READ_BYTES)?;
         assert_eq!(fpga_blocks.as_slice(), &expected_blocks[0..2]);
         assert_eq!(cpu_blocks.as_slice(), &expected_blocks[2..8]);
+
+        // Overlapping directives must fail before writing any files.
+        let bad_dir = dir.path().join("bad_bundle");
+        let overlap = vec![
+            PackDirective {
+                gguf_tensor_name: "blk.0.ffn_gate.weight".to_owned(),
+                slice_name: "s1".to_owned(),
+                layer: Some(layer0),
+                role: TensorRole::FfnGate,
+                rows: RowRange::new(0, 4, 8)?,
+                target_format: WeightFormat::FpgaBurstIq4Xs,
+            },
+            PackDirective {
+                gguf_tensor_name: "blk.0.ffn_gate.weight".to_owned(),
+                slice_name: "s2".to_owned(),
+                layer: Some(layer0),
+                role: TensorRole::FfnGate,
+                rows: RowRange::new(2, 8, 8)?,
+                target_format: WeightFormat::CpuTiledIq4Xs,
+            },
+        ];
+        assert!(matches!(
+            pack_iq4_xs_bundle(&mut gguf, "MiniQwen", cfg, &overlap, &bad_dir),
+            Err(PackError::OverlappingRowDirectives { .. })
+        ));
+        assert!(!bad_dir.exists());
         Ok(())
     }
 }

@@ -1,5 +1,6 @@
 //! Hardware-native weight bundle manifest and aligned binary blob metadata.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -18,8 +19,14 @@ use crate::io::{BoundedIoError, read_bounded};
 /// Maximum permitted manifest JSON file size (16 MiB).
 pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Default maximum slice byte size read into memory by `read_iq4_xs_blocks` (512 MiB).
+pub const DEFAULT_MAX_SLICE_READ_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Canonical bundle schema identifier.
 pub const BUNDLE_FORMAT_MAGIC: &str = "fwe.native-bundle";
+
+/// Streaming block chunk size (256 IQ4_XS blocks = 34,816 bytes) for 1x-RAM slice reads.
+const BLOCK_READ_CHUNK_COUNT: usize = 256;
 
 /// Validated metadata for one packed hardware-native tensor slice inside a bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +37,7 @@ pub struct PackedTensorSlice {
     format: WeightFormat,
     shape: MatrixShape,
     rows: RowRange,
-    blob_file: PathBuf,
+    blob_file: String,
     byte_offset: u64,
     byte_len: u64,
 }
@@ -52,9 +59,16 @@ impl PackedTensorSlice {
         if name.trim().is_empty() {
             return Err(BundleError::EmptyTensorName);
         }
-        let blob_file = blob_file.into();
-        validate_relative_blob_name(&blob_file)?;
+        let blob_path = blob_file.into();
+        let blob_file = validate_relative_blob_name(&blob_path)?;
 
+        if rows.end() > shape.rows() {
+            return Err(BundleError::Tensor(TensorError::InvalidRowRange {
+                start: rows.start(),
+                end: rows.end(),
+                total_rows: shape.rows(),
+            }));
+        }
         let align = format.required_alignment() as u64;
         if !byte_offset.is_multiple_of(align) {
             return Err(BundleError::MisalignedOffset {
@@ -73,6 +87,10 @@ impl PackedTensorSlice {
                 actual: byte_len,
             });
         }
+        byte_offset
+            .checked_add(byte_len)
+            .ok_or(BundleError::SizeOverflow)?;
+
         Ok(Self {
             name,
             layer,
@@ -118,7 +136,7 @@ impl PackedTensorSlice {
 
     #[must_use]
     pub fn blob_file(&self) -> &Path {
-        &self.blob_file
+        Path::new(&self.blob_file)
     }
 
     #[must_use]
@@ -131,8 +149,13 @@ impl PackedTensorSlice {
         self.byte_len
     }
 
-    /// Reads an IQ4_XS-backed packed slice from `bundle_dir` into validated `Iq4XsBlock`s.
-    pub fn read_iq4_xs_blocks(&self, bundle_dir: &Path) -> Result<Vec<Iq4XsBlock>, BundleError> {
+    /// Streams an IQ4_XS-backed packed slice from `bundle_dir` into validated `Iq4XsBlock`s
+    /// using a fixed chunk buffer (1x peak RAM) bounded by `max_bytes`.
+    pub fn read_iq4_xs_blocks(
+        &self,
+        bundle_dir: &Path,
+        max_bytes: u64,
+    ) -> Result<Vec<Iq4XsBlock>, BundleError> {
         match self.format {
             WeightFormat::CpuTiledIq4Xs
             | WeightFormat::GpuWarpIq4Xs
@@ -144,6 +167,21 @@ impl PackedTensorSlice {
                 });
             }
         }
+        if self.byte_len > max_bytes {
+            return Err(BundleError::SliceExceedsReadCap {
+                tensor: self.name.clone(),
+                byte_len: self.byte_len,
+                limit: max_bytes,
+            });
+        }
+        if !self.byte_len.is_multiple_of(IQ4_XS_BLOCK_BYTES as u64) {
+            return Err(BundleError::ByteLengthMismatch {
+                tensor: self.name.clone(),
+                expected: (self.byte_len / IQ4_XS_BLOCK_BYTES as u64) * IQ4_XS_BLOCK_BYTES as u64,
+                actual: self.byte_len,
+            });
+        }
+
         let path = bundle_dir.join(&self.blob_file);
         let mut file = File::open(&path).map_err(BundleError::Io)?;
         let file_len = file.metadata().map_err(BundleError::Io)?.len();
@@ -153,33 +191,36 @@ impl PackedTensorSlice {
             .ok_or(BundleError::SizeOverflow)?;
         if end > file_len {
             return Err(BundleError::BlobTooShort {
-                blob: self.blob_file.clone(),
+                blob: PathBuf::from(&self.blob_file),
                 required_end: end,
                 actual_len: file_len,
             });
         }
-        let mut raw = vec![0u8; self.byte_len as usize];
+
+        let total_blocks = usize::try_from(self.byte_len / (IQ4_XS_BLOCK_BYTES as u64))
+            .map_err(|_| BundleError::SizeOverflow)?;
         file.seek(SeekFrom::Start(self.byte_offset))
             .map_err(BundleError::Io)?;
-        file.read_exact(&mut raw).map_err(BundleError::Io)?;
 
-        let (chunks, remainder) = raw.as_chunks::<IQ4_XS_BLOCK_BYTES>();
-        if !remainder.is_empty() {
-            return Err(BundleError::ByteLengthMismatch {
-                tensor: self.name.clone(),
-                expected: (chunks.len() * IQ4_XS_BLOCK_BYTES) as u64,
-                actual: self.byte_len,
-            });
-        }
-        let mut blocks = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            blocks.push(Iq4XsBlock::from_le_bytes(chunk)?);
+        let mut blocks = Vec::with_capacity(total_blocks);
+        let mut buf = vec![0u8; BLOCK_READ_CHUNK_COUNT * IQ4_XS_BLOCK_BYTES];
+        let mut remaining_blocks = total_blocks;
+        while remaining_blocks > 0 {
+            let take_blocks = remaining_blocks.min(BLOCK_READ_CHUNK_COUNT);
+            let byte_count = take_blocks * IQ4_XS_BLOCK_BYTES;
+            file.read_exact(&mut buf[..byte_count])
+                .map_err(BundleError::Io)?;
+            let (chunks, _) = buf[..byte_count].as_chunks::<IQ4_XS_BLOCK_BYTES>();
+            for chunk in chunks {
+                blocks.push(Iq4XsBlock::from_le_bytes(chunk)?);
+            }
+            remaining_blocks -= take_blocks;
         }
         Ok(blocks)
     }
 }
 
-fn validate_relative_blob_name(path: &Path) -> Result<(), BundleError> {
+fn validate_relative_blob_name(path: &Path) -> Result<String, BundleError> {
     if path.as_os_str().is_empty() || path.is_absolute() {
         return Err(BundleError::InvalidBlobPath(path.to_path_buf()));
     }
@@ -188,7 +229,10 @@ fn validate_relative_blob_name(path: &Path) -> Result<(), BundleError> {
             return Err(BundleError::InvalidBlobPath(path.to_path_buf()));
         }
     }
-    Ok(())
+    let utf8 = path
+        .to_str()
+        .ok_or_else(|| BundleError::InvalidBlobPath(path.to_path_buf()))?;
+    Ok(utf8.to_owned())
 }
 
 /// Validated hardware-native weight bundle manifest.
@@ -209,6 +253,41 @@ impl NativeBundleManifest {
         if model_id.trim().is_empty() {
             return Err(BundleError::EmptyModelId);
         }
+
+        let mut seen_names: HashSet<&str> = HashSet::with_capacity(slices.len());
+        let mut per_blob_ranges: HashMap<&str, Vec<(u64, u64, &str)>> = HashMap::new();
+        for s in &slices {
+            if !seen_names.insert(s.name.as_str()) {
+                return Err(BundleError::DuplicateSliceName(s.name.clone()));
+            }
+            if let Some(layer) = s.layer {
+                model_config.layer_index(layer.get())?;
+            }
+            let end = s
+                .byte_offset
+                .checked_add(s.byte_len)
+                .ok_or(BundleError::SizeOverflow)?;
+            per_blob_ranges
+                .entry(s.blob_file.as_str())
+                .or_default()
+                .push((s.byte_offset, end, s.name.as_str()));
+        }
+
+        for (blob, mut ranges) in per_blob_ranges {
+            ranges.sort_unstable_by_key(|&(start, _, _)| start);
+            for win in ranges.windows(2) {
+                let (_, prev_end, prev_name) = win[0];
+                let (next_start, _, next_name) = win[1];
+                if next_start < prev_end {
+                    return Err(BundleError::OverlappingBlobSlices {
+                        blob: PathBuf::from(blob),
+                        first: prev_name.to_owned(),
+                        second: next_name.to_owned(),
+                    });
+                }
+            }
+        }
+
         Ok(Self {
             model_id,
             model_config,
@@ -231,16 +310,31 @@ impl NativeBundleManifest {
         &self.slices
     }
 
-    /// Writes the manifest JSON to `path` and flushes to disk.
+    /// Atomically writes the manifest JSON to `path` via a sibling temporary file + rename.
     pub fn write_json(&self, path: &Path) -> Result<(), BundleError> {
         let dto = ManifestDto::from_domain(self);
         let payload = serde_json::to_vec_pretty(&dto).map_err(BundleError::Json)?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent).map_err(BundleError::Io)?;
         }
-        let mut file = File::create(path).map_err(BundleError::Io)?;
-        file.write_all(&payload).map_err(BundleError::Io)?;
-        file.sync_all().map_err(BundleError::Io)?;
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+
+        let write_result = (|| -> Result<(), std::io::Error> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(BundleError::Io(err));
+        }
         Ok(())
     }
 
@@ -253,6 +347,7 @@ impl NativeBundleManifest {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ManifestDto {
     magic: String,
     model_id: String,
@@ -261,6 +356,7 @@ struct ManifestDto {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ModelConfigDto {
     hidden_size: usize,
     intermediate_size: usize,
@@ -386,6 +482,7 @@ impl ModelConfigDto {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SliceDto {
     name: String,
     layer: Option<usize>,
@@ -488,7 +585,7 @@ impl ManifestDto {
                 cols: s.shape.cols(),
                 row_start: s.rows.start(),
                 row_end: s.rows.end(),
-                blob_file: s.blob_file.to_string_lossy().into_owned(),
+                blob_file: s.blob_file.clone(),
                 byte_offset: s.byte_offset,
                 byte_len: s.byte_len,
             })
@@ -535,11 +632,22 @@ impl ManifestDto {
 pub enum BundleError {
     EmptyModelId,
     EmptyTensorName,
+    DuplicateSliceName(String),
+    OverlappingBlobSlices {
+        blob: PathBuf,
+        first: String,
+        second: String,
+    },
     InvalidMagic(String),
     InvalidBlobPath(PathBuf),
     IncompatibleSliceFormat {
         tensor: String,
         format: WeightFormat,
+    },
+    SliceExceedsReadCap {
+        tensor: String,
+        byte_len: u64,
+        limit: u64,
     },
     BlobTooShort {
         blob: PathBuf,
@@ -588,17 +696,35 @@ impl fmt::Display for BundleError {
         match self {
             Self::EmptyModelId => write!(f, "bundle model_id must be non-empty"),
             Self::EmptyTensorName => write!(f, "tensor name must be non-empty"),
+            Self::DuplicateSliceName(name) => write!(f, "duplicate slice name `{name}`"),
+            Self::OverlappingBlobSlices {
+                blob,
+                first,
+                second,
+            } => write!(
+                f,
+                "overlapping slices `{first}` and `{second}` in blob `{}`",
+                blob.display()
+            ),
             Self::InvalidMagic(m) => write!(f, "unexpected bundle magic `{m}`"),
             Self::InvalidBlobPath(p) => {
                 write!(
                     f,
-                    "blob path `{}` must be a clean relative path",
+                    "blob path `{}` must be a clean UTF-8 relative path",
                     p.display()
                 )
             }
             Self::IncompatibleSliceFormat { tensor, format } => write!(
                 f,
                 "tensor `{tensor}` format {format:?} cannot be read as IQ4_XS blocks"
+            ),
+            Self::SliceExceedsReadCap {
+                tensor,
+                byte_len,
+                limit,
+            } => write!(
+                f,
+                "tensor `{tensor}` size ({byte_len} bytes) exceeds read cap ({limit} bytes)"
             ),
             Self::BlobTooShort {
                 blob,
@@ -642,12 +768,11 @@ impl std::error::Error for BundleError {}
 mod tests {
     use super::*;
 
-    #[test]
-    fn manifest_roundtrip_preserves_custom_model_config_and_alignment() -> Result<(), BundleError> {
+    fn mini_config() -> Result<ModelConfig, ConfigError> {
         let attention = AttentionSpec::new(4, 2, 64, true)?;
         let linear = LinearAttentionSpec::new(4, 2, 32, 4, 32)?;
         let rope = RopeSpec::new(1_000_000.0, 16, 64, true, [3, 3, 2])?;
-        let cfg = ModelConfig::new(
+        ModelConfig::new(
             256,
             512,
             1024,
@@ -665,7 +790,12 @@ mod tests {
             linear,
             rope,
             MtpSpec::new(1, false),
-        )?;
+        )
+    }
+
+    #[test]
+    fn manifest_roundtrip_preserves_custom_model_config_and_alignment() -> Result<(), BundleError> {
+        let cfg = mini_config()?;
         let layer = cfg.layer_index(0)?;
         let shape = MatrixShape::new(512, 256)?;
         let fpga_rows = RowRange::new(0, 64, shape.rows())?;
@@ -709,19 +839,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unaligned_offset_and_traversal_blob_path() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let shape = MatrixShape::new(1024, 5120)?;
-        let rows = RowRange::new(0, 128, 1024)?;
-        let len = (128 * WeightFormat::FpgaBurstIq4Xs.row_bytes(5120)?) as u64;
+    fn rejects_duplicate_names_overlaps_bad_paths_and_unknown_json_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = mini_config()?;
+        let shape = MatrixShape::new(512, 256)?;
+        let rows_a = RowRange::new(0, 64, 512)?;
+        let rows_b = RowRange::new(64, 128, 512)?;
+        let len = (64 * WeightFormat::FpgaBurstIq4Xs.row_bytes(256)?) as u64;
+
+        // Misaligned offset & path traversal
         assert!(matches!(
             PackedTensorSlice::new(
-                "blk.0.ffn_up.fpga",
+                "t",
                 None,
                 TensorRole::FfnUp,
                 WeightFormat::FpgaBurstIq4Xs,
                 shape,
-                rows,
+                rows_a,
                 "fpga.bin",
                 128,
                 len,
@@ -730,17 +864,74 @@ mod tests {
         ));
         assert!(matches!(
             PackedTensorSlice::new(
-                "blk.0.ffn_up.fpga",
+                "t",
                 None,
                 TensorRole::FfnUp,
                 WeightFormat::FpgaBurstIq4Xs,
                 shape,
-                rows,
+                rows_a,
                 "../escape.bin",
                 4096,
                 len,
             ),
             Err(BundleError::InvalidBlobPath(_))
+        ));
+
+        // Overlapping offsets in the same blob
+        let s1 = PackedTensorSlice::new(
+            "s1",
+            None,
+            TensorRole::FfnGate,
+            WeightFormat::FpgaBurstIq4Xs,
+            shape,
+            rows_a,
+            "fpga.bin",
+            0,
+            len,
+        )?;
+        let s2 = PackedTensorSlice::new(
+            "s2",
+            None,
+            TensorRole::FfnUp,
+            WeightFormat::FpgaBurstIq4Xs,
+            shape,
+            rows_b,
+            "fpga.bin",
+            4096, // overlaps [0..8704)
+            len,
+        )?;
+        assert!(matches!(
+            NativeBundleManifest::new("MiniQwen", cfg.clone(), vec![s1.clone(), s2]),
+            Err(BundleError::OverlappingBlobSlices { .. })
+        ));
+
+        // Duplicate slice names
+        let s1_dup = PackedTensorSlice::new(
+            "s1",
+            None,
+            TensorRole::FfnUp,
+            WeightFormat::FpgaBurstIq4Xs,
+            shape,
+            rows_b,
+            "fpga.bin",
+            16_384,
+            len,
+        )?;
+        assert!(matches!(
+            NativeBundleManifest::new("MiniQwen", cfg, vec![s1, s1_dup]),
+            Err(BundleError::DuplicateSliceName(_))
+        ));
+
+        // Unknown JSON field rejected by deny_unknown_fields
+        let dir = tempfile::tempdir()?;
+        let bad_json = dir.path().join("bad_manifest.json");
+        std::fs::write(
+            &bad_json,
+            r#"{"magic":"fwe.native-bundle","model_id":"x","unknown_field":1,"slices":[]}"#,
+        )?;
+        assert!(matches!(
+            NativeBundleManifest::read_json(&bad_json),
+            Err(BundleError::Json(_))
         ));
         Ok(())
     }
