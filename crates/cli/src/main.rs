@@ -1,6 +1,9 @@
 //! Host CLI binary for `fwe-engine`: spec inspection, GGUF packing, planning, and exactness checks.
 
+mod gguf_model;
+
 use std::env;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -8,15 +11,22 @@ use std::time::Instant;
 use fwe_backend_cpu::{CpuBackend, DEFAULT_CPU_THREADS};
 use fwe_backend_cuda::CudaDeviceProfile;
 use fwe_backend_fpga::{FpgaBackend, FpgaBoardProfile};
+use fwe_core::attention::KvPrecision;
 use fwe_core::backend::{RowSliceBackend, RowSliceJob};
 use fwe_core::config::ModelConfig;
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
-use fwe_core::tensor::{ColumnBatch, MatrixShape, RowRange, TensorRole, WeightFormat};
+use fwe_core::tensor::{
+    ColumnBatch, MAX_DECODE_COLUMNS, MatrixShape, RowRange, TensorRole, WeightFormat,
+};
 use fwe_formats::gguf::{GgmlType, GgufFile};
 use fwe_formats::packer::{PackDirective, pack_iq4_xs_bundle};
+use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::arena::DecodeArena;
+use fwe_runtime::model::{Qwen35Runner, argmax_token};
 use fwe_runtime::planner::{DeviceInventory, FfnSplitPlan, PlacementPlanner, PlacementPolicy};
 use fwe_runtime::scheduler::SplitMatMulScheduler;
+
+use crate::gguf_model::GgufCpuModel;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -46,6 +56,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "plan" => cmd_plan(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
         "bench-cpu" => cmd_bench_cpu(&args[1..]),
+        "generate" => cmd_generate(&args[1..]),
         "verify-split" => {
             if args.len() > 1 {
                 return Err("usage: fwe verify-split".into());
@@ -74,6 +85,9 @@ fn print_usage() {
     );
     println!(
         "  bench-cpu [--threads N] [--k 1..8] [--iters N]  Benchmark AVX2 K-column FFN matmul"
+    );
+    println!(
+        "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--print-ids]"
     );
     println!(
         "  verify-split                       Verify bit-exact K=3 CPU+FPGA split vs CPU-only"
@@ -563,15 +577,219 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.is_empty() {
+        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--print-ids]".into());
+    }
+    let gguf_path = Path::new(&args[0]);
+    let mut prompt: Option<String> = None;
+    let mut max_tokens: usize = 32;
+    let mut threads: usize = DEFAULT_CPU_THREADS;
+    let mut max_seq_len: usize = 2048;
+    let mut kv_precision = KvPrecision::Q8_0;
+    let mut print_ids = false;
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prompt" => {
+                i += 1;
+                prompt = Some(args.get(i).ok_or("--prompt requires a value")?.clone());
+            }
+            "--max-tokens" => {
+                i += 1;
+                max_tokens = args
+                    .get(i)
+                    .ok_or("--max-tokens requires a value")?
+                    .parse()?;
+            }
+            "--threads" => {
+                i += 1;
+                threads = args.get(i).ok_or("--threads requires a value")?.parse()?;
+            }
+            "--max-seq-len" => {
+                i += 1;
+                max_seq_len = args
+                    .get(i)
+                    .ok_or("--max-seq-len requires a value")?
+                    .parse()?;
+            }
+            "--kv" => {
+                i += 1;
+                kv_precision = match args.get(i).ok_or("--kv requires a value")?.as_str() {
+                    "f32" => KvPrecision::F32,
+                    "f16" => KvPrecision::F16,
+                    "q8_0" => KvPrecision::Q8_0,
+                    other => {
+                        return Err(
+                            format!("unknown --kv `{other}` (use f32, f16, or q8_0)").into()
+                        );
+                    }
+                };
+            }
+            "--print-ids" => {
+                print_ids = true;
+            }
+            other => return Err(format!("unknown flag `{other}` for `fwe generate`").into()),
+        }
+        i += 1;
+    }
+
+    if threads == 0 {
+        return Err("--threads must be >= 1".into());
+    }
+    if max_tokens == 0 {
+        return Err("--max-tokens must be >= 1".into());
+    }
+    let prompt_text = prompt.ok_or("missing required `--prompt <text>`")?;
+    let t_load = Instant::now();
+    let mut gguf = GgufFile::open(gguf_path)?;
+    let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
+    let mut model = GgufCpuModel::from_gguf(&mut gguf, threads)?;
+    let load_secs = t_load.elapsed().as_secs_f64();
+
+    let prompt_tokens = tokenizer.encode(&prompt_text, true);
+    if prompt_tokens.is_empty() {
+        return Err("prompt encoded to zero tokens".into());
+    }
+    let total_needed = prompt_tokens
+        .len()
+        .checked_add(max_tokens)
+        .ok_or("token count overflow")?;
+    if total_needed > max_seq_len {
+        return Err(format!(
+            "prompt ({}) + max_tokens ({max_tokens}) exceeds --max-seq-len ({max_seq_len})",
+            prompt_tokens.len()
+        )
+        .into());
+    }
+
+    let cfg = model.config().clone();
+    let vocab_size = cfg.vocab_size();
+    let eos_id = tokenizer.eos_token_id().unwrap_or(cfg.eos_token_id());
+    let mut runner = Qwen35Runner::new_boxed(cfg, max_seq_len, kv_precision)?;
+
+    eprintln!(
+        "Loaded {:.2} GiB weights in {:.2}s (threads={}, avx2={}, kv={:?}, prompt_tokens={})",
+        model.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        load_secs,
+        model.num_threads(),
+        model.avx2_enabled(),
+        kv_precision,
+        prompt_tokens.len()
+    );
+    if print_ids {
+        eprintln!("Prompt token IDs: {:?}", prompt_tokens);
+    }
+
+    // Batched prefill in K-column chunks (up to MAX_DECODE_COLUMNS per pass).
+    let t_prefill = Instant::now();
+    let mut next_token: u32 = 0;
+    for chunk in prompt_tokens.chunks(MAX_DECODE_COLUMNS) {
+        let logits = runner.forward_columns(&mut model, chunk)?;
+        let last_col = (chunk.len() - 1) * vocab_size;
+        next_token = argmax_token(&logits[last_col..last_col + vocab_size])?;
+    }
+    let prefill_secs = t_prefill.elapsed().as_secs_f64();
+
+    let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
+    let mut pending_utf8: Vec<u8> = Vec::new();
+    let t_decode = Instant::now();
+    let mut stdout = io::stdout().lock();
+
+    for step in 0..max_tokens {
+        generated.push(next_token);
+        if print_ids {
+            eprintln!("gen[{step}] = {next_token}");
+        }
+        if next_token == eos_id {
+            break;
+        }
+        let piece = tokenizer.decode_token_bytes(next_token, false)?;
+        pending_utf8.extend_from_slice(&piece);
+        flush_utf8_stream(&mut pending_utf8, &mut stdout, false)?;
+        if step + 1 >= max_tokens {
+            break;
+        }
+        let logits = runner.forward_columns(&mut model, &[next_token])?;
+        next_token = argmax_token(&logits[..vocab_size])?;
+    }
+    flush_utf8_stream(&mut pending_utf8, &mut stdout, true)?;
+    writeln!(stdout)?;
+    let decode_secs = t_decode.elapsed().as_secs_f64();
+    let decode_steps = generated.len().saturating_sub(1);
+
+    eprintln!(
+        "Prefill: {} tokens in {:.2}s ({:.2} tok/s) | Decode: {} steps ({} generated) in {:.2}s ({:.2} tok/s)",
+        prompt_tokens.len(),
+        prefill_secs,
+        prompt_tokens.len() as f64 / prefill_secs.max(1e-9),
+        decode_steps,
+        generated.len(),
+        decode_secs,
+        if decode_steps == 0 {
+            0.0
+        } else {
+            decode_steps as f64 / decode_secs.max(1e-9)
+        },
+    );
+    Ok(())
+}
+
+/// Flushes complete UTF-8 prefixes and replaces invalid byte sequences with U+FFFD without
+/// stalling on bad bytes, retaining only incomplete trailing multi-byte sequences until `finish`.
+fn flush_utf8_stream<W: Write>(pending: &mut Vec<u8>, out: &mut W, finish: bool) -> io::Result<()> {
+    let mut wrote = false;
+    loop {
+        if pending.is_empty() {
+            break;
+        }
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                out.write_all(valid.as_bytes())?;
+                pending.clear();
+                wrote = true;
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    out.write_all(&pending[..valid_len])?;
+                    wrote = true;
+                }
+                if let Some(bad_len) = err.error_len() {
+                    out.write_all("\u{FFFD}".as_bytes())?;
+                    pending.drain(..valid_len + bad_len);
+                    wrote = true;
+                } else {
+                    if valid_len > 0 {
+                        pending.drain(..valid_len);
+                    }
+                    if finish && !pending.is_empty() {
+                        out.write_all("\u{FFFD}".as_bytes())?;
+                        pending.clear();
+                        wrote = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if wrote {
+        out.flush()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use fwe_core::config::{
         AttentionSpec, LayerIndex, LayerKind, LinearAttentionSpec, MtpSpec, RopeSpec,
     };
-    use fwe_core::gdn::GdnDecayConvention;
+    use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
     use fwe_core::ops::RmsNormConvention;
-    use fwe_runtime::model::{ModelError, ProjectionOp, Qwen35Runner, Qwen35Weights, argmax_token};
+    use fwe_runtime::model::{ModelError, ProjectionOp, Qwen35Weights};
 
     #[test]
     fn split_k3_heterogeneous_execution_is_bit_identical() -> Result<(), Box<dyn std::error::Error>>
@@ -719,6 +937,9 @@ mod tests {
         fn gdn_decay_convention(&self) -> GdnDecayConvention {
             GdnDecayConvention::NegExpA
         }
+        fn gdn_head_mapping(&self) -> GdnHeadMapping {
+            GdnHeadMapping::Cyclic
+        }
         fn embed_token(&mut self, token_id: u32, out: &mut [f32]) -> Result<(), ModelError> {
             for (i, dst) in out.iter_mut().enumerate() {
                 *dst = (((token_id as usize * 13 + i * 5) % 29) as f32 - 14.0) * 0.04;
@@ -836,8 +1057,8 @@ mod tests {
         let mut cpu_only_w = HybridIq4XsWeights::new(cfg.clone(), false)?;
         let mut split_w = HybridIq4XsWeights::new(cfg.clone(), true)?;
 
-        let mut r_cpu = Qwen35Runner::new_boxed(cfg.clone(), 32)?;
-        let mut r_split = Qwen35Runner::new_boxed(cfg, 32)?;
+        let mut r_cpu = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let mut r_split = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
 
         let logits_cpu = r_cpu.forward_columns(&mut cpu_only_w, &tokens)?.to_vec();
         let logits_split = r_split.forward_columns(&mut split_w, &tokens)?.to_vec();
@@ -853,6 +1074,32 @@ mod tests {
         let tok_cpu = argmax_token(&logits_cpu[2 * 32..3 * 32])?;
         let tok_split = argmax_token(&logits_split[2 * 32..3 * 32])?;
         assert_eq!(tok_cpu, tok_split);
+        Ok(())
+    }
+
+    #[test]
+    fn flush_utf8_stream_recovers_from_invalid_bytes_and_handles_split_multibyte()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut pending = Vec::new();
+        let mut out = Vec::new();
+
+        // Feed an invalid byte followed by valid ASCII and half of a 4-byte emoji (🌍 = F0 9F 8C 8D).
+        pending.extend_from_slice(&[0xff, b'h', b'i', 0xf0, 0x9f]);
+        flush_utf8_stream(&mut pending, &mut out, false)?;
+        assert_eq!(std::str::from_utf8(&out)?, "\u{FFFD}hi");
+        assert_eq!(pending, vec![0xf0, 0x9f]);
+
+        // Feed remaining 2 bytes of the emoji.
+        pending.extend_from_slice(&[0x8c, 0x8d]);
+        flush_utf8_stream(&mut pending, &mut out, false)?;
+        assert_eq!(std::str::from_utf8(&out)?, "\u{FFFD}hi🌍");
+        assert!(pending.is_empty());
+
+        // Trailing incomplete sequence at finish becomes U+FFFD.
+        pending.extend_from_slice(&[0xe2, 0x82]);
+        flush_utf8_stream(&mut pending, &mut out, true)?;
+        assert_eq!(std::str::from_utf8(&out)?, "\u{FFFD}hi🌍\u{FFFD}");
+        assert!(pending.is_empty());
         Ok(())
     }
 }

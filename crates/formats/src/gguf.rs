@@ -12,6 +12,7 @@ use std::path::Path;
 use fwe_core::config::{
     AttentionSpec, ConfigError, LayerKind, LinearAttentionSpec, ModelConfig, MtpSpec, RopeSpec,
 };
+use fwe_core::ggml_quant::{QuantType, dequantize_row};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, QK_K};
 
 /// GGUF v3 magic bytes (`"GGUF"`).
@@ -172,6 +173,26 @@ impl GgmlType {
             .checked_mul(outer_rows)
             .ok_or(GgufError::SizeOverflow)
     }
+
+    /// Maps this GGUF `GgmlType` to a supported `fwe_core::ggml_quant::QuantType`.
+    pub fn to_core_quant_type(self) -> Result<QuantType, GgufError> {
+        match self {
+            Self::F32 => Ok(QuantType::F32),
+            Self::F16 => Ok(QuantType::F16),
+            Self::Bf16 => Ok(QuantType::Bf16),
+            Self::Q8_0 => Ok(QuantType::Q8_0),
+            Self::Q2K => Ok(QuantType::Q2K),
+            Self::Q3K => Ok(QuantType::Q3K),
+            Self::Q4K => Ok(QuantType::Q4K),
+            Self::Q5K => Ok(QuantType::Q5K),
+            Self::Q6K => Ok(QuantType::Q6K),
+            Self::Iq3Xxs => Ok(QuantType::Iq3Xxs),
+            Self::Iq4Nl => Ok(QuantType::Iq4Nl),
+            Self::Iq3S => Ok(QuantType::Iq3S),
+            Self::Iq4Xs => Ok(QuantType::Iq4Xs),
+            other => Err(GgufError::UnsupportedQuantForInference(other)),
+        }
+    }
 }
 
 /// Parsed GGUF metadata value (large arrays are summarized by element type and count).
@@ -190,7 +211,11 @@ pub enum GgufValue {
     I64(i64),
     F64(f64),
     Array(Vec<GgufValue>),
-    SkippedArray { elem_type: u32, len: u64 },
+    SkippedArray {
+        elem_type: u32,
+        len: u64,
+        byte_offset: u64,
+    },
 }
 
 impl GgufValue {
@@ -528,6 +553,243 @@ impl GgufFile {
         Ok(())
     }
 
+    /// Reads an entire tensor's raw encoded bytes under an explicit `max_bytes` cap.
+    pub fn read_tensor_bytes(
+        &mut self,
+        tensor_name: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, GgufError> {
+        let byte_len = self
+            .tensor(tensor_name)
+            .ok_or_else(|| GgufError::MissingTensor(tensor_name.to_owned()))?
+            .byte_len;
+        if byte_len > max_bytes {
+            return Err(GgufError::LimitExceeded {
+                field: "tensor_bytes",
+                actual: byte_len,
+                limit: max_bytes,
+            });
+        }
+        let len_usize = usize::try_from(byte_len).map_err(|_| GgufError::SizeOverflow)?;
+        let mut buf = vec![0u8; len_usize];
+        self.read_tensor_slice(tensor_name, 0, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Reads and dequantizes a dense tensor into `Vec<f32>`, verifying exact rank and dimensions.
+    pub fn read_tensor_f32(
+        &mut self,
+        tensor_name: &str,
+        expected_dims: &[u64],
+    ) -> Result<Vec<f32>, GgufError> {
+        let (qtype, dims, byte_len) = {
+            let info = self
+                .tensor(tensor_name)
+                .ok_or_else(|| GgufError::MissingTensor(tensor_name.to_owned()))?;
+            (
+                info.ggml_type.to_core_quant_type()?,
+                info.dims.clone(),
+                info.byte_len,
+            )
+        };
+        if dims.as_slice() != expected_dims || dims.is_empty() {
+            return Err(GgufError::TensorShapeMismatch {
+                tensor: tensor_name.to_owned(),
+                expected: expected_dims.to_vec(),
+                actual: dims,
+            });
+        }
+        let mut total_elems: usize = 1;
+        for &d in &dims {
+            let d_usize = usize::try_from(d).map_err(|_| GgufError::SizeOverflow)?;
+            total_elems = total_elems
+                .checked_mul(d_usize)
+                .ok_or(GgufError::SizeOverflow)?;
+        }
+        let max_bytes = (total_elems as u64)
+            .checked_mul(4)
+            .ok_or(GgufError::SizeOverflow)?;
+        if byte_len > max_bytes {
+            return Err(GgufError::LimitExceeded {
+                field: "dense_tensor_bytes",
+                actual: byte_len,
+                limit: max_bytes,
+            });
+        }
+        let raw = self.read_tensor_bytes(tensor_name, max_bytes)?;
+        let ne0 = usize::try_from(dims[0]).map_err(|_| GgufError::SizeOverflow)?;
+        let row_bytes = qtype
+            .row_bytes(ne0)
+            .map_err(|_| GgufError::InvalidTensorDims)?;
+        let rows = total_elems / ne0;
+        let mut out = vec![0.0_f32; total_elems];
+        for r in 0..rows {
+            dequantize_row(
+                qtype,
+                &raw[r * row_bytes..(r + 1) * row_bytes],
+                &mut out[r * ne0..(r + 1) * ne0],
+            )
+            .map_err(|_| GgufError::InvalidTensorDims)?;
+        }
+        Ok(out)
+    }
+
+    /// Reads a metadata string array (including large arrays skipped during `open`) under explicit caps.
+    pub fn read_string_array(
+        &mut self,
+        key: &'static str,
+        max_entries: usize,
+        max_total_bytes: usize,
+    ) -> Result<Vec<String>, GgufError> {
+        let entry = self
+            .metadata
+            .get(key)
+            .ok_or(GgufError::MissingMetadata(key))?;
+        match entry {
+            GgufValue::Array(items) => {
+                if items.len() > max_entries {
+                    return Err(GgufError::LimitExceeded {
+                        field: key,
+                        actual: items.len() as u64,
+                        limit: max_entries as u64,
+                    });
+                }
+                let mut total_bytes: usize = 0;
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let s = item.as_str().ok_or(GgufError::InvalidMetadataValue(key))?;
+                    total_bytes = total_bytes
+                        .checked_add(s.len())
+                        .ok_or(GgufError::SizeOverflow)?;
+                    if total_bytes > max_total_bytes {
+                        return Err(GgufError::LimitExceeded {
+                            field: key,
+                            actual: total_bytes as u64,
+                            limit: max_total_bytes as u64,
+                        });
+                    }
+                    out.push(s.to_owned());
+                }
+                Ok(out)
+            }
+            GgufValue::SkippedArray {
+                elem_type: 8,
+                len,
+                byte_offset,
+            } => {
+                let count = usize::try_from(*len).map_err(|_| GgufError::SizeOverflow)?;
+                if count > max_entries {
+                    return Err(GgufError::LimitExceeded {
+                        field: key,
+                        actual: *len,
+                        limit: max_entries as u64,
+                    });
+                }
+                let offset = *byte_offset;
+                self.file
+                    .seek(SeekFrom::Start(offset))
+                    .map_err(GgufError::Io)?;
+                let mut reader = BufReader::new(&self.file);
+                let mut out = Vec::with_capacity(count);
+                let mut total_bytes: usize = 0;
+                for _ in 0..count {
+                    let str_len = read_u64(&mut reader)?;
+                    if str_len > MAX_STRING_BYTES {
+                        return Err(GgufError::LimitExceeded {
+                            field: "string_len",
+                            actual: str_len,
+                            limit: MAX_STRING_BYTES,
+                        });
+                    }
+                    let str_len_usize =
+                        usize::try_from(str_len).map_err(|_| GgufError::SizeOverflow)?;
+                    total_bytes = total_bytes
+                        .checked_add(str_len_usize)
+                        .ok_or(GgufError::SizeOverflow)?;
+                    if total_bytes > max_total_bytes {
+                        return Err(GgufError::LimitExceeded {
+                            field: key,
+                            actual: total_bytes as u64,
+                            limit: max_total_bytes as u64,
+                        });
+                    }
+                    let mut buf = vec![0u8; str_len_usize];
+                    reader.read_exact(&mut buf).map_err(GgufError::Io)?;
+                    let s = String::from_utf8(buf).map_err(|_| GgufError::InvalidUtf8)?;
+                    out.push(s);
+                }
+                Ok(out)
+            }
+            _ => Err(GgufError::InvalidMetadataValue(key)),
+        }
+    }
+
+    /// Reads an optional metadata `i32` array (including large skipped arrays) under `max_entries`.
+    pub fn read_i32_array(
+        &mut self,
+        key: &'static str,
+        max_entries: usize,
+    ) -> Result<Option<Vec<i32>>, GgufError> {
+        let Some(entry) = self.metadata.get(key) else {
+            return Ok(None);
+        };
+        match entry {
+            GgufValue::Array(items) => {
+                if items.len() > max_entries {
+                    return Err(GgufError::LimitExceeded {
+                        field: key,
+                        actual: items.len() as u64,
+                        limit: max_entries as u64,
+                    });
+                }
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let v = match *item {
+                        GgufValue::I32(v) => v,
+                        GgufValue::U32(v) => {
+                            i32::try_from(v).map_err(|_| GgufError::InvalidMetadataValue(key))?
+                        }
+                        _ => return Err(GgufError::InvalidMetadataValue(key)),
+                    };
+                    out.push(v);
+                }
+                Ok(Some(out))
+            }
+            GgufValue::SkippedArray {
+                elem_type: elem_type @ (4 | 5),
+                len,
+                byte_offset,
+            } => {
+                let count = usize::try_from(*len).map_err(|_| GgufError::SizeOverflow)?;
+                if count > max_entries {
+                    return Err(GgufError::LimitExceeded {
+                        field: key,
+                        actual: *len,
+                        limit: max_entries as u64,
+                    });
+                }
+                let et = *elem_type;
+                let offset = *byte_offset;
+                self.file
+                    .seek(SeekFrom::Start(offset))
+                    .map_err(GgufError::Io)?;
+                let mut reader = BufReader::new(&self.file);
+                let mut out = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let raw = read_u32(&mut reader)?;
+                    let v = if et == 5 {
+                        raw as i32
+                    } else {
+                        i32::try_from(raw).map_err(|_| GgufError::InvalidMetadataValue(key))?
+                    };
+                    out.push(v);
+                }
+                Ok(Some(out))
+            }
+            _ => Err(GgufError::InvalidMetadataValue(key)),
+        }
+    }
+
     /// Extracts a validated Qwen3.8 (`qwen35`) `ModelConfig` from GGUF metadata and tensor shapes.
     pub fn extract_qwen35_config(&self) -> Result<ModelConfig, GgufError> {
         let arch = self
@@ -857,10 +1119,12 @@ fn read_value<R: Read + Seek>(
                 });
             }
             if count > MAX_MATERIALIZED_ARRAY_LEN {
+                let byte_offset = r.stream_position().map_err(GgufError::Io)?;
                 skip_array_elements(r, elem_type, count, depth + 1, budget.file_len)?;
                 Ok(GgufValue::SkippedArray {
                     elem_type,
                     len: count,
+                    byte_offset,
                 })
             } else {
                 let pos = r.stream_position().map_err(GgufError::Io)?;
@@ -938,7 +1202,13 @@ pub enum GgufError {
     UnsupportedVersion(u32),
     UnsupportedValueType(u32),
     UnsupportedGgmlType(u32),
+    UnsupportedQuantForInference(GgmlType),
     UnsupportedArchitecture(String),
+    TensorShapeMismatch {
+        tensor: String,
+        expected: Vec<u64>,
+        actual: Vec<u64>,
+    },
     InvalidAlignment(u64),
     InvalidTensorDims,
     UnalignedTensorInnerDim {
@@ -991,7 +1261,18 @@ impl fmt::Display for GgufError {
             Self::UnsupportedVersion(v) => write!(f, "unsupported GGUF version: {v}"),
             Self::UnsupportedValueType(t) => write!(f, "unsupported GGUF value type: {t}"),
             Self::UnsupportedGgmlType(t) => write!(f, "unsupported GGML tensor type: {t}"),
+            Self::UnsupportedQuantForInference(t) => {
+                write!(f, "GGML type {t:?} is not yet supported for CPU inference")
+            }
             Self::UnsupportedArchitecture(a) => write!(f, "unsupported architecture `{a}`"),
+            Self::TensorShapeMismatch {
+                tensor,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "tensor `{tensor}` shape mismatch: expected {expected:?}, got {actual:?}"
+            ),
             Self::InvalidAlignment(a) => write!(f, "invalid GGUF alignment: {a}"),
             Self::InvalidTensorDims => write!(f, "invalid tensor dimensions"),
             Self::UnalignedTensorInnerDim { ne0, block_elems } => write!(
@@ -1301,6 +1582,69 @@ mod tests {
                 field: "qwen35.block_count",
                 ..
             })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn streams_large_skipped_string_and_i32_arrays_on_demand()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("skipped_arrays.gguf");
+        let n: u64 = MAX_MATERIALIZED_ARRAY_LEN + 32;
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&GGUF_MAGIC);
+        raw.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes()); // 0 tensors
+        raw.extend_from_slice(&2u64.to_le_bytes()); // 2 kvs
+
+        // 1. Large string array
+        let k1 = "tokenizer.ggml.tokens";
+        raw.extend_from_slice(&(k1.len() as u64).to_le_bytes());
+        raw.extend_from_slice(k1.as_bytes());
+        raw.extend_from_slice(&9u32.to_le_bytes()); // array
+        raw.extend_from_slice(&8u32.to_le_bytes()); // string
+        raw.extend_from_slice(&n.to_le_bytes());
+        for i in 0..n {
+            let s = format!("t{i}");
+            raw.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            raw.extend_from_slice(s.as_bytes());
+        }
+
+        // 2. Large i32 array
+        let k2 = "tokenizer.ggml.token_type";
+        raw.extend_from_slice(&(k2.len() as u64).to_le_bytes());
+        raw.extend_from_slice(k2.as_bytes());
+        raw.extend_from_slice(&9u32.to_le_bytes()); // array
+        raw.extend_from_slice(&5u32.to_le_bytes()); // i32
+        raw.extend_from_slice(&n.to_le_bytes());
+        for i in 0..n {
+            raw.extend_from_slice(&((i % 5) as i32).to_le_bytes());
+        }
+
+        std::fs::write(&path, &raw)?;
+        let mut gguf = GgufFile::open(&path)?;
+        assert!(matches!(
+            gguf.metadata().get(k1),
+            Some(GgufValue::SkippedArray { elem_type: 8, len, .. }) if *len == n
+        ));
+
+        let toks = gguf.read_string_array(k1, (n as usize) + 1, 1024 * 1024)?;
+        assert_eq!(toks.len(), n as usize);
+        assert_eq!(toks[0], "t0");
+        assert_eq!(toks[(n - 1) as usize], format!("t{}", n - 1));
+
+        let types = gguf
+            .read_i32_array(k2, (n as usize) + 1)?
+            .ok_or("missing token_type")?;
+        assert_eq!(types.len(), n as usize);
+        assert_eq!(types[7], 2);
+
+        // Enforces caller entry cap.
+        assert!(matches!(
+            gguf.read_string_array(k1, 16, 1024 * 1024),
+            Err(GgufError::LimitExceeded { .. })
         ));
         Ok(())
     }

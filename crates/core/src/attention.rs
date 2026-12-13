@@ -7,22 +7,64 @@ use core::fmt;
 
 use crate::config::AttentionSpec;
 use crate::ops::{MathError, RmsNormConvention, rms_norm_with_convention, sigmoid};
+use crate::quant::{Q8_0_BLOCK_BYTES, QK8_0, dot_q8_0_f32, f16_to_f32, mad_q8_0_f32};
 use crate::rope::{MropePosition, RopeError, RopeTable};
+
+/// Storage precision for full-attention KV caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KvPrecision {
+    /// Full IEEE-754 float32 (exact reference baseline).
+    F32,
+    /// IEEE-754 binary16 (2x memory reduction vs F32).
+    F16,
+    /// Block-quantized 8-bit (`Q8_0`, 34 bytes per 32 elements, ~3.76x memory reduction vs F32).
+    Q8_0,
+}
+
+impl KvPrecision {
+    /// Byte length required for one head vector of `head_dim` elements.
+    pub fn head_bytes(self, head_dim: usize) -> Result<usize, AttentionError> {
+        match self {
+            Self::F32 => head_dim
+                .checked_mul(4)
+                .ok_or(AttentionError::CapacityOverflow),
+            Self::F16 => head_dim
+                .checked_mul(2)
+                .ok_or(AttentionError::CapacityOverflow),
+            Self::Q8_0 => {
+                if head_dim == 0 || !head_dim.is_multiple_of(QK8_0) {
+                    return Err(AttentionError::UnalignedQuantizedHeadDim {
+                        head_dim,
+                        block_elems: QK8_0,
+                    });
+                }
+                (head_dim / QK8_0)
+                    .checked_mul(Q8_0_BLOCK_BYTES)
+                    .ok_or(AttentionError::CapacityOverflow)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum KvStorage<'a> {
+    F32 { keys: &'a [f32], values: &'a [f32] },
+    F16 { keys: &'a [u16], values: &'a [u16] },
+    Q8_0 { keys: &'a [u8], values: &'a [u8] },
+}
 
 /// Validated immutable view of one full-attention layer's KV cache for `seq_len` tokens.
 ///
-/// Layout per token `t` (`0..seq_len`) and KV head `kv_h` (`0..num_kv_heads`):
-/// `slice[(t * num_kv_heads + kv_h) * head_dim .. + head_dim]`.
+/// Supports `F32`, `F16`, and `Q8_0` backing slices with zero-allocation decode access.
 #[derive(Debug, Clone, Copy)]
 pub struct KvCacheView<'a> {
     spec: AttentionSpec,
-    keys: &'a [f32],
-    values: &'a [f32],
+    storage: KvStorage<'a>,
     seq_len: usize,
 }
 
 impl<'a> KvCacheView<'a> {
-    /// Constructs a validated KV cache view, guarding against zero length and integer overflow.
+    /// Constructs a validated `F32` KV cache view, guarding against zero length and overflow.
     pub fn new(
         spec: AttentionSpec,
         keys: &'a [f32],
@@ -52,8 +94,78 @@ impl<'a> KvCacheView<'a> {
         }
         Ok(Self {
             spec,
-            keys,
-            values,
+            storage: KvStorage::F32 { keys, values },
+            seq_len,
+        })
+    }
+
+    /// Constructs a validated `F16` KV cache view.
+    pub fn new_f16(
+        spec: AttentionSpec,
+        keys: &'a [u16],
+        values: &'a [u16],
+        seq_len: usize,
+    ) -> Result<Self, AttentionError> {
+        if seq_len == 0 {
+            return Err(AttentionError::EmptyKvCache);
+        }
+        let expected_kv = seq_len
+            .checked_mul(spec.num_key_value_heads())
+            .and_then(|v| v.checked_mul(spec.head_dim()))
+            .ok_or(AttentionError::CapacityOverflow)?;
+        if keys.len() < expected_kv {
+            return Err(AttentionError::SliceLengthMismatch {
+                name: "kv_cache.keys_f16",
+                expected: expected_kv,
+                actual: keys.len(),
+            });
+        }
+        if values.len() < expected_kv {
+            return Err(AttentionError::SliceLengthMismatch {
+                name: "kv_cache.values_f16",
+                expected: expected_kv,
+                actual: values.len(),
+            });
+        }
+        Ok(Self {
+            spec,
+            storage: KvStorage::F16 { keys, values },
+            seq_len,
+        })
+    }
+
+    /// Constructs a validated `Q8_0` KV cache view (`head_dim` must be a multiple of 32).
+    pub fn new_q8_0(
+        spec: AttentionSpec,
+        keys: &'a [u8],
+        values: &'a [u8],
+        seq_len: usize,
+    ) -> Result<Self, AttentionError> {
+        if seq_len == 0 {
+            return Err(AttentionError::EmptyKvCache);
+        }
+        let head_bytes = KvPrecision::Q8_0.head_bytes(spec.head_dim())?;
+        let expected_bytes = seq_len
+            .checked_mul(spec.num_key_value_heads())
+            .and_then(|v| v.checked_mul(head_bytes))
+            .ok_or(AttentionError::CapacityOverflow)?;
+        if keys.len() < expected_bytes {
+            return Err(AttentionError::SliceLengthMismatch {
+                name: "kv_cache.keys_q8_0",
+                expected: expected_bytes,
+                actual: keys.len(),
+            });
+        }
+        if values.len() < expected_bytes {
+            return Err(AttentionError::SliceLengthMismatch {
+                name: "kv_cache.values_q8_0",
+                expected: expected_bytes,
+                actual: values.len(),
+            });
+        }
+        Ok(Self {
+            spec,
+            storage: KvStorage::Q8_0 { keys, values },
             seq_len,
         })
     }
@@ -66,6 +178,15 @@ impl<'a> KvCacheView<'a> {
     #[must_use]
     pub const fn seq_len(&self) -> usize {
         self.seq_len
+    }
+
+    #[must_use]
+    pub const fn precision(&self) -> KvPrecision {
+        match self.storage {
+            KvStorage::F32 { .. } => KvPrecision::F32,
+            KvStorage::F16 { .. } => KvPrecision::F16,
+            KvStorage::Q8_0 { .. } => KvPrecision::Q8_0,
+        }
     }
 }
 
@@ -230,18 +351,43 @@ pub fn gqa_decode_step(
     let scale = 1.0_f32 / (head_dim as f32).sqrt();
     let scores = &mut scores_scratch[..seq_len];
 
+    let q8_head_bytes = match kv_cache.storage {
+        KvStorage::Q8_0 { .. } => KvPrecision::Q8_0.head_bytes(head_dim)?,
+        _ => 0,
+    };
+
     for qh in 0..q_heads {
         let kv_h = qh / group_size;
         let q_vec = &query[qh * head_dim..(qh + 1) * head_dim];
 
         let mut max_score = f32::NEG_INFINITY;
         for (t, score_slot) in scores.iter_mut().enumerate() {
-            let k_base = (t * kv_heads + kv_h) * head_dim;
-            let k_vec = &kv_cache.keys[k_base..k_base + head_dim];
-            let mut dot = 0.0_f32;
-            for (&qv, &kv) in q_vec.iter().zip(k_vec.iter()) {
-                dot = qv.mul_add(kv, dot);
-            }
+            let dot = match kv_cache.storage {
+                KvStorage::F32 { keys, .. } => {
+                    let k_base = (t * kv_heads + kv_h) * head_dim;
+                    let k_vec = &keys[k_base..k_base + head_dim];
+                    let mut acc = 0.0_f32;
+                    for (&qv, &kv) in q_vec.iter().zip(k_vec.iter()) {
+                        acc = qv.mul_add(kv, acc);
+                    }
+                    acc
+                }
+                KvStorage::F16 { keys, .. } => {
+                    let k_base = (t * kv_heads + kv_h) * head_dim;
+                    let k_vec = &keys[k_base..k_base + head_dim];
+                    let mut acc = 0.0_f32;
+                    for (&qv, &kv_bits) in q_vec.iter().zip(k_vec.iter()) {
+                        acc = qv.mul_add(f16_to_f32(kv_bits), acc);
+                    }
+                    acc
+                }
+                KvStorage::Q8_0 { keys, .. } => {
+                    let k_base = (t * kv_heads + kv_h) * q8_head_bytes;
+                    let k_bytes = &keys[k_base..k_base + q8_head_bytes];
+                    dot_q8_0_f32(q_vec, k_bytes)
+                        .map_err(|_| AttentionError::Math(MathError::NonFiniteValue))?
+                }
+            };
             let s = dot * scale;
             if !s.is_finite() {
                 return Err(AttentionError::Math(MathError::NonFiniteValue));
@@ -264,17 +410,42 @@ pub fn gqa_decode_step(
         out_head.fill(0.0_f32);
         for (t, &w_raw) in scores.iter().enumerate() {
             let prob = w_raw * inv_sum;
-            let v_base = (t * kv_heads + kv_h) * head_dim;
-            let v_vec = &kv_cache.values[v_base..v_base + head_dim];
-            for (dst, &vv) in out_head.iter_mut().zip(v_vec.iter()) {
-                if !vv.is_finite() {
-                    return Err(AttentionError::Math(MathError::NonFiniteValue));
+            match kv_cache.storage {
+                KvStorage::F32 { values, .. } => {
+                    let v_base = (t * kv_heads + kv_h) * head_dim;
+                    let v_vec = &values[v_base..v_base + head_dim];
+                    for (dst, &vv) in out_head.iter_mut().zip(v_vec.iter()) {
+                        if !vv.is_finite() {
+                            return Err(AttentionError::Math(MathError::NonFiniteValue));
+                        }
+                        let updated = prob.mul_add(vv, *dst);
+                        if !updated.is_finite() {
+                            return Err(AttentionError::Math(MathError::NonFiniteValue));
+                        }
+                        *dst = updated;
+                    }
                 }
-                let updated = prob.mul_add(vv, *dst);
-                if !updated.is_finite() {
-                    return Err(AttentionError::Math(MathError::NonFiniteValue));
+                KvStorage::F16 { values, .. } => {
+                    let v_base = (t * kv_heads + kv_h) * head_dim;
+                    let v_vec = &values[v_base..v_base + head_dim];
+                    for (dst, &vv_bits) in out_head.iter_mut().zip(v_vec.iter()) {
+                        let vv = f16_to_f32(vv_bits);
+                        if !vv.is_finite() {
+                            return Err(AttentionError::Math(MathError::NonFiniteValue));
+                        }
+                        let updated = prob.mul_add(vv, *dst);
+                        if !updated.is_finite() {
+                            return Err(AttentionError::Math(MathError::NonFiniteValue));
+                        }
+                        *dst = updated;
+                    }
                 }
-                *dst = updated;
+                KvStorage::Q8_0 { values, .. } => {
+                    let v_base = (t * kv_heads + kv_h) * q8_head_bytes;
+                    let v_bytes = &values[v_base..v_base + q8_head_bytes];
+                    mad_q8_0_f32(prob, v_bytes, out_head)
+                        .map_err(|_| AttentionError::Math(MathError::NonFiniteValue))?;
+                }
             }
         }
     }
@@ -299,6 +470,10 @@ pub enum AttentionError {
     SpecMismatch,
     MissingOutputGate,
     UnexpectedOutputGate,
+    UnalignedQuantizedHeadDim {
+        head_dim: usize,
+        block_elems: usize,
+    },
     SliceLengthMismatch {
         name: &'static str,
         expected: usize,
@@ -333,6 +508,13 @@ impl fmt::Display for AttentionError {
                     "output gate provided for attention spec with output_gate=false"
                 )
             }
+            Self::UnalignedQuantizedHeadDim {
+                head_dim,
+                block_elems,
+            } => write!(
+                f,
+                "quantized KV head_dim {head_dim} must be a non-zero multiple of {block_elems}"
+            ),
             Self::SliceLengthMismatch {
                 name,
                 expected,
@@ -426,6 +608,84 @@ mod tests {
             gqa_decode_step(spec, &query, Some(&query), cache, &mut scores, &mut out),
             Err(AttentionError::UnexpectedOutputGate)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn f16_and_q8_0_kv_views_match_f32_attention_closely() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::quant::{f32_to_f16, quantize_q8_0_block};
+
+        let spec = AttentionSpec::new(2, 1, 32, false)?;
+        let mut keys_f32 = [0.0_f32; 64];
+        let mut vals_f32 = [0.0_f32; 64];
+        let mut query = [0.0_f32; 64];
+        for i in 0..64 {
+            keys_f32[i] = ((i as f32) * 0.13).sin();
+            vals_f32[i] = ((i as f32) * 0.17).cos();
+            query[i] = ((i as f32) * 0.11).sin();
+        }
+
+        let keys_f16: Vec<u16> = keys_f32.iter().copied().map(f32_to_f16).collect();
+        let vals_f16: Vec<u16> = vals_f32.iter().copied().map(f32_to_f16).collect();
+
+        let mut keys_q8 = vec![0u8; 2 * Q8_0_BLOCK_BYTES];
+        let mut vals_q8 = vec![0u8; 2 * Q8_0_BLOCK_BYTES];
+        for t in 0..2 {
+            quantize_q8_0_block(
+                &keys_f32[t * 32..(t + 1) * 32],
+                &mut keys_q8[t * Q8_0_BLOCK_BYTES..(t + 1) * Q8_0_BLOCK_BYTES],
+            )?;
+            quantize_q8_0_block(
+                &vals_f32[t * 32..(t + 1) * 32],
+                &mut vals_q8[t * Q8_0_BLOCK_BYTES..(t + 1) * Q8_0_BLOCK_BYTES],
+            )?;
+        }
+
+        let mut scores = [0.0_f32; 2];
+        let mut out_f32 = [0.0_f32; 64];
+        let mut out_f16 = [0.0_f32; 64];
+        let mut out_q8 = [0.0_f32; 64];
+
+        gqa_decode_step(
+            spec,
+            &query,
+            None,
+            KvCacheView::new(spec, &keys_f32, &vals_f32, 2)?,
+            &mut scores,
+            &mut out_f32,
+        )?;
+        gqa_decode_step(
+            spec,
+            &query,
+            None,
+            KvCacheView::new_f16(spec, &keys_f16, &vals_f16, 2)?,
+            &mut scores,
+            &mut out_f16,
+        )?;
+        gqa_decode_step(
+            spec,
+            &query,
+            None,
+            KvCacheView::new_q8_0(spec, &keys_q8, &vals_q8, 2)?,
+            &mut scores,
+            &mut out_q8,
+        )?;
+
+        for i in 0..64 {
+            assert!(
+                (out_f32[i] - out_f16[i]).abs() < 2e-3,
+                "f16 mismatch at {i}: {} vs {}",
+                out_f32[i],
+                out_f16[i]
+            );
+            assert!(
+                (out_f32[i] - out_q8[i]).abs() < 2e-2,
+                "q8_0 mismatch at {i}: {} vs {}",
+                out_f32[i],
+                out_q8[i]
+            );
+        }
         Ok(())
     }
 }

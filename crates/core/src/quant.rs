@@ -5,6 +5,12 @@
 
 use core::fmt;
 
+/// Weights per Q8_0 quantization block.
+pub const QK8_0: usize = 32;
+
+/// Encoded byte size of one Q8_0 block (2-byte f16 scale + 32 signed bytes).
+pub const Q8_0_BLOCK_BYTES: usize = 34;
+
 /// Weights per quantization super-block.
 pub const QK_K: usize = 256;
 
@@ -121,6 +127,25 @@ impl Iq4XsBlock {
     #[must_use]
     pub const fn qs(&self) -> &[u8; 128] {
         &self.qs
+    }
+
+    /// Dequantizes all 256 weights in this super-block into `dst` (length must be `QK_K`).
+    pub fn dequantize_into(self, dst: &mut [f32]) -> Result<(), QuantError> {
+        if dst.len() != QK_K {
+            return Err(QuantError::InvalidActivationLength {
+                expected: QK_K,
+                actual: dst.len(),
+            });
+        }
+        let d = self.d();
+        for ib in 0..SUB_BLOCKS_PER_SUPER {
+            let dl = d * (self.sub_block_scale(ib) as f32);
+            let base = ib * 32;
+            for pos in 0..32 {
+                dst[base + pos] = dl * f32::from(self.weight_q4(ib, pos));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -305,6 +330,203 @@ pub fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
+/// Exact IEEE-754 binary32 to binary16 conversion using round-to-nearest-even.
+#[must_use]
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+
+    if exp == 0xff {
+        if frac == 0 {
+            return sign | 0x7c00;
+        }
+        let nan_payload = ((frac >> 13) as u16).max(1);
+        return sign | 0x7e00 | nan_payload;
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    if unbiased < -14 {
+        // Subnormal f16 (including unbiased == -25 where (2^-25, 2^-24) rounds up to 0x0001).
+        let mant = frac | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 13;
+        let half = 1u32 << (shift - 1);
+        let rem = mant & ((1u32 << shift) - 1);
+        let mut rounded = mant >> shift;
+        if rem > half || (rem == half && (rounded & 1) != 0) {
+            rounded += 1;
+        }
+        return sign | (rounded as u16);
+    }
+
+    let exp16 = (unbiased + 15) as u32;
+    let rem = frac & 0x1fff;
+    let mut rounded = frac >> 13;
+    if rem > 0x1000 || (rem == 0x1000 && (rounded & 1) != 0) {
+        rounded += 1;
+        if rounded == 0x0400 {
+            let next_exp = exp16 + 1;
+            if next_exp >= 31 {
+                return sign | 0x7c00;
+            }
+            return sign | ((next_exp as u16) << 10);
+        }
+    }
+    sign | ((exp16 as u16) << 10) | (rounded as u16)
+}
+
+/// Exact bfloat16 to IEEE-754 binary32 conversion.
+#[must_use]
+pub const fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Quantizes `QK8_0` (32) finite floats into one `Q8_0` block (34 bytes: `f16` scale + 32 `i8`).
+pub fn quantize_q8_0_block(src: &[f32], dst: &mut [u8]) -> Result<(), QuantError> {
+    if src.len() != QK8_0 {
+        return Err(QuantError::InvalidActivationLength {
+            expected: QK8_0,
+            actual: src.len(),
+        });
+    }
+    if dst.len() != Q8_0_BLOCK_BYTES {
+        return Err(QuantError::InvalidBlockLength {
+            expected: Q8_0_BLOCK_BYTES,
+            actual: dst.len(),
+        });
+    }
+    let mut amax = 0.0_f32;
+    for &x in src {
+        if !x.is_finite() {
+            return Err(QuantError::NonFiniteInput);
+        }
+        let ax = x.abs();
+        if ax > amax {
+            amax = ax;
+        }
+    }
+    if amax == 0.0 {
+        dst.fill(0);
+        return Ok(());
+    }
+    let d = amax / 127.0_f32;
+    let d_f16 = f32_to_f16(d);
+    let d_eff = f16_to_f32(d_f16);
+    if !d_eff.is_finite() {
+        return Err(QuantError::NonFiniteInput);
+    }
+    if d_eff == 0.0 {
+        dst.fill(0);
+        return Ok(());
+    }
+    dst[0..2].copy_from_slice(&d_f16.to_le_bytes());
+    let inv_d = 1.0_f32 / d_eff;
+    for (q_dst, &x) in dst[2..Q8_0_BLOCK_BYTES].iter_mut().zip(src.iter()) {
+        let q = round_ties_to_even_i32(x * inv_d).clamp(-127, 127) as i8;
+        *q_dst = q as u8;
+    }
+    Ok(())
+}
+
+/// Dequantizes one `Q8_0` block (34 bytes) into `QK8_0` (32) floats.
+pub fn dequantize_q8_0_block(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    if src.len() != Q8_0_BLOCK_BYTES {
+        return Err(QuantError::InvalidBlockLength {
+            expected: Q8_0_BLOCK_BYTES,
+            actual: src.len(),
+        });
+    }
+    if dst.len() != QK8_0 {
+        return Err(QuantError::InvalidActivationLength {
+            expected: QK8_0,
+            actual: dst.len(),
+        });
+    }
+    let d = f16_to_f32(u16::from_le_bytes([src[0], src[1]]));
+    for (out, &qb) in dst.iter_mut().zip(&src[2..Q8_0_BLOCK_BYTES]) {
+        *out = f32::from(qb as i8) * d;
+    }
+    Ok(())
+}
+
+/// Computes `dot(q, dequant(q8_0_blocks))` without heap allocation.
+pub fn dot_q8_0_f32(query: &[f32], q8_0_bytes: &[u8]) -> Result<f32, QuantError> {
+    if !query.len().is_multiple_of(QK8_0) {
+        return Err(QuantError::InvalidActivationLength {
+            expected: QK8_0,
+            actual: query.len(),
+        });
+    }
+    let nb = query.len() / QK8_0;
+    let expected_bytes = nb * Q8_0_BLOCK_BYTES;
+    if q8_0_bytes.len() != expected_bytes {
+        return Err(QuantError::InvalidBlockLength {
+            expected: expected_bytes,
+            actual: q8_0_bytes.len(),
+        });
+    }
+    let mut sum = 0.0_f32;
+    for b in 0..nb {
+        let blk = &q8_0_bytes[b * Q8_0_BLOCK_BYTES..(b + 1) * Q8_0_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        if !d.is_finite() {
+            return Err(QuantError::NonFiniteInput);
+        }
+        let q_slice = &query[b * QK8_0..(b + 1) * QK8_0];
+        let mut blk_acc = 0.0_f32;
+        for (&qv, &kb) in q_slice.iter().zip(&blk[2..Q8_0_BLOCK_BYTES]) {
+            blk_acc = qv.mul_add(f32::from(kb as i8), blk_acc);
+        }
+        sum = d.mul_add(blk_acc, sum);
+        if !sum.is_finite() {
+            return Err(QuantError::NonFiniteInput);
+        }
+    }
+    Ok(sum)
+}
+
+/// Accumulates `dst[i] += weight * dequant(q8_0_bytes)[i]` without heap allocation.
+pub fn mad_q8_0_f32(weight: f32, q8_0_bytes: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    if !dst.len().is_multiple_of(QK8_0) {
+        return Err(QuantError::InvalidActivationLength {
+            expected: QK8_0,
+            actual: dst.len(),
+        });
+    }
+    let nb = dst.len() / QK8_0;
+    let expected_bytes = nb * Q8_0_BLOCK_BYTES;
+    if q8_0_bytes.len() != expected_bytes {
+        return Err(QuantError::InvalidBlockLength {
+            expected: expected_bytes,
+            actual: q8_0_bytes.len(),
+        });
+    }
+    for b in 0..nb {
+        let blk = &q8_0_bytes[b * Q8_0_BLOCK_BYTES..(b + 1) * Q8_0_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let scale = weight * d;
+        if !scale.is_finite() {
+            return Err(QuantError::NonFiniteInput);
+        }
+        let out_slice = &mut dst[b * QK8_0..(b + 1) * QK8_0];
+        for (out, &vb) in out_slice.iter_mut().zip(&blk[2..Q8_0_BLOCK_BYTES]) {
+            let updated = scale.mul_add(f32::from(vb as i8), *out);
+            if !updated.is_finite() {
+                return Err(QuantError::NonFiniteInput);
+            }
+            *out = updated;
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 fn round_ties_to_even_i32(x: f32) -> i32 {
     x.round_ties_even() as i32
@@ -358,6 +580,54 @@ mod tests {
         assert_eq!(f16_to_f32(0x3800), 0.5);
         // Smallest positive subnormal: 2^-24
         assert_eq!(f16_to_f32(0x0001), 2.0_f32.powi(-24));
+
+        // Round-trip f32 -> f16 -> f32 for exact f16 values and edge cases.
+        for &bits in &[
+            0x0000u16, 0x8000, 0x3c00, 0xbc00, 0x3800, 0x0001, 0x7bff, 0x7c00,
+        ] {
+            let v = f16_to_f32(bits);
+            assert_eq!(f32_to_f16(v), bits, "failed roundtrip for 0x{bits:04x}");
+        }
+        assert_eq!(bf16_to_f32(0x3f80), 1.0);
+        assert_eq!(bf16_to_f32(0xbf80), -1.0);
+
+        // Subnormal halfway boundary: 2^-25 ties to even (0x0000); strictly above rounds to 0x0001.
+        assert_eq!(f32_to_f16(2.0_f32.powi(-25)), 0x0000);
+        assert_eq!(f32_to_f16(2.0_f32.powi(-25) * 1.0001), 0x0001);
+        assert_eq!(f32_to_f16(-2.0_f32.powi(-25) * 1.0001), 0x8001);
+    }
+
+    #[test]
+    fn q8_0_rejects_f16_scale_overflow_without_mutating_dst() {
+        let huge = [1.0e8_f32; QK8_0];
+        let sentinel = [0x5au8; Q8_0_BLOCK_BYTES];
+        let mut dst = sentinel;
+        assert_eq!(
+            quantize_q8_0_block(&huge, &mut dst),
+            Err(QuantError::NonFiniteInput)
+        );
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn q8_0_roundtrip_and_dot_match_reference() -> Result<(), QuantError> {
+        let mut src = [0.0_f32; QK8_0];
+        let mut q = [0.0_f32; QK8_0];
+        for i in 0..QK8_0 {
+            src[i] = ((i as f32) - 16.0) * 0.125;
+            q[i] = ((i as f32) * 0.07).sin();
+        }
+        let mut blk = [0u8; Q8_0_BLOCK_BYTES];
+        quantize_q8_0_block(&src, &mut blk)?;
+        let mut dec = [0.0_f32; QK8_0];
+        dequantize_q8_0_block(&blk, &mut dec)?;
+        for (&a, &b) in src.iter().zip(dec.iter()) {
+            assert!((a - b).abs() < 0.02, "q8_0 error too high: {a} vs {b}");
+        }
+        let exact_dot: f32 = q.iter().zip(dec.iter()).map(|(a, b)| a * b).sum();
+        let fast_dot = dot_q8_0_f32(&q, &blk)?;
+        assert!((exact_dot - fast_dot).abs() < 1e-5);
+        Ok(())
     }
 
     #[test]

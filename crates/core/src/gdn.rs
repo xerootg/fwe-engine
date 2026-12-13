@@ -24,6 +24,30 @@ pub enum GdnDecayConvention {
     NegExpA,
 }
 
+/// Mapping from value head index `vh` (`0..num_value_heads`) to key/query head index `kh` (`0..num_key_heads`).
+///
+/// HuggingFace PyTorch checkpoints group contiguous value heads (`repeat_interleave`, `kh = vh / group`),
+/// whereas GGUF checkpoints reorder value heads so `kh = vh % num_key_heads` (`ggml_repeat_4d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GdnHeadMapping {
+    /// Contiguous grouped mapping (`kh = vh / (num_value_heads / num_key_heads)`), PyTorch convention.
+    Grouped,
+    /// Cyclic tiled mapping (`kh = vh % num_key_heads`), GGUF convention.
+    Cyclic,
+}
+
+impl GdnHeadMapping {
+    /// Resolves key/query head index for value head `vh`.
+    #[inline]
+    #[must_use]
+    pub const fn key_head(self, vh: usize, num_key_heads: usize, group_size: usize) -> usize {
+        match self {
+            Self::Grouped => vh / group_size,
+            Self::Cyclic => vh % num_key_heads,
+        }
+    }
+}
+
 /// Heap-allocated per-layer recurrent and short-convolution state for one Gated DeltaNet layer.
 #[derive(Debug, Clone)]
 pub struct GdnLayerState {
@@ -181,6 +205,7 @@ impl GdnLayerState {
         a_param: &[f32],
         dt_bias: &[f32],
         decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
         norm_weight: &[f32],
         rms_norm_eps: f32,
         output: &mut [f32],
@@ -269,7 +294,7 @@ impl GdnLayerState {
         let q_scale = 1.0_f32 / (dk as f32).sqrt();
 
         for vh in 0..nv {
-            let kh = vh / group;
+            let kh = head_mapping.key_head(vh, nk, group);
             let q_raw = &q_all[kh * dk..(kh + 1) * dk];
             let k_raw = &k_all[kh * dk..(kh + 1) * dk];
             let v_vec = &v_all[vh * dv..(vh + 1) * dv];
@@ -450,6 +475,7 @@ mod tests {
             &a_log,
             &dt_bias,
             GdnDecayConvention::LogA,
+            GdnHeadMapping::Grouped,
             &norm_w,
             1e-6,
             &mut out,
@@ -501,6 +527,7 @@ mod tests {
                 &a_log,
                 &dt_bias,
                 GdnDecayConvention::LogA,
+                GdnHeadMapping::Grouped,
                 &norm_w,
                 1e-6,
                 &mut out_rec
@@ -532,5 +559,18 @@ mod tests {
             Err(GdnError::InvalidDecayParameter)
         );
         Ok(())
+    }
+
+    #[test]
+    fn head_mapping_distinguishes_grouped_and_cyclic_layouts() {
+        // 2 key heads, 6 value heads -> group size 3
+        let grouped: Vec<usize> = (0..6)
+            .map(|vh| GdnHeadMapping::Grouped.key_head(vh, 2, 3))
+            .collect();
+        let cyclic: Vec<usize> = (0..6)
+            .map(|vh| GdnHeadMapping::Cyclic.key_head(vh, 2, 3))
+            .collect();
+        assert_eq!(grouped, vec![0, 0, 0, 1, 1, 1]);
+        assert_eq!(cyclic, vec![0, 1, 0, 1, 0, 1]);
     }
 }

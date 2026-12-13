@@ -6,42 +6,95 @@
 
 use core::fmt;
 
-use fwe_core::attention::{AttentionError, KvCacheView};
+use fwe_core::attention::{AttentionError, KvCacheView, KvPrecision};
 use fwe_core::config::{AttentionSpec, LayerIndex, LayerKind, ModelConfig};
 use fwe_core::gdn::{GdnError, GdnLayerState};
+use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0, f32_to_f16, quantize_q8_0_block};
+
+/// Maximum finite magnitude representable in IEEE-754 binary16.
+const F16_MAX_FINITE: f32 = 65_504.0;
+/// Maximum finite magnitude representable in a `Q8_0` block without f16 scale overflow.
+const Q8_0_MAX_FINITE: f32 = F16_MAX_FINITE * 127.0;
+
+#[derive(Debug, Clone)]
+enum KvBacking {
+    F32 { keys: Vec<f32>, values: Vec<f32> },
+    F16 { keys: Vec<u16>, values: Vec<u16> },
+    Q8_0 { keys: Vec<u8>, values: Vec<u8> },
+}
 
 /// Pre-allocated KV cache buffer for one full-attention layer up to `max_seq_len`.
 #[derive(Debug, Clone)]
 pub struct LayerKvBuffer {
     spec: AttentionSpec,
+    precision: KvPrecision,
     max_seq_len: usize,
     seq_len: usize,
-    keys: Vec<f32>,
-    values: Vec<f32>,
+    backing: KvBacking,
 }
 
 impl LayerKvBuffer {
-    /// Allocates a zeroed KV cache for `max_seq_len` tokens using checked arithmetic.
-    pub fn new(spec: AttentionSpec, max_seq_len: usize) -> Result<Self, CacheError> {
+    /// Allocates a zeroed KV cache for `max_seq_len` tokens at `precision` using checked arithmetic.
+    pub fn new(
+        spec: AttentionSpec,
+        max_seq_len: usize,
+        precision: KvPrecision,
+    ) -> Result<Self, CacheError> {
         if max_seq_len == 0 {
             return Err(CacheError::ZeroMaxSeqLen);
         }
-        let elems = max_seq_len
-            .checked_mul(spec.num_key_value_heads())
-            .and_then(|v| v.checked_mul(spec.head_dim()))
-            .ok_or(CacheError::CapacityOverflow)?;
+        let backing = match precision {
+            KvPrecision::F32 => {
+                let elems = max_seq_len
+                    .checked_mul(spec.num_key_value_heads())
+                    .and_then(|v| v.checked_mul(spec.head_dim()))
+                    .ok_or(CacheError::CapacityOverflow)?;
+                KvBacking::F32 {
+                    keys: vec![0.0_f32; elems],
+                    values: vec![0.0_f32; elems],
+                }
+            }
+            KvPrecision::F16 => {
+                let elems = max_seq_len
+                    .checked_mul(spec.num_key_value_heads())
+                    .and_then(|v| v.checked_mul(spec.head_dim()))
+                    .ok_or(CacheError::CapacityOverflow)?;
+                KvBacking::F16 {
+                    keys: vec![0u16; elems],
+                    values: vec![0u16; elems],
+                }
+            }
+            KvPrecision::Q8_0 => {
+                let head_bytes = precision
+                    .head_bytes(spec.head_dim())
+                    .map_err(CacheError::Attention)?;
+                let total_bytes = max_seq_len
+                    .checked_mul(spec.num_key_value_heads())
+                    .and_then(|v| v.checked_mul(head_bytes))
+                    .ok_or(CacheError::CapacityOverflow)?;
+                KvBacking::Q8_0 {
+                    keys: vec![0u8; total_bytes],
+                    values: vec![0u8; total_bytes],
+                }
+            }
+        };
         Ok(Self {
             spec,
+            precision,
             max_seq_len,
             seq_len: 0,
-            keys: vec![0.0_f32; elems],
-            values: vec![0.0_f32; elems],
+            backing,
         })
     }
 
     #[must_use]
     pub const fn spec(&self) -> AttentionSpec {
         self.spec
+    }
+
+    #[must_use]
+    pub const fn precision(&self) -> KvPrecision {
+        self.precision
     }
 
     #[must_use]
@@ -52,6 +105,16 @@ impl LayerKvBuffer {
     #[must_use]
     pub const fn max_seq_len(&self) -> usize {
         self.max_seq_len
+    }
+
+    /// Total heap bytes backing both key and value buffers.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        match &self.backing {
+            KvBacking::F32 { keys, values } => (keys.len() + values.len()) * 4,
+            KvBacking::F16 { keys, values } => (keys.len() + values.len()) * 2,
+            KvBacking::Q8_0 { keys, values } => keys.len() + values.len(),
+        }
     }
 
     /// Resets the KV cursor to zero without reallocating.
@@ -95,22 +158,68 @@ impl LayerKvBuffer {
         if !key.iter().all(|v| v.is_finite()) || !value.iter().all(|v| v.is_finite()) {
             return Err(CacheError::NonFiniteValue);
         }
-        let base = self.seq_len * token_stride;
-        self.keys[base..base + token_stride].copy_from_slice(key);
-        self.values[base..base + token_stride].copy_from_slice(value);
+        match &mut self.backing {
+            KvBacking::F32 { keys, values } => {
+                let base = self.seq_len * token_stride;
+                keys[base..base + token_stride].copy_from_slice(key);
+                values[base..base + token_stride].copy_from_slice(value);
+            }
+            KvBacking::F16 { keys, values } => {
+                let base = self.seq_len * token_stride;
+                for (dst, &src) in keys[base..base + token_stride].iter_mut().zip(key.iter()) {
+                    *dst = f32_to_f16(src.clamp(-F16_MAX_FINITE, F16_MAX_FINITE));
+                }
+                for (dst, &src) in values[base..base + token_stride]
+                    .iter_mut()
+                    .zip(value.iter())
+                {
+                    *dst = f32_to_f16(src.clamp(-F16_MAX_FINITE, F16_MAX_FINITE));
+                }
+            }
+            KvBacking::Q8_0 { keys, values } => {
+                let blocks_per_token = token_stride / QK8_0;
+                let token_bytes = blocks_per_token * Q8_0_BLOCK_BYTES;
+                let base = self.seq_len * token_bytes;
+                let mut clamped_k = [0.0_f32; QK8_0];
+                let mut clamped_v = [0.0_f32; QK8_0];
+                for b in 0..blocks_per_token {
+                    let src_range = b * QK8_0..(b + 1) * QK8_0;
+                    let dst_range = base + b * Q8_0_BLOCK_BYTES..base + (b + 1) * Q8_0_BLOCK_BYTES;
+                    for (dst, &v) in clamped_k.iter_mut().zip(&key[src_range.clone()]) {
+                        *dst = v.clamp(-Q8_0_MAX_FINITE, Q8_0_MAX_FINITE);
+                    }
+                    for (dst, &v) in clamped_v.iter_mut().zip(&value[src_range]) {
+                        *dst = v.clamp(-Q8_0_MAX_FINITE, Q8_0_MAX_FINITE);
+                    }
+                    quantize_q8_0_block(&clamped_k, &mut keys[dst_range.clone()])
+                        .map_err(|_| CacheError::NonFiniteValue)?;
+                    quantize_q8_0_block(&clamped_v, &mut values[dst_range])
+                        .map_err(|_| CacheError::NonFiniteValue)?;
+                }
+            }
+        }
         self.seq_len += 1;
         Ok(self.seq_len)
     }
 
     /// Returns a validated `KvCacheView` covering all `seq_len` currently cached tokens.
     pub fn as_view(&self) -> Result<KvCacheView<'_>, CacheError> {
-        let used = self.seq_len * self.spec.num_key_value_heads() * self.spec.head_dim();
-        KvCacheView::new(
-            self.spec,
-            &self.keys[..used],
-            &self.values[..used],
-            self.seq_len,
-        )
+        let token_stride = self.spec.num_key_value_heads() * self.spec.head_dim();
+        match &self.backing {
+            KvBacking::F32 { keys, values } => {
+                let used = self.seq_len * token_stride;
+                KvCacheView::new(self.spec, &keys[..used], &values[..used], self.seq_len)
+            }
+            KvBacking::F16 { keys, values } => {
+                let used = self.seq_len * token_stride;
+                KvCacheView::new_f16(self.spec, &keys[..used], &values[..used], self.seq_len)
+            }
+            KvBacking::Q8_0 { keys, values } => {
+                let token_bytes = (token_stride / QK8_0) * Q8_0_BLOCK_BYTES;
+                let used = self.seq_len * token_bytes;
+                KvCacheView::new_q8_0(self.spec, &keys[..used], &values[..used], self.seq_len)
+            }
+        }
         .map_err(CacheError::Attention)
     }
 }
@@ -136,8 +245,12 @@ pub struct HybridLayerCache {
 }
 
 impl HybridLayerCache {
-    /// Pre-allocates all trunk and MTP layer states on the heap for `max_seq_len`.
-    pub fn new_boxed(model: &ModelConfig, max_seq_len: usize) -> Result<Box<Self>, CacheError> {
+    /// Pre-allocates all trunk and MTP layer states on the heap for `max_seq_len` at `kv_precision`.
+    pub fn new_boxed(
+        model: &ModelConfig,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+    ) -> Result<Box<Self>, CacheError> {
         if max_seq_len == 0 {
             return Err(CacheError::ZeroMaxSeqLen);
         }
@@ -159,6 +272,7 @@ impl HybridLayerCache {
                     layers.push(LayerStateSlot::FullAttention(LayerKvBuffer::new(
                         model.attention(),
                         max_seq_len,
+                        kv_precision,
                     )?));
                 }
                 LayerKind::LinearAttention => {
@@ -170,7 +284,11 @@ impl HybridLayerCache {
             }
         }
         let mtp_kv = if mtp_layers == 1 {
-            Some(LayerKvBuffer::new(model.attention(), max_seq_len)?)
+            Some(LayerKvBuffer::new(
+                model.attention(),
+                max_seq_len,
+                kv_precision,
+            )?)
         } else {
             None
         };
@@ -354,7 +472,7 @@ mod tests {
     fn hybrid_cache_allocates_qwen3_8_27b_safely_on_heap() -> Result<(), Box<dyn std::error::Error>>
     {
         let model = ModelConfig::qwen3_8_27b()?;
-        let mut cache = HybridLayerCache::new_boxed(&model, 256)?;
+        let mut cache = HybridLayerCache::new_boxed(&model, 256, KvPrecision::Q8_0)?;
         assert_eq!(cache.num_layers(), 64);
         assert_eq!(cache.trunk_position(), 0);
         assert_eq!(cache.mtp_seq_len(), Some(0));
@@ -366,15 +484,44 @@ mod tests {
     #[test]
     fn kv_buffer_rejects_non_finite_without_advancing_seq_len()
     -> Result<(), Box<dyn std::error::Error>> {
-        let spec = AttentionSpec::new(2, 1, 4, true)?;
-        let mut kv = LayerKvBuffer::new(spec, 4)?;
-        let good = [1.0_f32; 4];
-        let bad = [1.0_f32, f32::NAN, 0.0, 0.0];
-        assert_eq!(
-            kv.append_token(&good, &bad),
-            Err(CacheError::NonFiniteValue)
-        );
-        assert_eq!(kv.seq_len(), 0);
+        let spec = AttentionSpec::new(2, 1, 32, true)?;
+        for prec in [KvPrecision::F32, KvPrecision::F16, KvPrecision::Q8_0] {
+            let mut kv = LayerKvBuffer::new(spec, 4, prec)?;
+            let good = [1.0_f32; 32];
+            let mut bad = [1.0_f32; 32];
+            bad[3] = f32::NAN;
+            assert_eq!(
+                kv.append_token(&good, &bad),
+                Err(CacheError::NonFiniteValue)
+            );
+            assert_eq!(kv.seq_len(), 0);
+            kv.append_token(&good, &good)?;
+            assert_eq!(kv.seq_len(), 1);
+            assert_eq!(kv.as_view()?.precision(), prec);
+        }
+        let b_f32 = LayerKvBuffer::new(spec, 64, KvPrecision::F32)?.allocated_bytes();
+        let b_f16 = LayerKvBuffer::new(spec, 64, KvPrecision::F16)?.allocated_bytes();
+        let b_q8 = LayerKvBuffer::new(spec, 64, KvPrecision::Q8_0)?.allocated_bytes();
+        assert_eq!(b_f16 * 2, b_f32);
+        assert!(b_q8 < b_f16);
+
+        // Large finite values exceeding Q8_0 f16 scale range clamp cleanly instead of poisoning with Inf/NaN.
+        let mut kv_huge = LayerKvBuffer::new(spec, 2, KvPrecision::Q8_0)?;
+        let huge = [1.0e8_f32; 32];
+        kv_huge.append_token(&huge, &huge)?;
+        let mut scores = [0.0_f32; 1];
+        let mut out = [0.0_f32; 64];
+        let q = [1.0e-6_f32; 64];
+        let gate = [0.0_f32; 64];
+        fwe_core::attention::gqa_decode_step(
+            spec,
+            &q,
+            Some(&gate),
+            kv_huge.as_view()?,
+            &mut scores,
+            &mut out,
+        )?;
+        assert!(out.iter().all(|v| v.is_finite()));
         Ok(())
     }
 }

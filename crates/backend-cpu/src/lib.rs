@@ -7,7 +7,9 @@ pub(crate) mod pool;
 pub(crate) mod simd_x86;
 
 use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSliceJob};
-use fwe_core::tensor::{DeviceKind, MAX_DECODE_COLUMNS, WeightFormat};
+use fwe_core::ggml_quant::QuantType;
+use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
+use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_DECODE_COLUMNS, WeightFormat};
 
 use crate::pool::RowWorkerPool;
 use crate::simd_x86::has_avx2_fma;
@@ -103,6 +105,52 @@ impl CpuBackend {
     #[must_use]
     pub const fn avx2_enabled(&self) -> bool {
         self.use_avx2
+    }
+
+    /// Executes an IQ4_XS x Q8_K matrix directly into caller-owned `output` (`k * total_rows`)
+    /// using the persistent zero-lock worker pool and AVX2+FMA decode-once kernels.
+    pub fn execute_iq4_xs_direct(
+        &mut self,
+        weight_blocks: &[Iq4XsBlock],
+        activation_blocks: &[Q8KBlock],
+        sb_per_row: usize,
+        total_rows: usize,
+        columns: ColumnBatch,
+        output: &mut [f32],
+    ) -> Result<(), BackendError> {
+        self.pool.execute_rows(
+            weight_blocks,
+            activation_blocks,
+            sb_per_row,
+            total_rows,
+            columns.get(),
+            self.use_avx2,
+            output,
+        )
+    }
+
+    /// Executes a mixed-quant GGML matrix (`F32`/`F16`/`BF16`/`Q8_0`/`Q2_K`..`Q6_K`/`IQ*`)
+    /// directly into caller-owned `output` (`k * total_rows`) using the persistent worker pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_mixed_quant_k_columns(
+        &mut self,
+        qtype: QuantType,
+        raw_weights: &[u8],
+        in_dim: usize,
+        total_rows: usize,
+        columns: ColumnBatch,
+        activations: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), BackendError> {
+        self.pool.execute_mixed_rows(
+            qtype,
+            raw_weights,
+            in_dim,
+            total_rows,
+            columns.get(),
+            activations,
+            output,
+        )
     }
 }
 
