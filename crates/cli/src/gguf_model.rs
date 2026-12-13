@@ -9,6 +9,11 @@ use std::fmt;
 
 use fwe_backend_cpu::CpuBackend;
 use fwe_backend_cuda::{CudaBackend, CudaMatrixHandle};
+use fwe_backend_fpga::{
+    DDR4_RES_SLOT_BYTES, FPGA_AXI_BEAT_BYTES, FPGA_MAX_SUPER_BLOCKS, FPGA_ROWS_PER_GROUP,
+    FpgaBackend, FpgaBoardProfile, FpgaError, UploadedWeightSlice, XdmaJobStats,
+    burst_weight_byte_len,
+};
 use fwe_core::backend::BackendError;
 use fwe_core::config::{LayerIndex, LayerKind, ModelConfig};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
@@ -22,12 +27,32 @@ use fwe_runtime::model::{ModelError, ProjectionOp, Qwen35Weights};
 /// Hard cap on a single 2D matrix tensor payload loaded into host RAM (8 GiB).
 const MAX_SINGLE_MATRIX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
+/// Configuration for live (or simulated) FPGA FFN row-splitting inside `GgufCpuModel`.
+#[derive(Debug, Clone)]
+pub struct FpgaSplitConfig {
+    /// Linux XDMA device prefix (e.g. `"/dev/xdma0"`). Ignored when `simulated == true`.
+    pub dev_prefix: String,
+    /// Fraction of rows per eligible IQ4_XS FFN matrix to offload to the FPGA (`(0.0, 0.9]`).
+    pub row_share: f64,
+    /// Uses the bit-exact simulated FPGA transport when `true` (for tests without hardware).
+    pub simulated: bool,
+}
+
 #[derive(Debug)]
 enum LoadedMatrix {
     Iq4Xs {
         blocks: Vec<Iq4XsBlock>,
         in_dim: usize,
         out_dim: usize,
+        sb_per_row: usize,
+    },
+    Iq4XsFpgaSplit {
+        /// Complementary CPU rows `[fpga_rows..out_dim)` (FPGA rows live in DDR4 only).
+        cpu_blocks: Vec<Iq4XsBlock>,
+        fpga_slice: UploadedWeightSlice,
+        in_dim: usize,
+        out_dim: usize,
+        fpga_rows: usize,
         sb_per_row: usize,
     },
     Mixed {
@@ -52,7 +77,7 @@ impl LoadedMatrix {
         expected_in: usize,
         expected_out: usize,
     ) -> Result<Self, GgufModelError> {
-        Self::load_with_cuda(gguf, name, expected_in, expected_out, None)
+        Self::load_placed(gguf, name, expected_in, expected_out, None, None)
     }
 
     fn load_with_cuda(
@@ -61,6 +86,27 @@ impl LoadedMatrix {
         expected_in: usize,
         expected_out: usize,
         cuda: Option<&mut CudaBackend>,
+    ) -> Result<Self, GgufModelError> {
+        Self::load_placed(gguf, name, expected_in, expected_out, cuda, None)
+    }
+
+    fn load_with_fpga(
+        gguf: &mut GgufFile,
+        name: &str,
+        expected_in: usize,
+        expected_out: usize,
+        fpga: Option<(&mut FpgaBackend, f64)>,
+    ) -> Result<Self, GgufModelError> {
+        Self::load_placed(gguf, name, expected_in, expected_out, None, fpga)
+    }
+
+    fn load_placed(
+        gguf: &mut GgufFile,
+        name: &str,
+        expected_in: usize,
+        expected_out: usize,
+        cuda: Option<&mut CudaBackend>,
+        fpga: Option<(&mut FpgaBackend, f64)>,
     ) -> Result<Self, GgufModelError> {
         let (qtype, dims) = {
             let info = gguf
@@ -120,6 +166,40 @@ impl LoadedMatrix {
                         .map_err(|_| GgufModelError::InvalidQuantLayout(name.to_owned()))?,
                 );
             }
+
+            if let Some((fpga_dev, row_share)) = fpga
+                && sb_per_row <= FPGA_MAX_SUPER_BLOCKS
+            {
+                let raw_rows = ((expected_out as f64) * row_share).floor() as usize;
+                let fpga_rows = (raw_rows / FPGA_ROWS_PER_GROUP) * FPGA_ROWS_PER_GROUP;
+                let res_bytes = fpga_rows
+                    .checked_mul(4)
+                    .and_then(|b| b.checked_next_multiple_of(FPGA_AXI_BEAT_BYTES));
+                if fpga_rows >= FPGA_ROWS_PER_GROUP
+                    && fpga_rows < expected_out
+                    && res_bytes.is_some_and(|b| b <= DDR4_RES_SLOT_BYTES)
+                    && let Ok(ddr_bytes) = burst_weight_byte_len(sb_per_row, fpga_rows)
+                    && fpga_dev
+                        .ddr4_allocator_mut()
+                        .peek_allocate(ddr_bytes as u64)
+                        .is_some()
+                {
+                    let split_idx = fpga_rows * sb_per_row;
+                    let fpga_slice = fpga_dev
+                        .upload_iq4_xs_slice(&blocks[..split_idx], sb_per_row, fpga_rows)
+                        .map_err(GgufModelError::Fpga)?;
+                    let cpu_blocks = blocks.split_off(split_idx);
+                    return Ok(Self::Iq4XsFpgaSplit {
+                        cpu_blocks,
+                        fpga_slice,
+                        in_dim: expected_in,
+                        out_dim: expected_out,
+                        fpga_rows,
+                        sb_per_row,
+                    });
+                }
+            }
+
             Ok(Self::Iq4Xs {
                 blocks,
                 in_dim: expected_in,
@@ -139,18 +219,24 @@ impl LoadedMatrix {
 
     const fn in_dim(&self) -> usize {
         match self {
-            Self::Iq4Xs { in_dim, .. } | Self::Mixed { in_dim, .. } | Self::Cuda { in_dim, .. } => {
-                *in_dim
-            }
+            Self::Iq4Xs { in_dim, .. }
+            | Self::Iq4XsFpgaSplit { in_dim, .. }
+            | Self::Mixed { in_dim, .. }
+            | Self::Cuda { in_dim, .. } => *in_dim,
         }
     }
 
     const fn out_dim(&self) -> usize {
         match self {
             Self::Iq4Xs { out_dim, .. }
+            | Self::Iq4XsFpgaSplit { out_dim, .. }
             | Self::Mixed { out_dim, .. }
             | Self::Cuda { out_dim, .. } => *out_dim,
         }
+    }
+
+    const fn is_fpga_split(&self) -> bool {
+        matches!(self, Self::Iq4XsFpgaSplit { .. })
     }
 
     fn dequantize_row_into(&self, row: usize, dst: &mut [f32]) -> Result<(), ModelError> {
@@ -182,17 +268,23 @@ impl LoadedMatrix {
                 dequantize_row(*qtype, &raw[start..start + *row_bytes], dst)
                     .map_err(|_| ModelError::WeightProvider("embedding row dequantization failed"))
             }
-            Self::Cuda { .. } => Err(ModelError::WeightProvider(
+            Self::Iq4XsFpgaSplit { .. } | Self::Cuda { .. } => Err(ModelError::WeightProvider(
                 "embedding table must remain host-resident for row lookup",
             )),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
         backend: &mut CpuBackend,
         cuda: Option<&mut CudaBackend>,
+        fpga: Option<&mut FpgaBackend>,
+        fpga_stats: &mut XdmaJobStats,
+        fpga_jobs: &mut u64,
         q8k_scratch: &mut [Q8KBlock],
+        split_fpga_scratch: &mut [f32],
+        split_cpu_scratch: &mut [f32],
         columns: ColumnBatch,
         input: &[f32],
         output: &mut [f32],
@@ -234,6 +326,75 @@ impl LoadedMatrix {
                         output,
                     )
                     .map_err(|_| ModelError::WeightProvider("CPU IQ4_XS execution failed"))
+            }
+            Self::Iq4XsFpgaSplit {
+                cpu_blocks,
+                fpga_slice,
+                fpga_rows,
+                sb_per_row,
+                ..
+            } => {
+                let fpga_dev = fpga.ok_or(ModelError::WeightProvider(
+                    "FPGA-split matrix scheduled without initialized FPGA backend",
+                ))?;
+                let needed = k * *sb_per_row;
+                let cpu_rows = out_dim - *fpga_rows;
+                let fpga_out_len = k * *fpga_rows;
+                let cpu_out_len = k * cpu_rows;
+                if q8k_scratch.len() < needed
+                    || split_fpga_scratch.len() < fpga_out_len
+                    || split_cpu_scratch.len() < cpu_out_len
+                {
+                    return Err(ModelError::WeightProvider(
+                        "FPGA-split scratch buffer under-allocated",
+                    ));
+                }
+                for col in 0..k {
+                    for sb in 0..*sb_per_row {
+                        let base = col * in_dim + sb * QK_K;
+                        q8k_scratch[col * *sb_per_row + sb] =
+                            Q8KBlock::quantize(&input[base..base + QK_K]).map_err(|_| {
+                                ModelError::WeightProvider("Q8_K activation quantization failed")
+                            })?;
+                    }
+                }
+                let q8_acts = &q8k_scratch[..needed];
+                // 1. Kick off FPGA DDR4 slice first so fabric work overlaps with CPU threads.
+                let pending = fpga_dev
+                    .submit_uploaded_slice(*fpga_slice, q8_acts, columns)
+                    .map_err(|_| ModelError::WeightProvider("FPGA split submit failed"))?;
+                // 2. Run complementary CPU rows concurrently on the AVX2 worker pool.
+                backend
+                    .execute_iq4_xs_direct(
+                        cpu_blocks,
+                        q8_acts,
+                        *sb_per_row,
+                        cpu_rows,
+                        columns,
+                        &mut split_cpu_scratch[..cpu_out_len],
+                    )
+                    .map_err(|_| ModelError::WeightProvider("CPU split execution failed"))?;
+                // 3. Join FPGA completion and record telemetry.
+                let st = fpga_dev
+                    .finish_uploaded_slice(pending, &mut split_fpga_scratch[..fpga_out_len])
+                    .map_err(|_| ModelError::WeightProvider("FPGA split finish failed"))?;
+                fpga_stats.cycles += st.cycles;
+                fpga_stats.beats_written += st.beats_written;
+                fpga_stats.rows_written += st.rows_written;
+                fpga_stats.act_loads += st.act_loads;
+                fpga_stats.polls += st.polls;
+                *fpga_jobs += k as u64;
+                // 4. Column-major merge: FPGA rows [0..fpga_rows), CPU rows [fpga_rows..out_dim).
+                for col in 0..k {
+                    let dst_base = col * out_dim;
+                    let f_base = col * *fpga_rows;
+                    let c_base = col * cpu_rows;
+                    output[dst_base..dst_base + *fpga_rows]
+                        .copy_from_slice(&split_fpga_scratch[f_base..f_base + *fpga_rows]);
+                    output[dst_base + *fpga_rows..dst_base + out_dim]
+                        .copy_from_slice(&split_cpu_scratch[c_base..c_base + cpu_rows]);
+                }
+                Ok(())
             }
             Self::Mixed { qtype, raw, .. } => backend
                 .execute_mixed_quant_k_columns(*qtype, raw, in_dim, out_dim, columns, input, output)
@@ -312,24 +473,31 @@ struct GgufWeightStore {
     mtp: Option<MtpWeights>,
 }
 
-/// Complete Qwen3.8 GGUF model resident in host RAM backed by `CpuBackend`.
+/// Complete Qwen3.8 GGUF model resident across CPU, optional CUDA VRAM, and optional FPGA DDR4.
 #[derive(Debug)]
 pub struct GgufCpuModel {
     config: ModelConfig,
     weights: GgufWeightStore,
     backend: CpuBackend,
     cuda: Option<CudaBackend>,
+    fpga: Option<FpgaBackend>,
+    fpga_stats: XdmaJobStats,
+    fpga_jobs: u64,
     q8k_scratch: Vec<Q8KBlock>,
+    split_fpga_scratch: Vec<f32>,
+    split_cpu_scratch: Vec<f32>,
 }
 
 impl GgufCpuModel {
     /// Loads every tensor required by `ModelConfig`, placing `lm_head`, full-attention mixers,
     /// and linear-attention mixers onto CUDA VRAM in RoleSplit priority order up to
-    /// `gpu_vram_budget_bytes` (`0` = CPU-only) while keeping FFN layers on the AVX2 CPU pool.
+    /// `gpu_vram_budget_bytes` (`0` = CPU-only), and optionally offloading eligible IQ4_XS FFN
+    /// row slices onto FPGA DDR4 when `fpga_cfg` is provided.
     pub fn from_gguf(
         gguf: &mut GgufFile,
         num_threads: usize,
         gpu_vram_budget_bytes: u64,
+        fpga_cfg: Option<&FpgaSplitConfig>,
     ) -> Result<Self, GgufModelError> {
         let config = gguf.extract_qwen35_config().map_err(GgufModelError::Gguf)?;
         let mtp_layers = config.mtp().num_hidden_layers();
@@ -386,6 +554,23 @@ impl GgufCpuModel {
                 )
                 .map_err(GgufModelError::Backend)?,
             )
+        } else {
+            None
+        };
+
+        let mut fpga = if let Some(fcfg) = fpga_cfg {
+            if !fcfg.row_share.is_finite() || fcfg.row_share <= 0.0 || fcfg.row_share > 0.9 {
+                return Err(GgufModelError::InvalidFpgaShare(fcfg.row_share));
+            }
+            let profile = FpgaBoardProfile::kintex_ku5p(false).map_err(GgufModelError::Backend)?;
+            let max_fpga_rows = inter.max(h).min(DDR4_RES_SLOT_BYTES / 4);
+            let dev = if fcfg.simulated {
+                FpgaBackend::new_simulated(profile, max_fpga_rows)
+            } else {
+                FpgaBackend::open_xdma(&fcfg.dev_prefix, profile, max_fpga_rows)
+                    .map_err(GgufModelError::Fpga)?
+            };
+            Some((dev, fcfg.row_share))
         } else {
             None
         };
@@ -517,12 +702,27 @@ impl GgufCpuModel {
                     },
                 };
 
-                let ffn_gate =
-                    LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_gate.weight"), h, inter)?;
-                let ffn_up =
-                    LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_up.weight"), h, inter)?;
-                let ffn_down =
-                    LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_down.weight"), inter, h)?;
+                let ffn_gate = LoadedMatrix::load_with_fpga(
+                    gguf,
+                    &format!("blk.{il}.ffn_gate.weight"),
+                    h,
+                    inter,
+                    fpga.as_mut().map(|(d, s)| (d, *s)),
+                )?;
+                let ffn_up = LoadedMatrix::load_with_fpga(
+                    gguf,
+                    &format!("blk.{il}.ffn_up.weight"),
+                    h,
+                    inter,
+                    fpga.as_mut().map(|(d, s)| (d, *s)),
+                )?;
+                let ffn_down = LoadedMatrix::load_with_fpga(
+                    gguf,
+                    &format!("blk.{il}.ffn_down.weight"),
+                    inter,
+                    h,
+                    fpga.as_mut().map(|(d, s)| (d, *s)),
+                )?;
 
                 layers[il] = Some(TrunkLayerWeights {
                     attn_norm,
@@ -631,6 +831,15 @@ impl GgufCpuModel {
             .checked_mul(max_sb)
             .ok_or(GgufModelError::DimensionOverflow)?;
         let q8k_scratch = vec![Q8KBlock::zero(); q8k_len];
+        let fpga_backend = fpga.map(|(dev, _)| dev);
+        let (split_fpga_scratch, split_cpu_scratch) = if fpga_backend.is_some() {
+            let split_cap = MAX_DECODE_COLUMNS
+                .checked_mul(inter.max(h))
+                .ok_or(GgufModelError::DimensionOverflow)?;
+            (vec![0.0_f32; split_cap], vec![0.0_f32; split_cap])
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let backend = CpuBackend::host_ddr5_profile_with_threads(1, num_threads)
             .map_err(GgufModelError::Backend)?;
 
@@ -645,7 +854,12 @@ impl GgufCpuModel {
             },
             backend,
             cuda,
+            fpga: fpga_backend,
+            fpga_stats: XdmaJobStats::default(),
+            fpga_jobs: 0,
             q8k_scratch,
+            split_fpga_scratch,
+            split_cpu_scratch,
         })
     }
 
@@ -654,6 +868,34 @@ impl GgufCpuModel {
         self.cuda
             .as_ref()
             .map_or(0, CudaBackend::vram_allocated_bytes)
+    }
+
+    #[must_use]
+    pub fn fpga_ddr4_used_bytes(&self) -> u64 {
+        self.fpga.as_ref().map_or(0, FpgaBackend::ddr4_used_bytes)
+    }
+
+    #[must_use]
+    pub fn fpga_split_matrices(&self) -> usize {
+        self.weights
+            .layers
+            .iter()
+            .map(|l| {
+                usize::from(l.ffn_gate.is_fpga_split())
+                    + usize::from(l.ffn_up.is_fpga_split())
+                    + usize::from(l.ffn_down.is_fpga_split())
+            })
+            .sum()
+    }
+
+    #[must_use]
+    pub const fn fpga_stats(&self) -> XdmaJobStats {
+        self.fpga_stats
+    }
+
+    #[must_use]
+    pub const fn fpga_jobs(&self) -> u64 {
+        self.fpga_jobs
     }
 
     #[must_use]
@@ -684,6 +926,13 @@ impl GgufCpuModel {
             match m {
                 LoadedMatrix::Iq4Xs { blocks, .. } => {
                     (blocks.len() as u64) * (IQ4_XS_BLOCK_BYTES as u64)
+                }
+                LoadedMatrix::Iq4XsFpgaSplit {
+                    cpu_blocks,
+                    fpga_slice,
+                    ..
+                } => {
+                    (cpu_blocks.len() as u64) * (IQ4_XS_BLOCK_BYTES as u64) + fpga_slice.byte_len()
                 }
                 LoadedMatrix::Mixed { raw, .. } => raw.len() as u64,
                 LoadedMatrix::Cuda { byte_len, .. } => *byte_len as u64,
@@ -879,7 +1128,12 @@ impl Qwen35Weights for GgufCpuModel {
         mat.execute(
             &mut self.backend,
             self.cuda.as_mut(),
+            self.fpga.as_mut(),
+            &mut self.fpga_stats,
+            &mut self.fpga_jobs,
             &mut self.q8k_scratch,
+            &mut self.split_fpga_scratch,
+            &mut self.split_cpu_scratch,
             columns,
             input,
             output,
@@ -990,6 +1244,8 @@ impl Qwen35Weights for GgufCpuModel {
 pub enum GgufModelError {
     Gguf(GgufError),
     Backend(BackendError),
+    Fpga(FpgaError),
+    InvalidFpgaShare(f64),
     DimensionOverflow,
     UnsupportedMtpDepth(usize),
     MissingTensor(String),
@@ -1006,6 +1262,11 @@ impl fmt::Display for GgufModelError {
         match self {
             Self::Gguf(err) => write!(f, "{err}"),
             Self::Backend(err) => write!(f, "backend init error: {err}"),
+            Self::Fpga(err) => write!(f, "FPGA backend error: {err}"),
+            Self::InvalidFpgaShare(share) => write!(
+                f,
+                "invalid --fpga-share `{share}` (must be finite and in (0.0, 0.9])"
+            ),
             Self::DimensionOverflow => write!(f, "model dimension arithmetic overflow"),
             Self::UnsupportedMtpDepth(count) => {
                 write!(f, "unsupported MTP layer count {count} (supported: 0 or 1)")
@@ -1576,7 +1837,7 @@ mod tests {
 
         let mut gguf = GgufFile::open(&gguf_path)?;
         let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
-        let mut model = GgufCpuModel::from_gguf(&mut gguf, 4, 0)?;
+        let mut model = GgufCpuModel::from_gguf(&mut gguf, 4, 0, None)?;
         let cfg = model.config().clone();
         let vocab = cfg.vocab_size();
 
@@ -1609,6 +1870,29 @@ mod tests {
             let logits = r.forward_columns(&mut model, &prompt_ids)?;
             let tok = argmax_token(&logits[2 * vocab..3 * vocab])?;
             assert!((tok as usize) < vocab);
+        }
+
+        // Exercise FPGA FFN row-splitting (simulated) on the exact same GGUF: bit-identical logits!
+        let fpga_cfg = FpgaSplitConfig {
+            dev_prefix: String::new(),
+            row_share: 0.25,
+            simulated: true,
+        };
+        let mut gguf_fpga = GgufFile::open(&gguf_path)?;
+        let mut fpga_model = GgufCpuModel::from_gguf(&mut gguf_fpga, 4, 0, Some(&fpga_cfg))?;
+        assert!(fpga_model.fpga_split_matrices() > 0);
+        assert!(fpga_model.fpga_ddr4_used_bytes() > 0);
+        let mut r_fpga = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        let fpga_logits = r_fpga
+            .forward_columns(&mut fpga_model, &prompt_ids)?
+            .to_vec();
+        assert!(fpga_model.fpga_jobs() > 0);
+        for (i, (&a, &b)) in batch_logits.iter().zip(fpga_logits.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "FPGA-split GGUF logit mismatch at {i}: cpu={a} vs fpga={b}"
+            );
         }
         Ok(())
     }

@@ -27,7 +27,7 @@ use fwe_runtime::model::{Qwen35Runner, argmax_token};
 use fwe_runtime::planner::{DeviceInventory, FfnSplitPlan, PlacementPlanner, PlacementPolicy};
 use fwe_runtime::scheduler::SplitMatMulScheduler;
 
-use crate::gguf_model::GgufCpuModel;
+use crate::gguf_model::{FpgaSplitConfig, GgufCpuModel};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -95,7 +95,7 @@ fn print_usage() {
         "  bench-cpu [--threads N] [--k 1..8] [--iters N]  Benchmark AVX2 K-column FFN matmul"
     );
     println!(
-        "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--use-mtp] [--print-ids]"
+        "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--use-mtp] [--print-ids]"
     );
     println!(
         "  verify-cuda                        Verify all 7 CUDA warp kernels against fwe-core"
@@ -593,7 +593,7 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--use-mtp] [--print-ids]".into());
+        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--use-mtp] [--print-ids]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -602,6 +602,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut max_seq_len: usize = 2048;
     let mut kv_precision = KvPrecision::Q8_0;
     let mut gpu_vram_mib: u64 = 0;
+    let mut fpga_dev: Option<String> = None;
+    let mut fpga_share: Option<f64> = None;
     let mut use_mtp = false;
     let mut print_ids = false;
 
@@ -650,6 +652,18 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     .ok_or("--gpu-vram-mib requires a value")?
                     .parse()?;
             }
+            "--fpga-dev" => {
+                i += 1;
+                fpga_dev = Some(args.get(i).ok_or("--fpga-dev requires a value")?.clone());
+            }
+            "--fpga-share" => {
+                i += 1;
+                fpga_share = Some(
+                    args.get(i)
+                        .ok_or("--fpga-share requires a value")?
+                        .parse()?,
+                );
+            }
             "--use-mtp" => {
                 use_mtp = true;
             }
@@ -667,6 +681,14 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if max_tokens == 0 {
         return Err("--max-tokens must be >= 1".into());
     }
+    if fpga_share.is_some() && fpga_dev.is_none() {
+        return Err("`--fpga-share` requires `--fpga-dev <prefix>`".into());
+    }
+    let fpga_cfg = fpga_dev.map(|dev_prefix| FpgaSplitConfig {
+        dev_prefix,
+        row_share: fpga_share.unwrap_or(0.08),
+        simulated: false,
+    });
     let prompt_text = prompt.ok_or("missing required `--prompt <text>`")?;
     let gpu_vram_bytes = gpu_vram_mib
         .checked_mul(1024 * 1024)
@@ -674,7 +696,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t_load = Instant::now();
     let mut gguf = GgufFile::open(gguf_path)?;
     let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
-    let mut model = GgufCpuModel::from_gguf(&mut gguf, threads, gpu_vram_bytes)?;
+    let mut model = GgufCpuModel::from_gguf(&mut gguf, threads, gpu_vram_bytes, fpga_cfg.as_ref())?;
     let load_secs = t_load.elapsed().as_secs_f64();
 
     let prompt_tokens = tokenizer.encode(&prompt_text, true);
@@ -702,12 +724,14 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut runner = Qwen35Runner::new_boxed(cfg, max_seq_len, kv_precision)?;
 
     eprintln!(
-        "Loaded {:.2} GiB weights in {:.2}s (threads={}, avx2={}, gpu_vram={:.1} MiB, kv={:?}, mtp={}, prompt_tokens={})",
+        "Loaded {:.2} GiB weights in {:.2}s (threads={}, avx2={}, gpu_vram={:.1} MiB, fpga_ddr4={:.1} MiB [{} matrices], kv={:?}, mtp={}, prompt_tokens={})",
         model.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
         load_secs,
         model.num_threads(),
         model.avx2_enabled(),
         model.cuda_vram_allocated_bytes() as f64 / (1024.0 * 1024.0),
+        model.fpga_ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
+        model.fpga_split_matrices(),
         kv_precision,
         use_mtp,
         prompt_tokens.len()
@@ -890,6 +914,27 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 decode_steps as f64 / decode_secs.max(1e-9)
             },
+        );
+    }
+    if model.fpga_jobs() > 0 {
+        let st = model.fpga_stats();
+        let eng_ns = st.engine_time_ns();
+        let weight_bytes = st.beats_written * (fwe_backend_fpga::FPGA_AXI_BEAT_BYTES as u64);
+        let eff_gbps = if eng_ns > 0.0 {
+            weight_bytes as f64 / eng_ns
+        } else {
+            0.0
+        };
+        let cache_hits = model.fpga_jobs().saturating_sub(u64::from(st.act_loads));
+        let hit_pct = (cache_hits as f64 / model.fpga_jobs() as f64) * 100.0;
+        eprintln!(
+            "FPGA: {} jobs, {} rows, {:.2} GB/s avg DDR4, activation cache hits {}/{} ({:.1}%)",
+            model.fpga_jobs(),
+            st.rows_written,
+            eff_gbps,
+            cache_hits,
+            model.fpga_jobs(),
+            hit_pct
         );
     }
     Ok(())
