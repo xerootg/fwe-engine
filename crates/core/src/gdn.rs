@@ -12,6 +12,18 @@ use crate::ops::{MathError, l2_norm, rms_norm_gated, sigmoid, silu, softplus_f64
 /// Fixed epsilon used by Q/K L2 normalization inside `torch_recurrent_gated_delta_rule`.
 pub const QK_L2_NORM_EPS: f32 = 1e-6;
 
+/// Storage convention for the per-head decay parameter in Gated DeltaNet layers.
+///
+/// Raw checkpoints store `A_log` (`g = -exp(A_log) * softplus(a + dt_bias)`), while GGUF
+/// (`ssm_a`) pre-computes `-exp(A_log)` (`g = ssm_a * softplus(a + dt_bias)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GdnDecayConvention {
+    /// Raw checkpoint `A_log` parameter (`g = -exp(param) * softplus(a + dt_bias)`).
+    LogA,
+    /// Pre-negated exponential `ssm_a = -exp(A_log)` (`g = param * softplus(a + dt_bias)`).
+    NegExpA,
+}
+
 /// Heap-allocated per-layer recurrent and short-convolution state for one Gated DeltaNet layer.
 #[derive(Debug, Clone)]
 pub struct GdnLayerState {
@@ -31,22 +43,37 @@ pub struct GdnLayerState {
 
 impl GdnLayerState {
     /// Allocates zero-initialized GDN state on the heap for one linear-attention layer.
-    #[must_use]
-    pub fn new_boxed(spec: LinearAttentionSpec) -> Box<Self> {
-        let key_dim = spec.num_key_heads() * spec.key_head_dim();
-        let value_dim = spec.num_value_heads() * spec.value_head_dim();
-        let conv_dim = key_dim * 2 + value_dim;
-        let state_elems = spec.num_value_heads() * spec.key_head_dim() * spec.value_head_dim();
-        Box::new(Self {
+    pub fn new_boxed(spec: LinearAttentionSpec) -> Result<Box<Self>, GdnError> {
+        let key_dim = spec
+            .num_key_heads()
+            .checked_mul(spec.key_head_dim())
+            .ok_or(GdnError::CapacityOverflow)?;
+        let value_dim = spec
+            .num_value_heads()
+            .checked_mul(spec.value_head_dim())
+            .ok_or(GdnError::CapacityOverflow)?;
+        let conv_dim = key_dim
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(value_dim))
+            .ok_or(GdnError::CapacityOverflow)?;
+        let conv_elems = conv_dim
+            .checked_mul(spec.conv_kernel_dim())
+            .ok_or(GdnError::CapacityOverflow)?;
+        let state_elems = spec
+            .num_value_heads()
+            .checked_mul(spec.key_head_dim())
+            .and_then(|v| v.checked_mul(spec.value_head_dim()))
+            .ok_or(GdnError::CapacityOverflow)?;
+        Ok(Box::new(Self {
             spec,
             conv_dim,
-            conv_window: vec![0.0_f32; conv_dim * spec.conv_kernel_dim()],
+            conv_window: vec![0.0_f32; conv_elems],
             recurrent_state: vec![0.0_f32; state_elems],
             q_norm_scratch: vec![0.0_f32; spec.key_head_dim()],
             k_norm_scratch: vec![0.0_f32; spec.key_head_dim()],
             head_out_scratch: vec![0.0_f32; spec.value_head_dim()],
             discretized_scratch: vec![(0.0_f32, 0.0_f32); spec.num_value_heads()],
-        })
+        }))
     }
 
     /// Resets convolution and recurrent state to zero for a fresh sequence.
@@ -111,18 +138,31 @@ impl GdnLayerState {
             return Err(GdnError::Math(MathError::NonFiniteValue));
         }
 
+        // Compute all channel outputs before shifting `conv_window` so overflow errors
+        // leave `conv_window` completely untouched.
         for ch in 0..self.conv_dim {
             let base = ch * k;
-            let win = &mut self.conv_window[base..base + k];
-            win.copy_within(1..k, 0);
-            win[k - 1] = mixed_qkv_in[ch];
-
+            let win = &self.conv_window[base..base + k];
             let w = &conv_weight[base..base + k];
             let mut acc = 0.0_f32;
-            for (&wv, &xv) in w.iter().zip(win.iter()) {
-                acc = wv.mul_add(xv, acc);
+            for tap in 0..(k - 1) {
+                acc = w[tap].mul_add(win[tap + 1], acc);
             }
-            mixed_out[ch] = silu(acc);
+            acc = w[k - 1].mul_add(mixed_qkv_in[ch], acc);
+            let y = silu(acc);
+            if !acc.is_finite() || !y.is_finite() {
+                return Err(GdnError::Math(MathError::NonFiniteValue));
+            }
+            mixed_out[ch] = y;
+        }
+
+        for (win, &x) in self
+            .conv_window
+            .chunks_exact_mut(k)
+            .zip(mixed_qkv_in.iter())
+        {
+            win.copy_within(1..k, 0);
+            win[k - 1] = x;
         }
         Ok(())
     }
@@ -138,8 +178,9 @@ impl GdnLayerState {
         z: &[f32],
         a: &[f32],
         b: &[f32],
-        a_log: &[f32],
+        a_param: &[f32],
         dt_bias: &[f32],
+        decay_convention: GdnDecayConvention,
         norm_weight: &[f32],
         rms_norm_eps: f32,
         output: &mut [f32],
@@ -187,11 +228,11 @@ impl GdnLayerState {
                 actual: b.len(),
             });
         }
-        if a_log.len() != nv {
+        if a_param.len() != nv {
             return Err(GdnError::SliceLengthMismatch {
-                name: "a_log",
+                name: "a_param",
                 expected: nv,
-                actual: a_log.len(),
+                actual: a_param.len(),
             });
         }
         if dt_bias.len() != nv {
@@ -217,7 +258,8 @@ impl GdnLayerState {
 
         // Pre-compute and validate all per-head discretizations before mutating state.
         for vh in 0..nv {
-            self.discretized_scratch[vh] = discretize_head(a[vh], b[vh], a_log[vh], dt_bias[vh])?;
+            self.discretized_scratch[vh] =
+                discretize_head(a[vh], b[vh], a_param[vh], dt_bias[vh], decay_convention)?;
         }
 
         let q_all = &mixed_qkv_conv[0..key_dim];
@@ -284,17 +326,28 @@ fn all_finite(slice: &[f32]) -> bool {
     slice.iter().all(|v| v.is_finite())
 }
 
-/// Computes `(decay, beta)` for one Gated DeltaNet value head in `f64` precision:
-/// `g = -exp(a_log) * softplus(a + dt_bias)`, `decay = exp(g)`, `beta = sigmoid(b)`.
-pub fn discretize_head(a: f32, b: f32, a_log: f32, dt_bias: f32) -> Result<(f32, f32), GdnError> {
-    if !a.is_finite() || !b.is_finite() || !a_log.is_finite() || !dt_bias.is_finite() {
+/// Computes `(decay, beta)` for one Gated DeltaNet value head in `f64` precision.
+pub fn discretize_head(
+    a: f32,
+    b: f32,
+    a_param: f32,
+    dt_bias: f32,
+    convention: GdnDecayConvention,
+) -> Result<(f32, f32), GdnError> {
+    if !a.is_finite() || !b.is_finite() || !a_param.is_finite() || !dt_bias.is_finite() {
         return Err(GdnError::Math(MathError::NonFiniteValue));
+    }
+    if matches!(convention, GdnDecayConvention::NegExpA) && a_param > 0.0 {
+        return Err(GdnError::InvalidDecayParameter);
     }
     let sp = softplus_f64(f64::from(a) + f64::from(dt_bias));
     let g = if sp == 0.0 {
         0.0_f64
     } else {
-        -f64::from(a_log).exp() * sp
+        match convention {
+            GdnDecayConvention::LogA => -f64::from(a_param).exp() * sp,
+            GdnDecayConvention::NegExpA => f64::from(a_param) * sp,
+        }
     };
     let decay = g.exp() as f32;
     let beta = sigmoid(b);
@@ -307,6 +360,8 @@ pub fn discretize_head(a: f32, b: f32, a_log: f32, dt_bias: f32) -> Result<(f32,
 /// Gated DeltaNet validation and execution errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GdnError {
+    CapacityOverflow,
+    InvalidDecayParameter,
     SliceLengthMismatch {
         name: &'static str,
         expected: usize,
@@ -324,6 +379,10 @@ impl From<MathError> for GdnError {
 impl fmt::Display for GdnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CapacityOverflow => write!(f, "GDN state buffer size overflow"),
+            Self::InvalidDecayParameter => {
+                write!(f, "GDN NegExpA decay parameter must be <= 0.0")
+            }
             Self::SliceLengthMismatch {
                 name,
                 expected,
@@ -346,7 +405,7 @@ mod tests {
     #[test]
     fn causal_conv1d_shifts_window_and_applies_silu() -> Result<(), Box<dyn std::error::Error>> {
         let spec = LinearAttentionSpec::new(4, 1, 2, 1, 2)?;
-        let mut state = GdnLayerState::new_boxed(spec);
+        let mut state = GdnLayerState::new_boxed(spec)?;
         let mut w = vec![0.0_f32; state.conv_dim() * 4];
         for ch in 0..state.conv_dim() {
             w[ch * 4 + 2] = 1.0;
@@ -367,7 +426,7 @@ mod tests {
     fn recurrent_step_stores_and_retrieves_orthogonal_key_value()
     -> Result<(), Box<dyn std::error::Error>> {
         let spec = LinearAttentionSpec::new(4, 1, 2, 2, 2)?;
-        let mut state = GdnLayerState::new_boxed(spec);
+        let mut state = GdnLayerState::new_boxed(spec)?;
 
         let mixed = [
             1.0_f32, 0.0, // q (k_head 0)
@@ -384,7 +443,16 @@ mod tests {
         let mut out = [0.0_f32; 4];
 
         state.recurrent_step(
-            &mixed, &z, &a, &b, &a_log, &dt_bias, &norm_w, 1e-6, &mut out,
+            &mixed,
+            &z,
+            &a,
+            &b,
+            &a_log,
+            &dt_bias,
+            GdnDecayConvention::LogA,
+            &norm_w,
+            1e-6,
+            &mut out,
         )?;
 
         let s = state.recurrent_state();
@@ -400,7 +468,7 @@ mod tests {
     #[test]
     fn errors_leave_conv_and_recurrent_state_untouched() -> Result<(), Box<dyn std::error::Error>> {
         let spec = LinearAttentionSpec::new(4, 1, 2, 2, 2)?;
-        let mut state = GdnLayerState::new_boxed(spec);
+        let mut state = GdnLayerState::new_boxed(spec)?;
         let conv_before = state.conv_window().to_vec();
         let rec_before = state.recurrent_state().to_vec();
 
@@ -432,6 +500,7 @@ mod tests {
                 &b,
                 &a_log,
                 &dt_bias,
+                GdnDecayConvention::LogA,
                 &norm_w,
                 1e-6,
                 &mut out_rec
@@ -444,9 +513,24 @@ mod tests {
 
     #[test]
     fn discretize_head_handles_extreme_a_log_and_negative_a() -> Result<(), GdnError> {
-        let (decay, beta) = discretize_head(-120.0, 0.0, 90.0, 0.0)?;
+        let (decay, beta) = discretize_head(-120.0, 0.0, 90.0, 0.0, GdnDecayConvention::LogA)?;
         assert!(decay.is_finite() && (0.0..=1.0).contains(&decay));
         assert!((beta - 0.5).abs() < 1e-6);
+
+        let (d_log, _) = discretize_head(0.5, 0.0, 1.0, 0.2, GdnDecayConvention::LogA)?;
+        let (d_neg, _) =
+            discretize_head(0.5, 0.0, -1.0_f32.exp(), 0.2, GdnDecayConvention::NegExpA)?;
+        assert!((d_log - d_neg).abs() < 1e-6);
+
+        // Positive a_param is invalid for NegExpA both when softplus > 0 and when softplus == 0.
+        assert_eq!(
+            discretize_head(0.5, 0.0, 0.5, 0.0, GdnDecayConvention::NegExpA),
+            Err(GdnError::InvalidDecayParameter)
+        );
+        assert_eq!(
+            discretize_head(-1000.0, 0.0, 0.5, 0.0, GdnDecayConvention::NegExpA),
+            Err(GdnError::InvalidDecayParameter)
+        );
         Ok(())
     }
 }
