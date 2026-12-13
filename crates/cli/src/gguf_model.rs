@@ -8,6 +8,7 @@
 use std::fmt;
 
 use fwe_backend_cpu::CpuBackend;
+use fwe_backend_cuda::{CudaBackend, CudaMatrixHandle};
 use fwe_core::backend::BackendError;
 use fwe_core::config::{LayerIndex, LayerKind, ModelConfig};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
@@ -36,6 +37,12 @@ enum LoadedMatrix {
         out_dim: usize,
         row_bytes: usize,
     },
+    Cuda {
+        handle: CudaMatrixHandle,
+        byte_len: usize,
+        in_dim: usize,
+        out_dim: usize,
+    },
 }
 
 impl LoadedMatrix {
@@ -44,6 +51,16 @@ impl LoadedMatrix {
         name: &str,
         expected_in: usize,
         expected_out: usize,
+    ) -> Result<Self, GgufModelError> {
+        Self::load_with_cuda(gguf, name, expected_in, expected_out, None)
+    }
+
+    fn load_with_cuda(
+        gguf: &mut GgufFile,
+        name: &str,
+        expected_in: usize,
+        expected_out: usize,
+        cuda: Option<&mut CudaBackend>,
     ) -> Result<Self, GgufModelError> {
         let (qtype, dims) = {
             let info = gguf
@@ -74,6 +91,19 @@ impl LoadedMatrix {
             .ok_or_else(|| GgufModelError::InvalidQuantLayout(name.to_owned()))?;
         if raw.len() != expected_bytes {
             return Err(GgufModelError::InvalidQuantLayout(name.to_owned()));
+        }
+
+        if let Some(gpu) = cuda
+            && CudaBackend::supports_quant(qtype)
+            && (raw.len() as u64) <= gpu.vram_budget_remaining()
+            && let Ok(handle) = gpu.upload_matrix(qtype, &raw, expected_in, expected_out)
+        {
+            return Ok(Self::Cuda {
+                handle,
+                byte_len: raw.len(),
+                in_dim: expected_in,
+                out_dim: expected_out,
+            });
         }
 
         if qtype == QuantType::Iq4Xs {
@@ -107,13 +137,17 @@ impl LoadedMatrix {
 
     const fn in_dim(&self) -> usize {
         match self {
-            Self::Iq4Xs { in_dim, .. } | Self::Mixed { in_dim, .. } => *in_dim,
+            Self::Iq4Xs { in_dim, .. } | Self::Mixed { in_dim, .. } | Self::Cuda { in_dim, .. } => {
+                *in_dim
+            }
         }
     }
 
     const fn out_dim(&self) -> usize {
         match self {
-            Self::Iq4Xs { out_dim, .. } | Self::Mixed { out_dim, .. } => *out_dim,
+            Self::Iq4Xs { out_dim, .. }
+            | Self::Mixed { out_dim, .. }
+            | Self::Cuda { out_dim, .. } => *out_dim,
         }
     }
 
@@ -146,12 +180,16 @@ impl LoadedMatrix {
                 dequantize_row(*qtype, &raw[start..start + *row_bytes], dst)
                     .map_err(|_| ModelError::WeightProvider("embedding row dequantization failed"))
             }
+            Self::Cuda { .. } => Err(ModelError::WeightProvider(
+                "embedding table must remain host-resident for row lookup",
+            )),
         }
     }
 
     fn execute(
         &self,
         backend: &mut CpuBackend,
+        cuda: Option<&mut CudaBackend>,
         q8k_scratch: &mut [Q8KBlock],
         columns: ColumnBatch,
         input: &[f32],
@@ -198,6 +236,13 @@ impl LoadedMatrix {
             Self::Mixed { qtype, raw, .. } => backend
                 .execute_mixed_quant_k_columns(*qtype, raw, in_dim, out_dim, columns, input, output)
                 .map_err(|_| ModelError::WeightProvider("CPU mixed-quant execution failed")),
+            Self::Cuda { handle, .. } => {
+                let gpu = cuda.ok_or(ModelError::WeightProvider(
+                    "CUDA matrix scheduled without initialized CUDA backend",
+                ))?;
+                gpu.execute_matrix_k_columns(*handle, columns, input, output)
+                    .map_err(|_| ModelError::WeightProvider("CUDA matrix execution failed"))
+            }
         }
     }
 }
@@ -271,13 +316,19 @@ pub struct GgufCpuModel {
     config: ModelConfig,
     weights: GgufWeightStore,
     backend: CpuBackend,
+    cuda: Option<CudaBackend>,
     q8k_scratch: Vec<Q8KBlock>,
 }
 
 impl GgufCpuModel {
-    /// Loads every tensor required by `ModelConfig` from `gguf` and initializes a `CpuBackend`
-    /// with `num_threads` persistent workers.
-    pub fn from_gguf(gguf: &mut GgufFile, num_threads: usize) -> Result<Self, GgufModelError> {
+    /// Loads every tensor required by `ModelConfig`, placing `lm_head`, full-attention mixers,
+    /// and linear-attention mixers onto CUDA VRAM in RoleSplit priority order up to
+    /// `gpu_vram_budget_bytes` (`0` = CPU-only) while keeping FFN layers on the AVX2 CPU pool.
+    pub fn from_gguf(
+        gguf: &mut GgufFile,
+        num_threads: usize,
+        gpu_vram_budget_bytes: u64,
+    ) -> Result<Self, GgufModelError> {
         let config = gguf.extract_qwen35_config().map_err(GgufModelError::Gguf)?;
         let mtp_layers = config.mtp().num_hidden_layers();
         if mtp_layers > 1 {
@@ -321,6 +372,22 @@ impl GgufCpuModel {
         let conv_k = gdn.conv_kernel_dim();
         let h_twice = h.checked_mul(2).ok_or(GgufModelError::DimensionOverflow)?;
 
+        let max_in_dim = h.max(inter).max(q_dim).max(val_dim).max(h_twice);
+        let max_out_dim = vocab.max(inter).max(q_proj_out).max(conv_dim).max(h);
+        let mut cuda = if gpu_vram_budget_bytes > 0 {
+            Some(
+                CudaBackend::initialize_with_limits(
+                    0,
+                    gpu_vram_budget_bytes,
+                    max_in_dim,
+                    max_out_dim,
+                )
+                .map_err(GgufModelError::Backend)?,
+            )
+        } else {
+            None
+        };
+
         let token_embd = LoadedMatrix::load(gguf, "token_embd.weight", h, vocab)?;
         let output_norm = gguf
             .read_tensor_f32("output_norm.weight", &[h as u64])
@@ -328,86 +395,147 @@ impl GgufCpuModel {
         let output_head = if config.tie_word_embeddings() {
             None
         } else {
-            Some(LoadedMatrix::load(gguf, "output.weight", h, vocab)?)
+            Some(LoadedMatrix::load_with_cuda(
+                gguf,
+                "output.weight",
+                h,
+                vocab,
+                cuda.as_mut(),
+            )?)
         };
 
-        let mut layers = Vec::with_capacity(config.num_layers());
-        for (il, &kind) in config.layer_kinds().iter().enumerate() {
-            let attn_norm = gguf
-                .read_tensor_f32(&format!("blk.{il}.attn_norm.weight"), &[h as u64])
-                .map_err(GgufModelError::Gguf)?;
-            let post_attn_norm = gguf
-                .read_tensor_f32(&format!("blk.{il}.post_attention_norm.weight"), &[h as u64])
-                .map_err(GgufModelError::Gguf)?;
+        let mut layers: Vec<Option<TrunkLayerWeights>> =
+            (0..config.num_layers()).map(|_| None).collect();
+        for want_full_attn in [true, false] {
+            for (il, &kind) in config.layer_kinds().iter().enumerate() {
+                if (kind == LayerKind::FullAttention) != want_full_attn {
+                    continue;
+                }
+                let attn_norm = gguf
+                    .read_tensor_f32(&format!("blk.{il}.attn_norm.weight"), &[h as u64])
+                    .map_err(GgufModelError::Gguf)?;
+                let post_attn_norm = gguf
+                    .read_tensor_f32(&format!("blk.{il}.post_attention_norm.weight"), &[h as u64])
+                    .map_err(GgufModelError::Gguf)?;
 
-            let mixer = match kind {
-                LayerKind::LinearAttention => LayerMixerWeights::Linear {
-                    qkv: LoadedMatrix::load(
-                        gguf,
-                        &format!("blk.{il}.attn_qkv.weight"),
-                        h,
-                        conv_dim,
-                    )?,
-                    z: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_gate.weight"), h, val_dim)?,
-                    alpha: LoadedMatrix::load(gguf, &format!("blk.{il}.ssm_alpha.weight"), h, nv)?,
-                    beta: LoadedMatrix::load(gguf, &format!("blk.{il}.ssm_beta.weight"), h, nv)?,
-                    out: LoadedMatrix::load(gguf, &format!("blk.{il}.ssm_out.weight"), val_dim, h)?,
-                    conv1d: gguf
-                        .read_tensor_f32(
-                            &format!("blk.{il}.ssm_conv1d.weight"),
-                            &[conv_k as u64, conv_dim as u64],
-                        )
-                        .map_err(GgufModelError::Gguf)?,
-                    ssm_a: gguf
-                        .read_tensor_f32(&format!("blk.{il}.ssm_a"), &[nv as u64])
-                        .map_err(GgufModelError::Gguf)?,
-                    dt_bias: gguf
-                        .read_tensor_f32(&format!("blk.{il}.ssm_dt.bias"), &[nv as u64])
-                        .map_err(GgufModelError::Gguf)?,
-                    ssm_norm: gguf
-                        .read_tensor_f32(&format!("blk.{il}.ssm_norm.weight"), &[dv as u64])
-                        .map_err(GgufModelError::Gguf)?,
-                },
-                LayerKind::FullAttention => LayerMixerWeights::Full {
-                    q: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_q.weight"), h, q_proj_out)?,
-                    k: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_k.weight"), h, kv_dim)?,
-                    v: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_v.weight"), h, kv_dim)?,
-                    out: LoadedMatrix::load(
-                        gguf,
-                        &format!("blk.{il}.attn_output.weight"),
-                        q_dim,
-                        h,
-                    )?,
-                    q_norm: gguf
-                        .read_tensor_f32(
-                            &format!("blk.{il}.attn_q_norm.weight"),
-                            &[head_dim as u64],
-                        )
-                        .map_err(GgufModelError::Gguf)?,
-                    k_norm: gguf
-                        .read_tensor_f32(
-                            &format!("blk.{il}.attn_k_norm.weight"),
-                            &[head_dim as u64],
-                        )
-                        .map_err(GgufModelError::Gguf)?,
-                },
-            };
+                let mixer = match kind {
+                    LayerKind::LinearAttention => LayerMixerWeights::Linear {
+                        out: LoadedMatrix::load_with_cuda(
+                            gguf,
+                            &format!("blk.{il}.ssm_out.weight"),
+                            val_dim,
+                            h,
+                            cuda.as_mut(),
+                        )?,
+                        qkv: LoadedMatrix::load_with_cuda(
+                            gguf,
+                            &format!("blk.{il}.attn_qkv.weight"),
+                            h,
+                            conv_dim,
+                            cuda.as_mut(),
+                        )?,
+                        z: LoadedMatrix::load_with_cuda(
+                            gguf,
+                            &format!("blk.{il}.attn_gate.weight"),
+                            h,
+                            val_dim,
+                            cuda.as_mut(),
+                        )?,
+                        alpha: LoadedMatrix::load_with_cuda(
+                            gguf,
+                            &format!("blk.{il}.ssm_alpha.weight"),
+                            h,
+                            nv,
+                            cuda.as_mut(),
+                        )?,
+                        beta: LoadedMatrix::load_with_cuda(
+                            gguf,
+                            &format!("blk.{il}.ssm_beta.weight"),
+                            h,
+                            nv,
+                            cuda.as_mut(),
+                        )?,
+                        conv1d: gguf
+                            .read_tensor_f32(
+                                &format!("blk.{il}.ssm_conv1d.weight"),
+                                &[conv_k as u64, conv_dim as u64],
+                            )
+                            .map_err(GgufModelError::Gguf)?,
+                        ssm_a: gguf
+                            .read_tensor_f32(&format!("blk.{il}.ssm_a"), &[nv as u64])
+                            .map_err(GgufModelError::Gguf)?,
+                        dt_bias: gguf
+                            .read_tensor_f32(&format!("blk.{il}.ssm_dt.bias"), &[nv as u64])
+                            .map_err(GgufModelError::Gguf)?,
+                        ssm_norm: gguf
+                            .read_tensor_f32(&format!("blk.{il}.ssm_norm.weight"), &[dv as u64])
+                            .map_err(GgufModelError::Gguf)?,
+                    },
+                    LayerKind::FullAttention => LayerMixerWeights::Full {
+                        q: LoadedMatrix::load_with_cuda(
+                            gguf,
+                            &format!("blk.{il}.attn_q.weight"),
+                            h,
+                            q_proj_out,
+                            cuda.as_mut(),
+                        )?,
+                        k: LoadedMatrix::load_with_cuda(
+                            gguf,
+                            &format!("blk.{il}.attn_k.weight"),
+                            h,
+                            kv_dim,
+                            cuda.as_mut(),
+                        )?,
+                        v: LoadedMatrix::load_with_cuda(
+                            gguf,
+                            &format!("blk.{il}.attn_v.weight"),
+                            h,
+                            kv_dim,
+                            cuda.as_mut(),
+                        )?,
+                        out: LoadedMatrix::load_with_cuda(
+                            gguf,
+                            &format!("blk.{il}.attn_output.weight"),
+                            q_dim,
+                            h,
+                            cuda.as_mut(),
+                        )?,
+                        q_norm: gguf
+                            .read_tensor_f32(
+                                &format!("blk.{il}.attn_q_norm.weight"),
+                                &[head_dim as u64],
+                            )
+                            .map_err(GgufModelError::Gguf)?,
+                        k_norm: gguf
+                            .read_tensor_f32(
+                                &format!("blk.{il}.attn_k_norm.weight"),
+                                &[head_dim as u64],
+                            )
+                            .map_err(GgufModelError::Gguf)?,
+                    },
+                };
 
-            let ffn_gate =
-                LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_gate.weight"), h, inter)?;
-            let ffn_up = LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_up.weight"), h, inter)?;
-            let ffn_down =
-                LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_down.weight"), inter, h)?;
+                let ffn_gate =
+                    LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_gate.weight"), h, inter)?;
+                let ffn_up =
+                    LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_up.weight"), h, inter)?;
+                let ffn_down =
+                    LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_down.weight"), inter, h)?;
 
-            layers.push(TrunkLayerWeights {
-                attn_norm,
-                post_attn_norm,
-                mixer,
-                ffn_gate,
-                ffn_up,
-                ffn_down,
-            });
+                layers[il] = Some(TrunkLayerWeights {
+                    attn_norm,
+                    post_attn_norm,
+                    mixer,
+                    ffn_gate,
+                    ffn_up,
+                    ffn_down,
+                });
+            }
         }
+        let layers: Vec<TrunkLayerWeights> = layers
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or(GgufModelError::DimensionOverflow)?;
 
         let mtp = if mtp_layers == 1 {
             let il = config.num_layers();
@@ -422,7 +550,13 @@ impl GgufCpuModel {
             };
             let shared_head_head_name = format!("blk.{il}.nextn.shared_head_head.weight");
             let shared_head_head = if gguf.tensor(&shared_head_head_name).is_some() {
-                Some(LoadedMatrix::load(gguf, &shared_head_head_name, h, vocab)?)
+                Some(LoadedMatrix::load_with_cuda(
+                    gguf,
+                    &shared_head_head_name,
+                    h,
+                    vocab,
+                    cuda.as_mut(),
+                )?)
             } else {
                 None
             };
@@ -433,11 +567,12 @@ impl GgufCpuModel {
                 hnorm: gguf
                     .read_tensor_f32(&format!("blk.{il}.nextn.hnorm.weight"), &[h as u64])
                     .map_err(GgufModelError::Gguf)?,
-                eh_proj: LoadedMatrix::load(
+                eh_proj: LoadedMatrix::load_with_cuda(
                     gguf,
                     &format!("blk.{il}.nextn.eh_proj.weight"),
                     h_twice,
                     h,
+                    cuda.as_mut(),
                 )?,
                 attn_norm: gguf
                     .read_tensor_f32(&format!("blk.{il}.attn_norm.weight"), &[h as u64])
@@ -445,10 +580,34 @@ impl GgufCpuModel {
                 post_attn_norm: gguf
                     .read_tensor_f32(&format!("blk.{il}.post_attention_norm.weight"), &[h as u64])
                     .map_err(GgufModelError::Gguf)?,
-                q: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_q.weight"), h, q_proj_out)?,
-                k: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_k.weight"), h, kv_dim)?,
-                v: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_v.weight"), h, kv_dim)?,
-                out: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_output.weight"), q_dim, h)?,
+                q: LoadedMatrix::load_with_cuda(
+                    gguf,
+                    &format!("blk.{il}.attn_q.weight"),
+                    h,
+                    q_proj_out,
+                    cuda.as_mut(),
+                )?,
+                k: LoadedMatrix::load_with_cuda(
+                    gguf,
+                    &format!("blk.{il}.attn_k.weight"),
+                    h,
+                    kv_dim,
+                    cuda.as_mut(),
+                )?,
+                v: LoadedMatrix::load_with_cuda(
+                    gguf,
+                    &format!("blk.{il}.attn_v.weight"),
+                    h,
+                    kv_dim,
+                    cuda.as_mut(),
+                )?,
+                out: LoadedMatrix::load_with_cuda(
+                    gguf,
+                    &format!("blk.{il}.attn_output.weight"),
+                    q_dim,
+                    h,
+                    cuda.as_mut(),
+                )?,
                 q_norm: gguf
                     .read_tensor_f32(&format!("blk.{il}.attn_q_norm.weight"), &[head_dim as u64])
                     .map_err(GgufModelError::Gguf)?,
@@ -465,13 +624,11 @@ impl GgufCpuModel {
             None
         };
 
-        let max_in_dim = h.max(inter).max(q_dim).max(val_dim).max(h_twice);
         let max_sb = max_in_dim.div_ceil(QK_K);
         let q8k_len = MAX_DECODE_COLUMNS
             .checked_mul(max_sb)
             .ok_or(GgufModelError::DimensionOverflow)?;
         let q8k_scratch = vec![Q8KBlock::zero(); q8k_len];
-        // Direct execution writes straight into caller-owned runner scratch; keep backend scratch small.
         let backend = CpuBackend::host_ddr5_profile_with_threads(1, num_threads)
             .map_err(GgufModelError::Backend)?;
 
@@ -485,8 +642,16 @@ impl GgufCpuModel {
                 mtp,
             },
             backend,
+            cuda,
             q8k_scratch,
         })
+    }
+
+    #[must_use]
+    pub fn cuda_vram_allocated_bytes(&self) -> u64 {
+        self.cuda
+            .as_ref()
+            .map_or(0, CudaBackend::vram_allocated_bytes)
     }
 
     #[must_use]
@@ -513,6 +678,7 @@ impl GgufCpuModel {
                     (blocks.len() as u64) * (IQ4_XS_BLOCK_BYTES as u64)
                 }
                 LoadedMatrix::Mixed { raw, .. } => raw.len() as u64,
+                LoadedMatrix::Cuda { byte_len, .. } => *byte_len as u64,
             }
         }
         let w = &self.weights;
@@ -704,6 +870,7 @@ impl Qwen35Weights for GgufCpuModel {
         let mat = self.weights.matrix_for_op(op)?;
         mat.execute(
             &mut self.backend,
+            self.cuda.as_mut(),
             &mut self.q8k_scratch,
             columns,
             input,
@@ -1401,7 +1568,7 @@ mod tests {
 
         let mut gguf = GgufFile::open(&gguf_path)?;
         let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
-        let mut model = GgufCpuModel::from_gguf(&mut gguf, 4)?;
+        let mut model = GgufCpuModel::from_gguf(&mut gguf, 4, 0)?;
         let cfg = model.config().clone();
         let vocab = cfg.vocab_size();
 
