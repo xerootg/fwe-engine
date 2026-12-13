@@ -1,10 +1,19 @@
 //! Host CPU backend executing K-column IQ4_XS x Q8_K row slices.
 //!
-//! Owns the CPU-tiled weight layout and matches `fwe_core::quant::vec_dot_iq4_xs_q8_k`
-//! bit-for-bit across single-column and multi-column (MTP / n-gram) passes.
+//! Combines a persistent zero-lock P-core worker pool with bit-exact AVX2 + FMA decode-once
+//! K-column kernels, matching `fwe_core::quant::vec_dot_iq4_xs_q8_k` bit-for-bit.
+
+pub(crate) mod pool;
+pub(crate) mod simd_x86;
 
 use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSliceJob};
 use fwe_core::tensor::{DeviceKind, MAX_DECODE_COLUMNS, WeightFormat};
+
+use crate::pool::RowWorkerPool;
+use crate::simd_x86::has_avx2_fma;
+
+/// Default worker thread count targeting DDR5 bandwidth saturation on workstation P-cores.
+pub const DEFAULT_CPU_THREADS: usize = 8;
 
 /// Pending completion token for `CpuBackend`.
 #[derive(Debug, Clone, Copy)]
@@ -12,10 +21,12 @@ pub struct CpuPending {
     output_len: usize,
 }
 
-/// Zero-allocation host CPU matmul backend with pre-allocated output scratch.
+/// Zero-allocation host CPU matmul backend with persistent worker pool and pre-allocated scratch.
 #[derive(Debug)]
 pub struct CpuBackend {
     capabilities: DeviceCapabilities,
+    pool: RowWorkerPool,
+    use_avx2: bool,
     scratch: Vec<f32>,
 }
 
@@ -27,6 +38,7 @@ impl CpuBackend {
         sustained_bandwidth_gbps: f64,
         l3_cache_bytes: usize,
         max_rows: usize,
+        num_threads: usize,
     ) -> Result<Self, BackendError> {
         let capabilities = DeviceCapabilities::new(
             DeviceKind::Cpu,
@@ -36,13 +48,10 @@ impl CpuBackend {
             l3_cache_bytes,
             vec![WeightFormat::CpuTiledIq4Xs],
         )?;
-        Ok(Self {
-            capabilities,
-            scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_DECODE_COLUMNS)],
-        })
+        Self::from_capabilities(capabilities, max_rows, num_threads)
     }
 
-    /// Static capabilities for the standard workstation host profile (no scratch allocation).
+    /// Static capabilities for the standard workstation host profile (no scratch or threads).
     pub fn host_ddr5_capabilities() -> Result<DeviceCapabilities, BackendError> {
         DeviceCapabilities::new(
             DeviceKind::Cpu,
@@ -54,13 +63,46 @@ impl CpuBackend {
         )
     }
 
-    /// Standard workstation host profile (dual-channel DDR5, 8 P-core saturation).
+    /// Standard workstation host profile (dual-channel DDR5, 8-thread worker pool).
     pub fn host_ddr5_profile(max_rows: usize) -> Result<Self, BackendError> {
+        Self::host_ddr5_profile_with_threads(max_rows, DEFAULT_CPU_THREADS)
+    }
+
+    /// Workstation host profile with an explicit worker thread count.
+    pub fn host_ddr5_profile_with_threads(
+        max_rows: usize,
+        num_threads: usize,
+    ) -> Result<Self, BackendError> {
         let capabilities = Self::host_ddr5_capabilities()?;
+        Self::from_capabilities(capabilities, max_rows, num_threads)
+    }
+
+    fn from_capabilities(
+        capabilities: DeviceCapabilities,
+        max_rows: usize,
+        num_threads: usize,
+    ) -> Result<Self, BackendError> {
+        let pool = RowWorkerPool::new(num_threads)
+            .map_err(|_| BackendError::HardwareUnavailable("failed to spawn CPU worker pool"))?;
+        let scratch_len = max_rows
+            .checked_mul(MAX_DECODE_COLUMNS)
+            .ok_or(BackendError::InvalidCapability("max_rows scratch overflow"))?;
         Ok(Self {
             capabilities,
-            scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_DECODE_COLUMNS)],
+            pool,
+            use_avx2: has_avx2_fma(),
+            scratch: vec![0.0_f32; scratch_len],
         })
+    }
+
+    #[must_use]
+    pub const fn num_threads(&self) -> usize {
+        self.pool.num_threads()
+    }
+
+    #[must_use]
+    pub const fn avx2_enabled(&self) -> bool {
+        self.use_avx2
     }
 }
 
@@ -72,6 +114,7 @@ impl RowSliceBackend for CpuBackend {
     }
 
     fn submit_row_slice(&mut self, job: &RowSliceJob<'_>) -> Result<Self::Pending, BackendError> {
+        job.validate()?;
         let output_len = job.output_len();
         if output_len > self.scratch.len() {
             return Err(BackendError::OutputSliceLengthMismatch {
@@ -79,7 +122,15 @@ impl RowSliceBackend for CpuBackend {
                 actual: output_len,
             });
         }
-        job.eval_reference(&mut self.scratch[..output_len])?;
+        self.pool.execute_rows(
+            job.weight_blocks,
+            job.activation_blocks,
+            job.shape.super_blocks_per_row(),
+            job.rows.len(),
+            job.columns.get(),
+            self.use_avx2,
+            &mut self.scratch[..output_len],
+        )?;
         Ok(CpuPending { output_len })
     }
 
@@ -108,12 +159,14 @@ mod tests {
     #[test]
     fn cpu_backend_matches_core_reference_across_k_columns()
     -> Result<(), Box<dyn std::error::Error>> {
-        let shape = MatrixShape::new(4, 512)?;
-        let rows = RowRange::new(0, 4, 4)?;
+        // 300 rows on 4 threads (> 64-row worker tile per thread) exercises multi-tile dispatch.
+        let rows_n = 300usize;
+        let shape = MatrixShape::new(rows_n, 512)?;
+        let rows = RowRange::new(0, rows_n, rows_n)?;
         let cols = ColumnBatch::new(3)?;
 
         let mut weights = Vec::new();
-        for r in 0..4 {
+        for r in 0..rows_n {
             for sb in 0..2 {
                 let mut qs = [0u8; 128];
                 for (i, b) in qs.iter_mut().enumerate() {
@@ -140,7 +193,7 @@ mod tests {
             }
         }
 
-        let mut backend = CpuBackend::host_ddr5_profile(16)?;
+        let mut backend = CpuBackend::host_ddr5_profile_with_threads(rows_n, 4)?;
         let job = RowSliceJob {
             shape,
             rows,
@@ -149,16 +202,16 @@ mod tests {
             activation_blocks: &acts,
         };
         let pending = backend.submit_row_slice(&job)?;
-        let mut out = vec![0.0_f32; 12];
+        let mut out = vec![0.0_f32; 3 * rows_n];
         backend.finish_row_slice(pending, &mut out)?;
 
         for col in 0..3 {
-            for row in 0..4 {
+            for row in 0..rows_n {
                 let expected = vec_dot_iq4_xs_q8_k(
                     &weights[row * 2..(row + 1) * 2],
                     &acts[col * 2..(col + 1) * 2],
                 )?;
-                assert_eq!(out[col * 4 + row].to_bits(), expected.to_bits());
+                assert_eq!(out[col * rows_n + row].to_bits(), expected.to_bits());
             }
         }
         Ok(())
