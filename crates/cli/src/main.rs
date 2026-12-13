@@ -9,11 +9,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use fwe_backend_cpu::{CpuBackend, DEFAULT_CPU_THREADS};
-use fwe_backend_cuda::CudaDeviceProfile;
+use fwe_backend_cuda::{CudaBackend, CudaDeviceProfile};
 use fwe_backend_fpga::{FpgaBackend, FpgaBoardProfile};
 use fwe_core::attention::KvPrecision;
 use fwe_core::backend::{RowSliceBackend, RowSliceJob};
 use fwe_core::config::ModelConfig;
+use fwe_core::ggml_quant::{QuantType, dot_row_k_columns};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
 use fwe_core::tensor::{
     ColumnBatch, MAX_DECODE_COLUMNS, MatrixShape, RowRange, TensorRole, WeightFormat,
@@ -57,6 +58,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "pack" => cmd_pack(&args[1..]),
         "bench-cpu" => cmd_bench_cpu(&args[1..]),
         "generate" => cmd_generate(&args[1..]),
+        "verify-cuda" => {
+            if args.len() > 1 {
+                return Err("usage: fwe verify-cuda".into());
+            }
+            cmd_verify_cuda()
+        }
         "verify-split" => {
             if args.len() > 1 {
                 return Err("usage: fwe verify-split".into());
@@ -87,7 +94,10 @@ fn print_usage() {
         "  bench-cpu [--threads N] [--k 1..8] [--iters N]  Benchmark AVX2 K-column FFN matmul"
     );
     println!(
-        "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--print-ids]"
+        "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--print-ids]"
+    );
+    println!(
+        "  verify-cuda                        Verify all 7 CUDA warp kernels against fwe-core"
     );
     println!(
         "  verify-split                       Verify bit-exact K=3 CPU+FPGA split vs CPU-only"
@@ -579,7 +589,7 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--print-ids]".into());
+        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--print-ids]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -587,6 +597,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut threads: usize = DEFAULT_CPU_THREADS;
     let mut max_seq_len: usize = 2048;
     let mut kv_precision = KvPrecision::Q8_0;
+    let mut gpu_vram_mib: u64 = 0;
     let mut print_ids = false;
 
     let mut i = 1usize;
@@ -627,6 +638,13 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
             }
+            "--gpu-vram-mib" => {
+                i += 1;
+                gpu_vram_mib = args
+                    .get(i)
+                    .ok_or("--gpu-vram-mib requires a value")?
+                    .parse()?;
+            }
             "--print-ids" => {
                 print_ids = true;
             }
@@ -642,10 +660,13 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("--max-tokens must be >= 1".into());
     }
     let prompt_text = prompt.ok_or("missing required `--prompt <text>`")?;
+    let gpu_vram_bytes = gpu_vram_mib
+        .checked_mul(1024 * 1024)
+        .ok_or("--gpu-vram-mib overflow")?;
     let t_load = Instant::now();
     let mut gguf = GgufFile::open(gguf_path)?;
     let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
-    let mut model = GgufCpuModel::from_gguf(&mut gguf, threads)?;
+    let mut model = GgufCpuModel::from_gguf(&mut gguf, threads, gpu_vram_bytes)?;
     let load_secs = t_load.elapsed().as_secs_f64();
 
     let prompt_tokens = tokenizer.encode(&prompt_text, true);
@@ -670,11 +691,12 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut runner = Qwen35Runner::new_boxed(cfg, max_seq_len, kv_precision)?;
 
     eprintln!(
-        "Loaded {:.2} GiB weights in {:.2}s (threads={}, avx2={}, kv={:?}, prompt_tokens={})",
+        "Loaded {:.2} GiB weights in {:.2}s (threads={}, avx2={}, gpu_vram={:.1} MiB, kv={:?}, prompt_tokens={})",
         model.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
         load_secs,
         model.num_threads(),
         model.avx2_enabled(),
+        model.cuda_vram_allocated_bytes() as f64 / (1024.0 * 1024.0),
         kv_precision,
         prompt_tokens.len()
     );
@@ -778,6 +800,135 @@ fn flush_utf8_stream<W: Write>(pending: &mut Vec<u8>, out: &mut W, finish: bool)
     if wrote {
         out.flush()?;
     }
+    Ok(())
+}
+
+fn cmd_verify_cuda() -> Result<(), Box<dyn std::error::Error>> {
+    // Non-multiple-of-4 `out_dim` exercises the `row >= out_dim` warp exit path alongside full tiles.
+    let in_dim = 512usize;
+    let out_dim = 127usize;
+    let mut gpu = CudaBackend::initialize_with_limits(0, 4 * 1024 * 1024, in_dim, out_dim)?;
+    let (free_b, total_b) = gpu.vram_mem_info()?;
+    println!(
+        "CUDA device: {} | VRAM: {:.1} MiB free / {:.1} MiB total",
+        gpu.profile().capabilities().name(),
+        free_b as f64 / (1024.0 * 1024.0),
+        total_b as f64 / (1024.0 * 1024.0),
+    );
+
+    let qtypes = [
+        QuantType::F32,
+        QuantType::Q8_0,
+        QuantType::Iq4Nl,
+        QuantType::Iq4Xs,
+        QuantType::Q4K,
+        QuantType::Q5K,
+        QuantType::Q6K,
+    ];
+    let mut acts = vec![0.0_f32; MAX_DECODE_COLUMNS * in_dim];
+    for c in 0..MAX_DECODE_COLUMNS {
+        for i in 0..in_dim {
+            acts[c * in_dim + i] = (((i + c * 29) as f32) * 0.037).sin() * 0.5;
+        }
+    }
+
+    for qtype in qtypes {
+        let row_bytes = qtype.row_bytes(in_dim)?;
+        let mut raw = vec![0u8; out_dim * row_bytes];
+        for r in 0..out_dim {
+            let row = &mut raw[r * row_bytes..(r + 1) * row_bytes];
+            for (idx, b) in row.iter_mut().enumerate() {
+                *b = ((r * 19 + idx * 37 + 7) & 0xff) as u8;
+            }
+            // Cycle positive, negative, and smallest subnormal f16 scales across rows.
+            let scale_f16: u16 = match r % 3 {
+                0 => 0x2c00, // +0.0625
+                1 => 0xac00, // -0.0625
+                _ => 0x0001, // +2^-24 subnormal
+            };
+            match qtype {
+                QuantType::F32 => {
+                    for (i, chunk) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        *chunk = ((((r + i) as f32) * 0.05).cos() * 0.25).to_le_bytes();
+                    }
+                }
+                QuantType::Q8_0 | QuantType::Iq4Nl => {
+                    for blk in row.chunks_exact_mut(qtype.block_bytes()) {
+                        blk[0..2].copy_from_slice(&scale_f16.to_le_bytes());
+                    }
+                }
+                QuantType::Iq4Xs => {
+                    for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                        sb[0..2].copy_from_slice(&scale_f16.to_le_bytes());
+                    }
+                }
+                QuantType::Q4K | QuantType::Q5K => {
+                    for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                        sb[0..2].copy_from_slice(&scale_f16.to_le_bytes());
+                        sb[2..4].copy_from_slice(&0x2800u16.to_le_bytes());
+                    }
+                }
+                QuantType::Q6K => {
+                    for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                        sb[208..210].copy_from_slice(&scale_f16.to_le_bytes());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let handle = gpu.upload_matrix(qtype, &raw, in_dim, out_dim)?;
+        for k in [1usize, 3usize, MAX_DECODE_COLUMNS] {
+            let cols = ColumnBatch::new(k)?;
+            let mut gpu_out = vec![0.0_f32; k * out_dim];
+            gpu.execute_matrix_k_columns(handle, cols, &acts[..k * in_dim], &mut gpu_out)?;
+
+            let mut max_abs_err = 0.0_f32;
+            let mut max_norm_err = 0.0_f32;
+            let mut ref_cols = [0.0_f32; MAX_DECODE_COLUMNS];
+            let mut row_dense = vec![0.0_f32; in_dim];
+            for r in 0..out_dim {
+                let row_slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+                fwe_core::ggml_quant::dequantize_row(qtype, row_slice, &mut row_dense)?;
+                dot_row_k_columns(
+                    qtype,
+                    row_slice,
+                    in_dim,
+                    k,
+                    &acts[..k * in_dim],
+                    &mut ref_cols,
+                )?;
+                for c in 0..k {
+                    let l1: f32 = row_dense
+                        .iter()
+                        .zip(&acts[c * in_dim..(c + 1) * in_dim])
+                        .map(|(&w, &a)| (w * a).abs())
+                        .sum();
+                    let err = (gpu_out[c * out_dim + r] - ref_cols[c]).abs();
+                    let norm_err = err / l1.max(1.0);
+                    if err > max_abs_err {
+                        max_abs_err = err;
+                    }
+                    if norm_err > max_norm_err {
+                        max_norm_err = norm_err;
+                    }
+                }
+            }
+            if max_norm_err > 1e-5 {
+                return Err(format!(
+                    "CUDA {qtype:?} K={k} max_l1_norm_err={max_norm_err:.3e} (abs={max_abs_err:.3e}) exceeded 1e-5"
+                )
+                .into());
+            }
+            println!(
+                "  {qtype:?} K={k}: PASS (max_l1_err={max_norm_err:.3e}, max_abs_err={max_abs_err:.3e})"
+            );
+        }
+    }
+    println!(
+        "All 7 CUDA warp-parallel kernels verified (VRAM used: {:.2} MiB).",
+        gpu.vram_allocated_bytes() as f64 / (1024.0 * 1024.0)
+    );
     Ok(())
 }
 

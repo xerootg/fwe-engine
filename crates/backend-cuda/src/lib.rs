@@ -1,11 +1,57 @@
-//! Rust-first CUDA driver facade and device capability descriptors.
+//! Rust-first CUDA driver facade, RAII VRAM arenas, and warp-parallel K-column kernels.
 //!
-//! All device initialization, RAII memory arenas, pinned PCIe staging rings, streams,
-//! events, and PTX module loading live in Rust. Device-side `.cu` files under `kernels/`
-//! remain strictly minimal `extern "C"` `__global__` compute loops with zero C++ host glue.
+//! All device initialization, RAII memory arenas, page-locked PCIe staging buffers, streams,
+//! and NVRTC PTX module loading live in safe Rust. Device-side CUDA C under `kernels/`
+//! contains strictly minimal `extern "C" __global__` compute loops with zero C++ host glue.
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+mod raii;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+mod sys;
 
 use fwe_core::backend::{BackendError, DeviceCapabilities};
-use fwe_core::tensor::{DeviceKind, WeightFormat};
+use fwe_core::ggml_quant::QuantType;
+use fwe_core::tensor::{ColumnBatch, DeviceKind, WeightFormat};
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use core::ffi::c_void;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use fwe_core::tensor::MAX_DECODE_COLUMNS;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use std::sync::Arc;
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use crate::raii::{CudaBuffer, CudaContext, CudaModule, CudaPinnedBuffer, CudaStream};
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use crate::sys::CuFunction;
+
+/// Embedded minimal `.cu` compute loops compiled at runtime via NVRTC for the host GPU arch.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+const GEMV_KERNEL_SOURCE: &str = include_str!("../kernels/qwen35_gemv.cu");
+
+/// Compile-time guard coupling `fwe_core::tensor::MAX_DECODE_COLUMNS` to `float acc[8]` in `.cu`.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+const _: () = assert!(MAX_DECODE_COLUMNS == 8);
+
+/// Canonical Qwen3.8-27B staging dimensions used by `CudaBackend::initialize`.
+const DEFAULT_MAX_IN_DIM: usize = 17_408;
+const DEFAULT_MAX_OUT_DIM: usize = 248_320;
+/// Nominal GDDR6 bandwidth and L2 cache defaults when querying a live device without NVML.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+const DEFAULT_DEVICE_BANDWIDTH_GBPS: f64 = 168.0;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+const DEFAULT_DEVICE_L2_BYTES: usize = 2 * 1024 * 1024;
+
+/// Opaque handle to a quantized weight matrix resident in CUDA device VRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CudaMatrixHandle(usize);
+
+impl CudaMatrixHandle {
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
 
 /// Hardware descriptor for a discrete CUDA device participating in role-split execution.
 #[derive(Debug, Clone)]
@@ -49,32 +95,190 @@ impl CudaDeviceProfile {
     }
 }
 
-/// Safe handle for an initialized CUDA device context.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[derive(Debug)]
+struct UploadedMatrix {
+    qtype: QuantType,
+    in_dim: usize,
+    out_dim: usize,
+    buffer: CudaBuffer,
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+struct GemvKernels {
+    f32_fn: CuFunction,
+    q8_0_fn: CuFunction,
+    iq4_nl_fn: CuFunction,
+    iq4_xs_fn: CuFunction,
+    q4_k_fn: CuFunction,
+    q5_k_fn: CuFunction,
+    q6_k_fn: CuFunction,
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+impl std::fmt::Debug for GemvKernels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GemvKernels").finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[derive(Debug)]
+struct LiveCudaState {
+    // Declared before buffers/modules so `CudaStream::drop` drains all in-flight DMA/kernels first.
+    stream: CudaStream,
+    ctx: Arc<CudaContext>,
+    module: CudaModule,
+    kernels: GemvKernels,
+    max_in_dim: usize,
+    max_out_dim: usize,
+    vram_budget_bytes: u64,
+    vram_allocated_bytes: u64,
+    pinned_in: CudaPinnedBuffer,
+    pinned_out: CudaPinnedBuffer,
+    dev_in: CudaBuffer,
+    dev_out: CudaBuffer,
+    matrices: Vec<UploadedMatrix>,
+}
+
+/// Safe handle for an initialized CUDA device context and RAII VRAM weight arena.
 ///
-/// Compiled cleanly without the CUDA toolkit when the `cuda` feature is disabled;
-/// with `--features cuda`, owns `CUcontext`, streams, pinned staging rings, and loaded
-/// PTX modules via `Drop`.
+/// Compiles cleanly without the CUDA toolkit when the `cuda` feature is disabled;
+/// with `--features cuda` on Linux, dynamically loads `libcuda.so.1` and `libnvrtc.so`,
+/// compiles embedded `.cu` kernels for the host GPU's compute capability, and manages
+/// all VRAM and pinned staging allocations via `Drop`.
 #[derive(Debug)]
 pub struct CudaBackend {
     profile: CudaDeviceProfile,
-    driver_ready: bool,
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    live: LiveCudaState,
 }
 
 impl CudaBackend {
-    /// Probes or binds a CUDA device from a validated profile.
+    /// Returns whether `qtype` has a compiled warp-parallel CUDA K-column kernel.
+    #[must_use]
+    pub const fn supports_quant(qtype: QuantType) -> bool {
+        matches!(
+            qtype,
+            QuantType::F32
+                | QuantType::Q8_0
+                | QuantType::Q4K
+                | QuantType::Q5K
+                | QuantType::Q6K
+                | QuantType::Iq4Nl
+                | QuantType::Iq4Xs
+        )
+    }
+
+    /// Binds CUDA device 0 using the VRAM budget from `profile` and canonical Qwen3.8 staging dims.
     pub fn initialize(profile: CudaDeviceProfile) -> Result<Self, BackendError> {
-        #[cfg(feature = "cuda")]
+        let budget = profile.capabilities().memory_bytes();
+        Self::initialize_with_limits(0, budget, DEFAULT_MAX_IN_DIM, DEFAULT_MAX_OUT_DIM)
+    }
+
+    /// Initializes CUDA device `device_ordinal` with an explicit VRAM budget and staging limits.
+    pub fn initialize_with_limits(
+        device_ordinal: usize,
+        vram_budget_bytes: u64,
+        max_in_dim: usize,
+        max_out_dim: usize,
+    ) -> Result<Self, BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
+            if max_in_dim == 0 || max_out_dim == 0 {
+                return Err(BackendError::InvalidCapability(
+                    "CUDA staging dimensions must be > 0",
+                ));
+            }
+            let ctx = CudaContext::retain(device_ordinal)?;
+            let (free_bytes, total_bytes) = ctx.mem_info()?;
+            if vram_budget_bytes > free_bytes {
+                return Err(BackendError::HardwareUnavailable(
+                    "requested CUDA VRAM budget exceeds currently free VRAM",
+                ));
+            }
+            let cc = ctx.compute_capability();
+            let stream = CudaStream::new(Arc::clone(&ctx))?;
+            let module = CudaModule::compile_and_load(
+                Arc::clone(&ctx),
+                GEMV_KERNEL_SOURCE,
+                "qwen35_gemv.cu",
+            )?;
+            let kernels = GemvKernels {
+                f32_fn: module.get_function(c"fwe_gemv_f32_k_col")?,
+                q8_0_fn: module.get_function(c"fwe_gemv_q8_0_k_col")?,
+                iq4_nl_fn: module.get_function(c"fwe_gemv_iq4_nl_k_col")?,
+                iq4_xs_fn: module.get_function(c"fwe_gemv_iq4_xs_k_col")?,
+                q4_k_fn: module.get_function(c"fwe_gemv_q4_k_k_col")?,
+                q5_k_fn: module.get_function(c"fwe_gemv_q5_k_k_col")?,
+                q6_k_fn: module.get_function(c"fwe_gemv_q6_k_k_col")?,
+            };
+
+            let in_elems = max_in_dim
+                .checked_mul(MAX_DECODE_COLUMNS)
+                .ok_or(BackendError::InvalidCapability("CUDA max_in_dim overflow"))?;
+            let out_elems = max_out_dim
+                .checked_mul(MAX_DECODE_COLUMNS)
+                .ok_or(BackendError::InvalidCapability("CUDA max_out_dim overflow"))?;
+            let in_bytes = in_elems
+                .checked_mul(4)
+                .ok_or(BackendError::InvalidCapability("CUDA dev_in byte overflow"))?;
+            let out_bytes = out_elems
+                .checked_mul(4)
+                .ok_or(BackendError::InvalidCapability(
+                    "CUDA dev_out byte overflow",
+                ))?;
+            let staging_vram = (in_bytes as u64).checked_add(out_bytes as u64).ok_or(
+                BackendError::InvalidCapability("CUDA staging VRAM overflow"),
+            )?;
+            if staging_vram > vram_budget_bytes {
+                return Err(BackendError::InvalidCapability(
+                    "CUDA staging buffers exceed configured VRAM budget",
+                ));
+            }
+
+            let pinned_in = CudaPinnedBuffer::alloc_f32(Arc::clone(&ctx), in_elems)?;
+            let pinned_out = CudaPinnedBuffer::alloc_f32(Arc::clone(&ctx), out_elems)?;
+            let dev_in = CudaBuffer::alloc(Arc::clone(&ctx), in_bytes)?;
+            let dev_out = CudaBuffer::alloc(Arc::clone(&ctx), out_bytes)?;
+
+            let capabilities = DeviceCapabilities::new(
+                DeviceKind::Cuda,
+                format!("{} (sm_{}{})", ctx.device_name(), cc.0, cc.1),
+                total_bytes,
+                DEFAULT_DEVICE_BANDWIDTH_GBPS,
+                DEFAULT_DEVICE_L2_BYTES,
+                vec![WeightFormat::GpuWarpIq4Xs],
+            )?;
+            let profile = CudaDeviceProfile {
+                capabilities,
+                compute_capability: cc,
+                pinned_staging_bytes: in_bytes.saturating_add(out_bytes),
+            };
             Ok(Self {
                 profile,
-                driver_ready: true,
+                live: LiveCudaState {
+                    stream,
+                    ctx,
+                    module,
+                    kernels,
+                    max_in_dim,
+                    max_out_dim,
+                    vram_budget_bytes,
+                    vram_allocated_bytes: staging_vram,
+                    pinned_in,
+                    pinned_out,
+                    dev_in,
+                    dev_out,
+                    matrices: Vec::new(),
+                },
             })
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
-            let _ = profile;
+            let _ = (device_ordinal, vram_budget_bytes, max_in_dim, max_out_dim);
             Err(BackendError::HardwareUnavailable(
-                "compiled without `cuda` feature",
+                "compiled without `cuda` feature (or non-Linux target)",
             ))
         }
     }
@@ -86,7 +290,264 @@ impl CudaBackend {
 
     #[must_use]
     pub const fn is_driver_ready(&self) -> bool {
-        self.driver_ready
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            true
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    /// Bytes currently allocated by this backend in CUDA device VRAM (staging + uploaded weights).
+    #[must_use]
+    pub const fn vram_allocated_bytes(&self) -> u64 {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live.vram_allocated_bytes
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            0
+        }
+    }
+
+    /// Remaining VRAM budget available for uploading additional weight matrices.
+    #[must_use]
+    pub const fn vram_budget_remaining(&self) -> u64 {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live
+                .vram_budget_bytes
+                .saturating_sub(self.live.vram_allocated_bytes)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            0
+        }
+    }
+
+    /// Queries live `(free_bytes, total_bytes)` from the CUDA driver.
+    pub fn vram_mem_info(&self) -> Result<(u64, u64), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live.ctx.mem_info()
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Uploads a raw GGML-encoded matrix into VRAM under the backend's VRAM budget.
+    pub fn upload_matrix(
+        &mut self,
+        qtype: QuantType,
+        raw_bytes: &[u8],
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Result<CudaMatrixHandle, BackendError> {
+        if !Self::supports_quant(qtype) {
+            return Err(BackendError::InvalidCapability(
+                "GGML quantization format has no CUDA kernel",
+            ));
+        }
+        if out_dim == 0 {
+            return Err(BackendError::InvalidCapability(
+                "matrix out_dim must be > 0",
+            ));
+        }
+        if u32::try_from(in_dim).is_err() || u32::try_from(out_dim).is_err() {
+            return Err(BackendError::InvalidCapability(
+                "matrix dimensions exceed CUDA u32 kernel limit",
+            ));
+        }
+        let row_bytes = qtype.row_bytes(in_dim).map_err(|_| {
+            BackendError::InvalidCapability("matrix in_dim not aligned to GGML quant block")
+        })?;
+        let expected_bytes =
+            row_bytes
+                .checked_mul(out_dim)
+                .ok_or(BackendError::InvalidCapability(
+                    "matrix byte length overflow",
+                ))?;
+        if raw_bytes.len() != expected_bytes {
+            return Err(BackendError::WeightSliceLengthMismatch {
+                expected: expected_bytes,
+                actual: raw_bytes.len(),
+            });
+        }
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            if in_dim > self.live.max_in_dim || out_dim > self.live.max_out_dim {
+                return Err(BackendError::InvalidCapability(
+                    "matrix exceeds CUDA backend staging dimensions",
+                ));
+            }
+            let bytes_u64 = raw_bytes.len() as u64;
+            if bytes_u64 > self.vram_budget_remaining() {
+                return Err(BackendError::HardwareUnavailable(
+                    "matrix exceeds remaining CUDA VRAM budget",
+                ));
+            }
+            let mut buffer = CudaBuffer::alloc(Arc::clone(&self.live.ctx), raw_bytes.len())?;
+            // SAFETY: `raw_bytes` stays alive and unmodified until `self.live.stream.synchronize()`
+            // completes immediately below before returning.
+            let copy_res = unsafe { buffer.copy_from_host_async(raw_bytes, &self.live.stream) };
+            let sync_res = self.live.stream.synchronize();
+            copy_res?;
+            sync_res?;
+            let handle = CudaMatrixHandle(self.live.matrices.len());
+            self.live.vram_allocated_bytes =
+                self.live.vram_allocated_bytes.saturating_add(bytes_u64);
+            self.live.matrices.push(UploadedMatrix {
+                qtype,
+                in_dim,
+                out_dim,
+                buffer,
+            });
+            Ok(handle)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (raw_bytes, in_dim, out_dim);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Executes a K-column (`1..=8`) quantized matrix-vector projection on the GPU with zero
+    /// hot-path allocations.
+    pub fn execute_matrix_k_columns(
+        &mut self,
+        handle: CudaMatrixHandle,
+        columns: ColumnBatch,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let Some(mat) = self.live.matrices.get(handle.0) else {
+                return Err(BackendError::InvalidCapability("invalid CudaMatrixHandle"));
+            };
+            let k = columns.get();
+            let in_elems = k
+                .checked_mul(mat.in_dim)
+                .ok_or(BackendError::InvalidCapability("CUDA input size overflow"))?;
+            let out_elems = k
+                .checked_mul(mat.out_dim)
+                .ok_or(BackendError::InvalidCapability("CUDA output size overflow"))?;
+            if input.len() != in_elems {
+                return Err(BackendError::ActivationSliceLengthMismatch {
+                    expected: in_elems,
+                    actual: input.len(),
+                });
+            }
+            if output.len() != out_elems {
+                return Err(BackendError::OutputSliceLengthMismatch {
+                    expected: out_elems,
+                    actual: output.len(),
+                });
+            }
+            if !input.iter().all(|v| v.is_finite()) {
+                return Err(BackendError::InvalidCapability(
+                    "non-finite activation passed to CUDA kernel",
+                ));
+            }
+
+            let func = match mat.qtype {
+                QuantType::F32 => self.live.kernels.f32_fn,
+                QuantType::Q8_0 => self.live.kernels.q8_0_fn,
+                QuantType::Iq4Nl => self.live.kernels.iq4_nl_fn,
+                QuantType::Iq4Xs => self.live.kernels.iq4_xs_fn,
+                QuantType::Q4K => self.live.kernels.q4_k_fn,
+                QuantType::Q5K => self.live.kernels.q5_k_fn,
+                QuantType::Q6K => self.live.kernels.q6_k_fn,
+                _ => {
+                    return Err(BackendError::InvalidCapability(
+                        "GGML quantization format has no CUDA kernel",
+                    ));
+                }
+            };
+
+            let mut w_ptr = mat.buffer.device_ptr();
+            let mut in_ptr = self.live.dev_in.device_ptr();
+            let mut out_ptr = self.live.dev_out.device_ptr();
+            let mut in_dim_u32 = u32::try_from(mat.in_dim)
+                .map_err(|_| BackendError::InvalidCapability("CUDA in_dim exceeds u32"))?;
+            let mut out_dim_u32 = u32::try_from(mat.out_dim)
+                .map_err(|_| BackendError::InvalidCapability("CUDA out_dim exceeds u32"))?;
+            let mut k_u32 = k as u32;
+
+            self.live.pinned_in.as_mut_slice()[..in_elems].copy_from_slice(input);
+            let in_bytes = self.live.pinned_in.as_bytes(in_elems)?;
+
+            // Ensure `self.live.stream` always drains before returning, even on mid-flight error,
+            // so `pinned_in` and `pinned_out` are never mutated or freed while DMA is active.
+            let run_result = (|| -> Result<(), BackendError> {
+                // SAFETY: `pinned_in` stays alive and unmodified until `stream.synchronize()` below.
+                unsafe {
+                    self.live
+                        .dev_in
+                        .copy_from_host_async(in_bytes, &self.live.stream)?;
+                }
+
+                const WARPS_PER_BLOCK: u32 = 4;
+                let grid_x = out_dim_u32.div_ceil(WARPS_PER_BLOCK);
+                let mut params: [*mut c_void; 6] = [
+                    core::ptr::from_mut(&mut w_ptr).cast::<c_void>(),
+                    core::ptr::from_mut(&mut in_ptr).cast::<c_void>(),
+                    core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
+                    core::ptr::from_mut(&mut in_dim_u32).cast::<c_void>(),
+                    core::ptr::from_mut(&mut out_dim_u32).cast::<c_void>(),
+                    core::ptr::from_mut(&mut k_u32).cast::<c_void>(),
+                ];
+                // SAFETY: `params` matches `(const u8*, const float*, float*, u32, u32, u32)` on all
+                // `fwe_gemv_*_k_col` kernels and stays alive through `cuLaunchKernel`.
+                unsafe {
+                    self.live.module.launch_2d(
+                        func,
+                        grid_x,
+                        32,
+                        WARPS_PER_BLOCK,
+                        &self.live.stream,
+                        &mut params,
+                    )?;
+                }
+
+                let out_bytes = self.live.pinned_out.as_mut_bytes(out_elems)?;
+                // SAFETY: `pinned_out` stays alive and unread by CPU until `stream.synchronize()` below.
+                unsafe {
+                    self.live
+                        .dev_out
+                        .copy_to_host_async(out_bytes, &self.live.stream)?;
+                }
+                Ok(())
+            })();
+            let sync_result = self.live.stream.synchronize();
+            run_result?;
+            sync_result?;
+
+            let host_out = &self.live.pinned_out.as_slice()[..out_elems];
+            if !host_out.iter().all(|v| v.is_finite()) {
+                return Err(BackendError::InvalidCapability(
+                    "CUDA kernel produced non-finite output",
+                ));
+            }
+            output.copy_from_slice(host_out);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (handle, columns, input, output);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
     }
 }
 
@@ -103,6 +564,9 @@ mod tests {
             profile.capabilities().supported_formats(),
             &[WeightFormat::GpuWarpIq4Xs]
         );
+        assert!(CudaBackend::supports_quant(QuantType::Q5K));
+        assert!(CudaBackend::supports_quant(QuantType::Iq4Xs));
+        assert!(!CudaBackend::supports_quant(QuantType::Iq3S));
         Ok(())
     }
 
