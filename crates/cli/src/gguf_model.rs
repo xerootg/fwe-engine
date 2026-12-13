@@ -671,6 +671,12 @@ impl GgufCpuModel {
         self.backend.avx2_enabled()
     }
 
+    /// Returns `true` if this GGUF loaded a Multi-Token Prediction (MTP) draft layer.
+    #[must_use]
+    pub const fn has_mtp(&self) -> bool {
+        self.weights.mtp.is_some()
+    }
+
     /// Total weight bytes resident across host RAM and CUDA VRAM.
     #[must_use]
     pub fn resident_weight_bytes(&self) -> u64 {

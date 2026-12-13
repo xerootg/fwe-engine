@@ -6,7 +6,9 @@
 
 use core::fmt;
 
-use fwe_core::attention::{AttentionError, KvPrecision, gqa_decode_step, prepare_qkv_step};
+use fwe_core::attention::{
+    AttentionError, KvPrecision, gqa_decode_step, prepare_k_step, prepare_qkv_step,
+};
 use fwe_core::config::{LayerIndex, LayerKind, ModelConfig};
 use fwe_core::gdn::{GdnDecayConvention, GdnError, GdnHeadMapping};
 use fwe_core::ops::{
@@ -15,7 +17,7 @@ use fwe_core::ops::{
 use fwe_core::rope::{MropePosition, RopeTable};
 use fwe_core::tensor::{ColumnBatch, MAX_DECODE_COLUMNS};
 
-use crate::cache::{CacheError, HybridLayerCache, LayerStateSlot};
+use crate::cache::{CacheError, HybridLayerCache, LayerStateSlot, TrunkSnapshot};
 
 /// Exhaustive linear projection operation identifier for Qwen3.8 trunk and MTP layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -272,6 +274,22 @@ impl Qwen35Runner {
         Ok(())
     }
 
+    /// Pre-allocates a reusable heap-boxed trunk snapshot for lossless MTP speculative rollback.
+    #[must_use]
+    pub fn allocate_trunk_snapshot(&self) -> Box<TrunkSnapshot> {
+        self.cache.allocate_trunk_snapshot()
+    }
+
+    /// Atomically restores trunk KV cursors, GDN recurrent/conv states, and position from `snap`.
+    ///
+    /// Preserves `last_normed_hidden(col)` for columns `0..snap.preserved_columns()` so the
+    /// caller can immediately draft from the verified trunk hidden state without recomputation.
+    pub fn restore_trunk_snapshot(&mut self, snap: &TrunkSnapshot) -> Result<(), ModelError> {
+        self.cache.restore_trunk_snapshot(snap)?;
+        self.last_trunk_columns = self.last_trunk_columns.min(snap.preserved_columns());
+        Ok(())
+    }
+
     /// Resets KV and GDN state (including any poisoned status) for a fresh sequence.
     pub fn reset(&mut self) {
         self.cache.reset();
@@ -301,12 +319,38 @@ impl Qwen35Runner {
         weights: &mut W,
         tokens: &[u32],
     ) -> Result<&[f32], ModelError> {
+        self.forward_columns_with_snapshot(weights, tokens, None)
+    }
+
+    /// Executes one K-column trunk pass while optionally capturing a rollback `TrunkSnapshot`
+    /// immediately after column `snap_col` (`snap_col < tokens.len()`) in every GDN layer.
+    ///
+    /// Used by MTP speculative verification (`tokens = [t0, d1]`, `snap_col = 0`): if `d1` is
+    /// rejected, `restore_trunk_snapshot(snap)` restores exact post-`t0` KV + GDN state in-place.
+    pub fn forward_columns_with_snapshot<W: Qwen35Weights>(
+        &mut self,
+        weights: &mut W,
+        tokens: &[u32],
+        mut snapshot: Option<(&mut TrunkSnapshot, usize)>,
+    ) -> Result<&[f32], ModelError> {
         self.cache.check_healthy()?;
         let cols = ColumnBatch::new(tokens.len()).map_err(|_| ModelError::InvalidColumnCount {
             actual: tokens.len(),
             max: MAX_DECODE_COLUMNS,
         })?;
         let k = cols.get();
+        if let Some((snap, snap_col)) = snapshot.as_mut() {
+            if *snap_col >= k {
+                return Err(ModelError::InvalidTrunkColumn {
+                    col: *snap_col,
+                    available: k,
+                });
+            }
+            if !self.cache.snapshot_matches_geometry(snap) {
+                return Err(ModelError::Cache(CacheError::InvalidSnapshot));
+            }
+            snap.invalidate();
+        }
         let start_pos = self.cache.trunk_position();
         let end_pos = start_pos
             .checked_add(k)
@@ -338,13 +382,17 @@ impl Qwen35Runner {
         }
 
         // 2. Execute trunk layers; any error during/after state mutation poisons the cache.
-        if let Err(err) = self.run_trunk_layers_and_head(weights, cols, start_pos) {
+        let snap_ref = snapshot.as_mut().map(|(s, col)| (&mut **s, *col));
+        if let Err(err) = self.run_trunk_layers_and_head(weights, cols, start_pos, snap_ref) {
             self.cache.mark_poisoned();
             return Err(err);
         }
 
         self.cache.advance_trunk_position(k)?;
         self.last_trunk_columns = k;
+        if let Some((snap, snap_col)) = snapshot {
+            snap.finalize(start_pos + snap_col + 1, snap_col + 1);
+        }
         Ok(&self.scratch.logits[..k * d.vocab])
     }
 
@@ -353,6 +401,7 @@ impl Qwen35Runner {
         weights: &mut W,
         cols: ColumnBatch,
         start_pos: usize,
+        mut snapshot: Option<(&mut TrunkSnapshot, usize)>,
     ) -> Result<(), ModelError> {
         let k = cols.get();
         let d = self.scratch.dims;
@@ -361,6 +410,7 @@ impl Qwen35Runner {
         let gdn_conv = weights.gdn_decay_convention();
         let gdn_heads = weights.gdn_head_mapping();
         let attn_spec = self.config.attention();
+        let mut gdn_layer_idx = 0usize;
 
         for raw_layer in 0..self.config.num_layers() {
             let layer_idx = self
@@ -440,7 +490,13 @@ impl Qwen35Runner {
                             eps,
                             &mut self.scratch.gdn_out[c * d.value_dim..(c + 1) * d.value_dim],
                         )?;
+                        if let Some((snap, snap_col)) = snapshot.as_mut()
+                            && c == *snap_col
+                        {
+                            snap.write_gdn_layer(gdn_layer_idx, gdn_state)?;
+                        }
                     }
+                    gdn_layer_idx += 1;
 
                     weights.project_linear(
                         ProjectionOp::LinearAttnOut(layer_idx),
@@ -607,6 +663,81 @@ impl Qwen35Runner {
         self.prepare_mtp_fused_from_trunk_slice(weights, draft_token, start, end)?;
         self.run_mtp_body_atomic(weights, pos)?;
         Ok(&self.scratch.logits[..d.vocab])
+    }
+
+    /// Updates only the MTP layer's KV cache for `(next_token, trunk_col)` at position `pos`,
+    /// skipping Q/attention/FFN/output-head projections when draft logits are not needed.
+    ///
+    /// Writes the exact same K and V entries into `mtp_kv` as `forward_mtp_draft_from_trunk_col`
+    /// while avoiding the vocabulary projection on prompt-prefill and accepted-token sync steps.
+    pub fn sync_mtp_kv_from_trunk_col<W: Qwen35Weights>(
+        &mut self,
+        weights: &mut W,
+        next_token: u32,
+        trunk_col: usize,
+        pos: u32,
+    ) -> Result<(), ModelError> {
+        if trunk_col >= self.last_trunk_columns {
+            return Err(ModelError::InvalidTrunkColumn {
+                col: trunk_col,
+                available: self.last_trunk_columns,
+            });
+        }
+        let d = self.scratch.dims;
+        let start = trunk_col * d.hidden;
+        let end = start + d.hidden;
+
+        self.prepare_mtp_fused_from_trunk_slice(weights, next_token, start, end)?;
+
+        let one_col = ColumnBatch::new(1).map_err(|_| ModelError::InternalInvariant)?;
+        let eps = self.config.rms_norm_eps();
+        let norm_conv = weights.norm_convention();
+        let attn_spec = self.config.attention();
+
+        weights.project_linear(
+            ProjectionOp::MtpEhProj,
+            one_col,
+            &self.scratch.mtp_fused,
+            &mut self.scratch.hidden[..d.hidden],
+        )?;
+        let mtp_attn_norm_w = weights.mtp_attn_norm_weight()?;
+        rms_norm_with_convention(
+            &self.scratch.hidden[..d.hidden],
+            mtp_attn_norm_w,
+            norm_conv,
+            eps,
+            &mut self.scratch.normed[..d.hidden],
+        )?;
+        let normed_in = &self.scratch.normed[..d.hidden];
+        weights.project_linear(
+            ProjectionOp::MtpAttnK,
+            one_col,
+            normed_in,
+            &mut self.scratch.k_proj[..d.kv_dim],
+        )?;
+        weights.project_linear(
+            ProjectionOp::MtpAttnV,
+            one_col,
+            normed_in,
+            &mut self.scratch.v_proj[..d.kv_dim],
+        )?;
+        let k_norm_w = weights.mtp_k_norm_weight()?;
+        prepare_k_step(
+            attn_spec,
+            &self.rope,
+            MropePosition::text(pos),
+            &self.scratch.k_proj[..d.kv_dim],
+            k_norm_w,
+            norm_conv,
+            eps,
+            &mut self.scratch.k_normed,
+        )?;
+        let mtp_kv = self
+            .cache
+            .mtp_kv_mut()
+            .ok_or(ModelError::MtpNotConfigured)?;
+        mtp_kv.append_token(&self.scratch.k_normed, &self.scratch.v_proj[..d.kv_dim])?;
+        Ok(())
     }
 
     /// Runs the single-layer Qwen3.8 MTP draft head for `draft_token` fused with caller-supplied
@@ -1280,6 +1411,80 @@ mod tests {
         let cfg = ModelConfig::qwen3_8_27b()?;
         let runner = Qwen35Runner::new_boxed(cfg, 64, KvPrecision::Q8_0)?;
         assert_eq!(runner.trunk_position(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn trunk_snapshot_rollback_and_mtp_kv_sync_are_bit_exact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_hybrid_config()?;
+        let mut weights = SyntheticWeights::new(&cfg);
+        let vocab = cfg.vocab_size();
+
+        // Reference sequential K=1 path: [5, 11, 23].
+        let mut ref_runner = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let _ = ref_runner.forward_columns(&mut weights, &[5])?;
+        let _ = ref_runner.forward_columns(&mut weights, &[11])?;
+        let ref_after_rollback = ref_runner.forward_columns(&mut weights, &[23])?.to_vec();
+
+        // Speculative path: [5], then K=2 [11, 17 (wrong draft)] with snapshot after col 0,
+        // rollback to post-11 state, then verify [23] matches K=1 bit-for-bit!
+        let mut spec_runner = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let mut snap = spec_runner.allocate_trunk_snapshot();
+        assert!(!snap.is_valid());
+        let _ = spec_runner.forward_columns(&mut weights, &[5])?;
+        let _ = spec_runner.forward_columns_with_snapshot(
+            &mut weights,
+            &[11, 17],
+            Some((&mut snap, 0)),
+        )?;
+        assert!(snap.is_valid());
+        assert_eq!(spec_runner.trunk_position(), 3);
+        assert_eq!(snap.trunk_position(), 2);
+
+        spec_runner.restore_trunk_snapshot(&snap)?;
+        assert_eq!(spec_runner.trunk_position(), 2);
+        assert!(spec_runner.last_normed_hidden(0).is_some());
+        assert!(spec_runner.last_normed_hidden(1).is_none());
+
+        let spec_after_rollback = spec_runner.forward_columns(&mut weights, &[23])?.to_vec();
+        assert_eq!(spec_runner.trunk_position(), 3);
+        for (idx, (&a, &b)) in ref_after_rollback
+            .iter()
+            .zip(spec_after_rollback.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "rollback mismatch at logit {idx}: ref={a} vs spec={b}"
+            );
+        }
+
+        // Verify sync_mtp_kv_from_trunk_col matches full forward_mtp_draft_from_trunk_col bit-for-bit.
+        let mut mtp_full = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let mut mtp_fast = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        let _ = mtp_full.forward_columns(&mut weights, &[5, 11])?;
+        let _ = mtp_fast.forward_columns(&mut weights, &[5, 11])?;
+
+        let _ = mtp_full.forward_mtp_draft_from_trunk_col(&mut weights, 11, 0, 0)?;
+        let full_logits = mtp_full
+            .forward_mtp_draft_from_trunk_col(&mut weights, 23, 1, 1)?
+            .to_vec();
+
+        mtp_fast.sync_mtp_kv_from_trunk_col(&mut weights, 11, 0, 0)?;
+        let fast_logits = mtp_fast
+            .forward_mtp_draft_from_trunk_col(&mut weights, 23, 1, 1)?
+            .to_vec();
+
+        assert_eq!(full_logits.len(), vocab);
+        for (idx, (&a, &b)) in full_logits.iter().zip(fast_logits.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "MTP KV sync mismatch at logit {idx}: full={a} vs fast={b}"
+            );
+        }
         Ok(())
     }
 }

@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 use std::thread::{self, JoinHandle, Thread};
 
 use fwe_core::backend::BackendError;
-use fwe_core::ggml_quant::{QuantType, dot_row_k_columns};
+use fwe_core::ggml_quant::QuantType;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
 use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
+use crate::simd_mixed_x86::dot_mixed_row_k_columns;
 use crate::simd_x86::eval_rows_k_col;
 
 /// Iterations workers spin before parking to eliminate wake latency between adjacent matmuls.
@@ -39,6 +40,7 @@ enum TaskPayload {
         weights_len: usize,
         row_bytes: usize,
         in_dim: usize,
+        use_avx2: bool,
         activations_ptr: *const f32,
         activations_len: usize,
     },
@@ -252,6 +254,7 @@ impl RowWorkerPool {
         in_dim: usize,
         total_rows: usize,
         k: usize,
+        use_avx2: bool,
         activations: &[f32],
         output: &mut [f32],
     ) -> Result<(), BackendError> {
@@ -307,10 +310,18 @@ impl RowWorkerPool {
             let mut row_cols = [0.0_f32; MAX_DECODE_COLUMNS];
             for row in 0..total_rows {
                 let row_slice = &raw_weights[row * row_bytes..(row + 1) * row_bytes];
-                dot_row_k_columns(qtype, row_slice, in_dim, k, activations, &mut row_cols)
-                    .map_err(|_| {
-                        BackendError::InvalidCapability("mixed-quant row dequantization failed")
-                    })?;
+                dot_mixed_row_k_columns(
+                    qtype,
+                    row_slice,
+                    in_dim,
+                    k,
+                    use_avx2,
+                    activations,
+                    &mut row_cols,
+                )
+                .map_err(|_| {
+                    BackendError::InvalidCapability("mixed-quant row dequantization failed")
+                })?;
                 for col in 0..k {
                     output[col * total_rows + row] = row_cols[col];
                 }
@@ -325,6 +336,7 @@ impl RowWorkerPool {
                 weights_len: req_weights,
                 row_bytes,
                 in_dim,
+                use_avx2,
                 activations_ptr: activations.as_ptr(),
                 activations_len: req_acts,
             },
@@ -561,6 +573,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
             weights_len,
             row_bytes,
             in_dim,
+            use_avx2,
             activations_ptr,
             activations_len,
         } => {
@@ -577,8 +590,16 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                 for local_r in 0..tile_rows {
                     let row = r + local_r;
                     let row_slice = &weights[row * row_bytes..(row + 1) * row_bytes];
-                    if dot_row_k_columns(qtype, row_slice, in_dim, k, activations, &mut row_cols)
-                        .is_err()
+                    if dot_mixed_row_k_columns(
+                        qtype,
+                        row_slice,
+                        in_dim,
+                        k,
+                        use_avx2,
+                        activations,
+                        &mut row_cols,
+                    )
+                    .is_err()
                     {
                         all_ok = false;
                         row_cols[..k].fill(f32::NAN);
@@ -702,8 +723,26 @@ mod tests {
         let mut out1 = vec![0.0_f32; k * rows];
         let mut out4 = vec![0.0_f32; k * rows];
 
-        pool1.execute_mixed_rows(QuantType::Q4K, &raw, in_dim, rows, k, &acts, &mut out1)?;
-        pool4.execute_mixed_rows(QuantType::Q4K, &raw, in_dim, rows, k, &acts, &mut out4)?;
+        pool1.execute_mixed_rows(
+            QuantType::Q4K,
+            &raw,
+            in_dim,
+            rows,
+            k,
+            true,
+            &acts,
+            &mut out1,
+        )?;
+        pool4.execute_mixed_rows(
+            QuantType::Q4K,
+            &raw,
+            in_dim,
+            rows,
+            k,
+            true,
+            &acts,
+            &mut out4,
+        )?;
         for (i, (&a, &b)) in out1.iter().zip(out4.iter()).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "mixed mismatch at {i}");
         }
@@ -712,12 +751,30 @@ mod tests {
         acts[17] = f32::NAN;
         assert!(
             pool1
-                .execute_mixed_rows(QuantType::Q4K, &raw, in_dim, rows, k, &acts, &mut out1)
+                .execute_mixed_rows(
+                    QuantType::Q4K,
+                    &raw,
+                    in_dim,
+                    rows,
+                    k,
+                    true,
+                    &acts,
+                    &mut out1
+                )
                 .is_err()
         );
         assert!(
             pool4
-                .execute_mixed_rows(QuantType::Q4K, &raw, in_dim, rows, k, &acts, &mut out4)
+                .execute_mixed_rows(
+                    QuantType::Q4K,
+                    &raw,
+                    in_dim,
+                    rows,
+                    k,
+                    true,
+                    &acts,
+                    &mut out4
+                )
                 .is_err()
         );
         Ok(())

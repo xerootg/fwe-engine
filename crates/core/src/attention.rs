@@ -282,13 +282,54 @@ pub fn prepare_qkv_step(
         rope.apply_head_in_place(dst_q, position)?;
     }
 
+    prepare_k_step(
+        spec,
+        rope,
+        position,
+        k_proj,
+        k_norm_weight,
+        norm_convention,
+        eps,
+        k_out,
+    )
+}
+
+/// Applies per-head `k_norm` and partial RoPE to one token's projected keys (used both by
+/// `prepare_qkv_step` and KV-only MTP synchronization).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_k_step(
+    spec: AttentionSpec,
+    rope: &RopeTable,
+    position: MropePosition,
+    k_proj: &[f32],
+    k_norm_weight: &[f32],
+    norm_convention: RmsNormConvention,
+    eps: f32,
+    k_out: &mut [f32],
+) -> Result<(), AttentionError> {
+    let kv_heads = spec.num_key_value_heads();
+    let head_dim = spec.head_dim();
+    let expected = kv_heads * head_dim;
+    if k_proj.len() != expected {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "k_proj",
+            expected,
+            actual: k_proj.len(),
+        });
+    }
+    if k_out.len() != expected {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "k_out",
+            expected,
+            actual: k_out.len(),
+        });
+    }
     for kv_h in 0..kv_heads {
         let src_k = &k_proj[kv_h * head_dim..(kv_h + 1) * head_dim];
         let dst_k = &mut k_out[kv_h * head_dim..(kv_h + 1) * head_dim];
         rms_norm_with_convention(src_k, k_norm_weight, norm_convention, eps, dst_k)?;
         rope.apply_head_in_place(dst_k, position)?;
     }
-
     Ok(())
 }
 

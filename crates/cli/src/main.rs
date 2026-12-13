@@ -95,7 +95,7 @@ fn print_usage() {
         "  bench-cpu [--threads N] [--k 1..8] [--iters N]  Benchmark AVX2 K-column FFN matmul"
     );
     println!(
-        "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--print-ids]"
+        "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--use-mtp] [--print-ids]"
     );
     println!(
         "  verify-cuda                        Verify all 7 CUDA warp kernels against fwe-core"
@@ -593,7 +593,7 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--print-ids]".into());
+        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--use-mtp] [--print-ids]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -602,6 +602,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut max_seq_len: usize = 2048;
     let mut kv_precision = KvPrecision::Q8_0;
     let mut gpu_vram_mib: u64 = 0;
+    let mut use_mtp = false;
     let mut print_ids = false;
 
     let mut i = 1usize;
@@ -649,6 +650,9 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     .ok_or("--gpu-vram-mib requires a value")?
                     .parse()?;
             }
+            "--use-mtp" => {
+                use_mtp = true;
+            }
             "--print-ids" => {
                 print_ids = true;
             }
@@ -689,19 +693,23 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
+    if use_mtp && !model.has_mtp() {
+        return Err("`--use-mtp` requested, but GGUF model has no MTP draft layer".into());
+    }
     let cfg = model.config().clone();
     let vocab_size = cfg.vocab_size();
     let eos_id = tokenizer.eos_token_id().unwrap_or(cfg.eos_token_id());
     let mut runner = Qwen35Runner::new_boxed(cfg, max_seq_len, kv_precision)?;
 
     eprintln!(
-        "Loaded {:.2} GiB weights in {:.2}s (threads={}, avx2={}, gpu_vram={:.1} MiB, kv={:?}, prompt_tokens={})",
+        "Loaded {:.2} GiB weights in {:.2}s (threads={}, avx2={}, gpu_vram={:.1} MiB, kv={:?}, mtp={}, prompt_tokens={})",
         model.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
         load_secs,
         model.num_threads(),
         model.avx2_enabled(),
         model.cuda_vram_allocated_bytes() as f64 / (1024.0 * 1024.0),
         kv_precision,
+        use_mtp,
         prompt_tokens.len()
     );
     if print_ids {
@@ -711,10 +719,26 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // Batched prefill in K-column chunks (up to MAX_DECODE_COLUMNS per pass).
     let t_prefill = Instant::now();
     let mut next_token: u32 = 0;
+    let mut last_chunk_len: usize = 0;
+    let mut chunk_start = 0usize;
     for chunk in prompt_tokens.chunks(MAX_DECODE_COLUMNS) {
         let logits = runner.forward_columns(&mut model, chunk)?;
         let last_col = (chunk.len() - 1) * vocab_size;
         next_token = argmax_token(&logits[last_col..last_col + vocab_size])?;
+        if use_mtp {
+            for c in 0..chunk.len() {
+                if let Some(&next_p) = prompt_tokens.get(chunk_start + c + 1) {
+                    runner.sync_mtp_kv_from_trunk_col(
+                        &mut model,
+                        next_p,
+                        c,
+                        (chunk_start + c) as u32,
+                    )?;
+                }
+            }
+        }
+        last_chunk_len = chunk.len();
+        chunk_start += chunk.len();
     }
     let prefill_secs = t_prefill.elapsed().as_secs_f64();
 
@@ -722,43 +746,149 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut pending_utf8: Vec<u8> = Vec::new();
     let t_decode = Instant::now();
     let mut stdout = io::stdout().lock();
+    let mut mtp_drafted: usize = 0;
+    let mut mtp_accepted: usize = 0;
 
-    for step in 0..max_tokens {
-        generated.push(next_token);
+    let emit_token = |tok: u32,
+                      generated: &mut Vec<u32>,
+                      pending_utf8: &mut Vec<u8>,
+                      stdout: &mut io::StdoutLock<'_>|
+     -> Result<bool, Box<dyn std::error::Error>> {
+        let step = generated.len();
+        generated.push(tok);
         if print_ids {
-            eprintln!("gen[{step}] = {next_token}");
+            eprintln!("gen[{step}] = {tok}");
         }
-        if next_token == eos_id {
-            break;
+        if tok == eos_id {
+            return Ok(true);
         }
-        let piece = tokenizer.decode_token_bytes(next_token, false)?;
+        let piece = tokenizer.decode_token_bytes(tok, false)?;
         pending_utf8.extend_from_slice(&piece);
-        flush_utf8_stream(&mut pending_utf8, &mut stdout, false)?;
-        if step + 1 >= max_tokens {
-            break;
+        flush_utf8_stream(pending_utf8, stdout, false)?;
+        Ok(generated.len() >= max_tokens)
+    };
+
+    if use_mtp {
+        let mut snap = runner.allocate_trunk_snapshot();
+        if !emit_token(next_token, &mut generated, &mut pending_utf8, &mut stdout)? {
+            let mut cur_tok = next_token;
+            let mut cur_h_col = last_chunk_len - 1;
+            let mut cur_h_pos = (runner.trunk_position() - 1) as u32;
+
+            while generated.len() < max_tokens {
+                let rem = max_tokens - generated.len();
+                let trunk_pos = runner.trunk_position();
+                let mtp_pos = runner.mtp_position().unwrap_or(0);
+                let can_speculate =
+                    rem >= 2 && trunk_pos + 2 <= max_seq_len && mtp_pos + 2 <= max_seq_len;
+
+                if !can_speculate {
+                    let logits = runner.forward_columns(&mut model, &[cur_tok])?;
+                    let v1 = argmax_token(&logits[..vocab_size])?;
+                    if emit_token(v1, &mut generated, &mut pending_utf8, &mut stdout)? {
+                        break;
+                    }
+                    cur_tok = v1;
+                    cur_h_col = 0;
+                    cur_h_pos = trunk_pos as u32;
+                    continue;
+                }
+
+                // 1. Draft `d1` from verified `(cur_tok, h(cur_h_pos))` (advances mtp_kv by 1).
+                let mtp_logits = runner
+                    .forward_mtp_draft_from_trunk_col(&mut model, cur_tok, cur_h_col, cur_h_pos)?;
+                let d1 = argmax_token(mtp_logits)?;
+                mtp_drafted += 1;
+
+                // 2. Verify `[cur_tok, d1]` in a single K=2 pass, snapshotting GDN after col 0.
+                let pos_t0 = trunk_pos as u32;
+                let logits = runner.forward_columns_with_snapshot(
+                    &mut model,
+                    &[cur_tok, d1],
+                    Some((&mut snap, 0)),
+                )?;
+                let v1 = argmax_token(&logits[..vocab_size])?;
+                let v2 = argmax_token(&logits[vocab_size..2 * vocab_size])?;
+
+                if v1 == d1 {
+                    mtp_accepted += 1;
+                    if emit_token(d1, &mut generated, &mut pending_utf8, &mut stdout)? {
+                        break;
+                    }
+                    if emit_token(v2, &mut generated, &mut pending_utf8, &mut stdout)? {
+                        break;
+                    }
+                    // Sync MTP KV for verified `(d1, h(pos_t0))` without running MtpOutputHead.
+                    runner.sync_mtp_kv_from_trunk_col(&mut model, d1, 0, pos_t0)?;
+                    cur_tok = v2;
+                    cur_h_col = 1;
+                    cur_h_pos = pos_t0 + 1;
+                } else {
+                    // Roll back column 1 (d1) across all full-attention KV & linear-attention GDN layers.
+                    runner.restore_trunk_snapshot(&snap)?;
+                    if emit_token(v1, &mut generated, &mut pending_utf8, &mut stdout)? {
+                        break;
+                    }
+                    cur_tok = v1;
+                    cur_h_col = 0;
+                    cur_h_pos = pos_t0;
+                }
+            }
         }
-        let logits = runner.forward_columns(&mut model, &[next_token])?;
-        next_token = argmax_token(&logits[..vocab_size])?;
+    } else {
+        loop {
+            if emit_token(next_token, &mut generated, &mut pending_utf8, &mut stdout)? {
+                break;
+            }
+            let logits = runner.forward_columns(&mut model, &[next_token])?;
+            next_token = argmax_token(&logits[..vocab_size])?;
+        }
     }
+
     flush_utf8_stream(&mut pending_utf8, &mut stdout, true)?;
     writeln!(stdout)?;
     let decode_secs = t_decode.elapsed().as_secs_f64();
     let decode_steps = generated.len().saturating_sub(1);
 
-    eprintln!(
-        "Prefill: {} tokens in {:.2}s ({:.2} tok/s) | Decode: {} steps ({} generated) in {:.2}s ({:.2} tok/s)",
-        prompt_tokens.len(),
-        prefill_secs,
-        prompt_tokens.len() as f64 / prefill_secs.max(1e-9),
-        decode_steps,
-        generated.len(),
-        decode_secs,
-        if decode_steps == 0 {
+    if use_mtp {
+        let rate = if mtp_drafted == 0 {
             0.0
         } else {
-            decode_steps as f64 / decode_secs.max(1e-9)
-        },
-    );
+            (mtp_accepted as f64 / mtp_drafted as f64) * 100.0
+        };
+        eprintln!(
+            "Prefill: {} tokens in {:.2}s ({:.2} tok/s) | Decode: {} steps ({} generated) in {:.2}s ({:.2} tok/s) | MTP: {}/{} accepted ({:.1}%)",
+            prompt_tokens.len(),
+            prefill_secs,
+            prompt_tokens.len() as f64 / prefill_secs.max(1e-9),
+            decode_steps,
+            generated.len(),
+            decode_secs,
+            if decode_steps == 0 {
+                0.0
+            } else {
+                decode_steps as f64 / decode_secs.max(1e-9)
+            },
+            mtp_accepted,
+            mtp_drafted,
+            rate,
+        );
+    } else {
+        eprintln!(
+            "Prefill: {} tokens in {:.2}s ({:.2} tok/s) | Decode: {} steps ({} generated) in {:.2}s ({:.2} tok/s)",
+            prompt_tokens.len(),
+            prefill_secs,
+            prompt_tokens.len() as f64 / prefill_secs.max(1e-9),
+            decode_steps,
+            generated.len(),
+            decode_secs,
+            if decode_steps == 0 {
+                0.0
+            } else {
+                decode_steps as f64 / decode_secs.max(1e-9)
+            },
+        );
+    }
     Ok(())
 }
 
