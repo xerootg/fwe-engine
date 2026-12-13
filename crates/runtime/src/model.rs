@@ -282,6 +282,7 @@ pub struct Qwen35Runner {
     scratch: Box<ForwardScratch>,
     accel_kv_layers: Vec<bool>,
     accel_gdn_layers: Vec<bool>,
+    accel_gdn_snap_pass_seq: Option<u64>,
     last_trunk_columns: usize,
 }
 
@@ -306,6 +307,7 @@ impl Qwen35Runner {
             scratch,
             accel_kv_layers: vec![false; num_layers],
             accel_gdn_layers: vec![false; num_layers],
+            accel_gdn_snap_pass_seq: None,
             last_trunk_columns: 0,
         }))
     }
@@ -368,13 +370,19 @@ impl Qwen35Runner {
         weights: &mut W,
         snap: &TrunkSnapshot,
     ) -> Result<(), ModelError> {
+        let has_accel_kv = self.accel_kv_layers.iter().any(|&a| a);
+        let has_accel_gdn = self.accel_gdn_layers.iter().any(|&a| a);
+        if has_accel_gdn && self.accel_gdn_snap_pass_seq != Some(snap.pass_seq()) {
+            return Err(ModelError::Cache(CacheError::InvalidSnapshot));
+        }
         let same_pass = snap.pass_seq() == self.cache.pass_seq();
         self.cache.restore_trunk_snapshot_with_offload_masks(
             snap,
             &self.accel_kv_layers,
             &self.accel_gdn_layers,
         )?;
-        if (self.accel_kv_layers.iter().any(|&a| a) || self.accel_gdn_layers.iter().any(|&a| a))
+        self.accel_gdn_snap_pass_seq = None;
+        if (has_accel_kv || has_accel_gdn)
             && let Err(err) = weights.restore_accel_trunk_snapshot(snap.trunk_position())
         {
             self.cache.mark_poisoned();
@@ -390,11 +398,19 @@ impl Qwen35Runner {
     }
 
     /// Resets host KV and GDN state (including any poisoned status) for a fresh sequence.
-    pub fn reset(&mut self) {
+    ///
+    /// Fails cleanly if any layer currently holds active accelerator-resident state (use
+    /// `reset_with_weights` instead).
+    pub fn reset(&mut self) -> Result<(), ModelError> {
+        if self.accel_kv_layers.iter().any(|&a| a) || self.accel_gdn_layers.iter().any(|&a| a) {
+            return Err(ModelError::WeightProvider(
+                "accelerator-resident layers require reset_with_weights",
+            ));
+        }
         self.cache.reset();
-        self.accel_kv_layers.fill(false);
-        self.accel_gdn_layers.fill(false);
+        self.accel_gdn_snap_pass_seq = None;
         self.last_trunk_columns = 0;
+        Ok(())
     }
 
     /// Resets both host and accelerator-resident KV/GDN state for a fresh sequence.
@@ -402,12 +418,17 @@ impl Qwen35Runner {
         &mut self,
         weights: &mut W,
     ) -> Result<(), ModelError> {
-        let res = weights.reset_accel_state();
-        self.reset();
-        if let Err(err) = res {
+        if let Err(err) = weights.reset_accel_state() {
             self.cache.mark_poisoned();
+            self.accel_gdn_snap_pass_seq = None;
+            self.last_trunk_columns = 0;
             return Err(err);
         }
+        self.cache.reset();
+        self.accel_kv_layers.fill(false);
+        self.accel_gdn_layers.fill(false);
+        self.accel_gdn_snap_pass_seq = None;
+        self.last_trunk_columns = 0;
         Ok(())
     }
 
@@ -497,12 +518,14 @@ impl Qwen35Runner {
         self.last_trunk_columns = 0;
         if let Some((snap, _)) = snapshot.as_mut() {
             snap.invalidate();
+            self.accel_gdn_snap_pass_seq = None;
         }
 
         // 2. Execute trunk layers; any error during/after state mutation poisons the cache.
         let snap_ref = snapshot.as_mut().map(|(s, col)| (&mut **s, *col));
         if let Err(err) = self.run_trunk_layers_and_head(weights, cols, start_pos, snap_ref) {
             self.cache.mark_poisoned();
+            self.accel_gdn_snap_pass_seq = None;
             return Err(err);
         }
 
@@ -515,6 +538,9 @@ impl Qwen35Runner {
                 start_pos + snap_col + 1,
                 snap_col + 1,
             );
+            if self.accel_gdn_layers.iter().any(|&a| a) {
+                self.accel_gdn_snap_pass_seq = Some(self.cache.pass_seq());
+            }
         }
         Ok(&self.scratch.logits[..k * d.vocab])
     }
@@ -1567,7 +1593,7 @@ mod tests {
             batch_runner.forward_columns(&mut weights, &[1]),
             Err(ModelError::Cache(CacheError::Poisoned))
         );
-        batch_runner.reset();
+        batch_runner.reset()?;
         assert!(batch_runner.last_normed_hidden(0).is_none());
         assert!(batch_runner.forward_columns(&mut weights, &[1]).is_ok());
         Ok(())
@@ -1719,7 +1745,7 @@ mod tests {
             &[1, 2],
             Some((&mut snap_a, 0)),
         )?;
-        runner_a.reset();
+        runner_a.reset()?;
         let _ = runner_a.forward_columns(&mut weights, &[1, 2, 3, 4, 5, 6])?;
         assert_eq!(
             runner_a.restore_trunk_snapshot(&snap_a),
@@ -2092,12 +2118,42 @@ mod tests {
             Some((&mut accel_snap, 0)),
         )?;
 
-        // Host-only restore must fail cleanly when accelerator layers are active.
+        // Host-only restore and reset must fail cleanly when accelerator layers are active.
         assert!(accel_runner.restore_trunk_snapshot(&accel_snap).is_err());
+        assert!(accel_runner.reset().is_err());
+
+        // Overwriting the single device GDN snapshot slot with a second pass invalidates earlier snapshots.
+        let mut accel_snap_stale = accel_runner.allocate_trunk_snapshot();
+        let _ = accel_runner.forward_columns_with_snapshot(
+            &mut accel_weights,
+            &[3, 4],
+            Some((&mut accel_snap_stale, 0)),
+        )?;
+        assert_eq!(
+            accel_runner.restore_trunk_snapshot_with_weights(&mut accel_weights, &accel_snap),
+            Err(ModelError::Cache(CacheError::InvalidSnapshot))
+        );
+        // Restore the latest device snapshot, then reset both runners and verify fresh rollback parity.
+        accel_runner.restore_trunk_snapshot_with_weights(&mut accel_weights, &accel_snap_stale)?;
+        host_runner.reset()?;
+        accel_runner.reset_with_weights(&mut accel_weights)?;
+
+        let _ = host_runner.forward_columns(&mut host_weights, &[2, 5, 9])?;
+        let _ = accel_runner.forward_columns(&mut accel_weights, &[2, 5, 9])?;
+        let _ = host_runner.forward_columns_with_snapshot(
+            &mut host_weights,
+            &[13, 17],
+            Some((&mut host_snap, 0)),
+        )?;
+        let _ = accel_runner.forward_columns_with_snapshot(
+            &mut accel_weights,
+            &[13, 17],
+            Some((&mut accel_snap, 0)),
+        )?;
 
         host_runner.restore_trunk_snapshot(&host_snap)?;
         accel_runner.restore_trunk_snapshot_with_weights(&mut accel_weights, &accel_snap)?;
-        assert_eq!(accel_weights.restores, 1);
+        assert_eq!(accel_weights.restores, 2);
 
         let host_after = host_runner
             .forward_columns(&mut host_weights, &[21, 1])?
@@ -2117,7 +2173,7 @@ mod tests {
         assert!(accel_weights.gdn_hits > 0);
 
         // Reset + fresh sequence must also stay bit-identical.
-        host_runner.reset();
+        host_runner.reset()?;
         accel_runner.reset_with_weights(&mut accel_weights)?;
         let host_fresh = host_runner
             .forward_columns(&mut host_weights, &[4, 8])?

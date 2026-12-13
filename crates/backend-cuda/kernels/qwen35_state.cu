@@ -133,7 +133,47 @@ __device__ __forceinline__ float block_reduce_sum(
         }
     }
     __syncthreads();
-    return warp_sums[0];
+    float res = warp_sums[0];
+    __syncthreads();
+    return res;
+}
+
+__device__ __forceinline__ double block_reduce_sum_f64(
+    double val,
+    u32 tid,
+    u32 n_threads,
+    double* warp_sums
+) {
+    val += __shfl_down_sync(0xffffffffu, val, 16);
+    val += __shfl_down_sync(0xffffffffu, val, 8);
+    val += __shfl_down_sync(0xffffffffu, val, 4);
+    val += __shfl_down_sync(0xffffffffu, val, 2);
+    val += __shfl_down_sync(0xffffffffu, val, 1);
+
+    u32 lane = tid & 31u;
+    u32 warp_id = tid >> 5;
+    u32 n_warps = n_threads >> 5;
+    if (lane == 0u) {
+        warp_sums[warp_id] = val;
+    }
+    __syncthreads();
+
+    double total = 0.0;
+    if (warp_id == 0u) {
+        total = (lane < n_warps) ? warp_sums[lane] : 0.0;
+        total += __shfl_down_sync(0xffffffffu, total, 16);
+        total += __shfl_down_sync(0xffffffffu, total, 8);
+        total += __shfl_down_sync(0xffffffffu, total, 4);
+        total += __shfl_down_sync(0xffffffffu, total, 2);
+        total += __shfl_down_sync(0xffffffffu, total, 1);
+        if (lane == 0u) {
+            warp_sums[0] = total;
+        }
+    }
+    __syncthreads();
+    double res = warp_sums[0];
+    __syncthreads();
+    return res;
 }
 
 // ---------- KV cache append kernels (F32 / F16 / Q8_0) ----------
@@ -263,18 +303,23 @@ extern "C" __global__ void fwe_gqa_decode_f32(
         float k_val = keys[kv_idx];
         float dot = block_reduce_sum(q_val * k_val, d, head_dim, warp_sums);
         float score = dot * scale;
+        if (!isfinite(score)) {
+            float nan_val = __int_as_float(0x7fc00000);
+            l = nan_val;
+            acc = nan_val;
+        } else {
+            float m_new = (t == 0u) ? score : fmaxf(m, score);
+            float alpha = (t == 0u) ? 0.0f : expf(m - m_new);
+            float p = expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
 
-        float m_new = (t == 0u) ? score : fmaxf(m, score);
-        float alpha = (t == 0u) ? 0.0f : expf(m - m_new);
-        float p = expf(score - m_new);
-        l = l * alpha + p;
-        m = m_new;
-
-        float v_val = values[kv_idx];
-        acc = acc * alpha + p * v_val;
+            float v_val = values[kv_idx];
+            acc = acc * alpha + p * v_val;
+        }
     }
 
-    float res = (l > 0.0f) ? (acc / l) : 0.0f;
+    float res = acc / l;
     if (has_gate != 0u) {
         float g = gate[(u64)qh * (u64)head_dim + (u64)d];
         res *= 1.0f / (1.0f + expf(-g));
@@ -314,18 +359,23 @@ extern "C" __global__ void fwe_gqa_decode_f16(
         float k_val = f16_to_f32(keys[kv_idx]);
         float dot = block_reduce_sum(q_val * k_val, d, head_dim, warp_sums);
         float score = dot * scale;
+        if (!isfinite(score)) {
+            float nan_val = __int_as_float(0x7fc00000);
+            l = nan_val;
+            acc = nan_val;
+        } else {
+            float m_new = (t == 0u) ? score : fmaxf(m, score);
+            float alpha = (t == 0u) ? 0.0f : expf(m - m_new);
+            float p = expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
 
-        float m_new = (t == 0u) ? score : fmaxf(m, score);
-        float alpha = (t == 0u) ? 0.0f : expf(m - m_new);
-        float p = expf(score - m_new);
-        l = l * alpha + p;
-        m = m_new;
-
-        float v_val = f16_to_f32(values[kv_idx]);
-        acc = acc * alpha + p * v_val;
+            float v_val = f16_to_f32(values[kv_idx]);
+            acc = acc * alpha + p * v_val;
+        }
     }
 
-    float res = (l > 0.0f) ? (acc / l) : 0.0f;
+    float res = acc / l;
     if (has_gate != 0u) {
         float g = gate[(u64)qh * (u64)head_dim + (u64)d];
         res *= 1.0f / (1.0f + expf(-g));
@@ -373,20 +423,25 @@ extern "C" __global__ void fwe_gqa_decode_q8_0(
 
         float dot = block_reduce_sum(q_val * k_val, d, head_dim, warp_sums);
         float score = dot * scale;
+        if (!isfinite(score)) {
+            float nan_val = __int_as_float(0x7fc00000);
+            l = nan_val;
+            acc = nan_val;
+        } else {
+            float m_new = (t == 0u) ? score : fmaxf(m, score);
+            float alpha = (t == 0u) ? 0.0f : expf(m - m_new);
+            float p = expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
 
-        float m_new = (t == 0u) ? score : fmaxf(m, score);
-        float alpha = (t == 0u) ? 0.0f : expf(m - m_new);
-        float p = expf(score - m_new);
-        l = l * alpha + p;
-        m = m_new;
-
-        const u8* vb = values + blk_off;
-        float vd = f16_to_f32((u16)vb[0] | ((u16)vb[1] << 8));
-        float v_val = vd * (float)((i8)vb[2u + in_blk]);
-        acc = acc * alpha + p * v_val;
+            const u8* vb = values + blk_off;
+            float vd = f16_to_f32((u16)vb[0] | ((u16)vb[1] << 8));
+            float v_val = vd * (float)((i8)vb[2u + in_blk]);
+            acc = acc * alpha + p * v_val;
+        }
     }
 
-    float res = (l > 0.0f) ? (acc / l) : 0.0f;
+    float res = acc / l;
     if (has_gate != 0u) {
         float g = gate[(u64)qh * (u64)head_dim + (u64)d];
         res *= 1.0f / (1.0f + expf(-g));
@@ -452,7 +507,7 @@ extern "C" __global__ void fwe_gdn_recurrent_step(
 
     __shared__ float q_s[256];
     __shared__ float k_s[256];
-    __shared__ float warp_sums[8];
+    __shared__ double warp_sums[8];
 
     u32 group = nv / nk;
     u32 kh = (head_map == 0u) ? (vh / group) : (vh % nk);
@@ -461,16 +516,16 @@ extern "C" __global__ void fwe_gdn_recurrent_step(
     const float* k_raw = mixed_conv + key_dim + (u64)kh * (u64)dk;
     const float* v_vec = mixed_conv + 2ull * key_dim + (u64)vh * (u64)dv;
 
-    float q_sq_local = 0.0f;
-    float k_sq_local = 0.0f;
+    double q_sq_local = 0.0;
+    double k_sq_local = 0.0;
     for (u32 i = j; i < dk; i += dv) {
-        float qv = q_raw[i];
-        float kv = k_raw[i];
-        q_sq_local = fmaf(qv, qv, q_sq_local);
-        k_sq_local = fmaf(kv, kv, k_sq_local);
+        double qv = (double)q_raw[i];
+        double kv = (double)k_raw[i];
+        q_sq_local = fma(qv, qv, q_sq_local);
+        k_sq_local = fma(kv, kv, k_sq_local);
     }
-    float q_inv = rsqrtf(block_reduce_sum(q_sq_local, j, dv, warp_sums) + QK_L2_NORM_EPS);
-    float k_inv = rsqrtf(block_reduce_sum(k_sq_local, j, dv, warp_sums) + QK_L2_NORM_EPS);
+    float q_inv = (float)(1.0 / sqrt(block_reduce_sum_f64(q_sq_local, j, dv, warp_sums) + (double)QK_L2_NORM_EPS));
+    float k_inv = (float)(1.0 / sqrt(block_reduce_sum_f64(k_sq_local, j, dv, warp_sums) + (double)QK_L2_NORM_EPS));
     float q_scale = 1.0f / sqrtf((float)dk);
 
     for (u32 i = j; i < dk; i += dv) {
@@ -481,9 +536,11 @@ extern "C" __global__ void fwe_gdn_recurrent_step(
 
     // Discretize (decay, beta) in double precision matching `fwe_core::gdn::discretize_head`.
     double sp_in = (double)a[vh] + (double)dt_bias[vh];
-    double sp = (sp_in > 20.0) ? sp_in : ((sp_in < -20.0) ? exp(sp_in) : log1p(exp(sp_in)));
-    double neg_exp_a = (decay_mode == 0u) ? -exp((double)a_param[vh]) : (double)a_param[vh];
-    float decay = (float)exp(neg_exp_a * sp);
+    double sp = (sp_in > 40.0) ? sp_in : ((sp_in < -40.0) ? exp(sp_in) : log1p(exp(sp_in)));
+    double g = (sp == 0.0)
+        ? 0.0
+        : (((decay_mode == 0u) ? -exp((double)a_param[vh]) : (double)a_param[vh]) * sp);
+    float decay = (float)exp(g);
     float beta = (float)(1.0 / (1.0 + exp(-(double)b[vh])));
 
     float* S = recurrent_state + (u64)vh * (u64)dk * (u64)dv;
@@ -503,8 +560,9 @@ extern "C" __global__ void fwe_gdn_recurrent_step(
     }
 
     // Fused SiLU-gated RMSNorm matching `fwe_core::ops::rms_norm_gated`.
-    float sum_sq = block_reduce_sum(out_j * out_j, j, dv, warp_sums);
-    float inv_rms = rsqrtf(sum_sq / (float)dv + rms_norm_eps);
+    double out_d = (double)out_j;
+    double sum_sq = block_reduce_sum_f64(out_d * out_d, j, dv, warp_sums);
+    float inv_rms = (float)(1.0 / sqrt(sum_sq / (double)dv + (double)rms_norm_eps));
     float z_j = z[(u64)vh * (u64)dv + (u64)j];
     float silu_z = z_j / (1.0f + expf(-z_j));
     output[(u64)vh * (u64)dv + (u64)j] = (out_j * inv_rms) * norm_weight[j] * silu_z;

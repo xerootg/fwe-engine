@@ -81,6 +81,7 @@ pub(crate) struct CudaGdnLayer {
     snap_conv: Option<CudaBuffer>,
     snap_recurrent: Option<CudaBuffer>,
     snap_valid: bool,
+    a_param_all_non_positive: bool,
 }
 
 /// Shared, lazily grown, zero-hot-path-allocation staging buffers for KV and GDN device kernels.
@@ -126,17 +127,15 @@ impl CudaStateArena {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn ensure_staging_f32(
-        ctx: &Arc<CudaContext>,
+    fn check_staging_and_layer_budget(
+        staging: &StateStaging,
         vram_budget: u64,
-        vram_allocated: &mut u64,
-        staging: &mut StateStaging,
+        vram_allocated: u64,
         need_in_f32: usize,
         need_conv_f32: usize,
         need_out_f32: usize,
         extra_vram: u64,
-    ) -> Result<(), BackendError> {
+    ) -> Result<(usize, usize, usize), BackendError> {
         let in_bytes = need_in_f32
             .checked_mul(4)
             .ok_or(BackendError::InvalidCapability(
@@ -172,11 +171,31 @@ impl CudaStateArena {
                 .ok_or(BackendError::InvalidCapability(
                     "CUDA state layer VRAM overflow",
                 ))?;
-        if total_needed > vram_budget.saturating_sub(*vram_allocated) {
+        if total_needed > vram_budget.saturating_sub(vram_allocated) {
             return Err(BackendError::HardwareUnavailable(
                 "CUDA state layer exceeds remaining VRAM budget",
             ));
         }
+        Ok((in_bytes, conv_bytes, out_bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn grow_staging_f32(
+        ctx: &Arc<CudaContext>,
+        vram_allocated: &mut u64,
+        staging: &mut StateStaging,
+        need_in_f32: usize,
+        in_bytes: usize,
+        conv_bytes: usize,
+        need_out_f32: usize,
+        out_bytes: usize,
+    ) -> Result<(), BackendError> {
+        let cur_in = staging.dev_in.as_ref().map_or(0, CudaBuffer::byte_len);
+        let cur_conv = staging
+            .dev_conv_out
+            .as_ref()
+            .map_or(0, CudaBuffer::byte_len);
+        let cur_out = staging.dev_out.as_ref().map_or(0, CudaBuffer::byte_len);
 
         if in_bytes > cur_in {
             let new_dev = CudaBuffer::alloc(Arc::clone(ctx), in_bytes)?;
@@ -238,6 +257,14 @@ impl CudaStateArena {
         let kv_dim = kv_heads
             .checked_mul(head_dim)
             .ok_or(BackendError::InvalidCapability("KV kv_dim overflow"))?;
+        if u32::try_from(q_heads).is_err()
+            || u32::try_from(kv_heads).is_err()
+            || u32::try_from(kv_dim).is_err()
+        {
+            return Err(BackendError::InvalidCapability(
+                "KV head geometry exceeds u32 kernel launch bounds",
+            ));
+        }
 
         let buf_bytes = match precision {
             KvPrecision::F32 => max_seq_len
@@ -268,23 +295,35 @@ impl CudaStateArena {
             .and_then(|v| v.checked_add(kv_dim))
             .ok_or(BackendError::InvalidCapability("KV staging size overflow"))?;
 
-        Self::ensure_staging_f32(
-            ctx,
+        let (in_bytes, conv_bytes, out_bytes) = Self::check_staging_and_layer_budget(
+            &self.staging,
             vram_budget,
-            vram_allocated,
-            &mut self.staging,
+            *vram_allocated,
             need_in_f32,
             0,
             q_dim,
             total_kv_vram,
         )?;
         self.ensure_module(ctx)?;
+        Self::grow_staging_f32(
+            ctx,
+            vram_allocated,
+            &mut self.staging,
+            need_in_f32,
+            in_bytes,
+            conv_bytes,
+            q_dim,
+            out_bytes,
+        )?;
 
         let mut keys = CudaBuffer::alloc(Arc::clone(ctx), buf_bytes)?;
         let mut values = CudaBuffer::alloc(Arc::clone(ctx), buf_bytes)?;
         let zero_res = (|| -> Result<(), BackendError> {
-            keys.zero_async(stream)?;
-            values.zero_async(stream)?;
+            // SAFETY: `keys` and `values` stay alive and unused until `stream.synchronize()` below.
+            unsafe {
+                keys.zero_async(stream)?;
+                values.zero_async(stream)?;
+            }
             Ok(())
         })();
         let sync_res = stream.synchronize();
@@ -368,10 +407,16 @@ impl CudaStateArena {
                 actual: q_normed.len(),
             });
         }
-        if k_normed.len() != kv_dim || v.len() != kv_dim {
+        if k_normed.len() != kv_dim {
             return Err(BackendError::ActivationSliceLengthMismatch {
                 expected: kv_dim,
-                actual: k_normed.len().min(v.len()),
+                actual: k_normed.len(),
+            });
+        }
+        if v.len() != kv_dim {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: kv_dim,
+                actual: v.len(),
             });
         }
         if out.len() != q_dim {
@@ -633,6 +678,15 @@ impl CudaStateArena {
             .checked_mul(2)
             .and_then(|v| v.checked_add(val_dim))
             .ok_or(BackendError::InvalidCapability("GDN conv_dim overflow"))?;
+        if u32::try_from(nk).is_err()
+            || u32::try_from(nv).is_err()
+            || u32::try_from(conv_k).is_err()
+            || u32::try_from(conv_dim).is_err()
+        {
+            return Err(BackendError::InvalidCapability(
+                "GDN geometry exceeds u32 kernel launch bounds",
+            ));
+        }
         let conv_elems = conv_dim
             .checked_mul(conv_k)
             .ok_or(BackendError::InvalidCapability("GDN conv_window overflow"))?;
@@ -647,10 +701,16 @@ impl CudaStateArena {
                 actual: conv_weight.len(),
             });
         }
-        if a_param.len() != nv || dt_bias.len() != nv {
+        if a_param.len() != nv {
             return Err(BackendError::WeightSliceLengthMismatch {
                 expected: nv,
-                actual: a_param.len().min(dt_bias.len()),
+                actual: a_param.len(),
+            });
+        }
+        if dt_bias.len() != nv {
+            return Err(BackendError::WeightSliceLengthMismatch {
+                expected: nv,
+                actual: dt_bias.len(),
             });
         }
         if norm_weight.len() != dv {
@@ -707,17 +767,26 @@ impl CudaStateArena {
                 "GDN staging input overflow",
             ))?;
 
-        Self::ensure_staging_f32(
-            ctx,
+        let (in_bytes, conv_out_bytes, out_bytes) = Self::check_staging_and_layer_budget(
+            &self.staging,
             vram_budget,
-            vram_allocated,
-            &mut self.staging,
+            *vram_allocated,
             need_in_f32,
             conv_dim,
             val_dim,
             layer_vram,
         )?;
         self.ensure_module(ctx)?;
+        Self::grow_staging_f32(
+            ctx,
+            vram_allocated,
+            &mut self.staging,
+            need_in_f32,
+            in_bytes,
+            conv_out_bytes,
+            val_dim,
+            out_bytes,
+        )?;
 
         let mut conv_window = CudaBuffer::alloc(Arc::clone(ctx), conv_bytes)?;
         let mut recurrent_state = CudaBuffer::alloc(Arc::clone(ctx), state_bytes)?;
@@ -735,17 +804,17 @@ impl CudaStateArena {
         };
 
         let init_res = (|| -> Result<(), BackendError> {
-            conv_window.zero_async(stream)?;
-            recurrent_state.zero_async(stream)?;
-            if let Some(sc) = snap_conv.as_mut() {
-                sc.zero_async(stream)?;
-            }
-            if let Some(sr) = snap_recurrent.as_mut() {
-                sr.zero_async(stream)?;
-            }
-            // SAFETY: Static slices remain alive until `stream.synchronize()` completes below;
-            // `f32` slices have exact `len * 4` byte representations on little-endian Linux.
+            // SAFETY: All device buffers and host static weight slices remain alive and unused
+            // until `stream.synchronize()` completes below.
             unsafe {
+                conv_window.zero_async(stream)?;
+                recurrent_state.zero_async(stream)?;
+                if let Some(sc) = snap_conv.as_mut() {
+                    sc.zero_async(stream)?;
+                }
+                if let Some(sr) = snap_recurrent.as_mut() {
+                    sr.zero_async(stream)?;
+                }
                 conv_weight_dev.copy_from_host_async(
                     core::slice::from_raw_parts(conv_weight.as_ptr().cast::<u8>(), conv_bytes),
                     stream,
@@ -769,6 +838,7 @@ impl CudaStateArena {
         init_res?;
         sync_res?;
 
+        let a_param_all_non_positive = a_param.iter().all(|&x| x <= 0.0);
         *vram_allocated = vram_allocated.saturating_add(layer_vram);
         let idx = self.gdn_layers.len();
         self.gdn_layers.push(CudaGdnLayer {
@@ -783,6 +853,7 @@ impl CudaStateArena {
             snap_conv,
             snap_recurrent,
             snap_valid: false,
+            a_param_all_non_positive,
         });
         Ok(idx)
     }
@@ -800,8 +871,11 @@ impl CudaStateArena {
             ))?;
         layer.snap_valid = false;
         let res = (|| -> Result<(), BackendError> {
-            layer.conv_window.zero_async(stream)?;
-            layer.recurrent_state.zero_async(stream)?;
+            // SAFETY: `layer` buffers remain alive and exclusively borrowed until `stream.synchronize()`.
+            unsafe {
+                layer.conv_window.zero_async(stream)?;
+                layer.recurrent_state.zero_async(stream)?;
+            }
             Ok(())
         })();
         let sync_res = stream.synchronize();
@@ -830,8 +904,11 @@ impl CudaStateArena {
         };
         layer.snap_valid = false;
         let res = (|| -> Result<(), BackendError> {
-            snap_conv.copy_from_device_async(&layer.conv_window, stream)?;
-            snap_rec.copy_from_device_async(&layer.recurrent_state, stream)?;
+            // SAFETY: `layer` buffers remain alive and exclusively borrowed until `stream.synchronize()`.
+            unsafe {
+                snap_conv.copy_from_device_async(&layer.conv_window, stream)?;
+                snap_rec.copy_from_device_async(&layer.recurrent_state, stream)?;
+            }
             Ok(())
         })();
         let sync_res = stream.synchronize();
@@ -865,12 +942,15 @@ impl CudaStateArena {
             ));
         };
         let res = (|| -> Result<(), BackendError> {
-            layer
-                .conv_window
-                .copy_from_device_async(snap_conv, stream)?;
-            layer
-                .recurrent_state
-                .copy_from_device_async(snap_rec, stream)?;
+            // SAFETY: `layer` buffers remain alive and exclusively borrowed until `stream.synchronize()`.
+            unsafe {
+                layer
+                    .conv_window
+                    .copy_from_device_async(snap_conv, stream)?;
+                layer
+                    .recurrent_state
+                    .copy_from_device_async(snap_rec, stream)?;
+            }
             Ok(())
         })();
         let sync_res = stream.synchronize();
@@ -919,10 +999,16 @@ impl CudaStateArena {
                 actual: z.len(),
             });
         }
-        if a.len() != nv || b.len() != nv {
+        if a.len() != nv {
             return Err(BackendError::ActivationSliceLengthMismatch {
                 expected: nv,
-                actual: a.len().min(b.len()),
+                actual: a.len(),
+            });
+        }
+        if b.len() != nv {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: nv,
+                actual: b.len(),
             });
         }
         if out.len() != val_dim {
@@ -930,6 +1016,13 @@ impl CudaStateArena {
                 expected: val_dim,
                 actual: out.len(),
             });
+        }
+        if matches!(decay_convention, GdnDecayConvention::NegExpA)
+            && !layer.a_param_all_non_positive
+        {
+            return Err(BackendError::InvalidCapability(
+                "NegExpA convention requires all GDN a_param entries <= 0.0",
+            ));
         }
         if !rms_norm_eps.is_finite() || rms_norm_eps <= 0.0 {
             return Err(BackendError::InvalidCapability(

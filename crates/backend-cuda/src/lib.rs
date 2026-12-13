@@ -331,7 +331,8 @@ impl CudaBackend {
         }
     }
 
-    /// Bytes currently allocated by this backend in CUDA device VRAM (staging + uploaded weights).
+    /// Bytes currently allocated by this backend in CUDA device VRAM (staging, uploaded weights,
+    /// and GPU-resident KV/GDN state arenas).
     #[must_use]
     pub const fn vram_allocated_bytes(&self) -> u64 {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
