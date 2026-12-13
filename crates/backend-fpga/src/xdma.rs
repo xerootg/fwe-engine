@@ -91,7 +91,7 @@ pub struct XdmaJobStats {
     pub cycles: u64,
     pub beats_written: u64,
     pub rows_written: u64,
-    pub act_loads: u32,
+    pub act_loads: u64,
     pub polls: u64,
 }
 
@@ -100,6 +100,15 @@ impl XdmaJobStats {
     #[must_use]
     pub fn engine_time_ns(&self) -> f64 {
         (self.cycles as f64 / ENGINE_CLOCK_HZ) * 1e9
+    }
+
+    /// Accumulates `other` into `self` using saturating arithmetic so long sessions never wrap.
+    pub fn saturating_add_assign(&mut self, other: Self) {
+        self.cycles = self.cycles.saturating_add(other.cycles);
+        self.beats_written = self.beats_written.saturating_add(other.beats_written);
+        self.rows_written = self.rows_written.saturating_add(other.rows_written);
+        self.act_loads = self.act_loads.saturating_add(other.act_loads);
+        self.polls = self.polls.saturating_add(other.polls);
     }
 }
 
@@ -567,6 +576,9 @@ mod linux_impl {
 
     impl Drop for XdmaDevice {
         fn drop(&mut self) {
+            if self.in_flight.is_some() {
+                let _ = self.ensure_idle();
+            }
             // SAFETY: `bar0` was returned by `mmap(..., BAR0_MAP_BYTES, ...)` in `open`.
             unsafe {
                 let _ = munmap(self.bar0.as_ptr().cast::<c_void>(), BAR0_MAP_BYTES);
@@ -889,6 +901,11 @@ mod linux_impl {
             })
         }
 
+        /// Drains any in-flight hardware job without reading result rows (used on error paths).
+        pub fn drain_in_flight(&mut self) -> Result<(), XdmaError> {
+            self.ensure_idle()
+        }
+
         /// Polls BAR0 `STATUS` until `inflight` finishes, validates counters, and copies `f32` outputs.
         pub fn finish_single_column_job(
             &mut self,
@@ -996,7 +1013,7 @@ mod linux_impl {
                 cycles: u64::from(cycles),
                 beats_written: u64::from(beats_written),
                 rows_written: u64::from(rows_written),
-                act_loads: u32::from(inflight.act_loaded),
+                act_loads: u64::from(inflight.act_loaded),
                 polls,
             })
         }
@@ -1040,6 +1057,10 @@ mod linux_impl {
             _n_rows: usize,
             _act_blocks: &[Q8KBlock],
         ) -> Result<XdmaInFlight, XdmaError> {
+            Err(XdmaError::UnsupportedPlatform)
+        }
+
+        pub fn drain_in_flight(&mut self) -> Result<(), XdmaError> {
             Err(XdmaError::UnsupportedPlatform)
         }
 
