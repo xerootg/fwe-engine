@@ -259,6 +259,70 @@ impl CudaBuffer {
         self.ptr
     }
 
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Zeroes all bytes in this device buffer asynchronously on `stream`.
+    ///
+    /// # Safety
+    /// The caller must ensure `self` stays alive and is not concurrently accessed on another
+    /// stream until `stream` is synchronized (or destroyed via `CudaStream::drop`).
+    pub unsafe fn zero_async(&mut self, stream: &CudaStream) -> Result<(), BackendError> {
+        if !Arc::ptr_eq(&self.ctx, &stream.ctx) {
+            return Err(BackendError::InvalidCapability(
+                "CUDA buffer and stream belong to different contexts",
+            ));
+        }
+        self.ctx.make_current()?;
+        // SAFETY: `self.ptr` owns `self.byte_len` valid device bytes in the same context as
+        // `stream`, and the caller guarantees synchronization before drop or cross-stream access.
+        check_cu(
+            unsafe {
+                (self.ctx.api().cu_memset_d8_async)(self.ptr, 0, self.byte_len, stream.raw())
+            },
+            "cuMemsetD8Async failed",
+        )
+    }
+
+    /// Copies all bytes from `src` into `self` asynchronously on `stream` (device-to-device).
+    ///
+    /// # Safety
+    /// The caller must ensure both `self` and `src` stay alive and are not concurrently accessed
+    /// on another stream until `stream` is synchronized (or destroyed via `CudaStream::drop`).
+    pub unsafe fn copy_from_device_async(
+        &mut self,
+        src: &Self,
+        stream: &CudaStream,
+    ) -> Result<(), BackendError> {
+        if !Arc::ptr_eq(&self.ctx, &stream.ctx) || !Arc::ptr_eq(&self.ctx, &src.ctx) {
+            return Err(BackendError::InvalidCapability(
+                "CUDA D2D copy buffers and stream must belong to the same context",
+            ));
+        }
+        if src.byte_len != self.byte_len {
+            return Err(BackendError::WeightSliceLengthMismatch {
+                expected: self.byte_len,
+                actual: src.byte_len,
+            });
+        }
+        self.ctx.make_current()?;
+        // SAFETY: Both `self` and `src` are valid device allocations of `self.byte_len` bytes in
+        // the same context, Rust borrow rules guarantee non-overlap, and caller synchronizes.
+        check_cu(
+            unsafe {
+                (self.ctx.api().cu_memcpy_d_to_d_async)(
+                    self.ptr,
+                    src.ptr,
+                    self.byte_len,
+                    stream.raw(),
+                )
+            },
+            "cuMemcpyDtoDAsync failed",
+        )
+    }
+
     /// Enqueues an asynchronous host-to-device DMA transfer on `stream`.
     ///
     /// # Safety

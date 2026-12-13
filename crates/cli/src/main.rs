@@ -11,9 +11,10 @@ use std::time::Instant;
 use fwe_backend_cpu::{CpuBackend, DEFAULT_CPU_THREADS};
 use fwe_backend_cuda::{CudaBackend, CudaDeviceProfile};
 use fwe_backend_fpga::{FpgaBackend, FpgaBoardProfile};
-use fwe_core::attention::KvPrecision;
+use fwe_core::attention::{KvPrecision, gqa_decode_step};
 use fwe_core::backend::{RowSliceBackend, RowSliceJob};
-use fwe_core::config::ModelConfig;
+use fwe_core::config::{AttentionSpec, LinearAttentionSpec, ModelConfig};
+use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping, GdnLayerState};
 use fwe_core::ggml_quant::{QuantType, dot_row_k_columns};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
 use fwe_core::tensor::{
@@ -23,11 +24,12 @@ use fwe_formats::gguf::{GgmlType, GgufFile};
 use fwe_formats::packer::{PackDirective, pack_iq4_xs_bundle};
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::arena::DecodeArena;
+use fwe_runtime::cache::LayerKvBuffer;
 use fwe_runtime::model::{Qwen35Runner, argmax_token};
 use fwe_runtime::planner::{DeviceInventory, FfnSplitPlan, PlacementPlanner, PlacementPolicy};
 use fwe_runtime::scheduler::SplitMatMulScheduler;
 
-use crate::gguf_model::{FpgaSplitConfig, GgufCpuModel};
+use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -64,6 +66,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             cmd_verify_cuda()
         }
+        "verify-cuda-state" => {
+            if args.len() > 1 {
+                return Err("usage: fwe verify-cuda-state".into());
+            }
+            cmd_verify_cuda_state()
+        }
         "verify-fpga" => cmd_verify_fpga(&args[1..]),
         "verify-split" => {
             if args.len() > 1 {
@@ -99,6 +107,9 @@ fn print_usage() {
     );
     println!(
         "  verify-cuda                        Verify all 7 CUDA warp kernels against fwe-core"
+    );
+    println!(
+        "  verify-cuda-state                  Verify GPU-resident KV (F32/F16/Q8_0) + GDN state & rollback"
     );
     println!(
         "  verify-fpga [--dev /dev/xdma0] [--rows N] [--cols N]  Verify bit-exact FPGA XDMA hardware"
@@ -695,10 +706,21 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let gpu_vram_bytes = gpu_vram_mib
         .checked_mul(1024 * 1024)
         .ok_or("--gpu-vram-mib overflow")?;
+    let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
+        max_seq_len,
+        kv_precision,
+        enable_snapshots: use_mtp,
+    });
     let t_load = Instant::now();
     let mut gguf = GgufFile::open(gguf_path)?;
     let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
-    let mut model = GgufCpuModel::from_gguf(&mut gguf, threads, gpu_vram_bytes, fpga_cfg.as_ref())?;
+    let mut model = GgufCpuModel::from_gguf(
+        &mut gguf,
+        threads,
+        gpu_vram_bytes,
+        cuda_state,
+        fpga_cfg.as_ref(),
+    )?;
     let load_secs = t_load.elapsed().as_secs_f64();
 
     let prompt_tokens = tokenizer.encode(&prompt_text, true);
@@ -726,12 +748,14 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut runner = Qwen35Runner::new_boxed(cfg, max_seq_len, kv_precision)?;
 
     eprintln!(
-        "Loaded {:.2} GiB weights in {:.2}s (threads={}, avx2={}, gpu_vram={:.1} MiB, fpga_ddr4={:.1} MiB [{} matrices], kv={:?}, mtp={}, prompt_tokens={})",
+        "Loaded {:.2} GiB weights in {:.2}s (threads={}, avx2={}, gpu_vram={:.1} MiB [kv={}, gdn={}], fpga_ddr4={:.1} MiB [{} matrices], kv={:?}, mtp={}, prompt_tokens={})",
         model.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
         load_secs,
         model.num_threads(),
         model.avx2_enabled(),
         model.cuda_vram_allocated_bytes() as f64 / (1024.0 * 1024.0),
+        model.cuda_kv_layers(),
+        model.cuda_gdn_layers(),
         model.fpga_ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
         model.fpga_split_matrices(),
         kv_precision,
@@ -853,8 +877,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     cur_h_col = 1;
                     cur_h_pos = pos_t0 + 1;
                 } else {
-                    // Roll back column 1 (d1) across all full-attention KV & linear-attention GDN layers.
-                    runner.restore_trunk_snapshot(&snap)?;
+                    // Roll back column 1 (d1) across all host & GPU full-attention KV and GDN layers.
+                    runner.restore_trunk_snapshot_with_weights(&mut model, &snap)?;
                     if emit_token(v1, &mut generated, &mut pending_utf8, &mut stdout)? {
                         break;
                     }
@@ -1112,6 +1136,236 @@ fn cmd_verify_cuda() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!(
         "All 7 CUDA warp-parallel kernels verified (VRAM used: {:.2} MiB).",
+        gpu.vram_allocated_bytes() as f64 / (1024.0 * 1024.0)
+    );
+    Ok(())
+}
+
+fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
+    // Keep total VRAM footprint under 4 MiB so this runs live alongside resident workloads.
+    let mut gpu = CudaBackend::initialize_with_limits(0, 4 * 1024 * 1024, 256, 256)?;
+    let (free_b, total_b) = gpu.vram_mem_info()?;
+    println!(
+        "CUDA device: {} | VRAM: {:.1} MiB free / {:.1} MiB total",
+        gpu.profile().capabilities().name(),
+        free_b as f64 / (1024.0 * 1024.0),
+        total_b as f64 / (1024.0 * 1024.0),
+    );
+
+    // 1. Verify GPU-resident KV cache + online Flash-Decoding GQA across F32, F16, Q8_0
+    //    (both gated and ungated) at Qwen3.8 head geometry (head_dim=256, 6:1 GQA ratio),
+    //    including O(1) rollback and reset.
+    let q_heads = 6usize;
+    let kv_heads = 1usize;
+    let head_dim = 256usize;
+    let max_seq_len = 24usize;
+    let q_dim = q_heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+
+    for output_gate in [true, false] {
+        let spec = AttentionSpec::new(q_heads, kv_heads, head_dim, output_gate)?;
+        for prec in [KvPrecision::F32, KvPrecision::F16, KvPrecision::Q8_0] {
+            let gpu_kv = gpu.alloc_kv_layer(spec, max_seq_len, prec)?;
+            let mut host_kv = LayerKvBuffer::new(spec, max_seq_len, prec)?;
+            let mut host_scores = vec![0.0_f32; max_seq_len];
+            let mut host_out = vec![0.0_f32; q_dim];
+            let mut gpu_out = vec![0.0_f32; q_dim];
+            let mut max_err = 0.0_f32;
+
+            let mut run_step = |step: usize,
+                                gpu: &mut CudaBackend,
+                                host_kv: &mut LayerKvBuffer,
+                                max_err: &mut f32|
+             -> Result<(), Box<dyn std::error::Error>> {
+                let q: Vec<f32> = (0..q_dim)
+                    .map(|i| (((step * 17 + i * 3) as f32) * 0.071).sin() * 0.6)
+                    .collect();
+                let gate_vec: Vec<f32> = (0..q_dim)
+                    .map(|i| (((step * 11 + i * 5) as f32) * 0.043).cos() * 1.2)
+                    .collect();
+                let k: Vec<f32> = (0..kv_dim)
+                    .map(|i| (((step * 23 + i * 7) as f32) * 0.053).cos() * 0.5)
+                    .collect();
+                let v: Vec<f32> = (0..kv_dim)
+                    .map(|i| (((step * 31 + i * 13) as f32) * 0.061).sin() * 0.4)
+                    .collect();
+                let gate_ref = output_gate.then_some(gate_vec.as_slice());
+
+                host_kv.append_token(&k, &v)?;
+                let view = host_kv.as_view()?;
+                gqa_decode_step(spec, &q, gate_ref, view, &mut host_scores, &mut host_out)?;
+                gpu.kv_append_and_gqa_step(gpu_kv, &q, gate_ref, &k, &v, &mut gpu_out)?;
+
+                for (&a, &b) in host_out.iter().zip(gpu_out.iter()) {
+                    let e = (a - b).abs();
+                    if e > *max_err {
+                        *max_err = e;
+                    }
+                }
+                Ok(())
+            };
+
+            for step in 0..16 {
+                run_step(step, &mut gpu, &mut host_kv, &mut max_err)?;
+            }
+            // Exercise O(1) rollback to 8, then append 4 new tokens.
+            host_kv.rollback_to(8)?;
+            gpu.kv_layer_rollback_to(gpu_kv, 8)?;
+            if gpu.kv_layer_seq_len(gpu_kv)? != 8 {
+                return Err("CUDA KV seq_len mismatch after rollback".into());
+            }
+            for step in 100..104 {
+                run_step(step, &mut gpu, &mut host_kv, &mut max_err)?;
+            }
+            // Exercise reset to 0, then append 4 fresh tokens.
+            host_kv.reset();
+            gpu.kv_layer_reset(gpu_kv)?;
+            for step in 200..204 {
+                run_step(step, &mut gpu, &mut host_kv, &mut max_err)?;
+            }
+
+            let tol = match prec {
+                KvPrecision::F32 => 1e-5_f32,
+                KvPrecision::F16 | KvPrecision::Q8_0 => 1e-4_f32,
+            };
+            if max_err > tol {
+                return Err(format!(
+                    "CUDA KV/GQA ({prec:?}, gated={output_gate}) max_abs_err={max_err:.3e} exceeded {tol:.1e}"
+                )
+                .into());
+            }
+            println!(
+                "  KV+GQA {prec:?} (gated={output_gate}): PASS (max_abs_err={max_err:.3e}, 24 steps + rollback + reset)"
+            );
+        }
+    }
+
+    // 2. Verify GPU-resident Gated DeltaNet (Conv1d+SiLU + recurrent state + fused gated RMSNorm)
+    //    at Qwen3.8 head geometry (dk=128, dv=128, 3:1 V:K head ratio, conv_k=4), plus
+    //    device-to-device snapshot/restore and reset across both GGUF and raw conventions.
+    let nk = 2usize;
+    let dk = 128usize;
+    let nv = 6usize;
+    let dv = 128usize;
+    let conv_k = 4usize;
+    let gdn_spec = LinearAttentionSpec::new(conv_k, nk, dk, nv, dv)?;
+    let conv_dim = 2 * nk * dk + nv * dv;
+    let val_dim = nv * dv;
+    let eps = 1e-6_f32;
+
+    let conv_w: Vec<f32> = (0..conv_dim * conv_k)
+        .map(|i| (((i as f32) * 0.037).sin()) * 0.25)
+        .collect();
+    let dt_bias: Vec<f32> = (0..nv).map(|i| -0.4 + 0.12 * (i as f32)).collect();
+    let norm_w: Vec<f32> = (0..dv).map(|i| 0.8 + 0.01 * ((i % 17) as f32)).collect();
+
+    for (decay_conv, head_map) in [
+        (GdnDecayConvention::NegExpA, GdnHeadMapping::Cyclic),
+        (GdnDecayConvention::LogA, GdnHeadMapping::Grouped),
+    ] {
+        let a_param: Vec<f32> = (0..nv)
+            .map(|i| match decay_conv {
+                GdnDecayConvention::NegExpA => -0.15 - 0.04 * (i as f32),
+                GdnDecayConvention::LogA => -1.5 + 0.1 * (i as f32),
+            })
+            .collect();
+        let gpu_gdn = gpu.alloc_gdn_layer(gdn_spec, &conv_w, &a_param, &dt_bias, &norm_w, true)?;
+        let mut host_gdn = GdnLayerState::new_boxed(gdn_spec)?;
+        let mut host_conv_out = vec![0.0_f32; conv_dim];
+        let mut host_out = vec![0.0_f32; val_dim];
+        let mut gpu_out = vec![0.0_f32; val_dim];
+        let mut snap_conv = vec![0.0_f32; host_gdn.conv_window().len()];
+        let mut snap_rec = vec![0.0_f32; host_gdn.recurrent_state().len()];
+        let mut max_err = 0.0_f32;
+
+        let mut run_gdn = |step: usize,
+                           gpu: &mut CudaBackend,
+                           host_gdn: &mut GdnLayerState,
+                           max_err: &mut f32|
+         -> Result<(), Box<dyn std::error::Error>> {
+            let mixed: Vec<f32> = (0..conv_dim)
+                .map(|i| (((step * 19 + i * 3) as f32) * 0.041).sin() * 0.35)
+                .collect();
+            let z: Vec<f32> = (0..val_dim)
+                .map(|i| (((step * 13 + i * 7) as f32) * 0.029).cos() * 0.6)
+                .collect();
+            let a: Vec<f32> = (0..nv)
+                .map(|i| (((step * 7 + i * 5) as f32) * 0.17).sin() * 0.5)
+                .collect();
+            let b: Vec<f32> = (0..nv)
+                .map(|i| (((step * 11 + i * 9) as f32) * 0.13).cos() * 0.7)
+                .collect();
+
+            host_gdn.causal_conv1d_step_silu(&mixed, &conv_w, &mut host_conv_out)?;
+            host_gdn.recurrent_step(
+                &host_conv_out,
+                &z,
+                &a,
+                &b,
+                &a_param,
+                &dt_bias,
+                decay_conv,
+                head_map,
+                &norm_w,
+                eps,
+                &mut host_out,
+            )?;
+            gpu.gdn_conv_and_recurrent_step(
+                gpu_gdn,
+                &mixed,
+                &z,
+                &a,
+                &b,
+                decay_conv,
+                head_map,
+                eps,
+                &mut gpu_out,
+            )?;
+
+            for (&h, &g) in host_out.iter().zip(gpu_out.iter()) {
+                let e = (h - g).abs();
+                if e > *max_err {
+                    *max_err = e;
+                }
+            }
+            Ok(())
+        };
+
+        for step in 0..4 {
+            run_gdn(step, &mut gpu, &mut host_gdn, &mut max_err)?;
+        }
+        // Capture snapshot at step 4, advance 3 speculative steps, then restore and diverge.
+        snap_conv.copy_from_slice(host_gdn.conv_window());
+        snap_rec.copy_from_slice(host_gdn.recurrent_state());
+        gpu.gdn_layer_capture_snapshot(gpu_gdn)?;
+        for step in 4..7 {
+            run_gdn(step, &mut gpu, &mut host_gdn, &mut max_err)?;
+        }
+        host_gdn.restore_state(&snap_conv, &snap_rec)?;
+        gpu.gdn_layer_restore_snapshot(gpu_gdn)?;
+        for step in 50..53 {
+            run_gdn(step, &mut gpu, &mut host_gdn, &mut max_err)?;
+        }
+        // Reset and run 2 fresh steps.
+        host_gdn.reset();
+        gpu.gdn_layer_reset(gpu_gdn)?;
+        for step in 90..92 {
+            run_gdn(step, &mut gpu, &mut host_gdn, &mut max_err)?;
+        }
+
+        if max_err > 1e-5 {
+            return Err(format!(
+                "CUDA GDN ({decay_conv:?}, {head_map:?}) max_abs_err={max_err:.3e} exceeded 1e-5"
+            )
+            .into());
+        }
+        println!(
+            "  GDN ({decay_conv:?}, {head_map:?}): PASS (max_abs_err={max_err:.3e}, 12 steps + D2D snapshot rollback + reset)"
+        );
+    }
+
+    println!(
+        "All GPU-resident KV + GDN state kernels verified (VRAM used: {:.2} MiB).",
         gpu.vram_allocated_bytes() as f64 / (1024.0 * 1024.0)
     );
     Ok(())

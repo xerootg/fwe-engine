@@ -1,0 +1,1213 @@
+//! Safe Rust RAII VRAM arenas for GPU-resident Qwen3.8 KV caches and Gated DeltaNet state.
+//!
+//! All device buffers, pinned host staging, kernel module lifetime, and stream synchronization
+//! are managed in Rust. Kernels live in `kernels/qwen35_state.cu` (compiled via NVRTC).
+
+use core::ffi::c_void;
+use std::sync::Arc;
+
+use fwe_core::attention::KvPrecision;
+use fwe_core::backend::BackendError;
+use fwe_core::config::{AttentionSpec, LinearAttentionSpec};
+use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
+use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0};
+
+use crate::raii::{CudaBuffer, CudaContext, CudaModule, CudaPinnedBuffer, CudaStream};
+use crate::sys::CuFunction;
+
+/// Embedded minimal `.cu` state kernels compiled at runtime via NVRTC for the host GPU arch.
+pub(crate) const STATE_KERNEL_SOURCE: &str = include_str!("../kernels/qwen35_state.cu");
+
+/// Maximum per-head dimension supported by the single-block online Flash-Decoding & GDN kernels.
+const MAX_CUDA_HEAD_DIM: usize = 256;
+const WARP_SIZE: usize = 32;
+
+/// Resolved CUDA kernel handles for KV cache append, online GQA decode, and GDN state updates.
+pub(crate) struct StateKernels {
+    kv_append_f32: CuFunction,
+    kv_append_f16: CuFunction,
+    kv_append_q8_0: CuFunction,
+    gqa_decode_f32: CuFunction,
+    gqa_decode_f16: CuFunction,
+    gqa_decode_q8_0: CuFunction,
+    gdn_conv1d_silu: CuFunction,
+    gdn_recurrent_step: CuFunction,
+}
+
+impl std::fmt::Debug for StateKernels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateKernels").finish_non_exhaustive()
+    }
+}
+
+impl StateKernels {
+    pub(crate) fn load(module: &CudaModule) -> Result<Self, BackendError> {
+        Ok(Self {
+            kv_append_f32: module.get_function(c"fwe_kv_append_f32")?,
+            kv_append_f16: module.get_function(c"fwe_kv_append_f16")?,
+            kv_append_q8_0: module.get_function(c"fwe_kv_append_q8_0")?,
+            gqa_decode_f32: module.get_function(c"fwe_gqa_decode_f32")?,
+            gqa_decode_f16: module.get_function(c"fwe_gqa_decode_f16")?,
+            gqa_decode_q8_0: module.get_function(c"fwe_gqa_decode_q8_0")?,
+            gdn_conv1d_silu: module.get_function(c"fwe_gdn_conv1d_silu")?,
+            gdn_recurrent_step: module.get_function(c"fwe_gdn_recurrent_step")?,
+        })
+    }
+}
+
+/// Device-resident full-attention KV cache for one transformer layer.
+#[derive(Debug)]
+pub(crate) struct CudaKvLayer {
+    spec: AttentionSpec,
+    precision: KvPrecision,
+    max_seq_len: usize,
+    seq_len: usize,
+    keys: CudaBuffer,
+    values: CudaBuffer,
+}
+
+/// Device-resident Gated DeltaNet convolution window, recurrent state, static 1D weights,
+/// and optional device-to-device snapshot buffers for lossless MTP rollback.
+#[derive(Debug)]
+pub(crate) struct CudaGdnLayer {
+    spec: LinearAttentionSpec,
+    conv_dim: usize,
+    conv_window: CudaBuffer,
+    recurrent_state: CudaBuffer,
+    conv_weight: CudaBuffer,
+    a_param: CudaBuffer,
+    dt_bias: CudaBuffer,
+    norm_weight: CudaBuffer,
+    snap_conv: Option<CudaBuffer>,
+    snap_recurrent: Option<CudaBuffer>,
+    snap_valid: bool,
+    a_param_all_non_positive: bool,
+}
+
+/// Shared, lazily grown, zero-hot-path-allocation staging buffers for KV and GDN device kernels.
+#[derive(Debug, Default)]
+pub(crate) struct StateStaging {
+    pinned_in: Option<CudaPinnedBuffer>,
+    pinned_out: Option<CudaPinnedBuffer>,
+    dev_in: Option<CudaBuffer>,
+    dev_conv_out: Option<CudaBuffer>,
+    dev_out: Option<CudaBuffer>,
+}
+
+/// Owns all GPU-resident KV layers, GDN layers, and their compiled NVRTC state module.
+#[derive(Debug)]
+pub(crate) struct CudaStateArena {
+    module: Option<CudaModule>,
+    kernels: Option<StateKernels>,
+    staging: StateStaging,
+    kv_layers: Vec<CudaKvLayer>,
+    gdn_layers: Vec<CudaGdnLayer>,
+}
+
+impl CudaStateArena {
+    pub(crate) fn new() -> Self {
+        Self {
+            module: None,
+            kernels: None,
+            staging: StateStaging::default(),
+            kv_layers: Vec::new(),
+            gdn_layers: Vec::new(),
+        }
+    }
+
+    fn ensure_module(&mut self, ctx: &Arc<CudaContext>) -> Result<(), BackendError> {
+        if self.module.is_some() {
+            return Ok(());
+        }
+        let module =
+            CudaModule::compile_and_load(Arc::clone(ctx), STATE_KERNEL_SOURCE, "qwen35_state.cu")?;
+        let kernels = StateKernels::load(&module)?;
+        self.module = Some(module);
+        self.kernels = Some(kernels);
+        Ok(())
+    }
+
+    fn check_staging_and_layer_budget(
+        staging: &StateStaging,
+        vram_budget: u64,
+        vram_allocated: u64,
+        need_in_f32: usize,
+        need_conv_f32: usize,
+        need_out_f32: usize,
+        extra_vram: u64,
+    ) -> Result<(usize, usize, usize), BackendError> {
+        let in_bytes = need_in_f32
+            .checked_mul(4)
+            .ok_or(BackendError::InvalidCapability(
+                "CUDA state staging input overflow",
+            ))?;
+        let conv_bytes = need_conv_f32
+            .checked_mul(4)
+            .ok_or(BackendError::InvalidCapability(
+                "CUDA state staging conv overflow",
+            ))?;
+        let out_bytes = need_out_f32
+            .checked_mul(4)
+            .ok_or(BackendError::InvalidCapability(
+                "CUDA state staging output overflow",
+            ))?;
+
+        let cur_in = staging.dev_in.as_ref().map_or(0, CudaBuffer::byte_len);
+        let cur_conv = staging
+            .dev_conv_out
+            .as_ref()
+            .map_or(0, CudaBuffer::byte_len);
+        let cur_out = staging.dev_out.as_ref().map_or(0, CudaBuffer::byte_len);
+
+        let delta_vram = (in_bytes.saturating_sub(cur_in) as u64)
+            .checked_add(conv_bytes.saturating_sub(cur_conv) as u64)
+            .and_then(|v| v.checked_add(out_bytes.saturating_sub(cur_out) as u64))
+            .ok_or(BackendError::InvalidCapability(
+                "CUDA state staging VRAM overflow",
+            ))?;
+        let total_needed =
+            delta_vram
+                .checked_add(extra_vram)
+                .ok_or(BackendError::InvalidCapability(
+                    "CUDA state layer VRAM overflow",
+                ))?;
+        if total_needed > vram_budget.saturating_sub(vram_allocated) {
+            return Err(BackendError::HardwareUnavailable(
+                "CUDA state layer exceeds remaining VRAM budget",
+            ));
+        }
+        Ok((in_bytes, conv_bytes, out_bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn grow_staging_f32(
+        ctx: &Arc<CudaContext>,
+        vram_allocated: &mut u64,
+        staging: &mut StateStaging,
+        need_in_f32: usize,
+        in_bytes: usize,
+        conv_bytes: usize,
+        need_out_f32: usize,
+        out_bytes: usize,
+    ) -> Result<(), BackendError> {
+        let cur_in = staging.dev_in.as_ref().map_or(0, CudaBuffer::byte_len);
+        let cur_conv = staging
+            .dev_conv_out
+            .as_ref()
+            .map_or(0, CudaBuffer::byte_len);
+        let cur_out = staging.dev_out.as_ref().map_or(0, CudaBuffer::byte_len);
+
+        if in_bytes > cur_in {
+            let new_dev = CudaBuffer::alloc(Arc::clone(ctx), in_bytes)?;
+            let new_pin = CudaPinnedBuffer::alloc_f32(Arc::clone(ctx), need_in_f32)?;
+            *vram_allocated = vram_allocated
+                .saturating_sub(cur_in as u64)
+                .saturating_add(in_bytes as u64);
+            staging.dev_in = Some(new_dev);
+            staging.pinned_in = Some(new_pin);
+        }
+        if conv_bytes > cur_conv {
+            let new_dev = CudaBuffer::alloc(Arc::clone(ctx), conv_bytes)?;
+            *vram_allocated = vram_allocated
+                .saturating_sub(cur_conv as u64)
+                .saturating_add(conv_bytes as u64);
+            staging.dev_conv_out = Some(new_dev);
+        }
+        if out_bytes > cur_out {
+            let new_dev = CudaBuffer::alloc(Arc::clone(ctx), out_bytes)?;
+            let new_pin = CudaPinnedBuffer::alloc_f32(Arc::clone(ctx), need_out_f32)?;
+            *vram_allocated = vram_allocated
+                .saturating_sub(cur_out as u64)
+                .saturating_add(out_bytes as u64);
+            staging.dev_out = Some(new_dev);
+            staging.pinned_out = Some(new_pin);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn alloc_kv_layer(
+        &mut self,
+        ctx: &Arc<CudaContext>,
+        stream: &CudaStream,
+        vram_budget: u64,
+        vram_allocated: &mut u64,
+        spec: AttentionSpec,
+        max_seq_len: usize,
+        precision: KvPrecision,
+    ) -> Result<usize, BackendError> {
+        let head_dim = spec.head_dim();
+        if max_seq_len == 0 || u32::try_from(max_seq_len).is_err() {
+            return Err(BackendError::InvalidCapability(
+                "KV max_seq_len must be in 1..=u32::MAX",
+            ));
+        }
+        if !(WARP_SIZE..=MAX_CUDA_HEAD_DIM).contains(&head_dim)
+            || !head_dim.is_multiple_of(WARP_SIZE)
+        {
+            return Err(BackendError::InvalidCapability(
+                "CUDA GQA requires head_dim in 32..=256 and a multiple of 32",
+            ));
+        }
+        let q_heads = spec.num_attention_heads();
+        let kv_heads = spec.num_key_value_heads();
+        let q_dim = q_heads
+            .checked_mul(head_dim)
+            .ok_or(BackendError::InvalidCapability("KV q_dim overflow"))?;
+        let kv_dim = kv_heads
+            .checked_mul(head_dim)
+            .ok_or(BackendError::InvalidCapability("KV kv_dim overflow"))?;
+        if u32::try_from(q_heads).is_err()
+            || u32::try_from(kv_heads).is_err()
+            || u32::try_from(kv_dim).is_err()
+        {
+            return Err(BackendError::InvalidCapability(
+                "KV head geometry exceeds u32 kernel launch bounds",
+            ));
+        }
+
+        let buf_bytes = match precision {
+            KvPrecision::F32 => max_seq_len
+                .checked_mul(kv_dim)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or(BackendError::InvalidCapability("KV F32 byte overflow"))?,
+            KvPrecision::F16 => max_seq_len
+                .checked_mul(kv_dim)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or(BackendError::InvalidCapability("KV F16 byte overflow"))?,
+            KvPrecision::Q8_0 => {
+                let blocks_per_token = kv_dim / QK8_0;
+                max_seq_len
+                    .checked_mul(blocks_per_token)
+                    .and_then(|v| v.checked_mul(Q8_0_BLOCK_BYTES))
+                    .ok_or(BackendError::InvalidCapability("KV Q8_0 byte overflow"))?
+            }
+        };
+        let total_kv_vram = (buf_bytes as u64)
+            .checked_mul(2)
+            .ok_or(BackendError::InvalidCapability("KV total VRAM overflow"))?;
+
+        // Input layout in `dev_in`: [q (q_dim), gate (q_dim if gated), k (kv_dim), v (kv_dim)].
+        let gate_dim = if spec.output_gate() { q_dim } else { 0 };
+        let need_in_f32 = q_dim
+            .checked_add(gate_dim)
+            .and_then(|v| v.checked_add(kv_dim))
+            .and_then(|v| v.checked_add(kv_dim))
+            .ok_or(BackendError::InvalidCapability("KV staging size overflow"))?;
+
+        let (in_bytes, conv_bytes, out_bytes) = Self::check_staging_and_layer_budget(
+            &self.staging,
+            vram_budget,
+            *vram_allocated,
+            need_in_f32,
+            0,
+            q_dim,
+            total_kv_vram,
+        )?;
+        self.ensure_module(ctx)?;
+        Self::grow_staging_f32(
+            ctx,
+            vram_allocated,
+            &mut self.staging,
+            need_in_f32,
+            in_bytes,
+            conv_bytes,
+            q_dim,
+            out_bytes,
+        )?;
+
+        let mut keys = CudaBuffer::alloc(Arc::clone(ctx), buf_bytes)?;
+        let mut values = CudaBuffer::alloc(Arc::clone(ctx), buf_bytes)?;
+        let zero_res = (|| -> Result<(), BackendError> {
+            // SAFETY: `keys` and `values` stay alive and unused until `stream.synchronize()` below.
+            unsafe {
+                keys.zero_async(stream)?;
+                values.zero_async(stream)?;
+            }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        zero_res?;
+        sync_res?;
+
+        *vram_allocated = vram_allocated.saturating_add(total_kv_vram);
+        let idx = self.kv_layers.len();
+        self.kv_layers.push(CudaKvLayer {
+            spec,
+            precision,
+            max_seq_len,
+            seq_len: 0,
+            keys,
+            values,
+        });
+        Ok(idx)
+    }
+
+    pub(crate) fn kv_seq_len(&self, idx: usize) -> Result<usize, BackendError> {
+        self.kv_layers
+            .get(idx)
+            .map(|l| l.seq_len)
+            .ok_or(BackendError::InvalidCapability("invalid CudaKvLayerHandle"))
+    }
+
+    pub(crate) fn kv_rollback_to(
+        &mut self,
+        idx: usize,
+        new_seq_len: usize,
+    ) -> Result<(), BackendError> {
+        let layer = self
+            .kv_layers
+            .get_mut(idx)
+            .ok_or(BackendError::InvalidCapability("invalid CudaKvLayerHandle"))?;
+        if new_seq_len > layer.seq_len {
+            return Err(BackendError::InvalidCapability(
+                "cannot roll back CUDA KV cache forward past current seq_len",
+            ));
+        }
+        layer.seq_len = new_seq_len;
+        Ok(())
+    }
+
+    pub(crate) fn kv_reset(&mut self, idx: usize) -> Result<(), BackendError> {
+        let layer = self
+            .kv_layers
+            .get_mut(idx)
+            .ok_or(BackendError::InvalidCapability("invalid CudaKvLayerHandle"))?;
+        layer.seq_len = 0;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kv_append_and_gqa_step(
+        &mut self,
+        stream: &CudaStream,
+        idx: usize,
+        q_normed: &[f32],
+        gate: Option<&[f32]>,
+        k_normed: &[f32],
+        v: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        let layer = self
+            .kv_layers
+            .get_mut(idx)
+            .ok_or(BackendError::InvalidCapability("invalid CudaKvLayerHandle"))?;
+        if layer.seq_len >= layer.max_seq_len {
+            return Err(BackendError::InvalidCapability("CUDA KV cache is full"));
+        }
+        let q_heads = layer.spec.num_attention_heads();
+        let kv_heads = layer.spec.num_key_value_heads();
+        let head_dim = layer.spec.head_dim();
+        let q_dim = q_heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+
+        if q_normed.len() != q_dim {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: q_dim,
+                actual: q_normed.len(),
+            });
+        }
+        if k_normed.len() != kv_dim {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: kv_dim,
+                actual: k_normed.len(),
+            });
+        }
+        if v.len() != kv_dim {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: kv_dim,
+                actual: v.len(),
+            });
+        }
+        if out.len() != q_dim {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: q_dim,
+                actual: out.len(),
+            });
+        }
+        let has_gate = match (layer.spec.output_gate(), gate) {
+            (true, Some(g)) if g.len() == q_dim => true,
+            (true, Some(g)) => {
+                return Err(BackendError::ActivationSliceLengthMismatch {
+                    expected: q_dim,
+                    actual: g.len(),
+                });
+            }
+            (true, None) => {
+                return Err(BackendError::InvalidCapability(
+                    "gated attention layer requires gate tensor",
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(BackendError::InvalidCapability(
+                    "ungated attention layer received unexpected gate tensor",
+                ));
+            }
+            (false, None) => false,
+        };
+        if !q_normed.iter().all(|x| x.is_finite())
+            || !k_normed.iter().all(|x| x.is_finite())
+            || !v.iter().all(|x| x.is_finite())
+            || gate.is_some_and(|g| !g.iter().all(|x| x.is_finite()))
+        {
+            return Err(BackendError::InvalidCapability(
+                "non-finite value passed to CUDA KV/GQA step",
+            ));
+        }
+
+        let module = self
+            .module
+            .as_ref()
+            .ok_or(BackendError::HardwareUnavailable(
+                "CUDA state module not loaded",
+            ))?;
+        let kernels = self
+            .kernels
+            .as_ref()
+            .ok_or(BackendError::HardwareUnavailable(
+                "CUDA state kernels not loaded",
+            ))?;
+        let pinned_in =
+            self.staging
+                .pinned_in
+                .as_mut()
+                .ok_or(BackendError::HardwareUnavailable(
+                    "CUDA state pinned_in missing",
+                ))?;
+        let pinned_out =
+            self.staging
+                .pinned_out
+                .as_mut()
+                .ok_or(BackendError::HardwareUnavailable(
+                    "CUDA state pinned_out missing",
+                ))?;
+        let dev_in = self
+            .staging
+            .dev_in
+            .as_mut()
+            .ok_or(BackendError::HardwareUnavailable(
+                "CUDA state dev_in missing",
+            ))?;
+        let dev_out = self
+            .staging
+            .dev_out
+            .as_mut()
+            .ok_or(BackendError::HardwareUnavailable(
+                "CUDA state dev_out missing",
+            ))?;
+
+        // Pack [q, (gate), k, v] into one contiguous pinned host buffer for a single H2D DMA.
+        let gate_off = q_dim;
+        let k_off = gate_off + if has_gate { q_dim } else { 0 };
+        let v_off = k_off + kv_dim;
+        let total_in_f32 = v_off + kv_dim;
+        {
+            let pin = pinned_in.as_mut_slice();
+            pin[0..q_dim].copy_from_slice(q_normed);
+            if let Some(g) = gate {
+                pin[gate_off..gate_off + q_dim].copy_from_slice(g);
+            }
+            pin[k_off..k_off + kv_dim].copy_from_slice(k_normed);
+            pin[v_off..v_off + kv_dim].copy_from_slice(v);
+        }
+        let in_bytes = pinned_in.as_bytes(total_in_f32)?;
+
+        let base_in_ptr = dev_in.device_ptr();
+        let mut q_ptr = base_in_ptr;
+        let mut gate_ptr = if has_gate {
+            base_in_ptr + (gate_off as u64) * 4
+        } else {
+            base_in_ptr
+        };
+        let mut k_in_ptr = base_in_ptr + (k_off as u64) * 4;
+        let mut v_in_ptr = base_in_ptr + (v_off as u64) * 4;
+        let mut keys_ptr = layer.keys.device_ptr();
+        let mut values_ptr = layer.values.device_ptr();
+        let mut out_ptr = dev_out.device_ptr();
+
+        let mut pos_u32 = layer.seq_len as u32;
+        let mut next_seq_u32 = (layer.seq_len + 1) as u32;
+        let mut q_heads_u32 = q_heads as u32;
+        let mut kv_heads_u32 = kv_heads as u32;
+        let mut head_dim_u32 = head_dim as u32;
+        let mut has_gate_u32 = u32::from(has_gate);
+
+        let run_res = (|| -> Result<(), BackendError> {
+            // SAFETY: `pinned_in` remains alive and unmodified until `stream.synchronize()` below.
+            unsafe {
+                dev_in.copy_from_host_async(in_bytes, stream)?;
+            }
+
+            // 1. Append K and V directly into GPU VRAM KV cache at `pos_u32`.
+            match layer.precision {
+                KvPrecision::F32 | KvPrecision::F16 => {
+                    let mut stride_u32 = kv_dim as u32;
+                    let func = if layer.precision == KvPrecision::F32 {
+                        kernels.kv_append_f32
+                    } else {
+                        kernels.kv_append_f16
+                    };
+                    let mut params: [*mut c_void; 6] = [
+                        core::ptr::from_mut(&mut keys_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut values_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut k_in_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut v_in_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut pos_u32).cast::<c_void>(),
+                        core::ptr::from_mut(&mut stride_u32).cast::<c_void>(),
+                    ];
+                    let threads = 256u32;
+                    let grid_x = stride_u32.div_ceil(threads);
+                    // SAFETY: `params` matches `fwe_kv_append_{f32,f16}` signature.
+                    unsafe {
+                        module.launch_2d(func, grid_x, threads, 1, stream, &mut params)?;
+                    }
+                }
+                KvPrecision::Q8_0 => {
+                    let mut blocks_u32 = (kv_dim / QK8_0) as u32;
+                    let mut params: [*mut c_void; 6] = [
+                        core::ptr::from_mut(&mut keys_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut values_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut k_in_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut v_in_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut pos_u32).cast::<c_void>(),
+                        core::ptr::from_mut(&mut blocks_u32).cast::<c_void>(),
+                    ];
+                    // SAFETY: `params` matches `fwe_kv_append_q8_0` signature (1 warp per 32-elem block).
+                    unsafe {
+                        module.launch_2d(
+                            kernels.kv_append_q8_0,
+                            blocks_u32,
+                            32,
+                            1,
+                            stream,
+                            &mut params,
+                        )?;
+                    }
+                }
+            }
+
+            // 2. Run online Flash-Decoding gated GQA over `[0..next_seq_u32)` on the same stream.
+            let gqa_func = match layer.precision {
+                KvPrecision::F32 => kernels.gqa_decode_f32,
+                KvPrecision::F16 => kernels.gqa_decode_f16,
+                KvPrecision::Q8_0 => kernels.gqa_decode_q8_0,
+            };
+            let mut gqa_params: [*mut c_void; 10] = [
+                core::ptr::from_mut(&mut q_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut gate_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut keys_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut values_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut next_seq_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut q_heads_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut kv_heads_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut head_dim_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut has_gate_u32).cast::<c_void>(),
+            ];
+            // SAFETY: `gqa_params` matches `fwe_gqa_decode_{f32,f16,q8_0}` signature;
+            // `head_dim_u32` validated in `32..=256` and multiple of 32.
+            unsafe {
+                module.launch_2d(
+                    gqa_func,
+                    q_heads_u32,
+                    head_dim_u32,
+                    1,
+                    stream,
+                    &mut gqa_params,
+                )?;
+            }
+
+            let out_bytes = pinned_out.as_mut_bytes(q_dim)?;
+            // SAFETY: `pinned_out` remains alive and unread until `stream.synchronize()` below.
+            unsafe {
+                dev_out.copy_to_host_async(out_bytes, stream)?;
+            }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        run_res?;
+        sync_res?;
+
+        let host_out = &pinned_out.as_slice()[..q_dim];
+        if !host_out.iter().all(|x| x.is_finite()) {
+            return Err(BackendError::InvalidCapability(
+                "CUDA GQA kernel produced non-finite output",
+            ));
+        }
+        out.copy_from_slice(host_out);
+        layer.seq_len += 1;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn alloc_gdn_layer(
+        &mut self,
+        ctx: &Arc<CudaContext>,
+        stream: &CudaStream,
+        vram_budget: u64,
+        vram_allocated: &mut u64,
+        spec: LinearAttentionSpec,
+        conv_weight: &[f32],
+        a_param: &[f32],
+        dt_bias: &[f32],
+        norm_weight: &[f32],
+        enable_snapshot: bool,
+    ) -> Result<usize, BackendError> {
+        let nk = spec.num_key_heads();
+        let dk = spec.key_head_dim();
+        let nv = spec.num_value_heads();
+        let dv = spec.value_head_dim();
+        let conv_k = spec.conv_kernel_dim();
+
+        if dk == 0
+            || dk > MAX_CUDA_HEAD_DIM
+            || !(WARP_SIZE..=MAX_CUDA_HEAD_DIM).contains(&dv)
+            || !dv.is_multiple_of(WARP_SIZE)
+        {
+            return Err(BackendError::InvalidCapability(
+                "CUDA GDN requires dk in 1..=256 and dv in 32..=256 (multiple of 32)",
+            ));
+        }
+        let key_dim = nk
+            .checked_mul(dk)
+            .ok_or(BackendError::InvalidCapability("GDN key_dim overflow"))?;
+        let val_dim = nv
+            .checked_mul(dv)
+            .ok_or(BackendError::InvalidCapability("GDN val_dim overflow"))?;
+        let conv_dim = key_dim
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(val_dim))
+            .ok_or(BackendError::InvalidCapability("GDN conv_dim overflow"))?;
+        if u32::try_from(nk).is_err()
+            || u32::try_from(nv).is_err()
+            || u32::try_from(conv_k).is_err()
+            || u32::try_from(conv_dim).is_err()
+        {
+            return Err(BackendError::InvalidCapability(
+                "GDN geometry exceeds u32 kernel launch bounds",
+            ));
+        }
+        let conv_elems = conv_dim
+            .checked_mul(conv_k)
+            .ok_or(BackendError::InvalidCapability("GDN conv_window overflow"))?;
+        let state_elems = nv
+            .checked_mul(dk)
+            .and_then(|v| v.checked_mul(dv))
+            .ok_or(BackendError::InvalidCapability("GDN state overflow"))?;
+
+        if conv_weight.len() != conv_elems {
+            return Err(BackendError::WeightSliceLengthMismatch {
+                expected: conv_elems,
+                actual: conv_weight.len(),
+            });
+        }
+        if a_param.len() != nv {
+            return Err(BackendError::WeightSliceLengthMismatch {
+                expected: nv,
+                actual: a_param.len(),
+            });
+        }
+        if dt_bias.len() != nv {
+            return Err(BackendError::WeightSliceLengthMismatch {
+                expected: nv,
+                actual: dt_bias.len(),
+            });
+        }
+        if norm_weight.len() != dv {
+            return Err(BackendError::WeightSliceLengthMismatch {
+                expected: dv,
+                actual: norm_weight.len(),
+            });
+        }
+        if !conv_weight.iter().all(|x| x.is_finite())
+            || !a_param.iter().all(|x| x.is_finite())
+            || !dt_bias.iter().all(|x| x.is_finite())
+            || !norm_weight.iter().all(|x| x.is_finite())
+        {
+            return Err(BackendError::InvalidCapability(
+                "non-finite static weight passed to CUDA GDN layer",
+            ));
+        }
+
+        let conv_bytes = conv_elems
+            .checked_mul(4)
+            .ok_or(BackendError::InvalidCapability("GDN conv byte overflow"))?;
+        let state_bytes = state_elems
+            .checked_mul(4)
+            .ok_or(BackendError::InvalidCapability("GDN state byte overflow"))?;
+        let nv_bytes = nv
+            .checked_mul(4)
+            .ok_or(BackendError::InvalidCapability("GDN nv byte overflow"))?;
+        let dv_bytes = dv
+            .checked_mul(4)
+            .ok_or(BackendError::InvalidCapability("GDN dv byte overflow"))?;
+
+        let state_multiplier = if enable_snapshot { 2u64 } else { 1u64 };
+        let layer_vram = (conv_bytes as u64)
+            .checked_mul(1 + state_multiplier)
+            .and_then(|v| {
+                (state_bytes as u64)
+                    .checked_mul(state_multiplier)
+                    .and_then(|s| v.checked_add(s))
+            })
+            .and_then(|v| {
+                (nv_bytes as u64)
+                    .checked_mul(2)
+                    .and_then(|n| v.checked_add(n))
+            })
+            .and_then(|v| v.checked_add(dv_bytes as u64))
+            .ok_or(BackendError::InvalidCapability("GDN layer VRAM overflow"))?;
+
+        // Input layout in `dev_in`: [mixed_qkv_in (conv_dim), z (val_dim), a (nv), b (nv)].
+        let need_in_f32 = conv_dim
+            .checked_add(val_dim)
+            .and_then(|v| v.checked_add(nv))
+            .and_then(|v| v.checked_add(nv))
+            .ok_or(BackendError::InvalidCapability(
+                "GDN staging input overflow",
+            ))?;
+
+        let (in_bytes, conv_out_bytes, out_bytes) = Self::check_staging_and_layer_budget(
+            &self.staging,
+            vram_budget,
+            *vram_allocated,
+            need_in_f32,
+            conv_dim,
+            val_dim,
+            layer_vram,
+        )?;
+        self.ensure_module(ctx)?;
+        Self::grow_staging_f32(
+            ctx,
+            vram_allocated,
+            &mut self.staging,
+            need_in_f32,
+            in_bytes,
+            conv_out_bytes,
+            val_dim,
+            out_bytes,
+        )?;
+
+        let mut conv_window = CudaBuffer::alloc(Arc::clone(ctx), conv_bytes)?;
+        let mut recurrent_state = CudaBuffer::alloc(Arc::clone(ctx), state_bytes)?;
+        let mut conv_weight_dev = CudaBuffer::alloc(Arc::clone(ctx), conv_bytes)?;
+        let mut a_param_dev = CudaBuffer::alloc(Arc::clone(ctx), nv_bytes)?;
+        let mut dt_bias_dev = CudaBuffer::alloc(Arc::clone(ctx), nv_bytes)?;
+        let mut norm_weight_dev = CudaBuffer::alloc(Arc::clone(ctx), dv_bytes)?;
+        let (mut snap_conv, mut snap_recurrent) = if enable_snapshot {
+            (
+                Some(CudaBuffer::alloc(Arc::clone(ctx), conv_bytes)?),
+                Some(CudaBuffer::alloc(Arc::clone(ctx), state_bytes)?),
+            )
+        } else {
+            (None, None)
+        };
+
+        let init_res = (|| -> Result<(), BackendError> {
+            // SAFETY: All device buffers and host static weight slices remain alive and unused
+            // until `stream.synchronize()` completes below.
+            unsafe {
+                conv_window.zero_async(stream)?;
+                recurrent_state.zero_async(stream)?;
+                if let Some(sc) = snap_conv.as_mut() {
+                    sc.zero_async(stream)?;
+                }
+                if let Some(sr) = snap_recurrent.as_mut() {
+                    sr.zero_async(stream)?;
+                }
+                conv_weight_dev.copy_from_host_async(
+                    core::slice::from_raw_parts(conv_weight.as_ptr().cast::<u8>(), conv_bytes),
+                    stream,
+                )?;
+                a_param_dev.copy_from_host_async(
+                    core::slice::from_raw_parts(a_param.as_ptr().cast::<u8>(), nv_bytes),
+                    stream,
+                )?;
+                dt_bias_dev.copy_from_host_async(
+                    core::slice::from_raw_parts(dt_bias.as_ptr().cast::<u8>(), nv_bytes),
+                    stream,
+                )?;
+                norm_weight_dev.copy_from_host_async(
+                    core::slice::from_raw_parts(norm_weight.as_ptr().cast::<u8>(), dv_bytes),
+                    stream,
+                )?;
+            }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        init_res?;
+        sync_res?;
+
+        let a_param_all_non_positive = a_param.iter().all(|&x| x <= 0.0);
+        *vram_allocated = vram_allocated.saturating_add(layer_vram);
+        let idx = self.gdn_layers.len();
+        self.gdn_layers.push(CudaGdnLayer {
+            spec,
+            conv_dim,
+            conv_window,
+            recurrent_state,
+            conv_weight: conv_weight_dev,
+            a_param: a_param_dev,
+            dt_bias: dt_bias_dev,
+            norm_weight: norm_weight_dev,
+            snap_conv,
+            snap_recurrent,
+            snap_valid: false,
+            a_param_all_non_positive,
+        });
+        Ok(idx)
+    }
+
+    pub(crate) fn gdn_reset(
+        &mut self,
+        stream: &CudaStream,
+        idx: usize,
+    ) -> Result<(), BackendError> {
+        let layer = self
+            .gdn_layers
+            .get_mut(idx)
+            .ok_or(BackendError::InvalidCapability(
+                "invalid CudaGdnLayerHandle",
+            ))?;
+        layer.snap_valid = false;
+        let res = (|| -> Result<(), BackendError> {
+            // SAFETY: `layer` buffers remain alive and exclusively borrowed until `stream.synchronize()`.
+            unsafe {
+                layer.conv_window.zero_async(stream)?;
+                layer.recurrent_state.zero_async(stream)?;
+            }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        res?;
+        sync_res?;
+        Ok(())
+    }
+
+    pub(crate) fn gdn_capture_snapshot(
+        &mut self,
+        stream: &CudaStream,
+        idx: usize,
+    ) -> Result<(), BackendError> {
+        let layer = self
+            .gdn_layers
+            .get_mut(idx)
+            .ok_or(BackendError::InvalidCapability(
+                "invalid CudaGdnLayerHandle",
+            ))?;
+        let (Some(snap_conv), Some(snap_rec)) =
+            (layer.snap_conv.as_mut(), layer.snap_recurrent.as_mut())
+        else {
+            return Err(BackendError::InvalidCapability(
+                "GDN layer was allocated without GPU snapshot buffers",
+            ));
+        };
+        layer.snap_valid = false;
+        let res = (|| -> Result<(), BackendError> {
+            // SAFETY: `layer` buffers remain alive and exclusively borrowed until `stream.synchronize()`.
+            unsafe {
+                snap_conv.copy_from_device_async(&layer.conv_window, stream)?;
+                snap_rec.copy_from_device_async(&layer.recurrent_state, stream)?;
+            }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        res?;
+        sync_res?;
+        layer.snap_valid = true;
+        Ok(())
+    }
+
+    pub(crate) fn gdn_restore_snapshot(
+        &mut self,
+        stream: &CudaStream,
+        idx: usize,
+    ) -> Result<(), BackendError> {
+        let layer = self
+            .gdn_layers
+            .get_mut(idx)
+            .ok_or(BackendError::InvalidCapability(
+                "invalid CudaGdnLayerHandle",
+            ))?;
+        if !layer.snap_valid {
+            return Err(BackendError::InvalidCapability(
+                "CUDA GDN snapshot has not been captured",
+            ));
+        }
+        let (Some(snap_conv), Some(snap_rec)) =
+            (layer.snap_conv.as_ref(), layer.snap_recurrent.as_ref())
+        else {
+            return Err(BackendError::InvalidCapability(
+                "GDN layer was allocated without GPU snapshot buffers",
+            ));
+        };
+        let res = (|| -> Result<(), BackendError> {
+            // SAFETY: `layer` buffers remain alive and exclusively borrowed until `stream.synchronize()`.
+            unsafe {
+                layer
+                    .conv_window
+                    .copy_from_device_async(snap_conv, stream)?;
+                layer
+                    .recurrent_state
+                    .copy_from_device_async(snap_rec, stream)?;
+            }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        res?;
+        sync_res?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdn_conv_and_recurrent_step(
+        &mut self,
+        stream: &CudaStream,
+        idx: usize,
+        mixed_qkv_in: &[f32],
+        z: &[f32],
+        a: &[f32],
+        b: &[f32],
+        decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
+        rms_norm_eps: f32,
+        out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        let layer = self
+            .gdn_layers
+            .get_mut(idx)
+            .ok_or(BackendError::InvalidCapability(
+                "invalid CudaGdnLayerHandle",
+            ))?;
+        let nk = layer.spec.num_key_heads();
+        let dk = layer.spec.key_head_dim();
+        let nv = layer.spec.num_value_heads();
+        let dv = layer.spec.value_head_dim();
+        let conv_k = layer.spec.conv_kernel_dim();
+        let conv_dim = layer.conv_dim;
+        let val_dim = nv * dv;
+
+        if mixed_qkv_in.len() != conv_dim {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: conv_dim,
+                actual: mixed_qkv_in.len(),
+            });
+        }
+        if z.len() != val_dim {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: val_dim,
+                actual: z.len(),
+            });
+        }
+        if a.len() != nv {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: nv,
+                actual: a.len(),
+            });
+        }
+        if b.len() != nv {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: nv,
+                actual: b.len(),
+            });
+        }
+        if out.len() != val_dim {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: val_dim,
+                actual: out.len(),
+            });
+        }
+        if matches!(decay_convention, GdnDecayConvention::NegExpA)
+            && !layer.a_param_all_non_positive
+        {
+            return Err(BackendError::InvalidCapability(
+                "NegExpA convention requires all GDN a_param entries <= 0.0",
+            ));
+        }
+        if !rms_norm_eps.is_finite() || rms_norm_eps <= 0.0 {
+            return Err(BackendError::InvalidCapability(
+                "rms_norm_eps must be finite and positive",
+            ));
+        }
+        if !mixed_qkv_in.iter().all(|x| x.is_finite())
+            || !z.iter().all(|x| x.is_finite())
+            || !a.iter().all(|x| x.is_finite())
+            || !b.iter().all(|x| x.is_finite())
+        {
+            return Err(BackendError::InvalidCapability(
+                "non-finite input passed to CUDA GDN step",
+            ));
+        }
+
+        let module = self
+            .module
+            .as_ref()
+            .ok_or(BackendError::HardwareUnavailable(
+                "CUDA state module not loaded",
+            ))?;
+        let kernels = self
+            .kernels
+            .as_ref()
+            .ok_or(BackendError::HardwareUnavailable(
+                "CUDA state kernels not loaded",
+            ))?;
+        let pinned_in =
+            self.staging
+                .pinned_in
+                .as_mut()
+                .ok_or(BackendError::HardwareUnavailable(
+                    "CUDA state pinned_in missing",
+                ))?;
+        let pinned_out =
+            self.staging
+                .pinned_out
+                .as_mut()
+                .ok_or(BackendError::HardwareUnavailable(
+                    "CUDA state pinned_out missing",
+                ))?;
+        let dev_in = self
+            .staging
+            .dev_in
+            .as_mut()
+            .ok_or(BackendError::HardwareUnavailable(
+                "CUDA state dev_in missing",
+            ))?;
+        let dev_conv_out =
+            self.staging
+                .dev_conv_out
+                .as_mut()
+                .ok_or(BackendError::HardwareUnavailable(
+                    "CUDA state dev_conv_out missing",
+                ))?;
+        let dev_out = self
+            .staging
+            .dev_out
+            .as_mut()
+            .ok_or(BackendError::HardwareUnavailable(
+                "CUDA state dev_out missing",
+            ))?;
+
+        let z_off = conv_dim;
+        let a_off = z_off + val_dim;
+        let b_off = a_off + nv;
+        let total_in_f32 = b_off + nv;
+        {
+            let pin = pinned_in.as_mut_slice();
+            pin[0..conv_dim].copy_from_slice(mixed_qkv_in);
+            pin[z_off..z_off + val_dim].copy_from_slice(z);
+            pin[a_off..a_off + nv].copy_from_slice(a);
+            pin[b_off..b_off + nv].copy_from_slice(b);
+        }
+        let in_bytes = pinned_in.as_bytes(total_in_f32)?;
+
+        let base_in_ptr = dev_in.device_ptr();
+        let mut mixed_in_ptr = base_in_ptr;
+        let mut z_ptr = base_in_ptr + (z_off as u64) * 4;
+        let mut a_ptr = base_in_ptr + (a_off as u64) * 4;
+        let mut b_ptr = base_in_ptr + (b_off as u64) * 4;
+        let mut conv_win_ptr = layer.conv_window.device_ptr();
+        let mut conv_w_ptr = layer.conv_weight.device_ptr();
+        let mut mixed_conv_ptr = dev_conv_out.device_ptr();
+        let mut state_ptr = layer.recurrent_state.device_ptr();
+        let mut a_param_ptr = layer.a_param.device_ptr();
+        let mut dt_bias_ptr = layer.dt_bias.device_ptr();
+        let mut norm_w_ptr = layer.norm_weight.device_ptr();
+        let mut out_ptr = dev_out.device_ptr();
+
+        let mut conv_dim_u32 = conv_dim as u32;
+        let mut conv_k_u32 = conv_k as u32;
+        let mut nk_u32 = nk as u32;
+        let mut dk_u32 = dk as u32;
+        let mut nv_u32 = nv as u32;
+        let mut dv_u32 = dv as u32;
+        let mut decay_mode_u32: u32 = match decay_convention {
+            GdnDecayConvention::LogA => 0,
+            GdnDecayConvention::NegExpA => 1,
+        };
+        let mut head_map_u32: u32 = match head_mapping {
+            GdnHeadMapping::Grouped => 0,
+            GdnHeadMapping::Cyclic => 1,
+        };
+        let mut eps_f32 = rms_norm_eps;
+
+        let run_res = (|| -> Result<(), BackendError> {
+            // SAFETY: `pinned_in` stays alive and unmodified until `stream.synchronize()` below.
+            unsafe {
+                dev_in.copy_from_host_async(in_bytes, stream)?;
+            }
+
+            // 1. Causal Conv1d + SiLU into `dev_conv_out` (stays in VRAM, zero PCIe hop).
+            let mut conv_params: [*mut c_void; 6] = [
+                core::ptr::from_mut(&mut conv_win_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut conv_w_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut mixed_in_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut mixed_conv_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut conv_dim_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut conv_k_u32).cast::<c_void>(),
+            ];
+            let threads = 256u32;
+            let grid_x = conv_dim_u32.div_ceil(threads);
+            // SAFETY: `conv_params` matches `fwe_gdn_conv1d_silu` signature.
+            unsafe {
+                module.launch_2d(
+                    kernels.gdn_conv1d_silu,
+                    grid_x,
+                    threads,
+                    1,
+                    stream,
+                    &mut conv_params,
+                )?;
+            }
+
+            // 2. Recurrent DeltaNet state update + fused SiLU-gated RMSNorm on same stream.
+            let mut rec_params: [*mut c_void; 16] = [
+                core::ptr::from_mut(&mut state_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut mixed_conv_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut z_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut a_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut b_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut a_param_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut dt_bias_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut norm_w_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut nk_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut dk_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut nv_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut dv_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut decay_mode_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut head_map_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut eps_f32).cast::<c_void>(),
+            ];
+            // SAFETY: `rec_params` matches `fwe_gdn_recurrent_step`; `dv_u32` validated in `32..=256`.
+            unsafe {
+                module.launch_2d(
+                    kernels.gdn_recurrent_step,
+                    nv_u32,
+                    dv_u32,
+                    1,
+                    stream,
+                    &mut rec_params,
+                )?;
+            }
+
+            let out_bytes = pinned_out.as_mut_bytes(val_dim)?;
+            // SAFETY: `pinned_out` stays alive and unread until `stream.synchronize()` below.
+            unsafe {
+                dev_out.copy_to_host_async(out_bytes, stream)?;
+            }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        run_res?;
+        sync_res?;
+
+        let host_out = &pinned_out.as_slice()[..val_dim];
+        if !host_out.iter().all(|x| x.is_finite()) {
+            return Err(BackendError::InvalidCapability(
+                "CUDA GDN kernel produced non-finite output",
+            ));
+        }
+        out.copy_from_slice(host_out);
+        Ok(())
+    }
+}

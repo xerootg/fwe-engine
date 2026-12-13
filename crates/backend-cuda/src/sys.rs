@@ -60,6 +60,9 @@ pub struct CudaDriverApi {
         unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult,
     pub cu_memcpy_d_to_h_async:
         unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> CuResult,
+    pub cu_memcpy_d_to_d_async:
+        unsafe extern "C" fn(CuDevicePtr, CuDevicePtr, usize, CuStream) -> CuResult,
+    pub cu_memset_d8_async: unsafe extern "C" fn(CuDevicePtr, u8, usize, CuStream) -> CuResult,
     pub cu_stream_create: unsafe extern "C" fn(*mut CuStream, c_uint) -> CuResult,
     pub cu_stream_destroy: unsafe extern "C" fn(CuStream) -> CuResult,
     pub cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> CuResult,
@@ -211,6 +214,8 @@ impl CudaDriverApi {
                 cu_mem_free_host: load_sym(raw_handle, c"cuMemFreeHost")?,
                 cu_memcpy_h_to_d_async: load_sym(raw_handle, c"cuMemcpyHtoDAsync_v2")?,
                 cu_memcpy_d_to_h_async: load_sym(raw_handle, c"cuMemcpyDtoHAsync_v2")?,
+                cu_memcpy_d_to_d_async: load_sym(raw_handle, c"cuMemcpyDtoDAsync_v2")?,
+                cu_memset_d8_async: load_sym(raw_handle, c"cuMemsetD8Async")?,
                 cu_stream_create: load_sym(raw_handle, c"cuStreamCreate")?,
                 cu_stream_destroy: load_sym(raw_handle, c"cuStreamDestroy_v2")?,
                 cu_stream_synchronize: load_sym(raw_handle, c"cuStreamSynchronize")?,

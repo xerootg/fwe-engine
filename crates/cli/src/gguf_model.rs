@@ -8,12 +8,13 @@
 use std::fmt;
 
 use fwe_backend_cpu::CpuBackend;
-use fwe_backend_cuda::{CudaBackend, CudaMatrixHandle};
+use fwe_backend_cuda::{CudaBackend, CudaGdnLayerHandle, CudaKvLayerHandle, CudaMatrixHandle};
 use fwe_backend_fpga::{
     DDR4_RES_SLOT_BYTES, FPGA_AXI_BEAT_BYTES, FPGA_MAX_SUPER_BLOCKS, FPGA_ROWS_PER_GROUP,
     FpgaBackend, FpgaBoardProfile, FpgaError, UploadedWeightSlice, XdmaJobStats,
     burst_weight_byte_len,
 };
+use fwe_core::attention::KvPrecision;
 use fwe_core::backend::BackendError;
 use fwe_core::config::{LayerIndex, LayerKind, ModelConfig};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
@@ -457,6 +458,14 @@ impl LoadedMatrix {
     }
 }
 
+/// Configuration for allocating GPU-resident KV caches and GDN recurrent state layers.
+#[derive(Debug, Clone, Copy)]
+pub struct CudaStateConfig {
+    pub max_seq_len: usize,
+    pub kv_precision: KvPrecision,
+    pub enable_snapshots: bool,
+}
+
 #[derive(Debug)]
 enum LayerMixerWeights {
     Linear {
@@ -469,6 +478,7 @@ enum LayerMixerWeights {
         ssm_a: Vec<f32>,
         dt_bias: Vec<f32>,
         ssm_norm: Vec<f32>,
+        cuda_gdn: Option<CudaGdnLayerHandle>,
     },
     Full {
         q: LoadedMatrix,
@@ -477,6 +487,7 @@ enum LayerMixerWeights {
         out: LoadedMatrix,
         q_norm: Vec<f32>,
         k_norm: Vec<f32>,
+        cuda_kv: Option<CudaKvLayerHandle>,
     },
 }
 
@@ -537,13 +548,14 @@ pub struct GgufCpuModel {
 
 impl GgufCpuModel {
     /// Loads every tensor required by `ModelConfig`, placing `lm_head`, full-attention mixers,
-    /// and linear-attention mixers onto CUDA VRAM in RoleSplit priority order up to
-    /// `gpu_vram_budget_bytes` (`0` = CPU-only), and optionally offloading eligible IQ4_XS FFN
-    /// row slices onto FPGA DDR4 when `fpga_cfg` is provided.
+    /// linear-attention mixers, and (when `cuda_state` is provided) GPU-resident KV/GDN state
+    /// onto CUDA VRAM in RoleSplit priority order up to `gpu_vram_budget_bytes` (`0` = CPU-only),
+    /// and optionally offloading eligible IQ4_XS FFN row slices onto FPGA DDR4 when `fpga_cfg` is provided.
     pub fn from_gguf(
         gguf: &mut GgufFile,
         num_threads: usize,
         gpu_vram_budget_bytes: u64,
+        cuda_state: Option<CudaStateConfig>,
         fpga_cfg: Option<&FpgaSplitConfig>,
     ) -> Result<Self, GgufModelError> {
         let config = gguf.extract_qwen35_config().map_err(GgufModelError::Gguf)?;
@@ -652,100 +664,141 @@ impl GgufCpuModel {
                     .map_err(GgufModelError::Gguf)?;
 
                 let mixer = match kind {
-                    LayerKind::LinearAttention => LayerMixerWeights::Linear {
-                        out: LoadedMatrix::load_with_cuda(
-                            gguf,
-                            &format!("blk.{il}.ssm_out.weight"),
-                            val_dim,
-                            h,
-                            cuda.as_mut(),
-                        )?,
-                        qkv: LoadedMatrix::load_with_cuda(
-                            gguf,
-                            &format!("blk.{il}.attn_qkv.weight"),
-                            h,
-                            conv_dim,
-                            cuda.as_mut(),
-                        )?,
-                        z: LoadedMatrix::load_with_cuda(
-                            gguf,
-                            &format!("blk.{il}.attn_gate.weight"),
-                            h,
-                            val_dim,
-                            cuda.as_mut(),
-                        )?,
-                        alpha: LoadedMatrix::load_with_cuda(
-                            gguf,
-                            &format!("blk.{il}.ssm_alpha.weight"),
-                            h,
-                            nv,
-                            cuda.as_mut(),
-                        )?,
-                        beta: LoadedMatrix::load_with_cuda(
-                            gguf,
-                            &format!("blk.{il}.ssm_beta.weight"),
-                            h,
-                            nv,
-                            cuda.as_mut(),
-                        )?,
-                        conv1d: gguf
+                    LayerKind::LinearAttention => {
+                        let conv1d = gguf
                             .read_tensor_f32(
                                 &format!("blk.{il}.ssm_conv1d.weight"),
                                 &[conv_k as u64, conv_dim as u64],
                             )
-                            .map_err(GgufModelError::Gguf)?,
-                        ssm_a: gguf
+                            .map_err(GgufModelError::Gguf)?;
+                        let ssm_a = gguf
                             .read_tensor_f32(&format!("blk.{il}.ssm_a"), &[nv as u64])
-                            .map_err(GgufModelError::Gguf)?,
-                        dt_bias: gguf
+                            .map_err(GgufModelError::Gguf)?;
+                        let dt_bias = gguf
                             .read_tensor_f32(&format!("blk.{il}.ssm_dt.bias"), &[nv as u64])
-                            .map_err(GgufModelError::Gguf)?,
-                        ssm_norm: gguf
+                            .map_err(GgufModelError::Gguf)?;
+                        let ssm_norm = gguf
                             .read_tensor_f32(&format!("blk.{il}.ssm_norm.weight"), &[dv as u64])
-                            .map_err(GgufModelError::Gguf)?,
-                    },
-                    LayerKind::FullAttention => LayerMixerWeights::Full {
-                        q: LoadedMatrix::load_with_cuda(
-                            gguf,
-                            &format!("blk.{il}.attn_q.weight"),
-                            h,
-                            q_proj_out,
-                            cuda.as_mut(),
-                        )?,
-                        k: LoadedMatrix::load_with_cuda(
-                            gguf,
-                            &format!("blk.{il}.attn_k.weight"),
-                            h,
-                            kv_dim,
-                            cuda.as_mut(),
-                        )?,
-                        v: LoadedMatrix::load_with_cuda(
-                            gguf,
-                            &format!("blk.{il}.attn_v.weight"),
-                            h,
-                            kv_dim,
-                            cuda.as_mut(),
-                        )?,
-                        out: LoadedMatrix::load_with_cuda(
-                            gguf,
-                            &format!("blk.{il}.attn_output.weight"),
-                            q_dim,
-                            h,
-                            cuda.as_mut(),
-                        )?,
-                        q_norm: gguf
-                            .read_tensor_f32(
-                                &format!("blk.{il}.attn_q_norm.weight"),
-                                &[head_dim as u64],
-                            )
-                            .map_err(GgufModelError::Gguf)?,
-                        k_norm: gguf
-                            .read_tensor_f32(
-                                &format!("blk.{il}.attn_k_norm.weight"),
-                                &[head_dim as u64],
-                            )
-                            .map_err(GgufModelError::Gguf)?,
-                    },
+                            .map_err(GgufModelError::Gguf)?;
+                        let cuda_gdn = if let (Some(gpu), Some(st)) = (cuda.as_mut(), cuda_state) {
+                            match gpu.alloc_gdn_layer(
+                                gdn,
+                                &conv1d,
+                                &ssm_a,
+                                &dt_bias,
+                                &ssm_norm,
+                                st.enable_snapshots,
+                            ) {
+                                Ok(handle) => Some(handle),
+                                Err(
+                                    BackendError::HardwareUnavailable(_)
+                                    | BackendError::InvalidCapability(_),
+                                ) => None,
+                                Err(err) => return Err(GgufModelError::Backend(err)),
+                            }
+                        } else {
+                            None
+                        };
+                        LayerMixerWeights::Linear {
+                            out: LoadedMatrix::load_with_cuda(
+                                gguf,
+                                &format!("blk.{il}.ssm_out.weight"),
+                                val_dim,
+                                h,
+                                cuda.as_mut(),
+                            )?,
+                            qkv: LoadedMatrix::load_with_cuda(
+                                gguf,
+                                &format!("blk.{il}.attn_qkv.weight"),
+                                h,
+                                conv_dim,
+                                cuda.as_mut(),
+                            )?,
+                            z: LoadedMatrix::load_with_cuda(
+                                gguf,
+                                &format!("blk.{il}.attn_gate.weight"),
+                                h,
+                                val_dim,
+                                cuda.as_mut(),
+                            )?,
+                            alpha: LoadedMatrix::load_with_cuda(
+                                gguf,
+                                &format!("blk.{il}.ssm_alpha.weight"),
+                                h,
+                                nv,
+                                cuda.as_mut(),
+                            )?,
+                            beta: LoadedMatrix::load_with_cuda(
+                                gguf,
+                                &format!("blk.{il}.ssm_beta.weight"),
+                                h,
+                                nv,
+                                cuda.as_mut(),
+                            )?,
+                            conv1d,
+                            ssm_a,
+                            dt_bias,
+                            ssm_norm,
+                            cuda_gdn,
+                        }
+                    }
+                    LayerKind::FullAttention => {
+                        let cuda_kv = if let (Some(gpu), Some(st)) = (cuda.as_mut(), cuda_state) {
+                            match gpu.alloc_kv_layer(attn, st.max_seq_len, st.kv_precision) {
+                                Ok(handle) => Some(handle),
+                                Err(
+                                    BackendError::HardwareUnavailable(_)
+                                    | BackendError::InvalidCapability(_),
+                                ) => None,
+                                Err(err) => return Err(GgufModelError::Backend(err)),
+                            }
+                        } else {
+                            None
+                        };
+                        LayerMixerWeights::Full {
+                            q: LoadedMatrix::load_with_cuda(
+                                gguf,
+                                &format!("blk.{il}.attn_q.weight"),
+                                h,
+                                q_proj_out,
+                                cuda.as_mut(),
+                            )?,
+                            k: LoadedMatrix::load_with_cuda(
+                                gguf,
+                                &format!("blk.{il}.attn_k.weight"),
+                                h,
+                                kv_dim,
+                                cuda.as_mut(),
+                            )?,
+                            v: LoadedMatrix::load_with_cuda(
+                                gguf,
+                                &format!("blk.{il}.attn_v.weight"),
+                                h,
+                                kv_dim,
+                                cuda.as_mut(),
+                            )?,
+                            out: LoadedMatrix::load_with_cuda(
+                                gguf,
+                                &format!("blk.{il}.attn_output.weight"),
+                                q_dim,
+                                h,
+                                cuda.as_mut(),
+                            )?,
+                            q_norm: gguf
+                                .read_tensor_f32(
+                                    &format!("blk.{il}.attn_q_norm.weight"),
+                                    &[head_dim as u64],
+                                )
+                                .map_err(GgufModelError::Gguf)?,
+                            k_norm: gguf
+                                .read_tensor_f32(
+                                    &format!("blk.{il}.attn_k_norm.weight"),
+                                    &[head_dim as u64],
+                                )
+                                .map_err(GgufModelError::Gguf)?,
+                            cuda_kv,
+                        }
+                    }
                 };
 
                 let ffn_gate = LoadedMatrix::load_with_fpga(
@@ -917,6 +970,40 @@ impl GgufCpuModel {
     }
 
     #[must_use]
+    pub fn cuda_kv_layers(&self) -> usize {
+        self.weights
+            .layers
+            .iter()
+            .filter(|l| {
+                matches!(
+                    l.mixer,
+                    LayerMixerWeights::Full {
+                        cuda_kv: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    #[must_use]
+    pub fn cuda_gdn_layers(&self) -> usize {
+        self.weights
+            .layers
+            .iter()
+            .filter(|l| {
+                matches!(
+                    l.mixer,
+                    LayerMixerWeights::Linear {
+                        cuda_gdn: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    #[must_use]
     pub fn fpga_ddr4_used_bytes(&self) -> u64 {
         self.fpga.as_ref().map_or(0, FpgaBackend::ddr4_used_bytes)
     }
@@ -1003,6 +1090,7 @@ impl GgufCpuModel {
                     ssm_a,
                     dt_bias,
                     ssm_norm,
+                    ..
                 } => {
                     total += mat_bytes(qkv)
                         + mat_bytes(z)
@@ -1019,6 +1107,7 @@ impl GgufCpuModel {
                     out,
                     q_norm,
                     k_norm,
+                    ..
                 } => {
                     total += mat_bytes(q)
                         + mat_bytes(k)
@@ -1282,6 +1371,152 @@ impl Qwen35Weights for GgufCpuModel {
             .shared_head_norm
             .as_deref()
             .unwrap_or(&self.weights.output_norm))
+    }
+
+    fn try_accel_gqa_step(
+        &mut self,
+        layer: LayerIndex,
+        q_normed: &[f32],
+        gate: Option<&[f32]>,
+        k_normed: &[f32],
+        v: &[f32],
+        out: &mut [f32],
+    ) -> Result<bool, ModelError> {
+        let handle = match &self.weights.layer(layer)?.mixer {
+            LayerMixerWeights::Full { cuda_kv, .. } => *cuda_kv,
+            LayerMixerWeights::Linear { .. } => None,
+        };
+        let Some(handle) = handle else {
+            return Ok(false);
+        };
+        let gpu = self.cuda.as_mut().ok_or(ModelError::WeightProvider(
+            "CUDA KV layer handle present without initialized CUDA backend",
+        ))?;
+        gpu.kv_append_and_gqa_step(handle, q_normed, gate, k_normed, v, out)
+            .map_err(|_| ModelError::WeightProvider("CUDA KV append + GQA step failed"))?;
+        Ok(true)
+    }
+
+    fn try_accel_gdn_step(
+        &mut self,
+        layer: LayerIndex,
+        mixed_qkv_in: &[f32],
+        z: &[f32],
+        a: &[f32],
+        b: &[f32],
+        decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
+        rms_norm_eps: f32,
+        out: &mut [f32],
+    ) -> Result<bool, ModelError> {
+        let handle = match &self.weights.layer(layer)?.mixer {
+            LayerMixerWeights::Linear { cuda_gdn, .. } => *cuda_gdn,
+            LayerMixerWeights::Full { .. } => None,
+        };
+        let Some(handle) = handle else {
+            return Ok(false);
+        };
+        let gpu = self.cuda.as_mut().ok_or(ModelError::WeightProvider(
+            "CUDA GDN layer handle present without initialized CUDA backend",
+        ))?;
+        gpu.gdn_conv_and_recurrent_step(
+            handle,
+            mixed_qkv_in,
+            z,
+            a,
+            b,
+            decay_convention,
+            head_mapping,
+            rms_norm_eps,
+            out,
+        )
+        .map_err(|_| ModelError::WeightProvider("CUDA GDN conv + recurrent step failed"))?;
+        Ok(true)
+    }
+
+    fn capture_accel_gdn_snapshot(&mut self, layer: LayerIndex) -> Result<(), ModelError> {
+        let handle = match &self.weights.layer(layer)?.mixer {
+            LayerMixerWeights::Linear { cuda_gdn, .. } => *cuda_gdn,
+            LayerMixerWeights::Full { .. } => None,
+        };
+        if let Some(handle) = handle {
+            let gpu = self.cuda.as_mut().ok_or(ModelError::WeightProvider(
+                "CUDA GDN snapshot requested without initialized CUDA backend",
+            ))?;
+            gpu.gdn_layer_capture_snapshot(handle)
+                .map_err(|_| ModelError::WeightProvider("CUDA GDN snapshot capture failed"))?;
+        }
+        Ok(())
+    }
+
+    fn restore_accel_trunk_snapshot(&mut self, new_seq_len: usize) -> Result<(), ModelError> {
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(());
+        };
+        // Pre-validate every GPU KV layer cursor before mutating any device state.
+        for layer in &self.weights.layers {
+            if let LayerMixerWeights::Full {
+                cuda_kv: Some(handle),
+                ..
+            } = &layer.mixer
+            {
+                let cur = gpu
+                    .kv_layer_seq_len(*handle)
+                    .map_err(|_| ModelError::WeightProvider("CUDA KV seq_len query failed"))?;
+                if new_seq_len > cur {
+                    return Err(ModelError::WeightProvider(
+                        "CUDA KV rollback target exceeds current GPU sequence length",
+                    ));
+                }
+            }
+        }
+        for layer in &self.weights.layers {
+            match &layer.mixer {
+                LayerMixerWeights::Full {
+                    cuda_kv: Some(handle),
+                    ..
+                } => {
+                    gpu.kv_layer_rollback_to(*handle, new_seq_len)
+                        .map_err(|_| ModelError::WeightProvider("CUDA KV rollback failed"))?;
+                }
+                LayerMixerWeights::Linear {
+                    cuda_gdn: Some(handle),
+                    ..
+                } => {
+                    gpu.gdn_layer_restore_snapshot(*handle).map_err(|_| {
+                        ModelError::WeightProvider("CUDA GDN snapshot restore failed")
+                    })?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_accel_state(&mut self) -> Result<(), ModelError> {
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(());
+        };
+        for layer in &self.weights.layers {
+            match &layer.mixer {
+                LayerMixerWeights::Full {
+                    cuda_kv: Some(handle),
+                    ..
+                } => {
+                    gpu.kv_layer_reset(*handle)
+                        .map_err(|_| ModelError::WeightProvider("CUDA KV reset failed"))?;
+                }
+                LayerMixerWeights::Linear {
+                    cuda_gdn: Some(handle),
+                    ..
+                } => {
+                    gpu.gdn_layer_reset(*handle)
+                        .map_err(|_| ModelError::WeightProvider("CUDA GDN reset failed"))?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1890,7 +2125,7 @@ mod tests {
 
         let mut gguf = GgufFile::open(&gguf_path)?;
         let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
-        let mut model = GgufCpuModel::from_gguf(&mut gguf, 4, 0, None)?;
+        let mut model = GgufCpuModel::from_gguf(&mut gguf, 4, 0, None, None)?;
         let cfg = model.config().clone();
         let vocab = cfg.vocab_size();
 
@@ -1928,7 +2163,7 @@ mod tests {
         // Exercise FPGA FFN row-splitting (simulated) on the exact same GGUF: bit-identical logits!
         let fpga_cfg = FpgaSplitConfig::simulated(0.25)?;
         let mut gguf_fpga = GgufFile::open(&gguf_path)?;
-        let mut fpga_model = GgufCpuModel::from_gguf(&mut gguf_fpga, 4, 0, Some(&fpga_cfg))?;
+        let mut fpga_model = GgufCpuModel::from_gguf(&mut gguf_fpga, 4, 0, None, Some(&fpga_cfg))?;
         assert!(fpga_model.fpga_split_matrices() > 0);
         assert!(fpga_model.fpga_ddr4_used_bytes() > 0);
         let mut r_fpga = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;

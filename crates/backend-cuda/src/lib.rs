@@ -7,9 +7,14 @@
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod raii;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
+mod state;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
 mod sys;
 
+use fwe_core::attention::KvPrecision;
 use fwe_core::backend::{BackendError, DeviceCapabilities};
+use fwe_core::config::{AttentionSpec, LinearAttentionSpec};
+use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
 use fwe_core::ggml_quant::QuantType;
 use fwe_core::tensor::{ColumnBatch, DeviceKind, WeightFormat};
 
@@ -22,6 +27,8 @@ use std::sync::Arc;
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use crate::raii::{CudaBuffer, CudaContext, CudaModule, CudaPinnedBuffer, CudaStream};
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use crate::state::CudaStateArena;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use crate::sys::CuFunction;
 
@@ -47,6 +54,28 @@ const DEFAULT_DEVICE_L2_BYTES: usize = 2 * 1024 * 1024;
 pub struct CudaMatrixHandle(usize);
 
 impl CudaMatrixHandle {
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Opaque handle to a GPU-resident full-attention KV cache layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CudaKvLayerHandle(usize);
+
+impl CudaKvLayerHandle {
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Opaque handle to a GPU-resident Gated DeltaNet recurrent + Conv1d state layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CudaGdnLayerHandle(usize);
+
+impl CudaGdnLayerHandle {
     #[must_use]
     pub const fn index(self) -> usize {
         self.0
@@ -139,6 +168,7 @@ struct LiveCudaState {
     dev_in: CudaBuffer,
     dev_out: CudaBuffer,
     matrices: Vec<UploadedMatrix>,
+    state: CudaStateArena,
 }
 
 /// Safe handle for an initialized CUDA device context and RAII VRAM weight arena.
@@ -271,6 +301,7 @@ impl CudaBackend {
                     dev_in,
                     dev_out,
                     matrices: Vec::new(),
+                    state: CudaStateArena::new(),
                 },
             })
         }
@@ -300,7 +331,8 @@ impl CudaBackend {
         }
     }
 
-    /// Bytes currently allocated by this backend in CUDA device VRAM (staging + uploaded weights).
+    /// Bytes currently allocated by this backend in CUDA device VRAM (staging, uploaded weights,
+    /// and GPU-resident KV/GDN state arenas).
     #[must_use]
     pub const fn vram_allocated_bytes(&self) -> u64 {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -544,6 +576,263 @@ impl CudaBackend {
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
             let _ = (handle, columns, input, output);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Allocates a GPU-resident full-attention KV cache (`F32`, `F16`, or `Q8_0`) under the VRAM budget.
+    pub fn alloc_kv_layer(
+        &mut self,
+        spec: AttentionSpec,
+        max_seq_len: usize,
+        precision: KvPrecision,
+    ) -> Result<CudaKvLayerHandle, BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let idx = self.live.state.alloc_kv_layer(
+                &self.live.ctx,
+                &self.live.stream,
+                self.live.vram_budget_bytes,
+                &mut self.live.vram_allocated_bytes,
+                spec,
+                max_seq_len,
+                precision,
+            )?;
+            Ok(CudaKvLayerHandle(idx))
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (spec, max_seq_len, precision);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Returns the current sequence length of a GPU-resident KV cache layer.
+    pub fn kv_layer_seq_len(&self, handle: CudaKvLayerHandle) -> Result<usize, BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live.state.kv_seq_len(handle.0)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = handle;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Rolls back a GPU-resident KV cache layer cursor to `new_seq_len <= current_seq_len` in O(1).
+    pub fn kv_layer_rollback_to(
+        &mut self,
+        handle: CudaKvLayerHandle,
+        new_seq_len: usize,
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live.state.kv_rollback_to(handle.0, new_seq_len)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (handle, new_seq_len);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Resets a GPU-resident KV cache layer cursor to zero without reallocating VRAM.
+    pub fn kv_layer_reset(&mut self, handle: CudaKvLayerHandle) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live.state.kv_reset(handle.0)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = handle;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Appends one token's `(k_normed, v)` into GPU VRAM and runs online Flash-Decoding gated GQA.
+    pub fn kv_append_and_gqa_step(
+        &mut self,
+        handle: CudaKvLayerHandle,
+        q_normed: &[f32],
+        gate: Option<&[f32]>,
+        k_normed: &[f32],
+        v: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live.state.kv_append_and_gqa_step(
+                &self.live.stream,
+                handle.0,
+                q_normed,
+                gate,
+                k_normed,
+                v,
+                out,
+            )
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (handle, q_normed, gate, k_normed, v, out);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Allocates GPU-resident Gated DeltaNet state (`conv_window` + `recurrent_state`) and uploads
+    /// its static 1D weights into VRAM under the backend's VRAM budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_gdn_layer(
+        &mut self,
+        spec: LinearAttentionSpec,
+        conv_weight: &[f32],
+        a_param: &[f32],
+        dt_bias: &[f32],
+        norm_weight: &[f32],
+        enable_snapshot: bool,
+    ) -> Result<CudaGdnLayerHandle, BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let idx = self.live.state.alloc_gdn_layer(
+                &self.live.ctx,
+                &self.live.stream,
+                self.live.vram_budget_bytes,
+                &mut self.live.vram_allocated_bytes,
+                spec,
+                conv_weight,
+                a_param,
+                dt_bias,
+                norm_weight,
+                enable_snapshot,
+            )?;
+            Ok(CudaGdnLayerHandle(idx))
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (
+                spec,
+                conv_weight,
+                a_param,
+                dt_bias,
+                norm_weight,
+                enable_snapshot,
+            );
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Zeroes GPU-resident GDN `conv_window` and `recurrent_state` asynchronously on the device.
+    pub fn gdn_layer_reset(&mut self, handle: CudaGdnLayerHandle) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live.state.gdn_reset(&self.live.stream, handle.0)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = handle;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Captures a device-to-device GDDR6 snapshot of a GDN layer for lossless MTP rollback.
+    pub fn gdn_layer_capture_snapshot(
+        &mut self,
+        handle: CudaGdnLayerHandle,
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live
+                .state
+                .gdn_capture_snapshot(&self.live.stream, handle.0)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = handle;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Restores a GDN layer's `conv_window` and `recurrent_state` from its GPU snapshot.
+    pub fn gdn_layer_restore_snapshot(
+        &mut self,
+        handle: CudaGdnLayerHandle,
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live
+                .state
+                .gdn_restore_snapshot(&self.live.stream, handle.0)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = handle;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Executes causal Conv1d+SiLU, GDN recurrent state update, and fused SiLU-gated RMSNorm
+    /// back-to-back on the GPU with zero intermediate host round-trips.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_conv_and_recurrent_step(
+        &mut self,
+        handle: CudaGdnLayerHandle,
+        mixed_qkv_in: &[f32],
+        z: &[f32],
+        a: &[f32],
+        b: &[f32],
+        decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
+        rms_norm_eps: f32,
+        out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live.state.gdn_conv_and_recurrent_step(
+                &self.live.stream,
+                handle.0,
+                mixed_qkv_in,
+                z,
+                a,
+                b,
+                decay_convention,
+                head_mapping,
+                rms_norm_eps,
+                out,
+            )
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (
+                handle,
+                mixed_qkv_in,
+                z,
+                a,
+                b,
+                decay_convention,
+                head_mapping,
+                rms_norm_eps,
+                out,
+            );
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
             ))

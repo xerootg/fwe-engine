@@ -92,6 +92,59 @@ pub trait Qwen35Weights {
     fn mtp_q_norm_weight(&self) -> Result<&[f32], ModelError>;
     fn mtp_k_norm_weight(&self) -> Result<&[f32], ModelError>;
     fn mtp_shared_head_norm_weight(&self) -> Result<&[f32], ModelError>;
+
+    /// Optional accelerator hook for a full-attention KV append + gated GQA step.
+    ///
+    /// Returns `Ok(true)` if the layer's authoritative KV cache and GQA compute ran on the
+    /// accelerator (writing `out`), or `Ok(false)` to execute on the host `HybridLayerCache`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_accel_gqa_step(
+        &mut self,
+        _layer: LayerIndex,
+        _q_normed: &[f32],
+        _gate: Option<&[f32]>,
+        _k_normed: &[f32],
+        _v: &[f32],
+        _out: &mut [f32],
+    ) -> Result<bool, ModelError> {
+        Ok(false)
+    }
+
+    /// Optional accelerator hook for causal Conv1d+SiLU, GDN recurrent step, and gated RMSNorm.
+    ///
+    /// Returns `Ok(true)` if the layer's authoritative GDN state ran on the accelerator
+    /// (writing `out`), or `Ok(false)` to execute on the host `GdnLayerState`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_accel_gdn_step(
+        &mut self,
+        _layer: LayerIndex,
+        _mixed_qkv_in: &[f32],
+        _z: &[f32],
+        _a: &[f32],
+        _b: &[f32],
+        _decay_convention: GdnDecayConvention,
+        _head_mapping: GdnHeadMapping,
+        _rms_norm_eps: f32,
+        _out: &mut [f32],
+    ) -> Result<bool, ModelError> {
+        Ok(false)
+    }
+
+    /// Captures a device-side snapshot for one accelerator-resident GDN layer during a K-column pass.
+    fn capture_accel_gdn_snapshot(&mut self, _layer: LayerIndex) -> Result<(), ModelError> {
+        Ok(())
+    }
+
+    /// Restores all accelerator-resident KV cursors to `new_seq_len` and all accelerator-resident
+    /// GDN layers from their last captured device-side snapshot.
+    fn restore_accel_trunk_snapshot(&mut self, _new_seq_len: usize) -> Result<(), ModelError> {
+        Ok(())
+    }
+
+    /// Resets all accelerator-resident KV and GDN layer states for a fresh sequence.
+    fn reset_accel_state(&mut self) -> Result<(), ModelError> {
+        Ok(())
+    }
 }
 
 /// Validated pre-computed projection widths derived once with checked arithmetic.
@@ -227,6 +280,9 @@ pub struct Qwen35Runner {
     rope: RopeTable,
     cache: Box<HybridLayerCache>,
     scratch: Box<ForwardScratch>,
+    accel_kv_layers: Vec<bool>,
+    accel_gdn_layers: Vec<bool>,
+    accel_gdn_snap_pass_seq: Option<u64>,
     last_trunk_columns: usize,
 }
 
@@ -240,6 +296,7 @@ impl Qwen35Runner {
         if config.mtp().num_hidden_layers() > 1 || config.mtp().dedicated_embeddings() {
             return Err(ModelError::UnsupportedMtpConfig);
         }
+        let num_layers = config.num_layers();
         let rope = RopeTable::from_spec(config.rope());
         let cache = HybridLayerCache::new_boxed(&config, max_seq_len, kv_precision)?;
         let scratch = ForwardScratch::new_boxed(&config, max_seq_len)?;
@@ -248,6 +305,9 @@ impl Qwen35Runner {
             rope,
             cache,
             scratch,
+            accel_kv_layers: vec![false; num_layers],
+            accel_gdn_layers: vec![false; num_layers],
+            accel_gdn_snap_pass_seq: None,
             last_trunk_columns: 0,
         }))
     }
@@ -285,7 +345,15 @@ impl Qwen35Runner {
     /// Preserves `last_normed_hidden(col)` for columns `0..snap.preserved_columns()` only when
     /// `snap` was captured on the immediately preceding pass; otherwise clears `last_trunk_columns`
     /// so stale hidden states from an intervening pass can never be read.
+    ///
+    /// Fails cleanly if any layer is currently using accelerator-resident state (use
+    /// `restore_trunk_snapshot_with_weights` instead).
     pub fn restore_trunk_snapshot(&mut self, snap: &TrunkSnapshot) -> Result<(), ModelError> {
+        if self.accel_kv_layers.iter().any(|&a| a) || self.accel_gdn_layers.iter().any(|&a| a) {
+            return Err(ModelError::WeightProvider(
+                "accelerator-resident layers require restore_trunk_snapshot_with_weights",
+            ));
+        }
         let same_pass = snap.pass_seq() == self.cache.pass_seq();
         self.cache.restore_trunk_snapshot(snap)?;
         self.last_trunk_columns = if same_pass {
@@ -296,10 +364,72 @@ impl Qwen35Runner {
         Ok(())
     }
 
-    /// Resets KV and GDN state (including any poisoned status) for a fresh sequence.
-    pub fn reset(&mut self) {
+    /// Atomically restores host and accelerator-resident trunk KV/GDN state from `snap`.
+    pub fn restore_trunk_snapshot_with_weights<W: Qwen35Weights>(
+        &mut self,
+        weights: &mut W,
+        snap: &TrunkSnapshot,
+    ) -> Result<(), ModelError> {
+        let has_accel_kv = self.accel_kv_layers.iter().any(|&a| a);
+        let has_accel_gdn = self.accel_gdn_layers.iter().any(|&a| a);
+        if has_accel_gdn && self.accel_gdn_snap_pass_seq != Some(snap.pass_seq()) {
+            return Err(ModelError::Cache(CacheError::InvalidSnapshot));
+        }
+        let same_pass = snap.pass_seq() == self.cache.pass_seq();
+        self.cache.restore_trunk_snapshot_with_offload_masks(
+            snap,
+            &self.accel_kv_layers,
+            &self.accel_gdn_layers,
+        )?;
+        self.accel_gdn_snap_pass_seq = None;
+        if (has_accel_kv || has_accel_gdn)
+            && let Err(err) = weights.restore_accel_trunk_snapshot(snap.trunk_position())
+        {
+            self.cache.mark_poisoned();
+            self.last_trunk_columns = 0;
+            return Err(err);
+        }
+        self.last_trunk_columns = if same_pass {
+            self.last_trunk_columns.min(snap.preserved_columns())
+        } else {
+            0
+        };
+        Ok(())
+    }
+
+    /// Resets host KV and GDN state (including any poisoned status) for a fresh sequence.
+    ///
+    /// Fails cleanly if any layer currently holds active accelerator-resident state (use
+    /// `reset_with_weights` instead).
+    pub fn reset(&mut self) -> Result<(), ModelError> {
+        if self.accel_kv_layers.iter().any(|&a| a) || self.accel_gdn_layers.iter().any(|&a| a) {
+            return Err(ModelError::WeightProvider(
+                "accelerator-resident layers require reset_with_weights",
+            ));
+        }
         self.cache.reset();
+        self.accel_gdn_snap_pass_seq = None;
         self.last_trunk_columns = 0;
+        Ok(())
+    }
+
+    /// Resets both host and accelerator-resident KV/GDN state for a fresh sequence.
+    pub fn reset_with_weights<W: Qwen35Weights>(
+        &mut self,
+        weights: &mut W,
+    ) -> Result<(), ModelError> {
+        if let Err(err) = weights.reset_accel_state() {
+            self.cache.mark_poisoned();
+            self.accel_gdn_snap_pass_seq = None;
+            self.last_trunk_columns = 0;
+            return Err(err);
+        }
+        self.cache.reset();
+        self.accel_kv_layers.fill(false);
+        self.accel_gdn_layers.fill(false);
+        self.accel_gdn_snap_pass_seq = None;
+        self.last_trunk_columns = 0;
+        Ok(())
     }
 
     /// Returns the last successful trunk pass's final normalized hidden state for column `col`
@@ -388,12 +518,14 @@ impl Qwen35Runner {
         self.last_trunk_columns = 0;
         if let Some((snap, _)) = snapshot.as_mut() {
             snap.invalidate();
+            self.accel_gdn_snap_pass_seq = None;
         }
 
         // 2. Execute trunk layers; any error during/after state mutation poisons the cache.
         let snap_ref = snapshot.as_mut().map(|(s, col)| (&mut **s, *col));
         if let Err(err) = self.run_trunk_layers_and_head(weights, cols, start_pos, snap_ref) {
             self.cache.mark_poisoned();
+            self.accel_gdn_snap_pass_seq = None;
             return Err(err);
         }
 
@@ -406,6 +538,9 @@ impl Qwen35Runner {
                 start_pos + snap_col + 1,
                 snap_col + 1,
             );
+            if self.accel_gdn_layers.iter().any(|&a| a) {
+                self.accel_gdn_snap_pass_seq = Some(self.cache.pass_seq());
+            }
         }
         Ok(&self.scratch.logits[..k * d.vocab])
     }
@@ -472,42 +607,65 @@ impl Qwen35Runner {
                         &mut self.scratch.gdn_b[..k * d.num_v_heads],
                     )?;
 
-                    let conv_w = weights.gdn_conv_weight(layer_idx)?;
-                    let a_param = weights.gdn_a_param(layer_idx)?;
-                    let dt_bias = weights.gdn_dt_bias(layer_idx)?;
-                    let gdn_norm_w = weights.gdn_norm_weight(layer_idx)?;
-
-                    let Some(LayerStateSlot::LinearAttention(gdn_state)) =
-                        self.cache.layer_mut(layer_idx)
-                    else {
-                        return Err(ModelError::InternalInvariant);
-                    };
-
                     for c in 0..k {
                         let mixed_c =
                             &self.scratch.gdn_mixed_in[c * d.conv_dim..(c + 1) * d.conv_dim];
-                        gdn_state.causal_conv1d_step_silu(
-                            mixed_c,
-                            conv_w,
-                            &mut self.scratch.gdn_mixed_conv,
+                        let z_c = &self.scratch.gdn_z[c * d.value_dim..(c + 1) * d.value_dim];
+                        let a_c = &self.scratch.gdn_a[c * d.num_v_heads..(c + 1) * d.num_v_heads];
+                        let b_c = &self.scratch.gdn_b[c * d.num_v_heads..(c + 1) * d.num_v_heads];
+                        let out_c =
+                            &mut self.scratch.gdn_out[c * d.value_dim..(c + 1) * d.value_dim];
+
+                        let handled_on_accel = weights.try_accel_gdn_step(
+                            layer_idx, mixed_c, z_c, a_c, b_c, gdn_conv, gdn_heads, eps, out_c,
                         )?;
-                        gdn_state.recurrent_step(
-                            &self.scratch.gdn_mixed_conv,
-                            &self.scratch.gdn_z[c * d.value_dim..(c + 1) * d.value_dim],
-                            &self.scratch.gdn_a[c * d.num_v_heads..(c + 1) * d.num_v_heads],
-                            &self.scratch.gdn_b[c * d.num_v_heads..(c + 1) * d.num_v_heads],
-                            a_param,
-                            dt_bias,
-                            gdn_conv,
-                            gdn_heads,
-                            gdn_norm_w,
-                            eps,
-                            &mut self.scratch.gdn_out[c * d.value_dim..(c + 1) * d.value_dim],
-                        )?;
-                        if let Some((snap, snap_col)) = snapshot.as_mut()
-                            && c == *snap_col
-                        {
-                            snap.write_gdn_layer(gdn_layer_idx, gdn_state)?;
+                        if handled_on_accel {
+                            if start_pos + c == 0 {
+                                self.accel_gdn_layers[raw_layer] = true;
+                            } else if !self.accel_gdn_layers[raw_layer] {
+                                return Err(ModelError::InternalInvariant);
+                            }
+                            if let Some((_, snap_col)) = snapshot.as_ref()
+                                && c == *snap_col
+                            {
+                                weights.capture_accel_gdn_snapshot(layer_idx)?;
+                            }
+                        } else {
+                            if self.accel_gdn_layers[raw_layer] {
+                                return Err(ModelError::InternalInvariant);
+                            }
+                            let conv_w = weights.gdn_conv_weight(layer_idx)?;
+                            let a_param = weights.gdn_a_param(layer_idx)?;
+                            let dt_bias = weights.gdn_dt_bias(layer_idx)?;
+                            let gdn_norm_w = weights.gdn_norm_weight(layer_idx)?;
+                            let Some(LayerStateSlot::LinearAttention(gdn_state)) =
+                                self.cache.layer_mut(layer_idx)
+                            else {
+                                return Err(ModelError::InternalInvariant);
+                            };
+                            gdn_state.causal_conv1d_step_silu(
+                                mixed_c,
+                                conv_w,
+                                &mut self.scratch.gdn_mixed_conv,
+                            )?;
+                            gdn_state.recurrent_step(
+                                &self.scratch.gdn_mixed_conv,
+                                z_c,
+                                a_c,
+                                b_c,
+                                a_param,
+                                dt_bias,
+                                gdn_conv,
+                                gdn_heads,
+                                gdn_norm_w,
+                                eps,
+                                out_c,
+                            )?;
+                            if let Some((snap, snap_col)) = snapshot.as_mut()
+                                && c == *snap_col
+                            {
+                                snap.write_gdn_layer(gdn_layer_idx, gdn_state)?;
+                            }
                         }
                     }
                     gdn_layer_idx += 1;
@@ -539,14 +697,6 @@ impl Qwen35Runner {
                         &mut self.scratch.v_proj[..k * d.kv_dim],
                     )?;
 
-                    let q_norm_w = weights.q_norm_weight(layer_idx)?;
-                    let k_norm_w = weights.k_norm_weight(layer_idx)?;
-                    let Some(LayerStateSlot::FullAttention(kv_buf)) =
-                        self.cache.layer_mut(layer_idx)
-                    else {
-                        return Err(ModelError::InternalInvariant);
-                    };
-
                     for c in 0..k {
                         let pos_u32 = (start_pos + c) as u32;
                         let gate_opt = if attn_spec.output_gate() {
@@ -554,36 +704,66 @@ impl Qwen35Runner {
                         } else {
                             None
                         };
-                        prepare_qkv_step(
-                            attn_spec,
-                            &self.rope,
-                            MropePosition::text(pos_u32),
-                            &self.scratch.q_proj[c * d.q_proj_dim..(c + 1) * d.q_proj_dim],
-                            &self.scratch.k_proj[c * d.kv_dim..(c + 1) * d.kv_dim],
-                            q_norm_w,
-                            k_norm_w,
-                            norm_conv,
-                            eps,
-                            &mut self.scratch.q_normed,
-                            gate_opt,
-                            &mut self.scratch.k_normed,
-                        )?;
+                        {
+                            let q_norm_w = weights.q_norm_weight(layer_idx)?;
+                            let k_norm_w = weights.k_norm_weight(layer_idx)?;
+                            prepare_qkv_step(
+                                attn_spec,
+                                &self.rope,
+                                MropePosition::text(pos_u32),
+                                &self.scratch.q_proj[c * d.q_proj_dim..(c + 1) * d.q_proj_dim],
+                                &self.scratch.k_proj[c * d.kv_dim..(c + 1) * d.kv_dim],
+                                q_norm_w,
+                                k_norm_w,
+                                norm_conv,
+                                eps,
+                                &mut self.scratch.q_normed,
+                                gate_opt,
+                                &mut self.scratch.k_normed,
+                            )?;
+                        }
                         let v_c = &self.scratch.v_proj[c * d.kv_dim..(c + 1) * d.kv_dim];
-                        kv_buf.append_token(&self.scratch.k_normed, v_c)?;
-                        let kv_view = kv_buf.as_view()?;
                         let gate_ref = if attn_spec.output_gate() {
                             Some(self.scratch.q_gate.as_slice())
                         } else {
                             None
                         };
-                        gqa_decode_step(
-                            attn_spec,
+                        let attn_out_c = &mut self.scratch.attn_out[c * d.q_dim..(c + 1) * d.q_dim];
+
+                        let handled_on_accel = weights.try_accel_gqa_step(
+                            layer_idx,
                             &self.scratch.q_normed,
                             gate_ref,
-                            kv_view,
-                            &mut self.scratch.attn_scores,
-                            &mut self.scratch.attn_out[c * d.q_dim..(c + 1) * d.q_dim],
+                            &self.scratch.k_normed,
+                            v_c,
+                            attn_out_c,
                         )?;
+                        if handled_on_accel {
+                            if start_pos + c == 0 {
+                                self.accel_kv_layers[raw_layer] = true;
+                            } else if !self.accel_kv_layers[raw_layer] {
+                                return Err(ModelError::InternalInvariant);
+                            }
+                        } else {
+                            if self.accel_kv_layers[raw_layer] {
+                                return Err(ModelError::InternalInvariant);
+                            }
+                            let Some(LayerStateSlot::FullAttention(kv_buf)) =
+                                self.cache.layer_mut(layer_idx)
+                            else {
+                                return Err(ModelError::InternalInvariant);
+                            };
+                            kv_buf.append_token(&self.scratch.k_normed, v_c)?;
+                            let kv_view = kv_buf.as_view()?;
+                            gqa_decode_step(
+                                attn_spec,
+                                &self.scratch.q_normed,
+                                gate_ref,
+                                kv_view,
+                                &mut self.scratch.attn_scores,
+                                attn_out_c,
+                            )?;
+                        }
                     }
 
                     weights.project_linear(
@@ -1413,7 +1593,7 @@ mod tests {
             batch_runner.forward_columns(&mut weights, &[1]),
             Err(ModelError::Cache(CacheError::Poisoned))
         );
-        batch_runner.reset();
+        batch_runner.reset()?;
         assert!(batch_runner.last_normed_hidden(0).is_none());
         assert!(batch_runner.forward_columns(&mut weights, &[1]).is_ok());
         Ok(())
@@ -1565,7 +1745,7 @@ mod tests {
             &[1, 2],
             Some((&mut snap_a, 0)),
         )?;
-        runner_a.reset();
+        runner_a.reset()?;
         let _ = runner_a.forward_columns(&mut weights, &[1, 2, 3, 4, 5, 6])?;
         assert_eq!(
             runner_a.restore_trunk_snapshot(&snap_a),
@@ -1671,6 +1851,343 @@ mod tests {
         }
 
         assert_eq!(mtp_gen, ref_gen);
+        Ok(())
+    }
+
+    #[test]
+    fn accelerator_state_hooks_match_host_and_rollback_identically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::cache::LayerKvBuffer;
+        use fwe_core::gdn::GdnLayerState;
+
+        struct MockAccelWeights {
+            inner: SyntheticWeights,
+            cfg: ModelConfig,
+            accel_kv: Vec<Option<LayerKvBuffer>>,
+            accel_gdn: Vec<Option<Box<GdnLayerState>>>,
+            accel_gdn_snap: Vec<Option<(Vec<f32>, Vec<f32>)>>,
+            scores_scratch: Vec<f32>,
+            conv_scratch: Vec<f32>,
+            gqa_hits: usize,
+            gdn_hits: usize,
+            restores: usize,
+        }
+
+        impl MockAccelWeights {
+            fn new(cfg: &ModelConfig, max_seq: usize) -> Result<Self, Box<dyn std::error::Error>> {
+                let inner = SyntheticWeights::new(cfg);
+                let mut accel_kv = Vec::with_capacity(cfg.num_layers());
+                let mut accel_gdn = Vec::with_capacity(cfg.num_layers());
+                let mut accel_gdn_snap = Vec::with_capacity(cfg.num_layers());
+                let lin = cfg.linear_attention();
+                let conv_dim = 2 * lin.num_key_heads() * lin.key_head_dim()
+                    + lin.num_value_heads() * lin.value_head_dim();
+                for &kind in cfg.layer_kinds() {
+                    match kind {
+                        LayerKind::FullAttention => {
+                            accel_kv.push(Some(LayerKvBuffer::new(
+                                cfg.attention(),
+                                max_seq,
+                                KvPrecision::F32,
+                            )?));
+                            accel_gdn.push(None);
+                            accel_gdn_snap.push(None);
+                        }
+                        LayerKind::LinearAttention => {
+                            let st = GdnLayerState::new_boxed(lin)?;
+                            let snap = (
+                                vec![0.0_f32; st.conv_window().len()],
+                                vec![0.0_f32; st.recurrent_state().len()],
+                            );
+                            accel_kv.push(None);
+                            accel_gdn.push(Some(st));
+                            accel_gdn_snap.push(Some(snap));
+                        }
+                    }
+                }
+                Ok(Self {
+                    inner,
+                    cfg: cfg.clone(),
+                    accel_kv,
+                    accel_gdn,
+                    accel_gdn_snap,
+                    scores_scratch: vec![0.0_f32; max_seq],
+                    conv_scratch: vec![0.0_f32; conv_dim],
+                    gqa_hits: 0,
+                    gdn_hits: 0,
+                    restores: 0,
+                })
+            }
+        }
+
+        impl Qwen35Weights for MockAccelWeights {
+            fn norm_convention(&self) -> RmsNormConvention {
+                self.inner.norm_convention()
+            }
+            fn gdn_decay_convention(&self) -> GdnDecayConvention {
+                self.inner.gdn_decay_convention()
+            }
+            fn gdn_head_mapping(&self) -> GdnHeadMapping {
+                self.inner.gdn_head_mapping()
+            }
+            fn embed_token(&mut self, token_id: u32, out: &mut [f32]) -> Result<(), ModelError> {
+                self.inner.embed_token(token_id, out)
+            }
+            fn project_linear(
+                &mut self,
+                op: ProjectionOp,
+                columns: ColumnBatch,
+                input: &[f32],
+                output: &mut [f32],
+            ) -> Result<(), ModelError> {
+                self.inner.project_linear(op, columns, input, output)
+            }
+            fn attn_norm_weight(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.attn_norm_weight(l)
+            }
+            fn post_attn_norm_weight(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.post_attn_norm_weight(l)
+            }
+            fn q_norm_weight(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.q_norm_weight(l)
+            }
+            fn k_norm_weight(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.k_norm_weight(l)
+            }
+            fn gdn_conv_weight(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.gdn_conv_weight(l)
+            }
+            fn gdn_a_param(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.gdn_a_param(l)
+            }
+            fn gdn_dt_bias(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.gdn_dt_bias(l)
+            }
+            fn gdn_norm_weight(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.gdn_norm_weight(l)
+            }
+            fn output_norm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.output_norm_weight()
+            }
+            fn mtp_enorm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_enorm_weight()
+            }
+            fn mtp_hnorm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_hnorm_weight()
+            }
+            fn mtp_attn_norm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_attn_norm_weight()
+            }
+            fn mtp_post_attn_norm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_post_attn_norm_weight()
+            }
+            fn mtp_q_norm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_q_norm_weight()
+            }
+            fn mtp_k_norm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_k_norm_weight()
+            }
+            fn mtp_shared_head_norm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_shared_head_norm_weight()
+            }
+
+            fn try_accel_gqa_step(
+                &mut self,
+                layer: LayerIndex,
+                q_normed: &[f32],
+                gate: Option<&[f32]>,
+                k_normed: &[f32],
+                v: &[f32],
+                out: &mut [f32],
+            ) -> Result<bool, ModelError> {
+                let Some(kv) = self.accel_kv[layer.get()].as_mut() else {
+                    return Ok(false);
+                };
+                kv.append_token(k_normed, v)?;
+                let view = kv.as_view()?;
+                gqa_decode_step(
+                    self.cfg.attention(),
+                    q_normed,
+                    gate,
+                    view,
+                    &mut self.scores_scratch,
+                    out,
+                )?;
+                self.gqa_hits += 1;
+                Ok(true)
+            }
+
+            fn try_accel_gdn_step(
+                &mut self,
+                layer: LayerIndex,
+                mixed_qkv_in: &[f32],
+                z: &[f32],
+                a: &[f32],
+                b: &[f32],
+                decay_convention: GdnDecayConvention,
+                head_mapping: GdnHeadMapping,
+                rms_norm_eps: f32,
+                out: &mut [f32],
+            ) -> Result<bool, ModelError> {
+                let Some(gdn) = self.accel_gdn[layer.get()].as_mut() else {
+                    return Ok(false);
+                };
+                let conv_w = self.inner.gdn_conv_weight(layer)?;
+                let a_param = self.inner.gdn_a_param(layer)?;
+                let dt_bias = self.inner.gdn_dt_bias(layer)?;
+                let norm_w = self.inner.gdn_norm_weight(layer)?;
+                gdn.causal_conv1d_step_silu(mixed_qkv_in, conv_w, &mut self.conv_scratch)?;
+                gdn.recurrent_step(
+                    &self.conv_scratch,
+                    z,
+                    a,
+                    b,
+                    a_param,
+                    dt_bias,
+                    decay_convention,
+                    head_mapping,
+                    norm_w,
+                    rms_norm_eps,
+                    out,
+                )?;
+                self.gdn_hits += 1;
+                Ok(true)
+            }
+
+            fn capture_accel_gdn_snapshot(&mut self, layer: LayerIndex) -> Result<(), ModelError> {
+                let i = layer.get();
+                if let (Some(gdn), Some((sc, sr))) =
+                    (self.accel_gdn[i].as_ref(), self.accel_gdn_snap[i].as_mut())
+                {
+                    sc.copy_from_slice(gdn.conv_window());
+                    sr.copy_from_slice(gdn.recurrent_state());
+                }
+                Ok(())
+            }
+
+            fn restore_accel_trunk_snapshot(
+                &mut self,
+                new_seq_len: usize,
+            ) -> Result<(), ModelError> {
+                for kv in self.accel_kv.iter_mut().flatten() {
+                    kv.rollback_to(new_seq_len)?;
+                }
+                for (gdn_opt, snap_opt) in self.accel_gdn.iter_mut().zip(self.accel_gdn_snap.iter())
+                {
+                    if let (Some(gdn), Some((sc, sr))) = (gdn_opt.as_mut(), snap_opt.as_ref()) {
+                        gdn.restore_state(sc, sr)?;
+                    }
+                }
+                self.restores += 1;
+                Ok(())
+            }
+
+            fn reset_accel_state(&mut self) -> Result<(), ModelError> {
+                for kv in self.accel_kv.iter_mut().flatten() {
+                    kv.reset();
+                }
+                for gdn in self.accel_gdn.iter_mut().flatten() {
+                    gdn.reset();
+                }
+                Ok(())
+            }
+        }
+
+        let cfg = tiny_hybrid_config()?;
+        let mut host_weights = SyntheticWeights::new(&cfg);
+        let mut accel_weights = MockAccelWeights::new(&cfg, 32)?;
+
+        let mut host_runner = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let mut accel_runner = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+
+        let mut host_snap = host_runner.allocate_trunk_snapshot();
+        let mut accel_snap = accel_runner.allocate_trunk_snapshot();
+
+        // Prefill + speculative K=2 pass + rollback + continuation must match bit-for-bit.
+        let _ = host_runner.forward_columns(&mut host_weights, &[2, 5, 9])?;
+        let _ = accel_runner.forward_columns(&mut accel_weights, &[2, 5, 9])?;
+
+        let _ = host_runner.forward_columns_with_snapshot(
+            &mut host_weights,
+            &[13, 17],
+            Some((&mut host_snap, 0)),
+        )?;
+        let _ = accel_runner.forward_columns_with_snapshot(
+            &mut accel_weights,
+            &[13, 17],
+            Some((&mut accel_snap, 0)),
+        )?;
+
+        // Host-only restore and reset must fail cleanly when accelerator layers are active.
+        assert!(accel_runner.restore_trunk_snapshot(&accel_snap).is_err());
+        assert!(accel_runner.reset().is_err());
+
+        // Overwriting the single device GDN snapshot slot with a second pass invalidates earlier snapshots.
+        let mut accel_snap_stale = accel_runner.allocate_trunk_snapshot();
+        let _ = accel_runner.forward_columns_with_snapshot(
+            &mut accel_weights,
+            &[3, 4],
+            Some((&mut accel_snap_stale, 0)),
+        )?;
+        assert_eq!(
+            accel_runner.restore_trunk_snapshot_with_weights(&mut accel_weights, &accel_snap),
+            Err(ModelError::Cache(CacheError::InvalidSnapshot))
+        );
+        // Restore the latest device snapshot, then reset both runners and verify fresh rollback parity.
+        accel_runner.restore_trunk_snapshot_with_weights(&mut accel_weights, &accel_snap_stale)?;
+        host_runner.reset()?;
+        accel_runner.reset_with_weights(&mut accel_weights)?;
+
+        let _ = host_runner.forward_columns(&mut host_weights, &[2, 5, 9])?;
+        let _ = accel_runner.forward_columns(&mut accel_weights, &[2, 5, 9])?;
+        let _ = host_runner.forward_columns_with_snapshot(
+            &mut host_weights,
+            &[13, 17],
+            Some((&mut host_snap, 0)),
+        )?;
+        let _ = accel_runner.forward_columns_with_snapshot(
+            &mut accel_weights,
+            &[13, 17],
+            Some((&mut accel_snap, 0)),
+        )?;
+
+        host_runner.restore_trunk_snapshot(&host_snap)?;
+        accel_runner.restore_trunk_snapshot_with_weights(&mut accel_weights, &accel_snap)?;
+        assert_eq!(accel_weights.restores, 2);
+
+        let host_after = host_runner
+            .forward_columns(&mut host_weights, &[21, 1])?
+            .to_vec();
+        let accel_after = accel_runner
+            .forward_columns(&mut accel_weights, &[21, 1])?
+            .to_vec();
+        assert_eq!(host_after.len(), accel_after.len());
+        for (i, (&a, &b)) in host_after.iter().zip(accel_after.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "accel hook mismatch after rollback at {i}"
+            );
+        }
+        assert!(accel_weights.gqa_hits > 0);
+        assert!(accel_weights.gdn_hits > 0);
+
+        // Reset + fresh sequence must also stay bit-identical.
+        host_runner.reset()?;
+        accel_runner.reset_with_weights(&mut accel_weights)?;
+        let host_fresh = host_runner
+            .forward_columns(&mut host_weights, &[4, 8])?
+            .to_vec();
+        let accel_fresh = accel_runner
+            .forward_columns(&mut accel_weights, &[4, 8])?
+            .to_vec();
+        for (i, (&a, &b)) in host_fresh.iter().zip(accel_fresh.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "accel mismatch after reset at {i}"
+            );
+        }
         Ok(())
     }
 }

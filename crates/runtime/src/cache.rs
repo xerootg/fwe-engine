@@ -481,6 +481,18 @@ impl HybridLayerCache {
     /// Atomically rolls back all full-attention KV cursors and linear-attention GDN states
     /// to a previously captured `TrunkSnapshot` from the current generation (zero heap allocs).
     pub fn restore_trunk_snapshot(&mut self, snap: &TrunkSnapshot) -> Result<(), CacheError> {
+        self.restore_trunk_snapshot_with_offload_masks(snap, &[], &[])
+    }
+
+    /// Atomically rolls back host KV/GDN state while skipping layers whose authoritative state
+    /// lives on an accelerator backend (e.g. CUDA GDDR6 KV/GDN layers rolled back by the weights
+    /// provider).
+    pub(crate) fn restore_trunk_snapshot_with_offload_masks(
+        &mut self,
+        snap: &TrunkSnapshot,
+        accel_kv_mask: &[bool],
+        accel_gdn_mask: &[bool],
+    ) -> Result<(), CacheError> {
         self.check_healthy()?;
         if !snap.valid || snap.generation != self.generation || !self.snapshot_matches_cache(snap) {
             return Err(CacheError::InvalidSnapshot);
@@ -491,11 +503,12 @@ impl HybridLayerCache {
                 current: self.trunk_position,
             });
         }
-        // Pre-validate every full-attention cursor before mutating any state.
+        // Pre-validate every host-resident full-attention cursor before mutating any state.
         // Private `TrunkSnapshot` slices are populated solely from validated finite GDN states;
         // `GdnLayerState::restore_state` checks finiteness once during copy without double-scanning.
-        for slot in &self.layers {
+        for (layer_i, slot) in self.layers.iter().enumerate() {
             if let LayerStateSlot::FullAttention(kv) = slot
+                && !accel_kv_mask.get(layer_i).copied().unwrap_or(false)
                 && snap.trunk_position > kv.seq_len()
             {
                 return Err(CacheError::InvalidRollback {
@@ -505,14 +518,18 @@ impl HybridLayerCache {
             }
         }
         let mut gdn_idx = 0usize;
-        for slot in &mut self.layers {
+        for (layer_i, slot) in self.layers.iter_mut().enumerate() {
             match slot {
                 LayerStateSlot::FullAttention(kv) => {
-                    kv.rollback_to(snap.trunk_position)?;
+                    if !accel_kv_mask.get(layer_i).copied().unwrap_or(false) {
+                        kv.rollback_to(snap.trunk_position)?;
+                    }
                 }
                 LayerStateSlot::LinearAttention(gdn) => {
-                    let (conv, rec) = &snap.gdn_layers[gdn_idx];
-                    gdn.restore_state(conv, rec).map_err(CacheError::Gdn)?;
+                    if !accel_gdn_mask.get(layer_i).copied().unwrap_or(false) {
+                        let (conv, rec) = &snap.gdn_layers[gdn_idx];
+                        gdn.restore_state(conv, rec).map_err(CacheError::Gdn)?;
+                    }
                     gdn_idx += 1;
                 }
             }
