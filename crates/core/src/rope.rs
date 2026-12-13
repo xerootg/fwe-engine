@@ -1,10 +1,10 @@
-//! Partial interleaved mRoPE (rotary position embeddings) matching Qwen3.8 (`qwen3_5_text`).
+//! Partial interleaved and contiguous mRoPE (rotary position embeddings) matching Qwen3.8.
 
 use core::fmt;
 
 use crate::config::RopeSpec;
 
-/// Three-axis position coordinates `[temporal, height, width]` for interleaved mRoPE.
+/// Three-axis position coordinates `[temporal, height, width]` for mRoPE.
 ///
 /// For pure text decoding all three axes hold the same token position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,7 +42,7 @@ pub struct RopeTable {
 }
 
 impl RopeTable {
-    /// Builds the inverse-frequency and interleaved mRoPE axis map from a validated `RopeSpec`.
+    /// Builds the inverse-frequency and mRoPE axis map from a validated `RopeSpec`.
     #[must_use]
     pub fn from_spec(spec: RopeSpec) -> Self {
         let rotary_dim = spec.rotary_dim();
@@ -55,19 +55,29 @@ impl RopeTable {
             inv_freq.push((1.0_f64 / theta.powf(exponent)) as f32);
         }
 
-        // Matches `Qwen3_5TextRotaryEmbedding::recomposition_frequencies`:
-        // start with axis 0 (T), overwrite indices 1, 4, 7, ... up to mrope_section[1]*3
-        // with axis 1 (H), and indices 2, 5, 8, ... up to mrope_section[2]*3 with axis 2 (W).
+        let sections = spec.mrope_section();
         let mut axis_for_pair = vec![0_u8; half];
         if spec.interleaved() {
-            let sections = spec.mrope_section();
+            // Matches `Qwen3_5TextRotaryEmbedding::recomposition_frequencies`:
+            // start with axis 0 (T), overwrite indices 1, 4, 7, ... up to mrope_section[1]*3
+            // with axis 1 (H), and indices 2, 5, 8, ... up to mrope_section[2]*3 with axis 2 (W).
             for (axis, offset) in [(1_u8, 1_usize), (2_u8, 2_usize)] {
-                let limit = (sections[axis as usize] * 3).min(half);
+                let limit = sections[axis as usize].saturating_mul(3).min(half);
                 let mut idx = offset;
                 while idx < limit {
                     axis_for_pair[idx] = axis;
                     idx += 3;
                 }
+            }
+        } else {
+            // Contiguous mRoPE sections: [0..s0) = T, [s0..s0+s1) = H, [s0+s1..half) = W.
+            let h_start = sections[0].min(half);
+            let w_start = h_start.saturating_add(sections[1]).min(half);
+            for slot in &mut axis_for_pair[h_start..w_start] {
+                *slot = 1;
+            }
+            for slot in &mut axis_for_pair[w_start..half] {
+                *slot = 2;
             }
         }
 
@@ -104,13 +114,15 @@ impl RopeTable {
             });
         }
         let half = self.rotary_dim / 2;
+        for &v in &head[..self.rotary_dim] {
+            if !v.is_finite() {
+                return Err(RopeError::NonFiniteInput);
+            }
+        }
         let axes = position.axes();
         for i in 0..half {
             let x0 = head[i];
             let x1 = head[i + half];
-            if !x0.is_finite() || !x1.is_finite() {
-                return Err(RopeError::NonFiniteInput);
-            }
             let pos = axes[usize::from(self.axis_for_pair[i])] as f32;
             let angle = pos * self.inv_freq[i];
             let (sin, cos) = angle.sin_cos();
@@ -167,10 +179,8 @@ mod tests {
 
         table.apply_head_in_place(&mut head, MropePosition::text(42))?;
 
-        // Pass-through slice [64..256) must be bit-identical.
         assert_eq!(&head[64..], orig_tail.as_slice());
 
-        // Rotation must preserve Euclidean norm of the rotary slice.
         let new_rot_norm_sq: f32 = head[..64].iter().map(|v| v * v).sum();
         assert!((orig_rot_norm_sq - new_rot_norm_sq).abs() < 1e-4);
         Ok(())
@@ -190,16 +200,29 @@ mod tests {
     }
 
     #[test]
-    fn interleaved_mrope_uses_distinct_axes() -> Result<(), Box<dyn std::error::Error>> {
+    fn interleaved_and_contiguous_mrope_map_axes_per_spec() -> Result<(), Box<dyn std::error::Error>>
+    {
         let cfg = ModelConfig::qwen3_8_27b()?;
-        let table = RopeTable::from_spec(cfg.rope());
+        let interleaved = RopeTable::from_spec(cfg.rope());
         let mut text_head = vec![1.0_f32; 256];
         let mut grid_head = vec![1.0_f32; 256];
-        table.apply_head_in_place(&mut text_head, MropePosition::text(5))?;
-        table.apply_head_in_place(&mut grid_head, MropePosition::grid(5, 10, 15))?;
-        // Pair 0 uses axis 0 (T=5 in both), pair 1 uses axis 1 (H=5 vs H=10).
+        interleaved.apply_head_in_place(&mut text_head, MropePosition::text(5))?;
+        interleaved.apply_head_in_place(&mut grid_head, MropePosition::grid(5, 10, 15))?;
+        // Interleaved: pair 0 is T=5 in both; pair 1 is H (5 vs 10).
         assert_eq!(text_head[0].to_bits(), grid_head[0].to_bits());
         assert_ne!(text_head[1].to_bits(), grid_head[1].to_bits());
+
+        let contiguous_spec = RopeSpec::new(10_000.0, 8, 8, false, [2, 1, 1])?;
+        let contiguous = RopeTable::from_spec(contiguous_spec);
+        let mut c_text = vec![1.0_f32; 8];
+        let mut c_grid = vec![1.0_f32; 8];
+        contiguous.apply_head_in_place(&mut c_text, MropePosition::text(5))?;
+        contiguous.apply_head_in_place(&mut c_grid, MropePosition::grid(5, 10, 15))?;
+        // Contiguous: pairs 0..2 are T=5 in both; pair 2 is H (5 vs 10); pair 3 is W (5 vs 15).
+        assert_eq!(c_text[0].to_bits(), c_grid[0].to_bits());
+        assert_eq!(c_text[1].to_bits(), c_grid[1].to_bits());
+        assert_ne!(c_text[2].to_bits(), c_grid[2].to_bits());
+        assert_ne!(c_text[3].to_bits(), c_grid[3].to_bits());
         Ok(())
     }
 }

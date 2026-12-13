@@ -1,12 +1,16 @@
 //! Gated DeltaNet (linear attention) state and recurrent decode step matching Qwen3.8 (`qwen3_5_text`).
 //!
 //! Matches `Qwen3_5GatedDeltaNet` and `torch_recurrent_gated_delta_rule` in
-//! `docs/spec/qwen3.8-27b/modeling_qwen3_5.py` with heap-boxed state and zero hot-path allocations.
+//! `docs/spec/qwen3.8-27b/modeling_qwen3_5.py` with heap-boxed state, atomic error safety
+//! (no half-mutated state on failure), and zero hot-path allocations.
 
 use core::fmt;
 
 use crate::config::LinearAttentionSpec;
-use crate::ops::{MathError, l2_norm, rms_norm_gated, sigmoid, silu, softplus};
+use crate::ops::{MathError, l2_norm, rms_norm_gated, sigmoid, silu, softplus_f64};
+
+/// Fixed epsilon used by Q/K L2 normalization inside `torch_recurrent_gated_delta_rule`.
+pub const QK_L2_NORM_EPS: f32 = 1e-6;
 
 /// Heap-allocated per-layer recurrent and short-convolution state for one Gated DeltaNet layer.
 #[derive(Debug, Clone)]
@@ -21,6 +25,8 @@ pub struct GdnLayerState {
     q_norm_scratch: Vec<f32>,
     k_norm_scratch: Vec<f32>,
     head_out_scratch: Vec<f32>,
+    /// Pre-allocated per-head discretization scratch (`(decay, beta)` per value head).
+    discretized_scratch: Vec<(f32, f32)>,
 }
 
 impl GdnLayerState {
@@ -39,6 +45,7 @@ impl GdnLayerState {
             q_norm_scratch: vec![0.0_f32; spec.key_head_dim()],
             k_norm_scratch: vec![0.0_f32; spec.key_head_dim()],
             head_out_scratch: vec![0.0_f32; spec.value_head_dim()],
+            discretized_scratch: vec![(0.0_f32, 0.0_f32); spec.num_value_heads()],
         })
     }
 
@@ -63,8 +70,14 @@ impl GdnLayerState {
         &self.recurrent_state
     }
 
+    #[must_use]
+    pub fn conv_window(&self) -> &[f32] {
+        &self.conv_window
+    }
+
     /// Advances the depthwise causal Conv1d window by one token and applies SiLU into `mixed_out`.
     ///
+    /// Validates all inputs and weights before mutating `conv_window` so errors leave state intact.
     /// `conv_weight` has layout `[conv_dim * conv_kernel_dim]` (`[channel, tap]` oldest-to-newest).
     pub fn causal_conv1d_step_silu(
         &mut self,
@@ -73,11 +86,18 @@ impl GdnLayerState {
         mixed_out: &mut [f32],
     ) -> Result<(), GdnError> {
         let k = self.spec.conv_kernel_dim();
-        if mixed_qkv_in.len() != self.conv_dim || mixed_out.len() != self.conv_dim {
+        if mixed_qkv_in.len() != self.conv_dim {
             return Err(GdnError::SliceLengthMismatch {
-                name: "mixed_qkv",
+                name: "mixed_qkv_in",
                 expected: self.conv_dim,
-                actual: mixed_qkv_in.len().min(mixed_out.len()),
+                actual: mixed_qkv_in.len(),
+            });
+        }
+        if mixed_out.len() != self.conv_dim {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "mixed_out",
+                expected: self.conv_dim,
+                actual: mixed_out.len(),
             });
         }
         if conv_weight.len() != self.conv_dim * k {
@@ -87,23 +107,19 @@ impl GdnLayerState {
                 actual: conv_weight.len(),
             });
         }
+        if !all_finite(mixed_qkv_in) || !all_finite(conv_weight) {
+            return Err(GdnError::Math(MathError::NonFiniteValue));
+        }
 
         for ch in 0..self.conv_dim {
-            let x_new = mixed_qkv_in[ch];
-            if !x_new.is_finite() {
-                return Err(GdnError::Math(MathError::NonFiniteValue));
-            }
             let base = ch * k;
             let win = &mut self.conv_window[base..base + k];
             win.copy_within(1..k, 0);
-            win[k - 1] = x_new;
+            win[k - 1] = mixed_qkv_in[ch];
 
             let w = &conv_weight[base..base + k];
             let mut acc = 0.0_f32;
             for (&wv, &xv) in w.iter().zip(win.iter()) {
-                if !wv.is_finite() {
-                    return Err(GdnError::Math(MathError::NonFiniteValue));
-                }
                 acc = wv.mul_add(xv, acc);
             }
             mixed_out[ch] = silu(acc);
@@ -113,11 +129,8 @@ impl GdnLayerState {
 
     /// Executes one recurrent Gated DeltaNet token update and SiLU-gated RMSNorm into `output`.
     ///
-    /// - `mixed_qkv_conv`: `[key_dim | key_dim | value_dim]` post-conv1d+SiLU vector
-    /// - `z`: `[value_dim]` output-gate projection
-    /// - `a`, `b`, `a_log`, `dt_bias`: `[num_v_heads]` discretization inputs and parameters
-    /// - `norm_weight`: `[value_head_dim]` weight for `Qwen3_5RMSNormGated`
-    /// - `output`: `[value_dim]` pre-`out_proj` vector
+    /// Validates all slices, epsilon, and finiteness before mutating `recurrent_state` so any
+    /// error leaves state untouched.
     #[allow(clippy::too_many_arguments)]
     pub fn recurrent_step(
         &mut self,
@@ -128,7 +141,7 @@ impl GdnLayerState {
         a_log: &[f32],
         dt_bias: &[f32],
         norm_weight: &[f32],
-        eps: f32,
+        rms_norm_eps: f32,
         output: &mut [f32],
     ) -> Result<(), GdnError> {
         let nk = self.spec.num_key_heads();
@@ -146,18 +159,46 @@ impl GdnLayerState {
                 actual: mixed_qkv_conv.len(),
             });
         }
-        if z.len() != value_dim || output.len() != value_dim {
+        if z.len() != value_dim {
             return Err(GdnError::SliceLengthMismatch {
-                name: "z_or_output",
+                name: "z",
                 expected: value_dim,
-                actual: z.len().min(output.len()),
+                actual: z.len(),
             });
         }
-        if a.len() != nv || b.len() != nv || a_log.len() != nv || dt_bias.len() != nv {
+        if output.len() != value_dim {
             return Err(GdnError::SliceLengthMismatch {
-                name: "discretization_params",
+                name: "output",
+                expected: value_dim,
+                actual: output.len(),
+            });
+        }
+        if a.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "a",
                 expected: nv,
-                actual: a.len().min(b.len()).min(a_log.len()).min(dt_bias.len()),
+                actual: a.len(),
+            });
+        }
+        if b.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "b",
+                expected: nv,
+                actual: b.len(),
+            });
+        }
+        if a_log.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "a_log",
+                expected: nv,
+                actual: a_log.len(),
+            });
+        }
+        if dt_bias.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "dt_bias",
+                expected: nv,
+                actual: dt_bias.len(),
             });
         }
         if norm_weight.len() != dv {
@@ -166,6 +207,17 @@ impl GdnLayerState {
                 expected: dv,
                 actual: norm_weight.len(),
             });
+        }
+        if !rms_norm_eps.is_finite() || rms_norm_eps <= 0.0 {
+            return Err(GdnError::Math(MathError::InvalidEps));
+        }
+        if !all_finite(mixed_qkv_conv) || !all_finite(z) || !all_finite(norm_weight) {
+            return Err(GdnError::Math(MathError::NonFiniteValue));
+        }
+
+        // Pre-compute and validate all per-head discretizations before mutating state.
+        for vh in 0..nv {
+            self.discretized_scratch[vh] = discretize_head(a[vh], b[vh], a_log[vh], dt_bias[vh])?;
         }
 
         let q_all = &mixed_qkv_conv[0..key_dim];
@@ -180,29 +232,23 @@ impl GdnLayerState {
             let k_raw = &k_all[kh * dk..(kh + 1) * dk];
             let v_vec = &v_all[vh * dv..(vh + 1) * dv];
 
-            l2_norm(q_raw, eps, &mut self.q_norm_scratch)?;
+            l2_norm(q_raw, QK_L2_NORM_EPS, &mut self.q_norm_scratch)?;
             for qv in &mut self.q_norm_scratch {
                 *qv *= q_scale;
             }
-            l2_norm(k_raw, eps, &mut self.k_norm_scratch)?;
+            l2_norm(k_raw, QK_L2_NORM_EPS, &mut self.k_norm_scratch)?;
 
-            let (decay, beta) = discretize_head(a[vh], b[vh], a_log[vh], dt_bias[vh])?;
+            let (decay, beta) = self.discretized_scratch[vh];
 
             let state_base = vh * dk * dv;
             let state = &mut self.recurrent_state[state_base..state_base + dk * dv];
 
-            // 1. Decay state: S = S * exp(g)
             for s in state.iter_mut() {
                 *s *= decay;
             }
 
-            // 2. Readout kv_mem = S^T k, compute delta = (v - kv_mem) * beta,
-            //    rank-1 update S += k outer delta, then readout out = S^T q.
             for j in 0..dv {
                 let v_j = v_vec[j];
-                if !v_j.is_finite() {
-                    return Err(GdnError::Math(MathError::NonFiniteValue));
-                }
                 let mut kv_mem = 0.0_f32;
                 for i in 0..dk {
                     kv_mem = state[i * dv + j].mul_add(self.k_norm_scratch[i], kv_mem);
@@ -218,24 +264,39 @@ impl GdnLayerState {
                 self.head_out_scratch[j] = out_j;
             }
 
-            // 3. Per-head gated RMSNorm: rms_norm(out, norm_weight, eps) * silu(z_h)
             let z_head = &z[vh * dv..(vh + 1) * dv];
             let dst_head = &mut output[vh * dv..(vh + 1) * dv];
-            rms_norm_gated(&self.head_out_scratch, norm_weight, z_head, eps, dst_head)?;
+            rms_norm_gated(
+                &self.head_out_scratch,
+                norm_weight,
+                z_head,
+                rms_norm_eps,
+                dst_head,
+            )?;
         }
 
         Ok(())
     }
 }
 
-/// Computes `(decay, beta)` for one Gated DeltaNet value head:
+#[inline]
+fn all_finite(slice: &[f32]) -> bool {
+    slice.iter().all(|v| v.is_finite())
+}
+
+/// Computes `(decay, beta)` for one Gated DeltaNet value head in `f64` precision:
 /// `g = -exp(a_log) * softplus(a + dt_bias)`, `decay = exp(g)`, `beta = sigmoid(b)`.
 pub fn discretize_head(a: f32, b: f32, a_log: f32, dt_bias: f32) -> Result<(f32, f32), GdnError> {
     if !a.is_finite() || !b.is_finite() || !a_log.is_finite() || !dt_bias.is_finite() {
         return Err(GdnError::Math(MathError::NonFiniteValue));
     }
-    let g = -a_log.exp() * softplus(a + dt_bias);
-    let decay = g.exp();
+    let sp = softplus_f64(f64::from(a) + f64::from(dt_bias));
+    let g = if sp == 0.0 {
+        0.0_f64
+    } else {
+        -f64::from(a_log).exp() * sp
+    };
+    let decay = g.exp() as f32;
     let beta = sigmoid(b);
     if !decay.is_finite() || !beta.is_finite() {
         return Err(GdnError::Math(MathError::NonFiniteValue));
@@ -284,10 +345,8 @@ mod tests {
 
     #[test]
     fn causal_conv1d_shifts_window_and_applies_silu() -> Result<(), Box<dyn std::error::Error>> {
-        // Minimal 1-head spec: conv_dim = 1*2*2 + 1*2 = 6, kernel = 4
         let spec = LinearAttentionSpec::new(4, 1, 2, 1, 2)?;
         let mut state = GdnLayerState::new_boxed(spec);
-        // Impulse filter selecting tap 2 (one step delayed)
         let mut w = vec![0.0_f32; state.conv_dim() * 4];
         for ch in 0..state.conv_dim() {
             w[ch * 4 + 2] = 1.0;
@@ -297,11 +356,9 @@ mod tests {
         let mut out = vec![0.0_f32; state.conv_dim()];
 
         state.causal_conv1d_step_silu(&step1, &w, &mut out)?;
-        // First step puts 2.0 at tap 3, tap 2 is still 0.0 -> silu(0) = 0
         assert_eq!(out[0], 0.0);
 
         state.causal_conv1d_step_silu(&step2, &w, &mut out)?;
-        // Second step shifts 2.0 into tap 2 -> silu(2.0)
         assert!((out[0] - silu(2.0)).abs() < 1e-6);
         Ok(())
     }
@@ -309,18 +366,15 @@ mod tests {
     #[test]
     fn recurrent_step_stores_and_retrieves_orthogonal_key_value()
     -> Result<(), Box<dyn std::error::Error>> {
-        // 1 key head (dim 2), 2 value heads (dim 2) -> group repeat = 2
         let spec = LinearAttentionSpec::new(4, 1, 2, 2, 2)?;
         let mut state = GdnLayerState::new_boxed(spec);
 
-        // Store key = [1, 0], query = [1, 0], values = [3, 1] and [1, 5]
         let mixed = [
             1.0_f32, 0.0, // q (k_head 0)
             1.0, 0.0, // k (k_head 0)
             3.0, 1.0, // v (v_head 0)
             1.0, 5.0, // v (v_head 1)
         ];
-        // beta -> ~1.0 (b = 20), decay -> ~1.0 (a = -30, dt_bias = 0, a_log = 0)
         let a = [-30.0_f32, -30.0];
         let b = [20.0_f32, 20.0];
         let a_log = [0.0_f32, 0.0];
@@ -333,15 +387,66 @@ mod tests {
             &mixed, &z, &a, &b, &a_log, &dt_bias, &norm_w, 1e-6, &mut out,
         )?;
 
-        // State for head 0 row 0 should now hold ~[3, 1], row 1 ~[0, 0].
         let s = state.recurrent_state();
         assert!((s[0] - 3.0).abs() < 1e-3);
         assert!((s[1] - 1.0).abs() < 1e-3);
         assert!(s[2].abs() < 1e-6);
         assert!(s[3].abs() < 1e-6);
-        // Output must reflect positive ratio out[0] > out[1] for head 0, out[3] > out[2] for head 1.
         assert!(out[0] > out[1]);
         assert!(out[3] > out[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn errors_leave_conv_and_recurrent_state_untouched() -> Result<(), Box<dyn std::error::Error>> {
+        let spec = LinearAttentionSpec::new(4, 1, 2, 2, 2)?;
+        let mut state = GdnLayerState::new_boxed(spec);
+        let conv_before = state.conv_window().to_vec();
+        let rec_before = state.recurrent_state().to_vec();
+
+        // NaN in last channel of conv input must not mutate earlier channels.
+        let mut bad_in = vec![1.0_f32; state.conv_dim()];
+        bad_in[state.conv_dim() - 1] = f32::NAN;
+        let w = vec![1.0_f32; state.conv_dim() * 4];
+        let mut out_conv = vec![0.0_f32; state.conv_dim()];
+        assert_eq!(
+            state.causal_conv1d_step_silu(&bad_in, &w, &mut out_conv),
+            Err(GdnError::Math(MathError::NonFiniteValue))
+        );
+        assert_eq!(state.conv_window(), conv_before.as_slice());
+
+        // NaN in z of head 1 must not mutate head 0 recurrent state.
+        let mixed = [1.0_f32, 0.0, 1.0, 0.0, 3.0, 1.0, 1.0, 5.0];
+        let a = [-1.0_f32, -1.0];
+        let b = [1.0_f32, 1.0];
+        let a_log = [0.0_f32, 0.0];
+        let dt_bias = [0.0_f32, 0.0];
+        let bad_z = [1.0_f32, 1.0, 1.0, f32::NAN];
+        let norm_w = [1.0_f32; 2];
+        let mut out_rec = [0.0_f32; 4];
+        assert_eq!(
+            state.recurrent_step(
+                &mixed,
+                &bad_z,
+                &a,
+                &b,
+                &a_log,
+                &dt_bias,
+                &norm_w,
+                1e-6,
+                &mut out_rec
+            ),
+            Err(GdnError::Math(MathError::NonFiniteValue))
+        );
+        assert_eq!(state.recurrent_state(), rec_before.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn discretize_head_handles_extreme_a_log_and_negative_a() -> Result<(), GdnError> {
+        let (decay, beta) = discretize_head(-120.0, 0.0, 90.0, 0.0)?;
+        assert!(decay.is_finite() && (0.0..=1.0).contains(&decay));
+        assert!((beta - 0.5).abs() < 1e-6);
         Ok(())
     }
 }
