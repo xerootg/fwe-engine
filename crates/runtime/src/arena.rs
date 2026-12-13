@@ -70,6 +70,27 @@ impl DecodeArena {
     pub fn activation_q8_mut(&mut self) -> &mut [Q8KBlock] {
         &mut self.activation_q8
     }
+
+    /// Returns disjoint borrows of pre-quantized `activation_q8` alongside mutable FPGA/CPU
+    /// output buffers so `SplitMatMulScheduler` runs with zero hot-path allocations.
+    pub fn split_buffers_with_activations(
+        &mut self,
+        act_len: usize,
+        fpga_len: usize,
+        cpu_len: usize,
+    ) -> Option<(&[Q8KBlock], &mut [f32], &mut [f32])> {
+        if act_len > self.activation_q8.len()
+            || fpga_len > self.fpga_output.len()
+            || cpu_len > self.cpu_output.len()
+        {
+            return None;
+        }
+        Some((
+            &self.activation_q8[..act_len],
+            &mut self.fpga_output[..fpga_len],
+            &mut self.cpu_output[..cpu_len],
+        ))
+    }
 }
 
 #[cfg(test)]

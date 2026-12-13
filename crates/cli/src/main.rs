@@ -669,7 +669,6 @@ mod tests {
                         .map_err(|_| ModelError::WeightProvider("Q8_K quantization failed"))?;
                 }
             }
-            let acts = q8_buf.to_vec();
 
             if let Some(fpga) = self.fpga.as_mut() {
                 let fpga_rows =
@@ -678,7 +677,7 @@ mod tests {
                     RowRange::new(64, dim, dim).map_err(|_| ModelError::InternalInvariant)?;
                 let fpga_w = &self.ffn_blocks[..fpga_rows.len() * sb];
                 let cpu_w = &self.ffn_blocks[fpga_rows.len() * sb..];
-                SplitMatMulScheduler::execute_split(
+                SplitMatMulScheduler::execute_split_from_arena(
                     &mut self.cpu,
                     fpga,
                     &mut self.arena,
@@ -688,19 +687,19 @@ mod tests {
                     columns,
                     fpga_w,
                     cpu_w,
-                    &acts,
                     output,
                 )
                 .map_err(|_| ModelError::WeightProvider("split FFN failed"))
             } else {
                 let all_rows =
                     RowRange::new(0, dim, dim).map_err(|_| ModelError::InternalInvariant)?;
+                let acts = &self.arena.activation_q8_mut()[..k * sb];
                 let job = RowSliceJob {
                     shape,
                     rows: all_rows,
                     columns,
                     weight_blocks: &self.ffn_blocks,
-                    activation_blocks: &acts,
+                    activation_blocks: acts,
                 };
                 let pending = self
                     .cpu

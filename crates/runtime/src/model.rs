@@ -41,6 +41,7 @@ pub enum ProjectionOp {
     MtpFfnGate,
     MtpFfnUp,
     MtpFfnDown,
+    MtpOutputHead,
 }
 
 /// Weight and projection provider consumed by `Qwen35Runner`.
@@ -88,11 +89,73 @@ pub trait Qwen35Weights {
     fn mtp_shared_head_norm_weight(&self) -> Result<&[f32], ModelError>;
 }
 
+/// Validated pre-computed projection widths derived once with checked arithmetic.
+#[derive(Debug, Clone, Copy)]
+struct ScratchDims {
+    hidden: usize,
+    inter: usize,
+    q_dim: usize,
+    q_proj_dim: usize,
+    kv_dim: usize,
+    value_dim: usize,
+    conv_dim: usize,
+    num_v_heads: usize,
+    vocab: usize,
+}
+
+impl ScratchDims {
+    fn from_config(model: &ModelConfig) -> Result<Self, ModelError> {
+        let attn = model.attention();
+        let q_dim = attn
+            .num_attention_heads()
+            .checked_mul(attn.head_dim())
+            .ok_or(ModelError::CapacityOverflow)?;
+        let q_proj_dim = if attn.output_gate() {
+            q_dim.checked_mul(2).ok_or(ModelError::CapacityOverflow)?
+        } else {
+            q_dim
+        };
+        let kv_dim = attn
+            .num_key_value_heads()
+            .checked_mul(attn.head_dim())
+            .ok_or(ModelError::CapacityOverflow)?;
+
+        let lin = model.linear_attention();
+        let key_dim = lin
+            .num_key_heads()
+            .checked_mul(lin.key_head_dim())
+            .ok_or(ModelError::CapacityOverflow)?;
+        let value_dim = lin
+            .num_value_heads()
+            .checked_mul(lin.value_head_dim())
+            .ok_or(ModelError::CapacityOverflow)?;
+        let conv_dim = key_dim
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(value_dim))
+            .ok_or(ModelError::CapacityOverflow)?;
+
+        Ok(Self {
+            hidden: model.hidden_size(),
+            inter: model.intermediate_size(),
+            q_dim,
+            q_proj_dim,
+            kv_dim,
+            value_dim,
+            conv_dim,
+            num_v_heads: lin.num_value_heads(),
+            vocab: model.vocab_size(),
+        })
+    }
+}
+
 /// Pre-allocated heap-boxed activation scratch sized once for `MAX_DECODE_COLUMNS` and `max_seq_len`.
 #[derive(Debug)]
 struct ForwardScratch {
+    dims: ScratchDims,
     hidden: Vec<f32>,
     normed: Vec<f32>,
+    /// Dedicated buffer holding final trunk `output_norm` activations (never overwritten by MTP).
+    trunk_normed: Vec<f32>,
     mixer_out: Vec<f32>,
     q_proj: Vec<f32>,
     k_proj: Vec<f32>,
@@ -118,46 +181,36 @@ struct ForwardScratch {
 
 impl ForwardScratch {
     fn new_boxed(model: &ModelConfig, max_seq_len: usize) -> Result<Box<Self>, ModelError> {
+        let dims = ScratchDims::from_config(model)?;
         let k_max = MAX_DECODE_COLUMNS;
-        let hidden = model.hidden_size();
-        let inter = model.intermediate_size();
-        let attn = model.attention();
-        let q_dim = attn.num_attention_heads() * attn.head_dim();
-        let q_proj_dim = if attn.output_gate() { q_dim * 2 } else { q_dim };
-        let kv_dim = attn.num_key_value_heads() * attn.head_dim();
-        let lin = model.linear_attention();
-        let key_dim = lin.num_key_heads() * lin.key_head_dim();
-        let value_dim = lin.num_value_heads() * lin.value_head_dim();
-        let conv_dim = key_dim * 2 + value_dim;
-        let nv = lin.num_value_heads();
-        let vocab = model.vocab_size();
-
         let checked = |a: usize, b: usize| a.checked_mul(b).ok_or(ModelError::CapacityOverflow);
 
         Ok(Box::new(Self {
-            hidden: vec![0.0_f32; checked(k_max, hidden)?],
-            normed: vec![0.0_f32; checked(k_max, hidden)?],
-            mixer_out: vec![0.0_f32; checked(k_max, hidden)?],
-            q_proj: vec![0.0_f32; checked(k_max, q_proj_dim)?],
-            k_proj: vec![0.0_f32; checked(k_max, kv_dim)?],
-            v_proj: vec![0.0_f32; checked(k_max, kv_dim)?],
-            q_normed: vec![0.0_f32; q_dim],
-            q_gate: vec![0.0_f32; q_dim],
-            k_normed: vec![0.0_f32; kv_dim],
-            attn_out: vec![0.0_f32; checked(k_max, q_dim)?],
+            dims,
+            hidden: vec![0.0_f32; checked(k_max, dims.hidden)?],
+            normed: vec![0.0_f32; checked(k_max, dims.hidden)?],
+            trunk_normed: vec![0.0_f32; checked(k_max, dims.hidden)?],
+            mixer_out: vec![0.0_f32; checked(k_max, dims.hidden)?],
+            q_proj: vec![0.0_f32; checked(k_max, dims.q_proj_dim)?],
+            k_proj: vec![0.0_f32; checked(k_max, dims.kv_dim)?],
+            v_proj: vec![0.0_f32; checked(k_max, dims.kv_dim)?],
+            q_normed: vec![0.0_f32; dims.q_dim],
+            q_gate: vec![0.0_f32; dims.q_dim],
+            k_normed: vec![0.0_f32; dims.kv_dim],
+            attn_out: vec![0.0_f32; checked(k_max, dims.q_dim)?],
             attn_scores: vec![0.0_f32; max_seq_len],
-            gdn_mixed_in: vec![0.0_f32; checked(k_max, conv_dim)?],
-            gdn_mixed_conv: vec![0.0_f32; conv_dim],
-            gdn_z: vec![0.0_f32; checked(k_max, value_dim)?],
-            gdn_a: vec![0.0_f32; checked(k_max, nv)?],
-            gdn_b: vec![0.0_f32; checked(k_max, nv)?],
-            gdn_out: vec![0.0_f32; checked(k_max, value_dim)?],
-            ffn_gate: vec![0.0_f32; checked(k_max, inter)?],
-            ffn_up: vec![0.0_f32; checked(k_max, inter)?],
-            ffn_act: vec![0.0_f32; checked(k_max, inter)?],
-            ffn_down: vec![0.0_f32; checked(k_max, hidden)?],
-            mtp_fused: vec![0.0_f32; checked(2, hidden)?],
-            logits: vec![0.0_f32; checked(k_max, vocab)?],
+            gdn_mixed_in: vec![0.0_f32; checked(k_max, dims.conv_dim)?],
+            gdn_mixed_conv: vec![0.0_f32; dims.conv_dim],
+            gdn_z: vec![0.0_f32; checked(k_max, dims.value_dim)?],
+            gdn_a: vec![0.0_f32; checked(k_max, dims.num_v_heads)?],
+            gdn_b: vec![0.0_f32; checked(k_max, dims.num_v_heads)?],
+            gdn_out: vec![0.0_f32; checked(k_max, dims.value_dim)?],
+            ffn_gate: vec![0.0_f32; checked(k_max, dims.inter)?],
+            ffn_up: vec![0.0_f32; checked(k_max, dims.inter)?],
+            ffn_act: vec![0.0_f32; checked(k_max, dims.inter)?],
+            ffn_down: vec![0.0_f32; checked(k_max, dims.hidden)?],
+            mtp_fused: vec![0.0_f32; checked(2, dims.hidden)?],
+            logits: vec![0.0_f32; checked(k_max, dims.vocab)?],
         }))
     }
 }
@@ -169,11 +222,15 @@ pub struct Qwen35Runner {
     rope: RopeTable,
     cache: Box<HybridLayerCache>,
     scratch: Box<ForwardScratch>,
+    last_trunk_columns: usize,
 }
 
 impl Qwen35Runner {
     /// Allocates the runner, hybrid KV/GDN cache, and K-column scratch buffers on the heap.
     pub fn new_boxed(config: ModelConfig, max_seq_len: usize) -> Result<Box<Self>, ModelError> {
+        if config.mtp().num_hidden_layers() > 1 || config.mtp().dedicated_embeddings() {
+            return Err(ModelError::UnsupportedMtpConfig);
+        }
         let rope = RopeTable::from_spec(config.rope());
         let cache = HybridLayerCache::new_boxed(&config, max_seq_len)?;
         let scratch = ForwardScratch::new_boxed(&config, max_seq_len)?;
@@ -182,6 +239,7 @@ impl Qwen35Runner {
             rope,
             cache,
             scratch,
+            last_trunk_columns: 0,
         }))
     }
 
@@ -195,28 +253,48 @@ impl Qwen35Runner {
         self.cache.trunk_position()
     }
 
-    /// Resets KV and GDN state for a new conversation/sequence without reallocating.
-    pub fn reset(&mut self) {
-        self.cache.reset();
+    /// Current MTP draft KV sequence length, or `None` if MTP is not configured.
+    #[must_use]
+    pub fn mtp_position(&self) -> Option<usize> {
+        self.cache.mtp_seq_len()
     }
 
-    /// Returns the last trunk pass's final normalized hidden state for column `col` (`0..k`),
-    /// suitable as `trunk_hidden` input to `forward_mtp_draft`.
+    /// Rewinds the MTP KV cache to `new_seq_len` (e.g. after rejecting speculative draft tokens).
+    pub fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), ModelError> {
+        self.cache.rollback_mtp_to(new_seq_len)?;
+        Ok(())
+    }
+
+    /// Resets KV and GDN state (including any poisoned status) for a fresh sequence.
+    pub fn reset(&mut self) {
+        self.cache.reset();
+        self.last_trunk_columns = 0;
+    }
+
+    /// Returns the last successful trunk pass's final normalized hidden state for column `col`
+    /// (`0..last_trunk_columns`), or `None` before a trunk pass, after `reset()`, or out of range.
     #[must_use]
     pub fn last_normed_hidden(&self, col: usize) -> Option<&[f32]> {
-        let hidden = self.config.hidden_size();
+        if col >= self.last_trunk_columns {
+            return None;
+        }
+        let hidden = self.scratch.dims.hidden;
         let start = col.checked_mul(hidden)?;
         let end = start.checked_add(hidden)?;
-        self.scratch.normed.get(start..end)
+        self.scratch.trunk_normed.get(start..end)
     }
 
     /// Executes one K-column (`1..=MAX_DECODE_COLUMNS`) trunk forward pass and returns
     /// column-major logits (`tokens.len() * vocab_size`) with zero hot-path heap allocations.
+    ///
+    /// If an error occurs after layer state mutation begins, the hybrid cache is marked
+    /// poisoned so subsequent calls fail cleanly until `reset()` is called.
     pub fn forward_columns<W: Qwen35Weights>(
         &mut self,
         weights: &mut W,
         tokens: &[u32],
     ) -> Result<&[f32], ModelError> {
+        self.cache.check_healthy()?;
         let cols = ColumnBatch::new(tokens.len()).map_err(|_| ModelError::InvalidColumnCount {
             actual: tokens.len(),
             max: MAX_DECODE_COLUMNS,
@@ -231,41 +309,51 @@ impl Qwen35Runner {
                 max_seq_len: self.cache.max_seq_len(),
             }));
         }
-        let vocab_size = self.config.vocab_size();
+        // Validate every RoPE position fits in u32 before mutating any layer state.
+        let _ = u32::try_from(end_pos - 1).map_err(|_| ModelError::CapacityOverflow)?;
+
+        let d = self.scratch.dims;
         for &tok in tokens {
-            if (tok as usize) >= vocab_size {
+            if (tok as usize) >= d.vocab {
                 return Err(ModelError::TokenOutOfRange {
                     token_id: tok,
-                    vocab_size,
+                    vocab_size: d.vocab,
                 });
             }
         }
 
-        let hidden_size = self.config.hidden_size();
-        let inter_size = self.config.intermediate_size();
+        self.last_trunk_columns = 0;
+
+        // 1. Embed all K tokens into scratch.hidden[0..k * d.hidden] before touching layer state.
+        for (c, &tok) in tokens.iter().enumerate() {
+            let dst = &mut self.scratch.hidden[c * d.hidden..(c + 1) * d.hidden];
+            weights.embed_token(tok, dst)?;
+        }
+
+        // 2. Execute trunk layers; any error during/after state mutation poisons the cache.
+        if let Err(err) = self.run_trunk_layers_and_head(weights, cols, start_pos) {
+            self.cache.mark_poisoned();
+            return Err(err);
+        }
+
+        self.cache.advance_trunk_position(k)?;
+        self.last_trunk_columns = k;
+        Ok(&self.scratch.logits[..k * d.vocab])
+    }
+
+    fn run_trunk_layers_and_head<W: Qwen35Weights>(
+        &mut self,
+        weights: &mut W,
+        cols: ColumnBatch,
+        start_pos: usize,
+    ) -> Result<(), ModelError> {
+        let k = cols.get();
+        let d = self.scratch.dims;
         let eps = self.config.rms_norm_eps();
         let norm_conv = weights.norm_convention();
         let gdn_conv = weights.gdn_decay_convention();
         let attn_spec = self.config.attention();
-        let q_dim = attn_spec.num_attention_heads() * attn_spec.head_dim();
-        let q_proj_dim = if attn_spec.output_gate() {
-            q_dim * 2
-        } else {
-            q_dim
-        };
-        let kv_dim = attn_spec.num_key_value_heads() * attn_spec.head_dim();
-        let lin_spec = self.config.linear_attention();
-        let value_dim = lin_spec.num_value_heads() * lin_spec.value_head_dim();
-        let conv_dim = lin_spec.num_key_heads() * lin_spec.key_head_dim() * 2 + value_dim;
-        let nv = lin_spec.num_value_heads();
 
-        // 1. Embed all K tokens into scratch.hidden[0..k * hidden_size].
-        for (c, &tok) in tokens.iter().enumerate() {
-            let dst = &mut self.scratch.hidden[c * hidden_size..(c + 1) * hidden_size];
-            weights.embed_token(tok, dst)?;
-        }
-
-        // 2. Run all trunk hybrid layers (48 GDN + 16 GQA in Qwen3.8-27B).
         for raw_layer in 0..self.config.num_layers() {
             let layer_idx = self
                 .config
@@ -276,15 +364,14 @@ impl Qwen35Runner {
                 .layer_kind(layer_idx)
                 .ok_or(ModelError::InternalInvariant)?;
 
-            // Pre-attention RMSNorm across all K columns.
             let attn_norm_w = weights.attn_norm_weight(layer_idx)?;
             for c in 0..k {
-                let src = &self.scratch.hidden[c * hidden_size..(c + 1) * hidden_size];
-                let dst = &mut self.scratch.normed[c * hidden_size..(c + 1) * hidden_size];
+                let src = &self.scratch.hidden[c * d.hidden..(c + 1) * d.hidden];
+                let dst = &mut self.scratch.normed[c * d.hidden..(c + 1) * d.hidden];
                 rms_norm_with_convention(src, attn_norm_w, norm_conv, eps, dst)?;
             }
 
-            let normed_in = &self.scratch.normed[..k * hidden_size];
+            let normed_in = &self.scratch.normed[..k * d.hidden];
 
             match kind {
                 LayerKind::LinearAttention => {
@@ -292,25 +379,25 @@ impl Qwen35Runner {
                         ProjectionOp::LinearAttnQkv(layer_idx),
                         cols,
                         normed_in,
-                        &mut self.scratch.gdn_mixed_in[..k * conv_dim],
+                        &mut self.scratch.gdn_mixed_in[..k * d.conv_dim],
                     )?;
                     weights.project_linear(
                         ProjectionOp::LinearAttnZ(layer_idx),
                         cols,
                         normed_in,
-                        &mut self.scratch.gdn_z[..k * value_dim],
+                        &mut self.scratch.gdn_z[..k * d.value_dim],
                     )?;
                     weights.project_linear(
                         ProjectionOp::LinearAttnAlpha(layer_idx),
                         cols,
                         normed_in,
-                        &mut self.scratch.gdn_a[..k * nv],
+                        &mut self.scratch.gdn_a[..k * d.num_v_heads],
                     )?;
                     weights.project_linear(
                         ProjectionOp::LinearAttnBeta(layer_idx),
                         cols,
                         normed_in,
-                        &mut self.scratch.gdn_b[..k * nv],
+                        &mut self.scratch.gdn_b[..k * d.num_v_heads],
                     )?;
 
                     let conv_w = weights.gdn_conv_weight(layer_idx)?;
@@ -325,7 +412,8 @@ impl Qwen35Runner {
                     };
 
                     for c in 0..k {
-                        let mixed_c = &self.scratch.gdn_mixed_in[c * conv_dim..(c + 1) * conv_dim];
+                        let mixed_c =
+                            &self.scratch.gdn_mixed_in[c * d.conv_dim..(c + 1) * d.conv_dim];
                         gdn_state.causal_conv1d_step_silu(
                             mixed_c,
                             conv_w,
@@ -333,23 +421,23 @@ impl Qwen35Runner {
                         )?;
                         gdn_state.recurrent_step(
                             &self.scratch.gdn_mixed_conv,
-                            &self.scratch.gdn_z[c * value_dim..(c + 1) * value_dim],
-                            &self.scratch.gdn_a[c * nv..(c + 1) * nv],
-                            &self.scratch.gdn_b[c * nv..(c + 1) * nv],
+                            &self.scratch.gdn_z[c * d.value_dim..(c + 1) * d.value_dim],
+                            &self.scratch.gdn_a[c * d.num_v_heads..(c + 1) * d.num_v_heads],
+                            &self.scratch.gdn_b[c * d.num_v_heads..(c + 1) * d.num_v_heads],
                             a_param,
                             dt_bias,
                             gdn_conv,
                             gdn_norm_w,
                             eps,
-                            &mut self.scratch.gdn_out[c * value_dim..(c + 1) * value_dim],
+                            &mut self.scratch.gdn_out[c * d.value_dim..(c + 1) * d.value_dim],
                         )?;
                     }
 
                     weights.project_linear(
                         ProjectionOp::LinearAttnOut(layer_idx),
                         cols,
-                        &self.scratch.gdn_out[..k * value_dim],
-                        &mut self.scratch.mixer_out[..k * hidden_size],
+                        &self.scratch.gdn_out[..k * d.value_dim],
+                        &mut self.scratch.mixer_out[..k * d.hidden],
                     )?;
                 }
                 LayerKind::FullAttention => {
@@ -357,19 +445,19 @@ impl Qwen35Runner {
                         ProjectionOp::FullAttnQ(layer_idx),
                         cols,
                         normed_in,
-                        &mut self.scratch.q_proj[..k * q_proj_dim],
+                        &mut self.scratch.q_proj[..k * d.q_proj_dim],
                     )?;
                     weights.project_linear(
                         ProjectionOp::FullAttnK(layer_idx),
                         cols,
                         normed_in,
-                        &mut self.scratch.k_proj[..k * kv_dim],
+                        &mut self.scratch.k_proj[..k * d.kv_dim],
                     )?;
                     weights.project_linear(
                         ProjectionOp::FullAttnV(layer_idx),
                         cols,
                         normed_in,
-                        &mut self.scratch.v_proj[..k * kv_dim],
+                        &mut self.scratch.v_proj[..k * d.kv_dim],
                     )?;
 
                     let q_norm_w = weights.q_norm_weight(layer_idx)?;
@@ -381,8 +469,7 @@ impl Qwen35Runner {
                     };
 
                     for c in 0..k {
-                        let pos_u32 = u32::try_from(start_pos + c)
-                            .map_err(|_| ModelError::CapacityOverflow)?;
+                        let pos_u32 = (start_pos + c) as u32;
                         let gate_opt = if attn_spec.output_gate() {
                             Some(self.scratch.q_gate.as_mut_slice())
                         } else {
@@ -392,8 +479,8 @@ impl Qwen35Runner {
                             attn_spec,
                             &self.rope,
                             MropePosition::text(pos_u32),
-                            &self.scratch.q_proj[c * q_proj_dim..(c + 1) * q_proj_dim],
-                            &self.scratch.k_proj[c * kv_dim..(c + 1) * kv_dim],
+                            &self.scratch.q_proj[c * d.q_proj_dim..(c + 1) * d.q_proj_dim],
+                            &self.scratch.k_proj[c * d.kv_dim..(c + 1) * d.kv_dim],
                             q_norm_w,
                             k_norm_w,
                             norm_conv,
@@ -402,7 +489,7 @@ impl Qwen35Runner {
                             gate_opt,
                             &mut self.scratch.k_normed,
                         )?;
-                        let v_c = &self.scratch.v_proj[c * kv_dim..(c + 1) * kv_dim];
+                        let v_c = &self.scratch.v_proj[c * d.kv_dim..(c + 1) * d.kv_dim];
                         kv_buf.append_token(&self.scratch.k_normed, v_c)?;
                         let kv_view = kv_buf.as_view()?;
                         let gate_ref = if attn_spec.output_gate() {
@@ -416,86 +503,108 @@ impl Qwen35Runner {
                             gate_ref,
                             kv_view,
                             &mut self.scratch.attn_scores,
-                            &mut self.scratch.attn_out[c * q_dim..(c + 1) * q_dim],
+                            &mut self.scratch.attn_out[c * d.q_dim..(c + 1) * d.q_dim],
                         )?;
                     }
 
                     weights.project_linear(
                         ProjectionOp::FullAttnO(layer_idx),
                         cols,
-                        &self.scratch.attn_out[..k * q_dim],
-                        &mut self.scratch.mixer_out[..k * hidden_size],
+                        &self.scratch.attn_out[..k * d.q_dim],
+                        &mut self.scratch.mixer_out[..k * d.hidden],
                     )?;
                 }
             }
 
-            // Attention residual add.
             add_in_place(
-                &mut self.scratch.hidden[..k * hidden_size],
-                &self.scratch.mixer_out[..k * hidden_size],
-            );
+                &mut self.scratch.hidden[..k * d.hidden],
+                &self.scratch.mixer_out[..k * d.hidden],
+            )?;
 
-            // Post-attention RMSNorm across all K columns.
             let post_norm_w = weights.post_attn_norm_weight(layer_idx)?;
             for c in 0..k {
-                let src = &self.scratch.hidden[c * hidden_size..(c + 1) * hidden_size];
-                let dst = &mut self.scratch.normed[c * hidden_size..(c + 1) * hidden_size];
+                let src = &self.scratch.hidden[c * d.hidden..(c + 1) * d.hidden];
+                let dst = &mut self.scratch.normed[c * d.hidden..(c + 1) * d.hidden];
                 rms_norm_with_convention(src, post_norm_w, norm_conv, eps, dst)?;
             }
 
-            // K-column SwiGLU FFN (the hot path split across CPU + FPGA).
-            let ffn_in = &self.scratch.normed[..k * hidden_size];
+            let ffn_in = &self.scratch.normed[..k * d.hidden];
             weights.project_linear(
                 ProjectionOp::FfnGate(layer_idx),
                 cols,
                 ffn_in,
-                &mut self.scratch.ffn_gate[..k * inter_size],
+                &mut self.scratch.ffn_gate[..k * d.inter],
             )?;
             weights.project_linear(
                 ProjectionOp::FfnUp(layer_idx),
                 cols,
                 ffn_in,
-                &mut self.scratch.ffn_up[..k * inter_size],
+                &mut self.scratch.ffn_up[..k * d.inter],
             )?;
             swiglu(
-                &self.scratch.ffn_gate[..k * inter_size],
-                &self.scratch.ffn_up[..k * inter_size],
-                &mut self.scratch.ffn_act[..k * inter_size],
+                &self.scratch.ffn_gate[..k * d.inter],
+                &self.scratch.ffn_up[..k * d.inter],
+                &mut self.scratch.ffn_act[..k * d.inter],
             )?;
             weights.project_linear(
                 ProjectionOp::FfnDown(layer_idx),
                 cols,
-                &self.scratch.ffn_act[..k * inter_size],
-                &mut self.scratch.ffn_down[..k * hidden_size],
+                &self.scratch.ffn_act[..k * d.inter],
+                &mut self.scratch.ffn_down[..k * d.hidden],
             )?;
 
-            // FFN residual add.
             add_in_place(
-                &mut self.scratch.hidden[..k * hidden_size],
-                &self.scratch.ffn_down[..k * hidden_size],
-            );
+                &mut self.scratch.hidden[..k * d.hidden],
+                &self.scratch.ffn_down[..k * d.hidden],
+            )?;
         }
 
-        // 3. Final output RMSNorm + OutputHead logits for all K columns.
+        // Write final output_norm into dedicated `trunk_normed` so MTP never clobbers it.
         let out_norm_w = weights.output_norm_weight()?;
         for c in 0..k {
-            let src = &self.scratch.hidden[c * hidden_size..(c + 1) * hidden_size];
-            let dst = &mut self.scratch.normed[c * hidden_size..(c + 1) * hidden_size];
+            let src = &self.scratch.hidden[c * d.hidden..(c + 1) * d.hidden];
+            let dst = &mut self.scratch.trunk_normed[c * d.hidden..(c + 1) * d.hidden];
             rms_norm_with_convention(src, out_norm_w, norm_conv, eps, dst)?;
         }
         weights.project_linear(
             ProjectionOp::OutputHead,
             cols,
-            &self.scratch.normed[..k * hidden_size],
-            &mut self.scratch.logits[..k * vocab_size],
+            &self.scratch.trunk_normed[..k * d.hidden],
+            &mut self.scratch.logits[..k * d.vocab],
         )?;
-
-        self.cache.advance_trunk_position(k)?;
-        Ok(&self.scratch.logits[..k * vocab_size])
+        Ok(())
     }
 
-    /// Runs the single-layer Qwen3.8 MTP draft head for `draft_token` fused with `trunk_hidden`
-    /// at sequence position `pos`, returning next-draft logits (`vocab_size`).
+    /// Runs the single-layer Qwen3.8 MTP draft head directly from column `trunk_col` of the
+    /// last successful `forward_columns` call with zero heap allocations.
+    pub fn forward_mtp_draft_from_trunk_col<W: Qwen35Weights>(
+        &mut self,
+        weights: &mut W,
+        draft_token: u32,
+        trunk_col: usize,
+        pos: u32,
+    ) -> Result<&[f32], ModelError> {
+        if trunk_col >= self.last_trunk_columns {
+            return Err(ModelError::InvalidTrunkColumn {
+                col: trunk_col,
+                available: self.last_trunk_columns,
+            });
+        }
+        let d = self.scratch.dims;
+        let start = trunk_col * d.hidden;
+        let end = start + d.hidden;
+
+        // Fuse directly from `trunk_normed` without allocating or aliasing `self`.
+        self.prepare_mtp_fused_from_trunk_slice(weights, draft_token, start, end)?;
+        self.run_mtp_body_atomic(weights, pos)?;
+        Ok(&self.scratch.logits[..d.vocab])
+    }
+
+    /// Runs the single-layer Qwen3.8 MTP draft head for `draft_token` fused with caller-supplied
+    /// `trunk_hidden` at sequence position `pos`, returning next-draft logits (`vocab_size`).
+    ///
+    /// Atomic on error: if any step fails after appending to the MTP KV cache, the MTP KV cursor
+    /// is rolled back to its pre-call length.
     pub fn forward_mtp_draft<W: Qwen35Weights>(
         &mut self,
         weights: &mut W,
@@ -503,43 +612,22 @@ impl Qwen35Runner {
         trunk_hidden: &[f32],
         pos: u32,
     ) -> Result<&[f32], ModelError> {
-        if self.config.mtp().num_hidden_layers() == 0 {
-            return Err(ModelError::MtpNotConfigured);
-        }
-        let hidden_size = self.config.hidden_size();
-        if trunk_hidden.len() != hidden_size {
+        let d = self.scratch.dims;
+        if trunk_hidden.len() != d.hidden {
             return Err(ModelError::DimensionMismatch {
-                expected: hidden_size,
+                expected: d.hidden,
                 actual: trunk_hidden.len(),
             });
         }
-        let vocab_size = self.config.vocab_size();
-        if (draft_token as usize) >= vocab_size {
-            return Err(ModelError::TokenOutOfRange {
-                token_id: draft_token,
-                vocab_size,
-            });
-        }
+        self.validate_mtp_preconditions(draft_token)?;
 
-        let one_col = ColumnBatch::new(1).map_err(|_| ModelError::InternalInvariant)?;
         let eps = self.config.rms_norm_eps();
         let norm_conv = weights.norm_convention();
-        let inter_size = self.config.intermediate_size();
-        let attn_spec = self.config.attention();
-        let q_dim = attn_spec.num_attention_heads() * attn_spec.head_dim();
-        let q_proj_dim = if attn_spec.output_gate() {
-            q_dim * 2
-        } else {
-            q_dim
-        };
-        let kv_dim = attn_spec.num_key_value_heads() * attn_spec.head_dim();
-
-        // 1. Fuse [rms_norm(embed(draft_token)), rms_norm(trunk_hidden)] -> eh_proj -> hidden.
-        weights.embed_token(draft_token, &mut self.scratch.normed[..hidden_size])?;
+        weights.embed_token(draft_token, &mut self.scratch.normed[..d.hidden])?;
         let enorm_w = weights.mtp_enorm_weight()?;
         let hnorm_w = weights.mtp_hnorm_weight()?;
         mtp_fuse_inputs(
-            &self.scratch.normed[..hidden_size],
+            &self.scratch.normed[..d.hidden],
             trunk_hidden,
             enorm_w,
             hnorm_w,
@@ -547,40 +635,121 @@ impl Qwen35Runner {
             eps,
             &mut self.scratch.mtp_fused,
         )?;
+
+        self.run_mtp_body_atomic(weights, pos)?;
+        Ok(&self.scratch.logits[..d.vocab])
+    }
+
+    fn validate_mtp_preconditions(&self, draft_token: u32) -> Result<(), ModelError> {
+        self.cache.check_healthy()?;
+        if self.config.mtp().num_hidden_layers() == 0 {
+            return Err(ModelError::MtpNotConfigured);
+        }
+        let d = self.scratch.dims;
+        if (draft_token as usize) >= d.vocab {
+            return Err(ModelError::TokenOutOfRange {
+                token_id: draft_token,
+                vocab_size: d.vocab,
+            });
+        }
+        let mtp_len = self
+            .cache
+            .mtp_seq_len()
+            .ok_or(ModelError::MtpNotConfigured)?;
+        if mtp_len >= self.cache.max_seq_len() {
+            return Err(ModelError::Cache(CacheError::SequenceFull {
+                max_seq_len: self.cache.max_seq_len(),
+            }));
+        }
+        Ok(())
+    }
+
+    fn prepare_mtp_fused_from_trunk_slice<W: Qwen35Weights>(
+        &mut self,
+        weights: &mut W,
+        draft_token: u32,
+        trunk_start: usize,
+        trunk_end: usize,
+    ) -> Result<(), ModelError> {
+        self.validate_mtp_preconditions(draft_token)?;
+        let d = self.scratch.dims;
+        let eps = self.config.rms_norm_eps();
+        let norm_conv = weights.norm_convention();
+        weights.embed_token(draft_token, &mut self.scratch.normed[..d.hidden])?;
+        let enorm_w = weights.mtp_enorm_weight()?;
+        let hnorm_w = weights.mtp_hnorm_weight()?;
+        mtp_fuse_inputs(
+            &self.scratch.normed[..d.hidden],
+            &self.scratch.trunk_normed[trunk_start..trunk_end],
+            enorm_w,
+            hnorm_w,
+            norm_conv,
+            eps,
+            &mut self.scratch.mtp_fused,
+        )?;
+        Ok(())
+    }
+
+    fn run_mtp_body_atomic<W: Qwen35Weights>(
+        &mut self,
+        weights: &mut W,
+        pos: u32,
+    ) -> Result<(), ModelError> {
+        let prev_mtp_len = self
+            .cache
+            .mtp_seq_len()
+            .ok_or(ModelError::MtpNotConfigured)?;
+        let res = self.run_mtp_body_inner(weights, pos);
+        if res.is_err() {
+            let _ = self.cache.rollback_mtp_to(prev_mtp_len);
+        }
+        res
+    }
+
+    fn run_mtp_body_inner<W: Qwen35Weights>(
+        &mut self,
+        weights: &mut W,
+        pos: u32,
+    ) -> Result<(), ModelError> {
+        let one_col = ColumnBatch::new(1).map_err(|_| ModelError::InternalInvariant)?;
+        let d = self.scratch.dims;
+        let eps = self.config.rms_norm_eps();
+        let norm_conv = weights.norm_convention();
+        let attn_spec = self.config.attention();
+
         weights.project_linear(
             ProjectionOp::MtpEhProj,
             one_col,
             &self.scratch.mtp_fused,
-            &mut self.scratch.hidden[..hidden_size],
+            &mut self.scratch.hidden[..d.hidden],
         )?;
 
-        // 2. MTP full-attention block (dedicated MTP KV cache).
         let mtp_attn_norm_w = weights.mtp_attn_norm_weight()?;
         rms_norm_with_convention(
-            &self.scratch.hidden[..hidden_size],
+            &self.scratch.hidden[..d.hidden],
             mtp_attn_norm_w,
             norm_conv,
             eps,
-            &mut self.scratch.normed[..hidden_size],
+            &mut self.scratch.normed[..d.hidden],
         )?;
-        let normed_in = &self.scratch.normed[..hidden_size];
+        let normed_in = &self.scratch.normed[..d.hidden];
         weights.project_linear(
             ProjectionOp::MtpAttnQ,
             one_col,
             normed_in,
-            &mut self.scratch.q_proj[..q_proj_dim],
+            &mut self.scratch.q_proj[..d.q_proj_dim],
         )?;
         weights.project_linear(
             ProjectionOp::MtpAttnK,
             one_col,
             normed_in,
-            &mut self.scratch.k_proj[..kv_dim],
+            &mut self.scratch.k_proj[..d.kv_dim],
         )?;
         weights.project_linear(
             ProjectionOp::MtpAttnV,
             one_col,
             normed_in,
-            &mut self.scratch.v_proj[..kv_dim],
+            &mut self.scratch.v_proj[..d.kv_dim],
         )?;
 
         let q_norm_w = weights.mtp_q_norm_weight()?;
@@ -594,8 +763,8 @@ impl Qwen35Runner {
             attn_spec,
             &self.rope,
             MropePosition::text(pos),
-            &self.scratch.q_proj[..q_proj_dim],
-            &self.scratch.k_proj[..kv_dim],
+            &self.scratch.q_proj[..d.q_proj_dim],
+            &self.scratch.k_proj[..d.kv_dim],
             q_norm_w,
             k_norm_w,
             norm_conv,
@@ -609,7 +778,7 @@ impl Qwen35Runner {
             .cache
             .mtp_kv_mut()
             .ok_or(ModelError::MtpNotConfigured)?;
-        mtp_kv.append_token(&self.scratch.k_normed, &self.scratch.v_proj[..kv_dim])?;
+        mtp_kv.append_token(&self.scratch.k_normed, &self.scratch.v_proj[..d.kv_dim])?;
         let kv_view = mtp_kv.as_view()?;
         let gate_ref = if attn_spec.output_gate() {
             Some(self.scratch.q_gate.as_slice())
@@ -622,74 +791,72 @@ impl Qwen35Runner {
             gate_ref,
             kv_view,
             &mut self.scratch.attn_scores,
-            &mut self.scratch.attn_out[..q_dim],
+            &mut self.scratch.attn_out[..d.q_dim],
         )?;
         weights.project_linear(
             ProjectionOp::MtpAttnO,
             one_col,
-            &self.scratch.attn_out[..q_dim],
-            &mut self.scratch.mixer_out[..hidden_size],
+            &self.scratch.attn_out[..d.q_dim],
+            &mut self.scratch.mixer_out[..d.hidden],
         )?;
         add_in_place(
-            &mut self.scratch.hidden[..hidden_size],
-            &self.scratch.mixer_out[..hidden_size],
-        );
+            &mut self.scratch.hidden[..d.hidden],
+            &self.scratch.mixer_out[..d.hidden],
+        )?;
 
-        // 3. MTP SwiGLU FFN.
         let mtp_post_norm_w = weights.mtp_post_attn_norm_weight()?;
         rms_norm_with_convention(
-            &self.scratch.hidden[..hidden_size],
+            &self.scratch.hidden[..d.hidden],
             mtp_post_norm_w,
             norm_conv,
             eps,
-            &mut self.scratch.normed[..hidden_size],
+            &mut self.scratch.normed[..d.hidden],
         )?;
-        let ffn_in = &self.scratch.normed[..hidden_size];
+        let ffn_in = &self.scratch.normed[..d.hidden];
         weights.project_linear(
             ProjectionOp::MtpFfnGate,
             one_col,
             ffn_in,
-            &mut self.scratch.ffn_gate[..inter_size],
+            &mut self.scratch.ffn_gate[..d.inter],
         )?;
         weights.project_linear(
             ProjectionOp::MtpFfnUp,
             one_col,
             ffn_in,
-            &mut self.scratch.ffn_up[..inter_size],
+            &mut self.scratch.ffn_up[..d.inter],
         )?;
         swiglu(
-            &self.scratch.ffn_gate[..inter_size],
-            &self.scratch.ffn_up[..inter_size],
-            &mut self.scratch.ffn_act[..inter_size],
+            &self.scratch.ffn_gate[..d.inter],
+            &self.scratch.ffn_up[..d.inter],
+            &mut self.scratch.ffn_act[..d.inter],
         )?;
         weights.project_linear(
             ProjectionOp::MtpFfnDown,
             one_col,
-            &self.scratch.ffn_act[..inter_size],
-            &mut self.scratch.ffn_down[..hidden_size],
+            &self.scratch.ffn_act[..d.inter],
+            &mut self.scratch.ffn_down[..d.hidden],
         )?;
         add_in_place(
-            &mut self.scratch.hidden[..hidden_size],
-            &self.scratch.ffn_down[..hidden_size],
-        );
+            &mut self.scratch.hidden[..d.hidden],
+            &self.scratch.ffn_down[..d.hidden],
+        )?;
 
-        // 4. Shared head norm + LM head.
         let head_norm_w = weights.mtp_shared_head_norm_weight()?;
         rms_norm_with_convention(
-            &self.scratch.hidden[..hidden_size],
+            &self.scratch.hidden[..d.hidden],
             head_norm_w,
             norm_conv,
             eps,
-            &mut self.scratch.normed[..hidden_size],
+            &mut self.scratch.normed[..d.hidden],
         )?;
         weights.project_linear(
-            ProjectionOp::OutputHead,
+            ProjectionOp::MtpOutputHead,
             one_col,
-            &self.scratch.normed[..hidden_size],
-            &mut self.scratch.logits[..vocab_size],
+            &self.scratch.normed[..d.hidden],
+            &mut self.scratch.logits[..d.vocab],
         )?;
 
-        Ok(&self.scratch.logits[..vocab_size])
+        Ok(())
     }
 
     /// Runs a single greedy decode step for `token`, returning the argmax next token ID.
@@ -723,20 +890,33 @@ pub fn argmax_token(logits: &[f32]) -> Result<u32, ModelError> {
 }
 
 #[inline]
-fn add_in_place(dst: &mut [f32], src: &[f32]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d += s;
+fn add_in_place(dst: &mut [f32], src: &[f32]) -> Result<(), ModelError> {
+    if dst.len() != src.len() {
+        return Err(ModelError::DimensionMismatch {
+            expected: dst.len(),
+            actual: src.len(),
+        });
     }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        let sum = *d + s;
+        if !sum.is_finite() {
+            return Err(ModelError::Math(MathError::NonFiniteValue));
+        }
+        *d = sum;
+    }
+    Ok(())
 }
 
 /// Errors produced by `Qwen35Runner` and weight providers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelError {
     InvalidColumnCount { actual: usize, max: usize },
+    InvalidTrunkColumn { col: usize, available: usize },
     TokenOutOfRange { token_id: u32, vocab_size: usize },
     DimensionMismatch { expected: usize, actual: usize },
     EmptyLogits,
     MtpNotConfigured,
+    UnsupportedMtpConfig,
     CapacityOverflow,
     InternalInvariant,
     WeightProvider(&'static str),
@@ -779,6 +959,10 @@ impl fmt::Display for ModelError {
                     "token batch length {actual} outside valid range 1..={max}"
                 )
             }
+            Self::InvalidTrunkColumn { col, available } => write!(
+                f,
+                "requested trunk column {col} out of range (last pass had {available} columns)"
+            ),
             Self::TokenOutOfRange {
                 token_id,
                 vocab_size,
@@ -788,6 +972,10 @@ impl fmt::Display for ModelError {
             }
             Self::EmptyLogits => write!(f, "logits slice cannot be empty"),
             Self::MtpNotConfigured => write!(f, "MTP draft layer is not configured on this model"),
+            Self::UnsupportedMtpConfig => write!(
+                f,
+                "unsupported MTP config (runner supports 0 or 1 layer with shared embeddings)"
+            ),
             Self::CapacityOverflow => write!(f, "model buffer capacity overflow"),
             Self::InternalInvariant => write!(f, "internal runner state invariant violated"),
             Self::WeightProvider(msg) => write!(f, "weight provider error: {msg}"),
@@ -806,7 +994,6 @@ mod tests {
     use super::*;
     use fwe_core::config::{AttentionSpec, LinearAttentionSpec, MtpSpec, RopeSpec};
 
-    /// Tiny deterministic synthetic 4-layer (3 GDN + 1 GQA + 1 MTP) model weights for unit tests.
     struct SyntheticWeights {
         unit_hidden: Vec<f32>,
         unit_head: Vec<f32>,
@@ -814,6 +1001,7 @@ mod tests {
         gdn_conv: Vec<f32>,
         gdn_a: Vec<f32>,
         gdn_dt: Vec<f32>,
+        fail_on_op: Option<ProjectionOp>,
     }
 
     impl SyntheticWeights {
@@ -823,7 +1011,6 @@ mod tests {
                 + lin.num_value_heads() * lin.value_head_dim();
             let mut gdn_conv = vec![0.0_f32; conv_dim * lin.conv_kernel_dim()];
             for ch in 0..conv_dim {
-                // Non-trivial causal tap weights across all 4 taps.
                 let k = lin.conv_kernel_dim();
                 gdn_conv[ch * k + (k - 1)] = 0.7;
                 if k >= 2 {
@@ -837,6 +1024,7 @@ mod tests {
                 gdn_conv,
                 gdn_a: vec![-0.5_f32; lin.num_value_heads()],
                 gdn_dt: vec![0.1_f32; lin.num_value_heads()],
+                fail_on_op: None,
             }
         }
 
@@ -874,11 +1062,9 @@ mod tests {
         fn norm_convention(&self) -> RmsNormConvention {
             RmsNormConvention::Effective
         }
-
         fn gdn_decay_convention(&self) -> GdnDecayConvention {
             GdnDecayConvention::NegExpA
         }
-
         fn embed_token(&mut self, token_id: u32, out: &mut [f32]) -> Result<(), ModelError> {
             for (i, dst) in out.iter_mut().enumerate() {
                 let phase = ((token_id as usize * 17 + i * 3) % 31) as f32;
@@ -886,7 +1072,6 @@ mod tests {
             }
             Ok(())
         }
-
         fn project_linear(
             &mut self,
             op: ProjectionOp,
@@ -894,6 +1079,9 @@ mod tests {
             input: &[f32],
             output: &mut [f32],
         ) -> Result<(), ModelError> {
+            if self.fail_on_op == Some(op) {
+                return Err(ModelError::WeightProvider("injected projection failure"));
+            }
             let k = columns.get();
             let in_dim = input.len() / k;
             let out_dim = output.len() / k;
@@ -910,7 +1098,7 @@ mod tests {
                 ProjectionOp::FfnGate(l) => 1000 + l.get() as u32,
                 ProjectionOp::FfnUp(l) => 1100 + l.get() as u32,
                 ProjectionOp::FfnDown(l) => 1200 + l.get() as u32,
-                ProjectionOp::OutputHead => 1300,
+                ProjectionOp::OutputHead | ProjectionOp::MtpOutputHead => 1300,
                 ProjectionOp::MtpEhProj => 1400,
                 ProjectionOp::MtpAttnQ => 1401,
                 ProjectionOp::MtpAttnK => 1402,
@@ -923,7 +1111,6 @@ mod tests {
             Self::deterministic_matmul(seed, in_dim, out_dim, columns, input, output);
             Ok(())
         }
-
         fn attn_norm_weight(&self, _layer: LayerIndex) -> Result<&[f32], ModelError> {
             Ok(&self.unit_hidden)
         }
@@ -1000,28 +1187,32 @@ mod tests {
     }
 
     #[test]
-    fn batched_k3_forward_is_bit_identical_to_sequential_k1_and_mtp_runs()
+    fn batched_k3_forward_is_bit_identical_to_sequential_k1_and_mtp_preserves_trunk_hidden()
     -> Result<(), Box<dyn std::error::Error>> {
         let cfg = tiny_hybrid_config()?;
         let vocab = cfg.vocab_size();
         let mut weights = SyntheticWeights::new(&cfg);
         let tokens = [3u32, 7, 19];
 
-        // 1. Sequential K=1 x 3
         let mut seq_runner = Qwen35Runner::new_boxed(cfg.clone(), 32)?;
+        assert!(seq_runner.last_normed_hidden(0).is_none());
+
         let mut seq_logits = Vec::with_capacity(tokens.len() * vocab);
         for &tok in &tokens {
             let logits = seq_runner.forward_columns(&mut weights, &[tok])?;
             seq_logits.extend_from_slice(logits);
         }
         assert_eq!(seq_runner.trunk_position(), 3);
+        assert!(seq_runner.last_normed_hidden(0).is_some());
+        assert!(seq_runner.last_normed_hidden(1).is_none());
 
-        // 2. Single batched K=3 pass
         let mut batch_runner = Qwen35Runner::new_boxed(cfg, 32)?;
         let batch_logits = batch_runner
             .forward_columns(&mut weights, &tokens)?
             .to_vec();
         assert_eq!(batch_runner.trunk_position(), 3);
+        assert!(batch_runner.last_normed_hidden(2).is_some());
+        assert!(batch_runner.last_normed_hidden(3).is_none());
 
         for (idx, (&a, &b)) in seq_logits.iter().zip(batch_logits.iter()).enumerate() {
             assert_eq!(
@@ -1031,15 +1222,43 @@ mod tests {
             );
         }
 
-        // 3. Exercise MTP draft head from last normed hidden state
-        let next_tok = argmax_token(&batch_logits[2 * vocab..3 * vocab])?;
-        let trunk_h = batch_runner
+        // Zero-copy MTP draft must not overwrite `last_normed_hidden`.
+        let saved_trunk_h = batch_runner
             .last_normed_hidden(2)
-            .ok_or("missing last normed hidden")?
+            .ok_or("missing trunk col 2")?
             .to_vec();
-        let mtp_logits = batch_runner.forward_mtp_draft(&mut weights, next_tok, &trunk_h, 2)?;
-        let draft_tok = argmax_token(mtp_logits)?;
+        let next_tok = argmax_token(&batch_logits[2 * vocab..3 * vocab])?;
+        let mtp_logits = batch_runner
+            .forward_mtp_draft_from_trunk_col(&mut weights, next_tok, 2, 2)?
+            .to_vec();
+        let draft_tok = argmax_token(&mtp_logits)?;
         assert!((draft_tok as usize) < vocab);
+        assert_eq!(batch_runner.mtp_position(), Some(1));
+        assert_eq!(
+            batch_runner.last_normed_hidden(2),
+            Some(saved_trunk_h.as_slice())
+        );
+
+        // MTP failure after KV append rolls back mtp_position cleanly.
+        weights.fail_on_op = Some(ProjectionOp::MtpFfnDown);
+        assert!(
+            batch_runner
+                .forward_mtp_draft_from_trunk_col(&mut weights, draft_tok, 2, 3)
+                .is_err()
+        );
+        assert_eq!(batch_runner.mtp_position(), Some(1));
+
+        // Trunk mid-pass failure poisons cache until reset().
+        weights.fail_on_op = Some(ProjectionOp::OutputHead);
+        assert!(batch_runner.forward_columns(&mut weights, &[1]).is_err());
+        weights.fail_on_op = None;
+        assert_eq!(
+            batch_runner.forward_columns(&mut weights, &[1]),
+            Err(ModelError::Cache(CacheError::Poisoned))
+        );
+        batch_runner.reset();
+        assert!(batch_runner.last_normed_hidden(0).is_none());
+        assert!(batch_runner.forward_columns(&mut weights, &[1]).is_ok());
         Ok(())
     }
 
