@@ -7,3 +7,4 @@ pub mod bundle;
 pub mod gguf;
 pub mod io;
 pub mod packer;
+pub mod tokenizer;

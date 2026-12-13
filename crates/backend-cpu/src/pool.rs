@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 use std::thread::{self, JoinHandle, Thread};
 
 use fwe_core::backend::BackendError;
+use fwe_core::ggml_quant::{QuantType, dot_row_k_columns};
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
 use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
@@ -22,21 +23,37 @@ const WORKER_SPIN_ITERS: u32 = 4096;
 /// Minimum row count per thread before engaging background workers.
 const MIN_ROWS_PER_WORKER: usize = 8;
 
+/// Payload describing either AVX2 IQ4_XS x Q8_K or block-streaming mixed GGML quant dispatch.
+enum TaskPayload {
+    Iq4Xs {
+        weights_ptr: *const Iq4XsBlock,
+        weights_len: usize,
+        activations_ptr: *const Q8KBlock,
+        activations_len: usize,
+        sb_per_row: usize,
+        use_avx2: bool,
+    },
+    MixedQuant {
+        qtype: QuantType,
+        weights_ptr: *const u8,
+        weights_len: usize,
+        row_bytes: usize,
+        in_dim: usize,
+        activations_ptr: *const f32,
+        activations_len: usize,
+    },
+}
+
 /// Immutable description of one active row-parallel dispatch.
 ///
-/// Exclusive `&mut self` on `RowWorkerPool::execute_rows` guarantees at most one active
-/// `DispatchTask` at any instant; `weights_ptr`, `activations_ptr`, and `output_ptr` remain
-/// valid until `done_count == bg_total`, and each worker writes strictly disjoint row ranges.
+/// Exclusive `&mut self` on `RowWorkerPool::execute_*` guarantees at most one active
+/// `DispatchTask` at any instant; all input/output pointers remain valid until
+/// `done_count == bg_total`, and each worker writes strictly disjoint row ranges.
 struct DispatchTask {
-    weights_ptr: *const Iq4XsBlock,
-    weights_len: usize,
-    activations_ptr: *const Q8KBlock,
-    activations_len: usize,
+    payload: TaskPayload,
     output_ptr: *mut f32,
-    sb_per_row: usize,
     total_rows: usize,
     k: usize,
-    use_avx2: bool,
     active_threads: usize,
 }
 
@@ -206,19 +223,121 @@ impl RowWorkerPool {
             return Ok(());
         }
 
-        let bg_total = self.threads.len();
         let task = DispatchTask {
-            weights_ptr: weight_blocks.as_ptr(),
-            weights_len: req_weights,
-            activations_ptr: activation_blocks.as_ptr(),
-            activations_len: req_acts,
+            payload: TaskPayload::Iq4Xs {
+                weights_ptr: weight_blocks.as_ptr(),
+                weights_len: req_weights,
+                activations_ptr: activation_blocks.as_ptr(),
+                activations_len: req_acts,
+                sb_per_row,
+                use_avx2,
+            },
             output_ptr: output.as_mut_ptr(),
-            sb_per_row,
             total_rows,
             k,
-            use_avx2,
             active_threads,
         };
+        self.dispatch_task(task)
+    }
+
+    /// Executes block-streaming mixed-quant GGML K-column matmul across `[0..total_rows)`
+    /// on the persistent worker pool with zero heap allocation and zero locks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_mixed_rows(
+        &mut self,
+        qtype: QuantType,
+        raw_weights: &[u8],
+        in_dim: usize,
+        total_rows: usize,
+        k: usize,
+        activations: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), BackendError> {
+        if total_rows == 0 || in_dim == 0 || k == 0 || k > MAX_DECODE_COLUMNS {
+            return Err(BackendError::InvalidCapability(
+                "invalid row/column geometry for mixed-quant CPU dispatch",
+            ));
+        }
+        let row_bytes = qtype.row_bytes(in_dim).map_err(|_| {
+            BackendError::InvalidCapability("input dim not aligned to GGML quant block size")
+        })?;
+        let req_weights =
+            total_rows
+                .checked_mul(row_bytes)
+                .ok_or(BackendError::InvalidCapability(
+                    "mixed-quant weight slice size overflow",
+                ))?;
+        if raw_weights.len() < req_weights {
+            return Err(BackendError::WeightSliceLengthMismatch {
+                expected: req_weights,
+                actual: raw_weights.len(),
+            });
+        }
+        let req_acts = k
+            .checked_mul(in_dim)
+            .ok_or(BackendError::InvalidCapability(
+                "mixed-quant activation slice size overflow",
+            ))?;
+        if activations.len() < req_acts {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: req_acts,
+                actual: activations.len(),
+            });
+        }
+        let req_out = k
+            .checked_mul(total_rows)
+            .ok_or(BackendError::InvalidCapability(
+                "mixed-quant output slice size overflow",
+            ))?;
+        if output.len() < req_out {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: req_out,
+                actual: output.len(),
+            });
+        }
+
+        let active_threads = self
+            .num_threads
+            .min(total_rows / MIN_ROWS_PER_WORKER)
+            .max(1);
+
+        if active_threads <= 1 || self.threads.is_empty() {
+            let mut row_cols = [0.0_f32; MAX_DECODE_COLUMNS];
+            for row in 0..total_rows {
+                let row_slice = &raw_weights[row * row_bytes..(row + 1) * row_bytes];
+                dot_row_k_columns(qtype, row_slice, in_dim, k, activations, &mut row_cols)
+                    .map_err(|_| {
+                        BackendError::InvalidCapability("mixed-quant row dequantization failed")
+                    })?;
+                for col in 0..k {
+                    output[col * total_rows + row] = row_cols[col];
+                }
+            }
+            return Ok(());
+        }
+
+        let task = DispatchTask {
+            payload: TaskPayload::MixedQuant {
+                qtype,
+                weights_ptr: raw_weights.as_ptr(),
+                weights_len: req_weights,
+                row_bytes,
+                in_dim,
+                activations_ptr: activations.as_ptr(),
+                activations_len: req_acts,
+            },
+            output_ptr: output.as_mut_ptr(),
+            total_rows,
+            k,
+            active_threads,
+        };
+        self.dispatch_task(task)
+    }
+
+    fn dispatch_task(&mut self, task: DispatchTask) -> Result<(), BackendError> {
+        let bg_total = self.threads.len();
+        let active_threads = task.active_threads;
+        let total_rows = task.total_rows;
 
         // Guard guarantees we always wait for every background worker before returning
         // and clear `task_ptr` so borrowed slices cannot dangle even on unwind.
@@ -365,54 +484,108 @@ fn worker_loop(worker_idx: usize, worker_slot: usize, shared: Arc<PoolShared>) {
 /// Executes `[row_start..row_end)` directly into the disjoint rows of `task.output_ptr`.
 ///
 /// # Safety
-/// - `task.weights_ptr` and `task.activations_ptr` must be valid for `weights_len` and
-///   `activations_len`, which `RowWorkerPool::execute_rows` verified with `checked_mul`.
+/// - Input pointers inside `task.payload` must remain valid for their validated lengths.
 /// - No other thread may read or write `output_ptr[col * total_rows + r]` for `r in row_start..row_end`
 ///   and `col in 0..task.k` concurrently.
 unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize) {
-    let sb = task.sb_per_row;
     let k = task.k;
-
-    // SAFETY: `RowWorkerPool::execute_rows` validated lengths with `checked_mul` before dispatch.
-    let weights = unsafe { core::slice::from_raw_parts(task.weights_ptr, task.weights_len) };
-    let activations =
-        unsafe { core::slice::from_raw_parts(task.activations_ptr, task.activations_len) };
-
     // Small stack tile avoids overlapping `&mut [f32]` aliasing across column-major strides.
     const STACK_TILE_ROWS: usize = 64;
     let mut tile_buf = [0.0_f32; STACK_TILE_ROWS * MAX_DECODE_COLUMNS];
 
-    let mut r = row_start;
-    while r < row_end {
-        let tile_rows = (row_end - r).min(STACK_TILE_ROWS);
-        let tile_out = &mut tile_buf[..k * tile_rows];
-        let tile_weights = &weights[r * sb..(r + tile_rows) * sb];
+    match task.payload {
+        TaskPayload::Iq4Xs {
+            weights_ptr,
+            weights_len,
+            activations_ptr,
+            activations_len,
+            sb_per_row,
+            use_avx2,
+        } => {
+            // SAFETY: `RowWorkerPool::execute_rows` validated lengths with `checked_mul` before dispatch.
+            let weights = unsafe { core::slice::from_raw_parts(weights_ptr, weights_len) };
+            let activations =
+                unsafe { core::slice::from_raw_parts(activations_ptr, activations_len) };
 
-        eval_rows_k_col(
-            tile_weights,
-            activations,
-            sb,
-            0,
-            tile_rows,
-            tile_rows,
-            k,
-            task.use_avx2,
-            tile_out,
-        );
+            let mut r = row_start;
+            while r < row_end {
+                let tile_rows = (row_end - r).min(STACK_TILE_ROWS);
+                let tile_out = &mut tile_buf[..k * tile_rows];
+                let tile_weights = &weights[r * sb_per_row..(r + tile_rows) * sb_per_row];
 
-        for col in 0..k {
-            let src = &tile_out[col * tile_rows..(col + 1) * tile_rows];
-            let dst_offset = col * task.total_rows + r;
-            // SAFETY: `[dst_offset .. dst_offset + tile_rows)` belongs exclusively to `[row_start..row_end)`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src.as_ptr(),
-                    task.output_ptr.add(dst_offset),
+                eval_rows_k_col(
+                    tile_weights,
+                    activations,
+                    sb_per_row,
+                    0,
                     tile_rows,
+                    tile_rows,
+                    k,
+                    use_avx2,
+                    tile_out,
                 );
+
+                for col in 0..k {
+                    let src = &tile_out[col * tile_rows..(col + 1) * tile_rows];
+                    let dst_offset = col * task.total_rows + r;
+                    // SAFETY: `[dst_offset .. dst_offset + tile_rows)` belongs exclusively to `[row_start..row_end)`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            src.as_ptr(),
+                            task.output_ptr.add(dst_offset),
+                            tile_rows,
+                        );
+                    }
+                }
+                r += tile_rows;
             }
         }
-        r += tile_rows;
+        TaskPayload::MixedQuant {
+            qtype,
+            weights_ptr,
+            weights_len,
+            row_bytes,
+            in_dim,
+            activations_ptr,
+            activations_len,
+        } => {
+            // SAFETY: `RowWorkerPool::execute_mixed_rows` validated lengths with `checked_mul`.
+            let weights = unsafe { core::slice::from_raw_parts(weights_ptr, weights_len) };
+            let activations =
+                unsafe { core::slice::from_raw_parts(activations_ptr, activations_len) };
+            let mut row_cols = [0.0_f32; MAX_DECODE_COLUMNS];
+
+            let mut r = row_start;
+            while r < row_end {
+                let tile_rows = (row_end - r).min(STACK_TILE_ROWS);
+                for local_r in 0..tile_rows {
+                    let row = r + local_r;
+                    let row_slice = &weights[row * row_bytes..(row + 1) * row_bytes];
+                    if dot_row_k_columns(qtype, row_slice, in_dim, k, activations, &mut row_cols)
+                        .is_err()
+                    {
+                        // Pre-validated geometry makes this unreachable; mark NaN to avoid silent zeros.
+                        row_cols[..k].fill(f32::NAN);
+                    }
+                    for col in 0..k {
+                        tile_buf[col * tile_rows + local_r] = row_cols[col];
+                    }
+                }
+                for col in 0..k {
+                    let src = &tile_buf[col * tile_rows..(col + 1) * tile_rows];
+                    let dst_offset = col * task.total_rows + r;
+                    // SAFETY: `[dst_offset .. dst_offset + tile_rows)` belongs exclusively to `[row_start..row_end)`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            src.as_ptr(),
+                            task.output_ptr.add(dst_offset),
+                            tile_rows,
+                        );
+                    }
+                }
+                r += tile_rows;
+            }
+        }
     }
 }
 

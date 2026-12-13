@@ -20,3 +20,6 @@ fwe-backend-fpga.workspace = true
 fwe-core.workspace = true
 fwe-formats.workspace = true
 fwe-runtime.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

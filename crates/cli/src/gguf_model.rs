@@ -1,0 +1,1399 @@
+//! Full Qwen3.8 (`qwen35`) GGUF mixed-quant weight loader and CPU `Qwen35Weights` provider.
+//!
+//! Keeps every 2D projection in its compact on-disk GGML quantization format (`IQ4_XS` routed
+//! through AVX2+FMA `CpuBackend::execute_iq4_xs_direct`, all other GGML quant types routed
+//! through block-streaming `CpuBackend::execute_mixed_quant_k_columns` on the same zero-lock
+//! `RowWorkerPool`) with zero hot-path allocations.
+
+use std::fmt;
+
+use fwe_backend_cpu::CpuBackend;
+use fwe_core::backend::BackendError;
+use fwe_core::config::{LayerIndex, LayerKind, ModelConfig};
+use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
+use fwe_core::ggml_quant::{QuantType, dequantize_row};
+use fwe_core::ops::RmsNormConvention;
+use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
+use fwe_core::tensor::{ColumnBatch, MAX_DECODE_COLUMNS};
+use fwe_formats::gguf::{GgufError, GgufFile};
+use fwe_runtime::model::{ModelError, ProjectionOp, Qwen35Weights};
+
+/// Hard cap on a single 2D matrix tensor payload loaded into host RAM (8 GiB).
+const MAX_SINGLE_MATRIX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+#[derive(Debug)]
+enum LoadedMatrix {
+    Iq4Xs {
+        blocks: Vec<Iq4XsBlock>,
+        in_dim: usize,
+        out_dim: usize,
+        sb_per_row: usize,
+    },
+    Mixed {
+        qtype: QuantType,
+        raw: Vec<u8>,
+        in_dim: usize,
+        out_dim: usize,
+        row_bytes: usize,
+    },
+}
+
+impl LoadedMatrix {
+    fn load(
+        gguf: &mut GgufFile,
+        name: &str,
+        expected_in: usize,
+        expected_out: usize,
+    ) -> Result<Self, GgufModelError> {
+        let (qtype, dims) = {
+            let info = gguf
+                .tensor(name)
+                .ok_or_else(|| GgufModelError::MissingTensor(name.to_owned()))?;
+            (
+                info.ggml_type()
+                    .to_core_quant_type()
+                    .map_err(GgufModelError::Gguf)?,
+                info.dims().to_vec(),
+            )
+        };
+        if dims.len() != 2 || dims[0] != expected_in as u64 || dims[1] != expected_out as u64 {
+            return Err(GgufModelError::ShapeMismatch {
+                tensor: name.to_owned(),
+                expected: [expected_in, expected_out],
+                actual: dims,
+            });
+        }
+        let raw = gguf
+            .read_tensor_bytes(name, MAX_SINGLE_MATRIX_BYTES)
+            .map_err(GgufModelError::Gguf)?;
+        let row_bytes = qtype
+            .row_bytes(expected_in)
+            .map_err(|_| GgufModelError::InvalidQuantLayout(name.to_owned()))?;
+        let expected_bytes = row_bytes
+            .checked_mul(expected_out)
+            .ok_or_else(|| GgufModelError::InvalidQuantLayout(name.to_owned()))?;
+        if raw.len() != expected_bytes {
+            return Err(GgufModelError::InvalidQuantLayout(name.to_owned()));
+        }
+
+        if qtype == QuantType::Iq4Xs {
+            let sb_per_row = expected_in / QK_K;
+            let total_blocks = expected_out
+                .checked_mul(sb_per_row)
+                .ok_or_else(|| GgufModelError::InvalidQuantLayout(name.to_owned()))?;
+            let mut blocks = Vec::with_capacity(total_blocks);
+            for chunk in raw.as_chunks::<IQ4_XS_BLOCK_BYTES>().0 {
+                blocks.push(
+                    Iq4XsBlock::from_le_bytes(chunk)
+                        .map_err(|_| GgufModelError::InvalidQuantLayout(name.to_owned()))?,
+                );
+            }
+            Ok(Self::Iq4Xs {
+                blocks,
+                in_dim: expected_in,
+                out_dim: expected_out,
+                sb_per_row,
+            })
+        } else {
+            Ok(Self::Mixed {
+                qtype,
+                raw,
+                in_dim: expected_in,
+                out_dim: expected_out,
+                row_bytes,
+            })
+        }
+    }
+
+    const fn in_dim(&self) -> usize {
+        match self {
+            Self::Iq4Xs { in_dim, .. } | Self::Mixed { in_dim, .. } => *in_dim,
+        }
+    }
+
+    const fn out_dim(&self) -> usize {
+        match self {
+            Self::Iq4Xs { out_dim, .. } | Self::Mixed { out_dim, .. } => *out_dim,
+        }
+    }
+
+    fn dequantize_row_into(&self, row: usize, dst: &mut [f32]) -> Result<(), ModelError> {
+        if row >= self.out_dim() || dst.len() != self.in_dim() {
+            return Err(ModelError::WeightProvider(
+                "embedding row index or destination slice out of bounds",
+            ));
+        }
+        match self {
+            Self::Iq4Xs {
+                blocks, sb_per_row, ..
+            } => {
+                for b in 0..*sb_per_row {
+                    let blk = blocks[row * *sb_per_row + b];
+                    let d = blk.d();
+                    for ib in 0..8 {
+                        let dl = d * (blk.sub_block_scale(ib) as f32);
+                        let base = b * QK_K + ib * 32;
+                        for pos in 0..32 {
+                            dst[base + pos] = dl * f32::from(blk.weight_q4(ib, pos));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Self::Mixed {
+                qtype,
+                raw,
+                row_bytes,
+                ..
+            } => {
+                let start = row * *row_bytes;
+                dequantize_row(*qtype, &raw[start..start + *row_bytes], dst)
+                    .map_err(|_| ModelError::WeightProvider("embedding row dequantization failed"))
+            }
+        }
+    }
+
+    fn execute(
+        &self,
+        backend: &mut CpuBackend,
+        q8k_scratch: &mut [Q8KBlock],
+        columns: ColumnBatch,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), ModelError> {
+        let k = columns.get();
+        let in_dim = self.in_dim();
+        let out_dim = self.out_dim();
+        if input.len() != k * in_dim || output.len() != k * out_dim {
+            return Err(ModelError::WeightProvider(
+                "linear projection input/output slice length mismatch",
+            ));
+        }
+        match self {
+            Self::Iq4Xs {
+                blocks, sb_per_row, ..
+            } => {
+                let needed = k * *sb_per_row;
+                if q8k_scratch.len() < needed {
+                    return Err(ModelError::WeightProvider(
+                        "Q8_K activation scratch under-allocated",
+                    ));
+                }
+                for col in 0..k {
+                    for sb in 0..*sb_per_row {
+                        let base = col * in_dim + sb * QK_K;
+                        q8k_scratch[col * *sb_per_row + sb] =
+                            Q8KBlock::quantize(&input[base..base + QK_K]).map_err(|_| {
+                                ModelError::WeightProvider("Q8_K activation quantization failed")
+                            })?;
+                    }
+                }
+                backend
+                    .execute_iq4_xs_direct(
+                        blocks,
+                        &q8k_scratch[..needed],
+                        *sb_per_row,
+                        out_dim,
+                        columns,
+                        output,
+                    )
+                    .map_err(|_| ModelError::WeightProvider("CPU IQ4_XS execution failed"))
+            }
+            Self::Mixed { qtype, raw, .. } => backend
+                .execute_mixed_quant_k_columns(*qtype, raw, in_dim, out_dim, columns, input, output)
+                .map_err(|_| ModelError::WeightProvider("CPU mixed-quant execution failed")),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum LayerMixerWeights {
+    Linear {
+        qkv: LoadedMatrix,
+        z: LoadedMatrix,
+        alpha: LoadedMatrix,
+        beta: LoadedMatrix,
+        out: LoadedMatrix,
+        conv1d: Vec<f32>,
+        ssm_a: Vec<f32>,
+        dt_bias: Vec<f32>,
+        ssm_norm: Vec<f32>,
+    },
+    Full {
+        q: LoadedMatrix,
+        k: LoadedMatrix,
+        v: LoadedMatrix,
+        out: LoadedMatrix,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+    },
+}
+
+#[derive(Debug)]
+struct TrunkLayerWeights {
+    attn_norm: Vec<f32>,
+    post_attn_norm: Vec<f32>,
+    mixer: LayerMixerWeights,
+    ffn_gate: LoadedMatrix,
+    ffn_up: LoadedMatrix,
+    ffn_down: LoadedMatrix,
+}
+
+#[derive(Debug)]
+struct MtpWeights {
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    eh_proj: LoadedMatrix,
+    attn_norm: Vec<f32>,
+    post_attn_norm: Vec<f32>,
+    q: LoadedMatrix,
+    k: LoadedMatrix,
+    v: LoadedMatrix,
+    out: LoadedMatrix,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    ffn_gate: LoadedMatrix,
+    ffn_up: LoadedMatrix,
+    ffn_down: LoadedMatrix,
+    shared_head_norm: Option<Vec<f32>>,
+    shared_head_head: Option<LoadedMatrix>,
+}
+
+/// Immutable loaded weight tensors for all Qwen3.8 trunk layers, embeddings, and optional MTP block.
+#[derive(Debug)]
+struct GgufWeightStore {
+    token_embd: LoadedMatrix,
+    output_norm: Vec<f32>,
+    output_head: Option<LoadedMatrix>,
+    layers: Vec<TrunkLayerWeights>,
+    mtp: Option<MtpWeights>,
+}
+
+/// Complete Qwen3.8 GGUF model resident in host RAM backed by `CpuBackend`.
+#[derive(Debug)]
+pub struct GgufCpuModel {
+    config: ModelConfig,
+    weights: GgufWeightStore,
+    backend: CpuBackend,
+    q8k_scratch: Vec<Q8KBlock>,
+}
+
+impl GgufCpuModel {
+    /// Loads every tensor required by `ModelConfig` from `gguf` and initializes a `CpuBackend`
+    /// with `num_threads` persistent workers.
+    pub fn from_gguf(gguf: &mut GgufFile, num_threads: usize) -> Result<Self, GgufModelError> {
+        let config = gguf.extract_qwen35_config().map_err(GgufModelError::Gguf)?;
+        let h = config.hidden_size();
+        let inter = config.intermediate_size();
+        let vocab = config.vocab_size();
+        let attn = config.attention();
+        let head_dim = attn.head_dim();
+        let q_dim = attn.num_attention_heads() * head_dim;
+        let q_proj_out = if attn.output_gate() { q_dim * 2 } else { q_dim };
+        let kv_dim = attn.num_key_value_heads() * head_dim;
+        let gdn = config.linear_attention();
+        let nv = gdn.num_value_heads();
+        let dv = gdn.value_head_dim();
+        let val_dim = nv * dv;
+        let conv_dim = gdn.num_key_heads() * gdn.key_head_dim() * 2 + val_dim;
+        let conv_k = gdn.conv_kernel_dim();
+
+        let token_embd = LoadedMatrix::load(gguf, "token_embd.weight", h, vocab)?;
+        let output_norm = gguf
+            .read_tensor_f32("output_norm.weight", h)
+            .map_err(GgufModelError::Gguf)?;
+        let output_head = if config.tie_word_embeddings() {
+            None
+        } else {
+            Some(LoadedMatrix::load(gguf, "output.weight", h, vocab)?)
+        };
+
+        let mut layers = Vec::with_capacity(config.num_layers());
+        for (il, &kind) in config.layer_kinds().iter().enumerate() {
+            let attn_norm = gguf
+                .read_tensor_f32(&format!("blk.{il}.attn_norm.weight"), h)
+                .map_err(GgufModelError::Gguf)?;
+            let post_attn_norm = gguf
+                .read_tensor_f32(&format!("blk.{il}.post_attention_norm.weight"), h)
+                .map_err(GgufModelError::Gguf)?;
+
+            let mixer = match kind {
+                LayerKind::LinearAttention => LayerMixerWeights::Linear {
+                    qkv: LoadedMatrix::load(
+                        gguf,
+                        &format!("blk.{il}.attn_qkv.weight"),
+                        h,
+                        conv_dim,
+                    )?,
+                    z: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_gate.weight"), h, val_dim)?,
+                    alpha: LoadedMatrix::load(gguf, &format!("blk.{il}.ssm_alpha.weight"), h, nv)?,
+                    beta: LoadedMatrix::load(gguf, &format!("blk.{il}.ssm_beta.weight"), h, nv)?,
+                    out: LoadedMatrix::load(gguf, &format!("blk.{il}.ssm_out.weight"), val_dim, h)?,
+                    conv1d: gguf
+                        .read_tensor_f32(&format!("blk.{il}.ssm_conv1d.weight"), conv_k * conv_dim)
+                        .map_err(GgufModelError::Gguf)?,
+                    ssm_a: gguf
+                        .read_tensor_f32(&format!("blk.{il}.ssm_a"), nv)
+                        .map_err(GgufModelError::Gguf)?,
+                    dt_bias: gguf
+                        .read_tensor_f32(&format!("blk.{il}.ssm_dt.bias"), nv)
+                        .map_err(GgufModelError::Gguf)?,
+                    ssm_norm: gguf
+                        .read_tensor_f32(&format!("blk.{il}.ssm_norm.weight"), dv)
+                        .map_err(GgufModelError::Gguf)?,
+                },
+                LayerKind::FullAttention => LayerMixerWeights::Full {
+                    q: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_q.weight"), h, q_proj_out)?,
+                    k: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_k.weight"), h, kv_dim)?,
+                    v: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_v.weight"), h, kv_dim)?,
+                    out: LoadedMatrix::load(
+                        gguf,
+                        &format!("blk.{il}.attn_output.weight"),
+                        q_dim,
+                        h,
+                    )?,
+                    q_norm: gguf
+                        .read_tensor_f32(&format!("blk.{il}.attn_q_norm.weight"), head_dim)
+                        .map_err(GgufModelError::Gguf)?,
+                    k_norm: gguf
+                        .read_tensor_f32(&format!("blk.{il}.attn_k_norm.weight"), head_dim)
+                        .map_err(GgufModelError::Gguf)?,
+                },
+            };
+
+            let ffn_gate =
+                LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_gate.weight"), h, inter)?;
+            let ffn_up = LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_up.weight"), h, inter)?;
+            let ffn_down =
+                LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_down.weight"), inter, h)?;
+
+            layers.push(TrunkLayerWeights {
+                attn_norm,
+                post_attn_norm,
+                mixer,
+                ffn_gate,
+                ffn_up,
+                ffn_down,
+            });
+        }
+
+        let mtp = if config.mtp().num_hidden_layers() == 1 {
+            let il = config.num_layers();
+            let shared_head_norm_name = format!("blk.{il}.nextn.shared_head_norm.weight");
+            let shared_head_norm = if gguf.tensor(&shared_head_norm_name).is_some() {
+                Some(
+                    gguf.read_tensor_f32(&shared_head_norm_name, h)
+                        .map_err(GgufModelError::Gguf)?,
+                )
+            } else {
+                None
+            };
+            let shared_head_head_name = format!("blk.{il}.nextn.shared_head_head.weight");
+            let shared_head_head = if gguf.tensor(&shared_head_head_name).is_some() {
+                Some(LoadedMatrix::load(gguf, &shared_head_head_name, h, vocab)?)
+            } else {
+                None
+            };
+            Some(MtpWeights {
+                enorm: gguf
+                    .read_tensor_f32(&format!("blk.{il}.nextn.enorm.weight"), h)
+                    .map_err(GgufModelError::Gguf)?,
+                hnorm: gguf
+                    .read_tensor_f32(&format!("blk.{il}.nextn.hnorm.weight"), h)
+                    .map_err(GgufModelError::Gguf)?,
+                eh_proj: LoadedMatrix::load(
+                    gguf,
+                    &format!("blk.{il}.nextn.eh_proj.weight"),
+                    h * 2,
+                    h,
+                )?,
+                attn_norm: gguf
+                    .read_tensor_f32(&format!("blk.{il}.attn_norm.weight"), h)
+                    .map_err(GgufModelError::Gguf)?,
+                post_attn_norm: gguf
+                    .read_tensor_f32(&format!("blk.{il}.post_attention_norm.weight"), h)
+                    .map_err(GgufModelError::Gguf)?,
+                q: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_q.weight"), h, q_proj_out)?,
+                k: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_k.weight"), h, kv_dim)?,
+                v: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_v.weight"), h, kv_dim)?,
+                out: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_output.weight"), q_dim, h)?,
+                q_norm: gguf
+                    .read_tensor_f32(&format!("blk.{il}.attn_q_norm.weight"), head_dim)
+                    .map_err(GgufModelError::Gguf)?,
+                k_norm: gguf
+                    .read_tensor_f32(&format!("blk.{il}.attn_k_norm.weight"), head_dim)
+                    .map_err(GgufModelError::Gguf)?,
+                ffn_gate: LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_gate.weight"), h, inter)?,
+                ffn_up: LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_up.weight"), h, inter)?,
+                ffn_down: LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_down.weight"), inter, h)?,
+                shared_head_norm,
+                shared_head_head,
+            })
+        } else {
+            None
+        };
+
+        let max_in_dim = h.max(inter).max(q_dim).max(val_dim).max(h * 2);
+        let max_sb = max_in_dim.div_ceil(QK_K);
+        let q8k_scratch = vec![Q8KBlock::zero(); MAX_DECODE_COLUMNS * max_sb];
+        // Direct execution writes straight into caller-owned runner scratch; keep backend scratch small.
+        let backend = CpuBackend::host_ddr5_profile_with_threads(1, num_threads)
+            .map_err(GgufModelError::Backend)?;
+
+        Ok(Self {
+            config,
+            weights: GgufWeightStore {
+                token_embd,
+                output_norm,
+                output_head,
+                layers,
+                mtp,
+            },
+            backend,
+            q8k_scratch,
+        })
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub fn num_threads(&self) -> usize {
+        self.backend.num_threads()
+    }
+
+    #[must_use]
+    pub fn avx2_enabled(&self) -> bool {
+        self.backend.avx2_enabled()
+    }
+
+    /// Total weight bytes resident in RAM across all quantized matrices and float norms.
+    #[must_use]
+    pub fn resident_weight_bytes(&self) -> u64 {
+        fn mat_bytes(m: &LoadedMatrix) -> u64 {
+            match m {
+                LoadedMatrix::Iq4Xs { blocks, .. } => {
+                    (blocks.len() as u64) * (IQ4_XS_BLOCK_BYTES as u64)
+                }
+                LoadedMatrix::Mixed { raw, .. } => raw.len() as u64,
+            }
+        }
+        let w = &self.weights;
+        let mut total = mat_bytes(&w.token_embd) + (w.output_norm.len() as u64) * 4;
+        if let Some(ref head) = w.output_head {
+            total += mat_bytes(head);
+        }
+        for l in &w.layers {
+            total += (l.attn_norm.len() as u64 + l.post_attn_norm.len() as u64) * 4;
+            total += mat_bytes(&l.ffn_gate) + mat_bytes(&l.ffn_up) + mat_bytes(&l.ffn_down);
+            match &l.mixer {
+                LayerMixerWeights::Linear {
+                    qkv,
+                    z,
+                    alpha,
+                    beta,
+                    out,
+                    conv1d,
+                    ssm_a,
+                    dt_bias,
+                    ssm_norm,
+                } => {
+                    total += mat_bytes(qkv)
+                        + mat_bytes(z)
+                        + mat_bytes(alpha)
+                        + mat_bytes(beta)
+                        + mat_bytes(out)
+                        + ((conv1d.len() + ssm_a.len() + dt_bias.len() + ssm_norm.len()) as u64)
+                            * 4;
+                }
+                LayerMixerWeights::Full {
+                    q,
+                    k,
+                    v,
+                    out,
+                    q_norm,
+                    k_norm,
+                } => {
+                    total += mat_bytes(q)
+                        + mat_bytes(k)
+                        + mat_bytes(v)
+                        + mat_bytes(out)
+                        + ((q_norm.len() + k_norm.len()) as u64) * 4;
+                }
+            }
+        }
+        if let Some(ref m) = w.mtp {
+            total += ((m.enorm.len()
+                + m.hnorm.len()
+                + m.attn_norm.len()
+                + m.post_attn_norm.len()
+                + m.q_norm.len()
+                + m.k_norm.len()
+                + m.shared_head_norm.as_ref().map_or(0, Vec::len)) as u64)
+                * 4;
+            total += mat_bytes(&m.eh_proj)
+                + mat_bytes(&m.q)
+                + mat_bytes(&m.k)
+                + mat_bytes(&m.v)
+                + mat_bytes(&m.out)
+                + mat_bytes(&m.ffn_gate)
+                + mat_bytes(&m.ffn_up)
+                + mat_bytes(&m.ffn_down)
+                + m.shared_head_head.as_ref().map_or(0, mat_bytes);
+        }
+        total
+    }
+}
+
+impl GgufWeightStore {
+    fn matrix_for_op(&self, op: ProjectionOp) -> Result<&LoadedMatrix, ModelError> {
+        match op {
+            ProjectionOp::LinearAttnQkv(l) => match &self.layer(l)?.mixer {
+                LayerMixerWeights::Linear { qkv, .. } => Ok(qkv),
+                LayerMixerWeights::Full { .. } => Err(ModelError::WeightProvider(
+                    "expected linear-attention layer",
+                )),
+            },
+            ProjectionOp::LinearAttnZ(l) => match &self.layer(l)?.mixer {
+                LayerMixerWeights::Linear { z, .. } => Ok(z),
+                LayerMixerWeights::Full { .. } => Err(ModelError::WeightProvider(
+                    "expected linear-attention layer",
+                )),
+            },
+            ProjectionOp::LinearAttnAlpha(l) => match &self.layer(l)?.mixer {
+                LayerMixerWeights::Linear { alpha, .. } => Ok(alpha),
+                LayerMixerWeights::Full { .. } => Err(ModelError::WeightProvider(
+                    "expected linear-attention layer",
+                )),
+            },
+            ProjectionOp::LinearAttnBeta(l) => match &self.layer(l)?.mixer {
+                LayerMixerWeights::Linear { beta, .. } => Ok(beta),
+                LayerMixerWeights::Full { .. } => Err(ModelError::WeightProvider(
+                    "expected linear-attention layer",
+                )),
+            },
+            ProjectionOp::LinearAttnOut(l) => match &self.layer(l)?.mixer {
+                LayerMixerWeights::Linear { out, .. } => Ok(out),
+                LayerMixerWeights::Full { .. } => Err(ModelError::WeightProvider(
+                    "expected linear-attention layer",
+                )),
+            },
+            ProjectionOp::FullAttnQ(l) => match &self.layer(l)?.mixer {
+                LayerMixerWeights::Full { q, .. } => Ok(q),
+                LayerMixerWeights::Linear { .. } => {
+                    Err(ModelError::WeightProvider("expected full-attention layer"))
+                }
+            },
+            ProjectionOp::FullAttnK(l) => match &self.layer(l)?.mixer {
+                LayerMixerWeights::Full { k, .. } => Ok(k),
+                LayerMixerWeights::Linear { .. } => {
+                    Err(ModelError::WeightProvider("expected full-attention layer"))
+                }
+            },
+            ProjectionOp::FullAttnV(l) => match &self.layer(l)?.mixer {
+                LayerMixerWeights::Full { v, .. } => Ok(v),
+                LayerMixerWeights::Linear { .. } => {
+                    Err(ModelError::WeightProvider("expected full-attention layer"))
+                }
+            },
+            ProjectionOp::FullAttnO(l) => match &self.layer(l)?.mixer {
+                LayerMixerWeights::Full { out, .. } => Ok(out),
+                LayerMixerWeights::Linear { .. } => {
+                    Err(ModelError::WeightProvider("expected full-attention layer"))
+                }
+            },
+            ProjectionOp::FfnGate(l) => Ok(&self.layer(l)?.ffn_gate),
+            ProjectionOp::FfnUp(l) => Ok(&self.layer(l)?.ffn_up),
+            ProjectionOp::FfnDown(l) => Ok(&self.layer(l)?.ffn_down),
+            ProjectionOp::OutputHead => Ok(self.output_head.as_ref().unwrap_or(&self.token_embd)),
+            ProjectionOp::MtpOutputHead => {
+                let mtp = self.mtp()?;
+                Ok(mtp
+                    .shared_head_head
+                    .as_ref()
+                    .or(self.output_head.as_ref())
+                    .unwrap_or(&self.token_embd))
+            }
+            ProjectionOp::MtpEhProj => Ok(&self.mtp()?.eh_proj),
+            ProjectionOp::MtpAttnQ => Ok(&self.mtp()?.q),
+            ProjectionOp::MtpAttnK => Ok(&self.mtp()?.k),
+            ProjectionOp::MtpAttnV => Ok(&self.mtp()?.v),
+            ProjectionOp::MtpAttnO => Ok(&self.mtp()?.out),
+            ProjectionOp::MtpFfnGate => Ok(&self.mtp()?.ffn_gate),
+            ProjectionOp::MtpFfnUp => Ok(&self.mtp()?.ffn_up),
+            ProjectionOp::MtpFfnDown => Ok(&self.mtp()?.ffn_down),
+        }
+    }
+
+    fn layer(&self, layer: LayerIndex) -> Result<&TrunkLayerWeights, ModelError> {
+        self.layers
+            .get(layer.get())
+            .ok_or(ModelError::WeightProvider("layer index out of bounds"))
+    }
+
+    fn mtp(&self) -> Result<&MtpWeights, ModelError> {
+        self.mtp
+            .as_ref()
+            .ok_or(ModelError::WeightProvider("MTP weights not present"))
+    }
+}
+
+impl Qwen35Weights for GgufCpuModel {
+    fn norm_convention(&self) -> RmsNormConvention {
+        RmsNormConvention::Effective
+    }
+
+    fn gdn_decay_convention(&self) -> GdnDecayConvention {
+        GdnDecayConvention::NegExpA
+    }
+
+    fn gdn_head_mapping(&self) -> GdnHeadMapping {
+        GdnHeadMapping::Cyclic
+    }
+
+    fn embed_token(&mut self, token_id: u32, out: &mut [f32]) -> Result<(), ModelError> {
+        self.weights
+            .token_embd
+            .dequantize_row_into(token_id as usize, out)
+    }
+
+    fn project_linear(
+        &mut self,
+        op: ProjectionOp,
+        columns: ColumnBatch,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), ModelError> {
+        let mat = self.weights.matrix_for_op(op)?;
+        mat.execute(
+            &mut self.backend,
+            &mut self.q8k_scratch,
+            columns,
+            input,
+            output,
+        )
+    }
+
+    fn attn_norm_weight(&self, layer: LayerIndex) -> Result<&[f32], ModelError> {
+        Ok(&self.weights.layer(layer)?.attn_norm)
+    }
+
+    fn post_attn_norm_weight(&self, layer: LayerIndex) -> Result<&[f32], ModelError> {
+        Ok(&self.weights.layer(layer)?.post_attn_norm)
+    }
+
+    fn q_norm_weight(&self, layer: LayerIndex) -> Result<&[f32], ModelError> {
+        match &self.weights.layer(layer)?.mixer {
+            LayerMixerWeights::Full { q_norm, .. } => Ok(q_norm),
+            LayerMixerWeights::Linear { .. } => Err(ModelError::WeightProvider(
+                "q_norm requested on linear layer",
+            )),
+        }
+    }
+
+    fn k_norm_weight(&self, layer: LayerIndex) -> Result<&[f32], ModelError> {
+        match &self.weights.layer(layer)?.mixer {
+            LayerMixerWeights::Full { k_norm, .. } => Ok(k_norm),
+            LayerMixerWeights::Linear { .. } => Err(ModelError::WeightProvider(
+                "k_norm requested on linear layer",
+            )),
+        }
+    }
+
+    fn gdn_conv_weight(&self, layer: LayerIndex) -> Result<&[f32], ModelError> {
+        match &self.weights.layer(layer)?.mixer {
+            LayerMixerWeights::Linear { conv1d, .. } => Ok(conv1d),
+            LayerMixerWeights::Full { .. } => Err(ModelError::WeightProvider(
+                "conv1d requested on full-attn layer",
+            )),
+        }
+    }
+
+    fn gdn_a_param(&self, layer: LayerIndex) -> Result<&[f32], ModelError> {
+        match &self.weights.layer(layer)?.mixer {
+            LayerMixerWeights::Linear { ssm_a, .. } => Ok(ssm_a),
+            LayerMixerWeights::Full { .. } => Err(ModelError::WeightProvider(
+                "ssm_a requested on full-attn layer",
+            )),
+        }
+    }
+
+    fn gdn_dt_bias(&self, layer: LayerIndex) -> Result<&[f32], ModelError> {
+        match &self.weights.layer(layer)?.mixer {
+            LayerMixerWeights::Linear { dt_bias, .. } => Ok(dt_bias),
+            LayerMixerWeights::Full { .. } => Err(ModelError::WeightProvider(
+                "dt_bias requested on full-attn layer",
+            )),
+        }
+    }
+
+    fn gdn_norm_weight(&self, layer: LayerIndex) -> Result<&[f32], ModelError> {
+        match &self.weights.layer(layer)?.mixer {
+            LayerMixerWeights::Linear { ssm_norm, .. } => Ok(ssm_norm),
+            LayerMixerWeights::Full { .. } => Err(ModelError::WeightProvider(
+                "ssm_norm requested on full-attn layer",
+            )),
+        }
+    }
+
+    fn output_norm_weight(&self) -> Result<&[f32], ModelError> {
+        Ok(&self.weights.output_norm)
+    }
+
+    fn mtp_enorm_weight(&self) -> Result<&[f32], ModelError> {
+        Ok(&self.weights.mtp()?.enorm)
+    }
+
+    fn mtp_hnorm_weight(&self) -> Result<&[f32], ModelError> {
+        Ok(&self.weights.mtp()?.hnorm)
+    }
+
+    fn mtp_attn_norm_weight(&self) -> Result<&[f32], ModelError> {
+        Ok(&self.weights.mtp()?.attn_norm)
+    }
+
+    fn mtp_post_attn_norm_weight(&self) -> Result<&[f32], ModelError> {
+        Ok(&self.weights.mtp()?.post_attn_norm)
+    }
+
+    fn mtp_q_norm_weight(&self) -> Result<&[f32], ModelError> {
+        Ok(&self.weights.mtp()?.q_norm)
+    }
+
+    fn mtp_k_norm_weight(&self) -> Result<&[f32], ModelError> {
+        Ok(&self.weights.mtp()?.k_norm)
+    }
+
+    fn mtp_shared_head_norm_weight(&self) -> Result<&[f32], ModelError> {
+        let mtp = self.weights.mtp()?;
+        Ok(mtp
+            .shared_head_norm
+            .as_deref()
+            .unwrap_or(&self.weights.output_norm))
+    }
+}
+
+/// Errors encountered while loading a `GgufCpuModel`.
+#[derive(Debug)]
+pub enum GgufModelError {
+    Gguf(GgufError),
+    Backend(BackendError),
+    MissingTensor(String),
+    ShapeMismatch {
+        tensor: String,
+        expected: [usize; 2],
+        actual: Vec<u64>,
+    },
+    InvalidQuantLayout(String),
+}
+
+impl fmt::Display for GgufModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Gguf(err) => write!(f, "{err}"),
+            Self::Backend(err) => write!(f, "CPU backend init error: {err}"),
+            Self::MissingTensor(name) => write!(f, "missing required Qwen3.8 tensor `{name}`"),
+            Self::ShapeMismatch {
+                tensor,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "tensor `{tensor}` shape mismatch: expected {:?}, got {:?}",
+                expected, actual
+            ),
+            Self::InvalidQuantLayout(name) => {
+                write!(f, "invalid quantized byte layout for tensor `{name}`")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GgufModelError {}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::path::Path;
+
+    use fwe_core::attention::KvPrecision;
+    use fwe_core::quant::Q8_0_BLOCK_BYTES;
+    use fwe_formats::gguf::{GGUF_MAGIC, GGUF_VERSION};
+    use fwe_formats::tokenizer::BpeTokenizer;
+    use fwe_runtime::model::{Qwen35Runner, argmax_token};
+
+    use super::*;
+
+    fn write_gguf_string(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn push_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+        write_gguf_string(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_kv_f32(buf: &mut Vec<u8>, k: &str, v: f32) {
+        write_gguf_string(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+        write_gguf_string(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_gguf_string(buf, v);
+    }
+
+    fn push_kv_i32_arr(buf: &mut Vec<u8>, k: &str, vals: &[i32]) {
+        write_gguf_string(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn push_kv_str_arr(buf: &mut Vec<u8>, k: &str, vals: &[String]) {
+        write_gguf_string(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for s in vals {
+            write_gguf_string(buf, s);
+        }
+    }
+
+    fn make_f32_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn make_iq4xs_matrix(in_dim: usize, out_dim: usize, seed: usize) -> Vec<u8> {
+        let sb = in_dim / QK_K;
+        let mut out = Vec::with_capacity(out_dim * sb * IQ4_XS_BLOCK_BYTES);
+        for r in 0..out_dim {
+            for b in 0..sb {
+                let mut qs = [0u8; 128];
+                for (i, byte) in qs.iter_mut().enumerate() {
+                    let lo = ((r * 7 + b * 11 + i * 3 + seed) & 0x0f) as u8;
+                    let hi = ((r * 5 + b * 13 + i * 7 + seed + 1) & 0x0f) as u8;
+                    *byte = lo | (hi << 4);
+                }
+                let blk = Iq4XsBlock::from_parts(0x2800, 0x55aa, [0x12, 0x34, 0x56, 0x78], qs);
+                out.extend_from_slice(&blk.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn make_q8_0_matrix(in_dim: usize, out_dim: usize, seed: usize) -> Vec<u8> {
+        let nb = in_dim / 32;
+        let mut out = Vec::with_capacity(out_dim * nb * Q8_0_BLOCK_BYTES);
+        for r in 0..out_dim {
+            for b in 0..nb {
+                // d = 2^-10 (~0.000977)
+                out.extend_from_slice(&0x1400u16.to_le_bytes());
+                for i in 0..32 {
+                    let q = (((r * 13 + b * 7 + i * 5 + seed) % 25) as i8) - 12;
+                    out.push(q as u8);
+                }
+            }
+        }
+        out
+    }
+
+    fn make_q4_k_matrix(in_dim: usize, out_dim: usize, seed: usize) -> Vec<u8> {
+        let sb = in_dim / QK_K;
+        let mut out = Vec::with_capacity(out_dim * sb * 144);
+        for r in 0..out_dim {
+            for b in 0..sb {
+                let mut blk = [0u8; 144];
+                blk[0..2].copy_from_slice(&0x1800u16.to_le_bytes());
+                blk[2..4].copy_from_slice(&0x1400u16.to_le_bytes());
+                for (i, byte) in blk[4..16].iter_mut().enumerate() {
+                    *byte = ((i + r + b + seed) & 0x3f) as u8;
+                }
+                for (i, byte) in blk[16..144].iter_mut().enumerate() {
+                    *byte = ((i * 7 + r + seed) & 0xff) as u8;
+                }
+                out.extend_from_slice(&blk);
+            }
+        }
+        out
+    }
+
+    fn write_tiny_qwen35_gguf(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        // Tiny valid Qwen3.8 geometry: 4 trunk layers (3 GDN + 1 FullAttn) + 1 MTP layer.
+        let h = 256usize;
+        let inter = 256usize;
+        let vocab = 256usize;
+        let q_heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 32usize;
+        let q_dim = q_heads * head_dim; // 128
+        let kv_dim = kv_heads * head_dim; // 64
+        let conv_k = 4usize;
+        let nk = 2usize;
+        let dk = 16usize;
+        let nv = 4usize;
+        let dv = 16usize;
+        let val_dim = nv * dv; // 64
+        let conv_dim = nk * dk * 2 + val_dim; // 128
+
+        // Build full 256-entry GPT-2 byte-level vocabulary so BpeTokenizer loads cleanly.
+        let mut vocab_strings = Vec::with_capacity(vocab);
+        let mut is_direct = [false; 256];
+        for b in 0x21u8..=0x7eu8 {
+            is_direct[usize::from(b)] = true;
+        }
+        for b in 0xa1u8..=0xacu8 {
+            is_direct[usize::from(b)] = true;
+        }
+        for b in 0xaeu8..=0xffu8 {
+            is_direct[usize::from(b)] = true;
+        }
+        let mut extra = 0u32;
+        for (b, &direct) in is_direct.iter().enumerate() {
+            let ch = if direct {
+                char::from(b as u8)
+            } else {
+                let c = char::from_u32(256 + extra).ok_or("unicode scalar")?;
+                extra += 1;
+                c
+            };
+            vocab_strings.push(ch.to_string());
+        }
+        let token_types = vec![1i32; vocab];
+
+        let mut kv_buf = Vec::new();
+        let mut kv_count = 0u64;
+        macro_rules! kv {
+            ($call:expr) => {{
+                $call;
+                kv_count += 1;
+            }};
+        }
+        kv!(push_kv_str(&mut kv_buf, "general.architecture", "qwen35"));
+        kv!(push_kv_u32(&mut kv_buf, "qwen35.block_count", 5));
+        kv!(push_kv_u32(&mut kv_buf, "qwen35.nextn_predict_layers", 1));
+        kv!(push_kv_u32(&mut kv_buf, "qwen35.context_length", 128));
+        kv!(push_kv_u32(
+            &mut kv_buf,
+            "qwen35.embedding_length",
+            h as u32
+        ));
+        kv!(push_kv_u32(
+            &mut kv_buf,
+            "qwen35.feed_forward_length",
+            inter as u32
+        ));
+        kv!(push_kv_u32(
+            &mut kv_buf,
+            "qwen35.attention.head_count",
+            q_heads as u32
+        ));
+        kv!(push_kv_u32(
+            &mut kv_buf,
+            "qwen35.attention.head_count_kv",
+            kv_heads as u32
+        ));
+        kv!(push_kv_u32(
+            &mut kv_buf,
+            "qwen35.attention.key_length",
+            head_dim as u32
+        ));
+        kv!(push_kv_u32(
+            &mut kv_buf,
+            "qwen35.attention.value_length",
+            head_dim as u32
+        ));
+        kv!(push_kv_f32(
+            &mut kv_buf,
+            "qwen35.attention.layer_norm_rms_epsilon",
+            1e-6
+        ));
+        kv!(push_kv_f32(&mut kv_buf, "qwen35.rope.freq_base", 10_000.0));
+        kv!(push_kv_u32(&mut kv_buf, "qwen35.rope.dimension_count", 8));
+        kv!(push_kv_i32_arr(
+            &mut kv_buf,
+            "qwen35.rope.dimension_sections",
+            &[2, 1, 1, 0]
+        ));
+        kv!(push_kv_u32(
+            &mut kv_buf,
+            "qwen35.ssm.conv_kernel",
+            conv_k as u32
+        ));
+        kv!(push_kv_u32(&mut kv_buf, "qwen35.ssm.state_size", dk as u32));
+        kv!(push_kv_u32(
+            &mut kv_buf,
+            "qwen35.ssm.group_count",
+            nk as u32
+        ));
+        kv!(push_kv_u32(
+            &mut kv_buf,
+            "qwen35.ssm.time_step_rank",
+            nv as u32
+        ));
+        kv!(push_kv_u32(
+            &mut kv_buf,
+            "qwen35.ssm.inner_size",
+            val_dim as u32
+        ));
+        kv!(push_kv_u32(
+            &mut kv_buf,
+            "qwen35.full_attention_interval",
+            4
+        ));
+        kv!(push_kv_str_arr(
+            &mut kv_buf,
+            "tokenizer.ggml.tokens",
+            &vocab_strings
+        ));
+        kv!(push_kv_str_arr(&mut kv_buf, "tokenizer.ggml.merges", &[]));
+        kv!(push_kv_i32_arr(
+            &mut kv_buf,
+            "tokenizer.ggml.token_type",
+            &token_types
+        ));
+        kv!(push_kv_u32(&mut kv_buf, "tokenizer.ggml.eos_token_id", 0));
+
+        let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        let unit_h = make_f32_bytes(&vec![1.0_f32; h]);
+        let unit_head = make_f32_bytes(&vec![1.0_f32; head_dim]);
+        let unit_dv = make_f32_bytes(&vec![1.0_f32; dv]);
+        let mut conv_w = vec![0.0_f32; conv_k * conv_dim];
+        for ch in 0..conv_dim {
+            conv_w[ch * conv_k + (conv_k - 1)] = 0.8;
+        }
+        let conv_bytes = make_f32_bytes(&conv_w);
+        let ssm_a_bytes = make_f32_bytes(&vec![-0.5_f32; nv]);
+        let dt_bias_bytes = make_f32_bytes(&vec![0.05_f32; nv]);
+
+        tensors.push((
+            "token_embd.weight".to_owned(),
+            vec![h as u64, vocab as u64],
+            8,
+            make_q8_0_matrix(h, vocab, 1),
+        ));
+        tensors.push((
+            "output_norm.weight".to_owned(),
+            vec![h as u64],
+            0,
+            unit_h.clone(),
+        ));
+        tensors.push((
+            "output.weight".to_owned(),
+            vec![h as u64, vocab as u64],
+            12,
+            make_q4_k_matrix(h, vocab, 2),
+        ));
+
+        for il in 0..4usize {
+            tensors.push((
+                format!("blk.{il}.attn_norm.weight"),
+                vec![h as u64],
+                0,
+                unit_h.clone(),
+            ));
+            tensors.push((
+                format!("blk.{il}.post_attention_norm.weight"),
+                vec![h as u64],
+                0,
+                unit_h.clone(),
+            ));
+            if il < 3 {
+                tensors.push((
+                    format!("blk.{il}.attn_qkv.weight"),
+                    vec![h as u64, conv_dim as u64],
+                    23,
+                    make_iq4xs_matrix(h, conv_dim, 10 + il),
+                ));
+                tensors.push((
+                    format!("blk.{il}.attn_gate.weight"),
+                    vec![h as u64, val_dim as u64],
+                    23,
+                    make_iq4xs_matrix(h, val_dim, 20 + il),
+                ));
+                tensors.push((
+                    format!("blk.{il}.ssm_alpha.weight"),
+                    vec![h as u64, nv as u64],
+                    8,
+                    make_q8_0_matrix(h, nv, 30 + il),
+                ));
+                tensors.push((
+                    format!("blk.{il}.ssm_beta.weight"),
+                    vec![h as u64, nv as u64],
+                    8,
+                    make_q8_0_matrix(h, nv, 40 + il),
+                ));
+                tensors.push((
+                    format!("blk.{il}.ssm_out.weight"),
+                    vec![val_dim as u64, h as u64],
+                    8,
+                    make_q8_0_matrix(val_dim, h, 50 + il),
+                ));
+                tensors.push((
+                    format!("blk.{il}.ssm_conv1d.weight"),
+                    vec![conv_k as u64, conv_dim as u64],
+                    0,
+                    conv_bytes.clone(),
+                ));
+                tensors.push((
+                    format!("blk.{il}.ssm_a"),
+                    vec![nv as u64],
+                    0,
+                    ssm_a_bytes.clone(),
+                ));
+                tensors.push((
+                    format!("blk.{il}.ssm_dt.bias"),
+                    vec![nv as u64],
+                    0,
+                    dt_bias_bytes.clone(),
+                ));
+                tensors.push((
+                    format!("blk.{il}.ssm_norm.weight"),
+                    vec![dv as u64],
+                    0,
+                    unit_dv.clone(),
+                ));
+            } else {
+                tensors.push((
+                    format!("blk.{il}.attn_q.weight"),
+                    vec![h as u64, (q_dim * 2) as u64],
+                    12,
+                    make_q4_k_matrix(h, q_dim * 2, 60),
+                ));
+                tensors.push((
+                    format!("blk.{il}.attn_k.weight"),
+                    vec![h as u64, kv_dim as u64],
+                    8,
+                    make_q8_0_matrix(h, kv_dim, 61),
+                ));
+                tensors.push((
+                    format!("blk.{il}.attn_v.weight"),
+                    vec![h as u64, kv_dim as u64],
+                    8,
+                    make_q8_0_matrix(h, kv_dim, 62),
+                ));
+                tensors.push((
+                    format!("blk.{il}.attn_output.weight"),
+                    vec![q_dim as u64, h as u64],
+                    8,
+                    make_q8_0_matrix(q_dim, h, 63),
+                ));
+                tensors.push((
+                    format!("blk.{il}.attn_q_norm.weight"),
+                    vec![head_dim as u64],
+                    0,
+                    unit_head.clone(),
+                ));
+                tensors.push((
+                    format!("blk.{il}.attn_k_norm.weight"),
+                    vec![head_dim as u64],
+                    0,
+                    unit_head.clone(),
+                ));
+            }
+            tensors.push((
+                format!("blk.{il}.ffn_gate.weight"),
+                vec![h as u64, inter as u64],
+                23,
+                make_iq4xs_matrix(h, inter, 70 + il),
+            ));
+            tensors.push((
+                format!("blk.{il}.ffn_up.weight"),
+                vec![h as u64, inter as u64],
+                23,
+                make_iq4xs_matrix(h, inter, 80 + il),
+            ));
+            tensors.push((
+                format!("blk.{il}.ffn_down.weight"),
+                vec![inter as u64, h as u64],
+                23,
+                make_iq4xs_matrix(inter, h, 90 + il),
+            ));
+        }
+
+        // MTP layer (blk.4)
+        let il = 4usize;
+        tensors.push((
+            format!("blk.{il}.nextn.enorm.weight"),
+            vec![h as u64],
+            0,
+            unit_h.clone(),
+        ));
+        tensors.push((
+            format!("blk.{il}.nextn.hnorm.weight"),
+            vec![h as u64],
+            0,
+            unit_h.clone(),
+        ));
+        tensors.push((
+            format!("blk.{il}.nextn.eh_proj.weight"),
+            vec![(h * 2) as u64, h as u64],
+            12,
+            make_q4_k_matrix(h * 2, h, 100),
+        ));
+        tensors.push((
+            format!("blk.{il}.nextn.shared_head_norm.weight"),
+            vec![h as u64],
+            0,
+            unit_h.clone(),
+        ));
+        tensors.push((
+            format!("blk.{il}.attn_norm.weight"),
+            vec![h as u64],
+            0,
+            unit_h.clone(),
+        ));
+        tensors.push((
+            format!("blk.{il}.post_attention_norm.weight"),
+            vec![h as u64],
+            0,
+            unit_h,
+        ));
+        tensors.push((
+            format!("blk.{il}.attn_q.weight"),
+            vec![h as u64, (q_dim * 2) as u64],
+            12,
+            make_q4_k_matrix(h, q_dim * 2, 101),
+        ));
+        tensors.push((
+            format!("blk.{il}.attn_k.weight"),
+            vec![h as u64, kv_dim as u64],
+            8,
+            make_q8_0_matrix(h, kv_dim, 102),
+        ));
+        tensors.push((
+            format!("blk.{il}.attn_v.weight"),
+            vec![h as u64, kv_dim as u64],
+            8,
+            make_q8_0_matrix(h, kv_dim, 103),
+        ));
+        tensors.push((
+            format!("blk.{il}.attn_output.weight"),
+            vec![q_dim as u64, h as u64],
+            8,
+            make_q8_0_matrix(q_dim, h, 104),
+        ));
+        tensors.push((
+            format!("blk.{il}.attn_q_norm.weight"),
+            vec![head_dim as u64],
+            0,
+            unit_head.clone(),
+        ));
+        tensors.push((
+            format!("blk.{il}.attn_k_norm.weight"),
+            vec![head_dim as u64],
+            0,
+            unit_head,
+        ));
+        tensors.push((
+            format!("blk.{il}.ffn_gate.weight"),
+            vec![h as u64, inter as u64],
+            23,
+            make_iq4xs_matrix(h, inter, 105),
+        ));
+        tensors.push((
+            format!("blk.{il}.ffn_up.weight"),
+            vec![h as u64, inter as u64],
+            23,
+            make_iq4xs_matrix(h, inter, 106),
+        ));
+        tensors.push((
+            format!("blk.{il}.ffn_down.weight"),
+            vec![inter as u64, h as u64],
+            23,
+            make_iq4xs_matrix(inter, h, 107),
+        ));
+
+        let mut file_buf = Vec::new();
+        file_buf.extend_from_slice(&GGUF_MAGIC);
+        file_buf.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+        file_buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        file_buf.extend_from_slice(&kv_count.to_le_bytes());
+        file_buf.extend_from_slice(&kv_buf);
+
+        let mut rel_offset = 0u64;
+        for (name, dims, gtype, payload) in &tensors {
+            write_gguf_string(&mut file_buf, name);
+            file_buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                file_buf.extend_from_slice(&d.to_le_bytes());
+            }
+            file_buf.extend_from_slice(&gtype.to_le_bytes());
+            file_buf.extend_from_slice(&rel_offset.to_le_bytes());
+            let padded = (payload.len() as u64).div_ceil(32) * 32;
+            rel_offset += padded;
+        }
+        while file_buf.len() % 32 != 0 {
+            file_buf.push(0);
+        }
+        for (_, _, _, payload) in &tensors {
+            file_buf.extend_from_slice(payload);
+            while file_buf.len() % 32 != 0 {
+                file_buf.push(0);
+            }
+        }
+
+        let mut f = std::fs::File::create(path)?;
+        f.write_all(&file_buf)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_quant_gguf_loads_tokenizes_and_generates_bit_identically_across_k()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let gguf_path = dir.path().join("tiny_qwen35.gguf");
+        write_tiny_qwen35_gguf(&gguf_path)?;
+
+        let mut gguf = GgufFile::open(&gguf_path)?;
+        let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
+        let mut model = GgufCpuModel::from_gguf(&mut gguf, 4)?;
+        let cfg = model.config().clone();
+        let vocab = cfg.vocab_size();
+
+        let prompt_ids = tokenizer.encode("Hi!", true);
+        assert_eq!(prompt_ids.len(), 3);
+
+        // Compare K=3 batched prefill vs sequential K=1x3 under F32 KV cache: bit-identical.
+        let mut r_seq = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let mut seq_logits = Vec::new();
+        for &tok in &prompt_ids {
+            seq_logits.extend_from_slice(r_seq.forward_columns(&mut model, &[tok])?);
+        }
+        let mut r_batch = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let batch_logits = r_batch.forward_columns(&mut model, &prompt_ids)?.to_vec();
+        for (i, (&a, &b)) in seq_logits.iter().zip(batch_logits.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "K=3 vs K=1 logit mismatch at {i}");
+        }
+
+        // Exercise zero-copy MTP draft step on real GGUF weights.
+        let next_tok = argmax_token(&batch_logits[2 * vocab..3 * vocab])?;
+        let mtp_logits = r_batch
+            .forward_mtp_draft_from_trunk_col(&mut model, next_tok, 2, 2)?
+            .to_vec();
+        let draft_tok = argmax_token(&mtp_logits)?;
+        assert!((draft_tok as usize) < vocab);
+
+        // Exercise F16 and Q8_0 KV caches end-to-end on the same mixed-quant GGUF.
+        for prec in [KvPrecision::F16, KvPrecision::Q8_0] {
+            let mut r = Qwen35Runner::new_boxed(cfg.clone(), 32, prec)?;
+            let logits = r.forward_columns(&mut model, &prompt_ids)?;
+            let tok = argmax_token(&logits[2 * vocab..3 * vocab])?;
+            assert!((tok as usize) < vocab);
+        }
+        Ok(())
+    }
+}

@@ -6,9 +6,9 @@
 
 use core::fmt;
 
-use fwe_core::attention::{AttentionError, gqa_decode_step, prepare_qkv_step};
+use fwe_core::attention::{AttentionError, KvPrecision, gqa_decode_step, prepare_qkv_step};
 use fwe_core::config::{LayerIndex, LayerKind, ModelConfig};
-use fwe_core::gdn::{GdnDecayConvention, GdnError};
+use fwe_core::gdn::{GdnDecayConvention, GdnError, GdnHeadMapping};
 use fwe_core::ops::{
     MathError, RmsNormConvention, mtp_fuse_inputs, rms_norm_with_convention, swiglu,
 };
@@ -56,6 +56,9 @@ pub trait Qwen35Weights {
 
     /// Decay storage convention for GDN `a_param` (`NegExpA` for GGUF `ssm_a`, `LogA` for raw).
     fn gdn_decay_convention(&self) -> GdnDecayConvention;
+
+    /// Head mapping from GDN value heads to key/query heads (`Cyclic` for GGUF, `Grouped` for raw).
+    fn gdn_head_mapping(&self) -> GdnHeadMapping;
 
     /// Copies the embedding vector for `token_id` into `out` (`hidden_size`).
     fn embed_token(&mut self, token_id: u32, out: &mut [f32]) -> Result<(), ModelError>;
@@ -227,12 +230,16 @@ pub struct Qwen35Runner {
 
 impl Qwen35Runner {
     /// Allocates the runner, hybrid KV/GDN cache, and K-column scratch buffers on the heap.
-    pub fn new_boxed(config: ModelConfig, max_seq_len: usize) -> Result<Box<Self>, ModelError> {
+    pub fn new_boxed(
+        config: ModelConfig,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+    ) -> Result<Box<Self>, ModelError> {
         if config.mtp().num_hidden_layers() > 1 || config.mtp().dedicated_embeddings() {
             return Err(ModelError::UnsupportedMtpConfig);
         }
         let rope = RopeTable::from_spec(config.rope());
-        let cache = HybridLayerCache::new_boxed(&config, max_seq_len)?;
+        let cache = HybridLayerCache::new_boxed(&config, max_seq_len, kv_precision)?;
         let scratch = ForwardScratch::new_boxed(&config, max_seq_len)?;
         Ok(Box::new(Self {
             config,
@@ -352,6 +359,7 @@ impl Qwen35Runner {
         let eps = self.config.rms_norm_eps();
         let norm_conv = weights.norm_convention();
         let gdn_conv = weights.gdn_decay_convention();
+        let gdn_heads = weights.gdn_head_mapping();
         let attn_spec = self.config.attention();
 
         for raw_layer in 0..self.config.num_layers() {
@@ -427,6 +435,7 @@ impl Qwen35Runner {
                             a_param,
                             dt_bias,
                             gdn_conv,
+                            gdn_heads,
                             gdn_norm_w,
                             eps,
                             &mut self.scratch.gdn_out[c * d.value_dim..(c + 1) * d.value_dim],
@@ -1065,6 +1074,9 @@ mod tests {
         fn gdn_decay_convention(&self) -> GdnDecayConvention {
             GdnDecayConvention::NegExpA
         }
+        fn gdn_head_mapping(&self) -> GdnHeadMapping {
+            GdnHeadMapping::Cyclic
+        }
         fn embed_token(&mut self, token_id: u32, out: &mut [f32]) -> Result<(), ModelError> {
             for (i, dst) in out.iter_mut().enumerate() {
                 let phase = ((token_id as usize * 17 + i * 3) % 31) as f32;
@@ -1194,7 +1206,7 @@ mod tests {
         let mut weights = SyntheticWeights::new(&cfg);
         let tokens = [3u32, 7, 19];
 
-        let mut seq_runner = Qwen35Runner::new_boxed(cfg.clone(), 32)?;
+        let mut seq_runner = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
         assert!(seq_runner.last_normed_hidden(0).is_none());
 
         let mut seq_logits = Vec::with_capacity(tokens.len() * vocab);
@@ -1206,7 +1218,7 @@ mod tests {
         assert!(seq_runner.last_normed_hidden(0).is_some());
         assert!(seq_runner.last_normed_hidden(1).is_none());
 
-        let mut batch_runner = Qwen35Runner::new_boxed(cfg, 32)?;
+        let mut batch_runner = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
         let batch_logits = batch_runner
             .forward_columns(&mut weights, &tokens)?
             .to_vec();
@@ -1266,7 +1278,7 @@ mod tests {
     fn full_qwen3_8_27b_runner_allocates_safely_in_debug_mode()
     -> Result<(), Box<dyn std::error::Error>> {
         let cfg = ModelConfig::qwen3_8_27b()?;
-        let runner = Qwen35Runner::new_boxed(cfg, 64)?;
+        let runner = Qwen35Runner::new_boxed(cfg, 64, KvPrecision::Q8_0)?;
         assert_eq!(runner.trunk_position(), 0);
         Ok(())
     }
