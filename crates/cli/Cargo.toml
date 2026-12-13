@@ -1,0 +1,22 @@
+[package]
+name = "fwe-cli"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "fwe"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+fwe-backend-cpu.workspace = true
+fwe-backend-cuda.workspace = true
+fwe-backend-fpga.workspace = true
+fwe-core.workspace = true
+fwe-formats.workspace = true
+fwe-runtime.workspace = true

@@ -1,0 +1,10 @@
+//! Pure domain model, validated configuration, exact math, and backend contracts.
+//!
+//! This crate intentionally has zero external dependencies, zero I/O, zero serialization,
+//! and zero `unsafe` code.
+
+pub mod backend;
+pub mod config;
+pub mod ops;
+pub mod quant;
+pub mod tensor;

@@ -1,0 +1,374 @@
+//! Authoritative IQ4_XS and Q8_K quantization layouts and bit-exact dot reduction.
+//!
+//! The 8-lane reduction order here matches both the x86 AVX2 kernel and the FPGA
+//! hardware pipeline bit-for-bit, so all backends validate against one shared contract.
+
+use core::fmt;
+
+/// Weights per quantization super-block.
+pub const QK_K: usize = 256;
+
+/// Sub-blocks of 32 weights per super-block.
+pub const SUB_BLOCKS_PER_SUPER: usize = 8;
+
+/// Encoded byte size of one IQ4_XS super-block (256 weights).
+pub const IQ4_XS_BLOCK_BYTES: usize = 136;
+
+/// Non-linear 4-bit lookup table for IQ4_XS weights.
+pub const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Validated IQ4_XS super-block (256 weights, 136 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Iq4XsBlock {
+    d_f16: u16,
+    scales_h: u16,
+    scales_l: [u8; 4],
+    qs: [u8; 128],
+}
+
+impl Iq4XsBlock {
+    /// Constructs a super-block from its exact wire components.
+    #[must_use]
+    pub const fn from_parts(d_f16: u16, scales_h: u16, scales_l: [u8; 4], qs: [u8; 128]) -> Self {
+        Self {
+            d_f16,
+            scales_h,
+            scales_l,
+            qs,
+        }
+    }
+
+    /// Parses one IQ4_XS super-block from a 136-byte little-endian slice.
+    pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, QuantError> {
+        if bytes.len() != IQ4_XS_BLOCK_BYTES {
+            return Err(QuantError::InvalidBlockLength {
+                expected: IQ4_XS_BLOCK_BYTES,
+                actual: bytes.len(),
+            });
+        }
+        let d_f16 = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let scales_h = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let scales_l = [bytes[4], bytes[5], bytes[6], bytes[7]];
+        let mut qs = [0u8; 128];
+        qs.copy_from_slice(&bytes[8..136]);
+        Ok(Self {
+            d_f16,
+            scales_h,
+            scales_l,
+            qs,
+        })
+    }
+
+    /// Serializes this super-block into its canonical 136-byte little-endian layout.
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; IQ4_XS_BLOCK_BYTES] {
+        let mut out = [0u8; IQ4_XS_BLOCK_BYTES];
+        out[0..2].copy_from_slice(&self.d_f16.to_le_bytes());
+        out[2..4].copy_from_slice(&self.scales_h.to_le_bytes());
+        out[4..8].copy_from_slice(&self.scales_l);
+        out[8..136].copy_from_slice(&self.qs);
+        out
+    }
+
+    /// Decodes the signed 6-bit sub-block scale (`-32..=31`) for sub-block `ib` (`0..8`).
+    #[must_use]
+    pub const fn sub_block_scale(self, ib: usize) -> i32 {
+        let low = if ib.is_multiple_of(2) {
+            self.scales_l[ib / 2] & 0x0f
+        } else {
+            self.scales_l[ib / 2] >> 4
+        };
+        let high = ((self.scales_h >> (2 * ib)) & 0x03) as u8;
+        let ls = (low | (high << 4)) as i32;
+        ls - 32
+    }
+
+    /// Decodes the signed `i8` k-value at sub-block `ib` (`0..8`), offset `pos` (`0..32`).
+    #[must_use]
+    pub const fn weight_q4(self, ib: usize, pos: usize) -> i8 {
+        let byte = self.qs[16 * ib + (pos & 15)];
+        let idx = if pos < 16 { byte & 0x0f } else { byte >> 4 };
+        KVALUES_IQ4NL[idx as usize]
+    }
+
+    /// Super-block scale decoded to IEEE-754 `f32`.
+    #[must_use]
+    pub fn d(self) -> f32 {
+        f16_to_f32(self.d_f16)
+    }
+}
+
+/// Quantized 8-bit activation super-block (256 elements).
+///
+/// Every quantized element stays in `-127..=127` (never `-128`) to match the exact
+/// signed byte-multiply contract used by SIMD and FPGA dot units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Q8KBlock {
+    d: f32,
+    qs: [i8; QK_K],
+}
+
+impl Q8KBlock {
+    /// Returns a valid all-zero activation super-block (`d = 0.0`, all `qs = 0`).
+    #[must_use]
+    pub const fn zero() -> Self {
+        Self {
+            d: 0.0,
+            qs: [0i8; QK_K],
+        }
+    }
+
+    /// Quantizes 256 `f32` activations into one `Q8KBlock` using round-half-to-even.
+    pub fn quantize(input: &[f32]) -> Result<Self, QuantError> {
+        if input.len() != QK_K {
+            return Err(QuantError::InvalidActivationLength {
+                expected: QK_K,
+                actual: input.len(),
+            });
+        }
+        let mut max_val = 0.0_f32;
+        let mut amax = 0.0_f32;
+        for &x in input {
+            if !x.is_finite() {
+                return Err(QuantError::NonFiniteInput);
+            }
+            let ax = x.abs();
+            if ax > amax {
+                amax = ax;
+                max_val = x;
+            }
+        }
+        if amax == 0.0 {
+            return Ok(Self {
+                d: 0.0,
+                qs: [0i8; QK_K],
+            });
+        }
+        let iscale = -127.0_f32 / max_val;
+        let mut qs = [0i8; QK_K];
+        for (dst, &x) in qs.iter_mut().zip(input.iter()) {
+            let v = round_ties_to_even_i32(iscale * x).clamp(-127, 127);
+            *dst = v as i8;
+        }
+        Ok(Self {
+            d: 1.0_f32 / iscale,
+            qs,
+        })
+    }
+
+    /// Constructs a `Q8KBlock` from explicit scale and quantized values, rejecting `-128`.
+    pub fn from_parts(d: f32, qs: [i8; QK_K]) -> Result<Self, QuantError> {
+        if !d.is_finite() {
+            return Err(QuantError::NonFiniteInput);
+        }
+        if qs.contains(&i8::MIN) {
+            return Err(QuantError::ForbiddenMinActivation);
+        }
+        Ok(Self { d, qs })
+    }
+
+    #[must_use]
+    pub const fn d(self) -> f32 {
+        self.d
+    }
+
+    #[must_use]
+    pub const fn qs(&self) -> &[i8; QK_K] {
+        &self.qs
+    }
+}
+
+/// Computes the exact 8-lane IQ4_XS x Q8_K row dot product.
+///
+/// The lane partition, integer sub-block scaling, fused multiply-add accumulation,
+/// and final 8-lane horizontal tree sum reproduce the x86 AVX2 and FPGA reduction
+/// order bit-for-bit.
+pub fn vec_dot_iq4_xs_q8_k(
+    weights: &[Iq4XsBlock],
+    activations: &[Q8KBlock],
+) -> Result<f32, QuantError> {
+    if weights.len() != activations.len() || weights.is_empty() {
+        return Err(QuantError::BlockCountMismatch {
+            weights: weights.len(),
+            activations: activations.len(),
+        });
+    }
+
+    let mut accum = [0.0_f32; 8];
+    for (w_blk, a_blk) in weights.iter().zip(activations.iter()) {
+        let mut sumi1 = [0_i32; 8];
+        let mut sumi2 = [0_i32; 8];
+        for pair in 0..4 {
+            let ib1 = pair * 2;
+            let ib2 = ib1 + 1;
+            let ls1 = w_blk.sub_block_scale(ib1);
+            let ls2 = w_blk.sub_block_scale(ib2);
+            for lane in 0..8 {
+                let base1 = ib1 * 32 + lane * 4;
+                let mut p1 = 0_i32;
+                for k in 0..4 {
+                    let w = i32::from(w_blk.weight_q4(ib1, lane * 4 + k));
+                    let a = i32::from(a_blk.qs[base1 + k]);
+                    p1 += w * a;
+                }
+                sumi1[lane] = sumi1[lane].wrapping_add(p1.wrapping_mul(ls1));
+
+                let base2 = ib2 * 32 + lane * 4;
+                let mut p2 = 0_i32;
+                for k in 0..4 {
+                    let w = i32::from(w_blk.weight_q4(ib2, lane * 4 + k));
+                    let a = i32::from(a_blk.qs[base2 + k]);
+                    p2 += w * a;
+                }
+                sumi2[lane] = sumi2[lane].wrapping_add(p2.wrapping_mul(ls2));
+            }
+        }
+        let d4d8 = w_blk.d() * a_blk.d;
+        for lane in 0..8 {
+            let total = sumi1[lane].wrapping_add(sumi2[lane]);
+            accum[lane] = d4d8.mul_add(total as f32, accum[lane]);
+        }
+    }
+
+    Ok(hsum_float_8(accum))
+}
+
+/// Exact horizontal tree sum matching AVX2 `hsum_float_8`.
+#[must_use]
+pub fn hsum_float_8(x: [f32; 8]) -> f32 {
+    let r0 = x[4] + x[0];
+    let r1 = x[5] + x[1];
+    let r2 = x[6] + x[2];
+    let r3 = x[7] + x[3];
+    let s0 = r0 + r2;
+    let s1 = r1 + r3;
+    s0 + s1
+}
+
+/// Exact IEEE-754 binary16 to binary32 conversion (including subnormals, infinities, NaNs).
+#[must_use]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x03ff);
+
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            let exp32 = (e + 127) as u32;
+            sign | (exp32 << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        if frac == 0 {
+            sign | (0xff << 23)
+        } else {
+            sign | (0xff << 23) | (frac << 13) | 0x0040_0000
+        }
+    } else {
+        let exp32 = exp + (127 - 15);
+        sign | (exp32 << 23) | (frac << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+#[inline]
+fn round_ties_to_even_i32(x: f32) -> i32 {
+    x.round_ties_even() as i32
+}
+
+/// Quantization and dot-product validation errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuantError {
+    InvalidBlockLength { expected: usize, actual: usize },
+    InvalidActivationLength { expected: usize, actual: usize },
+    BlockCountMismatch { weights: usize, activations: usize },
+    NonFiniteInput,
+    ForbiddenMinActivation,
+}
+
+impl fmt::Display for QuantError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidBlockLength { expected, actual } => {
+                write!(f, "expected {expected} block bytes, got {actual}")
+            }
+            Self::InvalidActivationLength { expected, actual } => {
+                write!(f, "expected {expected} activation values, got {actual}")
+            }
+            Self::BlockCountMismatch {
+                weights,
+                activations,
+            } => write!(
+                f,
+                "super-block mismatch: weights={weights}, activations={activations}"
+            ),
+            Self::NonFiniteInput => write!(f, "non-finite float input"),
+            Self::ForbiddenMinActivation => {
+                write!(f, "Q8_K activation cannot contain -128")
+            }
+        }
+    }
+}
+
+impl std::error::Error for QuantError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_conversion_handles_normal_zero_and_subnormal() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xbc00), -1.0);
+        assert_eq!(f16_to_f32(0x3800), 0.5);
+        // Smallest positive subnormal: 2^-24
+        assert_eq!(f16_to_f32(0x0001), 2.0_f32.powi(-24));
+    }
+
+    #[test]
+    fn iq4_xs_roundtrip_and_deterministic_dot() -> Result<(), QuantError> {
+        let mut qs = [0u8; 128];
+        for (i, b) in qs.iter_mut().enumerate() {
+            *b = (((i * 7) & 0x0f) as u8) | ((((i * 11 + 3) & 0x0f) as u8) << 4);
+        }
+        // d = 1.0 (0x3c00), scales = +1 across all 8 sub-blocks (ls = 33 = 0b10_0001)
+        let block = Iq4XsBlock::from_parts(0x3c00, 0xaaaa, [0x11, 0x11, 0x11, 0x11], qs);
+        let decoded = Iq4XsBlock::from_le_bytes(&block.to_le_bytes())?;
+        assert_eq!(decoded, block);
+        for ib in 0..SUB_BLOCKS_PER_SUPER {
+            assert_eq!(decoded.sub_block_scale(ib), 1);
+        }
+
+        let mut act = [0.0_f32; QK_K];
+        for (i, v) in act.iter_mut().enumerate() {
+            *v = ((i as f32) - 128.0) * 0.01;
+        }
+        let q8 = Q8KBlock::quantize(&act)?;
+        let dot_a = vec_dot_iq4_xs_q8_k(&[block], &[q8])?;
+        let dot_b = vec_dot_iq4_xs_q8_k(&[decoded], &[q8])?;
+        assert_eq!(dot_a.to_bits(), dot_b.to_bits());
+        assert!(dot_a.is_finite());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_i8_min_in_q8_k() {
+        let mut qs = [0i8; QK_K];
+        qs[5] = i8::MIN;
+        assert_eq!(
+            Q8KBlock::from_parts(1.0, qs),
+            Err(QuantError::ForbiddenMinActivation)
+        );
+    }
+}

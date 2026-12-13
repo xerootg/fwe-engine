@@ -1,0 +1,18 @@
+[package]
+name = "fwe-backend-cuda"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Enables live CUDA driver loading (`libcuda.so`) and PTX module execution.
+cuda = []
+
+[dependencies]
+fwe-core.workspace = true

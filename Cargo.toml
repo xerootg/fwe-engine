@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/formats",
+    "crates/runtime",
+    "crates/backend-cpu",
+    "crates/backend-cuda",
+    "crates/backend-fpga",
+    "crates/cli",
+]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-only"
+version = "0.1.0"
+repository = "https://github.com/xerootg/fwe-engine"
+rust-version = "1.88"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[workspace.dependencies]
+fwe-core = { path = "crates/core" }
+fwe-formats = { path = "crates/formats" }
+fwe-runtime = { path = "crates/runtime" }
+fwe-backend-cpu = { path = "crates/backend-cpu" }
+fwe-backend-cuda = { path = "crates/backend-cuda" }
+fwe-backend-fpga = { path = "crates/backend-fpga" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.19"
