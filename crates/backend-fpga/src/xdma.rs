@@ -103,13 +103,36 @@ impl XdmaJobStats {
     }
 }
 
-/// Token representing one single-column job currently executing on the `FWE1` FPGA engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Move-only token representing one single-column job executing on the `FWE1` FPGA engine.
+#[derive(Debug, PartialEq, Eq)]
 pub struct XdmaInFlight {
-    pub seq: u32,
-    pub n_rows: usize,
-    pub expected_beats: u32,
-    pub act_loaded: bool,
+    seq: u32,
+    n_rows: usize,
+    expected_beats: u32,
+    act_loaded: bool,
+    pending_act_len: Option<usize>,
+}
+
+impl XdmaInFlight {
+    #[must_use]
+    pub const fn seq(&self) -> u32 {
+        self.seq
+    }
+
+    #[must_use]
+    pub const fn n_rows(&self) -> usize {
+        self.n_rows
+    }
+
+    #[must_use]
+    pub const fn expected_beats(&self) -> u32 {
+        self.expected_beats
+    }
+
+    #[must_use]
+    pub const fn act_loaded(&self) -> bool {
+        self.act_loaded
+    }
 }
 
 /// Hardware XDMA transport and protocol errors.
@@ -291,7 +314,10 @@ impl fmt::Debug for AlignedBuffer {
 impl AlignedBuffer {
     /// Allocates a zeroed 4 KiB-aligned buffer of at least `min_bytes` capacity.
     pub fn new_zeroed(min_bytes: usize) -> Result<Self, XdmaError> {
-        let len = min_bytes.max(4096).next_multiple_of(4096);
+        let len = min_bytes
+            .max(4096)
+            .checked_next_multiple_of(4096)
+            .ok_or(XdmaError::AllocationFailed { bytes: min_bytes })?;
         let layout = std::alloc::Layout::from_size_align(len, 4096)
             .map_err(|_| XdmaError::AllocationFailed { bytes: len })?;
         // SAFETY: `layout.size() >= 4096` (non-zero) and alignment is a valid power of two.
@@ -566,6 +592,12 @@ mod linux_impl {
             let h2c_path = format!("{dev_prefix}_h2c_0");
             let c2h_path = format!("{dev_prefix}_c2h_0");
 
+            // Allocate host DMA bounce buffers before opening device nodes so OOM never leaks fds/mmap.
+            let act_cached = AlignedBuffer::new_zeroed(ACT_BOUNCE_BYTES)?;
+            let act_scratch = AlignedBuffer::new_zeroed(ACT_BOUNCE_BYTES)?;
+            let res_bounce = AlignedBuffer::new_zeroed(DDR4_RES_SLOT_BYTES)?;
+            let poll_mode = read_poll_mode_sysfs();
+
             let user_fd = open_node(&user_path, O_RDWR | O_SYNC | O_CLOEXEC)?;
             let h2c_fd = match open_node(&h2c_path, O_WRONLY | O_CLOEXEC) {
                 Ok(fd) => fd,
@@ -628,11 +660,6 @@ mod linux_impl {
                 });
             };
 
-            let act_cached = AlignedBuffer::new_zeroed(ACT_BOUNCE_BYTES)?;
-            let act_scratch = AlignedBuffer::new_zeroed(ACT_BOUNCE_BYTES)?;
-            let res_bounce = AlignedBuffer::new_zeroed(DDR4_RES_SLOT_BYTES)?;
-            let poll_mode = read_poll_mode_sysfs();
-
             let mut dev = Self {
                 user_fd,
                 h2c_fd,
@@ -674,20 +701,22 @@ mod linux_impl {
 
         /// Reads a 32-bit BAR0 engine register at byte offset `reg_offset` from `BAR0_ENGINE_BASE`.
         #[must_use]
-        pub fn read_reg(&self, reg_offset: usize) -> u32 {
+        fn read_reg(&self, reg_offset: usize) -> u32 {
             debug_assert!(reg_offset.is_multiple_of(4));
             debug_assert!(BAR0_ENGINE_BASE + reg_offset + 4 <= BAR0_MAP_BYTES);
             let word_idx = (BAR0_ENGINE_BASE + reg_offset) / 4;
-            // SAFETY: `bar0` maps `BAR0_MAP_BYTES` of MMIO memory; `word_idx` is in bounds and 4-byte aligned.
+            // SAFETY: Private helper only called with `reg::*` constants, all 4-byte aligned
+            // and strictly within `BAR0_ENGINE_BASE..BAR0_MAP_BYTES`.
             unsafe { core::ptr::read_volatile(self.bar0.as_ptr().add(word_idx)) }
         }
 
         /// Writes a 32-bit BAR0 engine register at byte offset `reg_offset` from `BAR0_ENGINE_BASE`.
-        pub fn write_reg(&mut self, reg_offset: usize, value: u32) {
+        fn write_reg(&mut self, reg_offset: usize, value: u32) {
             debug_assert!(reg_offset.is_multiple_of(4));
             debug_assert!(BAR0_ENGINE_BASE + reg_offset + 4 <= BAR0_MAP_BYTES);
             let word_idx = (BAR0_ENGINE_BASE + reg_offset) / 4;
-            // SAFETY: `bar0` maps `BAR0_MAP_BYTES` of MMIO memory; `&mut self` serializes writes.
+            // SAFETY: Private helper only called with `reg::*` constants, all 4-byte aligned
+            // and strictly within `BAR0_ENGINE_BASE..BAR0_MAP_BYTES`; `&mut self` serializes writes.
             unsafe {
                 core::ptr::write_volatile(self.bar0.as_ptr().add(word_idx), value);
             }
@@ -716,11 +745,15 @@ mod linux_impl {
 
         /// Drains any previously abandoned in-flight job so the engine is idle before reconfiguring.
         fn ensure_idle(&mut self) -> Result<(), XdmaError> {
-            if let Some(prev_seq) = self.in_flight.take() {
+            if let Some(prev_seq) = self.in_flight {
+                // Unknown completion status of the abandoned job: force full activation & register reload.
+                self.act_cached_len = 0;
+                self.shadow_valid = false;
                 let start = Instant::now();
                 loop {
                     let st = self.read_reg(reg::STATUS);
                     if (st & STATUS_BUSY) == 0 {
+                        self.in_flight = None;
                         self.seq = (st >> STATUS_SEQ_SHIFT).wrapping_add(1);
                         break;
                     }
@@ -753,7 +786,9 @@ mod linux_impl {
             act_blocks: &[Q8KBlock],
         ) -> Result<XdmaInFlight, XdmaError> {
             let expected_w_len = burst_weight_byte_len(nb, n_rows)? as u64;
-            if weight_bytes != expected_w_len {
+            if weight_bytes != expected_w_len
+                || !weight_ddr_base.is_multiple_of(FPGA_AXI_BEAT_BYTES as u64)
+            {
                 return Err(XdmaError::InvalidDdrAddress {
                     addr: weight_ddr_base,
                     len: weight_bytes as usize,
@@ -778,7 +813,13 @@ mod linux_impl {
                     actual: act_blocks.len(),
                 }));
             }
-            let result_bytes = (n_rows * 4).next_multiple_of(FPGA_AXI_BEAT_BYTES);
+            let result_bytes = n_rows
+                .checked_mul(4)
+                .and_then(|b| b.checked_next_multiple_of(FPGA_AXI_BEAT_BYTES))
+                .ok_or(XdmaError::ResultExceedsSlot {
+                    rows: n_rows,
+                    max_bytes: DDR4_RES_SLOT_BYTES,
+                })?;
             if result_bytes > DDR4_RES_SLOT_BYTES {
                 return Err(XdmaError::ResultExceedsSlot {
                     rows: n_rows,
@@ -807,12 +848,15 @@ mod linux_impl {
             let need_load = blob_len != self.act_cached_len
                 || self.act_scratch.as_slice()[..blob_len]
                     != self.act_cached.as_slice()[..blob_len];
-            if need_load {
+            let pending_act_len = if need_load {
                 self.act_cached_len = 0;
                 self.write_ddr4(DDR4_ACT_SLOT, &self.act_scratch.as_slice()[..blob_len])?;
                 core::mem::swap(&mut self.act_cached, &mut self.act_scratch);
-                self.act_cached_len = blob_len;
-            }
+                // Commit `act_cached_len` only after `finish_single_column_job` verifies clean URAM load.
+                Some(blob_len)
+            } else {
+                None
+            };
 
             self.write_cfg_shadowed(reg::W_BASE, w_base_u32);
             self.write_cfg_shadowed(reg::W_LEN, w_len_u32);
@@ -841,6 +885,7 @@ mod linux_impl {
                 n_rows,
                 expected_beats,
                 act_loaded: need_load,
+                pending_act_len,
             })
         }
 
@@ -869,6 +914,25 @@ mod linux_impl {
                     actual: inflight.seq,
                 });
             }
+            let expected_rows_u32 =
+                u32::try_from(inflight.n_rows).map_err(|_| XdmaError::ResultExceedsSlot {
+                    rows: inflight.n_rows,
+                    max_bytes: DDR4_RES_SLOT_BYTES,
+                })?;
+            let nbytes = inflight
+                .n_rows
+                .checked_mul(4)
+                .and_then(|b| b.checked_next_multiple_of(FPGA_AXI_BEAT_BYTES))
+                .ok_or(XdmaError::ResultExceedsSlot {
+                    rows: inflight.n_rows,
+                    max_bytes: DDR4_RES_SLOT_BYTES,
+                })?;
+            if nbytes > self.res_bounce.len() {
+                return Err(XdmaError::ResultExceedsSlot {
+                    rows: inflight.n_rows,
+                    max_bytes: self.res_bounce.len(),
+                });
+            }
 
             let start = Instant::now();
             let mut polls = 0u64;
@@ -879,6 +943,8 @@ mod linux_impl {
                     break st;
                 }
                 if start.elapsed() > self.timeout {
+                    self.act_cached_len = 0;
+                    self.shadow_valid = false;
                     return Err(XdmaError::JobTimeout {
                         seq: inflight.seq,
                         status: st,
@@ -895,21 +961,26 @@ mod linux_impl {
             self.seq = self.seq.wrapping_add(1);
 
             if error_bits != 0
-                || rows_written != inflight.n_rows as u32
+                || rows_written != expected_rows_u32
                 || beats_written != inflight.expected_beats
             {
+                self.act_cached_len = 0;
+                self.shadow_valid = false;
                 return Err(XdmaError::EngineFault {
                     seq: inflight.seq,
                     status,
                     error_bits,
                     rows_written,
-                    expected_rows: inflight.n_rows as u32,
+                    expected_rows: expected_rows_u32,
                     beats_written,
                     expected_beats: inflight.expected_beats,
                 });
             }
 
-            let nbytes = (inflight.n_rows * 4).next_multiple_of(FPGA_AXI_BEAT_BYTES);
+            if let Some(blob_len) = inflight.pending_act_len {
+                self.act_cached_len = blob_len;
+            }
+
             read_ddr4_fd(
                 self.c2h_fd,
                 DDR4_RES_SLOT,
@@ -1008,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn aligned_buffer_is_4kib_aligned_and_zeroed() -> Result<(), XdmaError> {
+    fn aligned_buffer_is_4kib_aligned_zeroed_and_rejects_overflow() -> Result<(), XdmaError> {
         let buf = AlignedBuffer::new_zeroed(100)?;
         assert_eq!(buf.len(), 4096);
         assert_eq!((buf.as_slice().as_ptr() as usize) % 4096, 0);
@@ -1017,6 +1088,11 @@ mod tests {
         let big = AlignedBuffer::new_zeroed(FPGA_ACT_BLOB_MAX_BYTES)?;
         assert_eq!(big.len(), 36_864);
         assert_eq!((big.as_slice().as_ptr() as usize) % 4096, 0);
+
+        assert!(matches!(
+            AlignedBuffer::new_zeroed(usize::MAX),
+            Err(XdmaError::AllocationFailed { .. })
+        ));
         Ok(())
     }
 

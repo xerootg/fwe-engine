@@ -250,13 +250,20 @@ impl Ddr4WeightAllocator {
         }
     }
 
-    /// Reserves `byte_len` bytes aligned to `FPGA_DDR4_ALIGNMENT`, returning the base DDR4 offset.
-    pub fn allocate(&mut self, byte_len: u64) -> Option<u64> {
-        let aligned_start = self.cursor.next_multiple_of(FPGA_DDR4_ALIGNMENT);
+    /// Computes the next 4 KiB-aligned allocation `(start, end)` without advancing the cursor.
+    #[must_use]
+    pub fn peek_allocate(&self, byte_len: u64) -> Option<(u64, u64)> {
+        let aligned_start = self.cursor.checked_next_multiple_of(FPGA_DDR4_ALIGNMENT)?;
         let end = aligned_start.checked_add(byte_len)?;
         if end > self.capacity_bytes {
             return None;
         }
+        Some((aligned_start, end))
+    }
+
+    /// Reserves `byte_len` bytes aligned to `FPGA_DDR4_ALIGNMENT`, returning the base DDR4 offset.
+    pub fn allocate(&mut self, byte_len: u64) -> Option<u64> {
+        let (aligned_start, end) = self.peek_allocate(byte_len)?;
         self.cursor = end;
         Some(aligned_start)
     }
@@ -272,14 +279,14 @@ impl Ddr4WeightAllocator {
     }
 }
 
-/// Pending token for an in-flight FPGA row-slice job.
-#[derive(Debug, Clone, Copy)]
+/// Move-only pending token for an in-flight FPGA row-slice job.
+#[derive(Debug)]
 pub struct FpgaPending {
     output_len: usize,
     mode: PendingMode,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum PendingMode {
     Simulated,
     Hardware {
@@ -332,13 +339,16 @@ impl FpgaBackend {
     }
 
     /// Opens a live Linux XDMA FPGA board (e.g. `dev_prefix = "/dev/xdma0"`).
+    ///
+    /// Caps the DDR4 weight allocator to the `FWE1` weight window (`DDR4_WEIGHT_REGION_END`)
+    /// so weight uploads can never overlap the fixed activation or result slots.
     pub fn open_xdma(
         dev_prefix: &str,
         profile: FpgaBoardProfile,
         max_rows: usize,
     ) -> Result<Self, FpgaError> {
         let device = XdmaDevice::open(dev_prefix)?;
-        let cap = profile.weight_region_bytes();
+        let cap = profile.weight_region_bytes().min(DDR4_WEIGHT_REGION_END);
         Ok(Self {
             profile,
             allocator: Ddr4WeightAllocator::new(cap),
@@ -463,16 +473,23 @@ impl FpgaBackend {
                     .ok_or(XdmaError::AllocationFailed { bytes: byte_len })?;
                 repack_iq4_xs_burst_4row(weight_blocks, nb, n_rows, staging.as_mut_slice())?;
 
-                let ddr_base =
+                let (ddr_base, _) = self.allocator.peek_allocate(byte_len_u64).ok_or(
+                    FpgaError::Ddr4OutOfMemory {
+                        requested_bytes: byte_len_u64,
+                        remaining_bytes: self.allocator.remaining_bytes(),
+                    },
+                )?;
+                device.write_ddr4(ddr_base, &staging.as_slice()[..byte_len])?;
+                let committed_base =
                     self.allocator
                         .allocate(byte_len_u64)
                         .ok_or(FpgaError::Ddr4OutOfMemory {
                             requested_bytes: byte_len_u64,
                             remaining_bytes: self.allocator.remaining_bytes(),
                         })?;
-                device.write_ddr4(ddr_base, &staging.as_slice()[..byte_len])?;
+                debug_assert_eq!(committed_base, ddr_base);
                 Ok(UploadedWeightSlice {
-                    ddr_base,
+                    ddr_base: committed_base,
                     byte_len: byte_len_u64,
                     rows: n_rows,
                     super_blocks_per_row: nb,
@@ -678,6 +695,12 @@ impl RowSliceBackend for FpgaBackend {
 
         match pending.mode {
             PendingMode::Simulated => {
+                if pending.output_len > self.scratch.len() {
+                    return Err(BackendError::OutputSliceLengthMismatch {
+                        expected: self.scratch.len(),
+                        actual: pending.output_len,
+                    });
+                }
                 output.copy_from_slice(&self.scratch[..pending.output_len]);
                 Ok(())
             }
@@ -692,9 +715,17 @@ impl RowSliceBackend for FpgaBackend {
                         "pending hardware token given to simulated FPGA backend",
                     ));
                 };
-                let prefix_len = completed_cols * rows;
-                if prefix_len > 0 {
-                    output[..prefix_len].copy_from_slice(&self.scratch[..prefix_len]);
+                let prefix_len = completed_cols.checked_mul(rows).ok_or(
+                    BackendError::OutputSliceLengthMismatch {
+                        expected: self.scratch.len(),
+                        actual: pending.output_len,
+                    },
+                )?;
+                if prefix_len > self.scratch.len() || prefix_len > output.len() {
+                    return Err(BackendError::OutputSliceLengthMismatch {
+                        expected: self.scratch.len(),
+                        actual: prefix_len,
+                    });
                 }
                 let st = device
                     .finish_single_column_job(last_inflight, &mut output[prefix_len..])
@@ -703,6 +734,9 @@ impl RowSliceBackend for FpgaBackend {
                             "FPGA XDMA finish_single_column_job failed",
                         )
                     })?;
+                if prefix_len > 0 {
+                    output[..prefix_len].copy_from_slice(&self.scratch[..prefix_len]);
+                }
                 prior_stats.cycles += st.cycles;
                 prior_stats.beats_written += st.beats_written;
                 prior_stats.rows_written += st.rows_written;
@@ -721,12 +755,17 @@ mod tests {
     use fwe_core::quant::{QK_K, vec_dot_iq4_xs_q8_k};
 
     #[test]
-    fn ddr4_allocator_aligns_to_4kib_and_enforces_capacity() {
+    fn ddr4_allocator_aligns_to_4kib_and_enforces_capacity_and_overflow() {
         let mut alloc = Ddr4WeightAllocator::new(16 * 1024);
         assert_eq!(alloc.allocate(100), Some(0));
         assert_eq!(alloc.allocate(5000), Some(4096));
         assert_eq!(alloc.allocate(100), Some(12_288));
         assert_eq!(alloc.allocate(4096), None);
+
+        // Near u64::MAX must return None rather than wrapping aligned_start to 0.
+        let mut huge = Ddr4WeightAllocator::new(u64::MAX);
+        assert_eq!(huge.allocate(u64::MAX - 100), Some(0));
+        assert_eq!(huge.allocate(1), None);
     }
 
     #[test]
