@@ -589,7 +589,8 @@ mod tests {
     fn rejects_mrope_section_overflow() {
         let err = RopeSpec::new(10_000.0, 64, 256, true, [usize::MAX, 1, 0]);
         assert!(matches!(err, Err(ConfigError::InvalidMropeSection { .. })));
-        let err2 = RopeSpec::new(10_000.0, 64, 256, true, [1 << 63, 32, 0]);
+        let half_plus_one = (usize::MAX / 2) + 1;
+        let err2 = RopeSpec::new(10_000.0, 64, 256, true, [half_plus_one, 32, 0]);
         assert!(matches!(err2, Err(ConfigError::InvalidMropeSection { .. })));
     }
 }

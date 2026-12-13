@@ -45,6 +45,25 @@ struct StagedBlobWriter {
     cursor: u64,
 }
 
+struct SyncedBlob {
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+}
+
+impl SyncedBlob {
+    fn rename(self) -> Result<(), PackError> {
+        if let Err(err) = fs::rename(&self.tmp_path, &self.final_path) {
+            let _ = fs::remove_file(&self.tmp_path);
+            return Err(PackError::Io(err));
+        }
+        Ok(())
+    }
+
+    fn cleanup(self) {
+        let _ = fs::remove_file(&self.tmp_path);
+    }
+}
+
 impl StagedBlobWriter {
     fn create(output_dir: &Path, blob_name: &str) -> Result<Self, PackError> {
         let final_path = output_dir.join(blob_name);
@@ -86,14 +105,23 @@ impl StagedBlobWriter {
         Ok(())
     }
 
-    fn commit(mut self) -> Result<(), PackError> {
-        self.writer.flush().map_err(PackError::Io)?;
-        self.writer
-            .into_inner()
-            .map_err(|e| PackError::Io(e.into_error()))?
-            .sync_all()
-            .map_err(PackError::Io)?;
-        fs::rename(&self.tmp_path, &self.final_path).map_err(PackError::Io)
+    fn finish_sync(mut self) -> Result<SyncedBlob, PackError> {
+        let tmp_path = self.tmp_path;
+        let final_path = self.final_path;
+        let sync_res = (|| -> Result<(), std::io::Error> {
+            self.writer.flush()?;
+            let file = self.writer.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = sync_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PackError::Io(err));
+        }
+        Ok(SyncedBlob {
+            tmp_path,
+            final_path,
+        })
     }
 
     fn abort(self) {
@@ -266,11 +294,29 @@ pub fn pack_iq4_xs_bundle(
         }
     };
 
+    // Phase 1: flush and sync all staged blobs before renaming any final file.
+    let mut synced = Vec::with_capacity(writers.len());
     let mut remaining_writers: Vec<StagedBlobWriter> = writers.into_values().collect();
     while let Some(writer) = remaining_writers.pop() {
-        if let Err(err) = writer.commit() {
-            for w in remaining_writers {
-                w.abort();
+        match writer.finish_sync() {
+            Ok(blob) => synced.push(blob),
+            Err(err) => {
+                for w in remaining_writers {
+                    w.abort();
+                }
+                for b in synced {
+                    b.cleanup();
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    // Phase 2: atomically rename all synced blobs into place.
+    while let Some(blob) = synced.pop() {
+        if let Err(err) = blob.rename() {
+            for b in synced {
+                b.cleanup();
             }
             return Err(err);
         }
