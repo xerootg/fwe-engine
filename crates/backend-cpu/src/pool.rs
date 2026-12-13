@@ -67,6 +67,7 @@ struct PoolShared {
     done_count: AtomicUsize,
     shutdown: AtomicBool,
     worker_panicked: AtomicBool,
+    worker_failed: AtomicBool,
     task_ptr: AtomicPtr<DispatchTask>,
     sleeping: Vec<AtomicBool>,
 }
@@ -106,6 +107,7 @@ impl RowWorkerPool {
             done_count: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             worker_panicked: AtomicBool::new(false),
+            worker_failed: AtomicBool::new(false),
             task_ptr: AtomicPtr::new(core::ptr::null_mut()),
             sleeping,
         });
@@ -363,6 +365,7 @@ impl RowWorkerPool {
             .store(core::ptr::from_ref(task_ref).cast_mut(), Ordering::Release);
         self.shared.done_count.store(0, Ordering::Release);
         self.shared.worker_panicked.store(false, Ordering::Release);
+        self.shared.worker_failed.store(false, Ordering::Release);
 
         {
             let _guard = JoinGuard {
@@ -382,8 +385,9 @@ impl RowWorkerPool {
             let (start, end) = row_partition(0, active_threads, total_rows);
             if start < end {
                 // SAFETY: caller owns slice 0 (`[start..end)`), disjoint from workers `1..active_threads`.
-                unsafe {
-                    run_worker_slice(task_ref, start, end);
+                let ok = unsafe { run_worker_slice(task_ref, start, end) };
+                if !ok {
+                    self.shared.worker_failed.store(true, Ordering::Release);
                 }
             }
             // `_guard` drops here, joining all `bg_total` workers and clearing `task_ptr`.
@@ -392,6 +396,11 @@ impl RowWorkerPool {
         if self.shared.worker_panicked.load(Ordering::Acquire) {
             return Err(BackendError::HardwareUnavailable(
                 "CPU worker thread panicked during execution",
+            ));
+        }
+        if self.shared.worker_failed.load(Ordering::Acquire) {
+            return Err(BackendError::InvalidCapability(
+                "mixed-quant row dequantization or finiteness check failed",
             ));
         }
         Ok(())
@@ -468,7 +477,10 @@ fn worker_loop(worker_idx: usize, worker_slot: usize, shared: Arc<PoolShared>) {
                     let (start, end) =
                         row_partition(worker_slot, task.active_threads, task.total_rows);
                     if start < end {
-                        run_worker_slice(task, start, end);
+                        let ok = run_worker_slice(task, start, end);
+                        if !ok {
+                            shared.worker_failed.store(true, Ordering::Release);
+                        }
                     }
                 }
             }));
@@ -483,11 +495,13 @@ fn worker_loop(worker_idx: usize, worker_slot: usize, shared: Arc<PoolShared>) {
 
 /// Executes `[row_start..row_end)` directly into the disjoint rows of `task.output_ptr`.
 ///
+/// Returns `false` if any row fails dequantization or produces a non-finite accumulator.
+///
 /// # Safety
 /// - Input pointers inside `task.payload` must remain valid for their validated lengths.
 /// - No other thread may read or write `output_ptr[col * total_rows + r]` for `r in row_start..row_end`
 ///   and `col in 0..task.k` concurrently.
-unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize) {
+unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize) -> bool {
     let k = task.k;
     // Small stack tile avoids overlapping `&mut [f32]` aliasing across column-major strides.
     const STACK_TILE_ROWS: usize = 64;
@@ -539,6 +553,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                 }
                 r += tile_rows;
             }
+            true
         }
         TaskPayload::MixedQuant {
             qtype,
@@ -554,6 +569,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
             let activations =
                 unsafe { core::slice::from_raw_parts(activations_ptr, activations_len) };
             let mut row_cols = [0.0_f32; MAX_DECODE_COLUMNS];
+            let mut all_ok = true;
 
             let mut r = row_start;
             while r < row_end {
@@ -564,7 +580,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                     if dot_row_k_columns(qtype, row_slice, in_dim, k, activations, &mut row_cols)
                         .is_err()
                     {
-                        // Pre-validated geometry makes this unreachable; mark NaN to avoid silent zeros.
+                        all_ok = false;
                         row_cols[..k].fill(f32::NAN);
                     }
                     for col in 0..k {
@@ -585,6 +601,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                 }
                 r += tile_rows;
             }
+            all_ok
         }
     }
 }
@@ -656,6 +673,53 @@ mod tests {
                 assert_eq!(a.to_bits(), b.to_bits(), "mismatch at idx {i}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_quant_pool_matches_single_thread_and_propagates_non_finite()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rows = 300usize;
+        let in_dim = 256usize;
+        let k = 3usize;
+        let row_bytes = QuantType::Q4K.row_bytes(in_dim)?;
+        let mut raw = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            let blk = &mut raw[r * row_bytes..(r + 1) * row_bytes];
+            blk[0..2].copy_from_slice(&0x3400u16.to_le_bytes());
+            blk[2..4].copy_from_slice(&0x3000u16.to_le_bytes());
+            for (i, b) in blk[4..].iter_mut().enumerate() {
+                *b = ((r * 7 + i * 13) & 0xff) as u8;
+            }
+        }
+        let mut acts = vec![0.0_f32; k * in_dim];
+        for (i, v) in acts.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.03).sin();
+        }
+
+        let mut pool1 = RowWorkerPool::new(1)?;
+        let mut pool4 = RowWorkerPool::new(4)?;
+        let mut out1 = vec![0.0_f32; k * rows];
+        let mut out4 = vec![0.0_f32; k * rows];
+
+        pool1.execute_mixed_rows(QuantType::Q4K, &raw, in_dim, rows, k, &acts, &mut out1)?;
+        pool4.execute_mixed_rows(QuantType::Q4K, &raw, in_dim, rows, k, &acts, &mut out4)?;
+        for (i, (&a, &b)) in out1.iter().zip(out4.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "mixed mismatch at {i}");
+        }
+
+        // Inject NaN activation: both single-thread and multi-thread must reject symmetrically.
+        acts[17] = f32::NAN;
+        assert!(
+            pool1
+                .execute_mixed_rows(QuantType::Q4K, &raw, in_dim, rows, k, &acts, &mut out1)
+                .is_err()
+        );
+        assert!(
+            pool4
+                .execute_mixed_rows(QuantType::Q4K, &raw, in_dim, rows, k, &acts, &mut out4)
+                .is_err()
+        );
         Ok(())
     }
 }

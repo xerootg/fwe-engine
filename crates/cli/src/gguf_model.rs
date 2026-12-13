@@ -128,15 +128,11 @@ impl LoadedMatrix {
                 blocks, sb_per_row, ..
             } => {
                 for b in 0..*sb_per_row {
-                    let blk = blocks[row * *sb_per_row + b];
-                    let d = blk.d();
-                    for ib in 0..8 {
-                        let dl = d * (blk.sub_block_scale(ib) as f32);
-                        let base = b * QK_K + ib * 32;
-                        for pos in 0..32 {
-                            dst[base + pos] = dl * f32::from(blk.weight_q4(ib, pos));
-                        }
-                    }
+                    blocks[row * *sb_per_row + b]
+                        .dequantize_into(&mut dst[b * QK_K..(b + 1) * QK_K])
+                        .map_err(|_| {
+                            ModelError::WeightProvider("IQ4_XS embedding row dequantization failed")
+                        })?;
                 }
                 Ok(())
             }
@@ -283,24 +279,51 @@ impl GgufCpuModel {
     /// with `num_threads` persistent workers.
     pub fn from_gguf(gguf: &mut GgufFile, num_threads: usize) -> Result<Self, GgufModelError> {
         let config = gguf.extract_qwen35_config().map_err(GgufModelError::Gguf)?;
+        let mtp_layers = config.mtp().num_hidden_layers();
+        if mtp_layers > 1 {
+            return Err(GgufModelError::UnsupportedMtpDepth(mtp_layers));
+        }
+
         let h = config.hidden_size();
         let inter = config.intermediate_size();
         let vocab = config.vocab_size();
         let attn = config.attention();
         let head_dim = attn.head_dim();
-        let q_dim = attn.num_attention_heads() * head_dim;
-        let q_proj_out = if attn.output_gate() { q_dim * 2 } else { q_dim };
-        let kv_dim = attn.num_key_value_heads() * head_dim;
+        let q_dim = attn
+            .num_attention_heads()
+            .checked_mul(head_dim)
+            .ok_or(GgufModelError::DimensionOverflow)?;
+        let q_proj_out = if attn.output_gate() {
+            q_dim
+                .checked_mul(2)
+                .ok_or(GgufModelError::DimensionOverflow)?
+        } else {
+            q_dim
+        };
+        let kv_dim = attn
+            .num_key_value_heads()
+            .checked_mul(head_dim)
+            .ok_or(GgufModelError::DimensionOverflow)?;
         let gdn = config.linear_attention();
         let nv = gdn.num_value_heads();
         let dv = gdn.value_head_dim();
-        let val_dim = nv * dv;
-        let conv_dim = gdn.num_key_heads() * gdn.key_head_dim() * 2 + val_dim;
+        let val_dim = nv
+            .checked_mul(dv)
+            .ok_or(GgufModelError::DimensionOverflow)?;
+        let key_dim = gdn
+            .num_key_heads()
+            .checked_mul(gdn.key_head_dim())
+            .ok_or(GgufModelError::DimensionOverflow)?;
+        let conv_dim = key_dim
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(val_dim))
+            .ok_or(GgufModelError::DimensionOverflow)?;
         let conv_k = gdn.conv_kernel_dim();
+        let h_twice = h.checked_mul(2).ok_or(GgufModelError::DimensionOverflow)?;
 
         let token_embd = LoadedMatrix::load(gguf, "token_embd.weight", h, vocab)?;
         let output_norm = gguf
-            .read_tensor_f32("output_norm.weight", h)
+            .read_tensor_f32("output_norm.weight", &[h as u64])
             .map_err(GgufModelError::Gguf)?;
         let output_head = if config.tie_word_embeddings() {
             None
@@ -311,10 +334,10 @@ impl GgufCpuModel {
         let mut layers = Vec::with_capacity(config.num_layers());
         for (il, &kind) in config.layer_kinds().iter().enumerate() {
             let attn_norm = gguf
-                .read_tensor_f32(&format!("blk.{il}.attn_norm.weight"), h)
+                .read_tensor_f32(&format!("blk.{il}.attn_norm.weight"), &[h as u64])
                 .map_err(GgufModelError::Gguf)?;
             let post_attn_norm = gguf
-                .read_tensor_f32(&format!("blk.{il}.post_attention_norm.weight"), h)
+                .read_tensor_f32(&format!("blk.{il}.post_attention_norm.weight"), &[h as u64])
                 .map_err(GgufModelError::Gguf)?;
 
             let mixer = match kind {
@@ -330,16 +353,19 @@ impl GgufCpuModel {
                     beta: LoadedMatrix::load(gguf, &format!("blk.{il}.ssm_beta.weight"), h, nv)?,
                     out: LoadedMatrix::load(gguf, &format!("blk.{il}.ssm_out.weight"), val_dim, h)?,
                     conv1d: gguf
-                        .read_tensor_f32(&format!("blk.{il}.ssm_conv1d.weight"), conv_k * conv_dim)
+                        .read_tensor_f32(
+                            &format!("blk.{il}.ssm_conv1d.weight"),
+                            &[conv_k as u64, conv_dim as u64],
+                        )
                         .map_err(GgufModelError::Gguf)?,
                     ssm_a: gguf
-                        .read_tensor_f32(&format!("blk.{il}.ssm_a"), nv)
+                        .read_tensor_f32(&format!("blk.{il}.ssm_a"), &[nv as u64])
                         .map_err(GgufModelError::Gguf)?,
                     dt_bias: gguf
-                        .read_tensor_f32(&format!("blk.{il}.ssm_dt.bias"), nv)
+                        .read_tensor_f32(&format!("blk.{il}.ssm_dt.bias"), &[nv as u64])
                         .map_err(GgufModelError::Gguf)?,
                     ssm_norm: gguf
-                        .read_tensor_f32(&format!("blk.{il}.ssm_norm.weight"), dv)
+                        .read_tensor_f32(&format!("blk.{il}.ssm_norm.weight"), &[dv as u64])
                         .map_err(GgufModelError::Gguf)?,
                 },
                 LayerKind::FullAttention => LayerMixerWeights::Full {
@@ -353,10 +379,16 @@ impl GgufCpuModel {
                         h,
                     )?,
                     q_norm: gguf
-                        .read_tensor_f32(&format!("blk.{il}.attn_q_norm.weight"), head_dim)
+                        .read_tensor_f32(
+                            &format!("blk.{il}.attn_q_norm.weight"),
+                            &[head_dim as u64],
+                        )
                         .map_err(GgufModelError::Gguf)?,
                     k_norm: gguf
-                        .read_tensor_f32(&format!("blk.{il}.attn_k_norm.weight"), head_dim)
+                        .read_tensor_f32(
+                            &format!("blk.{il}.attn_k_norm.weight"),
+                            &[head_dim as u64],
+                        )
                         .map_err(GgufModelError::Gguf)?,
                 },
             };
@@ -377,12 +409,12 @@ impl GgufCpuModel {
             });
         }
 
-        let mtp = if config.mtp().num_hidden_layers() == 1 {
+        let mtp = if mtp_layers == 1 {
             let il = config.num_layers();
             let shared_head_norm_name = format!("blk.{il}.nextn.shared_head_norm.weight");
             let shared_head_norm = if gguf.tensor(&shared_head_norm_name).is_some() {
                 Some(
-                    gguf.read_tensor_f32(&shared_head_norm_name, h)
+                    gguf.read_tensor_f32(&shared_head_norm_name, &[h as u64])
                         .map_err(GgufModelError::Gguf)?,
                 )
             } else {
@@ -396,32 +428,32 @@ impl GgufCpuModel {
             };
             Some(MtpWeights {
                 enorm: gguf
-                    .read_tensor_f32(&format!("blk.{il}.nextn.enorm.weight"), h)
+                    .read_tensor_f32(&format!("blk.{il}.nextn.enorm.weight"), &[h as u64])
                     .map_err(GgufModelError::Gguf)?,
                 hnorm: gguf
-                    .read_tensor_f32(&format!("blk.{il}.nextn.hnorm.weight"), h)
+                    .read_tensor_f32(&format!("blk.{il}.nextn.hnorm.weight"), &[h as u64])
                     .map_err(GgufModelError::Gguf)?,
                 eh_proj: LoadedMatrix::load(
                     gguf,
                     &format!("blk.{il}.nextn.eh_proj.weight"),
-                    h * 2,
+                    h_twice,
                     h,
                 )?,
                 attn_norm: gguf
-                    .read_tensor_f32(&format!("blk.{il}.attn_norm.weight"), h)
+                    .read_tensor_f32(&format!("blk.{il}.attn_norm.weight"), &[h as u64])
                     .map_err(GgufModelError::Gguf)?,
                 post_attn_norm: gguf
-                    .read_tensor_f32(&format!("blk.{il}.post_attention_norm.weight"), h)
+                    .read_tensor_f32(&format!("blk.{il}.post_attention_norm.weight"), &[h as u64])
                     .map_err(GgufModelError::Gguf)?,
                 q: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_q.weight"), h, q_proj_out)?,
                 k: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_k.weight"), h, kv_dim)?,
                 v: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_v.weight"), h, kv_dim)?,
                 out: LoadedMatrix::load(gguf, &format!("blk.{il}.attn_output.weight"), q_dim, h)?,
                 q_norm: gguf
-                    .read_tensor_f32(&format!("blk.{il}.attn_q_norm.weight"), head_dim)
+                    .read_tensor_f32(&format!("blk.{il}.attn_q_norm.weight"), &[head_dim as u64])
                     .map_err(GgufModelError::Gguf)?,
                 k_norm: gguf
-                    .read_tensor_f32(&format!("blk.{il}.attn_k_norm.weight"), head_dim)
+                    .read_tensor_f32(&format!("blk.{il}.attn_k_norm.weight"), &[head_dim as u64])
                     .map_err(GgufModelError::Gguf)?,
                 ffn_gate: LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_gate.weight"), h, inter)?,
                 ffn_up: LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_up.weight"), h, inter)?,
@@ -433,9 +465,12 @@ impl GgufCpuModel {
             None
         };
 
-        let max_in_dim = h.max(inter).max(q_dim).max(val_dim).max(h * 2);
+        let max_in_dim = h.max(inter).max(q_dim).max(val_dim).max(h_twice);
         let max_sb = max_in_dim.div_ceil(QK_K);
-        let q8k_scratch = vec![Q8KBlock::zero(); MAX_DECODE_COLUMNS * max_sb];
+        let q8k_len = MAX_DECODE_COLUMNS
+            .checked_mul(max_sb)
+            .ok_or(GgufModelError::DimensionOverflow)?;
+        let q8k_scratch = vec![Q8KBlock::zero(); q8k_len];
         // Direct execution writes straight into caller-owned runner scratch; keep backend scratch small.
         let backend = CpuBackend::host_ddr5_profile_with_threads(1, num_threads)
             .map_err(GgufModelError::Backend)?;
@@ -780,6 +815,8 @@ impl Qwen35Weights for GgufCpuModel {
 pub enum GgufModelError {
     Gguf(GgufError),
     Backend(BackendError),
+    DimensionOverflow,
+    UnsupportedMtpDepth(usize),
     MissingTensor(String),
     ShapeMismatch {
         tensor: String,
@@ -794,6 +831,10 @@ impl fmt::Display for GgufModelError {
         match self {
             Self::Gguf(err) => write!(f, "{err}"),
             Self::Backend(err) => write!(f, "CPU backend init error: {err}"),
+            Self::DimensionOverflow => write!(f, "model dimension arithmetic overflow"),
+            Self::UnsupportedMtpDepth(count) => {
+                write!(f, "unsupported MTP layer count {count} (supported: 0 or 1)")
+            }
             Self::MissingTensor(name) => write!(f, "missing required Qwen3.8 tensor `{name}`"),
             Self::ShapeMismatch {
                 tensor,

@@ -13,6 +13,8 @@ use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0, f32_to_f16, quantize_q8_0_block};
 
 /// Maximum finite magnitude representable in IEEE-754 binary16.
 const F16_MAX_FINITE: f32 = 65_504.0;
+/// Maximum finite magnitude representable in a `Q8_0` block without f16 scale overflow.
+const Q8_0_MAX_FINITE: f32 = F16_MAX_FINITE * 127.0;
 
 #[derive(Debug, Clone)]
 enum KvBacking {
@@ -178,12 +180,20 @@ impl LayerKvBuffer {
                 let blocks_per_token = token_stride / QK8_0;
                 let token_bytes = blocks_per_token * Q8_0_BLOCK_BYTES;
                 let base = self.seq_len * token_bytes;
+                let mut clamped_k = [0.0_f32; QK8_0];
+                let mut clamped_v = [0.0_f32; QK8_0];
                 for b in 0..blocks_per_token {
                     let src_range = b * QK8_0..(b + 1) * QK8_0;
                     let dst_range = base + b * Q8_0_BLOCK_BYTES..base + (b + 1) * Q8_0_BLOCK_BYTES;
-                    quantize_q8_0_block(&key[src_range.clone()], &mut keys[dst_range.clone()])
+                    for (dst, &v) in clamped_k.iter_mut().zip(&key[src_range.clone()]) {
+                        *dst = v.clamp(-Q8_0_MAX_FINITE, Q8_0_MAX_FINITE);
+                    }
+                    for (dst, &v) in clamped_v.iter_mut().zip(&value[src_range]) {
+                        *dst = v.clamp(-Q8_0_MAX_FINITE, Q8_0_MAX_FINITE);
+                    }
+                    quantize_q8_0_block(&clamped_k, &mut keys[dst_range.clone()])
                         .map_err(|_| CacheError::NonFiniteValue)?;
-                    quantize_q8_0_block(&value[src_range], &mut values[dst_range])
+                    quantize_q8_0_block(&clamped_v, &mut values[dst_range])
                         .map_err(|_| CacheError::NonFiniteValue)?;
                 }
             }
@@ -494,6 +504,24 @@ mod tests {
         let b_q8 = LayerKvBuffer::new(spec, 64, KvPrecision::Q8_0)?.allocated_bytes();
         assert_eq!(b_f16 * 2, b_f32);
         assert!(b_q8 < b_f16);
+
+        // Large finite values exceeding Q8_0 f16 scale range clamp cleanly instead of poisoning with Inf/NaN.
+        let mut kv_huge = LayerKvBuffer::new(spec, 2, KvPrecision::Q8_0)?;
+        let huge = [1.0e8_f32; 32];
+        kv_huge.append_token(&huge, &huge)?;
+        let mut scores = [0.0_f32; 1];
+        let mut out = [0.0_f32; 64];
+        let q = [1.0e-6_f32; 64];
+        let gate = [0.0_f32; 64];
+        fwe_core::attention::gqa_decode_step(
+            spec,
+            &q,
+            Some(&gate),
+            kv_huge.as_view()?,
+            &mut scores,
+            &mut out,
+        )?;
+        assert!(out.iter().all(|v| v.is_finite()));
         Ok(())
     }
 }

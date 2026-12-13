@@ -204,6 +204,11 @@ pub fn dot_row_k_columns(
         }
     }
 
+    for &v in &acc[..k] {
+        if !v.is_finite() {
+            return Err(QuantError::NonFiniteInput);
+        }
+    }
     out_cols[..k].copy_from_slice(&acc[..k]);
     Ok(())
 }
@@ -574,16 +579,7 @@ fn dequantize_iq3_s_block(src: &[u8], dst: &mut [f32]) {
 }
 
 fn dequantize_iq4_xs_block(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
-    let blk = Iq4XsBlock::from_le_bytes(src)?;
-    let d = blk.d();
-    for ib in 0..8 {
-        let dl = d * (blk.sub_block_scale(ib) as f32);
-        let base = ib * 32;
-        for pos in 0..32 {
-            dst[base + pos] = dl * f32::from(blk.weight_q4(ib, pos));
-        }
-    }
-    Ok(())
+    Iq4XsBlock::from_le_bytes(src)?.dequantize_into(dst)
 }
 
 /// Authoritative 256-entry GGML `IQ3_XXS` magnitude codebook (4 packed u8 magnitudes per u32).

@@ -576,11 +576,11 @@ impl GgufFile {
         Ok(buf)
     }
 
-    /// Reads and dequantizes a 1D or small dense tensor into `Vec<f32>` verifying exact element count.
+    /// Reads and dequantizes a dense tensor into `Vec<f32>`, verifying exact rank and dimensions.
     pub fn read_tensor_f32(
         &mut self,
         tensor_name: &str,
-        expected_elems: usize,
+        expected_dims: &[u64],
     ) -> Result<Vec<f32>, GgufError> {
         let (qtype, dims, byte_len) = {
             let info = self
@@ -592,6 +592,13 @@ impl GgufFile {
                 info.byte_len,
             )
         };
+        if dims.as_slice() != expected_dims || dims.is_empty() {
+            return Err(GgufError::TensorShapeMismatch {
+                tensor: tensor_name.to_owned(),
+                expected: expected_dims.to_vec(),
+                actual: dims,
+            });
+        }
         let mut total_elems: usize = 1;
         for &d in &dims {
             let d_usize = usize::try_from(d).map_err(|_| GgufError::SizeOverflow)?;
@@ -599,14 +606,7 @@ impl GgufFile {
                 .checked_mul(d_usize)
                 .ok_or(GgufError::SizeOverflow)?;
         }
-        if total_elems != expected_elems {
-            return Err(GgufError::TensorElementCountMismatch {
-                tensor: tensor_name.to_owned(),
-                expected: expected_elems,
-                actual: total_elems,
-            });
-        }
-        let max_bytes = (expected_elems as u64)
+        let max_bytes = (total_elems as u64)
             .checked_mul(4)
             .ok_or(GgufError::SizeOverflow)?;
         if byte_len > max_bytes {
@@ -756,7 +756,7 @@ impl GgufFile {
                 Ok(Some(out))
             }
             GgufValue::SkippedArray {
-                elem_type: 5,
+                elem_type: elem_type @ (4 | 5),
                 len,
                 byte_offset,
             } => {
@@ -768,6 +768,7 @@ impl GgufFile {
                         limit: max_entries as u64,
                     });
                 }
+                let et = *elem_type;
                 let offset = *byte_offset;
                 self.file
                     .seek(SeekFrom::Start(offset))
@@ -775,7 +776,13 @@ impl GgufFile {
                 let mut reader = BufReader::new(&self.file);
                 let mut out = Vec::with_capacity(count);
                 for _ in 0..count {
-                    out.push(read_u32(&mut reader)? as i32);
+                    let raw = read_u32(&mut reader)?;
+                    let v = if et == 5 {
+                        raw as i32
+                    } else {
+                        i32::try_from(raw).map_err(|_| GgufError::InvalidMetadataValue(key))?
+                    };
+                    out.push(v);
                 }
                 Ok(Some(out))
             }
@@ -1197,10 +1204,10 @@ pub enum GgufError {
     UnsupportedGgmlType(u32),
     UnsupportedQuantForInference(GgmlType),
     UnsupportedArchitecture(String),
-    TensorElementCountMismatch {
+    TensorShapeMismatch {
         tensor: String,
-        expected: usize,
-        actual: usize,
+        expected: Vec<u64>,
+        actual: Vec<u64>,
     },
     InvalidAlignment(u64),
     InvalidTensorDims,
@@ -1258,13 +1265,13 @@ impl fmt::Display for GgufError {
                 write!(f, "GGML type {t:?} is not yet supported for CPU inference")
             }
             Self::UnsupportedArchitecture(a) => write!(f, "unsupported architecture `{a}`"),
-            Self::TensorElementCountMismatch {
+            Self::TensorShapeMismatch {
                 tensor,
                 expected,
                 actual,
             } => write!(
                 f,
-                "tensor `{tensor}` element count mismatch: expected {expected}, got {actual}"
+                "tensor `{tensor}` shape mismatch: expected {expected:?}, got {actual:?}"
             ),
             Self::InvalidAlignment(a) => write!(f, "invalid GGUF alignment: {a}"),
             Self::InvalidTensorDims => write!(f, "invalid tensor dimensions"),

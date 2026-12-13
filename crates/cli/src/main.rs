@@ -635,6 +635,12 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         i += 1;
     }
 
+    if threads == 0 {
+        return Err("--threads must be >= 1".into());
+    }
+    if max_tokens == 0 {
+        return Err("--max-tokens must be >= 1".into());
+    }
     let prompt_text = prompt.ok_or("missing required `--prompt <text>`")?;
     let t_load = Instant::now();
     let mut gguf = GgufFile::open(gguf_path)?;
@@ -701,33 +707,77 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         let piece = tokenizer.decode_token_bytes(next_token, false)?;
         pending_utf8.extend_from_slice(&piece);
-        if let Ok(valid) = std::str::from_utf8(&pending_utf8) {
-            write!(stdout, "{valid}")?;
-            stdout.flush()?;
-            pending_utf8.clear();
-        }
+        flush_utf8_stream(&mut pending_utf8, &mut stdout, false)?;
         if step + 1 >= max_tokens {
             break;
         }
         let logits = runner.forward_columns(&mut model, &[next_token])?;
         next_token = argmax_token(&logits[..vocab_size])?;
     }
-    if !pending_utf8.is_empty() {
-        write!(stdout, "{}", String::from_utf8_lossy(&pending_utf8))?;
-        stdout.flush()?;
-    }
+    flush_utf8_stream(&mut pending_utf8, &mut stdout, true)?;
     writeln!(stdout)?;
     let decode_secs = t_decode.elapsed().as_secs_f64();
+    let decode_steps = generated.len().saturating_sub(1);
 
     eprintln!(
-        "Prefill: {} tokens in {:.2}s ({:.2} tok/s) | Decode: {} tokens in {:.2}s ({:.2} tok/s)",
+        "Prefill: {} tokens in {:.2}s ({:.2} tok/s) | Decode: {} steps ({} generated) in {:.2}s ({:.2} tok/s)",
         prompt_tokens.len(),
         prefill_secs,
         prompt_tokens.len() as f64 / prefill_secs.max(1e-9),
+        decode_steps,
         generated.len(),
         decode_secs,
-        generated.len() as f64 / decode_secs.max(1e-9),
+        if decode_steps == 0 {
+            0.0
+        } else {
+            decode_steps as f64 / decode_secs.max(1e-9)
+        },
     );
+    Ok(())
+}
+
+/// Flushes complete UTF-8 prefixes and replaces invalid byte sequences with U+FFFD without
+/// stalling on bad bytes, retaining only incomplete trailing multi-byte sequences until `finish`.
+fn flush_utf8_stream<W: Write>(pending: &mut Vec<u8>, out: &mut W, finish: bool) -> io::Result<()> {
+    let mut wrote = false;
+    loop {
+        if pending.is_empty() {
+            break;
+        }
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                out.write_all(valid.as_bytes())?;
+                pending.clear();
+                wrote = true;
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    out.write_all(&pending[..valid_len])?;
+                    wrote = true;
+                }
+                if let Some(bad_len) = err.error_len() {
+                    out.write_all("\u{FFFD}".as_bytes())?;
+                    pending.drain(..valid_len + bad_len);
+                    wrote = true;
+                } else {
+                    if valid_len > 0 {
+                        pending.drain(..valid_len);
+                    }
+                    if finish && !pending.is_empty() {
+                        out.write_all("\u{FFFD}".as_bytes())?;
+                        pending.clear();
+                        wrote = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if wrote {
+        out.flush()?;
+    }
     Ok(())
 }
 
@@ -1024,6 +1074,32 @@ mod tests {
         let tok_cpu = argmax_token(&logits_cpu[2 * 32..3 * 32])?;
         let tok_split = argmax_token(&logits_split[2 * 32..3 * 32])?;
         assert_eq!(tok_cpu, tok_split);
+        Ok(())
+    }
+
+    #[test]
+    fn flush_utf8_stream_recovers_from_invalid_bytes_and_handles_split_multibyte()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut pending = Vec::new();
+        let mut out = Vec::new();
+
+        // Feed an invalid byte followed by valid ASCII and half of a 4-byte emoji (🌍 = F0 9F 8C 8D).
+        pending.extend_from_slice(&[0xff, b'h', b'i', 0xf0, 0x9f]);
+        flush_utf8_stream(&mut pending, &mut out, false)?;
+        assert_eq!(std::str::from_utf8(&out)?, "\u{FFFD}hi");
+        assert_eq!(pending, vec![0xf0, 0x9f]);
+
+        // Feed remaining 2 bytes of the emoji.
+        pending.extend_from_slice(&[0x8c, 0x8d]);
+        flush_utf8_stream(&mut pending, &mut out, false)?;
+        assert_eq!(std::str::from_utf8(&out)?, "\u{FFFD}hi🌍");
+        assert!(pending.is_empty());
+
+        // Trailing incomplete sequence at finish becomes U+FFFD.
+        pending.extend_from_slice(&[0xe2, 0x82]);
+        flush_utf8_stream(&mut pending, &mut out, true)?;
+        assert_eq!(std::str::from_utf8(&out)?, "\u{FFFD}hi🌍\u{FFFD}");
+        assert!(pending.is_empty());
         Ok(())
     }
 }
