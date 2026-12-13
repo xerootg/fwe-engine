@@ -194,8 +194,14 @@ impl RopeSpec {
                 head_dim,
             });
         }
-        let section_sum = mrope_section[0] + mrope_section[1] + mrope_section[2];
-        if section_sum * 2 != rotary_dim.get() {
+        let section_sum = mrope_section[0]
+            .checked_add(mrope_section[1])
+            .and_then(|s| s.checked_add(mrope_section[2]))
+            .ok_or(ConfigError::InvalidMropeSection {
+                section_sum: usize::MAX,
+                expected_pairs: rotary_dim.get() / 2,
+            })?;
+        if section_sum.checked_mul(2) != Some(rotary_dim.get()) {
             return Err(ConfigError::InvalidMropeSection {
                 section_sum,
                 expected_pairs: rotary_dim.get() / 2,
@@ -577,5 +583,14 @@ mod tests {
     fn rejects_invalid_gqa_ratio() {
         let err = AttentionSpec::new(25, 4, 256, true);
         assert!(matches!(err, Err(ConfigError::InvalidGqaRatio { .. })));
+    }
+
+    #[test]
+    fn rejects_mrope_section_overflow() {
+        let err = RopeSpec::new(10_000.0, 64, 256, true, [usize::MAX, 1, 0]);
+        assert!(matches!(err, Err(ConfigError::InvalidMropeSection { .. })));
+        let half_plus_one = (usize::MAX / 2) + 1;
+        let err2 = RopeSpec::new(10_000.0, 64, 256, true, [half_plus_one, 32, 0]);
+        assert!(matches!(err2, Err(ConfigError::InvalidMropeSection { .. })));
     }
 }

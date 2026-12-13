@@ -42,15 +42,25 @@ impl CpuBackend {
         })
     }
 
-    /// Standard workstation host profile (dual-channel DDR5, 8 P-core saturation).
-    pub fn host_ddr5_profile(max_rows: usize) -> Result<Self, BackendError> {
-        Self::new(
+    /// Static capabilities for the standard workstation host profile (no scratch allocation).
+    pub fn host_ddr5_capabilities() -> Result<DeviceCapabilities, BackendError> {
+        DeviceCapabilities::new(
+            DeviceKind::Cpu,
             "Host CPU (AVX2/AVX-VNNI DDR5)",
             32 * 1024 * 1024 * 1024,
             70.0,
             25 * 1024 * 1024,
-            max_rows,
+            vec![WeightFormat::CpuTiledIq4Xs],
         )
+    }
+
+    /// Standard workstation host profile (dual-channel DDR5, 8 P-core saturation).
+    pub fn host_ddr5_profile(max_rows: usize) -> Result<Self, BackendError> {
+        let capabilities = Self::host_ddr5_capabilities()?;
+        Ok(Self {
+            capabilities,
+            scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_DECODE_COLUMNS)],
+        })
     }
 }
 
