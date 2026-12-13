@@ -1,6 +1,7 @@
-//! Host CLI binary for `fwe-engine`: spec inspection, placement planning, and exactness checks.
+//! Host CLI binary for `fwe-engine`: spec inspection, GGUF packing, planning, and exactness checks.
 
 use std::env;
+use std::path::Path;
 use std::process::ExitCode;
 
 use fwe_backend_cpu::CpuBackend;
@@ -9,9 +10,11 @@ use fwe_backend_fpga::{FpgaBackend, FpgaBoardProfile};
 use fwe_core::backend::{RowSliceBackend, RowSliceJob};
 use fwe_core::config::ModelConfig;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock, QK_K};
-use fwe_core::tensor::{ColumnBatch, MatrixShape, RowRange};
+use fwe_core::tensor::{ColumnBatch, MatrixShape, RowRange, TensorRole, WeightFormat};
+use fwe_formats::gguf::{GgmlType, GgufFile};
+use fwe_formats::packer::{PackDirective, pack_iq4_xs_bundle};
 use fwe_runtime::arena::DecodeArena;
-use fwe_runtime::planner::{DeviceInventory, PlacementPlanner, PlacementPolicy};
+use fwe_runtime::planner::{DeviceInventory, FfnSplitPlan, PlacementPlanner, PlacementPolicy};
 use fwe_runtime::scheduler::SplitMatMulScheduler;
 
 fn main() -> ExitCode {
@@ -33,7 +36,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     match cmd {
         "inspect-spec" => cmd_inspect_spec(),
+        "inspect-gguf" => cmd_inspect_gguf(&args[1..]),
         "plan" => cmd_plan(&args[1..]),
+        "pack" => cmd_pack(&args[1..]),
         "verify-split" => cmd_verify_split(),
         "-h" | "--help" | "help" => {
             print_usage();
@@ -47,14 +52,180 @@ fn print_usage() {
     println!("fwe — Rust-first heterogeneous inference engine for Qwen3.8-27B");
     println!();
     println!("Commands:");
-    println!("  inspect-spec                 Print canonical Qwen3.8-27B topology");
-    println!("  plan [--u200] [--cptc]       Compute role-split placement across CPU/GPU/FPGA");
-    println!("  verify-split                 Verify bit-exact K=3 CPU+FPGA split against CPU-only");
+    println!("  inspect-spec                       Print canonical Qwen3.8-27B topology");
+    println!("  inspect-gguf <path.gguf>           Parse GGUF v3 metadata and tensor breakdown");
+    println!(
+        "  plan [--u200] [--cptc]             Compute role-split placement across CPU/GPU/FPGA"
+    );
+    println!(
+        "  pack <in.gguf> <out-dir> [--u200]  Pack IQ4_XS FFN slices into hardware-native bundle"
+    );
+    println!(
+        "  verify-split                       Verify bit-exact K=3 CPU+FPGA split vs CPU-only"
+    );
 }
 
 fn cmd_inspect_spec() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = ModelConfig::qwen3_8_27b()?;
-    println!("Model: Qwen3.8-27B (qwen3_5_text)");
+    print_model_config("Qwen3.8-27B (qwen3_5_text)", &cfg);
+    Ok(())
+}
+
+fn cmd_inspect_gguf(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(path) = args.first() else {
+        return Err("usage: fwe inspect-gguf <path.gguf>".into());
+    };
+    let gguf = GgufFile::open(Path::new(path))?;
+    let cfg = gguf.extract_qwen35_config()?;
+    let model_name = gguf
+        .metadata()
+        .get("general.name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Qwen3.8 GGUF");
+    print_model_config(model_name, &cfg);
+
+    let total_tensors = gguf.tensors().len();
+    let iq4xs_tensors = gguf
+        .tensors()
+        .iter()
+        .filter(|t| t.ggml_type() == GgmlType::Iq4Xs)
+        .count();
+    let total_payload_mib: f64 = gguf
+        .tensors()
+        .iter()
+        .map(|t| t.byte_len() as f64)
+        .sum::<f64>()
+        / (1024.0 * 1024.0);
+    println!(
+        "GGUF v3: {} tensors ({} IQ4_XS), data_offset={}, payload={:.1} MiB",
+        total_tensors,
+        iq4xs_tensors,
+        gguf.data_offset(),
+        total_payload_mib
+    );
+    Ok(())
+}
+
+fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.len() < 2 {
+        return Err("usage: fwe pack <in.gguf> <out-dir> [--u200]".into());
+    }
+    let gguf_path = Path::new(&args[0]);
+    let out_dir = Path::new(&args[1]);
+    let use_u200 = args[2..].iter().any(|f| f == "--u200");
+
+    let mut gguf = GgufFile::open(gguf_path)?;
+    let cfg = gguf.extract_qwen35_config()?;
+    let model_id = gguf
+        .metadata()
+        .get("general.name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Qwen3.8-27B")
+        .to_owned();
+
+    let cpu = CpuBackend::host_ddr5_profile(cfg.intermediate_size().max(cfg.hidden_size()))?;
+    let gpu = CudaDeviceProfile::discrete_ampere_6gb()?;
+    let fpga = if use_u200 {
+        FpgaBoardProfile::alveo_u200(false)?
+    } else {
+        FpgaBoardProfile::kintex_ku5p(false)?
+    };
+    let inv = DeviceInventory::new(
+        cpu.capabilities().clone(),
+        Some(gpu.capabilities().clone()),
+        Some(fpga.capabilities().clone()),
+    )?;
+    let plan = PlacementPlanner::plan(&cfg, &inv, PlacementPolicy::RoleSplit)?;
+
+    let mut directives = Vec::new();
+    for layer in plan.layers() {
+        let idx = layer.index.get();
+        if let Some(split) = layer.ffn_gate_up_split {
+            push_ffn_directives(
+                &gguf,
+                &mut directives,
+                layer.index,
+                format!("blk.{idx}.ffn_gate.weight"),
+                format!("blk.{idx}.ffn_gate"),
+                TensorRole::FfnGate,
+                split,
+            );
+            push_ffn_directives(
+                &gguf,
+                &mut directives,
+                layer.index,
+                format!("blk.{idx}.ffn_up.weight"),
+                format!("blk.{idx}.ffn_up"),
+                TensorRole::FfnUp,
+                split,
+            );
+        }
+        if let Some(split) = layer.ffn_down_split {
+            push_ffn_directives(
+                &gguf,
+                &mut directives,
+                layer.index,
+                format!("blk.{idx}.ffn_down.weight"),
+                format!("blk.{idx}.ffn_down"),
+                TensorRole::FfnDown,
+                split,
+            );
+        }
+    }
+
+    let manifest = pack_iq4_xs_bundle(&mut gguf, model_id, cfg, &directives, out_dir)?;
+    let total_mib: f64 = manifest
+        .slices()
+        .iter()
+        .map(|s| s.byte_len() as f64)
+        .sum::<f64>()
+        / (1024.0 * 1024.0);
+    println!(
+        "Packed {} hardware-native slices ({:.1} MiB) into {}",
+        manifest.slices().len(),
+        total_mib,
+        out_dir.display()
+    );
+    Ok(())
+}
+
+fn push_ffn_directives(
+    gguf: &GgufFile,
+    directives: &mut Vec<PackDirective>,
+    layer: fwe_core::config::LayerIndex,
+    gguf_name: String,
+    slice_prefix: String,
+    role: TensorRole,
+    split: FfnSplitPlan,
+) {
+    let Some(info) = gguf.tensor(&gguf_name) else {
+        return;
+    };
+    if info.ggml_type() != GgmlType::Iq4Xs {
+        return;
+    }
+    if let (Some(fpga_rows), Some(fpga_fmt)) = (split.fpga_rows, split.fpga_format) {
+        directives.push(PackDirective {
+            gguf_tensor_name: gguf_name.clone(),
+            slice_name: format!("{slice_prefix}.fpga"),
+            layer: Some(layer),
+            role,
+            rows: fpga_rows,
+            target_format: fpga_fmt,
+        });
+    }
+    directives.push(PackDirective {
+        gguf_tensor_name: gguf_name,
+        slice_name: format!("{slice_prefix}.cpu"),
+        layer: Some(layer),
+        role,
+        rows: split.cpu_rows,
+        target_format: WeightFormat::CpuTiledIq4Xs,
+    });
+}
+
+fn print_model_config(label: &str, cfg: &ModelConfig) {
+    println!("Model: {label}");
     println!(
         "Layers: {} total ({} linear attention / GDN, {} full attention / GQA)",
         cfg.num_layers(),
@@ -89,7 +260,6 @@ fn cmd_inspect_spec() -> Result<(), Box<dyn std::error::Error>> {
         cfg.mtp().num_hidden_layers(),
         cfg.mtp().dedicated_embeddings()
     );
-    Ok(())
 }
 
 fn cmd_plan(flags: &[String]) -> Result<(), Box<dyn std::error::Error>> {
