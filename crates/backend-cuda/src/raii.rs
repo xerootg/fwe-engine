@@ -216,8 +216,11 @@ impl CudaStream {
 impl Drop for CudaStream {
     fn drop(&mut self) {
         let _ = self.ctx.make_current();
-        // SAFETY: `self.raw` is destroyed exactly once before `self.ctx` drops.
+        // Drain all queued DMA/kernels before destroying the stream so subsequent Drop of
+        // pinned host buffers or VRAM buffers can never race in-flight GPU transfers.
+        // SAFETY: `self.raw` is a live CUDA stream owned by `self`.
         unsafe {
+            let _ = (self.ctx.api().cu_stream_synchronize)(self.raw);
             let _ = (self.ctx.api().cu_stream_destroy)(self.raw);
         }
     }
@@ -256,7 +259,12 @@ impl CudaBuffer {
         self.ptr
     }
 
-    pub fn copy_from_host_async(
+    /// Enqueues an asynchronous host-to-device DMA transfer on `stream`.
+    ///
+    /// # Safety
+    /// The caller must keep `src`'s backing memory alive and unmodified until `stream` is
+    /// synchronized (or destroyed via `CudaStream::drop`).
+    pub unsafe fn copy_from_host_async(
         &mut self,
         src: &[u8],
         stream: &CudaStream,
@@ -271,7 +279,7 @@ impl CudaBuffer {
             return Ok(());
         }
         self.ctx.make_current()?;
-        // SAFETY: `src` is valid for `src.len() <= self.byte_len` bytes on `stream`.
+        // SAFETY: Caller guarantees `src` outlives the async transfer on `stream`; length checked above.
         check_cu(
             unsafe {
                 (self.ctx.api().cu_memcpy_h_to_d_async)(
@@ -285,7 +293,12 @@ impl CudaBuffer {
         )
     }
 
-    pub fn copy_to_host_async(
+    /// Enqueues an asynchronous device-to-host DMA transfer on `stream`.
+    ///
+    /// # Safety
+    /// The caller must keep `dst`'s backing memory alive and unaccessed by the CPU until
+    /// `stream` is synchronized (or destroyed via `CudaStream::drop`).
+    pub unsafe fn copy_to_host_async(
         &self,
         dst: &mut [u8],
         stream: &CudaStream,
@@ -300,7 +313,7 @@ impl CudaBuffer {
             return Ok(());
         }
         self.ctx.make_current()?;
-        // SAFETY: `dst` is uniquely writable for `dst.len() <= self.byte_len` bytes.
+        // SAFETY: Caller guarantees `dst` outlives the async transfer on `stream`; length checked above.
         check_cu(
             unsafe {
                 (self.ctx.api().cu_memcpy_d_to_h_async)(
@@ -385,18 +398,28 @@ impl CudaPinnedBuffer {
         unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len_f32) }
     }
 
-    #[must_use]
-    pub fn as_bytes(&self, count_f32: usize) -> &[u8] {
-        let n = count_f32.min(self.len_f32) * core::mem::size_of::<f32>();
-        // SAFETY: `self.ptr` is initialized for at least `n` bytes.
-        unsafe { core::slice::from_raw_parts(self.ptr.cast::<u8>(), n) }
+    pub fn as_bytes(&self, count_f32: usize) -> Result<&[u8], BackendError> {
+        if count_f32 > self.len_f32 {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: self.len_f32,
+                actual: count_f32,
+            });
+        }
+        let n = count_f32 * core::mem::size_of::<f32>();
+        // SAFETY: `self.ptr` is initialized for at least `n` bytes (`count_f32 <= self.len_f32`).
+        Ok(unsafe { core::slice::from_raw_parts(self.ptr.cast::<u8>(), n) })
     }
 
-    #[must_use]
-    pub fn as_mut_bytes(&mut self, count_f32: usize) -> &mut [u8] {
-        let n = count_f32.min(self.len_f32) * core::mem::size_of::<f32>();
-        // SAFETY: `&mut self` grants exclusive access to `n` bytes.
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<u8>(), n) }
+    pub fn as_mut_bytes(&mut self, count_f32: usize) -> Result<&mut [u8], BackendError> {
+        if count_f32 > self.len_f32 {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: self.len_f32,
+                actual: count_f32,
+            });
+        }
+        let n = count_f32 * core::mem::size_of::<f32>();
+        // SAFETY: `&mut self` grants exclusive access to `n` bytes (`count_f32 <= self.len_f32`).
+        Ok(unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<u8>(), n) })
     }
 }
 
@@ -514,8 +537,6 @@ fn compile_cu_to_ptx(
         compute_cap.0, compute_cap.1
     ))
     .map_err(|_| BackendError::InvalidCapability("invalid compute arch string"))?;
-    let fm_opt = CString::new("--use_fast_math")
-        .map_err(|_| BackendError::InvalidCapability("invalid nvrtc option"))?;
 
     let mut prog: NvrtcProgram = core::ptr::null_mut();
     // SAFETY: valid CStrings and out pointer.
@@ -554,7 +575,7 @@ fn compile_cu_to_ptx(
         prog,
     };
 
-    let opts = [arch_opt.as_ptr(), fm_opt.as_ptr()];
+    let opts = [arch_opt.as_ptr()];
     // SAFETY: `opts` contains valid NUL-terminated option strings.
     let rc_compile = unsafe { (nvrtc.compile_program)(prog, opts.len() as c_int, opts.as_ptr()) };
     if rc_compile != NVRTC_SUCCESS {

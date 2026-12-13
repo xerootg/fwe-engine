@@ -90,7 +90,7 @@ extern "C" __global__ void fwe_gemv_f32_k_col(
 ) {
     const u32 row = blockIdx.x * blockDim.y + threadIdx.y;
     const u32 lane = threadIdx.x;
-    if (row >= out_dim) return;
+    if (row >= out_dim || k == 0u || k > 8u) return;
 
     const float* row_w = (const float*)(weights + (u64)row * (u64)in_dim * 4ull);
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -113,7 +113,7 @@ extern "C" __global__ void fwe_gemv_q8_0_k_col(
 ) {
     const u32 row = blockIdx.x * blockDim.y + threadIdx.y;
     const u32 lane = threadIdx.x;
-    if (row >= out_dim) return;
+    if (row >= out_dim || k == 0u || k > 8u) return;
 
     const u32 nb = in_dim / 32u;
     const u8* row_ptr = weights + (u64)row * (u64)nb * 34ull;
@@ -141,7 +141,7 @@ extern "C" __global__ void fwe_gemv_iq4_nl_k_col(
 ) {
     const u32 row = blockIdx.x * blockDim.y + threadIdx.y;
     const u32 lane = threadIdx.x;
-    if (row >= out_dim) return;
+    if (row >= out_dim || k == 0u || k > 8u) return;
 
     const u32 nb = in_dim / 32u;
     const u8* row_ptr = weights + (u64)row * (u64)nb * 18ull;
@@ -171,7 +171,7 @@ extern "C" __global__ void fwe_gemv_iq4_xs_k_col(
 ) {
     const u32 row = blockIdx.x * blockDim.y + threadIdx.y;
     const u32 lane = threadIdx.x;
-    if (row >= out_dim) return;
+    if (row >= out_dim || k == 0u || k > 8u) return;
 
     const u32 nb = in_dim / 256u;
     const u8* row_ptr = weights + (u64)row * (u64)nb * 136ull;
@@ -211,7 +211,7 @@ extern "C" __global__ void fwe_gemv_q4_k_k_col(
 ) {
     const u32 row = blockIdx.x * blockDim.y + threadIdx.y;
     const u32 lane = threadIdx.x;
-    if (row >= out_dim) return;
+    if (row >= out_dim || k == 0u || k > 8u) return;
 
     const u32 nb = in_dim / 256u;
     const u8* row_ptr = weights + (u64)row * (u64)nb * 144ull;
@@ -259,7 +259,7 @@ extern "C" __global__ void fwe_gemv_q5_k_k_col(
 ) {
     const u32 row = blockIdx.x * blockDim.y + threadIdx.y;
     const u32 lane = threadIdx.x;
-    if (row >= out_dim) return;
+    if (row >= out_dim || k == 0u || k > 8u) return;
 
     const u32 nb = in_dim / 256u;
     const u8* row_ptr = weights + (u64)row * (u64)nb * 176ull;
@@ -313,7 +313,7 @@ extern "C" __global__ void fwe_gemv_q6_k_k_col(
 ) {
     const u32 row = blockIdx.x * blockDim.y + threadIdx.y;
     const u32 lane = threadIdx.x;
-    if (row >= out_dim) return;
+    if (row >= out_dim || k == 0u || k > 8u) return;
 
     const u32 nb = in_dim / 256u;
     const u8* row_ptr = weights + (u64)row * (u64)nb * 210ull;

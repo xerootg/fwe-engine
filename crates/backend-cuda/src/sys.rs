@@ -28,7 +28,7 @@ pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 /// `CU_STREAM_NON_BLOCKING`.
 pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
 
-/// `CU_MEMHOSTALLOC_PORTABLE` | `CU_MEMHOSTALLOC_DEVICEMAP`.
+/// `CU_MEMHOSTALLOC_PORTABLE`.
 pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
 
 const RTLD_NOW: c_int = 0x0002;
@@ -202,24 +202,17 @@ impl CudaDriverApi {
                 cu_device_primary_ctx_release: load_sym(
                     raw_handle,
                     c"cuDevicePrimaryCtxRelease_v2",
-                )
-                .or_else(|_| load_sym(raw_handle, c"cuDevicePrimaryCtxRelease"))?,
+                )?,
                 cu_ctx_set_current: load_sym(raw_handle, c"cuCtxSetCurrent")?,
-                cu_mem_get_info: load_sym(raw_handle, c"cuMemGetInfo_v2")
-                    .or_else(|_| load_sym(raw_handle, c"cuMemGetInfo"))?,
-                cu_mem_alloc: load_sym(raw_handle, c"cuMemAlloc_v2")
-                    .or_else(|_| load_sym(raw_handle, c"cuMemAlloc"))?,
-                cu_mem_free: load_sym(raw_handle, c"cuMemFree_v2")
-                    .or_else(|_| load_sym(raw_handle, c"cuMemFree"))?,
+                cu_mem_get_info: load_sym(raw_handle, c"cuMemGetInfo_v2")?,
+                cu_mem_alloc: load_sym(raw_handle, c"cuMemAlloc_v2")?,
+                cu_mem_free: load_sym(raw_handle, c"cuMemFree_v2")?,
                 cu_mem_host_alloc: load_sym(raw_handle, c"cuMemHostAlloc")?,
                 cu_mem_free_host: load_sym(raw_handle, c"cuMemFreeHost")?,
-                cu_memcpy_h_to_d_async: load_sym(raw_handle, c"cuMemcpyHtoDAsync_v2")
-                    .or_else(|_| load_sym(raw_handle, c"cuMemcpyHtoDAsync"))?,
-                cu_memcpy_d_to_h_async: load_sym(raw_handle, c"cuMemcpyDtoHAsync_v2")
-                    .or_else(|_| load_sym(raw_handle, c"cuMemcpyDtoHAsync"))?,
+                cu_memcpy_h_to_d_async: load_sym(raw_handle, c"cuMemcpyHtoDAsync_v2")?,
+                cu_memcpy_d_to_h_async: load_sym(raw_handle, c"cuMemcpyDtoHAsync_v2")?,
                 cu_stream_create: load_sym(raw_handle, c"cuStreamCreate")?,
-                cu_stream_destroy: load_sym(raw_handle, c"cuStreamDestroy_v2")
-                    .or_else(|_| load_sym(raw_handle, c"cuStreamDestroy"))?,
+                cu_stream_destroy: load_sym(raw_handle, c"cuStreamDestroy_v2")?,
                 cu_stream_synchronize: load_sym(raw_handle, c"cuStreamSynchronize")?,
                 cu_module_load_data: load_sym(raw_handle, c"cuModuleLoadData")?,
                 cu_module_unload: load_sym(raw_handle, c"cuModuleUnload")?,

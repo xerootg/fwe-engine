@@ -96,8 +96,10 @@ impl LoadedMatrix {
         if let Some(gpu) = cuda
             && CudaBackend::supports_quant(qtype)
             && (raw.len() as u64) <= gpu.vram_budget_remaining()
-            && let Ok(handle) = gpu.upload_matrix(qtype, &raw, expected_in, expected_out)
         {
+            let handle = gpu
+                .upload_matrix(qtype, &raw, expected_in, expected_out)
+                .map_err(GgufModelError::Backend)?;
             return Ok(Self::Cuda {
                 handle,
                 byte_len: raw.len(),
@@ -669,7 +671,7 @@ impl GgufCpuModel {
         self.backend.avx2_enabled()
     }
 
-    /// Total weight bytes resident in RAM across all quantized matrices and float norms.
+    /// Total weight bytes resident across host RAM and CUDA VRAM.
     #[must_use]
     pub fn resident_weight_bytes(&self) -> u64 {
         fn mat_bytes(m: &LoadedMatrix) -> u64 {
@@ -997,7 +999,7 @@ impl fmt::Display for GgufModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Gguf(err) => write!(f, "{err}"),
-            Self::Backend(err) => write!(f, "CPU backend init error: {err}"),
+            Self::Backend(err) => write!(f, "backend init error: {err}"),
             Self::DimensionOverflow => write!(f, "model dimension arithmetic overflow"),
             Self::UnsupportedMtpDepth(count) => {
                 write!(f, "unsupported MTP layer count {count} (supported: 0 or 1)")

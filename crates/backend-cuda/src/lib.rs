@@ -29,6 +29,19 @@ use crate::sys::CuFunction;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 const GEMV_KERNEL_SOURCE: &str = include_str!("../kernels/qwen35_gemv.cu");
 
+/// Compile-time guard coupling `fwe_core::tensor::MAX_DECODE_COLUMNS` to `float acc[8]` in `.cu`.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+const _: () = assert!(MAX_DECODE_COLUMNS == 8);
+
+/// Canonical Qwen3.8-27B staging dimensions used by `CudaBackend::initialize`.
+const DEFAULT_MAX_IN_DIM: usize = 17_408;
+const DEFAULT_MAX_OUT_DIM: usize = 248_320;
+/// Nominal GDDR6 bandwidth and L2 cache defaults when querying a live device without NVML.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+const DEFAULT_DEVICE_BANDWIDTH_GBPS: f64 = 168.0;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+const DEFAULT_DEVICE_L2_BYTES: usize = 2 * 1024 * 1024;
+
 /// Opaque handle to a quantized weight matrix resident in CUDA device VRAM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CudaMatrixHandle(usize);
@@ -112,8 +125,9 @@ impl std::fmt::Debug for GemvKernels {
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 #[derive(Debug)]
 struct LiveCudaState {
-    ctx: Arc<CudaContext>,
+    // Declared before buffers/modules so `CudaStream::drop` drains all in-flight DMA/kernels first.
     stream: CudaStream,
+    ctx: Arc<CudaContext>,
     module: CudaModule,
     kernels: GemvKernels,
     max_in_dim: usize,
@@ -156,10 +170,10 @@ impl CudaBackend {
         )
     }
 
-    /// Binds CUDA device 0 using dimensions derived from `profile`.
+    /// Binds CUDA device 0 using the VRAM budget from `profile` and canonical Qwen3.8 staging dims.
     pub fn initialize(profile: CudaDeviceProfile) -> Result<Self, BackendError> {
         let budget = profile.capabilities().memory_bytes();
-        Self::initialize_with_limits(0, budget, 17_408, 248_320)
+        Self::initialize_with_limits(0, budget, DEFAULT_MAX_IN_DIM, DEFAULT_MAX_OUT_DIM)
     }
 
     /// Initializes CUDA device `device_ordinal` with an explicit VRAM budget and staging limits.
@@ -177,7 +191,12 @@ impl CudaBackend {
                 ));
             }
             let ctx = CudaContext::retain(device_ordinal)?;
-            let (_free_bytes, total_bytes) = ctx.mem_info()?;
+            let (free_bytes, total_bytes) = ctx.mem_info()?;
+            if vram_budget_bytes > free_bytes {
+                return Err(BackendError::HardwareUnavailable(
+                    "requested CUDA VRAM budget exceeds currently free VRAM",
+                ));
+            }
             let cc = ctx.compute_capability();
             let stream = CudaStream::new(Arc::clone(&ctx))?;
             let module = CudaModule::compile_and_load(
@@ -227,8 +246,8 @@ impl CudaBackend {
                 DeviceKind::Cuda,
                 format!("{} (sm_{}{})", ctx.device_name(), cc.0, cc.1),
                 total_bytes,
-                168.0,
-                2 * 1024 * 1024,
+                DEFAULT_DEVICE_BANDWIDTH_GBPS,
+                DEFAULT_DEVICE_L2_BYTES,
                 vec![WeightFormat::GpuWarpIq4Xs],
             )?;
             let profile = CudaDeviceProfile {
@@ -239,8 +258,8 @@ impl CudaBackend {
             Ok(Self {
                 profile,
                 live: LiveCudaState {
-                    ctx,
                     stream,
+                    ctx,
                     module,
                     kernels,
                     max_in_dim,
@@ -336,6 +355,16 @@ impl CudaBackend {
                 "GGML quantization format has no CUDA kernel",
             ));
         }
+        if out_dim == 0 {
+            return Err(BackendError::InvalidCapability(
+                "matrix out_dim must be > 0",
+            ));
+        }
+        if u32::try_from(in_dim).is_err() || u32::try_from(out_dim).is_err() {
+            return Err(BackendError::InvalidCapability(
+                "matrix dimensions exceed CUDA u32 kernel limit",
+            ));
+        }
         let row_bytes = qtype.row_bytes(in_dim).map_err(|_| {
             BackendError::InvalidCapability("matrix in_dim not aligned to GGML quant block")
         })?;
@@ -365,8 +394,12 @@ impl CudaBackend {
                 ));
             }
             let mut buffer = CudaBuffer::alloc(Arc::clone(&self.live.ctx), raw_bytes.len())?;
-            buffer.copy_from_host_async(raw_bytes, &self.live.stream)?;
-            self.live.stream.synchronize()?;
+            // SAFETY: `raw_bytes` stays alive and unmodified until `self.live.stream.synchronize()`
+            // completes immediately below before returning.
+            let copy_res = unsafe { buffer.copy_from_host_async(raw_bytes, &self.live.stream) };
+            let sync_res = self.live.stream.synchronize();
+            copy_res?;
+            sync_res?;
             let handle = CudaMatrixHandle(self.live.matrices.len());
             self.live.vram_allocated_bytes =
                 self.live.vram_allocated_bytes.saturating_add(bytes_u64);
@@ -451,39 +484,53 @@ impl CudaBackend {
             let mut k_u32 = k as u32;
 
             self.live.pinned_in.as_mut_slice()[..in_elems].copy_from_slice(input);
-            let in_bytes = self.live.pinned_in.as_bytes(in_elems);
-            self.live
-                .dev_in
-                .copy_from_host_async(in_bytes, &self.live.stream)?;
+            let in_bytes = self.live.pinned_in.as_bytes(in_elems)?;
 
-            const WARPS_PER_BLOCK: u32 = 4;
-            let grid_x = out_dim_u32.div_ceil(WARPS_PER_BLOCK);
-            let mut params: [*mut c_void; 6] = [
-                core::ptr::from_mut(&mut w_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut in_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut in_dim_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut out_dim_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut k_u32).cast::<c_void>(),
-            ];
-            // SAFETY: `params` matches `(const u8*, const float*, float*, u32, u32, u32)` on all
-            // `fwe_gemv_*_k_col` kernels and stays alive through `cuLaunchKernel`.
-            unsafe {
-                self.live.module.launch_2d(
-                    func,
-                    grid_x,
-                    32,
-                    WARPS_PER_BLOCK,
-                    &self.live.stream,
-                    &mut params,
-                )?;
-            }
+            // Ensure `self.live.stream` always drains before returning, even on mid-flight error,
+            // so `pinned_in` and `pinned_out` are never mutated or freed while DMA is active.
+            let run_result = (|| -> Result<(), BackendError> {
+                // SAFETY: `pinned_in` stays alive and unmodified until `stream.synchronize()` below.
+                unsafe {
+                    self.live
+                        .dev_in
+                        .copy_from_host_async(in_bytes, &self.live.stream)?;
+                }
 
-            let out_bytes = self.live.pinned_out.as_mut_bytes(out_elems);
-            self.live
-                .dev_out
-                .copy_to_host_async(out_bytes, &self.live.stream)?;
-            self.live.stream.synchronize()?;
+                const WARPS_PER_BLOCK: u32 = 4;
+                let grid_x = out_dim_u32.div_ceil(WARPS_PER_BLOCK);
+                let mut params: [*mut c_void; 6] = [
+                    core::ptr::from_mut(&mut w_ptr).cast::<c_void>(),
+                    core::ptr::from_mut(&mut in_ptr).cast::<c_void>(),
+                    core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
+                    core::ptr::from_mut(&mut in_dim_u32).cast::<c_void>(),
+                    core::ptr::from_mut(&mut out_dim_u32).cast::<c_void>(),
+                    core::ptr::from_mut(&mut k_u32).cast::<c_void>(),
+                ];
+                // SAFETY: `params` matches `(const u8*, const float*, float*, u32, u32, u32)` on all
+                // `fwe_gemv_*_k_col` kernels and stays alive through `cuLaunchKernel`.
+                unsafe {
+                    self.live.module.launch_2d(
+                        func,
+                        grid_x,
+                        32,
+                        WARPS_PER_BLOCK,
+                        &self.live.stream,
+                        &mut params,
+                    )?;
+                }
+
+                let out_bytes = self.live.pinned_out.as_mut_bytes(out_elems)?;
+                // SAFETY: `pinned_out` stays alive and unread by CPU until `stream.synchronize()` below.
+                unsafe {
+                    self.live
+                        .dev_out
+                        .copy_to_host_async(out_bytes, &self.live.stream)?;
+                }
+                Ok(())
+            })();
+            let sync_result = self.live.stream.synchronize();
+            run_result?;
+            sync_result?;
 
             let host_out = &self.live.pinned_out.as_slice()[..out_elems];
             if !host_out.iter().all(|v| v.is_finite()) {
