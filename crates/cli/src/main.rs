@@ -684,11 +684,13 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if fpga_share.is_some() && fpga_dev.is_none() {
         return Err("`--fpga-share` requires `--fpga-dev <prefix>`".into());
     }
-    let fpga_cfg = fpga_dev.map(|dev_prefix| FpgaSplitConfig {
-        dev_prefix,
-        row_share: fpga_share.unwrap_or(0.08),
-        simulated: false,
-    });
+    let fpga_cfg = match fpga_dev {
+        Some(dev_prefix) => Some(FpgaSplitConfig::xdma(
+            dev_prefix,
+            fpga_share.unwrap_or(0.08),
+        )?),
+        None => None,
+    };
     let prompt_text = prompt.ok_or("missing required `--prompt <text>`")?;
     let gpu_vram_bytes = gpu_vram_mib
         .checked_mul(1024 * 1024)
@@ -919,13 +921,14 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if model.fpga_jobs() > 0 {
         let st = model.fpga_stats();
         let eng_ns = st.engine_time_ns();
-        let weight_bytes = st.beats_written * (fwe_backend_fpga::FPGA_AXI_BEAT_BYTES as u64);
+        let weight_bytes =
+            (st.beats_written as f64) * (fwe_backend_fpga::FPGA_AXI_BEAT_BYTES as f64);
         let eff_gbps = if eng_ns > 0.0 {
-            weight_bytes as f64 / eng_ns
+            weight_bytes / eng_ns
         } else {
             0.0
         };
-        let cache_hits = model.fpga_jobs().saturating_sub(u64::from(st.act_loads));
+        let cache_hits = model.fpga_jobs().saturating_sub(st.act_loads);
         let hit_pct = (cache_hits as f64 / model.fpga_jobs() as f64) * 100.0;
         eprintln!(
             "FPGA: {} jobs, {} rows, {:.2} GB/s avg DDR4, activation cache hits {}/{} ({:.1}%)",

@@ -371,6 +371,11 @@ impl FpgaBackend {
     }
 
     #[must_use]
+    pub const fn max_rows(&self) -> usize {
+        self.max_rows
+    }
+
+    #[must_use]
     pub const fn is_hardware(&self) -> bool {
         matches!(self.transport, FpgaTransport::Xdma { .. })
     }
@@ -425,7 +430,13 @@ impl FpgaBackend {
                 max_rows: self.max_rows,
             });
         }
-        let result_bytes = (n_rows * 4).next_multiple_of(FPGA_AXI_BEAT_BYTES);
+        let result_bytes = n_rows
+            .checked_mul(4)
+            .and_then(|b| b.checked_next_multiple_of(FPGA_AXI_BEAT_BYTES))
+            .ok_or(FpgaError::ResultExceedsSlot {
+                rows: n_rows,
+                max_bytes: DDR4_RES_SLOT_BYTES,
+            })?;
         if result_bytes > DDR4_RES_SLOT_BYTES {
             return Err(FpgaError::ResultExceedsSlot {
                 rows: n_rows,
@@ -517,14 +528,24 @@ impl FpgaBackend {
     ) -> Result<FpgaPending, FpgaError> {
         let k = columns.get();
         let nb = slice.super_blocks_per_row;
-        let expected_acts = k * nb;
+        let expected_acts = k
+            .checked_mul(nb)
+            .ok_or(FpgaError::Format(FormatError::SizeOverflow))?;
         if activation_blocks.len() != expected_acts {
             return Err(FpgaError::ActivationLengthMismatch {
                 expected: expected_acts,
                 actual: activation_blocks.len(),
             });
         }
-        let output_len = k * slice.rows;
+        if slice.rows > self.max_rows {
+            return Err(FpgaError::SliceExceedsScratch {
+                slice_rows: slice.rows,
+                max_rows: self.max_rows,
+            });
+        }
+        let output_len = k
+            .checked_mul(slice.rows)
+            .ok_or(FpgaError::Format(FormatError::SizeOverflow))?;
         if output_len > self.scratch.len() {
             return Err(FpgaError::SliceExceedsScratch {
                 slice_rows: slice.rows,
@@ -558,9 +579,10 @@ impl FpgaBackend {
                 job.eval_reference(&mut self.scratch[..output_len])?;
                 let stats = XdmaJobStats {
                     cycles: 0,
-                    beats_written: (slice.byte_len / FPGA_AXI_BEAT_BYTES as u64) * (k as u64),
-                    rows_written: (slice.rows as u64) * (k as u64),
-                    act_loads: k as u32,
+                    beats_written: (slice.byte_len / FPGA_AXI_BEAT_BYTES as u64)
+                        .saturating_mul(k as u64),
+                    rows_written: (slice.rows as u64).saturating_mul(k as u64),
+                    act_loads: k as u64,
                     polls: k as u64,
                 };
                 Ok(FpgaPending {
@@ -581,11 +603,7 @@ impl FpgaBackend {
                     )?;
                     let dst_col = &mut self.scratch[col * slice.rows..(col + 1) * slice.rows];
                     let st = device.finish_single_column_job(inflight, dst_col)?;
-                    prior_stats.cycles += st.cycles;
-                    prior_stats.beats_written += st.beats_written;
-                    prior_stats.rows_written += st.rows_written;
-                    prior_stats.act_loads += st.act_loads;
-                    prior_stats.polls += st.polls;
+                    prior_stats.saturating_add_assign(st);
                 }
                 let last_col = k - 1;
                 let act_last = &activation_blocks[last_col * nb..(last_col + 1) * nb];
@@ -617,6 +635,11 @@ impl FpgaBackend {
         output: &mut [f32],
     ) -> Result<XdmaJobStats, FpgaError> {
         if output.len() != pending.output_len {
+            if matches!(pending.mode, PendingMode::Hardware { .. })
+                && let FpgaTransport::Xdma { device, .. } = &mut self.transport
+            {
+                let _ = device.drain_in_flight();
+            }
             return Err(FpgaError::OutputLengthMismatch {
                 expected: pending.output_len,
                 actual: output.len(),
@@ -631,9 +654,12 @@ impl FpgaBackend {
                     });
                 }
                 output.copy_from_slice(&self.scratch[..pending.output_len]);
-                let st = stats.unwrap_or_default();
-                self.last_stats = Some(st);
-                Ok(st)
+                if let Some(st) = stats {
+                    self.last_stats = Some(st);
+                    Ok(st)
+                } else {
+                    Ok(XdmaJobStats::default())
+                }
             }
             PendingMode::Hardware {
                 last_inflight,
@@ -654,6 +680,7 @@ impl FpgaBackend {
                             actual: pending.output_len,
                         })?;
                 if prefix_len > self.scratch.len() || prefix_len > output.len() {
+                    let _ = device.drain_in_flight();
                     return Err(FpgaError::OutputLengthMismatch {
                         expected: self.scratch.len(),
                         actual: prefix_len,
@@ -664,11 +691,7 @@ impl FpgaBackend {
                 if prefix_len > 0 {
                     output[..prefix_len].copy_from_slice(&self.scratch[..prefix_len]);
                 }
-                prior_stats.cycles += st.cycles;
-                prior_stats.beats_written += st.beats_written;
-                prior_stats.rows_written += st.rows_written;
-                prior_stats.act_loads += st.act_loads;
-                prior_stats.polls += st.polls;
+                prior_stats.saturating_add_assign(st);
                 self.last_stats = Some(prior_stats);
                 Ok(prior_stats)
             }
@@ -715,7 +738,7 @@ impl RowSliceBackend for FpgaBackend {
                     mode: PendingMode::Simulated { stats: None },
                 })
             }
-            FpgaTransport::Xdma { device, .. } => {
+            FpgaTransport::Xdma { .. } => {
                 let slice = self.bound_slice.ok_or(BackendError::HardwareUnavailable(
                     "hardware FPGA requires a bound uploaded DDR4 slice before submit_row_slice",
                 ))?;
@@ -727,61 +750,10 @@ impl RowSliceBackend for FpgaBackend {
                         actual: n_rows * nb,
                     });
                 }
-
-                let k = job.columns.get();
-                let mut prior_stats = XdmaJobStats::default();
-                // For K > 1 on single-column FWE1 hardware, execute leading columns 0..(K-1)
-                // into `self.scratch` and launch the final column asynchronously so it overlaps
-                // with the host CPU slice.
-                for col in 0..(k - 1) {
-                    let act_col = &job.activation_blocks[col * nb..(col + 1) * nb];
-                    let inflight = device
-                        .start_single_column_job(
-                            slice.ddr_base,
-                            slice.byte_len,
-                            nb,
-                            n_rows,
-                            act_col,
-                        )
-                        .map_err(|_| {
-                            BackendError::HardwareUnavailable(
-                                "FPGA XDMA start_single_column_job failed",
-                            )
-                        })?;
-                    let dst_col = &mut self.scratch[col * n_rows..(col + 1) * n_rows];
-                    let st = device
-                        .finish_single_column_job(inflight, dst_col)
-                        .map_err(|_| {
-                            BackendError::HardwareUnavailable(
-                                "FPGA XDMA finish_single_column_job failed",
-                            )
-                        })?;
-                    prior_stats.cycles += st.cycles;
-                    prior_stats.beats_written += st.beats_written;
-                    prior_stats.rows_written += st.rows_written;
-                    prior_stats.act_loads += st.act_loads;
-                    prior_stats.polls += st.polls;
-                }
-
-                let last_col = k - 1;
-                let act_last = &job.activation_blocks[last_col * nb..(last_col + 1) * nb];
-                let last_inflight = device
-                    .start_single_column_job(slice.ddr_base, slice.byte_len, nb, n_rows, act_last)
+                self.submit_uploaded_slice(slice, job.activation_blocks, job.columns)
                     .map_err(|_| {
-                        BackendError::HardwareUnavailable(
-                            "FPGA XDMA start_single_column_job failed",
-                        )
-                    })?;
-
-                Ok(FpgaPending {
-                    output_len,
-                    mode: PendingMode::Hardware {
-                        last_inflight,
-                        completed_cols: last_col,
-                        rows: n_rows,
-                        prior_stats,
-                    },
-                })
+                        BackendError::HardwareUnavailable("FPGA XDMA submit_uploaded_slice failed")
+                    })
             }
         }
     }
@@ -791,66 +763,15 @@ impl RowSliceBackend for FpgaBackend {
         pending: Self::Pending,
         output: &mut [f32],
     ) -> Result<(), BackendError> {
-        if output.len() != pending.output_len {
-            return Err(BackendError::OutputSliceLengthMismatch {
-                expected: pending.output_len,
-                actual: output.len(),
-            });
-        }
-
-        match pending.mode {
-            PendingMode::Simulated { .. } => {
-                if pending.output_len > self.scratch.len() {
-                    return Err(BackendError::OutputSliceLengthMismatch {
-                        expected: self.scratch.len(),
-                        actual: pending.output_len,
-                    });
+        self.finish_uploaded_slice(pending, output)
+            .map(|_| ())
+            .map_err(|err| match err {
+                FpgaError::OutputLengthMismatch { expected, actual } => {
+                    BackendError::OutputSliceLengthMismatch { expected, actual }
                 }
-                output.copy_from_slice(&self.scratch[..pending.output_len]);
-                Ok(())
-            }
-            PendingMode::Hardware {
-                last_inflight,
-                completed_cols,
-                rows,
-                mut prior_stats,
-            } => {
-                let FpgaTransport::Xdma { device, .. } = &mut self.transport else {
-                    return Err(BackendError::HardwareUnavailable(
-                        "pending hardware token given to simulated FPGA backend",
-                    ));
-                };
-                let prefix_len = completed_cols.checked_mul(rows).ok_or(
-                    BackendError::OutputSliceLengthMismatch {
-                        expected: self.scratch.len(),
-                        actual: pending.output_len,
-                    },
-                )?;
-                if prefix_len > self.scratch.len() || prefix_len > output.len() {
-                    return Err(BackendError::OutputSliceLengthMismatch {
-                        expected: self.scratch.len(),
-                        actual: prefix_len,
-                    });
-                }
-                let st = device
-                    .finish_single_column_job(last_inflight, &mut output[prefix_len..])
-                    .map_err(|_| {
-                        BackendError::HardwareUnavailable(
-                            "FPGA XDMA finish_single_column_job failed",
-                        )
-                    })?;
-                if prefix_len > 0 {
-                    output[..prefix_len].copy_from_slice(&self.scratch[..prefix_len]);
-                }
-                prior_stats.cycles += st.cycles;
-                prior_stats.beats_written += st.beats_written;
-                prior_stats.rows_written += st.rows_written;
-                prior_stats.act_loads += st.act_loads;
-                prior_stats.polls += st.polls;
-                self.last_stats = Some(prior_stats);
-                Ok(())
-            }
-        }
+                FpgaError::Backend(be) => be,
+                _ => BackendError::HardwareUnavailable("FPGA XDMA finish_uploaded_slice failed"),
+            })
     }
 }
 
