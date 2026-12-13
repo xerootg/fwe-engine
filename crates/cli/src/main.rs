@@ -59,6 +59,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "plan" => cmd_plan(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
         "bench-cpu" => cmd_bench_cpu(&args[1..]),
+        "bench-cuda" => {
+            if args.len() > 1 {
+                return Err("usage: fwe bench-cuda".into());
+            }
+            cmd_bench_cuda()
+        }
         "generate" => cmd_generate(&args[1..]),
         "verify-cuda" => {
             if args.len() > 1 {
@@ -101,6 +107,9 @@ fn print_usage() {
     );
     println!(
         "  bench-cpu [--threads N] [--k 1..8] [--iters N]  Benchmark AVX2 K-column FFN matmul"
+    );
+    println!(
+        "  bench-cuda                         Benchmark all CUDA GEMV kernels and launch overhead"
     );
     println!(
         "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--use-mtp] [--print-ids]"
@@ -617,6 +626,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut fpga_share: Option<f64> = None;
     let mut use_mtp = false;
     let mut print_ids = false;
+    let mut profile = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -680,6 +690,9 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--print-ids" => {
                 print_ids = true;
+            }
+            "--profile" => {
+                profile = true;
             }
             other => return Err(format!("unknown flag `{other}` for `fwe generate`").into()),
         }
@@ -790,6 +803,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
     let mut pending_utf8: Vec<u8> = Vec::new();
+    model.set_profile_enabled(profile);
+    model.reset_profile();
     let t_decode = Instant::now();
     let mut stdout = io::stdout().lock();
     let mut mtp_drafted: usize = 0;
@@ -964,6 +979,51 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             hit_pct
         );
     }
+    if profile && decode_steps > 0 {
+        let p = model.profile();
+        let d = decode_steps as f64;
+        let ms = |ns: u64| (ns as f64) / 1e6 / d;
+        let total_ms = (decode_secs * 1000.0) / d;
+        let accounted = ms(p.cuda_lm_head_ns
+            + p.cuda_mixer_ns
+            + p.cuda_kv_gqa_ns
+            + p.cuda_gdn_ns
+            + p.cpu_iq4xs_ns
+            + p.fpga_split_ns
+            + p.cpu_mixed_ns
+            + p.cpu_mixed_scalar_ns);
+        eprintln!(
+            "Profile (ms/step over {decode_steps} steps, total={total_ms:.2} ms/step):\n  \
+             cuda_mixer={:.2} ({} calls: qkv={:.2}, z={:.2}, ab={:.2}, ssm_out={:.2}, attn_q={:.2}, attn_kv={:.2}, attn_o={:.2}, gpu_ffn={:.2})\n  \
+             cuda_lm_head={:.2} ({}) | cuda_kv_gqa={:.2} ({}) | cuda_gdn={:.2} ({})\n  \
+             fpga_split={:.2} ({}) | cpu_iq4xs={:.2} ({}) | cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | other={:.2}",
+            ms(p.cuda_mixer_ns),
+            p.cuda_mixer_calls,
+            ms(p.cuda_qkv_ns),
+            ms(p.cuda_z_ns),
+            ms(p.cuda_ab_ns),
+            ms(p.cuda_ssm_out_ns),
+            ms(p.cuda_attn_q_ns),
+            ms(p.cuda_attn_kv_ns),
+            ms(p.cuda_attn_o_ns),
+            ms(p.cuda_ffn_ns),
+            ms(p.cuda_lm_head_ns),
+            p.cuda_lm_head_calls,
+            ms(p.cuda_kv_gqa_ns),
+            p.cuda_kv_gqa_calls,
+            ms(p.cuda_gdn_ns),
+            p.cuda_gdn_calls,
+            ms(p.fpga_split_ns),
+            p.fpga_split_calls,
+            ms(p.cpu_iq4xs_ns),
+            p.cpu_iq4xs_calls,
+            ms(p.cpu_mixed_ns),
+            p.cpu_mixed_calls,
+            ms(p.cpu_mixed_scalar_ns),
+            p.cpu_mixed_scalar_calls,
+            (total_ms - accounted).max(0.0),
+        );
+    }
     Ok(())
 }
 
@@ -1030,9 +1090,12 @@ fn cmd_verify_cuda() -> Result<(), Box<dyn std::error::Error>> {
         QuantType::Q8_0,
         QuantType::Iq4Nl,
         QuantType::Iq4Xs,
+        QuantType::Q2K,
         QuantType::Q4K,
         QuantType::Q5K,
         QuantType::Q6K,
+        QuantType::Iq3Xxs,
+        QuantType::Iq3S,
     ];
     let mut acts = vec![0.0_f32; MAX_DECODE_COLUMNS * in_dim];
     for c in 0..MAX_DECODE_COLUMNS {
@@ -1066,9 +1129,15 @@ fn cmd_verify_cuda() -> Result<(), Box<dyn std::error::Error>> {
                         blk[0..2].copy_from_slice(&scale_f16.to_le_bytes());
                     }
                 }
-                QuantType::Iq4Xs => {
+                QuantType::Iq4Xs | QuantType::Iq3Xxs | QuantType::Iq3S => {
                     for sb in row.chunks_exact_mut(qtype.block_bytes()) {
                         sb[0..2].copy_from_slice(&scale_f16.to_le_bytes());
+                    }
+                }
+                QuantType::Q2K => {
+                    for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                        sb[80..82].copy_from_slice(&scale_f16.to_le_bytes());
+                        sb[82..84].copy_from_slice(&0x2800u16.to_le_bytes());
                     }
                 }
                 QuantType::Q4K | QuantType::Q5K => {
@@ -1135,9 +1204,88 @@ fn cmd_verify_cuda() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "All 7 CUDA warp-parallel kernels verified (VRAM used: {:.2} MiB).",
+        "All 10 CUDA warp-parallel kernels verified (VRAM used: {:.2} MiB).",
         gpu.vram_allocated_bytes() as f64 / (1024.0 * 1024.0)
     );
+    Ok(())
+}
+
+fn cmd_bench_cuda() -> Result<(), Box<dyn std::error::Error>> {
+    let mut gpu = CudaBackend::initialize_with_limits(0, 512 * 1024 * 1024, 17408, 17408)?;
+    println!("bench-cuda on {}", gpu.profile().capabilities().name());
+    let cases = [
+        (
+            "attn_qkv IQ4_XS 10240x5120",
+            QuantType::Iq4Xs,
+            5120usize,
+            10240usize,
+        ),
+        ("attn_qkv Q4_K   10240x5120", QuantType::Q4K, 5120, 10240),
+        ("attn_qkv IQ3_S  10240x5120", QuantType::Iq3S, 5120, 10240),
+        ("attn_qkv IQ3XXS 10240x5120", QuantType::Iq3Xxs, 5120, 10240),
+        ("attn_q   Q2_K   12288x5120", QuantType::Q2K, 5120, 12288),
+        ("attn_k   Q5_K    1024x5120", QuantType::Q5K, 5120, 1024),
+        ("attn_out Q6_K    5120x6144", QuantType::Q6K, 6144, 5120),
+        ("ssm_ab   Q8_0      48x5120", QuantType::Q8_0, 5120, 48),
+        ("ffn_gate IQ4_XS 17408x5120", QuantType::Iq4Xs, 5120, 17408),
+    ];
+    let k1 = ColumnBatch::new(1)?;
+    let k2 = ColumnBatch::new(2)?;
+    let iters = 40usize;
+    for (label, qtype, in_dim, out_dim) in cases {
+        let row_bytes = qtype.row_bytes(in_dim)?;
+        let mut raw = vec![0x34u8; out_dim * row_bytes];
+        // Populate pseudo-random nibbles/bytes (with valid f16 scales) to reflect real weight entropy.
+        let mut x = 0x9e37_79b9u32;
+        for b in &mut raw {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = (x & 0xff) as u8;
+        }
+        let scale_le = 0x2c00u16.to_le_bytes();
+        for row in raw.chunks_exact_mut(row_bytes) {
+            for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                match qtype {
+                    QuantType::Q2K => {
+                        sb[80..82].copy_from_slice(&scale_le);
+                        sb[82..84].copy_from_slice(&scale_le);
+                    }
+                    QuantType::Q6K => sb[208..210].copy_from_slice(&scale_le),
+                    QuantType::Q4K | QuantType::Q5K => {
+                        sb[0..2].copy_from_slice(&scale_le);
+                        sb[2..4].copy_from_slice(&scale_le);
+                    }
+                    QuantType::F32 => {}
+                    _ => sb[0..2].copy_from_slice(&scale_le),
+                }
+            }
+        }
+        let handle = gpu.upload_matrix(qtype, &raw, in_dim, out_dim)?;
+        let acts = vec![0.01_f32; 2 * in_dim];
+        let mut out = vec![0.0_f32; 2 * out_dim];
+        // Warmup
+        gpu.execute_matrix_k_columns(handle, k1, &acts[..in_dim], &mut out[..out_dim])?;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            gpu.execute_matrix_k_columns(handle, k1, &acts[..in_dim], &mut out[..out_dim])?;
+        }
+        let s1 = t0.elapsed().as_secs_f64();
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            gpu.execute_matrix_k_columns(handle, k2, &acts, &mut out)?;
+        }
+        let s2 = t1.elapsed().as_secs_f64();
+        let bytes = (out_dim * row_bytes) as f64;
+        println!(
+            "  {label:28} ({:5.1} MB): K=1 {:6.3} ms ({:5.1} GB/s) | K=2 {:6.3} ms ({:5.1} GB/s)",
+            bytes / 1e6,
+            s1 * 1e3 / iters as f64,
+            bytes * iters as f64 / (s1 * 1e9),
+            s2 * 1e3 / iters as f64,
+            bytes * iters as f64 / (s2 * 1e9),
+        );
+    }
     Ok(())
 }
 

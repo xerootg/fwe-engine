@@ -585,7 +585,7 @@ fn dequantize_iq4_xs_block(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError
 }
 
 /// Authoritative 256-entry GGML `IQ3_XXS` magnitude codebook (4 packed u8 magnitudes per u32).
-const IQ3XXS_GRID: [u32; 256] = [
+pub const IQ3XXS_GRID: [u32; 256] = [
     0x0404_0404,
     0x0404_0414,
     0x0404_0424,
@@ -845,7 +845,7 @@ const IQ3XXS_GRID: [u32; 256] = [
 ];
 
 /// Authoritative 512-entry GGML `IQ3_S` magnitude codebook (4 packed u8 magnitudes per u32).
-const IQ3S_GRID: [u32; 512] = [
+pub const IQ3S_GRID: [u32; 512] = [
     0x0101_0101,
     0x0101_0103,
     0x0101_0105,
