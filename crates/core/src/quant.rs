@@ -98,6 +98,30 @@ impl Iq4XsBlock {
     pub fn d(self) -> f32 {
         f16_to_f32(self.d_f16)
     }
+
+    /// Raw IEEE-754 binary16 super-block scale bits.
+    #[must_use]
+    pub const fn d_f16(self) -> u16 {
+        self.d_f16
+    }
+
+    /// High 2 bits of all eight 6-bit sub-block scales.
+    #[must_use]
+    pub const fn scales_h(self) -> u16 {
+        self.scales_h
+    }
+
+    /// Low 4 bits of all eight 6-bit sub-block scales (two per byte).
+    #[must_use]
+    pub const fn scales_l(&self) -> &[u8; 4] {
+        &self.scales_l
+    }
+
+    /// Packed 4-bit `KVALUES_IQ4NL` lookup indices (256 weights in 128 bytes).
+    #[must_use]
+    pub const fn qs(&self) -> &[u8; 128] {
+        &self.qs
+    }
 }
 
 /// Quantized 8-bit activation super-block (256 elements).

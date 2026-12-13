@@ -3,13 +3,14 @@
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Instant;
 
-use fwe_backend_cpu::CpuBackend;
+use fwe_backend_cpu::{CpuBackend, DEFAULT_CPU_THREADS};
 use fwe_backend_cuda::CudaDeviceProfile;
 use fwe_backend_fpga::{FpgaBackend, FpgaBoardProfile};
 use fwe_core::backend::{RowSliceBackend, RowSliceJob};
 use fwe_core::config::ModelConfig;
-use fwe_core::quant::{Iq4XsBlock, Q8KBlock, QK_K};
+use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
 use fwe_core::tensor::{ColumnBatch, MatrixShape, RowRange, TensorRole, WeightFormat};
 use fwe_formats::gguf::{GgmlType, GgufFile};
 use fwe_formats::packer::{PackDirective, pack_iq4_xs_bundle};
@@ -44,6 +45,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "inspect-gguf" => cmd_inspect_gguf(&args[1..]),
         "plan" => cmd_plan(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
+        "bench-cpu" => cmd_bench_cpu(&args[1..]),
         "verify-split" => {
             if args.len() > 1 {
                 return Err("usage: fwe verify-split".into());
@@ -69,6 +71,9 @@ fn print_usage() {
     );
     println!(
         "  pack <in.gguf> <out-dir> [--u200]  Pack IQ4_XS FFN slices into hardware-native bundle"
+    );
+    println!(
+        "  bench-cpu [--threads N] [--k 1..8] [--iters N]  Benchmark AVX2 K-column FFN matmul"
     );
     println!(
         "  verify-split                       Verify bit-exact K=3 CPU+FPGA split vs CPU-only"
@@ -360,6 +365,102 @@ fn cmd_plan(flags: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         fpga_layers,
         plan.layers().len(),
         (plan.fpga_weight_bytes() as f64) / (1024.0 * 1024.0)
+    );
+    Ok(())
+}
+
+fn cmd_bench_cpu(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut threads = DEFAULT_CPU_THREADS;
+    let mut k_val: usize = 3;
+    let mut iters: usize = 20;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--threads" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("missing value for `--threads`".into());
+                };
+                threads = v.parse::<usize>()?;
+                if threads == 0 {
+                    return Err("`--threads` must be >= 1".into());
+                }
+                i += 2;
+            }
+            "--k" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("missing value for `--k`".into());
+                };
+                k_val = v.parse::<usize>()?;
+                i += 2;
+            }
+            "--iters" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("missing value for `--iters`".into());
+                };
+                iters = v.parse::<usize>()?;
+                if iters == 0 {
+                    return Err("`--iters` must be >= 1".into());
+                }
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unknown flag `{other}` (usage: fwe bench-cpu [--threads N] [--k 1..8] [--iters N])"
+                )
+                .into());
+            }
+        }
+    }
+
+    let cfg = ModelConfig::qwen3_8_27b()?;
+    let shape = MatrixShape::new(cfg.intermediate_size(), cfg.hidden_size())?;
+    let rows = RowRange::new(0, shape.rows(), shape.rows())?;
+    let cols = ColumnBatch::new(k_val)?;
+    let sb = shape.super_blocks_per_row();
+
+    let block = Iq4XsBlock::from_parts(0x3800, 0x5a5a, [0x12, 0x34, 0x56, 0x78], [0x5a; 128]);
+    let weights = vec![block; shape.rows() * sb];
+    let mut raw_act = [0.0_f32; QK_K];
+    for (idx, v) in raw_act.iter_mut().enumerate() {
+        *v = ((idx as f32) - 128.0) * 0.01;
+    }
+    let act_block = Q8KBlock::quantize(&raw_act)?;
+    let acts = vec![act_block; cols.get() * sb];
+
+    let mut cpu = CpuBackend::host_ddr5_profile_with_threads(shape.rows(), threads)?;
+    let job = RowSliceJob {
+        shape,
+        rows,
+        columns: cols,
+        weight_blocks: &weights,
+        activation_blocks: &acts,
+    };
+    let mut out = vec![0.0_f32; cols.get() * shape.rows()];
+
+    // Warmup
+    let p = cpu.submit_row_slice(&job)?;
+    cpu.finish_row_slice(p, &mut out)?;
+
+    let start = Instant::now();
+    for _ in 0..iters {
+        let pending = cpu.submit_row_slice(&job)?;
+        cpu.finish_row_slice(pending, &mut out)?;
+    }
+    let elapsed_s = start.elapsed().as_secs_f64();
+    let weight_bytes = (weights.len() * IQ4_XS_BLOCK_BYTES) as f64;
+    let ms_per_iter = (elapsed_s / iters as f64) * 1000.0;
+    let gbps = (weight_bytes * iters as f64) / (elapsed_s * 1e9);
+
+    println!(
+        "bench-cpu: {}x{} IQ4_XS (K={}, threads={}, avx2={}): {:.2} ms/matmul, {:.2} GB/s weight read, out[0]={:.4}",
+        shape.rows(),
+        shape.cols(),
+        cols.get(),
+        cpu.num_threads(),
+        cpu.avx2_enabled(),
+        ms_per_iter,
+        gbps,
+        out[0]
     );
     Ok(())
 }
