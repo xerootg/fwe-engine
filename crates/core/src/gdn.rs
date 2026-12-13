@@ -126,6 +126,34 @@ impl GdnLayerState {
         &self.conv_window
     }
 
+    /// Restores convolution and recurrent state from previously captured slices atomically.
+    pub fn restore_state(
+        &mut self,
+        conv_window: &[f32],
+        recurrent_state: &[f32],
+    ) -> Result<(), GdnError> {
+        if conv_window.len() != self.conv_window.len() {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "conv_window",
+                expected: self.conv_window.len(),
+                actual: conv_window.len(),
+            });
+        }
+        if recurrent_state.len() != self.recurrent_state.len() {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "recurrent_state",
+                expected: self.recurrent_state.len(),
+                actual: recurrent_state.len(),
+            });
+        }
+        if !all_finite(conv_window) || !all_finite(recurrent_state) {
+            return Err(GdnError::Math(MathError::NonFiniteValue));
+        }
+        self.conv_window.copy_from_slice(conv_window);
+        self.recurrent_state.copy_from_slice(recurrent_state);
+        Ok(())
+    }
+
     /// Advances the depthwise causal Conv1d window by one token and applies SiLU into `mixed_out`.
     ///
     /// Validates all inputs and weights before mutating `conv_window` so errors leave state intact.

@@ -279,8 +279,10 @@ pub fn dequantize_block(qtype: QuantType, src: &[u8], dst: &mut [f32]) -> Result
     }
 }
 
+/// Extracts the 6-bit `(scale, min)` pair for sub-block `j` (`0..8`) from a 12-byte Q4_K / Q5_K scale table.
 #[inline]
-fn get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
+#[must_use]
+pub const fn get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
     if j < 4 {
         (scales[j] & 63, scales[j + 4] & 63)
     } else {

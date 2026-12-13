@@ -4,6 +4,7 @@
 //! K-column kernels, matching `fwe_core::quant::vec_dot_iq4_xs_q8_k` bit-for-bit.
 
 pub(crate) mod pool;
+pub(crate) mod simd_mixed_x86;
 pub(crate) mod simd_x86;
 
 use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSliceJob};
@@ -148,6 +149,7 @@ impl CpuBackend {
             in_dim,
             total_rows,
             columns.get(),
+            self.use_avx2,
             activations,
             output,
         )
