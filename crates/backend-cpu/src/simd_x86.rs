@@ -14,10 +14,13 @@ use core::arch::x86_64::{
     _mm256_setzero_si256, _mm256_sign_epi8,
 };
 
-use fwe_core::quant::{
-    Iq4XsBlock, KVALUES_IQ4NL, Q8KBlock, SUB_BLOCKS_PER_SUPER, vec_dot_iq4_xs_q8_k,
-};
+use fwe_core::quant::{Iq4XsBlock, Q8KBlock, vec_dot_iq4_xs_q8_k};
+#[cfg(target_arch = "x86_64")]
+use fwe_core::quant::{KVALUES_IQ4NL, SUB_BLOCKS_PER_SUPER};
 use fwe_core::tensor::MAX_DECODE_COLUMNS;
+
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(MAX_DECODE_COLUMNS == 8);
 
 /// Returns true if the running CPU supports the AVX2 + FMA decode-once kernel.
 #[must_use]
@@ -32,9 +35,9 @@ pub fn has_avx2_fma() -> bool {
     }
 }
 
-/// Evaluates `row_count` rows of an IQ4_XS matrix against `k` (`1..=MAX_DECODE_COLUMNS`)
-/// Q8_K activation columns, writing column-major outputs into `output` where each column
-/// has stride `output_row_stride` (`>= row_count`) starting at `row_offset`.
+/// Evaluates rows `[row_start..row_end)` of an IQ4_XS matrix (`total_rows`, `sb_per_row`) against
+/// `k` (`1..=MAX_DECODE_COLUMNS`) Q8_K activation columns, writing column-major outputs into
+/// `output[col * total_rows + row]`.
 ///
 /// Uses AVX2 + FMA decode-once kernels on capable x86_64 hosts and falls back to the
 /// bit-identical portable `fwe-core` kernel otherwise.
@@ -141,8 +144,7 @@ unsafe fn eval_rows_avx2_dispatch(
     k: usize,
     output: &mut [f32],
 ) {
-    // SAFETY: caller validated AVX2+FMA and all slice lengths (`total_rows * sb_per_row`,
-    // `k * sb_per_row`, `k * total_rows`) and `1 <= k <= MAX_DECODE_COLUMNS`.
+    // SAFETY: `eval_rows_k_col` validated AVX2+FMA and all slice lengths and bounds (`1 <= k <= 8`).
     unsafe {
         match k {
             1 => eval_rows_avx2_const::<1>(
@@ -224,7 +226,7 @@ unsafe fn eval_rows_avx2_dispatch(
                 row_start,
                 row_end,
                 total_rows,
-                k.min(MAX_DECODE_COLUMNS),
+                k,
                 output,
             ),
         }
@@ -331,7 +333,6 @@ mod tests {
         let rows = 17usize;
         let sb_per_row = 6usize;
 
-        // Deterministic pseudo-random IQ4_XS blocks covering negative/positive scales and subnormals.
         let mut weights = Vec::with_capacity(rows * sb_per_row);
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next_u64 = || {
@@ -341,10 +342,31 @@ mod tests {
             state
         };
 
+        // Include +0.0, -0.0 (0x8000), smallest subnormal (0x0001), and negative/positive scales.
         let f16_pool: [u16; 8] = [
-            0x3c00, 0xbc00, 0x3800, 0xb400, 0x2c00, 0x0001, 0x0000, 0x4200,
+            0x3c00, 0xbc00, 0x3800, 0x8000, 0x2c00, 0x0001, 0x0000, 0x4200,
         ];
-        for _ in 0..(rows * sb_per_row) {
+        for idx in 0..(rows * sb_per_row) {
+            if idx == 0 {
+                // Saturation-boundary block: all index 0 (-127) and scale -32 (ls=0).
+                weights.push(Iq4XsBlock::from_parts(
+                    0x3c00,
+                    0x0000,
+                    [0x00; 4],
+                    [0x00; 128],
+                ));
+                continue;
+            }
+            if idx == 1 {
+                // Maximum positive scale (+31, ls=63) with index 15 (+113).
+                weights.push(Iq4XsBlock::from_parts(
+                    0x3c00,
+                    0xffff,
+                    [0xff; 4],
+                    [0xff; 128],
+                ));
+                continue;
+            }
             let d_f16 = f16_pool[(next_u64() as usize) & 7];
             let scales_h = (next_u64() & 0xffff) as u16;
             let s_raw = next_u64();
@@ -363,7 +385,15 @@ mod tests {
         }
 
         let mut activations = Vec::with_capacity(MAX_DECODE_COLUMNS * sb_per_row);
-        for _ in 0..(MAX_DECODE_COLUMNS * sb_per_row) {
+        for idx in 0..(MAX_DECODE_COLUMNS * sb_per_row) {
+            if idx == 0 {
+                activations.push(Q8KBlock::from_parts(1.0, [-127i8; QK_K])?);
+                continue;
+            }
+            if idx == 1 {
+                activations.push(Q8KBlock::from_parts(1.0, [127i8; QK_K])?);
+                continue;
+            }
             let mut raw = [0.0_f32; QK_K];
             for v in &mut raw {
                 let bits = (next_u64() & 0xffff) as i32 - 32768;
@@ -377,37 +407,42 @@ mod tests {
             let mut ref_out = vec![0.0_f32; k * rows];
             let mut simd_out = vec![0.0_f32; k * rows];
 
-            eval_rows_k_col(
-                &weights,
-                act_slice,
-                sb_per_row,
-                0,
-                rows,
-                rows,
-                k,
-                false,
-                &mut ref_out,
-            );
-            eval_rows_k_col(
-                &weights,
-                act_slice,
-                sb_per_row,
-                0,
-                rows,
-                rows,
-                k,
-                true,
-                &mut simd_out,
-            );
-
-            for (idx, (&a, &b)) in ref_out.iter().zip(simd_out.iter()).enumerate() {
-                assert_eq!(
-                    a.to_bits(),
-                    b.to_bits(),
-                    "bit mismatch at k={k}, idx={idx}: ref={a} (0x{:08x}) vs simd={b} (0x{:08x})",
-                    a.to_bits(),
-                    b.to_bits()
+            // Exercise non-zero `row_start` as well as full-range dispatch.
+            for (r_start, r_end) in [(0, rows), (5, 13)] {
+                ref_out.fill(0.0);
+                simd_out.fill(0.0);
+                eval_rows_k_col(
+                    &weights,
+                    act_slice,
+                    sb_per_row,
+                    r_start,
+                    r_end,
+                    rows,
+                    k,
+                    false,
+                    &mut ref_out,
                 );
+                eval_rows_k_col(
+                    &weights,
+                    act_slice,
+                    sb_per_row,
+                    r_start,
+                    r_end,
+                    rows,
+                    k,
+                    true,
+                    &mut simd_out,
+                );
+
+                for (idx, (&a, &b)) in ref_out.iter().zip(simd_out.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "bit mismatch at k={k}, rows={r_start}..{r_end}, idx={idx}: ref={a} (0x{:08x}) vs simd={b} (0x{:08x})",
+                        a.to_bits(),
+                        b.to_bits()
+                    );
+                }
             }
         }
         Ok(())

@@ -449,7 +449,11 @@ fn cmd_bench_cpu(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let elapsed_s = start.elapsed().as_secs_f64();
     let weight_bytes = (weights.len() * IQ4_XS_BLOCK_BYTES) as f64;
     let ms_per_iter = (elapsed_s / iters as f64) * 1000.0;
-    let gbps = (weight_bytes * iters as f64) / (elapsed_s * 1e9);
+    let gbps = if elapsed_s > 0.0 {
+        (weight_bytes * iters as f64) / (elapsed_s * 1e9)
+    } else {
+        0.0
+    };
 
     println!(
         "bench-cpu: {}x{} IQ4_XS (K={}, threads={}, avx2={}): {:.2} ms/matmul, {:.2} GB/s weight read, out[0]={:.4}",

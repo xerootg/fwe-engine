@@ -5,11 +5,14 @@
 //! so hot matmuls perform zero heap allocations and acquire zero locks.
 
 use std::hint;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle, Thread};
 
+use fwe_core::backend::BackendError;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
+use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
 use crate::simd_x86::eval_rows_k_col;
 
@@ -21,9 +24,9 @@ const MIN_ROWS_PER_WORKER: usize = 8;
 
 /// Immutable description of one active row-parallel dispatch.
 ///
-/// The caller thread guarantees that `weights_ptr`, `activations_ptr`, and `output_ptr` remain
-/// valid for the entire duration between epoch increment and `done_count == worker_count`, and
-/// that each worker writes strictly disjoint row ranges `[row_start..row_end)` of `output_ptr`.
+/// Exclusive `&mut self` on `RowWorkerPool::execute_rows` guarantees at most one active
+/// `DispatchTask` at any instant; `weights_ptr`, `activations_ptr`, and `output_ptr` remain
+/// valid until `done_count == bg_total`, and each worker writes strictly disjoint row ranges.
 struct DispatchTask {
     weights_ptr: *const Iq4XsBlock,
     weights_len: usize,
@@ -37,8 +40,8 @@ struct DispatchTask {
     active_threads: usize,
 }
 
-// SAFETY: `DispatchTask` points to shared immutable inputs and a column-major output buffer
-// partitioned into strictly disjoint row indices across worker IDs `0..active_threads`.
+// SAFETY: `DispatchTask` is immutable during dispatch, points to shared immutable inputs,
+// and partitions `output_ptr` into strictly disjoint row indices across worker slots.
 unsafe impl Sync for DispatchTask {}
 unsafe impl Send for DispatchTask {}
 
@@ -46,13 +49,14 @@ struct PoolShared {
     epoch: AtomicU64,
     done_count: AtomicUsize,
     shutdown: AtomicBool,
+    worker_panicked: AtomicBool,
     task_ptr: AtomicPtr<DispatchTask>,
     sleeping: Vec<AtomicBool>,
 }
 
 /// Persistent row-parallel worker pool with zero locks and zero hot-path allocations.
 #[derive(Debug)]
-pub struct RowWorkerPool {
+pub(crate) struct RowWorkerPool {
     num_threads: usize,
     shared: Arc<PoolShared>,
     handles: Vec<JoinHandle<()>>,
@@ -84,6 +88,7 @@ impl RowWorkerPool {
             epoch: AtomicU64::new(0),
             done_count: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
+            worker_panicked: AtomicBool::new(false),
             task_ptr: AtomicPtr::new(core::ptr::null_mut()),
             sleeping,
         });
@@ -128,9 +133,11 @@ impl RowWorkerPool {
     }
 
     /// Executes `eval_rows_k_col` across `[0..total_rows)` in parallel using up to `num_threads`.
+    ///
+    /// Taking `&mut self` statically enforces single-caller exclusivity with zero runtime locks.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_rows(
-        &self,
+        &mut self,
         weight_blocks: &[Iq4XsBlock],
         activation_blocks: &[Q8KBlock],
         sb_per_row: usize,
@@ -138,16 +145,45 @@ impl RowWorkerPool {
         k: usize,
         use_avx2: bool,
         output: &mut [f32],
-    ) {
-        if total_rows == 0
-            || sb_per_row == 0
-            || k == 0
-            || k > fwe_core::tensor::MAX_DECODE_COLUMNS
-            || weight_blocks.len() < total_rows.saturating_mul(sb_per_row)
-            || activation_blocks.len() < k.saturating_mul(sb_per_row)
-            || output.len() < k.saturating_mul(total_rows)
-        {
-            return;
+    ) -> Result<(), BackendError> {
+        if total_rows == 0 || sb_per_row == 0 || k == 0 || k > MAX_DECODE_COLUMNS {
+            return Err(BackendError::InvalidCapability(
+                "invalid row/column geometry for CPU dispatch",
+            ));
+        }
+        let req_weights =
+            total_rows
+                .checked_mul(sb_per_row)
+                .ok_or(BackendError::InvalidCapability(
+                    "weight slice size overflow",
+                ))?;
+        if weight_blocks.len() < req_weights {
+            return Err(BackendError::WeightSliceLengthMismatch {
+                expected: req_weights,
+                actual: weight_blocks.len(),
+            });
+        }
+        let req_acts = k
+            .checked_mul(sb_per_row)
+            .ok_or(BackendError::InvalidCapability(
+                "activation slice size overflow",
+            ))?;
+        if activation_blocks.len() < req_acts {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: req_acts,
+                actual: activation_blocks.len(),
+            });
+        }
+        let req_out = k
+            .checked_mul(total_rows)
+            .ok_or(BackendError::InvalidCapability(
+                "output slice size overflow",
+            ))?;
+        if output.len() < req_out {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: req_out,
+                actual: output.len(),
+            });
         }
 
         let active_threads = self
@@ -167,15 +203,15 @@ impl RowWorkerPool {
                 use_avx2,
                 output,
             );
-            return;
+            return Ok(());
         }
 
         let bg_total = self.threads.len();
-        let mut task = DispatchTask {
+        let task = DispatchTask {
             weights_ptr: weight_blocks.as_ptr(),
-            weights_len: weight_blocks.len(),
+            weights_len: req_weights,
             activations_ptr: activation_blocks.as_ptr(),
-            activations_len: activation_blocks.len(),
+            activations_len: req_acts,
             output_ptr: output.as_mut_ptr(),
             sb_per_row,
             total_rows,
@@ -201,33 +237,45 @@ impl RowWorkerPool {
             }
         }
 
+        // Derive pointer from shared `&task` so caller and workers share immutable borrows cleanly.
+        let task_ref = &task;
         self.shared
             .task_ptr
-            .store(&mut task as *mut DispatchTask, Ordering::Release);
+            .store(core::ptr::from_ref(task_ref).cast_mut(), Ordering::Release);
         self.shared.done_count.store(0, Ordering::Release);
+        self.shared.worker_panicked.store(false, Ordering::Release);
 
-        let _guard = JoinGuard {
-            shared: &self.shared,
-            bg_total,
-        };
+        {
+            let _guard = JoinGuard {
+                shared: &self.shared,
+                bg_total,
+            };
 
-        // Dekker SeqCst release of new epoch, then unpark any sleeping background workers.
-        self.shared.epoch.fetch_add(1, Ordering::SeqCst);
-        for (i, thread) in self.threads.iter().enumerate() {
-            if self.shared.sleeping[i].load(Ordering::SeqCst) {
-                thread.unpark();
+            // Dekker SeqCst release of new epoch, then unpark any sleeping background workers.
+            self.shared.epoch.fetch_add(1, Ordering::SeqCst);
+            for (i, thread) in self.threads.iter().enumerate() {
+                if self.shared.sleeping[i].load(Ordering::SeqCst) {
+                    thread.unpark();
+                }
             }
+
+            // Caller thread executes slice 0 immediately.
+            let (start, end) = row_partition(0, active_threads, total_rows);
+            if start < end {
+                // SAFETY: caller owns slice 0 (`[start..end)`), disjoint from workers `1..active_threads`.
+                unsafe {
+                    run_worker_slice(task_ref, start, end);
+                }
+            }
+            // `_guard` drops here, joining all `bg_total` workers and clearing `task_ptr`.
         }
 
-        // Caller thread executes slice 0 immediately.
-        let (start, end) = row_partition(0, active_threads, total_rows);
-        if start < end {
-            // SAFETY: caller owns slice 0 (`[start..end)`), disjoint from workers `1..active_threads`.
-            unsafe {
-                run_worker_slice(&task, start, end);
-            }
+        if self.shared.worker_panicked.load(Ordering::Acquire) {
+            return Err(BackendError::HardwareUnavailable(
+                "CPU worker thread panicked during execution",
+            ));
         }
-        // `_guard` drops here, spinning until all `bg_total` workers finish and clearing `task_ptr`.
+        Ok(())
     }
 }
 
@@ -292,16 +340,24 @@ fn worker_loop(worker_idx: usize, worker_slot: usize, shared: Arc<PoolShared>) {
         seen_epoch = next_epoch;
         let ptr = shared.task_ptr.load(Ordering::Acquire);
         if !ptr.is_null() {
-            // SAFETY: caller keeps `DispatchTask` and its backing slices alive until
-            // `done_count == bg_total`; this worker only writes its disjoint `[start..end)` rows.
-            unsafe {
-                let task = &*ptr;
-                let (start, end) = row_partition(worker_slot, task.active_threads, task.total_rows);
-                if start < end {
-                    run_worker_slice(task, start, end);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: caller holds `&mut self` and keeps `DispatchTask` and its backing
+                // slices alive until `done_count == bg_total`; this worker only writes its
+                // disjoint `[start..end)` row range.
+                unsafe {
+                    let task = &*ptr;
+                    let (start, end) =
+                        row_partition(worker_slot, task.active_threads, task.total_rows);
+                    if start < end {
+                        run_worker_slice(task, start, end);
+                    }
                 }
+            }));
+            if result.is_err() {
+                shared.worker_panicked.store(true, Ordering::Release);
             }
         }
+        // Always signal completion even on unwind so caller never deadlocks.
         shared.done_count.fetch_add(1, Ordering::Release);
     }
 }
@@ -309,22 +365,22 @@ fn worker_loop(worker_idx: usize, worker_slot: usize, shared: Arc<PoolShared>) {
 /// Executes `[row_start..row_end)` directly into the disjoint rows of `task.output_ptr`.
 ///
 /// # Safety
-/// - `task.weights_ptr` and `task.activations_ptr` must be valid for their recorded lengths.
+/// - `task.weights_ptr` and `task.activations_ptr` must be valid for `weights_len` and
+///   `activations_len`, which `RowWorkerPool::execute_rows` verified with `checked_mul`.
 /// - No other thread may read or write `output_ptr[col * total_rows + r]` for `r in row_start..row_end`
 ///   and `col in 0..task.k` concurrently.
 unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize) {
     let sb = task.sb_per_row;
     let k = task.k;
 
-    // SAFETY: slice bounds validated by `RowSliceJob::validate` before dispatch.
+    // SAFETY: `RowWorkerPool::execute_rows` validated lengths with `checked_mul` before dispatch.
     let weights = unsafe { core::slice::from_raw_parts(task.weights_ptr, task.weights_len) };
     let activations =
         unsafe { core::slice::from_raw_parts(task.activations_ptr, task.activations_len) };
 
-    // Use a small stack buffer for small row slices or write per-row directly into disjoint
-    // elements via raw pointer writes without creating overlapping `&mut [f32]` references.
+    // Small stack tile avoids overlapping `&mut [f32]` aliasing across column-major strides.
     const STACK_TILE_ROWS: usize = 64;
-    let mut tile_buf = [0.0_f32; STACK_TILE_ROWS * fwe_core::tensor::MAX_DECODE_COLUMNS];
+    let mut tile_buf = [0.0_f32; STACK_TILE_ROWS * MAX_DECODE_COLUMNS];
 
     let mut r = row_start;
     while r < row_end {
@@ -344,7 +400,6 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
             tile_out,
         );
 
-        // Scatter-free contiguous row-tile copy per column into disjoint output slots.
         for col in 0..k {
             let src = &tile_out[col * tile_rows..(col + 1) * tile_rows];
             let dst_offset = col * task.total_rows + r;
@@ -384,7 +439,8 @@ mod tests {
 
     #[test]
     fn worker_pool_matches_single_thread_bit_for_bit() -> Result<(), Box<dyn std::error::Error>> {
-        let rows = 131usize;
+        // 300 rows on 4 threads (> 64-row stack tile per worker) exercises multi-tile loops.
+        let rows = 300usize;
         let sb_per_row = 4usize;
         let k = 3usize;
 
@@ -415,14 +471,14 @@ mod tests {
             }
         }
 
-        let pool1 = RowWorkerPool::new(1)?;
-        let pool4 = RowWorkerPool::new(4)?;
+        let mut pool1 = RowWorkerPool::new(1)?;
+        let mut pool4 = RowWorkerPool::new(4)?;
         let mut out1 = vec![0.0_f32; k * rows];
         let mut out4 = vec![0.0_f32; k * rows];
 
-        pool1.execute_rows(&weights, &acts, sb_per_row, rows, k, true, &mut out1);
+        pool1.execute_rows(&weights, &acts, sb_per_row, rows, k, true, &mut out1)?;
         for _ in 0..5 {
-            pool4.execute_rows(&weights, &acts, sb_per_row, rows, k, true, &mut out4);
+            pool4.execute_rows(&weights, &acts, sb_per_row, rows, k, true, &mut out4)?;
             for (i, (&a, &b)) in out1.iter().zip(out4.iter()).enumerate() {
                 assert_eq!(a.to_bits(), b.to_bits(), "mismatch at idx {i}");
             }

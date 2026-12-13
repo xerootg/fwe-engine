@@ -3,8 +3,8 @@
 //! Combines a persistent zero-lock P-core worker pool with bit-exact AVX2 + FMA decode-once
 //! K-column kernels, matching `fwe_core::quant::vec_dot_iq4_xs_q8_k` bit-for-bit.
 
-pub mod pool;
-pub mod simd_x86;
+pub(crate) mod pool;
+pub(crate) mod simd_x86;
 
 use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSliceJob};
 use fwe_core::tensor::{DeviceKind, MAX_DECODE_COLUMNS, WeightFormat};
@@ -48,17 +48,7 @@ impl CpuBackend {
             l3_cache_bytes,
             vec![WeightFormat::CpuTiledIq4Xs],
         )?;
-        let pool = RowWorkerPool::new(num_threads)
-            .map_err(|_| BackendError::HardwareUnavailable("failed to spawn CPU worker pool"))?;
-        let scratch_len = max_rows
-            .checked_mul(MAX_DECODE_COLUMNS)
-            .ok_or(BackendError::InvalidCapability("max_rows scratch overflow"))?;
-        Ok(Self {
-            capabilities,
-            pool,
-            use_avx2: has_avx2_fma(),
-            scratch: vec![0.0_f32; scratch_len],
-        })
+        Self::from_capabilities(capabilities, max_rows, num_threads)
     }
 
     /// Static capabilities for the standard workstation host profile (no scratch or threads).
@@ -84,6 +74,14 @@ impl CpuBackend {
         num_threads: usize,
     ) -> Result<Self, BackendError> {
         let capabilities = Self::host_ddr5_capabilities()?;
+        Self::from_capabilities(capabilities, max_rows, num_threads)
+    }
+
+    fn from_capabilities(
+        capabilities: DeviceCapabilities,
+        max_rows: usize,
+        num_threads: usize,
+    ) -> Result<Self, BackendError> {
         let pool = RowWorkerPool::new(num_threads)
             .map_err(|_| BackendError::HardwareUnavailable("failed to spawn CPU worker pool"))?;
         let scratch_len = max_rows
@@ -132,7 +130,7 @@ impl RowSliceBackend for CpuBackend {
             job.columns.get(),
             self.use_avx2,
             &mut self.scratch[..output_len],
-        );
+        )?;
         Ok(CpuPending { output_len })
     }
 
@@ -161,7 +159,8 @@ mod tests {
     #[test]
     fn cpu_backend_matches_core_reference_across_k_columns()
     -> Result<(), Box<dyn std::error::Error>> {
-        let rows_n = 73usize;
+        // 300 rows on 4 threads (> 64-row worker tile per thread) exercises multi-tile dispatch.
+        let rows_n = 300usize;
         let shape = MatrixShape::new(rows_n, 512)?;
         let rows = RowRange::new(0, rows_n, rows_n)?;
         let cols = ColumnBatch::new(3)?;
