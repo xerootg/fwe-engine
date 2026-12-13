@@ -5,8 +5,11 @@
 //! and short-convolution state regardless of context length.
 
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use fwe_core::attention::{AttentionError, KvCacheView, KvPrecision};
+
+static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 use fwe_core::config::{AttentionSpec, LayerIndex, LayerKind, ModelConfig};
 use fwe_core::gdn::{GdnError, GdnLayerState};
 use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0, f32_to_f16, quantize_q8_0_block};
@@ -233,10 +236,14 @@ pub enum LayerStateSlot {
 
 /// Heap-allocated trunk state snapshot for zero-allocation MTP speculative rollback.
 ///
-/// Captures the exact `trunk_position` and every `LinearAttention` layer's `(conv_window,
-/// recurrent_state)` buffers; `FullAttention` layers roll back in O(1) via their KV cursors.
+/// Captures owning cache provenance, generation/pass binding, `trunk_position`, and every
+/// `LinearAttention` layer's `(conv_window, recurrent_state)` buffers; `FullAttention`
+/// layers roll back in O(1) via their KV cursors.
 #[derive(Debug)]
 pub struct TrunkSnapshot {
+    cache_id: u64,
+    generation: u64,
+    pass_seq: u64,
     trunk_position: usize,
     preserved_columns: usize,
     valid: bool,
@@ -259,6 +266,11 @@ impl TrunkSnapshot {
         self.preserved_columns
     }
 
+    #[must_use]
+    pub(crate) const fn pass_seq(&self) -> u64 {
+        self.pass_seq
+    }
+
     pub(crate) fn write_gdn_layer(
         &mut self,
         gdn_idx: usize,
@@ -276,7 +288,15 @@ impl TrunkSnapshot {
         Ok(())
     }
 
-    pub(crate) fn finalize(&mut self, trunk_position: usize, preserved_columns: usize) {
+    pub(crate) fn finalize(
+        &mut self,
+        generation: u64,
+        pass_seq: u64,
+        trunk_position: usize,
+        preserved_columns: usize,
+    ) {
+        self.generation = generation;
+        self.pass_seq = pass_seq;
         self.trunk_position = trunk_position;
         self.preserved_columns = preserved_columns;
         self.valid = true;
@@ -293,6 +313,9 @@ impl TrunkSnapshot {
 /// desynchronize `trunk_position` from individual KV/GDN states.
 #[derive(Debug)]
 pub struct HybridLayerCache {
+    cache_id: u64,
+    generation: u64,
+    pass_seq: u64,
     max_seq_len: usize,
     trunk_position: usize,
     poisoned: bool,
@@ -349,6 +372,9 @@ impl HybridLayerCache {
             None
         };
         Ok(Box::new(Self {
+            cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            generation: 0,
+            pass_seq: 0,
             max_seq_len,
             trunk_position: 0,
             poisoned: false,
@@ -397,7 +423,7 @@ impl HybridLayerCache {
         mtp.rollback_to(new_seq_len)
     }
 
-    /// Pre-allocates a reusable `TrunkSnapshot` sized to all linear-attention layers in this cache.
+    /// Pre-allocates a reusable `TrunkSnapshot` bound to this cache instance.
     #[must_use]
     pub fn allocate_trunk_snapshot(&self) -> Box<TrunkSnapshot> {
         let mut gdn_layers = Vec::new();
@@ -410,6 +436,9 @@ impl HybridLayerCache {
             }
         }
         Box::new(TrunkSnapshot {
+            cache_id: self.cache_id,
+            generation: self.generation,
+            pass_seq: 0,
             trunk_position: 0,
             preserved_columns: 0,
             valid: false,
@@ -417,9 +446,22 @@ impl HybridLayerCache {
         })
     }
 
-    /// Returns `true` if `snap`'s layer geometry matches this cache's linear-attention layers.
     #[must_use]
-    pub(crate) fn snapshot_matches_geometry(&self, snap: &TrunkSnapshot) -> bool {
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[must_use]
+    pub(crate) const fn pass_seq(&self) -> u64 {
+        self.pass_seq
+    }
+
+    /// Returns `true` if `snap` was allocated for this exact cache and matches GDN geometry.
+    #[must_use]
+    pub(crate) fn snapshot_matches_cache(&self, snap: &TrunkSnapshot) -> bool {
+        if snap.cache_id != self.cache_id {
+            return false;
+        }
         let mut gdn_idx = 0usize;
         for slot in &self.layers {
             if let LayerStateSlot::LinearAttention(gdn) = slot {
@@ -437,10 +479,10 @@ impl HybridLayerCache {
     }
 
     /// Atomically rolls back all full-attention KV cursors and linear-attention GDN states
-    /// to a previously captured `TrunkSnapshot` (zero heap allocations).
+    /// to a previously captured `TrunkSnapshot` from the current generation (zero heap allocs).
     pub fn restore_trunk_snapshot(&mut self, snap: &TrunkSnapshot) -> Result<(), CacheError> {
         self.check_healthy()?;
-        if !snap.valid || !self.snapshot_matches_geometry(snap) {
+        if !snap.valid || snap.generation != self.generation || !self.snapshot_matches_cache(snap) {
             return Err(CacheError::InvalidSnapshot);
         }
         if snap.trunk_position > self.trunk_position {
@@ -449,25 +491,17 @@ impl HybridLayerCache {
                 current: self.trunk_position,
             });
         }
-        // Pre-validate every full-attention cursor and GDN slice finiteness before mutating state.
-        let mut gdn_idx = 0usize;
+        // Pre-validate every full-attention cursor before mutating any state.
+        // Private `TrunkSnapshot` slices are populated solely from validated finite GDN states;
+        // `GdnLayerState::restore_state` checks finiteness once during copy without double-scanning.
         for slot in &self.layers {
-            match slot {
-                LayerStateSlot::FullAttention(kv) => {
-                    if snap.trunk_position > kv.seq_len() {
-                        return Err(CacheError::InvalidRollback {
-                            target: snap.trunk_position,
-                            current: kv.seq_len(),
-                        });
-                    }
-                }
-                LayerStateSlot::LinearAttention(_) => {
-                    let (conv, rec) = &snap.gdn_layers[gdn_idx];
-                    if !conv.iter().all(|v| v.is_finite()) || !rec.iter().all(|v| v.is_finite()) {
-                        return Err(CacheError::NonFiniteValue);
-                    }
-                    gdn_idx += 1;
-                }
+            if let LayerStateSlot::FullAttention(kv) = slot
+                && snap.trunk_position > kv.seq_len()
+            {
+                return Err(CacheError::InvalidRollback {
+                    target: snap.trunk_position,
+                    current: kv.seq_len(),
+                });
             }
         }
         let mut gdn_idx = 0usize;
@@ -484,12 +518,16 @@ impl HybridLayerCache {
             }
         }
         self.trunk_position = snap.trunk_position;
+        self.generation = self.generation.wrapping_add(1);
+        self.pass_seq = self.pass_seq.wrapping_add(1);
         Ok(())
     }
 
     /// Resets all trunk KV buffers, GDN recurrent/conv states, MTP KV state, and clears poison.
     pub fn reset(&mut self) {
         self.trunk_position = 0;
+        self.generation = self.generation.wrapping_add(1);
+        self.pass_seq = self.pass_seq.wrapping_add(1);
         self.poisoned = false;
         for slot in &mut self.layers {
             match slot {
@@ -525,6 +563,7 @@ impl HybridLayerCache {
             });
         }
         self.trunk_position = next;
+        self.pass_seq = self.pass_seq.wrapping_add(1);
         Ok(())
     }
 

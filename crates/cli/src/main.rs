@@ -728,12 +728,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if use_mtp {
             for c in 0..chunk.len() {
                 if let Some(&next_p) = prompt_tokens.get(chunk_start + c + 1) {
-                    runner.sync_mtp_kv_from_trunk_col(
-                        &mut model,
-                        next_p,
-                        c,
-                        (chunk_start + c) as u32,
-                    )?;
+                    let pos_u32 = u32::try_from(chunk_start + c)?;
+                    runner.sync_mtp_kv_from_trunk_col(&mut model, next_p, c, pos_u32)?;
                 }
             }
         }
@@ -773,7 +769,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if !emit_token(next_token, &mut generated, &mut pending_utf8, &mut stdout)? {
             let mut cur_tok = next_token;
             let mut cur_h_col = last_chunk_len - 1;
-            let mut cur_h_pos = (runner.trunk_position() - 1) as u32;
+            let mut cur_h_pos = u32::try_from(runner.trunk_position() - 1)?;
 
             while generated.len() < max_tokens {
                 let rem = max_tokens - generated.len();
@@ -783,6 +779,13 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     rem >= 2 && trunk_pos + 2 <= max_seq_len && mtp_pos + 2 <= max_seq_len;
 
                 if !can_speculate {
+                    // Sync MTP KV before `forward_columns` overwrites `last_normed_hidden`
+                    // if additional tokens may still follow this non-speculative step.
+                    if rem >= 2 && mtp_pos < max_seq_len {
+                        runner.sync_mtp_kv_from_trunk_col(
+                            &mut model, cur_tok, cur_h_col, cur_h_pos,
+                        )?;
+                    }
                     let logits = runner.forward_columns(&mut model, &[cur_tok])?;
                     let v1 = argmax_token(&logits[..vocab_size])?;
                     if emit_token(v1, &mut generated, &mut pending_utf8, &mut stdout)? {
@@ -790,7 +793,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     cur_tok = v1;
                     cur_h_col = 0;
-                    cur_h_pos = trunk_pos as u32;
+                    cur_h_pos = u32::try_from(trunk_pos)?;
                     continue;
                 }
 
@@ -801,7 +804,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 mtp_drafted += 1;
 
                 // 2. Verify `[cur_tok, d1]` in a single K=2 pass, snapshotting GDN after col 0.
-                let pos_t0 = trunk_pos as u32;
+                let pos_t0 = u32::try_from(trunk_pos)?;
                 let logits = runner.forward_columns_with_snapshot(
                     &mut model,
                     &[cur_tok, d1],

@@ -16,14 +16,15 @@ use core::arch::x86_64::{
     _mm256_set1_ps, _mm256_setzero_ps,
 };
 
-#[cfg(target_arch = "x86_64")]
-use fwe_core::ggml_quant::dequantize_block;
 use fwe_core::ggml_quant::{QuantType, dot_row_k_columns};
+#[cfg(target_arch = "x86_64")]
+use fwe_core::ggml_quant::{dequantize_block, get_scale_min_k4};
 use fwe_core::quant::QuantError;
 #[cfg(target_arch = "x86_64")]
-use fwe_core::quant::{KVALUES_IQ4NL, QK_K, f16_to_f32};
+use fwe_core::quant::{KVALUES_IQ4NL, Q8_0_BLOCK_BYTES, QK_K, QK8_0, f16_to_f32};
 use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
+#[cfg(target_arch = "x86_64")]
 use crate::simd_x86::has_avx2_fma;
 
 #[cfg(target_arch = "x86_64")]
@@ -121,19 +122,6 @@ unsafe fn hsum256_ps(v: __m256) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
-    if j < 4 {
-        (scales[j] & 63, scales[j + 4] & 63)
-    } else {
-        (
-            (scales[j + 4] & 0x0f) | ((scales[j - 4] >> 6) << 4),
-            (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
-        )
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn fmadd_8_across_k<const K: usize>(
     w_vec: __m256,
@@ -198,14 +186,15 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
             }
         }
         QuantType::Q8_0 => {
-            let n_blocks = in_dim / 32;
+            const BB: usize = Q8_0_BLOCK_BYTES;
+            let n_blocks = in_dim / QK8_0;
             for b in 0..n_blocks {
-                let blk = &row_bytes[b * 34..(b + 1) * 34];
+                let blk = &row_bytes[b * BB..(b + 1) * BB];
                 let d_vec = _mm256_set1_ps(f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
-                let qs_ptr = blk[2..34].as_ptr();
-                let base = b * 32;
+                let qs_ptr = blk[2..BB].as_ptr();
+                let base = b * QK8_0;
                 for g in 0..4 {
-                    // SAFETY: `g * 8 + 8 <= 32`, within `blk[2..34]`.
+                    // SAFETY: `g * 8 + 8 <= 32`, within `blk[2..BB]`.
                     let q8 = unsafe { _mm_loadl_epi64(qs_ptr.add(g * 8).cast::<__m128i>()) };
                     let q_f32 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));
                     let w_vec = _mm256_mul_ps(q_f32, d_vec);
@@ -217,20 +206,21 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
             }
         }
         QuantType::Iq4Nl => {
+            const BB: usize = QuantType::Iq4Nl.block_bytes();
             // SAFETY: `KVALUES_IQ4NL` is `[i8; 16]` (16 bytes), valid for unaligned 128-bit load.
             let lut = unsafe { _mm_loadu_si128(KVALUES_IQ4NL.as_ptr().cast::<__m128i>()) };
             let m4b = _mm_set1_epi8(0x0f);
-            let n_blocks = in_dim / 32;
+            let n_blocks = in_dim / QK8_0;
             for b in 0..n_blocks {
-                let blk = &row_bytes[b * 18..(b + 1) * 18];
+                let blk = &row_bytes[b * BB..(b + 1) * BB];
                 let d_vec = _mm256_set1_ps(f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
-                // SAFETY: `blk[2..18]` has exactly 16 bytes.
-                let packed = unsafe { _mm_loadu_si128(blk[2..18].as_ptr().cast::<__m128i>()) };
+                // SAFETY: `blk[2..BB]` has exactly 16 bytes.
+                let packed = unsafe { _mm_loadu_si128(blk[2..BB].as_ptr().cast::<__m128i>()) };
                 let lo_idx = _mm_and_si128(packed, m4b);
                 let hi_idx = _mm_and_si128(_mm_srli_epi16::<4>(packed), m4b);
                 let lo_vals = _mm_shuffle_epi8(lut, lo_idx);
                 let hi_vals = _mm_shuffle_epi8(lut, hi_idx);
-                let base = b * 32;
+                let base = b * QK8_0;
 
                 let w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_vals)), d_vec);
                 let w1 = _mm256_mul_ps(
@@ -252,14 +242,15 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
             }
         }
         QuantType::Q4K => {
+            const BB: usize = QuantType::Q4K.block_bytes();
             let m4b = _mm_set1_epi8(0x0f);
             let n_blocks = in_dim / QK_K;
             for b in 0..n_blocks {
-                let blk = &row_bytes[b * 144..(b + 1) * 144];
+                let blk = &row_bytes[b * BB..(b + 1) * BB];
                 let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
                 let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
                 let scales = &blk[4..16];
-                let qs = &blk[16..144];
+                let qs = &blk[16..BB];
 
                 let mut is = 0usize;
                 let mut base = b * QK_K;
@@ -299,17 +290,18 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
             }
         }
         QuantType::Q5K => {
+            const BB: usize = QuantType::Q5K.block_bytes();
             let m4b = _mm_set1_epi8(0x0f);
             let zero = _mm_setzero_si128();
             let bit16 = _mm_set1_epi8(16);
             let n_blocks = in_dim / QK_K;
             for b in 0..n_blocks {
-                let blk = &row_bytes[b * 176..(b + 1) * 176];
+                let blk = &row_bytes[b * BB..(b + 1) * BB];
                 let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
                 let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
                 let scales = &blk[4..16];
                 let qh_ptr = blk[16..48].as_ptr();
-                let qs = &blk[48..176];
+                let qs = &blk[48..BB];
 
                 let mut is = 0usize;
                 let mut u1: u8 = 1;
@@ -363,12 +355,13 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
             }
         }
         QuantType::Q6K => {
+            const BB: usize = QuantType::Q6K.block_bytes();
             let m4b = _mm_set1_epi8(0x0f);
             let m2b = _mm_set1_epi8(0x03);
             let bias32 = _mm_set1_epi8(32);
             let n_blocks = in_dim / QK_K;
             for b in 0..n_blocks {
-                let blk = &row_bytes[b * 210..(b + 1) * 210];
+                let blk = &row_bytes[b * BB..(b + 1) * BB];
                 let ql_all = &blk[0..128];
                 let qh_all = &blk[128..192];
                 let sc_all = &blk[192..208];

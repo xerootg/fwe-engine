@@ -282,11 +282,17 @@ impl Qwen35Runner {
 
     /// Atomically restores trunk KV cursors, GDN recurrent/conv states, and position from `snap`.
     ///
-    /// Preserves `last_normed_hidden(col)` for columns `0..snap.preserved_columns()` so the
-    /// caller can immediately draft from the verified trunk hidden state without recomputation.
+    /// Preserves `last_normed_hidden(col)` for columns `0..snap.preserved_columns()` only when
+    /// `snap` was captured on the immediately preceding pass; otherwise clears `last_trunk_columns`
+    /// so stale hidden states from an intervening pass can never be read.
     pub fn restore_trunk_snapshot(&mut self, snap: &TrunkSnapshot) -> Result<(), ModelError> {
+        let same_pass = snap.pass_seq() == self.cache.pass_seq();
         self.cache.restore_trunk_snapshot(snap)?;
-        self.last_trunk_columns = self.last_trunk_columns.min(snap.preserved_columns());
+        self.last_trunk_columns = if same_pass {
+            self.last_trunk_columns.min(snap.preserved_columns())
+        } else {
+            0
+        };
         Ok(())
     }
 
@@ -339,17 +345,16 @@ impl Qwen35Runner {
             max: MAX_DECODE_COLUMNS,
         })?;
         let k = cols.get();
-        if let Some((snap, snap_col)) = snapshot.as_mut() {
+        if let Some((snap, snap_col)) = snapshot.as_ref() {
             if *snap_col >= k {
                 return Err(ModelError::InvalidTrunkColumn {
                     col: *snap_col,
                     available: k,
                 });
             }
-            if !self.cache.snapshot_matches_geometry(snap) {
+            if !self.cache.snapshot_matches_cache(snap) {
                 return Err(ModelError::Cache(CacheError::InvalidSnapshot));
             }
-            snap.invalidate();
         }
         let start_pos = self.cache.trunk_position();
         let end_pos = start_pos
@@ -373,12 +378,16 @@ impl Qwen35Runner {
             }
         }
 
-        self.last_trunk_columns = 0;
-
-        // 1. Embed all K tokens into scratch.hidden[0..k * d.hidden] before touching layer state.
+        // 1. Embed all K tokens into scratch.hidden[0..k * d.hidden] before touching layer state
+        //    or invalidating any caller snapshot.
         for (c, &tok) in tokens.iter().enumerate() {
             let dst = &mut self.scratch.hidden[c * d.hidden..(c + 1) * d.hidden];
             weights.embed_token(tok, dst)?;
+        }
+
+        self.last_trunk_columns = 0;
+        if let Some((snap, _)) = snapshot.as_mut() {
+            snap.invalidate();
         }
 
         // 2. Execute trunk layers; any error during/after state mutation poisons the cache.
@@ -391,7 +400,12 @@ impl Qwen35Runner {
         self.cache.advance_trunk_position(k)?;
         self.last_trunk_columns = k;
         if let Some((snap, snap_col)) = snapshot {
-            snap.finalize(start_pos + snap_col + 1, snap_col + 1);
+            snap.finalize(
+                self.cache.generation(),
+                self.cache.pass_seq(),
+                start_pos + snap_col + 1,
+                snap_col + 1,
+            );
         }
         Ok(&self.scratch.logits[..k * d.vocab])
     }
@@ -1485,6 +1499,178 @@ mod tests {
                 "MTP KV sync mismatch at logit {idx}: full={a} vs fast={b}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn trunk_snapshot_rejects_cross_cache_stale_reset_divergent_branch_and_preserves_on_precond_err()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_hybrid_config()?;
+        let mut weights = SyntheticWeights::new(&cfg);
+
+        let mut runner_a = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let mut runner_b = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        let mut snap_a = runner_a.allocate_trunk_snapshot();
+        let mut snap_a2 = runner_a.allocate_trunk_snapshot();
+
+        let _ = runner_a.forward_columns_with_snapshot(
+            &mut weights,
+            &[3, 7],
+            Some((&mut snap_a, 0)),
+        )?;
+        let _ = runner_b.forward_columns(&mut weights, &[3, 7])?;
+
+        // 1. Cross-cache rejection (both on capture and on restore).
+        assert_eq!(
+            runner_b.restore_trunk_snapshot(&snap_a),
+            Err(ModelError::Cache(CacheError::InvalidSnapshot))
+        );
+        assert_eq!(
+            runner_b.forward_columns_with_snapshot(&mut weights, &[5], Some((&mut snap_a, 0))),
+            Err(ModelError::Cache(CacheError::InvalidSnapshot))
+        );
+        // Failed precondition on runner_b did not corrupt `snap_a`.
+        assert!(snap_a.is_valid());
+
+        // 2. Precondition error on owning runner (TokenOutOfRange) must preserve `snap_a`.
+        let bad_tok = runner_a.config().vocab_size() as u32;
+        assert!(
+            runner_a
+                .forward_columns_with_snapshot(&mut weights, &[bad_tok], Some((&mut snap_a, 0)))
+                .is_err()
+        );
+        assert!(snap_a.is_valid());
+
+        // 3. Intervening pass clears `last_normed_hidden` upon restoring an earlier snapshot.
+        let _ = runner_a.forward_columns_with_snapshot(
+            &mut weights,
+            &[9, 12],
+            Some((&mut snap_a2, 0)),
+        )?;
+        assert!(snap_a2.is_valid());
+        runner_a.restore_trunk_snapshot(&snap_a)?;
+        assert_eq!(runner_a.trunk_position(), 1);
+        assert!(runner_a.last_normed_hidden(0).is_none());
+
+        // 4. Divergent branch: `snap_a2` from the discarded branch must be rejected even after advancing.
+        let _ = runner_a.forward_columns(&mut weights, &[4, 8, 10])?;
+        assert_eq!(
+            runner_a.restore_trunk_snapshot(&snap_a2),
+            Err(ModelError::Cache(CacheError::InvalidSnapshot))
+        );
+
+        // 5. Post-reset stale snapshot must be rejected even after new sequence reaches same position.
+        let _ = runner_a.forward_columns_with_snapshot(
+            &mut weights,
+            &[1, 2],
+            Some((&mut snap_a, 0)),
+        )?;
+        runner_a.reset();
+        let _ = runner_a.forward_columns(&mut weights, &[1, 2, 3, 4, 5, 6])?;
+        assert_eq!(
+            runner_a.restore_trunk_snapshot(&snap_a),
+            Err(ModelError::Cache(CacheError::InvalidSnapshot))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_step_mtp_speculative_decode_matches_k1_greedy_identically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_hybrid_config()?;
+        let vocab = cfg.vocab_size();
+        let mut weights = SyntheticWeights::new(&cfg);
+        let prompt = [2u32, 5, 9, 13, 17, 21, 1, 6, 3, 7];
+        let max_tokens = 11usize;
+
+        // Reference K=1 greedy decode.
+        let mut ref_runner = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+        let mut next_tok = 0u32;
+        for chunk in prompt.chunks(MAX_DECODE_COLUMNS) {
+            let logits = ref_runner.forward_columns(&mut weights, chunk)?;
+            next_tok = argmax_token(&logits[(chunk.len() - 1) * vocab..chunk.len() * vocab])?;
+        }
+        let mut ref_gen = Vec::with_capacity(max_tokens);
+        for step in 0..max_tokens {
+            ref_gen.push(next_tok);
+            if step + 1 >= max_tokens {
+                break;
+            }
+            let logits = ref_runner.forward_columns(&mut weights, &[next_tok])?;
+            next_tok = argmax_token(&logits[..vocab])?;
+        }
+
+        // Speculative K=2 MTP decode (exercises chunked prefill sync, rejections, rollbacks, and rem==1).
+        let mut mtp_runner = Qwen35Runner::new_boxed(cfg, 64, KvPrecision::F32)?;
+        let mut snap = mtp_runner.allocate_trunk_snapshot();
+        let mut chunk_start = 0usize;
+        let mut last_chunk_len = 0usize;
+        let mut first_tok = 0u32;
+        for chunk in prompt.chunks(MAX_DECODE_COLUMNS) {
+            let logits = mtp_runner.forward_columns(&mut weights, chunk)?;
+            first_tok = argmax_token(&logits[(chunk.len() - 1) * vocab..chunk.len() * vocab])?;
+            for c in 0..chunk.len() {
+                if let Some(&next_p) = prompt.get(chunk_start + c + 1) {
+                    mtp_runner.sync_mtp_kv_from_trunk_col(
+                        &mut weights,
+                        next_p,
+                        c,
+                        u32::try_from(chunk_start + c)?,
+                    )?;
+                }
+            }
+            last_chunk_len = chunk.len();
+            chunk_start += chunk.len();
+        }
+
+        let mut mtp_gen = vec![first_tok];
+        let mut cur_tok = first_tok;
+        let mut cur_h_col = last_chunk_len - 1;
+        let mut cur_h_pos = u32::try_from(mtp_runner.trunk_position() - 1)?;
+
+        while mtp_gen.len() < max_tokens {
+            let rem = max_tokens - mtp_gen.len();
+            let trunk_pos = mtp_runner.trunk_position();
+            if rem < 2 {
+                let logits = mtp_runner.forward_columns(&mut weights, &[cur_tok])?;
+                mtp_gen.push(argmax_token(&logits[..vocab])?);
+                break;
+            }
+            let mtp_logits = mtp_runner.forward_mtp_draft_from_trunk_col(
+                &mut weights,
+                cur_tok,
+                cur_h_col,
+                cur_h_pos,
+            )?;
+            let d1 = argmax_token(mtp_logits)?;
+            let pos_t0 = u32::try_from(trunk_pos)?;
+            let logits = mtp_runner.forward_columns_with_snapshot(
+                &mut weights,
+                &[cur_tok, d1],
+                Some((&mut snap, 0)),
+            )?;
+            let v1 = argmax_token(&logits[..vocab])?;
+            let v2 = argmax_token(&logits[vocab..2 * vocab])?;
+            if v1 == d1 {
+                mtp_gen.push(d1);
+                if mtp_gen.len() >= max_tokens {
+                    break;
+                }
+                mtp_gen.push(v2);
+                mtp_runner.sync_mtp_kv_from_trunk_col(&mut weights, d1, 0, pos_t0)?;
+                cur_tok = v2;
+                cur_h_col = 1;
+                cur_h_pos = pos_t0 + 1;
+            } else {
+                mtp_runner.restore_trunk_snapshot(&snap)?;
+                mtp_gen.push(v1);
+                cur_tok = v1;
+                cur_h_col = 0;
+                cur_h_pos = pos_t0;
+            }
+        }
+
+        assert_eq!(mtp_gen, ref_gen);
         Ok(())
     }
 }
