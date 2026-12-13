@@ -1,7 +1,9 @@
-//! Placement planning, pre-allocated decode arenas, and zero-alloc heterogeneous scheduling.
+//! Placement planning, pre-allocated decode arenas, hybrid caches, and Qwen3.8 execution.
 //!
 //! Hot execution paths allocate zero heap memory, acquire zero locks, and cannot panic.
 
 pub mod arena;
+pub mod cache;
+pub mod model;
 pub mod planner;
 pub mod scheduler;

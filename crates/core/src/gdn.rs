@@ -12,6 +12,18 @@ use crate::ops::{MathError, l2_norm, rms_norm_gated, sigmoid, silu, softplus_f64
 /// Fixed epsilon used by Q/K L2 normalization inside `torch_recurrent_gated_delta_rule`.
 pub const QK_L2_NORM_EPS: f32 = 1e-6;
 
+/// Storage convention for the per-head decay parameter in Gated DeltaNet layers.
+///
+/// Raw checkpoints store `A_log` (`g = -exp(A_log) * softplus(a + dt_bias)`), while GGUF
+/// (`ssm_a`) pre-computes `-exp(A_log)` (`g = ssm_a * softplus(a + dt_bias)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GdnDecayConvention {
+    /// Raw checkpoint `A_log` parameter (`g = -exp(param) * softplus(a + dt_bias)`).
+    LogA,
+    /// Pre-negated exponential `ssm_a = -exp(A_log)` (`g = param * softplus(a + dt_bias)`).
+    NegExpA,
+}
+
 /// Heap-allocated per-layer recurrent and short-convolution state for one Gated DeltaNet layer.
 #[derive(Debug, Clone)]
 pub struct GdnLayerState {
@@ -138,8 +150,9 @@ impl GdnLayerState {
         z: &[f32],
         a: &[f32],
         b: &[f32],
-        a_log: &[f32],
+        a_param: &[f32],
         dt_bias: &[f32],
+        decay_convention: GdnDecayConvention,
         norm_weight: &[f32],
         rms_norm_eps: f32,
         output: &mut [f32],
@@ -187,11 +200,11 @@ impl GdnLayerState {
                 actual: b.len(),
             });
         }
-        if a_log.len() != nv {
+        if a_param.len() != nv {
             return Err(GdnError::SliceLengthMismatch {
-                name: "a_log",
+                name: "a_param",
                 expected: nv,
-                actual: a_log.len(),
+                actual: a_param.len(),
             });
         }
         if dt_bias.len() != nv {
@@ -217,7 +230,8 @@ impl GdnLayerState {
 
         // Pre-compute and validate all per-head discretizations before mutating state.
         for vh in 0..nv {
-            self.discretized_scratch[vh] = discretize_head(a[vh], b[vh], a_log[vh], dt_bias[vh])?;
+            self.discretized_scratch[vh] =
+                discretize_head(a[vh], b[vh], a_param[vh], dt_bias[vh], decay_convention)?;
         }
 
         let q_all = &mixed_qkv_conv[0..key_dim];
@@ -284,17 +298,25 @@ fn all_finite(slice: &[f32]) -> bool {
     slice.iter().all(|v| v.is_finite())
 }
 
-/// Computes `(decay, beta)` for one Gated DeltaNet value head in `f64` precision:
-/// `g = -exp(a_log) * softplus(a + dt_bias)`, `decay = exp(g)`, `beta = sigmoid(b)`.
-pub fn discretize_head(a: f32, b: f32, a_log: f32, dt_bias: f32) -> Result<(f32, f32), GdnError> {
-    if !a.is_finite() || !b.is_finite() || !a_log.is_finite() || !dt_bias.is_finite() {
+/// Computes `(decay, beta)` for one Gated DeltaNet value head in `f64` precision.
+pub fn discretize_head(
+    a: f32,
+    b: f32,
+    a_param: f32,
+    dt_bias: f32,
+    convention: GdnDecayConvention,
+) -> Result<(f32, f32), GdnError> {
+    if !a.is_finite() || !b.is_finite() || !a_param.is_finite() || !dt_bias.is_finite() {
         return Err(GdnError::Math(MathError::NonFiniteValue));
     }
     let sp = softplus_f64(f64::from(a) + f64::from(dt_bias));
     let g = if sp == 0.0 {
         0.0_f64
     } else {
-        -f64::from(a_log).exp() * sp
+        match convention {
+            GdnDecayConvention::LogA => -f64::from(a_param).exp() * sp,
+            GdnDecayConvention::NegExpA => f64::from(a_param) * sp,
+        }
     };
     let decay = g.exp() as f32;
     let beta = sigmoid(b);
@@ -384,7 +406,16 @@ mod tests {
         let mut out = [0.0_f32; 4];
 
         state.recurrent_step(
-            &mixed, &z, &a, &b, &a_log, &dt_bias, &norm_w, 1e-6, &mut out,
+            &mixed,
+            &z,
+            &a,
+            &b,
+            &a_log,
+            &dt_bias,
+            GdnDecayConvention::LogA,
+            &norm_w,
+            1e-6,
+            &mut out,
         )?;
 
         let s = state.recurrent_state();
@@ -432,6 +463,7 @@ mod tests {
                 &b,
                 &a_log,
                 &dt_bias,
+                GdnDecayConvention::LogA,
                 &norm_w,
                 1e-6,
                 &mut out_rec
@@ -444,9 +476,14 @@ mod tests {
 
     #[test]
     fn discretize_head_handles_extreme_a_log_and_negative_a() -> Result<(), GdnError> {
-        let (decay, beta) = discretize_head(-120.0, 0.0, 90.0, 0.0)?;
+        let (decay, beta) = discretize_head(-120.0, 0.0, 90.0, 0.0, GdnDecayConvention::LogA)?;
         assert!(decay.is_finite() && (0.0..=1.0).contains(&decay));
         assert!((beta - 0.5).abs() < 1e-6);
+
+        let (d_log, _) = discretize_head(0.5, 0.0, 1.0, 0.2, GdnDecayConvention::LogA)?;
+        let (d_neg, _) =
+            discretize_head(0.5, 0.0, -1.0_f32.exp(), 0.2, GdnDecayConvention::NegExpA)?;
+        assert!((d_log - d_neg).abs() < 1e-6);
         Ok(())
     }
 }

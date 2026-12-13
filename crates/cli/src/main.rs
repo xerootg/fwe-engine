@@ -566,10 +566,294 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fwe_core::config::{
+        AttentionSpec, LayerIndex, LayerKind, LinearAttentionSpec, MtpSpec, RopeSpec,
+    };
+    use fwe_core::gdn::GdnDecayConvention;
+    use fwe_core::ops::RmsNormConvention;
+    use fwe_runtime::model::{ModelError, ProjectionOp, Qwen35Runner, Qwen35Weights, argmax_token};
 
     #[test]
     fn split_k3_heterogeneous_execution_is_bit_identical() -> Result<(), Box<dyn std::error::Error>>
     {
         verify_k3_split_bit_exact()
+    }
+
+    struct HybridIq4XsWeights {
+        cfg: ModelConfig,
+        cpu: CpuBackend,
+        fpga: Option<FpgaBackend>,
+        arena: Box<DecodeArena>,
+        ffn_blocks: Vec<Iq4XsBlock>,
+        unit_hidden: Vec<f32>,
+        unit_head: Vec<f32>,
+        unit_vhead: Vec<f32>,
+        gdn_conv: Vec<f32>,
+        gdn_a: Vec<f32>,
+        gdn_dt: Vec<f32>,
+    }
+
+    impl HybridIq4XsWeights {
+        fn new(
+            cfg: ModelConfig,
+            split_with_fpga: bool,
+        ) -> Result<Self, Box<dyn std::error::Error>> {
+            let hidden = cfg.hidden_size();
+            let inter = cfg.intermediate_size();
+            let sb = hidden / QK_K;
+            let mut ffn_blocks = Vec::with_capacity(inter * sb);
+            for r in 0..inter {
+                for b in 0..sb {
+                    let mut qs = [0u8; 128];
+                    for (i, byte) in qs.iter_mut().enumerate() {
+                        let lo = ((r * 7 + b * 11 + i * 3) & 0x0f) as u8;
+                        let hi = ((r * 5 + b * 13 + i * 7 + 1) & 0x0f) as u8;
+                        *byte = lo | (hi << 4);
+                    }
+                    ffn_blocks.push(Iq4XsBlock::from_parts(
+                        0x2800,
+                        0x55aa,
+                        [0x12, 0x34, 0x56, 0x78],
+                        qs,
+                    ));
+                }
+            }
+            let lin = cfg.linear_attention();
+            let conv_dim = lin.num_key_heads() * lin.key_head_dim() * 2
+                + lin.num_value_heads() * lin.value_head_dim();
+            let mut gdn_conv = vec![0.0_f32; conv_dim * lin.conv_kernel_dim()];
+            for ch in 0..conv_dim {
+                gdn_conv[ch * lin.conv_kernel_dim() + (lin.conv_kernel_dim() - 1)] = 0.8;
+            }
+            let cpu = CpuBackend::host_ddr5_profile_with_threads(inter.max(hidden), 4)?;
+            let fpga = if split_with_fpga {
+                Some(FpgaBackend::new_simulated(
+                    FpgaBoardProfile::kintex_ku5p(false)?,
+                    inter.max(hidden),
+                ))
+            } else {
+                None
+            };
+            let arena = DecodeArena::new_boxed(&cfg);
+            Ok(Self {
+                unit_hidden: vec![1.0_f32; hidden],
+                unit_head: vec![1.0_f32; cfg.attention().head_dim()],
+                unit_vhead: vec![1.0_f32; lin.value_head_dim()],
+                gdn_conv,
+                gdn_a: vec![-0.4_f32; lin.num_value_heads()],
+                gdn_dt: vec![0.05_f32; lin.num_value_heads()],
+                cfg,
+                cpu,
+                fpga,
+                arena,
+                ffn_blocks,
+            })
+        }
+
+        fn run_iq4xs_ffn(
+            &mut self,
+            columns: ColumnBatch,
+            input: &[f32],
+            output: &mut [f32],
+        ) -> Result<(), ModelError> {
+            let k = columns.get();
+            let dim = self.cfg.hidden_size();
+            let sb = dim / QK_K;
+            let shape = MatrixShape::new(dim, dim).map_err(|_| ModelError::InternalInvariant)?;
+
+            let q8_buf = &mut self.arena.activation_q8_mut()[..k * sb];
+            for col in 0..k {
+                for b in 0..sb {
+                    let start = col * dim + b * QK_K;
+                    q8_buf[col * sb + b] = Q8KBlock::quantize(&input[start..start + QK_K])
+                        .map_err(|_| ModelError::WeightProvider("Q8_K quantization failed"))?;
+                }
+            }
+            let acts = q8_buf.to_vec();
+
+            if let Some(fpga) = self.fpga.as_mut() {
+                let fpga_rows =
+                    RowRange::new(0, 64, dim).map_err(|_| ModelError::InternalInvariant)?;
+                let cpu_rows =
+                    RowRange::new(64, dim, dim).map_err(|_| ModelError::InternalInvariant)?;
+                let fpga_w = &self.ffn_blocks[..fpga_rows.len() * sb];
+                let cpu_w = &self.ffn_blocks[fpga_rows.len() * sb..];
+                SplitMatMulScheduler::execute_split(
+                    &mut self.cpu,
+                    fpga,
+                    &mut self.arena,
+                    shape,
+                    fpga_rows,
+                    cpu_rows,
+                    columns,
+                    fpga_w,
+                    cpu_w,
+                    &acts,
+                    output,
+                )
+                .map_err(|_| ModelError::WeightProvider("split FFN failed"))
+            } else {
+                let all_rows =
+                    RowRange::new(0, dim, dim).map_err(|_| ModelError::InternalInvariant)?;
+                let job = RowSliceJob {
+                    shape,
+                    rows: all_rows,
+                    columns,
+                    weight_blocks: &self.ffn_blocks,
+                    activation_blocks: &acts,
+                };
+                let pending = self
+                    .cpu
+                    .submit_row_slice(&job)
+                    .map_err(|_| ModelError::WeightProvider("cpu submit failed"))?;
+                self.cpu
+                    .finish_row_slice(pending, output)
+                    .map_err(|_| ModelError::WeightProvider("cpu finish failed"))
+            }
+        }
+    }
+
+    impl Qwen35Weights for HybridIq4XsWeights {
+        fn norm_convention(&self) -> RmsNormConvention {
+            RmsNormConvention::Effective
+        }
+        fn gdn_decay_convention(&self) -> GdnDecayConvention {
+            GdnDecayConvention::NegExpA
+        }
+        fn embed_token(&mut self, token_id: u32, out: &mut [f32]) -> Result<(), ModelError> {
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst = (((token_id as usize * 13 + i * 5) % 29) as f32 - 14.0) * 0.04;
+            }
+            Ok(())
+        }
+        fn project_linear(
+            &mut self,
+            op: ProjectionOp,
+            columns: ColumnBatch,
+            input: &[f32],
+            output: &mut [f32],
+        ) -> Result<(), ModelError> {
+            match op {
+                ProjectionOp::FfnGate(_) | ProjectionOp::FfnUp(_) | ProjectionOp::FfnDown(_) => {
+                    self.run_iq4xs_ffn(columns, input, output)
+                }
+                _ => {
+                    let k = columns.get();
+                    let in_dim = input.len() / k;
+                    let out_dim = output.len() / k;
+                    for c in 0..k {
+                        let x = &input[c * in_dim..(c + 1) * in_dim];
+                        let y = &mut output[c * out_dim..(c + 1) * out_dim];
+                        for (row, dst) in y.iter_mut().enumerate() {
+                            let mut acc = 0.0_f32;
+                            for (col, &xv) in x.iter().enumerate() {
+                                let w = ((((row * 31 + col * 17) & 0x3f) as f32) - 32.0) * 0.001;
+                                acc = w.mul_add(xv, acc);
+                            }
+                            *dst = acc;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+        fn attn_norm_weight(&self, _: LayerIndex) -> Result<&[f32], ModelError> {
+            Ok(&self.unit_hidden)
+        }
+        fn post_attn_norm_weight(&self, _: LayerIndex) -> Result<&[f32], ModelError> {
+            Ok(&self.unit_hidden)
+        }
+        fn q_norm_weight(&self, _: LayerIndex) -> Result<&[f32], ModelError> {
+            Ok(&self.unit_head)
+        }
+        fn k_norm_weight(&self, _: LayerIndex) -> Result<&[f32], ModelError> {
+            Ok(&self.unit_head)
+        }
+        fn gdn_conv_weight(&self, _: LayerIndex) -> Result<&[f32], ModelError> {
+            Ok(&self.gdn_conv)
+        }
+        fn gdn_a_param(&self, _: LayerIndex) -> Result<&[f32], ModelError> {
+            Ok(&self.gdn_a)
+        }
+        fn gdn_dt_bias(&self, _: LayerIndex) -> Result<&[f32], ModelError> {
+            Ok(&self.gdn_dt)
+        }
+        fn gdn_norm_weight(&self, _: LayerIndex) -> Result<&[f32], ModelError> {
+            Ok(&self.unit_vhead)
+        }
+        fn output_norm_weight(&self) -> Result<&[f32], ModelError> {
+            Ok(&self.unit_hidden)
+        }
+        fn mtp_enorm_weight(&self) -> Result<&[f32], ModelError> {
+            Ok(&self.unit_hidden)
+        }
+        fn mtp_hnorm_weight(&self) -> Result<&[f32], ModelError> {
+            Ok(&self.unit_hidden)
+        }
+        fn mtp_attn_norm_weight(&self) -> Result<&[f32], ModelError> {
+            Ok(&self.unit_hidden)
+        }
+        fn mtp_post_attn_norm_weight(&self) -> Result<&[f32], ModelError> {
+            Ok(&self.unit_hidden)
+        }
+        fn mtp_q_norm_weight(&self) -> Result<&[f32], ModelError> {
+            Ok(&self.unit_head)
+        }
+        fn mtp_k_norm_weight(&self) -> Result<&[f32], ModelError> {
+            Ok(&self.unit_head)
+        }
+        fn mtp_shared_head_norm_weight(&self) -> Result<&[f32], ModelError> {
+            Ok(&self.unit_hidden)
+        }
+    }
+
+    #[test]
+    fn hybrid_qwen35_forward_with_split_cpu_fpga_ffn_is_bit_identical_to_cpu_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let attention = AttentionSpec::new(4, 2, 16, true)?;
+        let linear = LinearAttentionSpec::new(4, 2, 8, 4, 8)?;
+        let rope = RopeSpec::new(10_000.0, 8, 16, true, [2, 1, 1])?;
+        let cfg = ModelConfig::new(
+            256,
+            256,
+            32,
+            128,
+            1e-6,
+            false,
+            0,
+            vec![
+                LayerKind::LinearAttention,
+                LayerKind::LinearAttention,
+                LayerKind::LinearAttention,
+                LayerKind::FullAttention,
+            ],
+            attention,
+            linear,
+            rope,
+            MtpSpec::new(1, false),
+        )?;
+
+        let tokens = [1u32, 9, 21];
+        let mut cpu_only_w = HybridIq4XsWeights::new(cfg.clone(), false)?;
+        let mut split_w = HybridIq4XsWeights::new(cfg.clone(), true)?;
+
+        let mut r_cpu = Qwen35Runner::new_boxed(cfg.clone(), 32)?;
+        let mut r_split = Qwen35Runner::new_boxed(cfg, 32)?;
+
+        let logits_cpu = r_cpu.forward_columns(&mut cpu_only_w, &tokens)?.to_vec();
+        let logits_split = r_split.forward_columns(&mut split_w, &tokens)?.to_vec();
+
+        assert_eq!(logits_cpu.len(), logits_split.len());
+        for (i, (&a, &b)) in logits_cpu.iter().zip(logits_split.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "end-to-end CPU+FPGA logit mismatch at idx {i}: cpu={a} vs split={b}"
+            );
+        }
+        let tok_cpu = argmax_token(&logits_cpu[2 * 32..3 * 32])?;
+        let tok_split = argmax_token(&logits_split[2 * 32..3 * 32])?;
+        assert_eq!(tok_cpu, tok_split);
+        Ok(())
     }
 }
