@@ -8,8 +8,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, ErrorKind, Write};
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
@@ -47,6 +47,35 @@ pub const DEFAULT_BUNDLE_MANIFEST: &str = "model_bundle.json";
 
 /// Streaming copy buffer size (4 MiB) for bounded-RAM packing.
 const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum combined source + destination staging buffer per CPTC row batch (32 MiB).
+const CPTC_PACK_BATCH_BYTES: usize = 32 * 1024 * 1024;
+
+/// Exclusive destination lock filename created for the duration of `pack_qwen35_model_bundle`.
+const PACK_LOCK_FILE: &str = ".fwe-pack.lock";
+
+struct PackLockGuard {
+    path: PathBuf,
+}
+
+impl PackLockGuard {
+    fn acquire(output_dir: &Path) -> Result<Self, ModelBundleError> {
+        let path = output_dir.join(PACK_LOCK_FILE);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => Ok(Self { path }),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                Err(ModelBundleError::OutputAlreadyExists(path))
+            }
+            Err(err) => Err(ModelBundleError::Io(err)),
+        }
+    }
+}
+
+impl Drop for PackLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 /// On-disk storage encoding for one tensor inside a runnable model bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -557,21 +586,34 @@ pub fn pack_qwen35_model_bundle(
         })
         .collect();
 
+    fs::create_dir_all(output_dir).map_err(ModelBundleError::Io)?;
+    let _pack_lock = PackLockGuard::acquire(output_dir)?;
+
+    let final_blob = output_dir.join(DEFAULT_WEIGHTS_BLOB);
+    let tmp_blob = output_dir.join(format!("{DEFAULT_WEIGHTS_BLOB}.tmp"));
     for existing in [
         DEFAULT_BUNDLE_MANIFEST,
         DEFAULT_TOKENIZER_FILE,
         DEFAULT_WEIGHTS_BLOB,
     ] {
         let path = output_dir.join(existing);
-        if path.try_exists().map_err(ModelBundleError::Io)? {
-            return Err(ModelBundleError::OutputAlreadyExists(path));
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Err(ModelBundleError::OutputAlreadyExists(path)),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(ModelBundleError::Io(err)),
         }
     }
-
-    fs::create_dir_all(output_dir).map_err(ModelBundleError::Io)?;
-    let final_blob = output_dir.join(DEFAULT_WEIGHTS_BLOB);
-    let tmp_blob = output_dir.join(format!("{DEFAULT_WEIGHTS_BLOB}.tmp"));
-    let file = File::create(&tmp_blob).map_err(ModelBundleError::Io)?;
+    let file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_blob)
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            return Err(ModelBundleError::OutputAlreadyExists(tmp_blob));
+        }
+        Err(err) => return Err(ModelBundleError::Io(err)),
+    };
     let mut writer = BufWriter::with_capacity(STREAM_CHUNK_BYTES, file);
     let mut cursor: u64 = 0;
     let mut copy_buf = vec![0u8; STREAM_CHUNK_BYTES];
@@ -620,65 +662,92 @@ pub fn pack_qwen35_model_bundle(
                             .row_bytes(cols)
                             .map_err(|_| ModelBundleError::SizeOverflow)?;
                         let dst_rb = cptc_row_bytes(cols)?;
-                        let src_total = rows
-                            .checked_mul(src_rb)
+                        let dst_total_u64 = (rows as u64)
+                            .checked_mul(dst_rb as u64)
                             .ok_or(ModelBundleError::SizeOverflow)?;
-                        let dst_total = rows
-                            .checked_mul(dst_rb)
+                        let row_pair_bytes = src_rb
+                            .checked_add(dst_rb)
                             .ok_or(ModelBundleError::SizeOverflow)?;
-                        let mut src_all = vec![0u8; src_total];
-                        gguf.read_tensor_slice(&name, 0, &mut src_all)?;
-                        let mut dst_all = vec![0u8; dst_total];
-
-                        // Encode rows in parallel across `workers` threads via `std::thread::scope`.
-                        let chunk_rows = rows.div_ceil(workers).max(1);
-                        let src_ref: &[u8] = &src_all;
-                        let encode_err: std::sync::Mutex<Option<ModelBundleError>> =
-                            std::sync::Mutex::new(None);
-                        std::thread::scope(|scope| {
-                            let mut dst_rest = dst_all.as_mut_slice();
-                            let mut row_start = 0usize;
-                            while row_start < rows {
-                                let take_rows = chunk_rows.min(rows - row_start);
-                                let (dst_chunk, next_rest) =
-                                    dst_rest.split_at_mut(take_rows * dst_rb);
-                                dst_rest = next_rest;
-                                let src_chunk =
-                                    &src_ref[row_start * src_rb..(row_start + take_rows) * src_rb];
-                                let err_ref = &encode_err;
-                                scope.spawn(move || {
-                                    let mut f32_row = vec![0.0_f32; cols];
-                                    for r in 0..take_rows {
-                                        let sr = &src_chunk[r * src_rb..(r + 1) * src_rb];
-                                        let dr = &mut dst_chunk[r * dst_rb..(r + 1) * dst_rb];
-                                        if let Err(err) = dequantize_row(qtype, sr, &mut f32_row) {
-                                            if let Ok(mut g) = err_ref.lock()
-                                                && g.is_none()
-                                            {
-                                                *g = Some(ModelBundleError::Quant(err));
-                                            }
-                                            return;
-                                        }
-                                        if let Err(err) = quantize_cptc_row(&f32_row, dr) {
-                                            if let Ok(mut g) = err_ref.lock()
-                                                && g.is_none()
-                                            {
-                                                *g = Some(ModelBundleError::Cptc(err));
-                                            }
-                                            return;
-                                        }
-                                    }
-                                });
-                                row_start += take_rows;
-                            }
-                        });
-                        if let Ok(mut g) = encode_err.lock()
-                            && let Some(err) = g.take()
+                        let f32_row_bytes =
+                            cols.checked_mul(4).ok_or(ModelBundleError::SizeOverflow)?;
+                        if row_pair_bytes == 0
+                            || row_pair_bytes > CPTC_PACK_BATCH_BYTES
+                            || f32_row_bytes > CPTC_PACK_BATCH_BYTES
                         {
-                            return Err(err);
+                            return Err(ModelBundleError::SizeOverflow);
                         }
-                        writer.write_all(&dst_all).map_err(ModelBundleError::Io)?;
-                        let byte_len = dst_total as u64;
+                        if rows == 0 {
+                            return Err(ModelBundleError::InvalidTensorDims { tensor: name });
+                        }
+                        let batch_rows = (CPTC_PACK_BATCH_BYTES / row_pair_bytes).clamp(1, rows);
+                        let mut src_batch = vec![0u8; batch_rows * src_rb];
+                        let mut dst_batch = vec![0u8; batch_rows * dst_rb];
+
+                        let mut batch_start = 0usize;
+                        while batch_start < rows {
+                            let take_batch = batch_rows.min(rows - batch_start);
+                            let src_byte_off = (batch_start as u64)
+                                .checked_mul(src_rb as u64)
+                                .ok_or(ModelBundleError::SizeOverflow)?;
+                            let src_slice = &mut src_batch[..take_batch * src_rb];
+                            let dst_slice = &mut dst_batch[..take_batch * dst_rb];
+                            gguf.read_tensor_slice(&name, src_byte_off, src_slice)?;
+
+                            // Encode rows in parallel across `workers` threads via `std::thread::scope`.
+                            let chunk_rows = take_batch.div_ceil(workers).max(1);
+                            let src_ref: &[u8] = src_slice;
+                            let encode_err: std::sync::Mutex<Option<ModelBundleError>> =
+                                std::sync::Mutex::new(None);
+                            std::thread::scope(|scope| {
+                                let mut dst_rest = dst_slice;
+                                let mut row_start = 0usize;
+                                while row_start < take_batch {
+                                    let take_rows = chunk_rows.min(take_batch - row_start);
+                                    let (dst_chunk, next_rest) =
+                                        dst_rest.split_at_mut(take_rows * dst_rb);
+                                    dst_rest = next_rest;
+                                    let src_chunk = &src_ref
+                                        [row_start * src_rb..(row_start + take_rows) * src_rb];
+                                    let err_ref = &encode_err;
+                                    scope.spawn(move || {
+                                        let mut f32_row = vec![0.0_f32; cols];
+                                        for r in 0..take_rows {
+                                            let sr = &src_chunk[r * src_rb..(r + 1) * src_rb];
+                                            let dr = &mut dst_chunk[r * dst_rb..(r + 1) * dst_rb];
+                                            if let Err(err) =
+                                                dequantize_row(qtype, sr, &mut f32_row)
+                                            {
+                                                if let Ok(mut g) = err_ref.lock()
+                                                    && g.is_none()
+                                                {
+                                                    *g = Some(ModelBundleError::Quant(err));
+                                                }
+                                                return;
+                                            }
+                                            if let Err(err) = quantize_cptc_row(&f32_row, dr) {
+                                                if let Ok(mut g) = err_ref.lock()
+                                                    && g.is_none()
+                                                {
+                                                    *g = Some(ModelBundleError::Cptc(err));
+                                                }
+                                                return;
+                                            }
+                                        }
+                                    });
+                                    row_start += take_rows;
+                                }
+                            });
+                            if let Ok(mut g) = encode_err.lock()
+                                && let Some(err) = g.take()
+                            {
+                                return Err(err);
+                            }
+                            writer
+                                .write_all(&dst_batch[..take_batch * dst_rb])
+                                .map_err(ModelBundleError::Io)?;
+                            batch_start += take_batch;
+                        }
+                        let byte_len = dst_total_u64;
                         cursor = cursor
                             .checked_add(byte_len)
                             .ok_or(ModelBundleError::SizeOverflow)?;

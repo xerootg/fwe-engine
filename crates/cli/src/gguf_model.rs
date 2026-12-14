@@ -3004,6 +3004,23 @@ mod tests {
             ),
             Err(fwe_formats::model_bundle::ModelBundleError::OutputAlreadyExists(_))
         ));
+        // Pre-existing staging file (`weights.bin.tmp`) must also be rejected untouched.
+        let blocked_dir = dir.path().join("bundle_blocked_tmp");
+        std::fs::create_dir_all(&blocked_dir)?;
+        let stray_tmp = blocked_dir.join("weights.bin.tmp");
+        std::fs::write(&stray_tmp, b"sentinel")?;
+        assert!(matches!(
+            fwe_formats::model_bundle::pack_qwen35_model_bundle(
+                &mut gguf_pack,
+                &tokenizer,
+                "MiniQwen",
+                &blocked_dir,
+                false,
+                4,
+            ),
+            Err(fwe_formats::model_bundle::ModelBundleError::OutputAlreadyExists(_))
+        ));
+        assert_eq!(std::fs::read(&stray_tmp)?, b"sentinel");
         let reader = ModelBundleReader::open(&lossless_dir)?;
         let bundle_tok = reader.load_tokenizer()?;
         assert_eq!(bundle_tok.encode("Hi!", true), prompt_ids);
