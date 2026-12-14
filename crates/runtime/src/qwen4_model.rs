@@ -72,6 +72,8 @@ pub struct Qwen4TrunkSnapshot {
     generation: Option<u64>,
     seq_len: usize,
     mtp_seq_len: Option<usize>,
+    last_trunk_col_pos: Option<usize>,
+    last_trunk_hidden: Box<[f32]>,
     linear_states: Vec<GdnSavedState>,
     ple_state: Option<Box<PleState>>,
 }
@@ -258,6 +260,8 @@ impl Qwen4Cache {
             generation: None,
             seq_len: 0,
             mtp_seq_len: self.mtp_kv.as_ref().map(|_| 0),
+            last_trunk_col_pos: None,
+            last_trunk_hidden: vec![0.0_f32; self.config.hc_dim()].into_boxed_slice(),
             linear_states,
             ple_state,
         });
@@ -291,6 +295,7 @@ impl Qwen4Cache {
         };
         if snapshot.mtp_seq_len.is_some() != mtp_seq.is_some()
             || snapshot.ple_state.is_some() != self.ple_state.is_some()
+            || snapshot.last_trunk_hidden.len() != self.config.hc_dim()
         {
             return Err(Qwen4RunnerError::SnapshotCacheMismatch);
         }
@@ -327,6 +332,7 @@ impl Qwen4Cache {
         snapshot.generation = Some(self.generation);
         snapshot.seq_len = self.seq_len;
         snapshot.mtp_seq_len = mtp_seq;
+        snapshot.last_trunk_col_pos = None;
         Ok(())
     }
 
@@ -381,7 +387,14 @@ impl Qwen4Cache {
         if lin_idx != snapshot.linear_states.len() {
             return Err(Qwen4RunnerError::SnapshotCacheMismatch);
         }
-        if self.ple_state.is_some() != snapshot.ple_state.is_some() {
+        if self.ple_state.is_some() != snapshot.ple_state.is_some()
+            || snapshot.last_trunk_hidden.len() != self.config.hc_dim()
+        {
+            return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+        }
+        if let Some(col_pos) = snapshot.last_trunk_col_pos
+            && col_pos >= snapshot.seq_len
+        {
             return Err(Qwen4RunnerError::SnapshotCacheMismatch);
         }
         match (
@@ -985,29 +998,61 @@ impl Qwen4Runner {
         self.last_mtp_pos = None;
     }
 
-    /// Pre-allocates a reusable trunk snapshot buffer on the heap.
+    /// Pre-allocates a reusable trunk snapshot buffer on the heap (capturing the current
+    /// trunk + MTP + last-column HC-wide hidden state when the cache is not poisoned).
     pub fn allocate_trunk_snapshot(&self) -> Result<Box<Qwen4TrunkSnapshot>, Qwen4RunnerError> {
-        self.cache.allocate_trunk_snapshot()
+        let mut snap = self.cache.allocate_trunk_snapshot()?;
+        if !self.cache.is_poisoned() {
+            self.capture_trunk_hidden_into(&mut snap);
+        }
+        Ok(snap)
     }
 
-    /// Captures the current trunk + MTP state into a pre-allocated snapshot (zero allocations).
+    /// Captures the current trunk + MTP + last-column HC-wide hidden state into a
+    /// pre-allocated snapshot with zero heap allocations.
     pub fn capture_trunk_snapshot(
         &self,
         snapshot: &mut Qwen4TrunkSnapshot,
     ) -> Result<(), Qwen4RunnerError> {
-        self.cache.capture_trunk_snapshot(snapshot)
+        self.cache.capture_trunk_snapshot(snapshot)?;
+        self.capture_trunk_hidden_into(snapshot);
+        Ok(())
     }
 
-    /// Allocates and captures a fresh trunk snapshot.
+    /// Allocates and captures a fresh trunk snapshot (including the last trunk column's
+    /// HC-wide hidden state so MTP drafting/sync can resume immediately after rollback).
     pub fn snapshot_trunk(&self) -> Result<Box<Qwen4TrunkSnapshot>, Qwen4RunnerError> {
-        self.cache.snapshot_trunk()
+        let mut snap = self.cache.snapshot_trunk()?;
+        self.capture_trunk_hidden_into(&mut snap);
+        Ok(snap)
     }
 
-    /// Restores trunk + MTP state to `snapshot` and invalidates discarded-branch snapshots.
+    fn capture_trunk_hidden_into(&self, snapshot: &mut Qwen4TrunkSnapshot) {
+        if self.last_trunk_k > 0 {
+            let hc_dim = self.dims.hc_dim;
+            let last_col = self.last_trunk_k - 1;
+            snapshot.last_trunk_hidden.copy_from_slice(
+                &self.scratch.last_trunk_streams[last_col * hc_dim..(last_col + 1) * hc_dim],
+            );
+            snapshot.last_trunk_col_pos = self.last_trunk_start_pos.checked_add(last_col);
+        } else {
+            snapshot.last_trunk_col_pos = None;
+        }
+    }
+
+    /// Restores trunk + MTP + last-column HC-wide hidden state to `snapshot` and invalidates
+    /// discarded-branch snapshots.
     pub fn restore_trunk(&mut self, snapshot: &Qwen4TrunkSnapshot) -> Result<(), Qwen4RunnerError> {
         self.cache.restore_trunk(snapshot)?;
-        self.last_trunk_start_pos = 0;
-        self.last_trunk_k = 0;
+        if let Some(col_pos) = snapshot.last_trunk_col_pos {
+            let hc_dim = self.dims.hc_dim;
+            self.scratch.last_trunk_streams[..hc_dim].copy_from_slice(&snapshot.last_trunk_hidden);
+            self.last_trunk_start_pos = col_pos;
+            self.last_trunk_k = 1;
+        } else {
+            self.last_trunk_start_pos = 0;
+            self.last_trunk_k = 0;
+        }
         self.last_mtp_pos = None;
         Ok(())
     }
@@ -2734,7 +2779,7 @@ mod tests {
         ));
         assert_eq!(r_batch.mtp_seq_len(), 13);
 
-        // Capture pre-allocated reusable snapshot at trunk=14, mtp=13.
+        // Capture pre-allocated reusable snapshot at trunk=14, mtp=13 (pre-draft).
         let mut snap = r_batch.allocate_trunk_snapshot()?;
         assert_eq!(snap.seq_len(), tokens.len());
         assert_eq!(snap.mtp_seq_len(), Some(tokens.len() - 1));
@@ -2750,8 +2795,8 @@ mod tests {
         assert!(mtp2.iter().all(|v| v.is_finite()));
         assert_eq!(r_batch.mtp_seq_len(), tokens.len() + 1);
 
-        // Verify rollback_mtp_to(13) discards both draft entries, invalidates abandoned
-        // MTP-branch snapshots, and replays bit-identically.
+        // Verify rollback_mtp_to(13) discards both draft entries and invalidates abandoned
+        // MTP-branch snapshots.
         let mtp_branch_snap = r_batch.snapshot_trunk()?;
         r_batch.rollback_mtp_to(tokens.len() - 1)?;
         assert_eq!(r_batch.mtp_seq_len(), tokens.len() - 1);
@@ -2759,16 +2804,24 @@ mod tests {
             r_batch.forward_mtp_draft_from_mtp_hidden(&mut weights, 23),
             Err(Qwen4RunnerError::MtpHiddenUnavailable)
         ));
-        let mtp1_replay = r_batch
-            .forward_mtp_draft_from_trunk_col(&mut weights, 1, 22)?
-            .to_vec();
-        let mtp2_replay = r_batch
-            .forward_mtp_draft_from_mtp_hidden(&mut weights, 23)?
-            .to_vec();
         assert!(matches!(
             r_batch.restore_trunk(&mtp_branch_snap),
             Err(Qwen4RunnerError::StaleSnapshot)
         ));
+        // Re-capture pre-draft snapshot on the new generation, overwrite last_trunk_streams
+        // with speculative trunk tokens, then restore_trunk(&snap) and verify MTP resumes
+        // immediately from the restored column 13 hidden state bit-identically!
+        r_batch.capture_trunk_snapshot(&mut snap)?;
+        let _ = r_batch.forward_columns(&mut weights, &[22, 30])?;
+        r_batch.restore_trunk(&snap)?;
+        assert_eq!(r_batch.cache().seq_len(), tokens.len());
+        assert_eq!(r_batch.mtp_seq_len(), tokens.len() - 1);
+        let mtp1_replay = r_batch
+            .forward_mtp_draft_from_trunk_col(&mut weights, 0, 22)?
+            .to_vec();
+        let mtp2_replay = r_batch
+            .forward_mtp_draft_from_mtp_hidden(&mut weights, 23)?
+            .to_vec();
         for (i, (&a, &b)) in mtp1.iter().zip(mtp1_replay.iter()).enumerate() {
             assert_eq!(
                 a.to_bits(),
