@@ -65,7 +65,7 @@ pub trait Qwen35Weights {
     /// Copies the embedding vector for `token_id` into `out` (`hidden_size`).
     fn embed_token(&mut self, token_id: u32, out: &mut [f32]) -> Result<(), ModelError>;
 
-    /// Executes `output = W * input` across `columns` (`1..=MAX_DECODE_COLUMNS`) stored
+    /// Executes `output = W * input` across `columns` (`1..=MAX_BATCH_COLUMNS`) stored
     /// column-major (`[col * dim .. (col + 1) * dim]`).
     fn project_linear(
         &mut self,

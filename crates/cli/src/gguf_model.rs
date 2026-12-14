@@ -1708,6 +1708,9 @@ impl Qwen35Weights for GgufCpuModel {
         kv_view: KvCacheView<'_>,
         out: &mut [f32],
     ) -> Result<bool, ModelError> {
+        if !self.backend.supports_gqa_decode(spec, kv_view.precision()) {
+            return Ok(false);
+        }
         self.backend
             .execute_gqa_decode_step(spec, q_normed, gate, kv_view, out)
             .map_err(|_| ModelError::WeightProvider("host AVX2 GQA decode failed"))?;

@@ -1,10 +1,10 @@
-//! AVX2 + FMA decode-once K-column (`1..=8`) kernels for mixed GGML weight formats.
+//! AVX2 + FMA decode-once K-column (`1..=MAX_BATCH_COLUMNS`) kernels for mixed GGML weight formats.
 //!
 //! Provides dedicated register-level AVX2+FMA kernels for the hot non-FFN formats
 //! (`F32`, `Q8_0`, `IQ4_NL`, `Q4_K`, `Q5_K`, `Q6_K`) plus an 8-wide AVX2+FMA tiled dot
 //! accumulator for all remaining GGML block formats (`Q2_K`, `Q3_K`, `IQ3_XXS`, `IQ3_S`,
-//! `IQ4_XS`). Every column `c` maintains an independent `__m256` accumulator so `K=1..=8`
-//! yields bit-identical outputs per column (required for lossless MTP verification).
+//! `IQ4_XS`). Every column `c` maintains an independent `__m256` accumulator (tiled in
+//! 8-column micro-panels for `K > 8`) so `K=1..=32` yields bit-identical outputs per column.
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{

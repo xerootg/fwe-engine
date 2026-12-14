@@ -1,8 +1,8 @@
 //! Bit-exact x86_64 AVX2 + FMA decode-once K-column IQ4_XS x Q8_K kernels.
 //!
 //! Decodes each 136-byte `Iq4XsBlock` once into YMM registers and multiplies it across
-//! all `K` (`1..=8`) activation columns before advancing, reproducing
-//! `fwe_core::quant::vec_dot_iq4_xs_q8_k` bit-for-bit.
+//! all `K` (`1..=MAX_BATCH_COLUMNS`, tiled in 8-column micro-panels for `K > 8`) activation
+//! columns before advancing, reproducing `fwe_core::quant::vec_dot_iq4_xs_q8_k` bit-for-bit.
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
@@ -20,7 +20,10 @@ use fwe_core::quant::{KVALUES_IQ4NL, SUB_BLOCKS_PER_SUPER};
 use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
 #[cfg(target_arch = "x86_64")]
-const _: () = assert!(MAX_DECODE_COLUMNS == 8 && MAX_BATCH_COLUMNS == 32);
+const _: () = {
+    assert!(MAX_DECODE_COLUMNS == 8 && MAX_BATCH_COLUMNS == 32);
+    assert!(core::mem::size_of::<Iq4XsBlock>() >= 128);
+};
 
 /// Returns true if the running CPU supports the AVX2 + FMA decode-once kernel.
 #[must_use]
@@ -36,7 +39,7 @@ pub fn has_avx2_fma() -> bool {
 }
 
 /// Evaluates rows `[row_start..row_end)` of an IQ4_XS matrix (`total_rows`, `sb_per_row`) against
-/// `k` (`1..=MAX_DECODE_COLUMNS`) Q8_K activation columns, writing column-major outputs into
+/// `k` (`1..=MAX_BATCH_COLUMNS`) Q8_K activation columns, writing column-major outputs into
 /// `output[col * total_rows + row]`.
 ///
 /// Uses AVX2 + FMA decode-once kernels on capable x86_64 hosts and falls back to the
@@ -144,7 +147,7 @@ unsafe fn eval_rows_avx2_dispatch(
     k: usize,
     output: &mut [f32],
 ) {
-    // SAFETY: `eval_rows_k_col` validated AVX2+FMA and all slice lengths and bounds (`1 <= k <= 8`).
+    // SAFETY: `eval_rows_k_col` validated AVX2+FMA and all slice lengths and bounds (`1 <= k <= MAX_BATCH_COLUMNS`).
     unsafe {
         match k {
             1 => eval_rows_avx2_const::<1>(

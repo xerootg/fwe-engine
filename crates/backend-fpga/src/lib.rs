@@ -516,7 +516,7 @@ impl FpgaBackend {
         }
     }
 
-    /// Submits a non-blocking K-column (`1..=8`) job against a previously uploaded DDR4 slice.
+    /// Submits a non-blocking K-column (`1..=MAX_BATCH_COLUMNS`) job against a previously uploaded DDR4 slice.
     ///
     /// Returns immediately once the final column is launched on hardware so host CPU threads can
     /// compute complementary rows concurrently before calling `finish_uploaded_slice`.
@@ -698,7 +698,7 @@ impl FpgaBackend {
         }
     }
 
-    /// Executes `columns` (`1..=8`) against a previously uploaded DDR4 slice synchronously.
+    /// Executes `columns` (`1..=MAX_BATCH_COLUMNS`) against a previously uploaded DDR4 slice synchronously.
     ///
     /// Output layout is column-major: `output[col * slice.rows() + local_row]`.
     pub fn execute_uploaded_slice(

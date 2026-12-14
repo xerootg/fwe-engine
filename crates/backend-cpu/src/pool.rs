@@ -378,6 +378,35 @@ impl RowWorkerPool {
         use_avx2: bool,
         partials: &mut [f32],
     ) -> Result<(), BackendError> {
+        if kv_cache.spec() != spec {
+            return Err(BackendError::InvalidCapability(
+                "KV cache attention spec does not match requested spec",
+            ));
+        }
+        let q_dim = spec
+            .num_attention_heads()
+            .checked_mul(spec.head_dim())
+            .ok_or(BackendError::InvalidCapability("GQA q_dim overflow"))?;
+        if q_normed.len() != q_dim {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: q_dim,
+                actual: q_normed.len(),
+            });
+        }
+        let min_task_stride = crate::gqa_x86::partial_head_stride(spec.head_dim())
+            .and_then(|s| spec.query_heads_per_kv().checked_mul(s))
+            .ok_or(BackendError::InvalidCapability("GQA task_stride overflow"))?;
+        if splits == 0 || task_stride < min_task_stride {
+            return Err(BackendError::InvalidCapability(
+                "invalid GQA splits or partial stride",
+            ));
+        }
+        let seq_len = kv_cache.seq_len();
+        if splits.checked_mul(seq_len).is_none() {
+            return Err(BackendError::InvalidCapability(
+                "GQA split position arithmetic overflow",
+            ));
+        }
         let total_tasks = spec
             .num_key_value_heads()
             .checked_mul(splits)
@@ -394,7 +423,6 @@ impl RowWorkerPool {
                 actual: partials.len(),
             });
         }
-        let seq_len = kv_cache.seq_len();
         let active_threads = self.num_threads.min(total_tasks).max(1);
         if active_threads <= 1 || self.threads.is_empty() {
             for task_idx in 0..total_tasks {
@@ -521,9 +549,14 @@ impl RowWorkerPool {
             ));
         }
         if self.shared.worker_failed.load(Ordering::Acquire) {
-            return Err(BackendError::InvalidCapability(
-                "mixed-quant row dequantization or finiteness check failed",
-            ));
+            let msg = match task.payload {
+                TaskPayload::Iq4Xs { .. } => "IQ4_XS worker execution failed",
+                TaskPayload::MixedQuant { .. } => {
+                    "mixed-quant row dequantization or finiteness check failed"
+                }
+                TaskPayload::GqaDecode { .. } => "host GQA step failed",
+            };
+            return Err(BackendError::InvalidCapability(msg));
         }
         Ok(())
     }

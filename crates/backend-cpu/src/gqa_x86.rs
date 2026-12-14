@@ -26,9 +26,18 @@ pub(crate) const MAX_GQA_GROUP_SIZE: usize = 16;
 /// Maximum sequence splits per KV head when parallelizing across `RowWorkerPool`.
 pub(crate) const MAX_KV_SEQ_SPLITS: usize = 4;
 
+/// Maximum head dimension supported by the stack-local scalar KV dequantization buffer.
+pub(crate) const MAX_SCALAR_HEAD_DIM: usize = 512;
+
+/// Pre-allocated KV-head capacity for `CpuBackend`'s zero-allocation GQA partials buffer.
+pub(crate) const MAX_PREALLOC_KV_HEADS: usize = 16;
+
+/// Pre-allocated head dimension capacity for `CpuBackend`'s zero-allocation GQA partials buffer.
+pub(crate) const MAX_PREALLOC_HEAD_DIM: usize = 256;
+
 /// Stride (in `f32` elements) per query-head partial record: `[max_logit, sum_exp, out[0..head_dim]]`.
 #[inline]
-pub(crate) fn partial_head_stride(head_dim: usize) -> Option<usize> {
+pub(crate) const fn partial_head_stride(head_dim: usize) -> Option<usize> {
     head_dim.checked_add(2)
 }
 
@@ -46,18 +55,28 @@ pub(crate) fn eval_gqa_kv_chunk(
     use_avx2: bool,
     partial_out: &mut [f32],
 ) -> bool {
+    if kv_cache.spec() != spec {
+        return false;
+    }
     let head_dim = spec.head_dim();
     let num_kv_heads = spec.num_key_value_heads();
     let group_size = spec.query_heads_per_kv();
+    let Some(q_dim) = spec.num_attention_heads().checked_mul(head_dim) else {
+        return false;
+    };
     let Some(stride) = partial_head_stride(head_dim) else {
         return false;
     };
-    if group_size == 0
+    let Some(task_stride) = group_size.checked_mul(stride) else {
+        return false;
+    };
+    if q_normed.len() != q_dim
+        || group_size == 0
         || group_size > MAX_GQA_GROUP_SIZE
         || kv_head >= num_kv_heads
         || pos_start > pos_end
         || pos_end > kv_cache.seq_len()
-        || partial_out.len() < group_size * stride
+        || partial_out.len() < task_stride
     {
         return false;
     }
@@ -123,13 +142,31 @@ pub(crate) fn merge_gqa_partials(
     partials: &[f32],
     out: &mut [f32],
 ) -> bool {
+    if splits == 0 {
+        return false;
+    }
     let head_dim = spec.head_dim();
     let num_kv_heads = spec.num_key_value_heads();
     let group_size = spec.query_heads_per_kv();
+    let Some(q_dim) = spec.num_attention_heads().checked_mul(head_dim) else {
+        return false;
+    };
     let Some(stride) = partial_head_stride(head_dim) else {
         return false;
     };
-    let task_stride = group_size * stride;
+    let Some(task_stride) = group_size.checked_mul(stride) else {
+        return false;
+    };
+    let Some(req_partials) = num_kv_heads
+        .checked_mul(splits)
+        .and_then(|t| t.checked_mul(task_stride))
+    else {
+        return false;
+    };
+    if partials.len() < req_partials || out.len() != q_dim || gate.is_some_and(|g| g.len() != q_dim)
+    {
+        return false;
+    }
 
     for kv_h in 0..num_kv_heads {
         for g in 0..group_size {
@@ -176,6 +213,9 @@ pub(crate) fn merge_gqa_partials(
             if let Some(gate_slice) = gate {
                 let g_head = &gate_slice[qh * head_dim..(qh + 1) * head_dim];
                 for (d, &gv) in dst.iter_mut().zip(g_head.iter()) {
+                    if !gv.is_finite() {
+                        return false;
+                    }
                     let val = (*d * inv_sum) * sigmoid(gv);
                     if !val.is_finite() {
                         return false;
@@ -212,8 +252,8 @@ fn eval_gqa_kv_chunk_scalar(
     partial_out: &mut [f32],
 ) -> bool {
     let num_kv_heads = spec.num_key_value_heads();
-    let mut k_tmp = [0.0_f32; 512];
-    let mut v_tmp = [0.0_f32; 512];
+    let mut k_tmp = [0.0_f32; MAX_SCALAR_HEAD_DIM];
+    let mut v_tmp = [0.0_f32; MAX_SCALAR_HEAD_DIM];
     if head_dim > k_tmp.len() {
         return false;
     }
@@ -301,7 +341,6 @@ unsafe fn eval_gqa_kv_chunk_avx2(
     partial_out: &mut [f32],
 ) -> bool {
     let num_kv_heads = spec.num_key_value_heads();
-    let mut dots = [0.0_f32; MAX_GQA_GROUP_SIZE];
     let mut weights = [0.0_f32; MAX_GQA_GROUP_SIZE];
     let mut alphas = [0.0_f32; MAX_GQA_GROUP_SIZE];
 
@@ -361,7 +400,6 @@ unsafe fn eval_gqa_kv_chunk_avx2(
                     if !score.is_finite() {
                         return false;
                     }
-                    dots[g] = score;
                     let rec = &mut partial_out[g * stride..(g + 1) * stride];
                     let prev_max = rec[0];
                     let new_max = prev_max.max(score);
@@ -420,7 +458,6 @@ unsafe fn eval_gqa_kv_chunk_avx2(
                     }
                 }
             }
-            let _ = dots;
             true
         }
         KvRawStorage::F32 { keys, values } => {
@@ -546,8 +583,9 @@ unsafe fn hsum_ps_avx2(x: __m256) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CpuBackend;
     use fwe_core::attention::{KvPrecision, gqa_decode_step};
-    use fwe_core::quant::quantize_q8_0_block;
+    use fwe_core::quant::{f32_to_f16, quantize_q8_0_block};
 
     #[test]
     fn avx2_grouped_gqa_matches_core_reference_across_f32_f16_q8_0()
@@ -567,6 +605,8 @@ mod tests {
         let gate: Vec<f32> = (0..q_dim).map(|_| next_f32()).collect();
         let k_f32: Vec<f32> = (0..seq_len * kv_dim).map(|_| next_f32()).collect();
         let v_f32: Vec<f32> = (0..seq_len * kv_dim).map(|_| next_f32()).collect();
+        let k_f16: Vec<u16> = k_f32.iter().copied().map(f32_to_f16).collect();
+        let v_f16: Vec<u16> = v_f32.iter().copied().map(f32_to_f16).collect();
 
         let head_bytes = KvPrecision::Q8_0.head_bytes(spec.head_dim())?;
         let blocks_per_head = spec.head_dim() / QK8_0;
@@ -589,50 +629,165 @@ mod tests {
 
         let views = [
             KvCacheView::new(spec, &k_f32, &v_f32, seq_len)?,
+            KvCacheView::new_f16(spec, &k_f16, &v_f16, seq_len)?,
             KvCacheView::new_q8_0(spec, &k_q8, &v_q8, seq_len)?,
         ];
+        let mut backend = CpuBackend::host_ddr5_profile_with_threads(64, 4)?;
         for view in views {
+            assert!(backend.supports_gqa_decode(spec, view.precision()));
             let mut scores = vec![0.0_f32; seq_len];
             let mut ref_out = vec![0.0_f32; q_dim];
             gqa_decode_step(spec, &q, Some(&gate), view, &mut scores, &mut ref_out)?;
 
-            let splits = 4usize;
-            let stride = partial_head_stride(spec.head_dim()).ok_or("stride overflow")?;
-            let task_stride = spec.query_heads_per_kv() * stride;
-            let mut partials = vec![0.0_f32; spec.num_key_value_heads() * splits * task_stride];
-            for kv_h in 0..spec.num_key_value_heads() {
-                for s in 0..splits {
-                    let pos_start = (s * seq_len) / splits;
-                    let pos_end = ((s + 1) * seq_len) / splits;
-                    let task_idx = kv_h * splits + s;
-                    assert!(eval_gqa_kv_chunk(
-                        spec,
-                        &q,
-                        view,
-                        kv_h,
-                        pos_start,
-                        pos_end,
-                        true,
-                        &mut partials[task_idx * task_stride..(task_idx + 1) * task_stride],
-                    ));
-                }
-            }
             let mut got_out = vec![0.0_f32; q_dim];
-            assert!(merge_gqa_partials(
-                spec,
-                Some(&gate),
-                splits,
-                &partials,
-                &mut got_out
-            ));
+            backend.execute_gqa_decode_step(spec, &q, Some(&gate), view, &mut got_out)?;
 
             let max_err = ref_out
                 .iter()
                 .zip(got_out.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
-            assert!(max_err <= 2e-5, "AVX2 split-GQA max_err={max_err}");
+            assert!(
+                max_err <= 2e-5,
+                "AVX2 split-GQA {:?} max_err={max_err}",
+                view.precision()
+            );
         }
+
+        // Verify ungated (`output_gate = false`, `gate = None`) path over multi-threaded pool.
+        let ungated = AttentionSpec::new(12, 2, 64, false)?;
+        let ungated_view = KvCacheView::new_q8_0(ungated, &k_q8, &v_q8, seq_len)?;
+        let mut scores = vec![0.0_f32; seq_len];
+        let mut ref_ungated = vec![0.0_f32; q_dim];
+        let mut got_ungated = vec![0.0_f32; q_dim];
+        gqa_decode_step(
+            ungated,
+            &q,
+            None,
+            ungated_view,
+            &mut scores,
+            &mut ref_ungated,
+        )?;
+        backend.execute_gqa_decode_step(ungated, &q, None, ungated_view, &mut got_ungated)?;
+        let max_err = ref_ungated
+            .iter()
+            .zip(got_ungated.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_err <= 2e-5, "ungated AVX2 split-GQA max_err={max_err}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn host_gqa_rejects_mismatched_specs_gates_short_slices_and_non_finite_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec = AttentionSpec::new(8, 2, 32, true)?;
+        let smaller_spec = AttentionSpec::new(4, 2, 32, true)?;
+        let ungated_spec = AttentionSpec::new(8, 2, 32, false)?;
+        let seq_len = 8usize;
+        let q_dim = spec.num_attention_heads() * spec.head_dim();
+        let kv_dim = spec.num_key_value_heads() * spec.head_dim();
+
+        let q = vec![0.1_f32; q_dim];
+        let gate = vec![0.2_f32; q_dim];
+        let k = vec![0.3_f32; seq_len * kv_dim];
+        let v = vec![0.4_f32; seq_len * kv_dim];
+        let view = KvCacheView::new(spec, &k, &v, seq_len)?;
+        let smaller_view = KvCacheView::new(smaller_spec, &k, &v, seq_len)?;
+        let ungated_view = KvCacheView::new(ungated_spec, &k, &v, seq_len)?;
+
+        let mut backend = CpuBackend::host_ddr5_profile_with_threads(64, 4)?;
+        let mut out = vec![0.0_f32; q_dim];
+
+        // 1. Mismatched KV cache spec rejected cleanly (no UB in single- or multi-thread paths).
+        assert!(
+            backend
+                .execute_gqa_decode_step(spec, &q, Some(&gate), smaller_view, &mut out)
+                .is_err()
+        );
+        let stride = partial_head_stride(spec.head_dim()).ok_or("stride overflow")?;
+        let mut partial = vec![0.0_f32; spec.query_heads_per_kv() * stride];
+        assert!(!eval_gqa_kv_chunk(
+            spec,
+            &q,
+            smaller_view,
+            0,
+            0,
+            seq_len,
+            true,
+            &mut partial
+        ));
+
+        // 2. Short `q_normed` rejected cleanly.
+        assert!(!eval_gqa_kv_chunk(
+            spec,
+            &q[..q_dim - 1],
+            view,
+            0,
+            0,
+            seq_len,
+            true,
+            &mut partial
+        ));
+
+        // 3. `(spec.output_gate(), gate)` mismatch rejected cleanly.
+        assert!(
+            backend
+                .execute_gqa_decode_step(spec, &q, None, view, &mut out)
+                .is_err()
+        );
+        assert!(
+            backend
+                .execute_gqa_decode_step(ungated_spec, &q, Some(&gate), ungated_view, &mut out)
+                .is_err()
+        );
+
+        // 4. Non-finite gate (`+Inf`, `-Inf`, `NaN`) rejected cleanly.
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut bad_gate = gate.clone();
+            bad_gate[3] = bad;
+            assert!(
+                backend
+                    .execute_gqa_decode_step(spec, &q, Some(&bad_gate), view, &mut out)
+                    .is_err(),
+                "expected error for gate value {bad}"
+            );
+        }
+
+        // 5. Non-finite q, k, and v rejected cleanly.
+        let mut bad_q = q.clone();
+        bad_q[1] = f32::NAN;
+        assert!(
+            backend
+                .execute_gqa_decode_step(spec, &bad_q, Some(&gate), view, &mut out)
+                .is_err()
+        );
+
+        let mut bad_k = k.clone();
+        bad_k[5] = f32::INFINITY;
+        let bad_k_view = KvCacheView::new(spec, &bad_k, &v, seq_len)?;
+        assert!(
+            backend
+                .execute_gqa_decode_step(spec, &q, Some(&gate), bad_k_view, &mut out)
+                .is_err()
+        );
+
+        let mut bad_v = v.clone();
+        bad_v[7] = f32::NEG_INFINITY;
+        let bad_v_view = KvCacheView::new(spec, &k, &bad_v, seq_len)?;
+        assert!(
+            backend
+                .execute_gqa_decode_step(spec, &q, Some(&gate), bad_v_view, &mut out)
+                .is_err()
+        );
+
+        // 6. Oversized group size / F16 head dim reported unsupported without reallocating.
+        let oversized_group = AttentionSpec::new(32, 1, 32, true)?;
+        assert!(!backend.supports_gqa_decode(oversized_group, KvPrecision::F32));
+        let oversized_f16 = AttentionSpec::new(4, 2, 576, true)?;
+        assert!(!backend.supports_gqa_decode(oversized_f16, KvPrecision::F16));
+
         Ok(())
     }
 }

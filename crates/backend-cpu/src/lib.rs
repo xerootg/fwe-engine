@@ -8,7 +8,7 @@ pub(crate) mod pool;
 pub(crate) mod simd_mixed_x86;
 pub(crate) mod simd_x86;
 
-use fwe_core::attention::KvCacheView;
+use fwe_core::attention::{KvCacheView, KvPrecision};
 use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSliceJob};
 use fwe_core::config::AttentionSpec;
 use fwe_core::ggml_quant::QuantType;
@@ -16,7 +16,8 @@ use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
 use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_BATCH_COLUMNS, WeightFormat};
 
 use crate::gqa_x86::{
-    MAX_GQA_GROUP_SIZE, MAX_KV_SEQ_SPLITS, merge_gqa_partials, partial_head_stride,
+    MAX_GQA_GROUP_SIZE, MAX_KV_SEQ_SPLITS, MAX_PREALLOC_HEAD_DIM, MAX_PREALLOC_KV_HEADS,
+    MAX_SCALAR_HEAD_DIM, merge_gqa_partials, partial_head_stride,
 };
 use crate::pool::RowWorkerPool;
 use crate::simd_x86::has_avx2_fma;
@@ -41,7 +42,7 @@ pub struct CpuBackend {
 }
 
 impl CpuBackend {
-    /// Creates a host CPU backend sized once for `max_rows` and up to `MAX_DECODE_COLUMNS`.
+    /// Creates a host CPU backend sized once for `max_rows` and up to `MAX_BATCH_COLUMNS`.
     pub fn new(
         name: impl Into<String>,
         memory_bytes: u64,
@@ -97,13 +98,23 @@ impl CpuBackend {
         let scratch_len = max_rows
             .checked_mul(MAX_BATCH_COLUMNS)
             .ok_or(BackendError::InvalidCapability("max_rows scratch overflow"))?;
+        let prealloc_stride = partial_head_stride(MAX_PREALLOC_HEAD_DIM).ok_or(
+            BackendError::InvalidCapability("GQA prealloc stride overflow"),
+        )?;
+        let prealloc_partials = MAX_PREALLOC_KV_HEADS
+            .checked_mul(MAX_KV_SEQ_SPLITS)
+            .and_then(|t| t.checked_mul(MAX_GQA_GROUP_SIZE))
+            .and_then(|t| t.checked_mul(prealloc_stride))
+            .ok_or(BackendError::InvalidCapability(
+                "GQA prealloc size overflow",
+            ))?;
         Ok(Self {
             capabilities,
             pool,
             use_avx2: has_avx2_fma(),
             scratch: vec![0.0_f32; scratch_len],
-            // Pre-allocate for up to 16 KV heads x 4 splits x 16 group x (256 + 2) floats (~264 KiB).
-            gqa_partials: vec![0.0_f32; 16 * MAX_KV_SEQ_SPLITS * MAX_GQA_GROUP_SIZE * 258],
+            // Pre-allocate once for up to 16 KV heads x 4 splits x 16 group x (256 + 2) floats (~1 MiB).
+            gqa_partials: vec![0.0_f32; prealloc_partials],
         })
     }
 
@@ -184,6 +195,47 @@ impl CpuBackend {
             output,
         )
     }
+    /// Returns `true` when `execute_gqa_decode_step` can execute `(spec, precision)` with
+    /// zero hot-path allocations on this backend instance.
+    #[must_use]
+    pub fn supports_gqa_decode(&self, spec: AttentionSpec, precision: KvPrecision) -> bool {
+        let head_dim = spec.head_dim();
+        let group_size = spec.query_heads_per_kv();
+        if group_size == 0 || group_size > MAX_GQA_GROUP_SIZE {
+            return false;
+        }
+        let uses_avx2_path =
+            self.use_avx2 && head_dim.is_multiple_of(8) && precision != KvPrecision::F16;
+        if !uses_avx2_path && head_dim > MAX_SCALAR_HEAD_DIM {
+            return false;
+        }
+        if precision == KvPrecision::Q8_0
+            && uses_avx2_path
+            && !head_dim.is_multiple_of(fwe_core::quant::QK8_0)
+        {
+            return false;
+        }
+        let Some(stride) = partial_head_stride(head_dim) else {
+            return false;
+        };
+        let Some(task_stride) = group_size.checked_mul(stride) else {
+            return false;
+        };
+        let num_kv = spec.num_key_value_heads();
+        let max_splits = if self.pool.num_threads() <= num_kv {
+            1
+        } else {
+            (self.pool.num_threads() / num_kv).clamp(1, MAX_KV_SEQ_SPLITS)
+        };
+        let Some(max_req_partials) = num_kv
+            .checked_mul(max_splits)
+            .and_then(|t| t.checked_mul(task_stride))
+        else {
+            return false;
+        };
+        max_req_partials <= self.gqa_partials.len()
+    }
+
     /// Executes one multi-threaded AVX2+FMA GQA-grouped Flash-Decoding attention step over a
     /// host-resident KV cache (`F32`/`F16`/`Q8_0`) with zero hot-path allocations.
     pub fn execute_gqa_decode_step(
@@ -194,6 +246,11 @@ impl CpuBackend {
         kv_cache: KvCacheView<'_>,
         out: &mut [f32],
     ) -> Result<(), BackendError> {
+        if kv_cache.spec() != spec {
+            return Err(BackendError::InvalidCapability(
+                "KV cache attention spec does not match requested spec",
+            ));
+        }
         let head_dim = spec.head_dim();
         let q_dim = spec
             .num_attention_heads()
@@ -205,13 +262,26 @@ impl CpuBackend {
                 actual: q_normed.len(),
             });
         }
-        if let Some(g) = gate
-            && g.len() != q_dim
-        {
-            return Err(BackendError::ActivationSliceLengthMismatch {
-                expected: q_dim,
-                actual: g.len(),
-            });
+        match (spec.output_gate(), gate) {
+            (true, Some(g)) => {
+                if g.len() != q_dim {
+                    return Err(BackendError::ActivationSliceLengthMismatch {
+                        expected: q_dim,
+                        actual: g.len(),
+                    });
+                }
+            }
+            (true, None) => {
+                return Err(BackendError::InvalidCapability(
+                    "attention spec requires an output gate slice",
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(BackendError::InvalidCapability(
+                    "unexpected output gate slice for ungated attention spec",
+                ));
+            }
+            (false, None) => {}
         }
         if out.len() != q_dim {
             return Err(BackendError::OutputSliceLengthMismatch {
@@ -245,8 +315,10 @@ impl CpuBackend {
             .checked_mul(splits)
             .and_then(|t| t.checked_mul(task_stride))
             .ok_or(BackendError::InvalidCapability("GQA partials overflow"))?;
-        if self.gqa_partials.len() < req_partials {
-            self.gqa_partials.resize(req_partials, 0.0);
+        if req_partials > self.gqa_partials.len() {
+            return Err(BackendError::InvalidCapability(
+                "GQA partials buffer under-allocated",
+            ));
         }
 
         self.pool.execute_gqa_partials(

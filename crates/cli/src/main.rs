@@ -461,7 +461,7 @@ fn cmd_bench_cpu(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             other => {
                 return Err(format!(
-                    "unknown flag `{other}` (usage: fwe bench-cpu [--threads N] [--k 1..8] [--iters N])"
+                    "unknown flag `{other}` (usage: fwe bench-cpu [--threads N] [--k 1..32] [--iters N])"
                 )
                 .into());
             }
