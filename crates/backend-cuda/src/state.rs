@@ -1996,7 +1996,10 @@ impl CudaStateArena {
             .ok_or(BackendError::HardwareUnavailable(
                 "CUDA state dev_out missing",
             ))?;
-        if pinned_in.as_slice().len() < q_elems || pinned_out.as_slice().len() < g_vis {
+        if pinned_in.as_slice().len() < q_elems
+            || pinned_out.as_slice().len() < g_vis
+            || dev_out.byte_len() < g_vis * 4
+        {
             return Err(BackendError::HardwareUnavailable(
                 "CUDA state staging under-allocated for QSA indexer",
             ));

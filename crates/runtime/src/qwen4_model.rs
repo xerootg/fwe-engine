@@ -853,6 +853,10 @@ pub trait Qwen4WeightProvider {
     }
 
     /// Optional accelerator hook scoring `g_vis` QSA indexer pooled blocks into `scores_out[..g_vis]`.
+    ///
+    /// Scores may differ from host scoring in the last ulps (different FP summation order), so
+    /// top-block *selection* can differ on near-ties; each sequence latches one backend, so a
+    /// single run never mixes the two.
     #[allow(clippy::too_many_arguments)]
     fn try_accel_qsa_indexer_score(
         &mut self,
@@ -2219,8 +2223,6 @@ impl Qwen4Runner {
             &mut self.scratch.idx_k[..k * idx_hd],
         )?;
 
-        let q_norm_w_len = attn.head_dim();
-        let _ = q_norm_w_len;
         let group_budget = idx_spec.group_budget();
 
         for col in 0..k {
@@ -2429,10 +2431,15 @@ impl Qwen4Runner {
                             self.accel_qsa_layers[layer] = true;
                         }
                     } else if !accel_flag {
+                        // The accelerator advanced its KV cursor while the host cache did not,
+                        // so the two cursors have diverged: latch the flag (device state is the
+                        // one that moved) and poison the cache — same invariant as the MTP path.
                         if is_mtp {
                             self.accel_mtp_qsa = true;
-                            self.cache.poisoned = true;
+                        } else {
+                            self.accel_qsa_layers[layer] = true;
                         }
+                        self.cache.poisoned = true;
                         return Err(Qwen4RunnerError::Backend(
                             "QSA KV layer switched from host to accelerator mid-sequence"
                                 .to_owned(),
@@ -2441,9 +2448,7 @@ impl Qwen4Runner {
                 }
                 Ok(false) => {
                     if accel_flag {
-                        if is_mtp {
-                            self.cache.poisoned = true;
-                        }
+                        self.cache.poisoned = true;
                         return Err(Qwen4RunnerError::Backend(
                             "QSA KV layer fell back from accelerator to host mid-sequence"
                                 .to_owned(),

@@ -1954,6 +1954,15 @@ impl CudaBackend {
                 CudaHcDownInjectHandles::Merged(_) => lr + hc_count,
                 CudaHcDownInjectHandles::Separate { .. } => lr,
             };
+            // `down_silu` is the `up` GEMV's activation input, and the GEMV kernels load
+            // activations via `float4`. Its staging offset inside `dev_out` is
+            // `tile_k * (hc_dim + hc_count + di_stride)` elements for every tile width, so the
+            // per-column span must be a multiple of 4 elements to keep every tile 16-byte aligned.
+            if (hc_dim + hc_count + di_stride) % 4 != 0 {
+                return Err(BackendError::InvalidCapability(
+                    "fused HC mix staging geometry breaks float4 alignment of the up GEMV input",
+                ));
+            }
             let per_col_d2h = hc_dim
                 .checked_add(hc_count)
                 .ok_or(BackendError::InvalidCapability("fused HC d2h overflow"))?;

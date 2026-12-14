@@ -372,10 +372,10 @@ impl CudaBuffer {
             .checked_add(src.len())
             .ok_or(BackendError::InvalidCapability("CUDA H2D offset overflow"))?;
         if end > self.byte_len {
-            return Err(BackendError::WeightSliceLengthMismatch {
-                expected: self.byte_len,
-                actual: end,
-            });
+            return Err(BackendError::InvalidCapability(format!(
+                "CUDA H2D copy range [{dst_byte_offset}, {end}) exceeds buffer length {}",
+                self.byte_len
+            )));
         }
         if src.is_empty() {
             return Ok(());
