@@ -3516,6 +3516,28 @@ mod tests {
             assert!(model.has_mtp());
             assert_eq!(model.lazy_engram_bytes(), 4 * 40 * 4);
 
+            // Directly verify lazy shard-2 PLE row gather + non-unit scale (1.25) against raw fixture.
+            let raw_ple = det_f32_bytes(999, 4 * 40);
+            let gather_rows = [0u64, 5, 19, 39];
+            let mut gathered = vec![0.0_f32; gather_rows.len() * 4];
+            model.ple_lookup_concat(&gather_rows, &mut gathered)?;
+            for (idx, &row) in gather_rows.iter().enumerate() {
+                for d in 0..4usize {
+                    let off = ((row as usize) * 4 + d) * 4;
+                    let expected = f32::from_le_bytes([
+                        raw_ple[off],
+                        raw_ple[off + 1],
+                        raw_ple[off + 2],
+                        raw_ple[off + 3],
+                    ]) * 1.25_f32;
+                    assert_eq!(
+                        gathered[idx * 4 + d].to_bits(),
+                        expected.to_bits(),
+                        "lazy shard-2 PLE gather mismatch at row={row}, d={d}"
+                    );
+                }
+            }
+
             let cfg = model.config().clone();
             let mut r_seq = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
             let mut r_batch = Qwen4Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
