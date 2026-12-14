@@ -766,7 +766,6 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
     let k = task.k;
     // Small stack tile avoids overlapping `&mut [f32]` aliasing across column-major strides.
     const STACK_TILE_ROWS: usize = 64;
-    let mut tile_buf = [0.0_f32; STACK_TILE_ROWS * MAX_BATCH_COLUMNS];
 
     match task.payload {
         TaskPayload::Iq4Xs {
@@ -777,6 +776,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
             sb_per_row,
             use_avx2,
         } => {
+            let mut tile_buf = [0.0_f32; STACK_TILE_ROWS * MAX_BATCH_COLUMNS];
             // SAFETY: `RowWorkerPool::execute_rows` validated lengths with `checked_mul` before dispatch.
             let weights = unsafe { core::slice::from_raw_parts(weights_ptr, weights_len) };
             let activations =
@@ -826,6 +826,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
             activations_ptr,
             activations_len,
         } => {
+            let mut tile_buf = [0.0_f32; STACK_TILE_ROWS * MAX_BATCH_COLUMNS];
             // SAFETY: `RowWorkerPool::execute_mixed_rows` validated lengths with `checked_mul`.
             let weights = unsafe { core::slice::from_raw_parts(weights_ptr, weights_len) };
             let activations =

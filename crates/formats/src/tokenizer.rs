@@ -5,14 +5,12 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::gguf::{GgufError, GgufFile, GgufValue};
-use crate::io::{BoundedIoError, read_bounded};
+use crate::io::{BoundedIoError, read_bounded, write_atomic};
 
 /// Hard cap on serialized bundle tokenizer JSON file size (128 MiB).
 pub const MAX_TOKENIZER_JSON_BYTES: u64 = 128 * 1024 * 1024;
@@ -110,27 +108,7 @@ impl BpeTokenizer {
             pad_token_id: self.pad_token_id,
         };
         let payload = serde_json::to_vec(&dto).map_err(TokenizerError::Json)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(TokenizerError::Io)?;
-        }
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_os);
-        let write_res = (|| -> Result<(), std::io::Error> {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(&payload)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, path)?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(TokenizerError::Io(err));
-        }
-        Ok(())
+        write_atomic(path, &payload).map_err(TokenizerError::Io)
     }
 
     /// Loads and strictly validates a `BpeTokenizer` from a bundle `tokenizer.json` file.
@@ -139,8 +117,11 @@ impl BpeTokenizer {
             read_bounded(path, MAX_TOKENIZER_JSON_BYTES).map_err(TokenizerError::BoundedIo)?;
         let dto: TokenizerBundleOwnedDto =
             serde_json::from_slice(&raw).map_err(TokenizerError::Json)?;
-        if dto.vocab.is_empty() || dto.vocab.len() > MAX_VOCAB_SIZE {
+        if dto.vocab.is_empty() {
             return Err(TokenizerError::EmptyVocabulary);
+        }
+        if dto.vocab.len() > MAX_VOCAB_SIZE || dto.special_ids.len() > MAX_VOCAB_SIZE {
+            return Err(TokenizerError::VocabOverflow);
         }
         let vocab_len = dto.vocab.len();
         let mut token_to_id: HashMap<&str, u32> = HashMap::with_capacity(vocab_len);
@@ -163,7 +144,7 @@ impl BpeTokenizer {
         }
 
         let mut is_special = vec![false; vocab_len];
-        let mut special_tokens = Vec::with_capacity(dto.special_ids.len());
+        let mut special_tokens = Vec::with_capacity(dto.special_ids.len().min(vocab_len));
         for id in dto.special_ids {
             let idx = id as usize;
             if idx >= vocab_len {
@@ -172,11 +153,9 @@ impl BpeTokenizer {
                     vocab_size: vocab_len,
                 });
             }
-            if !is_special[idx] {
+            if !is_special[idx] && !dto.vocab[idx].is_empty() {
                 is_special[idx] = true;
-                if !dto.vocab[idx].is_empty() {
-                    special_tokens.push((dto.vocab[idx].clone(), id));
-                }
+                special_tokens.push((dto.vocab[idx].clone(), id));
             }
         }
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));

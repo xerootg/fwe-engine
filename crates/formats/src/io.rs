@@ -1,9 +1,35 @@
 //! Bounded byte readers enforcing strict size limits on untrusted or manifest files.
 
 use std::fmt;
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Atomically writes `payload` to `path` via a sibling `.tmp` file, `sync_all`, and `rename`,
+/// removing the temporary file if any step fails.
+pub fn write_atomic(path: &Path, payload: &[u8]) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    let res = (|| -> Result<(), std::io::Error> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(payload)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
 
 /// Reads a file up to `max_bytes`, failing explicitly if the file exceeds the cap.
 pub fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, BoundedIoError> {

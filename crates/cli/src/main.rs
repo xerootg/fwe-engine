@@ -1338,12 +1338,13 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             + ms(p.cpu_iq4xs_ns)
             + ms(p.fpga_split_ns)
             + ms(p.cpu_mixed_ns)
-            + ms(p.cpu_mixed_scalar_ns);
+            + ms(p.cpu_mixed_scalar_ns)
+            + ms(p.cpu_cptc_ns);
         eprintln!(
             "Profile (ms/step over {decode_steps} steps, total={total_ms:.2} ms/step):\n  \
              cuda_fused_gdn={:.2} ({} calls) | cuda_fused_qkv={:.2} ({}) | cuda_mixer={:.2} ({}: qkv={:.2}, z={:.2}, ab={:.2}, ssm_out={:.2}, attn_q={:.2}, attn_kv={:.2}, attn_o={:.2}, gpu_ffn={:.2})\n  \
              cuda_lm_head={:.2} ({}) | cuda_kv_gqa={:.2} ({}) | cuda_gdn={:.2} ({})\n  \
-             fpga_split={:.2} (wait={:.2}, {}) | cpu_iq4xs={:.2} ({}) | cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | other={:.2}",
+             fpga_split={:.2} (wait={:.2}, {}) | cpu_iq4xs={:.2} ({}) | cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | cpu_cptc={:.2} ({}) | other={:.2}",
             ms(p.cuda_fused_gdn_ns),
             p.cuda_fused_gdn_calls,
             ms(p.cuda_fused_qkv_ns),
@@ -1373,6 +1374,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             p.cpu_mixed_calls,
             ms(p.cpu_mixed_scalar_ns),
             p.cpu_mixed_scalar_calls,
+            ms(p.cpu_cptc_ns),
+            p.cpu_cptc_calls,
             (total_ms - accounted).max(0.0),
         );
     }

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use fwe_core::config::{LayerIndex, ModelConfig};
 use fwe_core::cptc::{CptcError, cptc_row_bytes, quantize_cptc_row};
 use fwe_core::ggml_quant::dequantize_row;
+use fwe_core::quant::QuantError;
 use fwe_core::tensor::{MatrixShape, RowRange, TensorError, TensorRole, WeightFormat};
 
 use crate::bundle::{BundleError, NativeBundleManifest, PackedTensorSlice};
@@ -262,8 +263,7 @@ pub fn pack_iq4_xs_bundle(
                 let mut cursor = src_offset;
                 for _ in 0..dir.rows.len() {
                     gguf.read_tensor_slice(&dir.gguf_tensor_name, cursor, &mut src_row)?;
-                    dequantize_row(src_qtype, &src_row, &mut f32_row)
-                        .map_err(|_| PackError::Cptc(CptcError::NonFiniteValue))?;
+                    dequantize_row(src_qtype, &src_row, &mut f32_row)?;
                     quantize_cptc_row(&f32_row, &mut cptc_row)?;
                     writer.write_bytes(&cptc_row)?;
                     cursor = cursor
@@ -361,10 +361,6 @@ pub enum PackError {
         tensor: String,
         actual: GgmlType,
     },
-    UnsupportedPackTarget {
-        tensor: String,
-        target: WeightFormat,
-    },
     NotMatrixTensor {
         tensor: String,
         rank: usize,
@@ -375,11 +371,18 @@ pub enum PackError {
         tensor_rows: usize,
     },
     SizeOverflow,
+    Quant(QuantError),
     Cptc(CptcError),
     Gguf(GgufError),
     Bundle(BundleError),
     Tensor(TensorError),
     Io(std::io::Error),
+}
+
+impl From<QuantError> for PackError {
+    fn from(value: QuantError) -> Self {
+        Self::Quant(value)
+    }
 }
 
 impl From<CptcError> for PackError {
@@ -422,10 +425,6 @@ impl fmt::Display for PackError {
                 f,
                 "tensor `{tensor}` has GGML type {actual:?}; IQ4_XS packer requires Iq4Xs"
             ),
-            Self::UnsupportedPackTarget { tensor, target } => write!(
-                f,
-                "tensor `{tensor}` target format {target:?} requires dedicated trellis encoder"
-            ),
             Self::NotMatrixTensor { tensor, rank } => {
                 write!(f, "tensor `{tensor}` has rank {rank}, expected 2D matrix")
             }
@@ -438,6 +437,7 @@ impl fmt::Display for PackError {
                 "row slice end {row_end} exceeds tensor `{tensor}` row count {tensor_rows}"
             ),
             Self::SizeOverflow => write!(f, "pack byte size arithmetic overflow"),
+            Self::Quant(err) => write!(f, "source dequantization error: {err}"),
             Self::Cptc(err) => write!(f, "CPTC encoding error: {err}"),
             Self::Gguf(err) => write!(f, "GGUF error: {err}"),
             Self::Bundle(err) => write!(f, "bundle error: {err}"),

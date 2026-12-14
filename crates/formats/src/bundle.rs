@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use fwe_core::config::{
@@ -14,7 +14,7 @@ use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, QuantError};
 use fwe_core::tensor::{MatrixShape, RowRange, TensorError, TensorRole, WeightFormat};
 use serde::{Deserialize, Serialize};
 
-use crate::io::{BoundedIoError, read_bounded};
+use crate::io::{BoundedIoError, read_bounded, write_atomic};
 
 /// Maximum permitted manifest JSON file size (16 MiB).
 pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
@@ -349,28 +349,7 @@ impl NativeBundleManifest {
     pub fn write_json(&self, path: &Path) -> Result<(), BundleError> {
         let dto = ManifestDto::from_domain(self);
         let payload = serde_json::to_vec_pretty(&dto).map_err(BundleError::Json)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(BundleError::Io)?;
-        }
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_os);
-
-        let write_result = (|| -> Result<(), std::io::Error> {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(&payload)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, path)?;
-            Ok(())
-        })();
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(BundleError::Io(err));
-        }
-        Ok(())
+        write_atomic(path, &payload).map_err(BundleError::Io)
     }
 
     /// Reads and strictly validates a manifest JSON file using bounded I/O.

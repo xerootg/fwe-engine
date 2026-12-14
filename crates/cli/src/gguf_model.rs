@@ -21,7 +21,7 @@ use fwe_backend_fpga::{
 use fwe_core::attention::{KvCacheView, KvPrecision};
 use fwe_core::backend::BackendError;
 use fwe_core::config::{AttentionSpec, LayerIndex, LayerKind, ModelConfig};
-use fwe_core::cptc::{cptc_row_bytes, dequantize_cptc_row};
+use fwe_core::cptc::{cptc_row_bytes, dequantize_cptc_row, validate_cptc_row};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
 use fwe_core::ggml_quant::{QuantType, dequantize_row};
 use fwe_core::ops::RmsNormConvention;
@@ -371,6 +371,11 @@ impl LoadedMatrix {
                 if raw.len() != expected_bytes {
                     return Err(GgufModelError::InvalidQuantLayout(name.to_owned()));
                 }
+                // Validate every CPTC row scale & zero AXI padding eagerly at load time.
+                for r in 0..expected_out {
+                    validate_cptc_row(&raw[r * row_bytes..(r + 1) * row_bytes], expected_in)
+                        .map_err(|_| GgufModelError::InvalidQuantLayout(name.to_owned()))?;
+                }
                 Ok(Self::Cptc {
                     data: raw,
                     in_dim: expected_in,
@@ -456,31 +461,25 @@ impl LoadedMatrix {
             });
         }
 
-        if qtype == QuantType::Iq4Xs {
-            let sb_per_row = expected_in / QK_K;
-            let total_blocks = expected_out
-                .checked_mul(sb_per_row)
-                .ok_or_else(|| GgufModelError::InvalidQuantLayout(name.to_owned()))?;
-            let mut blocks = Vec::with_capacity(total_blocks);
-            for chunk in raw.as_chunks::<IQ4_XS_BLOCK_BYTES>().0 {
-                blocks.push(
-                    Iq4XsBlock::from_le_bytes(chunk)
-                        .map_err(|_| GgufModelError::InvalidQuantLayout(name.to_owned()))?,
-                );
-            }
-
+        let cpu_mat = Self::from_raw_cpu(name, encoding, raw, expected_in, expected_out)?;
+        if let Self::Iq4Xs {
+            blocks,
+            in_dim,
+            out_dim,
+            sb_per_row,
+        } = cpu_mat
+        {
             if let Some((fpga_dev, row_share, fpga_max_k)) = fpga
                 && sb_per_row <= FPGA_MAX_SUPER_BLOCKS
             {
                 let max_slot_rows = fpga_dev.max_rows().min(DDR4_RES_SLOT_BYTES / 4);
-                let raw_rows =
-                    (((expected_out as f64) * row_share).floor() as usize).min(max_slot_rows);
+                let raw_rows = (((out_dim as f64) * row_share).floor() as usize).min(max_slot_rows);
                 let fpga_rows = (raw_rows / FPGA_ROWS_PER_GROUP) * FPGA_ROWS_PER_GROUP;
                 let res_bytes = fpga_rows
                     .checked_mul(4)
                     .and_then(|b| b.checked_next_multiple_of(FPGA_AXI_BEAT_BYTES));
                 if fpga_rows >= FPGA_ROWS_PER_GROUP
-                    && fpga_rows < expected_out
+                    && fpga_rows < out_dim
                     && res_bytes.is_some_and(|b| b <= DDR4_RES_SLOT_BYTES)
                     && let Ok(ddr_bytes) = burst_weight_byte_len(sb_per_row, fpga_rows)
                     && fpga_dev
@@ -495,30 +494,22 @@ impl LoadedMatrix {
                     return Ok(Self::Iq4XsFpgaSplit {
                         all_cpu_blocks: blocks,
                         fpga_slice,
-                        in_dim: expected_in,
-                        out_dim: expected_out,
+                        in_dim,
+                        out_dim,
                         fpga_rows,
                         fpga_max_k,
                         sb_per_row,
                     });
                 }
             }
-
-            Ok(Self::Iq4Xs {
+            return Ok(Self::Iq4Xs {
                 blocks,
-                in_dim: expected_in,
-                out_dim: expected_out,
+                in_dim,
+                out_dim,
                 sb_per_row,
-            })
-        } else {
-            Ok(Self::Mixed {
-                qtype,
-                raw,
-                in_dim: expected_in,
-                out_dim: expected_out,
-                row_bytes,
-            })
+            });
         }
+        Ok(cpu_mat)
     }
 
     const fn in_dim(&self) -> usize {
@@ -870,6 +861,8 @@ pub struct ModelProfile {
     pub cpu_mixed_calls: u64,
     pub cpu_mixed_scalar_ns: u64,
     pub cpu_mixed_scalar_calls: u64,
+    pub cpu_cptc_ns: u64,
+    pub cpu_cptc_calls: u64,
 }
 
 /// Complete Qwen3.8 GGUF model resident across CPU, optional CUDA VRAM, and optional FPGA DDR4.
@@ -1343,53 +1336,57 @@ impl GgufCpuModel {
             }
 
             // Fast parallel positional load when reading CPU-resident FFN weights from a bundle.
-            let vram_left = cuda.as_ref().map_or(0, CudaBackend::vram_budget_remaining);
-            let min_ffn_bytes = ((h * inter) / QK_K * IQ4_XS_BLOCK_BYTES) as u64;
             if pass_prio == 2
                 && fpga.is_none()
-                && vram_left < min_ffn_bytes
                 && let ModelSource::Bundle(bundle) = source
             {
-                let load_threads = num_threads.clamp(1, 8).min(batch_specs.len().max(1));
-                let mut results: Vec<Option<Result<LoadedMatrix, GgufModelError>>> =
-                    (0..batch_specs.len()).map(|_| None).collect();
-                let chunk_len = batch_specs.len().div_ceil(load_threads).max(1);
-                let specs_ref = &batch_specs;
-                std::thread::scope(|scope| {
-                    let mut out_rest = results.as_mut_slice();
-                    let mut start_idx = 0usize;
-                    while start_idx < specs_ref.len() {
-                        let take = chunk_len.min(specs_ref.len() - start_idx);
-                        let (out_chunk, next_rest) = out_rest.split_at_mut(take);
-                        out_rest = next_rest;
-                        let spec_chunk = &specs_ref[start_idx..start_idx + take];
-                        scope.spawn(move || {
-                            for (dst, (_, name, in_d, out_d, _)) in
-                                out_chunk.iter_mut().zip(spec_chunk.iter())
-                            {
-                                *dst = Some(
-                                    read_bundle_matrix_raw(bundle, name, *in_d, *out_d).and_then(
-                                        |(enc, raw)| {
-                                            LoadedMatrix::from_raw_cpu(
-                                                name, enc, raw, *in_d, *out_d,
-                                            )
-                                        },
-                                    ),
-                                );
-                            }
-                        });
-                        start_idx += take;
-                    }
+                let vram_left = cuda.as_ref().map_or(0, CudaBackend::vram_budget_remaining);
+                let any_fits_cuda = batch_specs.iter().any(|(_, name, _, _, _)| {
+                    bundle.tensor(name).is_some_and(|t| {
+                        t.storage() == ModelTensorStorage::Iq4Xs && t.byte_len() <= vram_left
+                    })
                 });
-                for ((il, _, _, _, slot_id), res) in batch_specs.into_iter().zip(results) {
-                    let mat = res.ok_or(GgufModelError::DimensionOverflow)??;
-                    match slot_id {
-                        0 => ffn_gates[il] = Some(mat),
-                        1 => ffn_ups[il] = Some(mat),
-                        _ => ffn_downs[il] = Some(mat),
+                if !any_fits_cuda {
+                    let load_threads = num_threads.clamp(1, 8).min(batch_specs.len().max(1));
+                    let mut results: Vec<Option<Result<LoadedMatrix, GgufModelError>>> =
+                        (0..batch_specs.len()).map(|_| None).collect();
+                    let chunk_len = batch_specs.len().div_ceil(load_threads).max(1);
+                    let specs_ref = &batch_specs;
+                    std::thread::scope(|scope| {
+                        let mut out_rest = results.as_mut_slice();
+                        let mut start_idx = 0usize;
+                        while start_idx < specs_ref.len() {
+                            let take = chunk_len.min(specs_ref.len() - start_idx);
+                            let (out_chunk, next_rest) = out_rest.split_at_mut(take);
+                            out_rest = next_rest;
+                            let spec_chunk = &specs_ref[start_idx..start_idx + take];
+                            scope.spawn(move || {
+                                for (dst, (_, name, in_d, out_d, _)) in
+                                    out_chunk.iter_mut().zip(spec_chunk.iter())
+                                {
+                                    *dst = Some(
+                                        read_bundle_matrix_raw(bundle, name, *in_d, *out_d)
+                                            .and_then(|(enc, raw)| {
+                                                LoadedMatrix::from_raw_cpu(
+                                                    name, enc, raw, *in_d, *out_d,
+                                                )
+                                            }),
+                                    );
+                                }
+                            });
+                            start_idx += take;
+                        }
+                    });
+                    for ((il, _, _, _, slot_id), res) in batch_specs.into_iter().zip(results) {
+                        let mat = res.ok_or(GgufModelError::DimensionOverflow)??;
+                        match slot_id {
+                            0 => ffn_gates[il] = Some(mat),
+                            1 => ffn_ups[il] = Some(mat),
+                            _ => ffn_downs[il] = Some(mat),
+                        }
                     }
+                    continue;
                 }
-                continue;
             }
 
             for (il, name, in_d, out_d, slot_id) in batch_specs {
@@ -1900,8 +1897,8 @@ impl Qwen35Weights for GgufCpuModel {
                     }
                 }
                 LoadedMatrix::Cptc { .. } => {
-                    self.profile.cpu_mixed_ns = self.profile.cpu_mixed_ns.saturating_add(dt);
-                    self.profile.cpu_mixed_calls = self.profile.cpu_mixed_calls.saturating_add(1);
+                    self.profile.cpu_cptc_ns = self.profile.cpu_cptc_ns.saturating_add(dt);
+                    self.profile.cpu_cptc_calls = self.profile.cpu_cptc_calls.saturating_add(1);
                 }
             }
         }

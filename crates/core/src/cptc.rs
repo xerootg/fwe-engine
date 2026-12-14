@@ -28,6 +28,12 @@ pub const fn cptc_next_state(state: usize, u: usize) -> usize {
     ((state << 1) | (u & 1)) & 0x07
 }
 
+/// Maximum absolute centroid magnitude in `CPTC_CODEBOOK`.
+pub const CPTC_MAX_ABS_CENTROID: f32 = 2.1520;
+
+/// Maximum finite `f32` row scale guaranteed not to overflow `scale * CPTC_CODEBOOK[s][u]`.
+pub const CPTC_MAX_VALID_SCALE: f32 = f32::MAX / CPTC_MAX_ABS_CENTROID;
+
 /// Marcellin-Fischer 8-state TCQ codebook over the 8-level unit-variance Gaussian Lloyd-Max
 /// centroids `[-2.1520, -1.3440, -0.7560, -0.2451, +0.2451, +0.7560, +1.3440, +2.1520]`,
 /// partitioned into Ungerboeck cosets `D0..D3` indexed by `[state][u]`.
@@ -96,20 +102,23 @@ pub fn cptc_row_bytes(cols: usize) -> Result<usize, CptcError> {
     Ok(WeightFormat::FpgaCptcTrellis.row_bytes(cols)?)
 }
 
-/// Runs exact 8-state Viterbi DP to find the minimum-MSE transition sequence `u[0..weights.len()]`
-/// for `weights` scaled by `scale > 0.0`, returning `(transitions, optimal_scale)`.
+/// Runs exact 8-state Viterbi DP in `f64` to find the minimum-MSE transition sequence
+/// `u[0..weights.len()]` for `weights` scaled by `scale > 0.0`, returning `(transitions, optimal_scale)`.
+///
+/// Using `f64` for `inv_scale` and path costs guarantees finite arithmetic across the entire
+/// positive `f32` range (including subnormals down to `1e-45`).
 fn viterbi_encode_row(weights: &[f32], scale: f32) -> (Vec<u8>, f32) {
     let n = weights.len();
-    let inv_scale = 1.0_f32 / scale;
+    let inv_scale = 1.0_f64 / f64::from(scale);
     // Packed backpointer per `(step, next_state)`: `(prev_state << 2) | u`.
     let mut backptr = vec![0u8; n * CPTC_STATES];
 
     // Step 0 starts strictly from state 0.
-    let mut prev_cost = [f32::INFINITY; CPTC_STATES];
-    let w0 = weights[0] * inv_scale;
+    let mut prev_cost = [f64::INFINITY; CPTC_STATES];
+    let w0 = f64::from(weights[0]) * inv_scale;
     for (u, &code_val) in CPTC_CODEBOOK[0].iter().enumerate() {
         let ns = cptc_next_state(0, u);
-        let diff = w0 - code_val;
+        let diff = w0 - f64::from(code_val);
         let cand = diff * diff;
         if cand < prev_cost[ns] {
             prev_cost[ns] = cand;
@@ -118,8 +127,8 @@ fn viterbi_encode_row(weights: &[f32], scale: f32) -> (Vec<u8>, f32) {
     }
 
     for (i, &weight_i) in weights.iter().enumerate().skip(1) {
-        let wi = weight_i * inv_scale;
-        let mut next_cost = [f32::INFINITY; CPTC_STATES];
+        let wi = f64::from(weight_i) * inv_scale;
+        let mut next_cost = [f64::INFINITY; CPTC_STATES];
         let bp_off = i * CPTC_STATES;
         for (s, &pc) in prev_cost.iter().enumerate() {
             if !pc.is_finite() {
@@ -127,7 +136,7 @@ fn viterbi_encode_row(weights: &[f32], scale: f32) -> (Vec<u8>, f32) {
             }
             for (u, &code_val) in CPTC_CODEBOOK[s].iter().enumerate() {
                 let ns = cptc_next_state(s, u);
-                let diff = wi - code_val;
+                let diff = wi - f64::from(code_val);
                 let cand = pc + diff * diff;
                 if cand < next_cost[ns] {
                     next_cost[ns] = cand;
@@ -166,12 +175,12 @@ fn viterbi_encode_row(weights: &[f32], scale: f32) -> (Vec<u8>, f32) {
         state = cptc_next_state(state, u_idx);
     }
     let refined = if den > 0.0 && num > 0.0 {
-        (num / den) as f32
-    } else {
-        scale
-    };
-    let refined = if refined.is_finite() && refined > 0.0 {
-        refined
+        let s = (num / den).min(f64::from(CPTC_MAX_VALID_SCALE)) as f32;
+        if s.is_finite() && s > 0.0 && (s * CPTC_MAX_ABS_CENTROID).is_finite() {
+            s
+        } else {
+            scale
+        }
     } else {
         scale
     };
@@ -180,7 +189,7 @@ fn viterbi_encode_row(weights: &[f32], scale: f32) -> (Vec<u8>, f32) {
 
 /// Quantizes one `f32` weight row into the 32-byte-AXI-aligned 2-bit CPTC trellis format.
 ///
-/// Offline/cold-path encoder: runs two-pass 4-state Viterbi DP with closed-form scale refinement
+/// Offline/cold-path encoder: runs two-pass 8-state Viterbi DP with closed-form scale refinement
 /// and writes `[scale: f32 LE, packed 2-bit transitions..., zero AXI padding]` into `dst`.
 pub fn quantize_cptc_row(weights: &[f32], dst: &mut [u8]) -> Result<f32, CptcError> {
     let cols = weights.len();
@@ -203,8 +212,17 @@ pub fn quantize_cptc_row(weights: &[f32], dst: &mut [u8]) -> Result<f32, CptcErr
         dst.fill(0);
         return Ok(0.0);
     }
-    let init_scale = ((sum_sq / (cols as f64)).sqrt()) as f32;
-    if !init_scale.is_finite() || init_scale <= 0.0 {
+    let rms_f64 = (sum_sq / (cols as f64)).sqrt();
+    let init_scale = rms_f64.min(f64::from(CPTC_MAX_VALID_SCALE)) as f32;
+    // Subnormal rows whose RMS underflows `f32` to `0.0` encode cleanly as an all-zero row.
+    if init_scale == 0.0 {
+        dst.fill(0);
+        return Ok(0.0);
+    }
+    if !init_scale.is_finite()
+        || init_scale < 0.0
+        || !(init_scale * CPTC_MAX_ABS_CENTROID).is_finite()
+    {
         return Err(CptcError::InvalidScale);
     }
 
@@ -225,7 +243,8 @@ pub fn quantize_cptc_row(weights: &[f32], dst: &mut [u8]) -> Result<f32, CptcErr
     Ok(final_scale)
 }
 
-fn validate_encoded_row(encoded: &[u8], cols: usize) -> Result<f32, CptcError> {
+/// Validates an encoded CPTC trellis row header, scale bounds, and zero AXI-beat padding.
+pub fn validate_cptc_row(encoded: &[u8], cols: usize) -> Result<f32, CptcError> {
     let expected_bytes = cptc_row_bytes(cols)?;
     if encoded.len() != expected_bytes {
         return Err(CptcError::EncodedLengthMismatch {
@@ -234,7 +253,10 @@ fn validate_encoded_row(encoded: &[u8], cols: usize) -> Result<f32, CptcError> {
         });
     }
     let scale = f32::from_le_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]);
-    if !scale.is_finite() || scale < 0.0 {
+    if !scale.is_finite()
+        || scale.is_sign_negative()
+        || !(scale * CPTC_MAX_ABS_CENTROID).is_finite()
+    {
         return Err(CptcError::InvalidScale);
     }
     let payload_end = 4 + cols / 4;
@@ -246,7 +268,7 @@ fn validate_encoded_row(encoded: &[u8], cols: usize) -> Result<f32, CptcError> {
 
 /// Decodes one CPTC trellis row (`encoded`) into `dst[0..cols]` with zero heap allocations.
 pub fn dequantize_cptc_row(encoded: &[u8], cols: usize, dst: &mut [f32]) -> Result<(), CptcError> {
-    let scale = validate_encoded_row(encoded, cols)?;
+    let scale = validate_cptc_row(encoded, cols)?;
     if dst.len() != cols {
         return Err(CptcError::OutputLengthMismatch {
             expected: cols,
@@ -291,7 +313,7 @@ pub fn dot_cptc_row_k_columns(
             max: MAX_BATCH_COLUMNS,
         });
     }
-    let scale = validate_encoded_row(encoded, cols)?;
+    let scale = validate_cptc_row(encoded, cols)?;
     let expected_acts = k.checked_mul(cols).ok_or(CptcError::InvalidColumnCount {
         columns: k,
         max: MAX_BATCH_COLUMNS,
@@ -454,8 +476,8 @@ mod tests {
             Err(CptcError::NonZeroPadding)
         );
 
-        // Negative and NaN scales rejected.
-        for bad_scale in [-1.0_f32, f32::NAN, f32::INFINITY] {
+        // Negative, `-0.0`, overflowing, and NaN scales rejected.
+        for bad_scale in [-1.0_f32, -0.0_f32, f32::MAX, f32::NAN, f32::INFINITY] {
             let mut bad = dst.clone();
             bad[..4].copy_from_slice(&bad_scale.to_le_bytes());
             assert_eq!(
@@ -463,6 +485,25 @@ mod tests {
                 Err(CptcError::InvalidScale)
             );
         }
+
+        // Tiny subnormal weights preserve sign and stay finite (no `1/scale` overflow).
+        let subnormals = vec![1e-40_f32; cols];
+        let sub_scale = quantize_cptc_row(&subnormals, &mut dst)?;
+        assert!(sub_scale > 0.0 && sub_scale.is_finite());
+        dequantize_cptc_row(&dst, cols, &mut dec)?;
+        assert!(dec.iter().all(|&v| v.is_finite() && v > 0.0));
+
+        // Subnormal row whose RMS underflows `f32` to `0.0` encodes cleanly as zero row.
+        let mut underflow = vec![0.0_f32; cols];
+        underflow[0] = f32::from_bits(1);
+        assert_eq!(quantize_cptc_row(&underflow, &mut dst)?, 0.0);
+
+        // Huge finite weights clamp scale so dequantized weights remain strictly finite.
+        let huge = vec![f32::MAX; cols];
+        let huge_scale = quantize_cptc_row(&huge, &mut dst)?;
+        assert!(huge_scale <= CPTC_MAX_VALID_SCALE);
+        dequantize_cptc_row(&dst, cols, &mut dec)?;
+        assert!(dec.iter().all(|&v| v.is_finite() && v > 0.0));
 
         // Non-finite weight rejected during quantization.
         let mut bad_w = zeros;

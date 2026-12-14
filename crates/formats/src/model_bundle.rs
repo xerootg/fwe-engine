@@ -21,13 +21,13 @@ use std::sync::Mutex;
 use fwe_core::config::ModelConfig;
 use fwe_core::cptc::{CptcError, cptc_row_bytes, quantize_cptc_row};
 use fwe_core::ggml_quant::{QuantType, dequantize_row};
-use fwe_core::quant::IQ4_XS_BLOCK_BYTES;
+use fwe_core::quant::QuantError;
 use fwe_core::tensor::WeightFormat;
 use serde::{Deserialize, Serialize};
 
 use crate::bundle::{BundleError, MAX_MANIFEST_BYTES, ModelConfigDto, validate_relative_blob_name};
 use crate::gguf::{GgmlType, GgufError, GgufFile};
-use crate::io::{BoundedIoError, read_bounded};
+use crate::io::{BoundedIoError, read_bounded, write_atomic};
 use crate::tokenizer::{BpeTokenizer, TokenizerError};
 
 /// Canonical model bundle schema identifier.
@@ -137,6 +137,14 @@ impl ModelBundleTensor {
             }));
         }
         if dims.is_empty() || dims.contains(&0) {
+            return Err(ModelBundleError::InvalidTensorDims { tensor: name });
+        }
+        if matches!(
+            storage,
+            ModelTensorStorage::GgmlRaw {
+                qtype: QuantType::F32 | QuantType::Iq4Xs
+            }
+        ) {
             return Err(ModelBundleError::InvalidTensorDims { tensor: name });
         }
         let expected_len =
@@ -282,27 +290,7 @@ impl ModelBundleManifest {
     pub fn write_json(&self, path: &Path) -> Result<(), ModelBundleError> {
         let dto = ModelBundleManifestDto::from_domain(self);
         let payload = serde_json::to_vec_pretty(&dto).map_err(ModelBundleError::Json)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(ModelBundleError::Io)?;
-        }
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_os);
-        let write_res = (|| -> Result<(), std::io::Error> {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(&payload)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, path)?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(ModelBundleError::Io(err));
-        }
-        Ok(())
+        write_atomic(path, &payload).map_err(ModelBundleError::Io)
     }
 
     /// Reads and strictly validates `model_bundle.json` under bounded I/O caps.
@@ -429,10 +417,21 @@ impl ModelBundleReader {
                 actual: dst.len() as u64,
             }));
         }
-        let (blob, _) = self
+        let (blob, file_len) = self
             .blobs
             .get(&info.blob_file)
             .ok_or_else(|| ModelBundleError::MissingTensor(info.name.clone()))?;
+        let end = info
+            .byte_offset
+            .checked_add(info.byte_len)
+            .ok_or(ModelBundleError::SizeOverflow)?;
+        if end > *file_len {
+            return Err(ModelBundleError::Bundle(BundleError::BlobTooShort {
+                blob: PathBuf::from(&info.blob_file),
+                required_end: end,
+                actual_len: *file_len,
+            }));
+        }
         #[cfg(unix)]
         {
             blob.read_exact_at(dst, info.byte_offset)
@@ -474,7 +473,13 @@ impl ModelBundleReader {
         }
         let mut out = Vec::with_capacity(chunks.len());
         for &c in chunks {
-            out.push(f32::from_le_bytes(c));
+            let val = f32::from_le_bytes(c);
+            if !val.is_finite() {
+                return Err(ModelBundleError::NonFiniteTensorValue {
+                    tensor: name.to_owned(),
+                });
+            }
+            out.push(val);
         }
         Ok(out)
     }
@@ -570,6 +575,11 @@ pub fn pack_qwen35_model_bundle(
                     .checked_mul(4)
                     .ok_or(ModelBundleError::SizeOverflow)?;
                 for &v in &vals {
+                    if !v.is_finite() {
+                        return Err(ModelBundleError::NonFiniteTensorValue {
+                            tensor: name.clone(),
+                        });
+                    }
                     writer
                         .write_all(&v.to_le_bytes())
                         .map_err(ModelBundleError::Io)?;
@@ -630,13 +640,11 @@ pub fn pack_qwen35_model_bundle(
                                     for r in 0..take_rows {
                                         let sr = &src_chunk[r * src_rb..(r + 1) * src_rb];
                                         let dr = &mut dst_chunk[r * dst_rb..(r + 1) * dst_rb];
-                                        if dequantize_row(qtype, sr, &mut f32_row).is_err() {
+                                        if let Err(err) = dequantize_row(qtype, sr, &mut f32_row) {
                                             if let Ok(mut g) = err_ref.lock()
                                                 && g.is_none()
                                             {
-                                                *g = Some(ModelBundleError::Cptc(
-                                                    CptcError::NonFiniteValue,
-                                                ));
+                                                *g = Some(ModelBundleError::Quant(err));
                                             }
                                             return;
                                         }
@@ -675,9 +683,12 @@ pub fn pack_qwen35_model_bundle(
                         let storage = match qtype {
                             QuantType::F32 => ModelTensorStorage::F32,
                             QuantType::Iq4Xs => {
+                                let row_bytes = WeightFormat::CpuTiledIq4Xs
+                                    .row_bytes(cols)
+                                    .map_err(|_| ModelBundleError::SizeOverflow)?
+                                    as u64;
                                 let expected = (rows as u64)
-                                    .checked_mul((cols / 256) as u64)
-                                    .and_then(|b| b.checked_mul(IQ4_XS_BLOCK_BYTES as u64))
+                                    .checked_mul(row_bytes)
                                     .ok_or(ModelBundleError::SizeOverflow)?;
                                 if raw_byte_len != expected {
                                     return Err(ModelBundleError::InvalidTensorDims {
@@ -732,12 +743,24 @@ pub fn pack_qwen35_model_bundle(
         return Err(err);
     }
 
-    let manifest = ModelBundleManifest::new(model_id, config, DEFAULT_TOKENIZER_FILE, entries)?;
+    // Validate manifest and commit tokenizer before publishing `weights.bin` and `model_bundle.json`,
+    // cleaning up `weights.bin.tmp` on any failure so partial packs never leave gigabyte temp files.
+    let manifest = match ModelBundleManifest::new(model_id, config, DEFAULT_TOKENIZER_FILE, entries)
+    {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_blob);
+            return Err(err);
+        }
+    };
+    if let Err(err) = tokenizer.write_bundle_json(&output_dir.join(DEFAULT_TOKENIZER_FILE)) {
+        let _ = fs::remove_file(&tmp_blob);
+        return Err(err.into());
+    }
     if let Err(err) = fs::rename(&tmp_blob, &final_blob) {
         let _ = fs::remove_file(&tmp_blob);
         return Err(ModelBundleError::Io(err));
     }
-    tokenizer.write_bundle_json(&output_dir.join(DEFAULT_TOKENIZER_FILE))?;
     manifest.write_json(&output_dir.join(DEFAULT_BUNDLE_MANIFEST))?;
     Ok(manifest)
 }
@@ -764,7 +787,7 @@ struct ModelBundleTensorDto {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum ModelTensorStorageDto {
     F32,
     Iq4Xs,
@@ -906,15 +929,23 @@ impl ModelBundleManifestDto {
 pub enum ModelBundleError {
     InvalidMagic(String),
     InvalidTensorDims { tensor: String },
+    NonFiniteTensorValue { tensor: String },
     MissingTensor(String),
     SizeOverflow,
     Gguf(GgufError),
     Bundle(BundleError),
     Tokenizer(TokenizerError),
+    Quant(QuantError),
     Cptc(CptcError),
     BoundedIo(BoundedIoError),
     Json(serde_json::Error),
     Io(std::io::Error),
+}
+
+impl From<QuantError> for ModelBundleError {
+    fn from(value: QuantError) -> Self {
+        Self::Quant(value)
+    }
 }
 
 impl From<GgufError> for ModelBundleError {
@@ -954,11 +985,15 @@ impl fmt::Display for ModelBundleError {
                     "invalid dimensions or storage layout for tensor `{tensor}`"
                 )
             }
+            Self::NonFiniteTensorValue { tensor } => {
+                write!(f, "non-finite f32 value encountered in tensor `{tensor}`")
+            }
             Self::MissingTensor(name) => write!(f, "missing tensor `{name}` in model bundle"),
             Self::SizeOverflow => write!(f, "model bundle byte size overflow"),
             Self::Gguf(err) => write!(f, "GGUF error: {err}"),
             Self::Bundle(err) => write!(f, "bundle error: {err}"),
             Self::Tokenizer(err) => write!(f, "tokenizer error: {err}"),
+            Self::Quant(err) => write!(f, "source dequantization error: {err}"),
             Self::Cptc(err) => write!(f, "CPTC error: {err}"),
             Self::BoundedIo(err) => write!(f, "bounded I/O error: {err}"),
             Self::Json(err) => write!(f, "JSON error: {err}"),
