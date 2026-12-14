@@ -960,13 +960,15 @@ impl ShardedGgufFile {
             .iter()
             .try_fold(0usize, |acc, s| acc.checked_add(s.tensors().len()))
             .ok_or(GgufError::SizeOverflow)?;
-        if let Some(expected_total) = shards[0].opt_present_u64("split.tensors.count")?
-            && expected_total != total_tensors as u64
-        {
-            return Err(GgufError::InvalidShard {
-                path: path.to_path_buf(),
-                reason: "total tensor count across shards does not match split.tensors.count",
-            });
+        for shard in &shards {
+            if let Some(expected_total) = shard.opt_present_u64("split.tensors.count")?
+                && expected_total != total_tensors as u64
+            {
+                return Err(GgufError::InvalidShard {
+                    path: path.to_path_buf(),
+                    reason: "total tensor count across shards does not match split.tensors.count",
+                });
+            }
         }
 
         let mut tensors = Vec::with_capacity(total_tensors);
