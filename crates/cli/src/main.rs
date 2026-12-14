@@ -1993,6 +1993,249 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "  Fused Qwen4 GDN mixer (Merged+MergedBetaFirst+Sigmoid, K=1/3/10): PASS (max_abs_err={max_err:.3e})"
         );
+
+        // 4. Verify sparse QSA GQA (with non-zero first selected position across F32/F16/Q8_0)
+        //    and GPU QSA Indexer pooled-block scorer vs host reference.
+        {
+            let sp_spec = AttentionSpec::new(4, 2, 64, true)?;
+            let sp_q_dim = 4 * 64;
+            let sp_kv_dim = 2 * 64;
+            let sp_max_seq = 24usize;
+            for prec in [KvPrecision::F32, KvPrecision::F16, KvPrecision::Q8_0] {
+                let gpu_kv = gpu.alloc_kv_layer_sparse(sp_spec, sp_max_seq, prec, 8)?;
+                let mut host_kv = LayerKvBuffer::new(sp_spec, sp_max_seq, prec)?;
+                let mut host_scores = vec![0.0_f32; 8];
+                let mut host_out = vec![0.0_f32; sp_q_dim];
+                let mut gpu_out = vec![0.0_f32; sp_q_dim];
+                let mut max_sp_err = 0.0_f32;
+                for pos in 0..16usize {
+                    let q: Vec<f32> = (0..sp_q_dim)
+                        .map(|i| (((pos * 13 + i * 5) as f32) * 0.033).sin() * 0.5)
+                        .collect();
+                    let g: Vec<f32> = (0..sp_q_dim)
+                        .map(|i| (((pos * 7 + i * 3) as f32) * 0.027).cos() * 0.7)
+                        .collect();
+                    let k_v: Vec<f32> = (0..sp_kv_dim)
+                        .map(|i| (((pos * 11 + i * 7) as f32) * 0.041).sin() * 0.45)
+                        .collect();
+                    let v_v: Vec<f32> = (0..sp_kv_dim)
+                        .map(|i| (((pos * 17 + i * 2) as f32) * 0.023).cos() * 0.4)
+                        .collect();
+                    host_kv.append_token(&k_v, &v_v)?;
+                    let (sel_usize, sel_u32): (Vec<usize>, Option<Vec<u32>>) = if pos < 7 {
+                        ((0..=pos).collect(), None)
+                    } else {
+                        // Start at pos 2 (non-zero!) to verify `i == 0` softmax init.
+                        let s = vec![2usize, 4, pos - 2, pos - 1, pos];
+                        let su: Vec<u32> = s.iter().map(|&p| p as u32).collect();
+                        (s, Some(su))
+                    };
+                    fwe_core::attention::sparse_gqa_decode_step(
+                        sp_spec,
+                        &q,
+                        Some(&g),
+                        host_kv.as_view()?,
+                        &sel_usize,
+                        &mut host_scores,
+                        &mut host_out,
+                    )?;
+                    gpu.kv_append_and_sparse_gqa_step(
+                        gpu_kv,
+                        &q,
+                        Some(&g),
+                        &k_v,
+                        &v_v,
+                        sel_u32.as_deref(),
+                        &mut gpu_out,
+                    )?;
+                    for (&a, &b) in host_out.iter().zip(gpu_out.iter()) {
+                        max_sp_err = max_sp_err.max((a - b).abs());
+                    }
+                }
+                if max_sp_err > 1e-5 {
+                    return Err(format!(
+                        "CUDA sparse QSA GQA {prec:?} max_abs_err={max_sp_err:.3e} exceeded 1e-5"
+                    )
+                    .into());
+                }
+                println!("  Sparse QSA GQA {prec:?}: PASS (max_abs_err={max_sp_err:.3e})");
+            }
+
+            let idx_heads = 4usize;
+            let idx_hd = 64usize;
+            let max_blocks = 32usize;
+            let gpu_idx = gpu.alloc_qsa_indexer_layer(max_blocks, idx_heads, idx_hd)?;
+            let pooled_k: Vec<f32> = (0..max_blocks * idx_hd)
+                .map(|i| (((i * 19 + 5) as f32) * 0.029).sin() * 0.6)
+                .collect();
+            let q_idx: Vec<f32> = (0..idx_heads * idx_hd)
+                .map(|i| (((i * 11 + 3) as f32) * 0.037).cos() * 0.5)
+                .collect();
+            let mut gpu_scores = vec![0.0_f32; max_blocks];
+            // Score first 12 blocks, then 25 blocks (incremental sync), then truncate to 10 & rescore.
+            for g_vis in [12usize, 25, 10] {
+                if g_vis == 10 {
+                    gpu.qsa_indexer_truncate(gpu_idx, 10)?;
+                }
+                gpu.qsa_indexer_score_blocks(gpu_idx, &pooled_k, g_vis, &q_idx, &mut gpu_scores)?;
+                let scale = 1.0_f32 / (idx_hd as f32).sqrt();
+                let mut max_idx_err = 0.0_f32;
+                for g in 0..g_vis {
+                    let kv = &pooled_k[g * idx_hd..(g + 1) * idx_hd];
+                    let mut sum = 0.0_f32;
+                    for ih in 0..idx_heads {
+                        let qv = &q_idx[ih * idx_hd..(ih + 1) * idx_hd];
+                        let dot: f32 = qv.iter().zip(kv.iter()).map(|(&a, &b)| a * b).sum();
+                        if dot > 0.0 {
+                            sum += dot;
+                        }
+                    }
+                    let expected = sum * scale;
+                    max_idx_err = max_idx_err.max((expected - gpu_scores[g]).abs());
+                }
+                if max_idx_err > 1e-5 {
+                    return Err(format!(
+                        "CUDA QSA indexer g_vis={g_vis} max_abs_err={max_idx_err:.3e} exceeded 1e-5"
+                    )
+                    .into());
+                }
+            }
+            println!("  QSA Indexer GPU scorer (incremental sync + truncate): PASS");
+        }
+
+        // 5. Verify fused Qwen4 Shared Expert + fused Qwen4 HC Mix (Merged & Separate, K=1/3/10).
+        {
+            use fwe_backend_cuda::{CudaHcDownInjectHandles, CudaSharedExpertHandles};
+            let h_sh = 32usize;
+            let ff_sh = 32usize;
+            let (gi_raw, gi_dense) = make_q8(1, h_sh, 10);
+            let (g_raw, g_dense) = make_q8(ff_sh, h_sh, 11);
+            let (u_raw, u_dense) = make_q8(ff_sh, h_sh, 12);
+            let (d_raw, d_dense) = make_q8(h_sh, ff_sh, 13);
+            let sh_handles = CudaSharedExpertHandles {
+                gate_inp: gpu.upload_matrix(QuantType::Q8_0, &gi_raw, h_sh, 1)?,
+                gate: gpu.upload_matrix(QuantType::Q8_0, &g_raw, h_sh, ff_sh)?,
+                up: gpu.upload_matrix(QuantType::Q8_0, &u_raw, h_sh, ff_sh)?,
+                down: gpu.upload_matrix(QuantType::Q8_0, &d_raw, ff_sh, h_sh)?,
+            };
+            let mut max_sh_err = 0.0_f32;
+            for k in [1usize, 3, 10] {
+                let x: Vec<f32> = (0..k * h_sh)
+                    .map(|i| (((k * 41 + i * 7) as f32) * 0.031).sin() * 0.45)
+                    .collect();
+                let base_io: Vec<f32> = (0..k * h_sh).map(|i| 0.1 * ((i % 7) as f32)).collect();
+                let mut gpu_io = base_io.clone();
+                gpu.execute_qwen4_shared_expert_fused(
+                    sh_handles,
+                    ColumnBatch::new(k)?,
+                    &x,
+                    &mut gpu_io,
+                )?;
+                for c in 0..k {
+                    let xc = &x[c * h_sh..(c + 1) * h_sh];
+                    let gi_s: f32 = (0..h_sh).map(|j| gi_dense[j] * xc[j]).sum();
+                    let sig = fwe_core::ops::sigmoid(gi_s);
+                    let mut hid = vec![0.0_f32; ff_sh];
+                    for r in 0..ff_sh {
+                        let gv: f32 = (0..h_sh).map(|j| g_dense[r * h_sh + j] * xc[j]).sum();
+                        let uv: f32 = (0..h_sh).map(|j| u_dense[r * h_sh + j] * xc[j]).sum();
+                        hid[r] = fwe_core::ops::silu(gv) * uv;
+                    }
+                    for r in 0..h_sh {
+                        let dv: f32 = (0..ff_sh).map(|j| d_dense[r * ff_sh + j] * hid[j]).sum();
+                        let expected = base_io[c * h_sh + r] + sig * dv;
+                        max_sh_err = max_sh_err.max((expected - gpu_io[c * h_sh + r]).abs());
+                    }
+                }
+            }
+            if max_sh_err > 1e-4 {
+                return Err(format!(
+                    "CUDA fused Qwen4 shared expert max_abs_err={max_sh_err:.3e} exceeded 1e-4"
+                )
+                .into());
+            }
+            println!("  Fused Qwen4 Shared Expert (K=1/3/10): PASS (max_abs_err={max_sh_err:.3e})");
+
+            let hc_dim = 64usize;
+            let lr = 32usize;
+            let hc = 4usize;
+            let (di_raw, di_dense) = make_q8(lr + hc, hc_dim, 20);
+            let (d_sep_raw, d_sep_dense) = make_q8(lr, hc_dim, 21);
+            let (i_sep_raw, i_sep_dense) = make_q8(hc, hc_dim, 22);
+            let (up_raw, up_dense) = make_q8(hc_dim, lr, 23);
+            let di_m_h = gpu.upload_matrix(QuantType::Q8_0, &di_raw, hc_dim, lr + hc)?;
+            let d_s_h = gpu.upload_matrix(QuantType::Q8_0, &d_sep_raw, hc_dim, lr)?;
+            let i_s_h = gpu.upload_matrix(QuantType::Q8_0, &i_sep_raw, hc_dim, hc)?;
+            let up_h = gpu.upload_matrix(QuantType::Q8_0, &up_raw, lr, hc_dim)?;
+            let mut max_hc_err = 0.0_f32;
+            for merged in [true, false] {
+                let di_h = if merged {
+                    CudaHcDownInjectHandles::Merged(di_m_h)
+                } else {
+                    CudaHcDownInjectHandles::Separate {
+                        down: d_s_h,
+                        inject: i_s_h,
+                    }
+                };
+                for k in [1usize, 3, 10] {
+                    let x: Vec<f32> = (0..k * hc_dim)
+                        .map(|i| (((k * 29 + i * 5) as f32) * 0.029).cos() * 0.5)
+                        .collect();
+                    let mut gpu_up = vec![0.0_f32; k * hc_dim];
+                    let mut gpu_inj = vec![0.0_f32; k * hc];
+                    gpu.execute_qwen4_hc_mix_fused(
+                        di_h,
+                        up_h,
+                        hc,
+                        ColumnBatch::new(k)?,
+                        &x,
+                        &mut gpu_up,
+                        &mut gpu_inj,
+                    )?;
+                    let inv_hc = 1.0_f32 / (hc as f32);
+                    for c in 0..k {
+                        let xc = &x[c * hc_dim..(c + 1) * hc_dim];
+                        let mut down = vec![0.0_f32; lr];
+                        for r in 0..lr {
+                            let v: f32 = if merged {
+                                (0..hc_dim).map(|j| di_dense[r * hc_dim + j] * xc[j]).sum()
+                            } else {
+                                (0..hc_dim)
+                                    .map(|j| d_sep_dense[r * hc_dim + j] * xc[j])
+                                    .sum()
+                            };
+                            down[r] = fwe_core::ops::silu(v * inv_hc);
+                        }
+                        for r in 0..hc {
+                            let expected: f32 = if merged {
+                                (0..hc_dim)
+                                    .map(|j| di_dense[(lr + r) * hc_dim + j] * xc[j])
+                                    .sum()
+                            } else {
+                                (0..hc_dim)
+                                    .map(|j| i_sep_dense[r * hc_dim + j] * xc[j])
+                                    .sum()
+                            };
+                            max_hc_err = max_hc_err.max((expected - gpu_inj[c * hc + r]).abs());
+                        }
+                        for r in 0..hc_dim {
+                            let expected: f32 =
+                                (0..lr).map(|j| up_dense[r * lr + j] * down[j]).sum();
+                            max_hc_err = max_hc_err.max((expected - gpu_up[c * hc_dim + r]).abs());
+                        }
+                    }
+                }
+            }
+            if max_hc_err > 1e-4 {
+                return Err(format!(
+                    "CUDA fused Qwen4 HC mix max_abs_err={max_hc_err:.3e} exceeded 1e-4"
+                )
+                .into());
+            }
+            println!(
+                "  Fused Qwen4 HC Mix (Merged+Separate, K=1/3/10): PASS (max_abs_err={max_hc_err:.3e})"
+            );
+        }
     }
 
     println!(

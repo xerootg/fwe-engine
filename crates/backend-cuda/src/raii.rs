@@ -357,6 +357,51 @@ impl CudaBuffer {
         )
     }
 
+    /// Enqueues an asynchronous host-to-device DMA transfer into `[dst_byte_offset..+src.len()]`.
+    ///
+    /// # Safety
+    /// The caller must keep `src`'s backing memory alive and unmodified until `stream` is
+    /// synchronized (or destroyed via `CudaStream::drop`).
+    pub unsafe fn copy_from_host_at_offset_async(
+        &mut self,
+        dst_byte_offset: usize,
+        src: &[u8],
+        stream: &CudaStream,
+    ) -> Result<(), BackendError> {
+        let end = dst_byte_offset
+            .checked_add(src.len())
+            .ok_or(BackendError::InvalidCapability("CUDA H2D offset overflow"))?;
+        if end > self.byte_len {
+            return Err(BackendError::InvalidCapability(format!(
+                "CUDA H2D copy range [{dst_byte_offset}, {end}) exceeds buffer length {}",
+                self.byte_len
+            )));
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        let dst_ptr =
+            self.ptr
+                .checked_add(dst_byte_offset as u64)
+                .ok_or(BackendError::InvalidCapability(
+                    "CUDA H2D destination pointer overflow",
+                ))?;
+        self.ctx.make_current()?;
+        // SAFETY: Caller guarantees `src` outlives the async transfer on `stream`; `[dst_byte_offset..end]`
+        // is verified within `self.byte_len` above.
+        check_cu(
+            unsafe {
+                (self.ctx.api().cu_memcpy_h_to_d_async)(
+                    dst_ptr,
+                    src.as_ptr().cast::<c_void>(),
+                    src.len(),
+                    stream.raw(),
+                )
+            },
+            "cuMemcpyHtoDAsync failed",
+        )
+    }
+
     /// Enqueues an asynchronous device-to-host DMA transfer on `stream`.
     ///
     /// # Safety
