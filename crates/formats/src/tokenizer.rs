@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::gguf::{GgufError, GgufFile, GgufValue, ShardedGgufFile};
 use crate::io::{BoundedIoError, read_bounded, write_atomic};
-use crate::unicode_mark::is_unicode_mark;
+use crate::unicode_cat::{is_unicode_letter, is_unicode_mark, is_unicode_number};
 
 /// Hard cap on serialized bundle tokenizer JSON file size (128 MiB).
 pub const MAX_TOKENIZER_JSON_BYTES: u64 = 128 * 1024 * 1024;
@@ -50,8 +50,19 @@ pub struct BpeTokenizer {
 impl BpeTokenizer {
     /// Loads a GPT-2 byte-level BPE tokenizer from shard 0 of a `ShardedGgufFile`.
     pub fn from_sharded_gguf(gguf: &mut ShardedGgufFile) -> Result<Self, TokenizerError> {
-        let shard0 = gguf.shard_mut(0).ok_or(TokenizerError::EmptyVocabulary)?;
-        Self::from_gguf(shard0)
+        let vocab = gguf
+            .read_string_array("tokenizer.ggml.tokens", MAX_VOCAB_SIZE, MAX_VOCAB_BYTES)
+            .map_err(TokenizerError::Gguf)?;
+        if vocab.is_empty() {
+            return Err(TokenizerError::EmptyVocabulary);
+        }
+        let merges_raw = gguf
+            .read_string_array("tokenizer.ggml.merges", MAX_MERGES_COUNT, MAX_MERGES_BYTES)
+            .map_err(TokenizerError::Gguf)?;
+        let token_types = gguf
+            .read_i32_array("tokenizer.ggml.token_type", MAX_VOCAB_SIZE)
+            .map_err(TokenizerError::Gguf)?;
+        Self::from_loaded_metadata(gguf.metadata(), vocab, &merges_raw, token_types.as_deref())
     }
 
     /// Loads a GPT-2 byte-level BPE tokenizer directly from an open `GgufFile`.
@@ -62,15 +73,22 @@ impl BpeTokenizer {
         if vocab.is_empty() {
             return Err(TokenizerError::EmptyVocabulary);
         }
-
         let merges_raw = gguf
             .read_string_array("tokenizer.ggml.merges", MAX_MERGES_COUNT, MAX_MERGES_BYTES)
             .map_err(TokenizerError::Gguf)?;
-
         let token_types = gguf
             .read_i32_array("tokenizer.ggml.token_type", MAX_VOCAB_SIZE)
             .map_err(TokenizerError::Gguf)?;
-        if let Some(ref tt) = token_types
+        Self::from_loaded_metadata(gguf.metadata(), vocab, &merges_raw, token_types.as_deref())
+    }
+
+    fn from_loaded_metadata(
+        metadata: &HashMap<String, GgufValue>,
+        vocab: Vec<String>,
+        merges_raw: &[String],
+        token_types: Option<&[i32]>,
+    ) -> Result<Self, TokenizerError> {
+        if let Some(tt) = token_types
             && tt.len() != vocab.len()
         {
             return Err(TokenizerError::TokenTypeLengthMismatch {
@@ -78,20 +96,18 @@ impl BpeTokenizer {
                 token_types_len: tt.len(),
             });
         }
-
-        let bos_token_id = opt_u32_meta(gguf, "tokenizer.ggml.bos_token_id");
-        let eos_token_id = opt_u32_meta(gguf, "tokenizer.ggml.eos_token_id");
-        let pad_token_id = opt_u32_meta(gguf, "tokenizer.ggml.padding_token_id");
-        let ignore_merges = gguf
-            .metadata()
+        let bos_token_id = opt_u32_meta_map(metadata, "tokenizer.ggml.bos_token_id");
+        let eos_token_id = opt_u32_meta_map(metadata, "tokenizer.ggml.eos_token_id");
+        let pad_token_id = opt_u32_meta_map(metadata, "tokenizer.ggml.padding_token_id");
+        let ignore_merges = metadata
             .get("tokenizer.ggml.pre")
             .and_then(GgufValue::as_str)
             == Some("qwen4");
 
         Self::from_parts_with_options(
             vocab,
-            &merges_raw,
-            token_types.as_deref(),
+            merges_raw,
+            token_types,
             bos_token_id,
             eos_token_id,
             pad_token_id,
@@ -585,8 +601,8 @@ impl BpeTokenizer {
     }
 }
 
-fn opt_u32_meta(gguf: &GgufFile, key: &str) -> Option<u32> {
-    gguf.metadata()
+fn opt_u32_meta_map(metadata: &HashMap<String, GgufValue>, key: &str) -> Option<u32> {
+    metadata
         .get(key)
         .and_then(GgufValue::as_u64)
         .and_then(|v| u32::try_from(v).ok())
@@ -652,16 +668,28 @@ impl<'a> Iterator for PreTokenIter<'a> {
     }
 }
 
-fn is_letter(c: char) -> bool {
-    c.is_alphabetic()
+fn is_letter(c: char, qwen4_mode: bool) -> bool {
+    if qwen4_mode {
+        is_unicode_letter(c)
+    } else {
+        c.is_alphabetic()
+    }
 }
 
-fn is_word_body(c: char, include_marks: bool) -> bool {
-    c.is_alphabetic() || (include_marks && is_unicode_mark(c))
+fn is_word_body(c: char, qwen4_mode: bool) -> bool {
+    if qwen4_mode {
+        is_unicode_letter(c) || is_unicode_mark(c)
+    } else {
+        c.is_alphabetic()
+    }
 }
 
-fn is_number(c: char) -> bool {
-    c.is_numeric()
+fn is_number(c: char, qwen4_mode: bool) -> bool {
+    if qwen4_mode {
+        is_unicode_number(c)
+    } else {
+        c.is_numeric()
+    }
 }
 
 fn is_newline(c: char) -> bool {
@@ -698,7 +726,7 @@ fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
     };
 
     // Branch 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ (or \p{L}+ when !include_marks)
-    if is_letter(first) || (include_marks && is_unicode_mark(first)) {
+    if is_word_body(first, include_marks) {
         let mut end = first.len_utf8();
         for (idx, c) in chars {
             if is_word_body(c, include_marks) {
@@ -709,7 +737,7 @@ fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
         }
         return end;
     }
-    if !is_newline(first) && !is_number(first) {
+    if !is_newline(first) && !is_letter(first, include_marks) && !is_number(first, include_marks) {
         let mut look = chars.clone();
         if let Some((second_idx, second)) = look.next()
             && is_word_body(second, include_marks)
@@ -727,7 +755,7 @@ fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
     }
 
     // Branch 3: \p{N} (single digit)
-    if is_number(first) {
+    if is_number(first, include_marks) {
         return first.len_utf8();
     }
 
@@ -736,7 +764,9 @@ fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
         let mut look = chars.clone();
         match look.next() {
             Some((idx, c))
-                if !c.is_whitespace() && !is_word_body(c, include_marks) && !is_number(c) =>
+                if !c.is_whitespace()
+                    && !is_word_body(c, include_marks)
+                    && !is_number(c, include_marks) =>
             {
                 Some((idx, c, look))
             }
@@ -754,7 +784,7 @@ fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
             if !trailing_nl
                 && !c.is_whitespace()
                 && !is_word_body(c, include_marks)
-                && !is_number(c)
+                && !is_number(c, include_marks)
             {
                 end = idx + c.len_utf8();
             } else if is_newline(c) {
@@ -949,9 +979,9 @@ mod tests {
             pieces,
             vec!["Hello", ",", " I", "'m", " ", "4", "2", "!\n", " ", " next"]
         );
-        // Qwen4 mode preserves combining marks (\p{M}) in words, while Qwen3.5 mode stays unchanged.
-        let q4_pieces: Vec<&str> = PreTokenIter::new("cafe\u{0301}!", true).collect();
-        assert_eq!(q4_pieces, vec!["cafe\u{0301}", "!"]);
+        // Qwen4 mode preserves combining marks (\p{M}) and uses exact Unicode \p{L} (splitting Nl `Ⅲ`).
+        let q4_pieces: Vec<&str> = PreTokenIter::new("cafe\u{0301}! \u{2162}abc", true).collect();
+        assert_eq!(q4_pieces, vec!["cafe\u{0301}", "!", " ", "\u{2162}", "abc"]);
         let q35_pieces: Vec<&str> = PreTokenIter::new("cafe\u{0301}!", false).collect();
         assert_eq!(q35_pieces, vec!["cafe", "\u{0301}!"]);
     }

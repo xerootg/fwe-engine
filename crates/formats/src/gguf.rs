@@ -996,9 +996,23 @@ impl ShardedGgufFile {
         self.shards.len()
     }
 
-    #[must_use]
-    pub fn shard_mut(&mut self, index: usize) -> Option<&mut GgufFile> {
-        self.shards.get_mut(index)
+    /// Reads a metadata string array from shard 0 under explicit entry and byte caps.
+    pub fn read_string_array(
+        &mut self,
+        key: &'static str,
+        max_entries: usize,
+        max_total_bytes: usize,
+    ) -> Result<Vec<String>, GgufError> {
+        self.shards[0].read_string_array(key, max_entries, max_total_bytes)
+    }
+
+    /// Reads an optional metadata `i32` array from shard 0 under `max_entries`.
+    pub fn read_i32_array(
+        &mut self,
+        key: &'static str,
+        max_entries: usize,
+    ) -> Result<Option<Vec<i32>>, GgufError> {
+        self.shards[0].read_i32_array(key, max_entries)
     }
 
     #[must_use]

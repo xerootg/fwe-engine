@@ -476,6 +476,13 @@ impl Qwen4Config {
                     hidden_size: hidden_size.get(),
                 });
             }
+            if (ple_spec.eos_token_id() as usize) >= vocab_size.get()
+                || (ple_spec.image_token_id() as usize) >= vocab_size.get()
+            {
+                return Err(Qwen4Error::InvalidPleMetadata(
+                    "PLE token_id out of model vocab range",
+                ));
+            }
         }
         Ok(Self {
             hidden_size,
@@ -2110,6 +2117,41 @@ mod tests {
             Err(Qwen4Error::Math(MathError::NonFiniteValue))
         );
         assert_eq!(streams_out, [42.0_f32; 2]);
+
+        // Qwen4Config::new must revalidate PLE token IDs against the model's vocab_size.
+        let oov_ple = PleSpec::new(
+            0,
+            2,
+            16,
+            1000,
+            2,
+            2,
+            8,
+            1,
+            999,
+            999,
+            vec![1, 3],
+            vec![0, 4],
+            vec![4, 4],
+        )?;
+        let bad_cfg = Qwen4Config::new(
+            16,
+            16,
+            64,
+            1e-6,
+            false,
+            1,
+            vec![LayerKind::LinearAttention, LayerKind::FullAttention],
+            HyperConnectionSpec::new(2, 4)?,
+            AttentionSpec::new(2, 1, 16, true)?,
+            QsaIndexerSpec::new(2, 1, 16, 2, 4)?,
+            LinearAttentionSpec::new(4, 2, 4, 2, 4)?,
+            MoeSpec::new(4, 2, 8, 8)?,
+            RopeSpec::new(10_000.0, 8, 16, true, [2, 1, 1])?,
+            Some(oov_ple),
+            MtpSpec::new(0, false),
+        );
+        assert!(matches!(bad_cfg, Err(Qwen4Error::InvalidPleMetadata(_))));
         Ok(())
     }
 }
