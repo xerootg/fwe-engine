@@ -6,6 +6,7 @@
 //! `RowWorkerPool`) with zero hot-path allocations.
 
 use std::fmt;
+use std::time::Instant;
 
 use fwe_backend_cpu::CpuBackend;
 use fwe_backend_cuda::{CudaBackend, CudaGdnLayerHandle, CudaKvLayerHandle, CudaMatrixHandle};
@@ -156,16 +157,6 @@ impl LoadedMatrix {
         cuda: Option<&mut CudaBackend>,
     ) -> Result<Self, GgufModelError> {
         Self::load_placed(gguf, name, expected_in, expected_out, cuda, None)
-    }
-
-    fn load_with_fpga(
-        gguf: &mut GgufFile,
-        name: &str,
-        expected_in: usize,
-        expected_out: usize,
-        fpga: Option<(&mut FpgaBackend, f64)>,
-    ) -> Result<Self, GgufModelError> {
-        Self::load_placed(gguf, name, expected_in, expected_out, None, fpga)
     }
 
     fn load_placed(
@@ -415,32 +406,53 @@ impl LoadedMatrix {
                 let pending = fpga_dev
                     .submit_uploaded_slice(*fpga_slice, q8_acts, columns)
                     .map_err(|_| ModelError::WeightProvider("FPGA split submit failed"))?;
-                // 2. Run complementary CPU rows concurrently on the AVX2 worker pool.
-                let cpu_res = backend.execute_iq4_xs_direct(
-                    cpu_blocks,
-                    q8_acts,
-                    *sb_per_row,
-                    cpu_rows,
-                    columns,
-                    &mut split_cpu_scratch[..cpu_out_len],
-                );
-                // 3. Always join the in-flight FPGA job before returning so hardware never stays busy.
-                let fpga_res = fpga_dev
-                    .finish_uploaded_slice(pending, &mut split_fpga_scratch[..fpga_out_len]);
-                cpu_res.map_err(|_| ModelError::WeightProvider("CPU split execution failed"))?;
-                let st =
-                    fpga_res.map_err(|_| ModelError::WeightProvider("FPGA split finish failed"))?;
-                fpga_stats.saturating_add_assign(st);
-                *fpga_jobs = fpga_jobs.saturating_add(k as u64);
-                // 4. Column-major merge: FPGA rows [0..fpga_rows), CPU rows [fpga_rows..out_dim).
-                for col in 0..k {
-                    let dst_base = col * out_dim;
-                    let f_base = col * *fpga_rows;
-                    let c_base = col * cpu_rows;
-                    output[dst_base..dst_base + *fpga_rows]
-                        .copy_from_slice(&split_fpga_scratch[f_base..f_base + *fpga_rows]);
-                    output[dst_base + *fpga_rows..dst_base + out_dim]
-                        .copy_from_slice(&split_cpu_scratch[c_base..c_base + cpu_rows]);
+                if k == 1 {
+                    // Zero-copy K=1 path: write CPU and FPGA slices straight into contiguous `output`.
+                    let (fpga_dst, cpu_dst) = output.split_at_mut(*fpga_rows);
+                    let cpu_res = backend.execute_iq4_xs_direct(
+                        cpu_blocks,
+                        q8_acts,
+                        *sb_per_row,
+                        cpu_rows,
+                        columns,
+                        cpu_dst,
+                    );
+                    let fpga_res = fpga_dev.finish_uploaded_slice(pending, fpga_dst);
+                    cpu_res
+                        .map_err(|_| ModelError::WeightProvider("CPU split execution failed"))?;
+                    let st = fpga_res
+                        .map_err(|_| ModelError::WeightProvider("FPGA split finish failed"))?;
+                    fpga_stats.saturating_add_assign(st);
+                    *fpga_jobs = fpga_jobs.saturating_add(1);
+                } else {
+                    // 2. Run complementary CPU rows concurrently on the AVX2 worker pool.
+                    let cpu_res = backend.execute_iq4_xs_direct(
+                        cpu_blocks,
+                        q8_acts,
+                        *sb_per_row,
+                        cpu_rows,
+                        columns,
+                        &mut split_cpu_scratch[..cpu_out_len],
+                    );
+                    // 3. Always join the in-flight FPGA job before returning so hardware never stays busy.
+                    let fpga_res = fpga_dev
+                        .finish_uploaded_slice(pending, &mut split_fpga_scratch[..fpga_out_len]);
+                    cpu_res
+                        .map_err(|_| ModelError::WeightProvider("CPU split execution failed"))?;
+                    let st = fpga_res
+                        .map_err(|_| ModelError::WeightProvider("FPGA split finish failed"))?;
+                    fpga_stats.saturating_add_assign(st);
+                    *fpga_jobs = fpga_jobs.saturating_add(k as u64);
+                    // 4. Column-major merge: FPGA rows [0..fpga_rows), CPU rows [fpga_rows..out_dim).
+                    for col in 0..k {
+                        let dst_base = col * out_dim;
+                        let f_base = col * *fpga_rows;
+                        let c_base = col * cpu_rows;
+                        output[dst_base..dst_base + *fpga_rows]
+                            .copy_from_slice(&split_fpga_scratch[f_base..f_base + *fpga_rows]);
+                        output[dst_base + *fpga_rows..dst_base + out_dim]
+                            .copy_from_slice(&split_cpu_scratch[c_base..c_base + cpu_rows]);
+                    }
                 }
                 Ok(())
             }
@@ -531,6 +543,35 @@ struct GgufWeightStore {
     mtp: Option<MtpWeights>,
 }
 
+/// Zero-allocation decode profiler counters (enabled via `--profile` on `fwe generate`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ModelProfile {
+    pub cuda_lm_head_ns: u64,
+    pub cuda_lm_head_calls: u64,
+    pub cuda_mixer_ns: u64,
+    pub cuda_mixer_calls: u64,
+    pub cuda_qkv_ns: u64,
+    pub cuda_z_ns: u64,
+    pub cuda_ab_ns: u64,
+    pub cuda_ssm_out_ns: u64,
+    pub cuda_attn_q_ns: u64,
+    pub cuda_attn_kv_ns: u64,
+    pub cuda_attn_o_ns: u64,
+    pub cuda_ffn_ns: u64,
+    pub cuda_kv_gqa_ns: u64,
+    pub cuda_kv_gqa_calls: u64,
+    pub cuda_gdn_ns: u64,
+    pub cuda_gdn_calls: u64,
+    pub cpu_iq4xs_ns: u64,
+    pub cpu_iq4xs_calls: u64,
+    pub fpga_split_ns: u64,
+    pub fpga_split_calls: u64,
+    pub cpu_mixed_ns: u64,
+    pub cpu_mixed_calls: u64,
+    pub cpu_mixed_scalar_ns: u64,
+    pub cpu_mixed_scalar_calls: u64,
+}
+
 /// Complete Qwen3.8 GGUF model resident across CPU, optional CUDA VRAM, and optional FPGA DDR4.
 #[derive(Debug)]
 pub struct GgufCpuModel {
@@ -541,6 +582,8 @@ pub struct GgufCpuModel {
     fpga: Option<FpgaBackend>,
     fpga_stats: XdmaJobStats,
     fpga_jobs: u64,
+    profile_enabled: bool,
+    profile: ModelProfile,
     q8k_scratch: Vec<Q8KBlock>,
     split_fpga_scratch: Vec<f32>,
     split_cpu_scratch: Vec<f32>,
@@ -649,7 +692,12 @@ impl GgufCpuModel {
             )?)
         };
 
-        let mut layers: Vec<Option<TrunkLayerWeights>> =
+        struct LayerMixerPart {
+            attn_norm: Vec<f32>,
+            post_attn_norm: Vec<f32>,
+            mixer: LayerMixerWeights,
+        }
+        let mut layer_parts: Vec<Option<LayerMixerPart>> =
             (0..config.num_layers()).map(|_| None).collect();
         for want_full_attn in [true, false] {
             for (il, &kind) in config.layer_kinds().iter().enumerate() {
@@ -800,44 +848,15 @@ impl GgufCpuModel {
                         }
                     }
                 };
-
-                let ffn_gate = LoadedMatrix::load_with_fpga(
-                    gguf,
-                    &format!("blk.{il}.ffn_gate.weight"),
-                    h,
-                    inter,
-                    fpga.as_mut().map(|(d, s)| (d, *s)),
-                )?;
-                let ffn_up = LoadedMatrix::load_with_fpga(
-                    gguf,
-                    &format!("blk.{il}.ffn_up.weight"),
-                    h,
-                    inter,
-                    fpga.as_mut().map(|(d, s)| (d, *s)),
-                )?;
-                let ffn_down = LoadedMatrix::load_with_fpga(
-                    gguf,
-                    &format!("blk.{il}.ffn_down.weight"),
-                    inter,
-                    h,
-                    fpga.as_mut().map(|(d, s)| (d, *s)),
-                )?;
-
-                layers[il] = Some(TrunkLayerWeights {
+                layer_parts[il] = Some(LayerMixerPart {
                     attn_norm,
                     post_attn_norm,
                     mixer,
-                    ffn_gate,
-                    ffn_up,
-                    ffn_down,
                 });
             }
         }
-        let layers: Vec<TrunkLayerWeights> = layers
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .ok_or(GgufModelError::DimensionOverflow)?;
 
+        // Load MTP attention weights onto CUDA next (before overflow FFNs) so draft passes stay fast.
         let mtp = if mtp_layers == 1 {
             let il = config.num_layers();
             let shared_head_norm_name = format!("blk.{il}.nextn.shared_head_norm.weight");
@@ -925,6 +944,76 @@ impl GgufCpuModel {
             None
         };
 
+        // Load trunk FFN weights using leftover VRAM in descending CPU-cost priority:
+        //   0 = formats lacking CPU AVX2 kernels (IQ3_S / IQ3_XXS / Q2_K / Q3_K),
+        //   1 = heavier mixed-quant formats (Q6_K / Q5_K / Q4_K / Q8_0 / IQ4_NL),
+        //   2 = IQ4_XS (fast AVX2 + optional FPGA row-split).
+        let num_layers = config.num_layers();
+        let mut ffn_gates: Vec<Option<LoadedMatrix>> = (0..num_layers).map(|_| None).collect();
+        let mut ffn_ups: Vec<Option<LoadedMatrix>> = (0..num_layers).map(|_| None).collect();
+        let mut ffn_downs: Vec<Option<LoadedMatrix>> = (0..num_layers).map(|_| None).collect();
+        let ffn_priority = |qt: Option<QuantType>| -> u8 {
+            match qt {
+                Some(QuantType::Iq4Xs) => 2,
+                Some(q) if CpuBackend::has_avx2_mixed_kernel(q) => 1,
+                _ => 0,
+            }
+        };
+        for pass_prio in 0u8..=2u8 {
+            for il in 0..num_layers {
+                let specs = [
+                    (format!("blk.{il}.ffn_gate.weight"), h, inter, 0usize),
+                    (format!("blk.{il}.ffn_up.weight"), h, inter, 1usize),
+                    (format!("blk.{il}.ffn_down.weight"), inter, h, 2usize),
+                ];
+                for (name, in_d, out_d, slot_id) in specs {
+                    let qt = gguf
+                        .tensor(&name)
+                        .and_then(|t| t.ggml_type().to_core_quant_type().ok());
+                    if ffn_priority(qt) != pass_prio {
+                        continue;
+                    }
+                    let mat = LoadedMatrix::load_placed(
+                        gguf,
+                        &name,
+                        in_d,
+                        out_d,
+                        cuda.as_mut(),
+                        fpga.as_mut().map(|(d, s)| (d, *s)),
+                    )?;
+                    match slot_id {
+                        0 => ffn_gates[il] = Some(mat),
+                        1 => ffn_ups[il] = Some(mat),
+                        _ => ffn_downs[il] = Some(mat),
+                    }
+                }
+            }
+        }
+        let mut layers = Vec::with_capacity(num_layers);
+        for il in 0..num_layers {
+            let LayerMixerPart {
+                attn_norm,
+                post_attn_norm,
+                mixer,
+            } = layer_parts[il]
+                .take()
+                .ok_or(GgufModelError::DimensionOverflow)?;
+            layers.push(TrunkLayerWeights {
+                attn_norm,
+                post_attn_norm,
+                mixer,
+                ffn_gate: ffn_gates[il]
+                    .take()
+                    .ok_or(GgufModelError::DimensionOverflow)?,
+                ffn_up: ffn_ups[il]
+                    .take()
+                    .ok_or(GgufModelError::DimensionOverflow)?,
+                ffn_down: ffn_downs[il]
+                    .take()
+                    .ok_or(GgufModelError::DimensionOverflow)?,
+            });
+        }
+
         let max_sb = max_in_dim.div_ceil(QK_K);
         let q8k_len = MAX_DECODE_COLUMNS
             .checked_mul(max_sb)
@@ -956,6 +1045,8 @@ impl GgufCpuModel {
             fpga: fpga_backend,
             fpga_stats: XdmaJobStats::default(),
             fpga_jobs: 0,
+            profile_enabled: false,
+            profile: ModelProfile::default(),
             q8k_scratch,
             split_fpga_scratch,
             split_cpu_scratch,
@@ -1029,6 +1120,19 @@ impl GgufCpuModel {
     #[must_use]
     pub const fn fpga_jobs(&self) -> u64 {
         self.fpga_jobs
+    }
+
+    pub fn set_profile_enabled(&mut self, enabled: bool) {
+        self.profile_enabled = enabled;
+    }
+
+    pub fn reset_profile(&mut self) {
+        self.profile = ModelProfile::default();
+    }
+
+    #[must_use]
+    pub const fn profile(&self) -> ModelProfile {
+        self.profile
     }
 
     #[must_use]
@@ -1259,6 +1363,7 @@ impl Qwen35Weights for GgufCpuModel {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<(), ModelError> {
+        let t0 = self.profile_enabled.then(Instant::now);
         let mat = self.weights.matrix_for_op(op)?;
         mat.execute(
             &mut self.backend,
@@ -1272,7 +1377,89 @@ impl Qwen35Weights for GgufCpuModel {
             columns,
             input,
             output,
-        )
+        )?;
+        if let Some(start) = t0 {
+            let dt = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            match mat {
+                LoadedMatrix::Cuda { .. } => {
+                    if matches!(op, ProjectionOp::OutputHead | ProjectionOp::MtpOutputHead) {
+                        self.profile.cuda_lm_head_ns =
+                            self.profile.cuda_lm_head_ns.saturating_add(dt);
+                        self.profile.cuda_lm_head_calls =
+                            self.profile.cuda_lm_head_calls.saturating_add(1);
+                    } else {
+                        self.profile.cuda_mixer_ns = self.profile.cuda_mixer_ns.saturating_add(dt);
+                        self.profile.cuda_mixer_calls =
+                            self.profile.cuda_mixer_calls.saturating_add(1);
+                        match op {
+                            ProjectionOp::LinearAttnQkv(_) => {
+                                self.profile.cuda_qkv_ns =
+                                    self.profile.cuda_qkv_ns.saturating_add(dt);
+                            }
+                            ProjectionOp::LinearAttnZ(_) => {
+                                self.profile.cuda_z_ns = self.profile.cuda_z_ns.saturating_add(dt);
+                            }
+                            ProjectionOp::LinearAttnAlpha(_) | ProjectionOp::LinearAttnBeta(_) => {
+                                self.profile.cuda_ab_ns =
+                                    self.profile.cuda_ab_ns.saturating_add(dt);
+                            }
+                            ProjectionOp::LinearAttnOut(_) => {
+                                self.profile.cuda_ssm_out_ns =
+                                    self.profile.cuda_ssm_out_ns.saturating_add(dt);
+                            }
+                            ProjectionOp::FullAttnQ(_) | ProjectionOp::MtpAttnQ => {
+                                self.profile.cuda_attn_q_ns =
+                                    self.profile.cuda_attn_q_ns.saturating_add(dt);
+                            }
+                            ProjectionOp::FullAttnK(_)
+                            | ProjectionOp::FullAttnV(_)
+                            | ProjectionOp::MtpAttnK
+                            | ProjectionOp::MtpAttnV => {
+                                self.profile.cuda_attn_kv_ns =
+                                    self.profile.cuda_attn_kv_ns.saturating_add(dt);
+                            }
+                            ProjectionOp::FullAttnO(_)
+                            | ProjectionOp::MtpAttnO
+                            | ProjectionOp::MtpEhProj => {
+                                self.profile.cuda_attn_o_ns =
+                                    self.profile.cuda_attn_o_ns.saturating_add(dt);
+                            }
+                            ProjectionOp::FfnGate(_)
+                            | ProjectionOp::FfnUp(_)
+                            | ProjectionOp::FfnDown(_)
+                            | ProjectionOp::MtpFfnGate
+                            | ProjectionOp::MtpFfnUp
+                            | ProjectionOp::MtpFfnDown => {
+                                self.profile.cuda_ffn_ns =
+                                    self.profile.cuda_ffn_ns.saturating_add(dt);
+                            }
+                            ProjectionOp::OutputHead | ProjectionOp::MtpOutputHead => {}
+                        }
+                    }
+                }
+                LoadedMatrix::Iq4Xs { .. } => {
+                    self.profile.cpu_iq4xs_ns = self.profile.cpu_iq4xs_ns.saturating_add(dt);
+                    self.profile.cpu_iq4xs_calls = self.profile.cpu_iq4xs_calls.saturating_add(1);
+                }
+                LoadedMatrix::Iq4XsFpgaSplit { .. } => {
+                    self.profile.fpga_split_ns = self.profile.fpga_split_ns.saturating_add(dt);
+                    self.profile.fpga_split_calls = self.profile.fpga_split_calls.saturating_add(1);
+                }
+                LoadedMatrix::Mixed { qtype, .. } => {
+                    if self.backend.uses_avx2_for_mixed(*qtype) {
+                        self.profile.cpu_mixed_ns = self.profile.cpu_mixed_ns.saturating_add(dt);
+                        self.profile.cpu_mixed_calls =
+                            self.profile.cpu_mixed_calls.saturating_add(1);
+                    } else {
+                        self.profile.cpu_mixed_scalar_ns =
+                            self.profile.cpu_mixed_scalar_ns.saturating_add(dt);
+                        self.profile.cpu_mixed_scalar_calls =
+                            self.profile.cpu_mixed_scalar_calls.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn attn_norm_weight(&self, layer: LayerIndex) -> Result<&[f32], ModelError> {
@@ -1389,11 +1576,17 @@ impl Qwen35Weights for GgufCpuModel {
         let Some(handle) = handle else {
             return Ok(false);
         };
+        let t0 = self.profile_enabled.then(Instant::now);
         let gpu = self.cuda.as_mut().ok_or(ModelError::WeightProvider(
             "CUDA KV layer handle present without initialized CUDA backend",
         ))?;
         gpu.kv_append_and_gqa_step(handle, q_normed, gate, k_normed, v, out)
             .map_err(|_| ModelError::WeightProvider("CUDA KV append + GQA step failed"))?;
+        if let Some(start) = t0 {
+            let dt = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.profile.cuda_kv_gqa_ns = self.profile.cuda_kv_gqa_ns.saturating_add(dt);
+            self.profile.cuda_kv_gqa_calls = self.profile.cuda_kv_gqa_calls.saturating_add(1);
+        }
         Ok(true)
     }
 
@@ -1416,6 +1609,7 @@ impl Qwen35Weights for GgufCpuModel {
         let Some(handle) = handle else {
             return Ok(false);
         };
+        let t0 = self.profile_enabled.then(Instant::now);
         let gpu = self.cuda.as_mut().ok_or(ModelError::WeightProvider(
             "CUDA GDN layer handle present without initialized CUDA backend",
         ))?;
@@ -1431,6 +1625,11 @@ impl Qwen35Weights for GgufCpuModel {
             out,
         )
         .map_err(|_| ModelError::WeightProvider("CUDA GDN conv + recurrent step failed"))?;
+        if let Some(start) = t0 {
+            let dt = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.profile.cuda_gdn_ns = self.profile.cuda_gdn_ns.saturating_add(dt);
+            self.profile.cuda_gdn_calls = self.profile.cuda_gdn_calls.saturating_add(1);
+        }
         Ok(true)
     }
 
@@ -2166,7 +2365,7 @@ mod tests {
         let mut fpga_model = GgufCpuModel::from_gguf(&mut gguf_fpga, 4, 0, None, Some(&fpga_cfg))?;
         assert!(fpga_model.fpga_split_matrices() > 0);
         assert!(fpga_model.fpga_ddr4_used_bytes() > 0);
-        let mut r_fpga = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        let mut r_fpga = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
         let fpga_logits = r_fpga
             .forward_columns(&mut fpga_model, &prompt_ids)?
             .to_vec();
@@ -2175,7 +2374,21 @@ mod tests {
             assert_eq!(
                 a.to_bits(),
                 b.to_bits(),
-                "FPGA-split GGUF logit mismatch at {i}: cpu={a} vs fpga={b}"
+                "FPGA-split K=3 GGUF logit mismatch at {i}: cpu={a} vs fpga={b}"
+            );
+        }
+
+        // Also exercise the zero-copy K=1 FPGA-split path sequentially against CPU-only K=1.
+        let mut r_fpga_k1 = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        let mut fpga_k1_logits = Vec::new();
+        for &tok in &prompt_ids {
+            fpga_k1_logits.extend_from_slice(r_fpga_k1.forward_columns(&mut fpga_model, &[tok])?);
+        }
+        for (i, (&a, &b)) in seq_logits.iter().zip(fpga_k1_logits.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "FPGA-split K=1 GGUF logit mismatch at {i}: cpu={a} vs fpga={b}"
             );
         }
         Ok(())

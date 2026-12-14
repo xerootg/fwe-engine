@@ -108,6 +108,27 @@ impl CpuBackend {
         self.use_avx2
     }
 
+    /// Returns `true` if `fwe-backend-cpu` has a dedicated register-level AVX2+FMA mixed-quant
+    /// kernel for `qtype` (rather than falling back to scalar dequantize + tiled dot).
+    #[must_use]
+    pub const fn has_avx2_mixed_kernel(qtype: QuantType) -> bool {
+        matches!(
+            qtype,
+            QuantType::F32
+                | QuantType::Q8_0
+                | QuantType::Iq4Nl
+                | QuantType::Q4K
+                | QuantType::Q5K
+                | QuantType::Q6K
+        )
+    }
+
+    /// Returns `true` if this backend instance executes `qtype` via a dedicated AVX2+FMA kernel.
+    #[must_use]
+    pub const fn uses_avx2_for_mixed(&self, qtype: QuantType) -> bool {
+        self.use_avx2 && Self::has_avx2_mixed_kernel(qtype)
+    }
+
     /// Executes an IQ4_XS x Q8_K matrix directly into caller-owned `output` (`k * total_rows`)
     /// using the persistent zero-lock worker pool and AVX2+FMA decode-once kernels.
     pub fn execute_iq4_xs_direct(

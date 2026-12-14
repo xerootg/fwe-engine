@@ -16,6 +16,8 @@ use fwe_core::backend::{BackendError, DeviceCapabilities};
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
 use fwe_core::ggml_quant::QuantType;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use fwe_core::ggml_quant::{IQ3S_GRID, IQ3XXS_GRID};
 use fwe_core::tensor::{ColumnBatch, DeviceKind, WeightFormat};
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -36,9 +38,13 @@ use crate::sys::CuFunction;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 const GEMV_KERNEL_SOURCE: &str = include_str!("../kernels/qwen35_gemv.cu");
 
-/// Compile-time guard coupling `fwe_core::tensor::MAX_DECODE_COLUMNS` to `float acc[8]` in `.cu`.
+/// Compile-time guards coupling `fwe_core::tensor::MAX_DECODE_COLUMNS` to `DISPATCH_K_COL` (`1..=8`)
+/// in `.cu` and asserting little-endian host layout for raw `u32`/`f32` DMA byte views.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-const _: () = assert!(MAX_DECODE_COLUMNS == 8);
+const _: () = {
+    assert!(MAX_DECODE_COLUMNS == 8);
+    assert!(cfg!(target_endian = "little"));
+};
 
 /// Canonical Qwen3.8-27B staging dimensions used by `CudaBackend::initialize`.
 const DEFAULT_MAX_IN_DIM: usize = 17_408;
@@ -139,9 +145,12 @@ struct GemvKernels {
     q8_0_fn: CuFunction,
     iq4_nl_fn: CuFunction,
     iq4_xs_fn: CuFunction,
+    q2_k_fn: CuFunction,
     q4_k_fn: CuFunction,
     q5_k_fn: CuFunction,
     q6_k_fn: CuFunction,
+    iq3_xxs_fn: CuFunction,
+    iq3_s_fn: CuFunction,
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -167,6 +176,8 @@ struct LiveCudaState {
     pinned_out: CudaPinnedBuffer,
     dev_in: CudaBuffer,
     dev_out: CudaBuffer,
+    dev_iq3xxs_grid: CudaBuffer,
+    dev_iq3s_grid: CudaBuffer,
     matrices: Vec<UploadedMatrix>,
     state: CudaStateArena,
 }
@@ -192,9 +203,12 @@ impl CudaBackend {
             qtype,
             QuantType::F32
                 | QuantType::Q8_0
+                | QuantType::Q2K
                 | QuantType::Q4K
                 | QuantType::Q5K
                 | QuantType::Q6K
+                | QuantType::Iq3Xxs
+                | QuantType::Iq3S
                 | QuantType::Iq4Nl
                 | QuantType::Iq4Xs
         )
@@ -239,9 +253,12 @@ impl CudaBackend {
                 q8_0_fn: module.get_function(c"fwe_gemv_q8_0_k_col")?,
                 iq4_nl_fn: module.get_function(c"fwe_gemv_iq4_nl_k_col")?,
                 iq4_xs_fn: module.get_function(c"fwe_gemv_iq4_xs_k_col")?,
+                q2_k_fn: module.get_function(c"fwe_gemv_q2_k_k_col")?,
                 q4_k_fn: module.get_function(c"fwe_gemv_q4_k_k_col")?,
                 q5_k_fn: module.get_function(c"fwe_gemv_q5_k_k_col")?,
                 q6_k_fn: module.get_function(c"fwe_gemv_q6_k_k_col")?,
+                iq3_xxs_fn: module.get_function(c"fwe_gemv_iq3_xxs_k_col")?,
+                iq3_s_fn: module.get_function(c"fwe_gemv_iq3_s_k_col")?,
             };
 
             let in_elems = max_in_dim
@@ -258,9 +275,15 @@ impl CudaBackend {
                 .ok_or(BackendError::InvalidCapability(
                     "CUDA dev_out byte overflow",
                 ))?;
-            let staging_vram = (in_bytes as u64).checked_add(out_bytes as u64).ok_or(
-                BackendError::InvalidCapability("CUDA staging VRAM overflow"),
-            )?;
+            let iq3xxs_grid_bytes = core::mem::size_of_val(&IQ3XXS_GRID);
+            let iq3s_grid_bytes = core::mem::size_of_val(&IQ3S_GRID);
+            let staging_vram = (in_bytes as u64)
+                .checked_add(out_bytes as u64)
+                .and_then(|v| v.checked_add(iq3xxs_grid_bytes as u64))
+                .and_then(|v| v.checked_add(iq3s_grid_bytes as u64))
+                .ok_or(BackendError::InvalidCapability(
+                    "CUDA staging VRAM overflow",
+                ))?;
             if staging_vram > vram_budget_bytes {
                 return Err(BackendError::InvalidCapability(
                     "CUDA staging buffers exceed configured VRAM budget",
@@ -271,6 +294,32 @@ impl CudaBackend {
             let pinned_out = CudaPinnedBuffer::alloc_f32(Arc::clone(&ctx), out_elems)?;
             let dev_in = CudaBuffer::alloc(Arc::clone(&ctx), in_bytes)?;
             let dev_out = CudaBuffer::alloc(Arc::clone(&ctx), out_bytes)?;
+            let mut dev_iq3xxs_grid = CudaBuffer::alloc(Arc::clone(&ctx), iq3xxs_grid_bytes)?;
+            let mut dev_iq3s_grid = CudaBuffer::alloc(Arc::clone(&ctx), iq3s_grid_bytes)?;
+            let grid_res = (|| -> Result<(), BackendError> {
+                // SAFETY: Static `IQ3XXS_GRID` and `IQ3S_GRID` arrays live for `'static` on
+                // little-endian Linux and `stream.synchronize()` completes before returning.
+                unsafe {
+                    dev_iq3xxs_grid.copy_from_host_async(
+                        core::slice::from_raw_parts(
+                            IQ3XXS_GRID.as_ptr().cast::<u8>(),
+                            iq3xxs_grid_bytes,
+                        ),
+                        &stream,
+                    )?;
+                    dev_iq3s_grid.copy_from_host_async(
+                        core::slice::from_raw_parts(
+                            IQ3S_GRID.as_ptr().cast::<u8>(),
+                            iq3s_grid_bytes,
+                        ),
+                        &stream,
+                    )?;
+                }
+                Ok(())
+            })();
+            let grid_sync = stream.synchronize();
+            grid_res?;
+            grid_sync?;
 
             let capabilities = DeviceCapabilities::new(
                 DeviceKind::Cuda,
@@ -300,6 +349,8 @@ impl CudaBackend {
                     pinned_out,
                     dev_in,
                     dev_out,
+                    dev_iq3xxs_grid,
+                    dev_iq3s_grid,
                     matrices: Vec::new(),
                     state: CudaStateArena::new(),
                 },
@@ -491,14 +542,23 @@ impl CudaBackend {
                 ));
             }
 
-            let func = match mat.qtype {
-                QuantType::F32 => self.live.kernels.f32_fn,
-                QuantType::Q8_0 => self.live.kernels.q8_0_fn,
-                QuantType::Iq4Nl => self.live.kernels.iq4_nl_fn,
-                QuantType::Iq4Xs => self.live.kernels.iq4_xs_fn,
-                QuantType::Q4K => self.live.kernels.q4_k_fn,
-                QuantType::Q5K => self.live.kernels.q5_k_fn,
-                QuantType::Q6K => self.live.kernels.q6_k_fn,
+            let (func, grid_ptr_opt) = match mat.qtype {
+                QuantType::F32 => (self.live.kernels.f32_fn, None),
+                QuantType::Q8_0 => (self.live.kernels.q8_0_fn, None),
+                QuantType::Iq4Nl => (self.live.kernels.iq4_nl_fn, None),
+                QuantType::Iq4Xs => (self.live.kernels.iq4_xs_fn, None),
+                QuantType::Q2K => (self.live.kernels.q2_k_fn, None),
+                QuantType::Q4K => (self.live.kernels.q4_k_fn, None),
+                QuantType::Q5K => (self.live.kernels.q5_k_fn, None),
+                QuantType::Q6K => (self.live.kernels.q6_k_fn, None),
+                QuantType::Iq3Xxs => (
+                    self.live.kernels.iq3_xxs_fn,
+                    Some(self.live.dev_iq3xxs_grid.device_ptr()),
+                ),
+                QuantType::Iq3S => (
+                    self.live.kernels.iq3_s_fn,
+                    Some(self.live.dev_iq3s_grid.device_ptr()),
+                ),
                 _ => {
                     return Err(BackendError::InvalidCapability(
                         "GGML quantization format has no CUDA kernel",
@@ -530,25 +590,49 @@ impl CudaBackend {
 
                 const WARPS_PER_BLOCK: u32 = 4;
                 let grid_x = out_dim_u32.div_ceil(WARPS_PER_BLOCK);
-                let mut params: [*mut c_void; 6] = [
-                    core::ptr::from_mut(&mut w_ptr).cast::<c_void>(),
-                    core::ptr::from_mut(&mut in_ptr).cast::<c_void>(),
-                    core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
-                    core::ptr::from_mut(&mut in_dim_u32).cast::<c_void>(),
-                    core::ptr::from_mut(&mut out_dim_u32).cast::<c_void>(),
-                    core::ptr::from_mut(&mut k_u32).cast::<c_void>(),
-                ];
-                // SAFETY: `params` matches `(const u8*, const float*, float*, u32, u32, u32)` on all
-                // `fwe_gemv_*_k_col` kernels and stays alive through `cuLaunchKernel`.
-                unsafe {
-                    self.live.module.launch_2d(
-                        func,
-                        grid_x,
-                        32,
-                        WARPS_PER_BLOCK,
-                        &self.live.stream,
-                        &mut params,
-                    )?;
+                if let Some(mut grid_ptr) = grid_ptr_opt {
+                    let mut params: [*mut c_void; 7] = [
+                        core::ptr::from_mut(&mut w_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut grid_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut in_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut in_dim_u32).cast::<c_void>(),
+                        core::ptr::from_mut(&mut out_dim_u32).cast::<c_void>(),
+                        core::ptr::from_mut(&mut k_u32).cast::<c_void>(),
+                    ];
+                    // SAFETY: `params` matches `(const u8*, const u32*, const float*, float*, u32, u32, u32)`
+                    // on `fwe_gemv_iq3_{xxs,s}_k_col` and stays alive through `cuLaunchKernel`.
+                    unsafe {
+                        self.live.module.launch_2d(
+                            func,
+                            grid_x,
+                            32,
+                            WARPS_PER_BLOCK,
+                            &self.live.stream,
+                            &mut params,
+                        )?;
+                    }
+                } else {
+                    let mut params: [*mut c_void; 6] = [
+                        core::ptr::from_mut(&mut w_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut in_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
+                        core::ptr::from_mut(&mut in_dim_u32).cast::<c_void>(),
+                        core::ptr::from_mut(&mut out_dim_u32).cast::<c_void>(),
+                        core::ptr::from_mut(&mut k_u32).cast::<c_void>(),
+                    ];
+                    // SAFETY: `params` matches `(const u8*, const float*, float*, u32, u32, u32)` on all
+                    // standard `fwe_gemv_*_k_col` kernels and stays alive through `cuLaunchKernel`.
+                    unsafe {
+                        self.live.module.launch_2d(
+                            func,
+                            grid_x,
+                            32,
+                            WARPS_PER_BLOCK,
+                            &self.live.stream,
+                            &mut params,
+                        )?;
+                    }
                 }
 
                 let out_bytes = self.live.pinned_out.as_mut_bytes(out_elems)?;
@@ -855,7 +939,10 @@ mod tests {
         );
         assert!(CudaBackend::supports_quant(QuantType::Q5K));
         assert!(CudaBackend::supports_quant(QuantType::Iq4Xs));
-        assert!(!CudaBackend::supports_quant(QuantType::Iq3S));
+        assert!(CudaBackend::supports_quant(QuantType::Iq3S));
+        assert!(CudaBackend::supports_quant(QuantType::Iq3Xxs));
+        assert!(CudaBackend::supports_quant(QuantType::Q2K));
+        assert!(!CudaBackend::supports_quant(QuantType::Q3K));
         Ok(())
     }
 
