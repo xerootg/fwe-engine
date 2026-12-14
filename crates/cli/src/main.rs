@@ -1,6 +1,8 @@
 //! Host CLI binary for `fwe-engine`: spec inspection, GGUF packing, planning, and exactness checks.
 
+mod chat;
 mod gguf_model;
+mod server;
 
 use std::env;
 use std::io::{self, Write};
@@ -67,6 +69,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             cmd_bench_cuda()
         }
         "generate" => cmd_generate(&args[1..]),
+        "serve" => server::cmd_serve(&args[1..]),
         "verify-cuda" => {
             if args.len() > 1 {
                 return Err("usage: fwe verify-cuda".into());
@@ -114,6 +117,9 @@ fn print_usage() {
     );
     println!(
         "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--use-mtp] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]"
+    );
+    println!(
+        "  serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR]"
     );
     println!(
         "  verify-cuda                        Verify all 10 CUDA warp kernels against fwe-core"
@@ -1260,46 +1266,51 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Flushes complete UTF-8 prefixes and replaces invalid byte sequences with U+FFFD without
-/// stalling on bad bytes, retaining only incomplete trailing multi-byte sequences until `finish`.
-fn flush_utf8_stream<W: Write>(pending: &mut Vec<u8>, out: &mut W, finish: bool) -> io::Result<()> {
-    let mut wrote = false;
+/// Flushes complete UTF-8 prefixes into `out`, replacing invalid sequences with U+FFFD and
+/// retaining only an incomplete trailing multi-byte sequence until `finish`.
+pub(crate) fn flush_utf8_to_string(pending: &mut Vec<u8>, out: &mut String, finish: bool) {
     loop {
         if pending.is_empty() {
             break;
         }
         match std::str::from_utf8(pending) {
             Ok(valid) => {
-                out.write_all(valid.as_bytes())?;
+                out.push_str(valid);
                 pending.clear();
-                wrote = true;
                 break;
             }
             Err(err) => {
                 let valid_len = err.valid_up_to();
-                if valid_len > 0 {
-                    out.write_all(&pending[..valid_len])?;
-                    wrote = true;
+                if valid_len > 0
+                    && let Ok(valid) = std::str::from_utf8(&pending[..valid_len])
+                {
+                    out.push_str(valid);
                 }
                 if let Some(bad_len) = err.error_len() {
-                    out.write_all("\u{FFFD}".as_bytes())?;
+                    out.push('\u{FFFD}');
                     pending.drain(..valid_len + bad_len);
-                    wrote = true;
                 } else {
                     if valid_len > 0 {
                         pending.drain(..valid_len);
                     }
                     if finish && !pending.is_empty() {
-                        out.write_all("\u{FFFD}".as_bytes())?;
+                        out.push('\u{FFFD}');
                         pending.clear();
-                        wrote = true;
                     }
                     break;
                 }
             }
         }
     }
-    if wrote {
+}
+
+/// Flushes complete UTF-8 prefixes and replaces invalid byte sequences with U+FFFD without
+/// stalling on bad bytes, retaining only incomplete trailing multi-byte sequences until `finish`.
+fn flush_utf8_stream<W: Write>(pending: &mut Vec<u8>, out: &mut W, finish: bool) -> io::Result<()> {
+    let mut text = String::new();
+    flush_utf8_to_string(pending, &mut text, finish);
+    if !text.is_empty() {
+        out.write_all(text.as_bytes())?;
         out.flush()?;
     }
     Ok(())

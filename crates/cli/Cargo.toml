@@ -24,6 +24,8 @@ fwe-backend-fpga.workspace = true
 fwe-core.workspace = true
 fwe-formats.workspace = true
 fwe-runtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
