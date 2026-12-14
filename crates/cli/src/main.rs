@@ -117,10 +117,10 @@ fn print_usage() {
         "  bench-cuda                         Benchmark all CUDA GEMV kernels and launch overhead"
     );
     println!(
-        "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--use-mtp] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]"
+        "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]"
     );
     println!(
-        "  serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
+        "  serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
     );
     println!(
         "  verify-cuda                        Verify all 10 CUDA warp kernels against fwe-core"
@@ -621,7 +621,7 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--use-mtp] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]".into());
+        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -632,6 +632,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut gpu_vram_mib: u64 = 0;
     let mut fpga_dev: Option<String> = None;
     let mut fpga_share: Option<f64> = None;
+    let mut fpga_cpu: Option<usize> = None;
+    let mut fpga_max_k: Option<usize> = None;
     let mut use_mtp = false;
     let mut spec_draft_max: Option<usize> = None;
     let mut spec_ngram: usize = 0;
@@ -695,6 +697,18 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         .parse()?,
                 );
             }
+            "--fpga-cpu" => {
+                i += 1;
+                fpga_cpu = Some(args.get(i).ok_or("--fpga-cpu requires a value")?.parse()?);
+            }
+            "--fpga-max-k" => {
+                i += 1;
+                fpga_max_k = Some(
+                    args.get(i)
+                        .ok_or("--fpga-max-k requires a value")?
+                        .parse()?,
+                );
+            }
             "--use-mtp" => {
                 use_mtp = true;
             }
@@ -741,16 +755,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    if fpga_share.is_some() && fpga_dev.is_none() {
-        return Err("`--fpga-share` requires `--fpga-dev <prefix>`".into());
-    }
-    let fpga_cfg = match fpga_dev {
-        Some(dev_prefix) => Some(FpgaSplitConfig::xdma(
-            dev_prefix,
-            fpga_share.unwrap_or(0.08),
-        )?),
-        None => None,
-    };
+    let fpga_cfg = FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k)?;
     let prompt_text = prompt.ok_or("missing required `--prompt <text>`")?;
     let gpu_vram_bytes = gpu_vram_mib
         .checked_mul(1024 * 1024)
@@ -797,7 +802,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut runner = Qwen35Runner::new_boxed(cfg, max_seq_len, kv_precision)?;
 
     eprintln!(
-        "Loaded {:.2} GiB weights in {:.2}s (threads={}, avx2={}, gpu_vram={:.1} MiB [kv={}, gdn={}], fpga_ddr4={:.1} MiB [{} matrices], kv={:?}, mtp={}, prompt_tokens={})",
+        "Loaded {:.2} GiB weights in {:.2}s (threads={}, avx2={}, gpu_vram={:.1} MiB [kv={}, gdn={}], fpga_ddr4={:.1} MiB [{} matrices, cpu={:?}, poll={:?}], kv={:?}, mtp={}, prompt_tokens={})",
         model.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
         load_secs,
         model.num_threads(),
@@ -807,6 +812,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         model.cuda_gdn_layers(),
         model.fpga_ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
         model.fpga_split_matrices(),
+        model.fpga_pinned_cpu(),
+        model.fpga_poll_mode(),
         kv_precision,
         use_mtp,
         prompt_tokens.len()
@@ -1237,7 +1244,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "Profile (ms/step over {decode_steps} steps, total={total_ms:.2} ms/step):\n  \
              cuda_fused_gdn={:.2} ({} calls) | cuda_fused_qkv={:.2} ({}) | cuda_mixer={:.2} ({}: qkv={:.2}, z={:.2}, ab={:.2}, ssm_out={:.2}, attn_q={:.2}, attn_kv={:.2}, attn_o={:.2}, gpu_ffn={:.2})\n  \
              cuda_lm_head={:.2} ({}) | cuda_kv_gqa={:.2} ({}) | cuda_gdn={:.2} ({})\n  \
-             fpga_split={:.2} ({}) | cpu_iq4xs={:.2} ({}) | cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | other={:.2}",
+             fpga_split={:.2} (wait={:.2}, {}) | cpu_iq4xs={:.2} ({}) | cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | other={:.2}",
             ms(p.cuda_fused_gdn_ns),
             p.cuda_fused_gdn_calls,
             ms(p.cuda_fused_qkv_ns),
@@ -1259,6 +1266,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             ms(p.cuda_gdn_ns),
             p.cuda_gdn_calls,
             ms(p.fpga_split_ns),
+            ms(p.fpga_split_wait_ns),
             p.fpga_split_calls,
             ms(p.cpu_iq4xs_ns),
             p.cpu_iq4xs_calls,

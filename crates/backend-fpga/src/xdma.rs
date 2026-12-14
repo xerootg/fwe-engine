@@ -967,7 +967,11 @@ mod linux_impl {
                         status: st,
                     });
                 }
-                core::hint::spin_loop();
+                // Back off briefly (~1 us) between non-posted PCIe BAR0 reads so polling does
+                // not saturate the root complex while the GPU and CPU are active.
+                for _ in 0..32 {
+                    core::hint::spin_loop();
+                }
             };
 
             self.in_flight = None;

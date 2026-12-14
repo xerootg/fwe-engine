@@ -6,6 +6,7 @@
 
 pub mod format;
 pub mod ring;
+mod worker;
 pub mod xdma;
 
 use core::fmt;
@@ -13,6 +14,8 @@ use core::fmt;
 use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSliceJob};
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
 use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_BATCH_COLUMNS, WeightFormat};
+
+use crate::worker::{AsyncFpgaWorker, WorkerExecutor};
 
 pub use format::{
     FPGA_ACT_BLOB_MAX_BYTES, FPGA_AXI_BEAT_BYTES, FPGA_GROUP_SUPER_BLOCK_BYTES,
@@ -86,6 +89,20 @@ pub enum FpgaError {
         expected: usize,
         actual: usize,
     },
+    InvalidCpuAffinity {
+        cpu: usize,
+        source: std::io::Error,
+    },
+    WorkerSpawnFailed {
+        source: std::io::Error,
+    },
+    WorkerDisconnected,
+    WorkerRingFull,
+    WorkerPanicked,
+    WorkerSequenceMismatch {
+        expected: u64,
+        actual: u64,
+    },
     Format(FormatError),
     Xdma(XdmaError),
     Backend(BackendError),
@@ -137,6 +154,19 @@ impl fmt::Display for FpgaError {
             Self::ActivationLengthMismatch { expected, actual } => write!(
                 f,
                 "activation block count mismatch: expected {expected}, got {actual}"
+            ),
+            Self::InvalidCpuAffinity { cpu, source } => {
+                write!(f, "failed to pin FPGA worker thread to CPU {cpu}: {source}")
+            }
+            Self::WorkerSpawnFailed { source } => {
+                write!(f, "failed to spawn async FPGA worker thread: {source}")
+            }
+            Self::WorkerDisconnected => write!(f, "async FPGA worker thread disconnected"),
+            Self::WorkerRingFull => write!(f, "async FPGA worker submission ring is full"),
+            Self::WorkerPanicked => write!(f, "async FPGA worker thread panicked"),
+            Self::WorkerSequenceMismatch { expected, actual } => write!(
+                f,
+                "async FPGA worker sequence mismatch: expected {expected}, got {actual}"
             ),
             Self::Format(err) => write!(f, "FPGA format error: {err}"),
             Self::Xdma(err) => write!(f, "FPGA XDMA error: {err}"),
@@ -288,15 +318,8 @@ pub struct FpgaPending {
 
 #[derive(Debug)]
 enum PendingMode {
-    Simulated {
-        stats: Option<XdmaJobStats>,
-    },
-    Hardware {
-        last_inflight: XdmaInFlight,
-        completed_cols: usize,
-        rows: usize,
-        prior_stats: XdmaJobStats,
-    },
+    Simulated { stats: Option<XdmaJobStats> },
+    AsyncWorker { seq: u64 },
 }
 
 #[derive(Debug)]
@@ -305,10 +328,7 @@ enum FpgaTransport {
         /// Repacked slices retained in memory so `execute_uploaded_slice` works in tests.
         slices: Vec<(UploadedWeightSlice, Vec<Iq4XsBlock>)>,
     },
-    Xdma {
-        device: Box<XdmaDevice>,
-        upload_staging: Option<AlignedBuffer>,
-    },
+    AsyncWorker(Box<AsyncFpgaWorker>),
 }
 
 /// Pure-Rust FPGA execution backend backed by either live Linux XDMA hardware or the
@@ -340,26 +360,66 @@ impl FpgaBackend {
         }
     }
 
-    /// Opens a live Linux XDMA FPGA board (e.g. `dev_prefix = "/dev/xdma0"`).
-    ///
-    /// Caps the DDR4 weight allocator to the `FWE1` weight window (`DDR4_WEIGHT_REGION_END`)
-    /// so weight uploads can never overlap the fixed activation or result slots.
+    /// Creates a simulated FPGA backend driven by the dedicated lock-free SPSC worker thread,
+    /// exercising the exact same cross-thread ring protocol as live XDMA hardware.
+    pub fn new_simulated_async(
+        profile: FpgaBoardProfile,
+        max_rows: usize,
+        pin_cpu: Option<usize>,
+    ) -> Result<Self, FpgaError> {
+        let cap = profile.weight_region_bytes();
+        let worker = AsyncFpgaWorker::spawn(
+            WorkerExecutor::Simulated { slices: Vec::new() },
+            max_rows,
+            pin_cpu,
+        )?;
+        Ok(Self {
+            profile,
+            allocator: Ddr4WeightAllocator::new(cap),
+            max_rows,
+            scratch: Vec::new(),
+            transport: FpgaTransport::AsyncWorker(Box::new(worker)),
+            bound_slice: None,
+            last_stats: None,
+        })
+    }
+
+    /// Opens a live Linux XDMA FPGA board (e.g. `dev_prefix = "/dev/xdma0"`) driven by a
+    /// dedicated lock-free async worker thread.
     pub fn open_xdma(
         dev_prefix: &str,
         profile: FpgaBoardProfile,
         max_rows: usize,
     ) -> Result<Self, FpgaError> {
+        Self::open_xdma_with_cpu(dev_prefix, profile, max_rows, None)
+    }
+
+    /// Opens a live Linux XDMA FPGA board driven by a dedicated lock-free async worker thread
+    /// optionally pinned to `pin_cpu` (e.g. an E-core outside the P-core CPU worker pool).
+    ///
+    /// Caps the DDR4 weight allocator to the `FWE1` weight window (`DDR4_WEIGHT_REGION_END`)
+    /// so weight uploads can never overlap the fixed activation or result slots.
+    pub fn open_xdma_with_cpu(
+        dev_prefix: &str,
+        profile: FpgaBoardProfile,
+        max_rows: usize,
+        pin_cpu: Option<usize>,
+    ) -> Result<Self, FpgaError> {
         let device = XdmaDevice::open(dev_prefix)?;
         let cap = profile.weight_region_bytes().min(DDR4_WEIGHT_REGION_END);
+        let worker = AsyncFpgaWorker::spawn(
+            WorkerExecutor::Xdma {
+                device: Box::new(device),
+            },
+            max_rows,
+            pin_cpu,
+        )?;
         Ok(Self {
             profile,
             allocator: Ddr4WeightAllocator::new(cap),
             max_rows,
-            scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_BATCH_COLUMNS)],
-            transport: FpgaTransport::Xdma {
-                device: Box::new(device),
-                upload_staging: None,
-            },
+            scratch: Vec::new(),
+            transport: FpgaTransport::AsyncWorker(Box::new(worker)),
             bound_slice: None,
             last_stats: None,
         })
@@ -376,16 +436,34 @@ impl FpgaBackend {
     }
 
     #[must_use]
-    pub const fn is_hardware(&self) -> bool {
-        matches!(self.transport, FpgaTransport::Xdma { .. })
+    pub fn is_hardware(&self) -> bool {
+        match &self.transport {
+            FpgaTransport::Simulated { .. } => false,
+            FpgaTransport::AsyncWorker(worker) => worker.is_hardware(),
+        }
+    }
+
+    /// Returns `true` when jobs execute asynchronously on the dedicated SPSC ring worker thread.
+    #[must_use]
+    pub const fn is_async_worker(&self) -> bool {
+        matches!(self.transport, FpgaTransport::AsyncWorker(_))
+    }
+
+    /// Returns the Linux CPU index the async FPGA worker thread is pinned to, if any.
+    #[must_use]
+    pub fn pinned_cpu(&self) -> Option<usize> {
+        match &self.transport {
+            FpgaTransport::Simulated { .. } => None,
+            FpgaTransport::AsyncWorker(worker) => worker.pinned_cpu(),
+        }
     }
 
     /// Returns `/sys/module/xdma/parameters/poll_mode` when backed by live XDMA hardware.
     #[must_use]
-    pub const fn poll_mode(&self) -> Option<bool> {
+    pub fn poll_mode(&self) -> Option<bool> {
         match &self.transport {
             FpgaTransport::Simulated { .. } => None,
-            FpgaTransport::Xdma { device, .. } => device.poll_mode(),
+            FpgaTransport::AsyncWorker(worker) => worker.poll_mode(),
         }
     }
 
@@ -475,29 +553,14 @@ impl FpgaBackend {
                 slices.push((handle, roundtripped));
                 Ok(handle)
             }
-            FpgaTransport::Xdma {
-                device,
-                upload_staging,
-            } => {
-                let need_realloc = match upload_staging {
-                    Some(buf) => buf.len() < byte_len,
-                    None => true,
-                };
-                if need_realloc {
-                    *upload_staging = Some(AlignedBuffer::new_zeroed(byte_len)?);
-                }
-                let staging = upload_staging
-                    .as_mut()
-                    .ok_or(XdmaError::AllocationFailed { bytes: byte_len })?;
-                repack_iq4_xs_burst_4row(weight_blocks, nb, n_rows, staging.as_mut_slice())?;
-
+            FpgaTransport::AsyncWorker(worker) => {
                 let (ddr_base, _) = self.allocator.peek_allocate(byte_len_u64).ok_or(
                     FpgaError::Ddr4OutOfMemory {
                         requested_bytes: byte_len_u64,
                         remaining_bytes: self.allocator.remaining_bytes(),
                     },
                 )?;
-                device.write_ddr4(ddr_base, &staging.as_slice()[..byte_len])?;
+                let handle = worker.upload_iq4_xs_slice(ddr_base, weight_blocks, nb, n_rows)?;
                 let committed_base =
                     self.allocator
                         .allocate(byte_len_u64)
@@ -506,20 +569,16 @@ impl FpgaBackend {
                             remaining_bytes: self.allocator.remaining_bytes(),
                         })?;
                 debug_assert_eq!(committed_base, ddr_base);
-                Ok(UploadedWeightSlice {
-                    ddr_base: committed_base,
-                    byte_len: byte_len_u64,
-                    rows: n_rows,
-                    super_blocks_per_row: nb,
-                })
+                Ok(handle)
             }
         }
     }
 
     /// Submits a non-blocking K-column (`1..=MAX_BATCH_COLUMNS`) job against a previously uploaded DDR4 slice.
     ///
-    /// Returns immediately once the final column is launched on hardware so host CPU threads can
-    /// compute complementary rows concurrently before calling `finish_uploaded_slice`.
+    /// On the async worker transport, enqueues one descriptor onto the lock-free SPSC ring and
+    /// returns immediately so host CPU threads can compute complementary rows concurrently before
+    /// calling `finish_uploaded_slice`.
     pub fn submit_uploaded_slice(
         &mut self,
         slice: UploadedWeightSlice,
@@ -546,15 +605,15 @@ impl FpgaBackend {
         let output_len = k
             .checked_mul(slice.rows)
             .ok_or(FpgaError::Format(FormatError::SizeOverflow))?;
-        if output_len > self.scratch.len() {
-            return Err(FpgaError::SliceExceedsScratch {
-                slice_rows: slice.rows,
-                max_rows: self.max_rows,
-            });
-        }
 
         match &mut self.transport {
             FpgaTransport::Simulated { slices } => {
+                if output_len > self.scratch.len() {
+                    return Err(FpgaError::SliceExceedsScratch {
+                        slice_rows: slice.rows,
+                        max_rows: self.max_rows,
+                    });
+                }
                 let (_, blocks) = slices.iter().find(|(h, _)| *h == slice).ok_or(
                     BackendError::HardwareUnavailable(
                         "uploaded weight slice handle not found in simulated FPGA",
@@ -590,38 +649,11 @@ impl FpgaBackend {
                     mode: PendingMode::Simulated { stats: Some(stats) },
                 })
             }
-            FpgaTransport::Xdma { device, .. } => {
-                let mut prior_stats = XdmaJobStats::default();
-                for col in 0..(k - 1) {
-                    let act_col = &activation_blocks[col * nb..(col + 1) * nb];
-                    let inflight = device.start_single_column_job(
-                        slice.ddr_base,
-                        slice.byte_len,
-                        nb,
-                        slice.rows,
-                        act_col,
-                    )?;
-                    let dst_col = &mut self.scratch[col * slice.rows..(col + 1) * slice.rows];
-                    let st = device.finish_single_column_job(inflight, dst_col)?;
-                    prior_stats.saturating_add_assign(st);
-                }
-                let last_col = k - 1;
-                let act_last = &activation_blocks[last_col * nb..(last_col + 1) * nb];
-                let last_inflight = device.start_single_column_job(
-                    slice.ddr_base,
-                    slice.byte_len,
-                    nb,
-                    slice.rows,
-                    act_last,
-                )?;
+            FpgaTransport::AsyncWorker(worker) => {
+                let seq = worker.submit_compute(slice, activation_blocks, columns)?;
                 Ok(FpgaPending {
                     output_len,
-                    mode: PendingMode::Hardware {
-                        last_inflight,
-                        completed_cols: last_col,
-                        rows: slice.rows,
-                        prior_stats,
-                    },
+                    mode: PendingMode::AsyncWorker { seq },
                 })
             }
         }
@@ -634,19 +666,14 @@ impl FpgaBackend {
         pending: FpgaPending,
         output: &mut [f32],
     ) -> Result<XdmaJobStats, FpgaError> {
-        if output.len() != pending.output_len {
-            if matches!(pending.mode, PendingMode::Hardware { .. })
-                && let FpgaTransport::Xdma { device, .. } = &mut self.transport
-            {
-                let _ = device.drain_in_flight();
-            }
-            return Err(FpgaError::OutputLengthMismatch {
-                expected: pending.output_len,
-                actual: output.len(),
-            });
-        }
         match pending.mode {
             PendingMode::Simulated { stats } => {
+                if output.len() != pending.output_len {
+                    return Err(FpgaError::OutputLengthMismatch {
+                        expected: pending.output_len,
+                        actual: output.len(),
+                    });
+                }
                 if pending.output_len > self.scratch.len() {
                     return Err(FpgaError::OutputLengthMismatch {
                         expected: self.scratch.len(),
@@ -661,39 +688,18 @@ impl FpgaBackend {
                     Ok(XdmaJobStats::default())
                 }
             }
-            PendingMode::Hardware {
-                last_inflight,
-                completed_cols,
-                rows,
-                mut prior_stats,
-            } => {
-                let FpgaTransport::Xdma { device, .. } = &mut self.transport else {
+            PendingMode::AsyncWorker { seq } => {
+                let FpgaTransport::AsyncWorker(worker) = &mut self.transport else {
                     return Err(FpgaError::Backend(BackendError::HardwareUnavailable(
-                        "pending hardware token given to simulated FPGA backend",
+                        "pending async worker token given to synchronous FPGA backend",
                     )));
                 };
-                let prefix_len =
-                    completed_cols
-                        .checked_mul(rows)
-                        .ok_or(FpgaError::OutputLengthMismatch {
-                            expected: self.scratch.len(),
-                            actual: pending.output_len,
-                        })?;
-                if prefix_len > self.scratch.len() || prefix_len > output.len() {
-                    let _ = device.drain_in_flight();
-                    return Err(FpgaError::OutputLengthMismatch {
-                        expected: self.scratch.len(),
-                        actual: prefix_len,
-                    });
-                }
-                let st =
-                    device.finish_single_column_job(last_inflight, &mut output[prefix_len..])?;
-                if prefix_len > 0 {
-                    output[..prefix_len].copy_from_slice(&self.scratch[..prefix_len]);
-                }
-                prior_stats.saturating_add_assign(st);
-                self.last_stats = Some(prior_stats);
-                Ok(prior_stats)
+                // Delegate sequence matching first, then exact `output.len()` validation (and
+                // matched-job draining on mismatch) so a stale `FpgaPending` never drains an
+                // unrelated active in-flight job.
+                let stats = worker.finish_compute(seq, output)?;
+                self.last_stats = Some(stats);
+                Ok(stats)
             }
         }
     }
@@ -723,24 +729,24 @@ impl RowSliceBackend for FpgaBackend {
     fn submit_row_slice(&mut self, job: &RowSliceJob<'_>) -> Result<Self::Pending, BackendError> {
         job.validate()?;
         let output_len = job.output_len();
-        if output_len > self.scratch.len() {
-            return Err(BackendError::OutputSliceLengthMismatch {
-                expected: self.scratch.len(),
-                actual: output_len,
-            });
-        }
 
         match &mut self.transport {
             FpgaTransport::Simulated { .. } => {
+                if output_len > self.scratch.len() {
+                    return Err(BackendError::OutputSliceLengthMismatch {
+                        expected: self.scratch.len(),
+                        actual: output_len,
+                    });
+                }
                 job.eval_reference(&mut self.scratch[..output_len])?;
                 Ok(FpgaPending {
                     output_len,
                     mode: PendingMode::Simulated { stats: None },
                 })
             }
-            FpgaTransport::Xdma { .. } => {
+            FpgaTransport::AsyncWorker(_) => {
                 let slice = self.bound_slice.ok_or(BackendError::HardwareUnavailable(
-                    "hardware FPGA requires a bound uploaded DDR4 slice before submit_row_slice",
+                    "async FPGA requires a bound uploaded DDR4 slice before submit_row_slice",
                 ))?;
                 let nb = job.shape.super_blocks_per_row();
                 let n_rows = job.rows.len();
@@ -752,7 +758,7 @@ impl RowSliceBackend for FpgaBackend {
                 }
                 self.submit_uploaded_slice(slice, job.activation_blocks, job.columns)
                     .map_err(|_| {
-                        BackendError::HardwareUnavailable("FPGA XDMA submit_uploaded_slice failed")
+                        BackendError::HardwareUnavailable("FPGA async submit_uploaded_slice failed")
                     })
             }
         }
@@ -770,7 +776,7 @@ impl RowSliceBackend for FpgaBackend {
                     BackendError::OutputSliceLengthMismatch { expected, actual }
                 }
                 FpgaError::Backend(be) => be,
-                _ => BackendError::HardwareUnavailable("FPGA XDMA finish_uploaded_slice failed"),
+                _ => BackendError::HardwareUnavailable("FPGA async finish_uploaded_slice failed"),
             })
     }
 }
@@ -871,6 +877,123 @@ mod tests {
                 let actual = out[c * n_rows + r];
                 assert_eq!(expected.to_bits(), actual.to_bits());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn async_worker_matches_reference_across_k_recovers_abandoned_pending_and_validates_cpu()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let n_rows = 16usize;
+        let nb = 4usize;
+
+        let mut weights = Vec::with_capacity(n_rows * nb);
+        for r in 0..n_rows {
+            for b in 0..nb {
+                let mut qs = [0u8; 128];
+                for (i, byte) in qs.iter_mut().enumerate() {
+                    let lo = ((r * 5 + b * 13 + i * 7) & 0x0f) as u8;
+                    let hi = ((r * 11 + b * 3 + i * 5 + 2) & 0x0f) as u8;
+                    *byte = lo | (hi << 4);
+                }
+                weights.push(Iq4XsBlock::from_parts(
+                    0x3800,
+                    0xa5a5,
+                    [0x21, 0x43, 0x65, 0x87],
+                    qs,
+                ));
+            }
+        }
+
+        let mut acts = Vec::with_capacity(8 * nb);
+        for c in 0..8usize {
+            for b in 0..nb {
+                let mut raw = [0.0_f32; QK_K];
+                for (i, v) in raw.iter_mut().enumerate() {
+                    *v = (((i + c * 19 + b * 23) as f32) - 110.0) * 0.012;
+                }
+                acts.push(Q8KBlock::quantize(&raw)?);
+            }
+        }
+
+        // Invalid CPU index must fail cleanly during worker startup without hanging.
+        let bad_pin = FpgaBackend::new_simulated_async(
+            FpgaBoardProfile::kintex_ku5p(false)?,
+            n_rows,
+            Some(9999),
+        );
+        assert!(matches!(
+            bad_pin,
+            Err(FpgaError::InvalidCpuAffinity { cpu: 9999, .. })
+        ));
+
+        let mut fpga =
+            FpgaBackend::new_simulated_async(FpgaBoardProfile::kintex_ku5p(false)?, n_rows, None)?;
+        assert!(fpga.is_async_worker());
+        assert!(!fpga.is_hardware());
+        let handle = fpga.upload_iq4_xs_slice(&weights, nb, n_rows)?;
+
+        // Verify K=1, K=2, K=3, K=8 bit-exactness across the lock-free SPSC ring.
+        for k in [1usize, 2, 3, 8] {
+            let cols = ColumnBatch::new(k)?;
+            let mut out = vec![0.0_f32; k * n_rows];
+            let stats = fpga.execute_uploaded_slice(handle, &acts[..k * nb], cols, &mut out)?;
+            assert_eq!(stats.rows_written, (k * n_rows) as u64);
+            for c in 0..k {
+                let a_col = &acts[c * nb..(c + 1) * nb];
+                for r in 0..n_rows {
+                    let expected = vec_dot_iq4_xs_q8_k(&weights[r * nb..(r + 1) * nb], a_col)?;
+                    assert_eq!(expected.to_bits(), out[c * n_rows + r].to_bits());
+                }
+            }
+        }
+
+        // Stale `FpgaPending` (even with wrong `output.len()`) must fail with
+        // `WorkerSequenceMismatch` WITHOUT draining or clobbering an active in-flight job.
+        let stale_p1 = fpga.submit_uploaded_slice(handle, &acts[..nb], ColumnBatch::new(1)?)?;
+        let live_p2 = fpga.submit_uploaded_slice(handle, &acts[..2 * nb], ColumnBatch::new(2)?)?;
+        let mut wrong_len = vec![0.0_f32; 3 * n_rows];
+        assert!(matches!(
+            fpga.finish_uploaded_slice(stale_p1, &mut wrong_len),
+            Err(FpgaError::WorkerSequenceMismatch { .. })
+        ));
+        let mut live_out = vec![0.0_f32; 2 * n_rows];
+        fpga.finish_uploaded_slice(live_p2, &mut live_out)?;
+        for c in 0..2 {
+            let a_col = &acts[c * nb..(c + 1) * nb];
+            for r in 0..n_rows {
+                let expected = vec_dot_iq4_xs_q8_k(&weights[r * nb..(r + 1) * nb], a_col)?;
+                assert_eq!(expected.to_bits(), live_out[c * n_rows + r].to_bits());
+            }
+        }
+
+        // Matched `FpgaPending` with mismatched `output.len()` drains cleanly so subsequent jobs succeed.
+        let bad_out_p = fpga.submit_uploaded_slice(handle, &acts[..nb], ColumnBatch::new(1)?)?;
+        let mut short_out = vec![0.0_f32; n_rows - 1];
+        assert!(matches!(
+            fpga.finish_uploaded_slice(bad_out_p, &mut short_out),
+            Err(FpgaError::OutputLengthMismatch { expected, actual })
+                if expected == n_rows && actual == n_rows - 1
+        ));
+
+        // Unknown slice handle propagates worker error cleanly without poisoning subsequent jobs.
+        let bogus_handle = UploadedWeightSlice {
+            ddr_base: 0x10_0000,
+            byte_len: handle.byte_len(),
+            rows: n_rows,
+            super_blocks_per_row: nb,
+        };
+        let mut out1 = vec![0.0_f32; n_rows];
+        assert!(
+            fpga.execute_uploaded_slice(bogus_handle, &acts[..nb], ColumnBatch::new(1)?, &mut out1)
+                .is_err()
+        );
+
+        // Worker remains healthy and bit-exact after error + abandoned job.
+        fpga.execute_uploaded_slice(handle, &acts[..nb], ColumnBatch::new(1)?, &mut out1)?;
+        for r in 0..n_rows {
+            let expected = vec_dot_iq4_xs_q8_k(&weights[r * nb..(r + 1) * nb], &acts[..nb])?;
+            assert_eq!(expected.to_bits(), out1[r].to_bits());
         }
         Ok(())
     }
