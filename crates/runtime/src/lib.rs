@@ -6,5 +6,6 @@ pub mod arena;
 pub mod cache;
 pub mod model;
 pub mod planner;
+pub mod sampling;
 pub mod scheduler;
 pub mod speculate;

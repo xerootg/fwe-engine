@@ -193,6 +193,18 @@ impl BpeTokenizer {
             .unwrap_or(false)
     }
 
+    /// Looks up the token ID for an exact vocabulary or special token string.
+    #[must_use]
+    pub fn token_id(&self, token: &str) -> Option<u32> {
+        if let Some(&(_, id)) = self.special_tokens.iter().find(|(s, _)| s == token) {
+            return Some(id);
+        }
+        self.vocab
+            .iter()
+            .position(|s| s == token)
+            .and_then(|idx| u32::try_from(idx).ok())
+    }
+
     /// Encodes `text` into token IDs, matching special tokens greedily before Qwen3.5
     /// pre-tokenization and byte-level BPE merging.
     #[must_use]

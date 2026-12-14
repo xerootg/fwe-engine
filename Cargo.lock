@@ -61,6 +61,8 @@ dependencies = [
  "fwe-core",
  "fwe-formats",
  "fwe-runtime",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 
