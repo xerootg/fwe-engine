@@ -234,7 +234,9 @@ impl CpuBackend {
     }
 
     /// Executes fused multi-expert MoE `gate + up + SwiGLU` across all `expert_indices.len()`
-    /// active experts in a single worker-pool dispatch, writing `hidden_out[slot * ff + r]`.
+    /// active experts in a single worker-pool dispatch, writing slot-major `hidden_out[slot * ff + r]`.
+    ///
+    /// Requires exact lengths: `x_f32.len() == in_dim` and `hidden_out.len() == expert_indices.len() * ff`.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_moe_gate_up_swiglu(
         &mut self,
@@ -274,7 +276,8 @@ impl CpuBackend {
     /// `expert_indices.len()` active experts in a single worker-pool dispatch.
     ///
     /// Accumulates in exact slot order (`0..expert_indices.len()`), bit-identical to summing
-    /// each expert sequentially into `out`.
+    /// each expert sequentially into `out`. Requires exact lengths:
+    /// `hidden_f32.len() == expert_indices.len() * ff` and `out.len() == out_dim`.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_moe_down_weighted_sum(
         &mut self,

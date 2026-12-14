@@ -2575,6 +2575,11 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 ),
             };
         let x_q8k = if needs_x_q8k {
+            if !h.is_multiple_of(QK_K) {
+                return Err(Qwen4RunnerError::Backend(
+                    "IQ4_XS MoE gate+up hidden_size is not a multiple of QK_K".to_owned(),
+                ));
+            }
             Some(quantize_q8k_into(
                 x_col,
                 h,
@@ -2606,6 +2611,11 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
 
         let down_mat = blk.moe.down_exps.as_moe_matrix();
         let hidden_q8k = if blk.moe.down_exps.is_iq4_xs() {
+            if !ff.is_multiple_of(QK_K) {
+                return Err(Qwen4RunnerError::Backend(
+                    "IQ4_XS MoE down expert_intermediate_size is not a multiple of QK_K".to_owned(),
+                ));
+            }
             Some(quantize_q8k_into(
                 &self.moe_hidden_buf[..hidden_len],
                 ff,

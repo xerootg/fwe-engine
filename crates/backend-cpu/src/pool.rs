@@ -112,6 +112,7 @@ enum TaskPayload {
         expert_weights_ptr: *const f32,
         top_k: usize,
         hidden_f32_ptr: *const f32,
+        hidden_f32_len: usize,
         hidden_q8k_ptr: *const Q8KBlock,
         hidden_q8k_len: usize,
         sb_per_slot: usize,
@@ -849,6 +850,7 @@ impl RowWorkerPool {
                 expert_weights_ptr: expert_weights.as_ptr(),
                 top_k,
                 hidden_f32_ptr: hidden_f32.as_ptr(),
+                hidden_f32_len: expected_hidden,
                 hidden_q8k_ptr,
                 hidden_q8k_len,
                 sb_per_slot,
@@ -1324,6 +1326,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
             expert_weights_ptr,
             top_k,
             hidden_f32_ptr,
+            hidden_f32_len,
             hidden_q8k_ptr,
             hidden_q8k_len,
             sb_per_slot,
@@ -1334,7 +1337,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
             // and `row in row_start..row_end` maps to strictly disjoint `output_ptr[row]` outputs.
             let expert_indices = unsafe { core::slice::from_raw_parts(expert_indices_ptr, top_k) };
             let expert_weights = unsafe { core::slice::from_raw_parts(expert_weights_ptr, top_k) };
-            let hidden_f32 = unsafe { core::slice::from_raw_parts(hidden_f32_ptr, top_k * ff) };
+            let hidden_f32 = unsafe { core::slice::from_raw_parts(hidden_f32_ptr, hidden_f32_len) };
             let hidden_q8k = if hidden_q8k_len > 0 {
                 unsafe { core::slice::from_raw_parts(hidden_q8k_ptr, hidden_q8k_len) }
             } else {
@@ -2148,6 +2151,122 @@ mod tests {
             true,
             &mut small_y,
         )?;
+
+        // Scalar (`use_avx2 = false`), duplicate expert indices `[2, 2, 4, 2]`, and cross-quant
+        // (`gate: Iq4Xs` + `up: Q8_0` + `down: Q6_K`) must all match sequential bit-for-bit.
+        let dup_indices = [2usize, 2, 4, 2];
+        let dup_weights = [0.35_f32, 0.25, 0.25, 0.15];
+        let q8_rb = QuantType::Q8_0.row_bytes(in_dim)?;
+        let q6_rb = QuantType::Q6K.row_bytes(ff)?;
+        let mut up_q8 = vec![0u8; num_experts * ff * q8_rb];
+        for r in 0..(num_experts * ff) {
+            let row = &mut up_q8[r * q8_rb..(r + 1) * q8_rb];
+            for (b, blk) in row.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+                blk[0..2].copy_from_slice(&0x3000u16.to_le_bytes());
+                for (i, byte) in blk[2..].iter_mut().enumerate() {
+                    *byte = (((r * 7 + b * 5 + i * 3) & 0x3f) as i8 - 32) as u8;
+                }
+            }
+        }
+        let mut down_q6 = vec![0u8; num_experts * in_dim * q6_rb];
+        for r in 0..(num_experts * in_dim) {
+            let row = &mut down_q6[r * q6_rb..(r + 1) * q6_rb];
+            for (b, blk) in row.as_chunks_mut::<210>().0.iter_mut().enumerate() {
+                for (i, byte) in blk[..208].iter_mut().enumerate() {
+                    *byte = ((r * 11 + b * 13 + i * 5) & 0xff) as u8;
+                }
+                blk[208..210].copy_from_slice(&0x3000u16.to_le_bytes());
+            }
+        }
+
+        for use_avx2 in [true, false] {
+            let mut ref_cross = vec![0.0_f32; in_dim];
+            for (&exp, &w) in dup_indices.iter().zip(dup_weights.iter()) {
+                pool1.execute_rows(
+                    &gate_iq4[exp * ff * sb_in..(exp + 1) * ff * sb_in],
+                    &x_q8k,
+                    sb_in,
+                    ff,
+                    1,
+                    use_avx2,
+                    &mut g_buf,
+                )?;
+                pool1.execute_mixed_rows(
+                    QuantType::Q8_0,
+                    &up_q8[exp * ff * q8_rb..(exp + 1) * ff * q8_rb],
+                    in_dim,
+                    ff,
+                    1,
+                    use_avx2,
+                    &x_f32,
+                    &mut u_buf,
+                )?;
+                for i in 0..ff {
+                    g_buf[i] = silu(g_buf[i]) * u_buf[i];
+                }
+                pool1.execute_mixed_rows(
+                    QuantType::Q6K,
+                    &down_q6[exp * in_dim * q6_rb..(exp + 1) * in_dim * q6_rb],
+                    ff,
+                    in_dim,
+                    1,
+                    use_avx2,
+                    &g_buf,
+                    &mut d_buf,
+                )?;
+                for (dst, &v) in ref_cross.iter_mut().zip(d_buf.iter()) {
+                    *dst += w * v;
+                }
+            }
+            for pool in [&mut pool1, &mut pool4] {
+                pool.execute_moe_gate_up_swiglu(
+                    MoeExpertMatrix::Iq4Xs {
+                        blocks: &gate_iq4,
+                        sb_per_row: sb_in,
+                    },
+                    ff,
+                    0,
+                    MoeExpertMatrix::Mixed {
+                        qtype: QuantType::Q8_0,
+                        raw: &up_q8,
+                        row_bytes: q8_rb,
+                    },
+                    ff,
+                    0,
+                    in_dim,
+                    ff,
+                    num_experts,
+                    &dup_indices,
+                    &x_f32,
+                    Some(&x_q8k),
+                    use_avx2,
+                    &mut hidden_mixed,
+                )?;
+                pool.execute_moe_down_weighted_sum(
+                    MoeExpertMatrix::Mixed {
+                        qtype: QuantType::Q6K,
+                        raw: &down_q6,
+                        row_bytes: q6_rb,
+                    },
+                    ff,
+                    in_dim,
+                    num_experts,
+                    &dup_indices,
+                    &dup_weights,
+                    &hidden_mixed,
+                    None,
+                    use_avx2,
+                    &mut fused_mixed,
+                )?;
+                for (i, (&a, &b)) in ref_cross.iter().zip(fused_mixed.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "cross-quant/dup mismatch (use_avx2={use_avx2}) at row {i}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
