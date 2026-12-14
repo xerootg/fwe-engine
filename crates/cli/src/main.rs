@@ -112,10 +112,10 @@ fn print_usage() {
         "  bench-cuda                         Benchmark all CUDA GEMV kernels and launch overhead"
     );
     println!(
-        "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--use-mtp] [--print-ids]"
+        "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--use-mtp] [--print-ids] [--profile]"
     );
     println!(
-        "  verify-cuda                        Verify all 7 CUDA warp kernels against fwe-core"
+        "  verify-cuda                        Verify all 10 CUDA warp kernels against fwe-core"
     );
     println!(
         "  verify-cuda-state                  Verify GPU-resident KV (F32/F16/Q8_0) + GDN state & rollback"
@@ -613,7 +613,7 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--use-mtp] [--print-ids]".into());
+        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--use-mtp] [--print-ids] [--profile]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -984,14 +984,14 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let d = decode_steps as f64;
         let ms = |ns: u64| (ns as f64) / 1e6 / d;
         let total_ms = (decode_secs * 1000.0) / d;
-        let accounted = ms(p.cuda_lm_head_ns
-            + p.cuda_mixer_ns
-            + p.cuda_kv_gqa_ns
-            + p.cuda_gdn_ns
-            + p.cpu_iq4xs_ns
-            + p.fpga_split_ns
-            + p.cpu_mixed_ns
-            + p.cpu_mixed_scalar_ns);
+        let accounted = ms(p.cuda_lm_head_ns)
+            + ms(p.cuda_mixer_ns)
+            + ms(p.cuda_kv_gqa_ns)
+            + ms(p.cuda_gdn_ns)
+            + ms(p.cpu_iq4xs_ns)
+            + ms(p.fpga_split_ns)
+            + ms(p.cpu_mixed_ns)
+            + ms(p.cpu_mixed_scalar_ns);
         eprintln!(
             "Profile (ms/step over {decode_steps} steps, total={total_ms:.2} ms/step):\n  \
              cuda_mixer={:.2} ({} calls: qkv={:.2}, z={:.2}, ab={:.2}, ssm_out={:.2}, attn_q={:.2}, attn_kv={:.2}, attn_o={:.2}, gpu_ffn={:.2})\n  \
@@ -1215,11 +1215,13 @@ fn cmd_bench_cuda() -> Result<(), Box<dyn std::error::Error>> {
     println!("bench-cuda on {}", gpu.profile().capabilities().name());
     let cases = [
         (
-            "attn_qkv IQ4_XS 10240x5120",
-            QuantType::Iq4Xs,
-            5120usize,
-            10240usize,
+            "dense    F32     4096x4096",
+            QuantType::F32,
+            4096usize,
+            4096usize,
         ),
+        ("attn_qkv IQ4_XS 10240x5120", QuantType::Iq4Xs, 5120, 10240),
+        ("ssm_out  IQ4_NL  5120x6144", QuantType::Iq4Nl, 6144, 5120),
         ("attn_qkv Q4_K   10240x5120", QuantType::Q4K, 5120, 10240),
         ("attn_qkv IQ3_S  10240x5120", QuantType::Iq3S, 5120, 10240),
         ("attn_qkv IQ3XXS 10240x5120", QuantType::Iq3Xxs, 5120, 10240),
@@ -1235,29 +1237,38 @@ fn cmd_bench_cuda() -> Result<(), Box<dyn std::error::Error>> {
     for (label, qtype, in_dim, out_dim) in cases {
         let row_bytes = qtype.row_bytes(in_dim)?;
         let mut raw = vec![0x34u8; out_dim * row_bytes];
-        // Populate pseudo-random nibbles/bytes (with valid f16 scales) to reflect real weight entropy.
+        // Populate pseudo-random nibbles/bytes (with valid f16 scales or finite f32s) to reflect real weight entropy.
         let mut x = 0x9e37_79b9u32;
-        for b in &mut raw {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            *b = (x & 0xff) as u8;
-        }
-        let scale_le = 0x2c00u16.to_le_bytes();
-        for row in raw.chunks_exact_mut(row_bytes) {
-            for sb in row.chunks_exact_mut(qtype.block_bytes()) {
-                match qtype {
-                    QuantType::Q2K => {
-                        sb[80..82].copy_from_slice(&scale_le);
-                        sb[82..84].copy_from_slice(&scale_le);
+        if qtype == QuantType::F32 {
+            for chunk in raw.as_chunks_mut::<4>().0.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                let v = (((x & 0xffff) as f32) / 32768.0 - 1.0) * 0.25;
+                *chunk = v.to_le_bytes();
+            }
+        } else {
+            for b in &mut raw {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                *b = (x & 0xff) as u8;
+            }
+            let scale_le = 0x2c00u16.to_le_bytes();
+            for row in raw.chunks_exact_mut(row_bytes) {
+                for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                    match qtype {
+                        QuantType::Q2K => {
+                            sb[80..82].copy_from_slice(&scale_le);
+                            sb[82..84].copy_from_slice(&scale_le);
+                        }
+                        QuantType::Q6K => sb[208..210].copy_from_slice(&scale_le),
+                        QuantType::Q4K | QuantType::Q5K => {
+                            sb[0..2].copy_from_slice(&scale_le);
+                            sb[2..4].copy_from_slice(&scale_le);
+                        }
+                        _ => sb[0..2].copy_from_slice(&scale_le),
                     }
-                    QuantType::Q6K => sb[208..210].copy_from_slice(&scale_le),
-                    QuantType::Q4K | QuantType::Q5K => {
-                        sb[0..2].copy_from_slice(&scale_le);
-                        sb[2..4].copy_from_slice(&scale_le);
-                    }
-                    QuantType::F32 => {}
-                    _ => sb[0..2].copy_from_slice(&scale_le),
                 }
             }
         }
@@ -1277,13 +1288,23 @@ fn cmd_bench_cuda() -> Result<(), Box<dyn std::error::Error>> {
         }
         let s2 = t1.elapsed().as_secs_f64();
         let bytes = (out_dim * row_bytes) as f64;
+        let gbps1 = if s1 > 0.0 {
+            bytes * iters as f64 / (s1 * 1e9)
+        } else {
+            0.0
+        };
+        let gbps2 = if s2 > 0.0 {
+            bytes * iters as f64 / (s2 * 1e9)
+        } else {
+            0.0
+        };
         println!(
             "  {label:28} ({:5.1} MB): K=1 {:6.3} ms ({:5.1} GB/s) | K=2 {:6.3} ms ({:5.1} GB/s)",
             bytes / 1e6,
             s1 * 1e3 / iters as f64,
-            bytes * iters as f64 / (s1 * 1e9),
+            gbps1,
             s2 * 1e3 / iters as f64,
-            bytes * iters as f64 / (s2 * 1e9),
+            gbps2,
         );
     }
     Ok(())

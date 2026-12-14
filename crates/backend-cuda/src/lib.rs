@@ -38,9 +38,13 @@ use crate::sys::CuFunction;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 const GEMV_KERNEL_SOURCE: &str = include_str!("../kernels/qwen35_gemv.cu");
 
-/// Compile-time guard coupling `fwe_core::tensor::MAX_DECODE_COLUMNS` to `float acc[8]` in `.cu`.
+/// Compile-time guards coupling `fwe_core::tensor::MAX_DECODE_COLUMNS` to `DISPATCH_K_COL` (`1..=8`)
+/// in `.cu` and asserting little-endian host layout for raw `u32`/`f32` DMA byte views.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-const _: () = assert!(MAX_DECODE_COLUMNS == 8);
+const _: () = {
+    assert!(MAX_DECODE_COLUMNS == 8);
+    assert!(cfg!(target_endian = "little"));
+};
 
 /// Canonical Qwen3.8-27B staging dimensions used by `CudaBackend::initialize`.
 const DEFAULT_MAX_IN_DIM: usize = 17_408;
