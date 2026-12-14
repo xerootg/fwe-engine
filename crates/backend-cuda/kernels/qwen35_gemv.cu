@@ -790,3 +790,68 @@ extern "C" __global__ void fwe_gemv_iq3_s_k_col(
         gemv_iq3_s_impl, weights, iq3s_grid, activations, output, in_dim, out_dim, row, lane
     );
 }
+
+// ---------- Fused Qwen4 elementwise helpers (zero extra syncs) ----------
+
+// Computes `gate_io[i] = silu(gate_io[i]) * up[i]` for `i in 0..n`.
+extern "C" __global__ void fwe_swiglu_mul_in_place(
+    float* __restrict__ gate_io,
+    const float* __restrict__ up,
+    u32 n
+) {
+    const u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const float g = gate_io[idx];
+    const float s = g / (1.0f + expf(-g));
+    gate_io[idx] = s * up[idx];
+}
+
+// Scales each column `c in 0..k` of `y_io[c * dim + d]` by `sigmoid(col_scalars[c])`.
+// Propagates quiet NaN if `col_scalars[col]` is non-finite (`±Inf` or `NaN`).
+extern "C" __global__ void fwe_sigmoid_scale_cols_in_place(
+    float* __restrict__ y_io,
+    const float* __restrict__ col_scalars,
+    u32 k,
+    u32 dim
+) {
+    const u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const u32 total = k * dim;
+    if (idx >= total) return;
+    const u32 col = idx / dim;
+    const float c = col_scalars[col];
+    if (!isfinite(c)) {
+        y_io[idx] = __int_as_float(0x7fc00000);
+        return;
+    }
+    const float scale = 1.0f / (1.0f + expf(-c));
+    y_io[idx] *= scale;
+}
+
+// Extracts and activates Hyper-Connection low-rank vectors from `src`:
+//   `down_out[c * lr + i] = silu(src[c * src_col_stride + i] * inv_hc)`
+// When `inject_out != 0` (merged layout where `src_col_stride == lr + hc`), also copies
+//   `inject_out[c * hc + j] = src[c * src_col_stride + lr + j]`.
+extern "C" __global__ void fwe_hc_extract_and_scale_silu(
+    const float* __restrict__ src,
+    float* __restrict__ down_out,
+    float* __restrict__ inject_out,
+    u32 k,
+    u32 lr,
+    u32 hc,
+    u32 src_col_stride,
+    float inv_hc
+) {
+    const u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const u32 down_total = k * lr;
+    if (idx < down_total) {
+        const u32 col = idx / lr;
+        const u32 i = idx - col * lr;
+        const float x = src[(u64)col * (u64)src_col_stride + (u64)i] * inv_hc;
+        down_out[idx] = x / (1.0f + expf(-x));
+    }
+    if (inject_out != 0 && idx < k * hc) {
+        const u32 col = idx / hc;
+        const u32 j = idx - col * hc;
+        inject_out[idx] = src[(u64)col * (u64)src_col_stride + (u64)lr + (u64)j];
+    }
+}
