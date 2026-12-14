@@ -241,6 +241,7 @@ struct GemvKernels {
     swiglu_mul_fn: CuFunction,
     sigmoid_scale_cols_fn: CuFunction,
     hc_extract_scale_silu_fn: CuFunction,
+    hc_gates_mean_alpha_fn: CuFunction,
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -352,6 +353,7 @@ impl CudaBackend {
                 swiglu_mul_fn: module.get_function(c"fwe_swiglu_mul_in_place")?,
                 sigmoid_scale_cols_fn: module.get_function(c"fwe_sigmoid_scale_cols_in_place")?,
                 hc_extract_scale_silu_fn: module.get_function(c"fwe_hc_extract_and_scale_silu")?,
+                hc_gates_mean_alpha_fn: module.get_function(c"fwe_hc_gates_mean_and_alpha")?,
             };
 
             let in_elems = max_in_dim
@@ -1862,8 +1864,9 @@ impl CudaBackend {
         }
     }
 
-    /// Executes Qwen4 Hyper-Connection `down_inject` + `SiLU(down / hc_count)` + `up` back-to-back
-    /// on the GPU with one H2D, one D2H, and one stream sync per tile.
+    /// Executes Qwen4 Hyper-Connection `down_inject` + `SiLU(down / hc_count)` + `up` +
+    /// `hc_apply_gates_and_mean` + `hc_compute_inject_alpha` back-to-back on the GPU with one H2D,
+    /// one 4x-smaller D2H (`[mixed_out | alpha_out]`), and one stream sync per tile.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_qwen4_hc_mix_fused(
         &mut self,
@@ -1872,8 +1875,8 @@ impl CudaBackend {
         hc_count: usize,
         columns: ColumnBatch,
         normed_streams: &[f32],
-        up_out: &mut [f32],
-        inject_out: &mut [f32],
+        mixed_out: &mut [f32],
+        alpha_out: &mut [f32],
     ) -> Result<(), BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -1891,6 +1894,12 @@ impl CudaBackend {
             let m_up = get_mat(up)?;
             let lr = m_up.in_dim;
             let hc_dim = m_up.out_dim;
+            if hc_dim == 0 || !hc_dim.is_multiple_of(hc_count) {
+                return Err(BackendError::InvalidCapability(
+                    "fused HC hc_dim must be a positive multiple of hc_count",
+                ));
+            }
+            let h = hc_dim / hc_count;
             match down_inject {
                 CudaHcDownInjectHandles::Merged(di) => {
                     let m_di = get_mat(di)?;
@@ -1921,6 +1930,9 @@ impl CudaBackend {
                 .ok_or(BackendError::InvalidCapability(
                     "fused HC k*hc_dim overflow",
                 ))?;
+            let k_h = k
+                .checked_mul(h)
+                .ok_or(BackendError::InvalidCapability("fused HC k*h overflow"))?;
             let k_hc = k
                 .checked_mul(hc_count)
                 .ok_or(BackendError::InvalidCapability("fused HC k*hc overflow"))?;
@@ -1930,16 +1942,16 @@ impl CudaBackend {
                     actual: normed_streams.len(),
                 });
             }
-            if up_out.len() != k_hcdim {
+            if mixed_out.len() != k_h {
                 return Err(BackendError::OutputSliceLengthMismatch {
-                    expected: k_hcdim,
-                    actual: up_out.len(),
+                    expected: k_h,
+                    actual: mixed_out.len(),
                 });
             }
-            if inject_out.len() != k_hc {
+            if alpha_out.len() != k_hc {
                 return Err(BackendError::OutputSliceLengthMismatch {
                     expected: k_hc,
-                    actual: inject_out.len(),
+                    actual: alpha_out.len(),
                 });
             }
             if !normed_streams.iter().all(|v| v.is_finite()) {
@@ -1949,25 +1961,29 @@ impl CudaBackend {
             }
 
             // Device staging inside `dev_out`:
-            //   [up_out (tile_k*hc_dim) | inject_out (tile_k*hc) | di_raw (tile_k*di_stride) | down_silu (tile_k*lr)]
+            //   [mixed_out (tile_k*h) | alpha_out (tile_k*hc) | up_out (tile_k*hc_dim)
+            //    | inject_out (tile_k*hc) | di_raw (tile_k*di_stride) | down_silu (tile_k*lr)]
             let di_stride = match down_inject {
                 CudaHcDownInjectHandles::Merged(_) => lr + hc_count,
                 CudaHcDownInjectHandles::Separate { .. } => lr,
             };
             // `down_silu` is the `up` GEMV's activation input, and the GEMV kernels load
             // activations via `float4`. Its staging offset inside `dev_out` is
-            // `tile_k * (hc_dim + hc_count + di_stride)` elements for every tile width, so the
-            // per-column span must be a multiple of 4 elements to keep every tile 16-byte aligned.
-            if (hc_dim + hc_count + di_stride) % 4 != 0 {
+            // `tile_k * (h + hc_count + hc_dim + hc_count + di_stride)` elements for every tile
+            // width, so the per-column span must be a multiple of 4 elements to keep every tile
+            // 16-byte aligned.
+            if (h + hc_dim + 2 * hc_count + di_stride) % 4 != 0 {
                 return Err(BackendError::InvalidCapability(
                     "fused HC mix staging geometry breaks float4 alignment of the up GEMV input",
                 ));
             }
-            let per_col_d2h = hc_dim
+            let per_col_d2h = h
                 .checked_add(hc_count)
                 .ok_or(BackendError::InvalidCapability("fused HC d2h overflow"))?;
             let per_col_dev = per_col_d2h
-                .checked_add(di_stride)
+                .checked_add(hc_dim)
+                .and_then(|s| s.checked_add(hc_count))
+                .and_then(|s| s.checked_add(di_stride))
                 .and_then(|s| s.checked_add(lr))
                 .ok_or(BackendError::InvalidCapability(
                     "fused HC dev staging overflow",
@@ -1995,9 +2011,10 @@ impl CudaBackend {
                 ));
             }
 
-            let in_ptr = self.live.dev_in.device_ptr();
+            let mut in_ptr = self.live.dev_in.device_ptr();
             let out_base = self.live.dev_out.device_ptr();
             let mut inv_hc_f32 = 1.0_f32 / (hc_count as f32);
+            let mut h_u32 = h as u32;
             let mut lr_u32 = lr as u32;
             let mut hc_u32 = hc_count as u32;
             let mut di_stride_u32 = di_stride as u32;
@@ -2008,12 +2025,19 @@ impl CudaBackend {
                 let tile_cols = ColumnBatch::new(tile_k)
                     .map_err(|_| BackendError::InvalidCapability("invalid fused HC tile width"))?;
                 let tile_in = tile_k * hc_dim;
+                let tile_h = tile_k * h;
                 let tile_inj = tile_k * hc_count;
-                let tile_d2h = tile_in + tile_inj;
+                let tile_d2h = tile_h + tile_inj;
                 let tile_di_raw = tile_k * di_stride;
 
-                let up_ptr = out_base;
-                let inject_ptr = up_ptr
+                let mut mixed_ptr = out_base;
+                let mut alpha_ptr = mixed_ptr
+                    .checked_add((tile_h as u64) * 4)
+                    .ok_or(BackendError::InvalidCapability("fused HC ptr overflow"))?;
+                let mut up_ptr = alpha_ptr
+                    .checked_add((tile_inj as u64) * 4)
+                    .ok_or(BackendError::InvalidCapability("fused HC ptr overflow"))?;
+                let mut inject_ptr = up_ptr
                     .checked_add((tile_in as u64) * 4)
                     .ok_or(BackendError::InvalidCapability("fused HC ptr overflow"))?;
                 let mut di_raw_ptr = inject_ptr
@@ -2033,11 +2057,13 @@ impl CudaBackend {
                 };
                 let elem_threads_total = u32::try_from(tile_k * lr.max(hc_count))
                     .map_err(|_| BackendError::InvalidCapability("fused HC elem count overflow"))?;
+                let mix_threads_total = u32::try_from(tile_k * h.max(hc_count))
+                    .map_err(|_| BackendError::InvalidCapability("fused HC mix count overflow"))?;
 
                 let run_res = (|| -> Result<(), BackendError> {
                     let in_bytes = self.live.pinned_in.as_bytes(tile_in)?;
-                    // SAFETY: `[up_ptr, inject_ptr, di_raw_ptr, down_silu_ptr]` are non-overlapping
-                    // spans inside `dev_out`; host buffers remain alive until `stream.synchronize()`.
+                    // SAFETY: All device spans inside `dev_out` are non-overlapping; host buffers
+                    // remain alive until `stream.synchronize()`.
                     unsafe {
                         self.live
                             .dev_in
@@ -2070,6 +2096,25 @@ impl CudaBackend {
                             &mut act_params,
                         )?;
                         self.enqueue_gemv_on_stream(up, down_silu_ptr, up_ptr, tile_cols)?;
+
+                        let mut mix_params: [*mut c_void; 8] = [
+                            core::ptr::from_mut(&mut in_ptr).cast::<c_void>(),
+                            core::ptr::from_mut(&mut up_ptr).cast::<c_void>(),
+                            core::ptr::from_mut(&mut inject_ptr).cast::<c_void>(),
+                            core::ptr::from_mut(&mut mixed_ptr).cast::<c_void>(),
+                            core::ptr::from_mut(&mut alpha_ptr).cast::<c_void>(),
+                            core::ptr::from_mut(&mut tile_k_u32).cast::<c_void>(),
+                            core::ptr::from_mut(&mut h_u32).cast::<c_void>(),
+                            core::ptr::from_mut(&mut hc_u32).cast::<c_void>(),
+                        ];
+                        self.live.module.launch_2d(
+                            self.live.kernels.hc_gates_mean_alpha_fn,
+                            mix_threads_total.div_ceil(256),
+                            256,
+                            1,
+                            &self.live.stream,
+                            &mut mix_params,
+                        )?;
                     }
                     let out_bytes = self.live.pinned_out.as_mut_bytes(tile_d2h)?;
                     // SAFETY: `pinned_out` stays alive and unread until `stream.synchronize()`.
@@ -2090,9 +2135,9 @@ impl CudaBackend {
                         "fused CUDA HC mix produced non-finite output",
                     ));
                 }
-                up_out[c0 * hc_dim..(c0 + tile_k) * hc_dim].copy_from_slice(&host_out[..tile_in]);
-                inject_out[c0 * hc_count..(c0 + tile_k) * hc_count]
-                    .copy_from_slice(&host_out[tile_in..tile_d2h]);
+                mixed_out[c0 * h..(c0 + tile_k) * h].copy_from_slice(&host_out[..tile_h]);
+                alpha_out[c0 * hc_count..(c0 + tile_k) * hc_count]
+                    .copy_from_slice(&host_out[tile_h..tile_d2h]);
                 c0 += tile_k;
             }
             Ok(())
@@ -2105,8 +2150,8 @@ impl CudaBackend {
                 hc_count,
                 columns,
                 normed_streams,
-                up_out,
-                inject_out,
+                mixed_out,
+                alpha_out,
             );
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
@@ -2207,6 +2252,103 @@ impl CudaBackend {
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
             let _ = handle;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Zeroes all specified GPU-resident GDN layers with a single stream synchronization.
+    pub fn gdn_layers_reset_batch(
+        &mut self,
+        handles: &[CudaGdnLayerHandle],
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let mut idx_buf = [0usize; 64];
+            if handles.len() <= idx_buf.len() {
+                for (dst, h) in idx_buf.iter_mut().zip(handles.iter()) {
+                    *dst = h.0;
+                }
+                return self
+                    .live
+                    .state
+                    .gdn_reset_batch(&self.live.stream, &idx_buf[..handles.len()]);
+            }
+            for &h in handles {
+                self.live.state.gdn_reset(&self.live.stream, h.0)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = handles;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Captures D2D GDDR6 snapshots of all specified GDN layers with a single stream sync.
+    pub fn gdn_layers_capture_snapshots_batch(
+        &mut self,
+        handles: &[CudaGdnLayerHandle],
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let mut idx_buf = [0usize; 64];
+            if handles.len() <= idx_buf.len() {
+                for (dst, h) in idx_buf.iter_mut().zip(handles.iter()) {
+                    *dst = h.0;
+                }
+                return self
+                    .live
+                    .state
+                    .gdn_capture_snapshots_batch(&self.live.stream, &idx_buf[..handles.len()]);
+            }
+            for &h in handles {
+                self.live
+                    .state
+                    .gdn_capture_snapshot(&self.live.stream, h.0)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = handles;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Restores D2D GDDR6 snapshots of all specified GDN layers with a single stream sync.
+    pub fn gdn_layers_restore_snapshots_batch(
+        &mut self,
+        handles: &[CudaGdnLayerHandle],
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let mut idx_buf = [0usize; 64];
+            if handles.len() <= idx_buf.len() {
+                for (dst, h) in idx_buf.iter_mut().zip(handles.iter()) {
+                    *dst = h.0;
+                }
+                return self
+                    .live
+                    .state
+                    .gdn_restore_snapshots_batch(&self.live.stream, &idx_buf[..handles.len()]);
+            }
+            for &h in handles {
+                self.live
+                    .state
+                    .gdn_restore_snapshot(&self.live.stream, h.0)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = handles;
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
             ))

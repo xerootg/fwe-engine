@@ -304,6 +304,89 @@ impl CpuBackend {
             out,
         )
     }
+
+    /// Executes K-column expert-grouped MoE `gate + up + SwiGLU` across `unique_experts` in a
+    /// single worker-pool dispatch, sharing L1-hot expert rows across columns that selected the
+    /// same expert.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_moe_batch_gate_up_swiglu(
+        &mut self,
+        gate_mat: MoeExpertMatrix<'_>,
+        gate_expert_rows: usize,
+        gate_row_offset: usize,
+        up_mat: MoeExpertMatrix<'_>,
+        up_expert_rows: usize,
+        up_row_offset: usize,
+        in_dim: usize,
+        ff: usize,
+        num_experts: usize,
+        k: usize,
+        top_k: usize,
+        unique_experts: &[usize],
+        group_offsets: &[usize],
+        group_slots: &[usize],
+        x_f32: &[f32],
+        x_q8k: Option<&[Q8KBlock]>,
+        hidden_out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        self.pool.execute_moe_batch_gate_up_swiglu(
+            gate_mat,
+            gate_expert_rows,
+            gate_row_offset,
+            up_mat,
+            up_expert_rows,
+            up_row_offset,
+            in_dim,
+            ff,
+            num_experts,
+            k,
+            top_k,
+            unique_experts,
+            group_offsets,
+            group_slots,
+            x_f32,
+            x_q8k,
+            self.use_avx2,
+            hidden_out,
+        )
+    }
+
+    /// Executes K-column expert-grouped MoE `down` projection and weighted sum in a single
+    /// worker-pool dispatch, bit-identical to sequential `K=1` `execute_moe_down_weighted_sum`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_moe_batch_down_weighted_sum(
+        &mut self,
+        down_mat: MoeExpertMatrix<'_>,
+        ff: usize,
+        out_dim: usize,
+        num_experts: usize,
+        k: usize,
+        top_k: usize,
+        unique_experts: &[usize],
+        group_offsets: &[usize],
+        group_slots: &[usize],
+        expert_weights: &[f32],
+        hidden_f32: &[f32],
+        hidden_q8k: Option<&[Q8KBlock]>,
+        out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        self.pool.execute_moe_batch_down_weighted_sum(
+            down_mat,
+            ff,
+            out_dim,
+            num_experts,
+            k,
+            top_k,
+            unique_experts,
+            group_offsets,
+            group_slots,
+            expert_weights,
+            hidden_f32,
+            hidden_q8k,
+            self.use_avx2,
+            out,
+        )
+    }
     /// Returns `true` when `execute_gqa_decode_step` can execute `(spec, precision)` with
     /// zero hot-path allocations on this backend instance.
     #[must_use]

@@ -855,3 +855,49 @@ extern "C" __global__ void fwe_hc_extract_and_scale_silu(
         inject_out[idx] = src[(u64)col * (u64)src_col_stride + (u64)lr + (u64)j];
     }
 }
+
+// Computes Qwen4 Hyper-Connection stream-mean gated input (`mixed_out[c, d]`) in f64
+// accumulation matching host `hc_apply_gates_and_mean`, plus per-stream injection scales
+// `alpha_out[c, s] = 2 * sigmoid(inject_out[c, s] / hc)` matching `hc_compute_inject_alpha`.
+// Propagates quiet NaN on any non-finite input.
+extern "C" __global__ void fwe_hc_gates_mean_and_alpha(
+    const float* __restrict__ normed_streams,
+    const float* __restrict__ up_out,
+    const float* __restrict__ inject_out,
+    float* __restrict__ mixed_out,
+    float* __restrict__ alpha_out,
+    u32 k,
+    u32 h,
+    u32 hc
+) {
+    const u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const u32 mixed_total = k * h;
+    if (idx < mixed_total) {
+        const u32 col = idx / h;
+        const u32 d = idx - col * h;
+        const u64 col_base = (u64)col * (u64)hc * (u64)h;
+        double acc = 0.0;
+        bool bad = false;
+        for (u32 s = 0u; s < hc; ++s) {
+            const u64 off = col_base + (u64)s * (u64)h + (u64)d;
+            const float r = normed_streams[off];
+            const float u = up_out[off];
+            if (!isfinite(r) || !isfinite(u)) {
+                bad = true;
+            } else {
+                const float sig = 1.0f / (1.0f + expf(-u));
+                acc += (double)sig * (double)r;
+            }
+        }
+        mixed_out[idx] = bad ? __int_as_float(0x7fc00000) : (float)(acc / (double)hc);
+    }
+    if (idx < k * hc) {
+        const float x = inject_out[idx];
+        if (!isfinite(x)) {
+            alpha_out[idx] = __int_as_float(0x7fc00000);
+        } else {
+            const float scaled = x * (1.0f / (float)hc);
+            alpha_out[idx] = 2.0f / (1.0f + expf(-scaled));
+        }
+    }
+}

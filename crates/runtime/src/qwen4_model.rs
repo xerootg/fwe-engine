@@ -723,6 +723,41 @@ pub trait Qwen4WeightProvider {
         out_col: &mut [f32],
     ) -> Result<(), Qwen4RunnerError>;
 
+    /// Executes K-column batched routed MoE experts across `x` (`k * hidden_size`), writing
+    /// `out` (`k * hidden_size`), where `expert_indices` and `expert_weights` hold `k * top_k`
+    /// entries in `[col * top_k + j]` order.
+    ///
+    /// Default implementation loops column-by-column over `execute_moe_routed_experts`; backends
+    /// may override to group overlapping experts across columns and read shared weights once.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_moe_routed_experts_batch(
+        &mut self,
+        layer: usize,
+        x: &[f32],
+        k: usize,
+        top_k: usize,
+        expert_indices: &[usize],
+        expert_weights: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), Qwen4RunnerError> {
+        if k == 0 || !x.len().is_multiple_of(k) || out.len() != x.len() {
+            return Err(Qwen4RunnerError::Backend(
+                "MoE batched routed expert slice mismatch".to_owned(),
+            ));
+        }
+        let h = x.len() / k;
+        for col in 0..k {
+            self.execute_moe_routed_experts(
+                layer,
+                &x[col * h..(col + 1) * h],
+                &expert_indices[col * top_k..(col + 1) * top_k],
+                &expert_weights[col * top_k..(col + 1) * top_k],
+                &mut out[col * h..(col + 1) * h],
+            )?;
+        }
+        Ok(())
+    }
+
     fn add_moe_shared_expert(
         &mut self,
         layer: usize,
@@ -797,9 +832,16 @@ pub trait Qwen4WeightProvider {
         _decay_conv: GdnDecayConvention,
         _head_map: GdnHeadMapping,
         _eps: f32,
+        _snap_col: Option<usize>,
         _out: &mut [f32],
     ) -> Result<bool, Qwen4RunnerError> {
         Ok(false)
+    }
+
+    /// Captures a device-side snapshot of a single accelerator-resident GDN layer (used by
+    /// post-col-0 snapshot capture when falling back to `try_accel_gdn_step`).
+    fn capture_accel_gdn_layer_snapshot(&mut self, _layer: usize) -> Result<(), Qwen4RunnerError> {
+        Ok(())
     }
 
     /// Optional accelerator hook executing one column of `Conv1d+SiLU` + `GDN recurrent` +
@@ -837,8 +879,11 @@ pub trait Qwen4WeightProvider {
 
     // --- Optional accelerator QSA + Hyper-Connection fusion hooks ---
 
-    /// Optional fused accelerator hook executing Hyper-Connection `down_inject` + `SiLU(down/hc)`
-    /// + `up` back-to-back on the accelerator, returning `Ok(true)` if handled.
+    /// Optional fused accelerator hook executing Hyper-Connection `down_inject`,
+    /// `SiLU(down/hc)`, `up`, `hc_apply_gates_and_mean`, and `hc_compute_inject_alpha`
+    /// back-to-back on the accelerator.
+    ///
+    /// Writes `mixed_out` (`k * h`) and `alpha_out` (`k * hc`) directly.
     #[allow(clippy::too_many_arguments)]
     fn try_accel_hc_mix(
         &mut self,
@@ -846,8 +891,8 @@ pub trait Qwen4WeightProvider {
         _is_ffn: bool,
         _k: usize,
         _normed_streams: &[f32],
-        _up_out: &mut [f32],
-        _inject_out: &mut [f32],
+        _mixed_out: &mut [f32],
+        _alpha_out: &mut [f32],
     ) -> Result<bool, Qwen4RunnerError> {
         Ok(false)
     }
@@ -1143,8 +1188,8 @@ impl Qwen4Scratch {
             selected_positions_u32: vec![0u32; dims.max_sel].into_boxed_slice(),
             attn_scores: vec![0.0; dims.max_sel].into_boxed_slice(),
             router_logits: vec![0.0; k * dims.n_exp].into_boxed_slice(),
-            expert_indices: vec![0usize; dims.top_k].into_boxed_slice(),
-            expert_weights: vec![0.0; dims.top_k].into_boxed_slice(),
+            expert_indices: vec![0usize; k * dims.top_k].into_boxed_slice(),
+            expert_weights: vec![0.0; k * dims.top_k].into_boxed_slice(),
             last_trunk_streams: vec![0.0; k * dims.hc_dim].into_boxed_slice(),
             last_mtp_streams: vec![0.0; dims.hc_dim].into_boxed_slice(),
             final_hidden: vec![0.0; dims.h].into_boxed_slice(),
@@ -1559,6 +1604,16 @@ impl Qwen4Runner {
         !self.cache.is_poisoned() && col < self.last_trunk_k
     }
 
+    /// Returns the trunk HC-wide hidden state for column `col` of the most recent
+    /// forward pass (valid while the cache is clean and `col < last_trunk_k`).
+    pub fn trunk_hidden_col(&self, col: usize) -> Result<&[f32], Qwen4RunnerError> {
+        if self.cache.is_poisoned() || col >= self.last_trunk_k {
+            return Err(Qwen4RunnerError::CachePoisoned);
+        }
+        let hc_dim = self.dims.hc_dim;
+        Ok(&self.scratch.last_trunk_streams[col * hc_dim..(col + 1) * hc_dim])
+    }
+
     /// Runs `k` tokens (`1..=MAX_BATCH_COLUMNS`) through the Qwen4 trunk and returns logits
     /// for the final token column `k - 1`.
     pub fn forward_columns<W: Qwen4WeightProvider>(
@@ -1614,12 +1669,126 @@ impl Qwen4Runner {
         self.last_trunk_k = 0;
         self.last_mtp_pos = None;
 
-        let res = self.forward_columns_inner(weights, token_ids, start_pos, compute_last_logits);
+        let res =
+            self.forward_columns_inner(weights, token_ids, start_pos, compute_last_logits, None);
         if res.is_ok() {
             self.cache.seq_len = end_pos;
             self.cache.poisoned = false;
             self.last_trunk_start_pos = start_pos;
             self.last_trunk_k = k;
+        }
+        res?;
+        if compute_last_logits {
+            Ok(Some(&self.scratch.logits))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Runs `k >= 1` tokens through the Qwen4 trunk while capturing a post-column-0 rollback
+    /// snapshot (`seq_len = start_pos + 1`) directly into `snap_col0` in the same forward pass.
+    ///
+    /// Used by speculative verification (`verify_tokens = [cur_tok, drafts..]`) so `accepted == 0`
+    /// rolls back cleanly to after `cur_tok` with zero replay, and `0 < accepted < m` replays only
+    /// `drafts[..accepted]`.
+    pub fn forward_prefill_chunk_with_col0_snapshot<W: Qwen4WeightProvider>(
+        &mut self,
+        weights: &mut W,
+        token_ids: &[u32],
+        compute_last_logits: bool,
+        snap_col0: &mut Qwen4TrunkSnapshot,
+    ) -> Result<Option<&[f32]>, Qwen4RunnerError> {
+        let k = token_ids.len();
+        if k == 0 || k > MAX_BATCH_COLUMNS {
+            return Err(Qwen4RunnerError::InvalidBatchColumns {
+                actual: k,
+                max: MAX_BATCH_COLUMNS,
+            });
+        }
+        if self.cache.is_poisoned() {
+            return Err(Qwen4RunnerError::CachePoisoned);
+        }
+        if snap_col0.cache_id != self.cache.cache_id
+            || snap_col0.ple_state.is_some() != self.cache.ple_state.is_some()
+            || snap_col0.last_trunk_hidden.len() != self.dims.hc_dim
+            || snap_col0.mtp_seq_len.is_some() != self.cache.mtp_indexer.is_some()
+        {
+            return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+        }
+        let mut lin_idx = 0usize;
+        for slot in &self.cache.layers {
+            if let Qwen4LayerSlot::Linear(gdn) = slot {
+                let Some(dst) = snap_col0.linear_states.get(lin_idx) else {
+                    return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+                };
+                if dst.conv_window.len() != gdn.conv_window().len()
+                    || dst.recurrent_state.len() != gdn.recurrent_state().len()
+                {
+                    return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+                }
+                lin_idx += 1;
+            }
+        }
+        if lin_idx != snap_col0.linear_states.len() {
+            return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+        }
+
+        let start_pos = self.cache.seq_len();
+        let end_pos = start_pos
+            .checked_add(k)
+            .ok_or(Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
+        if end_pos > self.cache.max_seq_len() {
+            return Err(Qwen4RunnerError::Cache(CacheError::SequenceFull {
+                max_seq_len: self.cache.max_seq_len(),
+            }));
+        }
+        for &tid in token_ids {
+            if (tid as usize) >= self.config.vocab_size() {
+                return Err(Qwen4RunnerError::InvalidTokenId {
+                    token_id: tid,
+                    vocab_size: self.config.vocab_size(),
+                });
+            }
+        }
+
+        // Invalidate snapshot and poison cache until every layer commits cleanly.
+        snap_col0.generation = None;
+        snap_col0.accel_gdn_snap_seq = None;
+        self.accel_gdn_snap_seq = None;
+        self.cache.poisoned = true;
+        self.last_trunk_start_pos = 0;
+        self.last_trunk_k = 0;
+        self.last_mtp_pos = None;
+
+        let res = self.forward_columns_inner(
+            weights,
+            token_ids,
+            start_pos,
+            compute_last_logits,
+            Some(snap_col0),
+        );
+        if res.is_ok() {
+            self.cache.seq_len = end_pos;
+            self.cache.poisoned = false;
+            self.last_trunk_start_pos = start_pos;
+            self.last_trunk_k = k;
+
+            let hc_dim = self.dims.hc_dim;
+            snap_col0.seq_len = start_pos + 1;
+            snap_col0.mtp_seq_len = self
+                .cache
+                .mtp_indexer
+                .as_deref()
+                .map(QsaIndexerCache::seq_len);
+            snap_col0
+                .last_trunk_hidden
+                .copy_from_slice(&self.scratch.last_trunk_streams[..hc_dim]);
+            snap_col0.last_trunk_col_pos = Some(start_pos);
+            snap_col0.generation = Some(self.cache.generation);
+            self.accel_gdn_snap_counter = self.accel_gdn_snap_counter.wrapping_add(1);
+            let seq = self.accel_gdn_snap_counter;
+            self.accel_gdn_snap_seq = Some(seq);
+            snap_col0.accel_gdn_snap_seq = Some(seq);
         }
         res?;
         if compute_last_logits {
@@ -1670,6 +1839,7 @@ impl Qwen4Runner {
         token_ids: &[u32],
         start_pos: usize,
         compute_last_logits: bool,
+        mut snap_col0: Option<&mut Qwen4TrunkSnapshot>,
     ) -> Result<(), Qwen4RunnerError> {
         let k = token_ids.len();
         let h = self.dims.h;
@@ -1693,10 +1863,11 @@ impl Qwen4Runner {
             self.profile.trunk_calls = self.profile.trunk_calls.saturating_add(1);
             self.profile.trunk_tokens = self.profile.trunk_tokens.saturating_add(k as u64);
         }
+        let mut lin_idx = 0usize;
         for layer in 0..num_layers {
             if self.config.ple().is_some_and(|p| p.layer_index() == layer) {
                 let t0 = prof.then(Instant::now);
-                self.run_ple_injection(weights, token_ids, layer)?;
+                self.run_ple_injection(weights, token_ids, layer, snap_col0.as_deref_mut())?;
                 if let Some(t) = t0 {
                     self.profile.ple_ns = self
                         .profile
@@ -1716,7 +1887,15 @@ impl Qwen4Runner {
             match self.config.layer_kinds()[layer] {
                 LayerKind::LinearAttention => {
                     let t0 = prof.then(Instant::now);
-                    self.run_gdn_mixer(weights, layer, k, start_pos)?;
+                    self.run_gdn_mixer(
+                        weights,
+                        layer,
+                        lin_idx,
+                        k,
+                        start_pos,
+                        snap_col0.as_deref_mut(),
+                    )?;
+                    lin_idx += 1;
                     if let Some(t) = t0 {
                         self.profile.gdn_ns = self
                             .profile
@@ -1818,52 +1997,53 @@ impl Qwen4Runner {
             }
         }
         let is_ffn = matches!(sublayer, HcSublayer::Ffn);
-        if !weights.try_accel_hc_mix(
+        if weights.try_accel_hc_mix(
             layer,
             is_ffn,
             k,
             &self.scratch.normed_streams[..k * hc_dim],
-            &mut self.scratch.hc_up[..k * hc_dim],
-            &mut self.scratch.hc_inject[..k * hc],
+            &mut self.scratch.mixed_x[..k * h],
+            &mut self.scratch.hc_alpha[..k * hc],
         )? {
-            match sublayer {
-                HcSublayer::Attention => {
-                    weights.project_hc_attn_down_inject(
-                        layer,
-                        &self.scratch.normed_streams[..k * hc_dim],
-                        k,
-                        &mut self.scratch.hc_down[..k * lr],
-                        &mut self.scratch.hc_inject[..k * hc],
-                    )?;
-                }
-                HcSublayer::Ffn => {
-                    weights.project_hc_ffn_down_inject(
-                        layer,
-                        &self.scratch.normed_streams[..k * hc_dim],
-                        k,
-                        &mut self.scratch.hc_down[..k * lr],
-                        &mut self.scratch.hc_inject[..k * hc],
-                    )?;
-                }
+            return Ok(());
+        }
+        match sublayer {
+            HcSublayer::Attention => {
+                weights.project_hc_attn_down_inject(
+                    layer,
+                    &self.scratch.normed_streams[..k * hc_dim],
+                    k,
+                    &mut self.scratch.hc_down[..k * lr],
+                    &mut self.scratch.hc_inject[..k * hc],
+                )?;
             }
-            hc_scale_and_silu_in_place(&mut self.scratch.hc_down[..k * lr], hc)?;
-            match sublayer {
-                HcSublayer::Attention => {
-                    weights.project_hc_attn_up(
-                        layer,
-                        &self.scratch.hc_down[..k * lr],
-                        k,
-                        &mut self.scratch.hc_up[..k * hc_dim],
-                    )?;
-                }
-                HcSublayer::Ffn => {
-                    weights.project_hc_ffn_up(
-                        layer,
-                        &self.scratch.hc_down[..k * lr],
-                        k,
-                        &mut self.scratch.hc_up[..k * hc_dim],
-                    )?;
-                }
+            HcSublayer::Ffn => {
+                weights.project_hc_ffn_down_inject(
+                    layer,
+                    &self.scratch.normed_streams[..k * hc_dim],
+                    k,
+                    &mut self.scratch.hc_down[..k * lr],
+                    &mut self.scratch.hc_inject[..k * hc],
+                )?;
+            }
+        }
+        hc_scale_and_silu_in_place(&mut self.scratch.hc_down[..k * lr], hc)?;
+        match sublayer {
+            HcSublayer::Attention => {
+                weights.project_hc_attn_up(
+                    layer,
+                    &self.scratch.hc_down[..k * lr],
+                    k,
+                    &mut self.scratch.hc_up[..k * hc_dim],
+                )?;
+            }
+            HcSublayer::Ffn => {
+                weights.project_hc_ffn_up(
+                    layer,
+                    &self.scratch.hc_down[..k * lr],
+                    k,
+                    &mut self.scratch.hc_up[..k * hc_dim],
+                )?;
             }
         }
         for col in 0..k {
@@ -1958,6 +2138,7 @@ impl Qwen4Runner {
         weights: &mut W,
         token_ids: &[u32],
         layer: usize,
+        mut snap_col0: Option<&mut Qwen4TrunkSnapshot>,
     ) -> Result<(), Qwen4RunnerError> {
         let ple_spec = self.config.ple().ok_or(Qwen4RunnerError::MissingPleState)?;
         let k = token_ids.len();
@@ -2053,6 +2234,12 @@ impl Qwen4Runner {
             self.scratch.streams[col * hc_dim..(col + 1) * hc_dim]
                 .copy_from_slice(&self.scratch.ple_next_streams);
             ple_state.push_token(tid);
+            if col == 0
+                && let Some(snap) = snap_col0.as_deref_mut()
+                && let Some(dst_ple) = snap.ple_state.as_mut()
+            {
+                dst_ple.copy_from(ple_state)?;
+            }
         }
         Ok(())
     }
@@ -2061,8 +2248,10 @@ impl Qwen4Runner {
         &mut self,
         weights: &mut W,
         layer: usize,
+        lin_idx: usize,
         k: usize,
         start_pos: usize,
+        mut snap_col0: Option<&mut Qwen4TrunkSnapshot>,
     ) -> Result<(), Qwen4RunnerError> {
         let h = self.dims.h;
         let conv_dim = self.dims.conv_dim;
@@ -2071,6 +2260,7 @@ impl Qwen4Runner {
         let eps = self.config.rms_norm_eps();
         let decay_conv = weights.gdn_decay_convention();
         let head_map = weights.gdn_head_mapping();
+        let snap_col = snap_col0.is_some().then_some(0usize);
 
         match weights.try_accel_gdn_mixer(
             layer,
@@ -2079,6 +2269,7 @@ impl Qwen4Runner {
             decay_conv,
             head_map,
             eps,
+            snap_col,
             &mut self.scratch.sublayer_out[..k * h],
         ) {
             Ok(true) => {
@@ -2135,6 +2326,9 @@ impl Qwen4Runner {
                             "GDN layer switched from host to accelerator mid-sequence".to_owned(),
                         ));
                     }
+                    if col == 0 && snap_col0.is_some() {
+                        weights.capture_accel_gdn_layer_snapshot(layer)?;
+                    }
                 }
                 Ok(false) => {
                     if self.accel_gdn_layers[layer] {
@@ -2164,6 +2358,13 @@ impl Qwen4Runner {
                         eps,
                         out_c,
                     )?;
+                    if col == 0
+                        && let Some(snap) = snap_col0.as_deref_mut()
+                    {
+                        let dst = &mut snap.linear_states[lin_idx];
+                        dst.conv_window.copy_from_slice(gdn.conv_window());
+                        dst.recurrent_state.copy_from_slice(gdn.recurrent_state());
+                    }
                 }
                 Err(err) => {
                     self.accel_gdn_layers[layer] = true;
@@ -2535,15 +2736,27 @@ impl Qwen4Runner {
             moe_route_top_k(
                 &self.scratch.router_logits[col * n_exp..(col + 1) * n_exp],
                 top_k,
-                &mut self.scratch.expert_indices,
-                &mut self.scratch.expert_weights,
+                &mut self.scratch.expert_indices[col * top_k..(col + 1) * top_k],
+                &mut self.scratch.expert_weights[col * top_k..(col + 1) * top_k],
             )?;
+        }
+        if k == 1 {
             weights.execute_moe_routed_experts(
                 layer,
-                &self.scratch.mixed_x[col * h..(col + 1) * h],
-                &self.scratch.expert_indices,
-                &self.scratch.expert_weights,
-                &mut self.scratch.sublayer_out[col * h..(col + 1) * h],
+                &self.scratch.mixed_x[..h],
+                &self.scratch.expert_indices[..top_k],
+                &self.scratch.expert_weights[..top_k],
+                &mut self.scratch.sublayer_out[..h],
+            )?;
+        } else {
+            weights.execute_moe_routed_experts_batch(
+                layer,
+                &self.scratch.mixed_x[..k * h],
+                k,
+                top_k,
+                &self.scratch.expert_indices[..k * top_k],
+                &self.scratch.expert_weights[..k * top_k],
+                &mut self.scratch.sublayer_out[..k * h],
             )?;
         }
         if let Some(t) = t_e {
@@ -3901,7 +4114,7 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum MockAccelMode {
         Fused,
         Step,
@@ -4169,6 +4382,7 @@ mod tests {
             decay_conv: GdnDecayConvention,
             head_map: GdnHeadMapping,
             eps: f32,
+            snap_col: Option<usize>,
             out: &mut [f32],
         ) -> Result<bool, Qwen4RunnerError> {
             if !self.enabled || !matches!(self.mode, MockAccelMode::Fused) {
@@ -4217,9 +4431,29 @@ mod tests {
                     eps,
                     &mut gdn_out[c * val_dim..(c + 1) * val_dim],
                 )?;
+                if snap_col == Some(c)
+                    && let Some((sc, sr)) = self.gdn_snaps[layer].as_mut()
+                {
+                    sc.copy_from_slice(gdn.conv_window());
+                    sr.copy_from_slice(gdn.recurrent_state());
+                }
             }
             self.inner.project_linear_out(layer, &gdn_out, k, out)?;
             Ok(true)
+        }
+
+        fn capture_accel_gdn_layer_snapshot(
+            &mut self,
+            layer: usize,
+        ) -> Result<(), Qwen4RunnerError> {
+            if let (Some(gdn), Some((sc, sr))) = (
+                self.gdn_states[layer].as_ref(),
+                self.gdn_snaps[layer].as_mut(),
+            ) {
+                sc.copy_from_slice(gdn.conv_window());
+                sr.copy_from_slice(gdn.recurrent_state());
+            }
+            Ok(())
         }
 
         fn try_accel_gdn_step(
@@ -4747,35 +4981,52 @@ mod tests {
             is_ffn: bool,
             k: usize,
             normed_streams: &[f32],
-            up_out: &mut [f32],
-            inject_out: &mut [f32],
+            mixed_out: &mut [f32],
+            alpha_out: &mut [f32],
         ) -> Result<bool, Qwen4RunnerError> {
             if !self.enabled {
                 return Ok(false);
             }
+            let h = self.inner.cfg.hidden_size();
             let hc = self.inner.cfg.hyper_connection().count();
+            let hc_dim = self.inner.cfg.hc_dim();
             let lr = self.inner.cfg.hyper_connection().low_rank();
             let mut down = vec![0.0_f32; k * lr];
+            let mut up = vec![0.0_f32; k * hc_dim];
+            let mut inject = vec![0.0_f32; k * hc];
             if is_ffn {
                 self.inner.project_hc_ffn_down_inject(
                     layer,
                     normed_streams,
                     k,
                     &mut down,
-                    inject_out,
+                    &mut inject,
                 )?;
                 hc_scale_and_silu_in_place(&mut down, hc)?;
-                self.inner.project_hc_ffn_up(layer, &down, k, up_out)?;
+                self.inner.project_hc_ffn_up(layer, &down, k, &mut up)?;
             } else {
                 self.inner.project_hc_attn_down_inject(
                     layer,
                     normed_streams,
                     k,
                     &mut down,
-                    inject_out,
+                    &mut inject,
                 )?;
                 hc_scale_and_silu_in_place(&mut down, hc)?;
-                self.inner.project_hc_attn_up(layer, &down, k, up_out)?;
+                self.inner.project_hc_attn_up(layer, &down, k, &mut up)?;
+            }
+            for col in 0..k {
+                hc_apply_gates_and_mean(
+                    &normed_streams[col * hc_dim..(col + 1) * hc_dim],
+                    &up[col * hc_dim..(col + 1) * hc_dim],
+                    hc,
+                    &mut mixed_out[col * h..(col + 1) * h],
+                )?;
+                hc_compute_inject_alpha(
+                    &inject[col * hc..(col + 1) * hc],
+                    hc,
+                    &mut alpha_out[col * hc..(col + 1) * hc],
+                )?;
             }
             self.hc_calls += 1;
             Ok(true)
@@ -4997,6 +5248,167 @@ mod tests {
         let a_fresh = r_accel.forward_columns(&mut accel_w, &prompt)?.to_vec();
         for (i, (&h, &a)) in h1.iter().zip(a_fresh.iter()).enumerate() {
             assert_eq!(h.to_bits(), a.to_bits(), "post-reset QSA mismatch at {i}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_col0_snapshot_rollback_matches_sequential_host_and_accel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_qwen4_config()?;
+        let prefix = [3u32, 7, 11, 15, 19, 23];
+        let verify_batch = [27u32, 31, 35, 39];
+        let diverge_after_0 = [43u32, 47];
+        let diverge_after_2 = [51u32, 55];
+
+        // 1. Host runner: verify col-0 snapshot matches sequential after col 0 (`accepted == 0` zero-replay)
+        //    AND after replaying 2 accepted drafts (`0 < accepted < m`).
+        {
+            let mut w_ref = SyntheticQwen4Weights::new(cfg.clone());
+            let mut w_col0 = SyntheticQwen4Weights::new(cfg.clone());
+            let mut r_ref = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+            let mut r_col0 = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+            let mut snap = r_col0.allocate_trunk_snapshot()?;
+
+            let _ = r_ref.forward_columns(&mut w_ref, &prefix)?;
+            let _ = r_col0.forward_columns(&mut w_col0, &prefix)?;
+
+            // Sequential reference for col 0 alone, then diverge_after_0.
+            let _ = r_ref.forward_columns(&mut w_ref, &verify_batch[..1])?;
+            let ref_h0 = r_ref.trunk_hidden_col(0)?.to_vec();
+            let ref_l0 = r_ref
+                .forward_columns(&mut w_ref, &diverge_after_0)?
+                .to_vec();
+
+            // Col-0 snapshot verify batch of K=4, capture col0 snapshot, restore to col-0 snapshot!
+            let _ = r_col0.forward_prefill_chunk_with_col0_snapshot(
+                &mut w_col0,
+                &verify_batch,
+                false,
+                &mut snap,
+            )?;
+            let got_h0 = r_col0.trunk_hidden_col(0)?.to_vec();
+            for (i, (&a, &b)) in ref_h0.iter().zip(got_h0.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "host col0_hidden mismatch at {i}");
+            }
+            assert_eq!(snap.seq_len(), prefix.len() + 1);
+            r_col0.restore_trunk_with_weights(&mut w_col0, &snap)?;
+            assert_eq!(r_col0.cache.seq_len(), prefix.len() + 1);
+            // Restore bumped the cache generation, so re-capture the col-0 state now —
+            // a snapshot is single-shot once the cache moves past it.
+            r_col0.capture_trunk_snapshot(&mut snap)?;
+            let got_l0 = r_col0
+                .forward_columns(&mut w_col0, &diverge_after_0)?
+                .to_vec();
+            for (i, (&a, &b)) in ref_l0.iter().zip(got_l0.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "host accepted=0 post-restore mismatch at {i}"
+                );
+            }
+
+            // Now test `0 < accepted < m`: restore to post-col-0 snapshot, replay drafts[..2], then diverge.
+            let mut r_ref2 = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+            let _ = r_ref2.forward_columns(&mut w_ref, &prefix)?;
+            let _ = r_ref2.forward_columns(&mut w_ref, &verify_batch[..3])?;
+            let ref_l2 = r_ref2
+                .forward_columns(&mut w_ref, &diverge_after_2)?
+                .to_vec();
+
+            r_col0.restore_trunk_with_weights(&mut w_col0, &snap)?;
+            let _ = r_col0.forward_columns(&mut w_col0, &verify_batch[1..3])?;
+            let got_l2 = r_col0
+                .forward_columns(&mut w_col0, &diverge_after_2)?
+                .to_vec();
+            for (i, (&a, &b)) in ref_l2.iter().zip(got_l2.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "host accepted=2 post-restore mismatch at {i}"
+                );
+            }
+        }
+
+        // 2. Accel GDN runner (both Fused and Step modes): col-0 snapshot captures post-col-0 GDN state
+        //    and restores bit-for-bit cleanly.
+        for mode in [MockAccelMode::Fused, MockAccelMode::Step] {
+            let mut w_host = SyntheticQwen4Weights::new(cfg.clone());
+            let mut w_accel = MockAccelQwen4Weights::new(cfg.clone(), mode)?;
+            let mut r_host = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+            let mut r_accel = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+            let mut snap = r_accel.allocate_trunk_snapshot()?;
+
+            let _ = r_host.forward_columns(&mut w_host, &prefix)?;
+            let _ = r_accel.forward_columns(&mut w_accel, &prefix)?;
+
+            let _ = r_host.forward_columns(&mut w_host, &verify_batch[..1])?;
+            let ref_h0 = r_host.trunk_hidden_col(0)?.to_vec();
+            let ref_l0 = r_host
+                .forward_columns(&mut w_host, &diverge_after_0)?
+                .to_vec();
+
+            let _ = r_accel.forward_prefill_chunk_with_col0_snapshot(
+                &mut w_accel,
+                &verify_batch,
+                false,
+                &mut snap,
+            )?;
+            let got_h0 = r_accel.trunk_hidden_col(0)?.to_vec();
+            for (i, (&a, &b)) in ref_h0.iter().zip(got_h0.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "accel({mode:?}) col0_hidden mismatch at {i}"
+                );
+            }
+            r_accel.restore_trunk_with_weights(&mut w_accel, &snap)?;
+            let got_l0 = r_accel
+                .forward_columns(&mut w_accel, &diverge_after_0)?
+                .to_vec();
+            for (i, (&a, &b)) in ref_l0.iter().zip(got_l0.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "accel({mode:?}) accepted=0 post-restore mismatch at {i}"
+                );
+            }
+        }
+
+        // 3. Full accel QSA + Indexer + HC runner across sparse QSA boundary (prefix len 12 -> 13..16):
+        {
+            let long_prefix = [3u32, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47];
+            let mut w_host = SyntheticQwen4Weights::new(cfg.clone());
+            let mut w_full = MockFullAccelQwen4Weights::new(cfg.clone(), 32)?;
+            let mut r_host = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+            let mut r_full = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+            let mut snap = r_full.allocate_trunk_snapshot()?;
+
+            let _ = r_host.forward_columns(&mut w_host, &long_prefix)?;
+            let _ = r_full.forward_columns(&mut w_full, &long_prefix)?;
+
+            let _ = r_host.forward_columns(&mut w_host, &verify_batch[..1])?;
+            let ref_l0 = r_host
+                .forward_columns(&mut w_host, &diverge_after_0)?
+                .to_vec();
+
+            let _ = r_full.forward_prefill_chunk_with_col0_snapshot(
+                &mut w_full,
+                &verify_batch,
+                false,
+                &mut snap,
+            )?;
+            r_full.restore_trunk_with_weights(&mut w_full, &snap)?;
+            let got_l0 = r_full
+                .forward_columns(&mut w_full, &diverge_after_0)?
+                .to_vec();
+            for (i, (&a, &b)) in ref_l0.iter().zip(got_l0.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "full-accel sparse QSA col0 post-restore mismatch at {i}"
+                );
+            }
         }
         Ok(())
     }

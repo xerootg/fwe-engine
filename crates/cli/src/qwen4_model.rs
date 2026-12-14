@@ -668,6 +668,7 @@ pub struct Qwen4GgufModel {
     output_head: Option<Q4Matrix>,
     layers: Vec<Qwen4BlockWeights>,
     cuda_gdn_layers: Vec<Option<CudaGdnLayerHandle>>,
+    cuda_gdn_handles: Vec<CudaGdnLayerHandle>,
     cuda_gdn_count: usize,
     cuda_qsa_kv_layers: Vec<Option<CudaKvLayerHandle>>,
     cuda_qsa_kv_count: usize,
@@ -682,6 +683,12 @@ pub struct Qwen4GgufModel {
     q8k_scratch: Vec<Q8KBlock>,
     merged_scratch: Vec<f32>,
     moe_hidden_buf: Vec<f32>,
+    moe_exp_map: Vec<usize>,
+    moe_uniq_exps: Vec<usize>,
+    moe_group_counts: Vec<usize>,
+    moe_group_offsets: Vec<usize>,
+    moe_group_cursors: Vec<usize>,
+    moe_group_slots: Vec<usize>,
     shexp_gate_buf: Vec<f32>,
     shexp_up_buf: Vec<f32>,
     shexp_down_buf: Vec<f32>,
@@ -1272,8 +1279,10 @@ impl Qwen4GgufModel {
             .and_then(|v| v.checked_add(shexp_ff))
             .and_then(|v| v.checked_add(1))
             .ok_or(Qwen4GgufError::DimensionOverflow)?;
-        let hc_fused_out = hc_dim
+        let hc_fused_out = h
             .checked_add(hc)
+            .and_then(|v| v.checked_add(hc_dim))
+            .and_then(|v| v.checked_add(hc))
             .and_then(|v| v.checked_add(hc_di_out))
             .and_then(|v| v.checked_add(lr))
             .ok_or(Qwen4GgufError::DimensionOverflow)?;
@@ -1419,6 +1428,7 @@ impl Qwen4GgufModel {
         // Allocate GPU-resident GDN states (65.9 MiB active + 65.9 MiB snapshot across 30 layers)
         // ahead of optional MTP weights so linear-attention recurrence never falls back to scalar CPU.
         let mut cuda_gdn_layers = vec![None; num_layers];
+        let mut cuda_gdn_handles = Vec::new();
         let mut cuda_gdn_count = 0usize;
         if let Some(gpu) = cuda.as_mut() {
             for (il, blk) in layers.iter().enumerate() {
@@ -1433,6 +1443,7 @@ impl Qwen4GgufModel {
                         gpu.alloc_gdn_layer(lin, conv1d, a_param, dt_bias, norm, true)
                 {
                     cuda_gdn_layers[il] = Some(handle);
+                    cuda_gdn_handles.push(handle);
                     cuda_gdn_count += 1;
                 }
             }
@@ -1555,16 +1566,20 @@ impl Qwen4GgufModel {
             .map_err(Qwen4GgufError::Backend)?;
         let max_q8k_sb = max_in_dim.div_ceil(QK_K);
         let top_k = moe.experts_per_tok();
-        let moe_q8k_len = top_k
+        let max_batch_slots = MAX_BATCH_COLUMNS
+            .checked_mul(top_k)
+            .ok_or(Qwen4GgufError::DimensionOverflow)?;
+        let moe_q8k_len = max_batch_slots
             .checked_mul(exp_ff.div_ceil(QK_K))
             .ok_or(Qwen4GgufError::DimensionOverflow)?;
         let q8k_len = MAX_BATCH_COLUMNS
             .checked_mul(max_q8k_sb)
             .ok_or(Qwen4GgufError::DimensionOverflow)?
             .max(moe_q8k_len);
-        let moe_hidden_len = top_k
+        let moe_hidden_len = max_batch_slots
             .checked_mul(exp_ff)
             .ok_or(Qwen4GgufError::DimensionOverflow)?;
+        let n_exp = moe.num_experts();
         let merged_max_cols = qsa_merged_out
             .max(gdn_merged_out)
             .max(hc_di_out)
@@ -1592,6 +1607,7 @@ impl Qwen4GgufModel {
             output_head,
             layers,
             cuda_gdn_layers,
+            cuda_gdn_handles,
             cuda_gdn_count,
             cuda_qsa_kv_layers,
             cuda_qsa_kv_count,
@@ -1605,6 +1621,12 @@ impl Qwen4GgufModel {
             q8k_scratch: vec![Q8KBlock::zero(); q8k_len],
             merged_scratch: vec![0.0_f32; merged_len],
             moe_hidden_buf: vec![0.0_f32; moe_hidden_len],
+            moe_exp_map: vec![usize::MAX; n_exp],
+            moe_uniq_exps: vec![0usize; max_batch_slots],
+            moe_group_counts: vec![0usize; max_batch_slots],
+            moe_group_offsets: vec![0usize; max_batch_slots + 1],
+            moe_group_cursors: vec![0usize; max_batch_slots],
+            moe_group_slots: vec![0usize; max_batch_slots],
             shexp_gate_buf: vec![0.0_f32; shexp_buf_len],
             shexp_up_buf: vec![0.0_f32; shexp_buf_len],
             shexp_down_buf: vec![0.0_f32; shexp_down_len],
@@ -2818,6 +2840,191 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             .map_err(|err| Qwen4RunnerError::Backend(format!("MoE down sum: {err}")))
     }
 
+    fn execute_moe_routed_experts_batch(
+        &mut self,
+        layer: usize,
+        x: &[f32],
+        k: usize,
+        top_k: usize,
+        expert_indices: &[usize],
+        expert_weights: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), Qwen4RunnerError> {
+        if k == 1 {
+            return self.execute_moe_routed_experts(layer, x, expert_indices, expert_weights, out);
+        }
+        let moe_spec = self.config.moe();
+        let ff = moe_spec.expert_intermediate_size();
+        let n_exp = moe_spec.num_experts();
+        let max_top_k = moe_spec.experts_per_tok();
+        let h = self.config.hidden_size();
+        let total_slots = k
+            .checked_mul(top_k)
+            .ok_or_else(|| Qwen4RunnerError::Backend("MoE batch slot count overflow".to_owned()))?;
+        if k == 0 || k > MAX_BATCH_COLUMNS {
+            return Err(Qwen4RunnerError::InvalidBatchColumns {
+                actual: k,
+                max: MAX_BATCH_COLUMNS,
+            });
+        }
+        if top_k == 0 || top_k > max_top_k || total_slots > self.moe_group_slots.len() {
+            return Err(Qwen4RunnerError::Backend(
+                "MoE batch top_k exceeds configured capacity".to_owned(),
+            ));
+        }
+        if expert_indices.len() != total_slots
+            || expert_weights.len() != total_slots
+            || x.len() != k * h
+            || out.len() != k * h
+        {
+            return Err(Qwen4RunnerError::Backend(
+                "MoE batch slice length mismatch".to_owned(),
+            ));
+        }
+        if total_slots > 512 {
+            for col in 0..k {
+                self.execute_moe_routed_experts(
+                    layer,
+                    &x[col * h..(col + 1) * h],
+                    &expert_indices[col * top_k..(col + 1) * top_k],
+                    &expert_weights[col * top_k..(col + 1) * top_k],
+                    &mut out[col * h..(col + 1) * h],
+                )?;
+            }
+            return Ok(());
+        }
+        for &exp in expert_indices {
+            if exp >= n_exp {
+                return Err(Qwen4RunnerError::Backend(format!(
+                    "MoE batch expert index {exp} out of bounds ({n_exp})"
+                )));
+            }
+        }
+        let blk = if layer < self.layers.len() {
+            &self.layers[layer]
+        } else if layer == self.layers.len() {
+            &self
+                .mtp
+                .as_ref()
+                .ok_or(Qwen4RunnerError::MtpNotSupported)?
+                .block
+        } else {
+            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+        };
+
+        // Build zero-allocation CSR expert groups: `unique_experts[g] -> group_slots[off[g]..off[g+1]]`.
+        let mut n_uniq = 0usize;
+        for &exp in expert_indices {
+            let mut g = self.moe_exp_map[exp];
+            if g == usize::MAX {
+                g = n_uniq;
+                self.moe_exp_map[exp] = g;
+                self.moe_uniq_exps[g] = exp;
+                self.moe_group_counts[g] = 0;
+                n_uniq += 1;
+            }
+            self.moe_group_counts[g] += 1;
+        }
+        self.moe_group_offsets[0] = 0;
+        for g in 0..n_uniq {
+            self.moe_group_offsets[g + 1] = self.moe_group_offsets[g] + self.moe_group_counts[g];
+            self.moe_group_cursors[g] = self.moe_group_offsets[g];
+        }
+        for (slot, &exp) in expert_indices.iter().enumerate() {
+            let g = self.moe_exp_map[exp];
+            let dst = self.moe_group_cursors[g];
+            self.moe_group_slots[dst] = slot;
+            self.moe_group_cursors[g] = dst + 1;
+        }
+        for &exp in &self.moe_uniq_exps[..n_uniq] {
+            self.moe_exp_map[exp] = usize::MAX;
+        }
+
+        let (gate_mat, gate_rows, gate_off, up_mat, up_rows, up_off, needs_x_q8k) =
+            match &blk.moe.gate_up_exps {
+                MoeGateUpExps::Merged(exps) => {
+                    let m = exps.as_moe_matrix();
+                    (m, 2 * ff, 0, m, 2 * ff, ff, exps.is_iq4_xs())
+                }
+                MoeGateUpExps::Separate { gate, up } => (
+                    gate.as_moe_matrix(),
+                    ff,
+                    0,
+                    up.as_moe_matrix(),
+                    ff,
+                    0,
+                    gate.is_iq4_xs() || up.is_iq4_xs(),
+                ),
+            };
+        let x_q8k = if needs_x_q8k {
+            if !h.is_multiple_of(QK_K) {
+                return Err(Qwen4RunnerError::Backend(
+                    "IQ4_XS MoE gate+up hidden_size is not a multiple of QK_K".to_owned(),
+                ));
+            }
+            Some(quantize_q8k_into(x, h, k, h / QK_K, &mut self.q8k_scratch)?)
+        } else {
+            None
+        };
+        let hidden_len = total_slots * ff;
+        self.cpu
+            .execute_moe_batch_gate_up_swiglu(
+                gate_mat,
+                gate_rows,
+                gate_off,
+                up_mat,
+                up_rows,
+                up_off,
+                h,
+                ff,
+                n_exp,
+                k,
+                top_k,
+                &self.moe_uniq_exps[..n_uniq],
+                &self.moe_group_offsets[..=n_uniq],
+                &self.moe_group_slots[..total_slots],
+                x,
+                x_q8k,
+                &mut self.moe_hidden_buf[..hidden_len],
+            )
+            .map_err(|err| Qwen4RunnerError::Backend(format!("MoE batch gate+up SwiGLU: {err}")))?;
+
+        let down_mat = blk.moe.down_exps.as_moe_matrix();
+        let hidden_q8k = if blk.moe.down_exps.is_iq4_xs() {
+            if !ff.is_multiple_of(QK_K) {
+                return Err(Qwen4RunnerError::Backend(
+                    "IQ4_XS MoE down expert_intermediate_size is not a multiple of QK_K".to_owned(),
+                ));
+            }
+            Some(quantize_q8k_into(
+                &self.moe_hidden_buf[..hidden_len],
+                ff,
+                total_slots,
+                ff / QK_K,
+                &mut self.q8k_scratch,
+            )?)
+        } else {
+            None
+        };
+        self.cpu
+            .execute_moe_batch_down_weighted_sum(
+                down_mat,
+                ff,
+                h,
+                n_exp,
+                k,
+                top_k,
+                &self.moe_uniq_exps[..n_uniq],
+                &self.moe_group_offsets[..=n_uniq],
+                &self.moe_group_slots[..total_slots],
+                expert_weights,
+                &self.moe_hidden_buf[..hidden_len],
+                hidden_q8k,
+                out,
+            )
+            .map_err(|err| Qwen4RunnerError::Backend(format!("MoE batch down sum: {err}")))
+    }
+
     fn add_moe_shared_expert(
         &mut self,
         layer: usize,
@@ -3048,6 +3255,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         decay_conv: GdnDecayConvention,
         head_map: GdnHeadMapping,
         eps: f32,
+        snap_col: Option<usize>,
         out: &mut [f32],
     ) -> Result<bool, Qwen4RunnerError> {
         let Some(gdn_handle) = self.cuda_gdn_layers.get(layer).copied().flatten() else {
@@ -3114,11 +3322,23 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             head_map,
             GdnOutputGateAct::Sigmoid,
             eps,
-            None,
+            snap_col,
             out,
         )
         .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA fused Qwen4 GDN mixer: {err}")))?;
         Ok(true)
+    }
+
+    fn capture_accel_gdn_layer_snapshot(&mut self, layer: usize) -> Result<(), Qwen4RunnerError> {
+        let Some(gdn_handle) = self.cuda_gdn_layers.get(layer).copied().flatten() else {
+            return Ok(());
+        };
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(());
+        };
+        gpu.gdn_layer_capture_snapshot(gdn_handle).map_err(|err| {
+            Qwen4RunnerError::Backend(format!("CUDA Qwen4 GDN layer snapshot capture: {err}"))
+        })
     }
 
     fn try_accel_gdn_step(
@@ -3159,35 +3379,37 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         let Some(gpu) = self.cuda.as_mut() else {
             return Ok(());
         };
-        for handle in self.cuda_gdn_layers.iter().copied().flatten() {
-            gpu.gdn_layer_capture_snapshot(handle).map_err(|err| {
-                Qwen4RunnerError::Backend(format!("CUDA Qwen4 GDN snapshot capture: {err}"))
-            })?;
+        if self.cuda_gdn_handles.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        gpu.gdn_layers_capture_snapshots_batch(&self.cuda_gdn_handles)
+            .map_err(|err| {
+                Qwen4RunnerError::Backend(format!("CUDA Qwen4 GDN snapshot capture: {err}"))
+            })
     }
 
     fn restore_accel_gdn_snapshots(&mut self) -> Result<(), Qwen4RunnerError> {
         let Some(gpu) = self.cuda.as_mut() else {
             return Ok(());
         };
-        for handle in self.cuda_gdn_layers.iter().copied().flatten() {
-            gpu.gdn_layer_restore_snapshot(handle).map_err(|err| {
-                Qwen4RunnerError::Backend(format!("CUDA Qwen4 GDN snapshot restore: {err}"))
-            })?;
+        if self.cuda_gdn_handles.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        gpu.gdn_layers_restore_snapshots_batch(&self.cuda_gdn_handles)
+            .map_err(|err| {
+                Qwen4RunnerError::Backend(format!("CUDA Qwen4 GDN snapshot restore: {err}"))
+            })
     }
 
     fn reset_accel_gdn_layers(&mut self) -> Result<(), Qwen4RunnerError> {
         let Some(gpu) = self.cuda.as_mut() else {
             return Ok(());
         };
-        for handle in self.cuda_gdn_layers.iter().copied().flatten() {
-            gpu.gdn_layer_reset(handle)
-                .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA Qwen4 GDN reset: {err}")))?;
+        if self.cuda_gdn_handles.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        gpu.gdn_layers_reset_batch(&self.cuda_gdn_handles)
+            .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA Qwen4 GDN reset: {err}")))
     }
 
     fn try_accel_hc_mix(
@@ -3196,8 +3418,8 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         is_ffn: bool,
         k: usize,
         normed_streams: &[f32],
-        up_out: &mut [f32],
-        inject_out: &mut [f32],
+        mixed_out: &mut [f32],
+        alpha_out: &mut [f32],
     ) -> Result<bool, Qwen4RunnerError> {
         let Some(gpu) = self.cuda.as_mut() else {
             return Ok(false);
@@ -3241,8 +3463,8 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             hc,
             cols,
             normed_streams,
-            up_out,
-            inject_out,
+            mixed_out,
+            alpha_out,
         )
         .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA fused Qwen4 HC mix: {err}")))?;
         Ok(true)
@@ -4174,7 +4396,9 @@ mod tests {
                 Some(&mut saved_logits),
             )?;
             assert_eq!(argmax_token(&saved_logits)?, plain_gen[3]);
-            assert_eq!(col1, 1);
+            // Partial commit replays only the accepted drafts, so the last committed token
+            // (`plain_gen[2]`) sits at replay column `accepted - 1` with position `pos_t0 + accepted`.
+            assert_eq!(col1, 0);
             assert_eq!(pos1, (prompt.len() + 2) as u32);
 
             // Step 3: force full acceptance (accepted == 2 out of 2)

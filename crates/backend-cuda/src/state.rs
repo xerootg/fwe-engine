@@ -1211,6 +1211,138 @@ impl CudaStateArena {
         Ok(())
     }
 
+    /// Zeroes all specified GDN layers on `stream` with a single `stream.synchronize()`.
+    pub(crate) fn gdn_reset_batch(
+        &mut self,
+        stream: &CudaStream,
+        indices: &[usize],
+    ) -> Result<(), BackendError> {
+        for &idx in indices {
+            if idx >= self.gdn_layers.len() {
+                return Err(BackendError::InvalidCapability(
+                    "invalid CudaGdnLayerHandle",
+                ));
+            }
+        }
+        let res = (|| -> Result<(), BackendError> {
+            for &idx in indices {
+                let layer = &mut self.gdn_layers[idx];
+                layer.snap_valid = false;
+                // SAFETY: `layer` buffers stay alive until `stream.synchronize()` below.
+                unsafe {
+                    layer.conv_window.zero_async(stream)?;
+                    layer.recurrent_state.zero_async(stream)?;
+                }
+            }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        res?;
+        sync_res?;
+        Ok(())
+    }
+
+    /// Captures D2D snapshots of all specified GDN layers with a single `stream.synchronize()`.
+    pub(crate) fn gdn_capture_snapshots_batch(
+        &mut self,
+        stream: &CudaStream,
+        indices: &[usize],
+    ) -> Result<(), BackendError> {
+        for &idx in indices {
+            let layer = self
+                .gdn_layers
+                .get(idx)
+                .ok_or(BackendError::InvalidCapability(
+                    "invalid CudaGdnLayerHandle",
+                ))?;
+            if layer.snap_conv.is_none() || layer.snap_recurrent.is_none() {
+                return Err(BackendError::InvalidCapability(
+                    "GDN layer was allocated without GPU snapshot buffers",
+                ));
+            }
+        }
+        for &idx in indices {
+            self.gdn_layers[idx].snap_valid = false;
+        }
+        let res = (|| -> Result<(), BackendError> {
+            for &idx in indices {
+                let layer = &mut self.gdn_layers[idx];
+                let (Some(snap_conv), Some(snap_rec)) =
+                    (layer.snap_conv.as_mut(), layer.snap_recurrent.as_mut())
+                else {
+                    return Err(BackendError::InvalidCapability(
+                        "GDN layer was allocated without GPU snapshot buffers",
+                    ));
+                };
+                // SAFETY: `layer` buffers stay alive until `stream.synchronize()` below.
+                unsafe {
+                    snap_conv.copy_from_device_async(&layer.conv_window, stream)?;
+                    snap_rec.copy_from_device_async(&layer.recurrent_state, stream)?;
+                }
+            }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        res?;
+        sync_res?;
+        for &idx in indices {
+            self.gdn_layers[idx].snap_valid = true;
+        }
+        Ok(())
+    }
+
+    /// Restores D2D snapshots of all specified GDN layers with a single `stream.synchronize()`.
+    pub(crate) fn gdn_restore_snapshots_batch(
+        &mut self,
+        stream: &CudaStream,
+        indices: &[usize],
+    ) -> Result<(), BackendError> {
+        for &idx in indices {
+            let layer = self
+                .gdn_layers
+                .get(idx)
+                .ok_or(BackendError::InvalidCapability(
+                    "invalid CudaGdnLayerHandle",
+                ))?;
+            if !layer.snap_valid {
+                return Err(BackendError::InvalidCapability(
+                    "CUDA GDN snapshot has not been captured",
+                ));
+            }
+            if layer.snap_conv.is_none() || layer.snap_recurrent.is_none() {
+                return Err(BackendError::InvalidCapability(
+                    "GDN layer was allocated without GPU snapshot buffers",
+                ));
+            }
+        }
+        let res = (|| -> Result<(), BackendError> {
+            for &idx in indices {
+                let layer = &mut self.gdn_layers[idx];
+                let (Some(snap_conv), Some(snap_rec)) =
+                    (layer.snap_conv.as_ref(), layer.snap_recurrent.as_ref())
+                else {
+                    return Err(BackendError::InvalidCapability(
+                        "GDN layer was allocated without GPU snapshot buffers",
+                    ));
+                };
+                // SAFETY: `layer` buffers stay alive until `stream.synchronize()` below.
+                unsafe {
+                    layer
+                        .conv_window
+                        .copy_from_device_async(snap_conv, stream)?;
+                    layer
+                        .recurrent_state
+                        .copy_from_device_async(snap_rec, stream)?;
+                }
+            }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        res?;
+        sync_res?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gdn_conv_and_recurrent_step(
         &mut self,
