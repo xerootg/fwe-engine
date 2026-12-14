@@ -15,10 +15,12 @@
 
 use std::fmt;
 
+use crate::gguf_model::CudaStateConfig;
 use fwe_backend_cpu::{CpuBackend, MoeExpertMatrix};
 use fwe_backend_cuda::{
-    CudaBackend, CudaGdnBetaAlphaHandles, CudaGdnLayerHandle, CudaGdnQkvHandles,
-    CudaGeneralLinearMixerHandles, CudaMatrixHandle,
+    CudaBackend, CudaFullAttnQkvHandles, CudaGdnBetaAlphaHandles, CudaGdnLayerHandle,
+    CudaGdnQkvHandles, CudaGeneralLinearMixerHandles, CudaHcDownInjectHandles, CudaKvLayerHandle,
+    CudaMatrixHandle, CudaQsaIndexerHandle, CudaSharedExpertHandles,
 };
 use fwe_core::backend::BackendError;
 use fwe_core::config::LayerKind;
@@ -667,6 +669,12 @@ pub struct Qwen4GgufModel {
     layers: Vec<Qwen4BlockWeights>,
     cuda_gdn_layers: Vec<Option<CudaGdnLayerHandle>>,
     cuda_gdn_count: usize,
+    cuda_qsa_kv_layers: Vec<Option<CudaKvLayerHandle>>,
+    cuda_qsa_kv_count: usize,
+    cuda_qsa_idx_layers: Vec<Option<CudaQsaIndexerHandle>>,
+    cuda_qsa_idx_count: usize,
+    cuda_mtp_kv: Option<CudaKvLayerHandle>,
+    cuda_mtp_idx: Option<CudaQsaIndexerHandle>,
     mtp: Option<Qwen4MtpWeights>,
     resident_bytes: usize,
     lazy_engram_bytes: u64,
@@ -1184,10 +1192,21 @@ impl Qwen4GgufModel {
     ///
     /// Keeps `per_layer_token_embd.weight` lazy on disk (`pread`) and places non-expert
     /// projections onto CUDA VRAM up to `gpu_vram_budget_bytes` (`0` = CPU-only).
+    #[cfg(test)]
     pub fn from_sharded_gguf(
+        gguf: ShardedGgufFile,
+        num_threads: usize,
+        gpu_vram_budget_bytes: u64,
+    ) -> Result<Self, Qwen4GgufError> {
+        Self::from_sharded_gguf_with_state(gguf, num_threads, gpu_vram_budget_bytes, None)
+    }
+
+    /// Loads a `qwen4exp` GGUF checkpoint with optional GPU-resident QSA KV + Indexer allocation.
+    pub fn from_sharded_gguf_with_state(
         mut gguf: ShardedGgufFile,
         num_threads: usize,
         gpu_vram_budget_bytes: u64,
+        cuda_state: Option<CudaStateConfig>,
     ) -> Result<Self, Qwen4GgufError> {
         let config = gguf.extract_qwen4_config().map_err(Qwen4GgufError::Gguf)?;
         let h = config.hidden_size();
@@ -1245,6 +1264,20 @@ impl Qwen4GgufModel {
             .ok_or(Qwen4GgufError::DimensionOverflow)?;
         let two_nv = nv.checked_mul(2).ok_or(Qwen4GgufError::DimensionOverflow)?;
 
+        let idx_qk_fused_out = idx_q_dim
+            .checked_add(config.indexer().head_dim())
+            .ok_or(Qwen4GgufError::DimensionOverflow)?;
+        let shexp_fused_out = h
+            .checked_add(shexp_ff)
+            .and_then(|v| v.checked_add(shexp_ff))
+            .and_then(|v| v.checked_add(1))
+            .ok_or(Qwen4GgufError::DimensionOverflow)?;
+        let hc_fused_out = hc_dim
+            .checked_add(hc)
+            .and_then(|v| v.checked_add(hc_di_out))
+            .and_then(|v| v.checked_add(lr))
+            .ok_or(Qwen4GgufError::DimensionOverflow)?;
+
         let max_in_dim = h
             .max(hc_dim)
             .max(lr)
@@ -1258,9 +1291,12 @@ impl Qwen4GgufModel {
             .max(qsa_merged_out)
             .max(gdn_merged_out)
             .max(hc_di_out)
+            .max(hc_fused_out)
             .max(two_exp_ff)
             .max(shexp_ff)
+            .max(shexp_fused_out)
             .max(idx_q_dim)
+            .max(idx_qk_fused_out)
             .max(moe.num_experts());
 
         let mut cuda = if gpu_vram_budget_bytes > 0 {
@@ -1459,6 +1495,50 @@ impl Qwen4GgufModel {
             None
         };
 
+        // Allocate GPU-resident QSA KV caches + QSA Indexer pooled-key caches (10 trunk + optional
+        // MTP) within remaining VRAM budget so long-context sparse attention stays off the CPU.
+        let mut cuda_qsa_kv_layers = vec![None; num_layers];
+        let mut cuda_qsa_kv_count = 0usize;
+        let mut cuda_qsa_idx_layers = vec![None; num_layers];
+        let mut cuda_qsa_idx_count = 0usize;
+        let mut cuda_mtp_kv = None;
+        let mut cuda_mtp_idx = None;
+        if let (Some(gpu), Some(st)) = (cuda.as_mut(), cuda_state) {
+            let idx_spec = config.indexer();
+            let max_blocks = (st.max_seq_len / idx_spec.compress_ratio()).max(1);
+            let max_sel = idx_spec.max_selected_positions().min(st.max_seq_len).max(1);
+            for (il, &kind) in config.layer_kinds().iter().enumerate() {
+                if kind == LayerKind::FullAttention
+                    && let Ok(kv_h) =
+                        gpu.alloc_kv_layer_sparse(attn, st.max_seq_len, st.kv_precision, max_sel)
+                {
+                    cuda_qsa_kv_layers[il] = Some(kv_h);
+                    cuda_qsa_kv_count += 1;
+                    if let Ok(idx_h) = gpu.alloc_qsa_indexer_layer(
+                        max_blocks,
+                        idx_spec.num_heads(),
+                        idx_spec.head_dim(),
+                    ) {
+                        cuda_qsa_idx_layers[il] = Some(idx_h);
+                        cuda_qsa_idx_count += 1;
+                    }
+                }
+            }
+            if mtp.is_some()
+                && let Ok(kv_h) =
+                    gpu.alloc_kv_layer_sparse(attn, st.max_seq_len, st.kv_precision, max_sel)
+            {
+                cuda_mtp_kv = Some(kv_h);
+                if let Ok(idx_h) = gpu.alloc_qsa_indexer_layer(
+                    max_blocks,
+                    idx_spec.num_heads(),
+                    idx_spec.head_dim(),
+                ) {
+                    cuda_mtp_idx = Some(idx_h);
+                }
+            }
+        }
+
         let mut resident_bytes = token_embd.resident_bytes()
             + output_hc_norm.len() * 4
             + output_hc_down.resident_bytes()
@@ -1513,6 +1593,12 @@ impl Qwen4GgufModel {
             layers,
             cuda_gdn_layers,
             cuda_gdn_count,
+            cuda_qsa_kv_layers,
+            cuda_qsa_kv_count,
+            cuda_qsa_idx_layers,
+            cuda_qsa_idx_count,
+            cuda_mtp_kv,
+            cuda_mtp_idx,
             mtp,
             resident_bytes,
             lazy_engram_bytes,
@@ -1567,6 +1653,21 @@ impl Qwen4GgufModel {
     #[must_use]
     pub const fn cuda_gdn_layers(&self) -> usize {
         self.cuda_gdn_count
+    }
+
+    #[must_use]
+    pub const fn cuda_qsa_kv_layers(&self) -> usize {
+        self.cuda_qsa_kv_count
+    }
+
+    #[must_use]
+    pub const fn cuda_qsa_idx_layers(&self) -> usize {
+        self.cuda_qsa_idx_count
+    }
+
+    #[must_use]
+    pub const fn cuda_mtp_qsa_active(&self) -> bool {
+        self.cuda_mtp_kv.is_some()
     }
 
     fn block(&self, layer: usize) -> Result<&Qwen4BlockWeights, Qwen4RunnerError> {
@@ -2380,6 +2481,35 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 v_out,
             ),
             QsaQkvWeights::Separate { q, k: k_mat, v } => {
+                if let (
+                    Some(gpu),
+                    Q4Matrix::Cuda { handle: hq, .. },
+                    Q4Matrix::Cuda { handle: hk, .. },
+                    Q4Matrix::Cuda { handle: hv, .. },
+                ) = (self.cuda.as_mut(), q, k_mat, v)
+                {
+                    let cols =
+                        ColumnBatch::new(k).map_err(|_| Qwen4RunnerError::InvalidBatchColumns {
+                            actual: k,
+                            max: MAX_BATCH_COLUMNS,
+                        })?;
+                    return gpu
+                        .execute_full_attn_qkv_fused(
+                            CudaFullAttnQkvHandles {
+                                q: *hq,
+                                k: *hk,
+                                v: *hv,
+                            },
+                            cols,
+                            x,
+                            q_gate_out,
+                            k_out,
+                            v_out,
+                        )
+                        .map_err(|err| {
+                            Qwen4RunnerError::Backend(format!("CUDA fused QSA QKV: {err}"))
+                        });
+                }
                 execute_q4_matrix(
                     q,
                     &mut self.cpu,
@@ -2452,6 +2582,19 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         else {
             return Err(Qwen4RunnerError::LayerKindMismatch { layer });
         };
+        if let (Some(gpu), Q4Matrix::Cuda { handle: hq, .. }, Q4Matrix::Cuda { handle: hk, .. }) =
+            (self.cuda.as_mut(), idx_q_proj, idx_k_proj)
+        {
+            let cols = ColumnBatch::new(k).map_err(|_| Qwen4RunnerError::InvalidBatchColumns {
+                actual: k,
+                max: MAX_BATCH_COLUMNS,
+            })?;
+            return gpu
+                .execute_dual_matrix_fused(*hq, *hk, cols, x, idx_q_out, idx_k_out)
+                .map_err(|err| {
+                    Qwen4RunnerError::Backend(format!("CUDA fused QSA indexer QK: {err}"))
+                });
+        }
         execute_q4_matrix(
             idx_q_proj,
             &mut self.cpu,
@@ -2711,6 +2854,34 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             return Err(Qwen4RunnerError::LayerKindMismatch { layer });
         };
         let sh = &blk.moe.shared;
+        if let (
+            Some(gpu),
+            Q4Matrix::Cuda { handle: h_gi, .. },
+            Q4Matrix::Cuda { handle: h_g, .. },
+            Q4Matrix::Cuda { handle: h_u, .. },
+            Q4Matrix::Cuda { handle: h_d, .. },
+        ) = (self.cuda.as_mut(), &sh.gate_inp, &sh.gate, &sh.up, &sh.down)
+        {
+            let cols = ColumnBatch::new(k).map_err(|_| Qwen4RunnerError::InvalidBatchColumns {
+                actual: k,
+                max: MAX_BATCH_COLUMNS,
+            })?;
+            return gpu
+                .execute_qwen4_shared_expert_fused(
+                    CudaSharedExpertHandles {
+                        gate_inp: *h_gi,
+                        gate: *h_g,
+                        up: *h_u,
+                        down: *h_d,
+                    },
+                    cols,
+                    x,
+                    in_out,
+                )
+                .map_err(|err| {
+                    Qwen4RunnerError::Backend(format!("CUDA fused shared expert: {err}"))
+                });
+        }
         execute_q4_matrix(
             &sh.gate,
             &mut self.cpu,
@@ -3015,6 +3186,213 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         for handle in self.cuda_gdn_layers.iter().copied().flatten() {
             gpu.gdn_layer_reset(handle)
                 .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA Qwen4 GDN reset: {err}")))?;
+        }
+        Ok(())
+    }
+
+    fn try_accel_hc_mix(
+        &mut self,
+        layer: usize,
+        is_ffn: bool,
+        k: usize,
+        normed_streams: &[f32],
+        up_out: &mut [f32],
+        inject_out: &mut [f32],
+    ) -> Result<bool, Qwen4RunnerError> {
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(false);
+        };
+        let hc = self.config.hyper_connection().count();
+        let blk = if layer < self.layers.len() {
+            &self.layers[layer]
+        } else if layer == self.layers.len() {
+            &self
+                .mtp
+                .as_ref()
+                .ok_or(Qwen4RunnerError::MtpNotSupported)?
+                .block
+        } else {
+            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+        };
+        let hc_w = if is_ffn { &blk.hc_ffn } else { &blk.hc_attn };
+        let di_handles = match &hc_w.down_inject {
+            HcDownInject::Merged(Q4Matrix::Cuda { handle, .. }) => {
+                CudaHcDownInjectHandles::Merged(*handle)
+            }
+            HcDownInject::Separate {
+                down: Q4Matrix::Cuda { handle: hd, .. },
+                inject: Q4Matrix::Cuda { handle: hi, .. },
+            } => CudaHcDownInjectHandles::Separate {
+                down: *hd,
+                inject: *hi,
+            },
+            _ => return Ok(false),
+        };
+        let Q4Matrix::Cuda { handle: h_up, .. } = &hc_w.up else {
+            return Ok(false);
+        };
+        let cols = ColumnBatch::new(k).map_err(|_| Qwen4RunnerError::InvalidBatchColumns {
+            actual: k,
+            max: MAX_BATCH_COLUMNS,
+        })?;
+        gpu.execute_qwen4_hc_mix_fused(
+            di_handles,
+            *h_up,
+            hc,
+            cols,
+            normed_streams,
+            up_out,
+            inject_out,
+        )
+        .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA fused Qwen4 HC mix: {err}")))?;
+        Ok(true)
+    }
+
+    fn try_accel_qsa_indexer_score(
+        &mut self,
+        layer: usize,
+        is_mtp: bool,
+        pooled_k_all: &[f32],
+        g_vis: usize,
+        q_idx: &[f32],
+        scores_out: &mut [f32],
+    ) -> Result<bool, Qwen4RunnerError> {
+        let handle = if is_mtp {
+            self.cuda_mtp_idx
+        } else {
+            self.cuda_qsa_idx_layers.get(layer).copied().flatten()
+        };
+        let Some(idx_h) = handle else {
+            return Ok(false);
+        };
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(false);
+        };
+        gpu.qsa_indexer_score_blocks(idx_h, pooled_k_all, g_vis, q_idx, scores_out)
+            .map_err(|err| {
+                Qwen4RunnerError::Backend(format!("CUDA Qwen4 QSA indexer score: {err}"))
+            })?;
+        Ok(true)
+    }
+
+    fn try_accel_qsa_kv_step(
+        &mut self,
+        layer: usize,
+        is_mtp: bool,
+        q_normed: &[f32],
+        gate: &[f32],
+        k_normed: &[f32],
+        v: &[f32],
+        selected_positions: Option<&[u32]>,
+        out: &mut [f32],
+    ) -> Result<bool, Qwen4RunnerError> {
+        let handle = if is_mtp {
+            self.cuda_mtp_kv
+        } else {
+            self.cuda_qsa_kv_layers.get(layer).copied().flatten()
+        };
+        let Some(kv_h) = handle else {
+            return Ok(false);
+        };
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(false);
+        };
+        gpu.kv_append_and_sparse_gqa_step(
+            kv_h,
+            q_normed,
+            Some(gate),
+            k_normed,
+            v,
+            selected_positions,
+            out,
+        )
+        .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA Qwen4 QSA KV step: {err}")))?;
+        Ok(true)
+    }
+
+    fn try_accel_qsa_kv_append_mtp(
+        &mut self,
+        k_normed: &[f32],
+        v: &[f32],
+    ) -> Result<bool, Qwen4RunnerError> {
+        let Some(kv_h) = self.cuda_mtp_kv else {
+            return Ok(false);
+        };
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(false);
+        };
+        gpu.kv_append_only(kv_h, k_normed, v)
+            .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA Qwen4 MTP KV append: {err}")))?;
+        Ok(true)
+    }
+
+    fn truncate_accel_qsa_trunk(
+        &mut self,
+        new_seq_len: usize,
+        new_pooled_blocks: usize,
+    ) -> Result<(), Qwen4RunnerError> {
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(());
+        };
+        for kv_h in self.cuda_qsa_kv_layers.iter().copied().flatten() {
+            gpu.kv_layer_rollback_to(kv_h, new_seq_len).map_err(|err| {
+                Qwen4RunnerError::Backend(format!("CUDA Qwen4 QSA KV rollback: {err}"))
+            })?;
+        }
+        for idx_h in self.cuda_qsa_idx_layers.iter().copied().flatten() {
+            gpu.qsa_indexer_truncate(idx_h, new_pooled_blocks)
+                .map_err(|err| {
+                    Qwen4RunnerError::Backend(format!("CUDA Qwen4 QSA indexer truncate: {err}"))
+                })?;
+        }
+        Ok(())
+    }
+
+    fn truncate_accel_qsa_mtp(
+        &mut self,
+        new_seq_len: usize,
+        new_pooled_blocks: usize,
+    ) -> Result<(), Qwen4RunnerError> {
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(());
+        };
+        if let Some(kv_h) = self.cuda_mtp_kv {
+            gpu.kv_layer_rollback_to(kv_h, new_seq_len).map_err(|err| {
+                Qwen4RunnerError::Backend(format!("CUDA Qwen4 MTP KV rollback: {err}"))
+            })?;
+        }
+        if let Some(idx_h) = self.cuda_mtp_idx {
+            gpu.qsa_indexer_truncate(idx_h, new_pooled_blocks)
+                .map_err(|err| {
+                    Qwen4RunnerError::Backend(format!("CUDA Qwen4 MTP indexer truncate: {err}"))
+                })?;
+        }
+        Ok(())
+    }
+
+    fn reset_accel_qsa_layers(&mut self) -> Result<(), Qwen4RunnerError> {
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(());
+        };
+        for kv_h in self.cuda_qsa_kv_layers.iter().copied().flatten() {
+            gpu.kv_layer_reset(kv_h).map_err(|err| {
+                Qwen4RunnerError::Backend(format!("CUDA Qwen4 QSA KV reset: {err}"))
+            })?;
+        }
+        for idx_h in self.cuda_qsa_idx_layers.iter().copied().flatten() {
+            gpu.qsa_indexer_reset(idx_h).map_err(|err| {
+                Qwen4RunnerError::Backend(format!("CUDA Qwen4 QSA indexer reset: {err}"))
+            })?;
+        }
+        if let Some(kv_h) = self.cuda_mtp_kv {
+            gpu.kv_layer_reset(kv_h).map_err(|err| {
+                Qwen4RunnerError::Backend(format!("CUDA Qwen4 MTP KV reset: {err}"))
+            })?;
+        }
+        if let Some(idx_h) = self.cuda_mtp_idx {
+            gpu.qsa_indexer_reset(idx_h).map_err(|err| {
+                Qwen4RunnerError::Backend(format!("CUDA Qwen4 MTP indexer reset: {err}"))
+            })?;
         }
         Ok(())
     }

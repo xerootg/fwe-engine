@@ -1267,6 +1267,12 @@ impl QsaIndexerCache {
         self.pooled_blocks
     }
 
+    /// Returns the flat `[pooled_blocks * head_dim]` slice of completed pooled indexer keys.
+    #[must_use]
+    pub fn pooled_k_slice(&self) -> &[f32] {
+        &self.pooled_k[..self.pooled_blocks * self.spec.head_dim()]
+    }
+
     /// Resets sequence length and pooled block count to 0.
     pub fn reset(&mut self) {
         self.seq_len = 0;
@@ -1445,8 +1451,7 @@ impl QsaIndexerCache {
 
         let scale = 1.0_f32 / (head_dim as f32).sqrt();
         let scores = &mut block_scores_scratch[..g_vis];
-        let indices = &mut block_indices_scratch[..g_vis];
-        for g in 0..g_vis {
+        for (g, score_slot) in scores.iter_mut().enumerate() {
             let k_vec = &self.pooled_k[g * head_dim..(g + 1) * head_dim];
             let mut sum = 0.0_f32;
             for h in 0..n_heads {
@@ -1466,10 +1471,75 @@ impl QsaIndexerCache {
             if !s.is_finite() {
                 return Err(Qwen4Error::Math(MathError::NonFiniteValue));
             }
-            scores[g] = s;
-            indices[g] = g;
+            *score_slot = s;
         }
+        self.select_visible_positions_from_scores(
+            scores,
+            block_indices_scratch,
+            selected_positions_out,
+        )
+    }
 
+    /// Selects the visible KV positions from precomputed `block_scores[..pooled_blocks]`
+    /// (e.g. from GPU `fwe_qsa_indexer_score`) in strictly increasing order.
+    pub fn select_visible_positions_from_scores(
+        &self,
+        block_scores: &[f32],
+        block_indices_scratch: &mut [usize],
+        selected_positions_out: &mut [usize],
+    ) -> Result<usize, Qwen4Error> {
+        let r = self.spec.compress_ratio();
+        let group_budget = self.spec.group_budget();
+        if self.seq_len == 0 {
+            return Err(Qwen4Error::EmptyIndexerCache);
+        }
+        let g_vis = self.pooled_blocks;
+        let tail_start = g_vis * r;
+        let tail_len = self.seq_len - tail_start;
+        if g_vis <= group_budget {
+            let total = self.seq_len;
+            if selected_positions_out.len() < total {
+                return Err(Qwen4Error::SliceLengthMismatch {
+                    name: "selected_positions_out",
+                    expected: total,
+                    actual: selected_positions_out.len(),
+                });
+            }
+            for (i, slot) in selected_positions_out.iter_mut().take(total).enumerate() {
+                *slot = i;
+            }
+            return Ok(total);
+        }
+        if block_scores.len() < g_vis {
+            return Err(Qwen4Error::SliceLengthMismatch {
+                name: "block_scores",
+                expected: g_vis,
+                actual: block_scores.len(),
+            });
+        }
+        let scores = &block_scores[..g_vis];
+        if !scores.iter().all(|v| v.is_finite()) {
+            return Err(Qwen4Error::Math(MathError::NonFiniteValue));
+        }
+        let total = group_budget * r + tail_len;
+        if selected_positions_out.len() < total {
+            return Err(Qwen4Error::SliceLengthMismatch {
+                name: "selected_positions_out",
+                expected: total,
+                actual: selected_positions_out.len(),
+            });
+        }
+        if block_indices_scratch.len() < g_vis {
+            return Err(Qwen4Error::SliceLengthMismatch {
+                name: "block_indices_scratch",
+                expected: g_vis,
+                actual: block_indices_scratch.len(),
+            });
+        }
+        let indices = &mut block_indices_scratch[..g_vis];
+        for (g, slot) in indices.iter_mut().enumerate() {
+            *slot = g;
+        }
         // Linear-time top-`group_budget` selection (descending score, ascending block index tie-break).
         indices.select_nth_unstable_by(group_budget - 1, |&a, &b| {
             scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b))

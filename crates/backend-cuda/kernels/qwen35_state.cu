@@ -271,21 +271,24 @@ extern "C" __global__ void fwe_kv_append_q8_0(
 // ---------- Online Flash-Decoding GQA kernels (F32 / F16 / Q8_0) ----------
 
 // Launch with grid=(q_heads, 1, 1), block=(head_dim, 1, 1), 32 <= head_dim <= 256, head_dim % 32 == 0.
+// When `selected_positions == 0`, attends densely over `0..n_pos`; otherwise attends sparsely
+// over `selected_positions[0..n_pos]`.
 extern "C" __global__ void fwe_gqa_decode_f32(
     const float* __restrict__ query,
     const float* __restrict__ gate,
     const float* __restrict__ keys,
     const float* __restrict__ values,
     float* __restrict__ output,
-    u32 seq_len,
+    u32 n_pos,
     u32 q_heads,
     u32 kv_heads,
     u32 head_dim,
-    u32 has_gate
+    u32 has_gate,
+    const u32* __restrict__ selected_positions
 ) {
     u32 qh = blockIdx.x;
     u32 d = threadIdx.x;
-    if (qh >= q_heads || d >= head_dim || seq_len == 0u) return;
+    if (qh >= q_heads || d >= head_dim || n_pos == 0u) return;
 
     __shared__ float warp_sums[8];
     u32 group = q_heads / kv_heads;
@@ -298,7 +301,8 @@ extern "C" __global__ void fwe_gqa_decode_f32(
     float acc = 0.0f;
     u64 token_stride = (u64)kv_heads * (u64)head_dim;
 
-    for (u32 t = 0u; t < seq_len; ++t) {
+    for (u32 i = 0u; i < n_pos; ++i) {
+        u32 t = (selected_positions != 0) ? selected_positions[i] : i;
         u64 kv_idx = (u64)t * token_stride + (u64)kv_h * (u64)head_dim + (u64)d;
         float k_val = keys[kv_idx];
         float dot = block_reduce_sum(q_val * k_val, d, head_dim, warp_sums);
@@ -308,8 +312,8 @@ extern "C" __global__ void fwe_gqa_decode_f32(
             l = nan_val;
             acc = nan_val;
         } else {
-            float m_new = (t == 0u) ? score : fmaxf(m, score);
-            float alpha = (t == 0u) ? 0.0f : expf(m - m_new);
+            float m_new = (i == 0u) ? score : fmaxf(m, score);
+            float alpha = (i == 0u) ? 0.0f : expf(m - m_new);
             float p = expf(score - m_new);
             l = l * alpha + p;
             m = m_new;
@@ -333,15 +337,16 @@ extern "C" __global__ void fwe_gqa_decode_f16(
     const u16* __restrict__ keys,
     const u16* __restrict__ values,
     float* __restrict__ output,
-    u32 seq_len,
+    u32 n_pos,
     u32 q_heads,
     u32 kv_heads,
     u32 head_dim,
-    u32 has_gate
+    u32 has_gate,
+    const u32* __restrict__ selected_positions
 ) {
     u32 qh = blockIdx.x;
     u32 d = threadIdx.x;
-    if (qh >= q_heads || d >= head_dim || seq_len == 0u) return;
+    if (qh >= q_heads || d >= head_dim || n_pos == 0u) return;
 
     __shared__ float warp_sums[8];
     u32 group = q_heads / kv_heads;
@@ -354,7 +359,8 @@ extern "C" __global__ void fwe_gqa_decode_f16(
     float acc = 0.0f;
     u64 token_stride = (u64)kv_heads * (u64)head_dim;
 
-    for (u32 t = 0u; t < seq_len; ++t) {
+    for (u32 i = 0u; i < n_pos; ++i) {
+        u32 t = (selected_positions != 0) ? selected_positions[i] : i;
         u64 kv_idx = (u64)t * token_stride + (u64)kv_h * (u64)head_dim + (u64)d;
         float k_val = f16_to_f32(keys[kv_idx]);
         float dot = block_reduce_sum(q_val * k_val, d, head_dim, warp_sums);
@@ -364,8 +370,8 @@ extern "C" __global__ void fwe_gqa_decode_f16(
             l = nan_val;
             acc = nan_val;
         } else {
-            float m_new = (t == 0u) ? score : fmaxf(m, score);
-            float alpha = (t == 0u) ? 0.0f : expf(m - m_new);
+            float m_new = (i == 0u) ? score : fmaxf(m, score);
+            float alpha = (i == 0u) ? 0.0f : expf(m - m_new);
             float p = expf(score - m_new);
             l = l * alpha + p;
             m = m_new;
@@ -389,15 +395,16 @@ extern "C" __global__ void fwe_gqa_decode_q8_0(
     const u8* __restrict__ keys,
     const u8* __restrict__ values,
     float* __restrict__ output,
-    u32 seq_len,
+    u32 n_pos,
     u32 q_heads,
     u32 kv_heads,
     u32 head_dim,
-    u32 has_gate
+    u32 has_gate,
+    const u32* __restrict__ selected_positions
 ) {
     u32 qh = blockIdx.x;
     u32 d = threadIdx.x;
-    if (qh >= q_heads || d >= head_dim || seq_len == 0u) return;
+    if (qh >= q_heads || d >= head_dim || n_pos == 0u) return;
 
     __shared__ float warp_sums[8];
     u32 group = q_heads / kv_heads;
@@ -415,7 +422,8 @@ extern "C" __global__ void fwe_gqa_decode_q8_0(
     float l = 0.0f;
     float acc = 0.0f;
 
-    for (u32 t = 0u; t < seq_len; ++t) {
+    for (u32 i = 0u; i < n_pos; ++i) {
+        u32 t = (selected_positions != 0) ? selected_positions[i] : i;
         u64 blk_off = (u64)t * token_bytes + (u64)kv_h * head_bytes + (u64)blk * 34ull;
         const u8* kb = keys + blk_off;
         float kd = f16_to_f32((u16)kb[0] | ((u16)kb[1] << 8));
@@ -428,8 +436,8 @@ extern "C" __global__ void fwe_gqa_decode_q8_0(
             l = nan_val;
             acc = nan_val;
         } else {
-            float m_new = (t == 0u) ? score : fmaxf(m, score);
-            float alpha = (t == 0u) ? 0.0f : expf(m - m_new);
+            float m_new = (i == 0u) ? score : fmaxf(m, score);
+            float alpha = (i == 0u) ? 0.0f : expf(m - m_new);
             float p = expf(score - m_new);
             l = l * alpha + p;
             m = m_new;
@@ -447,6 +455,56 @@ extern "C" __global__ void fwe_gqa_decode_q8_0(
         res *= 1.0f / (1.0f + expf(-g));
     }
     output[(u64)qh * (u64)head_dim + (u64)d] = res;
+}
+
+// ---------- Qwen4 QSA Indexer pooled-block scorer ----------
+// Scores each pooled block `g in 0..g_vis` as:
+//   `(1 / sqrt(head_dim)) * sum_{h=0..n_heads} ReLU(dot(q_idx[h], pooled_k[g]))`.
+// Launch with block=(256, 1, 1) (8 warps per block, 1 warp per pooled block), grid=((g_vis+7)/8, 1, 1).
+extern "C" __global__ void fwe_qsa_indexer_score(
+    const float* __restrict__ q_idx,
+    const float* __restrict__ pooled_k,
+    float* __restrict__ scores_out,
+    u32 g_vis,
+    u32 n_heads,
+    u32 head_dim
+) {
+    u32 warp_in_block = threadIdx.x >> 5;
+    u32 lane = threadIdx.x & 31u;
+    u32 g = blockIdx.x * 8u + warp_in_block;
+    if (g >= g_vis) return;
+
+    const float* kv = pooled_k + (u64)g * (u64)head_dim;
+    float sum = 0.0f;
+    bool non_finite = false;
+
+    for (u32 h = 0u; h < n_heads; ++h) {
+        const float* qv = q_idx + (u64)h * (u64)head_dim;
+        float part = 0.0f;
+        for (u32 d = lane; d < head_dim; d += 32u) {
+            part = fmaf(qv[d], kv[d], part);
+        }
+        part += __shfl_down_sync(0xffffffffu, part, 16);
+        part += __shfl_down_sync(0xffffffffu, part, 8);
+        part += __shfl_down_sync(0xffffffffu, part, 4);
+        part += __shfl_down_sync(0xffffffffu, part, 2);
+        part += __shfl_down_sync(0xffffffffu, part, 1);
+        if (lane == 0u) {
+            if (!isfinite(part)) {
+                non_finite = true;
+            } else if (part > 0.0f) {
+                sum += part;
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        if (non_finite) {
+            scores_out[g] = __int_as_float(0x7fc00000);
+        } else {
+            scores_out[g] = sum * (1.0f / sqrtf((float)head_dim));
+        }
+    }
 }
 
 // ---------- Gated DeltaNet (GDN) Conv1d + Recurrent State + Gated RMSNorm ----------

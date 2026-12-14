@@ -80,8 +80,18 @@ impl ActiveEngine {
                         .into(),
                 );
             }
+            let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
+                max_seq_len,
+                kv_precision,
+                enable_snapshots: use_speculative,
+            });
             let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
-            let model = Qwen4GgufModel::from_sharded_gguf(sharded, threads, gpu_vram_bytes)?;
+            let model = Qwen4GgufModel::from_sharded_gguf_with_state(
+                sharded,
+                threads,
+                gpu_vram_bytes,
+                cuda_state,
+            )?;
             let runner = Qwen4Runner::new_boxed(model.config().clone(), max_seq_len, kv_precision)?;
             let snap = if use_speculative {
                 Some(runner.allocate_trunk_snapshot()?)
@@ -231,7 +241,7 @@ impl ActiveEngine {
                 kv_precision,
             ),
             Self::Qwen4 { model, .. } => format!(
-                "Loaded {:.2} GiB resident + {:.2} GiB lazy NVMe Engram in {:.2}s (arch=qwen4exp, threads={}, avx2={}, gpu_vram={:.1} MiB [gdn={}], kv={:?}, {extra})",
+                "Loaded {:.2} GiB resident + {:.2} GiB lazy NVMe Engram in {:.2}s (arch=qwen4exp, threads={}, avx2={}, gpu_vram={:.1} MiB [gdn={}, qsa_kv={}+{}, qsa_idx={}], kv={:?}, {extra})",
                 model.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                 model.lazy_engram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                 load_secs,
@@ -239,6 +249,9 @@ impl ActiveEngine {
                 model.avx2_enabled(),
                 model.cuda_vram_allocated_bytes() as f64 / (1024.0 * 1024.0),
                 model.cuda_gdn_layers(),
+                model.cuda_qsa_kv_layers(),
+                usize::from(model.cuda_mtp_qsa_active()),
+                model.cuda_qsa_idx_layers(),
                 kv_precision,
             ),
         }
@@ -326,8 +339,8 @@ impl ActiveEngine {
             Self::Qwen35 { runner, .. } => runner
                 .rollback_mtp_to(new_seq_len)
                 .map_err(|err| err.to_string()),
-            Self::Qwen4 { runner, .. } => runner
-                .rollback_mtp_to(new_seq_len)
+            Self::Qwen4 { model, runner, .. } => runner
+                .rollback_mtp_to_with_weights(model, new_seq_len)
                 .map_err(|err| err.to_string()),
         }
     }
