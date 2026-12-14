@@ -11,7 +11,7 @@ use fwe_core::backend::BackendError;
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
 use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0};
-use fwe_core::tensor::MAX_DECODE_COLUMNS;
+use fwe_core::tensor::{ColumnBatch, MAX_DECODE_COLUMNS};
 
 use crate::raii::{CudaBuffer, CudaContext, CudaModule, CudaPinnedBuffer, CudaStream};
 use crate::sys::{CuDevicePtr, CuFunction};
@@ -198,50 +198,65 @@ impl CudaStateArena {
             .map_or(0, CudaBuffer::byte_len);
         let cur_out = staging.dev_out.as_ref().map_or(0, CudaBuffer::byte_len);
 
-        if in_bytes > cur_in {
-            let new_dev = CudaBuffer::alloc(Arc::clone(ctx), in_bytes)?;
-            let new_pin = if staging
-                .pinned_in
-                .as_ref()
-                .is_none_or(|p| p.as_slice().len() < need_in_f32)
-            {
-                Some(CudaPinnedBuffer::alloc_f32(Arc::clone(ctx), need_in_f32)?)
-            } else {
-                None
-            };
+        // Allocate all required device and pinned host buffers independently before committing
+        // mutations so partial allocation failures leave `staging` and `*vram_allocated` intact.
+        let new_dev_in = if in_bytes > cur_in {
+            Some(CudaBuffer::alloc(Arc::clone(ctx), in_bytes)?)
+        } else {
+            None
+        };
+        let new_pin_in = if staging
+            .pinned_in
+            .as_ref()
+            .is_none_or(|p| p.as_slice().len() < need_in_f32)
+        {
+            Some(CudaPinnedBuffer::alloc_f32(Arc::clone(ctx), need_in_f32)?)
+        } else {
+            None
+        };
+        let new_dev_conv = if conv_bytes > cur_conv {
+            Some(CudaBuffer::alloc(Arc::clone(ctx), conv_bytes)?)
+        } else {
+            None
+        };
+        let new_dev_out = if out_bytes > cur_out {
+            Some(CudaBuffer::alloc(Arc::clone(ctx), out_bytes)?)
+        } else {
+            None
+        };
+        let new_pin_out = if staging
+            .pinned_out
+            .as_ref()
+            .is_none_or(|p| p.as_slice().len() < need_out_f32)
+        {
+            Some(CudaPinnedBuffer::alloc_f32(Arc::clone(ctx), need_out_f32)?)
+        } else {
+            None
+        };
+
+        if let Some(dev) = new_dev_in {
             *vram_allocated = vram_allocated
                 .saturating_sub(cur_in as u64)
                 .saturating_add(in_bytes as u64);
-            staging.dev_in = Some(new_dev);
-            if let Some(pin) = new_pin {
-                staging.pinned_in = Some(pin);
-            }
+            staging.dev_in = Some(dev);
         }
-        if conv_bytes > cur_conv {
-            let new_dev = CudaBuffer::alloc(Arc::clone(ctx), conv_bytes)?;
+        if let Some(pin) = new_pin_in {
+            staging.pinned_in = Some(pin);
+        }
+        if let Some(dev) = new_dev_conv {
             *vram_allocated = vram_allocated
                 .saturating_sub(cur_conv as u64)
                 .saturating_add(conv_bytes as u64);
-            staging.dev_conv_out = Some(new_dev);
+            staging.dev_conv_out = Some(dev);
         }
-        if out_bytes > cur_out {
-            let new_dev = CudaBuffer::alloc(Arc::clone(ctx), out_bytes)?;
-            let new_pin = if staging
-                .pinned_out
-                .as_ref()
-                .is_none_or(|p| p.as_slice().len() < need_out_f32)
-            {
-                Some(CudaPinnedBuffer::alloc_f32(Arc::clone(ctx), need_out_f32)?)
-            } else {
-                None
-            };
+        if let Some(dev) = new_dev_out {
             *vram_allocated = vram_allocated
                 .saturating_sub(cur_out as u64)
                 .saturating_add(out_bytes as u64);
-            staging.dev_out = Some(new_dev);
-            if let Some(pin) = new_pin {
-                staging.pinned_out = Some(pin);
-            }
+            staging.dev_out = Some(dev);
+        }
+        if let Some(pin) = new_pin_out {
+            staging.pinned_out = Some(pin);
         }
         Ok(())
     }
@@ -522,6 +537,11 @@ impl CudaStateArena {
         let k_off = gate_off + if has_gate { q_dim } else { 0 };
         let v_off = k_off + kv_dim;
         let total_in_f32 = v_off + kv_dim;
+        if pinned_in.as_slice().len() < total_in_f32 {
+            return Err(BackendError::HardwareUnavailable(
+                "CUDA state pinned_in under-allocated for KV step",
+            ));
+        }
         {
             let pin = pinned_in.as_mut_slice();
             pin[0..q_dim].copy_from_slice(q_normed);
@@ -1122,6 +1142,11 @@ impl CudaStateArena {
         let a_off = z_off + val_dim;
         let b_off = a_off + nv;
         let total_in_f32 = b_off + nv;
+        if pinned_in.as_slice().len() < total_in_f32 {
+            return Err(BackendError::HardwareUnavailable(
+                "CUDA state pinned_in under-allocated for GDN step",
+            ));
+        }
         {
             let pin = pinned_in.as_mut_slice();
             pin[0..conv_dim].copy_from_slice(mixed_qkv_in);
@@ -1244,12 +1269,12 @@ impl CudaStateArena {
 
     /// Validates a GDN layer for fused K-column device-resident execution and returns the
     /// `(conv_dim, val_dim, nv, dev_qkv, dev_z, dev_a, dev_b, dev_gdn_out)` device pointers
-    /// inside `self.staging` partitioned for `k` columns.
+    /// inside `self.staging` partitioned for `columns`.
     #[allow(clippy::type_complexity)]
     pub(crate) fn prepare_fused_gdn_ptrs(
         &self,
         idx: usize,
-        k: usize,
+        columns: ColumnBatch,
         decay_convention: GdnDecayConvention,
         rms_norm_eps: f32,
         snap_col: Option<usize>,
@@ -1272,11 +1297,7 @@ impl CudaStateArena {
             .ok_or(BackendError::InvalidCapability(
                 "invalid CudaGdnLayerHandle",
             ))?;
-        if k == 0 || k > MAX_DECODE_COLUMNS {
-            return Err(BackendError::InvalidCapability(
-                "fused GDN column count out of bounds",
-            ));
-        }
+        let k = columns.get();
         if !rms_norm_eps.is_finite() || rms_norm_eps <= 0.0 {
             return Err(BackendError::InvalidCapability(
                 "rms_norm_eps must be finite and positive",
@@ -1303,7 +1324,9 @@ impl CudaStateArena {
         }
         let nv = layer.spec.num_value_heads();
         let dv = layer.spec.value_head_dim();
-        let val_dim = nv * dv;
+        let val_dim = nv
+            .checked_mul(dv)
+            .ok_or(BackendError::InvalidCapability("GDN val_dim overflow"))?;
         let conv_dim = layer.conv_dim;
         let dev_in = self
             .staging
@@ -1312,6 +1335,13 @@ impl CudaStateArena {
             .ok_or(BackendError::HardwareUnavailable(
                 "CUDA state dev_in missing",
             ))?;
+        let dev_conv_out =
+            self.staging
+                .dev_conv_out
+                .as_ref()
+                .ok_or(BackendError::HardwareUnavailable(
+                    "CUDA state dev_conv_out missing",
+                ))?;
         let dev_out = self
             .staging
             .dev_out
@@ -1319,19 +1349,45 @@ impl CudaStateArena {
             .ok_or(BackendError::HardwareUnavailable(
                 "CUDA state dev_out missing",
             ))?;
-        let qkv_bytes = k * conv_dim * 4;
-        let z_bytes = k * val_dim * 4;
-        let a_bytes = k * nv * 4;
-        let total_in_bytes = qkv_bytes + z_bytes + a_bytes * 2;
-        if dev_in.byte_len() < total_in_bytes || dev_out.byte_len() < z_bytes {
+        let conv_col_bytes = conv_dim
+            .checked_mul(4)
+            .ok_or(BackendError::InvalidCapability("GDN conv_bytes overflow"))?;
+        let qkv_bytes = k
+            .checked_mul(conv_col_bytes)
+            .ok_or(BackendError::InvalidCapability("GDN qkv_bytes overflow"))?;
+        let z_bytes = k
+            .checked_mul(val_dim)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(BackendError::InvalidCapability("GDN z_bytes overflow"))?;
+        let a_bytes = k
+            .checked_mul(nv)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(BackendError::InvalidCapability("GDN a_bytes overflow"))?;
+        let total_in_bytes = qkv_bytes
+            .checked_add(z_bytes)
+            .and_then(|v| v.checked_add(a_bytes))
+            .and_then(|v| v.checked_add(a_bytes))
+            .ok_or(BackendError::InvalidCapability(
+                "GDN total_in_bytes overflow",
+            ))?;
+        if dev_in.byte_len() < total_in_bytes
+            || dev_conv_out.byte_len() < conv_col_bytes
+            || dev_out.byte_len() < z_bytes
+        {
             return Err(BackendError::HardwareUnavailable(
                 "CUDA state staging under-allocated for fused K-column GDN",
             ));
         }
         let qkv_ptr = dev_in.device_ptr();
-        let z_ptr = qkv_ptr + (qkv_bytes as u64);
-        let a_ptr = z_ptr + (z_bytes as u64);
-        let b_ptr = a_ptr + (a_bytes as u64);
+        let z_ptr = qkv_ptr
+            .checked_add(qkv_bytes as u64)
+            .ok_or(BackendError::InvalidCapability("GDN z_ptr overflow"))?;
+        let a_ptr = z_ptr
+            .checked_add(z_bytes as u64)
+            .ok_or(BackendError::InvalidCapability("GDN a_ptr overflow"))?;
+        let b_ptr = a_ptr
+            .checked_add(a_bytes as u64)
+            .ok_or(BackendError::InvalidCapability("GDN b_ptr overflow"))?;
         let out_ptr = dev_out.device_ptr();
         Ok((conv_dim, val_dim, nv, qkv_ptr, z_ptr, a_ptr, b_ptr, out_ptr))
     }
@@ -1350,17 +1406,23 @@ impl CudaStateArena {
         }
     }
 
-    /// Enqueues `k` sequential Conv1d+SiLU + GDN recurrent steps (and optional D2D snapshot at
-    /// `snap_col`) on `stream` reading/writing directly from device pointers with zero syncs.
+    /// Enqueues `columns` sequential Conv1d+SiLU + GDN recurrent steps (and optional D2D snapshot
+    /// at `snap_col`) on `stream` reading/writing directly from device pointers with zero syncs.
     ///
     /// # Safety
-    /// Caller must ensure `stream` is synchronized before dropping or reusing staging/layer buffers.
+    /// - `qkv_base`, `z_base`, `a_base`, `b_base`, and `out_base` must be valid, 4-byte-aligned
+    ///   device pointers in the active CUDA context with non-overlapping extents of at least
+    ///   `k * conv_dim * 4`, `k * val_dim * 4`, `k * nv * 4`, `k * nv * 4`, and `k * val_dim * 4`
+    ///   bytes respectively (as returned by `prepare_fused_gdn_ptrs`), and must not alias
+    ///   `self.staging.dev_conv_out` or the layer's persistent state buffers.
+    /// - `self.staging.dev_conv_out` must hold at least `conv_dim * 4` bytes.
+    /// - Caller must synchronize `stream` before dropping or reusing any staging or layer buffers.
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn gdn_enqueue_k_columns(
         &mut self,
         stream: &CudaStream,
         idx: usize,
-        k: usize,
+        columns: ColumnBatch,
         qkv_base: CuDevicePtr,
         z_base: CuDevicePtr,
         a_base: CuDevicePtr,
@@ -1371,6 +1433,7 @@ impl CudaStateArena {
         rms_norm_eps: f32,
         snap_col: Option<usize>,
     ) -> Result<(), BackendError> {
+        let k = columns.get();
         let layer = self
             .gdn_layers
             .get_mut(idx)

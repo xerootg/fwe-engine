@@ -515,13 +515,23 @@ impl CudaBackend {
         }
     }
 
+    /// Enqueues a quantized K-column GEMV kernel on `self.live.stream` without synchronizing.
+    ///
+    /// # Safety
+    /// - `in_ptr` must be a valid, 16-byte-aligned device pointer in `self.live.ctx` covering at
+    ///   least `columns.get() * mat.in_dim * 4` bytes (16B alignment is required by vectorized
+    ///   `float4` loads in the 256-weight super-block kernels).
+    /// - `out_ptr` must be a valid, 4-byte-aligned device pointer in `self.live.ctx` covering at
+    ///   least `columns.get() * mat.out_dim * 4` bytes and must not overlap `in_ptr` or the
+    ///   uploaded weight buffer for `handle`.
+    /// - Caller must synchronize `self.live.stream` before mutating or freeing backing buffers.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     unsafe fn enqueue_gemv_on_stream(
         &self,
         handle: CudaMatrixHandle,
         mut in_ptr: CuDevicePtr,
         mut out_ptr: CuDevicePtr,
-        k: usize,
+        columns: ColumnBatch,
     ) -> Result<(), BackendError> {
         let Some(mat) = self.live.matrices.get(handle.0) else {
             return Err(BackendError::InvalidCapability("invalid CudaMatrixHandle"));
@@ -554,7 +564,8 @@ impl CudaBackend {
             .map_err(|_| BackendError::InvalidCapability("CUDA in_dim exceeds u32"))?;
         let mut out_dim_u32 = u32::try_from(mat.out_dim)
             .map_err(|_| BackendError::InvalidCapability("CUDA out_dim exceeds u32"))?;
-        let mut k_u32 = k as u32;
+        let mut k_u32 = u32::try_from(columns.get())
+            .map_err(|_| BackendError::InvalidCapability("CUDA columns exceeds u32"))?;
         const WARPS_PER_BLOCK: u32 = 4;
         let grid_x = out_dim_u32.div_ceil(WARPS_PER_BLOCK);
         if let Some(mut grid_ptr) = grid_ptr_opt {
@@ -653,7 +664,7 @@ impl CudaBackend {
                     self.live
                         .dev_in
                         .copy_from_host_async(in_bytes, &self.live.stream)?;
-                    self.enqueue_gemv_on_stream(handle, in_ptr, out_ptr, k)?;
+                    self.enqueue_gemv_on_stream(handle, in_ptr, out_ptr, columns)?;
                 }
                 let out_bytes = self.live.pinned_out.as_mut_bytes(out_elems)?;
                 // SAFETY: `pinned_out` stays alive and unread by CPU until `stream.synchronize()` below.
@@ -707,7 +718,7 @@ impl CudaBackend {
             let (conv_dim, val_dim, nv, qkv_ptr, z_ptr, a_ptr, b_ptr, gdn_out_ptr) =
                 self.live.state.prepare_fused_gdn_ptrs(
                     handles.gdn.0,
-                    k,
+                    columns,
                     decay_convention,
                     rms_norm_eps,
                     snap_col,
@@ -774,14 +785,14 @@ impl CudaBackend {
                     self.live
                         .dev_in
                         .copy_from_host_async(in_bytes, &self.live.stream)?;
-                    self.enqueue_gemv_on_stream(handles.qkv, in_ptr, qkv_ptr, k)?;
-                    self.enqueue_gemv_on_stream(handles.z, in_ptr, z_ptr, k)?;
-                    self.enqueue_gemv_on_stream(handles.alpha, in_ptr, a_ptr, k)?;
-                    self.enqueue_gemv_on_stream(handles.beta, in_ptr, b_ptr, k)?;
+                    self.enqueue_gemv_on_stream(handles.qkv, in_ptr, qkv_ptr, columns)?;
+                    self.enqueue_gemv_on_stream(handles.z, in_ptr, z_ptr, columns)?;
+                    self.enqueue_gemv_on_stream(handles.alpha, in_ptr, a_ptr, columns)?;
+                    self.enqueue_gemv_on_stream(handles.beta, in_ptr, b_ptr, columns)?;
                     self.live.state.gdn_enqueue_k_columns(
                         &self.live.stream,
                         handles.gdn.0,
-                        k,
+                        columns,
                         qkv_ptr,
                         z_ptr,
                         a_ptr,
@@ -792,7 +803,7 @@ impl CudaBackend {
                         rms_norm_eps,
                         snap_col,
                     )?;
-                    self.enqueue_gemv_on_stream(handles.out, gdn_out_ptr, out_ptr, k)?;
+                    self.enqueue_gemv_on_stream(handles.out, gdn_out_ptr, out_ptr, columns)?;
                 }
                 let out_bytes = self.live.pinned_out.as_mut_bytes(elems)?;
                 // SAFETY: `pinned_out` stays alive and unread until `stream.synchronize()` below.

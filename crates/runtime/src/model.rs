@@ -383,6 +383,7 @@ impl Qwen35Runner {
         }
         let same_pass = snap.pass_seq() == self.cache.pass_seq();
         self.cache.restore_trunk_snapshot(snap)?;
+        self.mtp_last_valid = false;
         self.last_trunk_columns = if same_pass {
             self.last_trunk_columns.min(snap.preserved_columns())
         } else {
@@ -409,6 +410,7 @@ impl Qwen35Runner {
             &self.accel_gdn_layers,
         )?;
         self.accel_gdn_snap_pass_seq = None;
+        self.mtp_last_valid = false;
         if (has_accel_kv || has_accel_gdn)
             && let Err(err) = weights.restore_accel_trunk_snapshot(snap.trunk_position())
         {
@@ -546,6 +548,7 @@ impl Qwen35Runner {
         }
 
         self.last_trunk_columns = 0;
+        self.mtp_last_valid = false;
         if let Some((snap, _)) = snapshot.as_mut() {
             snap.invalidate();
             self.accel_gdn_snap_pass_seq = None;
@@ -920,10 +923,7 @@ impl Qwen35Runner {
         pos: u32,
     ) -> Result<&[f32], ModelError> {
         if !self.mtp_last_valid {
-            return Err(ModelError::InvalidTrunkColumn {
-                col: 0,
-                available: 0,
-            });
+            return Err(ModelError::MtpHiddenUnavailable);
         }
         self.validate_mtp_preconditions(draft_token)?;
         let d = self.scratch.dims;
@@ -1017,6 +1017,7 @@ impl Qwen35Runner {
             .mtp_kv_mut()
             .ok_or(ModelError::MtpNotConfigured)?;
         mtp_kv.append_token(&self.scratch.k_normed, &self.scratch.v_proj[..d.kv_dim])?;
+        self.mtp_last_valid = false;
         Ok(())
     }
 
@@ -1343,6 +1344,7 @@ pub enum ModelError {
     DimensionMismatch { expected: usize, actual: usize },
     EmptyLogits,
     MtpNotConfigured,
+    MtpHiddenUnavailable,
     UnsupportedMtpConfig,
     CapacityOverflow,
     InternalInvariant,
@@ -1399,6 +1401,12 @@ impl fmt::Display for ModelError {
             }
             Self::EmptyLogits => write!(f, "logits slice cannot be empty"),
             Self::MtpNotConfigured => write!(f, "MTP draft layer is not configured on this model"),
+            Self::MtpHiddenUnavailable => {
+                write!(
+                    f,
+                    "no valid prior MTP hidden state available for chained drafting"
+                )
+            }
             Self::UnsupportedMtpConfig => write!(
                 f,
                 "unsupported MTP config (runner supports 0 or 1 layer with shared embeddings)"
@@ -2549,12 +2557,12 @@ mod tests {
             );
         }
 
-        // Exercise 2-step chained MTP draft and verify `rollback_mtp_to` clears `mtp_last_valid`.
-        assert!(
-            fused_runner
-                .forward_mtp_draft_from_mtp_hidden(&mut fused_weights, 1, 0)
-                .is_err()
-        );
+        // Exercise 2-step chained MTP draft and verify rollback / sync / trunk pass / restore
+        // all invalidate `mtp_last_valid`.
+        assert!(matches!(
+            fused_runner.forward_mtp_draft_from_mtp_hidden(&mut fused_weights, 1, 0),
+            Err(ModelError::MtpHiddenUnavailable)
+        ));
         let d1_logits =
             fused_runner.forward_mtp_draft_from_trunk_col(&mut fused_weights, 4, 0, 0)?;
         let d1 = argmax_token(d1_logits)?;
@@ -2563,11 +2571,34 @@ mod tests {
             fused_runner.forward_mtp_draft_from_mtp_hidden(&mut fused_weights, d1, 1)?;
         let _d2 = argmax_token(d2_logits)?;
         fused_runner.rollback_mtp_to(mtp_pos_after_d1)?;
-        assert!(
-            fused_runner
-                .forward_mtp_draft_from_mtp_hidden(&mut fused_weights, d1, 1)
-                .is_err()
-        );
+        assert!(matches!(
+            fused_runner.forward_mtp_draft_from_mtp_hidden(&mut fused_weights, d1, 1),
+            Err(ModelError::MtpHiddenUnavailable)
+        ));
+        // A fresh MTP draft makes `mtp_last_valid = true`, then a trunk pass must clear it.
+        let _ = fused_runner.forward_mtp_draft_from_trunk_col(&mut fused_weights, 4, 0, 1)?;
+        let _ = fused_runner.forward_columns_with_snapshot(
+            &mut fused_weights,
+            &[9, 10],
+            Some((&mut fused_snap, 0)),
+        )?;
+        assert!(matches!(
+            fused_runner.forward_mtp_draft_from_mtp_hidden(&mut fused_weights, 9, 2),
+            Err(ModelError::MtpHiddenUnavailable)
+        ));
+        // `sync_mtp_kv_from_trunk_col` and `restore_trunk_snapshot_with_weights` must also clear it.
+        let _ = fused_runner.forward_mtp_draft_from_trunk_col(&mut fused_weights, 9, 0, 2)?;
+        fused_runner.sync_mtp_kv_from_trunk_col(&mut fused_weights, 10, 1, 3)?;
+        assert!(matches!(
+            fused_runner.forward_mtp_draft_from_mtp_hidden(&mut fused_weights, 10, 4),
+            Err(ModelError::MtpHiddenUnavailable)
+        ));
+        let _ = fused_runner.forward_mtp_draft_from_trunk_col(&mut fused_weights, 9, 0, 4)?;
+        fused_runner.restore_trunk_snapshot_with_weights(&mut fused_weights, &fused_snap)?;
+        assert!(matches!(
+            fused_runner.forward_mtp_draft_from_mtp_hidden(&mut fused_weights, 9, 5),
+            Err(ModelError::MtpHiddenUnavailable)
+        ));
         Ok(())
     }
 }

@@ -626,7 +626,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut fpga_dev: Option<String> = None;
     let mut fpga_share: Option<f64> = None;
     let mut use_mtp = false;
-    let mut spec_draft_max: usize = 1;
+    let mut spec_draft_max: Option<usize> = None;
     let mut spec_ngram: usize = 0;
     let mut print_ids = false;
     let mut profile = false;
@@ -693,10 +693,11 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--spec-draft-max" => {
                 i += 1;
-                spec_draft_max = args
-                    .get(i)
-                    .ok_or("--spec-draft-max requires a value")?
-                    .parse()?;
+                spec_draft_max = Some(
+                    args.get(i)
+                        .ok_or("--spec-draft-max requires a value")?
+                        .parse()?,
+                );
             }
             "--spec-ngram" => {
                 i += 1;
@@ -722,8 +723,16 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if max_tokens == 0 {
         return Err("--max-tokens must be >= 1".into());
     }
-    if spec_draft_max == 0 || spec_draft_max >= MAX_DECODE_COLUMNS {
-        return Err(format!("--spec-draft-max must be in 1..={}", MAX_DECODE_COLUMNS - 1).into());
+    let use_speculative = use_mtp || spec_ngram > 0;
+    if let Some(dm) = spec_draft_max {
+        if !use_speculative {
+            return Err("`--spec-draft-max` requires `--use-mtp` or `--spec-ngram <N>`".into());
+        }
+        if dm == 0 || dm >= MAX_DECODE_COLUMNS {
+            return Err(
+                format!("--spec-draft-max must be in 1..={}", MAX_DECODE_COLUMNS - 1).into(),
+            );
+        }
     }
     if fpga_share.is_some() && fpga_dev.is_none() {
         return Err("`--fpga-share` requires `--fpga-dev <prefix>`".into());
@@ -739,7 +748,6 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let gpu_vram_bytes = gpu_vram_mib
         .checked_mul(1024 * 1024)
         .ok_or("--gpu-vram-mib overflow")?;
-    let use_speculative = use_mtp || spec_ngram > 0;
     let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
         max_seq_len,
         kv_precision,
@@ -882,7 +890,11 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 let mut m = 0usize;
                 let mut drafted_via_ngram = false;
                 if can_speculate && spec_ngram > 0 {
-                    let ng_cap = (rem - 1).min(trunk_room - 1).min(MAX_DECODE_COLUMNS - 1);
+                    let ng_cap = spec_draft_max
+                        .unwrap_or(MAX_DECODE_COLUMNS - 1)
+                        .min(rem - 1)
+                        .min(trunk_room - 1)
+                        .min(MAX_DECODE_COLUMNS - 1);
                     m = draft_ngram_from_history(&history, spec_ngram, &mut drafts[..ng_cap]);
                     if m > 0 {
                         drafted_via_ngram = true;
@@ -896,34 +908,46 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                if m == 0 && can_speculate && use_mtp && mtp_pos + 2 <= max_seq_len {
+                if m == 0 && can_speculate && use_mtp && mtp_pos < max_seq_len {
                     let mtp_cap = spec_draft_max
-                        .min(2)
+                        .unwrap_or(1)
                         .min(rem - 1)
                         .min(trunk_room - 1)
                         .min(MAX_DECODE_COLUMNS - 1);
                     let mtp_logits = runner.forward_mtp_draft_from_trunk_col(
                         &mut model, cur_tok, cur_h_col, cur_h_pos,
                     )?;
-                    let d1 = argmax_token(mtp_logits)?;
-                    drafts[0] = d1;
+                    let mut prev_draft = argmax_token(mtp_logits)?;
+                    drafts[0] = prev_draft;
                     m = 1;
                     mtp_drafted += 1;
 
-                    if mtp_cap >= 2 && mtp_pos + 2 <= max_seq_len {
+                    if mtp_cap >= 2 && prev_draft != eos_id {
                         let mtp_verified_pos = runner.mtp_position().unwrap_or(0);
-                        let mtp2_logits = runner.forward_mtp_draft_from_mtp_hidden(
-                            &mut model,
-                            d1,
-                            cur_h_pos + 1,
-                        )?;
-                        let d2 = argmax_token(mtp2_logits)?;
-                        // Rewind speculative `(d1, h_mtp)` KV slot so `mtp_kv` strictly stores
-                        // verified `(token, h_trunk)` entries.
-                        runner.rollback_mtp_to(mtp_verified_pos)?;
-                        drafts[1] = d2;
-                        m = 2;
-                        mtp_drafted += 1;
+                        for (step, slot) in drafts.iter_mut().enumerate().take(mtp_cap).skip(1) {
+                            if runner.mtp_position().unwrap_or(max_seq_len) >= max_seq_len {
+                                break;
+                            }
+                            let step_pos = cur_h_pos
+                                .checked_add(u32::try_from(step)?)
+                                .ok_or("MTP draft position overflow")?;
+                            let next_logits = runner.forward_mtp_draft_from_mtp_hidden(
+                                &mut model, prev_draft, step_pos,
+                            )?;
+                            let next_draft = argmax_token(next_logits)?;
+                            *slot = next_draft;
+                            m += 1;
+                            mtp_drafted += 1;
+                            prev_draft = next_draft;
+                            if prev_draft == eos_id {
+                                break;
+                            }
+                        }
+                        if m >= 2 {
+                            // Rewind speculative `(d_k, h_mtp)` KV entries so `mtp_kv` strictly
+                            // stores verified `(token, h_trunk)` entries.
+                            runner.rollback_mtp_to(mtp_verified_pos)?;
+                        }
                     }
                 }
 
@@ -1011,18 +1035,18 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     if use_mtp {
                         for (j, &dtok) in drafts[..m].iter().enumerate() {
                             if runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                                runner.sync_mtp_kv_from_trunk_col(
-                                    &mut model,
-                                    dtok,
-                                    j,
-                                    pos_t0 + u32::try_from(j)?,
-                                )?;
+                                let sync_pos = pos_t0
+                                    .checked_add(u32::try_from(j)?)
+                                    .ok_or("MTP sync position overflow")?;
+                                runner.sync_mtp_kv_from_trunk_col(&mut model, dtok, j, sync_pos)?;
                             }
                         }
                     }
                     cur_tok = bonus_tok;
                     cur_h_col = m;
-                    cur_h_pos = pos_t0 + u32::try_from(m)?;
+                    cur_h_pos = pos_t0
+                        .checked_add(u32::try_from(m)?)
+                        .ok_or("trunk position overflow")?;
                 } else if accepted == 0 {
                     runner.restore_trunk_snapshot_with_weights(&mut model, &snap)?;
                     if emit_token(
@@ -1038,26 +1062,9 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     cur_h_col = 0;
                     cur_h_pos = pos_t0;
                 } else {
-                    // Partial acceptance (`0 < accepted < m`): restore post-`cur_tok` snapshot,
-                    // then replay strictly the `accepted` verified draft tokens so KV + GDN + MTP
-                    // states stay 100% lossless with zero extra snapshot memory.
-                    runner.restore_trunk_snapshot_with_weights(&mut model, &snap)?;
-                    if use_mtp && runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                        runner.sync_mtp_kv_from_trunk_col(&mut model, drafts[0], 0, pos_t0)?;
-                    }
-                    let _ = runner.forward_columns(&mut model, &drafts[..accepted])?;
-                    if use_mtp {
-                        for (j, &dtok) in drafts.iter().enumerate().take(accepted).skip(1) {
-                            if runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                                runner.sync_mtp_kv_from_trunk_col(
-                                    &mut model,
-                                    dtok,
-                                    j - 1,
-                                    pos_t0 + u32::try_from(j)?,
-                                )?;
-                            }
-                        }
-                    }
+                    // Partial acceptance (`0 < accepted < m`): emit verified prefix and
+                    // `mismatch_tok` first so hitting EOS or `max_tokens` exits without an
+                    // unnecessary snapshot restore + trunk replay.
                     let mut stop = false;
                     for &dtok in &drafts[..accepted] {
                         if emit_token(
@@ -1082,9 +1089,33 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     {
                         break;
                     }
+                    // Restore post-`cur_tok` snapshot and replay strictly the `accepted` verified
+                    // draft tokens so KV + GDN + MTP states stay 100% lossless.
+                    runner.restore_trunk_snapshot_with_weights(&mut model, &snap)?;
+                    if use_mtp && runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
+                        runner.sync_mtp_kv_from_trunk_col(&mut model, drafts[0], 0, pos_t0)?;
+                    }
+                    let _ = runner.forward_columns(&mut model, &drafts[..accepted])?;
+                    if use_mtp {
+                        for (j, &dtok) in drafts.iter().enumerate().take(accepted).skip(1) {
+                            if runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
+                                let sync_pos = pos_t0
+                                    .checked_add(u32::try_from(j)?)
+                                    .ok_or("MTP sync position overflow")?;
+                                runner.sync_mtp_kv_from_trunk_col(
+                                    &mut model,
+                                    dtok,
+                                    j - 1,
+                                    sync_pos,
+                                )?;
+                            }
+                        }
+                    }
                     cur_tok = mismatch_tok;
                     cur_h_col = accepted - 1;
-                    cur_h_pos = pos_t0 + u32::try_from(accepted)?;
+                    cur_h_pos = pos_t0
+                        .checked_add(u32::try_from(accepted)?)
+                        .ok_or("trunk position overflow")?;
                 }
             }
         }
