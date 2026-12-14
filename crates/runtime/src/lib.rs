@@ -6,6 +6,7 @@ pub mod arena;
 pub mod cache;
 pub mod model;
 pub mod planner;
+pub mod qwen4_model;
 pub mod sampling;
 pub mod scheduler;
 pub mod speculate;
