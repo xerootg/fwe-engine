@@ -11,9 +11,10 @@ use fwe_core::backend::BackendError;
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
 use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0};
+use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
 use crate::raii::{CudaBuffer, CudaContext, CudaModule, CudaPinnedBuffer, CudaStream};
-use crate::sys::CuFunction;
+use crate::sys::{CuDevicePtr, CuFunction};
 
 /// Embedded minimal `.cu` state kernels compiled at runtime via NVRTC for the host GPU arch.
 pub(crate) const STATE_KERNEL_SOURCE: &str = include_str!("../kernels/qwen35_state.cu");
@@ -199,12 +200,22 @@ impl CudaStateArena {
 
         if in_bytes > cur_in {
             let new_dev = CudaBuffer::alloc(Arc::clone(ctx), in_bytes)?;
-            let new_pin = CudaPinnedBuffer::alloc_f32(Arc::clone(ctx), need_in_f32)?;
+            let new_pin = if staging
+                .pinned_in
+                .as_ref()
+                .is_none_or(|p| p.as_slice().len() < need_in_f32)
+            {
+                Some(CudaPinnedBuffer::alloc_f32(Arc::clone(ctx), need_in_f32)?)
+            } else {
+                None
+            };
             *vram_allocated = vram_allocated
                 .saturating_sub(cur_in as u64)
                 .saturating_add(in_bytes as u64);
             staging.dev_in = Some(new_dev);
-            staging.pinned_in = Some(new_pin);
+            if let Some(pin) = new_pin {
+                staging.pinned_in = Some(pin);
+            }
         }
         if conv_bytes > cur_conv {
             let new_dev = CudaBuffer::alloc(Arc::clone(ctx), conv_bytes)?;
@@ -215,12 +226,22 @@ impl CudaStateArena {
         }
         if out_bytes > cur_out {
             let new_dev = CudaBuffer::alloc(Arc::clone(ctx), out_bytes)?;
-            let new_pin = CudaPinnedBuffer::alloc_f32(Arc::clone(ctx), need_out_f32)?;
+            let new_pin = if staging
+                .pinned_out
+                .as_ref()
+                .is_none_or(|p| p.as_slice().len() < need_out_f32)
+            {
+                Some(CudaPinnedBuffer::alloc_f32(Arc::clone(ctx), need_out_f32)?)
+            } else {
+                None
+            };
             *vram_allocated = vram_allocated
                 .saturating_sub(cur_out as u64)
                 .saturating_add(out_bytes as u64);
             staging.dev_out = Some(new_dev);
-            staging.pinned_out = Some(new_pin);
+            if let Some(pin) = new_pin {
+                staging.pinned_out = Some(pin);
+            }
         }
         Ok(())
     }
@@ -758,22 +779,32 @@ impl CudaStateArena {
             .and_then(|v| v.checked_add(dv_bytes as u64))
             .ok_or(BackendError::InvalidCapability("GDN layer VRAM overflow"))?;
 
-        // Input layout in `dev_in`: [mixed_qkv_in (conv_dim), z (val_dim), a (nv), b (nv)].
-        let need_in_f32 = conv_dim
+        // Size device staging for up to `MAX_DECODE_COLUMNS` so fused K-column GDN mixers
+        // (`qkv`, `z`, `a`, `b` -> `conv1d + recurrent` -> `ssm_out`) run without host round-trips.
+        let per_col_in_f32 = conv_dim
             .checked_add(val_dim)
             .and_then(|v| v.checked_add(nv))
             .and_then(|v| v.checked_add(nv))
             .ok_or(BackendError::InvalidCapability(
                 "GDN staging input overflow",
             ))?;
+        let need_dev_in_f32 = per_col_in_f32.checked_mul(MAX_DECODE_COLUMNS).ok_or(
+            BackendError::InvalidCapability("GDN K-column staging input overflow"),
+        )?;
+        let need_dev_out_f32 =
+            val_dim
+                .checked_mul(MAX_DECODE_COLUMNS)
+                .ok_or(BackendError::InvalidCapability(
+                    "GDN K-column staging output overflow",
+                ))?;
 
         let (in_bytes, conv_out_bytes, out_bytes) = Self::check_staging_and_layer_budget(
             &self.staging,
             vram_budget,
             *vram_allocated,
-            need_in_f32,
+            need_dev_in_f32,
             conv_dim,
-            val_dim,
+            need_dev_out_f32,
             layer_vram,
         )?;
         self.ensure_module(ctx)?;
@@ -781,7 +812,7 @@ impl CudaStateArena {
             ctx,
             vram_allocated,
             &mut self.staging,
-            need_in_f32,
+            per_col_in_f32,
             in_bytes,
             conv_out_bytes,
             val_dim,
@@ -1208,6 +1239,270 @@ impl CudaStateArena {
             ));
         }
         out.copy_from_slice(host_out);
+        Ok(())
+    }
+
+    /// Validates a GDN layer for fused K-column device-resident execution and returns the
+    /// `(conv_dim, val_dim, nv, dev_qkv, dev_z, dev_a, dev_b, dev_gdn_out)` device pointers
+    /// inside `self.staging` partitioned for `k` columns.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn prepare_fused_gdn_ptrs(
+        &self,
+        idx: usize,
+        k: usize,
+        decay_convention: GdnDecayConvention,
+        rms_norm_eps: f32,
+        snap_col: Option<usize>,
+    ) -> Result<
+        (
+            usize,
+            usize,
+            usize,
+            CuDevicePtr,
+            CuDevicePtr,
+            CuDevicePtr,
+            CuDevicePtr,
+            CuDevicePtr,
+        ),
+        BackendError,
+    > {
+        let layer = self
+            .gdn_layers
+            .get(idx)
+            .ok_or(BackendError::InvalidCapability(
+                "invalid CudaGdnLayerHandle",
+            ))?;
+        if k == 0 || k > MAX_DECODE_COLUMNS {
+            return Err(BackendError::InvalidCapability(
+                "fused GDN column count out of bounds",
+            ));
+        }
+        if !rms_norm_eps.is_finite() || rms_norm_eps <= 0.0 {
+            return Err(BackendError::InvalidCapability(
+                "rms_norm_eps must be finite and positive",
+            ));
+        }
+        if matches!(decay_convention, GdnDecayConvention::NegExpA)
+            && !layer.a_param_all_non_positive
+        {
+            return Err(BackendError::InvalidCapability(
+                "NegExpA convention requires all GDN a_param entries <= 0.0",
+            ));
+        }
+        if let Some(sc) = snap_col {
+            if sc >= k {
+                return Err(BackendError::InvalidCapability(
+                    "GDN snapshot column exceeds batch size",
+                ));
+            }
+            if layer.snap_conv.is_none() || layer.snap_recurrent.is_none() {
+                return Err(BackendError::InvalidCapability(
+                    "GDN layer was allocated without GPU snapshot buffers",
+                ));
+            }
+        }
+        let nv = layer.spec.num_value_heads();
+        let dv = layer.spec.value_head_dim();
+        let val_dim = nv * dv;
+        let conv_dim = layer.conv_dim;
+        let dev_in = self
+            .staging
+            .dev_in
+            .as_ref()
+            .ok_or(BackendError::HardwareUnavailable(
+                "CUDA state dev_in missing",
+            ))?;
+        let dev_out = self
+            .staging
+            .dev_out
+            .as_ref()
+            .ok_or(BackendError::HardwareUnavailable(
+                "CUDA state dev_out missing",
+            ))?;
+        let qkv_bytes = k * conv_dim * 4;
+        let z_bytes = k * val_dim * 4;
+        let a_bytes = k * nv * 4;
+        let total_in_bytes = qkv_bytes + z_bytes + a_bytes * 2;
+        if dev_in.byte_len() < total_in_bytes || dev_out.byte_len() < z_bytes {
+            return Err(BackendError::HardwareUnavailable(
+                "CUDA state staging under-allocated for fused K-column GDN",
+            ));
+        }
+        let qkv_ptr = dev_in.device_ptr();
+        let z_ptr = qkv_ptr + (qkv_bytes as u64);
+        let a_ptr = z_ptr + (z_bytes as u64);
+        let b_ptr = a_ptr + (a_bytes as u64);
+        let out_ptr = dev_out.device_ptr();
+        Ok((conv_dim, val_dim, nv, qkv_ptr, z_ptr, a_ptr, b_ptr, out_ptr))
+    }
+
+    /// Invalidates the snapshot flag for GDN layer `idx` before enqueuing a new snapshot capture.
+    pub(crate) fn gdn_clear_snapshot_valid(&mut self, idx: usize) {
+        if let Some(layer) = self.gdn_layers.get_mut(idx) {
+            layer.snap_valid = false;
+        }
+    }
+
+    /// Marks the snapshot flag valid after the stream containing the D2D capture has synchronized.
+    pub(crate) fn gdn_mark_snapshot_valid(&mut self, idx: usize) {
+        if let Some(layer) = self.gdn_layers.get_mut(idx) {
+            layer.snap_valid = true;
+        }
+    }
+
+    /// Enqueues `k` sequential Conv1d+SiLU + GDN recurrent steps (and optional D2D snapshot at
+    /// `snap_col`) on `stream` reading/writing directly from device pointers with zero syncs.
+    ///
+    /// # Safety
+    /// Caller must ensure `stream` is synchronized before dropping or reusing staging/layer buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn gdn_enqueue_k_columns(
+        &mut self,
+        stream: &CudaStream,
+        idx: usize,
+        k: usize,
+        qkv_base: CuDevicePtr,
+        z_base: CuDevicePtr,
+        a_base: CuDevicePtr,
+        b_base: CuDevicePtr,
+        out_base: CuDevicePtr,
+        decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
+        rms_norm_eps: f32,
+        snap_col: Option<usize>,
+    ) -> Result<(), BackendError> {
+        let layer = self
+            .gdn_layers
+            .get_mut(idx)
+            .ok_or(BackendError::InvalidCapability(
+                "invalid CudaGdnLayerHandle",
+            ))?;
+        let module = self
+            .module
+            .as_ref()
+            .ok_or(BackendError::HardwareUnavailable(
+                "CUDA state module not loaded",
+            ))?;
+        let kernels = self
+            .kernels
+            .as_ref()
+            .ok_or(BackendError::HardwareUnavailable(
+                "CUDA state kernels not loaded",
+            ))?;
+        let dev_conv_out =
+            self.staging
+                .dev_conv_out
+                .as_ref()
+                .ok_or(BackendError::HardwareUnavailable(
+                    "CUDA state dev_conv_out missing",
+                ))?;
+
+        let nk = layer.spec.num_key_heads();
+        let dk = layer.spec.key_head_dim();
+        let nv = layer.spec.num_value_heads();
+        let dv = layer.spec.value_head_dim();
+        let conv_k = layer.spec.conv_kernel_dim();
+        let conv_dim = layer.conv_dim;
+        let val_dim = nv * dv;
+
+        let mut conv_win_ptr = layer.conv_window.device_ptr();
+        let mut conv_w_ptr = layer.conv_weight.device_ptr();
+        let mut mixed_conv_ptr = dev_conv_out.device_ptr();
+        let mut state_ptr = layer.recurrent_state.device_ptr();
+        let mut a_param_ptr = layer.a_param.device_ptr();
+        let mut dt_bias_ptr = layer.dt_bias.device_ptr();
+        let mut norm_w_ptr = layer.norm_weight.device_ptr();
+
+        let mut conv_dim_u32 = conv_dim as u32;
+        let mut conv_k_u32 = conv_k as u32;
+        let mut nk_u32 = nk as u32;
+        let mut dk_u32 = dk as u32;
+        let mut nv_u32 = nv as u32;
+        let mut dv_u32 = dv as u32;
+        let mut decay_mode_u32: u32 = match decay_convention {
+            GdnDecayConvention::LogA => 0,
+            GdnDecayConvention::NegExpA => 1,
+        };
+        let mut head_map_u32: u32 = match head_mapping {
+            GdnHeadMapping::Grouped => 0,
+            GdnHeadMapping::Cyclic => 1,
+        };
+        let mut eps_f32 = rms_norm_eps;
+        let conv_threads = 256u32;
+        let conv_grid = conv_dim_u32.div_ceil(conv_threads);
+
+        for c in 0..k {
+            let mut mixed_in_ptr = qkv_base + ((c * conv_dim) as u64) * 4;
+            let mut z_ptr = z_base + ((c * val_dim) as u64) * 4;
+            let mut a_ptr = a_base + ((c * nv) as u64) * 4;
+            let mut b_ptr = b_base + ((c * nv) as u64) * 4;
+            let mut out_ptr = out_base + ((c * val_dim) as u64) * 4;
+
+            let mut conv_params: [*mut c_void; 6] = [
+                core::ptr::from_mut(&mut conv_win_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut conv_w_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut mixed_in_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut mixed_conv_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut conv_dim_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut conv_k_u32).cast::<c_void>(),
+            ];
+            // SAFETY: `conv_params` matches `fwe_gdn_conv1d_silu` signature and stays alive through launch.
+            unsafe {
+                module.launch_2d(
+                    kernels.gdn_conv1d_silu,
+                    conv_grid,
+                    conv_threads,
+                    1,
+                    stream,
+                    &mut conv_params,
+                )?;
+            }
+
+            let mut rec_params: [*mut c_void; 16] = [
+                core::ptr::from_mut(&mut state_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut mixed_conv_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut z_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut a_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut b_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut a_param_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut dt_bias_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut norm_w_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut nk_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut dk_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut nv_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut dv_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut decay_mode_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut head_map_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut eps_f32).cast::<c_void>(),
+            ];
+            // SAFETY: `rec_params` matches `fwe_gdn_recurrent_step`; `dv_u32` validated in `32..=256`.
+            unsafe {
+                module.launch_2d(
+                    kernels.gdn_recurrent_step,
+                    nv_u32,
+                    dv_u32,
+                    1,
+                    stream,
+                    &mut rec_params,
+                )?;
+            }
+
+            if snap_col == Some(c) {
+                let (Some(snap_conv), Some(snap_rec)) =
+                    (layer.snap_conv.as_mut(), layer.snap_recurrent.as_mut())
+                else {
+                    return Err(BackendError::InvalidCapability(
+                        "GDN layer was allocated without GPU snapshot buffers",
+                    ));
+                };
+                // SAFETY: Caller synchronizes `stream` before dropping or accessing snapshot buffers.
+                unsafe {
+                    snap_conv.copy_from_device_async(&layer.conv_window, stream)?;
+                    snap_rec.copy_from_device_async(&layer.recurrent_state, stream)?;
+                }
+            }
+        }
         Ok(())
     }
 }

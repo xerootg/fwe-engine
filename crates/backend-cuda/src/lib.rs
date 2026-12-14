@@ -32,7 +32,7 @@ use crate::raii::{CudaBuffer, CudaContext, CudaModule, CudaPinnedBuffer, CudaStr
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use crate::state::CudaStateArena;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-use crate::sys::CuFunction;
+use crate::sys::{CuDevicePtr, CuFunction};
 
 /// Embedded minimal `.cu` compute loops compiled at runtime via NVRTC for the host GPU arch.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -80,6 +80,18 @@ impl CudaKvLayerHandle {
 /// Opaque handle to a GPU-resident Gated DeltaNet recurrent + Conv1d state layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CudaGdnLayerHandle(usize);
+
+/// Bundle of device handles required to execute an entire linear-attention (GDN) mixer layer
+/// back-to-back on the GPU with a single H2D/D2H pair and one stream synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CudaLinearMixerHandles {
+    pub qkv: CudaMatrixHandle,
+    pub z: CudaMatrixHandle,
+    pub alpha: CudaMatrixHandle,
+    pub beta: CudaMatrixHandle,
+    pub out: CudaMatrixHandle,
+    pub gdn: CudaGdnLayerHandle,
+}
 
 impl CudaGdnLayerHandle {
     #[must_use]
@@ -503,6 +515,92 @@ impl CudaBackend {
         }
     }
 
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    unsafe fn enqueue_gemv_on_stream(
+        &self,
+        handle: CudaMatrixHandle,
+        mut in_ptr: CuDevicePtr,
+        mut out_ptr: CuDevicePtr,
+        k: usize,
+    ) -> Result<(), BackendError> {
+        let Some(mat) = self.live.matrices.get(handle.0) else {
+            return Err(BackendError::InvalidCapability("invalid CudaMatrixHandle"));
+        };
+        let (func, grid_ptr_opt) = match mat.qtype {
+            QuantType::F32 => (self.live.kernels.f32_fn, None),
+            QuantType::Q8_0 => (self.live.kernels.q8_0_fn, None),
+            QuantType::Iq4Nl => (self.live.kernels.iq4_nl_fn, None),
+            QuantType::Iq4Xs => (self.live.kernels.iq4_xs_fn, None),
+            QuantType::Q2K => (self.live.kernels.q2_k_fn, None),
+            QuantType::Q4K => (self.live.kernels.q4_k_fn, None),
+            QuantType::Q5K => (self.live.kernels.q5_k_fn, None),
+            QuantType::Q6K => (self.live.kernels.q6_k_fn, None),
+            QuantType::Iq3Xxs => (
+                self.live.kernels.iq3_xxs_fn,
+                Some(self.live.dev_iq3xxs_grid.device_ptr()),
+            ),
+            QuantType::Iq3S => (
+                self.live.kernels.iq3_s_fn,
+                Some(self.live.dev_iq3s_grid.device_ptr()),
+            ),
+            _ => {
+                return Err(BackendError::InvalidCapability(
+                    "GGML quantization format has no CUDA kernel",
+                ));
+            }
+        };
+        let mut w_ptr = mat.buffer.device_ptr();
+        let mut in_dim_u32 = u32::try_from(mat.in_dim)
+            .map_err(|_| BackendError::InvalidCapability("CUDA in_dim exceeds u32"))?;
+        let mut out_dim_u32 = u32::try_from(mat.out_dim)
+            .map_err(|_| BackendError::InvalidCapability("CUDA out_dim exceeds u32"))?;
+        let mut k_u32 = k as u32;
+        const WARPS_PER_BLOCK: u32 = 4;
+        let grid_x = out_dim_u32.div_ceil(WARPS_PER_BLOCK);
+        if let Some(mut grid_ptr) = grid_ptr_opt {
+            let mut params: [*mut c_void; 7] = [
+                core::ptr::from_mut(&mut w_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut grid_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut in_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut in_dim_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut out_dim_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut k_u32).cast::<c_void>(),
+            ];
+            // SAFETY: `params` matches `fwe_gemv_iq3_{xxs,s}_k_col` signature and stays alive through launch.
+            unsafe {
+                self.live.module.launch_2d(
+                    func,
+                    grid_x,
+                    32,
+                    WARPS_PER_BLOCK,
+                    &self.live.stream,
+                    &mut params,
+                )
+            }
+        } else {
+            let mut params: [*mut c_void; 6] = [
+                core::ptr::from_mut(&mut w_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut in_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut in_dim_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut out_dim_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut k_u32).cast::<c_void>(),
+            ];
+            // SAFETY: `params` matches standard `fwe_gemv_*_k_col` signature and stays alive through launch.
+            unsafe {
+                self.live.module.launch_2d(
+                    func,
+                    grid_x,
+                    32,
+                    WARPS_PER_BLOCK,
+                    &self.live.stream,
+                    &mut params,
+                )
+            }
+        }
+    }
+
     /// Executes a K-column (`1..=8`) quantized matrix-vector projection on the GPU with zero
     /// hot-path allocations.
     pub fn execute_matrix_k_columns(
@@ -542,99 +640,21 @@ impl CudaBackend {
                 ));
             }
 
-            let (func, grid_ptr_opt) = match mat.qtype {
-                QuantType::F32 => (self.live.kernels.f32_fn, None),
-                QuantType::Q8_0 => (self.live.kernels.q8_0_fn, None),
-                QuantType::Iq4Nl => (self.live.kernels.iq4_nl_fn, None),
-                QuantType::Iq4Xs => (self.live.kernels.iq4_xs_fn, None),
-                QuantType::Q2K => (self.live.kernels.q2_k_fn, None),
-                QuantType::Q4K => (self.live.kernels.q4_k_fn, None),
-                QuantType::Q5K => (self.live.kernels.q5_k_fn, None),
-                QuantType::Q6K => (self.live.kernels.q6_k_fn, None),
-                QuantType::Iq3Xxs => (
-                    self.live.kernels.iq3_xxs_fn,
-                    Some(self.live.dev_iq3xxs_grid.device_ptr()),
-                ),
-                QuantType::Iq3S => (
-                    self.live.kernels.iq3_s_fn,
-                    Some(self.live.dev_iq3s_grid.device_ptr()),
-                ),
-                _ => {
-                    return Err(BackendError::InvalidCapability(
-                        "GGML quantization format has no CUDA kernel",
-                    ));
-                }
-            };
-
-            let mut w_ptr = mat.buffer.device_ptr();
-            let mut in_ptr = self.live.dev_in.device_ptr();
-            let mut out_ptr = self.live.dev_out.device_ptr();
-            let mut in_dim_u32 = u32::try_from(mat.in_dim)
-                .map_err(|_| BackendError::InvalidCapability("CUDA in_dim exceeds u32"))?;
-            let mut out_dim_u32 = u32::try_from(mat.out_dim)
-                .map_err(|_| BackendError::InvalidCapability("CUDA out_dim exceeds u32"))?;
-            let mut k_u32 = k as u32;
-
+            let in_ptr = self.live.dev_in.device_ptr();
+            let out_ptr = self.live.dev_out.device_ptr();
             self.live.pinned_in.as_mut_slice()[..in_elems].copy_from_slice(input);
-            let in_bytes = self.live.pinned_in.as_bytes(in_elems)?;
 
             // Ensure `self.live.stream` always drains before returning, even on mid-flight error,
             // so `pinned_in` and `pinned_out` are never mutated or freed while DMA is active.
             let run_result = (|| -> Result<(), BackendError> {
+                let in_bytes = self.live.pinned_in.as_bytes(in_elems)?;
                 // SAFETY: `pinned_in` stays alive and unmodified until `stream.synchronize()` below.
                 unsafe {
                     self.live
                         .dev_in
                         .copy_from_host_async(in_bytes, &self.live.stream)?;
+                    self.enqueue_gemv_on_stream(handle, in_ptr, out_ptr, k)?;
                 }
-
-                const WARPS_PER_BLOCK: u32 = 4;
-                let grid_x = out_dim_u32.div_ceil(WARPS_PER_BLOCK);
-                if let Some(mut grid_ptr) = grid_ptr_opt {
-                    let mut params: [*mut c_void; 7] = [
-                        core::ptr::from_mut(&mut w_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut grid_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut in_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut in_dim_u32).cast::<c_void>(),
-                        core::ptr::from_mut(&mut out_dim_u32).cast::<c_void>(),
-                        core::ptr::from_mut(&mut k_u32).cast::<c_void>(),
-                    ];
-                    // SAFETY: `params` matches `(const u8*, const u32*, const float*, float*, u32, u32, u32)`
-                    // on `fwe_gemv_iq3_{xxs,s}_k_col` and stays alive through `cuLaunchKernel`.
-                    unsafe {
-                        self.live.module.launch_2d(
-                            func,
-                            grid_x,
-                            32,
-                            WARPS_PER_BLOCK,
-                            &self.live.stream,
-                            &mut params,
-                        )?;
-                    }
-                } else {
-                    let mut params: [*mut c_void; 6] = [
-                        core::ptr::from_mut(&mut w_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut in_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut in_dim_u32).cast::<c_void>(),
-                        core::ptr::from_mut(&mut out_dim_u32).cast::<c_void>(),
-                        core::ptr::from_mut(&mut k_u32).cast::<c_void>(),
-                    ];
-                    // SAFETY: `params` matches `(const u8*, const float*, float*, u32, u32, u32)` on all
-                    // standard `fwe_gemv_*_k_col` kernels and stays alive through `cuLaunchKernel`.
-                    unsafe {
-                        self.live.module.launch_2d(
-                            func,
-                            grid_x,
-                            32,
-                            WARPS_PER_BLOCK,
-                            &self.live.stream,
-                            &mut params,
-                        )?;
-                    }
-                }
-
                 let out_bytes = self.live.pinned_out.as_mut_bytes(out_elems)?;
                 // SAFETY: `pinned_out` stays alive and unread by CPU until `stream.synchronize()` below.
                 unsafe {
@@ -660,6 +680,157 @@ impl CudaBackend {
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
             let _ = (handle, columns, input, output);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Executes an entire K-column linear-attention (GDN) mixer (`qkv`, `z`, `alpha`, `beta`,
+    /// `Conv1d+SiLU`, `GDN recurrent + fused gated RMSNorm`, optional D2D snapshot at `snap_col`,
+    /// and `ssm_out`) back-to-back on the GPU with one H2D, one D2H, and one stream sync.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_gdn_mixer_fused(
+        &mut self,
+        handles: CudaLinearMixerHandles,
+        columns: ColumnBatch,
+        normed_in: &[f32],
+        decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
+        rms_norm_eps: f32,
+        snap_col: Option<usize>,
+        mixer_out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let k = columns.get();
+            let (conv_dim, val_dim, nv, qkv_ptr, z_ptr, a_ptr, b_ptr, gdn_out_ptr) =
+                self.live.state.prepare_fused_gdn_ptrs(
+                    handles.gdn.0,
+                    k,
+                    decay_convention,
+                    rms_norm_eps,
+                    snap_col,
+                )?;
+            let get_mat = |h: CudaMatrixHandle| -> Result<&UploadedMatrix, BackendError> {
+                self.live
+                    .matrices
+                    .get(h.0)
+                    .ok_or(BackendError::InvalidCapability("invalid CudaMatrixHandle"))
+            };
+            let m_qkv = get_mat(handles.qkv)?;
+            let m_z = get_mat(handles.z)?;
+            let m_a = get_mat(handles.alpha)?;
+            let m_b = get_mat(handles.beta)?;
+            let m_out = get_mat(handles.out)?;
+            let hidden = m_qkv.in_dim;
+            if m_qkv.out_dim != conv_dim
+                || m_z.in_dim != hidden
+                || m_z.out_dim != val_dim
+                || m_a.in_dim != hidden
+                || m_a.out_dim != nv
+                || m_b.in_dim != hidden
+                || m_b.out_dim != nv
+                || m_out.in_dim != val_dim
+                || m_out.out_dim != hidden
+            {
+                return Err(BackendError::InvalidCapability(
+                    "fused GDN mixer matrix dimensions do not match GDN layer spec",
+                ));
+            }
+            let elems = k
+                .checked_mul(hidden)
+                .ok_or(BackendError::InvalidCapability("fused GDN size overflow"))?;
+            if normed_in.len() != elems {
+                return Err(BackendError::ActivationSliceLengthMismatch {
+                    expected: elems,
+                    actual: normed_in.len(),
+                });
+            }
+            if mixer_out.len() != elems {
+                return Err(BackendError::OutputSliceLengthMismatch {
+                    expected: elems,
+                    actual: mixer_out.len(),
+                });
+            }
+            if !normed_in.iter().all(|v| v.is_finite()) {
+                return Err(BackendError::InvalidCapability(
+                    "non-finite activation passed to fused CUDA GDN mixer",
+                ));
+            }
+            if snap_col.is_some() {
+                self.live.state.gdn_clear_snapshot_valid(handles.gdn.0);
+            }
+
+            let in_ptr = self.live.dev_in.device_ptr();
+            let out_ptr = self.live.dev_out.device_ptr();
+            self.live.pinned_in.as_mut_slice()[..elems].copy_from_slice(normed_in);
+
+            let run_res = (|| -> Result<(), BackendError> {
+                let in_bytes = self.live.pinned_in.as_bytes(elems)?;
+                // SAFETY: `pinned_in`, `pinned_out`, and all staging/layer buffers stay alive and
+                // exclusively borrowed until `self.live.stream.synchronize()` completes below.
+                unsafe {
+                    self.live
+                        .dev_in
+                        .copy_from_host_async(in_bytes, &self.live.stream)?;
+                    self.enqueue_gemv_on_stream(handles.qkv, in_ptr, qkv_ptr, k)?;
+                    self.enqueue_gemv_on_stream(handles.z, in_ptr, z_ptr, k)?;
+                    self.enqueue_gemv_on_stream(handles.alpha, in_ptr, a_ptr, k)?;
+                    self.enqueue_gemv_on_stream(handles.beta, in_ptr, b_ptr, k)?;
+                    self.live.state.gdn_enqueue_k_columns(
+                        &self.live.stream,
+                        handles.gdn.0,
+                        k,
+                        qkv_ptr,
+                        z_ptr,
+                        a_ptr,
+                        b_ptr,
+                        gdn_out_ptr,
+                        decay_convention,
+                        head_mapping,
+                        rms_norm_eps,
+                        snap_col,
+                    )?;
+                    self.enqueue_gemv_on_stream(handles.out, gdn_out_ptr, out_ptr, k)?;
+                }
+                let out_bytes = self.live.pinned_out.as_mut_bytes(elems)?;
+                // SAFETY: `pinned_out` stays alive and unread until `stream.synchronize()` below.
+                unsafe {
+                    self.live
+                        .dev_out
+                        .copy_to_host_async(out_bytes, &self.live.stream)?;
+                }
+                Ok(())
+            })();
+            let sync_res = self.live.stream.synchronize();
+            run_res?;
+            sync_res?;
+
+            let host_out = &self.live.pinned_out.as_slice()[..elems];
+            if !host_out.iter().all(|v| v.is_finite()) {
+                return Err(BackendError::InvalidCapability(
+                    "fused CUDA GDN mixer produced non-finite output",
+                ));
+            }
+            if snap_col.is_some() {
+                self.live.state.gdn_mark_snapshot_valid(handles.gdn.0);
+            }
+            mixer_out.copy_from_slice(host_out);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (
+                handles,
+                columns,
+                normed_in,
+                decay_convention,
+                head_mapping,
+                rms_norm_eps,
+                snap_col,
+                mixer_out,
+            );
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
             ))

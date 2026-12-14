@@ -93,6 +93,27 @@ pub trait Qwen35Weights {
     fn mtp_k_norm_weight(&self) -> Result<&[f32], ModelError>;
     fn mtp_shared_head_norm_weight(&self) -> Result<&[f32], ModelError>;
 
+    /// Optional fused accelerator hook executing an entire K-column linear-attention (GDN) mixer
+    /// (`qkv`, `z`, `alpha`, `beta`, `Conv1d+SiLU`, `GDN recurrent + fused gated RMSNorm`,
+    /// optional device-side snapshot at `snap_col`, and `ssm_out`) in one device-resident pipeline.
+    ///
+    /// Returns `Ok(true)` if the entire mixer executed on the accelerator (writing `mixer_out`),
+    /// or `Ok(false)` to fall back to individual projections plus `try_accel_gdn_step`/host GDN.
+    #[allow(clippy::too_many_arguments)]
+    fn try_accel_linear_mixer(
+        &mut self,
+        _layer: LayerIndex,
+        _columns: ColumnBatch,
+        _normed_in: &[f32],
+        _decay_convention: GdnDecayConvention,
+        _head_mapping: GdnHeadMapping,
+        _rms_norm_eps: f32,
+        _snap_col: Option<usize>,
+        _mixer_out: &mut [f32],
+    ) -> Result<bool, ModelError> {
+        Ok(false)
+    }
+
     /// Optional accelerator hook for a full-attention KV append + gated GQA step.
     ///
     /// Returns `Ok(true)` if the layer's authoritative KV cache and GQA compute ran on the
@@ -234,6 +255,8 @@ struct ForwardScratch {
     ffn_act: Vec<f32>,
     ffn_down: Vec<f32>,
     mtp_fused: Vec<f32>,
+    /// Post-head-norm hidden state from the last successful MTP draft step for multi-step drafting.
+    mtp_last_normed: Vec<f32>,
     logits: Vec<f32>,
 }
 
@@ -268,6 +291,7 @@ impl ForwardScratch {
             ffn_act: vec![0.0_f32; checked(k_max, dims.inter)?],
             ffn_down: vec![0.0_f32; checked(k_max, dims.hidden)?],
             mtp_fused: vec![0.0_f32; checked(2, dims.hidden)?],
+            mtp_last_normed: vec![0.0_f32; dims.hidden],
             logits: vec![0.0_f32; checked(k_max, dims.vocab)?],
         }))
     }
@@ -284,6 +308,7 @@ pub struct Qwen35Runner {
     accel_gdn_layers: Vec<bool>,
     accel_gdn_snap_pass_seq: Option<u64>,
     last_trunk_columns: usize,
+    mtp_last_valid: bool,
 }
 
 impl Qwen35Runner {
@@ -309,6 +334,7 @@ impl Qwen35Runner {
             accel_gdn_layers: vec![false; num_layers],
             accel_gdn_snap_pass_seq: None,
             last_trunk_columns: 0,
+            mtp_last_valid: false,
         }))
     }
 
@@ -331,6 +357,7 @@ impl Qwen35Runner {
     /// Rewinds the MTP KV cache to `new_seq_len` (e.g. after rejecting speculative draft tokens).
     pub fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), ModelError> {
         self.cache.rollback_mtp_to(new_seq_len)?;
+        self.mtp_last_valid = false;
         Ok(())
     }
 
@@ -410,6 +437,7 @@ impl Qwen35Runner {
         self.cache.reset();
         self.accel_gdn_snap_pass_seq = None;
         self.last_trunk_columns = 0;
+        self.mtp_last_valid = false;
         Ok(())
     }
 
@@ -422,6 +450,7 @@ impl Qwen35Runner {
             self.cache.mark_poisoned();
             self.accel_gdn_snap_pass_seq = None;
             self.last_trunk_columns = 0;
+            self.mtp_last_valid = false;
             return Err(err);
         }
         self.cache.reset();
@@ -429,6 +458,7 @@ impl Qwen35Runner {
         self.accel_gdn_layers.fill(false);
         self.accel_gdn_snap_pass_seq = None;
         self.last_trunk_columns = 0;
+        self.mtp_last_valid = false;
         Ok(())
     }
 
@@ -582,100 +612,122 @@ impl Qwen35Runner {
 
             match kind {
                 LayerKind::LinearAttention => {
-                    weights.project_linear(
-                        ProjectionOp::LinearAttnQkv(layer_idx),
+                    let snap_col_opt = snapshot.as_ref().map(|(_, col)| *col);
+                    let fused_on_accel = weights.try_accel_linear_mixer(
+                        layer_idx,
                         cols,
                         normed_in,
-                        &mut self.scratch.gdn_mixed_in[..k * d.conv_dim],
-                    )?;
-                    weights.project_linear(
-                        ProjectionOp::LinearAttnZ(layer_idx),
-                        cols,
-                        normed_in,
-                        &mut self.scratch.gdn_z[..k * d.value_dim],
-                    )?;
-                    weights.project_linear(
-                        ProjectionOp::LinearAttnAlpha(layer_idx),
-                        cols,
-                        normed_in,
-                        &mut self.scratch.gdn_a[..k * d.num_v_heads],
-                    )?;
-                    weights.project_linear(
-                        ProjectionOp::LinearAttnBeta(layer_idx),
-                        cols,
-                        normed_in,
-                        &mut self.scratch.gdn_b[..k * d.num_v_heads],
-                    )?;
-
-                    for c in 0..k {
-                        let mixed_c =
-                            &self.scratch.gdn_mixed_in[c * d.conv_dim..(c + 1) * d.conv_dim];
-                        let z_c = &self.scratch.gdn_z[c * d.value_dim..(c + 1) * d.value_dim];
-                        let a_c = &self.scratch.gdn_a[c * d.num_v_heads..(c + 1) * d.num_v_heads];
-                        let b_c = &self.scratch.gdn_b[c * d.num_v_heads..(c + 1) * d.num_v_heads];
-                        let out_c =
-                            &mut self.scratch.gdn_out[c * d.value_dim..(c + 1) * d.value_dim];
-
-                        let handled_on_accel = weights.try_accel_gdn_step(
-                            layer_idx, mixed_c, z_c, a_c, b_c, gdn_conv, gdn_heads, eps, out_c,
-                        )?;
-                        if handled_on_accel {
-                            if start_pos + c == 0 {
-                                self.accel_gdn_layers[raw_layer] = true;
-                            } else if !self.accel_gdn_layers[raw_layer] {
-                                return Err(ModelError::InternalInvariant);
-                            }
-                            if let Some((_, snap_col)) = snapshot.as_ref()
-                                && c == *snap_col
-                            {
-                                weights.capture_accel_gdn_snapshot(layer_idx)?;
-                            }
-                        } else {
-                            if self.accel_gdn_layers[raw_layer] {
-                                return Err(ModelError::InternalInvariant);
-                            }
-                            let conv_w = weights.gdn_conv_weight(layer_idx)?;
-                            let a_param = weights.gdn_a_param(layer_idx)?;
-                            let dt_bias = weights.gdn_dt_bias(layer_idx)?;
-                            let gdn_norm_w = weights.gdn_norm_weight(layer_idx)?;
-                            let Some(LayerStateSlot::LinearAttention(gdn_state)) =
-                                self.cache.layer_mut(layer_idx)
-                            else {
-                                return Err(ModelError::InternalInvariant);
-                            };
-                            gdn_state.causal_conv1d_step_silu(
-                                mixed_c,
-                                conv_w,
-                                &mut self.scratch.gdn_mixed_conv,
-                            )?;
-                            gdn_state.recurrent_step(
-                                &self.scratch.gdn_mixed_conv,
-                                z_c,
-                                a_c,
-                                b_c,
-                                a_param,
-                                dt_bias,
-                                gdn_conv,
-                                gdn_heads,
-                                gdn_norm_w,
-                                eps,
-                                out_c,
-                            )?;
-                            if let Some((snap, snap_col)) = snapshot.as_mut()
-                                && c == *snap_col
-                            {
-                                snap.write_gdn_layer(gdn_layer_idx, gdn_state)?;
-                            }
-                        }
-                    }
-                    gdn_layer_idx += 1;
-
-                    weights.project_linear(
-                        ProjectionOp::LinearAttnOut(layer_idx),
-                        cols,
-                        &self.scratch.gdn_out[..k * d.value_dim],
+                        gdn_conv,
+                        gdn_heads,
+                        eps,
+                        snap_col_opt,
                         &mut self.scratch.mixer_out[..k * d.hidden],
                     )?;
+                    if fused_on_accel {
+                        if start_pos == 0 {
+                            self.accel_gdn_layers[raw_layer] = true;
+                        } else if !self.accel_gdn_layers[raw_layer] {
+                            return Err(ModelError::InternalInvariant);
+                        }
+                        gdn_layer_idx += 1;
+                    } else {
+                        weights.project_linear(
+                            ProjectionOp::LinearAttnQkv(layer_idx),
+                            cols,
+                            normed_in,
+                            &mut self.scratch.gdn_mixed_in[..k * d.conv_dim],
+                        )?;
+                        weights.project_linear(
+                            ProjectionOp::LinearAttnZ(layer_idx),
+                            cols,
+                            normed_in,
+                            &mut self.scratch.gdn_z[..k * d.value_dim],
+                        )?;
+                        weights.project_linear(
+                            ProjectionOp::LinearAttnAlpha(layer_idx),
+                            cols,
+                            normed_in,
+                            &mut self.scratch.gdn_a[..k * d.num_v_heads],
+                        )?;
+                        weights.project_linear(
+                            ProjectionOp::LinearAttnBeta(layer_idx),
+                            cols,
+                            normed_in,
+                            &mut self.scratch.gdn_b[..k * d.num_v_heads],
+                        )?;
+
+                        for c in 0..k {
+                            let mixed_c =
+                                &self.scratch.gdn_mixed_in[c * d.conv_dim..(c + 1) * d.conv_dim];
+                            let z_c = &self.scratch.gdn_z[c * d.value_dim..(c + 1) * d.value_dim];
+                            let a_c =
+                                &self.scratch.gdn_a[c * d.num_v_heads..(c + 1) * d.num_v_heads];
+                            let b_c =
+                                &self.scratch.gdn_b[c * d.num_v_heads..(c + 1) * d.num_v_heads];
+                            let out_c =
+                                &mut self.scratch.gdn_out[c * d.value_dim..(c + 1) * d.value_dim];
+
+                            let handled_on_accel = weights.try_accel_gdn_step(
+                                layer_idx, mixed_c, z_c, a_c, b_c, gdn_conv, gdn_heads, eps, out_c,
+                            )?;
+                            if handled_on_accel {
+                                if start_pos + c == 0 {
+                                    self.accel_gdn_layers[raw_layer] = true;
+                                } else if !self.accel_gdn_layers[raw_layer] {
+                                    return Err(ModelError::InternalInvariant);
+                                }
+                                if let Some((_, snap_col)) = snapshot.as_ref()
+                                    && c == *snap_col
+                                {
+                                    weights.capture_accel_gdn_snapshot(layer_idx)?;
+                                }
+                            } else {
+                                if self.accel_gdn_layers[raw_layer] {
+                                    return Err(ModelError::InternalInvariant);
+                                }
+                                let conv_w = weights.gdn_conv_weight(layer_idx)?;
+                                let a_param = weights.gdn_a_param(layer_idx)?;
+                                let dt_bias = weights.gdn_dt_bias(layer_idx)?;
+                                let gdn_norm_w = weights.gdn_norm_weight(layer_idx)?;
+                                let Some(LayerStateSlot::LinearAttention(gdn_state)) =
+                                    self.cache.layer_mut(layer_idx)
+                                else {
+                                    return Err(ModelError::InternalInvariant);
+                                };
+                                gdn_state.causal_conv1d_step_silu(
+                                    mixed_c,
+                                    conv_w,
+                                    &mut self.scratch.gdn_mixed_conv,
+                                )?;
+                                gdn_state.recurrent_step(
+                                    &self.scratch.gdn_mixed_conv,
+                                    z_c,
+                                    a_c,
+                                    b_c,
+                                    a_param,
+                                    dt_bias,
+                                    gdn_conv,
+                                    gdn_heads,
+                                    gdn_norm_w,
+                                    eps,
+                                    out_c,
+                                )?;
+                                if let Some((snap, snap_col)) = snapshot.as_mut()
+                                    && c == *snap_col
+                                {
+                                    snap.write_gdn_layer(gdn_layer_idx, gdn_state)?;
+                                }
+                            }
+                        }
+                        gdn_layer_idx += 1;
+
+                        weights.project_linear(
+                            ProjectionOp::LinearAttnOut(layer_idx),
+                            cols,
+                            &self.scratch.gdn_out[..k * d.value_dim],
+                            &mut self.scratch.mixer_out[..k * d.hidden],
+                        )?;
+                    }
                 }
                 LayerKind::FullAttention => {
                     weights.project_linear(
@@ -859,6 +911,40 @@ impl Qwen35Runner {
         Ok(&self.scratch.logits[..d.vocab])
     }
 
+    /// Chains a subsequent MTP draft step using the post-head-norm hidden state emitted by the
+    /// immediately preceding MTP draft step (e.g. drafting `d2` from `(d1, h_mtp)` for K=3).
+    pub fn forward_mtp_draft_from_mtp_hidden<W: Qwen35Weights>(
+        &mut self,
+        weights: &mut W,
+        draft_token: u32,
+        pos: u32,
+    ) -> Result<&[f32], ModelError> {
+        if !self.mtp_last_valid {
+            return Err(ModelError::InvalidTrunkColumn {
+                col: 0,
+                available: 0,
+            });
+        }
+        self.validate_mtp_preconditions(draft_token)?;
+        let d = self.scratch.dims;
+        let eps = self.config.rms_norm_eps();
+        let norm_conv = weights.norm_convention();
+        weights.embed_token(draft_token, &mut self.scratch.normed[..d.hidden])?;
+        let enorm_w = weights.mtp_enorm_weight()?;
+        let hnorm_w = weights.mtp_hnorm_weight()?;
+        mtp_fuse_inputs(
+            &self.scratch.normed[..d.hidden],
+            &self.scratch.mtp_last_normed,
+            enorm_w,
+            hnorm_w,
+            norm_conv,
+            eps,
+            &mut self.scratch.mtp_fused,
+        )?;
+        self.run_mtp_body_atomic(weights, pos)?;
+        Ok(&self.scratch.logits[..d.vocab])
+    }
+
     /// Updates only the MTP layer's KV cache for `(next_token, trunk_col)` at position `pos`,
     /// skipping Q/attention/FFN/output-head projections when draft logits are not needed.
     ///
@@ -1036,6 +1122,13 @@ impl Qwen35Runner {
         let res = self.run_mtp_body_inner(weights, pos);
         if res.is_err() {
             let _ = self.cache.rollback_mtp_to(prev_mtp_len);
+            self.mtp_last_valid = false;
+        } else {
+            let d = self.scratch.dims;
+            self.scratch
+                .mtp_last_normed
+                .copy_from_slice(&self.scratch.normed[..d.hidden]);
+            self.mtp_last_valid = true;
         }
         res
     }
@@ -2188,6 +2281,293 @@ mod tests {
                 "accel mismatch after reset at {i}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_linear_mixer_and_chained_mtp_draft_match_host_identically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use fwe_core::gdn::GdnLayerState;
+
+        struct FusedLinearWeights {
+            inner: SyntheticWeights,
+            cfg: ModelConfig,
+            accel_gdn: Vec<Option<Box<GdnLayerState>>>,
+            accel_gdn_snap: Vec<Option<(Vec<f32>, Vec<f32>)>>,
+            fused_hits: usize,
+        }
+
+        impl FusedLinearWeights {
+            fn new(cfg: &ModelConfig) -> Result<Self, Box<dyn std::error::Error>> {
+                let lin = cfg.linear_attention();
+                let mut accel_gdn = Vec::with_capacity(cfg.num_layers());
+                let mut accel_gdn_snap = Vec::with_capacity(cfg.num_layers());
+                for &kind in cfg.layer_kinds() {
+                    if kind == LayerKind::LinearAttention {
+                        let st = GdnLayerState::new_boxed(lin)?;
+                        let snap = (
+                            vec![0.0_f32; st.conv_window().len()],
+                            vec![0.0_f32; st.recurrent_state().len()],
+                        );
+                        accel_gdn.push(Some(st));
+                        accel_gdn_snap.push(Some(snap));
+                    } else {
+                        accel_gdn.push(None);
+                        accel_gdn_snap.push(None);
+                    }
+                }
+                Ok(Self {
+                    inner: SyntheticWeights::new(cfg),
+                    cfg: cfg.clone(),
+                    accel_gdn,
+                    accel_gdn_snap,
+                    fused_hits: 0,
+                })
+            }
+        }
+
+        impl Qwen35Weights for FusedLinearWeights {
+            fn norm_convention(&self) -> RmsNormConvention {
+                self.inner.norm_convention()
+            }
+            fn gdn_decay_convention(&self) -> GdnDecayConvention {
+                self.inner.gdn_decay_convention()
+            }
+            fn gdn_head_mapping(&self) -> GdnHeadMapping {
+                self.inner.gdn_head_mapping()
+            }
+            fn embed_token(&mut self, token_id: u32, out: &mut [f32]) -> Result<(), ModelError> {
+                self.inner.embed_token(token_id, out)
+            }
+            fn project_linear(
+                &mut self,
+                op: ProjectionOp,
+                columns: ColumnBatch,
+                input: &[f32],
+                output: &mut [f32],
+            ) -> Result<(), ModelError> {
+                self.inner.project_linear(op, columns, input, output)
+            }
+            fn attn_norm_weight(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.attn_norm_weight(l)
+            }
+            fn post_attn_norm_weight(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.post_attn_norm_weight(l)
+            }
+            fn q_norm_weight(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.q_norm_weight(l)
+            }
+            fn k_norm_weight(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.k_norm_weight(l)
+            }
+            fn gdn_conv_weight(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.gdn_conv_weight(l)
+            }
+            fn gdn_a_param(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.gdn_a_param(l)
+            }
+            fn gdn_dt_bias(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.gdn_dt_bias(l)
+            }
+            fn gdn_norm_weight(&self, l: LayerIndex) -> Result<&[f32], ModelError> {
+                self.inner.gdn_norm_weight(l)
+            }
+            fn output_norm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.output_norm_weight()
+            }
+            fn mtp_enorm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_enorm_weight()
+            }
+            fn mtp_hnorm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_hnorm_weight()
+            }
+            fn mtp_attn_norm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_attn_norm_weight()
+            }
+            fn mtp_post_attn_norm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_post_attn_norm_weight()
+            }
+            fn mtp_q_norm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_q_norm_weight()
+            }
+            fn mtp_k_norm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_k_norm_weight()
+            }
+            fn mtp_shared_head_norm_weight(&self) -> Result<&[f32], ModelError> {
+                self.inner.mtp_shared_head_norm_weight()
+            }
+
+            fn try_accel_linear_mixer(
+                &mut self,
+                layer: LayerIndex,
+                columns: ColumnBatch,
+                normed_in: &[f32],
+                decay_convention: GdnDecayConvention,
+                head_mapping: GdnHeadMapping,
+                rms_norm_eps: f32,
+                snap_col: Option<usize>,
+                mixer_out: &mut [f32],
+            ) -> Result<bool, ModelError> {
+                let Some(gdn) = self.accel_gdn[layer.get()].as_mut() else {
+                    return Ok(false);
+                };
+                let k = columns.get();
+                let lin = self.cfg.linear_attention();
+                let nv = lin.num_value_heads();
+                let val_dim = nv * lin.value_head_dim();
+                let conv_dim = 2 * lin.num_key_heads() * lin.key_head_dim() + val_dim;
+
+                let mut qkv = vec![0.0_f32; k * conv_dim];
+                let mut z = vec![0.0_f32; k * val_dim];
+                let mut a = vec![0.0_f32; k * nv];
+                let mut b = vec![0.0_f32; k * nv];
+                let mut gdn_out = vec![0.0_f32; k * val_dim];
+                let mut conv_out = vec![0.0_f32; conv_dim];
+
+                self.inner.project_linear(
+                    ProjectionOp::LinearAttnQkv(layer),
+                    columns,
+                    normed_in,
+                    &mut qkv,
+                )?;
+                self.inner.project_linear(
+                    ProjectionOp::LinearAttnZ(layer),
+                    columns,
+                    normed_in,
+                    &mut z,
+                )?;
+                self.inner.project_linear(
+                    ProjectionOp::LinearAttnAlpha(layer),
+                    columns,
+                    normed_in,
+                    &mut a,
+                )?;
+                self.inner.project_linear(
+                    ProjectionOp::LinearAttnBeta(layer),
+                    columns,
+                    normed_in,
+                    &mut b,
+                )?;
+                let conv_w = self.inner.gdn_conv_weight(layer)?;
+                let a_param = self.inner.gdn_a_param(layer)?;
+                let dt_bias = self.inner.gdn_dt_bias(layer)?;
+                let norm_w = self.inner.gdn_norm_weight(layer)?;
+                for c in 0..k {
+                    gdn.causal_conv1d_step_silu(
+                        &qkv[c * conv_dim..(c + 1) * conv_dim],
+                        conv_w,
+                        &mut conv_out,
+                    )?;
+                    gdn.recurrent_step(
+                        &conv_out,
+                        &z[c * val_dim..(c + 1) * val_dim],
+                        &a[c * nv..(c + 1) * nv],
+                        &b[c * nv..(c + 1) * nv],
+                        a_param,
+                        dt_bias,
+                        decay_convention,
+                        head_mapping,
+                        norm_w,
+                        rms_norm_eps,
+                        &mut gdn_out[c * val_dim..(c + 1) * val_dim],
+                    )?;
+                    if snap_col == Some(c)
+                        && let Some((sc, sr)) = self.accel_gdn_snap[layer.get()].as_mut()
+                    {
+                        sc.copy_from_slice(gdn.conv_window());
+                        sr.copy_from_slice(gdn.recurrent_state());
+                    }
+                }
+                self.inner.project_linear(
+                    ProjectionOp::LinearAttnOut(layer),
+                    columns,
+                    &gdn_out,
+                    mixer_out,
+                )?;
+                self.fused_hits += 1;
+                Ok(true)
+            }
+
+            fn restore_accel_trunk_snapshot(
+                &mut self,
+                _new_seq_len: usize,
+            ) -> Result<(), ModelError> {
+                for (gdn_opt, snap_opt) in self.accel_gdn.iter_mut().zip(self.accel_gdn_snap.iter())
+                {
+                    if let (Some(gdn), Some((sc, sr))) = (gdn_opt.as_mut(), snap_opt.as_ref()) {
+                        gdn.restore_state(sc, sr)?;
+                    }
+                }
+                Ok(())
+            }
+
+            fn reset_accel_state(&mut self) -> Result<(), ModelError> {
+                for gdn in self.accel_gdn.iter_mut().flatten() {
+                    gdn.reset();
+                }
+                Ok(())
+            }
+        }
+
+        let cfg = tiny_hybrid_config()?;
+        let mut host_weights = SyntheticWeights::new(&cfg);
+        let mut fused_weights = FusedLinearWeights::new(&cfg)?;
+        let mut host_runner = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let mut fused_runner = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+
+        let mut host_snap = host_runner.allocate_trunk_snapshot();
+        let mut fused_snap = fused_runner.allocate_trunk_snapshot();
+
+        let _ = host_runner.forward_columns(&mut host_weights, &[2, 5, 9])?;
+        let _ = fused_runner.forward_columns(&mut fused_weights, &[2, 5, 9])?;
+        assert!(fused_weights.fused_hits > 0);
+
+        let _ = host_runner.forward_columns_with_snapshot(
+            &mut host_weights,
+            &[13, 17, 21],
+            Some((&mut host_snap, 0)),
+        )?;
+        let _ = fused_runner.forward_columns_with_snapshot(
+            &mut fused_weights,
+            &[13, 17, 21],
+            Some((&mut fused_snap, 0)),
+        )?;
+        host_runner.restore_trunk_snapshot(&host_snap)?;
+        fused_runner.restore_trunk_snapshot_with_weights(&mut fused_weights, &fused_snap)?;
+
+        let h_after = host_runner
+            .forward_columns(&mut host_weights, &[4, 8])?
+            .to_vec();
+        let f_after = fused_runner
+            .forward_columns(&mut fused_weights, &[4, 8])?
+            .to_vec();
+        for (i, (&a, &b)) in h_after.iter().zip(f_after.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "fused linear mixer mismatch at {i}"
+            );
+        }
+
+        // Exercise 2-step chained MTP draft and verify `rollback_mtp_to` clears `mtp_last_valid`.
+        assert!(
+            fused_runner
+                .forward_mtp_draft_from_mtp_hidden(&mut fused_weights, 1, 0)
+                .is_err()
+        );
+        let d1_logits =
+            fused_runner.forward_mtp_draft_from_trunk_col(&mut fused_weights, 4, 0, 0)?;
+        let d1 = argmax_token(d1_logits)?;
+        let mtp_pos_after_d1 = fused_runner.mtp_position().unwrap_or(0);
+        let d2_logits =
+            fused_runner.forward_mtp_draft_from_mtp_hidden(&mut fused_weights, d1, 1)?;
+        let _d2 = argmax_token(d2_logits)?;
+        fused_runner.rollback_mtp_to(mtp_pos_after_d1)?;
+        assert!(
+            fused_runner
+                .forward_mtp_draft_from_mtp_hidden(&mut fused_weights, d1, 1)
+                .is_err()
+        );
         Ok(())
     }
 }
