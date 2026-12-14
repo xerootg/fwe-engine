@@ -105,6 +105,26 @@ impl Q4Matrix {
         expected_out: usize,
         cuda: Option<&mut CudaBackend>,
     ) -> Result<Self, Qwen4GgufError> {
+        Self::load_matrix(gguf, name, expected_in, expected_out, false, cuda)
+    }
+
+    fn load_1d_or_row_2d(
+        gguf: &mut ShardedGgufFile,
+        name: &str,
+        expected_in: usize,
+        cuda: Option<&mut CudaBackend>,
+    ) -> Result<Self, Qwen4GgufError> {
+        Self::load_matrix(gguf, name, expected_in, 1, true, cuda)
+    }
+
+    fn load_matrix(
+        gguf: &mut ShardedGgufFile,
+        name: &str,
+        expected_in: usize,
+        expected_out: usize,
+        allow_1d: bool,
+        cuda: Option<&mut CudaBackend>,
+    ) -> Result<Self, Qwen4GgufError> {
         let (qtype, dims) = {
             let info = gguf
                 .tensor(name)
@@ -116,7 +136,10 @@ impl Q4Matrix {
                 info.dims().to_vec(),
             )
         };
-        if dims.len() != 2 || dims[0] != expected_in as u64 || dims[1] != expected_out as u64 {
+        let shape_ok =
+            (dims.len() == 2 && dims[0] == expected_in as u64 && dims[1] == expected_out as u64)
+                || (allow_1d && expected_out == 1 && dims == [expected_in as u64]);
+        if !shape_ok {
             return Err(Qwen4GgufError::ShapeMismatch {
                 tensor: name.to_owned(),
                 expected: vec![expected_in as u64, expected_out as u64],
@@ -516,7 +539,7 @@ impl MoeGateUpExps {
 
 #[derive(Debug)]
 struct SharedExpertWeights {
-    gate_inp: Vec<f32>,
+    gate_inp: Q4Matrix,
     gate: Q4Matrix,
     up: Q4Matrix,
     down: Q4Matrix,
@@ -524,7 +547,7 @@ struct SharedExpertWeights {
 
 impl SharedExpertWeights {
     fn resident_bytes(&self) -> usize {
-        self.gate_inp.len() * 4
+        self.gate_inp.resident_bytes()
             + self.gate.resident_bytes()
             + self.up.resident_bytes()
             + self.down.resident_bytes()
@@ -645,6 +668,7 @@ pub struct Qwen4GgufModel {
     shexp_gate_buf: Vec<f32>,
     shexp_up_buf: Vec<f32>,
     shexp_down_buf: Vec<f32>,
+    shexp_gate_scores: [f32; MAX_BATCH_COLUMNS],
     ple_row_buf: Vec<u8>,
 }
 
@@ -1095,7 +1119,12 @@ fn load_block_weights(
 
     let shexp_ff = moe_spec.shared_expert_intermediate_size();
     let shared = SharedExpertWeights {
-        gate_inp: read_f32_1d(gguf, &format!("blk.{il}.ffn_gate_inp_shexp.weight"), h)?,
+        gate_inp: Q4Matrix::load_1d_or_row_2d(
+            gguf,
+            &format!("blk.{il}.ffn_gate_inp_shexp.weight"),
+            h,
+            cuda.as_deref_mut(),
+        )?,
         gate: Q4Matrix::load_2d(
             gguf,
             &format!("blk.{il}.ffn_gate_shexp.weight"),
@@ -1453,6 +1482,7 @@ impl Qwen4GgufModel {
             shexp_gate_buf: vec![0.0_f32; shexp_buf_len],
             shexp_up_buf: vec![0.0_f32; shexp_buf_len],
             shexp_down_buf: vec![0.0_f32; shexp_down_len],
+            shexp_gate_scores: [0.0_f32; MAX_BATCH_COLUMNS],
             ple_row_buf: vec![0u8; ple_row_bytes],
         })
     }
@@ -2708,18 +2738,23 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             k,
             &mut self.shexp_down_buf[..kh],
         )?;
+        execute_q4_matrix(
+            &sh.gate_inp,
+            &mut self.cpu,
+            self.cuda.as_mut(),
+            &mut self.q8k_scratch,
+            x,
+            k,
+            &mut self.shexp_gate_scores[..k],
+        )?;
         for col in 0..k {
-            let xc = &x[col * h..(col + 1) * h];
-            let mut dot = 0.0_f64;
-            for (&xv, &wv) in xc.iter().zip(sh.gate_inp.iter()) {
-                dot += f64::from(xv) * f64::from(wv);
-            }
-            if !dot.is_finite() {
+            let score = self.shexp_gate_scores[col];
+            if !score.is_finite() {
                 return Err(Qwen4RunnerError::Backend(
                     "non-finite shared expert gate score".to_owned(),
                 ));
             }
-            let s = sigmoid(dot as f32);
+            let s = sigmoid(score);
             let dst = &mut in_out[col * h..(col + 1) * h];
             let src = &self.shexp_down_buf[col * h..(col + 1) * h];
             for (d, &v) in dst.iter_mut().zip(src.iter()) {
