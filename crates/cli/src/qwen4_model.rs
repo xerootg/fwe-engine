@@ -136,9 +136,11 @@ impl Q4Matrix {
             return Err(Qwen4GgufError::InvalidQuantLayout(name.to_owned()));
         }
 
-        // Keep IQ4_XS matrices host-resident on CPU so activation quantization matches the
-        // Q8_K CPU/FPGA contract (CUDA's IQ4_XS GEMV currently uses F32 activations, which would
-        // shift logits across `--gpu-vram-mib` settings).
+        // Keep IQ4_XS matrices host-resident on CPU: the CPU/FPGA IQ4_XS path quantizes
+        // activations to 8-bit Q8_K, whereas CUDA's IQ4_XS GEMV uses unquantized F32
+        // activations (an algorithm difference beyond FP32 reduction order). Other supported
+        // formats use F32 activations on both CPU and CUDA (matching `gguf_model.rs`, with
+        // standard ULP-level warp vs AVX2 reduction-order differences across devices).
         if let Some(gpu) = cuda
             && qtype != QuantType::Iq4Xs
             && CudaBackend::supports_quant(qtype)
