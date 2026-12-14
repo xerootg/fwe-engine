@@ -191,7 +191,7 @@ struct GenerationOutcome {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -203,6 +203,8 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut gpu_vram_mib: u64 = 0;
     let mut fpga_dev: Option<String> = None;
     let mut fpga_share: Option<f64> = None;
+    let mut fpga_cpu: Option<usize> = None;
+    let mut fpga_max_k: Option<usize> = None;
     let mut use_mtp = false;
     let mut spec_ngram: usize = 0;
     let mut spec_draft_max: Option<usize> = None;
@@ -268,6 +270,18 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                         .parse()?,
                 );
             }
+            "--fpga-cpu" => {
+                i += 1;
+                fpga_cpu = Some(args.get(i).ok_or("--fpga-cpu requires a value")?.parse()?);
+            }
+            "--fpga-max-k" => {
+                i += 1;
+                fpga_max_k = Some(
+                    args.get(i)
+                        .ok_or("--fpga-max-k requires a value")?
+                        .parse()?,
+                );
+            }
             "--use-mtp" => {
                 use_mtp = true;
             }
@@ -328,14 +342,20 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             );
         }
     }
-    if fpga_share.is_some() && fpga_dev.is_none() {
-        return Err("`--fpga-share` requires `--fpga-dev <prefix>`".into());
+    if (fpga_share.is_some() || fpga_cpu.is_some() || fpga_max_k.is_some()) && fpga_dev.is_none() {
+        return Err(
+            "`--fpga-share`, `--fpga-cpu`, and `--fpga-max-k` require `--fpga-dev <prefix>`".into(),
+        );
     }
     let fpga_cfg = match fpga_dev {
-        Some(dev_prefix) => Some(FpgaSplitConfig::xdma(
-            dev_prefix,
-            fpga_share.unwrap_or(0.08),
-        )?),
+        Some(dev_prefix) => {
+            let mut cfg = FpgaSplitConfig::xdma(dev_prefix, fpga_share.unwrap_or(0.08))?
+                .with_pin_cpu(fpga_cpu);
+            if let Some(mk) = fpga_max_k {
+                cfg = cfg.with_max_k(mk)?;
+            }
+            Some(cfg)
+        }
         None => None,
     };
     let api_key = match api_key_env {
@@ -428,7 +448,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .map_or(0, |d| d.as_secs());
 
     eprintln!(
-        "Loaded {:.2} GiB weights in {:.2}s (alias={}, threads={}, avx2={}, gpu_vram={:.1} MiB [kv={}, gdn={}], fpga_ddr4={:.1} MiB [{} matrices], kv={:?}, ctx={}, mtp={}, ngram={}, auth={})",
+        "Loaded {:.2} GiB weights in {:.2}s (alias={}, threads={}, avx2={}, gpu_vram={:.1} MiB [kv={}, gdn={}], fpga_ddr4={:.1} MiB [{} matrices, cpu={:?}, poll={:?}], kv={:?}, ctx={}, mtp={}, ngram={}, auth={})",
         (model.resident_weight_bytes() as f64) / (1024.0 * 1024.0 * 1024.0),
         load_secs,
         model_alias,
@@ -439,6 +459,8 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         model.cuda_gdn_layers(),
         (model.fpga_ddr4_used_bytes() as f64) / (1024.0 * 1024.0),
         model.fpga_split_matrices(),
+        model.fpga_pinned_cpu(),
+        model.fpga_poll_mode(),
         kv_precision,
         max_seq_len,
         use_mtp,

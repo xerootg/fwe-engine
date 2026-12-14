@@ -41,11 +41,17 @@ enum FpgaSplitTransport {
     Simulated,
 }
 
+/// Default maximum column width routed through the FPGA row-split path before falling back
+/// to register-tiled host AVX2 prefill (avoids stalling K=32 prefill on single-column RTL).
+pub const DEFAULT_FPGA_MAX_K: usize = 4;
+
 /// Validated configuration for live (or simulated) FPGA FFN row-splitting inside `GgufCpuModel`.
 #[derive(Debug, Clone)]
 pub struct FpgaSplitConfig {
     transport: FpgaSplitTransport,
     row_share: f64,
+    pin_cpu: Option<usize>,
+    max_k: usize,
 }
 
 impl FpgaSplitConfig {
@@ -59,6 +65,8 @@ impl FpgaSplitConfig {
         Ok(Self {
             transport: FpgaSplitTransport::Xdma { dev_prefix },
             row_share,
+            pin_cpu: None,
+            max_k: DEFAULT_FPGA_MAX_K,
         })
     }
 
@@ -69,7 +77,27 @@ impl FpgaSplitConfig {
         Ok(Self {
             transport: FpgaSplitTransport::Simulated,
             row_share,
+            pin_cpu: None,
+            max_k: DEFAULT_FPGA_MAX_K,
         })
+    }
+
+    /// Sets an optional Linux CPU index to pin the dedicated async FPGA worker thread onto
+    /// (e.g. an efficiency core outside the host P-core worker pool).
+    #[must_use]
+    pub const fn with_pin_cpu(mut self, pin_cpu: Option<usize>) -> Self {
+        self.pin_cpu = pin_cpu;
+        self
+    }
+
+    /// Sets the maximum column batch width (`1..=MAX_BATCH_COLUMNS`) routed through the FPGA;
+    /// wider prefill batches (`k > max_k`) execute on the host AVX2 kernel directly.
+    pub fn with_max_k(mut self, max_k: usize) -> Result<Self, GgufModelError> {
+        if max_k == 0 || max_k > MAX_BATCH_COLUMNS {
+            return Err(GgufModelError::InvalidFpgaMaxK(max_k));
+        }
+        self.max_k = max_k;
+        Ok(self)
     }
 
     fn validate_share(row_share: f64) -> Result<(), GgufModelError> {
@@ -82,6 +110,16 @@ impl FpgaSplitConfig {
     #[must_use]
     pub const fn row_share(&self) -> f64 {
         self.row_share
+    }
+
+    #[must_use]
+    pub const fn pin_cpu(&self) -> Option<usize> {
+        self.pin_cpu
+    }
+
+    #[must_use]
+    pub const fn max_k(&self) -> usize {
+        self.max_k
     }
 }
 
@@ -119,12 +157,14 @@ enum LoadedMatrix {
         sb_per_row: usize,
     },
     Iq4XsFpgaSplit {
-        /// Complementary CPU rows `[fpga_rows..out_dim)` (FPGA rows live in DDR4 only).
-        cpu_blocks: Vec<Iq4XsBlock>,
+        /// Full row-major host copy (`[0..out_dim)`); rows `[fpga_rows..out_dim)` run on CPU in
+        /// parallel with FPGA for `k <= fpga_max_k`, and all rows run on CPU for wider prefill.
+        all_cpu_blocks: Vec<Iq4XsBlock>,
         fpga_slice: UploadedWeightSlice,
         in_dim: usize,
         out_dim: usize,
         fpga_rows: usize,
+        fpga_max_k: usize,
         sb_per_row: usize,
     },
     Mixed {
@@ -168,7 +208,7 @@ impl LoadedMatrix {
         expected_in: usize,
         expected_out: usize,
         cuda: Option<&mut CudaBackend>,
-        fpga: Option<(&mut FpgaBackend, f64)>,
+        fpga: Option<(&mut FpgaBackend, f64, usize)>,
     ) -> Result<Self, GgufModelError> {
         let (qtype, dims) = {
             let info = gguf
@@ -229,7 +269,7 @@ impl LoadedMatrix {
                 );
             }
 
-            if let Some((fpga_dev, row_share)) = fpga
+            if let Some((fpga_dev, row_share, fpga_max_k)) = fpga
                 && sb_per_row <= FPGA_MAX_SUPER_BLOCKS
             {
                 let max_slot_rows = fpga_dev.max_rows().min(DDR4_RES_SLOT_BYTES / 4);
@@ -252,13 +292,13 @@ impl LoadedMatrix {
                     let fpga_slice = fpga_dev
                         .upload_iq4_xs_slice(&blocks[..split_idx], sb_per_row, fpga_rows)
                         .map_err(GgufModelError::Fpga)?;
-                    let cpu_blocks = blocks.split_off(split_idx);
                     return Ok(Self::Iq4XsFpgaSplit {
-                        cpu_blocks,
+                        all_cpu_blocks: blocks,
                         fpga_slice,
                         in_dim: expected_in,
                         out_dim: expected_out,
                         fpga_rows,
+                        fpga_max_k,
                         sb_per_row,
                     });
                 }
@@ -346,6 +386,7 @@ impl LoadedMatrix {
         fpga: Option<&mut FpgaBackend>,
         fpga_stats: &mut XdmaJobStats,
         fpga_jobs: &mut u64,
+        fpga_wait_ns: Option<&mut u64>,
         q8k_scratch: &mut [Q8KBlock],
         split_fpga_scratch: &mut [f32],
         split_cpu_scratch: &mut [f32],
@@ -377,12 +418,28 @@ impl LoadedMatrix {
                     .map_err(|_| ModelError::WeightProvider("CPU IQ4_XS execution failed"))
             }
             Self::Iq4XsFpgaSplit {
-                cpu_blocks,
+                all_cpu_blocks,
                 fpga_slice,
                 fpga_rows,
+                fpga_max_k,
                 sb_per_row,
                 ..
             } => {
+                let q8_acts = quantize_activations_q8k(input, in_dim, k, *sb_per_row, q8k_scratch)?;
+                if k > *fpga_max_k {
+                    return backend
+                        .execute_iq4_xs_direct(
+                            all_cpu_blocks,
+                            q8_acts,
+                            *sb_per_row,
+                            out_dim,
+                            columns,
+                            output,
+                        )
+                        .map_err(|_| {
+                            ModelError::WeightProvider("CPU prefill fallback execution failed")
+                        });
+                }
                 let fpga_dev = fpga.ok_or(ModelError::WeightProvider(
                     "FPGA-split matrix scheduled without initialized FPGA backend",
                 ))?;
@@ -392,6 +449,13 @@ impl LoadedMatrix {
                     .ok_or(ModelError::WeightProvider(
                         "invalid FPGA/CPU split row partition",
                     ))?;
+                let split_idx = fpga_rows
+                    .checked_mul(*sb_per_row)
+                    .filter(|&idx| idx <= all_cpu_blocks.len())
+                    .ok_or(ModelError::WeightProvider(
+                        "invalid FPGA/CPU split block index",
+                    ))?;
+                let cpu_blocks = &all_cpu_blocks[split_idx..];
                 let fpga_out_len = k.checked_mul(*fpga_rows).ok_or(ModelError::WeightProvider(
                     "FPGA split output size overflow",
                 ))?;
@@ -404,8 +468,8 @@ impl LoadedMatrix {
                         "FPGA-split scratch buffer under-allocated",
                     ));
                 }
-                let q8_acts = quantize_activations_q8k(input, in_dim, k, *sb_per_row, q8k_scratch)?;
-                // 1. Kick off FPGA DDR4 slice first so fabric work overlaps with CPU threads.
+                // 1. Kick off FPGA DDR4 slice first on the lock-free async worker so DMA + fabric
+                //    overlap 100% with the host P-core worker pool.
                 let pending = fpga_dev
                     .submit_uploaded_slice(*fpga_slice, q8_acts, columns)
                     .map_err(|_| ModelError::WeightProvider("FPGA split submit failed"))?;
@@ -420,7 +484,13 @@ impl LoadedMatrix {
                         columns,
                         cpu_dst,
                     );
+                    let t_wait = fpga_wait_ns.as_ref().map(|_| Instant::now());
                     let fpga_res = fpga_dev.finish_uploaded_slice(pending, fpga_dst);
+                    if let (Some(acc), Some(t0)) = (fpga_wait_ns, t_wait) {
+                        *acc = acc.saturating_add(
+                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
+                    }
                     cpu_res
                         .map_err(|_| ModelError::WeightProvider("CPU split execution failed"))?;
                     let st = fpga_res
@@ -438,8 +508,14 @@ impl LoadedMatrix {
                         &mut split_cpu_scratch[..cpu_out_len],
                     );
                     // 3. Always join the in-flight FPGA job before returning so hardware never stays busy.
+                    let t_wait = fpga_wait_ns.as_ref().map(|_| Instant::now());
                     let fpga_res = fpga_dev
                         .finish_uploaded_slice(pending, &mut split_fpga_scratch[..fpga_out_len]);
+                    if let (Some(acc), Some(t0)) = (fpga_wait_ns, t_wait) {
+                        *acc = acc.saturating_add(
+                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
+                    }
                     cpu_res
                         .map_err(|_| ModelError::WeightProvider("CPU split execution failed"))?;
                     let st = fpga_res
@@ -572,6 +648,7 @@ pub struct ModelProfile {
     pub cpu_iq4xs_ns: u64,
     pub cpu_iq4xs_calls: u64,
     pub fpga_split_ns: u64,
+    pub fpga_split_wait_ns: u64,
     pub fpga_split_calls: u64,
     pub cpu_mixed_ns: u64,
     pub cpu_mixed_calls: u64,
@@ -676,13 +753,19 @@ impl GgufCpuModel {
             let max_fpga_rows = inter.max(h).min(DDR4_RES_SLOT_BYTES / 4);
             let dev = match &fcfg.transport {
                 #[cfg(test)]
-                FpgaSplitTransport::Simulated => FpgaBackend::new_simulated(profile, max_fpga_rows),
-                FpgaSplitTransport::Xdma { dev_prefix } => {
-                    FpgaBackend::open_xdma(dev_prefix, profile, max_fpga_rows)
+                FpgaSplitTransport::Simulated => {
+                    FpgaBackend::new_simulated_async(profile, max_fpga_rows, fcfg.pin_cpu())
                         .map_err(GgufModelError::Fpga)?
                 }
+                FpgaSplitTransport::Xdma { dev_prefix } => FpgaBackend::open_xdma_with_cpu(
+                    dev_prefix,
+                    profile,
+                    max_fpga_rows,
+                    fcfg.pin_cpu(),
+                )
+                .map_err(GgufModelError::Fpga)?,
             };
-            Some((dev, fcfg.row_share()))
+            Some((dev, fcfg.row_share(), fcfg.max_k()))
         } else {
             None
         };
@@ -1030,7 +1113,7 @@ impl GgufCpuModel {
                         in_d,
                         out_d,
                         cuda.as_mut(),
-                        fpga.as_mut().map(|(d, s)| (d, *s)),
+                        fpga.as_mut().map(|(d, s, mk)| (d, *s, *mk)),
                     )?;
                     match slot_id {
                         0 => ffn_gates[il] = Some(mat),
@@ -1070,7 +1153,7 @@ impl GgufCpuModel {
             .checked_mul(max_sb)
             .ok_or(GgufModelError::DimensionOverflow)?;
         let q8k_scratch = vec![Q8KBlock::zero(); q8k_len];
-        let fpga_backend = fpga.map(|(dev, _)| dev);
+        let fpga_backend = fpga.map(|(dev, _, _)| dev);
         let (split_fpga_scratch, split_cpu_scratch) = if fpga_backend.is_some() {
             let split_cap = MAX_BATCH_COLUMNS
                 .checked_mul(inter.max(h))
@@ -1164,6 +1247,16 @@ impl GgufCpuModel {
     }
 
     #[must_use]
+    pub fn fpga_pinned_cpu(&self) -> Option<usize> {
+        self.fpga.as_ref().and_then(FpgaBackend::pinned_cpu)
+    }
+
+    #[must_use]
+    pub fn fpga_poll_mode(&self) -> Option<bool> {
+        self.fpga.as_ref().and_then(FpgaBackend::poll_mode)
+    }
+
+    #[must_use]
     pub const fn fpga_stats(&self) -> XdmaJobStats {
         self.fpga_stats
     }
@@ -1216,11 +1309,12 @@ impl GgufCpuModel {
                     (blocks.len() as u64) * (IQ4_XS_BLOCK_BYTES as u64)
                 }
                 LoadedMatrix::Iq4XsFpgaSplit {
-                    cpu_blocks,
+                    all_cpu_blocks,
                     fpga_slice,
                     ..
                 } => {
-                    (cpu_blocks.len() as u64) * (IQ4_XS_BLOCK_BYTES as u64) + fpga_slice.byte_len()
+                    (all_cpu_blocks.len() as u64) * (IQ4_XS_BLOCK_BYTES as u64)
+                        + fpga_slice.byte_len()
                 }
                 LoadedMatrix::Mixed { raw, .. } => raw.len() as u64,
                 LoadedMatrix::Cuda { byte_len, .. } => *byte_len as u64,
@@ -1416,12 +1510,16 @@ impl Qwen35Weights for GgufCpuModel {
     ) -> Result<(), ModelError> {
         let t0 = self.profile_enabled.then(Instant::now);
         let mat = self.weights.matrix_for_op(op)?;
+        let fpga_wait = self
+            .profile_enabled
+            .then_some(&mut self.profile.fpga_split_wait_ns);
         mat.execute(
             &mut self.backend,
             self.cuda.as_mut(),
             self.fpga.as_mut(),
             &mut self.fpga_stats,
             &mut self.fpga_jobs,
+            fpga_wait,
             &mut self.q8k_scratch,
             &mut self.split_fpga_scratch,
             &mut self.split_cpu_scratch,
@@ -1884,6 +1982,7 @@ pub enum GgufModelError {
     Fpga(FpgaError),
     InvalidFpgaDevice(String),
     InvalidFpgaShare(f64),
+    InvalidFpgaMaxK(usize),
     DimensionOverflow,
     UnsupportedMtpDepth(usize),
     MissingTensor(String),
@@ -1910,6 +2009,10 @@ impl fmt::Display for GgufModelError {
             Self::InvalidFpgaShare(share) => write!(
                 f,
                 "invalid --fpga-share `{share}` (must be finite and in (0.0, 0.9])"
+            ),
+            Self::InvalidFpgaMaxK(max_k) => write!(
+                f,
+                "invalid --fpga-max-k `{max_k}` (must be in 1..={MAX_BATCH_COLUMNS})"
             ),
             Self::DimensionOverflow => write!(f, "model dimension arithmetic overflow"),
             Self::UnsupportedMtpDepth(count) => {
@@ -2536,7 +2639,7 @@ mod tests {
         }
 
         // Also exercise the zero-copy K=1 FPGA-split path sequentially against CPU-only K=1.
-        let mut r_fpga_k1 = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        let mut r_fpga_k1 = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
         let mut fpga_k1_logits = Vec::new();
         for &tok in &prompt_ids {
             fpga_k1_logits.extend_from_slice(r_fpga_k1.forward_columns(&mut fpga_model, &[tok])?);
@@ -2548,6 +2651,34 @@ mod tests {
                 "FPGA-split K=1 GGUF logit mismatch at {i}: cpu={a} vs fpga={b}"
             );
         }
+
+        // Verify `fpga_max_k` prefill bypass: with `max_k = 2`, a K=3 batch must run 100% on CPU
+        // (zero FPGA jobs) and produce bit-identical logits, while K=1 still uses the async FPGA.
+        let bypass_cfg = FpgaSplitConfig::simulated(0.25)?.with_max_k(2)?;
+        let mut gguf_bypass = GgufFile::open(&gguf_path)?;
+        let mut bypass_model =
+            GgufCpuModel::from_gguf(&mut gguf_bypass, 4, 0, None, Some(&bypass_cfg))?;
+        let mut r_bypass = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        let bypass_logits = r_bypass
+            .forward_columns(&mut bypass_model, &prompt_ids)?
+            .to_vec();
+        assert_eq!(
+            bypass_model.fpga_jobs(),
+            0,
+            "K=3 batch should bypass FPGA when max_k=2"
+        );
+        for (i, (&a, &b)) in batch_logits.iter().zip(bypass_logits.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "FPGA bypass K=3 logit mismatch at {i}: cpu={a} vs bypass={b}"
+            );
+        }
+        let _ = r_bypass.forward_columns(&mut bypass_model, &[prompt_ids[0]])?;
+        assert!(
+            bypass_model.fpga_jobs() > 0,
+            "K=1 decode should still use async FPGA when max_k=2"
+        );
         Ok(())
     }
 }
