@@ -342,22 +342,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             );
         }
     }
-    if (fpga_share.is_some() || fpga_cpu.is_some() || fpga_max_k.is_some()) && fpga_dev.is_none() {
-        return Err(
-            "`--fpga-share`, `--fpga-cpu`, and `--fpga-max-k` require `--fpga-dev <prefix>`".into(),
-        );
-    }
-    let fpga_cfg = match fpga_dev {
-        Some(dev_prefix) => {
-            let mut cfg = FpgaSplitConfig::xdma(dev_prefix, fpga_share.unwrap_or(0.08))?
-                .with_pin_cpu(fpga_cpu);
-            if let Some(mk) = fpga_max_k {
-                cfg = cfg.with_max_k(mk)?;
-            }
-            Some(cfg)
-        }
-        None => None,
-    };
+    let fpga_cfg = FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k)?;
     let api_key = match api_key_env {
         Some(var_name) => {
             let val = std::env::var(&var_name).map_err(|_| {

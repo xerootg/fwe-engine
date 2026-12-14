@@ -41,6 +41,9 @@ enum FpgaSplitTransport {
     Simulated,
 }
 
+/// Default row share offloaded to the FPGA when `--fpga-dev` is enabled without `--fpga-share`.
+pub const DEFAULT_FPGA_SHARE: f64 = 0.08;
+
 /// Default maximum column width routed through the FPGA row-split path before falling back
 /// to register-tiled host AVX2 prefill (avoids stalling K=32 prefill on single-column RTL).
 pub const DEFAULT_FPGA_MAX_K: usize = 4;
@@ -68,6 +71,27 @@ impl FpgaSplitConfig {
             pin_cpu: None,
             max_k: DEFAULT_FPGA_MAX_K,
         })
+    }
+
+    /// Validates and constructs an optional `FpgaSplitConfig` from shared CLI flag values.
+    pub fn from_cli_args(
+        dev_prefix: Option<String>,
+        row_share: Option<f64>,
+        pin_cpu: Option<usize>,
+        max_k: Option<usize>,
+    ) -> Result<Option<Self>, GgufModelError> {
+        let Some(dev_prefix) = dev_prefix else {
+            if row_share.is_some() || pin_cpu.is_some() || max_k.is_some() {
+                return Err(GgufModelError::FpgaOptionsRequireDevice);
+            }
+            return Ok(None);
+        };
+        let mut cfg =
+            Self::xdma(dev_prefix, row_share.unwrap_or(DEFAULT_FPGA_SHARE))?.with_pin_cpu(pin_cpu);
+        if let Some(mk) = max_k {
+            cfg = cfg.with_max_k(mk)?;
+        }
+        Ok(Some(cfg))
     }
 
     /// Validates and constructs a simulated FPGA split configuration (for CI/tests without hardware).
@@ -1590,9 +1614,16 @@ impl Qwen35Weights for GgufCpuModel {
                     self.profile.cpu_iq4xs_ns = self.profile.cpu_iq4xs_ns.saturating_add(dt);
                     self.profile.cpu_iq4xs_calls = self.profile.cpu_iq4xs_calls.saturating_add(1);
                 }
-                LoadedMatrix::Iq4XsFpgaSplit { .. } => {
-                    self.profile.fpga_split_ns = self.profile.fpga_split_ns.saturating_add(dt);
-                    self.profile.fpga_split_calls = self.profile.fpga_split_calls.saturating_add(1);
+                LoadedMatrix::Iq4XsFpgaSplit { fpga_max_k, .. } => {
+                    if columns.get() > *fpga_max_k {
+                        self.profile.cpu_iq4xs_ns = self.profile.cpu_iq4xs_ns.saturating_add(dt);
+                        self.profile.cpu_iq4xs_calls =
+                            self.profile.cpu_iq4xs_calls.saturating_add(1);
+                    } else {
+                        self.profile.fpga_split_ns = self.profile.fpga_split_ns.saturating_add(dt);
+                        self.profile.fpga_split_calls =
+                            self.profile.fpga_split_calls.saturating_add(1);
+                    }
                 }
                 LoadedMatrix::Mixed { qtype, .. } => {
                     if self.backend.uses_avx2_for_mixed(*qtype) {
@@ -1983,6 +2014,7 @@ pub enum GgufModelError {
     InvalidFpgaDevice(String),
     InvalidFpgaShare(f64),
     InvalidFpgaMaxK(usize),
+    FpgaOptionsRequireDevice,
     DimensionOverflow,
     UnsupportedMtpDepth(usize),
     MissingTensor(String),
@@ -2013,6 +2045,10 @@ impl fmt::Display for GgufModelError {
             Self::InvalidFpgaMaxK(max_k) => write!(
                 f,
                 "invalid --fpga-max-k `{max_k}` (must be in 1..={MAX_BATCH_COLUMNS})"
+            ),
+            Self::FpgaOptionsRequireDevice => write!(
+                f,
+                "`--fpga-share`, `--fpga-cpu`, and `--fpga-max-k` require `--fpga-dev <prefix>`"
             ),
             Self::DimensionOverflow => write!(f, "model dimension arithmetic overflow"),
             Self::UnsupportedMtpDepth(count) => {

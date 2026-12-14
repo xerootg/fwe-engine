@@ -99,6 +99,10 @@ pub enum FpgaError {
     WorkerDisconnected,
     WorkerRingFull,
     WorkerPanicked,
+    WorkerSequenceMismatch {
+        expected: u64,
+        actual: u64,
+    },
     Format(FormatError),
     Xdma(XdmaError),
     Backend(BackendError),
@@ -160,6 +164,10 @@ impl fmt::Display for FpgaError {
             Self::WorkerDisconnected => write!(f, "async FPGA worker thread disconnected"),
             Self::WorkerRingFull => write!(f, "async FPGA worker submission ring is full"),
             Self::WorkerPanicked => write!(f, "async FPGA worker thread panicked"),
+            Self::WorkerSequenceMismatch { expected, actual } => write!(
+                f,
+                "async FPGA worker sequence mismatch: expected {expected}, got {actual}"
+            ),
             Self::Format(err) => write!(f, "FPGA format error: {err}"),
             Self::Xdma(err) => write!(f, "FPGA XDMA error: {err}"),
             Self::Backend(err) => write!(f, "FPGA backend error: {err}"),
@@ -568,8 +576,9 @@ impl FpgaBackend {
 
     /// Submits a non-blocking K-column (`1..=MAX_BATCH_COLUMNS`) job against a previously uploaded DDR4 slice.
     ///
-    /// Returns immediately once the final column is launched on hardware so host CPU threads can
-    /// compute complementary rows concurrently before calling `finish_uploaded_slice`.
+    /// On the async worker transport, enqueues one descriptor onto the lock-free SPSC ring and
+    /// returns immediately so host CPU threads can compute complementary rows concurrently before
+    /// calling `finish_uploaded_slice`.
     pub fn submit_uploaded_slice(
         &mut self,
         slice: UploadedWeightSlice,
@@ -657,19 +666,14 @@ impl FpgaBackend {
         pending: FpgaPending,
         output: &mut [f32],
     ) -> Result<XdmaJobStats, FpgaError> {
-        if output.len() != pending.output_len {
-            if matches!(pending.mode, PendingMode::AsyncWorker { .. })
-                && let FpgaTransport::AsyncWorker(worker) = &mut self.transport
-            {
-                let _ = worker.drain_in_flight();
-            }
-            return Err(FpgaError::OutputLengthMismatch {
-                expected: pending.output_len,
-                actual: output.len(),
-            });
-        }
         match pending.mode {
             PendingMode::Simulated { stats } => {
+                if output.len() != pending.output_len {
+                    return Err(FpgaError::OutputLengthMismatch {
+                        expected: pending.output_len,
+                        actual: output.len(),
+                    });
+                }
                 if pending.output_len > self.scratch.len() {
                     return Err(FpgaError::OutputLengthMismatch {
                         expected: self.scratch.len(),
@@ -690,6 +694,9 @@ impl FpgaBackend {
                         "pending async worker token given to synchronous FPGA backend",
                     )));
                 };
+                // Delegate sequence matching first, then exact `output.len()` validation (and
+                // matched-job draining on mismatch) so a stale `FpgaPending` never drains an
+                // unrelated active in-flight job.
                 let stats = worker.finish_compute(seq, output)?;
                 self.last_stats = Some(stats);
                 Ok(stats)
@@ -769,7 +776,7 @@ impl RowSliceBackend for FpgaBackend {
                     BackendError::OutputSliceLengthMismatch { expected, actual }
                 }
                 FpgaError::Backend(be) => be,
-                _ => BackendError::HardwareUnavailable("FPGA XDMA finish_uploaded_slice failed"),
+                _ => BackendError::HardwareUnavailable("FPGA async finish_uploaded_slice failed"),
             })
     }
 }
@@ -941,8 +948,33 @@ mod tests {
             }
         }
 
-        // Abandoning an in-flight `FpgaPending` must drain cleanly before the next job executes.
-        let _abandoned = fpga.submit_uploaded_slice(handle, &acts[..nb], ColumnBatch::new(1)?)?;
+        // Stale `FpgaPending` (even with wrong `output.len()`) must fail with
+        // `WorkerSequenceMismatch` WITHOUT draining or clobbering an active in-flight job.
+        let stale_p1 = fpga.submit_uploaded_slice(handle, &acts[..nb], ColumnBatch::new(1)?)?;
+        let live_p2 = fpga.submit_uploaded_slice(handle, &acts[..2 * nb], ColumnBatch::new(2)?)?;
+        let mut wrong_len = vec![0.0_f32; 3 * n_rows];
+        assert!(matches!(
+            fpga.finish_uploaded_slice(stale_p1, &mut wrong_len),
+            Err(FpgaError::WorkerSequenceMismatch { .. })
+        ));
+        let mut live_out = vec![0.0_f32; 2 * n_rows];
+        fpga.finish_uploaded_slice(live_p2, &mut live_out)?;
+        for c in 0..2 {
+            let a_col = &acts[c * nb..(c + 1) * nb];
+            for r in 0..n_rows {
+                let expected = vec_dot_iq4_xs_q8_k(&weights[r * nb..(r + 1) * nb], a_col)?;
+                assert_eq!(expected.to_bits(), live_out[c * n_rows + r].to_bits());
+            }
+        }
+
+        // Matched `FpgaPending` with mismatched `output.len()` drains cleanly so subsequent jobs succeed.
+        let bad_out_p = fpga.submit_uploaded_slice(handle, &acts[..nb], ColumnBatch::new(1)?)?;
+        let mut short_out = vec![0.0_f32; n_rows - 1];
+        assert!(matches!(
+            fpga.finish_uploaded_slice(bad_out_p, &mut short_out),
+            Err(FpgaError::OutputLengthMismatch { expected, actual })
+                if expected == n_rows && actual == n_rows - 1
+        ));
 
         // Unknown slice handle propagates worker error cleanly without poisoning subsequent jobs.
         let bogus_handle = UploadedWeightSlice {

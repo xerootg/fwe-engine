@@ -88,7 +88,8 @@ pub(crate) struct AsyncFpgaWorker {
     thread: Thread,
     handle: Option<JoinHandle<()>>,
     next_seq: u64,
-    in_flight_seq: Option<u64>,
+    /// Currently executing `(sequence, expected_output_len)` job, if any.
+    in_flight: Option<(u64, usize)>,
     max_rows: usize,
     pin_cpu: Option<usize>,
     poll_mode: Option<bool>,
@@ -102,7 +103,7 @@ impl core::fmt::Debug for AsyncFpgaWorker {
             .field("pin_cpu", &self.pin_cpu)
             .field("poll_mode", &self.poll_mode)
             .field("is_hardware", &self.is_hardware)
-            .field("in_flight_seq", &self.in_flight_seq)
+            .field("in_flight", &self.in_flight)
             .finish()
     }
 }
@@ -197,7 +198,7 @@ impl AsyncFpgaWorker {
             thread,
             handle: Some(handle),
             next_seq: 1,
-            in_flight_seq: None,
+            in_flight: None,
             max_rows,
             pin_cpu,
             poll_mode,
@@ -223,14 +224,13 @@ impl AsyncFpgaWorker {
     /// Blocks until any previously abandoned in-flight job completes so shared staging buffers
     /// are exclusively owned by the producer again.
     pub(crate) fn drain_in_flight(&mut self) -> Result<(), FpgaError> {
-        let Some(expected_seq) = self.in_flight_seq else {
+        let Some((expected_seq, _)) = self.in_flight else {
             return Ok(());
         };
         let comp = self.wait_completion(expected_seq)?;
-        self.in_flight_seq = None;
         if comp.status != COMP_STATUS_OK {
-            // SAFETY: `in_flight_seq` is cleared after `complete_rx.try_pop()` (`Acquire`),
-            // so producer has exclusive access to `result_error`.
+            // SAFETY: `wait_completion` cleared `in_flight` after `complete_rx.try_pop()`
+            // (`Acquire`), so producer has exclusive access to `result_error`.
             let _ = unsafe { (*self.shared.result_error.get()).take() };
         }
         Ok(())
@@ -295,9 +295,8 @@ impl AsyncFpgaWorker {
             format_code: 0,
             flags: DESC_FLAG_UPLOAD,
         };
-        self.enqueue_and_wake(desc)?;
+        self.enqueue_and_wake(desc, 0)?;
         let comp = self.wait_completion(seq)?;
-        self.in_flight_seq = None;
         if comp.status != COMP_STATUS_OK {
             // SAFETY: completion popped with `Acquire`; producer has exclusive access.
             let err = unsafe { (*self.shared.result_error.get()).take() };
@@ -365,7 +364,7 @@ impl AsyncFpgaWorker {
         let desc = DescriptorSlot {
             sequence: seq,
             weight_ddr_addr: slice.ddr_base,
-            activation_host_addr: slice.byte_len,
+            activation_host_addr: 0,
             result_host_addr: 0,
             row_count: u32::try_from(slice.rows).map_err(|_| FormatError::SizeOverflow)?,
             super_blocks_per_row: u32::try_from(nb).map_err(|_| FormatError::SizeOverflow)?,
@@ -373,25 +372,38 @@ impl AsyncFpgaWorker {
             format_code: 0,
             flags: DESC_FLAG_COMPUTE,
         };
-        self.enqueue_and_wake(desc)?;
+        self.enqueue_and_wake(desc, output_len)?;
         Ok(seq)
     }
 
-    /// Hot-path completion: waits for `expected_seq` on the SPSC completion ring and copies the
-    /// column-major `f32` outputs into `output`.
+    /// Hot-path completion: verifies `expected_seq` matches the active job without disturbing
+    /// unrelated live work, validates exact `output.len()`, waits on the SPSC completion ring,
+    /// and copies column-major `f32` results into `output`.
     pub(crate) fn finish_compute(
         &mut self,
         expected_seq: u64,
         output: &mut [f32],
     ) -> Result<XdmaJobStats, FpgaError> {
-        if self.in_flight_seq != Some(expected_seq) {
-            return Err(FpgaError::Xdma(XdmaError::SequenceMismatch {
-                expected: expected_seq as u32,
-                actual: self.in_flight_seq.unwrap_or(0) as u32,
-            }));
+        let Some((active_seq, expected_output_len)) = self.in_flight else {
+            return Err(FpgaError::WorkerSequenceMismatch {
+                expected: expected_seq,
+                actual: 0,
+            });
+        };
+        if active_seq != expected_seq {
+            return Err(FpgaError::WorkerSequenceMismatch {
+                expected: expected_seq,
+                actual: active_seq,
+            });
+        }
+        if output.len() != expected_output_len {
+            let _ = self.drain_in_flight();
+            return Err(FpgaError::OutputLengthMismatch {
+                expected: expected_output_len,
+                actual: output.len(),
+            });
         }
         let comp = self.wait_completion(expected_seq)?;
-        self.in_flight_seq = None;
         if comp.status != COMP_STATUS_OK {
             // SAFETY: completion popped with `Acquire`; producer owns `result_error`.
             let err = unsafe { (*self.shared.result_error.get()).take() };
@@ -413,11 +425,15 @@ impl AsyncFpgaWorker {
         Ok(stats)
     }
 
-    fn enqueue_and_wake(&mut self, desc: DescriptorSlot) -> Result<(), FpgaError> {
+    fn enqueue_and_wake(
+        &mut self,
+        desc: DescriptorSlot,
+        expected_output_len: usize,
+    ) -> Result<(), FpgaError> {
         if self.submit_tx.try_push(desc).is_err() {
             return Err(FpgaError::WorkerRingFull);
         }
-        self.in_flight_seq = Some(desc.sequence);
+        self.in_flight = Some((desc.sequence, expected_output_len));
         fence(Ordering::SeqCst);
         if self.shared.worker_sleeping.load(Ordering::SeqCst) {
             self.thread.unpark();
@@ -429,11 +445,14 @@ impl AsyncFpgaWorker {
         let mut spins = 0u32;
         loop {
             if let Some(comp) = self.complete_rx.try_pop() {
+                // Clear `in_flight` immediately once the single completion is popped so a
+                // subsequent `drain_in_flight` or `Drop` can never spin forever on desync.
+                self.in_flight = None;
                 if comp.sequence != expected_seq {
-                    return Err(FpgaError::Xdma(XdmaError::SequenceMismatch {
-                        expected: expected_seq as u32,
-                        actual: comp.sequence as u32,
-                    }));
+                    return Err(FpgaError::WorkerSequenceMismatch {
+                        expected: expected_seq,
+                        actual: comp.sequence,
+                    });
                 }
                 return Ok(comp);
             }
@@ -546,6 +565,7 @@ fn execute_descriptor(
                 if byte_len > staging.len() {
                     return Err(FpgaError::Format(FormatError::SizeOverflow));
                 }
+                device.drain_in_flight()?;
                 device.write_ddr4(desc.weight_ddr_addr, &staging.as_slice()[..byte_len])?;
                 Ok(XdmaJobStats::default())
             }
@@ -586,6 +606,7 @@ fn execute_descriptor(
                 )
             };
 
+            let weight_byte_len = burst_weight_byte_len(nb, rows)? as u64;
             match executor {
                 WorkerExecutor::Xdma { device } => {
                     let mut total_stats = XdmaJobStats::default();
@@ -593,7 +614,7 @@ fn execute_descriptor(
                         let act_col = &act_slice[col * nb..(col + 1) * nb];
                         let inflight = device.start_single_column_job(
                             desc.weight_ddr_addr,
-                            desc.activation_host_addr,
+                            weight_byte_len,
                             nb,
                             rows,
                             act_col,
@@ -607,7 +628,7 @@ fn execute_descriptor(
                 WorkerExecutor::Simulated { slices } => {
                     let expected_handle = UploadedWeightSlice {
                         ddr_base: desc.weight_ddr_addr,
-                        byte_len: desc.activation_host_addr,
+                        byte_len: weight_byte_len,
                         rows,
                         super_blocks_per_row: nb,
                     };
@@ -635,7 +656,7 @@ fn execute_descriptor(
                     job.eval_reference(res_slice)?;
                     Ok(XdmaJobStats {
                         cycles: 0,
-                        beats_written: (desc.activation_host_addr / FPGA_AXI_BEAT_BYTES as u64)
+                        beats_written: (weight_byte_len / FPGA_AXI_BEAT_BYTES as u64)
                             .saturating_mul(k as u64),
                         rows_written: (rows as u64).saturating_mul(k as u64),
                         act_loads: k as u64,
@@ -652,8 +673,11 @@ fn execute_descriptor(
 
 #[cfg(target_os = "linux")]
 fn pin_current_thread_to_cpu(cpu: usize) -> Result<(), FpgaError> {
-    const CPU_SETSIZE_WORDS: usize = 16; // 1024 logical CPUs (glibc cpu_set_t = 128 bytes)
-    if cpu >= CPU_SETSIZE_WORDS * 64 {
+    type CpuMaskWord = core::ffi::c_ulong;
+    const WORD_BITS: usize = CpuMaskWord::BITS as usize;
+    const CPU_SETSIZE: usize = 1024;
+    const CPU_SETSIZE_WORDS: usize = CPU_SETSIZE / WORD_BITS;
+    if cpu >= CPU_SETSIZE {
         return Err(FpgaError::InvalidCpuAffinity {
             cpu,
             source: std::io::Error::new(
@@ -666,12 +690,13 @@ fn pin_current_thread_to_cpu(cpu: usize) -> Result<(), FpgaError> {
         fn sched_setaffinity(
             pid: core::ffi::c_int,
             cpusetsize: usize,
-            mask: *const u64,
+            mask: *const CpuMaskWord,
         ) -> core::ffi::c_int;
     }
-    let mut mask = [0u64; CPU_SETSIZE_WORDS];
-    mask[cpu / 64] = 1u64 << (cpu % 64);
-    // SAFETY: `pid = 0` targets the calling thread; `mask` is 128 bytes (`size_of_val(&mask)`).
+    let mut mask = [0 as CpuMaskWord; CPU_SETSIZE_WORDS];
+    mask[cpu / WORD_BITS] = (1 as CpuMaskWord) << (cpu % WORD_BITS);
+    // SAFETY: `pid = 0` targets the calling thread; `mask` is 128 bytes (`size_of_val(&mask)`)
+    // matching Linux `cpu_set_t` (`unsigned long` words on every Linux architecture).
     let rc = unsafe { sched_setaffinity(0, core::mem::size_of_val(&mask), mask.as_ptr()) };
     if rc != 0 {
         return Err(FpgaError::InvalidCpuAffinity {
