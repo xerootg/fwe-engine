@@ -2,7 +2,7 @@
 
 use fwe_core::config::ModelConfig;
 use fwe_core::quant::{Q8KBlock, QK_K};
-use fwe_core::tensor::MAX_DECODE_COLUMNS;
+use fwe_core::tensor::MAX_BATCH_COLUMNS;
 
 /// Pre-allocated activation and split-output scratch buffers owned by the runtime.
 ///
@@ -25,11 +25,11 @@ impl DecodeArena {
         let max_cols = model.hidden_size().max(model.intermediate_size());
         let max_rows = model.hidden_size().max(model.intermediate_size());
         let max_super_blocks = max_cols.div_ceil(QK_K);
-        let max_elems = MAX_DECODE_COLUMNS * max_rows;
+        let max_elems = MAX_BATCH_COLUMNS * max_rows;
         Box::new(Self {
-            max_columns: MAX_DECODE_COLUMNS,
+            max_columns: MAX_BATCH_COLUMNS,
             max_rows,
-            activation_q8: vec![Q8KBlock::zero(); MAX_DECODE_COLUMNS * max_super_blocks],
+            activation_q8: vec![Q8KBlock::zero(); MAX_BATCH_COLUMNS * max_super_blocks],
             fpga_output: vec![0.0_f32; max_elems],
             cpu_output: vec![0.0_f32; max_elems],
             merged_output: vec![0.0_f32; max_elems],
@@ -101,7 +101,7 @@ mod tests {
     fn arena_allocates_on_heap_safely_in_debug_mode() -> Result<(), Box<dyn std::error::Error>> {
         let model = ModelConfig::qwen3_8_27b()?;
         let mut arena = DecodeArena::new_boxed(&model);
-        assert_eq!(arena.max_columns(), MAX_DECODE_COLUMNS);
+        assert_eq!(arena.max_columns(), MAX_BATCH_COLUMNS);
         assert_eq!(arena.max_rows(), model.intermediate_size());
         let (f, c, m) = arena
             .split_buffers(1024, 4096, 5120)

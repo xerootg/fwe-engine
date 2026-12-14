@@ -12,7 +12,7 @@ use core::fmt;
 
 use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSliceJob};
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
-use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_DECODE_COLUMNS, WeightFormat};
+use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_BATCH_COLUMNS, WeightFormat};
 
 pub use format::{
     FPGA_ACT_BLOB_MAX_BYTES, FPGA_AXI_BEAT_BYTES, FPGA_GROUP_SUPER_BLOCK_BYTES,
@@ -333,7 +333,7 @@ impl FpgaBackend {
             profile,
             allocator: Ddr4WeightAllocator::new(cap),
             max_rows,
-            scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_DECODE_COLUMNS)],
+            scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_BATCH_COLUMNS)],
             transport: FpgaTransport::Simulated { slices: Vec::new() },
             bound_slice: None,
             last_stats: None,
@@ -355,7 +355,7 @@ impl FpgaBackend {
             profile,
             allocator: Ddr4WeightAllocator::new(cap),
             max_rows,
-            scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_DECODE_COLUMNS)],
+            scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_BATCH_COLUMNS)],
             transport: FpgaTransport::Xdma {
                 device: Box::new(device),
                 upload_staging: None,
@@ -516,7 +516,7 @@ impl FpgaBackend {
         }
     }
 
-    /// Submits a non-blocking K-column (`1..=8`) job against a previously uploaded DDR4 slice.
+    /// Submits a non-blocking K-column (`1..=MAX_BATCH_COLUMNS`) job against a previously uploaded DDR4 slice.
     ///
     /// Returns immediately once the final column is launched on hardware so host CPU threads can
     /// compute complementary rows concurrently before calling `finish_uploaded_slice`.
@@ -698,7 +698,7 @@ impl FpgaBackend {
         }
     }
 
-    /// Executes `columns` (`1..=8`) against a previously uploaded DDR4 slice synchronously.
+    /// Executes `columns` (`1..=MAX_BATCH_COLUMNS`) against a previously uploaded DDR4 slice synchronously.
     ///
     /// Output layout is column-major: `output[col * slice.rows() + local_row]`.
     pub fn execute_uploaded_slice(

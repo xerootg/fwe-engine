@@ -8,7 +8,7 @@ use crate::quant::{
     IQ4_XS_BLOCK_BYTES, Iq4XsBlock, KVALUES_IQ4NL, Q8_0_BLOCK_BYTES, QK_K, QK8_0, QuantError,
     bf16_to_f32, dequantize_q8_0_block, f16_to_f32,
 };
-use crate::tensor::MAX_DECODE_COLUMNS;
+use crate::tensor::MAX_BATCH_COLUMNS;
 
 /// Supported GGML quantization formats for mixed-precision model weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -122,7 +122,7 @@ pub fn dequantize_row(qtype: QuantType, src: &[u8], dst: &mut [f32]) -> Result<(
     }
 }
 
-/// Computes `K` (`1..=MAX_DECODE_COLUMNS`) column dot products against one encoded weight row,
+/// Computes `K` (`1..=MAX_BATCH_COLUMNS`) column dot products against one encoded weight row,
 /// decoding each quantization super-block once into a 1 KiB stack tile (zero heap allocation).
 pub fn dot_row_k_columns(
     qtype: QuantType,
@@ -132,9 +132,9 @@ pub fn dot_row_k_columns(
     activations: &[f32],
     out_cols: &mut [f32],
 ) -> Result<(), QuantError> {
-    if k == 0 || k > MAX_DECODE_COLUMNS || out_cols.len() < k {
+    if k == 0 || k > MAX_BATCH_COLUMNS || out_cols.len() < k {
         return Err(QuantError::InvalidActivationLength {
-            expected: k.clamp(1, MAX_DECODE_COLUMNS),
+            expected: k.clamp(1, MAX_BATCH_COLUMNS),
             actual: out_cols.len(),
         });
     }
@@ -158,7 +158,7 @@ pub fn dot_row_k_columns(
         });
     }
 
-    let mut acc = [0.0_f32; MAX_DECODE_COLUMNS];
+    let mut acc = [0.0_f32; MAX_BATCH_COLUMNS];
     match qtype {
         QuantType::F32 => {
             for (idx, &chunk) in row_bytes.as_chunks::<4>().0.iter().enumerate() {

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fwe_core::attention::KvPrecision;
-use fwe_core::tensor::MAX_DECODE_COLUMNS;
+use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 use fwe_formats::gguf::GgufFile;
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::cache::TrunkSnapshot;
@@ -1355,9 +1355,10 @@ where
         if cancel.load(Ordering::Acquire) {
             return Err("request cancelled during prefill".to_owned());
         }
-        let chunk_len = (suffix.len() - idx).min(MAX_DECODE_COLUMNS);
+        let chunk_len = (suffix.len() - idx).min(MAX_BATCH_COLUMNS);
         let chunk = &suffix[idx..idx + chunk_len];
         let chunk_start_pos = cache_n + idx;
+        let is_last_chunk = idx + chunk_len == suffix.len();
 
         // Sync the inter-chunk transition `(chunk[0], h_{chunk_start_pos - 1})` right before the
         // chunk runs so that every chunk boundary preserves `mtp_position == trunk_position - 1`.
@@ -1375,13 +1376,14 @@ where
                 .map_err(|err| err.to_string())?;
         }
 
-        let logits = slot
+        if let Some(last_logits) = slot
             .runner
-            .forward_columns(&mut slot.model, chunk)
-            .map_err(|err| err.to_string())?;
+            .forward_prefill_chunk(&mut slot.model, chunk, is_last_chunk)
+            .map_err(|err| err.to_string())?
+        {
+            slot.last_logits.copy_from_slice(last_logits);
+        }
         let last_col = chunk_len - 1;
-        slot.last_logits
-            .copy_from_slice(&logits[last_col * vocab_size..(last_col + 1) * vocab_size]);
         slot.committed_tokens.extend_from_slice(chunk);
 
         if use_mtp {
