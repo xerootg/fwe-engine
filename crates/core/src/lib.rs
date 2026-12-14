@@ -11,5 +11,6 @@ pub mod gdn;
 pub mod ggml_quant;
 pub mod ops;
 pub mod quant;
+pub mod qwen4;
 pub mod rope;
 pub mod tensor;

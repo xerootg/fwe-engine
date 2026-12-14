@@ -19,11 +19,12 @@ use fwe_core::config::{AttentionSpec, LinearAttentionSpec, ModelConfig};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping, GdnLayerState};
 use fwe_core::ggml_quant::{QuantType, dot_row_k_columns};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
+use fwe_core::qwen4::Qwen4Config;
 use fwe_core::tensor::{
     ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS, MatrixShape, RowRange, TensorRole,
     WeightFormat,
 };
-use fwe_formats::gguf::{GgmlType, GgufFile};
+use fwe_formats::gguf::{GgmlType, GgufFile, ShardedGgufFile};
 use fwe_formats::model_bundle::{
     DEFAULT_BUNDLE_MANIFEST, ModelBundleReader, pack_qwen35_model_bundle,
 };
@@ -146,23 +147,80 @@ fn print_usage() {
 fn cmd_inspect_spec() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = ModelConfig::qwen3_8_27b()?;
     print_model_config("Qwen3.8-27B (qwen3_5_text)", &cfg);
+    println!();
+    let q4 = Qwen4Config::qwen4_35b_a3b()?;
+    print_qwen4_config("Qwen4-35B-A3B (qwen4_moe_text)", &q4);
     Ok(())
+}
+
+fn print_qwen4_config(title: &str, cfg: &Qwen4Config) {
+    println!("=== {title} ===");
+    println!(
+        "layers: {} ({} GDN linear, {} QSA sparse), hidden={}, hc={}x (dim={}, lowrank={}), vocab={}, max_ctx={}",
+        cfg.num_layers(),
+        cfg.linear_attention_layer_count(),
+        cfg.full_attention_layer_count(),
+        cfg.hidden_size(),
+        cfg.hyper_connection().count(),
+        cfg.hc_dim(),
+        cfg.hyper_connection().low_rank(),
+        cfg.vocab_size(),
+        cfg.max_position_embeddings(),
+    );
+    println!(
+        "QSA: q_heads={}, kv_heads={}, head_dim={}, indexer={}h/{}d compress={}x budget={}",
+        cfg.attention().num_attention_heads(),
+        cfg.attention().num_key_value_heads(),
+        cfg.attention().head_dim(),
+        cfg.indexer().num_heads(),
+        cfg.indexer().head_dim(),
+        cfg.indexer().compress_ratio(),
+        cfg.indexer().budget(),
+    );
+    println!(
+        "MoE: {} experts (top-{} active, ffn={}), shared_ffn={}, MTP layers={}",
+        cfg.moe().num_experts(),
+        cfg.moe().experts_per_tok(),
+        cfg.moe().expert_intermediate_size(),
+        cfg.moe().shared_expert_intermediate_size(),
+        cfg.mtp().num_hidden_layers(),
+    );
+    if let Some(ple) = cfg.ple() {
+        println!(
+            "PLE/Engram: layer={}, ngram={}, heads={}x{}d, conv_k={} (state={}), min_rows={}",
+            ple.layer_index(),
+            ple.ngram_size(),
+            ple.num_heads(),
+            ple.head_dim(),
+            ple.conv_kernel(),
+            ple.conv_state_len(),
+            ple.min_table_rows(),
+        );
+    }
 }
 
 fn cmd_inspect_gguf(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.len() != 1 {
         return Err("usage: fwe inspect-gguf <path.gguf>".into());
     }
-    let gguf = GgufFile::open(Path::new(&args[0]))?;
-    let cfg = gguf.extract_qwen35_config()?;
+    let gguf = ShardedGgufFile::open(Path::new(&args[0]))?;
     let model_name = gguf
         .metadata()
         .get("general.name")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Qwen3.8 GGUF");
-    print_model_config(model_name, &cfg);
+        .unwrap_or("GGUF Checkpoint");
+    match gguf.architecture() {
+        Some("qwen4exp") => {
+            let cfg = gguf.extract_qwen4_config()?;
+            print_qwen4_config(model_name, &cfg);
+        }
+        _ => {
+            let cfg = gguf.extract_qwen35_config()?;
+            print_model_config(model_name, &cfg);
+        }
+    }
 
     let total_tensors = gguf.tensors().len();
     let iq4xs_tensors = gguf
@@ -177,10 +235,10 @@ fn cmd_inspect_gguf(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .sum::<f64>()
         / (1024.0 * 1024.0);
     println!(
-        "GGUF v3: {} tensors ({} IQ4_XS), data_offset={}, payload={:.1} MiB",
+        "GGUF v3 ({} shard(s)): {} tensors ({} IQ4_XS), payload={:.1} MiB",
+        gguf.shard_count(),
         total_tensors,
         iq4xs_tensors,
-        gguf.data_offset(),
         total_payload_mib
     );
     Ok(())

@@ -7,7 +7,9 @@
 use core::fmt;
 
 use crate::config::LinearAttentionSpec;
-use crate::ops::{MathError, l2_norm, rms_norm_gated, sigmoid, silu, softplus_f64};
+use crate::ops::{
+    GdnOutputGateAct, MathError, l2_norm, rms_norm_gated_with_act, sigmoid, silu, softplus_f64,
+};
 
 /// Fixed epsilon used by Q/K L2 normalization inside `torch_recurrent_gated_delta_rule`.
 pub const QK_L2_NORM_EPS: f32 = 1e-6;
@@ -238,6 +240,43 @@ impl GdnLayerState {
         rms_norm_eps: f32,
         output: &mut [f32],
     ) -> Result<(), GdnError> {
+        self.recurrent_step_with_gate_act(
+            mixed_qkv_conv,
+            z,
+            a,
+            b,
+            a_param,
+            dt_bias,
+            decay_convention,
+            head_mapping,
+            GdnOutputGateAct::Silu,
+            norm_weight,
+            rms_norm_eps,
+            output,
+        )
+    }
+
+    /// Executes one recurrent Gated DeltaNet token update with explicit output gate activation
+    /// (`GdnOutputGateAct::Silu` for Qwen3.8, `GdnOutputGateAct::Sigmoid` for Qwen4).
+    ///
+    /// Validates all slices, epsilon, and finiteness before mutating `recurrent_state` so any
+    /// error leaves state untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recurrent_step_with_gate_act(
+        &mut self,
+        mixed_qkv_conv: &[f32],
+        z: &[f32],
+        a: &[f32],
+        b: &[f32],
+        a_param: &[f32],
+        dt_bias: &[f32],
+        decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
+        gate_act: GdnOutputGateAct,
+        norm_weight: &[f32],
+        rms_norm_eps: f32,
+        output: &mut [f32],
+    ) -> Result<(), GdnError> {
         let nk = self.spec.num_key_heads();
         let dk = self.spec.key_head_dim();
         let nv = self.spec.num_value_heads();
@@ -361,10 +400,11 @@ impl GdnLayerState {
 
             let z_head = &z[vh * dv..(vh + 1) * dv];
             let dst_head = &mut output[vh * dv..(vh + 1) * dv];
-            rms_norm_gated(
+            rms_norm_gated_with_act(
                 &self.head_out_scratch,
                 norm_weight,
                 z_head,
+                gate_act,
                 rms_norm_eps,
                 dst_head,
             )?;

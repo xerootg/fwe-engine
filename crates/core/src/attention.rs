@@ -362,6 +362,90 @@ pub fn gqa_decode_step(
     scores_scratch: &mut [f32],
     output: &mut [f32],
 ) -> Result<(), AttentionError> {
+    gqa_decode_positions(
+        spec,
+        query,
+        gate,
+        kv_cache,
+        KvPositionSet::Dense(kv_cache.seq_len),
+        scores_scratch,
+        output,
+    )
+}
+
+/// Computes sparse grouped-query attention over a strictly increasing set of `selected_positions`
+/// in `0..kv_cache.seq_len()` (used by Qwen4 QSA layers), with optional sigmoid output gating.
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_gqa_decode_step(
+    spec: AttentionSpec,
+    query: &[f32],
+    gate: Option<&[f32]>,
+    kv_cache: KvCacheView<'_>,
+    selected_positions: &[usize],
+    scores_scratch: &mut [f32],
+    output: &mut [f32],
+) -> Result<(), AttentionError> {
+    let seq_len = kv_cache.seq_len;
+    if selected_positions.is_empty() {
+        return Err(AttentionError::EmptyKvCache);
+    }
+    let mut prev_pos: Option<usize> = None;
+    for &pos in selected_positions {
+        if pos >= seq_len {
+            return Err(AttentionError::InvalidSelectedPosition { pos, seq_len });
+        }
+        if let Some(prev) = prev_pos
+            && pos <= prev
+        {
+            return Err(AttentionError::UnsortedOrDuplicatePositions);
+        }
+        prev_pos = Some(pos);
+    }
+    gqa_decode_positions(
+        spec,
+        query,
+        gate,
+        kv_cache,
+        KvPositionSet::Sparse(selected_positions),
+        scores_scratch,
+        output,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum KvPositionSet<'a> {
+    Dense(usize),
+    Sparse(&'a [usize]),
+}
+
+impl KvPositionSet<'_> {
+    #[inline]
+    const fn len(self) -> usize {
+        match self {
+            Self::Dense(n) => n,
+            Self::Sparse(slice) => slice.len(),
+        }
+    }
+
+    #[inline]
+    const fn position_at(self, idx: usize) -> usize {
+        match self {
+            Self::Dense(_) => idx,
+            Self::Sparse(slice) => slice[idx],
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gqa_decode_positions(
+    spec: AttentionSpec,
+    query: &[f32],
+    gate: Option<&[f32]>,
+    kv_cache: KvCacheView<'_>,
+    positions: KvPositionSet<'_>,
+    scores_scratch: &mut [f32],
+    output: &mut [f32],
+) -> Result<(), AttentionError> {
     if kv_cache.spec() != spec {
         return Err(AttentionError::SpecMismatch);
     }
@@ -369,7 +453,7 @@ pub fn gqa_decode_step(
     let kv_heads = spec.num_key_value_heads();
     let head_dim = spec.head_dim();
     let group_size = spec.query_heads_per_kv();
-    let seq_len = kv_cache.seq_len;
+    let n_pos = positions.len();
 
     if query.len() != q_heads * head_dim {
         return Err(AttentionError::SliceLengthMismatch {
@@ -385,10 +469,10 @@ pub fn gqa_decode_step(
             actual: output.len(),
         });
     }
-    if scores_scratch.len() < seq_len {
+    if scores_scratch.len() < n_pos {
         return Err(AttentionError::SliceLengthMismatch {
             name: "scores_scratch",
-            expected: seq_len,
+            expected: n_pos,
             actual: scores_scratch.len(),
         });
     }
@@ -407,8 +491,7 @@ pub fn gqa_decode_step(
     }
 
     let scale = 1.0_f32 / (head_dim as f32).sqrt();
-    let scores = &mut scores_scratch[..seq_len];
-
+    let scores = &mut scores_scratch[..n_pos];
     let q8_head_bytes = match kv_cache.storage {
         KvStorage::Q8_0 { .. } => KvPrecision::Q8_0.head_bytes(head_dim)?,
         _ => 0,
@@ -419,7 +502,8 @@ pub fn gqa_decode_step(
         let q_vec = &query[qh * head_dim..(qh + 1) * head_dim];
 
         let mut max_score = f32::NEG_INFINITY;
-        for (t, score_slot) in scores.iter_mut().enumerate() {
+        for (i, score_slot) in scores.iter_mut().enumerate() {
+            let t = positions.position_at(i);
             let dot = match kv_cache.storage {
                 KvStorage::F32 { keys, .. } => {
                     let k_base = (t * kv_heads + kv_h) * head_dim;
@@ -466,7 +550,8 @@ pub fn gqa_decode_step(
 
         let out_head = &mut output[qh * head_dim..(qh + 1) * head_dim];
         out_head.fill(0.0_f32);
-        for (t, &w_raw) in scores.iter().enumerate() {
+        for (i, &w_raw) in scores.iter().enumerate() {
+            let t = positions.position_at(i);
             let prob = w_raw * inv_sum;
             match kv_cache.storage {
                 KvStorage::F32 { values, .. } => {
@@ -528,6 +613,11 @@ pub enum AttentionError {
     SpecMismatch,
     MissingOutputGate,
     UnexpectedOutputGate,
+    InvalidSelectedPosition {
+        pos: usize,
+        seq_len: usize,
+    },
+    UnsortedOrDuplicatePositions,
     UnalignedQuantizedHeadDim {
         head_dim: usize,
         block_elems: usize,
@@ -564,6 +654,16 @@ impl fmt::Display for AttentionError {
                 write!(
                     f,
                     "output gate provided for attention spec with output_gate=false"
+                )
+            }
+            Self::InvalidSelectedPosition { pos, seq_len } => write!(
+                f,
+                "selected KV position {pos} out of bounds for sequence length {seq_len}"
+            ),
+            Self::UnsortedOrDuplicatePositions => {
+                write!(
+                    f,
+                    "selected KV positions must be strictly increasing without duplicates"
                 )
             }
             Self::UnalignedQuantizedHeadDim {
