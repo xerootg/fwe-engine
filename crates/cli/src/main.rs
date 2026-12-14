@@ -1,7 +1,9 @@
 //! Host CLI binary for `fwe-engine`: spec inspection, GGUF packing, planning, and exactness checks.
 
 mod chat;
+mod engine;
 mod gguf_model;
+mod qwen4_model;
 mod server;
 
 use std::env;
@@ -25,19 +27,20 @@ use fwe_core::tensor::{
     WeightFormat,
 };
 use fwe_formats::gguf::{GgmlType, GgufFile, ShardedGgufFile};
-use fwe_formats::model_bundle::{
-    DEFAULT_BUNDLE_MANIFEST, ModelBundleReader, pack_qwen35_model_bundle,
-};
+use fwe_formats::model_bundle::pack_qwen35_model_bundle;
 use fwe_formats::packer::{PackDirective, pack_iq4_xs_bundle};
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::arena::DecodeArena;
 use fwe_runtime::cache::LayerKvBuffer;
-use fwe_runtime::model::{Qwen35Runner, argmax_token};
+#[cfg(test)]
+use fwe_runtime::model::Qwen35Runner;
+use fwe_runtime::model::argmax_token;
 use fwe_runtime::planner::{DeviceInventory, FfnSplitPlan, PlacementPlanner, PlacementPolicy};
 use fwe_runtime::scheduler::SplitMatMulScheduler;
 use fwe_runtime::speculate::draft_ngram_from_history;
 
-use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
+use crate::engine::ActiveEngine;
+use crate::gguf_model::FpgaSplitConfig;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -407,36 +410,6 @@ fn cmd_pack_model(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         t0.elapsed().as_secs_f64()
     );
     Ok(())
-}
-
-/// Loads `(BpeTokenizer, GgufCpuModel)` from either a `.gguf` file or a pre-packed runnable
-/// model bundle directory containing `model_bundle.json`.
-pub(crate) fn load_model_and_tokenizer(
-    model_path: &Path,
-    threads: usize,
-    gpu_vram_bytes: u64,
-    cuda_state: Option<CudaStateConfig>,
-    fpga_cfg: Option<&FpgaSplitConfig>,
-) -> Result<(BpeTokenizer, GgufCpuModel), Box<dyn std::error::Error>> {
-    let is_bundle = model_path.is_dir() || model_path.join(DEFAULT_BUNDLE_MANIFEST).is_file();
-    if is_bundle {
-        let reader = ModelBundleReader::open(model_path)?;
-        let tokenizer = reader.load_tokenizer()?;
-        let model = GgufCpuModel::from_model_bundle(
-            &reader,
-            threads,
-            gpu_vram_bytes,
-            cuda_state,
-            fpga_cfg,
-        )?;
-        Ok((tokenizer, model))
-    } else {
-        let mut gguf = GgufFile::open(model_path)?;
-        let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
-        let model =
-            GgufCpuModel::from_gguf(&mut gguf, threads, gpu_vram_bytes, cuda_state, fpga_cfg)?;
-        Ok((tokenizer, model))
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -919,18 +892,15 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let gpu_vram_bytes = gpu_vram_mib
         .checked_mul(1024 * 1024)
         .ok_or("--gpu-vram-mib overflow")?;
-    let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
-        max_seq_len,
-        kv_precision,
-        enable_snapshots: use_speculative,
-    });
     let t_load = Instant::now();
-    let (tokenizer, mut model) = load_model_and_tokenizer(
+    let (tokenizer, mut engine) = ActiveEngine::load(
         gguf_path,
         threads,
+        max_seq_len,
+        kv_precision,
         gpu_vram_bytes,
-        cuda_state,
         fpga_cfg.as_ref(),
+        use_speculative,
     )?;
     let load_secs = t_load.elapsed().as_secs_f64();
 
@@ -950,30 +920,18 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
-    if use_mtp && !model.has_mtp() {
+    if use_mtp && !engine.has_mtp() {
         return Err("`--use-mtp` requested, but GGUF model has no MTP draft layer".into());
     }
-    let cfg = model.config().clone();
-    let vocab_size = cfg.vocab_size();
-    let eos_id = tokenizer.eos_token_id().unwrap_or(cfg.eos_token_id());
-    let mut runner = Qwen35Runner::new_boxed(cfg, max_seq_len, kv_precision)?;
+    let eos_id = tokenizer.eos_token_id().unwrap_or(engine.eos_token_id());
 
     eprintln!(
-        "Loaded {:.2} GiB weights in {:.2}s (threads={}, avx2={}, gpu_vram={:.1} MiB [kv={}, gdn={}], fpga_ddr4={:.1} MiB [{} matrices, cpu={:?}, poll={:?}], kv={:?}, mtp={}, prompt_tokens={})",
-        model.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-        load_secs,
-        model.num_threads(),
-        model.avx2_enabled(),
-        model.cuda_vram_allocated_bytes() as f64 / (1024.0 * 1024.0),
-        model.cuda_kv_layers(),
-        model.cuda_gdn_layers(),
-        model.fpga_ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
-        model.fpga_split_matrices(),
-        model.fpga_pinned_cpu(),
-        model.fpga_poll_mode(),
-        kv_precision,
-        use_mtp,
-        prompt_tokens.len()
+        "{}",
+        engine.format_load_summary(
+            load_secs,
+            kv_precision,
+            &format!("mtp={use_mtp}, prompt_tokens={}", prompt_tokens.len()),
+        )
     );
     if print_ids {
         eprintln!("Prompt token IDs: {:?}", prompt_tokens);
@@ -987,14 +945,19 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut chunk_start = 0usize;
     for chunk in prompt_tokens.chunks(MAX_BATCH_COLUMNS) {
         let is_last = chunk_start + chunk.len() == prompt_tokens.len();
-        if let Some(last_logits) = runner.forward_prefill_chunk(&mut model, chunk, is_last)? {
+        if chunk_start > 0 && use_mtp && engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len
+        {
+            let prev_pos = u32::try_from(chunk_start - 1)?;
+            engine.sync_mtp_kv(chunk[0], last_chunk_len - 1, prev_pos)?;
+        }
+        if let Some(last_logits) = engine.forward_prefill_chunk(chunk, is_last)? {
             next_token = argmax_token(last_logits)?;
         }
         if use_mtp {
-            for c in 0..chunk.len() {
+            for c in 0..chunk.len().saturating_sub(1) {
                 if let Some(&next_p) = prompt_tokens.get(chunk_start + c + 1) {
                     let pos_u32 = u32::try_from(chunk_start + c)?;
-                    runner.sync_mtp_kv_from_trunk_col(&mut model, next_p, c, pos_u32)?;
+                    engine.sync_mtp_kv(next_p, c, pos_u32)?;
                 }
             }
         }
@@ -1005,8 +968,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
     let mut pending_utf8: Vec<u8> = Vec::new();
-    model.set_profile_enabled(profile);
-    model.reset_profile();
+    engine.set_profile_enabled(profile);
+    engine.reset_profile();
     let t_decode = Instant::now();
     let mut stdout = io::stdout().lock();
     let mut mtp_drafted: usize = 0;
@@ -1038,7 +1001,6 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if use_speculative {
-        let mut snap = runner.allocate_trunk_snapshot();
         if !emit_token(
             next_token,
             &mut generated,
@@ -1048,14 +1010,14 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         )? {
             let mut cur_tok = next_token;
             let mut cur_h_col = last_chunk_len - 1;
-            let mut cur_h_pos = u32::try_from(runner.trunk_position() - 1)?;
+            let mut cur_h_pos = u32::try_from(engine.trunk_position() - 1)?;
             let mut drafts = [0u32; MAX_DECODE_COLUMNS - 1];
             let mut verify_buf = [0u32; MAX_DECODE_COLUMNS];
 
             while generated.len() < max_tokens {
                 let rem = max_tokens - generated.len();
-                let trunk_pos = runner.trunk_position();
-                let mtp_pos = runner.mtp_position().unwrap_or(0);
+                let trunk_pos = engine.trunk_position();
+                let mtp_pos = engine.mtp_position().unwrap_or(0);
                 let trunk_room = max_seq_len.saturating_sub(trunk_pos);
                 let can_speculate = rem >= 2 && trunk_room >= 2;
 
@@ -1072,12 +1034,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     if m > 0 {
                         drafted_via_ngram = true;
                         ngram_drafted += m;
-                        // Sync MTP KV for `cur_tok` before the K-column trunk pass overwrites
-                        // `last_normed_hidden` so future MTP drafts stay aligned.
                         if use_mtp && mtp_pos < max_seq_len {
-                            runner.sync_mtp_kv_from_trunk_col(
-                                &mut model, cur_tok, cur_h_col, cur_h_pos,
-                            )?;
+                            engine.sync_mtp_kv(cur_tok, cur_h_col, cur_h_pos)?;
                         }
                     }
                 }
@@ -1087,26 +1045,24 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         .min(rem - 1)
                         .min(trunk_room - 1)
                         .min(MAX_DECODE_COLUMNS - 1);
-                    let mtp_logits = runner.forward_mtp_draft_from_trunk_col(
-                        &mut model, cur_tok, cur_h_col, cur_h_pos,
-                    )?;
+                    let mtp_logits =
+                        engine.forward_mtp_from_trunk(cur_tok, cur_h_col, cur_h_pos)?;
                     let mut prev_draft = argmax_token(mtp_logits)?;
                     drafts[0] = prev_draft;
                     m = 1;
                     mtp_drafted += 1;
 
                     if mtp_cap >= 2 && prev_draft != eos_id {
-                        let mtp_verified_pos = runner.mtp_position().unwrap_or(0);
+                        let mtp_verified_pos = engine.mtp_position().unwrap_or(0);
                         for (step, slot) in drafts.iter_mut().enumerate().take(mtp_cap).skip(1) {
-                            if runner.mtp_position().unwrap_or(max_seq_len) >= max_seq_len {
+                            if engine.mtp_position().unwrap_or(max_seq_len) >= max_seq_len {
                                 break;
                             }
                             let step_pos = cur_h_pos
                                 .checked_add(u32::try_from(step)?)
                                 .ok_or("MTP draft position overflow")?;
-                            let next_logits = runner.forward_mtp_draft_from_mtp_hidden(
-                                &mut model, prev_draft, step_pos,
-                            )?;
+                            let next_logits =
+                                engine.forward_mtp_from_hidden(prev_draft, step_pos)?;
                             let next_draft = argmax_token(next_logits)?;
                             *slot = next_draft;
                             m += 1;
@@ -1117,21 +1073,17 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         if m >= 2 {
-                            // Rewind speculative `(d_k, h_mtp)` KV entries so `mtp_kv` strictly
-                            // stores verified `(token, h_trunk)` entries.
-                            runner.rollback_mtp_to(mtp_verified_pos)?;
+                            engine.rollback_mtp_to(mtp_verified_pos)?;
                         }
                     }
                 }
 
                 if m == 0 {
                     if use_mtp && rem >= 2 && mtp_pos < max_seq_len {
-                        runner.sync_mtp_kv_from_trunk_col(
-                            &mut model, cur_tok, cur_h_col, cur_h_pos,
-                        )?;
+                        engine.sync_mtp_kv(cur_tok, cur_h_col, cur_h_pos)?;
                     }
-                    let logits = runner.forward_columns(&mut model, &[cur_tok])?;
-                    let v1 = argmax_token(&logits[..vocab_size])?;
+                    let logits = engine.forward_single_token(cur_tok)?;
+                    let v1 = argmax_token(logits)?;
                     if emit_token(
                         v1,
                         &mut generated,
@@ -1147,149 +1099,54 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
 
-                // 2. Verify `[cur_tok, drafts[0..m]]` in one K = m + 1 pass, snapshotting col 0.
+                // 2. Verify `[cur_tok, drafts[0..m]]` in one K = m + 1 pass.
                 verify_buf[0] = cur_tok;
                 verify_buf[1..=m].copy_from_slice(&drafts[..m]);
                 let pos_t0 = u32::try_from(trunk_pos)?;
-                let logits = runner.forward_columns_with_snapshot(
-                    &mut model,
-                    &verify_buf[..=m],
-                    Some((&mut snap, 0)),
-                )?;
-
-                let mut accepted = 0usize;
-                let mut mismatch_tok = 0u32;
-                for j in 0..m {
-                    let v_next = argmax_token(&logits[j * vocab_size..(j + 1) * vocab_size])?;
-                    if v_next == drafts[j] {
-                        accepted += 1;
-                    } else {
-                        mismatch_tok = v_next;
-                        break;
-                    }
-                }
-                let bonus_tok = if accepted == m {
-                    argmax_token(&logits[m * vocab_size..(m + 1) * vocab_size])?
-                } else {
-                    0
-                };
+                let (accepted, next_tok) = engine.run_verify_batch(&verify_buf[..=m], None)?;
                 if drafted_via_ngram {
                     ngram_accepted += accepted;
                 } else {
                     mtp_accepted += accepted;
                 }
 
-                // 3. Commit verified prefix and roll back any rejected suffix cleanly.
-                if accepted == m {
-                    let mut stop = false;
-                    for &dtok in &drafts[..m] {
-                        if emit_token(
-                            dtok,
-                            &mut generated,
-                            &mut history,
-                            &mut pending_utf8,
-                            &mut stdout,
-                        )? {
-                            stop = true;
-                            break;
-                        }
-                    }
-                    if stop
-                        || emit_token(
-                            bonus_tok,
-                            &mut generated,
-                            &mut history,
-                            &mut pending_utf8,
-                            &mut stdout,
-                        )?
-                    {
-                        break;
-                    }
-                    if use_mtp {
-                        for (j, &dtok) in drafts[..m].iter().enumerate() {
-                            if runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                                let sync_pos = pos_t0
-                                    .checked_add(u32::try_from(j)?)
-                                    .ok_or("MTP sync position overflow")?;
-                                runner.sync_mtp_kv_from_trunk_col(&mut model, dtok, j, sync_pos)?;
-                            }
-                        }
-                    }
-                    cur_tok = bonus_tok;
-                    cur_h_col = m;
-                    cur_h_pos = pos_t0
-                        .checked_add(u32::try_from(m)?)
-                        .ok_or("trunk position overflow")?;
-                } else if accepted == 0 {
-                    runner.restore_trunk_snapshot_with_weights(&mut model, &snap)?;
+                // 3. Emit verified tokens first so EOS/max_tokens exits without unnecessary replay.
+                let mut stop = false;
+                for &dtok in &drafts[..accepted] {
                     if emit_token(
-                        mismatch_tok,
+                        dtok,
                         &mut generated,
                         &mut history,
                         &mut pending_utf8,
                         &mut stdout,
                     )? {
+                        stop = true;
                         break;
                     }
-                    cur_tok = mismatch_tok;
-                    cur_h_col = 0;
-                    cur_h_pos = pos_t0;
-                } else {
-                    // Partial acceptance (`0 < accepted < m`): emit verified prefix and
-                    // `mismatch_tok` first so hitting EOS or `max_tokens` exits without an
-                    // unnecessary snapshot restore + trunk replay.
-                    let mut stop = false;
-                    for &dtok in &drafts[..accepted] {
-                        if emit_token(
-                            dtok,
-                            &mut generated,
-                            &mut history,
-                            &mut pending_utf8,
-                            &mut stdout,
-                        )? {
-                            stop = true;
-                            break;
-                        }
-                    }
-                    if stop
-                        || emit_token(
-                            mismatch_tok,
-                            &mut generated,
-                            &mut history,
-                            &mut pending_utf8,
-                            &mut stdout,
-                        )?
-                    {
-                        break;
-                    }
-                    // Restore post-`cur_tok` snapshot and replay strictly the `accepted` verified
-                    // draft tokens so KV + GDN + MTP states stay 100% lossless.
-                    runner.restore_trunk_snapshot_with_weights(&mut model, &snap)?;
-                    if use_mtp && runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                        runner.sync_mtp_kv_from_trunk_col(&mut model, drafts[0], 0, pos_t0)?;
-                    }
-                    let _ = runner.forward_columns(&mut model, &drafts[..accepted])?;
-                    if use_mtp {
-                        for (j, &dtok) in drafts.iter().enumerate().take(accepted).skip(1) {
-                            if runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                                let sync_pos = pos_t0
-                                    .checked_add(u32::try_from(j)?)
-                                    .ok_or("MTP sync position overflow")?;
-                                runner.sync_mtp_kv_from_trunk_col(
-                                    &mut model,
-                                    dtok,
-                                    j - 1,
-                                    sync_pos,
-                                )?;
-                            }
-                        }
-                    }
-                    cur_tok = mismatch_tok;
-                    cur_h_col = accepted - 1;
-                    cur_h_pos = pos_t0
-                        .checked_add(u32::try_from(accepted)?)
-                        .ok_or("trunk position overflow")?;
                 }
+                if stop
+                    || emit_token(
+                        next_tok,
+                        &mut generated,
+                        &mut history,
+                        &mut pending_utf8,
+                        &mut stdout,
+                    )?
+                {
+                    break;
+                }
+
+                let (new_col, new_pos) = engine.commit_verify_outcome(
+                    &verify_buf[..=m],
+                    accepted,
+                    pos_t0,
+                    use_mtp,
+                    max_seq_len,
+                    None,
+                )?;
+                cur_tok = next_tok;
+                cur_h_col = new_col;
+                cur_h_pos = new_pos;
             }
         }
     } else {
@@ -1303,8 +1160,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             )? {
                 break;
             }
-            let logits = runner.forward_columns(&mut model, &[next_token])?;
-            next_token = argmax_token(&logits[..vocab_size])?;
+            let logits = engine.forward_single_token(next_token)?;
+            next_token = argmax_token(logits)?;
         }
     }
 
@@ -1360,7 +1217,9 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             },
         );
     }
-    if model.fpga_jobs() > 0 {
+    if let Some(model) = engine.qwen35_model()
+        && model.fpga_jobs() > 0
+    {
         let st = model.fpga_stats();
         let eng_ns = st.engine_time_ns();
         let weight_bytes =
@@ -1382,7 +1241,10 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             hit_pct
         );
     }
-    if profile && decode_steps > 0 {
+    if profile
+        && decode_steps > 0
+        && let Some(model) = engine.qwen35_model()
+    {
         let p = model.profile();
         let d = decode_steps as f64;
         let ms = |ns: u64| (ns as f64) / 1e6 / d;

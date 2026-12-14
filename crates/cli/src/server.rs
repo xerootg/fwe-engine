@@ -17,8 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fwe_core::attention::KvPrecision;
 use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 use fwe_formats::tokenizer::BpeTokenizer;
-use fwe_runtime::cache::TrunkSnapshot;
-use fwe_runtime::model::{Qwen35Runner, argmax_token};
+use fwe_runtime::model::argmax_token;
 use fwe_runtime::sampling::{SamplingParams, TokenSampler};
 use fwe_runtime::speculate::draft_ngram_from_history;
 use serde::{Deserialize, Serialize};
@@ -28,8 +27,9 @@ use crate::chat::{
     ChatCompletionRequest, StreamContentSplitter, ToolCallOut, ToolParamSchemas,
     render_qwen38_chat_prompt,
 };
+use crate::engine::ActiveEngine;
 use crate::flush_utf8_to_string;
-use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
+use crate::gguf_model::FpgaSplitConfig;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
@@ -57,16 +57,14 @@ pub(crate) struct ServerConfig {
 }
 
 struct InferenceSlot {
-    model: GgufCpuModel,
-    runner: Box<Qwen35Runner>,
-    snap: Option<Box<TrunkSnapshot>>,
+    engine: ActiveEngine,
     sampler: TokenSampler,
     stop_token_ids: Vec<u32>,
-    /// Exact sequence of tokens currently resident in `runner` (`len == runner.trunk_position()`).
+    /// Exact sequence of tokens currently resident in `engine` (`len == engine.trunk_position()`).
     committed_tokens: Vec<u32>,
     /// Trunk logits emitted for `committed_tokens.last()` (valid iff `!committed_tokens.is_empty()`).
     last_logits: Vec<f32>,
-    /// Column index and position of `committed_tokens.last()` in `runner.scratch.trunk_normed`.
+    /// Column index and position of `committed_tokens.last()` in the last trunk batch.
     last_h_col: usize,
     last_h_pos: u32,
     /// Reusable speculative decode buffers (allocated once per slot).
@@ -373,34 +371,24 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let gpu_vram_bytes = gpu_vram_mib
         .checked_mul(1024 * 1024)
         .ok_or("--gpu-vram-mib overflow")?;
-    let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
-        max_seq_len,
-        kv_precision,
-        enable_snapshots: use_speculative,
-    });
 
     let t_load = Instant::now();
-    let (tokenizer, model) = crate::load_model_and_tokenizer(
+    let (tokenizer, engine) = ActiveEngine::load(
         gguf_path,
         threads,
+        max_seq_len,
+        kv_precision,
         gpu_vram_bytes,
-        cuda_state,
         fpga_cfg.as_ref(),
+        use_speculative,
     )?;
     let load_secs = t_load.elapsed().as_secs_f64();
 
-    if use_mtp && !model.has_mtp() {
+    if use_mtp && !engine.has_mtp() {
         return Err("`--use-mtp` requested, but GGUF checkpoint has no MTP draft weights".into());
     }
-    let model_cfg = model.config().clone();
-    let vocab_size = model_cfg.vocab_size();
-    let fallback_eos = model_cfg.eos_token_id();
-    let runner = Qwen35Runner::new_boxed(model_cfg, max_seq_len, kv_precision)?;
-    let snap = if use_speculative {
-        Some(runner.allocate_trunk_snapshot())
-    } else {
-        None
-    };
+    let vocab_size = engine.vocab_size();
+    let fallback_eos = engine.eos_token_id();
 
     let mut stop_token_ids = Vec::new();
     let primary_eos = tokenizer.eos_token_id().unwrap_or(fallback_eos);
@@ -417,7 +405,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         gguf_path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("qwen3.8-27b")
+            .unwrap_or(engine.arch_label())
             .to_owned()
     });
     let model_path_label = gguf_path
@@ -430,24 +418,15 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .map_or(0, |d| d.as_secs());
 
     eprintln!(
-        "Loaded {:.2} GiB weights in {:.2}s (alias={}, threads={}, avx2={}, gpu_vram={:.1} MiB [kv={}, gdn={}], fpga_ddr4={:.1} MiB [{} matrices, cpu={:?}, poll={:?}], kv={:?}, ctx={}, mtp={}, ngram={}, auth={})",
-        (model.resident_weight_bytes() as f64) / (1024.0 * 1024.0 * 1024.0),
-        load_secs,
-        model_alias,
-        model.num_threads(),
-        model.avx2_enabled(),
-        (model.cuda_vram_allocated_bytes() as f64) / (1024.0 * 1024.0),
-        model.cuda_kv_layers(),
-        model.cuda_gdn_layers(),
-        (model.fpga_ddr4_used_bytes() as f64) / (1024.0 * 1024.0),
-        model.fpga_split_matrices(),
-        model.fpga_pinned_cpu(),
-        model.fpga_poll_mode(),
-        kv_precision,
-        max_seq_len,
-        use_mtp,
-        spec_ngram,
-        api_key.is_some(),
+        "{}",
+        engine.format_load_summary(
+            load_secs,
+            kv_precision,
+            &format!(
+                "alias={model_alias}, ctx={max_seq_len}, mtp={use_mtp}, ngram={spec_ngram}, auth={}",
+                api_key.is_some()
+            ),
+        )
     );
 
     let listener = TcpListener::bind((host.as_str(), port))?;
@@ -518,9 +497,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         })?;
 
     let mut slot = InferenceSlot {
-        model,
-        runner,
-        snap,
+        engine,
         sampler: TokenSampler::new(vocab_size),
         stop_token_ids,
         committed_tokens: Vec::with_capacity(max_seq_len.min(4096)),
@@ -1327,7 +1304,6 @@ fn run_slot_generation_inner<F>(
 where
     F: FnMut(String, String) -> bool,
 {
-    let vocab_size = slot.model.config().vocab_size();
     let max_seq_len = cfg.max_seq_len;
     let use_mtp = cfg.use_mtp;
     let spec_ngram = cfg.spec_ngram;
@@ -1337,17 +1313,15 @@ where
     //    and retained hidden column validity before reusing state).
     let t_prefill = Instant::now();
     let cache_n = if !slot.committed_tokens.is_empty()
-        && slot.committed_tokens.len() == slot.runner.trunk_position()
-        && (!use_mtp || slot.runner.mtp_position() == Some(slot.committed_tokens.len() - 1))
-        && slot.runner.last_normed_hidden(slot.last_h_col).is_some()
+        && slot.committed_tokens.len() == slot.engine.trunk_position()
+        && (!use_mtp || slot.engine.mtp_position() == Some(slot.committed_tokens.len() - 1))
+        && slot.engine.has_last_hidden(slot.last_h_col)
         && prompt_tokens.len() >= slot.committed_tokens.len()
         && prompt_tokens[..slot.committed_tokens.len()] == slot.committed_tokens[..]
     {
         slot.committed_tokens.len()
     } else {
-        slot.runner
-            .reset_with_weights(&mut slot.model)
-            .map_err(|err| err.to_string())?;
+        slot.engine.reset()?;
         slot.committed_tokens.clear();
         0
     };
@@ -1368,23 +1342,13 @@ where
         // chunk runs so that every chunk boundary preserves `mtp_position == trunk_position - 1`.
         if chunk_start_pos > 0
             && use_mtp
-            && slot.runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len
+            && slot.engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len
         {
-            slot.runner
-                .sync_mtp_kv_from_trunk_col(
-                    &mut slot.model,
-                    chunk[0],
-                    slot.last_h_col,
-                    slot.last_h_pos,
-                )
-                .map_err(|err| err.to_string())?;
+            slot.engine
+                .sync_mtp_kv(chunk[0], slot.last_h_col, slot.last_h_pos)?;
         }
 
-        if let Some(last_logits) = slot
-            .runner
-            .forward_prefill_chunk(&mut slot.model, chunk, is_last_chunk)
-            .map_err(|err| err.to_string())?
-        {
+        if let Some(last_logits) = slot.engine.forward_prefill_chunk(chunk, is_last_chunk)? {
             slot.last_logits.copy_from_slice(last_logits);
         }
         let last_col = chunk_len - 1;
@@ -1392,12 +1356,10 @@ where
 
         if use_mtp {
             for j in 0..last_col {
-                if slot.runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
+                if slot.engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
                     let pos_u32 = u32::try_from(chunk_start_pos + j)
                         .map_err(|_| "prefill position overflow".to_owned())?;
-                    slot.runner
-                        .sync_mtp_kv_from_trunk_col(&mut slot.model, chunk[j + 1], j, pos_u32)
-                        .map_err(|err| err.to_string())?;
+                    slot.engine.sync_mtp_kv(chunk[j + 1], j, pos_u32)?;
                 }
             }
         }
@@ -1481,369 +1443,248 @@ where
         &mut client_cancelled,
     )? {
         if use_speculative {
-            let Some(mut snap) = slot.snap.take() else {
-                return Err("missing trunk snapshot for speculative serve loop".to_owned());
-            };
-            let spec_res = (|| -> Result<(), String> {
-                let mut cur_tok = first_tok;
-                let mut cur_h_col = slot.last_h_col;
-                let mut cur_h_pos = slot.last_h_pos;
+            let mut cur_tok = first_tok;
+            let mut cur_h_col = slot.last_h_col;
+            let mut cur_h_pos = slot.last_h_pos;
 
-                loop {
-                    if cancel.load(Ordering::Acquire) {
-                        client_cancelled = true;
-                        break;
-                    }
-                    let trunk_pos = slot.runner.trunk_position();
-                    if trunk_pos >= max_seq_len {
-                        break;
-                    }
-                    let rem = max_tokens.saturating_sub(generated_tokens);
-                    if rem == 0 {
-                        break;
-                    }
-                    let mtp_pos = slot.runner.mtp_position().unwrap_or(0);
-                    let trunk_room = max_seq_len.saturating_sub(trunk_pos);
-                    let can_speculate = rem >= 2 && trunk_room >= 2;
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    client_cancelled = true;
+                    break;
+                }
+                let trunk_pos = slot.engine.trunk_position();
+                if trunk_pos >= max_seq_len {
+                    break;
+                }
+                let rem = max_tokens.saturating_sub(generated_tokens);
+                if rem == 0 {
+                    break;
+                }
+                let mtp_pos = slot.engine.mtp_position().unwrap_or(0);
+                let trunk_room = max_seq_len.saturating_sub(trunk_pos);
+                let can_speculate = rem >= 2 && trunk_room >= 2;
 
-                    let mut m = 0usize;
-                    if can_speculate && spec_ngram > 0 {
-                        let ng_cap = cfg
-                            .spec_draft_max
-                            .unwrap_or(MAX_DECODE_COLUMNS - 1)
-                            .min(rem - 1)
-                            .min(trunk_room - 1)
-                            .min(MAX_DECODE_COLUMNS - 1);
-                        m = draft_ngram_from_history(
-                            &history,
-                            spec_ngram,
-                            &mut slot.drafts[..ng_cap],
-                        );
-                        if m > 0 && use_mtp && mtp_pos < max_seq_len {
-                            slot.runner
-                                .sync_mtp_kv_from_trunk_col(
-                                    &mut slot.model,
-                                    cur_tok,
-                                    cur_h_col,
-                                    cur_h_pos,
-                                )
-                                .map_err(|err| err.to_string())?;
-                        }
-                    }
-
-                    if m == 0 && can_speculate && use_mtp && mtp_pos < max_seq_len {
-                        let mtp_cap = cfg
-                            .spec_draft_max
-                            .unwrap_or(1)
-                            .min(rem - 1)
-                            .min(trunk_room - 1)
-                            .min(MAX_DECODE_COLUMNS - 1);
-                        let mtp_logits = slot
-                            .runner
-                            .forward_mtp_draft_from_trunk_col(
-                                &mut slot.model,
-                                cur_tok,
-                                cur_h_col,
-                                cur_h_pos,
-                            )
-                            .map_err(|err| err.to_string())?;
-                        let mut prev_draft =
-                            argmax_token(mtp_logits).map_err(|err| err.to_string())?;
-                        slot.drafts[0] = prev_draft;
-                        m = 1;
-
-                        if mtp_cap >= 2 && !slot.stop_token_ids.contains(&prev_draft) {
-                            let mtp_verified_pos = slot.runner.mtp_position().unwrap_or(0);
-                            for (step, d_slot) in
-                                slot.drafts.iter_mut().enumerate().take(mtp_cap).skip(1)
-                            {
-                                if slot.runner.mtp_position().unwrap_or(max_seq_len) >= max_seq_len
-                                {
-                                    break;
-                                }
-                                let step_pos = cur_h_pos
-                                    .checked_add(
-                                        u32::try_from(step)
-                                            .map_err(|_| "step overflow".to_owned())?,
-                                    )
-                                    .ok_or("MTP draft position overflow")?;
-                                let next_logits = slot
-                                    .runner
-                                    .forward_mtp_draft_from_mtp_hidden(
-                                        &mut slot.model,
-                                        prev_draft,
-                                        step_pos,
-                                    )
-                                    .map_err(|err| err.to_string())?;
-                                let next_draft =
-                                    argmax_token(next_logits).map_err(|err| err.to_string())?;
-                                *d_slot = next_draft;
-                                m += 1;
-                                prev_draft = next_draft;
-                                if slot.stop_token_ids.contains(&prev_draft) {
-                                    break;
-                                }
-                            }
-                            if m >= 2 {
-                                slot.runner
-                                    .rollback_mtp_to(mtp_verified_pos)
-                                    .map_err(|err| err.to_string())?;
-                            }
-                        }
-                    }
-
-                    if m == 0 {
-                        if use_mtp && mtp_pos < max_seq_len {
-                            slot.runner
-                                .sync_mtp_kv_from_trunk_col(
-                                    &mut slot.model,
-                                    cur_tok,
-                                    cur_h_col,
-                                    cur_h_pos,
-                                )
-                                .map_err(|err| err.to_string())?;
-                        }
-                        let logits = slot
-                            .runner
-                            .forward_columns(&mut slot.model, &[cur_tok])
-                            .map_err(|err| err.to_string())?;
-                        slot.last_logits.copy_from_slice(&logits[..vocab_size]);
-                        slot.committed_tokens.push(cur_tok);
-                        let v1 = argmax_token(&slot.last_logits).map_err(|err| err.to_string())?;
-                        cur_h_col = 0;
-                        cur_h_pos =
-                            u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
-                        slot.last_h_col = cur_h_col;
-                        slot.last_h_pos = cur_h_pos;
-                        if emit_one(
-                            v1,
-                            &mut generated_tokens,
-                            &mut history,
-                            &mut pending_utf8,
-                            &mut piece_buf,
-                            &mut splitter,
-                            &mut hit_stop_or_eos,
-                            &mut client_cancelled,
-                        )? {
-                            break;
-                        }
-                        cur_tok = v1;
-                        continue;
-                    }
-
-                    slot.verify_buf[0] = cur_tok;
-                    slot.verify_buf[1..=m].copy_from_slice(&slot.drafts[..m]);
-                    let pos_t0 =
-                        u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
-                    let logits = slot
-                        .runner
-                        .forward_columns_with_snapshot(
-                            &mut slot.model,
-                            &slot.verify_buf[..=m],
-                            Some((&mut snap, 0)),
-                        )
-                        .map_err(|err| err.to_string())?;
-
-                    let mut accepted = 0usize;
-                    let mut mismatch_tok = 0u32;
-                    for j in 0..m {
-                        let v_next = argmax_token(&logits[j * vocab_size..(j + 1) * vocab_size])
-                            .map_err(|err| err.to_string())?;
-                        if v_next == slot.drafts[j] {
-                            accepted += 1;
-                        } else {
-                            mismatch_tok = v_next;
-                            break;
-                        }
-                    }
-                    let bonus_tok = if accepted == m {
-                        slot.last_logits
-                            .copy_from_slice(&logits[m * vocab_size..(m + 1) * vocab_size]);
-                        argmax_token(&slot.last_logits).map_err(|err| err.to_string())?
-                    } else {
-                        0
-                    };
-
-                    if accepted == m {
-                        slot.committed_tokens
-                            .extend_from_slice(&slot.verify_buf[..=m]);
-                        let mut stop_mid_batch = false;
-                        let accepted_drafts = slot.drafts;
-                        for &dtok in accepted_drafts.iter().take(m) {
-                            if emit_one(
-                                dtok,
-                                &mut generated_tokens,
-                                &mut history,
-                                &mut pending_utf8,
-                                &mut piece_buf,
-                                &mut splitter,
-                                &mut hit_stop_or_eos,
-                                &mut client_cancelled,
-                            )? {
-                                stop_mid_batch = true;
-                                break;
-                            }
-                        }
-                        if stop_mid_batch {
-                            cache_dirty = true;
-                            break;
-                        }
-                        if use_mtp {
-                            for j in 0..m {
-                                if slot.runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                                    let sync_pos = pos_t0
-                                        .checked_add(
-                                            u32::try_from(j)
-                                                .map_err(|_| "pos overflow".to_owned())?,
-                                        )
-                                        .ok_or("MTP sync position overflow")?;
-                                    slot.runner
-                                        .sync_mtp_kv_from_trunk_col(
-                                            &mut slot.model,
-                                            slot.drafts[j],
-                                            j,
-                                            sync_pos,
-                                        )
-                                        .map_err(|err| err.to_string())?;
-                                }
-                            }
-                        }
-                        cur_h_col = m;
-                        cur_h_pos = pos_t0
-                            .checked_add(u32::try_from(m).map_err(|_| "pos overflow".to_owned())?)
-                            .ok_or("trunk position overflow")?;
-                        slot.last_h_col = cur_h_col;
-                        slot.last_h_pos = cur_h_pos;
-                        if emit_one(
-                            bonus_tok,
-                            &mut generated_tokens,
-                            &mut history,
-                            &mut pending_utf8,
-                            &mut piece_buf,
-                            &mut splitter,
-                            &mut hit_stop_or_eos,
-                            &mut client_cancelled,
-                        )? {
-                            break;
-                        }
-                        cur_tok = bonus_tok;
-                    } else if accepted == 0 {
-                        slot.last_logits.copy_from_slice(&logits[..vocab_size]);
-                        slot.runner
-                            .restore_trunk_snapshot_with_weights(&mut slot.model, &snap)
-                            .map_err(|err| err.to_string())?;
-                        slot.committed_tokens.push(cur_tok);
-                        cur_h_col = 0;
-                        cur_h_pos = pos_t0;
-                        slot.last_h_col = cur_h_col;
-                        slot.last_h_pos = cur_h_pos;
-                        if emit_one(
-                            mismatch_tok,
-                            &mut generated_tokens,
-                            &mut history,
-                            &mut pending_utf8,
-                            &mut piece_buf,
-                            &mut splitter,
-                            &mut hit_stop_or_eos,
-                            &mut client_cancelled,
-                        )? {
-                            break;
-                        }
-                        cur_tok = mismatch_tok;
-                    } else {
-                        let mut stop_now = false;
-                        let accepted_drafts = slot.drafts;
-                        for &dtok in accepted_drafts.iter().take(accepted) {
-                            if emit_one(
-                                dtok,
-                                &mut generated_tokens,
-                                &mut history,
-                                &mut pending_utf8,
-                                &mut piece_buf,
-                                &mut splitter,
-                                &mut hit_stop_or_eos,
-                                &mut client_cancelled,
-                            )? {
-                                stop_now = true;
-                                break;
-                            }
-                        }
-                        if stop_now
-                            || emit_one(
-                                mismatch_tok,
-                                &mut generated_tokens,
-                                &mut history,
-                                &mut pending_utf8,
-                                &mut piece_buf,
-                                &mut splitter,
-                                &mut hit_stop_or_eos,
-                                &mut client_cancelled,
-                            )?
-                        {
-                            cache_dirty = true;
-                            break;
-                        }
-                        slot.runner
-                            .restore_trunk_snapshot_with_weights(&mut slot.model, &snap)
-                            .map_err(|err| err.to_string())?;
-                        slot.committed_tokens.push(cur_tok);
-                        if use_mtp
-                            && slot.runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len
-                        {
-                            slot.runner
-                                .sync_mtp_kv_from_trunk_col(
-                                    &mut slot.model,
-                                    slot.drafts[0],
-                                    0,
-                                    pos_t0,
-                                )
-                                .map_err(|err| err.to_string())?;
-                        }
-                        let replay_slice = &slot.drafts[..accepted];
-                        let replay_logits = slot
-                            .runner
-                            .forward_columns(&mut slot.model, replay_slice)
-                            .map_err(|err| err.to_string())?;
-                        let last_rep = accepted - 1;
-                        slot.last_logits.copy_from_slice(
-                            &replay_logits[last_rep * vocab_size..(last_rep + 1) * vocab_size],
-                        );
-                        slot.committed_tokens.extend_from_slice(replay_slice);
-                        if use_mtp {
-                            for j in 1..accepted {
-                                if slot.runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                                    let sync_pos = pos_t0
-                                        .checked_add(
-                                            u32::try_from(j)
-                                                .map_err(|_| "pos overflow".to_owned())?,
-                                        )
-                                        .ok_or("MTP sync position overflow")?;
-                                    slot.runner
-                                        .sync_mtp_kv_from_trunk_col(
-                                            &mut slot.model,
-                                            slot.drafts[j],
-                                            j - 1,
-                                            sync_pos,
-                                        )
-                                        .map_err(|err| err.to_string())?;
-                                }
-                            }
-                        }
-                        cur_tok = mismatch_tok;
-                        cur_h_col = accepted - 1;
-                        cur_h_pos = pos_t0
-                            .checked_add(
-                                u32::try_from(accepted).map_err(|_| "pos overflow".to_owned())?,
-                            )
-                            .ok_or("trunk position overflow")?;
-                        slot.last_h_col = cur_h_col;
-                        slot.last_h_pos = cur_h_pos;
+                let mut m = 0usize;
+                if can_speculate && spec_ngram > 0 {
+                    let ng_cap = cfg
+                        .spec_draft_max
+                        .unwrap_or(MAX_DECODE_COLUMNS - 1)
+                        .min(rem - 1)
+                        .min(trunk_room - 1)
+                        .min(MAX_DECODE_COLUMNS - 1);
+                    m = draft_ngram_from_history(&history, spec_ngram, &mut slot.drafts[..ng_cap]);
+                    if m > 0 && use_mtp && mtp_pos < max_seq_len {
+                        slot.engine.sync_mtp_kv(cur_tok, cur_h_col, cur_h_pos)?;
                     }
                 }
-                Ok(())
-            })();
-            slot.snap = Some(snap);
-            spec_res?;
+
+                if m == 0 && can_speculate && use_mtp && mtp_pos < max_seq_len {
+                    let mtp_cap = cfg
+                        .spec_draft_max
+                        .unwrap_or(1)
+                        .min(rem - 1)
+                        .min(trunk_room - 1)
+                        .min(MAX_DECODE_COLUMNS - 1);
+                    let mtp_logits = slot
+                        .engine
+                        .forward_mtp_from_trunk(cur_tok, cur_h_col, cur_h_pos)?;
+                    let mut prev_draft = argmax_token(mtp_logits).map_err(|err| err.to_string())?;
+                    slot.drafts[0] = prev_draft;
+                    m = 1;
+
+                    if mtp_cap >= 2 && !slot.stop_token_ids.contains(&prev_draft) {
+                        let mtp_verified_pos = slot.engine.mtp_position().unwrap_or(0);
+                        for (step, d_slot) in
+                            slot.drafts.iter_mut().enumerate().take(mtp_cap).skip(1)
+                        {
+                            if slot.engine.mtp_position().unwrap_or(max_seq_len) >= max_seq_len {
+                                break;
+                            }
+                            let step_pos = cur_h_pos
+                                .checked_add(
+                                    u32::try_from(step).map_err(|_| "step overflow".to_owned())?,
+                                )
+                                .ok_or("MTP draft position overflow")?;
+                            let next_logits =
+                                slot.engine.forward_mtp_from_hidden(prev_draft, step_pos)?;
+                            let next_draft =
+                                argmax_token(next_logits).map_err(|err| err.to_string())?;
+                            *d_slot = next_draft;
+                            m += 1;
+                            prev_draft = next_draft;
+                            if slot.stop_token_ids.contains(&prev_draft) {
+                                break;
+                            }
+                        }
+                        if m >= 2 {
+                            slot.engine.rollback_mtp_to(mtp_verified_pos)?;
+                        }
+                    }
+                }
+
+                if m == 0 {
+                    if use_mtp && mtp_pos < max_seq_len {
+                        slot.engine.sync_mtp_kv(cur_tok, cur_h_col, cur_h_pos)?;
+                    }
+                    let logits = slot.engine.forward_single_token(cur_tok)?;
+                    slot.last_logits.copy_from_slice(logits);
+                    slot.committed_tokens.push(cur_tok);
+                    let v1 = argmax_token(&slot.last_logits).map_err(|err| err.to_string())?;
+                    cur_h_col = 0;
+                    cur_h_pos =
+                        u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
+                    slot.last_h_col = cur_h_col;
+                    slot.last_h_pos = cur_h_pos;
+                    if emit_one(
+                        v1,
+                        &mut generated_tokens,
+                        &mut history,
+                        &mut pending_utf8,
+                        &mut piece_buf,
+                        &mut splitter,
+                        &mut hit_stop_or_eos,
+                        &mut client_cancelled,
+                    )? {
+                        break;
+                    }
+                    cur_tok = v1;
+                    continue;
+                }
+
+                slot.verify_buf[0] = cur_tok;
+                slot.verify_buf[1..=m].copy_from_slice(&slot.drafts[..m]);
+                let pos_t0 =
+                    u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
+                let (accepted, next_tok) = slot
+                    .engine
+                    .run_verify_batch(&slot.verify_buf[..=m], Some(&mut slot.last_logits))?;
+
+                if accepted == m {
+                    slot.committed_tokens
+                        .extend_from_slice(&slot.verify_buf[..=m]);
+                    let mut stop_mid_batch = false;
+                    let accepted_drafts = slot.drafts;
+                    for &dtok in accepted_drafts.iter().take(m) {
+                        if emit_one(
+                            dtok,
+                            &mut generated_tokens,
+                            &mut history,
+                            &mut pending_utf8,
+                            &mut piece_buf,
+                            &mut splitter,
+                            &mut hit_stop_or_eos,
+                            &mut client_cancelled,
+                        )? {
+                            stop_mid_batch = true;
+                            break;
+                        }
+                    }
+                    if stop_mid_batch {
+                        cache_dirty = true;
+                        break;
+                    }
+                    let (new_col, new_pos) = slot.engine.commit_verify_outcome(
+                        &slot.verify_buf[..=m],
+                        m,
+                        pos_t0,
+                        use_mtp,
+                        max_seq_len,
+                        Some(&mut slot.last_logits),
+                    )?;
+                    cur_h_col = new_col;
+                    cur_h_pos = new_pos;
+                    slot.last_h_col = cur_h_col;
+                    slot.last_h_pos = cur_h_pos;
+                    if emit_one(
+                        next_tok,
+                        &mut generated_tokens,
+                        &mut history,
+                        &mut pending_utf8,
+                        &mut piece_buf,
+                        &mut splitter,
+                        &mut hit_stop_or_eos,
+                        &mut client_cancelled,
+                    )? {
+                        break;
+                    }
+                    cur_tok = next_tok;
+                } else if accepted == 0 {
+                    let (new_col, new_pos) = slot.engine.commit_verify_outcome(
+                        &slot.verify_buf[..=m],
+                        0,
+                        pos_t0,
+                        use_mtp,
+                        max_seq_len,
+                        Some(&mut slot.last_logits),
+                    )?;
+                    slot.committed_tokens.push(cur_tok);
+                    cur_h_col = new_col;
+                    cur_h_pos = new_pos;
+                    slot.last_h_col = cur_h_col;
+                    slot.last_h_pos = cur_h_pos;
+                    if emit_one(
+                        next_tok,
+                        &mut generated_tokens,
+                        &mut history,
+                        &mut pending_utf8,
+                        &mut piece_buf,
+                        &mut splitter,
+                        &mut hit_stop_or_eos,
+                        &mut client_cancelled,
+                    )? {
+                        break;
+                    }
+                    cur_tok = next_tok;
+                } else {
+                    let mut stop_now = false;
+                    let accepted_drafts = slot.drafts;
+                    for &dtok in accepted_drafts.iter().take(accepted) {
+                        if emit_one(
+                            dtok,
+                            &mut generated_tokens,
+                            &mut history,
+                            &mut pending_utf8,
+                            &mut piece_buf,
+                            &mut splitter,
+                            &mut hit_stop_or_eos,
+                            &mut client_cancelled,
+                        )? {
+                            stop_now = true;
+                            break;
+                        }
+                    }
+                    if stop_now
+                        || emit_one(
+                            next_tok,
+                            &mut generated_tokens,
+                            &mut history,
+                            &mut pending_utf8,
+                            &mut piece_buf,
+                            &mut splitter,
+                            &mut hit_stop_or_eos,
+                            &mut client_cancelled,
+                        )?
+                    {
+                        cache_dirty = true;
+                        break;
+                    }
+                    let (new_col, new_pos) = slot.engine.commit_verify_outcome(
+                        &slot.verify_buf[..=m],
+                        accepted,
+                        pos_t0,
+                        use_mtp,
+                        max_seq_len,
+                        Some(&mut slot.last_logits),
+                    )?;
+                    slot.committed_tokens
+                        .extend_from_slice(&slot.verify_buf[..=accepted]);
+                    cur_tok = next_tok;
+                    cur_h_col = new_col;
+                    cur_h_pos = new_pos;
+                    slot.last_h_col = cur_h_col;
+                    slot.last_h_pos = cur_h_pos;
+                }
+            }
         } else {
             let mut next_tok = first_tok;
             loop {
@@ -1851,25 +1692,16 @@ where
                     client_cancelled = true;
                     break;
                 }
-                let trunk_pos = slot.runner.trunk_position();
+                let trunk_pos = slot.engine.trunk_position();
                 if trunk_pos >= max_seq_len {
                     break;
                 }
-                if use_mtp && slot.runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                    slot.runner
-                        .sync_mtp_kv_from_trunk_col(
-                            &mut slot.model,
-                            next_tok,
-                            slot.last_h_col,
-                            slot.last_h_pos,
-                        )
-                        .map_err(|err| err.to_string())?;
+                if use_mtp && slot.engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
+                    slot.engine
+                        .sync_mtp_kv(next_tok, slot.last_h_col, slot.last_h_pos)?;
                 }
-                let logits = slot
-                    .runner
-                    .forward_columns(&mut slot.model, &[next_tok])
-                    .map_err(|err| err.to_string())?;
-                slot.last_logits.copy_from_slice(&logits[..vocab_size]);
+                let logits = slot.engine.forward_single_token(next_tok)?;
+                slot.last_logits.copy_from_slice(logits);
                 slot.committed_tokens.push(next_tok);
                 slot.last_h_col = 0;
                 slot.last_h_pos =
