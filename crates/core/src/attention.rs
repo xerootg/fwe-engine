@@ -846,4 +846,128 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn sparse_gqa_matches_non_contiguous_subset_and_rejects_bad_positions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec = AttentionSpec::new(4, 2, 8, true)?;
+        let stride = 2 * 8;
+        let full_seq = 8usize;
+        let mut full_k = vec![0.0_f32; full_seq * stride];
+        let mut full_v = vec![0.0_f32; full_seq * stride];
+        for (i, slot) in full_k.iter_mut().enumerate() {
+            *slot = (((i * 7 + 3) % 19) as f32 - 9.0) * 0.15;
+        }
+        for (i, slot) in full_v.iter_mut().enumerate() {
+            *slot = (((i * 11 + 5) % 17) as f32 - 8.0) * 0.2;
+        }
+        let query: Vec<f32> = (0..4 * 8)
+            .map(|i| (((i * 5 + 1) % 13) as f32 - 6.0) * 0.12)
+            .collect();
+        let gate: Vec<f32> = (0..4 * 8).map(|i| (i as f32 - 16.0) * 0.08).collect();
+
+        // Non-contiguous selected positions: must match dense GQA over a packed 3-token KV cache.
+        let sel = [1usize, 5, 7];
+        let mut sub_k = Vec::with_capacity(sel.len() * stride);
+        let mut sub_v = Vec::with_capacity(sel.len() * stride);
+        for &pos in &sel {
+            sub_k.extend_from_slice(&full_k[pos * stride..(pos + 1) * stride]);
+            sub_v.extend_from_slice(&full_v[pos * stride..(pos + 1) * stride]);
+        }
+
+        let full_kv = KvCacheView::new(spec, &full_k, &full_v, full_seq)?;
+        let sub_kv = KvCacheView::new(spec, &sub_k, &sub_v, sel.len())?;
+        let mut sparse_out = [0.0_f32; 32];
+        let mut dense_sub_out = [0.0_f32; 32];
+        let mut full_dense_out = [0.0_f32; 32];
+        let mut scores = [0.0_f32; 8];
+
+        sparse_gqa_decode_step(
+            spec,
+            &query,
+            Some(&gate),
+            full_kv,
+            &sel,
+            &mut scores,
+            &mut sparse_out,
+        )?;
+        gqa_decode_step(
+            spec,
+            &query,
+            Some(&gate),
+            sub_kv,
+            &mut scores,
+            &mut dense_sub_out,
+        )?;
+        gqa_decode_step(
+            spec,
+            &query,
+            Some(&gate),
+            full_kv,
+            &mut scores,
+            &mut full_dense_out,
+        )?;
+
+        for (a, b) in sparse_out.iter().zip(dense_sub_out.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert!(
+            sparse_out
+                .iter()
+                .zip(full_dense_out.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-3),
+            "sparse subset output should differ from full dense KV"
+        );
+
+        // Reject empty, unsorted, duplicate, and out-of-bounds selections.
+        assert_eq!(
+            sparse_gqa_decode_step(
+                spec,
+                &query,
+                Some(&gate),
+                full_kv,
+                &[],
+                &mut scores,
+                &mut sparse_out
+            ),
+            Err(AttentionError::EmptyKvCache)
+        );
+        assert_eq!(
+            sparse_gqa_decode_step(
+                spec,
+                &query,
+                Some(&gate),
+                full_kv,
+                &[3, 1],
+                &mut scores,
+                &mut sparse_out
+            ),
+            Err(AttentionError::UnsortedOrDuplicatePositions)
+        );
+        assert_eq!(
+            sparse_gqa_decode_step(
+                spec,
+                &query,
+                Some(&gate),
+                full_kv,
+                &[2, 2],
+                &mut scores,
+                &mut sparse_out
+            ),
+            Err(AttentionError::UnsortedOrDuplicatePositions)
+        );
+        assert_eq!(
+            sparse_gqa_decode_step(
+                spec,
+                &query,
+                Some(&gate),
+                full_kv,
+                &[0, 8],
+                &mut scores,
+                &mut sparse_out
+            ),
+            Err(AttentionError::InvalidSelectedPosition { pos: 8, seq_len: 8 })
+        );
+        Ok(())
+    }
 }
