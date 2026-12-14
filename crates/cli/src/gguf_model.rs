@@ -9,7 +9,9 @@ use std::fmt;
 use std::time::Instant;
 
 use fwe_backend_cpu::CpuBackend;
-use fwe_backend_cuda::{CudaBackend, CudaGdnLayerHandle, CudaKvLayerHandle, CudaMatrixHandle};
+use fwe_backend_cuda::{
+    CudaBackend, CudaGdnLayerHandle, CudaKvLayerHandle, CudaLinearMixerHandles, CudaMatrixHandle,
+};
 use fwe_backend_fpga::{
     DDR4_RES_SLOT_BYTES, FPGA_AXI_BEAT_BYTES, FPGA_MAX_SUPER_BLOCKS, FPGA_ROWS_PER_GROUP,
     FpgaBackend, FpgaBoardProfile, FpgaError, UploadedWeightSlice, XdmaJobStats,
@@ -550,6 +552,8 @@ pub struct ModelProfile {
     pub cuda_lm_head_calls: u64,
     pub cuda_mixer_ns: u64,
     pub cuda_mixer_calls: u64,
+    pub cuda_fused_gdn_ns: u64,
+    pub cuda_fused_gdn_calls: u64,
     pub cuda_qkv_ns: u64,
     pub cuda_z_ns: u64,
     pub cuda_ab_ns: u64,
@@ -1558,6 +1562,59 @@ impl Qwen35Weights for GgufCpuModel {
             .shared_head_norm
             .as_deref()
             .unwrap_or(&self.weights.output_norm))
+    }
+
+    fn try_accel_linear_mixer(
+        &mut self,
+        layer: LayerIndex,
+        columns: ColumnBatch,
+        normed_in: &[f32],
+        decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
+        rms_norm_eps: f32,
+        snap_col: Option<usize>,
+        mixer_out: &mut [f32],
+    ) -> Result<bool, ModelError> {
+        let handles = match &self.weights.layer(layer)?.mixer {
+            LayerMixerWeights::Linear {
+                qkv: LoadedMatrix::Cuda { handle: qkv, .. },
+                z: LoadedMatrix::Cuda { handle: z, .. },
+                alpha: LoadedMatrix::Cuda { handle: alpha, .. },
+                beta: LoadedMatrix::Cuda { handle: beta, .. },
+                out: LoadedMatrix::Cuda { handle: out, .. },
+                cuda_gdn: Some(gdn),
+                ..
+            } => CudaLinearMixerHandles {
+                qkv: *qkv,
+                z: *z,
+                alpha: *alpha,
+                beta: *beta,
+                out: *out,
+                gdn: *gdn,
+            },
+            _ => return Ok(false),
+        };
+        let t0 = self.profile_enabled.then(Instant::now);
+        let gpu = self.cuda.as_mut().ok_or(ModelError::WeightProvider(
+            "fused CUDA GDN mixer requested without initialized CUDA backend",
+        ))?;
+        gpu.execute_gdn_mixer_fused(
+            handles,
+            columns,
+            normed_in,
+            decay_convention,
+            head_mapping,
+            rms_norm_eps,
+            snap_col,
+            mixer_out,
+        )
+        .map_err(|_| ModelError::WeightProvider("fused CUDA GDN mixer execution failed"))?;
+        if let Some(start) = t0 {
+            let dt = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.profile.cuda_fused_gdn_ns = self.profile.cuda_fused_gdn_ns.saturating_add(dt);
+            self.profile.cuda_fused_gdn_calls = self.profile.cuda_fused_gdn_calls.saturating_add(1);
+        }
+        Ok(true)
     }
 
     fn try_accel_gqa_step(
