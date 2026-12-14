@@ -794,63 +794,49 @@ impl GgufCpuModel {
                             cuda_gdn,
                         }
                     }
-                    LayerKind::FullAttention => {
-                        let cuda_kv = if let (Some(gpu), Some(st)) = (cuda.as_mut(), cuda_state) {
-                            match gpu.alloc_kv_layer(attn, st.max_seq_len, st.kv_precision) {
-                                Ok(handle) => Some(handle),
-                                Err(
-                                    BackendError::HardwareUnavailable(_)
-                                    | BackendError::InvalidCapability(_),
-                                ) => None,
-                                Err(err) => return Err(GgufModelError::Backend(err)),
-                            }
-                        } else {
-                            None
-                        };
-                        LayerMixerWeights::Full {
-                            q: LoadedMatrix::load_with_cuda(
-                                gguf,
-                                &format!("blk.{il}.attn_q.weight"),
-                                h,
-                                q_proj_out,
-                                cuda.as_mut(),
-                            )?,
-                            k: LoadedMatrix::load_with_cuda(
-                                gguf,
-                                &format!("blk.{il}.attn_k.weight"),
-                                h,
-                                kv_dim,
-                                cuda.as_mut(),
-                            )?,
-                            v: LoadedMatrix::load_with_cuda(
-                                gguf,
-                                &format!("blk.{il}.attn_v.weight"),
-                                h,
-                                kv_dim,
-                                cuda.as_mut(),
-                            )?,
-                            out: LoadedMatrix::load_with_cuda(
-                                gguf,
-                                &format!("blk.{il}.attn_output.weight"),
-                                q_dim,
-                                h,
-                                cuda.as_mut(),
-                            )?,
-                            q_norm: gguf
-                                .read_tensor_f32(
-                                    &format!("blk.{il}.attn_q_norm.weight"),
-                                    &[head_dim as u64],
-                                )
-                                .map_err(GgufModelError::Gguf)?,
-                            k_norm: gguf
-                                .read_tensor_f32(
-                                    &format!("blk.{il}.attn_k_norm.weight"),
-                                    &[head_dim as u64],
-                                )
-                                .map_err(GgufModelError::Gguf)?,
-                            cuda_kv,
-                        }
-                    }
+                    LayerKind::FullAttention => LayerMixerWeights::Full {
+                        q: LoadedMatrix::load_with_cuda(
+                            gguf,
+                            &format!("blk.{il}.attn_q.weight"),
+                            h,
+                            q_proj_out,
+                            cuda.as_mut(),
+                        )?,
+                        k: LoadedMatrix::load_with_cuda(
+                            gguf,
+                            &format!("blk.{il}.attn_k.weight"),
+                            h,
+                            kv_dim,
+                            cuda.as_mut(),
+                        )?,
+                        v: LoadedMatrix::load_with_cuda(
+                            gguf,
+                            &format!("blk.{il}.attn_v.weight"),
+                            h,
+                            kv_dim,
+                            cuda.as_mut(),
+                        )?,
+                        out: LoadedMatrix::load_with_cuda(
+                            gguf,
+                            &format!("blk.{il}.attn_output.weight"),
+                            q_dim,
+                            h,
+                            cuda.as_mut(),
+                        )?,
+                        q_norm: gguf
+                            .read_tensor_f32(
+                                &format!("blk.{il}.attn_q_norm.weight"),
+                                &[head_dim as u64],
+                            )
+                            .map_err(GgufModelError::Gguf)?,
+                        k_norm: gguf
+                            .read_tensor_f32(
+                                &format!("blk.{il}.attn_k_norm.weight"),
+                                &[head_dim as u64],
+                            )
+                            .map_err(GgufModelError::Gguf)?,
+                        cuda_kv: None,
+                    },
                 };
                 layer_parts[il] = Some(LayerMixerPart {
                     attn_norm,
@@ -860,7 +846,16 @@ impl GgufCpuModel {
             }
         }
 
-        // Load MTP attention weights onto CUDA next (before overflow FFNs) so draft passes stay fast.
+        let ffn_priority = |qt: Option<QuantType>| -> u8 {
+            match qt {
+                Some(QuantType::Iq4Xs) => 2,
+                Some(q) if CpuBackend::has_avx2_mixed_kernel(q) => 1,
+                _ => 0,
+            }
+        };
+
+        // Load MTP attention weights (and any scalar-fallback MTP FFN weights lacking AVX2
+        // kernels) onto CUDA next so draft passes stay fast.
         let mtp = if mtp_layers == 1 {
             let il = config.num_layers();
             let shared_head_norm_name = format!("blk.{il}.nextn.shared_head_norm.weight");
@@ -883,6 +878,21 @@ impl GgufCpuModel {
                 )?)
             } else {
                 None
+            };
+            let load_mtp_ffn = |gguf: &mut GgufFile,
+                                name: &str,
+                                in_d: usize,
+                                out_d: usize,
+                                cuda_opt: Option<&mut CudaBackend>|
+             -> Result<LoadedMatrix, GgufModelError> {
+                let qt = gguf
+                    .tensor(name)
+                    .and_then(|t| t.ggml_type().to_core_quant_type().ok());
+                if ffn_priority(qt) == 0 {
+                    LoadedMatrix::load_with_cuda(gguf, name, in_d, out_d, cuda_opt)
+                } else {
+                    LoadedMatrix::load(gguf, name, in_d, out_d)
+                }
             };
             Some(MtpWeights {
                 enorm: gguf
@@ -938,9 +948,27 @@ impl GgufCpuModel {
                 k_norm: gguf
                     .read_tensor_f32(&format!("blk.{il}.attn_k_norm.weight"), &[head_dim as u64])
                     .map_err(GgufModelError::Gguf)?,
-                ffn_gate: LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_gate.weight"), h, inter)?,
-                ffn_up: LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_up.weight"), h, inter)?,
-                ffn_down: LoadedMatrix::load(gguf, &format!("blk.{il}.ffn_down.weight"), inter, h)?,
+                ffn_gate: load_mtp_ffn(
+                    gguf,
+                    &format!("blk.{il}.ffn_gate.weight"),
+                    h,
+                    inter,
+                    cuda.as_mut(),
+                )?,
+                ffn_up: load_mtp_ffn(
+                    gguf,
+                    &format!("blk.{il}.ffn_up.weight"),
+                    h,
+                    inter,
+                    cuda.as_mut(),
+                )?,
+                ffn_down: load_mtp_ffn(
+                    gguf,
+                    &format!("blk.{il}.ffn_down.weight"),
+                    inter,
+                    h,
+                    cuda.as_mut(),
+                )?,
                 shared_head_norm,
                 shared_head_head,
             })
@@ -948,22 +976,34 @@ impl GgufCpuModel {
             None
         };
 
-        // Load trunk FFN weights using leftover VRAM in descending CPU-cost priority:
-        //   0 = formats lacking CPU AVX2 kernels (IQ3_S / IQ3_XXS / Q2_K / Q3_K),
+        // Load trunk FFN weights in descending CPU-cost priority:
+        //   0 = formats lacking CPU AVX2 kernels (IQ3_S / IQ3_XXS / Q2_K / Q3_K) — placed BEFORE
+        //       long-context GPU KV caches so scalar CPU fallbacks never stall decode,
+        //   [GPU-resident KV caches allocated here after all 64 mixers, 48 GDN states, MTP, and
+        //    priority-0 FFNs are safely resident],
         //   1 = heavier mixed-quant formats (Q6_K / Q5_K / Q4_K / Q8_0 / IQ4_NL),
         //   2 = IQ4_XS (fast AVX2 + optional FPGA row-split).
         let num_layers = config.num_layers();
         let mut ffn_gates: Vec<Option<LoadedMatrix>> = (0..num_layers).map(|_| None).collect();
         let mut ffn_ups: Vec<Option<LoadedMatrix>> = (0..num_layers).map(|_| None).collect();
         let mut ffn_downs: Vec<Option<LoadedMatrix>> = (0..num_layers).map(|_| None).collect();
-        let ffn_priority = |qt: Option<QuantType>| -> u8 {
-            match qt {
-                Some(QuantType::Iq4Xs) => 2,
-                Some(q) if CpuBackend::has_avx2_mixed_kernel(q) => 1,
-                _ => 0,
-            }
-        };
         for pass_prio in 0u8..=2u8 {
+            if pass_prio == 1
+                && let (Some(gpu), Some(st)) = (cuda.as_mut(), cuda_state)
+            {
+                for part in layer_parts.iter_mut().flatten() {
+                    if let LayerMixerWeights::Full { cuda_kv, .. } = &mut part.mixer {
+                        match gpu.alloc_kv_layer(attn, st.max_seq_len, st.kv_precision) {
+                            Ok(handle) => *cuda_kv = Some(handle),
+                            Err(
+                                BackendError::HardwareUnavailable(_)
+                                | BackendError::InvalidCapability(_),
+                            ) => break,
+                            Err(err) => return Err(GgufModelError::Backend(err)),
+                        }
+                    }
+                }
+            }
             for il in 0..num_layers {
                 let specs = [
                     (format!("blk.{il}.ffn_gate.weight"), h, inter, 0usize),
