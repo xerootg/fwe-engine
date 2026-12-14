@@ -1064,6 +1064,16 @@ impl Qwen4Runner {
         Ok(())
     }
 
+    #[must_use]
+    pub fn trunk_position(&self) -> usize {
+        self.cache.seq_len()
+    }
+
+    #[must_use]
+    pub const fn has_last_trunk_col(&self, col: usize) -> bool {
+        col < self.last_trunk_k
+    }
+
     /// Runs `k` tokens (`1..=MAX_BATCH_COLUMNS`) through the Qwen4 trunk and returns logits
     /// for the final token column `k - 1`.
     pub fn forward_columns<W: Qwen4WeightProvider>(
@@ -1071,6 +1081,20 @@ impl Qwen4Runner {
         weights: &mut W,
         token_ids: &[u32],
     ) -> Result<&[f32], Qwen4RunnerError> {
+        let logits = self.forward_prefill_chunk(weights, token_ids, true)?;
+        logits.ok_or(Qwen4RunnerError::CachePoisoned)
+    }
+
+    /// Runs `k` tokens (`1..=MAX_BATCH_COLUMNS`) through the Qwen4 trunk, optionally skipping
+    /// the final `output_hc_*` collapse and `lm_head` projection on intermediate prefill chunks
+    /// (or multi-column speculative verification batches where columns are projected lazily via
+    /// `project_trunk_col_logits`).
+    pub fn forward_prefill_chunk<W: Qwen4WeightProvider>(
+        &mut self,
+        weights: &mut W,
+        token_ids: &[u32],
+        compute_last_logits: bool,
+    ) -> Result<Option<&[f32]>, Qwen4RunnerError> {
         let k = token_ids.len();
         if k == 0 || k > MAX_BATCH_COLUMNS {
             return Err(Qwen4RunnerError::InvalidBatchColumns {
@@ -1105,7 +1129,7 @@ impl Qwen4Runner {
         self.last_trunk_k = 0;
         self.last_mtp_pos = None;
 
-        let res = self.forward_columns_inner(weights, token_ids, start_pos);
+        let res = self.forward_columns_inner(weights, token_ids, start_pos, compute_last_logits);
         if res.is_ok() {
             self.cache.seq_len = end_pos;
             self.cache.poisoned = false;
@@ -1113,6 +1137,31 @@ impl Qwen4Runner {
             self.last_trunk_k = k;
         }
         res?;
+        if compute_last_logits {
+            Ok(Some(&self.scratch.logits))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Projects logits for a single saved trunk column `trunk_col` (`0..last_trunk_k`) using
+    /// `last_trunk_streams`, `output_hc_*` collapse, and `lm_head` without mutating any cache.
+    pub fn project_trunk_col_logits<W: Qwen4WeightProvider>(
+        &mut self,
+        weights: &mut W,
+        trunk_col: usize,
+    ) -> Result<&[f32], Qwen4RunnerError> {
+        if self.cache.is_poisoned() {
+            return Err(Qwen4RunnerError::CachePoisoned);
+        }
+        if trunk_col >= self.last_trunk_k {
+            return Err(Qwen4RunnerError::InvalidBatchColumns {
+                actual: trunk_col.saturating_add(1),
+                max: self.last_trunk_k,
+            });
+        }
+        self.run_hc_collapse(weights, trunk_col, HcCollapseTarget::TrunkOutput)?;
+        weights.project_lm_head(&self.scratch.final_hidden, &mut self.scratch.logits)?;
         Ok(&self.scratch.logits)
     }
 
@@ -1121,6 +1170,7 @@ impl Qwen4Runner {
         weights: &mut W,
         token_ids: &[u32],
         start_pos: usize,
+        compute_last_logits: bool,
     ) -> Result<(), Qwen4RunnerError> {
         let k = token_ids.len();
         let h = self.dims.h;
@@ -1175,8 +1225,10 @@ impl Qwen4Runner {
             .copy_from_slice(&self.scratch.streams[..k * hc_dim]);
 
         // 3. Final output Hyper-Connection collapse (last column `k - 1` only) -> `lm_head`.
-        self.run_hc_collapse(weights, k - 1, HcCollapseTarget::TrunkOutput)?;
-        weights.project_lm_head(&self.scratch.final_hidden, &mut self.scratch.logits)?;
+        if compute_last_logits {
+            self.run_hc_collapse(weights, k - 1, HcCollapseTarget::TrunkOutput)?;
+            weights.project_lm_head(&self.scratch.final_hidden, &mut self.scratch.logits)?;
+        }
         Ok(())
     }
 
@@ -1278,12 +1330,19 @@ impl Qwen4Runner {
         let norm_conv = weights.rms_norm_convention();
 
         {
-            let norm_w = match target {
-                HcCollapseTarget::TrunkOutput => weights.output_hc_norm_weight()?,
-                HcCollapseTarget::MtpHead => weights.mtp_hc_head_norm_weight()?,
+            let (norm_w, src_streams) = match target {
+                HcCollapseTarget::TrunkOutput => (
+                    weights.output_hc_norm_weight()?,
+                    &self.scratch.last_trunk_streams
+                        [stream_col * hc_dim..(stream_col + 1) * hc_dim],
+                ),
+                HcCollapseTarget::MtpHead => (
+                    weights.mtp_hc_head_norm_weight()?,
+                    &self.scratch.streams[stream_col * hc_dim..(stream_col + 1) * hc_dim],
+                ),
             };
             grouped_rms_norm_with_convention(
-                &self.scratch.streams[stream_col * hc_dim..(stream_col + 1) * hc_dim],
+                src_streams,
                 hc,
                 norm_w,
                 norm_conv,
