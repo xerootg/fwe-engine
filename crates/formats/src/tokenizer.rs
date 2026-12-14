@@ -173,6 +173,19 @@ impl BpeTokenizer {
                     });
                 }
             }
+            let left_str = dto.vocab[l as usize].as_str();
+            let right_str = dto.vocab[r as usize].as_str();
+            let merged_str = dto.vocab[merged as usize].as_str();
+            if left_str.len().checked_add(right_str.len()) != Some(merged_str.len())
+                || !merged_str.starts_with(left_str)
+                || !merged_str.ends_with(right_str)
+            {
+                return Err(TokenizerError::InvalidMergeRule {
+                    left: l,
+                    right: r,
+                    merged,
+                });
+            }
             merges.entry((l, r)).or_insert((rank, merged));
         }
 
@@ -728,6 +741,11 @@ pub enum TokenizerError {
         token_id: u32,
         vocab_size: usize,
     },
+    InvalidMergeRule {
+        left: u32,
+        right: u32,
+        merged: u32,
+    },
 }
 
 impl fmt::Display for TokenizerError {
@@ -758,6 +776,14 @@ impl fmt::Display for TokenizerError {
             } => write!(
                 f,
                 "token ID {token_id} out of range for vocabulary size {vocab_size}"
+            ),
+            Self::InvalidMergeRule {
+                left,
+                right,
+                merged,
+            } => write!(
+                f,
+                "invalid BPE merge rule ({left}, {right}) -> {merged}: output token does not equal left + right"
             ),
         }
     }
@@ -840,6 +866,39 @@ mod tests {
         assert_eq!(reloaded.encode(text, true), ids);
         assert_eq!(reloaded.decode(&ids, false)?, text);
         assert_eq!(reloaded.eos_token_id(), tok.eos_token_id());
+        Ok(())
+    }
+
+    #[test]
+    fn bundle_json_rejects_inconsistent_merge_output_token() -> Result<(), TokenizerError> {
+        let tok = synthetic_tokenizer()?;
+        let dir = tempfile::tempdir().map_err(TokenizerError::Io)?;
+        let tok_path = dir.path().join("bad_tokenizer.json");
+        tok.write_bundle_json(&tok_path)?;
+
+        // Corrupt the first merge rule's output token ID so `left + right != merged`.
+        let raw = std::fs::read_to_string(&tok_path).map_err(TokenizerError::Io)?;
+        let mut json: serde_json::Value =
+            serde_json::from_str(&raw).map_err(TokenizerError::Json)?;
+        let merges = json
+            .get_mut("merges")
+            .and_then(|v| v.as_array_mut())
+            .ok_or(TokenizerError::EmptyVocabulary)?;
+        let first = merges[0]
+            .as_array_mut()
+            .ok_or(TokenizerError::EmptyVocabulary)?;
+        // Replace merged output ID with token 0 (a different single byte token).
+        first[3] = serde_json::Value::from(0u32);
+        std::fs::write(
+            &tok_path,
+            serde_json::to_vec(&json).map_err(TokenizerError::Json)?,
+        )
+        .map_err(TokenizerError::Io)?;
+
+        assert!(matches!(
+            BpeTokenizer::from_bundle_json(&tok_path),
+            Err(TokenizerError::InvalidMergeRule { .. })
+        ));
         Ok(())
     }
 }

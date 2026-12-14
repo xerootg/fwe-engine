@@ -332,39 +332,40 @@ pub fn dot_cptc_row_k_columns(
     }
 
     let payload = &encoded[4..4 + cols / 4];
-    let mut acc = [0.0_f32; MAX_BATCH_COLUMNS];
+    let mut acc = [0.0_f64; MAX_BATCH_COLUMNS];
+    let scale_f64 = f64::from(scale);
     let mut state = 0usize;
     for (b, &byte) in payload.iter().enumerate() {
         let base = b * 4;
         let u0 = usize::from(byte & 0x03);
-        let w0 = CPTC_CODEBOOK[state][u0];
+        let w0 = f64::from(CPTC_CODEBOOK[state][u0]);
         state = cptc_next_state(state, u0);
 
         let u1 = usize::from((byte >> 2) & 0x03);
-        let w1 = CPTC_CODEBOOK[state][u1];
+        let w1 = f64::from(CPTC_CODEBOOK[state][u1]);
         state = cptc_next_state(state, u1);
 
         let u2 = usize::from((byte >> 4) & 0x03);
-        let w2 = CPTC_CODEBOOK[state][u2];
+        let w2 = f64::from(CPTC_CODEBOOK[state][u2]);
         state = cptc_next_state(state, u2);
 
         let u3 = usize::from((byte >> 6) & 0x03);
-        let w3 = CPTC_CODEBOOK[state][u3];
+        let w3 = f64::from(CPTC_CODEBOOK[state][u3]);
         state = cptc_next_state(state, u3);
 
         for (col, sum) in acc.iter_mut().enumerate().take(k) {
             let a = &activations[col * cols + base..col * cols + base + 4];
             let mut s = *sum;
-            s = w0.mul_add(a[0], s);
-            s = w1.mul_add(a[1], s);
-            s = w2.mul_add(a[2], s);
-            s = w3.mul_add(a[3], s);
+            s = w0.mul_add(f64::from(a[0]), s);
+            s = w1.mul_add(f64::from(a[1]), s);
+            s = w2.mul_add(f64::from(a[2]), s);
+            s = w3.mul_add(f64::from(a[3]), s);
             *sum = s;
         }
     }
 
     for (dst, &sum) in out.iter_mut().zip(acc.iter().take(k)) {
-        let val = sum * scale;
+        let val = (sum * scale_f64) as f32;
         if !val.is_finite() {
             return Err(CptcError::NonFiniteValue);
         }
@@ -512,6 +513,44 @@ mod tests {
             quantize_cptc_row(&bad_w, &mut dst),
             Err(CptcError::NonFiniteValue)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cptc_dot_product_is_range_safe_across_extreme_scale_activation_pairs()
+    -> Result<(), CptcError> {
+        let cols = 256usize;
+        let row_bytes = cptc_row_bytes(cols)?;
+        let mut encoded = vec![0u8; row_bytes];
+
+        // Tiny scale + huge activations: intermediate unscaled f32 sum would overflow,
+        // but the true decoded-weight dot product is finite (~-5.5091e9).
+        encoded[..4].copy_from_slice(&1e-30_f32.to_le_bytes());
+        let acts_huge = vec![1e37_f32; cols];
+        let mut out = [0.0_f32; 1];
+        dot_cptc_row_k_columns(&encoded, cols, 1, &acts_huge, &mut out)?;
+        let mut dec = vec![0.0_f32; cols];
+        dequantize_cptc_row(&encoded, cols, &mut dec)?;
+        let ref_dot: f64 = dec
+            .iter()
+            .zip(acts_huge.iter())
+            .map(|(&w, &a)| f64::from(w) * f64::from(a))
+            .sum();
+        assert!(out[0].is_finite());
+        assert!(((f64::from(out[0]) - ref_dot) / ref_dot).abs() < 1e-5);
+
+        // Huge scale + tiny activations: must not underflow intermediate sum to zero.
+        encoded[..4].copy_from_slice(&1e30_f32.to_le_bytes());
+        let acts_tiny = vec![1e-37_f32; cols];
+        dot_cptc_row_k_columns(&encoded, cols, 1, &acts_tiny, &mut out)?;
+        dequantize_cptc_row(&encoded, cols, &mut dec)?;
+        let ref_dot2: f64 = dec
+            .iter()
+            .zip(acts_tiny.iter())
+            .map(|(&w, &a)| f64::from(w) * f64::from(a))
+            .sum();
+        assert!(out[0].is_finite());
+        assert!(((f64::from(out[0]) - ref_dot2) / ref_dot2).abs() < 1e-5);
         Ok(())
     }
 }

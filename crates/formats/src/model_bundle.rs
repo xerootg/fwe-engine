@@ -557,6 +557,17 @@ pub fn pack_qwen35_model_bundle(
         })
         .collect();
 
+    for existing in [
+        DEFAULT_BUNDLE_MANIFEST,
+        DEFAULT_TOKENIZER_FILE,
+        DEFAULT_WEIGHTS_BLOB,
+    ] {
+        let path = output_dir.join(existing);
+        if path.try_exists().map_err(ModelBundleError::Io)? {
+            return Err(ModelBundleError::OutputAlreadyExists(path));
+        }
+    }
+
     fs::create_dir_all(output_dir).map_err(ModelBundleError::Io)?;
     let final_blob = output_dir.join(DEFAULT_WEIGHTS_BLOB);
     let tmp_blob = output_dir.join(format!("{DEFAULT_WEIGHTS_BLOB}.tmp"));
@@ -744,7 +755,7 @@ pub fn pack_qwen35_model_bundle(
     }
 
     // Validate manifest and commit tokenizer before publishing `weights.bin` and `model_bundle.json`,
-    // cleaning up `weights.bin.tmp` on any failure so partial packs never leave gigabyte temp files.
+    // cleaning up newly written files on any failure so partial packs never leave gigabyte debris.
     let manifest = match ModelBundleManifest::new(model_id, config, DEFAULT_TOKENIZER_FILE, entries)
     {
         Ok(m) => m,
@@ -753,15 +764,21 @@ pub fn pack_qwen35_model_bundle(
             return Err(err);
         }
     };
-    if let Err(err) = tokenizer.write_bundle_json(&output_dir.join(DEFAULT_TOKENIZER_FILE)) {
+    let tokenizer_path = output_dir.join(DEFAULT_TOKENIZER_FILE);
+    if let Err(err) = tokenizer.write_bundle_json(&tokenizer_path) {
         let _ = fs::remove_file(&tmp_blob);
         return Err(err.into());
     }
     if let Err(err) = fs::rename(&tmp_blob, &final_blob) {
         let _ = fs::remove_file(&tmp_blob);
+        let _ = fs::remove_file(&tokenizer_path);
         return Err(ModelBundleError::Io(err));
     }
-    manifest.write_json(&output_dir.join(DEFAULT_BUNDLE_MANIFEST))?;
+    if let Err(err) = manifest.write_json(&output_dir.join(DEFAULT_BUNDLE_MANIFEST)) {
+        let _ = fs::remove_file(&final_blob);
+        let _ = fs::remove_file(&tokenizer_path);
+        return Err(err);
+    }
     Ok(manifest)
 }
 
@@ -931,6 +948,7 @@ pub enum ModelBundleError {
     InvalidTensorDims { tensor: String },
     NonFiniteTensorValue { tensor: String },
     MissingTensor(String),
+    OutputAlreadyExists(PathBuf),
     SizeOverflow,
     Gguf(GgufError),
     Bundle(BundleError),
@@ -989,6 +1007,11 @@ impl fmt::Display for ModelBundleError {
                 write!(f, "non-finite f32 value encountered in tensor `{tensor}`")
             }
             Self::MissingTensor(name) => write!(f, "missing tensor `{name}` in model bundle"),
+            Self::OutputAlreadyExists(path) => write!(
+                f,
+                "model bundle output already exists at `{}` (remove it or pack into a new directory)",
+                path.display()
+            ),
             Self::SizeOverflow => write!(f, "model bundle byte size overflow"),
             Self::Gguf(err) => write!(f, "GGUF error: {err}"),
             Self::Bundle(err) => write!(f, "bundle error: {err}"),

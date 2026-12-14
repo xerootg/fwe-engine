@@ -2992,6 +2992,18 @@ mod tests {
             false,
             4,
         )?;
+        // Repacking into an existing bundle directory must fail before modifying any files.
+        assert!(matches!(
+            fwe_formats::model_bundle::pack_qwen35_model_bundle(
+                &mut gguf_pack,
+                &tokenizer,
+                "MiniQwen",
+                &lossless_dir,
+                true,
+                4,
+            ),
+            Err(fwe_formats::model_bundle::ModelBundleError::OutputAlreadyExists(_))
+        ));
         let reader = ModelBundleReader::open(&lossless_dir)?;
         let bundle_tok = reader.load_tokenizer()?;
         assert_eq!(bundle_tok.encode("Hi!", true), prompt_ids);
