@@ -5,8 +5,17 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::gguf::{GgufError, GgufFile, GgufValue};
+use crate::io::{BoundedIoError, read_bounded};
+
+/// Hard cap on serialized bundle tokenizer JSON file size (128 MiB).
+pub const MAX_TOKENIZER_JSON_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Hard cap on vocabulary token count loaded from GGUF.
 pub const MAX_VOCAB_SIZE: usize = 524_288;
@@ -73,6 +82,144 @@ impl BpeTokenizer {
             eos_token_id,
             pad_token_id,
         )
+    }
+
+    /// Atomically persists this tokenizer into a compact bundle JSON file (`tokenizer.json`)
+    /// so subsequent startups skip GGUF string-array parsing.
+    pub fn write_bundle_json(&self, path: &Path) -> Result<(), TokenizerError> {
+        let mut special_ids: Vec<u32> = self
+            .is_special
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &flag)| flag.then_some(i as u32))
+            .collect();
+        special_ids.sort_unstable();
+        let mut merges: Vec<[u32; 4]> = self
+            .merges
+            .iter()
+            .map(|(&(l, r), &(rank, merged))| [l, r, rank, merged])
+            .collect();
+        merges.sort_unstable_by_key(|m| m[2]);
+
+        let dto = TokenizerBundleDto {
+            vocab: &self.vocab,
+            special_ids,
+            merges,
+            bos_token_id: self.bos_token_id,
+            eos_token_id: self.eos_token_id,
+            pad_token_id: self.pad_token_id,
+        };
+        let payload = serde_json::to_vec(&dto).map_err(TokenizerError::Json)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(TokenizerError::Io)?;
+        }
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        let write_res = (|| -> Result<(), std::io::Error> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(TokenizerError::Io(err));
+        }
+        Ok(())
+    }
+
+    /// Loads and strictly validates a `BpeTokenizer` from a bundle `tokenizer.json` file.
+    pub fn from_bundle_json(path: &Path) -> Result<Self, TokenizerError> {
+        let raw =
+            read_bounded(path, MAX_TOKENIZER_JSON_BYTES).map_err(TokenizerError::BoundedIo)?;
+        let dto: TokenizerBundleOwnedDto =
+            serde_json::from_slice(&raw).map_err(TokenizerError::Json)?;
+        if dto.vocab.is_empty() || dto.vocab.len() > MAX_VOCAB_SIZE {
+            return Err(TokenizerError::EmptyVocabulary);
+        }
+        let vocab_len = dto.vocab.len();
+        let mut token_to_id: HashMap<&str, u32> = HashMap::with_capacity(vocab_len);
+        for (idx, tok) in dto.vocab.iter().enumerate() {
+            let id = u32::try_from(idx).map_err(|_| TokenizerError::VocabOverflow)?;
+            token_to_id.entry(tok.as_str()).or_insert(id);
+        }
+
+        let byte_to_unicode = build_gpt2_byte_to_unicode();
+        let mut unicode_to_byte = HashMap::with_capacity(256);
+        let mut byte_to_id = [0u32; 256];
+        let mut ch_buf = [0u8; 4];
+        for (byte_val, &ch) in byte_to_unicode.iter().enumerate() {
+            unicode_to_byte.insert(ch, byte_val as u8);
+            let s = ch.encode_utf8(&mut ch_buf);
+            let id = *token_to_id
+                .get(s)
+                .ok_or(TokenizerError::MissingByteToken(byte_val as u8))?;
+            byte_to_id[byte_val] = id;
+        }
+
+        let mut is_special = vec![false; vocab_len];
+        let mut special_tokens = Vec::with_capacity(dto.special_ids.len());
+        for id in dto.special_ids {
+            let idx = id as usize;
+            if idx >= vocab_len {
+                return Err(TokenizerError::InvalidTokenId {
+                    token_id: id,
+                    vocab_size: vocab_len,
+                });
+            }
+            if !is_special[idx] {
+                is_special[idx] = true;
+                if !dto.vocab[idx].is_empty() {
+                    special_tokens.push((dto.vocab[idx].clone(), id));
+                }
+            }
+        }
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+
+        if dto.merges.len() > MAX_MERGES_COUNT {
+            return Err(TokenizerError::VocabOverflow);
+        }
+        let mut merges = HashMap::with_capacity(dto.merges.len());
+        for [l, r, rank, merged] in dto.merges {
+            for id in [l, r, merged] {
+                if (id as usize) >= vocab_len {
+                    return Err(TokenizerError::InvalidTokenId {
+                        token_id: id,
+                        vocab_size: vocab_len,
+                    });
+                }
+            }
+            merges.entry((l, r)).or_insert((rank, merged));
+        }
+
+        for opt_id in [dto.bos_token_id, dto.eos_token_id, dto.pad_token_id]
+            .into_iter()
+            .flatten()
+        {
+            if (opt_id as usize) >= vocab_len {
+                return Err(TokenizerError::InvalidTokenId {
+                    token_id: opt_id,
+                    vocab_size: vocab_len,
+                });
+            }
+        }
+
+        Ok(Self {
+            vocab: dto.vocab,
+            is_special,
+            special_tokens,
+            byte_to_id,
+            merges,
+            unicode_to_byte,
+            bos_token_id: dto.bos_token_id,
+            eos_token_id: dto.eos_token_id,
+            pad_token_id: dto.pad_token_id,
+        })
     }
 
     /// Constructs a tokenizer from in-memory vocabulary, merges, and optional token types.
@@ -563,10 +710,34 @@ fn next_qwen_pretoken_len(s: &str) -> usize {
     ws_end
 }
 
-/// Errors encountered while loading or using a GGUF BPE tokenizer.
+#[derive(Serialize)]
+struct TokenizerBundleDto<'a> {
+    vocab: &'a [String],
+    special_ids: Vec<u32>,
+    merges: Vec<[u32; 4]>,
+    bos_token_id: Option<u32>,
+    eos_token_id: Option<u32>,
+    pad_token_id: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenizerBundleOwnedDto {
+    vocab: Vec<String>,
+    special_ids: Vec<u32>,
+    merges: Vec<[u32; 4]>,
+    bos_token_id: Option<u32>,
+    eos_token_id: Option<u32>,
+    pad_token_id: Option<u32>,
+}
+
+/// Errors encountered while loading or using a GGUF or bundle BPE tokenizer.
 #[derive(Debug)]
 pub enum TokenizerError {
     Gguf(GgufError),
+    BoundedIo(BoundedIoError),
+    Io(std::io::Error),
+    Json(serde_json::Error),
     EmptyVocabulary,
     VocabOverflow,
     MissingByteToken(u8),
@@ -584,6 +755,9 @@ impl fmt::Display for TokenizerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Gguf(err) => write!(f, "tokenizer GGUF error: {err}"),
+            Self::BoundedIo(err) => write!(f, "tokenizer bounded I/O error: {err}"),
+            Self::Io(err) => write!(f, "tokenizer I/O error: {err}"),
+            Self::Json(err) => write!(f, "tokenizer JSON error: {err}"),
             Self::EmptyVocabulary => write!(f, "tokenizer vocabulary is empty"),
             Self::VocabOverflow => write!(f, "tokenizer index exceeds u32"),
             Self::MissingByteToken(b) => {
@@ -678,6 +852,15 @@ mod tests {
         assert_eq!(*ids.last().ok_or(TokenizerError::EmptyVocabulary)?, 262); // <|im_end|>
         assert_eq!(tok.decode(&ids, false)?, text);
         assert_eq!(tok.decode(&ids, true)?, "hello 🌍 2026");
+
+        // Verify atomic bundle JSON roundtrip reproduces identical encode/decode & special IDs.
+        let dir = tempfile::tempdir().map_err(TokenizerError::Io)?;
+        let tok_path = dir.path().join("tokenizer.json");
+        tok.write_bundle_json(&tok_path)?;
+        let reloaded = BpeTokenizer::from_bundle_json(&tok_path)?;
+        assert_eq!(reloaded.encode(text, true), ids);
+        assert_eq!(reloaded.decode(&ids, false)?, text);
+        assert_eq!(reloaded.eos_token_id(), tok.eos_token_id());
         Ok(())
     }
 }

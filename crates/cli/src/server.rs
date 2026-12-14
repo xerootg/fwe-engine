@@ -16,7 +16,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fwe_core::attention::KvPrecision;
 use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
-use fwe_formats::gguf::GgufFile;
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::cache::TrunkSnapshot;
 use fwe_runtime::model::{Qwen35Runner, argmax_token};
@@ -381,10 +380,8 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     });
 
     let t_load = Instant::now();
-    let mut gguf = GgufFile::open(gguf_path)?;
-    let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
-    let model = GgufCpuModel::from_gguf(
-        &mut gguf,
+    let (tokenizer, model) = crate::load_model_and_tokenizer(
+        gguf_path,
         threads,
         gpu_vram_bytes,
         cuda_state,

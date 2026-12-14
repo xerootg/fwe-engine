@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle, Thread};
 use fwe_core::attention::{KvCacheView, KvPrecision, KvRawStorage};
 use fwe_core::backend::BackendError;
 use fwe_core::config::AttentionSpec;
+use fwe_core::cptc::{cptc_row_bytes, dot_cptc_row_k_columns};
 use fwe_core::ggml_quant::QuantType;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
 use fwe_core::tensor::MAX_BATCH_COLUMNS;
@@ -44,6 +45,14 @@ enum TaskPayload {
         row_bytes: usize,
         in_dim: usize,
         use_avx2: bool,
+        activations_ptr: *const f32,
+        activations_len: usize,
+    },
+    CptcTrellis {
+        weights_ptr: *const u8,
+        weights_len: usize,
+        row_bytes: usize,
+        in_dim: usize,
         activations_ptr: *const f32,
         activations_len: usize,
     },
@@ -365,6 +374,100 @@ impl RowWorkerPool {
         self.dispatch_task(task)
     }
 
+    /// Executes a 2-bit CPTC 8-state trellis matrix across `total_rows` and `k` columns
+    /// (`1..=MAX_BATCH_COLUMNS`) in parallel across the worker pool with zero allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_cptc_rows(
+        &mut self,
+        encoded_weights: &[u8],
+        in_dim: usize,
+        total_rows: usize,
+        k: usize,
+        activations: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), BackendError> {
+        if total_rows == 0 || k == 0 || k > MAX_BATCH_COLUMNS {
+            return Err(BackendError::InvalidCapability(
+                "invalid CPTC row count or column batch width",
+            ));
+        }
+        let row_bytes = cptc_row_bytes(in_dim)
+            .map_err(|_| BackendError::InvalidCapability("invalid CPTC inner dimension"))?;
+        let req_weights =
+            total_rows
+                .checked_mul(row_bytes)
+                .ok_or(BackendError::InvalidCapability(
+                    "CPTC weight byte count overflow",
+                ))?;
+        let req_acts = k
+            .checked_mul(in_dim)
+            .ok_or(BackendError::InvalidCapability(
+                "CPTC activation count overflow",
+            ))?;
+        let req_out = k
+            .checked_mul(total_rows)
+            .ok_or(BackendError::InvalidCapability(
+                "CPTC output count overflow",
+            ))?;
+        if encoded_weights.len() < req_weights {
+            return Err(BackendError::WeightSliceLengthMismatch {
+                expected: req_weights,
+                actual: encoded_weights.len(),
+            });
+        }
+        if activations.len() < req_acts {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: req_acts,
+                actual: activations.len(),
+            });
+        }
+        if output.len() < req_out {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: req_out,
+                actual: output.len(),
+            });
+        }
+
+        let active_threads = self
+            .num_threads
+            .min(total_rows / MIN_ROWS_PER_WORKER)
+            .max(1);
+        if active_threads <= 1 || self.threads.is_empty() {
+            let mut row_cols = [0.0_f32; MAX_BATCH_COLUMNS];
+            for row in 0..total_rows {
+                let row_slice = &encoded_weights[row * row_bytes..(row + 1) * row_bytes];
+                dot_cptc_row_k_columns(
+                    row_slice,
+                    in_dim,
+                    k,
+                    &activations[..req_acts],
+                    &mut row_cols[..k],
+                )
+                .map_err(|_| BackendError::InvalidCapability("CPTC trellis row decode failed"))?;
+                for col in 0..k {
+                    output[col * total_rows + row] = row_cols[col];
+                }
+            }
+            return Ok(());
+        }
+
+        let task = DispatchTask {
+            payload: TaskPayload::CptcTrellis {
+                weights_ptr: encoded_weights.as_ptr(),
+                weights_len: req_weights,
+                row_bytes,
+                in_dim,
+                activations_ptr: activations.as_ptr(),
+                activations_len: req_acts,
+            },
+            output_ptr: output.as_mut_ptr(),
+            total_rows,
+            k,
+            active_threads,
+        };
+        self.dispatch_task(task)
+    }
+
     /// Executes `num_kv_heads * splits` online Flash-Decoding GQA chunks across the worker pool,
     /// writing disjoint `[max, sum, acc[0..head_dim]]` records into `partials`.
     #[allow(clippy::too_many_arguments)]
@@ -553,6 +656,9 @@ impl RowWorkerPool {
                 TaskPayload::Iq4Xs { .. } => "IQ4_XS worker execution failed",
                 TaskPayload::MixedQuant { .. } => {
                     "mixed-quant row dequantization or finiteness check failed"
+                }
+                TaskPayload::CptcTrellis { .. } => {
+                    "CPTC trellis row decode or finiteness check failed"
                 }
                 TaskPayload::GqaDecode { .. } => "host GQA step failed",
             };
@@ -764,6 +870,38 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                     }
                 }
                 r += tile_rows;
+            }
+            all_ok
+        }
+        TaskPayload::CptcTrellis {
+            weights_ptr,
+            weights_len,
+            row_bytes,
+            in_dim,
+            activations_ptr,
+            activations_len,
+        } => {
+            // SAFETY: `execute_cptc_rows` validated all lengths and `JoinGuard` keeps slices alive
+            // until all workers finish; `[row_start..row_end)` maps to strictly disjoint output rows.
+            let weights = unsafe { core::slice::from_raw_parts(weights_ptr, weights_len) };
+            let activations =
+                unsafe { core::slice::from_raw_parts(activations_ptr, activations_len) };
+            let mut row_cols = [0.0_f32; MAX_BATCH_COLUMNS];
+            let mut all_ok = true;
+            for row in row_start..row_end {
+                let row_slice = &weights[row * row_bytes..(row + 1) * row_bytes];
+                if dot_cptc_row_k_columns(row_slice, in_dim, k, activations, &mut row_cols[..k])
+                    .is_err()
+                {
+                    all_ok = false;
+                    continue;
+                }
+                for (col, &val) in row_cols.iter().enumerate().take(k) {
+                    // SAFETY: `(col, row)` is unique to this worker because `row in row_start..row_end`.
+                    unsafe {
+                        *task.output_ptr.add(col * task.total_rows + row) = val;
+                    }
+                }
             }
             all_ok
         }
