@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::gguf::{GgufError, GgufFile, GgufValue};
+use crate::gguf::{GgufError, GgufFile, GgufValue, ShardedGgufFile};
 use crate::io::{BoundedIoError, read_bounded, write_atomic};
 
 /// Hard cap on serialized bundle tokenizer JSON file size (128 MiB).
@@ -35,6 +35,10 @@ pub struct BpeTokenizer {
     is_special: Vec<bool>,
     special_tokens: Vec<(String, u32)>,
     byte_to_id: [u32; 256],
+    byte_to_unicode: [char; 256],
+    /// Direct lookup table populated when `ignore_merges == true` (`tokenizer.ggml.pre == "qwen4"`).
+    direct_token_to_id: HashMap<String, u32>,
+    ignore_merges: bool,
     merges: HashMap<(u32, u32), (u32, u32)>,
     unicode_to_byte: HashMap<char, u8>,
     bos_token_id: Option<u32>,
@@ -43,6 +47,12 @@ pub struct BpeTokenizer {
 }
 
 impl BpeTokenizer {
+    /// Loads a GPT-2 byte-level BPE tokenizer from shard 0 of a `ShardedGgufFile`.
+    pub fn from_sharded_gguf(gguf: &mut ShardedGgufFile) -> Result<Self, TokenizerError> {
+        let shard0 = gguf.shard_mut(0).ok_or(TokenizerError::EmptyVocabulary)?;
+        Self::from_gguf(shard0)
+    }
+
     /// Loads a GPT-2 byte-level BPE tokenizer directly from an open `GgufFile`.
     pub fn from_gguf(gguf: &mut GgufFile) -> Result<Self, TokenizerError> {
         let vocab = gguf
@@ -71,14 +81,20 @@ impl BpeTokenizer {
         let bos_token_id = opt_u32_meta(gguf, "tokenizer.ggml.bos_token_id");
         let eos_token_id = opt_u32_meta(gguf, "tokenizer.ggml.eos_token_id");
         let pad_token_id = opt_u32_meta(gguf, "tokenizer.ggml.padding_token_id");
+        let ignore_merges = gguf
+            .metadata()
+            .get("tokenizer.ggml.pre")
+            .and_then(GgufValue::as_str)
+            == Some("qwen4");
 
-        Self::from_parts(
+        Self::from_parts_with_options(
             vocab,
             &merges_raw,
             token_types.as_deref(),
             bos_token_id,
             eos_token_id,
             pad_token_id,
+            ignore_merges,
         )
     }
 
@@ -106,6 +122,7 @@ impl BpeTokenizer {
             bos_token_id: self.bos_token_id,
             eos_token_id: self.eos_token_id,
             pad_token_id: self.pad_token_id,
+            ignore_merges: self.ignore_merges,
         };
         let payload = serde_json::to_vec(&dto).map_err(TokenizerError::Json)?;
         write_atomic(path, &payload).map_err(TokenizerError::Io)
@@ -201,11 +218,26 @@ impl BpeTokenizer {
             }
         }
 
+        let direct_token_to_id = if dto.ignore_merges {
+            let mut map = HashMap::with_capacity(vocab_len);
+            for (idx, tok) in dto.vocab.iter().enumerate() {
+                if !is_special[idx] {
+                    map.entry(tok.clone()).or_insert(idx as u32);
+                }
+            }
+            map
+        } else {
+            HashMap::new()
+        };
+
         Ok(Self {
             vocab: dto.vocab,
             is_special,
             special_tokens,
             byte_to_id,
+            byte_to_unicode,
+            direct_token_to_id,
+            ignore_merges: dto.ignore_merges,
             merges,
             unicode_to_byte,
             bos_token_id: dto.bos_token_id,
@@ -222,6 +254,27 @@ impl BpeTokenizer {
         bos_token_id: Option<u32>,
         eos_token_id: Option<u32>,
         pad_token_id: Option<u32>,
+    ) -> Result<Self, TokenizerError> {
+        Self::from_parts_with_options(
+            vocab,
+            merges_raw,
+            token_types,
+            bos_token_id,
+            eos_token_id,
+            pad_token_id,
+            false,
+        )
+    }
+
+    /// Constructs a tokenizer with explicit `ignore_merges` control (`true` for Qwen4).
+    pub fn from_parts_with_options(
+        vocab: Vec<String>,
+        merges_raw: &[String],
+        token_types: Option<&[i32]>,
+        bos_token_id: Option<u32>,
+        eos_token_id: Option<u32>,
+        pad_token_id: Option<u32>,
+        ignore_merges: bool,
     ) -> Result<Self, TokenizerError> {
         if vocab.is_empty() {
             return Err(TokenizerError::EmptyVocabulary);
@@ -290,17 +343,37 @@ impl BpeTokenizer {
         // Sort special tokens longest-first so greedy prefix matching prefers longest match.
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
 
+        let direct_token_to_id = if ignore_merges {
+            let mut map = HashMap::with_capacity(vocab.len());
+            for (idx, tok) in vocab.iter().enumerate() {
+                if !is_special[idx] {
+                    map.entry(tok.clone()).or_insert(idx as u32);
+                }
+            }
+            map
+        } else {
+            HashMap::new()
+        };
+
         Ok(Self {
             vocab,
             is_special,
             special_tokens,
             byte_to_id,
+            byte_to_unicode,
+            direct_token_to_id,
+            ignore_merges,
             merges,
             unicode_to_byte,
             bos_token_id,
             eos_token_id,
             pad_token_id,
         })
+    }
+
+    #[must_use]
+    pub const fn ignore_merges(&self) -> bool {
+        self.ignore_merges
     }
 
     #[must_use]
@@ -459,7 +532,18 @@ impl BpeTokenizer {
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
         let mut ids: Vec<u32> = Vec::new();
         let mut next_ids: Vec<u32> = Vec::new();
+        let mut direct_buf = String::new();
         for piece in PreTokenIter::new(text) {
+            if self.ignore_merges {
+                direct_buf.clear();
+                for &b in piece.as_bytes() {
+                    direct_buf.push(self.byte_to_unicode[usize::from(b)]);
+                }
+                if let Some(&tok_id) = self.direct_token_to_id.get(direct_buf.as_str()) {
+                    out.push(tok_id);
+                    continue;
+                }
+            }
             ids.clear();
             for &b in piece.as_bytes() {
                 ids.push(self.byte_to_id[usize::from(b)]);
@@ -710,6 +794,8 @@ struct TokenizerBundleDto<'a> {
     bos_token_id: Option<u32>,
     eos_token_id: Option<u32>,
     pad_token_id: Option<u32>,
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    ignore_merges: bool,
 }
 
 #[derive(Deserialize)]
@@ -721,6 +807,8 @@ struct TokenizerBundleOwnedDto {
     bos_token_id: Option<u32>,
     eos_token_id: Option<u32>,
     pad_token_id: Option<u32>,
+    #[serde(default)]
+    ignore_merges: bool,
 }
 
 /// Errors encountered while loading or using a GGUF or bundle BPE tokenizer.
@@ -899,6 +987,35 @@ mod tests {
             BpeTokenizer::from_bundle_json(&tok_path),
             Err(TokenizerError::InvalidMergeRule { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_ignore_merges_prefers_whole_piece_vocab_hit_and_roundtrips_bundle()
+    -> Result<(), TokenizerError> {
+        let b2u = build_gpt2_byte_to_unicode();
+        let mut vocab: Vec<String> = b2u.iter().map(|ch| ch.to_string()).collect();
+        // Token 256 is "hello" with NO merge rules producing it: ignore_merges=true must hit 256 directly.
+        vocab.push("hello".to_owned());
+        let tok_q4 = BpeTokenizer::from_parts_with_options(
+            vocab.clone(),
+            &[],
+            None,
+            None,
+            None,
+            None,
+            true,
+        )?;
+        let tok_q35 = BpeTokenizer::from_parts(vocab, &[], None, None, None, None)?;
+        assert_eq!(tok_q4.encode("hello", true), vec![256]);
+        assert_eq!(tok_q35.encode("hello", true).len(), 5);
+
+        let dir = tempfile::tempdir().map_err(TokenizerError::Io)?;
+        let path = dir.path().join("qwen4_tok.json");
+        tok_q4.write_bundle_json(&path)?;
+        let reloaded = BpeTokenizer::from_bundle_json(&path)?;
+        assert!(reloaded.ignore_merges());
+        assert_eq!(reloaded.encode("hello", true), vec![256]);
         Ok(())
     }
 }

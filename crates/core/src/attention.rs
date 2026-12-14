@@ -520,6 +520,191 @@ pub fn gqa_decode_step(
     Ok(())
 }
 
+/// Computes sparse grouped-query attention over a strictly increasing set of `selected_positions`
+/// in `0..kv_cache.seq_len()` (used by Qwen4 QSA layers), with optional sigmoid output gating.
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_gqa_decode_step(
+    spec: AttentionSpec,
+    query: &[f32],
+    gate: Option<&[f32]>,
+    kv_cache: KvCacheView<'_>,
+    selected_positions: &[usize],
+    scores_scratch: &mut [f32],
+    output: &mut [f32],
+) -> Result<(), AttentionError> {
+    if kv_cache.spec() != spec {
+        return Err(AttentionError::SpecMismatch);
+    }
+    let q_heads = spec.num_attention_heads();
+    let kv_heads = spec.num_key_value_heads();
+    let head_dim = spec.head_dim();
+    let group_size = spec.query_heads_per_kv();
+    let seq_len = kv_cache.seq_len;
+    let n_sel = selected_positions.len();
+
+    if n_sel == 0 {
+        return Err(AttentionError::EmptyKvCache);
+    }
+    let mut prev_pos: Option<usize> = None;
+    for &pos in selected_positions {
+        if pos >= seq_len {
+            return Err(AttentionError::InvalidSelectedPosition { pos, seq_len });
+        }
+        if let Some(prev) = prev_pos
+            && pos <= prev
+        {
+            return Err(AttentionError::UnsortedOrDuplicatePositions);
+        }
+        prev_pos = Some(pos);
+    }
+    if query.len() != q_heads * head_dim {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "query",
+            expected: q_heads * head_dim,
+            actual: query.len(),
+        });
+    }
+    if output.len() != q_heads * head_dim {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "output",
+            expected: q_heads * head_dim,
+            actual: output.len(),
+        });
+    }
+    if scores_scratch.len() < n_sel {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "scores_scratch",
+            expected: n_sel,
+            actual: scores_scratch.len(),
+        });
+    }
+    match (spec.output_gate(), gate) {
+        (true, Some(g)) if g.len() == q_heads * head_dim => {}
+        (true, Some(g)) => {
+            return Err(AttentionError::SliceLengthMismatch {
+                name: "gate",
+                expected: q_heads * head_dim,
+                actual: g.len(),
+            });
+        }
+        (true, None) => return Err(AttentionError::MissingOutputGate),
+        (false, Some(_)) => return Err(AttentionError::UnexpectedOutputGate),
+        (false, None) => {}
+    }
+
+    let scale = 1.0_f32 / (head_dim as f32).sqrt();
+    let scores = &mut scores_scratch[..n_sel];
+    let q8_head_bytes = match kv_cache.storage {
+        KvStorage::Q8_0 { .. } => KvPrecision::Q8_0.head_bytes(head_dim)?,
+        _ => 0,
+    };
+
+    for qh in 0..q_heads {
+        let kv_h = qh / group_size;
+        let q_vec = &query[qh * head_dim..(qh + 1) * head_dim];
+
+        let mut max_score = f32::NEG_INFINITY;
+        for (&t, score_slot) in selected_positions.iter().zip(scores.iter_mut()) {
+            let dot = match kv_cache.storage {
+                KvStorage::F32 { keys, .. } => {
+                    let k_base = (t * kv_heads + kv_h) * head_dim;
+                    let k_vec = &keys[k_base..k_base + head_dim];
+                    let mut acc = 0.0_f32;
+                    for (&qv, &kv) in q_vec.iter().zip(k_vec.iter()) {
+                        acc = qv.mul_add(kv, acc);
+                    }
+                    acc
+                }
+                KvStorage::F16 { keys, .. } => {
+                    let k_base = (t * kv_heads + kv_h) * head_dim;
+                    let k_vec = &keys[k_base..k_base + head_dim];
+                    let mut acc = 0.0_f32;
+                    for (&qv, &kv_bits) in q_vec.iter().zip(k_vec.iter()) {
+                        acc = qv.mul_add(f16_to_f32(kv_bits), acc);
+                    }
+                    acc
+                }
+                KvStorage::Q8_0 { keys, .. } => {
+                    let k_base = (t * kv_heads + kv_h) * q8_head_bytes;
+                    let k_bytes = &keys[k_base..k_base + q8_head_bytes];
+                    dot_q8_0_f32(q_vec, k_bytes)
+                        .map_err(|_| AttentionError::Math(MathError::NonFiniteValue))?
+                }
+            };
+            let s = dot * scale;
+            if !s.is_finite() {
+                return Err(AttentionError::Math(MathError::NonFiniteValue));
+            }
+            if s > max_score {
+                max_score = s;
+            }
+            *score_slot = s;
+        }
+
+        let mut sum_exp = 0.0_f32;
+        for s in scores.iter_mut() {
+            let w = (*s - max_score).exp();
+            *s = w;
+            sum_exp += w;
+        }
+        let inv_sum = 1.0_f32 / sum_exp;
+
+        let out_head = &mut output[qh * head_dim..(qh + 1) * head_dim];
+        out_head.fill(0.0_f32);
+        for (&t, &w_raw) in selected_positions.iter().zip(scores.iter()) {
+            let prob = w_raw * inv_sum;
+            match kv_cache.storage {
+                KvStorage::F32 { values, .. } => {
+                    let v_base = (t * kv_heads + kv_h) * head_dim;
+                    let v_vec = &values[v_base..v_base + head_dim];
+                    for (dst, &vv) in out_head.iter_mut().zip(v_vec.iter()) {
+                        if !vv.is_finite() {
+                            return Err(AttentionError::Math(MathError::NonFiniteValue));
+                        }
+                        let updated = prob.mul_add(vv, *dst);
+                        if !updated.is_finite() {
+                            return Err(AttentionError::Math(MathError::NonFiniteValue));
+                        }
+                        *dst = updated;
+                    }
+                }
+                KvStorage::F16 { values, .. } => {
+                    let v_base = (t * kv_heads + kv_h) * head_dim;
+                    let v_vec = &values[v_base..v_base + head_dim];
+                    for (dst, &vv_bits) in out_head.iter_mut().zip(v_vec.iter()) {
+                        let vv = f16_to_f32(vv_bits);
+                        if !vv.is_finite() {
+                            return Err(AttentionError::Math(MathError::NonFiniteValue));
+                        }
+                        let updated = prob.mul_add(vv, *dst);
+                        if !updated.is_finite() {
+                            return Err(AttentionError::Math(MathError::NonFiniteValue));
+                        }
+                        *dst = updated;
+                    }
+                }
+                KvStorage::Q8_0 { values, .. } => {
+                    let v_base = (t * kv_heads + kv_h) * q8_head_bytes;
+                    let v_bytes = &values[v_base..v_base + q8_head_bytes];
+                    mad_q8_0_f32(prob, v_bytes, out_head)
+                        .map_err(|_| AttentionError::Math(MathError::NonFiniteValue))?;
+                }
+            }
+        }
+    }
+
+    if let Some(g) = gate {
+        for (dst, &gv) in output.iter_mut().zip(g.iter()) {
+            if !gv.is_finite() {
+                return Err(AttentionError::Math(MathError::NonFiniteValue));
+            }
+            *dst *= sigmoid(gv);
+        }
+    }
+
+    Ok(())
+}
+
 /// Attention validation and execution errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttentionError {
@@ -528,6 +713,11 @@ pub enum AttentionError {
     SpecMismatch,
     MissingOutputGate,
     UnexpectedOutputGate,
+    InvalidSelectedPosition {
+        pos: usize,
+        seq_len: usize,
+    },
+    UnsortedOrDuplicatePositions,
     UnalignedQuantizedHeadDim {
         head_dim: usize,
         block_elems: usize,
@@ -564,6 +754,16 @@ impl fmt::Display for AttentionError {
                 write!(
                     f,
                     "output gate provided for attention spec with output_gate=false"
+                )
+            }
+            Self::InvalidSelectedPosition { pos, seq_len } => write!(
+                f,
+                "selected KV position {pos} out of bounds for sequence length {seq_len}"
+            ),
+            Self::UnsortedOrDuplicatePositions => {
+                write!(
+                    f,
+                    "selected KV positions must be strictly increasing without duplicates"
                 )
             }
             Self::UnalignedQuantizedHeadDim {

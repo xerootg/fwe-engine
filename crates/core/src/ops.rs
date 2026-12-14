@@ -93,12 +93,96 @@ pub fn rms_norm_with_convention(
     Ok(())
 }
 
+/// Activation applied to the output gate `z` inside Gated DeltaNet's gated RMSNorm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GdnOutputGateAct {
+    /// Qwen3.5 / Qwen3.8 convention (`rms_norm(x) * silu(z)`).
+    Silu,
+    /// Qwen4 convention (`rms_norm(x) * sigmoid(z)`).
+    Sigmoid,
+}
+
+/// Computes grouped RMS normalization over `groups` contiguous chunks of `input.len() / groups`
+/// elements using the caller-specified weight-offset convention.
+pub fn grouped_rms_norm_with_convention(
+    input: &[f32],
+    groups: usize,
+    weight: &[f32],
+    convention: RmsNormConvention,
+    eps: f32,
+    output: &mut [f32],
+) -> Result<(), MathError> {
+    if groups == 0 || input.is_empty() {
+        return Err(MathError::EmptyInput);
+    }
+    if !input.len().is_multiple_of(groups) {
+        return Err(MathError::LengthMismatch {
+            expected: (input.len() / groups + 1) * groups,
+            actual: input.len(),
+        });
+    }
+    if weight.len() != input.len() {
+        return Err(MathError::LengthMismatch {
+            expected: input.len(),
+            actual: weight.len(),
+        });
+    }
+    if output.len() != input.len() {
+        return Err(MathError::LengthMismatch {
+            expected: input.len(),
+            actual: output.len(),
+        });
+    }
+    let group_dim = input.len() / groups;
+    for g in 0..groups {
+        let base = g * group_dim;
+        rms_norm_with_convention(
+            &input[base..base + group_dim],
+            &weight[base..base + group_dim],
+            convention,
+            eps,
+            &mut output[base..base + group_dim],
+        )?;
+    }
+    Ok(())
+}
+
+/// Computes grouped RMS normalization using effective weights (`norm(x) * w`) per group.
+pub fn grouped_rms_norm(
+    input: &[f32],
+    groups: usize,
+    weight: &[f32],
+    eps: f32,
+    output: &mut [f32],
+) -> Result<(), MathError> {
+    grouped_rms_norm_with_convention(
+        input,
+        groups,
+        weight,
+        RmsNormConvention::Effective,
+        eps,
+        output,
+    )
+}
+
 /// Computes Qwen3.5 gated RMS normalization (`rms_norm(x, weight, eps) * silu(gate)`)
 /// used at the output of each Gated DeltaNet value head (weights are 1-centered).
 pub fn rms_norm_gated(
     input: &[f32],
     weight: &[f32],
     gate: &[f32],
+    eps: f32,
+    output: &mut [f32],
+) -> Result<(), MathError> {
+    rms_norm_gated_with_act(input, weight, gate, GdnOutputGateAct::Silu, eps, output)
+}
+
+/// Computes gated RMS normalization using the caller-specified gate activation (`Silu` or `Sigmoid`).
+pub fn rms_norm_gated_with_act(
+    input: &[f32],
+    weight: &[f32],
+    gate: &[f32],
+    gate_act: GdnOutputGateAct,
     eps: f32,
     output: &mut [f32],
 ) -> Result<(), MathError> {
@@ -114,8 +198,17 @@ pub fn rms_norm_gated(
         }
     }
     rms_norm(input, weight, eps, output)?;
-    for (dst, &g) in output.iter_mut().zip(gate.iter()) {
-        *dst *= silu(g);
+    match gate_act {
+        GdnOutputGateAct::Silu => {
+            for (dst, &g) in output.iter_mut().zip(gate.iter()) {
+                *dst *= silu(g);
+            }
+        }
+        GdnOutputGateAct::Sigmoid => {
+            for (dst, &g) in output.iter_mut().zip(gate.iter()) {
+                *dst *= sigmoid(g);
+            }
+        }
     }
     Ok(())
 }
