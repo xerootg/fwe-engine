@@ -136,7 +136,11 @@ impl Q4Matrix {
             return Err(Qwen4GgufError::InvalidQuantLayout(name.to_owned()));
         }
 
+        // Keep IQ4_XS matrices host-resident on CPU so activation quantization matches the
+        // Q8_K CPU/FPGA contract (CUDA's IQ4_XS GEMV currently uses F32 activations, which would
+        // shift logits across `--gpu-vram-mib` settings).
         if let Some(gpu) = cuda
+            && qtype != QuantType::Iq4Xs
             && CudaBackend::supports_quant(qtype)
             && (raw.len() as u64) <= gpu.vram_budget_remaining()
         {
@@ -530,7 +534,7 @@ struct MoeLayerWeights {
     router: Q4Matrix,
     gate_up_exps: MoeGateUpExps,
     down_exps: Q4Experts3d,
-    shared: Option<SharedExpertWeights>,
+    shared: SharedExpertWeights,
 }
 
 impl MoeLayerWeights {
@@ -538,10 +542,7 @@ impl MoeLayerWeights {
         self.router.resident_bytes()
             + self.gate_up_exps.resident_bytes()
             + self.down_exps.resident_bytes()
-            + self
-                .shared
-                .as_ref()
-                .map_or(0, SharedExpertWeights::resident_bytes)
+            + self.shared.resident_bytes()
     }
 }
 
@@ -645,10 +646,24 @@ pub struct Qwen4GgufModel {
     ple_row_buf: Vec<u8>,
 }
 
-fn read_f32_flat(
+fn read_f32_validated(
     gguf: &mut ShardedGgufFile,
     name: &str,
-    expected_len: usize,
+    dims: &[u64],
+) -> Result<Vec<f32>, Qwen4GgufError> {
+    let vals = gguf
+        .read_tensor_f32(name, dims)
+        .map_err(Qwen4GgufError::Gguf)?;
+    if vals.iter().any(|v| !v.is_finite()) {
+        return Err(Qwen4GgufError::NonFiniteTensor(name.to_owned()));
+    }
+    Ok(vals)
+}
+
+fn read_f32_1d(
+    gguf: &mut ShardedGgufFile,
+    name: &str,
+    n: usize,
 ) -> Result<Vec<f32>, Qwen4GgufError> {
     let dims = {
         let info = gguf
@@ -656,26 +671,62 @@ fn read_f32_flat(
             .ok_or_else(|| Qwen4GgufError::MissingTensor(name.to_owned()))?;
         info.dims().to_vec()
     };
-    let mut prod: u64 = 1;
-    for &d in &dims {
-        prod = prod
-            .checked_mul(d)
-            .ok_or(Qwen4GgufError::DimensionOverflow)?;
-    }
-    if dims.is_empty() || prod != expected_len as u64 {
+    let n_u64 = n as u64;
+    if dims != [n_u64] && dims != [n_u64, 1] {
         return Err(Qwen4GgufError::ShapeMismatch {
             tensor: name.to_owned(),
-            expected: vec![expected_len as u64],
+            expected: vec![n_u64],
             actual: dims,
         });
     }
-    let vals = gguf
-        .read_tensor_f32(name, &dims)
-        .map_err(Qwen4GgufError::Gguf)?;
-    if vals.iter().any(|v| !v.is_finite()) {
-        return Err(Qwen4GgufError::NonFiniteTensor(name.to_owned()));
+    read_f32_validated(gguf, name, &dims)
+}
+
+fn read_f32_grouped_norm(
+    gguf: &mut ShardedGgufFile,
+    name: &str,
+    h: usize,
+    hc: usize,
+) -> Result<Vec<f32>, Qwen4GgufError> {
+    let hc_dim = h.checked_mul(hc).ok_or(Qwen4GgufError::DimensionOverflow)?;
+    let dims = {
+        let info = gguf
+            .tensor(name)
+            .ok_or_else(|| Qwen4GgufError::MissingTensor(name.to_owned()))?;
+        info.dims().to_vec()
+    };
+    if dims != [h as u64, hc as u64] && dims != [hc_dim as u64] {
+        return Err(Qwen4GgufError::ShapeMismatch {
+            tensor: name.to_owned(),
+            expected: vec![h as u64, hc as u64],
+            actual: dims,
+        });
     }
-    Ok(vals)
+    read_f32_validated(gguf, name, &dims)
+}
+
+fn read_f32_conv1d(
+    gguf: &mut ShardedGgufFile,
+    name: &str,
+    conv_k: usize,
+    channels: usize,
+) -> Result<Vec<f32>, Qwen4GgufError> {
+    let dims = {
+        let info = gguf
+            .tensor(name)
+            .ok_or_else(|| Qwen4GgufError::MissingTensor(name.to_owned()))?;
+        info.dims().to_vec()
+    };
+    let k_u64 = conv_k as u64;
+    let c_u64 = channels as u64;
+    if dims != [k_u64, c_u64] && dims != [k_u64, 1, c_u64] {
+        return Err(Qwen4GgufError::ShapeMismatch {
+            tensor: name.to_owned(),
+            expected: vec![k_u64, c_u64],
+            actual: dims,
+        });
+    }
+    read_f32_validated(gguf, name, &dims)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -716,7 +767,8 @@ fn load_block_weights(
     let hc_dim = config.hc_dim();
     let lr = config.hyper_connection().low_rank();
 
-    let hc_attn_norm = read_f32_flat(gguf, &format!("blk.{il}.hc_attn_norm.weight"), hc_dim)?;
+    let hc_attn_norm =
+        read_f32_grouped_norm(gguf, &format!("blk.{il}.hc_attn_norm.weight"), h, hc)?;
     let hc_attn_down_inject = load_hc_down_inject(
         gguf,
         &format!("blk.{il}.hc_attn_down_inject.weight"),
@@ -751,10 +803,7 @@ fn load_block_weights(
                 .and_then(|v| v.checked_add(val_dim))
                 .ok_or(Qwen4GgufError::DimensionOverflow)?;
             let nv = lin.num_value_heads();
-            let conv_len = lin
-                .conv_kernel_dim()
-                .checked_mul(conv_dim)
-                .ok_or(Qwen4GgufError::DimensionOverflow)?;
+            let conv_k = lin.conv_kernel_dim();
 
             let qkv_gate_name = format!("blk.{il}.attn_qkv_gate.weight");
             let qkv_gate = if gguf.tensor(&qkv_gate_name).is_some() {
@@ -786,9 +835,14 @@ fn load_block_weights(
                 GdnQkvGateWeights::Separate { qkv, gate }
             };
 
-            let conv1d = read_f32_flat(gguf, &format!("blk.{il}.ssm_conv1d.weight"), conv_len)?;
-            let dt_bias = read_f32_flat(gguf, &format!("blk.{il}.ssm_dt.bias"), nv)?;
-            let a_param = read_f32_flat(gguf, &format!("blk.{il}.ssm_a"), nv)?;
+            let conv1d = read_f32_conv1d(
+                gguf,
+                &format!("blk.{il}.ssm_conv1d.weight"),
+                conv_k,
+                conv_dim,
+            )?;
+            let dt_bias = read_f32_1d(gguf, &format!("blk.{il}.ssm_dt.bias"), nv)?;
+            let a_param = read_f32_1d(gguf, &format!("blk.{il}.ssm_a"), nv)?;
 
             let ba_name = format!("blk.{il}.ssm_beta_alpha.weight");
             let beta_alpha = if gguf.tensor(&ba_name).is_some() {
@@ -817,7 +871,7 @@ fn load_block_weights(
                 )?;
                 GdnBetaAlphaWeights::Separate { beta, alpha }
             };
-            let norm = read_f32_flat(
+            let norm = read_f32_1d(
                 gguf,
                 &format!("blk.{il}.ssm_norm.weight"),
                 lin.value_head_dim(),
@@ -897,8 +951,8 @@ fn load_block_weights(
                 )?;
                 QsaQkvWeights::Separate { q, k, v }
             };
-            let q_norm = read_f32_flat(gguf, &format!("blk.{il}.attn_q_norm.weight"), hd)?;
-            let k_norm = read_f32_flat(gguf, &format!("blk.{il}.attn_k_norm.weight"), hd)?;
+            let q_norm = read_f32_1d(gguf, &format!("blk.{il}.attn_q_norm.weight"), hd)?;
+            let k_norm = read_f32_1d(gguf, &format!("blk.{il}.attn_k_norm.weight"), hd)?;
             let idx_q_proj = Q4Matrix::load_2d(
                 gguf,
                 &format!("blk.{il}.indexer.q_proj.weight"),
@@ -913,10 +967,8 @@ fn load_block_weights(
                 idx_hd,
                 cuda.as_deref_mut(),
             )?;
-            let idx_q_norm =
-                read_f32_flat(gguf, &format!("blk.{il}.indexer.q_norm.weight"), idx_hd)?;
-            let idx_k_norm =
-                read_f32_flat(gguf, &format!("blk.{il}.indexer.k_norm.weight"), idx_hd)?;
+            let idx_q_norm = read_f32_1d(gguf, &format!("blk.{il}.indexer.q_norm.weight"), idx_hd)?;
+            let idx_k_norm = read_f32_1d(gguf, &format!("blk.{il}.indexer.k_norm.weight"), idx_hd)?;
             let out = Q4Matrix::load_2d(
                 gguf,
                 &format!("blk.{il}.attn_output.weight"),
@@ -937,7 +989,7 @@ fn load_block_weights(
         }
     };
 
-    let hc_ffn_norm = read_f32_flat(gguf, &format!("blk.{il}.hc_ffn_norm.weight"), hc_dim)?;
+    let hc_ffn_norm = read_f32_grouped_norm(gguf, &format!("blk.{il}.hc_ffn_norm.weight"), h, hc)?;
     let hc_ffn_down_inject = load_hc_down_inject(
         gguf,
         &format!("blk.{il}.hc_ffn_down_inject.weight"),
@@ -960,10 +1012,6 @@ fn load_block_weights(
         let ple_spec = config
             .ple()
             .ok_or_else(|| Qwen4GgufError::MissingTensor(format!("blk.{il}.ple_key.weight")))?;
-        let conv_len = ple_spec
-            .conv_kernel()
-            .checked_mul(hc_dim)
-            .ok_or(Qwen4GgufError::DimensionOverflow)?;
         let key = Q4Matrix::load_2d(
             gguf,
             &format!("blk.{il}.ple_key.weight"),
@@ -978,10 +1026,18 @@ fn load_block_weights(
             h,
             cuda.as_deref_mut(),
         )?;
-        let norm_key = read_f32_flat(gguf, &format!("blk.{il}.ple_norm_key.weight"), hc_dim)?;
-        let norm_query = read_f32_flat(gguf, &format!("blk.{il}.ple_norm_query.weight"), hc_dim)?;
-        let norm_conv = read_f32_flat(gguf, &format!("blk.{il}.ple_norm_conv.weight"), hc_dim)?;
-        let conv1d = read_f32_flat(gguf, &format!("blk.{il}.ple_conv1d.weight"), conv_len)?;
+        let norm_key =
+            read_f32_grouped_norm(gguf, &format!("blk.{il}.ple_norm_key.weight"), h, hc)?;
+        let norm_query =
+            read_f32_grouped_norm(gguf, &format!("blk.{il}.ple_norm_query.weight"), h, hc)?;
+        let norm_conv =
+            read_f32_grouped_norm(gguf, &format!("blk.{il}.ple_norm_conv.weight"), h, hc)?;
+        let conv1d = read_f32_conv1d(
+            gguf,
+            &format!("blk.{il}.ple_conv1d.weight"),
+            ple_spec.conv_kernel(),
+            hc_dim,
+        )?;
         Some(PleLayerWeights {
             key,
             value,
@@ -1035,33 +1091,30 @@ fn load_block_weights(
         n_exp,
     )?;
 
-    let shexp_up_name = format!("blk.{il}.ffn_up_shexp.weight");
-    let shared = if gguf.tensor(&shexp_up_name).is_some() {
-        let shexp_ff = moe_spec.shared_expert_intermediate_size();
-        let gate_inp = read_f32_flat(gguf, &format!("blk.{il}.ffn_gate_inp_shexp.weight"), h)?;
-        let gate = Q4Matrix::load_2d(
+    let shexp_ff = moe_spec.shared_expert_intermediate_size();
+    let shared = SharedExpertWeights {
+        gate_inp: read_f32_1d(gguf, &format!("blk.{il}.ffn_gate_inp_shexp.weight"), h)?,
+        gate: Q4Matrix::load_2d(
             gguf,
             &format!("blk.{il}.ffn_gate_shexp.weight"),
             h,
             shexp_ff,
             cuda.as_deref_mut(),
-        )?;
-        let up = Q4Matrix::load_2d(gguf, &shexp_up_name, h, shexp_ff, cuda.as_deref_mut())?;
-        let down = Q4Matrix::load_2d(
+        )?,
+        up: Q4Matrix::load_2d(
+            gguf,
+            &format!("blk.{il}.ffn_up_shexp.weight"),
+            h,
+            shexp_ff,
+            cuda.as_deref_mut(),
+        )?,
+        down: Q4Matrix::load_2d(
             gguf,
             &format!("blk.{il}.ffn_down_shexp.weight"),
             shexp_ff,
             h,
             cuda,
-        )?;
-        Some(SharedExpertWeights {
-            gate_inp,
-            gate,
-            up,
-            down,
-        })
-    } else {
-        None
+        )?,
     };
 
     Ok(Qwen4BlockWeights {
@@ -1214,7 +1267,7 @@ impl Qwen4GgufModel {
                 return Err(Qwen4GgufError::InvalidQuantLayout(name.to_owned()));
             }
             let scale = if gguf.tensor("per_layer_token_embd.scale").is_some() {
-                let s = read_f32_flat(&mut gguf, "per_layer_token_embd.scale", 1)?;
+                let s = read_f32_1d(&mut gguf, "per_layer_token_embd.scale", 1)?;
                 s[0]
             } else {
                 1.0_f32
@@ -1237,7 +1290,7 @@ impl Qwen4GgufModel {
         // Host-resident token embeddings (gathered row-by-row); output head + output_hc prioritized
         // onto CUDA VRAM first.
         let token_embd = Q4Matrix::load_2d(&mut gguf, "token_embd.weight", h, vocab, None)?;
-        let output_hc_norm = read_f32_flat(&mut gguf, "output_hc_norm.weight", hc_dim)?;
+        let output_hc_norm = read_f32_grouped_norm(&mut gguf, "output_hc_norm.weight", h, hc)?;
         let output_hc_down = Q4Matrix::load_2d(
             &mut gguf,
             "output_hc_down.weight",
@@ -1247,8 +1300,7 @@ impl Qwen4GgufModel {
         )?;
         let output_hc_up =
             Q4Matrix::load_2d(&mut gguf, "output_hc_up.weight", lr, hc_dim, cuda.as_mut())?;
-        let output_head = if !config.tie_word_embeddings() && gguf.tensor("output.weight").is_some()
-        {
+        let output_head = if !config.tie_word_embeddings() {
             Some(Q4Matrix::load_2d(
                 &mut gguf,
                 "output.weight",
@@ -1295,8 +1347,8 @@ impl Qwen4GgufModel {
                 .is_some()
         {
             let il = num_layers;
-            let enorm = read_f32_flat(&mut gguf, &format!("blk.{il}.nextn.enorm.weight"), h)?;
-            let hnorm = read_f32_flat(&mut gguf, &format!("blk.{il}.nextn.hnorm.weight"), hc_dim)?;
+            let enorm = read_f32_1d(&mut gguf, &format!("blk.{il}.nextn.enorm.weight"), h)?;
+            let hnorm = read_f32_1d(&mut gguf, &format!("blk.{il}.nextn.hnorm.weight"), hc_dim)?;
             let eh_proj = Q4Matrix::load_2d(
                 &mut gguf,
                 &format!("blk.{il}.nextn.eh_proj.weight"),
@@ -1304,10 +1356,11 @@ impl Qwen4GgufModel {
                 h,
                 cuda.as_mut(),
             )?;
-            let hc_head_norm = read_f32_flat(
+            let hc_head_norm = read_f32_grouped_norm(
                 &mut gguf,
                 &format!("blk.{il}.nextn.hc_head_norm.weight"),
-                hc_dim,
+                h,
+                hc,
             )?;
             let hc_head_down = Q4Matrix::load_2d(
                 &mut gguf,
@@ -1498,7 +1551,13 @@ fn execute_q4_matrix(
             out_dim,
             ..
         } => {
-            if input.len() != k * in_dim || output.len() != k * out_dim {
+            let expected_in = k
+                .checked_mul(*in_dim)
+                .ok_or_else(|| Qwen4RunnerError::Backend("CUDA input size overflow".to_owned()))?;
+            let expected_out = k
+                .checked_mul(*out_dim)
+                .ok_or_else(|| Qwen4RunnerError::Backend("CUDA output size overflow".to_owned()))?;
+            if input.len() != expected_in || output.len() != expected_out {
                 return Err(Qwen4RunnerError::Backend(
                     "CUDA matrix input/output dimension mismatch".to_owned(),
                 ));
@@ -1514,7 +1573,13 @@ fn execute_q4_matrix(
             out_dim,
             sb_per_row,
         } => {
-            if input.len() != k * in_dim || output.len() != k * out_dim {
+            let expected_in = k.checked_mul(*in_dim).ok_or_else(|| {
+                Qwen4RunnerError::Backend("IQ4_XS input size overflow".to_owned())
+            })?;
+            let expected_out = k.checked_mul(*out_dim).ok_or_else(|| {
+                Qwen4RunnerError::Backend("IQ4_XS output size overflow".to_owned())
+            })?;
+            if input.len() != expected_in || output.len() != expected_out {
                 return Err(Qwen4RunnerError::Backend(
                     "IQ4_XS matrix input/output dimension mismatch".to_owned(),
                 ));
@@ -1530,7 +1595,13 @@ fn execute_q4_matrix(
             out_dim,
             ..
         } => {
-            if input.len() != k * in_dim || output.len() != k * out_dim {
+            let expected_in = k
+                .checked_mul(*in_dim)
+                .ok_or_else(|| Qwen4RunnerError::Backend("mixed input size overflow".to_owned()))?;
+            let expected_out = k.checked_mul(*out_dim).ok_or_else(|| {
+                Qwen4RunnerError::Backend("mixed output size overflow".to_owned())
+            })?;
+            if input.len() != expected_in || output.len() != expected_out {
                 return Err(Qwen4RunnerError::Backend(
                     "mixed matrix input/output dimension mismatch".to_owned(),
                 ));
@@ -1621,8 +1692,33 @@ fn execute_merged_split_2(
     out_a: &mut [f32],
     out_b: &mut [f32],
 ) -> Result<(), Qwen4RunnerError> {
-    let total = dim_a + dim_b;
-    let buf = &mut merged_scratch[..k * total];
+    let _ = ColumnBatch::new(k).map_err(|_| Qwen4RunnerError::InvalidBatchColumns {
+        actual: k,
+        max: MAX_BATCH_COLUMNS,
+    })?;
+    let total = dim_a
+        .checked_add(dim_b)
+        .ok_or_else(|| Qwen4RunnerError::Backend("merged split dimension overflow".to_owned()))?;
+    let total_elems = k
+        .checked_mul(total)
+        .ok_or_else(|| Qwen4RunnerError::Backend("merged split size overflow".to_owned()))?;
+    let expected_a = k
+        .checked_mul(dim_a)
+        .ok_or_else(|| Qwen4RunnerError::Backend("merged split output A overflow".to_owned()))?;
+    let expected_b = k
+        .checked_mul(dim_b)
+        .ok_or_else(|| Qwen4RunnerError::Backend("merged split output B overflow".to_owned()))?;
+    if out_a.len() != expected_a || out_b.len() != expected_b {
+        return Err(Qwen4RunnerError::Backend(
+            "merged split output slice length mismatch".to_owned(),
+        ));
+    }
+    if merged_scratch.len() < total_elems {
+        return Err(Qwen4RunnerError::Backend(
+            "merged projection scratch under-allocated".to_owned(),
+        ));
+    }
+    let buf = &mut merged_scratch[..total_elems];
     execute_q4_matrix(mat, cpu, cuda, q8k_scratch, input, k, buf)?;
     for col in 0..k {
         let src = &buf[col * total..(col + 1) * total];
@@ -1648,14 +1744,45 @@ fn execute_merged_split_3(
     out_b: &mut [f32],
     out_c: &mut [f32],
 ) -> Result<(), Qwen4RunnerError> {
-    let total = dim_a + dim_b + dim_c;
-    let buf = &mut merged_scratch[..k * total];
+    let _ = ColumnBatch::new(k).map_err(|_| Qwen4RunnerError::InvalidBatchColumns {
+        actual: k,
+        max: MAX_BATCH_COLUMNS,
+    })?;
+    let ab = dim_a
+        .checked_add(dim_b)
+        .ok_or_else(|| Qwen4RunnerError::Backend("merged split3 dimension overflow".to_owned()))?;
+    let total = ab
+        .checked_add(dim_c)
+        .ok_or_else(|| Qwen4RunnerError::Backend("merged split3 dimension overflow".to_owned()))?;
+    let total_elems = k
+        .checked_mul(total)
+        .ok_or_else(|| Qwen4RunnerError::Backend("merged split3 size overflow".to_owned()))?;
+    let expected_a = k
+        .checked_mul(dim_a)
+        .ok_or_else(|| Qwen4RunnerError::Backend("merged split3 output A overflow".to_owned()))?;
+    let expected_b = k
+        .checked_mul(dim_b)
+        .ok_or_else(|| Qwen4RunnerError::Backend("merged split3 output B overflow".to_owned()))?;
+    let expected_c = k
+        .checked_mul(dim_c)
+        .ok_or_else(|| Qwen4RunnerError::Backend("merged split3 output C overflow".to_owned()))?;
+    if out_a.len() != expected_a || out_b.len() != expected_b || out_c.len() != expected_c {
+        return Err(Qwen4RunnerError::Backend(
+            "merged split3 output slice length mismatch".to_owned(),
+        ));
+    }
+    if merged_scratch.len() < total_elems {
+        return Err(Qwen4RunnerError::Backend(
+            "merged projection scratch under-allocated".to_owned(),
+        ));
+    }
+    let buf = &mut merged_scratch[..total_elems];
     execute_q4_matrix(mat, cpu, cuda, q8k_scratch, input, k, buf)?;
     for col in 0..k {
         let src = &buf[col * total..(col + 1) * total];
         out_a[col * dim_a..(col + 1) * dim_a].copy_from_slice(&src[..dim_a]);
-        out_b[col * dim_b..(col + 1) * dim_b].copy_from_slice(&src[dim_a..dim_a + dim_b]);
-        out_c[col * dim_c..(col + 1) * dim_c].copy_from_slice(&src[dim_a + dim_b..]);
+        out_b[col * dim_b..(col + 1) * dim_b].copy_from_slice(&src[dim_a..ab]);
+        out_c[col * dim_c..(col + 1) * dim_c].copy_from_slice(&src[ab..]);
     }
     Ok(())
 }
@@ -1726,14 +1853,23 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
 
     fn embed_tokens(&mut self, token_ids: &[u32], out: &mut [f32]) -> Result<(), Qwen4RunnerError> {
         let h = self.config.hidden_size();
-        if out.len() != token_ids.len() * h {
+        let expected_out = token_ids
+            .len()
+            .checked_mul(h)
+            .ok_or_else(|| Qwen4RunnerError::Backend("embed_tokens size overflow".to_owned()))?;
+        if out.len() != expected_out {
             return Err(Qwen4RunnerError::Backend(
                 "embed_tokens output length mismatch".to_owned(),
             ));
         }
         for (col, &tid) in token_ids.iter().enumerate() {
-            self.token_embd
-                .dequantize_row_into(tid as usize, &mut out[col * h..(col + 1) * h])?;
+            let dst = &mut out[col * h..(col + 1) * h];
+            self.token_embd.dequantize_row_into(tid as usize, dst)?;
+            if dst.iter().any(|v| !v.is_finite()) {
+                return Err(Qwen4RunnerError::Backend(format!(
+                    "non-finite token embedding for token_id {tid}"
+                )));
+            }
         }
         Ok(())
     }
@@ -1747,7 +1883,11 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             return Err(Qwen4RunnerError::MissingPleState);
         };
         let hd = tbl.head_dim;
-        if out.len() != row_indices.len() * hd {
+        let expected_out = row_indices
+            .len()
+            .checked_mul(hd)
+            .ok_or_else(|| Qwen4RunnerError::Backend("PLE gather size overflow".to_owned()))?;
+        if out.len() != expected_out {
             return Err(Qwen4RunnerError::Backend(
                 "PLE gather output length mismatch".to_owned(),
             ));
@@ -1776,6 +1916,11 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 for v in dst.iter_mut() {
                     *v *= tbl.scale;
                 }
+            }
+            if dst.iter().any(|v| !v.is_finite()) {
+                return Err(Qwen4RunnerError::Backend(format!(
+                    "non-finite PLE embedding at row {row}"
+                )));
             }
         }
         Ok(())
@@ -2400,6 +2545,17 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         out_col: &mut [f32],
     ) -> Result<(), Qwen4RunnerError> {
         let ff = self.config.moe().expert_intermediate_size();
+        let h = self.config.hidden_size();
+        if expert_indices.len() != expert_weights.len() {
+            return Err(Qwen4RunnerError::Backend(
+                "MoE expert_indices and expert_weights length mismatch".to_owned(),
+            ));
+        }
+        if x_col.len() != h || out_col.len() != h {
+            return Err(Qwen4RunnerError::Backend(
+                "MoE routed expert input/output length mismatch".to_owned(),
+            ));
+        }
         let blk = if layer < self.layers.len() {
             &self.layers[layer]
         } else if layer == self.layers.len() {
@@ -2413,6 +2569,11 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         };
         out_col.fill(0.0);
         for (&exp, &weight) in expert_indices.iter().zip(expert_weights.iter()) {
+            if !weight.is_finite() {
+                return Err(Qwen4RunnerError::Backend(
+                    "non-finite MoE routing weight".to_owned(),
+                ));
+            }
             match &blk.moe.gate_up_exps {
                 MoeGateUpExps::Merged(exps) => {
                     execute_expert_slice(
@@ -2444,8 +2605,13 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 }
             }
             for i in 0..ff {
-                self.moe_gate_up_buf[i] =
-                    silu(self.moe_gate_up_buf[i]) * self.moe_gate_up_buf[ff + i];
+                let v = silu(self.moe_gate_up_buf[i]) * self.moe_gate_up_buf[ff + i];
+                if !v.is_finite() {
+                    return Err(Qwen4RunnerError::Backend(
+                        "non-finite MoE expert SwiGLU activation".to_owned(),
+                    ));
+                }
+                self.moe_gate_up_buf[i] = v;
             }
             execute_expert_slice(
                 &blk.moe.down_exps,
@@ -2456,7 +2622,13 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 &mut self.moe_down_buf,
             )?;
             for (dst, &d) in out_col.iter_mut().zip(self.moe_down_buf.iter()) {
-                *dst += weight * d;
+                let acc = *dst + weight * d;
+                if !acc.is_finite() {
+                    return Err(Qwen4RunnerError::Backend(
+                        "non-finite MoE routed expert output".to_owned(),
+                    ));
+                }
+                *dst = acc;
             }
         }
         Ok(())
@@ -2469,8 +2641,23 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         k: usize,
         in_out: &mut [f32],
     ) -> Result<(), Qwen4RunnerError> {
+        let _ = ColumnBatch::new(k).map_err(|_| Qwen4RunnerError::InvalidBatchColumns {
+            actual: k,
+            max: MAX_BATCH_COLUMNS,
+        })?;
         let h = self.config.hidden_size();
         let ff = self.config.moe().shared_expert_intermediate_size();
+        let kh = k
+            .checked_mul(h)
+            .ok_or_else(|| Qwen4RunnerError::Backend("shared expert k*h overflow".to_owned()))?;
+        let kff = k
+            .checked_mul(ff)
+            .ok_or_else(|| Qwen4RunnerError::Backend("shared expert k*ff overflow".to_owned()))?;
+        if x.len() != kh || in_out.len() != kh {
+            return Err(Qwen4RunnerError::Backend(
+                "shared expert input/output slice length mismatch".to_owned(),
+            ));
+        }
         let blk = if layer < self.layers.len() {
             &self.layers[layer]
         } else if layer == self.layers.len() {
@@ -2482,9 +2669,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         } else {
             return Err(Qwen4RunnerError::LayerKindMismatch { layer });
         };
-        let Some(ref sh) = blk.moe.shared else {
-            return Ok(());
-        };
+        let sh = &blk.moe.shared;
         execute_q4_matrix(
             &sh.gate,
             &mut self.cpu,
@@ -2492,7 +2677,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             &mut self.q8k_scratch,
             x,
             k,
-            &mut self.shexp_gate_buf[..k * ff],
+            &mut self.shexp_gate_buf[..kff],
         )?;
         execute_q4_matrix(
             &sh.up,
@@ -2501,19 +2686,25 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             &mut self.q8k_scratch,
             x,
             k,
-            &mut self.shexp_up_buf[..k * ff],
+            &mut self.shexp_up_buf[..kff],
         )?;
-        for i in 0..k * ff {
-            self.shexp_gate_buf[i] = silu(self.shexp_gate_buf[i]) * self.shexp_up_buf[i];
+        for i in 0..kff {
+            let v = silu(self.shexp_gate_buf[i]) * self.shexp_up_buf[i];
+            if !v.is_finite() {
+                return Err(Qwen4RunnerError::Backend(
+                    "non-finite shared expert SwiGLU activation".to_owned(),
+                ));
+            }
+            self.shexp_gate_buf[i] = v;
         }
         execute_q4_matrix(
             &sh.down,
             &mut self.cpu,
             self.cuda.as_mut(),
             &mut self.q8k_scratch,
-            &self.shexp_gate_buf[..k * ff],
+            &self.shexp_gate_buf[..kff],
             k,
-            &mut self.shexp_down_buf[..k * h],
+            &mut self.shexp_down_buf[..kh],
         )?;
         for col in 0..k {
             let xc = &x[col * h..(col + 1) * h];
@@ -2521,11 +2712,22 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             for (&xv, &wv) in xc.iter().zip(sh.gate_inp.iter()) {
                 dot += f64::from(xv) * f64::from(wv);
             }
+            if !dot.is_finite() {
+                return Err(Qwen4RunnerError::Backend(
+                    "non-finite shared expert gate score".to_owned(),
+                ));
+            }
             let s = sigmoid(dot as f32);
             let dst = &mut in_out[col * h..(col + 1) * h];
             let src = &self.shexp_down_buf[col * h..(col + 1) * h];
             for (d, &v) in dst.iter_mut().zip(src.iter()) {
-                *d += s * v;
+                let acc = *d + s * v;
+                if !acc.is_finite() {
+                    return Err(Qwen4RunnerError::Backend(
+                        "non-finite shared expert output".to_owned(),
+                    ));
+                }
+                *d = acc;
             }
         }
         Ok(())
@@ -3358,13 +3560,15 @@ mod tests {
                 spec_eng.commit_verify_outcome(&verify0, 0, prompt.len() as u32, true, 48, None)?;
             assert_eq!((col0, pos0), (0, prompt.len() as u32));
 
-            // Step 2: force partial acceptance (accepted == 1 out of 2)
+            // Step 2: force partial acceptance (accepted == 1 out of 2), verifying that
+            // run_verify_batch captures mismatch logits directly (no redundant lm_head on replay).
             let _ = spec_eng.forward_mtp_from_trunk(plain_gen[1], col0, pos0)?;
             let verify1 = [plain_gen[1], plain_gen[2], (plain_gen[3] + 1) % 256];
-            let (acc1, tok1) = spec_eng.run_verify_batch(&verify1, None)?;
+            let mut saved_logits = vec![0.0_f32; 259];
+            let (acc1, tok1) = spec_eng.run_verify_batch(&verify1, Some(&mut saved_logits))?;
             assert_eq!(acc1, 1);
             assert_eq!(tok1, plain_gen[3]);
-            let mut saved_logits = vec![0.0_f32; 259];
+            assert_eq!(argmax_token(&saved_logits)?, plain_gen[3]);
             let (col1, pos1) = spec_eng.commit_verify_outcome(
                 &verify1,
                 1,

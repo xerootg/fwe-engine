@@ -326,8 +326,9 @@ impl ActiveEngine {
     /// Runs a greedy speculative verification batch `verify_tokens = [cur_tok, drafts[0..m]]`,
     /// capturing the pre-rejection rollback snapshot and returning `(accepted, next_tok)`.
     ///
-    /// When `accepted == m` or `accepted == 0`, writes the winning column's logits into
-    /// `last_logits_out` (when `Some`).
+    /// Writes the winning column's logits into `last_logits_out` (when `Some`) for `accepted == m`
+    /// and `accepted == 0` on Qwen3.8, and for every `accepted` (`0..=m`) on Qwen4 (avoiding a
+    /// redundant `lm_head` projection during partial-acceptance replay).
     pub(crate) fn run_verify_batch(
         &mut self,
         verify_tokens: &[u32],
@@ -335,6 +336,15 @@ impl ActiveEngine {
     ) -> Result<(usize, u32), String> {
         if verify_tokens.len() < 2 {
             return Err("verify batch requires at least 2 tokens".to_owned());
+        }
+        let vocab_size = self.vocab_size();
+        if let Some(ref dst) = last_logits_out
+            && dst.len() != vocab_size
+        {
+            return Err(format!(
+                "last_logits_out length {} does not match vocab_size {vocab_size}",
+                dst.len()
+            ));
         }
         let m = verify_tokens.len() - 1;
         let drafts = &verify_tokens[1..];
@@ -372,7 +382,7 @@ impl ActiveEngine {
                     Ok((m, bonus))
                 } else {
                     if accepted == 0
-                        && let Some(dst) = last_logits_out.as_deref_mut()
+                        && let Some(dst) = last_logits_out
                     {
                         dst.copy_from_slice(&logits[..vocab]);
                     }
@@ -403,9 +413,7 @@ impl ActiveEngine {
                     if v_next == draft {
                         accepted += 1;
                     } else {
-                        if j == 0
-                            && let Some(dst) = last_logits_out.as_deref_mut()
-                        {
+                        if let Some(dst) = last_logits_out.as_deref_mut() {
                             dst.copy_from_slice(col_logits);
                         }
                         mismatch_tok = v_next;
@@ -439,9 +447,26 @@ impl ActiveEngine {
         pos_t0: u32,
         use_mtp: bool,
         max_seq_len: usize,
-        mut last_logits_out: Option<&mut [f32]>,
+        last_logits_out: Option<&mut [f32]>,
     ) -> Result<(usize, u32), String> {
+        if verify_tokens.len() < 2 {
+            return Err("verify batch requires at least 2 tokens".to_owned());
+        }
         let m = verify_tokens.len() - 1;
+        if accepted > m {
+            return Err(format!(
+                "accepted draft count {accepted} exceeds draft count {m}"
+            ));
+        }
+        let vocab_size = self.vocab_size();
+        if let Some(ref dst) = last_logits_out
+            && dst.len() != vocab_size
+        {
+            return Err(format!(
+                "last_logits_out length {} does not match vocab_size {vocab_size}",
+                dst.len()
+            ));
+        }
         let drafts = &verify_tokens[1..];
         match self {
             Self::Qwen35 {
@@ -494,7 +519,7 @@ impl ActiveEngine {
                         .forward_columns(model, replay)
                         .map_err(|err| err.to_string())?;
                     let last_rep = accepted - 1;
-                    if let Some(dst) = last_logits_out.as_deref_mut() {
+                    if let Some(dst) = last_logits_out {
                         dst.copy_from_slice(
                             &replay_logits[last_rep * vocab..(last_rep + 1) * vocab],
                         );
@@ -548,14 +573,11 @@ impl ActiveEngine {
                         .restore_trunk(snap_ref)
                         .map_err(|err| err.to_string())?;
                     let replay = &verify_tokens[..=accepted];
-                    let need_logits = accepted > 0 && last_logits_out.is_some();
-                    if let Some(logits) = runner
-                        .forward_prefill_chunk(model, replay, need_logits)
-                        .map_err(|err| err.to_string())?
-                        && let Some(dst) = last_logits_out
-                    {
-                        dst.copy_from_slice(logits);
-                    }
+                    // Winning mismatch logits were already captured in `run_verify_batch`, so skip
+                    // recomputing `output_hc_*` + `lm_head` during rollback replay.
+                    let _ = runner
+                        .forward_prefill_chunk(model, replay, false)
+                        .map_err(|err| err.to_string())?;
                     if use_mtp {
                         for (j, &dtok) in drafts[..accepted].iter().enumerate() {
                             if runner.mtp_seq_len() < max_seq_len {

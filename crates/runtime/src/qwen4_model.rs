@@ -1043,7 +1043,14 @@ impl Qwen4Runner {
     /// Restores trunk + MTP + last-column HC-wide hidden state to `snapshot` and invalidates
     /// discarded-branch snapshots.
     pub fn restore_trunk(&mut self, snapshot: &Qwen4TrunkSnapshot) -> Result<(), Qwen4RunnerError> {
-        self.cache.restore_trunk(snapshot)?;
+        if let Err(err) = self.cache.restore_trunk(snapshot) {
+            if self.cache.is_poisoned() {
+                self.last_trunk_start_pos = 0;
+                self.last_trunk_k = 0;
+                self.last_mtp_pos = None;
+            }
+            return Err(err);
+        }
         if let Some(col_pos) = snapshot.last_trunk_col_pos {
             let hc_dim = self.dims.hc_dim;
             self.scratch.last_trunk_streams[..hc_dim].copy_from_slice(&snapshot.last_trunk_hidden);
@@ -1070,8 +1077,8 @@ impl Qwen4Runner {
     }
 
     #[must_use]
-    pub const fn has_last_trunk_col(&self, col: usize) -> bool {
-        col < self.last_trunk_k
+    pub fn has_last_trunk_col(&self, col: usize) -> bool {
+        !self.cache.is_poisoned() && col < self.last_trunk_k
     }
 
     /// Runs `k` tokens (`1..=MAX_BATCH_COLUMNS`) through the Qwen4 trunk and returns logits
