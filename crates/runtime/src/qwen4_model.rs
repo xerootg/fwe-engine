@@ -69,7 +69,7 @@ struct GdnSavedState {
 #[derive(Debug, Clone)]
 pub struct Qwen4TrunkSnapshot {
     cache_id: u64,
-    generation: u64,
+    generation: Option<u64>,
     seq_len: usize,
     mtp_seq_len: Option<usize>,
     linear_states: Vec<GdnSavedState>,
@@ -228,8 +228,12 @@ impl Qwen4Cache {
                 current: kv.seq_len(),
             });
         }
+        let prev_len = kv.seq_len();
         kv.rollback_to(new_seq_len)?;
         idx.truncate_to(new_seq_len)?;
+        if new_seq_len < prev_len {
+            self.generation = self.generation.wrapping_add(1);
+        }
         Ok(())
     }
 
@@ -251,7 +255,7 @@ impl Qwen4Cache {
         };
         let mut snap = Box::new(Qwen4TrunkSnapshot {
             cache_id: self.cache_id,
-            generation: self.generation,
+            generation: None,
             seq_len: 0,
             mtp_seq_len: self.mtp_kv.as_ref().map(|_| 0),
             linear_states,
@@ -320,7 +324,7 @@ impl Qwen4Cache {
         if let (Some(dst), Some(src)) = (snapshot.ple_state.as_mut(), self.ple_state.as_ref()) {
             dst.copy_from(src)?;
         }
-        snapshot.generation = self.generation;
+        snapshot.generation = Some(self.generation);
         snapshot.seq_len = self.seq_len;
         snapshot.mtp_seq_len = mtp_seq;
         Ok(())
@@ -340,7 +344,7 @@ impl Qwen4Cache {
         if snapshot.cache_id != self.cache_id {
             return Err(Qwen4RunnerError::SnapshotCacheMismatch);
         }
-        if snapshot.generation != self.generation {
+        if snapshot.generation != Some(self.generation) {
             return Err(Qwen4RunnerError::StaleSnapshot);
         }
         if snapshot.seq_len > self.seq_len {
@@ -2746,7 +2750,9 @@ mod tests {
         assert!(mtp2.iter().all(|v| v.is_finite()));
         assert_eq!(r_batch.mtp_seq_len(), tokens.len() + 1);
 
-        // Verify rollback_mtp_to(13) discards both draft entries and replays bit-identically.
+        // Verify rollback_mtp_to(13) discards both draft entries, invalidates abandoned
+        // MTP-branch snapshots, and replays bit-identically.
+        let mtp_branch_snap = r_batch.snapshot_trunk()?;
         r_batch.rollback_mtp_to(tokens.len() - 1)?;
         assert_eq!(r_batch.mtp_seq_len(), tokens.len() - 1);
         assert!(matches!(
@@ -2759,6 +2765,10 @@ mod tests {
         let mtp2_replay = r_batch
             .forward_mtp_draft_from_mtp_hidden(&mut weights, 23)?
             .to_vec();
+        assert!(matches!(
+            r_batch.restore_trunk(&mtp_branch_snap),
+            Err(Qwen4RunnerError::StaleSnapshot)
+        ));
         for (i, (&a, &b)) in mtp1.iter().zip(mtp1_replay.iter()).enumerate() {
             assert_eq!(
                 a.to_bits(),
@@ -2860,6 +2870,12 @@ mod tests {
             Err(Qwen4RunnerError::Backend(_))
         ));
         assert!(r_batch.cache().is_poisoned());
+        // Pre-allocating a snapshot buffer while poisoned must leave it uncaptured/stale.
+        let uncaptured_snap = r_batch.allocate_trunk_snapshot()?;
+        assert!(matches!(
+            r_batch.restore_trunk(&uncaptured_snap),
+            Err(Qwen4RunnerError::StaleSnapshot)
+        ));
         weights.fail_on_lm_head = false;
         assert!(matches!(
             r_batch.forward_columns(&mut weights, &[40]),
