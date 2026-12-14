@@ -332,25 +332,33 @@ pub fn dot_cptc_row_k_columns(
     }
 
     let payload = &encoded[4..4 + cols / 4];
+    // Pre-scale the 8x4 trellis codebook in `f32` to match `dequantize_cptc_row` bit-for-bit
+    // (including subnormal rounding), then accumulate in `f64` for range safety.
+    let mut scaled_codebook = [[0.0_f64; 4]; CPTC_STATES];
+    for s in 0..CPTC_STATES {
+        for u in 0..4 {
+            scaled_codebook[s][u] = f64::from(CPTC_CODEBOOK[s][u] * scale);
+        }
+    }
+
     let mut acc = [0.0_f64; MAX_BATCH_COLUMNS];
-    let scale_f64 = f64::from(scale);
     let mut state = 0usize;
     for (b, &byte) in payload.iter().enumerate() {
         let base = b * 4;
         let u0 = usize::from(byte & 0x03);
-        let w0 = f64::from(CPTC_CODEBOOK[state][u0]);
+        let w0 = scaled_codebook[state][u0];
         state = cptc_next_state(state, u0);
 
         let u1 = usize::from((byte >> 2) & 0x03);
-        let w1 = f64::from(CPTC_CODEBOOK[state][u1]);
+        let w1 = scaled_codebook[state][u1];
         state = cptc_next_state(state, u1);
 
         let u2 = usize::from((byte >> 4) & 0x03);
-        let w2 = f64::from(CPTC_CODEBOOK[state][u2]);
+        let w2 = scaled_codebook[state][u2];
         state = cptc_next_state(state, u2);
 
         let u3 = usize::from((byte >> 6) & 0x03);
-        let w3 = f64::from(CPTC_CODEBOOK[state][u3]);
+        let w3 = scaled_codebook[state][u3];
         state = cptc_next_state(state, u3);
 
         for (col, sum) in acc.iter_mut().enumerate().take(k) {
@@ -365,7 +373,7 @@ pub fn dot_cptc_row_k_columns(
     }
 
     for (dst, &sum) in out.iter_mut().zip(acc.iter().take(k)) {
-        let val = (sum * scale_f64) as f32;
+        let val = sum as f32;
         if !val.is_finite() {
             return Err(CptcError::NonFiniteValue);
         }
@@ -551,6 +559,19 @@ mod tests {
             .sum();
         assert!(out[0].is_finite());
         assert!(((f64::from(out[0]) - ref_dot2) / ref_dot2).abs() < 1e-5);
+
+        // Subnormal scale (`f32::from_bits(1)`): dot product must match `dequantize_cptc_row`'s
+        // f32-rounded weights rather than diverging by factoring out the scale.
+        encoded[..4].copy_from_slice(&f32::from_bits(1).to_le_bytes());
+        dot_cptc_row_k_columns(&encoded, cols, 1, &acts_huge, &mut out)?;
+        dequantize_cptc_row(&encoded, cols, &mut dec)?;
+        let ref_sub: f64 = dec
+            .iter()
+            .zip(acts_huge.iter())
+            .map(|(&w, &a)| f64::from(w) * f64::from(a))
+            .sum();
+        assert!(out[0].is_finite());
+        assert_eq!(out[0].to_bits(), (ref_sub as f32).to_bits());
         Ok(())
     }
 }
