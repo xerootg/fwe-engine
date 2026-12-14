@@ -10,6 +10,7 @@ use fwe_core::attention::KvPrecision;
 use fwe_core::backend::BackendError;
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
+use fwe_core::ops::GdnOutputGateAct;
 use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0};
 use fwe_core::tensor::{ColumnBatch, MAX_DECODE_COLUMNS};
 
@@ -1021,6 +1022,7 @@ impl CudaStateArena {
         b: &[f32],
         decay_convention: GdnDecayConvention,
         head_mapping: GdnHeadMapping,
+        gate_act: GdnOutputGateAct,
         rms_norm_eps: f32,
         out: &mut [f32],
     ) -> Result<(), BackendError> {
@@ -1184,6 +1186,10 @@ impl CudaStateArena {
             GdnHeadMapping::Grouped => 0,
             GdnHeadMapping::Cyclic => 1,
         };
+        let mut gate_mode_u32: u32 = match gate_act {
+            GdnOutputGateAct::Silu => 0,
+            GdnOutputGateAct::Sigmoid => 1,
+        };
         let mut eps_f32 = rms_norm_eps;
 
         let run_res = (|| -> Result<(), BackendError> {
@@ -1215,8 +1221,8 @@ impl CudaStateArena {
                 )?;
             }
 
-            // 2. Recurrent DeltaNet state update + fused SiLU-gated RMSNorm on same stream.
-            let mut rec_params: [*mut c_void; 16] = [
+            // 2. Recurrent DeltaNet state update + fused gated RMSNorm on same stream.
+            let mut rec_params: [*mut c_void; 17] = [
                 core::ptr::from_mut(&mut state_ptr).cast::<c_void>(),
                 core::ptr::from_mut(&mut mixed_conv_ptr).cast::<c_void>(),
                 core::ptr::from_mut(&mut z_ptr).cast::<c_void>(),
@@ -1232,6 +1238,7 @@ impl CudaStateArena {
                 core::ptr::from_mut(&mut dv_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut decay_mode_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut head_map_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut gate_mode_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut eps_f32).cast::<c_void>(),
             ];
             // SAFETY: `rec_params` matches `fwe_gdn_recurrent_step`; `dv_u32` validated in `32..=256`.
@@ -1416,10 +1423,14 @@ impl CudaStateArena {
     ///
     /// # Safety
     /// - `qkv_base`, `z_base`, `a_base`, `b_base`, and `out_base` must be valid, 4-byte-aligned
-    ///   device pointers in the active CUDA context with non-overlapping extents of at least
-    ///   `k * conv_dim * 4`, `k * val_dim * 4`, `k * nv * 4`, `k * nv * 4`, and `k * val_dim * 4`
-    ///   bytes respectively (as returned by `prepare_fused_gdn_ptrs`), and must not alias
-    ///   `self.staging.dev_conv_out` or the layer's persistent state buffers.
+    ///   device pointers in the active CUDA context.
+    /// - For every column `c in 0..k`, the per-column spans `[qkv_base + c * qkv_col_stride * 4 ..
+    ///   + conv_dim * 4]`, `[z_base + c * z_col_stride * 4 .. + val_dim * 4]`,
+    ///   `[a_base + c * a_col_stride * 4 .. + nv * 4]`, `[b_base + c * b_col_stride * 4 .. + nv * 4]`,
+    ///   and `[out_base + c * val_dim * 4 .. + val_dim * 4]` must lie within allocated device memory
+    ///   (contiguous or interleaved inside merged projection outputs, as returned by
+    ///   `prepare_fused_gdn_ptrs`), and the `out_base` output span must not overlap any input span,
+    ///   `self.staging.dev_conv_out`, or the layer's persistent state buffers.
     /// - `self.staging.dev_conv_out` must hold at least `conv_dim * 4` bytes.
     /// - Caller must synchronize `stream` before dropping or reusing any staging or layer buffers.
     #[allow(clippy::too_many_arguments)]
@@ -1429,12 +1440,17 @@ impl CudaStateArena {
         idx: usize,
         columns: ColumnBatch,
         qkv_base: CuDevicePtr,
+        qkv_col_stride: usize,
         z_base: CuDevicePtr,
+        z_col_stride: usize,
         a_base: CuDevicePtr,
+        a_col_stride: usize,
         b_base: CuDevicePtr,
+        b_col_stride: usize,
         out_base: CuDevicePtr,
         decay_convention: GdnDecayConvention,
         head_mapping: GdnHeadMapping,
+        gate_act: GdnOutputGateAct,
         rms_norm_eps: f32,
         snap_col: Option<usize>,
     ) -> Result<(), BackendError> {
@@ -1500,15 +1516,19 @@ impl CudaStateArena {
             GdnHeadMapping::Grouped => 0,
             GdnHeadMapping::Cyclic => 1,
         };
+        let mut gate_mode_u32: u32 = match gate_act {
+            GdnOutputGateAct::Silu => 0,
+            GdnOutputGateAct::Sigmoid => 1,
+        };
         let mut eps_f32 = rms_norm_eps;
         let conv_threads = 256u32;
         let conv_grid = conv_dim_u32.div_ceil(conv_threads);
 
         for c in 0..k {
-            let mut mixed_in_ptr = qkv_base + ((c * conv_dim) as u64) * 4;
-            let mut z_ptr = z_base + ((c * val_dim) as u64) * 4;
-            let mut a_ptr = a_base + ((c * nv) as u64) * 4;
-            let mut b_ptr = b_base + ((c * nv) as u64) * 4;
+            let mut mixed_in_ptr = qkv_base + ((c * qkv_col_stride) as u64) * 4;
+            let mut z_ptr = z_base + ((c * z_col_stride) as u64) * 4;
+            let mut a_ptr = a_base + ((c * a_col_stride) as u64) * 4;
+            let mut b_ptr = b_base + ((c * b_col_stride) as u64) * 4;
             let mut out_ptr = out_base + ((c * val_dim) as u64) * 4;
 
             let mut conv_params: [*mut c_void; 6] = [
@@ -1531,7 +1551,7 @@ impl CudaStateArena {
                 )?;
             }
 
-            let mut rec_params: [*mut c_void; 16] = [
+            let mut rec_params: [*mut c_void; 17] = [
                 core::ptr::from_mut(&mut state_ptr).cast::<c_void>(),
                 core::ptr::from_mut(&mut mixed_conv_ptr).cast::<c_void>(),
                 core::ptr::from_mut(&mut z_ptr).cast::<c_void>(),
@@ -1547,6 +1567,7 @@ impl CudaStateArena {
                 core::ptr::from_mut(&mut dv_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut decay_mode_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut head_map_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut gate_mode_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut eps_f32).cast::<c_void>(),
             ];
             // SAFETY: `rec_params` matches `fwe_gdn_recurrent_step`; `dv_u32` validated in `32..=256`.

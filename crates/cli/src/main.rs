@@ -1241,63 +1241,93 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             hit_pct
         );
     }
-    if profile
-        && decode_steps > 0
-        && let Some(model) = engine.qwen35_model()
-    {
-        let p = model.profile();
-        let d = decode_steps as f64;
-        let ms = |ns: u64| (ns as f64) / 1e6 / d;
-        let total_ms = (decode_secs * 1000.0) / d;
-        let accounted = ms(p.cuda_lm_head_ns)
-            + ms(p.cuda_mixer_ns)
-            + ms(p.cuda_fused_gdn_ns)
-            + ms(p.cuda_fused_qkv_ns)
-            + ms(p.cuda_kv_gqa_ns)
-            + ms(p.cuda_gdn_ns)
-            + ms(p.cpu_iq4xs_ns)
-            + ms(p.fpga_split_ns)
-            + ms(p.cpu_mixed_ns)
-            + ms(p.cpu_mixed_scalar_ns)
-            + ms(p.cpu_cptc_ns);
-        eprintln!(
-            "Profile (ms/step over {decode_steps} steps, total={total_ms:.2} ms/step):\n  \
+    if profile && decode_steps > 0 {
+        if let Some(model) = engine.qwen35_model() {
+            let p = model.profile();
+            let d = decode_steps as f64;
+            let ms = |ns: u64| (ns as f64) / 1e6 / d;
+            let total_ms = (decode_secs * 1000.0) / d;
+            let accounted = ms(p.cuda_lm_head_ns)
+                + ms(p.cuda_mixer_ns)
+                + ms(p.cuda_fused_gdn_ns)
+                + ms(p.cuda_fused_qkv_ns)
+                + ms(p.cuda_kv_gqa_ns)
+                + ms(p.cuda_gdn_ns)
+                + ms(p.cpu_iq4xs_ns)
+                + ms(p.fpga_split_ns)
+                + ms(p.cpu_mixed_ns)
+                + ms(p.cpu_mixed_scalar_ns)
+                + ms(p.cpu_cptc_ns);
+            eprintln!(
+                "Profile (ms/step over {decode_steps} steps, total={total_ms:.2} ms/step):\n  \
              cuda_fused_gdn={:.2} ({} calls) | cuda_fused_qkv={:.2} ({}) | cuda_mixer={:.2} ({}: qkv={:.2}, z={:.2}, ab={:.2}, ssm_out={:.2}, attn_q={:.2}, attn_kv={:.2}, attn_o={:.2}, gpu_ffn={:.2})\n  \
              cuda_lm_head={:.2} ({}) | cuda_kv_gqa={:.2} ({}) | cuda_gdn={:.2} ({})\n  \
              fpga_split={:.2} (wait={:.2}, {}) | cpu_iq4xs={:.2} ({}) | cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | cpu_cptc={:.2} ({}) | other={:.2}",
-            ms(p.cuda_fused_gdn_ns),
-            p.cuda_fused_gdn_calls,
-            ms(p.cuda_fused_qkv_ns),
-            p.cuda_fused_qkv_calls,
-            ms(p.cuda_mixer_ns),
-            p.cuda_mixer_calls,
-            ms(p.cuda_qkv_ns),
-            ms(p.cuda_z_ns),
-            ms(p.cuda_ab_ns),
-            ms(p.cuda_ssm_out_ns),
-            ms(p.cuda_attn_q_ns),
-            ms(p.cuda_attn_kv_ns),
-            ms(p.cuda_attn_o_ns),
-            ms(p.cuda_ffn_ns),
-            ms(p.cuda_lm_head_ns),
-            p.cuda_lm_head_calls,
-            ms(p.cuda_kv_gqa_ns),
-            p.cuda_kv_gqa_calls,
-            ms(p.cuda_gdn_ns),
-            p.cuda_gdn_calls,
-            ms(p.fpga_split_ns),
-            ms(p.fpga_split_wait_ns),
-            p.fpga_split_calls,
-            ms(p.cpu_iq4xs_ns),
-            p.cpu_iq4xs_calls,
-            ms(p.cpu_mixed_ns),
-            p.cpu_mixed_calls,
-            ms(p.cpu_mixed_scalar_ns),
-            p.cpu_mixed_scalar_calls,
-            ms(p.cpu_cptc_ns),
-            p.cpu_cptc_calls,
-            (total_ms - accounted).max(0.0),
-        );
+                ms(p.cuda_fused_gdn_ns),
+                p.cuda_fused_gdn_calls,
+                ms(p.cuda_fused_qkv_ns),
+                p.cuda_fused_qkv_calls,
+                ms(p.cuda_mixer_ns),
+                p.cuda_mixer_calls,
+                ms(p.cuda_qkv_ns),
+                ms(p.cuda_z_ns),
+                ms(p.cuda_ab_ns),
+                ms(p.cuda_ssm_out_ns),
+                ms(p.cuda_attn_q_ns),
+                ms(p.cuda_attn_kv_ns),
+                ms(p.cuda_attn_o_ns),
+                ms(p.cuda_ffn_ns),
+                ms(p.cuda_lm_head_ns),
+                p.cuda_lm_head_calls,
+                ms(p.cuda_kv_gqa_ns),
+                p.cuda_kv_gqa_calls,
+                ms(p.cuda_gdn_ns),
+                p.cuda_gdn_calls,
+                ms(p.fpga_split_ns),
+                ms(p.fpga_split_wait_ns),
+                p.fpga_split_calls,
+                ms(p.cpu_iq4xs_ns),
+                p.cpu_iq4xs_calls,
+                ms(p.cpu_mixed_ns),
+                p.cpu_mixed_calls,
+                ms(p.cpu_mixed_scalar_ns),
+                p.cpu_mixed_scalar_calls,
+                ms(p.cpu_cptc_ns),
+                p.cpu_cptc_calls,
+                (total_ms - accounted).max(0.0),
+            );
+        } else if let Some(p) = engine.qwen4_profile() {
+            let d = decode_steps as f64;
+            let ms = |ns: u64| (ns as f64) / 1e6 / d;
+            let total_ms = (decode_secs * 1000.0) / d;
+            let accounted = ms(p.ple_ns)
+                + ms(p.hc_ns)
+                + ms(p.gdn_ns)
+                + ms(p.qsa_ns)
+                + ms(p.moe_router_ns)
+                + ms(p.moe_routed_ns)
+                + ms(p.moe_shared_ns)
+                + ms(p.lm_head_ns)
+                + ms(p.mtp_ns);
+            eprintln!(
+                "Profile (ms/step over {decode_steps} steps, {} trunk calls / {} tok, total={total_ms:.2} ms/step):\n  \
+                 gdn={:.2} (step={:.2}) | moe_routed={:.2} | moe_shared={:.2} | moe_router={:.2}\n  \
+                 hc={:.2} | qsa={:.2} | ple={:.2} | mtp={:.2} | lm_head={:.2} | other={:.2}",
+                p.trunk_calls,
+                p.trunk_tokens,
+                ms(p.gdn_ns),
+                ms(p.gdn_step_ns),
+                ms(p.moe_routed_ns),
+                ms(p.moe_shared_ns),
+                ms(p.moe_router_ns),
+                ms(p.hc_ns),
+                ms(p.qsa_ns),
+                ms(p.ple_ns),
+                ms(p.mtp_ns),
+                ms(p.lm_head_ns),
+                (total_ms - accounted).max(0.0),
+            );
+        }
     }
     Ok(())
 }
@@ -1708,9 +1738,22 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
     let dt_bias: Vec<f32> = (0..nv).map(|i| -0.4 + 0.12 * (i as f32)).collect();
     let norm_w: Vec<f32> = (0..dv).map(|i| 0.8 + 0.01 * ((i % 17) as f32)).collect();
 
-    for (decay_conv, head_map) in [
-        (GdnDecayConvention::NegExpA, GdnHeadMapping::Cyclic),
-        (GdnDecayConvention::LogA, GdnHeadMapping::Grouped),
+    for (decay_conv, head_map, gate_act) in [
+        (
+            GdnDecayConvention::NegExpA,
+            GdnHeadMapping::Cyclic,
+            fwe_core::ops::GdnOutputGateAct::Silu,
+        ),
+        (
+            GdnDecayConvention::LogA,
+            GdnHeadMapping::Grouped,
+            fwe_core::ops::GdnOutputGateAct::Silu,
+        ),
+        (
+            GdnDecayConvention::NegExpA,
+            GdnHeadMapping::Grouped,
+            fwe_core::ops::GdnOutputGateAct::Sigmoid,
+        ),
     ] {
         let a_param: Vec<f32> = (0..nv)
             .map(|i| match decay_conv {
@@ -1746,7 +1789,7 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
 
             host_gdn.causal_conv1d_step_silu(&mixed, &conv_w, &mut host_conv_out)?;
-            host_gdn.recurrent_step(
+            host_gdn.recurrent_step_with_gate_act(
                 &host_conv_out,
                 &z,
                 &a,
@@ -1755,11 +1798,12 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                 &dt_bias,
                 decay_conv,
                 head_map,
+                gate_act,
                 &norm_w,
                 eps,
                 &mut host_out,
             )?;
-            gpu.gdn_conv_and_recurrent_step(
+            gpu.gdn_conv_and_recurrent_step_with_gate(
                 gpu_gdn,
                 &mixed,
                 &z,
@@ -1767,6 +1811,7 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                 &b,
                 decay_conv,
                 head_map,
+                gate_act,
                 eps,
                 &mut gpu_out,
             )?;
@@ -1804,12 +1849,149 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
 
         if max_err > 1e-5 {
             return Err(format!(
-                "CUDA GDN ({decay_conv:?}, {head_map:?}) max_abs_err={max_err:.3e} exceeded 1e-5"
+                "CUDA GDN ({decay_conv:?}, {head_map:?}, {gate_act:?}) max_abs_err={max_err:.3e} exceeded 1e-5"
             )
             .into());
         }
         println!(
-            "  GDN ({decay_conv:?}, {head_map:?}): PASS (max_abs_err={max_err:.3e}, 12 steps + D2D snapshot rollback + reset)"
+            "  GDN ({decay_conv:?}, {head_map:?}, {gate_act:?}): PASS (max_abs_err={max_err:.3e}, 12 steps + D2D snapshot rollback + reset)"
+        );
+    }
+
+    // 3. Verify fused Qwen4 GDN mixer (Merged [qkv|z] + MergedBetaFirst [beta|alpha] + Sigmoid)
+    //    across K=1, K=3, and K=10 (> MAX_DECODE_COLUMNS=8, exercising multi-tile execution).
+    {
+        use fwe_backend_cuda::{
+            CudaGdnBetaAlphaHandles, CudaGdnQkvHandles, CudaGeneralLinearMixerHandles,
+        };
+        use fwe_core::tensor::ColumnBatch;
+        let h = 32usize;
+        let nk_f = 1usize;
+        let dk_f = 16usize;
+        let nv_f = 2usize;
+        let dv_f = 32usize;
+        let ck_f = 4usize;
+        let f_spec = LinearAttentionSpec::new(ck_f, nk_f, dk_f, nv_f, dv_f)?;
+        let f_conv_dim = 2 * nk_f * dk_f + nv_f * dv_f;
+        let f_val_dim = nv_f * dv_f;
+        let qkvz_rows = f_conv_dim + f_val_dim;
+        let ba_rows = nv_f * 2;
+        let make_q8 = |rows: usize, cols: usize, seed: usize| -> (Vec<u8>, Vec<f32>) {
+            let nblocks = cols / 32;
+            let mut raw = vec![0u8; rows * nblocks * 34];
+            let mut dense = vec![0.0_f32; rows * cols];
+            for r in 0..rows {
+                for b in 0..nblocks {
+                    let off = (r * nblocks + b) * 34;
+                    let d =
+                        fwe_core::quant::f32_to_f16(0.015 + 0.002 * ((r + b + seed) % 7) as f32);
+                    raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                    let scale = fwe_core::quant::f16_to_f32(d);
+                    for j in 0..32 {
+                        let q = (((r * 13 + b * 7 + j * 5 + seed * 11) % 31) as i32 - 15) as i8;
+                        raw[off + 2 + j] = q as u8;
+                        dense[r * cols + b * 32 + j] = scale * (q as f32);
+                    }
+                }
+            }
+            (raw, dense)
+        };
+        let (qkvz_raw, qkvz_dense) = make_q8(qkvz_rows, h, 1);
+        let (ba_raw, ba_dense) = make_q8(ba_rows, h, 2);
+        let (out_raw, out_dense) = make_q8(h, f_val_dim, 3);
+        let qkvz_h = gpu.upload_matrix(QuantType::Q8_0, &qkvz_raw, h, qkvz_rows)?;
+        let ba_h = gpu.upload_matrix(QuantType::Q8_0, &ba_raw, h, ba_rows)?;
+        let out_h = gpu.upload_matrix(QuantType::Q8_0, &out_raw, f_val_dim, h)?;
+
+        let f_conv_w: Vec<f32> = (0..f_conv_dim * ck_f)
+            .map(|i| (((i * 11 + 3) as f32) * 0.037).sin() * 0.25)
+            .collect();
+        let f_a: Vec<f32> = (0..nv_f).map(|i| -0.2 - 0.05 * (i as f32)).collect();
+        let f_dt: Vec<f32> = (0..nv_f).map(|i| -0.3 + 0.1 * (i as f32)).collect();
+        let f_nw: Vec<f32> = (0..dv_f).map(|i| 0.9 + 0.01 * (i as f32)).collect();
+        let gpu_f = gpu.alloc_gdn_layer(f_spec, &f_conv_w, &f_a, &f_dt, &f_nw, true)?;
+        let mut host_f = GdnLayerState::new_boxed(f_spec)?;
+        let handles = CudaGeneralLinearMixerHandles {
+            qkv_z: CudaGdnQkvHandles::Merged(qkvz_h),
+            beta_alpha: CudaGdnBetaAlphaHandles::MergedBetaFirst(ba_h),
+            out: out_h,
+            gdn: gpu_f,
+        };
+        let mut max_err = 0.0_f32;
+        let mut host_conv_out = vec![0.0_f32; f_conv_dim];
+        for (batch_idx, k) in [1usize, 3, 10].into_iter().enumerate() {
+            let x: Vec<f32> = (0..k * h)
+                .map(|i| (((batch_idx * 97 + i * 7) as f32) * 0.031).sin() * 0.4)
+                .collect();
+            let mut gpu_out = vec![0.0_f32; k * h];
+            gpu.execute_gdn_mixer_fused_with_gate(
+                handles,
+                ColumnBatch::new(k)?,
+                &x,
+                GdnDecayConvention::NegExpA,
+                GdnHeadMapping::Grouped,
+                fwe_core::ops::GdnOutputGateAct::Sigmoid,
+                eps,
+                None,
+                &mut gpu_out,
+            )?;
+
+            let mut host_y = vec![0.0_f32; k * f_val_dim];
+            for col in 0..k {
+                let xc = &x[col * h..(col + 1) * h];
+                let mut qkv = vec![0.0_f32; f_conv_dim];
+                let mut z = vec![0.0_f32; f_val_dim];
+                for r in 0..f_conv_dim {
+                    qkv[r] = (0..h).map(|j| qkvz_dense[r * h + j] * xc[j]).sum();
+                }
+                for r in 0..f_val_dim {
+                    z[r] = (0..h)
+                        .map(|j| qkvz_dense[(f_conv_dim + r) * h + j] * xc[j])
+                        .sum();
+                }
+                let mut b = vec![0.0_f32; nv_f];
+                let mut a = vec![0.0_f32; nv_f];
+                for r in 0..nv_f {
+                    b[r] = (0..h).map(|j| ba_dense[r * h + j] * xc[j]).sum();
+                    a[r] = (0..h).map(|j| ba_dense[(nv_f + r) * h + j] * xc[j]).sum();
+                }
+                host_f.causal_conv1d_step_silu(&qkv, &f_conv_w, &mut host_conv_out)?;
+                host_f.recurrent_step_with_gate_act(
+                    &host_conv_out,
+                    &z,
+                    &a,
+                    &b,
+                    &f_a,
+                    &f_dt,
+                    GdnDecayConvention::NegExpA,
+                    GdnHeadMapping::Grouped,
+                    fwe_core::ops::GdnOutputGateAct::Sigmoid,
+                    &f_nw,
+                    eps,
+                    &mut host_y[col * f_val_dim..(col + 1) * f_val_dim],
+                )?;
+            }
+            for col in 0..k {
+                let yc = &host_y[col * f_val_dim..(col + 1) * f_val_dim];
+                for r in 0..h {
+                    let h_val: f32 = (0..f_val_dim)
+                        .map(|j| out_dense[r * f_val_dim + j] * yc[j])
+                        .sum();
+                    let e = (h_val - gpu_out[col * h + r]).abs();
+                    if e > max_err {
+                        max_err = e;
+                    }
+                }
+            }
+        }
+        if max_err > 1e-4 {
+            return Err(format!(
+                "CUDA fused Qwen4 GDN mixer (Merged+MergedBetaFirst+Sigmoid, K=1/3/10) max_abs_err={max_err:.3e} exceeded 1e-4"
+            )
+            .into());
+        }
+        println!(
+            "  Fused Qwen4 GDN mixer (Merged+MergedBetaFirst+Sigmoid, K=1/3/10): PASS (max_abs_err={max_err:.3e})"
         );
     }
 
