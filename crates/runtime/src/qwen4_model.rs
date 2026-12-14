@@ -621,6 +621,9 @@ pub trait Qwen4WeightProvider {
         router_logits_out: &mut [f32],
     ) -> Result<(), Qwen4RunnerError>;
 
+    /// Evaluates active routed MoE experts for one column `x_col` (`h`) into `out_col` (`h`).
+    ///
+    /// Precondition: `expert_indices.len() == expert_weights.len() <= config.moe().experts_per_tok()`.
     fn execute_moe_routed_experts(
         &mut self,
         layer: usize,
@@ -2625,6 +2628,9 @@ mod tests {
             Ok(())
         }
 
+        /// Evaluates active routed MoE experts for one column `x_col` (`h`) into `out_col` (`h`).
+        ///
+        /// Precondition: `expert_indices.len() == expert_weights.len() <= config.moe().experts_per_tok()`.
         fn execute_moe_routed_experts(
             &mut self,
             layer: usize,

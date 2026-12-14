@@ -15,7 +15,7 @@
 
 use std::fmt;
 
-use fwe_backend_cpu::CpuBackend;
+use fwe_backend_cpu::{CpuBackend, MoeExpertMatrix};
 use fwe_backend_cuda::{CudaBackend, CudaMatrixHandle};
 use fwe_core::backend::BackendError;
 use fwe_core::config::LayerKind;
@@ -271,19 +271,12 @@ impl Q4Matrix {
 enum Q4Experts3d {
     Iq4Xs {
         blocks: Vec<Iq4XsBlock>,
-        in_dim: usize,
-        out_dim: usize,
-        num_experts: usize,
         sb_per_row: usize,
-        blocks_per_expert: usize,
     },
     Mixed {
         qtype: QuantType,
         raw: Vec<u8>,
-        in_dim: usize,
-        out_dim: usize,
-        num_experts: usize,
-        bytes_per_expert: usize,
+        row_bytes: usize,
     },
 }
 
@@ -355,24 +348,36 @@ impl Q4Experts3d {
             if blocks.len() != total_blocks {
                 return Err(Qwen4GgufError::InvalidQuantLayout(name.to_owned()));
             }
-            Ok(Self::Iq4Xs {
-                blocks,
-                in_dim: expected_in,
-                out_dim: expected_out,
-                num_experts: expected_experts,
-                sb_per_row,
-                blocks_per_expert,
-            })
+            Ok(Self::Iq4Xs { blocks, sb_per_row })
         } else {
             Ok(Self::Mixed {
                 qtype,
                 raw,
-                in_dim: expected_in,
-                out_dim: expected_out,
-                num_experts: expected_experts,
-                bytes_per_expert,
+                row_bytes,
             })
         }
+    }
+
+    fn as_moe_matrix(&self) -> MoeExpertMatrix<'_> {
+        match self {
+            Self::Iq4Xs { blocks, sb_per_row } => MoeExpertMatrix::Iq4Xs {
+                blocks,
+                sb_per_row: *sb_per_row,
+            },
+            Self::Mixed {
+                qtype,
+                raw,
+                row_bytes,
+            } => MoeExpertMatrix::Mixed {
+                qtype: *qtype,
+                raw,
+                row_bytes: *row_bytes,
+            },
+        }
+    }
+
+    fn is_iq4_xs(&self) -> bool {
+        matches!(self, Self::Iq4Xs { .. })
     }
 
     fn resident_bytes(&self) -> usize {
@@ -663,8 +668,7 @@ pub struct Qwen4GgufModel {
     // Pre-allocated zero-hot-path-allocation scratch buffers.
     q8k_scratch: Vec<Q8KBlock>,
     merged_scratch: Vec<f32>,
-    moe_gate_up_buf: Vec<f32>,
-    moe_down_buf: Vec<f32>,
+    moe_hidden_buf: Vec<f32>,
     shexp_gate_buf: Vec<f32>,
     shexp_up_buf: Vec<f32>,
     shexp_down_buf: Vec<f32>,
@@ -1443,8 +1447,16 @@ impl Qwen4GgufModel {
         let cpu = CpuBackend::host_ddr5_profile_with_threads(max_out_dim, num_threads)
             .map_err(Qwen4GgufError::Backend)?;
         let max_q8k_sb = max_in_dim.div_ceil(QK_K);
+        let top_k = moe.experts_per_tok();
+        let moe_q8k_len = top_k
+            .checked_mul(exp_ff.div_ceil(QK_K))
+            .ok_or(Qwen4GgufError::DimensionOverflow)?;
         let q8k_len = MAX_BATCH_COLUMNS
             .checked_mul(max_q8k_sb)
+            .ok_or(Qwen4GgufError::DimensionOverflow)?
+            .max(moe_q8k_len);
+        let moe_hidden_len = top_k
+            .checked_mul(exp_ff)
             .ok_or(Qwen4GgufError::DimensionOverflow)?;
         let merged_max_cols = qsa_merged_out
             .max(gdn_merged_out)
@@ -1477,8 +1489,7 @@ impl Qwen4GgufModel {
             lazy_engram_bytes,
             q8k_scratch: vec![Q8KBlock::zero(); q8k_len],
             merged_scratch: vec![0.0_f32; merged_len],
-            moe_gate_up_buf: vec![0.0_f32; two_exp_ff],
-            moe_down_buf: vec![0.0_f32; h],
+            moe_hidden_buf: vec![0.0_f32; moe_hidden_len],
             shexp_gate_buf: vec![0.0_f32; shexp_buf_len],
             shexp_up_buf: vec![0.0_f32; shexp_buf_len],
             shexp_down_buf: vec![0.0_f32; shexp_down_len],
@@ -1640,72 +1651,6 @@ fn execute_q4_matrix(
             }
             cpu.execute_mixed_quant_k_columns(*qtype, raw, *in_dim, *out_dim, cols, input, output)
                 .map_err(|err| Qwen4RunnerError::Backend(format!("CPU mixed matmul: {err}")))
-        }
-    }
-}
-
-fn execute_expert_slice(
-    exps: &Q4Experts3d,
-    expert_idx: usize,
-    cpu: &mut CpuBackend,
-    q8k_scratch: &mut [Q8KBlock],
-    x_col: &[f32],
-    out_col: &mut [f32],
-) -> Result<(), Qwen4RunnerError> {
-    let one = ColumnBatch::new(1).map_err(|_| Qwen4RunnerError::InvalidBatchColumns {
-        actual: 1,
-        max: MAX_BATCH_COLUMNS,
-    })?;
-    match exps {
-        Q4Experts3d::Iq4Xs {
-            blocks,
-            in_dim,
-            out_dim,
-            num_experts,
-            sb_per_row,
-            blocks_per_expert,
-        } => {
-            if expert_idx >= *num_experts || x_col.len() != *in_dim || out_col.len() != *out_dim {
-                return Err(Qwen4RunnerError::Backend(
-                    "MoE IQ4_XS expert index or dimension mismatch".to_owned(),
-                ));
-            }
-            let start = expert_idx * blocks_per_expert;
-            let act = quantize_q8k_into(x_col, *in_dim, 1, *sb_per_row, q8k_scratch)?;
-            cpu.execute_iq4_xs_direct(
-                &blocks[start..start + blocks_per_expert],
-                act,
-                *sb_per_row,
-                *out_dim,
-                one,
-                out_col,
-            )
-            .map_err(|err| Qwen4RunnerError::Backend(format!("MoE IQ4_XS: {err}")))
-        }
-        Q4Experts3d::Mixed {
-            qtype,
-            raw,
-            in_dim,
-            out_dim,
-            num_experts,
-            bytes_per_expert,
-        } => {
-            if expert_idx >= *num_experts || x_col.len() != *in_dim || out_col.len() != *out_dim {
-                return Err(Qwen4RunnerError::Backend(
-                    "MoE mixed expert index or dimension mismatch".to_owned(),
-                ));
-            }
-            let start = expert_idx * bytes_per_expert;
-            cpu.execute_mixed_quant_k_columns(
-                *qtype,
-                &raw[start..start + bytes_per_expert],
-                *in_dim,
-                *out_dim,
-                one,
-                x_col,
-                out_col,
-            )
-            .map_err(|err| Qwen4RunnerError::Backend(format!("MoE mixed: {err}")))
         }
     }
 }
@@ -2576,11 +2521,20 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         expert_weights: &[f32],
         out_col: &mut [f32],
     ) -> Result<(), Qwen4RunnerError> {
-        let ff = self.config.moe().expert_intermediate_size();
+        let moe_spec = self.config.moe();
+        let ff = moe_spec.expert_intermediate_size();
+        let n_exp = moe_spec.num_experts();
+        let max_top_k = moe_spec.experts_per_tok();
         let h = self.config.hidden_size();
-        if expert_indices.len() != expert_weights.len() {
+        let active_k = expert_indices.len();
+        if active_k != expert_weights.len() {
             return Err(Qwen4RunnerError::Backend(
                 "MoE expert_indices and expert_weights length mismatch".to_owned(),
+            ));
+        }
+        if active_k > max_top_k {
+            return Err(Qwen4RunnerError::Backend(
+                "MoE active expert count exceeds configured top_k".to_owned(),
             ));
         }
         if x_col.len() != h || out_col.len() != h {
@@ -2599,71 +2553,92 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         } else {
             return Err(Qwen4RunnerError::LayerKindMismatch { layer });
         };
-        out_col.fill(0.0);
-        for (&exp, &weight) in expert_indices.iter().zip(expert_weights.iter()) {
-            if !weight.is_finite() {
-                return Err(Qwen4RunnerError::Backend(
-                    "non-finite MoE routing weight".to_owned(),
-                ));
-            }
+        if active_k == 0 {
+            out_col.fill(0.0);
+            return Ok(());
+        }
+
+        let (gate_mat, gate_rows, gate_off, up_mat, up_rows, up_off, needs_x_q8k) =
             match &blk.moe.gate_up_exps {
                 MoeGateUpExps::Merged(exps) => {
-                    execute_expert_slice(
-                        exps,
-                        exp,
-                        &mut self.cpu,
-                        &mut self.q8k_scratch,
-                        x_col,
-                        &mut self.moe_gate_up_buf[..2 * ff],
-                    )?;
+                    let m = exps.as_moe_matrix();
+                    (m, 2 * ff, 0, m, 2 * ff, ff, exps.is_iq4_xs())
                 }
-                MoeGateUpExps::Separate { gate, up } => {
-                    execute_expert_slice(
-                        gate,
-                        exp,
-                        &mut self.cpu,
-                        &mut self.q8k_scratch,
-                        x_col,
-                        &mut self.moe_gate_up_buf[..ff],
-                    )?;
-                    execute_expert_slice(
-                        up,
-                        exp,
-                        &mut self.cpu,
-                        &mut self.q8k_scratch,
-                        x_col,
-                        &mut self.moe_gate_up_buf[ff..2 * ff],
-                    )?;
-                }
+                MoeGateUpExps::Separate { gate, up } => (
+                    gate.as_moe_matrix(),
+                    ff,
+                    0,
+                    up.as_moe_matrix(),
+                    ff,
+                    0,
+                    gate.is_iq4_xs() || up.is_iq4_xs(),
+                ),
+            };
+        let x_q8k = if needs_x_q8k {
+            if !h.is_multiple_of(QK_K) {
+                return Err(Qwen4RunnerError::Backend(
+                    "IQ4_XS MoE gate+up hidden_size is not a multiple of QK_K".to_owned(),
+                ));
             }
-            for i in 0..ff {
-                let v = silu(self.moe_gate_up_buf[i]) * self.moe_gate_up_buf[ff + i];
-                if !v.is_finite() {
-                    return Err(Qwen4RunnerError::Backend(
-                        "non-finite MoE expert SwiGLU activation".to_owned(),
-                    ));
-                }
-                self.moe_gate_up_buf[i] = v;
-            }
-            execute_expert_slice(
-                &blk.moe.down_exps,
-                exp,
-                &mut self.cpu,
+            Some(quantize_q8k_into(
+                x_col,
+                h,
+                1,
+                h / QK_K,
                 &mut self.q8k_scratch,
-                &self.moe_gate_up_buf[..ff],
-                &mut self.moe_down_buf,
-            )?;
-            for (dst, &d) in out_col.iter_mut().zip(self.moe_down_buf.iter()) {
-                let acc = *dst + weight * d;
-                if !acc.is_finite() {
-                    return Err(Qwen4RunnerError::Backend(
-                        "non-finite MoE routed expert output".to_owned(),
-                    ));
-                }
-                *dst = acc;
+            )?)
+        } else {
+            None
+        };
+        let hidden_len = active_k * ff;
+        self.cpu
+            .execute_moe_gate_up_swiglu(
+                gate_mat,
+                gate_rows,
+                gate_off,
+                up_mat,
+                up_rows,
+                up_off,
+                h,
+                ff,
+                n_exp,
+                expert_indices,
+                x_col,
+                x_q8k,
+                &mut self.moe_hidden_buf[..hidden_len],
+            )
+            .map_err(|err| Qwen4RunnerError::Backend(format!("MoE gate+up SwiGLU: {err}")))?;
+
+        let down_mat = blk.moe.down_exps.as_moe_matrix();
+        let hidden_q8k = if blk.moe.down_exps.is_iq4_xs() {
+            if !ff.is_multiple_of(QK_K) {
+                return Err(Qwen4RunnerError::Backend(
+                    "IQ4_XS MoE down expert_intermediate_size is not a multiple of QK_K".to_owned(),
+                ));
             }
-        }
-        Ok(())
+            Some(quantize_q8k_into(
+                &self.moe_hidden_buf[..hidden_len],
+                ff,
+                active_k,
+                ff / QK_K,
+                &mut self.q8k_scratch,
+            )?)
+        } else {
+            None
+        };
+        self.cpu
+            .execute_moe_down_weighted_sum(
+                down_mat,
+                ff,
+                h,
+                n_exp,
+                expert_indices,
+                expert_weights,
+                &self.moe_hidden_buf[..hidden_len],
+                hidden_q8k,
+                out_col,
+            )
+            .map_err(|err| Qwen4RunnerError::Backend(format!("MoE down sum: {err}")))
     }
 
     fn add_moe_shared_expert(
@@ -4179,6 +4154,21 @@ mod tests {
                     "IQ4_XS Qwen4 K=3 vs K=1 logit mismatch (merged={merged_layout}) at {i}: {a} vs {b}"
                 );
             }
+
+            // 4. Verify active_k == 0 validates layer first and active_k > max_top_k is rejected.
+            let mut zero_out = vec![1.0_f32; h as usize];
+            model.execute_moe_routed_experts(0, &x, &[], &[], &mut zero_out)?;
+            assert!(zero_out.iter().all(|&v| v == 0.0));
+            assert!(
+                model
+                    .execute_moe_routed_experts(99, &x, &[], &[], &mut zero_out)
+                    .is_err()
+            );
+            assert!(
+                model
+                    .execute_moe_routed_experts(0, &x, &[0, 1, 2], &[0.5, 0.3, 0.2], &mut zero_out)
+                    .is_err()
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         }
