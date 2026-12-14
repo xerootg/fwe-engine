@@ -10,11 +10,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle, Thread};
 
+use fwe_core::attention::{KvCacheView, KvPrecision, KvRawStorage};
 use fwe_core::backend::BackendError;
+use fwe_core::config::AttentionSpec;
 use fwe_core::ggml_quant::QuantType;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
-use fwe_core::tensor::MAX_DECODE_COLUMNS;
+use fwe_core::tensor::MAX_BATCH_COLUMNS;
 
+use crate::gqa_x86::eval_gqa_kv_chunk;
 use crate::simd_mixed_x86::dot_mixed_row_k_columns;
 use crate::simd_x86::eval_rows_k_col;
 
@@ -43,6 +46,20 @@ enum TaskPayload {
         use_avx2: bool,
         activations_ptr: *const f32,
         activations_len: usize,
+    },
+    GqaDecode {
+        spec: AttentionSpec,
+        precision: KvPrecision,
+        seq_len: usize,
+        q_ptr: *const f32,
+        q_len: usize,
+        keys_ptr: *const u8,
+        keys_len: usize,
+        values_ptr: *const u8,
+        values_len: usize,
+        splits: usize,
+        task_stride: usize,
+        use_avx2: bool,
     },
 }
 
@@ -167,7 +184,7 @@ impl RowWorkerPool {
         use_avx2: bool,
         output: &mut [f32],
     ) -> Result<(), BackendError> {
-        if total_rows == 0 || sb_per_row == 0 || k == 0 || k > MAX_DECODE_COLUMNS {
+        if total_rows == 0 || sb_per_row == 0 || k == 0 || k > MAX_BATCH_COLUMNS {
             return Err(BackendError::InvalidCapability(
                 "invalid row/column geometry for CPU dispatch",
             ));
@@ -258,7 +275,7 @@ impl RowWorkerPool {
         activations: &[f32],
         output: &mut [f32],
     ) -> Result<(), BackendError> {
-        if total_rows == 0 || in_dim == 0 || k == 0 || k > MAX_DECODE_COLUMNS {
+        if total_rows == 0 || in_dim == 0 || k == 0 || k > MAX_BATCH_COLUMNS {
             return Err(BackendError::InvalidCapability(
                 "invalid row/column geometry for mixed-quant CPU dispatch",
             ));
@@ -307,7 +324,7 @@ impl RowWorkerPool {
             .max(1);
 
         if active_threads <= 1 || self.threads.is_empty() {
-            let mut row_cols = [0.0_f32; MAX_DECODE_COLUMNS];
+            let mut row_cols = [0.0_f32; MAX_BATCH_COLUMNS];
             for row in 0..total_rows {
                 let row_slice = &raw_weights[row * row_bytes..(row + 1) * row_bytes];
                 dot_mixed_row_k_columns(
@@ -343,6 +360,99 @@ impl RowWorkerPool {
             output_ptr: output.as_mut_ptr(),
             total_rows,
             k,
+            active_threads,
+        };
+        self.dispatch_task(task)
+    }
+
+    /// Executes `num_kv_heads * splits` online Flash-Decoding GQA chunks across the worker pool,
+    /// writing disjoint `[max, sum, acc[0..head_dim]]` records into `partials`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_gqa_partials(
+        &mut self,
+        spec: AttentionSpec,
+        q_normed: &[f32],
+        kv_cache: KvCacheView<'_>,
+        splits: usize,
+        task_stride: usize,
+        use_avx2: bool,
+        partials: &mut [f32],
+    ) -> Result<(), BackendError> {
+        let total_tasks = spec
+            .num_key_value_heads()
+            .checked_mul(splits)
+            .ok_or(BackendError::InvalidCapability("GQA task count overflow"))?;
+        let req_partials =
+            total_tasks
+                .checked_mul(task_stride)
+                .ok_or(BackendError::InvalidCapability(
+                    "GQA partials buffer overflow",
+                ))?;
+        if total_tasks == 0 || partials.len() < req_partials {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: req_partials,
+                actual: partials.len(),
+            });
+        }
+        let seq_len = kv_cache.seq_len();
+        let active_threads = self.num_threads.min(total_tasks).max(1);
+        if active_threads <= 1 || self.threads.is_empty() {
+            for task_idx in 0..total_tasks {
+                let kv_h = task_idx / splits;
+                let s = task_idx % splits;
+                let pos_start = (s * seq_len) / splits;
+                let pos_end = ((s + 1) * seq_len) / splits;
+                let dst = &mut partials[task_idx * task_stride..(task_idx + 1) * task_stride];
+                if !eval_gqa_kv_chunk(
+                    spec, q_normed, kv_cache, kv_h, pos_start, pos_end, use_avx2, dst,
+                ) {
+                    return Err(BackendError::InvalidCapability("host GQA step failed"));
+                }
+            }
+            return Ok(());
+        }
+
+        let (precision, keys_ptr, keys_len, values_ptr, values_len) = match kv_cache.raw_storage() {
+            KvRawStorage::F32 { keys, values } => (
+                KvPrecision::F32,
+                keys.as_ptr().cast::<u8>(),
+                keys.len(),
+                values.as_ptr().cast::<u8>(),
+                values.len(),
+            ),
+            KvRawStorage::F16 { keys, values } => (
+                KvPrecision::F16,
+                keys.as_ptr().cast::<u8>(),
+                keys.len(),
+                values.as_ptr().cast::<u8>(),
+                values.len(),
+            ),
+            KvRawStorage::Q8_0 { keys, values } => (
+                KvPrecision::Q8_0,
+                keys.as_ptr(),
+                keys.len(),
+                values.as_ptr(),
+                values.len(),
+            ),
+        };
+        let task = DispatchTask {
+            payload: TaskPayload::GqaDecode {
+                spec,
+                precision,
+                seq_len,
+                q_ptr: q_normed.as_ptr(),
+                q_len: q_normed.len(),
+                keys_ptr,
+                keys_len,
+                values_ptr,
+                values_len,
+                splits,
+                task_stride,
+                use_avx2,
+            },
+            output_ptr: partials.as_mut_ptr(),
+            total_rows: total_tasks,
+            k: 1,
             active_threads,
         };
         self.dispatch_task(task)
@@ -517,7 +627,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
     let k = task.k;
     // Small stack tile avoids overlapping `&mut [f32]` aliasing across column-major strides.
     const STACK_TILE_ROWS: usize = 64;
-    let mut tile_buf = [0.0_f32; STACK_TILE_ROWS * MAX_DECODE_COLUMNS];
+    let mut tile_buf = [0.0_f32; STACK_TILE_ROWS * MAX_BATCH_COLUMNS];
 
     match task.payload {
         TaskPayload::Iq4Xs {
@@ -581,7 +691,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
             let weights = unsafe { core::slice::from_raw_parts(weights_ptr, weights_len) };
             let activations =
                 unsafe { core::slice::from_raw_parts(activations_ptr, activations_len) };
-            let mut row_cols = [0.0_f32; MAX_DECODE_COLUMNS];
+            let mut row_cols = [0.0_f32; MAX_BATCH_COLUMNS];
             let mut all_ok = true;
 
             let mut r = row_start;
@@ -621,6 +731,71 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                     }
                 }
                 r += tile_rows;
+            }
+            all_ok
+        }
+        TaskPayload::GqaDecode {
+            spec,
+            precision,
+            seq_len,
+            q_ptr,
+            q_len,
+            keys_ptr,
+            keys_len,
+            values_ptr,
+            values_len,
+            splits,
+            task_stride,
+            use_avx2,
+        } => {
+            // SAFETY: `execute_gqa_partials` validated all input/output slices and `JoinGuard`
+            // keeps them alive until all workers complete; `[row_start..row_end)` maps to
+            // strictly disjoint `[task_idx * task_stride..(task_idx + 1) * task_stride)` outputs.
+            let q_normed = unsafe { core::slice::from_raw_parts(q_ptr, q_len) };
+            let view_res = match precision {
+                KvPrecision::F32 => {
+                    let k =
+                        unsafe { core::slice::from_raw_parts(keys_ptr.cast::<f32>(), keys_len) };
+                    let v = unsafe {
+                        core::slice::from_raw_parts(values_ptr.cast::<f32>(), values_len)
+                    };
+                    KvCacheView::new(spec, k, v, seq_len)
+                }
+                KvPrecision::F16 => {
+                    let k =
+                        unsafe { core::slice::from_raw_parts(keys_ptr.cast::<u16>(), keys_len) };
+                    let v = unsafe {
+                        core::slice::from_raw_parts(values_ptr.cast::<u16>(), values_len)
+                    };
+                    KvCacheView::new_f16(spec, k, v, seq_len)
+                }
+                KvPrecision::Q8_0 => {
+                    let k = unsafe { core::slice::from_raw_parts(keys_ptr, keys_len) };
+                    let v = unsafe { core::slice::from_raw_parts(values_ptr, values_len) };
+                    KvCacheView::new_q8_0(spec, k, v, seq_len)
+                }
+            };
+            let Ok(kv_view) = view_res else {
+                return false;
+            };
+            let mut all_ok = true;
+            for task_idx in row_start..row_end {
+                let kv_h = task_idx / splits;
+                let s = task_idx % splits;
+                let pos_start = (s * seq_len) / splits;
+                let pos_end = ((s + 1) * seq_len) / splits;
+                // SAFETY: `task_idx` is unique to this worker in `[row_start..row_end)`.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        task.output_ptr.add(task_idx * task_stride),
+                        task_stride,
+                    )
+                };
+                if !eval_gqa_kv_chunk(
+                    spec, q_normed, kv_view, kv_h, pos_start, pos_end, use_avx2, dst,
+                ) {
+                    all_ok = false;
+                }
             }
             all_ok
         }

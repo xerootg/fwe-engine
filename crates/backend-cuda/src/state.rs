@@ -1298,6 +1298,11 @@ impl CudaStateArena {
                 "invalid CudaGdnLayerHandle",
             ))?;
         let k = columns.get();
+        if k > MAX_DECODE_COLUMNS {
+            return Err(BackendError::InvalidCapability(
+                "fused GDN tile column count exceeds MAX_DECODE_COLUMNS",
+            ));
+        }
         if !rms_norm_eps.is_finite() || rms_norm_eps <= 0.0 {
             return Err(BackendError::InvalidCapability(
                 "rms_norm_eps must be finite and positive",
@@ -1434,6 +1439,11 @@ impl CudaStateArena {
         snap_col: Option<usize>,
     ) -> Result<(), BackendError> {
         let k = columns.get();
+        if k > MAX_DECODE_COLUMNS {
+            return Err(BackendError::InvalidCapability(
+                "fused GDN tile column count exceeds MAX_DECODE_COLUMNS",
+            ));
+        }
         let layer = self
             .gdn_layers
             .get_mut(idx)

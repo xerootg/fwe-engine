@@ -6,8 +6,8 @@
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
-    __m128i, __m256, __m256i, _mm_add_ps, _mm_add_ss, _mm_and_si128, _mm_cvtss_f32,
-    _mm_loadu_si128, _mm_movehdup_ps, _mm_movehl_ps, _mm_set1_epi8, _mm_shuffle_epi8,
+    __m128i, __m256, __m256i, _MM_HINT_T0, _mm_add_ps, _mm_add_ss, _mm_and_si128, _mm_cvtss_f32,
+    _mm_loadu_si128, _mm_movehdup_ps, _mm_movehl_ps, _mm_prefetch, _mm_set1_epi8, _mm_shuffle_epi8,
     _mm_srli_epi16, _mm256_add_epi32, _mm256_castps256_ps128, _mm256_cvtepi32_ps,
     _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_si256, _mm256_madd_epi16,
     _mm256_maddubs_epi16, _mm256_set_m128i, _mm256_set1_epi16, _mm256_set1_ps, _mm256_setzero_ps,
@@ -17,10 +17,10 @@ use core::arch::x86_64::{
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock, vec_dot_iq4_xs_q8_k};
 #[cfg(target_arch = "x86_64")]
 use fwe_core::quant::{KVALUES_IQ4NL, SUB_BLOCKS_PER_SUPER};
-use fwe_core::tensor::MAX_DECODE_COLUMNS;
+use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
 #[cfg(target_arch = "x86_64")]
-const _: () = assert!(MAX_DECODE_COLUMNS == 8);
+const _: () = assert!(MAX_DECODE_COLUMNS == 8 && MAX_BATCH_COLUMNS == 32);
 
 /// Returns true if the running CPU supports the AVX2 + FMA decode-once kernel.
 #[must_use]
@@ -57,7 +57,7 @@ pub fn eval_rows_k_col(
         || row_end > total_rows
         || sb_per_row == 0
         || k == 0
-        || k > MAX_DECODE_COLUMNS
+        || k > MAX_BATCH_COLUMNS
     {
         return;
     }
@@ -219,6 +219,16 @@ unsafe fn eval_rows_avx2_dispatch(
                 total_rows,
                 output,
             ),
+            9..=MAX_BATCH_COLUMNS => eval_rows_avx2_batched(
+                weight_blocks,
+                activation_blocks,
+                sb_per_row,
+                row_start,
+                row_end,
+                total_rows,
+                k,
+                output,
+            ),
             _ => eval_rows_scalar(
                 weight_blocks,
                 activation_blocks,
@@ -250,9 +260,28 @@ unsafe fn eval_rows_avx2_const<const K: usize>(
 
     for local_row in row_start..row_end {
         let w_row = &weight_blocks[local_row * sb_per_row..(local_row + 1) * sb_per_row];
+        if local_row + 1 < row_end {
+            // SAFETY: `local_row + 1 < row_end <= total_rows`, and prefetch is a non-faulting hint.
+            unsafe {
+                let next_ptr = weight_blocks
+                    .as_ptr()
+                    .add((local_row + 1) * sb_per_row)
+                    .cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T0>(next_ptr);
+                _mm_prefetch::<_MM_HINT_T0>(next_ptr.add(64));
+            }
+        }
         let mut accum = [_mm256_setzero_ps(); K];
 
         for (ibl, w_blk) in w_row.iter().enumerate() {
+            if ibl + 2 < sb_per_row {
+                // SAFETY: `ibl + 2 < sb_per_row == w_row.len()`, prefetch is non-faulting.
+                unsafe {
+                    let pf_ptr = w_row.as_ptr().add(ibl + 2).cast::<i8>();
+                    _mm_prefetch::<_MM_HINT_T0>(pf_ptr);
+                    _mm_prefetch::<_MM_HINT_T0>(pf_ptr.add(64));
+                }
+            }
             let qs = w_blk.qs();
             let scales_l = w_blk.scales_l();
             let mut sh = w_blk.scales_h();
@@ -307,6 +336,111 @@ unsafe fn eval_rows_avx2_const<const K: usize>(
             // SAFETY: target_feature(avx2, fma) is active on this function.
             let val = unsafe { hsum_float_8_avx2(acc) };
             output[col * total_rows + local_row] = val;
+        }
+    }
+}
+
+/// Row-outer register-tiled AVX2+FMA kernel for large prefill batches (`9..=MAX_BATCH_COLUMNS`):
+/// keeps each weight row (2.7–9.2 KiB) hot in L1d cache across `c0 = 0..k step 8` register-only
+/// 8-column micro-panels (zero YMM spills, L2-resident activation working set, bit-identical to K=1).
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn eval_rows_avx2_batched(
+    weight_blocks: &[Iq4XsBlock],
+    activation_blocks: &[Q8KBlock],
+    sb_per_row: usize,
+    row_start: usize,
+    row_end: usize,
+    total_rows: usize,
+    k: usize,
+    output: &mut [f32],
+) {
+    for local_row in row_start..row_end {
+        let mut c0 = 0usize;
+        while c0 < k {
+            let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
+            let act_tile = &activation_blocks[c0 * sb_per_row..(c0 + tile_k) * sb_per_row];
+            let out_tile = &mut output[c0 * total_rows..(c0 + tile_k) * total_rows];
+            // SAFETY: `1 <= tile_k <= 8`, slices cover `local_row..local_row + 1` and `tile_k` cols.
+            unsafe {
+                match tile_k {
+                    1 => eval_rows_avx2_const::<1>(
+                        weight_blocks,
+                        act_tile,
+                        sb_per_row,
+                        local_row,
+                        local_row + 1,
+                        total_rows,
+                        out_tile,
+                    ),
+                    2 => eval_rows_avx2_const::<2>(
+                        weight_blocks,
+                        act_tile,
+                        sb_per_row,
+                        local_row,
+                        local_row + 1,
+                        total_rows,
+                        out_tile,
+                    ),
+                    3 => eval_rows_avx2_const::<3>(
+                        weight_blocks,
+                        act_tile,
+                        sb_per_row,
+                        local_row,
+                        local_row + 1,
+                        total_rows,
+                        out_tile,
+                    ),
+                    4 => eval_rows_avx2_const::<4>(
+                        weight_blocks,
+                        act_tile,
+                        sb_per_row,
+                        local_row,
+                        local_row + 1,
+                        total_rows,
+                        out_tile,
+                    ),
+                    5 => eval_rows_avx2_const::<5>(
+                        weight_blocks,
+                        act_tile,
+                        sb_per_row,
+                        local_row,
+                        local_row + 1,
+                        total_rows,
+                        out_tile,
+                    ),
+                    6 => eval_rows_avx2_const::<6>(
+                        weight_blocks,
+                        act_tile,
+                        sb_per_row,
+                        local_row,
+                        local_row + 1,
+                        total_rows,
+                        out_tile,
+                    ),
+                    7 => eval_rows_avx2_const::<7>(
+                        weight_blocks,
+                        act_tile,
+                        sb_per_row,
+                        local_row,
+                        local_row + 1,
+                        total_rows,
+                        out_tile,
+                    ),
+                    8 => eval_rows_avx2_const::<8>(
+                        weight_blocks,
+                        act_tile,
+                        sb_per_row,
+                        local_row,
+                        local_row + 1,
+                        total_rows,
+                        out_tile,
+                    ),
+                    _ => {}
+                }
+            }
+            c0 += tile_k;
         }
     }
 }
@@ -384,8 +518,8 @@ mod tests {
             weights.push(Iq4XsBlock::from_parts(d_f16, scales_h, scales_l, qs));
         }
 
-        let mut activations = Vec::with_capacity(MAX_DECODE_COLUMNS * sb_per_row);
-        for idx in 0..(MAX_DECODE_COLUMNS * sb_per_row) {
+        let mut activations = Vec::with_capacity(MAX_BATCH_COLUMNS * sb_per_row);
+        for idx in 0..(MAX_BATCH_COLUMNS * sb_per_row) {
             if idx == 0 {
                 activations.push(Q8KBlock::from_parts(1.0, [-127i8; QK_K])?);
                 continue;
@@ -402,7 +536,8 @@ mod tests {
             activations.push(Q8KBlock::quantize(&raw)?);
         }
 
-        for k in 1..=MAX_DECODE_COLUMNS {
+        let test_ks = [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 24, MAX_BATCH_COLUMNS];
+        for k in test_ks {
             let act_slice = &activations[..k * sb_per_row];
             let mut ref_out = vec![0.0_f32; k * rows];
             let mut simd_out = vec![0.0_f32; k * rows];

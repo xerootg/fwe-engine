@@ -46,6 +46,14 @@ impl KvPrecision {
     }
 }
 
+/// Read-only view of the validated raw backing slices inside a `KvCacheView`.
+#[derive(Debug, Clone, Copy)]
+pub enum KvRawStorage<'a> {
+    F32 { keys: &'a [f32], values: &'a [f32] },
+    F16 { keys: &'a [u16], values: &'a [u16] },
+    Q8_0 { keys: &'a [u8], values: &'a [u8] },
+}
+
 #[derive(Debug, Clone, Copy)]
 enum KvStorage<'a> {
     F32 { keys: &'a [f32], values: &'a [f32] },
@@ -178,6 +186,15 @@ impl<'a> KvCacheView<'a> {
     #[must_use]
     pub const fn seq_len(&self) -> usize {
         self.seq_len
+    }
+
+    #[must_use]
+    pub const fn raw_storage(&self) -> KvRawStorage<'a> {
+        match self.storage {
+            KvStorage::F32 { keys, values } => KvRawStorage::F32 { keys, values },
+            KvStorage::F16 { keys, values } => KvRawStorage::F16 { keys, values },
+            KvStorage::Q8_0 { keys, values } => KvRawStorage::Q8_0 { keys, values },
+        }
     }
 
     #[must_use]

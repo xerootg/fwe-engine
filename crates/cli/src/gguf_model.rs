@@ -10,21 +10,22 @@ use std::time::Instant;
 
 use fwe_backend_cpu::CpuBackend;
 use fwe_backend_cuda::{
-    CudaBackend, CudaGdnLayerHandle, CudaKvLayerHandle, CudaLinearMixerHandles, CudaMatrixHandle,
+    CudaBackend, CudaFullAttnQkvHandles, CudaGdnLayerHandle, CudaKvLayerHandle,
+    CudaLinearMixerHandles, CudaMatrixHandle,
 };
 use fwe_backend_fpga::{
     DDR4_RES_SLOT_BYTES, FPGA_AXI_BEAT_BYTES, FPGA_MAX_SUPER_BLOCKS, FPGA_ROWS_PER_GROUP,
     FpgaBackend, FpgaBoardProfile, FpgaError, UploadedWeightSlice, XdmaJobStats,
     burst_weight_byte_len,
 };
-use fwe_core::attention::KvPrecision;
+use fwe_core::attention::{KvCacheView, KvPrecision};
 use fwe_core::backend::BackendError;
-use fwe_core::config::{LayerIndex, LayerKind, ModelConfig};
+use fwe_core::config::{AttentionSpec, LayerIndex, LayerKind, ModelConfig};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
 use fwe_core::ggml_quant::{QuantType, dequantize_row};
 use fwe_core::ops::RmsNormConvention;
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
-use fwe_core::tensor::{ColumnBatch, MAX_DECODE_COLUMNS};
+use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS};
 use fwe_formats::gguf::{GgufError, GgufFile};
 use fwe_runtime::model::{ModelError, ProjectionOp, Qwen35Weights};
 
@@ -554,6 +555,8 @@ pub struct ModelProfile {
     pub cuda_mixer_calls: u64,
     pub cuda_fused_gdn_ns: u64,
     pub cuda_fused_gdn_calls: u64,
+    pub cuda_fused_qkv_ns: u64,
+    pub cuda_fused_qkv_calls: u64,
     pub cuda_qkv_ns: u64,
     pub cuda_z_ns: u64,
     pub cuda_ab_ns: u64,
@@ -648,8 +651,12 @@ impl GgufCpuModel {
         let conv_k = gdn.conv_kernel_dim();
         let h_twice = h.checked_mul(2).ok_or(GgufModelError::DimensionOverflow)?;
 
+        let qkv_fused_out = q_proj_out
+            .checked_add(kv_dim)
+            .and_then(|v| v.checked_add(kv_dim))
+            .ok_or(GgufModelError::DimensionOverflow)?;
         let max_in_dim = h.max(inter).max(q_dim).max(val_dim).max(h_twice);
-        let max_out_dim = vocab.max(inter).max(q_proj_out).max(conv_dim).max(h);
+        let max_out_dim = vocab.max(inter).max(qkv_fused_out).max(conv_dim).max(h);
         let mut cuda = if gpu_vram_budget_bytes > 0 {
             Some(
                 CudaBackend::initialize_with_limits(
@@ -1059,13 +1066,13 @@ impl GgufCpuModel {
         }
 
         let max_sb = max_in_dim.div_ceil(QK_K);
-        let q8k_len = MAX_DECODE_COLUMNS
+        let q8k_len = MAX_BATCH_COLUMNS
             .checked_mul(max_sb)
             .ok_or(GgufModelError::DimensionOverflow)?;
         let q8k_scratch = vec![Q8KBlock::zero(); q8k_len];
         let fpga_backend = fpga.map(|(dev, _)| dev);
         let (split_fpga_scratch, split_cpu_scratch) = if fpga_backend.is_some() {
-            let split_cap = MAX_DECODE_COLUMNS
+            let split_cap = MAX_BATCH_COLUMNS
                 .checked_mul(inter.max(h))
                 .ok_or(GgufModelError::DimensionOverflow)?;
             (vec![0.0_f32; split_cap], vec![0.0_f32; split_cap])
@@ -1654,6 +1661,56 @@ impl Qwen35Weights for GgufCpuModel {
             self.profile.cuda_fused_gdn_ns = self.profile.cuda_fused_gdn_ns.saturating_add(dt);
             self.profile.cuda_fused_gdn_calls = self.profile.cuda_fused_gdn_calls.saturating_add(1);
         }
+        Ok(true)
+    }
+
+    fn try_accel_full_attn_qkv(
+        &mut self,
+        layer: LayerIndex,
+        columns: ColumnBatch,
+        normed_in: &[f32],
+        q_out: &mut [f32],
+        k_out: &mut [f32],
+        v_out: &mut [f32],
+    ) -> Result<bool, ModelError> {
+        let handles = match &self.weights.layer(layer)?.mixer {
+            LayerMixerWeights::Full {
+                q: LoadedMatrix::Cuda { handle: q, .. },
+                k: LoadedMatrix::Cuda { handle: k, .. },
+                v: LoadedMatrix::Cuda { handle: v, .. },
+                ..
+            } => CudaFullAttnQkvHandles {
+                q: *q,
+                k: *k,
+                v: *v,
+            },
+            _ => return Ok(false),
+        };
+        let t0 = self.profile_enabled.then(Instant::now);
+        let gpu = self.cuda.as_mut().ok_or(ModelError::WeightProvider(
+            "fused CUDA QKV requested without initialized CUDA backend",
+        ))?;
+        gpu.execute_full_attn_qkv_fused(handles, columns, normed_in, q_out, k_out, v_out)
+            .map_err(|_| ModelError::WeightProvider("fused CUDA QKV execution failed"))?;
+        if let Some(start) = t0 {
+            let dt = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.profile.cuda_fused_qkv_ns = self.profile.cuda_fused_qkv_ns.saturating_add(dt);
+            self.profile.cuda_fused_qkv_calls = self.profile.cuda_fused_qkv_calls.saturating_add(1);
+        }
+        Ok(true)
+    }
+
+    fn try_host_gqa_decode(
+        &mut self,
+        spec: AttentionSpec,
+        q_normed: &[f32],
+        gate: Option<&[f32]>,
+        kv_view: KvCacheView<'_>,
+        out: &mut [f32],
+    ) -> Result<bool, ModelError> {
+        self.backend
+            .execute_gqa_decode_step(spec, q_normed, gate, kv_view, out)
+            .map_err(|_| ModelError::WeightProvider("host AVX2 GQA decode failed"))?;
         Ok(true)
     }
 

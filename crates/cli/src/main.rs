@@ -20,7 +20,8 @@ use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping, GdnLayerState};
 use fwe_core::ggml_quant::{QuantType, dot_row_k_columns};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
 use fwe_core::tensor::{
-    ColumnBatch, MAX_DECODE_COLUMNS, MatrixShape, RowRange, TensorRole, WeightFormat,
+    ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS, MatrixShape, RowRange, TensorRole,
+    WeightFormat,
 };
 use fwe_formats::gguf::{GgmlType, GgufFile};
 use fwe_formats::packer::{PackDirective, pack_iq4_xs_bundle};
@@ -814,15 +815,17 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Prompt token IDs: {:?}", prompt_tokens);
     }
 
-    // Batched prefill in K-column chunks (up to MAX_DECODE_COLUMNS per pass).
+    // Batched prefill in up to MAX_BATCH_COLUMNS (32) chunks, skipping OutputHead on
+    // intermediate chunks and projecting only the final prompt token on the last chunk.
     let t_prefill = Instant::now();
     let mut next_token: u32 = 0;
     let mut last_chunk_len: usize = 0;
     let mut chunk_start = 0usize;
-    for chunk in prompt_tokens.chunks(MAX_DECODE_COLUMNS) {
-        let logits = runner.forward_columns(&mut model, chunk)?;
-        let last_col = (chunk.len() - 1) * vocab_size;
-        next_token = argmax_token(&logits[last_col..last_col + vocab_size])?;
+    for chunk in prompt_tokens.chunks(MAX_BATCH_COLUMNS) {
+        let is_last = chunk_start + chunk.len() == prompt_tokens.len();
+        if let Some(last_logits) = runner.forward_prefill_chunk(&mut model, chunk, is_last)? {
+            next_token = argmax_token(last_logits)?;
+        }
         if use_mtp {
             for c in 0..chunk.len() {
                 if let Some(&next_p) = prompt_tokens.get(chunk_start + c + 1) {
@@ -1223,6 +1226,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let accounted = ms(p.cuda_lm_head_ns)
             + ms(p.cuda_mixer_ns)
             + ms(p.cuda_fused_gdn_ns)
+            + ms(p.cuda_fused_qkv_ns)
             + ms(p.cuda_kv_gqa_ns)
             + ms(p.cuda_gdn_ns)
             + ms(p.cpu_iq4xs_ns)
@@ -1231,11 +1235,13 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             + ms(p.cpu_mixed_scalar_ns);
         eprintln!(
             "Profile (ms/step over {decode_steps} steps, total={total_ms:.2} ms/step):\n  \
-             cuda_fused_gdn={:.2} ({} calls) | cuda_mixer={:.2} ({}: qkv={:.2}, z={:.2}, ab={:.2}, ssm_out={:.2}, attn_q={:.2}, attn_kv={:.2}, attn_o={:.2}, gpu_ffn={:.2})\n  \
+             cuda_fused_gdn={:.2} ({} calls) | cuda_fused_qkv={:.2} ({}) | cuda_mixer={:.2} ({}: qkv={:.2}, z={:.2}, ab={:.2}, ssm_out={:.2}, attn_q={:.2}, attn_kv={:.2}, attn_o={:.2}, gpu_ffn={:.2})\n  \
              cuda_lm_head={:.2} ({}) | cuda_kv_gqa={:.2} ({}) | cuda_gdn={:.2} ({})\n  \
              fpga_split={:.2} ({}) | cpu_iq4xs={:.2} ({}) | cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | other={:.2}",
             ms(p.cuda_fused_gdn_ns),
             p.cuda_fused_gdn_calls,
+            ms(p.cuda_fused_qkv_ns),
+            p.cuda_fused_qkv_calls,
             ms(p.cuda_mixer_ns),
             p.cuda_mixer_calls,
             ms(p.cuda_qkv_ns),

@@ -12,7 +12,7 @@ use core::fmt;
 
 use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSliceJob};
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
-use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_DECODE_COLUMNS, WeightFormat};
+use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_BATCH_COLUMNS, WeightFormat};
 
 pub use format::{
     FPGA_ACT_BLOB_MAX_BYTES, FPGA_AXI_BEAT_BYTES, FPGA_GROUP_SUPER_BLOCK_BYTES,
@@ -333,7 +333,7 @@ impl FpgaBackend {
             profile,
             allocator: Ddr4WeightAllocator::new(cap),
             max_rows,
-            scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_DECODE_COLUMNS)],
+            scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_BATCH_COLUMNS)],
             transport: FpgaTransport::Simulated { slices: Vec::new() },
             bound_slice: None,
             last_stats: None,
@@ -355,7 +355,7 @@ impl FpgaBackend {
             profile,
             allocator: Ddr4WeightAllocator::new(cap),
             max_rows,
-            scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_DECODE_COLUMNS)],
+            scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_BATCH_COLUMNS)],
             transport: FpgaTransport::Xdma {
                 device: Box::new(device),
                 upload_staging: None,

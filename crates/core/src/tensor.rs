@@ -5,8 +5,13 @@ use core::num::NonZeroUsize;
 
 use crate::quant::{IQ4_XS_BLOCK_BYTES, QK_K};
 
-/// Maximum column width supported natively by decode-once and FPGA K-column kernels.
+/// Maximum column width supported natively by decode-once, speculative, and FPGA K-column kernels.
 pub const MAX_DECODE_COLUMNS: usize = 8;
+
+/// Maximum column batch width supported for prompt prefill (tiled in `MAX_DECODE_COLUMNS`
+/// micro-panels per weight row so DDR5 weight reads are amortized across 32 tokens with zero
+/// register spills or extra GPU staging VRAM).
+pub const MAX_BATCH_COLUMNS: usize = 32;
 
 /// Target execution device class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -163,17 +168,17 @@ impl RowRange {
     }
 }
 
-/// Validated decode column count (`1..=MAX_DECODE_COLUMNS`), covering plain and MTP passes.
+/// Validated column batch count (`1..=MAX_BATCH_COLUMNS`), covering decode, MTP, and prefill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ColumnBatch(usize);
 
 impl ColumnBatch {
-    /// Validates a decode column width `k` in `1..=MAX_DECODE_COLUMNS`.
+    /// Validates a column batch width `k` in `1..=MAX_BATCH_COLUMNS`.
     pub fn new(columns: usize) -> Result<Self, TensorError> {
-        if columns == 0 || columns > MAX_DECODE_COLUMNS {
+        if columns == 0 || columns > MAX_BATCH_COLUMNS {
             return Err(TensorError::InvalidColumnBatch {
                 columns,
-                max: MAX_DECODE_COLUMNS,
+                max: MAX_BATCH_COLUMNS,
             });
         }
         Ok(Self(columns))
@@ -251,7 +256,8 @@ mod tests {
     fn column_batch_bounds_enforced() {
         assert!(ColumnBatch::new(0).is_err());
         assert!(ColumnBatch::new(1).is_ok());
-        assert!(ColumnBatch::new(8).is_ok());
-        assert!(ColumnBatch::new(9).is_err());
+        assert!(ColumnBatch::new(MAX_DECODE_COLUMNS).is_ok());
+        assert!(ColumnBatch::new(MAX_BATCH_COLUMNS).is_ok());
+        assert!(ColumnBatch::new(MAX_BATCH_COLUMNS + 1).is_err());
     }
 }

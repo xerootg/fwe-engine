@@ -93,6 +93,15 @@ pub struct CudaLinearMixerHandles {
     pub gdn: CudaGdnLayerHandle,
 }
 
+/// Bundle of device handles required to execute full-attention `q`, `k`, and `v` projections
+/// back-to-back on the GPU with a single H2D/D2H pair and one stream synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CudaFullAttnQkvHandles {
+    pub q: CudaMatrixHandle,
+    pub k: CudaMatrixHandle,
+    pub v: CudaMatrixHandle,
+}
+
 impl CudaGdnLayerHandle {
     #[must_use]
     pub const fn index(self) -> usize {
@@ -533,6 +542,11 @@ impl CudaBackend {
         mut out_ptr: CuDevicePtr,
         columns: ColumnBatch,
     ) -> Result<(), BackendError> {
+        if columns.get() > MAX_DECODE_COLUMNS {
+            return Err(BackendError::InvalidCapability(
+                "CUDA GEMV tile columns exceed MAX_DECODE_COLUMNS",
+            ));
+        }
         let Some(mat) = self.live.matrices.get(handle.0) else {
             return Err(BackendError::InvalidCapability("invalid CudaMatrixHandle"));
         };
@@ -612,8 +626,8 @@ impl CudaBackend {
         }
     }
 
-    /// Executes a K-column (`1..=8`) quantized matrix-vector projection on the GPU with zero
-    /// hot-path allocations.
+    /// Executes a K-column (`1..=MAX_BATCH_COLUMNS`) quantized matrix-vector projection on the GPU
+    /// (automatically tiled into `MAX_DECODE_COLUMNS` micro-batches with zero extra staging VRAM).
     pub fn execute_matrix_k_columns(
         &mut self,
         handle: CudaMatrixHandle,
@@ -626,12 +640,14 @@ impl CudaBackend {
             let Some(mat) = self.live.matrices.get(handle.0) else {
                 return Err(BackendError::InvalidCapability("invalid CudaMatrixHandle"));
             };
+            let in_dim = mat.in_dim;
+            let out_dim = mat.out_dim;
             let k = columns.get();
             let in_elems = k
-                .checked_mul(mat.in_dim)
+                .checked_mul(in_dim)
                 .ok_or(BackendError::InvalidCapability("CUDA input size overflow"))?;
             let out_elems = k
-                .checked_mul(mat.out_dim)
+                .checked_mul(out_dim)
                 .ok_or(BackendError::InvalidCapability("CUDA output size overflow"))?;
             if input.len() != in_elems {
                 return Err(BackendError::ActivationSliceLengthMismatch {
@@ -653,39 +669,49 @@ impl CudaBackend {
 
             let in_ptr = self.live.dev_in.device_ptr();
             let out_ptr = self.live.dev_out.device_ptr();
-            self.live.pinned_in.as_mut_slice()[..in_elems].copy_from_slice(input);
+            let mut c0 = 0usize;
+            while c0 < k {
+                let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
+                let tile_cols = ColumnBatch::new(tile_k)
+                    .map_err(|_| BackendError::InvalidCapability("invalid CUDA GEMV tile width"))?;
+                let tile_in_elems = tile_k * in_dim;
+                let tile_out_elems = tile_k * out_dim;
+                let in_slice = &input[c0 * in_dim..(c0 + tile_k) * in_dim];
+                self.live.pinned_in.as_mut_slice()[..tile_in_elems].copy_from_slice(in_slice);
 
-            // Ensure `self.live.stream` always drains before returning, even on mid-flight error,
-            // so `pinned_in` and `pinned_out` are never mutated or freed while DMA is active.
-            let run_result = (|| -> Result<(), BackendError> {
-                let in_bytes = self.live.pinned_in.as_bytes(in_elems)?;
-                // SAFETY: `pinned_in` stays alive and unmodified until `stream.synchronize()` below.
-                unsafe {
-                    self.live
-                        .dev_in
-                        .copy_from_host_async(in_bytes, &self.live.stream)?;
-                    self.enqueue_gemv_on_stream(handle, in_ptr, out_ptr, columns)?;
-                }
-                let out_bytes = self.live.pinned_out.as_mut_bytes(out_elems)?;
-                // SAFETY: `pinned_out` stays alive and unread by CPU until `stream.synchronize()` below.
-                unsafe {
-                    self.live
-                        .dev_out
-                        .copy_to_host_async(out_bytes, &self.live.stream)?;
-                }
-                Ok(())
-            })();
-            let sync_result = self.live.stream.synchronize();
-            run_result?;
-            sync_result?;
+                // Ensure `self.live.stream` always drains before returning, even on mid-flight error,
+                // so `pinned_in` and `pinned_out` are never mutated or freed while DMA is active.
+                let run_result = (|| -> Result<(), BackendError> {
+                    let in_bytes = self.live.pinned_in.as_bytes(tile_in_elems)?;
+                    // SAFETY: `pinned_in` stays alive and unmodified until `stream.synchronize()` below.
+                    unsafe {
+                        self.live
+                            .dev_in
+                            .copy_from_host_async(in_bytes, &self.live.stream)?;
+                        self.enqueue_gemv_on_stream(handle, in_ptr, out_ptr, tile_cols)?;
+                    }
+                    let out_bytes = self.live.pinned_out.as_mut_bytes(tile_out_elems)?;
+                    // SAFETY: `pinned_out` stays alive and unread by CPU until `stream.synchronize()` below.
+                    unsafe {
+                        self.live
+                            .dev_out
+                            .copy_to_host_async(out_bytes, &self.live.stream)?;
+                    }
+                    Ok(())
+                })();
+                let sync_result = self.live.stream.synchronize();
+                run_result?;
+                sync_result?;
 
-            let host_out = &self.live.pinned_out.as_slice()[..out_elems];
-            if !host_out.iter().all(|v| v.is_finite()) {
-                return Err(BackendError::InvalidCapability(
-                    "CUDA kernel produced non-finite output",
-                ));
+                let host_out = &self.live.pinned_out.as_slice()[..tile_out_elems];
+                if !host_out.iter().all(|v| v.is_finite()) {
+                    return Err(BackendError::InvalidCapability(
+                        "CUDA kernel produced non-finite output",
+                    ));
+                }
+                output[c0 * out_dim..(c0 + tile_k) * out_dim].copy_from_slice(host_out);
+                c0 += tile_k;
             }
-            output.copy_from_slice(host_out);
             Ok(())
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
@@ -697,9 +723,181 @@ impl CudaBackend {
         }
     }
 
+    /// Executes full-attention `q`, `k`, and `v` projections back-to-back on the GPU with one H2D,
+    /// one D2H, and one stream sync per `MAX_DECODE_COLUMNS` tile (zero extra VRAM).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_full_attn_qkv_fused(
+        &mut self,
+        handles: CudaFullAttnQkvHandles,
+        columns: ColumnBatch,
+        normed_in: &[f32],
+        q_out: &mut [f32],
+        k_out: &mut [f32],
+        v_out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let get_mat = |h: CudaMatrixHandle| -> Result<&UploadedMatrix, BackendError> {
+                self.live
+                    .matrices
+                    .get(h.0)
+                    .ok_or(BackendError::InvalidCapability("invalid CudaMatrixHandle"))
+            };
+            let m_q = get_mat(handles.q)?;
+            let m_k = get_mat(handles.k)?;
+            let m_v = get_mat(handles.v)?;
+            let hidden = m_q.in_dim;
+            let q_dim = m_q.out_dim;
+            let k_dim = m_k.out_dim;
+            let v_dim = m_v.out_dim;
+            if m_k.in_dim != hidden || m_v.in_dim != hidden {
+                return Err(BackendError::InvalidCapability(
+                    "fused QKV input dimensions do not match",
+                ));
+            }
+            let k = columns.get();
+            let in_elems = k
+                .checked_mul(hidden)
+                .ok_or(BackendError::InvalidCapability("fused QKV input overflow"))?;
+            let q_total = k
+                .checked_mul(q_dim)
+                .ok_or(BackendError::InvalidCapability("fused QKV q overflow"))?;
+            let k_total = k
+                .checked_mul(k_dim)
+                .ok_or(BackendError::InvalidCapability("fused QKV k overflow"))?;
+            let v_total = k
+                .checked_mul(v_dim)
+                .ok_or(BackendError::InvalidCapability("fused QKV v overflow"))?;
+            if normed_in.len() != in_elems {
+                return Err(BackendError::ActivationSliceLengthMismatch {
+                    expected: in_elems,
+                    actual: normed_in.len(),
+                });
+            }
+            if q_out.len() != q_total {
+                return Err(BackendError::OutputSliceLengthMismatch {
+                    expected: q_total,
+                    actual: q_out.len(),
+                });
+            }
+            if k_out.len() != k_total {
+                return Err(BackendError::OutputSliceLengthMismatch {
+                    expected: k_total,
+                    actual: k_out.len(),
+                });
+            }
+            if v_out.len() != v_total {
+                return Err(BackendError::OutputSliceLengthMismatch {
+                    expected: v_total,
+                    actual: v_out.len(),
+                });
+            }
+            if !normed_in.iter().all(|v| v.is_finite()) {
+                return Err(BackendError::InvalidCapability(
+                    "non-finite activation passed to fused CUDA QKV",
+                ));
+            }
+
+            let per_col_out = q_dim
+                .checked_add(k_dim)
+                .and_then(|s| s.checked_add(v_dim))
+                .ok_or(BackendError::InvalidCapability("fused QKV output overflow"))?;
+            let max_tile_k = k.min(MAX_DECODE_COLUMNS);
+            let max_tile_in = max_tile_k
+                .checked_mul(hidden)
+                .ok_or(BackendError::InvalidCapability("fused QKV tile overflow"))?;
+            let max_tile_out = max_tile_k
+                .checked_mul(per_col_out)
+                .ok_or(BackendError::InvalidCapability("fused QKV tile overflow"))?;
+            let max_tile_out_bytes = max_tile_out
+                .checked_mul(4)
+                .ok_or(BackendError::InvalidCapability("fused QKV byte overflow"))?;
+            if max_tile_in > self.live.pinned_in.as_slice().len()
+                || max_tile_out > self.live.pinned_out.as_slice().len()
+                || max_tile_out_bytes > self.live.dev_out.byte_len()
+            {
+                return Err(BackendError::HardwareUnavailable(
+                    "CUDA staging buffers under-allocated for fused QKV",
+                ));
+            }
+
+            let in_ptr = self.live.dev_in.device_ptr();
+            let out_base = self.live.dev_out.device_ptr();
+            let mut c0 = 0usize;
+            while c0 < k {
+                let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
+                let tile_cols = ColumnBatch::new(tile_k)
+                    .map_err(|_| BackendError::InvalidCapability("invalid fused QKV tile width"))?;
+                let tile_in = tile_k * hidden;
+                let tile_q = tile_k * q_dim;
+                let tile_k_elems = tile_k * k_dim;
+                let tile_v = tile_k * v_dim;
+                let tile_out = tile_q + tile_k_elems + tile_v;
+
+                let q_ptr = out_base;
+                let k_ptr = q_ptr
+                    .checked_add((tile_q as u64) * 4)
+                    .ok_or(BackendError::InvalidCapability("fused QKV k_ptr overflow"))?;
+                let v_ptr = k_ptr
+                    .checked_add((tile_k_elems as u64) * 4)
+                    .ok_or(BackendError::InvalidCapability("fused QKV v_ptr overflow"))?;
+
+                self.live.pinned_in.as_mut_slice()[..tile_in]
+                    .copy_from_slice(&normed_in[c0 * hidden..(c0 + tile_k) * hidden]);
+
+                let run_res = (|| -> Result<(), BackendError> {
+                    let in_bytes = self.live.pinned_in.as_bytes(tile_in)?;
+                    // SAFETY: `pinned_in`, `pinned_out`, and `dev_in`/`dev_out` stay alive and
+                    // non-overlapping across `[q_ptr, k_ptr, v_ptr]` until `stream.synchronize()`.
+                    unsafe {
+                        self.live
+                            .dev_in
+                            .copy_from_host_async(in_bytes, &self.live.stream)?;
+                        self.enqueue_gemv_on_stream(handles.q, in_ptr, q_ptr, tile_cols)?;
+                        self.enqueue_gemv_on_stream(handles.k, in_ptr, k_ptr, tile_cols)?;
+                        self.enqueue_gemv_on_stream(handles.v, in_ptr, v_ptr, tile_cols)?;
+                    }
+                    let out_bytes = self.live.pinned_out.as_mut_bytes(tile_out)?;
+                    // SAFETY: `pinned_out` stays alive and unread until `stream.synchronize()`.
+                    unsafe {
+                        self.live
+                            .dev_out
+                            .copy_to_host_async(out_bytes, &self.live.stream)?;
+                    }
+                    Ok(())
+                })();
+                let sync_res = self.live.stream.synchronize();
+                run_res?;
+                sync_res?;
+
+                let host_out = &self.live.pinned_out.as_slice()[..tile_out];
+                if !host_out.iter().all(|v| v.is_finite()) {
+                    return Err(BackendError::InvalidCapability(
+                        "fused CUDA QKV produced non-finite output",
+                    ));
+                }
+                q_out[c0 * q_dim..(c0 + tile_k) * q_dim].copy_from_slice(&host_out[..tile_q]);
+                k_out[c0 * k_dim..(c0 + tile_k) * k_dim]
+                    .copy_from_slice(&host_out[tile_q..tile_q + tile_k_elems]);
+                v_out[c0 * v_dim..(c0 + tile_k) * v_dim]
+                    .copy_from_slice(&host_out[tile_q + tile_k_elems..tile_out]);
+                c0 += tile_k;
+            }
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (handles, columns, normed_in, q_out, k_out, v_out);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
     /// Executes an entire K-column linear-attention (GDN) mixer (`qkv`, `z`, `alpha`, `beta`,
     /// `Conv1d+SiLU`, `GDN recurrent + fused gated RMSNorm`, optional D2D snapshot at `snap_col`,
-    /// and `ssm_out`) back-to-back on the GPU with one H2D, one D2H, and one stream sync.
+    /// and `ssm_out`) back-to-back on the GPU with one H2D, one D2H, and one stream sync per
+    /// `MAX_DECODE_COLUMNS` tile.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_gdn_mixer_fused(
         &mut self,
@@ -715,14 +913,24 @@ impl CudaBackend {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
             let k = columns.get();
-            let (conv_dim, val_dim, nv, qkv_ptr, z_ptr, a_ptr, b_ptr, gdn_out_ptr) =
-                self.live.state.prepare_fused_gdn_ptrs(
-                    handles.gdn.0,
-                    columns,
-                    decay_convention,
-                    rms_norm_eps,
-                    snap_col,
-                )?;
+            if let Some(sc) = snap_col
+                && sc >= k
+            {
+                return Err(BackendError::InvalidCapability(
+                    "GDN snapshot column exceeds batch size",
+                ));
+            }
+            let first_tile_k = k.min(MAX_DECODE_COLUMNS);
+            let first_tile_cols = ColumnBatch::new(first_tile_k)
+                .map_err(|_| BackendError::InvalidCapability("invalid fused GDN tile width"))?;
+            let first_snap_check = snap_col.map(|_| 0usize);
+            let (conv_dim, val_dim, nv, ..) = self.live.state.prepare_fused_gdn_ptrs(
+                handles.gdn.0,
+                first_tile_cols,
+                decay_convention,
+                rms_norm_eps,
+                first_snap_check,
+            )?;
             let get_mat = |h: CudaMatrixHandle| -> Result<&UploadedMatrix, BackendError> {
                 self.live
                     .matrices
@@ -775,59 +983,83 @@ impl CudaBackend {
 
             let in_ptr = self.live.dev_in.device_ptr();
             let out_ptr = self.live.dev_out.device_ptr();
-            self.live.pinned_in.as_mut_slice()[..elems].copy_from_slice(normed_in);
-
-            let run_res = (|| -> Result<(), BackendError> {
-                let in_bytes = self.live.pinned_in.as_bytes(elems)?;
-                // SAFETY: `pinned_in`, `pinned_out`, and all staging/layer buffers stay alive and
-                // exclusively borrowed until `self.live.stream.synchronize()` completes below.
-                unsafe {
-                    self.live
-                        .dev_in
-                        .copy_from_host_async(in_bytes, &self.live.stream)?;
-                    self.enqueue_gemv_on_stream(handles.qkv, in_ptr, qkv_ptr, columns)?;
-                    self.enqueue_gemv_on_stream(handles.z, in_ptr, z_ptr, columns)?;
-                    self.enqueue_gemv_on_stream(handles.alpha, in_ptr, a_ptr, columns)?;
-                    self.enqueue_gemv_on_stream(handles.beta, in_ptr, b_ptr, columns)?;
-                    self.live.state.gdn_enqueue_k_columns(
-                        &self.live.stream,
+            let mut c0 = 0usize;
+            while c0 < k {
+                let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
+                let tile_cols = ColumnBatch::new(tile_k)
+                    .map_err(|_| BackendError::InvalidCapability("invalid fused GDN tile width"))?;
+                let tile_snap = snap_col.and_then(|sc| {
+                    if sc >= c0 && sc < c0 + tile_k {
+                        Some(sc - c0)
+                    } else {
+                        None
+                    }
+                });
+                let (_, _, _, qkv_ptr, z_ptr, a_ptr, b_ptr, gdn_out_ptr) =
+                    self.live.state.prepare_fused_gdn_ptrs(
                         handles.gdn.0,
-                        columns,
-                        qkv_ptr,
-                        z_ptr,
-                        a_ptr,
-                        b_ptr,
-                        gdn_out_ptr,
+                        tile_cols,
                         decay_convention,
-                        head_mapping,
                         rms_norm_eps,
-                        snap_col,
+                        tile_snap,
                     )?;
-                    self.enqueue_gemv_on_stream(handles.out, gdn_out_ptr, out_ptr, columns)?;
-                }
-                let out_bytes = self.live.pinned_out.as_mut_bytes(elems)?;
-                // SAFETY: `pinned_out` stays alive and unread until `stream.synchronize()` below.
-                unsafe {
-                    self.live
-                        .dev_out
-                        .copy_to_host_async(out_bytes, &self.live.stream)?;
-                }
-                Ok(())
-            })();
-            let sync_res = self.live.stream.synchronize();
-            run_res?;
-            sync_res?;
+                let tile_elems = tile_k * hidden;
+                self.live.pinned_in.as_mut_slice()[..tile_elems]
+                    .copy_from_slice(&normed_in[c0 * hidden..(c0 + tile_k) * hidden]);
 
-            let host_out = &self.live.pinned_out.as_slice()[..elems];
-            if !host_out.iter().all(|v| v.is_finite()) {
-                return Err(BackendError::InvalidCapability(
-                    "fused CUDA GDN mixer produced non-finite output",
-                ));
+                let run_res = (|| -> Result<(), BackendError> {
+                    let in_bytes = self.live.pinned_in.as_bytes(tile_elems)?;
+                    // SAFETY: `pinned_in`, `pinned_out`, and all staging/layer buffers stay alive and
+                    // exclusively borrowed until `self.live.stream.synchronize()` completes below.
+                    unsafe {
+                        self.live
+                            .dev_in
+                            .copy_from_host_async(in_bytes, &self.live.stream)?;
+                        self.enqueue_gemv_on_stream(handles.qkv, in_ptr, qkv_ptr, tile_cols)?;
+                        self.enqueue_gemv_on_stream(handles.z, in_ptr, z_ptr, tile_cols)?;
+                        self.enqueue_gemv_on_stream(handles.alpha, in_ptr, a_ptr, tile_cols)?;
+                        self.enqueue_gemv_on_stream(handles.beta, in_ptr, b_ptr, tile_cols)?;
+                        self.live.state.gdn_enqueue_k_columns(
+                            &self.live.stream,
+                            handles.gdn.0,
+                            tile_cols,
+                            qkv_ptr,
+                            z_ptr,
+                            a_ptr,
+                            b_ptr,
+                            gdn_out_ptr,
+                            decay_convention,
+                            head_mapping,
+                            rms_norm_eps,
+                            tile_snap,
+                        )?;
+                        self.enqueue_gemv_on_stream(handles.out, gdn_out_ptr, out_ptr, tile_cols)?;
+                    }
+                    let out_bytes = self.live.pinned_out.as_mut_bytes(tile_elems)?;
+                    // SAFETY: `pinned_out` stays alive and unread until `stream.synchronize()` below.
+                    unsafe {
+                        self.live
+                            .dev_out
+                            .copy_to_host_async(out_bytes, &self.live.stream)?;
+                    }
+                    Ok(())
+                })();
+                let sync_res = self.live.stream.synchronize();
+                run_res?;
+                sync_res?;
+
+                let host_out = &self.live.pinned_out.as_slice()[..tile_elems];
+                if !host_out.iter().all(|v| v.is_finite()) {
+                    return Err(BackendError::InvalidCapability(
+                        "fused CUDA GDN mixer produced non-finite output",
+                    ));
+                }
+                mixer_out[c0 * hidden..(c0 + tile_k) * hidden].copy_from_slice(host_out);
+                c0 += tile_k;
             }
             if snap_col.is_some() {
                 self.live.state.gdn_mark_snapshot_valid(handles.gdn.0);
             }
-            mixer_out.copy_from_slice(host_out);
             Ok(())
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]

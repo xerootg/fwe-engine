@@ -3,15 +3,21 @@
 //! Combines a persistent zero-lock P-core worker pool with bit-exact AVX2 + FMA decode-once
 //! K-column kernels, matching `fwe_core::quant::vec_dot_iq4_xs_q8_k` bit-for-bit.
 
+pub(crate) mod gqa_x86;
 pub(crate) mod pool;
 pub(crate) mod simd_mixed_x86;
 pub(crate) mod simd_x86;
 
+use fwe_core::attention::KvCacheView;
 use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSliceJob};
+use fwe_core::config::AttentionSpec;
 use fwe_core::ggml_quant::QuantType;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
-use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_DECODE_COLUMNS, WeightFormat};
+use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_BATCH_COLUMNS, WeightFormat};
 
+use crate::gqa_x86::{
+    MAX_GQA_GROUP_SIZE, MAX_KV_SEQ_SPLITS, merge_gqa_partials, partial_head_stride,
+};
 use crate::pool::RowWorkerPool;
 use crate::simd_x86::has_avx2_fma;
 
@@ -31,6 +37,7 @@ pub struct CpuBackend {
     pool: RowWorkerPool,
     use_avx2: bool,
     scratch: Vec<f32>,
+    gqa_partials: Vec<f32>,
 }
 
 impl CpuBackend {
@@ -88,13 +95,15 @@ impl CpuBackend {
         let pool = RowWorkerPool::new(num_threads)
             .map_err(|_| BackendError::HardwareUnavailable("failed to spawn CPU worker pool"))?;
         let scratch_len = max_rows
-            .checked_mul(MAX_DECODE_COLUMNS)
+            .checked_mul(MAX_BATCH_COLUMNS)
             .ok_or(BackendError::InvalidCapability("max_rows scratch overflow"))?;
         Ok(Self {
             capabilities,
             pool,
             use_avx2: has_avx2_fma(),
             scratch: vec![0.0_f32; scratch_len],
+            // Pre-allocate for up to 16 KV heads x 4 splits x 16 group x (256 + 2) floats (~264 KiB).
+            gqa_partials: vec![0.0_f32; 16 * MAX_KV_SEQ_SPLITS * MAX_GQA_GROUP_SIZE * 258],
         })
     }
 
@@ -174,6 +183,87 @@ impl CpuBackend {
             activations,
             output,
         )
+    }
+    /// Executes one multi-threaded AVX2+FMA GQA-grouped Flash-Decoding attention step over a
+    /// host-resident KV cache (`F32`/`F16`/`Q8_0`) with zero hot-path allocations.
+    pub fn execute_gqa_decode_step(
+        &mut self,
+        spec: AttentionSpec,
+        q_normed: &[f32],
+        gate: Option<&[f32]>,
+        kv_cache: KvCacheView<'_>,
+        out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        let head_dim = spec.head_dim();
+        let q_dim = spec
+            .num_attention_heads()
+            .checked_mul(head_dim)
+            .ok_or(BackendError::InvalidCapability("GQA q_dim overflow"))?;
+        if q_normed.len() != q_dim {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: q_dim,
+                actual: q_normed.len(),
+            });
+        }
+        if let Some(g) = gate
+            && g.len() != q_dim
+        {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: q_dim,
+                actual: g.len(),
+            });
+        }
+        if out.len() != q_dim {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: q_dim,
+                actual: out.len(),
+            });
+        }
+        if spec.query_heads_per_kv() > MAX_GQA_GROUP_SIZE {
+            return Err(BackendError::InvalidCapability(
+                "GQA group size exceeds host AVX2 limit",
+            ));
+        }
+        let stride = partial_head_stride(head_dim)
+            .ok_or(BackendError::InvalidCapability("GQA stride overflow"))?;
+        let task_stride = spec
+            .query_heads_per_kv()
+            .checked_mul(stride)
+            .ok_or(BackendError::InvalidCapability("GQA task_stride overflow"))?;
+
+        let seq_len = kv_cache.seq_len();
+        let num_kv = spec.num_key_value_heads();
+        let splits = if seq_len < 64 || self.pool.num_threads() <= num_kv {
+            1
+        } else {
+            (self.pool.num_threads() / num_kv)
+                .clamp(1, MAX_KV_SEQ_SPLITS)
+                .min(seq_len / 32)
+                .max(1)
+        };
+        let req_partials = num_kv
+            .checked_mul(splits)
+            .and_then(|t| t.checked_mul(task_stride))
+            .ok_or(BackendError::InvalidCapability("GQA partials overflow"))?;
+        if self.gqa_partials.len() < req_partials {
+            self.gqa_partials.resize(req_partials, 0.0);
+        }
+
+        self.pool.execute_gqa_partials(
+            spec,
+            q_normed,
+            kv_cache,
+            splits,
+            task_stride,
+            self.use_avx2,
+            &mut self.gqa_partials[..req_partials],
+        )?;
+        if !merge_gqa_partials(spec, gate, splits, &self.gqa_partials[..req_partials], out) {
+            return Err(BackendError::InvalidCapability(
+                "host GQA softmax merge encountered non-finite value",
+            ));
+        }
+        Ok(())
     }
 }
 

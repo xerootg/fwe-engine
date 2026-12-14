@@ -22,7 +22,7 @@ use fwe_core::ggml_quant::{dequantize_block, get_scale_min_k4};
 use fwe_core::quant::QuantError;
 #[cfg(target_arch = "x86_64")]
 use fwe_core::quant::{KVALUES_IQ4NL, Q8_0_BLOCK_BYTES, QK_K, QK8_0, f16_to_f32};
-use fwe_core::tensor::MAX_DECODE_COLUMNS;
+use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
 #[cfg(target_arch = "x86_64")]
 use crate::simd_x86::has_avx2_fma;
@@ -30,8 +30,9 @@ use crate::simd_x86::has_avx2_fma;
 #[cfg(target_arch = "x86_64")]
 const _: () = assert!(MAX_DECODE_COLUMNS == 8);
 
-/// Computes `K` (`1..=MAX_DECODE_COLUMNS`) column dot products against one GGML-encoded weight row,
-/// using AVX2 + FMA decode-once kernels when available and enabled.
+/// Computes `K` (`1..=MAX_BATCH_COLUMNS`) column dot products against one GGML-encoded weight row,
+/// using AVX2 + FMA decode-once kernels (tiled in `MAX_DECODE_COLUMNS` micro-panels while the
+/// weight row remains hot in L1d cache) when available and enabled.
 #[allow(clippy::too_many_arguments)]
 pub fn dot_mixed_row_k_columns(
     qtype: QuantType,
@@ -42,9 +43,9 @@ pub fn dot_mixed_row_k_columns(
     activations: &[f32],
     out_cols: &mut [f32],
 ) -> Result<(), QuantError> {
-    if k == 0 || k > MAX_DECODE_COLUMNS || out_cols.len() < k {
+    if k == 0 || k > MAX_BATCH_COLUMNS || out_cols.len() < k {
         return Err(QuantError::InvalidActivationLength {
-            expected: k.clamp(1, MAX_DECODE_COLUMNS),
+            expected: k.clamp(1, MAX_BATCH_COLUMNS),
             actual: out_cols.len(),
         });
     }
@@ -70,11 +71,24 @@ pub fn dot_mixed_row_k_columns(
 
     #[cfg(target_arch = "x86_64")]
     if use_avx2 && has_avx2_fma() {
-        // SAFETY: runtime CPUID confirmed AVX2+FMA, and `row_bytes`, `activations`, `out_cols`,
-        // `in_dim`, and `1 <= k <= 8` were all validated above.
-        return unsafe {
-            dot_mixed_row_avx2_dispatch(qtype, row_bytes, in_dim, k, activations, out_cols)
-        };
+        let mut c0 = 0usize;
+        while c0 < k {
+            let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
+            // SAFETY: runtime CPUID confirmed AVX2+FMA, and `row_bytes`, `activations`,
+            // `out_cols`, `in_dim`, and `1 <= tile_k <= 8` were all validated above.
+            unsafe {
+                dot_mixed_row_avx2_dispatch(
+                    qtype,
+                    row_bytes,
+                    in_dim,
+                    tile_k,
+                    &activations[c0 * in_dim..(c0 + tile_k) * in_dim],
+                    &mut out_cols[c0..c0 + tile_k],
+                )?;
+            }
+            c0 += tile_k;
+        }
+        return Ok(());
     }
 
     let _ = use_avx2;
