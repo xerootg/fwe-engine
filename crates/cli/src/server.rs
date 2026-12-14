@@ -1662,8 +1662,8 @@ where
                         slot.committed_tokens
                             .extend_from_slice(&slot.verify_buf[..=m]);
                         let mut stop_mid_batch = false;
-                        for j in 0..m {
-                            let dtok = slot.drafts[j];
+                        let accepted_drafts = slot.drafts;
+                        for &dtok in accepted_drafts.iter().take(m) {
                             if emit_one(
                                 dtok,
                                 &mut generated_tokens,
@@ -1746,8 +1746,8 @@ where
                         cur_tok = mismatch_tok;
                     } else {
                         let mut stop_now = false;
-                        for j in 0..accepted {
-                            let dtok = slot.drafts[j];
+                        let accepted_drafts = slot.drafts;
+                        for &dtok in accepted_drafts.iter().take(accepted) {
                             if emit_one(
                                 dtok,
                                 &mut generated_tokens,
@@ -1951,16 +1951,43 @@ where
     })
 }
 
-fn update_socket_deadline(
-    stream: &TcpStream,
+/// `Read` adapter over `TcpStream` that enforces a single cumulative deadline across every
+/// underlying `read()` syscall, preventing slowloris trickle attacks inside headers or bodies.
+struct DeadlineReader<'a> {
+    stream: &'a mut TcpStream,
     deadline: Instant,
-) -> Result<(), (u16, &'static str, String)> {
-    let now = Instant::now();
-    if now >= deadline {
-        return Err((408, "Request Timeout", "HTTP request read timed out".into()));
+}
+
+impl<'a> DeadlineReader<'a> {
+    fn new(stream: &'a mut TcpStream, deadline: Instant) -> Self {
+        Self { stream, deadline }
     }
-    let _ = stream.set_read_timeout(Some(deadline - now));
-    Ok(())
+
+    fn inner_stream_mut(&mut self) -> &mut TcpStream {
+        self.stream
+    }
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP request read deadline exceeded",
+            ));
+        }
+        let _ = self.stream.set_read_timeout(Some(self.deadline - now));
+        self.stream.read(buf)
+    }
+}
+
+fn map_read_err(err: &io::Error, context: &str) -> (u16, &'static str, String) {
+    if err.kind() == io::ErrorKind::TimedOut || err.kind() == io::ErrorKind::WouldBlock {
+        (408, "Request Timeout", "HTTP request read timed out".into())
+    } else {
+        (400, "Bad Request", format!("{context}: {err}"))
+    }
 }
 
 /// Reads a single `\n`-terminated line without ever buffering more than `max_bytes` bytes.
@@ -1971,13 +1998,9 @@ fn read_line_bounded<R: BufRead>(
 ) -> Result<Option<Vec<u8>>, (u16, &'static str, String)> {
     let mut line = Vec::new();
     loop {
-        let buf = reader.fill_buf().map_err(|err| {
-            if err.kind() == io::ErrorKind::TimedOut || err.kind() == io::ErrorKind::WouldBlock {
-                (408, "Request Timeout", "HTTP request read timed out".into())
-            } else {
-                (400, "Bad Request", format!("HTTP read error: {err}"))
-            }
-        })?;
+        let buf = reader
+            .fill_buf()
+            .map_err(|err| map_read_err(&err, "HTTP read error"))?;
         if buf.is_empty() {
             if line.is_empty() {
                 return Ok(None);
@@ -2038,12 +2061,11 @@ fn read_http_request(
     stream: &mut TcpStream,
 ) -> Result<Option<HttpRequest>, (u16, &'static str, String)> {
     let deadline = Instant::now() + READ_TIMEOUT;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(DeadlineReader::new(stream, deadline));
     let mut raw_lines: Vec<String> = Vec::new();
     let mut total_hdr = 0usize;
 
     loop {
-        update_socket_deadline(reader.get_ref(), deadline)?;
         let remaining = MAX_HEADER_BYTES.saturating_sub(total_hdr);
         if remaining == 0 {
             return Err((
@@ -2179,26 +2201,18 @@ fn read_http_request(
     }
 
     if expect_continue && version == "HTTP/1.1" {
-        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = reader.get_mut().flush();
+        let sock = reader.get_mut().inner_stream_mut();
+        let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = sock.flush();
     }
 
     let body = if is_chunked {
-        read_chunked_body(&mut reader, Some(deadline))?
+        read_chunked_body(&mut reader)?
     } else if let Some(len) = content_length {
-        update_socket_deadline(reader.get_ref(), deadline)?;
         let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).map_err(|err| {
-            if err.kind() == io::ErrorKind::TimedOut || err.kind() == io::ErrorKind::WouldBlock {
-                (408, "Request Timeout", "HTTP body read timed out".into())
-            } else {
-                (
-                    400,
-                    "Bad Request",
-                    format!("incomplete HTTP request body: {err}"),
-                )
-            }
-        })?;
+        reader
+            .read_exact(&mut buf)
+            .map_err(|err| map_read_err(&err, "incomplete HTTP request body"))?;
         buf
     } else {
         Vec::new()
@@ -2212,17 +2226,9 @@ fn read_http_request(
     }))
 }
 
-fn read_chunked_body<R: BufRead>(
-    reader: &mut R,
-    deadline: Option<Instant>,
-) -> Result<Vec<u8>, (u16, &'static str, String)> {
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'static str, String)> {
     let mut out = Vec::new();
     loop {
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            return Err((408, "Request Timeout", "chunked body read timed out".into()));
-        }
         let Some(raw_size) = read_line_bounded(
             reader,
             MAX_CHUNK_LINE_BYTES,
@@ -2297,21 +2303,13 @@ fn read_chunked_body<R: BufRead>(
         }
         let start = out.len();
         out.resize(next_total, 0);
-        reader.read_exact(&mut out[start..]).map_err(|err| {
-            (
-                400,
-                "Bad Request",
-                format!("incomplete chunk payload: {err}"),
-            )
-        })?;
+        reader
+            .read_exact(&mut out[start..])
+            .map_err(|err| map_read_err(&err, "incomplete chunk payload"))?;
         let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).map_err(|err| {
-            (
-                400,
-                "Bad Request",
-                format!("missing CRLF after chunk: {err}"),
-            )
-        })?;
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|err| map_read_err(&err, "missing CRLF after chunk"))?;
         if crlf != *b"\r\n" {
             return Err((
                 400,
@@ -2597,7 +2595,7 @@ mod tests {
     fn read_chunked_body_enforces_strict_crlf_hex_and_line_caps() {
         let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         let mut cursor = io::Cursor::new(&raw[..]);
-        let decoded = read_chunked_body(&mut cursor, None);
+        let decoded = read_chunked_body(&mut cursor);
         assert!(matches!(decoded, Ok(ref b) if b == b"hello world"));
 
         // Reject leading `+` in hex size, invalid trailing bytes, and LF-only framing.
@@ -2608,13 +2606,13 @@ mod tests {
             &b"ZZ\r\n"[..],
         ] {
             let mut c = io::Cursor::new(bad);
-            assert!(read_chunked_body(&mut c, None).is_err());
+            assert!(read_chunked_body(&mut c).is_err());
         }
 
         // Bounded line reader rejects oversized line without reading unbounded input.
         let huge = vec![b'A'; MAX_CHUNK_LINE_BYTES + 128];
         let mut c_huge = io::Cursor::new(&huge[..]);
-        assert!(read_chunked_body(&mut c_huge, None).is_err());
+        assert!(read_chunked_body(&mut c_huge).is_err());
     }
 
     #[test]

@@ -367,7 +367,7 @@ pub(crate) fn render_qwen38_chat_prompt(
             push_literal(&mut segs, reasoning_instructions);
             push_literal(&mut segs, "\n\n");
         }
-        push_literal(
+        push_template(
             &mut segs,
             "# Tools\n\nYou have access to the following functions:\n\n<tools>",
         );
@@ -377,7 +377,7 @@ pub(crate) fn render_qwen38_chat_prompt(
                 .map_err(|err| format!("failed to serialize tool definition: {err}"))?;
             push_literal(&mut segs, &serialized);
         }
-        push_literal(
+        push_template(
             &mut segs,
             "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format \
              with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n\
@@ -750,15 +750,16 @@ impl StreamContentSplitter {
                     break;
                 }
                 SplitPhase::ToolCallBuffer => {
-                    // If a second `<tool_call>` opens before a closing tag, emit the unclosed
-                    // prefix as normal content and restart buffering at the inner `<tool_call>`.
+                    // If a second `<tool_call>` opens before a closing tag AND the buffered prefix
+                    // has not yet entered `<function=...>` (i.e. prose mention of `<tool_call>`),
+                    // emit the unclosed prose prefix and restart buffering at the inner tag.
                     if let Some(inner_rel) =
                         self.tool_buf[TOOL_OPEN_TAG.len()..].find(TOOL_OPEN_TAG)
                     {
                         let inner_pos = TOOL_OPEN_TAG.len() + inner_rel;
-                        let close_before_inner = self.tool_buf[..inner_pos].find(TOOL_CLOSE_TAG);
-                        if close_before_inner.is_none() {
-                            delta.content.push_str(&self.tool_buf[..inner_pos]);
+                        let prefix = &self.tool_buf[..inner_pos];
+                        if !prefix.contains(TOOL_CLOSE_TAG) && !prefix.contains("<function=") {
+                            delta.content.push_str(prefix);
                             self.tool_buf.drain(..inner_pos);
                             continue;
                         }
