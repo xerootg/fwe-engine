@@ -25,6 +25,22 @@ use crate::simd_x86::has_avx2_fma;
 /// Default worker thread count targeting DDR5 bandwidth saturation on workstation P-cores.
 pub const DEFAULT_CPU_THREADS: usize = 8;
 
+/// Quantized 3D MoE expert projection (`[in_dim, out_dim, num_experts]`) slice view.
+#[derive(Debug, Clone, Copy)]
+pub enum MoeExpertMatrix<'a> {
+    /// IQ4_XS super-block stream paired with pre-quantized Q8_K activations.
+    Iq4Xs {
+        blocks: &'a [Iq4XsBlock],
+        sb_per_row: usize,
+    },
+    /// Raw GGML mixed-quantized byte stream paired with F32 activations.
+    Mixed {
+        qtype: QuantType,
+        raw: &'a [u8],
+        row_bytes: usize,
+    },
+}
+
 /// Pending completion token for `CpuBackend`.
 #[derive(Debug, Clone, Copy)]
 pub struct CpuPending {
@@ -214,6 +230,75 @@ impl CpuBackend {
             columns.get(),
             activations,
             output,
+        )
+    }
+
+    /// Executes fused multi-expert MoE `gate + up + SwiGLU` across all `expert_indices.len()`
+    /// active experts in a single worker-pool dispatch, writing `hidden_out[slot * ff + r]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_moe_gate_up_swiglu(
+        &mut self,
+        gate_mat: MoeExpertMatrix<'_>,
+        gate_expert_rows: usize,
+        gate_row_offset: usize,
+        up_mat: MoeExpertMatrix<'_>,
+        up_expert_rows: usize,
+        up_row_offset: usize,
+        in_dim: usize,
+        ff: usize,
+        num_experts: usize,
+        expert_indices: &[usize],
+        x_f32: &[f32],
+        x_q8k: Option<&[Q8KBlock]>,
+        hidden_out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        self.pool.execute_moe_gate_up_swiglu(
+            gate_mat,
+            gate_expert_rows,
+            gate_row_offset,
+            up_mat,
+            up_expert_rows,
+            up_row_offset,
+            in_dim,
+            ff,
+            num_experts,
+            expert_indices,
+            x_f32,
+            x_q8k,
+            self.use_avx2,
+            hidden_out,
+        )
+    }
+
+    /// Executes fused multi-expert MoE `down` projection and weighted sum across all
+    /// `expert_indices.len()` active experts in a single worker-pool dispatch.
+    ///
+    /// Accumulates in exact slot order (`0..expert_indices.len()`), bit-identical to summing
+    /// each expert sequentially into `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_moe_down_weighted_sum(
+        &mut self,
+        down_mat: MoeExpertMatrix<'_>,
+        ff: usize,
+        out_dim: usize,
+        num_experts: usize,
+        expert_indices: &[usize],
+        expert_weights: &[f32],
+        hidden_f32: &[f32],
+        hidden_q8k: Option<&[Q8KBlock]>,
+        out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        self.pool.execute_moe_down_weighted_sum(
+            down_mat,
+            ff,
+            out_dim,
+            num_experts,
+            expert_indices,
+            expert_weights,
+            hidden_f32,
+            hidden_q8k,
+            self.use_avx2,
+            out,
         )
     }
     /// Returns `true` when `execute_gqa_decode_step` can execute `(spec, precision)` with
