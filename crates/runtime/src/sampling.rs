@@ -5,6 +5,9 @@ use fwe_core::ops::MathError;
 
 use crate::model::{ModelError, argmax_token};
 
+/// Upper bound on `repeat_penalty` so repeated negative logits remain finite and well-ordered.
+pub const MAX_REPEAT_PENALTY: f32 = 100.0;
+
 /// Sampling hyperparameters for a single generation request.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SamplingParams {
@@ -44,8 +47,11 @@ impl SamplingParams {
         if !self.top_p.is_finite() || self.top_p <= 0.0 || self.top_p > 1.0 {
             return Err("top_p must be finite and in (0.0, 1.0]");
         }
-        if !self.repeat_penalty.is_finite() || self.repeat_penalty < 1.0 {
-            return Err("repeat_penalty must be finite and >= 1.0");
+        if !self.repeat_penalty.is_finite()
+            || self.repeat_penalty < 1.0
+            || self.repeat_penalty > MAX_REPEAT_PENALTY
+        {
+            return Err("repeat_penalty must be finite and in [1.0, 100.0]");
         }
         Ok(())
     }
@@ -62,7 +68,8 @@ impl SamplingParams {
 #[derive(Debug)]
 pub struct TokenSampler {
     rng_state: u64,
-    candidates: Vec<(u32, f32)>,
+    candidates: Vec<(u32, f64)>,
+    unique_window: Vec<u32>,
 }
 
 impl TokenSampler {
@@ -72,6 +79,7 @@ impl TokenSampler {
         Self {
             rng_state: 0,
             candidates: Vec::with_capacity(vocab_size),
+            unique_window: Vec::with_capacity(64),
         }
     }
 
@@ -96,6 +104,18 @@ impl TokenSampler {
         (bits as f64) * (1.0 / ((1u64 << 53) as f64))
     }
 
+    /// Populates `self.unique_window` with deduplicated token IDs from the trailing repeat window.
+    fn build_unique_window(&mut self, history: &[u32], params: &SamplingParams) {
+        self.unique_window.clear();
+        if params.repeat_penalty <= 1.0 || params.repeat_last_n == 0 || history.is_empty() {
+            return;
+        }
+        let start = history.len().saturating_sub(params.repeat_last_n);
+        self.unique_window.extend_from_slice(&history[start..]);
+        self.unique_window.sort_unstable();
+        self.unique_window.dedup();
+    }
+
     /// Samples the next token ID from `logits` without mutating `logits` or allocating on the
     /// hot path (once sized to `logits.len()`).
     pub fn sample(
@@ -107,14 +127,7 @@ impl TokenSampler {
         if logits.is_empty() {
             return Err(ModelError::EmptyLogits);
         }
-        if !params.temperature.is_finite()
-            || params.temperature < 0.0
-            || !params.top_p.is_finite()
-            || params.top_p <= 0.0
-            || params.top_p > 1.0
-            || !params.repeat_penalty.is_finite()
-            || params.repeat_penalty < 1.0
-        {
+        if params.validate().is_err() {
             return Err(ModelError::Math(MathError::NonFiniteValue));
         }
 
@@ -122,48 +135,49 @@ impl TokenSampler {
             return argmax_token(logits);
         }
 
-        let penalty_window = if params.repeat_penalty > 1.0 && params.repeat_last_n > 0 {
-            let start = history.len().saturating_sub(params.repeat_last_n);
-            &history[start..]
-        } else {
-            &[]
-        };
+        self.build_unique_window(history, params);
+        let penalty = f64::from(params.repeat_penalty);
 
-        // Greedy with repeat penalty: single linear pass with zero sorting.
-        if params.temperature == 0.0 {
-            let mut best_idx = 0usize;
-            let mut best_val = f32::NEG_INFINITY;
-            for (idx, &raw) in logits.iter().enumerate() {
-                if !raw.is_finite() {
-                    return Err(ModelError::Math(MathError::NonFiniteValue));
-                }
-                let tok_id = u32::try_from(idx).map_err(|_| ModelError::CapacityOverflow)?;
-                let val = apply_repeat_penalty(raw, tok_id, penalty_window, params.repeat_penalty);
-                if val > best_val {
-                    best_val = val;
-                    best_idx = idx;
-                }
-            }
-            return u32::try_from(best_idx).map_err(|_| ModelError::CapacityOverflow);
-        }
-
-        // Stochastic sampling: validate finiteness, apply repeat penalty, and collect candidates.
+        // Greedy with repeat penalty: O(V + W log W) via binary search only when needed,
+        // or direct candidate fill. Using `candidates` with O(W) patch keeps both greedy and
+        // stochastic O(V + W) instead of O(V * W).
         self.candidates.clear();
-        if self.candidates.capacity() < logits.len() {
-            self.candidates
-                .reserve(logits.len() - self.candidates.capacity());
-        }
+        self.candidates.reserve(logits.len());
         for (idx, &raw) in logits.iter().enumerate() {
             if !raw.is_finite() {
                 return Err(ModelError::Math(MathError::NonFiniteValue));
             }
             let tok_id = u32::try_from(idx).map_err(|_| ModelError::CapacityOverflow)?;
-            let val = apply_repeat_penalty(raw, tok_id, penalty_window, params.repeat_penalty);
-            self.candidates.push((tok_id, val));
+            self.candidates.push((tok_id, f64::from(raw)));
+        }
+        for &tok_id in &self.unique_window {
+            if let Some(entry) = self.candidates.get_mut(tok_id as usize) {
+                let adjusted = if entry.1 > 0.0 {
+                    entry.1 / penalty
+                } else {
+                    entry.1 * penalty
+                };
+                if !adjusted.is_finite() {
+                    return Err(ModelError::Math(MathError::NonFiniteValue));
+                }
+                entry.1 = adjusted;
+            }
+        }
+
+        if params.temperature == 0.0 {
+            let mut best_id = 0u32;
+            let mut best_val = f64::NEG_INFINITY;
+            for &(tok_id, val) in &self.candidates {
+                if val > best_val {
+                    best_val = val;
+                    best_id = tok_id;
+                }
+            }
+            return Ok(best_id);
         }
 
         let cmp_desc =
-            |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+            |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
 
         if params.top_k > 0 && params.top_k < self.candidates.len() {
             let k = params.top_k;
@@ -177,33 +191,35 @@ impl TokenSampler {
                 .candidates
                 .iter()
                 .map(|&(_, v)| v)
-                .fold(f32::NEG_INFINITY, f32::max);
-            let cutoff = (max_logit as f64) - 30.0 * (params.temperature as f64);
-            self.candidates.retain(|&(_, v)| (v as f64) >= cutoff);
+                .fold(f64::NEG_INFINITY, f64::max);
+            let cutoff = max_logit - 30.0 * f64::from(params.temperature);
+            self.candidates.retain(|&(_, v)| v >= cutoff);
             self.candidates.sort_unstable_by(cmp_desc);
         }
 
-        let max_logit = self.candidates[0].1 as f64;
-        let inv_temp = 1.0 / (params.temperature as f64);
+        let Some(&(first_tok, max_logit)) = self.candidates.first() else {
+            return Err(ModelError::EmptyLogits);
+        };
+        let inv_temp = 1.0 / f64::from(params.temperature);
         let mut total_weight = 0.0_f64;
         for &mut (_, ref mut score) in &mut self.candidates {
-            let w = (((*score as f64) - max_logit) * inv_temp).exp();
-            *score = w as f32;
+            let w = ((*score - max_logit) * inv_temp).exp();
+            *score = w;
             total_weight += w;
         }
         if !total_weight.is_finite() || total_weight <= 0.0 {
-            return Ok(self.candidates[0].0);
+            return Ok(first_tok);
         }
 
         // Apply nucleus top-p truncation (always keeping at least the top-1 candidate).
         let mut kept_len = self.candidates.len();
         let mut kept_weight = total_weight;
         if params.top_p < 1.0 {
-            let target = total_weight * (params.top_p as f64);
+            let target = total_weight * f64::from(params.top_p);
             let mut acc = 0.0_f64;
             kept_len = 0;
             for &(_, w) in &self.candidates {
-                acc += w as f64;
+                acc += w;
                 kept_len += 1;
                 if acc >= target {
                     break;
@@ -214,25 +230,16 @@ impl TokenSampler {
 
         let draw = self.next_unit_f64() * kept_weight;
         let mut cum = 0.0_f64;
-        for &(tok_id, w) in &self.candidates[..kept_len] {
-            cum += w as f64;
+        for &(tok_id, w) in self.candidates.iter().take(kept_len) {
+            cum += w;
             if draw < cum {
                 return Ok(tok_id);
             }
         }
-        Ok(self.candidates[kept_len.saturating_sub(1)].0)
-    }
-}
-
-#[inline]
-fn apply_repeat_penalty(logit: f32, tok_id: u32, window: &[u32], penalty: f32) -> f32 {
-    if window.is_empty() || !window.contains(&tok_id) {
-        return logit;
-    }
-    if logit > 0.0 {
-        logit / penalty
-    } else {
-        logit * penalty
+        Ok(self
+            .candidates
+            .get(kept_len.saturating_sub(1))
+            .map_or(first_tok, |&(tok_id, _)| tok_id))
     }
 }
 
@@ -242,7 +249,7 @@ mod tests {
 
     #[test]
     fn greedy_and_repeat_penalty_select_expected_tokens() -> Result<(), ModelError> {
-        let mut sampler = TokenSampler::new(8);
+        let mut sampler = TokenSampler::new(2); // intentionally smaller than logits.len() to test reserve
         let logits = [0.5_f32, 2.0, 1.8, -1.0];
         let greedy = SamplingParams::default();
         assert!(greedy.is_pure_greedy());
@@ -255,7 +262,7 @@ mod tests {
             ..SamplingParams::default()
         };
         // Token 1 is penalized: 2.0 / 1.5 = 1.333 < 1.8 -> picks token 2.
-        assert_eq!(sampler.sample(&logits, &[1], &penalized)?, 2);
+        assert_eq!(sampler.sample(&logits, &[1, 1, 1], &penalized)?, 2);
         // Outside repeat window -> token 1 still wins.
         assert_eq!(sampler.sample(&logits, &[1, 3, 3, 3, 3], &penalized)?, 1);
         Ok(())
@@ -308,6 +315,14 @@ mod tests {
         assert!(
             SamplingParams {
                 top_p: 0.0,
+                ..SamplingParams::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SamplingParams {
+                repeat_penalty: 1e38,
                 ..SamplingParams::default()
             }
             .validate()

@@ -1,11 +1,12 @@
 //! Pure-Rust OpenAI-compatible HTTP/1.1 inference server (`fwe serve`).
 //!
 //! Zero extra HTTP framework dependencies: uses bounded `std::net::TcpListener` I/O,
-//! single-slot serialized execution with non-blocking health/model/props/static routes,
-//! exact multi-turn prompt prefix KV+GDN cache reuse, Qwen3.8 ChatML + `<think>` + tool
-//! calling, SSE streaming, and lossless MTP + n-gram speculative decoding.
+//! single-slot main-thread execution (pinning CUDA context ownership cleanly without `unsafe`),
+//! concurrent non-blocking health/model/props/static routes, exact multi-turn prompt prefix
+//! KV+GDN cache reuse, Qwen3.8 ChatML + `<think>` + tool calling, SSE streaming, and lossless
+//! MTP + n-gram speculative decoding.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -25,18 +26,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::chat::{
-    ChatCompletionRequest, StreamContentSplitter, ToolParamSchemas, render_qwen38_chat_prompt,
+    ChatCompletionRequest, StreamContentSplitter, ToolCallOut, ToolParamSchemas,
+    render_qwen38_chat_prompt,
 };
 use crate::flush_utf8_to_string;
 use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STATIC_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 64;
 const MAX_QUEUED_JOBS: usize = 16;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Immutable server configuration shared across connection handler threads.
 #[derive(Debug)]
@@ -72,7 +76,7 @@ struct InferenceSlot {
 }
 
 enum StreamEvent {
-    Text(String),
+    Delta { reasoning: String, content: String },
     Finished(Result<GenerationOutcome, String>),
 }
 
@@ -80,8 +84,14 @@ struct InferenceJob {
     prompt_tokens: Vec<u32>,
     max_tokens: usize,
     sampling: SamplingParams,
+    splitter: StreamContentSplitter,
     cancel: Arc<AtomicBool>,
     event_tx: mpsc::SyncSender<StreamEvent>,
+}
+
+struct EnqueuedJob {
+    events: mpsc::Receiver<StreamEvent>,
+    cancel: Arc<AtomicBool>,
 }
 
 struct SharedState {
@@ -169,6 +179,13 @@ struct TimingsOut {
     predicted_n: usize,
     predicted_ms: f64,
     predicted_per_second: f64,
+}
+
+struct GenerationOutcome {
+    generated_tokens: usize,
+    hit_stop_or_eos: bool,
+    tool_calls: Vec<ToolCallOut>,
+    timings: TimingsOut,
 }
 
 /// Entrypoint for `fwe serve <path.gguf> ...`.
@@ -406,7 +423,6 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .and_then(|s| s.to_str())
         .unwrap_or("model.gguf")
         .to_owned();
-    let bind_addr = format!("{host}:{port}");
     let created_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -430,8 +446,9 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         api_key.is_some(),
     );
 
-    let listener = TcpListener::bind(&bind_addr)?;
-    eprintln!("fwe serve listening on http://{bind_addr}");
+    let listener = TcpListener::bind((host.as_str(), port))?;
+    let local_addr = listener.local_addr()?;
+    eprintln!("fwe serve listening on http://{local_addr}");
 
     let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_QUEUED_JOBS);
     let shared = Arc::new(SharedState {
@@ -454,7 +471,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         request_counter: AtomicU64::new(1),
     });
 
-    // Pin `InferenceSlot` exclusively to this thread (the OS thread that initialized the CUDA
+    // Pin `InferenceSlot` exclusively to this OS thread (the thread that initialized the CUDA
     // context) while a background acceptor thread serves HTTP connections concurrently.
     let accept_state = Arc::clone(&shared);
     std::thread::Builder::new()
@@ -471,6 +488,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                 let prev = accept_state.active_conns.fetch_add(1, Ordering::AcqRel);
                 if prev >= MAX_CONCURRENT_CONNS {
                     accept_state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    let _ = stream.set_write_timeout(Some(REJECT_WRITE_TIMEOUT));
                     let _ = write_json_response(
                         &mut stream,
                         503,
@@ -510,12 +528,14 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     };
 
     while let Ok(job) = job_rx.recv() {
+        if job.cancel.load(Ordering::Acquire) {
+            continue;
+        }
         shared.slot_busy.store(true, Ordering::Release);
         let _busy = BusyGuard {
             flag: &shared.slot_busy,
         };
         let tx = job.event_tx;
-        let cancel = job.cancel;
         let outcome = run_slot_generation(
             &mut slot,
             &shared.cfg,
@@ -523,16 +543,16 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             &job.prompt_tokens,
             job.max_tokens,
             job.sampling,
-            |text_chunk| {
-                if cancel.load(Ordering::Acquire) {
-                    return Ok(true);
+            job.splitter,
+            &job.cancel,
+            |reasoning, content| {
+                if tx.send(StreamEvent::Delta { reasoning, content }).is_err() {
+                    job.cancel.store(true, Ordering::Release);
+                    return false;
                 }
-                Ok(tx.send(StreamEvent::Text(text_chunk.to_owned())).is_err())
+                true
             },
         );
-        if outcome.is_err() {
-            slot.committed_tokens.clear();
-        }
         let _ = tx.send(StreamEvent::Finished(outcome));
     }
     Ok(())
@@ -564,8 +584,16 @@ fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         return;
     }
 
-    if req.method == "GET" && route == "/health" {
-        let _ = write_json_response(&mut stream, 200, "OK", &json!({"status": "ok"}));
+    if (req.method == "GET" || req.method == "HEAD") && route == "/health" {
+        let payload = br#"{"status":"ok"}"#;
+        let _ = write_bytes_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            payload,
+            req.method == "HEAD",
+        );
         return;
     }
 
@@ -627,9 +655,9 @@ fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         ("POST", "/v1/completions") => {
             handle_legacy_completions(state, &req, &mut stream);
         }
-        ("GET", _) if state.cfg.static_dir.is_some() => {
+        ("GET" | "HEAD", _) if state.cfg.static_dir.is_some() => {
             if let Some(ref root) = state.cfg.static_dir {
-                serve_static_file(root, route, &mut stream);
+                serve_static_file(root, route, req.method == "HEAD", &mut stream);
             }
         }
         _ => {
@@ -641,6 +669,53 @@ fn handle_connection(state: &SharedState, mut stream: TcpStream) {
             );
         }
     }
+}
+
+struct CompletionJobSpec {
+    prompt_tokens: Vec<u32>,
+    max_tokens: usize,
+    sampling: SamplingParams,
+    splitter: StreamContentSplitter,
+}
+
+enum CompletionMode<'a> {
+    Chat {
+        completion_id: &'a str,
+        created: u64,
+        model: &'a str,
+        stream: bool,
+        include_usage: bool,
+    },
+    Legacy {
+        completion_id: &'a str,
+        created: u64,
+        model: &'a str,
+        stream: bool,
+    },
+}
+
+fn validate_common_params(
+    max_tokens: usize,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<usize>,
+    repeat_penalty: Option<f32>,
+    seed: Option<u64>,
+    req_seq: u64,
+) -> Result<SamplingParams, &'static str> {
+    if max_tokens == 0 {
+        return Err("max_tokens must be >= 1");
+    }
+    let sampling = SamplingParams {
+        temperature: temperature.unwrap_or(0.0),
+        top_p: top_p.unwrap_or(1.0),
+        top_k: top_k.unwrap_or(0),
+        repeat_penalty: repeat_penalty.unwrap_or(1.0),
+        repeat_last_n: 64,
+        seed: seed.unwrap_or(req_seq),
+    };
+    sampling.validate()?;
+    Ok(sampling)
 }
 
 fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut TcpStream) {
@@ -670,338 +745,72 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         }
     };
 
+    let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed);
     let max_tokens = parsed
         .max_completion_tokens
         .or(parsed.max_tokens)
         .unwrap_or(state.cfg.default_max_tokens);
-    if max_tokens == 0 {
-        let _ = write_json_response(
-            stream,
-            400,
-            "Bad Request",
-            &json!({"error": {"message": "max_tokens must be >= 1", "type": "invalid_request_error"}}),
-        );
-        return;
-    }
-
-    let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed);
-    let sampling = SamplingParams {
-        temperature: parsed.temperature.unwrap_or(0.0),
-        top_p: parsed.top_p.unwrap_or(1.0),
-        top_k: parsed.top_k.unwrap_or(0),
-        repeat_penalty: parsed.repeat_penalty.unwrap_or(1.0),
-        repeat_last_n: 64,
-        seed: parsed.seed.unwrap_or(req_seq),
+    let sampling = match validate_common_params(
+        max_tokens,
+        parsed.temperature,
+        parsed.top_p,
+        parsed.top_k,
+        parsed.repeat_penalty,
+        parsed.seed,
+        req_seq,
+    ) {
+        Ok(s) => s,
+        Err(msg) => {
+            let _ = write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
+            );
+            return;
+        }
     };
-    if let Err(msg) = sampling.validate() {
-        let _ = write_json_response(
-            stream,
-            400,
-            "Bad Request",
-            &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
-        );
-        return;
-    }
 
+    let prompt_tokens = rendered.encode(&state.tokenizer);
     let stops = parsed
         .stop
         .map(crate::chat::StopParam::into_vec)
         .unwrap_or_default();
-    let include_usage = parsed
-        .stream_options
-        .as_ref()
-        .is_some_and(|s| s.include_usage);
+    let splitter = StreamContentSplitter::new(
+        rendered.started_in_think,
+        rendered.has_tools,
+        stops,
+        rendered.tool_schemas,
+        req_seq,
+    );
     let response_model = parsed
         .model
         .as_deref()
         .filter(|s| !s.is_empty())
-        .unwrap_or(&state.cfg.model_alias)
-        .to_owned();
+        .unwrap_or(&state.cfg.model_alias);
     let completion_id = format!("chatcmpl-fwe-{req_seq}");
-    let created = unix_now();
+    let include_usage = parsed
+        .stream_options
+        .as_ref()
+        .is_some_and(|s| s.include_usage);
 
-    let prompt_tokens = state.tokenizer.encode(&rendered.prompt, true);
-    if prompt_tokens.is_empty() || prompt_tokens.len() >= state.cfg.max_seq_len {
-        let _ = write_json_response(
-            stream,
-            400,
-            "Bad Request",
-            &json!({"error": {"message": format!("prompt token count {} outside valid range 1..{}", prompt_tokens.len(), state.cfg.max_seq_len), "type": "invalid_request_error"}}),
-        );
-        return;
-    }
-
-    let prompt_len = prompt_tokens.len();
-    let EnqueuedJob {
-        events: event_rx,
-        cancel,
-    } = match enqueue_inference_job(state, prompt_tokens, max_tokens, sampling) {
-        Ok(job) => job,
-        Err((status, reason, msg)) => {
-            let _ = write_json_response(
-                stream,
-                status,
-                reason,
-                &json!({"error": {"message": msg, "type": "server_error"}}),
-            );
-            return;
-        }
-    };
-
-    let mut splitter =
-        StreamContentSplitter::new(rendered.started_in_think, rendered.has_tools, stops);
-    let mut reasoning_acc = String::new();
-    let mut content_acc = String::new();
-    let mut stream_headers_sent = false;
-    let mut client_disconnected = false;
-    let mut final_outcome: Option<Result<GenerationOutcome, String>> = None;
-    let mut hit_stop_sequence = false;
-
-    while let Ok(ev) = event_rx.recv() {
-        match ev {
-            StreamEvent::Text(text_chunk) => {
-                if hit_stop_sequence {
-                    continue;
-                }
-                let d = splitter.push_text(&text_chunk);
-                if parsed.stream {
-                    if !stream_headers_sent {
-                        if write_sse_headers(stream).is_err()
-                            || write_sse_chunk(
-                                stream,
-                                &completion_id,
-                                created,
-                                &response_model,
-                                json!({"role": "assistant", "content": ""}),
-                                None,
-                            )
-                            .is_err()
-                        {
-                            client_disconnected = true;
-                            cancel.store(true, Ordering::Release);
-                            break;
-                        }
-                        stream_headers_sent = true;
-                    }
-                    if !d.reasoning.is_empty()
-                        && write_sse_chunk(
-                            stream,
-                            &completion_id,
-                            created,
-                            &response_model,
-                            json!({"reasoning_content": d.reasoning}),
-                            None,
-                        )
-                        .is_err()
-                    {
-                        client_disconnected = true;
-                        cancel.store(true, Ordering::Release);
-                        break;
-                    }
-                    if !d.content.is_empty()
-                        && write_sse_chunk(
-                            stream,
-                            &completion_id,
-                            created,
-                            &response_model,
-                            json!({"content": d.content}),
-                            None,
-                        )
-                        .is_err()
-                    {
-                        client_disconnected = true;
-                        cancel.store(true, Ordering::Release);
-                        break;
-                    }
-                } else {
-                    reasoning_acc.push_str(&d.reasoning);
-                    content_acc.push_str(&d.content);
-                }
-                if d.hit_stop {
-                    hit_stop_sequence = true;
-                    cancel.store(true, Ordering::Release);
-                }
-            }
-            StreamEvent::Finished(res) => {
-                final_outcome = Some(res);
-                break;
-            }
-        }
-    }
-    drop(event_rx);
-
-    let outcome = match final_outcome {
-        Some(Ok(o)) => o,
-        Some(Err(err)) => {
-            if !stream_headers_sent {
-                let _ = write_json_response(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    &json!({"error": {"message": err, "type": "server_error"}}),
-                );
-            }
-            return;
-        }
-        None if client_disconnected => return,
-        None if hit_stop_sequence => GenerationOutcome {
-            generated_tokens: 0,
-            hit_stop_or_eos: true,
-            timings: TimingsOut {
-                cache_n: 0,
-                prompt_n: prompt_len,
-                prompt_ms: 0.0,
-                prompt_per_second: 0.0,
-                predicted_n: 0,
-                predicted_ms: 0.0,
-                predicted_per_second: 0.0,
-            },
+    execute_completion_http(
+        state,
+        stream,
+        CompletionJobSpec {
+            prompt_tokens,
+            max_tokens,
+            sampling,
+            splitter,
         },
-        None => {
-            if !stream_headers_sent {
-                let _ = write_json_response(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    &json!({"error": {"message": "inference worker disconnected", "type": "server_error"}}),
-                );
-            }
-            return;
-        }
-    };
-
-    let (tail, tool_calls) = splitter.finish(&rendered.tool_schemas, req_seq);
-    let finish_reason = if !tool_calls.is_empty() {
-        "tool_calls"
-    } else if outcome.hit_stop_or_eos || hit_stop_sequence {
-        "stop"
-    } else {
-        "length"
-    };
-    let usage = UsageOut {
-        prompt_tokens: prompt_len,
-        completion_tokens: outcome.generated_tokens,
-        total_tokens: prompt_len + outcome.generated_tokens,
-    };
-
-    if parsed.stream {
-        if client_disconnected {
-            return;
-        }
-        if !stream_headers_sent
-            && (write_sse_headers(stream).is_err()
-                || write_sse_chunk(
-                    stream,
-                    &completion_id,
-                    created,
-                    &response_model,
-                    json!({"role": "assistant", "content": ""}),
-                    None,
-                )
-                .is_err())
-        {
-            return;
-        }
-        if !tail.reasoning.is_empty() {
-            let _ = write_sse_chunk(
-                stream,
-                &completion_id,
-                created,
-                &response_model,
-                json!({"reasoning_content": tail.reasoning}),
-                None,
-            );
-        }
-        if !tail.content.is_empty() {
-            let _ = write_sse_chunk(
-                stream,
-                &completion_id,
-                created,
-                &response_model,
-                json!({"content": tail.content}),
-                None,
-            );
-        }
-        if !tool_calls.is_empty() {
-            let indexed: Vec<Value> = tool_calls
-                .iter()
-                .enumerate()
-                .map(|(idx, tc)| {
-                    json!({
-                        "index": idx,
-                        "id": tc.id,
-                        "type": tc.kind,
-                        "function": {
-                            "name": tc.function.name,
-                            "arguments": tc.function.arguments,
-                        }
-                    })
-                })
-                .collect();
-            let _ = write_sse_chunk(
-                stream,
-                &completion_id,
-                created,
-                &response_model,
-                json!({"tool_calls": indexed}),
-                None,
-            );
-        }
-        let _ = write_sse_chunk(
-            stream,
-            &completion_id,
-            created,
-            &response_model,
-            json!({}),
-            Some(finish_reason),
-        );
-        if include_usage {
-            let usage_chunk = json!({
-                "id": completion_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": response_model,
-                "choices": [],
-                "usage": usage,
-                "timings": outcome.timings,
-            });
-            let _ = write_sse_json(stream, &usage_chunk);
-        }
-        let _ = stream.write_all(b"data: [DONE]\n\n");
-        let _ = stream.flush();
-    } else {
-        reasoning_acc.push_str(&tail.reasoning);
-        content_acc.push_str(&tail.content);
-        let mut msg = serde_json::Map::new();
-        msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
-        if content_acc.is_empty() && !tool_calls.is_empty() {
-            msg.insert("content".to_owned(), Value::Null);
-        } else {
-            msg.insert("content".to_owned(), Value::String(content_acc));
-        }
-        if !reasoning_acc.is_empty() {
-            msg.insert("reasoning_content".to_owned(), Value::String(reasoning_acc));
-        }
-        if !tool_calls.is_empty()
-            && let Ok(tc_val) = serde_json::to_value(&tool_calls)
-        {
-            msg.insert("tool_calls".to_owned(), tc_val);
-        }
-        let body = json!({
-            "id": completion_id,
-            "object": "chat.completion",
-            "created": created,
-            "model": response_model,
-            "choices": [{
-                "index": 0,
-                "message": Value::Object(msg),
-                "finish_reason": finish_reason
-            }],
-            "usage": usage,
-            "timings": outcome.timings,
-        });
-        let _ = write_json_response(stream, 200, "OK", &body);
-    }
+        CompletionMode::Chat {
+            completion_id: &completion_id,
+            created: unix_now(),
+            model: response_model,
+            stream: parsed.stream,
+            include_usage,
+        },
+    );
 }
 
 fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mut TcpStream) {
@@ -1017,64 +826,83 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
             return;
         }
     };
-    let max_tokens = parsed.max_tokens.unwrap_or(state.cfg.default_max_tokens);
-    if max_tokens == 0 {
-        let _ = write_json_response(
-            stream,
-            400,
-            "Bad Request",
-            &json!({"error": {"message": "max_tokens must be >= 1", "type": "invalid_request_error"}}),
-        );
-        return;
-    }
-    let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed);
-    let sampling = SamplingParams {
-        temperature: parsed.temperature.unwrap_or(0.0),
-        top_p: parsed.top_p.unwrap_or(1.0),
-        top_k: parsed.top_k.unwrap_or(0),
-        repeat_penalty: parsed.repeat_penalty.unwrap_or(1.0),
-        repeat_last_n: 64,
-        seed: parsed.seed.unwrap_or(req_seq),
-    };
-    if let Err(msg) = sampling.validate() {
-        let _ = write_json_response(
-            stream,
-            400,
-            "Bad Request",
-            &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
-        );
-        return;
-    }
 
+    let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed);
+    let max_tokens = parsed.max_tokens.unwrap_or(state.cfg.default_max_tokens);
+    let sampling = match validate_common_params(
+        max_tokens,
+        parsed.temperature,
+        parsed.top_p,
+        parsed.top_k,
+        parsed.repeat_penalty,
+        parsed.seed,
+        req_seq,
+    ) {
+        Ok(s) => s,
+        Err(msg) => {
+            let _ = write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
+            );
+            return;
+        }
+    };
+
+    let prompt_tokens = state.tokenizer.encode(&parsed.prompt, false);
     let stops = parsed
         .stop
         .map(crate::chat::StopParam::into_vec)
         .unwrap_or_default();
+    let splitter =
+        StreamContentSplitter::new(false, false, stops, ToolParamSchemas::new(), req_seq);
     let response_model = parsed
         .model
         .as_deref()
         .filter(|s| !s.is_empty())
-        .unwrap_or(&state.cfg.model_alias)
-        .to_owned();
+        .unwrap_or(&state.cfg.model_alias);
     let completion_id = format!("cmpl-fwe-{req_seq}");
-    let created = unix_now();
 
-    let prompt_tokens = state.tokenizer.encode(&parsed.prompt, true);
-    if prompt_tokens.is_empty() || prompt_tokens.len() >= state.cfg.max_seq_len {
+    execute_completion_http(
+        state,
+        stream,
+        CompletionJobSpec {
+            prompt_tokens,
+            max_tokens,
+            sampling,
+            splitter,
+        },
+        CompletionMode::Legacy {
+            completion_id: &completion_id,
+            created: unix_now(),
+            model: response_model,
+            stream: parsed.stream,
+        },
+    );
+}
+
+fn execute_completion_http(
+    state: &SharedState,
+    stream: &mut TcpStream,
+    spec: CompletionJobSpec,
+    mode: CompletionMode<'_>,
+) {
+    let prompt_len = spec.prompt_tokens.len();
+    if prompt_len == 0 || prompt_len >= state.cfg.max_seq_len {
         let _ = write_json_response(
             stream,
             400,
             "Bad Request",
-            &json!({"error": {"message": "prompt token count outside valid context range", "type": "invalid_request_error"}}),
+            &json!({"error": {"message": format!("prompt token count {prompt_len} outside valid range 1..{}", state.cfg.max_seq_len), "type": "invalid_request_error"}}),
         );
         return;
     }
 
-    let prompt_len = prompt_tokens.len();
     let EnqueuedJob {
         events: event_rx,
         cancel,
-    } = match enqueue_inference_job(state, prompt_tokens, max_tokens, sampling) {
+    } = match enqueue_inference_job(state, spec) {
         Ok(job) => job,
         Err((status, reason, msg)) => {
             let _ = write_json_response(
@@ -1087,49 +915,105 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
         }
     };
 
-    let mut splitter = StreamContentSplitter::new(false, false, stops);
-    let mut text_acc = String::new();
+    let is_stream = match mode {
+        CompletionMode::Chat { stream, .. } | CompletionMode::Legacy { stream, .. } => stream,
+    };
+    let mut reasoning_acc = String::new();
+    let mut content_acc = String::new();
     let mut stream_headers_sent = false;
     let mut client_disconnected = false;
     let mut final_outcome: Option<Result<GenerationOutcome, String>> = None;
-    let mut hit_stop_sequence = false;
 
     while let Ok(ev) = event_rx.recv() {
         match ev {
-            StreamEvent::Text(text_chunk) => {
-                if hit_stop_sequence {
-                    continue;
-                }
-                let d = splitter.push_text(&text_chunk);
-                if parsed.stream {
+            StreamEvent::Delta { reasoning, content } => {
+                if is_stream {
                     if !stream_headers_sent {
-                        if write_sse_headers(stream).is_err() {
+                        let init_ok = match mode {
+                            CompletionMode::Chat {
+                                completion_id,
+                                created,
+                                model,
+                                ..
+                            } => {
+                                write_sse_headers(stream).is_ok()
+                                    && write_sse_chunk(
+                                        stream,
+                                        completion_id,
+                                        created,
+                                        model,
+                                        json!({"role": "assistant", "content": ""}),
+                                        None,
+                                    )
+                                    .is_ok()
+                            }
+                            CompletionMode::Legacy { .. } => write_sse_headers(stream).is_ok(),
+                        };
+                        if !init_ok {
                             client_disconnected = true;
                             cancel.store(true, Ordering::Release);
                             break;
                         }
                         stream_headers_sent = true;
                     }
-                    if !d.content.is_empty() {
-                        let ev_json = json!({
-                            "id": completion_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": response_model,
-                            "choices": [{"index": 0, "text": d.content, "finish_reason": Value::Null}],
-                        });
-                        if write_sse_json(stream, &ev_json).is_err() {
-                            client_disconnected = true;
-                            cancel.store(true, Ordering::Release);
-                            break;
+                    let write_ok = match mode {
+                        CompletionMode::Chat {
+                            completion_id,
+                            created,
+                            model,
+                            ..
+                        } => {
+                            let r_ok = reasoning.is_empty()
+                                || write_sse_chunk(
+                                    stream,
+                                    completion_id,
+                                    created,
+                                    model,
+                                    json!({"reasoning_content": reasoning}),
+                                    None,
+                                )
+                                .is_ok();
+                            let c_ok = !r_ok
+                                || content.is_empty()
+                                || write_sse_chunk(
+                                    stream,
+                                    completion_id,
+                                    created,
+                                    model,
+                                    json!({"content": content}),
+                                    None,
+                                )
+                                .is_ok();
+                            r_ok && c_ok
                         }
+                        CompletionMode::Legacy {
+                            completion_id,
+                            created,
+                            model,
+                            ..
+                        } => {
+                            content.is_empty()
+                                || write_sse_json(
+                                    stream,
+                                    &json!({
+                                        "id": completion_id,
+                                        "object": "text_completion",
+                                        "created": created,
+                                        "model": model,
+                                        "choices": [{"index": 0, "text": content, "finish_reason": Value::Null}],
+                                    }),
+                                )
+                                .is_ok()
+                        }
+                    };
+                    if !write_ok {
+                        client_disconnected = true;
+                        cancel.store(true, Ordering::Release);
+                        break;
                     }
                 } else {
-                    text_acc.push_str(&d.content);
-                }
-                if d.hit_stop {
-                    hit_stop_sequence = true;
-                    cancel.store(true, Ordering::Release);
+                    reasoning_acc.push_str(&reasoning);
+                    content_acc.push_str(&content);
                 }
             }
             StreamEvent::Finished(res) => {
@@ -1139,6 +1023,10 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
         }
     }
     drop(event_rx);
+
+    if client_disconnected {
+        return;
+    }
 
     let outcome = match final_outcome {
         Some(Ok(o)) => o,
@@ -1153,20 +1041,6 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
             }
             return;
         }
-        None if client_disconnected => return,
-        None if hit_stop_sequence => GenerationOutcome {
-            generated_tokens: 0,
-            hit_stop_or_eos: true,
-            timings: TimingsOut {
-                cache_n: 0,
-                prompt_n: prompt_len,
-                prompt_ms: 0.0,
-                prompt_per_second: 0.0,
-                predicted_n: 0,
-                predicted_ms: 0.0,
-                predicted_per_second: 0.0,
-            },
-        },
         None => {
             if !stream_headers_sent {
                 let _ = write_json_response(
@@ -1180,83 +1054,201 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
         }
     };
 
-    let (tail, _calls) = splitter.finish(&ToolParamSchemas::new(), req_seq);
-    let finish_reason = if outcome.hit_stop_or_eos || hit_stop_sequence {
-        "stop"
-    } else {
-        "length"
-    };
     let usage = UsageOut {
         prompt_tokens: prompt_len,
         completion_tokens: outcome.generated_tokens,
         total_tokens: prompt_len + outcome.generated_tokens,
     };
 
-    if parsed.stream {
-        if client_disconnected {
-            return;
+    match mode {
+        CompletionMode::Chat {
+            completion_id,
+            created,
+            model,
+            stream: true,
+            include_usage,
+        } => {
+            let finish_reason = if !outcome.tool_calls.is_empty() {
+                "tool_calls"
+            } else if outcome.hit_stop_or_eos {
+                "stop"
+            } else {
+                "length"
+            };
+            if !stream_headers_sent
+                && (write_sse_headers(stream).is_err()
+                    || write_sse_chunk(
+                        stream,
+                        completion_id,
+                        created,
+                        model,
+                        json!({"role": "assistant", "content": ""}),
+                        None,
+                    )
+                    .is_err())
+            {
+                return;
+            }
+            if !outcome.tool_calls.is_empty() {
+                let indexed: Vec<Value> = outcome
+                    .tool_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, tc)| {
+                        json!({
+                            "index": idx,
+                            "id": tc.id,
+                            "type": tc.kind,
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            }
+                        })
+                    })
+                    .collect();
+                let _ = write_sse_chunk(
+                    stream,
+                    completion_id,
+                    created,
+                    model,
+                    json!({"tool_calls": indexed}),
+                    None,
+                );
+            }
+            let _ = write_sse_chunk(
+                stream,
+                completion_id,
+                created,
+                model,
+                json!({}),
+                Some(finish_reason),
+            );
+            if include_usage {
+                let usage_chunk = json!({
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [],
+                    "usage": usage,
+                    "timings": outcome.timings,
+                });
+                let _ = write_sse_json(stream, &usage_chunk);
+            }
+            let _ = stream.write_all(b"data: [DONE]\n\n");
+            let _ = stream.flush();
         }
-        if !stream_headers_sent && write_sse_headers(stream).is_err() {
-            return;
+        CompletionMode::Chat {
+            completion_id,
+            created,
+            model,
+            stream: false,
+            ..
+        } => {
+            let finish_reason = if !outcome.tool_calls.is_empty() {
+                "tool_calls"
+            } else if outcome.hit_stop_or_eos {
+                "stop"
+            } else {
+                "length"
+            };
+            let mut msg = serde_json::Map::new();
+            msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
+            if content_acc.is_empty() && !outcome.tool_calls.is_empty() {
+                msg.insert("content".to_owned(), Value::Null);
+            } else {
+                msg.insert("content".to_owned(), Value::String(content_acc));
+            }
+            if !reasoning_acc.is_empty() {
+                msg.insert("reasoning_content".to_owned(), Value::String(reasoning_acc));
+            }
+            if !outcome.tool_calls.is_empty()
+                && let Ok(tc_val) = serde_json::to_value(&outcome.tool_calls)
+            {
+                msg.insert("tool_calls".to_owned(), tc_val);
+            }
+            let body = json!({
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": Value::Object(msg),
+                    "finish_reason": finish_reason
+                }],
+                "usage": usage,
+                "timings": outcome.timings,
+            });
+            let _ = write_json_response(stream, 200, "OK", &body);
         }
-        if !tail.content.is_empty() {
-            let ev = json!({
+        CompletionMode::Legacy {
+            completion_id,
+            created,
+            model,
+            stream: true,
+        } => {
+            let finish_reason = if outcome.hit_stop_or_eos {
+                "stop"
+            } else {
+                "length"
+            };
+            if !stream_headers_sent && write_sse_headers(stream).is_err() {
+                return;
+            }
+            let end_ev = json!({
                 "id": completion_id,
                 "object": "text_completion",
                 "created": created,
-                "model": response_model,
-                "choices": [{"index": 0, "text": tail.content, "finish_reason": Value::Null}],
+                "model": model,
+                "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
+                "usage": usage,
+                "timings": outcome.timings,
             });
-            let _ = write_sse_json(stream, &ev);
+            let _ = write_sse_json(stream, &end_ev);
+            let _ = stream.write_all(b"data: [DONE]\n\n");
+            let _ = stream.flush();
         }
-        let end_ev = json!({
-            "id": completion_id,
-            "object": "text_completion",
-            "created": created,
-            "model": response_model,
-            "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
-            "usage": usage,
-            "timings": outcome.timings,
-        });
-        let _ = write_sse_json(stream, &end_ev);
-        let _ = stream.write_all(b"data: [DONE]\n\n");
-        let _ = stream.flush();
-    } else {
-        text_acc.push_str(&tail.content);
-        let body = json!({
-            "id": completion_id,
-            "object": "text_completion",
-            "created": created,
-            "model": response_model,
-            "choices": [{
-                "index": 0,
-                "text": text_acc,
-                "finish_reason": finish_reason,
-            }],
-            "usage": usage,
-            "timings": outcome.timings,
-        });
-        let _ = write_json_response(stream, 200, "OK", &body);
+        CompletionMode::Legacy {
+            completion_id,
+            created,
+            model,
+            stream: false,
+        } => {
+            let finish_reason = if outcome.hit_stop_or_eos {
+                "stop"
+            } else {
+                "length"
+            };
+            let body = json!({
+                "id": completion_id,
+                "object": "text_completion",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "text": content_acc,
+                    "finish_reason": finish_reason,
+                }],
+                "usage": usage,
+                "timings": outcome.timings,
+            });
+            let _ = write_json_response(stream, 200, "OK", &body);
+        }
     }
-}
-
-struct EnqueuedJob {
-    events: mpsc::Receiver<StreamEvent>,
-    cancel: Arc<AtomicBool>,
 }
 
 fn enqueue_inference_job(
     state: &SharedState,
-    prompt_tokens: Vec<u32>,
-    max_tokens: usize,
-    sampling: SamplingParams,
+    spec: CompletionJobSpec,
 ) -> Result<EnqueuedJob, (u16, &'static str, &'static str)> {
     let (event_tx, events) = mpsc::sync_channel::<StreamEvent>(64);
     let cancel = Arc::new(AtomicBool::new(false));
     let job = InferenceJob {
-        prompt_tokens,
-        max_tokens,
-        sampling,
+        prompt_tokens: spec.prompt_tokens,
+        max_tokens: spec.max_tokens,
+        sampling: spec.sampling,
+        splitter: spec.splitter,
         cancel: Arc::clone(&cancel),
         event_tx,
     };
@@ -1282,12 +1274,7 @@ fn enqueue_inference_job(
     Ok(EnqueuedJob { events, cancel })
 }
 
-struct GenerationOutcome {
-    generated_tokens: usize,
-    hit_stop_or_eos: bool,
-    timings: TimingsOut,
-}
-
+#[allow(clippy::too_many_arguments)]
 fn run_slot_generation<F>(
     slot: &mut InferenceSlot,
     cfg: &ServerConfig,
@@ -1295,10 +1282,46 @@ fn run_slot_generation<F>(
     prompt_tokens: &[u32],
     max_tokens: usize,
     sampling: SamplingParams,
-    mut on_text: F,
+    splitter: StreamContentSplitter,
+    cancel: &AtomicBool,
+    on_delta: F,
 ) -> Result<GenerationOutcome, String>
 where
-    F: FnMut(&str) -> Result<bool, String>,
+    F: FnMut(String, String) -> bool,
+{
+    let res = run_slot_generation_inner(
+        slot,
+        cfg,
+        tokenizer,
+        prompt_tokens,
+        max_tokens,
+        sampling,
+        splitter,
+        cancel,
+        on_delta,
+    );
+    if res.is_err() {
+        // Own the cache invariant inside `InferenceSlot`: any mid-flight failure invalidates the
+        // prefix cache so the next request cleanly resets runner + accelerator states.
+        slot.committed_tokens.clear();
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_slot_generation_inner<F>(
+    slot: &mut InferenceSlot,
+    cfg: &ServerConfig,
+    tokenizer: &BpeTokenizer,
+    prompt_tokens: &[u32],
+    max_tokens: usize,
+    sampling: SamplingParams,
+    mut splitter: StreamContentSplitter,
+    cancel: &AtomicBool,
+    mut on_delta: F,
+) -> Result<GenerationOutcome, String>
+where
+    F: FnMut(String, String) -> bool,
 {
     let vocab_size = slot.model.config().vocab_size();
     let max_seq_len = cfg.max_seq_len;
@@ -1306,11 +1329,13 @@ where
     let spec_ngram = cfg.spec_ngram;
     let use_speculative = (use_mtp || spec_ngram > 0) && sampling.is_pure_greedy();
 
-    // 1. Prompt prefix KV+GDN cache reuse (valid whenever `committed_tokens` is a prefix of
-    //    `prompt_tokens`, which covers multi-turn continuation and exact prompt retries).
+    // 1. Prompt prefix KV+GDN+MTP cache reuse (strictly checks trunk position, MTP position,
+    //    and retained hidden column validity before reusing state).
     let t_prefill = Instant::now();
     let cache_n = if !slot.committed_tokens.is_empty()
         && slot.committed_tokens.len() == slot.runner.trunk_position()
+        && (!use_mtp || slot.runner.mtp_position() == Some(slot.committed_tokens.len() - 1))
+        && slot.runner.last_normed_hidden(slot.last_h_col).is_some()
         && prompt_tokens.len() >= slot.committed_tokens.len()
         && prompt_tokens[..slot.committed_tokens.len()] == slot.committed_tokens[..]
     {
@@ -1324,62 +1349,61 @@ where
     };
 
     let suffix = &prompt_tokens[cache_n..];
-    if !suffix.is_empty() {
-        // If resuming from a non-empty prefix with MTP enabled, sync the boundary transition
-        // `(suffix[0], h_{cache_n - 1})` before the next trunk pass overwrites `trunk_normed`.
-        if cache_n > 0 && use_mtp && slot.runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len
+    let mut prefilled_n = 0usize;
+    let mut idx = 0usize;
+    while idx < suffix.len() {
+        if cancel.load(Ordering::Acquire) {
+            return Err("request cancelled during prefill".to_owned());
+        }
+        let chunk_len = (suffix.len() - idx).min(MAX_DECODE_COLUMNS);
+        let chunk = &suffix[idx..idx + chunk_len];
+        let chunk_start_pos = cache_n + idx;
+
+        // Sync the inter-chunk transition `(chunk[0], h_{chunk_start_pos - 1})` right before the
+        // chunk runs so that every chunk boundary preserves `mtp_position == trunk_position - 1`.
+        if chunk_start_pos > 0
+            && use_mtp
+            && slot.runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len
         {
             slot.runner
                 .sync_mtp_kv_from_trunk_col(
                     &mut slot.model,
-                    suffix[0],
+                    chunk[0],
                     slot.last_h_col,
                     slot.last_h_pos,
                 )
                 .map_err(|err| err.to_string())?;
         }
-        let mut idx = 0usize;
-        while idx < suffix.len() {
-            let chunk_len = (suffix.len() - idx).min(MAX_DECODE_COLUMNS);
-            let chunk = &suffix[idx..idx + chunk_len];
-            let chunk_start_pos = cache_n + idx;
-            let logits = slot
-                .runner
-                .forward_columns(&mut slot.model, chunk)
-                .map_err(|err| err.to_string())?;
-            let last_col = chunk_len - 1;
-            slot.last_logits
-                .copy_from_slice(&logits[last_col * vocab_size..(last_col + 1) * vocab_size]);
-            slot.committed_tokens.extend_from_slice(chunk);
-            if use_mtp {
-                for j in 0..chunk_len {
-                    let next_idx = idx + j + 1;
-                    if next_idx < suffix.len()
-                        && slot.runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len
-                    {
-                        let pos_u32 = u32::try_from(chunk_start_pos + j)
-                            .map_err(|_| "prefill position overflow".to_owned())?;
-                        slot.runner
-                            .sync_mtp_kv_from_trunk_col(
-                                &mut slot.model,
-                                suffix[next_idx],
-                                j,
-                                pos_u32,
-                            )
-                            .map_err(|err| err.to_string())?;
-                    }
+
+        let logits = slot
+            .runner
+            .forward_columns(&mut slot.model, chunk)
+            .map_err(|err| err.to_string())?;
+        let last_col = chunk_len - 1;
+        slot.last_logits
+            .copy_from_slice(&logits[last_col * vocab_size..(last_col + 1) * vocab_size]);
+        slot.committed_tokens.extend_from_slice(chunk);
+
+        if use_mtp {
+            for j in 0..last_col {
+                if slot.runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
+                    let pos_u32 = u32::try_from(chunk_start_pos + j)
+                        .map_err(|_| "prefill position overflow".to_owned())?;
+                    slot.runner
+                        .sync_mtp_kv_from_trunk_col(&mut slot.model, chunk[j + 1], j, pos_u32)
+                        .map_err(|err| err.to_string())?;
                 }
             }
-            slot.last_h_col = last_col;
-            slot.last_h_pos = u32::try_from(chunk_start_pos + last_col)
-                .map_err(|_| "prefill position overflow".to_owned())?;
-            idx += chunk_len;
         }
+        slot.last_h_col = last_col;
+        slot.last_h_pos = u32::try_from(chunk_start_pos + last_col)
+            .map_err(|_| "prefill position overflow".to_owned())?;
+        idx += chunk_len;
+        prefilled_n += chunk_len;
     }
     let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
-    let prompt_n = suffix.len();
 
-    // 2. Decode loop.
+    // 2. Decode loop (with synchronous `StreamContentSplitter` stop detection).
     let t_decode = Instant::now();
     slot.sampler.reseed(sampling.seed);
     let mut history: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_tokens.min(512));
@@ -1387,6 +1411,7 @@ where
 
     let mut generated_tokens = 0usize;
     let mut hit_stop_or_eos = false;
+    let mut client_cancelled = false;
     let mut pending_utf8: Vec<u8> = Vec::new();
     let mut piece_buf = String::new();
     let mut cache_dirty = false;
@@ -1401,8 +1426,14 @@ where
                         history: &mut Vec<u32>,
                         pending_utf8: &mut Vec<u8>,
                         piece_buf: &mut String,
-                        hit_stop_or_eos: &mut bool|
+                        splitter: &mut StreamContentSplitter,
+                        hit_stop_or_eos: &mut bool,
+                        client_cancelled: &mut bool|
      -> Result<bool, String> {
+        if cancel.load(Ordering::Acquire) {
+            *client_cancelled = true;
+            return Ok(true);
+        }
         if slot.stop_token_ids.contains(&tok) {
             *hit_stop_or_eos = true;
             return Ok(true);
@@ -1416,9 +1447,18 @@ where
             pending_utf8.extend_from_slice(&raw);
             piece_buf.clear();
             flush_utf8_to_string(pending_utf8, piece_buf, false);
-            if !piece_buf.is_empty() && on_text(piece_buf.as_str())? {
-                *hit_stop_or_eos = true;
-                return Ok(true);
+            if !piece_buf.is_empty() {
+                let d = splitter.push_text(piece_buf.as_str());
+                if (!d.reasoning.is_empty() || !d.content.is_empty())
+                    && !on_delta(d.reasoning, d.content)
+                {
+                    *client_cancelled = true;
+                    return Ok(true);
+                }
+                if d.hit_stop {
+                    *hit_stop_or_eos = true;
+                    return Ok(true);
+                }
             }
         }
         Ok(*generated_tokens >= max_tokens)
@@ -1430,7 +1470,9 @@ where
         &mut history,
         &mut pending_utf8,
         &mut piece_buf,
+        &mut splitter,
         &mut hit_stop_or_eos,
+        &mut client_cancelled,
     )? {
         if use_speculative {
             let Some(mut snap) = slot.snap.take() else {
@@ -1442,6 +1484,10 @@ where
                 let mut cur_h_pos = slot.last_h_pos;
 
                 loop {
+                    if cancel.load(Ordering::Acquire) {
+                        client_cancelled = true;
+                        break;
+                    }
                     let trunk_pos = slot.runner.trunk_position();
                     if trunk_pos >= max_seq_len {
                         break;
@@ -1569,7 +1615,9 @@ where
                             &mut history,
                             &mut pending_utf8,
                             &mut piece_buf,
+                            &mut splitter,
                             &mut hit_stop_or_eos,
+                            &mut client_cancelled,
                         )? {
                             break;
                         }
@@ -1622,14 +1670,15 @@ where
                                 &mut history,
                                 &mut pending_utf8,
                                 &mut piece_buf,
+                                &mut splitter,
                                 &mut hit_stop_or_eos,
+                                &mut client_cancelled,
                             )? {
                                 stop_mid_batch = true;
                                 break;
                             }
                         }
                         if stop_mid_batch {
-                            // Trunk already consumed later draft tokens past the stop/EOS point.
                             cache_dirty = true;
                             break;
                         }
@@ -1665,7 +1714,9 @@ where
                             &mut history,
                             &mut pending_utf8,
                             &mut piece_buf,
+                            &mut splitter,
                             &mut hit_stop_or_eos,
+                            &mut client_cancelled,
                         )? {
                             break;
                         }
@@ -1686,7 +1737,9 @@ where
                             &mut history,
                             &mut pending_utf8,
                             &mut piece_buf,
+                            &mut splitter,
                             &mut hit_stop_or_eos,
+                            &mut client_cancelled,
                         )? {
                             break;
                         }
@@ -1701,7 +1754,9 @@ where
                                 &mut history,
                                 &mut pending_utf8,
                                 &mut piece_buf,
+                                &mut splitter,
                                 &mut hit_stop_or_eos,
+                                &mut client_cancelled,
                             )? {
                                 stop_now = true;
                                 break;
@@ -1714,7 +1769,9 @@ where
                                 &mut history,
                                 &mut pending_utf8,
                                 &mut piece_buf,
+                                &mut splitter,
                                 &mut hit_stop_or_eos,
+                                &mut client_cancelled,
                             )?
                         {
                             cache_dirty = true;
@@ -1784,6 +1841,10 @@ where
         } else {
             let mut next_tok = first_tok;
             loop {
+                if cancel.load(Ordering::Acquire) {
+                    client_cancelled = true;
+                    break;
+                }
                 let trunk_pos = slot.runner.trunk_position();
                 if trunk_pos >= max_seq_len {
                     break;
@@ -1817,7 +1878,9 @@ where
                     &mut history,
                     &mut pending_utf8,
                     &mut piece_buf,
+                    &mut splitter,
                     &mut hit_stop_or_eos,
+                    &mut client_cancelled,
                 )? {
                     break;
                 }
@@ -1825,13 +1888,36 @@ where
         }
     }
 
-    if !pending_utf8.is_empty() && !hit_stop_or_eos {
+    // Flush any incomplete trailing UTF-8 sequence on normal completion or EOS (skipping only
+    // when the client explicitly disconnected/cancelled).
+    if !client_cancelled && !pending_utf8.is_empty() {
         piece_buf.clear();
         flush_utf8_to_string(&mut pending_utf8, &mut piece_buf, true);
-        if !piece_buf.is_empty() && on_text(piece_buf.as_str())? {
-            hit_stop_or_eos = true;
+        if !piece_buf.is_empty() {
+            let d = splitter.push_text(piece_buf.as_str());
+            if (!d.reasoning.is_empty() || !d.content.is_empty())
+                && !on_delta(d.reasoning, d.content)
+            {
+                client_cancelled = true;
+            }
+            if d.hit_stop {
+                hit_stop_or_eos = true;
+            }
         }
     }
+
+    let tool_calls = if !client_cancelled {
+        let (tail, calls) = splitter.finish();
+        if !tail.reasoning.is_empty() || !tail.content.is_empty() {
+            let _ = on_delta(tail.reasoning, tail.content);
+        }
+        if tail.hit_stop {
+            hit_stop_or_eos = true;
+        }
+        calls
+    } else {
+        Vec::new()
+    };
 
     if cache_dirty {
         slot.committed_tokens.clear();
@@ -1839,7 +1925,7 @@ where
 
     let predicted_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
     let prompt_per_second = if prompt_ms > 0.0 {
-        (prompt_n as f64) / (prompt_ms / 1000.0)
+        (prefilled_n as f64) / (prompt_ms / 1000.0)
     } else {
         0.0
     };
@@ -1852,9 +1938,10 @@ where
     Ok(GenerationOutcome {
         generated_tokens,
         hit_stop_or_eos,
+        tool_calls,
         timings: TimingsOut {
             cache_n,
-            prompt_n,
+            prompt_n: prefilled_n,
             prompt_ms,
             prompt_per_second,
             predicted_n: generated_tokens,
@@ -1864,46 +1951,139 @@ where
     })
 }
 
+fn update_socket_deadline(
+    stream: &TcpStream,
+    deadline: Instant,
+) -> Result<(), (u16, &'static str, String)> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err((408, "Request Timeout", "HTTP request read timed out".into()));
+    }
+    let _ = stream.set_read_timeout(Some(deadline - now));
+    Ok(())
+}
+
+/// Reads a single `\n`-terminated line without ever buffering more than `max_bytes` bytes.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    overflow_status: (u16, &'static str, &'static str),
+) -> Result<Option<Vec<u8>>, (u16, &'static str, String)> {
+    let mut line = Vec::new();
+    loop {
+        let buf = reader.fill_buf().map_err(|err| {
+            if err.kind() == io::ErrorKind::TimedOut || err.kind() == io::ErrorKind::WouldBlock {
+                (408, "Request Timeout", "HTTP request read timed out".into())
+            } else {
+                (400, "Bad Request", format!("HTTP read error: {err}"))
+            }
+        })?;
+        if buf.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            return Err((400, "Bad Request", "unexpected EOF in HTTP framing".into()));
+        }
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if line.len().saturating_add(take) > max_bytes {
+                return Err((
+                    overflow_status.0,
+                    overflow_status.1,
+                    overflow_status.2.into(),
+                ));
+            }
+            line.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return Ok(Some(line));
+        }
+        let avail = buf.len();
+        if line.len().saturating_add(avail) > max_bytes {
+            return Err((
+                overflow_status.0,
+                overflow_status.1,
+                overflow_status.2.into(),
+            ));
+        }
+        line.extend_from_slice(buf);
+        reader.consume(avail);
+    }
+}
+
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
 fn read_http_request(
     stream: &mut TcpStream,
 ) -> Result<Option<HttpRequest>, (u16, &'static str, String)> {
+    let deadline = Instant::now() + READ_TIMEOUT;
     let mut reader = BufReader::new(stream);
-    let mut header_bytes = Vec::with_capacity(1024);
-    let mut line = String::new();
+    let mut raw_lines: Vec<String> = Vec::new();
     let mut total_hdr = 0usize;
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(|err| {
-            (
-                400,
-                "Bad Request",
-                format!("failed reading HTTP headers: {err}"),
-            )
-        })?;
-        if n == 0 {
-            if total_hdr == 0 {
-                return Ok(None);
-            }
-            return Err((400, "Bad Request", "unexpected EOF in HTTP headers".into()));
-        }
-        total_hdr = total_hdr.saturating_add(n);
-        if total_hdr > MAX_HEADER_BYTES {
+        update_socket_deadline(reader.get_ref(), deadline)?;
+        let remaining = MAX_HEADER_BYTES.saturating_sub(total_hdr);
+        if remaining == 0 {
             return Err((
                 431,
                 "Request Header Fields Too Large",
                 "HTTP headers exceed 64 KiB cap".into(),
             ));
         }
-        if line == "\r\n" || line == "\n" {
+        let Some(raw) = read_line_bounded(
+            &mut reader,
+            remaining,
+            (
+                431,
+                "Request Header Fields Too Large",
+                "HTTP headers exceed 64 KiB cap",
+            ),
+        )?
+        else {
+            if raw_lines.is_empty() {
+                return Ok(None);
+            }
+            return Err((400, "Bad Request", "unexpected EOF in HTTP headers".into()));
+        };
+        total_hdr = total_hdr.saturating_add(raw.len());
+        let line_str = String::from_utf8(raw)
+            .map_err(|_| (400, "Bad Request", "non-UTF-8 HTTP headers".into()))?;
+        let stripped = line_str
+            .strip_suffix("\r\n")
+            .or_else(|| line_str.strip_suffix('\n'))
+            .unwrap_or(&line_str);
+        if stripped.contains('\r') {
+            return Err((400, "Bad Request", "bare CR inside HTTP header line".into()));
+        }
+        if stripped.is_empty() {
             break;
         }
-        header_bytes.extend_from_slice(line.as_bytes());
+        raw_lines.push(stripped.to_owned());
     }
 
-    let header_text = String::from_utf8(header_bytes)
-        .map_err(|_| (400, "Bad Request", "non-UTF-8 HTTP headers".into()))?;
-    let mut lines = header_text.lines();
+    let mut lines = raw_lines.into_iter();
     let req_line = lines
         .next()
         .ok_or_else(|| (400, "Bad Request", "empty HTTP request line".to_owned()))?;
@@ -1916,37 +2096,108 @@ fn read_http_request(
         .next()
         .ok_or_else(|| (400, "Bad Request", "missing HTTP path".to_owned()))?
         .to_owned();
-
-    let mut headers = Vec::new();
-    for hline in lines {
-        if let Some((k, v)) = hline.split_once(':') {
-            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
-        }
+    let version = parts
+        .next()
+        .ok_or_else(|| (400, "Bad Request", "missing HTTP version".to_owned()))?;
+    if parts.next().is_some() || (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        return Err((400, "Bad Request", "invalid HTTP request line".into()));
     }
 
-    let is_chunked = headers
-        .iter()
-        .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
-    let body = if is_chunked {
-        read_chunked_body(&mut reader)?
-    } else if let Some((_, cl_str)) = headers.iter().find(|(k, _)| k == "content-length") {
-        let len: usize = cl_str
-            .parse()
-            .map_err(|_| (400, "Bad Request", "invalid Content-Length header".into()))?;
-        if len > MAX_BODY_BYTES {
+    let mut headers = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut transfer_encoding: Option<String> = None;
+    let mut expect_continue = false;
+
+    for hline in lines {
+        let Some((raw_name, raw_val)) = hline.split_once(':') else {
+            return Err((400, "Bad Request", "malformed HTTP header line".into()));
+        };
+        if !is_valid_header_name(raw_name) {
+            return Err((400, "Bad Request", "invalid HTTP header name".into()));
+        }
+        let lower_name = raw_name.to_ascii_lowercase();
+        let val = raw_val.trim().to_owned();
+        match lower_name.as_str() {
+            "content-length" => {
+                if content_length.is_some() {
+                    return Err((400, "Bad Request", "duplicate Content-Length header".into()));
+                }
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err((400, "Bad Request", "invalid Content-Length header".into()));
+                }
+                let parsed: usize = val
+                    .parse()
+                    .map_err(|_| (400, "Bad Request", "Content-Length overflow".into()))?;
+                content_length = Some(parsed);
+            }
+            "transfer-encoding" => {
+                if transfer_encoding.is_some() {
+                    return Err((
+                        400,
+                        "Bad Request",
+                        "duplicate Transfer-Encoding header".into(),
+                    ));
+                }
+                transfer_encoding = Some(val.to_ascii_lowercase());
+            }
+            "expect" if val.eq_ignore_ascii_case("100-continue") => {
+                expect_continue = true;
+            }
+            _ => {}
+        }
+        headers.push((lower_name, val));
+    }
+
+    if transfer_encoding.is_some() && content_length.is_some() {
+        return Err((
+            400,
+            "Bad Request",
+            "conflicting Transfer-Encoding and Content-Length headers".into(),
+        ));
+    }
+
+    let is_chunked = match transfer_encoding.as_deref() {
+        None => false,
+        Some("chunked") => true,
+        Some(_) => {
             return Err((
-                413,
-                "Payload Too Large",
-                format!("request body exceeds {} byte cap", MAX_BODY_BYTES),
+                501,
+                "Not Implemented",
+                "unsupported Transfer-Encoding (only `chunked` is supported)".into(),
             ));
         }
+    };
+
+    if let Some(len) = content_length
+        && len > MAX_BODY_BYTES
+    {
+        return Err((
+            413,
+            "Payload Too Large",
+            format!("request body exceeds {MAX_BODY_BYTES} byte cap"),
+        ));
+    }
+
+    if expect_continue && version == "HTTP/1.1" {
+        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = reader.get_mut().flush();
+    }
+
+    let body = if is_chunked {
+        read_chunked_body(&mut reader, Some(deadline))?
+    } else if let Some(len) = content_length {
+        update_socket_deadline(reader.get_ref(), deadline)?;
         let mut buf = vec![0u8; len];
         reader.read_exact(&mut buf).map_err(|err| {
-            (
-                400,
-                "Bad Request",
-                format!("incomplete HTTP request body: {err}"),
-            )
+            if err.kind() == io::ErrorKind::TimedOut || err.kind() == io::ErrorKind::WouldBlock {
+                (408, "Request Timeout", "HTTP body read timed out".into())
+            } else {
+                (
+                    400,
+                    "Bad Request",
+                    format!("incomplete HTTP request body: {err}"),
+                )
+            }
         })?;
         buf
     } else {
@@ -1961,35 +2212,78 @@ fn read_http_request(
     }))
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'static str, String)> {
+fn read_chunked_body<R: BufRead>(
+    reader: &mut R,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, (u16, &'static str, String)> {
     let mut out = Vec::new();
-    let mut size_line = String::new();
     loop {
-        size_line.clear();
-        let n = reader.read_line(&mut size_line).map_err(|err| {
-            (
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Err((408, "Request Timeout", "chunked body read timed out".into()));
+        }
+        let Some(raw_size) = read_line_bounded(
+            reader,
+            MAX_CHUNK_LINE_BYTES,
+            (400, "Bad Request", "chunk size line exceeds 8 KiB cap"),
+        )?
+        else {
+            return Err((400, "Bad Request", "unexpected EOF in chunked body".into()));
+        };
+        if !raw_size.ends_with(b"\r\n") {
+            return Err((
                 400,
                 "Bad Request",
-                format!("failed reading chunk size: {err}"),
-            )
-        })?;
-        if n == 0 {
-            return Err((400, "Bad Request", "unexpected EOF in chunked body".into()));
+                "chunk size line must be terminated by CRLF".into(),
+            ));
         }
-        let hex = size_line.trim().split(';').next().unwrap_or("").trim();
+        let size_str = std::str::from_utf8(&raw_size[..raw_size.len() - 2])
+            .map_err(|_| (400, "Bad Request", "non-UTF-8 chunk size line".into()))?;
+        let hex = size_str.split(';').next().unwrap_or("").trim();
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err((400, "Bad Request", "invalid chunk size".into()));
+        }
         let chunk_len = usize::from_str_radix(hex, 16)
-            .map_err(|_| (400, "Bad Request", "invalid chunk size".into()))?;
+            .map_err(|_| (400, "Bad Request", "chunk size overflow".into()))?;
         if chunk_len == 0 {
-            // Drain trailing CRLF / optional trailers boundedly.
-            let mut trailer = String::new();
-            let mut drained = 0usize;
-            while drained < MAX_HEADER_BYTES {
-                trailer.clear();
-                let m = reader.read_line(&mut trailer).unwrap_or(0);
-                if m == 0 || trailer == "\r\n" || trailer == "\n" {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let remaining = MAX_HEADER_BYTES.saturating_sub(trailer_bytes);
+                if remaining == 0 {
+                    return Err((
+                        431,
+                        "Request Header Fields Too Large",
+                        "chunked trailers exceed 64 KiB cap".into(),
+                    ));
+                }
+                let Some(trailer) = read_line_bounded(
+                    reader,
+                    remaining,
+                    (
+                        431,
+                        "Request Header Fields Too Large",
+                        "chunked trailers exceed 64 KiB cap",
+                    ),
+                )?
+                else {
+                    return Err((
+                        400,
+                        "Bad Request",
+                        "unexpected EOF in chunked trailers".into(),
+                    ));
+                };
+                if !trailer.ends_with(b"\r\n") {
+                    return Err((
+                        400,
+                        "Bad Request",
+                        "chunked trailer must be terminated by CRLF".into(),
+                    ));
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len());
+                if trailer == b"\r\n" {
                     break;
                 }
-                drained = drained.saturating_add(m);
             }
             break;
         }
@@ -2018,6 +2312,13 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'stat
                 format!("missing CRLF after chunk: {err}"),
             )
         })?;
+        if crlf != *b"\r\n" {
+            return Err((
+                400,
+                "Bad Request",
+                "invalid chunk terminator (expected CRLF)".into(),
+            ));
+        }
     }
     Ok(out)
 }
@@ -2027,9 +2328,8 @@ fn is_authorized(req: &HttpRequest, expected_key: Option<&str>) -> bool {
         return true;
     };
     if let Some(auth) = req.header("authorization")
-        && let Some(token) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
+        && let Some((scheme, token)) = auth.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
     {
         return constant_time_eq(token.trim().as_bytes(), expected.as_bytes());
     }
@@ -2039,16 +2339,55 @@ fn is_authorized(req: &HttpRequest, expected_key: Option<&str>) -> bool {
     false
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= usize::from(x ^ y);
+/// Constant-time secret comparison whose loop trip count depends solely on `expected.len()`.
+fn constant_time_eq(candidate: &[u8], expected: &[u8]) -> bool {
+    let mut diff = candidate.len() ^ expected.len();
+    for (i, &exp_byte) in expected.iter().enumerate() {
+        let cand_byte = if candidate.is_empty() {
+            0u8
+        } else {
+            candidate[i % candidate.len()]
+        };
+        diff |= core::hint::black_box(usize::from(cand_byte ^ exp_byte));
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
-fn serve_static_file(static_root: &Path, route: &str, stream: &mut TcpStream) {
-    let rel = route.trim_start_matches('/');
+fn percent_decode_path(raw: &str) -> Result<String, &'static str> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("truncated percent escape");
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or("invalid percent escape")?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or("invalid percent escape")?;
+            let val = ((hi << 4) | lo) as u8;
+            if val == 0 {
+                return Err("null byte in path");
+            }
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "non-UTF-8 path")
+}
+
+fn serve_static_file(static_root: &Path, route: &str, head_only: bool, stream: &mut TcpStream) {
+    let Ok(decoded) = percent_decode_path(route) else {
+        let _ = write_plain_response(stream, 400, "Bad Request", "invalid path");
+        return;
+    };
+    let rel = decoded.trim_start_matches('/');
     if rel.contains('\0') || rel.contains('\\') || rel.split('/').any(|seg| seg == "..") {
         let _ = write_plain_response(stream, 400, "Bad Request", "invalid path");
         return;
@@ -2068,18 +2407,35 @@ fn serve_static_file(static_root: &Path, route: &str, stream: &mut TcpStream) {
             }
         },
     };
-    let Ok(meta) = fs::metadata(&target) else {
+    let Ok(file) = File::open(&target) else {
         let _ = write_plain_response(stream, 404, "Not Found", "not found");
         return;
     };
+    let Ok(meta) = file.metadata() else {
+        let _ = write_plain_response(stream, 404, "Not Found", "not found");
+        return;
+    };
+    if !meta.is_file() {
+        let _ = write_plain_response(stream, 404, "Not Found", "not found");
+        return;
+    }
     if meta.len() > MAX_STATIC_FILE_BYTES as u64 {
         let _ = write_plain_response(stream, 413, "Payload Too Large", "static asset too large");
         return;
     }
-    let Ok(bytes) = fs::read(&target) else {
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_STATIC_FILE_BYTES));
+    if file
+        .take((MAX_STATIC_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
         let _ = write_plain_response(stream, 500, "Internal Server Error", "read error");
         return;
-    };
+    }
+    if bytes.len() > MAX_STATIC_FILE_BYTES {
+        let _ = write_plain_response(stream, 413, "Payload Too Large", "static asset too large");
+        return;
+    }
     let mime = match target.extension().and_then(|e| e.to_str()) {
         Some("html") => "text/html; charset=utf-8",
         Some("js" | "mjs") => "application/javascript; charset=utf-8",
@@ -2092,20 +2448,14 @@ fn serve_static_file(static_root: &Path, route: &str, stream: &mut TcpStream) {
         Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
     };
-    let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        bytes.len()
-    );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(&bytes);
-    let _ = stream.flush();
+    let _ = write_bytes_response(stream, 200, "OK", mime, &bytes, head_only);
 }
 
 fn write_empty_cors(stream: &mut TcpStream, status: u16, reason: &str) -> io::Result<()> {
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n\
          Content-Length: 0\r\n\
          Connection: close\r\n\r\n"
@@ -2120,12 +2470,37 @@ fn write_plain_response(
     reason: &str,
     body: &str,
 ) -> io::Result<()> {
+    write_bytes_response(
+        stream,
+        status,
+        reason,
+        "text/plain; charset=utf-8",
+        body.as_bytes(),
+        false,
+    )
+}
+
+fn write_bytes_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+) -> io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
-    stream.write_all(body.as_bytes())?;
+    if !head_only {
+        stream.write_all(body)?;
+    }
     stream.flush()
 }
 
@@ -2137,23 +2512,14 @@ fn write_json_response(
 ) -> io::Result<()> {
     let payload =
         serde_json::to_vec(body).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: application/json\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        payload.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(&payload)?;
-    stream.flush()
+    write_bytes_response(stream, status, reason, "application/json", &payload, false)
 }
 
 fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
     let header = "HTTP/1.1 200 OK\r\n\
         Content-Type: text/event-stream\r\n\
         Cache-Control: no-cache\r\n\
+        X-Content-Type-Options: nosniff\r\n\
         Access-Control-Allow-Origin: *\r\n\
         Connection: close\r\n\r\n";
     stream.write_all(header.as_bytes())?;
@@ -2202,15 +2568,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn constant_time_eq_and_bearer_auth_behave_strictly() {
+    fn constant_time_eq_and_case_insensitive_bearer_auth_behave_strictly() {
         assert!(constant_time_eq(b"secret123", b"secret123"));
         assert!(!constant_time_eq(b"secret123", b"secret124"));
         assert!(!constant_time_eq(b"secret123", b"secret12"));
+        assert!(!constant_time_eq(b"", b"secret123"));
 
         let req = HttpRequest {
             method: "POST".into(),
             path: "/v1/chat/completions".into(),
-            headers: vec![("authorization".into(), "Bearer top-secret".into())],
+            headers: vec![("authorization".into(), "BEARER top-secret".into())],
             body: Vec::new(),
         };
         assert!(is_authorized(&req, None));
@@ -2227,43 +2594,96 @@ mod tests {
     }
 
     #[test]
-    fn read_chunked_body_decodes_valid_stream_and_rejects_invalid() {
+    fn read_chunked_body_enforces_strict_crlf_hex_and_line_caps() {
         let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         let mut cursor = io::Cursor::new(&raw[..]);
-        let decoded = read_chunked_body(&mut cursor);
+        let decoded = read_chunked_body(&mut cursor, None);
         assert!(matches!(decoded, Ok(ref b) if b == b"hello world"));
 
-        let bad = b"ZZ\r\n";
-        let mut cursor_bad = io::Cursor::new(&bad[..]);
-        assert!(read_chunked_body(&mut cursor_bad).is_err());
+        // Reject leading `+` in hex size, invalid trailing bytes, and LF-only framing.
+        for bad in [
+            &b"+5\r\nhello\r\n0\r\n\r\n"[..],
+            &b"5\r\nhelloXX0\r\n\r\n"[..],
+            &b"5\nhello\n0\n\n"[..],
+            &b"ZZ\r\n"[..],
+        ] {
+            let mut c = io::Cursor::new(bad);
+            assert!(read_chunked_body(&mut c, None).is_err());
+        }
+
+        // Bounded line reader rejects oversized line without reading unbounded input.
+        let huge = vec![b'A'; MAX_CHUNK_LINE_BYTES + 128];
+        let mut c_huge = io::Cursor::new(&huge[..]);
+        assert!(read_chunked_body(&mut c_huge, None).is_err());
     }
 
     #[test]
-    fn read_http_request_parses_post_json_over_loopback() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?;
-        let client_handle = std::thread::spawn(move || -> io::Result<()> {
-            let mut client = TcpStream::connect(addr)?;
-            let body = r#"{"hello":"world"}"#;
-            let raw = format!(
-                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer abc\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            client.write_all(raw.as_bytes())?;
-            client.flush()
-        });
-        let (mut server_stream, _) = listener.accept()?;
-        let parsed = read_http_request(&mut server_stream).map_err(|(_, _, m)| m)?;
-        let req = parsed.ok_or("expected HTTP request")?;
-        assert_eq!(req.method, "POST");
-        assert_eq!(req.path, "/v1/chat/completions");
-        assert_eq!(req.header("authorization"), Some("Bearer abc"));
-        assert_eq!(req.body, br#"{"hello":"world"}"#);
-        client_handle
-            .join()
-            .map_err(|_| "client thread panicked")??;
+    fn read_http_request_rejects_smuggling_and_parses_valid_post()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let send_and_parse =
+            |raw: &'static [u8]| -> Result<Option<HttpRequest>, (u16, &'static str, String)> {
+                let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+                    return Err((500, "Internal Server Error", "bind failed".into()));
+                };
+                let Ok(addr) = listener.local_addr() else {
+                    return Err((500, "Internal Server Error", "local_addr failed".into()));
+                };
+                let handle = std::thread::spawn(move || {
+                    if let Ok(mut client) = TcpStream::connect(addr) {
+                        let _ = client.write_all(raw);
+                        let _ = client.flush();
+                    }
+                });
+                let res = match listener.accept() {
+                    Ok((mut srv, _)) => read_http_request(&mut srv),
+                    Err(e) => Err((500, "Internal Server Error", e.to_string())),
+                };
+                let _ = handle.join();
+                res
+            };
+
+        // Valid POST.
+        let ok = send_and_parse(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer abc\r\nContent-Length: 17\r\n\r\n{\"hello\":\"world\"}",
+        )
+        .map_err(|(_, _, m)| m)?
+        .ok_or("expected request")?;
+        assert_eq!(ok.method, "POST");
+        assert_eq!(ok.body, br#"{"hello":"world"}"#);
+
+        // Reject duplicate Content-Length (CL-CL smuggling).
+        assert!(
+            send_and_parse(
+                b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .is_err()
+        );
+        // Reject simultaneous Transfer-Encoding + Content-Length (CL-TE smuggling).
+        assert!(
+            send_and_parse(
+                b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n",
+            )
+            .is_err()
+        );
+        // Reject space before colon in header name.
+        assert!(send_and_parse(b"GET /health HTTP/1.1\r\nHost : localhost\r\n\r\n").is_err());
+        // Reject unsupported transfer coding.
+        assert!(matches!(
+            send_and_parse(
+                b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            ),
+            Err((501, _, _))
+        ));
         Ok(())
+    }
+
+    #[test]
+    fn percent_decode_handles_valid_and_rejects_null_or_truncated() {
+        assert_eq!(
+            percent_decode_path("/my%20file.js").ok().as_deref(),
+            Some("/my file.js")
+        );
+        assert!(percent_decode_path("/bad%00path").is_err());
+        assert!(percent_decode_path("/trunc%2").is_err());
     }
 }
