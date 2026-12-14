@@ -3643,4 +3643,523 @@ mod tests {
         }
         Ok(())
     }
+
+    fn det_iq4_xs_bytes(seed: usize, in_dim: usize, out_rows: usize) -> Vec<u8> {
+        let sb_per_row = in_dim / QK_K;
+        let total = out_rows * sb_per_row;
+        let mut out = Vec::with_capacity(total * IQ4_XS_BLOCK_BYTES);
+        for b in 0..total {
+            let mut blk = [0u8; IQ4_XS_BLOCK_BYTES];
+            // f16 scale ~0.0625..0.125 (normal positive f16 bits: 0x2c00..0x3000)
+            let d_bits: u16 = 0x2c00 + (((seed * 13 + b * 7) % 16) as u16) * 0x0040;
+            blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+            // scales_h (2 bytes) + scales_l (4 bytes)
+            blk[2] = ((seed + b * 3) & 0x55) as u8;
+            blk[3] = ((seed * 5 + b) & 0x55) as u8;
+            for j in 0..4 {
+                blk[4 + j] = (((seed * 11 + b * 17 + j * 19) & 0x77) | 0x11) as u8;
+            }
+            for (j, byte) in blk[8..136].iter_mut().enumerate() {
+                *byte = ((seed * 29 + b * 31 + j * 7) & 0xff) as u8;
+            }
+            out.extend_from_slice(&blk);
+        }
+        out
+    }
+
+    fn ref_iq4_xs_matvec(raw: &[u8], in_dim: usize, out_rows: usize, x: &[f32]) -> Vec<f32> {
+        let sb_per_row = in_dim / QK_K;
+        let act: Vec<Q8KBlock> = (0..sb_per_row)
+            .map(|sb| {
+                Q8KBlock::quantize(&x[sb * QK_K..(sb + 1) * QK_K])
+                    .unwrap_or_else(|_| Q8KBlock::zero())
+            })
+            .collect();
+        let blocks: Vec<Iq4XsBlock> = raw
+            .as_chunks::<IQ4_XS_BLOCK_BYTES>()
+            .0
+            .iter()
+            .map(|c| {
+                Iq4XsBlock::from_le_bytes(c).unwrap_or_else(|_| {
+                    Iq4XsBlock::from_le_bytes(&[0u8; IQ4_XS_BLOCK_BYTES])
+                        .unwrap_or_else(|_| unreachable!())
+                })
+            })
+            .collect();
+        let mut out = vec![0.0_f32; out_rows];
+        for (r, dst) in out.iter_mut().enumerate() {
+            let row_blks = &blocks[r * sb_per_row..(r + 1) * sb_per_row];
+            *dst = fwe_core::quant::vec_dot_iq4_xs_q8_k(row_blks, &act).unwrap_or(f32::NAN);
+        }
+        out
+    }
+
+    #[test]
+    fn iq4_xs_3d_experts_and_shared_gate_match_direct_q8k_reference_across_layouts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Block-aligned h=256, exp_ff=256, shexp_ff=256 exercising real IQ4_XS (GGML type 23)
+        // for 3D MoE experts (merged and separate), shared gate `ffn_gate_inp_shexp`, and
+        // shared expert projections, checking both direct Q8_K reference and K=3 vs K=1 logits.
+        const GGML_IQ4_XS: u32 = 23;
+        let h: u64 = 256;
+        let hc: u64 = 2;
+        let hc_dim = h * hc;
+        let lr: u64 = 16;
+        let n_head: u64 = 4;
+        let n_kv: u64 = 2;
+        let hd: u64 = 32;
+        let q_dim = n_head * hd;
+        let q_gate_dim = q_dim * 2;
+        let kv_dim = n_kv * hd;
+        let idx_h: u64 = 2;
+        let idx_hd: u64 = 32;
+        let lin_k: u64 = 2;
+        let lin_v: u64 = 4;
+        let lin_hd: u64 = 16;
+        let conv_k: u64 = 4;
+        let val_dim = lin_v * lin_hd;
+        let conv_dim = 2 * lin_k * lin_hd + val_dim;
+        let n_exp: u64 = 4;
+        let exp_ff: u64 = 256;
+        let shexp_ff: u64 = 256;
+
+        let (tokens, token_types) = gpt2_byte_vocab_plus_specials()?;
+        let vocab = tokens.len() as u64;
+
+        for merged_layout in [true, false] {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "fwe_qwen4_iq4xs_test_{}_{}_{}",
+                std::process::id(),
+                id,
+                if merged_layout { "merged" } else { "sep" }
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir)?;
+            let gpath = dir.join("tiny-qwen4-iq4xs.gguf");
+
+            let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = vec![
+                (
+                    "token_embd.weight".into(),
+                    vec![h, vocab],
+                    0,
+                    det_f32_bytes(1, (h * vocab) as usize),
+                ),
+                (
+                    "output_hc_norm.weight".into(),
+                    vec![h, hc],
+                    0,
+                    ones_f32_bytes(hc_dim as usize),
+                ),
+                (
+                    "output_hc_down.weight".into(),
+                    vec![hc_dim, lr],
+                    0,
+                    det_f32_bytes(2, (hc_dim * lr) as usize),
+                ),
+                (
+                    "output_hc_up.weight".into(),
+                    vec![lr, hc_dim],
+                    0,
+                    det_f32_bytes(3, (lr * hc_dim) as usize),
+                ),
+                (
+                    "output.weight".into(),
+                    vec![h, vocab],
+                    GGML_IQ4_XS,
+                    det_iq4_xs_bytes(4, h as usize, vocab as usize),
+                ),
+            ];
+
+            // Keep layer 0's raw IQ4_XS expert & shared-expert bytes for direct reference checks.
+            let mut l0_gate_exps = Vec::new();
+            let mut l0_up_exps = Vec::new();
+            let mut l0_down_exps = Vec::new();
+            let mut l0_shexp_gate_inp = Vec::new();
+            let mut l0_shexp_gate = Vec::new();
+            let mut l0_shexp_up = Vec::new();
+            let mut l0_shexp_down = Vec::new();
+
+            // 2 trunk layers: layer 0 Linear (GDN), layer 1 Full (QSA).
+            for il in 0..2usize {
+                tensors.push((
+                    format!("blk.{il}.hc_attn_norm.weight"),
+                    vec![h, hc],
+                    0,
+                    ones_f32_bytes(hc_dim as usize),
+                ));
+                tensors.push((
+                    format!("blk.{il}.hc_attn_down_inject.weight"),
+                    vec![hc_dim, lr + hc],
+                    0,
+                    det_f32_bytes(10 + il, (hc_dim * (lr + hc)) as usize),
+                ));
+                tensors.push((
+                    format!("blk.{il}.hc_attn_up.weight"),
+                    vec![lr, hc_dim],
+                    0,
+                    det_f32_bytes(20 + il, (lr * hc_dim) as usize),
+                ));
+
+                if il == 0 {
+                    tensors.push((
+                        format!("blk.{il}.attn_qkv_gate.weight"),
+                        vec![h, conv_dim + val_dim],
+                        0,
+                        det_f32_bytes(30, (h * (conv_dim + val_dim)) as usize),
+                    ));
+                    tensors.push((
+                        format!("blk.{il}.ssm_beta_alpha.weight"),
+                        vec![h, 2 * lin_v],
+                        0,
+                        det_f32_bytes(31, (h * 2 * lin_v) as usize),
+                    ));
+                    tensors.push((
+                        format!("blk.{il}.ssm_conv1d.weight"),
+                        vec![conv_k, conv_dim],
+                        0,
+                        det_f32_bytes(32, (conv_k * conv_dim) as usize),
+                    ));
+                    tensors.push((
+                        format!("blk.{il}.ssm_dt.bias"),
+                        vec![lin_v],
+                        0,
+                        det_f32_bytes(33, lin_v as usize),
+                    ));
+                    let mut neg_a = Vec::with_capacity((lin_v * 4) as usize);
+                    for _ in 0..lin_v {
+                        neg_a.extend_from_slice(&(-0.3_f32).to_le_bytes());
+                    }
+                    tensors.push((format!("blk.{il}.ssm_a"), vec![lin_v], 0, neg_a));
+                    tensors.push((
+                        format!("blk.{il}.ssm_norm.weight"),
+                        vec![lin_hd],
+                        0,
+                        ones_f32_bytes(lin_hd as usize),
+                    ));
+                    tensors.push((
+                        format!("blk.{il}.ssm_out.weight"),
+                        vec![val_dim, h],
+                        0,
+                        det_f32_bytes(34, (val_dim * h) as usize),
+                    ));
+                } else {
+                    tensors.push((
+                        format!("blk.{il}.attn_qkv.weight"),
+                        vec![h, q_gate_dim + 2 * kv_dim],
+                        0,
+                        det_f32_bytes(40, (h * (q_gate_dim + 2 * kv_dim)) as usize),
+                    ));
+                    tensors.push((
+                        format!("blk.{il}.attn_q_norm.weight"),
+                        vec![hd],
+                        0,
+                        ones_f32_bytes(hd as usize),
+                    ));
+                    tensors.push((
+                        format!("blk.{il}.attn_k_norm.weight"),
+                        vec![hd],
+                        0,
+                        ones_f32_bytes(hd as usize),
+                    ));
+                    tensors.push((
+                        format!("blk.{il}.indexer.q_proj.weight"),
+                        vec![h, idx_h * idx_hd],
+                        0,
+                        det_f32_bytes(41, (h * idx_h * idx_hd) as usize),
+                    ));
+                    tensors.push((
+                        format!("blk.{il}.indexer.k_proj.weight"),
+                        vec![h, idx_hd],
+                        0,
+                        det_f32_bytes(42, (h * idx_hd) as usize),
+                    ));
+                    tensors.push((
+                        format!("blk.{il}.indexer.q_norm.weight"),
+                        vec![idx_hd],
+                        0,
+                        ones_f32_bytes(idx_hd as usize),
+                    ));
+                    tensors.push((
+                        format!("blk.{il}.indexer.k_norm.weight"),
+                        vec![idx_hd],
+                        0,
+                        ones_f32_bytes(idx_hd as usize),
+                    ));
+                    tensors.push((
+                        format!("blk.{il}.attn_output.weight"),
+                        vec![q_dim, h],
+                        0,
+                        det_f32_bytes(43, (q_dim * h) as usize),
+                    ));
+                }
+
+                tensors.push((
+                    format!("blk.{il}.hc_ffn_norm.weight"),
+                    vec![h, hc],
+                    0,
+                    ones_f32_bytes(hc_dim as usize),
+                ));
+                tensors.push((
+                    format!("blk.{il}.hc_ffn_down_inject.weight"),
+                    vec![hc_dim, lr + hc],
+                    0,
+                    det_f32_bytes(50 + il, (hc_dim * (lr + hc)) as usize),
+                ));
+                tensors.push((
+                    format!("blk.{il}.hc_ffn_up.weight"),
+                    vec![lr, hc_dim],
+                    0,
+                    det_f32_bytes(60 + il, (lr * hc_dim) as usize),
+                ));
+                tensors.push((
+                    format!("blk.{il}.ffn_gate_inp.weight"),
+                    vec![h, n_exp],
+                    0,
+                    det_f32_bytes(70 + il, (h * n_exp) as usize),
+                ));
+
+                // Distinct IQ4_XS expert weights per expert index (0..4).
+                let mut per_exp_gate = Vec::new();
+                let mut per_exp_up = Vec::new();
+                let mut per_exp_down = Vec::new();
+                for e in 0..n_exp as usize {
+                    per_exp_gate.push(det_iq4_xs_bytes(
+                        100 + il * 50 + e * 3,
+                        h as usize,
+                        exp_ff as usize,
+                    ));
+                    per_exp_up.push(det_iq4_xs_bytes(
+                        101 + il * 50 + e * 3,
+                        h as usize,
+                        exp_ff as usize,
+                    ));
+                    per_exp_down.push(det_iq4_xs_bytes(
+                        102 + il * 50 + e * 3,
+                        exp_ff as usize,
+                        h as usize,
+                    ));
+                }
+                if merged_layout {
+                    let mut merged_bytes = Vec::new();
+                    for e in 0..n_exp as usize {
+                        merged_bytes.extend_from_slice(&per_exp_gate[e]);
+                        merged_bytes.extend_from_slice(&per_exp_up[e]);
+                    }
+                    tensors.push((
+                        format!("blk.{il}.ffn_gate_up_exps.weight"),
+                        vec![h, 2 * exp_ff, n_exp],
+                        GGML_IQ4_XS,
+                        merged_bytes,
+                    ));
+                } else {
+                    let flat_gate: Vec<u8> = per_exp_gate.iter().flatten().copied().collect();
+                    let flat_up: Vec<u8> = per_exp_up.iter().flatten().copied().collect();
+                    tensors.push((
+                        format!("blk.{il}.ffn_gate_exps.weight"),
+                        vec![h, exp_ff, n_exp],
+                        GGML_IQ4_XS,
+                        flat_gate,
+                    ));
+                    tensors.push((
+                        format!("blk.{il}.ffn_up_exps.weight"),
+                        vec![h, exp_ff, n_exp],
+                        GGML_IQ4_XS,
+                        flat_up,
+                    ));
+                }
+                let flat_down: Vec<u8> = per_exp_down.iter().flatten().copied().collect();
+                tensors.push((
+                    format!("blk.{il}.ffn_down_exps.weight"),
+                    vec![exp_ff, h, n_exp],
+                    GGML_IQ4_XS,
+                    flat_down,
+                ));
+
+                // Shared expert with IQ4_XS gate_inp + IQ4_XS gate/up/down!
+                let sh_gi = det_iq4_xs_bytes(200 + il * 10, h as usize, 1);
+                let sh_g = det_iq4_xs_bytes(201 + il * 10, h as usize, shexp_ff as usize);
+                let sh_u = det_iq4_xs_bytes(202 + il * 10, h as usize, shexp_ff as usize);
+                let sh_d = det_iq4_xs_bytes(203 + il * 10, shexp_ff as usize, h as usize);
+                if il == 0 {
+                    l0_gate_exps = per_exp_gate;
+                    l0_up_exps = per_exp_up;
+                    l0_down_exps = per_exp_down;
+                    l0_shexp_gate_inp = sh_gi.clone();
+                    l0_shexp_gate = sh_g.clone();
+                    l0_shexp_up = sh_u.clone();
+                    l0_shexp_down = sh_d.clone();
+                }
+                tensors.push((
+                    format!("blk.{il}.ffn_gate_inp_shexp.weight"),
+                    vec![h],
+                    GGML_IQ4_XS,
+                    sh_gi,
+                ));
+                tensors.push((
+                    format!("blk.{il}.ffn_gate_shexp.weight"),
+                    vec![h, shexp_ff],
+                    GGML_IQ4_XS,
+                    sh_g,
+                ));
+                tensors.push((
+                    format!("blk.{il}.ffn_up_shexp.weight"),
+                    vec![h, shexp_ff],
+                    GGML_IQ4_XS,
+                    sh_u,
+                ));
+                tensors.push((
+                    format!("blk.{il}.ffn_down_shexp.weight"),
+                    vec![shexp_ff, h],
+                    GGML_IQ4_XS,
+                    sh_d,
+                ));
+            }
+
+            let kvs = vec![
+                ("general.architecture", KvVal::Str("qwen4exp".into())),
+                ("general.name", KvVal::Str("Synthetic-Qwen4-IQ4XS".into())),
+                ("qwen4exp.block_count", KvVal::U32(2)),
+                ("qwen4exp.embedding_length", KvVal::U32(h as u32)),
+                ("qwen4exp.context_length", KvVal::U32(32)),
+                ("qwen4exp.attention.head_count", KvVal::U32(n_head as u32)),
+                ("qwen4exp.attention.head_count_kv", KvVal::U32(n_kv as u32)),
+                ("qwen4exp.attention.key_length", KvVal::U32(hd as u32)),
+                ("qwen4exp.attention.value_length", KvVal::U32(hd as u32)),
+                (
+                    "qwen4exp.attention.layer_norm_rms_epsilon",
+                    KvVal::F32(1e-6),
+                ),
+                ("qwen4exp.full_attention_interval", KvVal::U32(2)),
+                ("qwen4exp.rope.dimension_count", KvVal::U32(16)),
+                ("qwen4exp.rope.freq_base", KvVal::F32(10_000_000.0)),
+                (
+                    "qwen4exp.rope.dimension_sections",
+                    KvVal::U32Arr(vec![4, 2, 2, 0]),
+                ),
+                ("qwen4exp.ssm.conv_kernel", KvVal::U32(conv_k as u32)),
+                ("qwen4exp.ssm.state_size", KvVal::U32(lin_hd as u32)),
+                ("qwen4exp.ssm.group_count", KvVal::U32(lin_k as u32)),
+                ("qwen4exp.ssm.time_step_rank", KvVal::U32(lin_v as u32)),
+                ("qwen4exp.ssm.inner_size", KvVal::U32(val_dim as u32)),
+                ("qwen4exp.hyper_connection.count", KvVal::U32(hc as u32)),
+                ("qwen4exp.hyper_connection.low_rank", KvVal::U32(lr as u32)),
+                (
+                    "qwen4exp.attention.indexer.head_count",
+                    KvVal::U32(idx_h as u32),
+                ),
+                (
+                    "qwen4exp.attention.indexer.key_length",
+                    KvVal::U32(idx_hd as u32),
+                ),
+                (
+                    "qwen4exp.attention.compress_ratios",
+                    KvVal::U32Arr(vec![0, 4]),
+                ),
+                ("qwen4exp.attention.indexer.top_k", KvVal::U32(8)),
+                ("qwen4exp.expert_count", KvVal::U32(n_exp as u32)),
+                ("qwen4exp.expert_used_count", KvVal::U32(2)),
+                (
+                    "qwen4exp.expert_feed_forward_length",
+                    KvVal::U32(exp_ff as u32),
+                ),
+                (
+                    "qwen4exp.expert_shared_feed_forward_length",
+                    KvVal::U32(shexp_ff as u32),
+                ),
+                ("qwen4exp.nextn_predict_layers", KvVal::U32(0)),
+                ("tokenizer.ggml.pre", KvVal::Str("qwen4".into())),
+                ("tokenizer.ggml.tokens", KvVal::StrArr(tokens.clone())),
+                (
+                    "tokenizer.ggml.token_type",
+                    KvVal::I32Arr(token_types.clone()),
+                ),
+                ("tokenizer.ggml.merges", KvVal::StrArr(Vec::new())),
+                ("tokenizer.ggml.eos_token_id", KvVal::U32(258)),
+            ];
+            write_test_gguf(&gpath, &kvs, &tensors)?;
+
+            let sharded = ShardedGgufFile::open(&gpath)?;
+            let mut model = Qwen4GgufModel::from_sharded_gguf(sharded, 2, 0)?;
+
+            // 1. Verify selected IQ4_XS routed experts match direct Q8_K reference bit-for-bit!
+            let x: Vec<f32> = (0..h as usize)
+                .map(|i| (((i * 13 + 5) % 19) as f32 - 9.0) * 0.05)
+                .collect();
+            let selected = [1usize, 3usize];
+            let weights_sel = [0.65_f32, 0.35_f32];
+            let mut actual_moe = vec![0.0_f32; h as usize];
+            model.execute_moe_routed_experts(0, &x, &selected, &weights_sel, &mut actual_moe)?;
+            let mut ref_moe = vec![0.0_f32; h as usize];
+            for (&e, &w) in selected.iter().zip(weights_sel.iter()) {
+                let g = ref_iq4_xs_matvec(&l0_gate_exps[e], h as usize, exp_ff as usize, &x);
+                let u = ref_iq4_xs_matvec(&l0_up_exps[e], h as usize, exp_ff as usize, &x);
+                let act: Vec<f32> = g
+                    .iter()
+                    .zip(u.iter())
+                    .map(|(&gv, &uv)| silu(gv) * uv)
+                    .collect();
+                let d = ref_iq4_xs_matvec(&l0_down_exps[e], exp_ff as usize, h as usize, &act);
+                for (dst, &dv) in ref_moe.iter_mut().zip(d.iter()) {
+                    *dst += w * dv;
+                }
+            }
+            for (i, (&a, &b)) in actual_moe.iter().zip(ref_moe.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "IQ4_XS routed expert mismatch (merged={merged_layout}) at {i}: {a} vs {b}"
+                );
+            }
+
+            // 2. Verify IQ4_XS shared expert (including IQ4_XS gate_inp!) matches direct Q8_K bit-for-bit!
+            let mut actual_sh = actual_moe.clone();
+            model.add_moe_shared_expert(0, &x, 1, &mut actual_sh)?;
+            let sh_score = ref_iq4_xs_matvec(&l0_shexp_gate_inp, h as usize, 1, &x)[0];
+            let sh_g = ref_iq4_xs_matvec(&l0_shexp_gate, h as usize, shexp_ff as usize, &x);
+            let sh_u = ref_iq4_xs_matvec(&l0_shexp_up, h as usize, shexp_ff as usize, &x);
+            let sh_act: Vec<f32> = sh_g
+                .iter()
+                .zip(sh_u.iter())
+                .map(|(&gv, &uv)| silu(gv) * uv)
+                .collect();
+            let sh_d = ref_iq4_xs_matvec(&l0_shexp_down, shexp_ff as usize, h as usize, &sh_act);
+            let mut ref_sh = ref_moe;
+            let sh_s = sigmoid(sh_score);
+            for (dst, &dv) in ref_sh.iter_mut().zip(sh_d.iter()) {
+                *dst += sh_s * dv;
+            }
+            for (i, (&a, &b)) in actual_sh.iter().zip(ref_sh.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "IQ4_XS shared expert mismatch (merged={merged_layout}) at {i}: {a} vs {b}"
+                );
+            }
+
+            // 3. Verify full Qwen4Runner K=3 vs K=1 logits are bit-identical on IQ4_XS weights!
+            let cfg = model.config().clone();
+            let mut r_seq = Qwen4Runner::new_boxed(cfg.clone(), 16, KvPrecision::F32)?;
+            let mut r_batch = Qwen4Runner::new_boxed(cfg, 16, KvPrecision::F32)?;
+            let prompt = [3u32, 7, 11, 13, 17, 19];
+            let mut seq_logits = Vec::new();
+            for &t in &prompt {
+                seq_logits = r_seq.forward_columns(&mut model, &[t])?.to_vec();
+            }
+            let mut batch_logits = Vec::new();
+            for chunk in prompt.chunks(3) {
+                batch_logits = r_batch.forward_columns(&mut model, chunk)?.to_vec();
+            }
+            for (i, (&a, &b)) in seq_logits.iter().zip(batch_logits.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "IQ4_XS Qwen4 K=3 vs K=1 logit mismatch (merged={merged_layout}) at {i}: {a} vs {b}"
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
 }
