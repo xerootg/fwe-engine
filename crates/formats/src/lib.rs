@@ -6,5 +6,6 @@
 pub mod bundle;
 pub mod gguf;
 pub mod io;
+pub mod model_bundle;
 pub mod packer;
 pub mod tokenizer;

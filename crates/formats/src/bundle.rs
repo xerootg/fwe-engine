@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use fwe_core::config::{
@@ -14,7 +14,7 @@ use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, QuantError};
 use fwe_core::tensor::{MatrixShape, RowRange, TensorError, TensorRole, WeightFormat};
 use serde::{Deserialize, Serialize};
 
-use crate::io::{BoundedIoError, read_bounded};
+use crate::io::{BoundedIoError, read_bounded, write_atomic};
 
 /// Maximum permitted manifest JSON file size (16 MiB).
 pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
@@ -218,9 +218,44 @@ impl PackedTensorSlice {
         }
         Ok(blocks)
     }
+
+    /// Reads the raw packed bytes of this slice from `bundle_dir`, strictly bounded by `max_bytes`.
+    pub fn read_raw_bytes(
+        &self,
+        bundle_dir: &Path,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, BundleError> {
+        if self.byte_len > max_bytes {
+            return Err(BundleError::SliceExceedsReadCap {
+                tensor: self.name.clone(),
+                byte_len: self.byte_len,
+                limit: max_bytes,
+            });
+        }
+        let path = bundle_dir.join(&self.blob_file);
+        let mut file = File::open(&path).map_err(BundleError::Io)?;
+        let file_len = file.metadata().map_err(BundleError::Io)?.len();
+        let end = self
+            .byte_offset
+            .checked_add(self.byte_len)
+            .ok_or(BundleError::SizeOverflow)?;
+        if end > file_len {
+            return Err(BundleError::BlobTooShort {
+                blob: PathBuf::from(&self.blob_file),
+                required_end: end,
+                actual_len: file_len,
+            });
+        }
+        let len = usize::try_from(self.byte_len).map_err(|_| BundleError::SizeOverflow)?;
+        file.seek(SeekFrom::Start(self.byte_offset))
+            .map_err(BundleError::Io)?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf).map_err(BundleError::Io)?;
+        Ok(buf)
+    }
 }
 
-fn validate_relative_blob_name(path: &Path) -> Result<String, BundleError> {
+pub(crate) fn validate_relative_blob_name(path: &Path) -> Result<String, BundleError> {
     if path.as_os_str().is_empty() || path.is_absolute() {
         return Err(BundleError::InvalidBlobPath(path.to_path_buf()));
     }
@@ -314,28 +349,7 @@ impl NativeBundleManifest {
     pub fn write_json(&self, path: &Path) -> Result<(), BundleError> {
         let dto = ManifestDto::from_domain(self);
         let payload = serde_json::to_vec_pretty(&dto).map_err(BundleError::Json)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(BundleError::Io)?;
-        }
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_os);
-
-        let write_result = (|| -> Result<(), std::io::Error> {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(&payload)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, path)?;
-            Ok(())
-        })();
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(BundleError::Io(err));
-        }
-        Ok(())
+        write_atomic(path, &payload).map_err(BundleError::Io)
     }
 
     /// Reads and strictly validates a manifest JSON file using bounded I/O.
@@ -357,7 +371,7 @@ struct ManifestDto {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ModelConfigDto {
+pub(crate) struct ModelConfigDto {
     hidden_size: usize,
     intermediate_size: usize,
     vocab_size: usize,
@@ -409,7 +423,7 @@ impl From<LayerKindDto> for LayerKind {
 }
 
 impl ModelConfigDto {
-    fn from_domain(cfg: &ModelConfig) -> Self {
+    pub(crate) fn from_domain(cfg: &ModelConfig) -> Self {
         let attn = cfg.attention();
         let lin = cfg.linear_attention();
         let rope = cfg.rope();
@@ -441,7 +455,7 @@ impl ModelConfigDto {
         }
     }
 
-    fn into_domain(self) -> Result<ModelConfig, ConfigError> {
+    pub(crate) fn into_domain(self) -> Result<ModelConfig, ConfigError> {
         let attention = AttentionSpec::new(
             self.num_attention_heads,
             self.num_key_value_heads,

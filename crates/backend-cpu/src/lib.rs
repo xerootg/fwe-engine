@@ -195,6 +195,27 @@ impl CpuBackend {
             output,
         )
     }
+
+    /// Executes a 2-bit CPTC 8-state trellis matrix directly into caller-owned `output`
+    /// (`k * total_rows`) across the persistent zero-lock worker pool.
+    pub fn execute_cptc_k_columns(
+        &mut self,
+        encoded_weights: &[u8],
+        in_dim: usize,
+        total_rows: usize,
+        columns: ColumnBatch,
+        activations: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), BackendError> {
+        self.pool.execute_cptc_rows(
+            encoded_weights,
+            in_dim,
+            total_rows,
+            columns.get(),
+            activations,
+            output,
+        )
+    }
     /// Returns `true` when `execute_gqa_decode_step` can execute `(spec, precision)` with
     /// zero hot-path allocations on this backend instance.
     #[must_use]
@@ -445,6 +466,53 @@ mod tests {
                     &acts[col * 2..(col + 1) * 2],
                 )?;
                 assert_eq!(out[col * rows_n + row].to_bits(), expected.to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_backend_cptc_trellis_pool_matches_core_reference_bit_for_bit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rows = 37usize;
+        let cols = 512usize;
+        let rb = fwe_core::cptc::cptc_row_bytes(cols)?;
+        let mut encoded = vec![0u8; rows * rb];
+        let mut f32_row = vec![0.0_f32; cols];
+        for r in 0..rows {
+            for (c, v) in f32_row.iter_mut().enumerate() {
+                *v = ((((r * 13 + c * 7) % 101) as f32) - 50.0) * 0.01;
+            }
+            fwe_core::cptc::quantize_cptc_row(&f32_row, &mut encoded[r * rb..(r + 1) * rb])?;
+        }
+
+        let k = 6usize;
+        let mut acts = vec![0.0_f32; k * cols];
+        for (i, v) in acts.iter_mut().enumerate() {
+            *v = (((i * 29) % 89) as f32 - 44.0) * 0.02;
+        }
+        let mut backend = CpuBackend::host_ddr5_profile_with_threads(rows, 4)?;
+        let mut out = vec![0.0_f32; k * rows];
+        backend.execute_cptc_k_columns(
+            &encoded,
+            cols,
+            rows,
+            ColumnBatch::new(k)?,
+            &acts,
+            &mut out,
+        )?;
+
+        let mut ref_cols = vec![0.0_f32; k];
+        for r in 0..rows {
+            fwe_core::cptc::dot_cptc_row_k_columns(
+                &encoded[r * rb..(r + 1) * rb],
+                cols,
+                k,
+                &acts,
+                &mut ref_cols,
+            )?;
+            for (c, &expected) in ref_cols.iter().enumerate() {
+                assert_eq!(out[c * rows + r].to_bits(), expected.to_bits());
             }
         }
         Ok(())

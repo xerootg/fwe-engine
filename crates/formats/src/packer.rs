@@ -8,6 +8,9 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use fwe_core::config::{LayerIndex, ModelConfig};
+use fwe_core::cptc::{CptcError, cptc_row_bytes, quantize_cptc_row};
+use fwe_core::ggml_quant::dequantize_row;
+use fwe_core::quant::QuantError;
 use fwe_core::tensor::{MatrixShape, RowRange, TensorError, TensorRole, WeightFormat};
 
 use crate::bundle::{BundleError, NativeBundleManifest, PackedTensorSlice};
@@ -168,24 +171,15 @@ pub fn pack_iq4_xs_bundle(
                 .layer_index(layer.get())
                 .map_err(BundleError::from)?;
         }
-        match dir.target_format {
-            WeightFormat::CpuTiledIq4Xs
-            | WeightFormat::GpuWarpIq4Xs
-            | WeightFormat::FpgaBurstIq4Xs => {}
-            WeightFormat::FpgaCptcTrellis => {
-                return Err(PackError::UnsupportedPackTarget {
-                    tensor: dir.gguf_tensor_name.clone(),
-                    target: dir.target_format,
-                });
-            }
-        }
         let info = gguf
             .tensor(&dir.gguf_tensor_name)
             .ok_or_else(|| GgufError::MissingTensor(dir.gguf_tensor_name.clone()))?;
-        if info.ggml_type() != GgmlType::Iq4Xs {
+        let src_type = info.ggml_type();
+        let src_qtype = src_type.to_core_quant_type()?;
+        if dir.target_format != WeightFormat::FpgaCptcTrellis && src_type != GgmlType::Iq4Xs {
             return Err(PackError::UnsupportedSourceType {
                 tensor: dir.gguf_tensor_name.clone(),
-                actual: info.ggml_type(),
+                actual: src_type,
             });
         }
         if info.dims().len() != 2 {
@@ -204,19 +198,29 @@ pub fn pack_iq4_xs_bundle(
                 tensor_rows: rows_total,
             });
         }
-        let row_bytes = dir.target_format.row_bytes(cols)? as u64;
+        let src_row_bytes = src_qtype
+            .row_bytes(cols)
+            .map_err(|_| PackError::SizeOverflow)? as u64;
+        let dst_row_bytes = dir.target_format.row_bytes(cols)? as u64;
         let src_offset = (dir.rows.start() as u64)
-            .checked_mul(row_bytes)
+            .checked_mul(src_row_bytes)
             .ok_or(PackError::SizeOverflow)?;
         let byte_len = (dir.rows.len() as u64)
-            .checked_mul(row_bytes)
+            .checked_mul(dst_row_bytes)
             .ok_or(PackError::SizeOverflow)?;
 
         tensor_row_ranges
             .entry(dir.gguf_tensor_name.as_str())
             .or_default()
             .push((dir.rows.start(), dir.rows.end(), dir.slice_name.as_str()));
-        validated.push((dir, shape, src_offset, byte_len));
+        validated.push((
+            dir,
+            shape,
+            src_qtype,
+            src_row_bytes as usize,
+            src_offset,
+            byte_len,
+        ));
     }
 
     for (tensor_name, mut ranges) in tensor_row_ranges {
@@ -239,7 +243,7 @@ pub fn pack_iq4_xs_bundle(
     let mut chunk_buf = vec![0u8; STREAM_CHUNK_BYTES];
 
     let stream_res = (|| -> Result<(), PackError> {
-        for (dir, shape, src_offset, byte_len) in validated {
+        for (dir, shape, src_qtype, src_row_bytes, src_offset, byte_len) in validated {
             let blob_name = default_blob_filename(dir.target_format);
             let writer = match writers.entry(blob_name) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -250,16 +254,34 @@ pub fn pack_iq4_xs_bundle(
             let align = dir.target_format.required_alignment() as u64;
             let dst_offset = writer.align_to(align)?;
 
-            let mut remaining = byte_len;
-            let mut cursor = src_offset;
-            while remaining > 0 {
-                let n = remaining.min(chunk_buf.len() as u64) as usize;
-                gguf.read_tensor_slice(&dir.gguf_tensor_name, cursor, &mut chunk_buf[..n])?;
-                writer.write_bytes(&chunk_buf[..n])?;
-                cursor = cursor
-                    .checked_add(n as u64)
-                    .ok_or(PackError::SizeOverflow)?;
-                remaining -= n as u64;
+            if dir.target_format == WeightFormat::FpgaCptcTrellis {
+                let cols = shape.cols();
+                let cptc_rb = cptc_row_bytes(cols)?;
+                let mut src_row = vec![0u8; src_row_bytes];
+                let mut f32_row = vec![0.0_f32; cols];
+                let mut cptc_row = vec![0u8; cptc_rb];
+                let mut cursor = src_offset;
+                for _ in 0..dir.rows.len() {
+                    gguf.read_tensor_slice(&dir.gguf_tensor_name, cursor, &mut src_row)?;
+                    dequantize_row(src_qtype, &src_row, &mut f32_row)?;
+                    quantize_cptc_row(&f32_row, &mut cptc_row)?;
+                    writer.write_bytes(&cptc_row)?;
+                    cursor = cursor
+                        .checked_add(src_row_bytes as u64)
+                        .ok_or(PackError::SizeOverflow)?;
+                }
+            } else {
+                let mut remaining = byte_len;
+                let mut cursor = src_offset;
+                while remaining > 0 {
+                    let n = remaining.min(chunk_buf.len() as u64) as usize;
+                    gguf.read_tensor_slice(&dir.gguf_tensor_name, cursor, &mut chunk_buf[..n])?;
+                    writer.write_bytes(&chunk_buf[..n])?;
+                    cursor = cursor
+                        .checked_add(n as u64)
+                        .ok_or(PackError::SizeOverflow)?;
+                    remaining -= n as u64;
+                }
             }
 
             slices.push(PackedTensorSlice::new(
@@ -339,10 +361,6 @@ pub enum PackError {
         tensor: String,
         actual: GgmlType,
     },
-    UnsupportedPackTarget {
-        tensor: String,
-        target: WeightFormat,
-    },
     NotMatrixTensor {
         tensor: String,
         rank: usize,
@@ -353,10 +371,24 @@ pub enum PackError {
         tensor_rows: usize,
     },
     SizeOverflow,
+    Quant(QuantError),
+    Cptc(CptcError),
     Gguf(GgufError),
     Bundle(BundleError),
     Tensor(TensorError),
     Io(std::io::Error),
+}
+
+impl From<QuantError> for PackError {
+    fn from(value: QuantError) -> Self {
+        Self::Quant(value)
+    }
+}
+
+impl From<CptcError> for PackError {
+    fn from(value: CptcError) -> Self {
+        Self::Cptc(value)
+    }
 }
 
 impl From<GgufError> for PackError {
@@ -393,10 +425,6 @@ impl fmt::Display for PackError {
                 f,
                 "tensor `{tensor}` has GGML type {actual:?}; IQ4_XS packer requires Iq4Xs"
             ),
-            Self::UnsupportedPackTarget { tensor, target } => write!(
-                f,
-                "tensor `{tensor}` target format {target:?} requires dedicated trellis encoder"
-            ),
             Self::NotMatrixTensor { tensor, rank } => {
                 write!(f, "tensor `{tensor}` has rank {rank}, expected 2D matrix")
             }
@@ -409,6 +437,8 @@ impl fmt::Display for PackError {
                 "row slice end {row_end} exceeds tensor `{tensor}` row count {tensor_rows}"
             ),
             Self::SizeOverflow => write!(f, "pack byte size arithmetic overflow"),
+            Self::Quant(err) => write!(f, "source dequantization error: {err}"),
+            Self::Cptc(err) => write!(f, "CPTC encoding error: {err}"),
             Self::Gguf(err) => write!(f, "GGUF error: {err}"),
             Self::Bundle(err) => write!(f, "bundle error: {err}"),
             Self::Tensor(err) => write!(f, "tensor error: {err}"),
@@ -540,10 +570,31 @@ mod tests {
             },
         ];
         assert!(matches!(
-            pack_iq4_xs_bundle(&mut gguf, "MiniQwen", cfg, &overlap, &bad_dir),
+            pack_iq4_xs_bundle(&mut gguf, "MiniQwen", cfg.clone(), &overlap, &bad_dir),
             Err(PackError::OverlappingRowDirectives { .. })
         ));
         assert!(!bad_dir.exists());
+
+        // Pack a 2-bit CPTC 8-state trellis slice from IQ4_XS and verify raw decode roundtrip.
+        let cptc_dir = dir.path().join("cptc_bundle");
+        let cptc_dirs = vec![PackDirective {
+            gguf_tensor_name: "blk.0.ffn_gate.weight".to_owned(),
+            slice_name: "blk.0.ffn_gate.cptc".to_owned(),
+            layer: Some(layer0),
+            role: TensorRole::FfnGate,
+            rows: RowRange::new(0, 4, 8)?,
+            target_format: WeightFormat::FpgaCptcTrellis,
+        }];
+        let cptc_manifest = pack_iq4_xs_bundle(&mut gguf, "MiniQwen", cfg, &cptc_dirs, &cptc_dir)?;
+        let raw_cptc =
+            cptc_manifest.slices()[0].read_raw_bytes(&cptc_dir, DEFAULT_MAX_SLICE_READ_BYTES)?;
+        let rb = cptc_row_bytes(256)?;
+        assert_eq!(raw_cptc.len(), 4 * rb);
+        let mut dec = vec![0.0_f32; 256];
+        for r in 0..4 {
+            fwe_core::cptc::dequantize_cptc_row(&raw_cptc[r * rb..(r + 1) * rb], 256, &mut dec)?;
+            assert!(dec.iter().all(|v| v.is_finite()));
+        }
         Ok(())
     }
 }

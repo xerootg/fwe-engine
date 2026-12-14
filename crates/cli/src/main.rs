@@ -24,6 +24,9 @@ use fwe_core::tensor::{
     WeightFormat,
 };
 use fwe_formats::gguf::{GgmlType, GgufFile};
+use fwe_formats::model_bundle::{
+    DEFAULT_BUNDLE_MANIFEST, ModelBundleReader, pack_qwen35_model_bundle,
+};
 use fwe_formats::packer::{PackDirective, pack_iq4_xs_bundle};
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::arena::DecodeArena;
@@ -62,6 +65,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "inspect-gguf" => cmd_inspect_gguf(&args[1..]),
         "plan" => cmd_plan(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
+        "pack-model" => cmd_pack_model(&args[1..]),
         "bench-cpu" => cmd_bench_cpu(&args[1..]),
         "bench-cuda" => {
             if args.len() > 1 {
@@ -108,19 +112,22 @@ fn print_usage() {
         "  plan [--u200] [--cptc]             Compute role-split placement across CPU/GPU/FPGA"
     );
     println!(
-        "  pack <in.gguf> <out-dir> [--u200]  Pack IQ4_XS FFN slices into hardware-native bundle"
+        "  pack <in.gguf> <out-dir> [--u200] [--cptc]  Pack FFN slices into hardware-native bundle"
     );
     println!(
-        "  bench-cpu [--threads N] [--k 1..8] [--iters N]  Benchmark AVX2 K-column FFN matmul"
+        "  pack-model <in.gguf> <out-dir> [--cptc-ffn] [--threads N]  Pack full runnable model bundle"
+    );
+    println!(
+        "  bench-cpu [--threads N] [--k 1..32] [--iters N]  Benchmark AVX2 K-column FFN matmul"
     );
     println!(
         "  bench-cuda                         Benchmark all CUDA GEMV kernels and launch overhead"
     );
     println!(
-        "  generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]"
+        "  generate <path.gguf|bundle-dir> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]"
     );
     println!(
-        "  serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
+        "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
     );
     println!(
         "  verify-cuda                        Verify all 10 CUDA warp kernels against fwe-core"
@@ -181,17 +188,19 @@ fn cmd_inspect_gguf(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.len() < 2 {
-        return Err("usage: fwe pack <in.gguf> <out-dir> [--u200]".into());
+        return Err("usage: fwe pack <in.gguf> <out-dir> [--u200] [--cptc]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let out_dir = Path::new(&args[1]);
     let mut use_u200 = false;
+    let mut use_cptc = false;
     for flag in &args[2..] {
         match flag.as_str() {
             "--u200" => use_u200 = true,
+            "--cptc" => use_cptc = true,
             other => {
                 return Err(format!(
-                    "unknown flag `{other}` (usage: fwe pack <in.gguf> <out-dir> [--u200])"
+                    "unknown flag `{other}` (usage: fwe pack <in.gguf> <out-dir> [--u200] [--cptc])"
                 )
                 .into());
             }
@@ -212,9 +221,9 @@ fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let cpu_caps = CpuBackend::host_ddr5_capabilities()?;
     let gpu = CudaDeviceProfile::discrete_ampere_6gb()?;
     let fpga = if use_u200 {
-        FpgaBoardProfile::alveo_u200(false)?
+        FpgaBoardProfile::alveo_u200(use_cptc)?
     } else {
-        FpgaBoardProfile::kintex_ku5p(false)?
+        FpgaBoardProfile::kintex_ku5p(use_cptc)?
     };
     let inv = DeviceInventory::new(
         cpu_caps,
@@ -278,6 +287,98 @@ fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         out_dir.display()
     );
     Ok(())
+}
+
+fn cmd_pack_model(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.len() < 2 {
+        return Err("usage: fwe pack-model <in.gguf> <out-dir> [--cptc-ffn] [--threads N]".into());
+    }
+    let gguf_path = Path::new(&args[0]);
+    let out_dir = Path::new(&args[1]);
+    let mut cptc_ffn = false;
+    let mut threads = DEFAULT_CPU_THREADS;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cptc-ffn" => {
+                cptc_ffn = true;
+                i += 1;
+            }
+            "--threads" => {
+                i += 1;
+                threads = args.get(i).ok_or("--threads requires a value")?.parse()?;
+                if threads == 0 {
+                    return Err("--threads must be >= 1".into());
+                }
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown flag `{other}` (usage: fwe pack-model <in.gguf> <out-dir> [--cptc-ffn] [--threads N])"
+                )
+                .into());
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut gguf = GgufFile::open(gguf_path)?;
+    let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
+    let model_id = gguf
+        .metadata()
+        .get("general.name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Qwen3.8-27B")
+        .to_owned();
+    let manifest =
+        pack_qwen35_model_bundle(&mut gguf, &tokenizer, model_id, out_dir, cptc_ffn, threads)?;
+    let total_gib: f64 = manifest
+        .tensors()
+        .iter()
+        .map(|t| t.byte_len() as f64)
+        .sum::<f64>()
+        / (1024.0 * 1024.0 * 1024.0);
+    println!(
+        "Packed {} tensors ({:.2} GiB, cptc_ffn={}) into {} in {:.2}s",
+        manifest.tensors().len(),
+        total_gib,
+        cptc_ffn,
+        out_dir.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Loads `(BpeTokenizer, GgufCpuModel)` from either a `.gguf` file or a pre-packed runnable
+/// model bundle directory containing `model_bundle.json`.
+pub(crate) fn load_model_and_tokenizer(
+    model_path: &Path,
+    threads: usize,
+    gpu_vram_bytes: u64,
+    cuda_state: Option<CudaStateConfig>,
+    fpga_cfg: Option<&FpgaSplitConfig>,
+) -> Result<(BpeTokenizer, GgufCpuModel), Box<dyn std::error::Error>> {
+    let is_bundle = model_path.is_dir() || model_path.join(DEFAULT_BUNDLE_MANIFEST).is_file();
+    if is_bundle {
+        let reader = ModelBundleReader::open(model_path)?;
+        let tokenizer = reader.load_tokenizer()?;
+        let model = GgufCpuModel::from_model_bundle(
+            &reader,
+            threads,
+            gpu_vram_bytes,
+            cuda_state,
+            fpga_cfg,
+        )?;
+        Ok((tokenizer, model))
+    } else {
+        let mut gguf = GgufFile::open(model_path)?;
+        let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
+        let model =
+            GgufCpuModel::from_gguf(&mut gguf, threads, gpu_vram_bytes, cuda_state, fpga_cfg)?;
+        Ok((tokenizer, model))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -766,10 +867,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         enable_snapshots: use_speculative,
     });
     let t_load = Instant::now();
-    let mut gguf = GgufFile::open(gguf_path)?;
-    let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
-    let mut model = GgufCpuModel::from_gguf(
-        &mut gguf,
+    let (tokenizer, mut model) = load_model_and_tokenizer(
+        gguf_path,
         threads,
         gpu_vram_bytes,
         cuda_state,
@@ -1239,12 +1338,13 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             + ms(p.cpu_iq4xs_ns)
             + ms(p.fpga_split_ns)
             + ms(p.cpu_mixed_ns)
-            + ms(p.cpu_mixed_scalar_ns);
+            + ms(p.cpu_mixed_scalar_ns)
+            + ms(p.cpu_cptc_ns);
         eprintln!(
             "Profile (ms/step over {decode_steps} steps, total={total_ms:.2} ms/step):\n  \
              cuda_fused_gdn={:.2} ({} calls) | cuda_fused_qkv={:.2} ({}) | cuda_mixer={:.2} ({}: qkv={:.2}, z={:.2}, ab={:.2}, ssm_out={:.2}, attn_q={:.2}, attn_kv={:.2}, attn_o={:.2}, gpu_ffn={:.2})\n  \
              cuda_lm_head={:.2} ({}) | cuda_kv_gqa={:.2} ({}) | cuda_gdn={:.2} ({})\n  \
-             fpga_split={:.2} (wait={:.2}, {}) | cpu_iq4xs={:.2} ({}) | cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | other={:.2}",
+             fpga_split={:.2} (wait={:.2}, {}) | cpu_iq4xs={:.2} ({}) | cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | cpu_cptc={:.2} ({}) | other={:.2}",
             ms(p.cuda_fused_gdn_ns),
             p.cuda_fused_gdn_calls,
             ms(p.cuda_fused_qkv_ns),
@@ -1274,6 +1374,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             p.cpu_mixed_calls,
             ms(p.cpu_mixed_scalar_ns),
             p.cpu_mixed_scalar_calls,
+            ms(p.cpu_cptc_ns),
+            p.cpu_cptc_calls,
             (total_ms - accounted).max(0.0),
         );
     }
