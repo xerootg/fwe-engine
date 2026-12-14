@@ -861,134 +861,7 @@ impl GgufFile {
 
     /// Extracts a validated Qwen3.8 (`qwen35`) `ModelConfig` from GGUF metadata and tensor shapes.
     pub fn extract_qwen35_config(&self) -> Result<ModelConfig, GgufError> {
-        let arch = self
-            .metadata
-            .get("general.architecture")
-            .and_then(GgufValue::as_str)
-            .ok_or(GgufError::MissingMetadata("general.architecture"))?;
-        if arch != "qwen35" {
-            return Err(GgufError::UnsupportedArchitecture(arch.to_owned()));
-        }
-
-        let block_count = self.req_usize("qwen35.block_count")?;
-        if block_count > MAX_MODEL_LAYERS {
-            return Err(GgufError::LimitExceeded {
-                field: "qwen35.block_count",
-                actual: block_count as u64,
-                limit: MAX_MODEL_LAYERS as u64,
-            });
-        }
-        let mtp_layers = self.opt_usize("qwen35.nextn_predict_layers", 0)?;
-        if mtp_layers >= block_count {
-            return Err(GgufError::InvalidMetadataValue(
-                "qwen35.nextn_predict_layers >= qwen35.block_count",
-            ));
-        }
-        let trunk_layers = block_count - mtp_layers;
-
-        let hidden_size = self.req_usize("qwen35.embedding_length")?;
-        let intermediate_size = self.req_usize("qwen35.feed_forward_length")?;
-        let max_pos = self.req_usize("qwen35.context_length")?;
-        let q_heads = self.req_usize("qwen35.attention.head_count")?;
-        let kv_heads = self.req_usize("qwen35.attention.head_count_kv")?;
-        let head_dim = self.req_usize("qwen35.attention.key_length")?;
-        if let Some(val_dim) = self.opt_present_usize("qwen35.attention.value_length")?
-            && val_dim != head_dim
-        {
-            return Err(GgufError::InvalidMetadataValue(
-                "qwen35.attention.value_length != qwen35.attention.key_length",
-            ));
-        }
-        let rms_norm_eps = self.req_f64("qwen35.attention.layer_norm_rms_epsilon")? as f32;
-
-        let rope_theta = self.req_f64("qwen35.rope.freq_base")?;
-        let rotary_dim = self.req_usize("qwen35.rope.dimension_count")?;
-        let mrope_section = self.read_mrope_section(rotary_dim)?;
-
-        let conv_kernel = self.req_usize("qwen35.ssm.conv_kernel")?;
-        let state_size = self.req_usize("qwen35.ssm.state_size")?;
-        let group_count = self.req_usize("qwen35.ssm.group_count")?;
-        let dt_rank = self.req_usize("qwen35.ssm.time_step_rank")?;
-        let value_head_dim = match self.opt_present_usize("qwen35.ssm.inner_size")? {
-            Some(inner_size) => {
-                if dt_rank == 0 || inner_size == 0 || !inner_size.is_multiple_of(dt_rank) {
-                    return Err(GgufError::InvalidMetadataValue("qwen35.ssm.inner_size"));
-                }
-                inner_size / dt_rank
-            }
-            None => state_size,
-        };
-
-        let full_attn_interval = self.opt_usize("qwen35.full_attention_interval", 4)?;
-        if full_attn_interval == 0 {
-            return Err(GgufError::InvalidMetadataValue(
-                "qwen35.full_attention_interval must be > 0",
-            ));
-        }
-
-        let mut layer_kinds = Vec::with_capacity(trunk_layers);
-        for i in 0..trunk_layers {
-            if (i + 1).is_multiple_of(full_attn_interval) {
-                layer_kinds.push(LayerKind::FullAttention);
-            } else {
-                layer_kinds.push(LayerKind::LinearAttention);
-            }
-        }
-
-        // Prefer authoritative vocab_size key or embedding/output matrix row counts so
-        // padded embedding matrices are never undercounted by unpadded tokenizer lists.
-        let vocab_u64 = match self.opt_present_u64("qwen35.vocab_size")? {
-            Some(v) if v > 0 => v,
-            Some(_) => return Err(GgufError::InvalidMetadataValue("qwen35.vocab_size")),
-            None => self
-                .tensor("output.weight")
-                .and_then(|t| t.dims().get(1).copied())
-                .or_else(|| {
-                    self.tensor("token_embd.weight")
-                        .and_then(|t| t.dims().get(1).copied())
-                })
-                .or_else(|| {
-                    self.metadata
-                        .get("tokenizer.ggml.tokens")
-                        .and_then(GgufValue::array_len)
-                        .filter(|&n| n > 0)
-                })
-                .ok_or(GgufError::MissingMetadata("vocab_size"))?,
-        };
-        let vocab_size = usize::try_from(vocab_u64)
-            .map_err(|_| GgufError::InvalidMetadataValue("vocab_size"))?;
-
-        let eos_u64 = self.opt_u64("tokenizer.ggml.eos_token_id", 0)?;
-        let eos_u32 = u32::try_from(eos_u64)
-            .map_err(|_| GgufError::InvalidMetadataValue("tokenizer.ggml.eos_token_id"))?;
-
-        let tie_word_embeddings = self.tensor("output.weight").is_none();
-
-        let attention = AttentionSpec::new(q_heads, kv_heads, head_dim, true)?;
-        let linear_attention = LinearAttentionSpec::new(
-            conv_kernel,
-            group_count,
-            state_size,
-            dt_rank,
-            value_head_dim,
-        )?;
-        let rope = RopeSpec::new(rope_theta, rotary_dim, head_dim, true, mrope_section)?;
-        let mtp = MtpSpec::new(mtp_layers, false);
-
-        Ok(ModelConfig::new(
-            hidden_size,
-            intermediate_size,
-            vocab_size,
-            max_pos,
-            rms_norm_eps,
-            tie_word_embeddings,
-            eos_u32,
-            layer_kinds,
-            attention,
-            linear_attention,
-            rope,
-            mtp,
-        )?)
+        extract_qwen35_config_from(&self.metadata, |name| self.tensor(name))
     }
 
     /// Extracts a validated Qwen4 MoE (`qwen4exp`) `Qwen4Config` from this single-file GGUF.
@@ -996,53 +869,8 @@ impl GgufFile {
         extract_qwen4_config_from(&self.metadata, |name| self.tensor(name))
     }
 
-    fn req_usize(&self, key: &'static str) -> Result<usize, GgufError> {
-        let v = self
-            .metadata
-            .get(key)
-            .ok_or(GgufError::MissingMetadata(key))?
-            .as_u64()
-            .ok_or(GgufError::InvalidMetadataValue(key))?;
-        usize::try_from(v).map_err(|_| GgufError::InvalidMetadataValue(key))
-    }
-
     fn opt_present_u64(&self, key: &'static str) -> Result<Option<u64>, GgufError> {
-        match self.metadata.get(key) {
-            None => Ok(None),
-            Some(val) => val
-                .as_u64()
-                .map(Some)
-                .ok_or(GgufError::InvalidMetadataValue(key)),
-        }
-    }
-
-    fn opt_u64(&self, key: &'static str, default: u64) -> Result<u64, GgufError> {
-        Ok(self.opt_present_u64(key)?.unwrap_or(default))
-    }
-
-    fn opt_present_usize(&self, key: &'static str) -> Result<Option<usize>, GgufError> {
-        match self.opt_present_u64(key)? {
-            None => Ok(None),
-            Some(v) => usize::try_from(v)
-                .map(Some)
-                .map_err(|_| GgufError::InvalidMetadataValue(key)),
-        }
-    }
-
-    fn opt_usize(&self, key: &'static str, default: usize) -> Result<usize, GgufError> {
-        Ok(self.opt_present_usize(key)?.unwrap_or(default))
-    }
-
-    fn req_f64(&self, key: &'static str) -> Result<f64, GgufError> {
-        self.metadata
-            .get(key)
-            .ok_or(GgufError::MissingMetadata(key))?
-            .as_f64()
-            .ok_or(GgufError::InvalidMetadataValue(key))
-    }
-
-    fn read_mrope_section(&self, rotary_dim: usize) -> Result<[usize; 3], GgufError> {
-        read_mrope_section_from(&self.metadata, "qwen35.rope.dimension_sections", rotary_dim)
+        meta_opt_u64(&self.metadata, key)
     }
 }
 
@@ -1090,7 +918,7 @@ impl ShardedGgufFile {
                     reason: "filename shard count does not match split.count metadata",
                 });
             }
-            if initial_no + 1 != file_shard_1based as u64 {
+            if initial_no.checked_add(1) != Some(file_shard_1based as u64) {
                 return Err(GgufError::InvalidShard {
                     path: path.to_path_buf(),
                     reason: "filename shard index does not match split.no metadata",
@@ -1128,7 +956,10 @@ impl ShardedGgufFile {
             opened
         };
 
-        let total_tensors: usize = shards.iter().map(|s| s.tensors().len()).sum();
+        let total_tensors: usize = shards
+            .iter()
+            .try_fold(0usize, |acc, s| acc.checked_add(s.tensors().len()))
+            .ok_or(GgufError::SizeOverflow)?;
         if let Some(expected_total) = shards[0].opt_present_u64("split.tensors.count")?
             && expected_total != total_tensors as u64
         {
@@ -1247,9 +1078,9 @@ impl ShardedGgufFile {
         self.shards[shard_idx].read_tensor_f32(tensor_name, expected_dims)
     }
 
-    /// Extracts a validated Qwen3.8 (`qwen35`) `ModelConfig`.
+    /// Extracts a validated Qwen3.8 (`qwen35`) `ModelConfig` across all shards.
     pub fn extract_qwen35_config(&self) -> Result<ModelConfig, GgufError> {
-        self.shards[0].extract_qwen35_config()
+        extract_qwen35_config_from(self.metadata(), |name| self.tensor(name))
     }
 
     /// Extracts a validated Qwen4 MoE (`qwen4exp`) `Qwen4Config` across all shards.
@@ -1427,6 +1258,158 @@ fn meta_opt_bool_array(
         }
     }
     Ok(Some(out))
+}
+
+fn meta_opt_usize(
+    metadata: &HashMap<String, GgufValue>,
+    key: &'static str,
+) -> Result<Option<usize>, GgufError> {
+    match meta_opt_u64(metadata, key)? {
+        None => Ok(None),
+        Some(v) => usize::try_from(v)
+            .map(Some)
+            .map_err(|_| GgufError::InvalidMetadataValue(key)),
+    }
+}
+
+fn meta_req_f64(
+    metadata: &HashMap<String, GgufValue>,
+    key: &'static str,
+) -> Result<f64, GgufError> {
+    metadata
+        .get(key)
+        .ok_or(GgufError::MissingMetadata(key))?
+        .as_f64()
+        .ok_or(GgufError::InvalidMetadataValue(key))
+}
+
+fn extract_qwen35_config_from<'a>(
+    metadata: &HashMap<String, GgufValue>,
+    lookup_tensor: impl Fn(&str) -> Option<&'a GgufTensorInfo>,
+) -> Result<ModelConfig, GgufError> {
+    let arch = metadata
+        .get("general.architecture")
+        .and_then(GgufValue::as_str)
+        .ok_or(GgufError::MissingMetadata("general.architecture"))?;
+    if arch != "qwen35" {
+        return Err(GgufError::UnsupportedArchitecture(arch.to_owned()));
+    }
+
+    let block_count = meta_req_usize(metadata, "qwen35.block_count")?;
+    if block_count > MAX_MODEL_LAYERS {
+        return Err(GgufError::LimitExceeded {
+            field: "qwen35.block_count",
+            actual: block_count as u64,
+            limit: MAX_MODEL_LAYERS as u64,
+        });
+    }
+    let mtp_layers = meta_opt_usize(metadata, "qwen35.nextn_predict_layers")?.unwrap_or(0);
+    if mtp_layers >= block_count {
+        return Err(GgufError::InvalidMetadataValue(
+            "qwen35.nextn_predict_layers >= qwen35.block_count",
+        ));
+    }
+    let trunk_layers = block_count - mtp_layers;
+
+    let hidden_size = meta_req_usize(metadata, "qwen35.embedding_length")?;
+    let intermediate_size = meta_req_usize(metadata, "qwen35.feed_forward_length")?;
+    let max_pos = meta_req_usize(metadata, "qwen35.context_length")?;
+    let q_heads = meta_req_usize(metadata, "qwen35.attention.head_count")?;
+    let kv_heads = meta_req_usize(metadata, "qwen35.attention.head_count_kv")?;
+    let head_dim = meta_req_usize(metadata, "qwen35.attention.key_length")?;
+    if let Some(val_dim) = meta_opt_usize(metadata, "qwen35.attention.value_length")?
+        && val_dim != head_dim
+    {
+        return Err(GgufError::InvalidMetadataValue(
+            "qwen35.attention.value_length != qwen35.attention.key_length",
+        ));
+    }
+    let rms_norm_eps = meta_req_f64(metadata, "qwen35.attention.layer_norm_rms_epsilon")? as f32;
+
+    let rope_theta = meta_req_f64(metadata, "qwen35.rope.freq_base")?;
+    let rotary_dim = meta_req_usize(metadata, "qwen35.rope.dimension_count")?;
+    let mrope_section =
+        read_mrope_section_from(metadata, "qwen35.rope.dimension_sections", rotary_dim)?;
+
+    let conv_kernel = meta_req_usize(metadata, "qwen35.ssm.conv_kernel")?;
+    let state_size = meta_req_usize(metadata, "qwen35.ssm.state_size")?;
+    let group_count = meta_req_usize(metadata, "qwen35.ssm.group_count")?;
+    let dt_rank = meta_req_usize(metadata, "qwen35.ssm.time_step_rank")?;
+    let value_head_dim = match meta_opt_usize(metadata, "qwen35.ssm.inner_size")? {
+        Some(inner_size) => {
+            if dt_rank == 0 || inner_size == 0 || !inner_size.is_multiple_of(dt_rank) {
+                return Err(GgufError::InvalidMetadataValue("qwen35.ssm.inner_size"));
+            }
+            inner_size / dt_rank
+        }
+        None => state_size,
+    };
+
+    let full_attn_interval =
+        meta_opt_usize(metadata, "qwen35.full_attention_interval")?.unwrap_or(4);
+    if full_attn_interval == 0 {
+        return Err(GgufError::InvalidMetadataValue(
+            "qwen35.full_attention_interval must be > 0",
+        ));
+    }
+
+    let mut layer_kinds = Vec::with_capacity(trunk_layers);
+    for i in 0..trunk_layers {
+        if (i + 1).is_multiple_of(full_attn_interval) {
+            layer_kinds.push(LayerKind::FullAttention);
+        } else {
+            layer_kinds.push(LayerKind::LinearAttention);
+        }
+    }
+
+    let vocab_u64 = match meta_opt_u64(metadata, "qwen35.vocab_size")? {
+        Some(v) if v > 0 => v,
+        Some(_) => return Err(GgufError::InvalidMetadataValue("qwen35.vocab_size")),
+        None => lookup_tensor("output.weight")
+            .and_then(|t| t.dims().get(1).copied())
+            .or_else(|| lookup_tensor("token_embd.weight").and_then(|t| t.dims().get(1).copied()))
+            .or_else(|| {
+                metadata
+                    .get("tokenizer.ggml.tokens")
+                    .and_then(GgufValue::array_len)
+                    .filter(|&n| n > 0)
+            })
+            .ok_or(GgufError::MissingMetadata("vocab_size"))?,
+    };
+    let vocab_size =
+        usize::try_from(vocab_u64).map_err(|_| GgufError::InvalidMetadataValue("vocab_size"))?;
+
+    let eos_u64 = meta_opt_u64(metadata, "tokenizer.ggml.eos_token_id")?.unwrap_or(0);
+    let eos_u32 = u32::try_from(eos_u64)
+        .map_err(|_| GgufError::InvalidMetadataValue("tokenizer.ggml.eos_token_id"))?;
+
+    let tie_word_embeddings = lookup_tensor("output.weight").is_none();
+
+    let attention = AttentionSpec::new(q_heads, kv_heads, head_dim, true)?;
+    let linear_attention = LinearAttentionSpec::new(
+        conv_kernel,
+        group_count,
+        state_size,
+        dt_rank,
+        value_head_dim,
+    )?;
+    let rope = RopeSpec::new(rope_theta, rotary_dim, head_dim, true, mrope_section)?;
+    let mtp = MtpSpec::new(mtp_layers, false);
+
+    Ok(ModelConfig::new(
+        hidden_size,
+        intermediate_size,
+        vocab_size,
+        max_pos,
+        rms_norm_eps,
+        tie_word_embeddings,
+        eos_u32,
+        layer_kinds,
+        attention,
+        linear_attention,
+        rope,
+        mtp,
+    )?)
 }
 
 fn extract_qwen4_config_from<'a>(

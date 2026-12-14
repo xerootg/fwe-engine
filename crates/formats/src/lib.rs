@@ -9,3 +9,4 @@ pub mod io;
 pub mod model_bundle;
 pub mod packer;
 pub mod tokenizer;
+mod unicode_mark;

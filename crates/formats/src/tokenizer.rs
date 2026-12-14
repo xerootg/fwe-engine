@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::gguf::{GgufError, GgufFile, GgufValue, ShardedGgufFile};
 use crate::io::{BoundedIoError, read_bounded, write_atomic};
+use crate::unicode_mark::is_unicode_mark;
 
 /// Hard cap on serialized bundle tokenizer JSON file size (128 MiB).
 pub const MAX_TOKENIZER_JSON_BYTES: u64 = 128 * 1024 * 1024;
@@ -533,7 +534,7 @@ impl BpeTokenizer {
         let mut ids: Vec<u32> = Vec::new();
         let mut next_ids: Vec<u32> = Vec::new();
         let mut direct_buf = String::new();
-        for piece in PreTokenIter::new(text) {
+        for piece in PreTokenIter::new(text, self.ignore_merges) {
             if self.ignore_merges {
                 direct_buf.clear();
                 for &b in piece.as_bytes() {
@@ -619,15 +620,20 @@ fn build_gpt2_byte_to_unicode() -> [char; 256] {
     table
 }
 
-/// Zero-dependency pre-tokenizer matching the Qwen2 / Qwen3.5 byte-level BPE split pattern:
-/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// Zero-dependency pre-tokenizer matching the Qwen2 / Qwen3.5 / Qwen4 byte-level BPE split pattern:
+/// - Qwen3.5: `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// - Qwen4 (`include_marks = true`): replaces `\p{L}` body/exclusion with `[\p{L}\p{M}]` per `tokenizer_config.json`.
 struct PreTokenIter<'a> {
     rest: &'a str,
+    include_marks: bool,
 }
 
 impl<'a> PreTokenIter<'a> {
-    const fn new(text: &'a str) -> Self {
-        Self { rest: text }
+    const fn new(text: &'a str, include_marks: bool) -> Self {
+        Self {
+            rest: text,
+            include_marks,
+        }
     }
 }
 
@@ -639,7 +645,7 @@ impl<'a> Iterator for PreTokenIter<'a> {
             return None;
         }
         let s = self.rest;
-        let len = next_qwen_pretoken_len(s);
+        let len = next_qwen_pretoken_len(s, self.include_marks);
         let piece = &s[..len];
         self.rest = &s[len..];
         Some(piece)
@@ -648,6 +654,10 @@ impl<'a> Iterator for PreTokenIter<'a> {
 
 fn is_letter(c: char) -> bool {
     c.is_alphabetic()
+}
+
+fn is_word_body(c: char, include_marks: bool) -> bool {
+    c.is_alphabetic() || (include_marks && is_unicode_mark(c))
 }
 
 fn is_number(c: char) -> bool {
@@ -676,7 +686,7 @@ fn match_contraction_len(s: &str) -> Option<usize> {
     None
 }
 
-fn next_qwen_pretoken_len(s: &str) -> usize {
+fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
     // Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
     if let Some(len) = match_contraction_len(s) {
         return len;
@@ -687,11 +697,11 @@ fn next_qwen_pretoken_len(s: &str) -> usize {
         return 0;
     };
 
-    // Branch 2: [^\r\n\p{L}\p{N}]?\p{L}+
-    if is_letter(first) {
+    // Branch 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ (or \p{L}+ when !include_marks)
+    if is_letter(first) || (include_marks && is_unicode_mark(first)) {
         let mut end = first.len_utf8();
         for (idx, c) in chars {
-            if is_letter(c) {
+            if is_word_body(c, include_marks) {
                 end = idx + c.len_utf8();
             } else {
                 break;
@@ -702,11 +712,11 @@ fn next_qwen_pretoken_len(s: &str) -> usize {
     if !is_newline(first) && !is_number(first) {
         let mut look = chars.clone();
         if let Some((second_idx, second)) = look.next()
-            && is_letter(second)
+            && is_word_body(second, include_marks)
         {
             let mut end = second_idx + second.len_utf8();
             for (idx, c) in look {
-                if is_letter(c) {
+                if is_word_body(c, include_marks) {
                     end = idx + c.len_utf8();
                 } else {
                     break;
@@ -721,11 +731,13 @@ fn next_qwen_pretoken_len(s: &str) -> usize {
         return first.len_utf8();
     }
 
-    // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n]*
+    // Branch 4:  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* (or [^\s\p{L}\p{N}] when !include_marks)
     let punct_start = if first == ' ' {
         let mut look = chars.clone();
         match look.next() {
-            Some((idx, c)) if !c.is_whitespace() && !is_letter(c) && !is_number(c) => {
+            Some((idx, c))
+                if !c.is_whitespace() && !is_word_body(c, include_marks) && !is_number(c) =>
+            {
                 Some((idx, c, look))
             }
             _ => None,
@@ -739,7 +751,11 @@ fn next_qwen_pretoken_len(s: &str) -> usize {
         let mut end = start_idx + c0.len_utf8();
         let mut trailing_nl = false;
         for (idx, c) in &mut it {
-            if !trailing_nl && !c.is_whitespace() && !is_letter(c) && !is_number(c) {
+            if !trailing_nl
+                && !c.is_whitespace()
+                && !is_word_body(c, include_marks)
+                && !is_number(c)
+            {
                 end = idx + c.len_utf8();
             } else if is_newline(c) {
                 trailing_nl = true;
@@ -928,11 +944,16 @@ mod tests {
 
     #[test]
     fn qwen_pretokenizer_splits_contractions_digits_and_spaces() {
-        let pieces: Vec<&str> = PreTokenIter::new("Hello, I'm 42!\n  next").collect();
+        let pieces: Vec<&str> = PreTokenIter::new("Hello, I'm 42!\n  next", false).collect();
         assert_eq!(
             pieces,
             vec!["Hello", ",", " I", "'m", " ", "4", "2", "!\n", " ", " next"]
         );
+        // Qwen4 mode preserves combining marks (\p{M}) in words, while Qwen3.5 mode stays unchanged.
+        let q4_pieces: Vec<&str> = PreTokenIter::new("cafe\u{0301}!", true).collect();
+        assert_eq!(q4_pieces, vec!["cafe\u{0301}", "!"]);
+        let q35_pieces: Vec<&str> = PreTokenIter::new("cafe\u{0301}!", false).collect();
+        assert_eq!(q35_pieces, vec!["cafe", "\u{0301}!"]);
     }
 
     #[test]

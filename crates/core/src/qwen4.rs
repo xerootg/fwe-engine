@@ -22,7 +22,7 @@ use crate::ops::{
 use crate::rope::{MropePosition, RopeError, RopeTable};
 
 /// Minimum probability sum floor when renormalizing MoE top-k router weights (`2^-14`, F16 min normal).
-pub const MOE_NORM_EPS_F64: f64 = 6.103_515_625e-5;
+pub const MOE_NORM_EPS_F32: f32 = 1.0 / 16_384.0;
 
 /// Minimum magnitude clamp inside PLE signed-sqrt gate (`sqrt(max(|s|, 1e-6))`).
 pub const PLE_GATE_SQRT_EPS_F64: f64 = 1e-6;
@@ -98,6 +98,11 @@ impl QsaIndexerSpec {
                 compress_ratio: compress_ratio.get(),
                 budget,
             })?;
+        if budget.get().checked_add(compress_ratio.get() - 1).is_none()
+            || num_heads.get().checked_mul(head_dim.get()).is_none()
+        {
+            return Err(Qwen4Error::CapacityOverflow);
+        }
         Ok(Self {
             num_heads,
             kv_heads,
@@ -138,10 +143,10 @@ impl QsaIndexerSpec {
         self.budget.get() / self.compress_ratio.get()
     }
 
-    /// Maximum number of KV positions attended in one step (`budget + compress_ratio - 1`).
+    /// Maximum number of KV positions attended in one step (`budget + (compress_ratio - 1)`).
     #[must_use]
     pub const fn max_selected_positions(self) -> usize {
-        self.budget.get() + self.compress_ratio.get() - 1
+        self.budget.get() + (self.compress_ratio.get() - 1)
     }
 }
 
@@ -195,6 +200,9 @@ impl PleSpec {
         }
         if conv_kernel == 0 {
             return Err(Qwen4Error::ZeroDimension("ple_conv_kernel"));
+        }
+        if (conv_kernel - 1).checked_mul(ngram_size).is_none() {
+            return Err(Qwen4Error::CapacityOverflow);
         }
         let num_heads = (ngram_size - 1)
             .checked_mul(heads_per_ngram)
@@ -436,6 +444,12 @@ impl Qwen4Config {
                 vocab_size: vocab_size.get(),
             }));
         }
+        if rope.rotary_dim() > attention.head_dim() {
+            return Err(Qwen4Error::Config(ConfigError::InvalidRotaryDim {
+                rotary_dim: rope.rotary_dim(),
+                head_dim: attention.head_dim(),
+            }));
+        }
         if rope.rotary_dim() > indexer.head_dim() {
             return Err(Qwen4Error::Config(ConfigError::InvalidRotaryDim {
                 rotary_dim: rope.rotary_dim(),
@@ -666,9 +680,10 @@ pub fn ple_reference_multipliers(
     let half_bound = (((i64::MAX as u64) / (vocab_size.max(1) as u64)) / 2).max(1);
     let mut out = Vec::with_capacity(ngram_size);
     for j in 0..ngram_size {
+        // Matches HF `_build_layer_multipliers`: adds GAMMA*(j+1) then `_splitmix64` adds GAMMA again.
         let mut z = seed
             .wrapping_add(PRIME_1.wrapping_mul(ple_idx))
-            .wrapping_add(GAMMA.wrapping_mul((j as u64) + 1));
+            .wrapping_add(GAMMA.wrapping_mul((j as u64) + 2));
         z = (z ^ (z >> 30)).wrapping_mul(M1);
         z = (z ^ (z >> 27)).wrapping_mul(M2);
         z ^= z >> 31;
@@ -684,7 +699,10 @@ pub fn hc_init_streams(
     hc_count: usize,
     streams_out: &mut [f32],
 ) -> Result<(), Qwen4Error> {
-    if embedding.is_empty() || hc_count < 2 {
+    if embedding.is_empty() {
+        return Err(Qwen4Error::ZeroDimension("hidden_size"));
+    }
+    if hc_count < 2 {
         return Err(Qwen4Error::InvalidHyperConnectionCount(hc_count));
     }
     let expected = embedding
@@ -1139,7 +1157,8 @@ pub fn ple_gate_conv_and_inject(
     )?;
 
     // 3. Dilated causal depthwise Conv1d (dilation = ngram_size) + SiLU + residual add.
-    // Validate every output element before mutating `state.conv_history`.
+    // Stage outputs in `v_scratch` (leaving `v_norm_scratch` intact for history commit) and copy
+    // to `streams_out` only after all channels succeed, keeping both state and output atomic.
     let k = state.conv_kernel;
     let d = state.ngram_size;
     let state_len = (k - 1) * d;
@@ -1158,8 +1177,9 @@ pub fn ple_gate_conv_and_inject(
         if !acc.is_finite() || !y_conv.is_finite() || !out_val.is_finite() {
             return Err(Qwen4Error::Math(MathError::NonFiniteValue));
         }
-        streams_out[ch] = out_val;
+        v_scratch[ch] = out_val;
     }
+    streams_out.copy_from_slice(v_scratch);
 
     // 4. Commit conv history slide only after all channels succeeded.
     if state_len > 0 {
@@ -1466,8 +1486,9 @@ impl QsaIndexerCache {
     }
 }
 
-/// Computes Qwen4 MoE routing: FP32 softmax over all experts, deterministic top-k selection,
-/// and renormalization with `MOE_NORM_EPS_F64` denominator floor (zero heap allocations).
+/// Computes Qwen4 MoE routing: FP32 softmax over all experts, deterministic top-k selection on
+/// the rounded FP32 probabilities, and FP32 renormalization with `MOE_NORM_EPS_F32` floor
+/// (zero heap allocations).
 pub fn moe_route_top_k(
     router_logits: &[f32],
     top_k: usize,
@@ -1509,57 +1530,58 @@ pub fn moe_route_top_k(
         }
     }
 
-    // Track top-k directly by logit (monotonic with softmax) while summing exp(l - max_l).
-    let mut sum_exp = 0.0_f64;
-    let mut kept = 0usize;
-    for (idx, &l) in router_logits.iter().enumerate() {
-        let e = f64::from(l - max_logit).exp();
-        sum_exp += e;
-
-        // Insertion into small descending-sorted top-k arrays (top_k = 8 in Qwen4).
-        if kept < top_k {
-            let mut pos = kept;
-            while pos > 0
-                && router_cmp(l, idx, weights_out[pos - 1], indices_out[pos - 1]) == Ordering::Less
-            {
-                weights_out[pos] = weights_out[pos - 1];
-                indices_out[pos] = indices_out[pos - 1];
-                pos -= 1;
-            }
-            weights_out[pos] = l;
-            indices_out[pos] = idx;
-            kept += 1;
-        } else if router_cmp(l, idx, weights_out[top_k - 1], indices_out[top_k - 1])
-            == Ordering::Less
-        {
-            let mut pos = top_k - 1;
-            while pos > 0
-                && router_cmp(l, idx, weights_out[pos - 1], indices_out[pos - 1]) == Ordering::Less
-            {
-                weights_out[pos] = weights_out[pos - 1];
-                indices_out[pos] = indices_out[pos - 1];
-                pos -= 1;
-            }
-            weights_out[pos] = l;
-            indices_out[pos] = idx;
-        }
+    // Pass 1: FP32 softmax denominator matching PyTorch `F.softmax(logits, dim=-1, dtype=float32)`.
+    let mut sum_exp = 0.0_f32;
+    for &l in router_logits {
+        sum_exp += (l - max_logit).exp();
     }
-
     if !sum_exp.is_finite() || sum_exp <= 0.0 {
         return Err(Qwen4Error::Math(MathError::NonFiniteValue));
     }
 
-    // Convert top-k logits to softmax probabilities and renormalize.
-    let inv_total = 1.0_f64 / sum_exp;
-    let mut top_sum = 0.0_f64;
-    for w in weights_out.iter_mut() {
-        let p = f64::from(*w - max_logit).exp() * inv_total;
-        top_sum += p;
-        *w = p as f32;
+    // Pass 2: select top-k directly over the FP32 probabilities (preserving FP32 rounding ties).
+    let mut kept = 0usize;
+    for (idx, &l) in router_logits.iter().enumerate() {
+        let p = (l - max_logit).exp() / sum_exp;
+        if !p.is_finite() {
+            return Err(Qwen4Error::Math(MathError::NonFiniteValue));
+        }
+        if kept < top_k {
+            let mut pos = kept;
+            while pos > 0
+                && router_cmp(p, idx, weights_out[pos - 1], indices_out[pos - 1]) == Ordering::Less
+            {
+                weights_out[pos] = weights_out[pos - 1];
+                indices_out[pos] = indices_out[pos - 1];
+                pos -= 1;
+            }
+            weights_out[pos] = p;
+            indices_out[pos] = idx;
+            kept += 1;
+        } else if router_cmp(p, idx, weights_out[top_k - 1], indices_out[top_k - 1])
+            == Ordering::Less
+        {
+            let mut pos = top_k - 1;
+            while pos > 0
+                && router_cmp(p, idx, weights_out[pos - 1], indices_out[pos - 1]) == Ordering::Less
+            {
+                weights_out[pos] = weights_out[pos - 1];
+                indices_out[pos] = indices_out[pos - 1];
+                pos -= 1;
+            }
+            weights_out[pos] = p;
+            indices_out[pos] = idx;
+        }
     }
-    let denom = top_sum.max(MOE_NORM_EPS_F64);
+
+    // Pass 3: renormalize selected FP32 probabilities with F16 min-normal floor.
+    let mut top_sum = 0.0_f32;
+    for &p in weights_out.iter() {
+        top_sum += p;
+    }
+    let denom = top_sum.max(MOE_NORM_EPS_F32);
     for w in weights_out.iter_mut() {
-        let norm_w = (f64::from(*w) / denom) as f32;
+        let norm_w = *w / denom;
         if !norm_w.is_finite() {
             return Err(Qwen4Error::Math(MathError::NonFiniteValue));
         }
@@ -1568,10 +1590,12 @@ pub fn moe_route_top_k(
     Ok(())
 }
 
-/// Ordering for top-k selection: higher logit first, then smaller expert index.
+/// Ordering for top-k selection: higher logit first (treating `+0.0` == `-0.0`), then smaller index.
 #[inline]
 fn router_cmp(logit_a: f32, idx_a: usize, logit_b: f32, idx_b: usize) -> Ordering {
-    logit_b.total_cmp(&logit_a).then_with(|| idx_a.cmp(&idx_b))
+    let a = if logit_a == 0.0 { 0.0 } else { logit_a };
+    let b = if logit_b == 0.0 { 0.0 } else { logit_b };
+    b.total_cmp(&a).then_with(|| idx_a.cmp(&idx_b))
 }
 
 /// Errors returned by Qwen4 configuration validation and core math routines.
@@ -1734,6 +1758,10 @@ mod tests {
         assert_eq!(ple.head_dim(), 128);
         assert_eq!(ple.conv_state_len(), 9);
         assert_eq!(ple.min_table_rows(), 160_003_086);
+        assert_eq!(
+            ple.layer_multipliers(),
+            &[4_788_054_244_585, 5_075_510_189_727, 24_189_832_309_785]
+        );
         Ok(())
     }
 
@@ -2026,6 +2054,62 @@ mod tests {
             .map_err(|_| Qwen4Error::StateMismatch)?;
         // Ratio between SiLU(1.5) and Sigmoid(1.5) is exactly 1.5!
         assert!((out_silu[0] / out_sig[0] - 1.5).abs() < 1e-5);
+
+        // Overflow guards on spec constructors & atomic PLE output on channel overflow.
+        assert_eq!(
+            QsaIndexerSpec::new(1 << 63, 1, 2, 2, 4),
+            Err(Qwen4Error::CapacityOverflow)
+        );
+        assert_eq!(
+            QsaIndexerSpec::new(4, 1, 16, 2, usize::MAX - 1)?.max_selected_positions(),
+            usize::MAX
+        );
+        assert_eq!(
+            QsaIndexerSpec::new(4, 1, 16, 3, usize::MAX),
+            Err(Qwen4Error::CapacityOverflow)
+        );
+        assert_eq!(
+            PleSpec::new(
+                0,
+                2,
+                8,
+                16,
+                3,
+                2,
+                2,
+                usize::MAX,
+                1,
+                1,
+                vec![1, 3, 5],
+                vec![0, 4, 8, 12],
+                vec![4, 4, 4, 4]
+            ),
+            Err(Qwen4Error::CapacityOverflow)
+        );
+        let tiny_ple = PleSpec::new(0, 2, 2, 16, 2, 1, 2, 1, 1, 1, vec![1, 3], vec![0], vec![8])?;
+        let mut tiny_state = PleState::new_boxed(&tiny_ple, 2)?;
+        let mut streams_out = [42.0_f32; 2];
+        let mut v_scr = [0.0_f32; 2];
+        let mut vn_scr = [0.0_f32; 2];
+        assert_eq!(
+            ple_gate_conv_and_inject(
+                &[0.0, f32::MAX],
+                &[0.0, 0.0],
+                &[f32::MAX],
+                &[0.0, 0.0],
+                &[1.0, 1.0],
+                &[0.0, 0.0],
+                2,
+                RmsNormConvention::Effective,
+                1e-6,
+                &mut tiny_state,
+                &mut v_scr,
+                &mut vn_scr,
+                &mut streams_out,
+            ),
+            Err(Qwen4Error::Math(MathError::NonFiniteValue))
+        );
+        assert_eq!(streams_out, [42.0_f32; 2]);
         Ok(())
     }
 }

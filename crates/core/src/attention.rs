@@ -362,162 +362,15 @@ pub fn gqa_decode_step(
     scores_scratch: &mut [f32],
     output: &mut [f32],
 ) -> Result<(), AttentionError> {
-    if kv_cache.spec() != spec {
-        return Err(AttentionError::SpecMismatch);
-    }
-    let q_heads = spec.num_attention_heads();
-    let kv_heads = spec.num_key_value_heads();
-    let head_dim = spec.head_dim();
-    let group_size = spec.query_heads_per_kv();
-    let seq_len = kv_cache.seq_len;
-
-    if query.len() != q_heads * head_dim {
-        return Err(AttentionError::SliceLengthMismatch {
-            name: "query",
-            expected: q_heads * head_dim,
-            actual: query.len(),
-        });
-    }
-    if output.len() != q_heads * head_dim {
-        return Err(AttentionError::SliceLengthMismatch {
-            name: "output",
-            expected: q_heads * head_dim,
-            actual: output.len(),
-        });
-    }
-    if scores_scratch.len() < seq_len {
-        return Err(AttentionError::SliceLengthMismatch {
-            name: "scores_scratch",
-            expected: seq_len,
-            actual: scores_scratch.len(),
-        });
-    }
-    match (spec.output_gate(), gate) {
-        (true, Some(g)) if g.len() == q_heads * head_dim => {}
-        (true, Some(g)) => {
-            return Err(AttentionError::SliceLengthMismatch {
-                name: "gate",
-                expected: q_heads * head_dim,
-                actual: g.len(),
-            });
-        }
-        (true, None) => return Err(AttentionError::MissingOutputGate),
-        (false, Some(_)) => return Err(AttentionError::UnexpectedOutputGate),
-        (false, None) => {}
-    }
-
-    let scale = 1.0_f32 / (head_dim as f32).sqrt();
-    let scores = &mut scores_scratch[..seq_len];
-
-    let q8_head_bytes = match kv_cache.storage {
-        KvStorage::Q8_0 { .. } => KvPrecision::Q8_0.head_bytes(head_dim)?,
-        _ => 0,
-    };
-
-    for qh in 0..q_heads {
-        let kv_h = qh / group_size;
-        let q_vec = &query[qh * head_dim..(qh + 1) * head_dim];
-
-        let mut max_score = f32::NEG_INFINITY;
-        for (t, score_slot) in scores.iter_mut().enumerate() {
-            let dot = match kv_cache.storage {
-                KvStorage::F32 { keys, .. } => {
-                    let k_base = (t * kv_heads + kv_h) * head_dim;
-                    let k_vec = &keys[k_base..k_base + head_dim];
-                    let mut acc = 0.0_f32;
-                    for (&qv, &kv) in q_vec.iter().zip(k_vec.iter()) {
-                        acc = qv.mul_add(kv, acc);
-                    }
-                    acc
-                }
-                KvStorage::F16 { keys, .. } => {
-                    let k_base = (t * kv_heads + kv_h) * head_dim;
-                    let k_vec = &keys[k_base..k_base + head_dim];
-                    let mut acc = 0.0_f32;
-                    for (&qv, &kv_bits) in q_vec.iter().zip(k_vec.iter()) {
-                        acc = qv.mul_add(f16_to_f32(kv_bits), acc);
-                    }
-                    acc
-                }
-                KvStorage::Q8_0 { keys, .. } => {
-                    let k_base = (t * kv_heads + kv_h) * q8_head_bytes;
-                    let k_bytes = &keys[k_base..k_base + q8_head_bytes];
-                    dot_q8_0_f32(q_vec, k_bytes)
-                        .map_err(|_| AttentionError::Math(MathError::NonFiniteValue))?
-                }
-            };
-            let s = dot * scale;
-            if !s.is_finite() {
-                return Err(AttentionError::Math(MathError::NonFiniteValue));
-            }
-            if s > max_score {
-                max_score = s;
-            }
-            *score_slot = s;
-        }
-
-        let mut sum_exp = 0.0_f32;
-        for s in scores.iter_mut() {
-            let w = (*s - max_score).exp();
-            *s = w;
-            sum_exp += w;
-        }
-        let inv_sum = 1.0_f32 / sum_exp;
-
-        let out_head = &mut output[qh * head_dim..(qh + 1) * head_dim];
-        out_head.fill(0.0_f32);
-        for (t, &w_raw) in scores.iter().enumerate() {
-            let prob = w_raw * inv_sum;
-            match kv_cache.storage {
-                KvStorage::F32 { values, .. } => {
-                    let v_base = (t * kv_heads + kv_h) * head_dim;
-                    let v_vec = &values[v_base..v_base + head_dim];
-                    for (dst, &vv) in out_head.iter_mut().zip(v_vec.iter()) {
-                        if !vv.is_finite() {
-                            return Err(AttentionError::Math(MathError::NonFiniteValue));
-                        }
-                        let updated = prob.mul_add(vv, *dst);
-                        if !updated.is_finite() {
-                            return Err(AttentionError::Math(MathError::NonFiniteValue));
-                        }
-                        *dst = updated;
-                    }
-                }
-                KvStorage::F16 { values, .. } => {
-                    let v_base = (t * kv_heads + kv_h) * head_dim;
-                    let v_vec = &values[v_base..v_base + head_dim];
-                    for (dst, &vv_bits) in out_head.iter_mut().zip(v_vec.iter()) {
-                        let vv = f16_to_f32(vv_bits);
-                        if !vv.is_finite() {
-                            return Err(AttentionError::Math(MathError::NonFiniteValue));
-                        }
-                        let updated = prob.mul_add(vv, *dst);
-                        if !updated.is_finite() {
-                            return Err(AttentionError::Math(MathError::NonFiniteValue));
-                        }
-                        *dst = updated;
-                    }
-                }
-                KvStorage::Q8_0 { values, .. } => {
-                    let v_base = (t * kv_heads + kv_h) * q8_head_bytes;
-                    let v_bytes = &values[v_base..v_base + q8_head_bytes];
-                    mad_q8_0_f32(prob, v_bytes, out_head)
-                        .map_err(|_| AttentionError::Math(MathError::NonFiniteValue))?;
-                }
-            }
-        }
-    }
-
-    if let Some(g) = gate {
-        for (dst, &gv) in output.iter_mut().zip(g.iter()) {
-            if !gv.is_finite() {
-                return Err(AttentionError::Math(MathError::NonFiniteValue));
-            }
-            *dst *= sigmoid(gv);
-        }
-    }
-
-    Ok(())
+    gqa_decode_positions(
+        spec,
+        query,
+        gate,
+        kv_cache,
+        KvPositionSet::Dense(kv_cache.seq_len),
+        scores_scratch,
+        output,
+    )
 }
 
 /// Computes sparse grouped-query attention over a strictly increasing set of `selected_positions`
@@ -532,17 +385,8 @@ pub fn sparse_gqa_decode_step(
     scores_scratch: &mut [f32],
     output: &mut [f32],
 ) -> Result<(), AttentionError> {
-    if kv_cache.spec() != spec {
-        return Err(AttentionError::SpecMismatch);
-    }
-    let q_heads = spec.num_attention_heads();
-    let kv_heads = spec.num_key_value_heads();
-    let head_dim = spec.head_dim();
-    let group_size = spec.query_heads_per_kv();
     let seq_len = kv_cache.seq_len;
-    let n_sel = selected_positions.len();
-
-    if n_sel == 0 {
+    if selected_positions.is_empty() {
         return Err(AttentionError::EmptyKvCache);
     }
     let mut prev_pos: Option<usize> = None;
@@ -557,6 +401,60 @@ pub fn sparse_gqa_decode_step(
         }
         prev_pos = Some(pos);
     }
+    gqa_decode_positions(
+        spec,
+        query,
+        gate,
+        kv_cache,
+        KvPositionSet::Sparse(selected_positions),
+        scores_scratch,
+        output,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum KvPositionSet<'a> {
+    Dense(usize),
+    Sparse(&'a [usize]),
+}
+
+impl KvPositionSet<'_> {
+    #[inline]
+    const fn len(self) -> usize {
+        match self {
+            Self::Dense(n) => n,
+            Self::Sparse(slice) => slice.len(),
+        }
+    }
+
+    #[inline]
+    const fn position_at(self, idx: usize) -> usize {
+        match self {
+            Self::Dense(_) => idx,
+            Self::Sparse(slice) => slice[idx],
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gqa_decode_positions(
+    spec: AttentionSpec,
+    query: &[f32],
+    gate: Option<&[f32]>,
+    kv_cache: KvCacheView<'_>,
+    positions: KvPositionSet<'_>,
+    scores_scratch: &mut [f32],
+    output: &mut [f32],
+) -> Result<(), AttentionError> {
+    if kv_cache.spec() != spec {
+        return Err(AttentionError::SpecMismatch);
+    }
+    let q_heads = spec.num_attention_heads();
+    let kv_heads = spec.num_key_value_heads();
+    let head_dim = spec.head_dim();
+    let group_size = spec.query_heads_per_kv();
+    let n_pos = positions.len();
+
     if query.len() != q_heads * head_dim {
         return Err(AttentionError::SliceLengthMismatch {
             name: "query",
@@ -571,10 +469,10 @@ pub fn sparse_gqa_decode_step(
             actual: output.len(),
         });
     }
-    if scores_scratch.len() < n_sel {
+    if scores_scratch.len() < n_pos {
         return Err(AttentionError::SliceLengthMismatch {
             name: "scores_scratch",
-            expected: n_sel,
+            expected: n_pos,
             actual: scores_scratch.len(),
         });
     }
@@ -593,7 +491,7 @@ pub fn sparse_gqa_decode_step(
     }
 
     let scale = 1.0_f32 / (head_dim as f32).sqrt();
-    let scores = &mut scores_scratch[..n_sel];
+    let scores = &mut scores_scratch[..n_pos];
     let q8_head_bytes = match kv_cache.storage {
         KvStorage::Q8_0 { .. } => KvPrecision::Q8_0.head_bytes(head_dim)?,
         _ => 0,
@@ -604,7 +502,8 @@ pub fn sparse_gqa_decode_step(
         let q_vec = &query[qh * head_dim..(qh + 1) * head_dim];
 
         let mut max_score = f32::NEG_INFINITY;
-        for (&t, score_slot) in selected_positions.iter().zip(scores.iter_mut()) {
+        for (i, score_slot) in scores.iter_mut().enumerate() {
+            let t = positions.position_at(i);
             let dot = match kv_cache.storage {
                 KvStorage::F32 { keys, .. } => {
                     let k_base = (t * kv_heads + kv_h) * head_dim;
@@ -651,7 +550,8 @@ pub fn sparse_gqa_decode_step(
 
         let out_head = &mut output[qh * head_dim..(qh + 1) * head_dim];
         out_head.fill(0.0_f32);
-        for (&t, &w_raw) in selected_positions.iter().zip(scores.iter()) {
+        for (i, &w_raw) in scores.iter().enumerate() {
+            let t = positions.position_at(i);
             let prob = w_raw * inv_sum;
             match kv_cache.storage {
                 KvStorage::F32 { values, .. } => {

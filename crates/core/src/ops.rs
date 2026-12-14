@@ -117,7 +117,9 @@ pub fn grouped_rms_norm_with_convention(
     }
     if !input.len().is_multiple_of(groups) {
         return Err(MathError::LengthMismatch {
-            expected: (input.len() / groups + 1) * groups,
+            expected: (input.len() / groups)
+                .saturating_add(1)
+                .saturating_mul(groups),
             actual: input.len(),
         });
     }
