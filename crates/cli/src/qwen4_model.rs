@@ -16,12 +16,15 @@
 use std::fmt;
 
 use fwe_backend_cpu::{CpuBackend, MoeExpertMatrix};
-use fwe_backend_cuda::{CudaBackend, CudaMatrixHandle};
+use fwe_backend_cuda::{
+    CudaBackend, CudaGdnBetaAlphaHandles, CudaGdnLayerHandle, CudaGdnQkvHandles,
+    CudaGeneralLinearMixerHandles, CudaMatrixHandle,
+};
 use fwe_core::backend::BackendError;
 use fwe_core::config::LayerKind;
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
 use fwe_core::ggml_quant::{QuantType, dequantize_row};
-use fwe_core::ops::{RmsNormConvention, sigmoid, silu};
+use fwe_core::ops::{GdnOutputGateAct, RmsNormConvention, sigmoid, silu};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
 use fwe_core::qwen4::Qwen4Config;
 use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS};
@@ -662,6 +665,8 @@ pub struct Qwen4GgufModel {
     output_hc_up: Q4Matrix,
     output_head: Option<Q4Matrix>,
     layers: Vec<Qwen4BlockWeights>,
+    cuda_gdn_layers: Vec<Option<CudaGdnLayerHandle>>,
+    cuda_gdn_count: usize,
     mtp: Option<Qwen4MtpWeights>,
     resident_bytes: usize,
     lazy_engram_bytes: u64,
@@ -1375,6 +1380,28 @@ impl Qwen4GgufModel {
                 .push(slot.ok_or_else(|| Qwen4GgufError::MissingTensor("trunk layer".to_owned()))?);
         }
 
+        // Allocate GPU-resident GDN states (65.9 MiB active + 65.9 MiB snapshot across 30 layers)
+        // ahead of optional MTP weights so linear-attention recurrence never falls back to scalar CPU.
+        let mut cuda_gdn_layers = vec![None; num_layers];
+        let mut cuda_gdn_count = 0usize;
+        if let Some(gpu) = cuda.as_mut() {
+            for (il, blk) in layers.iter().enumerate() {
+                if let Qwen4MixerWeights::Linear {
+                    conv1d,
+                    dt_bias,
+                    a_param,
+                    norm,
+                    ..
+                } = &blk.mixer
+                    && let Ok(handle) =
+                        gpu.alloc_gdn_layer(lin, conv1d, a_param, dt_bias, norm, true)
+                {
+                    cuda_gdn_layers[il] = Some(handle);
+                    cuda_gdn_count += 1;
+                }
+            }
+        }
+
         // Load optional MTP block (`blk.{num_layers}`) if configured AND present in the GGUF.
         let mtp = if config.mtp().num_hidden_layers() > 0
             && gguf
@@ -1484,6 +1511,8 @@ impl Qwen4GgufModel {
             output_hc_up,
             output_head,
             layers,
+            cuda_gdn_layers,
+            cuda_gdn_count,
             mtp,
             resident_bytes,
             lazy_engram_bytes,
@@ -1533,6 +1562,11 @@ impl Qwen4GgufModel {
         self.cuda
             .as_ref()
             .map_or(0, CudaBackend::vram_allocated_bytes)
+    }
+
+    #[must_use]
+    pub const fn cuda_gdn_layers(&self) -> usize {
+        self.cuda_gdn_count
     }
 
     fn block(&self, layer: usize) -> Result<&Qwen4BlockWeights, Qwen4RunnerError> {
@@ -2833,6 +2867,156 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             1,
             up_out,
         )
+    }
+
+    fn try_accel_gdn_mixer(
+        &mut self,
+        layer: usize,
+        k: usize,
+        x: &[f32],
+        decay_conv: GdnDecayConvention,
+        head_map: GdnHeadMapping,
+        eps: f32,
+        out: &mut [f32],
+    ) -> Result<bool, Qwen4RunnerError> {
+        let Some(gdn_handle) = self.cuda_gdn_layers.get(layer).copied().flatten() else {
+            return Ok(false);
+        };
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(false);
+        };
+        let Some(blk) = self.layers.get(layer) else {
+            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+        };
+        let Qwen4MixerWeights::Linear {
+            qkv_gate,
+            beta_alpha,
+            out: out_mat,
+            ..
+        } = &blk.mixer
+        else {
+            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+        };
+        let qkv_z_handles = match qkv_gate {
+            GdnQkvGateWeights::Merged(Q4Matrix::Cuda { handle, .. }) => {
+                CudaGdnQkvHandles::Merged(*handle)
+            }
+            GdnQkvGateWeights::Separate {
+                qkv: Q4Matrix::Cuda { handle: qh, .. },
+                gate: Q4Matrix::Cuda { handle: zh, .. },
+            } => CudaGdnQkvHandles::Separate { qkv: *qh, z: *zh },
+            _ => return Ok(false),
+        };
+        let ba_handles = match beta_alpha {
+            GdnBetaAlphaWeights::Merged(Q4Matrix::Cuda { handle, .. }) => {
+                CudaGdnBetaAlphaHandles::MergedBetaFirst(*handle)
+            }
+            GdnBetaAlphaWeights::Separate {
+                beta: Q4Matrix::Cuda { handle: bh, .. },
+                alpha: Q4Matrix::Cuda { handle: ah, .. },
+            } => CudaGdnBetaAlphaHandles::Separate {
+                alpha: *ah,
+                beta: *bh,
+            },
+            _ => return Ok(false),
+        };
+        let Q4Matrix::Cuda {
+            handle: out_handle, ..
+        } = out_mat
+        else {
+            return Ok(false);
+        };
+        let cols = ColumnBatch::new(k).map_err(|_| Qwen4RunnerError::InvalidBatchColumns {
+            actual: k,
+            max: MAX_BATCH_COLUMNS,
+        })?;
+        gpu.execute_gdn_mixer_fused_with_gate(
+            CudaGeneralLinearMixerHandles {
+                qkv_z: qkv_z_handles,
+                beta_alpha: ba_handles,
+                out: *out_handle,
+                gdn: gdn_handle,
+            },
+            cols,
+            x,
+            decay_conv,
+            head_map,
+            GdnOutputGateAct::Sigmoid,
+            eps,
+            None,
+            out,
+        )
+        .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA fused Qwen4 GDN mixer: {err}")))?;
+        Ok(true)
+    }
+
+    fn try_accel_gdn_step(
+        &mut self,
+        layer: usize,
+        mixed_qkv_in: &[f32],
+        z: &[f32],
+        alpha: &[f32],
+        beta: &[f32],
+        decay_conv: GdnDecayConvention,
+        head_map: GdnHeadMapping,
+        eps: f32,
+        out: &mut [f32],
+    ) -> Result<bool, Qwen4RunnerError> {
+        let Some(gdn_handle) = self.cuda_gdn_layers.get(layer).copied().flatten() else {
+            return Ok(false);
+        };
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(false);
+        };
+        gpu.gdn_conv_and_recurrent_step_with_gate(
+            gdn_handle,
+            mixed_qkv_in,
+            z,
+            alpha,
+            beta,
+            decay_conv,
+            head_map,
+            GdnOutputGateAct::Sigmoid,
+            eps,
+            out,
+        )
+        .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA Qwen4 GDN step: {err}")))?;
+        Ok(true)
+    }
+
+    fn capture_accel_gdn_snapshots(&mut self) -> Result<(), Qwen4RunnerError> {
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(());
+        };
+        for handle in self.cuda_gdn_layers.iter().copied().flatten() {
+            gpu.gdn_layer_capture_snapshot(handle).map_err(|err| {
+                Qwen4RunnerError::Backend(format!("CUDA Qwen4 GDN snapshot capture: {err}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn restore_accel_gdn_snapshots(&mut self) -> Result<(), Qwen4RunnerError> {
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(());
+        };
+        for handle in self.cuda_gdn_layers.iter().copied().flatten() {
+            gpu.gdn_layer_restore_snapshot(handle).map_err(|err| {
+                Qwen4RunnerError::Backend(format!("CUDA Qwen4 GDN snapshot restore: {err}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn reset_accel_gdn_layers(&mut self) -> Result<(), Qwen4RunnerError> {
+        let Some(gpu) = self.cuda.as_mut() else {
+            return Ok(());
+        };
+        for handle in self.cuda_gdn_layers.iter().copied().flatten() {
+            gpu.gdn_layer_reset(handle)
+                .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA Qwen4 GDN reset: {err}")))?;
+        }
+        Ok(())
     }
 }
 

@@ -483,6 +483,7 @@ extern "C" __global__ void fwe_gdn_conv1d_silu(
 // Launch with grid=(nv, 1, 1), block=(dv, 1, 1), 32 <= dv <= 256, dv % 32 == 0, dk <= 256.
 // decay_mode: 0 = LogA (-exp(a_param)), 1 = NegExpA (a_param).
 // head_map:   0 = Grouped (vh / (nv / nk)), 1 = Cyclic (vh % nk).
+// gate_mode:  0 = Silu (z * sigmoid(z)), 1 = Sigmoid (sigmoid(z)).
 extern "C" __global__ void fwe_gdn_recurrent_step(
     float* __restrict__ recurrent_state,
     const float* __restrict__ mixed_conv,
@@ -499,6 +500,7 @@ extern "C" __global__ void fwe_gdn_recurrent_step(
     u32 dv,
     u32 decay_mode,
     u32 head_map,
+    u32 gate_mode,
     float rms_norm_eps
 ) {
     u32 vh = blockIdx.x;
@@ -559,11 +561,12 @@ extern "C" __global__ void fwe_gdn_recurrent_step(
         out_j = fmaf(s, q_s[i], out_j);
     }
 
-    // Fused SiLU-gated RMSNorm matching `fwe_core::ops::rms_norm_gated`.
+    // Fused gated RMSNorm matching `fwe_core::ops::rms_norm_gated` (SiLU or Sigmoid output gate).
     double out_d = (double)out_j;
     double sum_sq = block_reduce_sum_f64(out_d * out_d, j, dv, warp_sums);
     float inv_rms = (float)(1.0 / sqrt(sum_sq / (double)dv + (double)rms_norm_eps));
     float z_j = z[(u64)vh * (u64)dv + (u64)j];
-    float silu_z = z_j / (1.0f + expf(-z_j));
-    output[(u64)vh * (u64)dv + (u64)j] = (out_j * inv_rms) * norm_weight[j] * silu_z;
+    float sig_z = 1.0f / (1.0f + expf(-z_j));
+    float gate_z = (gate_mode == 0u) ? (z_j * sig_z) : sig_z;
+    output[(u64)vh * (u64)dv + (u64)j] = (out_j * inv_rms) * norm_weight[j] * gate_z;
 }

@@ -12,7 +12,7 @@ use fwe_formats::model_bundle::{DEFAULT_BUNDLE_MANIFEST, ModelBundleReader};
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::cache::TrunkSnapshot;
 use fwe_runtime::model::{Qwen35Runner, argmax_token};
-use fwe_runtime::qwen4_model::{Qwen4Runner, Qwen4TrunkSnapshot};
+use fwe_runtime::qwen4_model::{Qwen4ForwardProfile, Qwen4Runner, Qwen4TrunkSnapshot};
 
 use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
 use crate::qwen4_model::Qwen4GgufModel;
@@ -174,22 +174,23 @@ impl ActiveEngine {
             Self::Qwen35 { model, runner, .. } => runner
                 .reset_with_weights(model)
                 .map_err(|err| err.to_string()),
-            Self::Qwen4 { runner, .. } => {
-                runner.reset();
-                Ok(())
-            }
+            Self::Qwen4 { model, runner, .. } => runner
+                .reset_with_weights(model)
+                .map_err(|err| err.to_string()),
         }
     }
 
     pub(crate) fn set_profile_enabled(&mut self, enabled: bool) {
-        if let Self::Qwen35 { model, .. } = self {
-            model.set_profile_enabled(enabled);
+        match self {
+            Self::Qwen35 { model, .. } => model.set_profile_enabled(enabled),
+            Self::Qwen4 { runner, .. } => runner.set_profile_enabled(enabled),
         }
     }
 
     pub(crate) fn reset_profile(&mut self) {
-        if let Self::Qwen35 { model, .. } = self {
-            model.reset_profile();
+        match self {
+            Self::Qwen35 { model, .. } => model.reset_profile(),
+            Self::Qwen4 { runner, .. } => runner.reset_profile(),
         }
     }
 
@@ -197,6 +198,13 @@ impl ActiveEngine {
         match self {
             Self::Qwen35 { model, .. } => Some(model),
             Self::Qwen4 { .. } => None,
+        }
+    }
+
+    pub(crate) fn qwen4_profile(&self) -> Option<Qwen4ForwardProfile> {
+        match self {
+            Self::Qwen35 { .. } => None,
+            Self::Qwen4 { runner, .. } => Some(runner.profile()),
         }
     }
 
@@ -223,13 +231,14 @@ impl ActiveEngine {
                 kv_precision,
             ),
             Self::Qwen4 { model, .. } => format!(
-                "Loaded {:.2} GiB resident + {:.2} GiB lazy NVMe Engram in {:.2}s (arch=qwen4exp, threads={}, avx2={}, gpu_vram={:.1} MiB, kv={:?}, {extra})",
+                "Loaded {:.2} GiB resident + {:.2} GiB lazy NVMe Engram in {:.2}s (arch=qwen4exp, threads={}, avx2={}, gpu_vram={:.1} MiB [gdn={}], kv={:?}, {extra})",
                 model.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                 model.lazy_engram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                 load_secs,
                 model.num_threads(),
                 model.avx2_enabled(),
                 model.cuda_vram_allocated_bytes() as f64 / (1024.0 * 1024.0),
+                model.cuda_gdn_layers(),
                 kv_precision,
             ),
         }
@@ -398,7 +407,7 @@ impl ActiveEngine {
                     .as_mut()
                     .ok_or_else(|| "missing Qwen4 trunk snapshot".to_owned())?;
                 runner
-                    .capture_trunk_snapshot(snap_ref)
+                    .capture_trunk_snapshot_with_weights(model, snap_ref)
                     .map_err(|err| err.to_string())?;
                 let _ = runner
                     .forward_prefill_chunk(model, verify_tokens, false)
@@ -570,7 +579,7 @@ impl ActiveEngine {
                         .as_ref()
                         .ok_or_else(|| "missing Qwen4 trunk snapshot".to_owned())?;
                     runner
-                        .restore_trunk(snap_ref)
+                        .restore_trunk_with_weights(model, snap_ref)
                         .map_err(|err| err.to_string())?;
                     let replay = &verify_tokens[..=accepted];
                     // Winning mismatch logits were already captured in `run_verify_batch`, so skip

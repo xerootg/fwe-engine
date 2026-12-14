@@ -18,6 +18,7 @@ use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
 use fwe_core::ggml_quant::QuantType;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use fwe_core::ggml_quant::{IQ3S_GRID, IQ3XXS_GRID};
+use fwe_core::ops::GdnOutputGateAct;
 use fwe_core::tensor::{ColumnBatch, DeviceKind, WeightFormat};
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -80,6 +81,39 @@ impl CudaKvLayerHandle {
 /// Opaque handle to a GPU-resident Gated DeltaNet recurrent + Conv1d state layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CudaGdnLayerHandle(usize);
+
+/// QKV + output-gate projection handles for fused GPU GDN mixer execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CudaGdnQkvHandles {
+    /// Merged `[qkv(conv_dim) | z(val_dim)]` matrix (Qwen4 GGUF layout).
+    Merged(CudaMatrixHandle),
+    /// Separate `qkv` (`conv_dim`) and `z` (`val_dim`) matrices (Qwen3.8 / unmerged Qwen4).
+    Separate {
+        qkv: CudaMatrixHandle,
+        z: CudaMatrixHandle,
+    },
+}
+
+/// Beta + alpha projection handles for fused GPU GDN mixer execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CudaGdnBetaAlphaHandles {
+    /// Merged `[beta(nv) | alpha(nv)]` matrix (Qwen4 GGUF layout).
+    MergedBetaFirst(CudaMatrixHandle),
+    /// Separate `alpha` (`nv`) and `beta` (`nv`) matrices (Qwen3.8 / unmerged Qwen4).
+    Separate {
+        alpha: CudaMatrixHandle,
+        beta: CudaMatrixHandle,
+    },
+}
+
+/// Generalized device handle bundle supporting both merged and separate GDN projection layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CudaGeneralLinearMixerHandles {
+    pub qkv_z: CudaGdnQkvHandles,
+    pub beta_alpha: CudaGdnBetaAlphaHandles,
+    pub out: CudaMatrixHandle,
+    pub gdn: CudaGdnLayerHandle,
+}
 
 /// Bundle of device handles required to execute an entire linear-attention (GDN) mixer layer
 /// back-to-back on the GPU with a single H2D/D2H pair and one stream synchronization.
@@ -895,8 +929,8 @@ impl CudaBackend {
     }
 
     /// Executes an entire K-column linear-attention (GDN) mixer (`qkv`, `z`, `alpha`, `beta`,
-    /// `Conv1d+SiLU`, `GDN recurrent + fused gated RMSNorm`, optional D2D snapshot at `snap_col`,
-    /// and `ssm_out`) back-to-back on the GPU with one H2D, one D2H, and one stream sync per
+    /// `Conv1d+SiLU`, `GDN recurrent + fused SiLU-gated RMSNorm`, optional D2D snapshot at
+    /// `snap_col`, and `ssm_out`) back-to-back on the GPU with one H2D, one D2H, and one sync per
     /// `MAX_DECODE_COLUMNS` tile.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_gdn_mixer_fused(
@@ -906,6 +940,45 @@ impl CudaBackend {
         normed_in: &[f32],
         decay_convention: GdnDecayConvention,
         head_mapping: GdnHeadMapping,
+        rms_norm_eps: f32,
+        snap_col: Option<usize>,
+        mixer_out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        self.execute_gdn_mixer_fused_with_gate(
+            CudaGeneralLinearMixerHandles {
+                qkv_z: CudaGdnQkvHandles::Separate {
+                    qkv: handles.qkv,
+                    z: handles.z,
+                },
+                beta_alpha: CudaGdnBetaAlphaHandles::Separate {
+                    alpha: handles.alpha,
+                    beta: handles.beta,
+                },
+                out: handles.out,
+                gdn: handles.gdn,
+            },
+            columns,
+            normed_in,
+            decay_convention,
+            head_mapping,
+            GdnOutputGateAct::Silu,
+            rms_norm_eps,
+            snap_col,
+            mixer_out,
+        )
+    }
+
+    /// Executes an entire K-column linear-attention (GDN) mixer supporting both merged and
+    /// separate projection layouts and configurable output-gate activation (`Silu` or `Sigmoid`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_gdn_mixer_fused_with_gate(
+        &mut self,
+        handles: CudaGeneralLinearMixerHandles,
+        columns: ColumnBatch,
+        normed_in: &[f32],
+        decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
+        gate_act: GdnOutputGateAct,
         rms_norm_eps: f32,
         snap_col: Option<usize>,
         mixer_out: &mut [f32],
@@ -937,22 +1010,43 @@ impl CudaBackend {
                     .get(h.0)
                     .ok_or(BackendError::InvalidCapability("invalid CudaMatrixHandle"))
             };
-            let m_qkv = get_mat(handles.qkv)?;
-            let m_z = get_mat(handles.z)?;
-            let m_a = get_mat(handles.alpha)?;
-            let m_b = get_mat(handles.beta)?;
             let m_out = get_mat(handles.out)?;
-            let hidden = m_qkv.in_dim;
-            if m_qkv.out_dim != conv_dim
-                || m_z.in_dim != hidden
-                || m_z.out_dim != val_dim
-                || m_a.in_dim != hidden
-                || m_a.out_dim != nv
-                || m_b.in_dim != hidden
-                || m_b.out_dim != nv
-                || m_out.in_dim != val_dim
-                || m_out.out_dim != hidden
-            {
+            let hidden = m_out.out_dim;
+            let qkv_merged_dim = conv_dim
+                .checked_add(val_dim)
+                .ok_or(BackendError::InvalidCapability("GDN qkv+z dim overflow"))?;
+            let ba_merged_dim = nv.checked_mul(2).ok_or(BackendError::InvalidCapability(
+                "GDN beta+alpha dim overflow",
+            ))?;
+            let qkv_ok = match handles.qkv_z {
+                CudaGdnQkvHandles::Merged(h) => {
+                    let m = get_mat(h)?;
+                    m.in_dim == hidden && m.out_dim == qkv_merged_dim
+                }
+                CudaGdnQkvHandles::Separate { qkv, z } => {
+                    let mq = get_mat(qkv)?;
+                    let mz = get_mat(z)?;
+                    mq.in_dim == hidden
+                        && mq.out_dim == conv_dim
+                        && mz.in_dim == hidden
+                        && mz.out_dim == val_dim
+                }
+            };
+            let ba_ok = match handles.beta_alpha {
+                CudaGdnBetaAlphaHandles::MergedBetaFirst(h) => {
+                    let m = get_mat(h)?;
+                    m.in_dim == hidden && m.out_dim == ba_merged_dim
+                }
+                CudaGdnBetaAlphaHandles::Separate { alpha, beta } => {
+                    let ma = get_mat(alpha)?;
+                    let mb = get_mat(beta)?;
+                    ma.in_dim == hidden
+                        && ma.out_dim == nv
+                        && mb.in_dim == hidden
+                        && mb.out_dim == nv
+                }
+            };
+            if !qkv_ok || !ba_ok || m_out.in_dim != val_dim || hidden == 0 {
                 return Err(BackendError::InvalidCapability(
                     "fused GDN mixer matrix dimensions do not match GDN layer spec",
                 ));
@@ -1015,21 +1109,49 @@ impl CudaBackend {
                         self.live
                             .dev_in
                             .copy_from_host_async(in_bytes, &self.live.stream)?;
-                        self.enqueue_gemv_on_stream(handles.qkv, in_ptr, qkv_ptr, tile_cols)?;
-                        self.enqueue_gemv_on_stream(handles.z, in_ptr, z_ptr, tile_cols)?;
-                        self.enqueue_gemv_on_stream(handles.alpha, in_ptr, a_ptr, tile_cols)?;
-                        self.enqueue_gemv_on_stream(handles.beta, in_ptr, b_ptr, tile_cols)?;
+                        let (qkv_base, qkv_stride, z_base, z_stride) = match handles.qkv_z {
+                            CudaGdnQkvHandles::Merged(h) => {
+                                self.enqueue_gemv_on_stream(h, in_ptr, qkv_ptr, tile_cols)?;
+                                (
+                                    qkv_ptr,
+                                    qkv_merged_dim,
+                                    qkv_ptr + (conv_dim as u64) * 4,
+                                    qkv_merged_dim,
+                                )
+                            }
+                            CudaGdnQkvHandles::Separate { qkv, z } => {
+                                self.enqueue_gemv_on_stream(qkv, in_ptr, qkv_ptr, tile_cols)?;
+                                self.enqueue_gemv_on_stream(z, in_ptr, z_ptr, tile_cols)?;
+                                (qkv_ptr, conv_dim, z_ptr, val_dim)
+                            }
+                        };
+                        let (a_base, a_stride, b_base, b_stride) = match handles.beta_alpha {
+                            CudaGdnBetaAlphaHandles::MergedBetaFirst(h) => {
+                                self.enqueue_gemv_on_stream(h, in_ptr, a_ptr, tile_cols)?;
+                                (a_ptr + (nv as u64) * 4, ba_merged_dim, a_ptr, ba_merged_dim)
+                            }
+                            CudaGdnBetaAlphaHandles::Separate { alpha, beta } => {
+                                self.enqueue_gemv_on_stream(alpha, in_ptr, a_ptr, tile_cols)?;
+                                self.enqueue_gemv_on_stream(beta, in_ptr, b_ptr, tile_cols)?;
+                                (a_ptr, nv, b_ptr, nv)
+                            }
+                        };
                         self.live.state.gdn_enqueue_k_columns(
                             &self.live.stream,
                             handles.gdn.0,
                             tile_cols,
-                            qkv_ptr,
-                            z_ptr,
-                            a_ptr,
-                            b_ptr,
+                            qkv_base,
+                            qkv_stride,
+                            z_base,
+                            z_stride,
+                            a_base,
+                            a_stride,
+                            b_base,
+                            b_stride,
                             gdn_out_ptr,
                             decay_convention,
                             head_mapping,
+                            gate_act,
                             rms_norm_eps,
                             tile_snap,
                         )?;
@@ -1070,6 +1192,7 @@ impl CudaBackend {
                 normed_in,
                 decay_convention,
                 head_mapping,
+                gate_act,
                 rms_norm_eps,
                 snap_col,
                 mixer_out,
@@ -1303,6 +1426,36 @@ impl CudaBackend {
         rms_norm_eps: f32,
         out: &mut [f32],
     ) -> Result<(), BackendError> {
+        self.gdn_conv_and_recurrent_step_with_gate(
+            handle,
+            mixed_qkv_in,
+            z,
+            a,
+            b,
+            decay_convention,
+            head_mapping,
+            GdnOutputGateAct::Silu,
+            rms_norm_eps,
+            out,
+        )
+    }
+
+    /// Executes causal Conv1d+SiLU, GDN recurrent state update, and fused gated RMSNorm
+    /// (`Silu` or `Sigmoid`) back-to-back on the GPU with zero intermediate host round-trips.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_conv_and_recurrent_step_with_gate(
+        &mut self,
+        handle: CudaGdnLayerHandle,
+        mixed_qkv_in: &[f32],
+        z: &[f32],
+        a: &[f32],
+        b: &[f32],
+        decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
+        gate_act: GdnOutputGateAct,
+        rms_norm_eps: f32,
+        out: &mut [f32],
+    ) -> Result<(), BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
             self.live.state.gdn_conv_and_recurrent_step(
@@ -1314,6 +1467,7 @@ impl CudaBackend {
                 b,
                 decay_convention,
                 head_mapping,
+                gate_act,
                 rms_norm_eps,
                 out,
             )
@@ -1328,6 +1482,7 @@ impl CudaBackend {
                 b,
                 decay_convention,
                 head_mapping,
+                gate_act,
                 rms_norm_eps,
                 out,
             );
