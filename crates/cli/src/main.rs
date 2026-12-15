@@ -944,6 +944,9 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     // Batched prefill in up to MAX_BATCH_COLUMNS (32) chunks, skipping OutputHead on
     // intermediate chunks and projecting only the final prompt token on the last chunk.
+    if profile {
+        engine.set_profile_enabled(true);
+    }
     let t_prefill = Instant::now();
     let mut next_token: u32 = 0;
     let mut last_chunk_len: usize = 0;
@@ -970,6 +973,30 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         chunk_start += chunk.len();
     }
     let prefill_secs = t_prefill.elapsed().as_secs_f64();
+    if profile
+        && let Some(p) = engine.qwen4_profile()
+        && !prompt_tokens.is_empty()
+    {
+        let d = prompt_tokens.len() as f64;
+        let ms = |ns: u64| (ns as f64) / 1e6 / d;
+        println!(
+            "Prefill profile (ms/token over {} tokens, total {:.2} s): \
+             gdn={:.2} (step={:.2}) | moe_routed={:.2} | moe_shared={:.2} | moe_router={:.2} | \
+             hc={:.2} | qsa={:.2} | ple={:.2} | mtp={:.2} | lm_head={:.2}",
+            prompt_tokens.len(),
+            prefill_secs,
+            ms(p.gdn_ns),
+            ms(p.gdn_step_ns),
+            ms(p.moe_routed_ns),
+            ms(p.moe_shared_ns),
+            ms(p.moe_router_ns),
+            ms(p.hc_ns),
+            ms(p.qsa_ns),
+            ms(p.ple_ns),
+            ms(p.mtp_ns),
+            ms(p.lm_head_ns),
+        );
+    }
 
     let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
     let mut pending_utf8: Vec<u8> = Vec::new();
