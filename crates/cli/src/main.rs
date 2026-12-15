@@ -128,10 +128,10 @@ fn print_usage() {
         "  bench-cuda                         Benchmark all CUDA GEMV kernels and launch overhead"
     );
     println!(
-        "  generate <path.gguf|bundle-dir> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]"
+        "  generate <path.gguf|bundle-dir> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]"
     );
     println!(
-        "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
+        "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
     );
     println!(
         "  verify-cuda                        Verify all 10 CUDA warp kernels against fwe-core"
@@ -753,7 +753,7 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]".into());
+        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -767,6 +767,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut fpga_cpu: Option<usize> = None;
     let mut fpga_max_k: Option<usize> = None;
     let mut use_mtp = false;
+    let mut no_cuda_qsa = false;
     let mut spec_draft_max: Option<usize> = None;
     let mut spec_ngram: usize = 0;
     let mut print_ids = false;
@@ -844,6 +845,9 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--use-mtp" => {
                 use_mtp = true;
             }
+            "--no-cuda-qsa" => {
+                no_cuda_qsa = true;
+            }
             "--spec-draft-max" => {
                 i += 1;
                 spec_draft_max = Some(
@@ -901,6 +905,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         gpu_vram_bytes,
         fpga_cfg.as_ref(),
         use_speculative,
+        !no_cuda_qsa,
     )?;
     let load_secs = t_load.elapsed().as_secs_f64();
 

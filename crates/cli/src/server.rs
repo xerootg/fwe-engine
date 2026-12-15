@@ -203,6 +203,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut fpga_cpu: Option<usize> = None;
     let mut fpga_max_k: Option<usize> = None;
     let mut use_mtp = false;
+    let mut no_cuda_qsa = false;
     let mut spec_ngram: usize = 0;
     let mut spec_draft_max: Option<usize> = None;
     let mut api_key_env: Option<String> = None;
@@ -281,6 +282,9 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             }
             "--use-mtp" => {
                 use_mtp = true;
+            }
+            "--no-cuda-qsa" => {
+                no_cuda_qsa = true;
             }
             "--spec-ngram" => {
                 i += 1;
@@ -381,6 +385,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         gpu_vram_bytes,
         fpga_cfg.as_ref(),
         use_speculative,
+        !no_cuda_qsa,
     )?;
     let load_secs = t_load.elapsed().as_secs_f64();
 

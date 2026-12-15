@@ -34,6 +34,7 @@ pub(crate) enum ActiveEngine {
 
 impl ActiveEngine {
     /// Loads a tokenizer and active engine from a single/sharded `.gguf` or `.fwe` model bundle.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn load(
         model_path: &Path,
         threads: usize,
@@ -42,6 +43,7 @@ impl ActiveEngine {
         gpu_vram_bytes: u64,
         fpga_cfg: Option<&FpgaSplitConfig>,
         use_speculative: bool,
+        accel_qsa: bool,
     ) -> Result<(BpeTokenizer, Self), Box<dyn std::error::Error>> {
         let is_bundle = model_path.is_dir() || model_path.join(DEFAULT_BUNDLE_MANIFEST).is_file();
         if is_bundle {
@@ -49,6 +51,7 @@ impl ActiveEngine {
                 max_seq_len,
                 kv_precision,
                 enable_snapshots: use_speculative,
+                accel_qsa,
             });
             let reader = ModelBundleReader::open(model_path)?;
             let tokenizer = reader.load_tokenizer()?;
@@ -84,6 +87,7 @@ impl ActiveEngine {
                 max_seq_len,
                 kv_precision,
                 enable_snapshots: use_speculative,
+                accel_qsa,
             });
             let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
             let model = Qwen4GgufModel::from_sharded_gguf_with_state(
@@ -113,6 +117,7 @@ impl ActiveEngine {
             max_seq_len,
             kv_precision,
             enable_snapshots: use_speculative,
+            accel_qsa,
         });
         let mut gguf = GgufFile::open(model_path)?;
         let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;

@@ -1514,7 +1514,9 @@ impl Qwen4GgufModel {
         let mut cuda_qsa_idx_count = 0usize;
         let mut cuda_mtp_kv = None;
         let mut cuda_mtp_idx = None;
-        if let (Some(gpu), Some(st)) = (cuda.as_mut(), cuda_state) {
+        if let (Some(gpu), Some(st)) = (cuda.as_mut(), cuda_state)
+            && st.accel_qsa
+        {
             let idx_spec = config.indexer();
             let max_blocks = (st.max_seq_len / idx_spec.compress_ratio()).max(1);
             let max_sel = idx_spec.max_selected_positions().min(st.max_seq_len).max(1);
@@ -4334,9 +4336,9 @@ mod tests {
 
             // Verify ActiveEngine auto-detection and speculative verify/commit exactness vs K=1!
             let (_, mut plain_eng) =
-                ActiveEngine::load(&shard1, 2, 48, KvPrecision::F32, 0, None, false)?;
+                ActiveEngine::load(&shard1, 2, 48, KvPrecision::F32, 0, None, false, true)?;
             let (_, mut spec_eng) =
-                ActiveEngine::load(&shard1, 2, 48, KvPrecision::F32, 0, None, true)?;
+                ActiveEngine::load(&shard1, 2, 48, KvPrecision::F32, 0, None, true, true)?;
             assert_eq!(plain_eng.arch_label(), "qwen4exp");
 
             let plain_first = argmax_token(

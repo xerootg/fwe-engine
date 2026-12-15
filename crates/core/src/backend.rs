@@ -184,11 +184,24 @@ pub trait RowSliceBackend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendError {
     InvalidCapability(&'static str),
-    WeightSliceLengthMismatch { expected: usize, actual: usize },
-    ActivationSliceLengthMismatch { expected: usize, actual: usize },
-    OutputSliceLengthMismatch { expected: usize, actual: usize },
+    WeightSliceLengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    ActivationSliceLengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    OutputSliceLengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
     /// A copy range `[offset, offset + len)` fell outside a staging buffer of `buffer_len` bytes.
-    BufferBoundsExceeded { buffer_len: usize, offset: usize, len: usize },
+    BufferBoundsExceeded {
+        buffer_len: usize,
+        offset: usize,
+        len: usize,
+    },
     HardwareUnavailable(&'static str),
     Quant(QuantError),
 }
