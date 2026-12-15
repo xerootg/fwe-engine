@@ -1972,7 +1972,7 @@ impl CudaBackend {
             // `tile_k * (h + hc_count + hc_dim + hc_count + di_stride)` elements for every tile
             // width, so the per-column span must be a multiple of 4 elements to keep every tile
             // 16-byte aligned.
-            if (h + hc_dim + 2 * hc_count + di_stride) % 4 != 0 {
+            if !(h + hc_dim + 2 * hc_count + di_stride).is_multiple_of(4) {
                 return Err(BackendError::InvalidCapability(
                     "fused HC mix staging geometry breaks float4 alignment of the up GEMV input",
                 ));
