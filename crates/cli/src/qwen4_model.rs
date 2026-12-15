@@ -31,7 +31,7 @@ use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
 use fwe_core::qwen4::Qwen4Config;
 use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS};
 use fwe_formats::gguf::{GgufError, ShardedGgufFile};
-use fwe_runtime::qwen4_model::{Qwen4RunnerError, Qwen4WeightProvider};
+use fwe_runtime::qwen4_model::{QsaColumnScratch, Qwen4RunnerError, Qwen4WeightProvider};
 
 /// Hard cap on a single 2D matrix or 3D expert tensor loaded into host RAM (8 GiB).
 const MAX_SINGLE_TENSOR_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -3471,6 +3471,37 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         )
         .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA fused Qwen4 HC mix: {err}")))?;
         Ok(true)
+    }
+
+    fn qsa_on_accel(&self, layer: usize, is_mtp: bool) -> bool {
+        if self.cuda.is_none() {
+            return false;
+        }
+        if is_mtp {
+            self.cuda_mtp_kv.is_some() || self.cuda_mtp_idx.is_some()
+        } else {
+            self.cuda_qsa_kv_layers
+                .get(layer)
+                .copied()
+                .flatten()
+                .is_some()
+                || self
+                    .cuda_qsa_idx_layers
+                    .get(layer)
+                    .copied()
+                    .flatten()
+                    .is_some()
+        }
+    }
+
+    fn for_each_qsa_column(
+        &mut self,
+        columns: &mut [QsaColumnScratch],
+        f: &(dyn Fn(usize, &mut QsaColumnScratch) + Sync),
+    ) -> Result<(), Qwen4RunnerError> {
+        self.cpu
+            .for_each_mut(columns, f)
+            .map_err(|err| Qwen4RunnerError::Backend(format!("CPU QSA columns: {err}")))
     }
 
     fn try_accel_qsa_indexer_score(

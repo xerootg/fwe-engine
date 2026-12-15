@@ -1387,14 +1387,33 @@ impl QsaIndexerCache {
         block_indices_scratch: &mut [usize],
         selected_positions_out: &mut [usize],
     ) -> Result<usize, Qwen4Error> {
+        self.select_visible_positions_at(
+            self.seq_len,
+            q_idx,
+            block_scores_scratch,
+            block_indices_scratch,
+            selected_positions_out,
+        )
+    }
+
+    /// Selects the visible KV positions for the token at `prefix_len - 1` using only the cache
+    /// state that existed when that token was the newest: the first `prefix_len` raw keys and the
+    /// pooled blocks completed within them. Pooled blocks and raw keys never change once written,
+    /// so the result equals what `select_visible_positions` returned at that length.
+    pub fn select_visible_positions_at(
+        &self,
+        prefix_len: usize,
+        q_idx: &[f32],
+        block_scores_scratch: &mut [f32],
+        block_indices_scratch: &mut [usize],
+        selected_positions_out: &mut [usize],
+    ) -> Result<usize, Qwen4Error> {
         let head_dim = self.spec.head_dim();
         let n_heads = self.spec.num_heads();
         let r = self.spec.compress_ratio();
         let group_budget = self.spec.group_budget();
 
-        if self.seq_len == 0 {
-            return Err(Qwen4Error::EmptyIndexerCache);
-        }
+        let g_vis = self.pooled_blocks_at(prefix_len)?;
         let expected_q = n_heads * head_dim;
         if q_idx.len() != expected_q {
             return Err(Qwen4Error::SliceLengthMismatch {
@@ -1407,12 +1426,11 @@ impl QsaIndexerCache {
             return Err(Qwen4Error::Math(MathError::NonFiniteValue));
         }
 
-        let g_vis = self.pooled_blocks;
         let tail_start = g_vis * r;
-        let tail_len = self.seq_len - tail_start;
+        let tail_len = prefix_len - tail_start;
 
         if g_vis <= group_budget {
-            let total = self.seq_len;
+            let total = prefix_len;
             if selected_positions_out.len() < total {
                 return Err(Qwen4Error::SliceLengthMismatch {
                     name: "selected_positions_out",
@@ -1473,7 +1491,8 @@ impl QsaIndexerCache {
             }
             *score_slot = s;
         }
-        self.select_visible_positions_from_scores(
+        self.select_visible_positions_from_scores_at(
+            prefix_len,
             scores,
             block_indices_scratch,
             selected_positions_out,
@@ -1488,16 +1507,30 @@ impl QsaIndexerCache {
         block_indices_scratch: &mut [usize],
         selected_positions_out: &mut [usize],
     ) -> Result<usize, Qwen4Error> {
+        self.select_visible_positions_from_scores_at(
+            self.seq_len,
+            block_scores,
+            block_indices_scratch,
+            selected_positions_out,
+        )
+    }
+
+    /// `select_visible_positions_from_scores` for the token at `prefix_len - 1`, with
+    /// `block_scores[..prefix_len / compress_ratio]` scored against that token's query.
+    pub fn select_visible_positions_from_scores_at(
+        &self,
+        prefix_len: usize,
+        block_scores: &[f32],
+        block_indices_scratch: &mut [usize],
+        selected_positions_out: &mut [usize],
+    ) -> Result<usize, Qwen4Error> {
         let r = self.spec.compress_ratio();
         let group_budget = self.spec.group_budget();
-        if self.seq_len == 0 {
-            return Err(Qwen4Error::EmptyIndexerCache);
-        }
-        let g_vis = self.pooled_blocks;
+        let g_vis = self.pooled_blocks_at(prefix_len)?;
         let tail_start = g_vis * r;
-        let tail_len = self.seq_len - tail_start;
+        let tail_len = prefix_len - tail_start;
         if g_vis <= group_budget {
-            let total = self.seq_len;
+            let total = prefix_len;
             if selected_positions_out.len() < total {
                 return Err(Qwen4Error::SliceLengthMismatch {
                     name: "selected_positions_out",
@@ -1555,11 +1588,29 @@ impl QsaIndexerCache {
                 cursor += 1;
             }
         }
-        for pos in tail_start..self.seq_len {
+        for pos in tail_start..prefix_len {
             selected_positions_out[cursor] = pos;
             cursor += 1;
         }
         Ok(cursor)
+    }
+
+    /// Number of pooled blocks complete within the first `prefix_len` cached tokens.
+    fn pooled_blocks_at(&self, prefix_len: usize) -> Result<usize, Qwen4Error> {
+        if self.seq_len == 0 {
+            return Err(Qwen4Error::EmptyIndexerCache);
+        }
+        if prefix_len == 0 || prefix_len > self.seq_len {
+            return Err(Qwen4Error::IndexerPrefixOutOfRange {
+                prefix_len,
+                seq_len: self.seq_len,
+            });
+        }
+        if prefix_len == self.seq_len {
+            Ok(self.pooled_blocks)
+        } else {
+            Ok(prefix_len / self.spec.compress_ratio())
+        }
     }
 }
 
@@ -1707,6 +1758,10 @@ pub enum Qwen4Error {
     },
     StateMismatch,
     EmptyIndexerCache,
+    IndexerPrefixOutOfRange {
+        prefix_len: usize,
+        seq_len: usize,
+    },
     IndexerCacheFull {
         max_seq_len: usize,
     },
@@ -1784,6 +1839,13 @@ impl fmt::Display for Qwen4Error {
             ),
             Self::StateMismatch => write!(f, "Qwen4 state geometry mismatch"),
             Self::EmptyIndexerCache => write!(f, "QSA indexer cache is empty"),
+            Self::IndexerPrefixOutOfRange {
+                prefix_len,
+                seq_len,
+            } => write!(
+                f,
+                "QSA indexer prefix length {prefix_len} outside 1..={seq_len}"
+            ),
             Self::IndexerCacheFull { max_seq_len } => {
                 write!(f, "QSA indexer cache full at max_seq_len {max_seq_len}")
             }

@@ -390,6 +390,31 @@ impl CpuBackend {
             out,
         )
     }
+    /// Calls `f(i, &mut items[i])` once per item, spreading items over the worker pool.
+    ///
+    /// Each worker receives a disjoint contiguous range of items, so every `&mut` handed to `f`
+    /// is unique. Returns after every call has finished.
+    pub fn for_each_mut<T, F>(&mut self, items: &mut [T], f: &F) -> Result<(), BackendError>
+    where
+        T: Send,
+        F: Fn(usize, &mut T) + Sync + ?Sized,
+    {
+        struct ItemsPtr<T>(*mut T);
+        // SAFETY: the pool hands each index to exactly one thread, so sharing the base pointer
+        // only ever yields disjoint `&mut T` (and `T: Send` lets them cross threads).
+        unsafe impl<T: Send> Sync for ItemsPtr<T> {}
+        let n = items.len();
+        let base = ItemsPtr(items.as_mut_ptr());
+        let call = |i: usize| {
+            let base = &base;
+            // SAFETY: `i < n` (the pool only issues indices in `0..n`) and no other call receives
+            // the same `i`, so this is the only live reference to `items[i]`.
+            let item = unsafe { &mut *base.0.add(i) };
+            f(i, item);
+        };
+        self.pool.execute_indexed(n, &call)
+    }
+
     /// Returns `true` when `execute_gqa_decode_step` can execute `(spec, precision)` with
     /// zero hot-path allocations on this backend instance.
     #[must_use]
@@ -583,6 +608,23 @@ mod tests {
     use super::*;
     use fwe_core::quant::{Iq4XsBlock, Q8KBlock, QK_K, vec_dot_iq4_xs_q8_k};
     use fwe_core::tensor::{ColumnBatch, MatrixShape, RowRange};
+
+    #[test]
+    fn for_each_mut_visits_every_item_once_across_threads() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut backend = CpuBackend::host_ddr5_profile_with_threads(64, 4)?;
+        for n in [0usize, 1, 3, 4, 7, 32] {
+            let mut items: Vec<(usize, u32)> = vec![(usize::MAX, 0); n];
+            backend.for_each_mut(&mut items, &|i, item: &mut (usize, u32)| {
+                item.0 = i;
+                item.1 += 1;
+            })?;
+            for (i, &(seen, calls)) in items.iter().enumerate() {
+                assert_eq!((seen, calls), (i, 1), "n={n} item {i}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn cpu_backend_matches_core_reference_across_k_columns()
