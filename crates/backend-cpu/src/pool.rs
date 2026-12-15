@@ -46,8 +46,11 @@ enum MoeMatrixPtr {
     },
 }
 
-/// Payload describing either AVX2 IQ4_XS x Q8_K, mixed GGML quant, CPTC, GQA, or fused MoE dispatch.
+/// Payload describing either AVX2 IQ4_XS x Q8_K, mixed GGML quant, CPTC, GQA, fused MoE, or
+/// caller-supplied per-index dispatch.
 enum TaskPayload {
+    /// Calls `call(i)` exactly once for every `i` in `0..total_rows`.
+    Indexed { call: *const (dyn Fn(usize) + Sync) },
     Iq4Xs {
         weights_ptr: *const Iq4XsBlock,
         weights_len: usize,
@@ -678,6 +681,40 @@ impl RowWorkerPool {
         self.dispatch_task(task)
     }
 
+    /// Calls `call(i)` exactly once for every `i in 0..n`, spreading contiguous index ranges over
+    /// up to `num_threads` threads. Returns after every call has finished.
+    pub fn execute_indexed(
+        &mut self,
+        n: usize,
+        call: &(dyn Fn(usize) + Sync),
+    ) -> Result<(), BackendError> {
+        if n == 0 {
+            return Ok(());
+        }
+        let active_threads = self.num_threads.min(n).max(1);
+        if active_threads <= 1 || self.threads.is_empty() {
+            for i in 0..n {
+                call(i);
+            }
+            return Ok(());
+        }
+        // SAFETY: only the trait-object lifetime is erased; `dispatch_task` joins every worker
+        // and clears `task_ptr` before returning, so no worker can call it after `call` expires.
+        let call: *const (dyn Fn(usize) + Sync) = unsafe {
+            core::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync)>(
+                core::ptr::from_ref(call),
+            )
+        };
+        let task = DispatchTask {
+            payload: TaskPayload::Indexed { call },
+            output_ptr: core::ptr::null_mut(),
+            total_rows: n,
+            k: 1,
+            active_threads,
+        };
+        self.dispatch_task(task)
+    }
+
     /// Executes fused multi-expert MoE `gate + up + SwiGLU` across `expert_indices` in a single
     /// dispatch (`total_items = top_k * ff`).
     #[allow(clippy::too_many_arguments)]
@@ -1251,6 +1288,7 @@ impl RowWorkerPool {
         }
         if self.shared.worker_failed.load(Ordering::Acquire) {
             let msg = match task.payload {
+                TaskPayload::Indexed { .. } => "indexed worker execution failed",
                 TaskPayload::Iq4Xs { .. } => "IQ4_XS worker execution failed",
                 TaskPayload::MixedQuant { .. } => {
                     "mixed-quant row dequantization or finiteness check failed"
@@ -1378,6 +1416,15 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
     const STACK_TILE_ROWS: usize = 64;
 
     match task.payload {
+        TaskPayload::Indexed { call } => {
+            // SAFETY: `RowWorkerPool::execute_indexed` keeps the closure alive until every worker
+            // has finished, and `row_partition` hands each index in `0..total_rows` to one slot.
+            let call = unsafe { &*call };
+            for i in row_start..row_end {
+                call(i);
+            }
+            true
+        }
         TaskPayload::Iq4Xs {
             weights_ptr,
             weights_len,

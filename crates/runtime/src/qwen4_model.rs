@@ -14,9 +14,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use fwe_core::attention::{
-    AttentionError, KvPrecision, prepare_k_step, prepare_qkv_step, sparse_gqa_decode_step,
+    AttentionError, KvCacheView, KvPrecision, prepare_k_step, prepare_qkv_step,
+    sparse_gqa_decode_step,
 };
-use fwe_core::config::LayerKind;
+use fwe_core::config::{AttentionSpec, LayerKind};
 use fwe_core::gdn::{GdnDecayConvention, GdnError, GdnHeadMapping, GdnLayerState};
 use fwe_core::ops::{
     GdnOutputGateAct, MathError, RmsNormConvention, grouped_rms_norm_with_convention,
@@ -902,6 +903,24 @@ pub trait Qwen4WeightProvider {
         Ok(false)
     }
 
+    /// Whether this provider keeps QSA KV or indexer state for `layer` (or the MTP head) on an
+    /// accelerator. When `false`, the runner scores and attends every column of a K-column step on
+    /// the host and may hand those columns to `for_each_qsa_column` together.
+    fn qsa_on_accel(&self, layer: usize, is_mtp: bool) -> bool;
+
+    /// Runs `f(i, &mut columns[i])` once for every column, possibly in parallel. Each call only
+    /// touches its own column.
+    fn for_each_qsa_column(
+        &mut self,
+        columns: &mut [QsaColumnScratch],
+        f: &(dyn Fn(usize, &mut QsaColumnScratch) + Sync),
+    ) -> Result<(), Qwen4RunnerError> {
+        for (i, column) in columns.iter_mut().enumerate() {
+            f(i, column);
+        }
+        Ok(())
+    }
+
     /// Optional accelerator hook scoring `g_vis` QSA indexer pooled blocks into `scores_out[..g_vis]`.
     ///
     /// Scores may differ from host scoring in the last ulps (different FP summation order), so
@@ -1086,6 +1105,66 @@ impl Qwen4ScratchDims {
     }
 }
 
+/// Per-column host QSA working set for one K-column step: the column's normalized indexer query,
+/// QSA query and gate, its block-selection scratch, and its attention output.
+#[derive(Debug)]
+pub struct QsaColumnScratch {
+    prefix_len: usize,
+    idx_q_norm: Box<[f32]>,
+    q_norm: Box<[f32]>,
+    gate: Box<[f32]>,
+    block_scores: Box<[f32]>,
+    block_indices: Box<[usize]>,
+    selected_positions: Box<[usize]>,
+    attn_scores: Box<[f32]>,
+    attn_out: Box<[f32]>,
+    status: Result<(), Qwen4RunnerError>,
+}
+
+impl QsaColumnScratch {
+    fn new(dims: &Qwen4ScratchDims) -> Self {
+        Self {
+            prefix_len: 0,
+            idx_q_norm: vec![0.0; dims.idx_q_dim].into_boxed_slice(),
+            q_norm: vec![0.0; dims.q_dim].into_boxed_slice(),
+            gate: vec![0.0; dims.q_dim].into_boxed_slice(),
+            block_scores: vec![0.0; dims.max_blocks].into_boxed_slice(),
+            block_indices: vec![0usize; dims.max_blocks].into_boxed_slice(),
+            selected_positions: vec![0usize; dims.max_sel].into_boxed_slice(),
+            attn_scores: vec![0.0; dims.max_sel].into_boxed_slice(),
+            attn_out: vec![0.0; dims.q_dim].into_boxed_slice(),
+            status: Ok(()),
+        }
+    }
+
+    /// Selects this column's visible positions from the first `prefix_len` cached tokens and runs
+    /// sparse gated GQA over them into `attn_out`.
+    fn select_and_attend(
+        &mut self,
+        attn: AttentionSpec,
+        indexer: &QsaIndexerCache,
+        kv: KvCacheView<'_>,
+    ) -> Result<(), Qwen4RunnerError> {
+        let n_sel = indexer.select_visible_positions_at(
+            self.prefix_len,
+            &self.idx_q_norm,
+            &mut self.block_scores,
+            &mut self.block_indices,
+            &mut self.selected_positions,
+        )?;
+        sparse_gqa_decode_step(
+            attn,
+            &self.q_norm,
+            Some(&self.gate),
+            kv,
+            &self.selected_positions[..n_sel],
+            &mut self.attn_scores,
+            &mut self.attn_out,
+        )?;
+        Ok(())
+    }
+}
+
 /// Pre-allocated scratch buffers for zero-allocation `Qwen4Runner` execution up to `MAX_BATCH_COLUMNS`.
 #[derive(Debug)]
 struct Qwen4Scratch {
@@ -1133,6 +1212,7 @@ struct Qwen4Scratch {
     selected_positions: Box<[usize]>,
     selected_positions_u32: Box<[u32]>,
     attn_scores: Box<[f32]>,
+    qsa_columns: Box<[QsaColumnScratch]>,
     // MoE scratch
     router_logits: Box<[f32]>,
     expert_indices: Box<[usize]>,
@@ -1192,6 +1272,7 @@ impl Qwen4Scratch {
             selected_positions: vec![0usize; dims.max_sel].into_boxed_slice(),
             selected_positions_u32: vec![0u32; dims.max_sel].into_boxed_slice(),
             attn_scores: vec![0.0; dims.max_sel].into_boxed_slice(),
+            qsa_columns: (0..k).map(|_| QsaColumnScratch::new(&dims)).collect(),
             router_logits: vec![0.0; k * dims.n_exp].into_boxed_slice(),
             expert_indices: vec![0usize; k * dims.top_k].into_boxed_slice(),
             expert_weights: vec![0.0; k * dims.top_k].into_boxed_slice(),
@@ -2431,18 +2512,338 @@ impl Qwen4Runner {
 
         let group_budget = idx_spec.group_budget();
 
+        let (accel_kv_latched, accel_idx_latched) = if is_mtp {
+            (self.accel_mtp_qsa, self.accel_mtp_qsa_idx)
+        } else {
+            (
+                self.accel_qsa_layers[layer],
+                self.accel_qsa_idx_layers[layer],
+            )
+        };
+        if k > 1 && !accel_kv_latched && !accel_idx_latched && !weights.qsa_on_accel(layer, is_mtp)
+        {
+            self.run_qsa_host_columns(weights, layer, k, start_pos, is_mtp)?;
+        } else {
+            for col in 0..k {
+                let pos_usize = start_pos + col;
+                let pos = MropePosition::text(
+                    u32::try_from(pos_usize)
+                        .map_err(|_| Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?,
+                );
+
+                {
+                    let idx_q_norm_w = weights.indexer_q_norm_weight(layer)?;
+                    let raw_idx_q = &self.scratch.idx_q[col * idx_q_dim..(col + 1) * idx_q_dim];
+                    for ih in 0..idx_heads {
+                        let dst = &mut self.scratch.idx_q_norm[ih * idx_hd..(ih + 1) * idx_hd];
+                        rms_norm_with_convention(
+                            &raw_idx_q[ih * idx_hd..(ih + 1) * idx_hd],
+                            idx_q_norm_w,
+                            norm_conv,
+                            eps,
+                            dst,
+                        )?;
+                        self.rope.apply_head_in_place(dst, pos)?;
+                    }
+                }
+                {
+                    let idx_k_norm_w = weights.indexer_k_norm_weight(layer)?;
+                    let idx_cache = if is_mtp {
+                        self.cache
+                            .mtp_indexer
+                            .as_mut()
+                            .ok_or(Qwen4RunnerError::MtpNotSupported)?
+                    } else {
+                        let Qwen4LayerSlot::Full {
+                            ref mut indexer, ..
+                        } = self.cache.layers[layer]
+                        else {
+                            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+                        };
+                        indexer
+                    };
+                    idx_cache.append_raw_k_and_pool(
+                        &self.scratch.idx_k[col * idx_hd..(col + 1) * idx_hd],
+                        idx_k_norm_w,
+                        norm_conv,
+                        eps,
+                        &self.rope,
+                        pos,
+                    )?;
+                }
+                {
+                    let q_norm_w = weights.qsa_q_norm_weight(layer)?;
+                    let k_norm_w = weights.qsa_k_norm_weight(layer)?;
+                    prepare_qkv_step(
+                        attn,
+                        &self.rope,
+                        pos,
+                        &self.scratch.qsa_q_gate[col * q_gate_dim..(col + 1) * q_gate_dim],
+                        &self.scratch.qsa_k[col * kv_dim..(col + 1) * kv_dim],
+                        q_norm_w,
+                        k_norm_w,
+                        norm_conv,
+                        eps,
+                        &mut self.scratch.qsa_q_norm,
+                        Some(&mut self.scratch.qsa_gate_col),
+                        &mut self.scratch.qsa_k_norm,
+                    )?;
+                }
+
+                // Compute visible positions (dense fast-path when `g_vis <= group_budget`; otherwise
+                // try GPU indexer block scoring first and fall back to host scoring).
+                let (is_dense, g_vis) = {
+                    let idx_cache = if is_mtp {
+                        self.cache
+                            .mtp_indexer
+                            .as_ref()
+                            .ok_or(Qwen4RunnerError::MtpNotSupported)?
+                    } else {
+                        let Qwen4LayerSlot::Full { ref indexer, .. } = self.cache.layers[layer]
+                        else {
+                            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+                        };
+                        indexer
+                    };
+                    let gv = idx_cache.pooled_blocks();
+                    (gv <= group_budget, gv)
+                };
+
+                let n_sel = if is_dense {
+                    let idx_cache = if is_mtp {
+                        self.cache
+                            .mtp_indexer
+                            .as_ref()
+                            .ok_or(Qwen4RunnerError::MtpNotSupported)?
+                    } else {
+                        let Qwen4LayerSlot::Full { ref indexer, .. } = self.cache.layers[layer]
+                        else {
+                            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+                        };
+                        indexer
+                    };
+                    idx_cache.select_visible_positions(
+                        &self.scratch.idx_q_norm,
+                        &mut self.scratch.idx_block_scores,
+                        &mut self.scratch.idx_block_indices,
+                        &mut self.scratch.selected_positions,
+                    )?
+                } else {
+                    let scored_on_accel = {
+                        let idx_cache = if is_mtp {
+                            self.cache
+                                .mtp_indexer
+                                .as_ref()
+                                .ok_or(Qwen4RunnerError::MtpNotSupported)?
+                        } else {
+                            let Qwen4LayerSlot::Full { ref indexer, .. } = self.cache.layers[layer]
+                            else {
+                                return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+                            };
+                            indexer
+                        };
+                        match weights.try_accel_qsa_indexer_score(
+                            layer,
+                            is_mtp,
+                            idx_cache.pooled_k_slice(),
+                            g_vis,
+                            &self.scratch.idx_q_norm,
+                            &mut self.scratch.idx_block_scores[..g_vis],
+                        ) {
+                            Ok(true) => {
+                                if is_mtp {
+                                    self.accel_mtp_qsa_idx = true;
+                                } else {
+                                    self.accel_qsa_idx_layers[layer] = true;
+                                }
+                                true
+                            }
+                            Ok(false) => false,
+                            Err(err) => {
+                                if is_mtp {
+                                    self.accel_mtp_qsa_idx = true;
+                                } else {
+                                    self.accel_qsa_idx_layers[layer] = true;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    };
+                    let idx_cache = if is_mtp {
+                        self.cache
+                            .mtp_indexer
+                            .as_ref()
+                            .ok_or(Qwen4RunnerError::MtpNotSupported)?
+                    } else {
+                        let Qwen4LayerSlot::Full { ref indexer, .. } = self.cache.layers[layer]
+                        else {
+                            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+                        };
+                        indexer
+                    };
+                    if scored_on_accel {
+                        idx_cache.select_visible_positions_from_scores(
+                            &self.scratch.idx_block_scores[..g_vis],
+                            &mut self.scratch.idx_block_indices,
+                            &mut self.scratch.selected_positions,
+                        )?
+                    } else {
+                        idx_cache.select_visible_positions(
+                            &self.scratch.idx_q_norm,
+                            &mut self.scratch.idx_block_scores,
+                            &mut self.scratch.idx_block_indices,
+                            &mut self.scratch.selected_positions,
+                        )?
+                    }
+                };
+
+                let sel_u32_opt = if is_dense {
+                    None
+                } else {
+                    for (dst, &src) in self.scratch.selected_positions_u32[..n_sel]
+                        .iter_mut()
+                        .zip(self.scratch.selected_positions[..n_sel].iter())
+                    {
+                        *dst = u32::try_from(src)
+                            .map_err(|_| Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
+                    }
+                    Some(&self.scratch.selected_positions_u32[..n_sel])
+                };
+
+                let accel_flag = if is_mtp {
+                    self.accel_mtp_qsa
+                } else {
+                    self.accel_qsa_layers[layer]
+                };
+                match weights.try_accel_qsa_kv_step(
+                    layer,
+                    is_mtp,
+                    &self.scratch.qsa_q_norm,
+                    &self.scratch.qsa_gate_col,
+                    &self.scratch.qsa_k_norm,
+                    &self.scratch.qsa_v[col * kv_dim..(col + 1) * kv_dim],
+                    sel_u32_opt,
+                    &mut self.scratch.qsa_attn_out[col * q_dim..(col + 1) * q_dim],
+                ) {
+                    Ok(true) => {
+                        if pos_usize == 0 {
+                            if is_mtp {
+                                self.accel_mtp_qsa = true;
+                            } else {
+                                self.accel_qsa_layers[layer] = true;
+                            }
+                        } else if !accel_flag {
+                            // The accelerator advanced its KV cursor while the host cache did not,
+                            // so the two cursors have diverged: latch the flag (device state is the
+                            // one that moved) and poison the cache — same invariant as the MTP path.
+                            if is_mtp {
+                                self.accel_mtp_qsa = true;
+                            } else {
+                                self.accel_qsa_layers[layer] = true;
+                            }
+                            self.cache.poisoned = true;
+                            return Err(Qwen4RunnerError::Backend(
+                                "QSA KV layer switched from host to accelerator mid-sequence"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                    Ok(false) => {
+                        if accel_flag {
+                            self.cache.poisoned = true;
+                            return Err(Qwen4RunnerError::Backend(
+                                "QSA KV layer fell back from accelerator to host mid-sequence"
+                                    .to_owned(),
+                            ));
+                        }
+                        let kv_buf = if is_mtp {
+                            self.cache
+                                .mtp_kv
+                                .as_mut()
+                                .ok_or(Qwen4RunnerError::MtpNotSupported)?
+                        } else {
+                            let Qwen4LayerSlot::Full { ref mut kv, .. } = self.cache.layers[layer]
+                            else {
+                                return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+                            };
+                            kv
+                        };
+                        kv_buf.append_token(
+                            &self.scratch.qsa_k_norm,
+                            &self.scratch.qsa_v[col * kv_dim..(col + 1) * kv_dim],
+                        )?;
+                        let kv_view = kv_buf.as_view()?;
+                        sparse_gqa_decode_step(
+                            attn,
+                            &self.scratch.qsa_q_norm,
+                            Some(&self.scratch.qsa_gate_col),
+                            kv_view,
+                            &self.scratch.selected_positions[..n_sel],
+                            &mut self.scratch.attn_scores,
+                            &mut self.scratch.qsa_attn_out[col * q_dim..(col + 1) * q_dim],
+                        )?;
+                    }
+                    Err(err) => {
+                        if is_mtp {
+                            if pos_usize > 0 && !accel_flag {
+                                self.cache.poisoned = true;
+                            }
+                            self.accel_mtp_qsa = true;
+                        } else {
+                            self.accel_qsa_layers[layer] = true;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        weights.project_qsa_out(
+            layer,
+            &self.scratch.qsa_attn_out[..k * q_dim],
+            k,
+            &mut self.scratch.sublayer_out[..k * h],
+        )?;
+        Ok(())
+    }
+
+    /// Host QSA for `k` columns at once.
+    ///
+    /// First appends every column's indexer key and KV row in position order (the only cache
+    /// writes). Pooled blocks and KV rows never change once written, so column `c` then sees exactly
+    /// the cache it would have seen when it was the newest token by limiting itself to the first
+    /// `start_seq + c + 1` entries. Block selection and sparse attention for all columns therefore
+    /// run together through `for_each_qsa_column`, bit-identical to the column-by-column path.
+    fn run_qsa_host_columns<W: Qwen4WeightProvider>(
+        &mut self,
+        weights: &mut W,
+        layer: usize,
+        k: usize,
+        start_pos: usize,
+        is_mtp: bool,
+    ) -> Result<(), Qwen4RunnerError> {
+        let attn = self.config.attention();
+        let q_dim = self.dims.q_dim;
+        let q_gate_dim = self.dims.q_gate_dim;
+        let kv_dim = self.dims.kv_dim;
+        let idx_spec = self.config.indexer();
+        let idx_heads = idx_spec.num_heads();
+        let idx_hd = idx_spec.head_dim();
+        let idx_q_dim = self.dims.idx_q_dim;
+        let eps = self.config.rms_norm_eps();
+        let norm_conv = weights.rms_norm_convention();
+
         for col in 0..k {
-            let pos_usize = start_pos + col;
             let pos = MropePosition::text(
-                u32::try_from(pos_usize)
+                u32::try_from(start_pos + col)
                     .map_err(|_| Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?,
             );
-
+            let column = &mut self.scratch.qsa_columns[col];
             {
                 let idx_q_norm_w = weights.indexer_q_norm_weight(layer)?;
                 let raw_idx_q = &self.scratch.idx_q[col * idx_q_dim..(col + 1) * idx_q_dim];
                 for ih in 0..idx_heads {
-                    let dst = &mut self.scratch.idx_q_norm[ih * idx_hd..(ih + 1) * idx_hd];
+                    let dst = &mut column.idx_q_norm[ih * idx_hd..(ih + 1) * idx_hd];
                     rms_norm_with_convention(
                         &raw_idx_q[ih * idx_hd..(ih + 1) * idx_hd],
                         idx_q_norm_w,
@@ -2452,31 +2853,6 @@ impl Qwen4Runner {
                     )?;
                     self.rope.apply_head_in_place(dst, pos)?;
                 }
-            }
-            {
-                let idx_k_norm_w = weights.indexer_k_norm_weight(layer)?;
-                let idx_cache = if is_mtp {
-                    self.cache
-                        .mtp_indexer
-                        .as_mut()
-                        .ok_or(Qwen4RunnerError::MtpNotSupported)?
-                } else {
-                    let Qwen4LayerSlot::Full {
-                        ref mut indexer, ..
-                    } = self.cache.layers[layer]
-                    else {
-                        return Err(Qwen4RunnerError::LayerKindMismatch { layer });
-                    };
-                    indexer
-                };
-                idx_cache.append_raw_k_and_pool(
-                    &self.scratch.idx_k[col * idx_hd..(col + 1) * idx_hd],
-                    idx_k_norm_w,
-                    norm_conv,
-                    eps,
-                    &self.rope,
-                    pos,
-                )?;
             }
             {
                 let q_norm_w = weights.qsa_q_norm_weight(layer)?;
@@ -2491,222 +2867,83 @@ impl Qwen4Runner {
                     k_norm_w,
                     norm_conv,
                     eps,
-                    &mut self.scratch.qsa_q_norm,
-                    Some(&mut self.scratch.qsa_gate_col),
+                    &mut column.q_norm,
+                    Some(&mut column.gate),
                     &mut self.scratch.qsa_k_norm,
                 )?;
             }
-
-            // Compute visible positions (dense fast-path when `g_vis <= group_budget`; otherwise
-            // try GPU indexer block scoring first and fall back to host scoring).
-            let (is_dense, g_vis) = {
-                let idx_cache = if is_mtp {
+            let idx_k_norm_w = weights.indexer_k_norm_weight(layer)?;
+            let (indexer, kv_buf) = if is_mtp {
+                (
                     self.cache
                         .mtp_indexer
-                        .as_ref()
-                        .ok_or(Qwen4RunnerError::MtpNotSupported)?
-                } else {
-                    let Qwen4LayerSlot::Full { ref indexer, .. } = self.cache.layers[layer] else {
-                        return Err(Qwen4RunnerError::LayerKindMismatch { layer });
-                    };
-                    indexer
-                };
-                let gv = idx_cache.pooled_blocks();
-                (gv <= group_budget, gv)
-            };
-
-            let n_sel = if is_dense {
-                let idx_cache = if is_mtp {
+                        .as_mut()
+                        .ok_or(Qwen4RunnerError::MtpNotSupported)?,
                     self.cache
-                        .mtp_indexer
-                        .as_ref()
-                        .ok_or(Qwen4RunnerError::MtpNotSupported)?
-                } else {
-                    let Qwen4LayerSlot::Full { ref indexer, .. } = self.cache.layers[layer] else {
-                        return Err(Qwen4RunnerError::LayerKindMismatch { layer });
-                    };
-                    indexer
-                };
-                idx_cache.select_visible_positions(
-                    &self.scratch.idx_q_norm,
-                    &mut self.scratch.idx_block_scores,
-                    &mut self.scratch.idx_block_indices,
-                    &mut self.scratch.selected_positions,
-                )?
+                        .mtp_kv
+                        .as_mut()
+                        .ok_or(Qwen4RunnerError::MtpNotSupported)?,
+                )
             } else {
-                let scored_on_accel = {
-                    let idx_cache = if is_mtp {
-                        self.cache
-                            .mtp_indexer
-                            .as_ref()
-                            .ok_or(Qwen4RunnerError::MtpNotSupported)?
-                    } else {
-                        let Qwen4LayerSlot::Full { ref indexer, .. } = self.cache.layers[layer]
-                        else {
-                            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
-                        };
-                        indexer
-                    };
-                    match weights.try_accel_qsa_indexer_score(
-                        layer,
-                        is_mtp,
-                        idx_cache.pooled_k_slice(),
-                        g_vis,
-                        &self.scratch.idx_q_norm,
-                        &mut self.scratch.idx_block_scores[..g_vis],
-                    ) {
-                        Ok(true) => {
-                            if is_mtp {
-                                self.accel_mtp_qsa_idx = true;
-                            } else {
-                                self.accel_qsa_idx_layers[layer] = true;
-                            }
-                            true
-                        }
-                        Ok(false) => false,
-                        Err(err) => {
-                            if is_mtp {
-                                self.accel_mtp_qsa_idx = true;
-                            } else {
-                                self.accel_qsa_idx_layers[layer] = true;
-                            }
-                            return Err(err);
-                        }
-                    }
+                let Qwen4LayerSlot::Full {
+                    ref mut indexer,
+                    ref mut kv,
+                } = self.cache.layers[layer]
+                else {
+                    return Err(Qwen4RunnerError::LayerKindMismatch { layer });
                 };
-                let idx_cache = if is_mtp {
-                    self.cache
-                        .mtp_indexer
-                        .as_ref()
-                        .ok_or(Qwen4RunnerError::MtpNotSupported)?
-                } else {
-                    let Qwen4LayerSlot::Full { ref indexer, .. } = self.cache.layers[layer] else {
-                        return Err(Qwen4RunnerError::LayerKindMismatch { layer });
-                    };
-                    indexer
-                };
-                if scored_on_accel {
-                    idx_cache.select_visible_positions_from_scores(
-                        &self.scratch.idx_block_scores[..g_vis],
-                        &mut self.scratch.idx_block_indices,
-                        &mut self.scratch.selected_positions,
-                    )?
-                } else {
-                    idx_cache.select_visible_positions(
-                        &self.scratch.idx_q_norm,
-                        &mut self.scratch.idx_block_scores,
-                        &mut self.scratch.idx_block_indices,
-                        &mut self.scratch.selected_positions,
-                    )?
-                }
+                (indexer, kv)
             };
-
-            let sel_u32_opt = if is_dense {
-                None
-            } else {
-                for (dst, &src) in self.scratch.selected_positions_u32[..n_sel]
-                    .iter_mut()
-                    .zip(self.scratch.selected_positions[..n_sel].iter())
-                {
-                    *dst = u32::try_from(src)
-                        .map_err(|_| Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
-                }
-                Some(&self.scratch.selected_positions_u32[..n_sel])
-            };
-
-            let accel_flag = if is_mtp {
-                self.accel_mtp_qsa
-            } else {
-                self.accel_qsa_layers[layer]
-            };
-            match weights.try_accel_qsa_kv_step(
-                layer,
-                is_mtp,
-                &self.scratch.qsa_q_norm,
-                &self.scratch.qsa_gate_col,
+            indexer.append_raw_k_and_pool(
+                &self.scratch.idx_k[col * idx_hd..(col + 1) * idx_hd],
+                idx_k_norm_w,
+                norm_conv,
+                eps,
+                &self.rope,
+                pos,
+            )?;
+            kv_buf.append_token(
                 &self.scratch.qsa_k_norm,
                 &self.scratch.qsa_v[col * kv_dim..(col + 1) * kv_dim],
-                sel_u32_opt,
-                &mut self.scratch.qsa_attn_out[col * q_dim..(col + 1) * q_dim],
-            ) {
-                Ok(true) => {
-                    if pos_usize == 0 {
-                        if is_mtp {
-                            self.accel_mtp_qsa = true;
-                        } else {
-                            self.accel_qsa_layers[layer] = true;
-                        }
-                    } else if !accel_flag {
-                        // The accelerator advanced its KV cursor while the host cache did not,
-                        // so the two cursors have diverged: latch the flag (device state is the
-                        // one that moved) and poison the cache — same invariant as the MTP path.
-                        if is_mtp {
-                            self.accel_mtp_qsa = true;
-                        } else {
-                            self.accel_qsa_layers[layer] = true;
-                        }
-                        self.cache.poisoned = true;
-                        return Err(Qwen4RunnerError::Backend(
-                            "QSA KV layer switched from host to accelerator mid-sequence"
-                                .to_owned(),
-                        ));
-                    }
-                }
-                Ok(false) => {
-                    if accel_flag {
-                        self.cache.poisoned = true;
-                        return Err(Qwen4RunnerError::Backend(
-                            "QSA KV layer fell back from accelerator to host mid-sequence"
-                                .to_owned(),
-                        ));
-                    }
-                    let kv_buf = if is_mtp {
-                        self.cache
-                            .mtp_kv
-                            .as_mut()
-                            .ok_or(Qwen4RunnerError::MtpNotSupported)?
-                    } else {
-                        let Qwen4LayerSlot::Full { ref mut kv, .. } = self.cache.layers[layer]
-                        else {
-                            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
-                        };
-                        kv
-                    };
-                    kv_buf.append_token(
-                        &self.scratch.qsa_k_norm,
-                        &self.scratch.qsa_v[col * kv_dim..(col + 1) * kv_dim],
-                    )?;
-                    let kv_view = kv_buf.as_view()?;
-                    sparse_gqa_decode_step(
-                        attn,
-                        &self.scratch.qsa_q_norm,
-                        Some(&self.scratch.qsa_gate_col),
-                        kv_view,
-                        &self.scratch.selected_positions[..n_sel],
-                        &mut self.scratch.attn_scores,
-                        &mut self.scratch.qsa_attn_out[col * q_dim..(col + 1) * q_dim],
-                    )?;
-                }
-                Err(err) => {
-                    if is_mtp {
-                        if pos_usize > 0 && !accel_flag {
-                            self.cache.poisoned = true;
-                        }
-                        self.accel_mtp_qsa = true;
-                    } else {
-                        self.accel_qsa_layers[layer] = true;
-                    }
-                    return Err(err);
-                }
-            }
+            )?;
+            column.prefix_len = indexer.seq_len();
+            column.status = Ok(());
         }
 
-        weights.project_qsa_out(
-            layer,
-            &self.scratch.qsa_attn_out[..k * q_dim],
-            k,
-            &mut self.scratch.sublayer_out[..k * h],
-        )?;
+        {
+            let (indexer, kv_buf) = if is_mtp {
+                (
+                    self.cache
+                        .mtp_indexer
+                        .as_ref()
+                        .ok_or(Qwen4RunnerError::MtpNotSupported)?,
+                    self.cache
+                        .mtp_kv
+                        .as_ref()
+                        .ok_or(Qwen4RunnerError::MtpNotSupported)?,
+                )
+            } else {
+                let Qwen4LayerSlot::Full {
+                    ref indexer,
+                    ref kv,
+                } = self.cache.layers[layer]
+                else {
+                    return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+                };
+                (indexer, kv)
+            };
+            let kv_view = kv_buf.as_view()?;
+            let task = |_: usize, column: &mut QsaColumnScratch| {
+                column.status = column.select_and_attend(attn, indexer, kv_view);
+            };
+            weights.for_each_qsa_column(&mut self.scratch.qsa_columns[..k], &task)?;
+        }
+
+        for (col, column) in self.scratch.qsa_columns[..k].iter_mut().enumerate() {
+            core::mem::replace(&mut column.status, Ok(()))?;
+            self.scratch.qsa_attn_out[col * q_dim..(col + 1) * q_dim]
+                .copy_from_slice(&column.attn_out);
+        }
         Ok(())
     }
 
@@ -3306,6 +3543,7 @@ mod tests {
         gdn_a: Vec<f32>,
         gdn_dt: Vec<f32>,
         fail_on_lm_head: bool,
+        reverse_qsa_columns: bool,
     }
 
     impl SyntheticQwen4Weights {
@@ -3331,6 +3569,7 @@ mod tests {
                 gdn_dt: vec![0.1; lin.num_value_heads()],
                 cfg,
                 fail_on_lm_head: false,
+                reverse_qsa_columns: false,
             }
         }
 
@@ -3348,6 +3587,27 @@ mod tests {
     }
 
     impl Qwen4WeightProvider for SyntheticQwen4Weights {
+        fn qsa_on_accel(&self, _layer: usize, _is_mtp: bool) -> bool {
+            false
+        }
+
+        fn for_each_qsa_column(
+            &mut self,
+            columns: &mut [QsaColumnScratch],
+            f: &(dyn Fn(usize, &mut QsaColumnScratch) + Sync),
+        ) -> Result<(), Qwen4RunnerError> {
+            if self.reverse_qsa_columns {
+                for (i, column) in columns.iter_mut().enumerate().rev() {
+                    f(i, column);
+                }
+            } else {
+                for (i, column) in columns.iter_mut().enumerate() {
+                    f(i, column);
+                }
+            }
+            Ok(())
+        }
+
         fn embed_tokens(
             &mut self,
             token_ids: &[u32],
@@ -3955,6 +4215,42 @@ mod tests {
     }
 
     #[test]
+    fn host_qsa_columns_match_sequential_in_any_column_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_qwen4_config()?;
+        let mut weights = SyntheticQwen4Weights::new(cfg.clone());
+        let mut r_seq = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let mut r_batch = Qwen4Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+
+        // 21 tokens: the K=7 chunks cross the sparse budget mid-chunk, so columns of one chunk
+        // see different pooled-block counts and switch from dense to sparse selection.
+        let tokens = [
+            5u32, 9, 2, 11, 14, 7, 3, 19, 21, 8, 13, 4, 6, 15, 1, 17, 10, 12, 16, 18, 20,
+        ];
+        let mut seq_logits = Vec::new();
+        for (i, &tok) in tokens.iter().enumerate() {
+            let logits = r_seq.forward_columns(&mut weights, &[tok])?;
+            if i % 7 == 6 {
+                seq_logits.extend_from_slice(logits);
+            }
+        }
+        weights.reverse_qsa_columns = true;
+        let mut batch_logits = Vec::new();
+        for chunk in tokens.chunks(7) {
+            batch_logits.extend_from_slice(r_batch.forward_columns(&mut weights, chunk)?);
+        }
+        assert_eq!(seq_logits.len(), batch_logits.len());
+        for (i, (&a, &b)) in seq_logits.iter().zip(batch_logits.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "logit {i}: sequential={a} batched={b}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn qwen4_batched_k3_matches_sequential_k1_rollback_sparse_topk_and_mtp()
     -> Result<(), Box<dyn std::error::Error>> {
         let cfg = tiny_qwen4_config()?;
@@ -4222,6 +4518,10 @@ mod tests {
     }
 
     impl Qwen4WeightProvider for MockAccelQwen4Weights {
+        fn qsa_on_accel(&self, _layer: usize, _is_mtp: bool) -> bool {
+            false
+        }
+
         fn embed_tokens(
             &mut self,
             token_ids: &[u32],
@@ -4797,6 +5097,10 @@ mod tests {
     }
 
     impl Qwen4WeightProvider for MockFullAccelQwen4Weights {
+        fn qsa_on_accel(&self, _layer: usize, _is_mtp: bool) -> bool {
+            self.enabled
+        }
+
         fn embed_tokens(
             &mut self,
             token_ids: &[u32],
