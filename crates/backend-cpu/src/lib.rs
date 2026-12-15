@@ -5,6 +5,9 @@
 
 pub(crate) mod gqa_x86;
 pub(crate) mod pool;
+
+/// Largest `k * top_k` slot count the grouped MoE batch dispatch accepts in one call.
+pub use crate::pool::MAX_MOE_BATCH_SLOTS;
 pub(crate) mod simd_mixed_x86;
 pub(crate) mod simd_x86;
 

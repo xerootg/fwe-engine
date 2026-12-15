@@ -740,7 +740,12 @@ pub trait Qwen4WeightProvider {
         expert_weights: &[f32],
         out: &mut [f32],
     ) -> Result<(), Qwen4RunnerError> {
-        if k == 0 || !x.len().is_multiple_of(k) || out.len() != x.len() {
+        let slots = k.checked_mul(top_k);
+        if k == 0
+            || !x.len().is_multiple_of(k)
+            || out.len() != x.len()
+            || slots.is_none_or(|n| expert_indices.len() < n || expert_weights.len() < n)
+        {
             return Err(Qwen4RunnerError::Backend(
                 "MoE batched routed expert slice mismatch".to_owned(),
             ));
@@ -3891,6 +3896,61 @@ mod tests {
         let runner = Qwen4Runner::new_boxed(cfg, 64, KvPrecision::Q8_0)?;
         assert_eq!(runner.cache().seq_len(), 0);
         assert_eq!(runner.cache().max_seq_len(), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn default_moe_batch_rejects_short_expert_slices_instead_of_panicking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_qwen4_config()?;
+        let h = cfg.hidden_size();
+        let mut weights = SyntheticQwen4Weights::new(cfg);
+        let (k, top_k) = (2, 2);
+        let x = vec![0.5_f32; k * h];
+        let mut out = vec![0.0_f32; k * h];
+        let short_indices = [0usize; 3];
+        let weights_ok = [0.5_f32; 4];
+        assert!(
+            weights
+                .execute_moe_routed_experts_batch(
+                    0,
+                    &x,
+                    k,
+                    top_k,
+                    &short_indices,
+                    &weights_ok,
+                    &mut out
+                )
+                .is_err()
+        );
+        let indices_ok = [0usize; 4];
+        let short_weights = [0.5_f32; 3];
+        assert!(
+            weights
+                .execute_moe_routed_experts_batch(
+                    0,
+                    &x,
+                    k,
+                    top_k,
+                    &indices_ok,
+                    &short_weights,
+                    &mut out
+                )
+                .is_err()
+        );
+        assert!(
+            weights
+                .execute_moe_routed_experts_batch(
+                    0,
+                    &x,
+                    k,
+                    top_k,
+                    &indices_ok,
+                    &weights_ok,
+                    &mut out
+                )
+                .is_ok()
+        );
         Ok(())
     }
 

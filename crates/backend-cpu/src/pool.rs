@@ -1864,7 +1864,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
 
 /// Hard cap on `k * top_k` slots in a single K-column expert-grouped MoE batch (covers up to
 /// `K = 32, top_k = 16` with zero heap allocations).
-pub(crate) const MAX_MOE_BATCH_SLOTS: usize = 512;
+pub const MAX_MOE_BATCH_SLOTS: usize = 512;
 
 fn validate_moe_batch_groups(
     unique_experts: &[usize],
