@@ -16,7 +16,7 @@
 use std::fmt;
 
 use crate::gguf_model::CudaStateConfig;
-use fwe_backend_cpu::{CpuBackend, MoeExpertMatrix};
+use fwe_backend_cpu::{CpuBackend, MAX_MOE_BATCH_SLOTS, MoeExpertMatrix};
 use fwe_backend_cuda::{
     CudaBackend, CudaFullAttnQkvHandles, CudaGdnBetaAlphaHandles, CudaGdnLayerHandle,
     CudaGdnQkvHandles, CudaGeneralLinearMixerHandles, CudaHcDownInjectHandles, CudaKvLayerHandle,
@@ -2869,7 +2869,8 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 max: MAX_BATCH_COLUMNS,
             });
         }
-        if top_k == 0 || top_k > max_top_k || total_slots > self.moe_group_slots.len() {
+        debug_assert!(total_slots <= self.moe_group_slots.len());
+        if top_k == 0 || top_k > max_top_k {
             return Err(Qwen4RunnerError::Backend(
                 "MoE batch top_k exceeds configured capacity".to_owned(),
             ));
@@ -2883,7 +2884,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 "MoE batch slice length mismatch".to_owned(),
             ));
         }
-        if total_slots > 512 {
+        if total_slots > MAX_MOE_BATCH_SLOTS {
             for col in 0..k {
                 self.execute_moe_routed_experts(
                     layer,
