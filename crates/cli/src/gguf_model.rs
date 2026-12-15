@@ -762,6 +762,9 @@ pub struct CudaStateConfig {
     pub max_seq_len: usize,
     pub kv_precision: KvPrecision,
     pub enable_snapshots: bool,
+    /// Offloads QSA KV + Indexer caches to CUDA. The per-layer H2D/D2H round-trips can cost
+    /// more than host sparse attention at small contexts; `--no-cuda-qsa` keeps them on the CPU.
+    pub accel_qsa: bool,
 }
 
 #[derive(Debug)]

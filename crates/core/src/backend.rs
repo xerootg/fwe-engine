@@ -184,9 +184,24 @@ pub trait RowSliceBackend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendError {
     InvalidCapability(&'static str),
-    WeightSliceLengthMismatch { expected: usize, actual: usize },
-    ActivationSliceLengthMismatch { expected: usize, actual: usize },
-    OutputSliceLengthMismatch { expected: usize, actual: usize },
+    WeightSliceLengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    ActivationSliceLengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    OutputSliceLengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    /// A copy range `[offset, offset + len)` fell outside a staging buffer of `buffer_len` bytes.
+    BufferBoundsExceeded {
+        buffer_len: usize,
+        offset: usize,
+        len: usize,
+    },
     HardwareUnavailable(&'static str),
     Quant(QuantError),
 }
@@ -217,6 +232,15 @@ impl fmt::Display for BackendError {
                     "output slice length mismatch: expected {expected}, got {actual}"
                 )
             }
+            Self::BufferBoundsExceeded {
+                buffer_len,
+                offset,
+                len,
+            } => write!(
+                f,
+                "buffer bounds exceeded: copy range [{offset}, {}) outside buffer length {buffer_len}",
+                offset.saturating_add(*len),
+            ),
             Self::HardwareUnavailable(msg) => write!(f, "hardware backend unavailable: {msg}"),
             Self::Quant(err) => write!(f, "quantization error: {err}"),
         }

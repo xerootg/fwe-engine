@@ -34,6 +34,7 @@ pub(crate) enum ActiveEngine {
 
 impl ActiveEngine {
     /// Loads a tokenizer and active engine from a single/sharded `.gguf` or `.fwe` model bundle.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn load(
         model_path: &Path,
         threads: usize,
@@ -42,6 +43,7 @@ impl ActiveEngine {
         gpu_vram_bytes: u64,
         fpga_cfg: Option<&FpgaSplitConfig>,
         use_speculative: bool,
+        accel_qsa: bool,
     ) -> Result<(BpeTokenizer, Self), Box<dyn std::error::Error>> {
         let is_bundle = model_path.is_dir() || model_path.join(DEFAULT_BUNDLE_MANIFEST).is_file();
         if is_bundle {
@@ -49,6 +51,7 @@ impl ActiveEngine {
                 max_seq_len,
                 kv_precision,
                 enable_snapshots: use_speculative,
+                accel_qsa,
             });
             let reader = ModelBundleReader::open(model_path)?;
             let tokenizer = reader.load_tokenizer()?;
@@ -84,6 +87,7 @@ impl ActiveEngine {
                 max_seq_len,
                 kv_precision,
                 enable_snapshots: use_speculative,
+                accel_qsa,
             });
             let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
             let model = Qwen4GgufModel::from_sharded_gguf_with_state(
@@ -113,6 +117,7 @@ impl ActiveEngine {
             max_seq_len,
             kv_precision,
             enable_snapshots: use_speculative,
+            accel_qsa,
         });
         let mut gguf = GgufFile::open(model_path)?;
         let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
@@ -419,11 +424,8 @@ impl ActiveEngine {
                 let snap_ref = snap
                     .as_mut()
                     .ok_or_else(|| "missing Qwen4 trunk snapshot".to_owned())?;
-                runner
-                    .capture_trunk_snapshot_with_weights(model, snap_ref)
-                    .map_err(|err| err.to_string())?;
                 let _ = runner
-                    .forward_prefill_chunk(model, verify_tokens, false)
+                    .forward_prefill_chunk_with_col0_snapshot(model, verify_tokens, false, snap_ref)
                     .map_err(|err| err.to_string())?;
                 let mut accepted = 0usize;
                 let mut mismatch_tok = 0u32;
@@ -587,6 +589,16 @@ impl ActiveEngine {
                         .checked_add(u32::try_from(m).map_err(|_| "pos overflow".to_owned())?)
                         .ok_or("trunk position overflow")?;
                     Ok((m, new_pos))
+                } else if accepted == 0 {
+                    // Post-col-0 snapshot already includes `verify_tokens[0]` (`cur_tok`) and its
+                    // hidden state at `last_trunk_col = 0`, so zero-acceptance requires zero replay.
+                    let snap_ref = snap
+                        .as_ref()
+                        .ok_or_else(|| "missing Qwen4 trunk snapshot".to_owned())?;
+                    runner
+                        .restore_trunk_with_weights(model, snap_ref)
+                        .map_err(|err| err.to_string())?;
+                    Ok((0, pos_t0))
                 } else {
                     let snap_ref = snap
                         .as_ref()
@@ -594,17 +606,22 @@ impl ActiveEngine {
                     runner
                         .restore_trunk_with_weights(model, snap_ref)
                         .map_err(|err| err.to_string())?;
-                    let replay = &verify_tokens[..=accepted];
+                    if use_mtp && runner.mtp_seq_len() < max_seq_len {
+                        runner
+                            .sync_mtp_kv_from_trunk_col(model, 0, drafts[0])
+                            .map_err(|err| err.to_string())?;
+                    }
+                    let replay = &drafts[..accepted];
                     // Winning mismatch logits were already captured in `run_verify_batch`, so skip
                     // recomputing `output_hc_*` + `lm_head` during rollback replay.
                     let _ = runner
                         .forward_prefill_chunk(model, replay, false)
                         .map_err(|err| err.to_string())?;
                     if use_mtp {
-                        for (j, &dtok) in drafts[..accepted].iter().enumerate() {
+                        for (j, &dtok) in replay.iter().enumerate().skip(1) {
                             if runner.mtp_seq_len() < max_seq_len {
                                 runner
-                                    .sync_mtp_kv_from_trunk_col(model, j, dtok)
+                                    .sync_mtp_kv_from_trunk_col(model, j - 1, dtok)
                                     .map_err(|err| err.to_string())?;
                             }
                         }
@@ -614,7 +631,7 @@ impl ActiveEngine {
                             u32::try_from(accepted).map_err(|_| "pos overflow".to_owned())?,
                         )
                         .ok_or("trunk position overflow")?;
-                    Ok((accepted, new_pos))
+                    Ok((accepted - 1, new_pos))
                 }
             }
         }
