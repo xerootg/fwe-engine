@@ -2522,7 +2522,7 @@ impl Qwen4Runner {
         };
         if k > 1 && !accel_kv_latched && !accel_idx_latched && !weights.qsa_on_accel(layer, is_mtp)
         {
-            self.run_qsa_host_columns(weights, layer, k, start_pos, is_mtp)?;
+            self.run_qsa_host_columns(weights, layer, k, start_pos)?;
         } else {
             for col in 0..k {
                 let pos_usize = start_pos + col;
@@ -2820,8 +2820,9 @@ impl Qwen4Runner {
         layer: usize,
         k: usize,
         start_pos: usize,
-        is_mtp: bool,
     ) -> Result<(), Qwen4RunnerError> {
+        // Trunk-only: MTP steps always run with k == 1 and take the per-column path below
+        // in `run_qsa_mixer`, so the host-columns fast path never sees the MTP caches.
         let attn = self.config.attention();
         let q_dim = self.dims.q_dim;
         let q_gate_dim = self.dims.q_gate_dim;
@@ -2873,26 +2874,12 @@ impl Qwen4Runner {
                 )?;
             }
             let idx_k_norm_w = weights.indexer_k_norm_weight(layer)?;
-            let (indexer, kv_buf) = if is_mtp {
-                (
-                    self.cache
-                        .mtp_indexer
-                        .as_mut()
-                        .ok_or(Qwen4RunnerError::MtpNotSupported)?,
-                    self.cache
-                        .mtp_kv
-                        .as_mut()
-                        .ok_or(Qwen4RunnerError::MtpNotSupported)?,
-                )
-            } else {
-                let Qwen4LayerSlot::Full {
-                    ref mut indexer,
-                    ref mut kv,
-                } = self.cache.layers[layer]
-                else {
-                    return Err(Qwen4RunnerError::LayerKindMismatch { layer });
-                };
-                (indexer, kv)
+            let Qwen4LayerSlot::Full {
+                ref mut indexer,
+                kv: ref mut kv_buf,
+            } = self.cache.layers[layer]
+            else {
+                return Err(Qwen4RunnerError::LayerKindMismatch { layer });
             };
             indexer.append_raw_k_and_pool(
                 &self.scratch.idx_k[col * idx_hd..(col + 1) * idx_hd],
@@ -2911,28 +2898,14 @@ impl Qwen4Runner {
         }
 
         {
-            let (indexer, kv_buf) = if is_mtp {
-                (
-                    self.cache
-                        .mtp_indexer
-                        .as_ref()
-                        .ok_or(Qwen4RunnerError::MtpNotSupported)?,
-                    self.cache
-                        .mtp_kv
-                        .as_ref()
-                        .ok_or(Qwen4RunnerError::MtpNotSupported)?,
-                )
-            } else {
-                let Qwen4LayerSlot::Full {
-                    ref indexer,
-                    ref kv,
-                } = self.cache.layers[layer]
-                else {
-                    return Err(Qwen4RunnerError::LayerKindMismatch { layer });
-                };
-                (indexer, kv)
+            let Qwen4LayerSlot::Full {
+                ref indexer,
+                ref kv,
+            } = self.cache.layers[layer]
+            else {
+                return Err(Qwen4RunnerError::LayerKindMismatch { layer });
             };
-            let kv_view = kv_buf.as_view()?;
+            let kv_view = kv.as_view()?;
             let task = |_: usize, column: &mut QsaColumnScratch| {
                 column.status = column.select_and_attend(attn, indexer, kv_view);
             };

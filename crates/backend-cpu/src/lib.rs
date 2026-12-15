@@ -390,8 +390,6 @@ impl CpuBackend {
             out,
         )
     }
-    /// Returns `true` when `execute_gqa_decode_step` can execute `(spec, precision)` with
-    /// zero hot-path allocations on this backend instance.
     /// Calls `f(i, &mut items[i])` once per item, spreading items over the worker pool.
     ///
     /// Each worker receives a disjoint contiguous range of items, so every `&mut` handed to `f`
@@ -417,6 +415,8 @@ impl CpuBackend {
         self.pool.execute_indexed(n, &call)
     }
 
+    /// Returns `true` when `execute_gqa_decode_step` can execute `(spec, precision)` with
+    /// zero hot-path allocations on this backend instance.
     #[must_use]
     pub fn supports_gqa_decode(&self, spec: AttentionSpec, precision: KvPrecision) -> bool {
         let head_dim = spec.head_dim();
