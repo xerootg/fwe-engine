@@ -11,14 +11,15 @@ use core::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle, Thread};
 
-use fwe_core::backend::{BackendError, RowSliceJob};
-use fwe_core::quant::{Iq4XsBlock, Q8KBlock, QK_K};
-use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MatrixShape, RowRange};
+use fwe_core::backend::BackendError;
+use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
+use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS};
 
 use crate::format::{
-    FPGA_AXI_BEAT_BYTES, FPGA_MAX_SUPER_BLOCKS, FormatError, burst_weight_byte_len,
-    repack_iq4_xs_burst_4row, unpack_iq4_xs_burst_4row,
+    FPGA_MAX_SUPER_BLOCKS, FormatError, burst_weight_byte_len, repack_iq4_xs_burst_4row,
+    unpack_iq4_xs_burst_4row,
 };
+use crate::job::{run_column_chunks, simulate_job};
 use crate::ring::{CompletionSlot, DescriptorSlot, HostRingPair, RingConsumer, RingProducer};
 use crate::xdma::{AlignedBuffer, XdmaDevice, XdmaError, XdmaJobStats};
 use crate::{FpgaError, UploadedWeightSlice};
@@ -45,6 +46,8 @@ const COMP_STATUS_ERR: u32 = 1;
 pub(crate) enum WorkerExecutor {
     Simulated {
         slices: Vec<(UploadedWeightSlice, Vec<Iq4XsBlock>)>,
+        /// Columns per simulated engine job (the `K_MAX` a bitstream would report).
+        job_columns: usize,
     },
     Xdma {
         device: Box<XdmaDevice>,
@@ -94,6 +97,7 @@ pub(crate) struct AsyncFpgaWorker {
     pin_cpu: Option<usize>,
     poll_mode: Option<bool>,
     is_hardware: bool,
+    job_columns: usize,
 }
 
 impl core::fmt::Debug for AsyncFpgaWorker {
@@ -103,6 +107,7 @@ impl core::fmt::Debug for AsyncFpgaWorker {
             .field("pin_cpu", &self.pin_cpu)
             .field("poll_mode", &self.poll_mode)
             .field("is_hardware", &self.is_hardware)
+            .field("job_columns", &self.job_columns)
             .field("in_flight", &self.in_flight)
             .finish()
     }
@@ -128,6 +133,10 @@ impl AsyncFpgaWorker {
             WorkerExecutor::Xdma { device } => device.poll_mode(),
         };
         let is_hardware = matches!(executor, WorkerExecutor::Xdma { .. });
+        let job_columns = match &executor {
+            WorkerExecutor::Simulated { job_columns, .. } => *job_columns,
+            WorkerExecutor::Xdma { device } => device.job_columns(),
+        };
 
         let rings = HostRingPair::new(WORKER_RING_CAPACITY).map_err(|_| {
             FpgaError::Backend(BackendError::InvalidCapability(
@@ -203,12 +212,18 @@ impl AsyncFpgaWorker {
             pin_cpu,
             poll_mode,
             is_hardware,
+            job_columns,
         })
     }
 
     #[must_use]
     pub(crate) const fn is_hardware(&self) -> bool {
         self.is_hardware
+    }
+
+    #[must_use]
+    pub(crate) const fn job_columns(&self) -> usize {
+        self.job_columns
     }
 
     #[must_use]
@@ -569,7 +584,7 @@ fn execute_descriptor(
                 device.write_ddr4(desc.weight_ddr_addr, &staging.as_slice()[..byte_len])?;
                 Ok(XdmaJobStats::default())
             }
-            WorkerExecutor::Simulated { slices } => {
+            WorkerExecutor::Simulated { slices, .. } => {
                 // SAFETY: worker exclusively owns `upload_sim_payload` while processing `desc`.
                 let payload = unsafe { (*shared.upload_sim_payload.get()).take() };
                 let Some(entry) = payload else {
@@ -609,23 +624,22 @@ fn execute_descriptor(
             let weight_byte_len = burst_weight_byte_len(nb, rows)? as u64;
             match executor {
                 WorkerExecutor::Xdma { device } => {
-                    let mut total_stats = XdmaJobStats::default();
-                    for col in 0..k {
-                        let act_col = &act_slice[col * nb..(col + 1) * nb];
-                        let inflight = device.start_single_column_job(
+                    let job_columns = device.job_columns();
+                    run_column_chunks(job_columns, nb, rows, act_slice, res_slice, |acts, dst| {
+                        let inflight = device.start_job(
                             desc.weight_ddr_addr,
                             weight_byte_len,
                             nb,
                             rows,
-                            act_col,
+                            acts,
                         )?;
-                        let dst_col = &mut res_slice[col * rows..(col + 1) * rows];
-                        let st = device.finish_single_column_job(inflight, dst_col)?;
-                        total_stats.saturating_add_assign(st);
-                    }
-                    Ok(total_stats)
+                        Ok(device.finish_job(inflight, dst)?)
+                    })
                 }
-                WorkerExecutor::Simulated { slices } => {
+                WorkerExecutor::Simulated {
+                    slices,
+                    job_columns,
+                } => {
                     let expected_handle = UploadedWeightSlice {
                         ddr_base: desc.weight_ddr_addr,
                         byte_len: weight_byte_len,
@@ -637,30 +651,9 @@ fn execute_descriptor(
                             "uploaded weight slice handle not found in async simulated FPGA",
                         ),
                     )?;
-                    let columns = ColumnBatch::new(k).map_err(|_| {
-                        BackendError::InvalidCapability("async FPGA column count out of range")
-                    })?;
-                    let shape = MatrixShape::new(rows, nb * QK_K).map_err(|_| {
-                        BackendError::InvalidCapability("uploaded slice geometry invalid")
-                    })?;
-                    let row_range = RowRange::new(0, rows, rows).map_err(|_| {
-                        BackendError::InvalidCapability("uploaded slice row range invalid")
-                    })?;
-                    let job = RowSliceJob {
-                        shape,
-                        rows: row_range,
-                        columns,
-                        weight_blocks: blocks,
-                        activation_blocks: act_slice,
-                    };
-                    job.eval_reference(res_slice)?;
-                    Ok(XdmaJobStats {
-                        cycles: 0,
-                        beats_written: (weight_byte_len / FPGA_AXI_BEAT_BYTES as u64)
-                            .saturating_mul(k as u64),
-                        rows_written: (rows as u64).saturating_mul(k as u64),
-                        act_loads: k as u64,
-                        polls: k as u64,
+                    let job_columns = *job_columns;
+                    run_column_chunks(job_columns, nb, rows, act_slice, res_slice, |acts, dst| {
+                        simulate_job(blocks, nb, rows, acts, job_columns, dst)
                     })
                 }
             }

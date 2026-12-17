@@ -47,7 +47,9 @@ enum FpgaSplitTransport {
 pub const DEFAULT_FPGA_SHARE: f64 = 0.08;
 
 /// Default maximum column width routed through the FPGA row-split path before falling back
-/// to register-tiled host AVX2 prefill (avoids stalling K=32 prefill on single-column RTL).
+/// to register-tiled host AVX2 prefill. Matches the K-column engine's `K_MAX`, so every
+/// decode pass up to that width is one FPGA job; wider batches would be split into several
+/// weight streams and stall K=32 prefill.
 pub const DEFAULT_FPGA_MAX_K: usize = 4;
 
 /// Validated configuration for live (or simulated) FPGA FFN row-splitting inside `GgufCpuModel`.
@@ -589,7 +591,6 @@ impl LoadedMatrix {
         cuda: Option<&mut CudaBackend>,
         fpga: Option<&mut FpgaBackend>,
         fpga_stats: &mut XdmaJobStats,
-        fpga_jobs: &mut u64,
         fpga_wait_ns: Option<&mut u64>,
         q8k_scratch: &mut [Q8KBlock],
         split_fpga_scratch: &mut [f32],
@@ -700,7 +701,6 @@ impl LoadedMatrix {
                     let st = fpga_res
                         .map_err(|_| ModelError::WeightProvider("FPGA split finish failed"))?;
                     fpga_stats.saturating_add_assign(st);
-                    *fpga_jobs = fpga_jobs.saturating_add(1);
                 } else {
                     // 2. Run complementary CPU rows concurrently on the AVX2 worker pool.
                     let cpu_res = backend.execute_iq4_xs_direct(
@@ -725,7 +725,6 @@ impl LoadedMatrix {
                     let st = fpga_res
                         .map_err(|_| ModelError::WeightProvider("FPGA split finish failed"))?;
                     fpga_stats.saturating_add_assign(st);
-                    *fpga_jobs = fpga_jobs.saturating_add(k as u64);
                     // 4. Column-major merge: FPGA rows [0..fpga_rows), CPU rows [fpga_rows..out_dim).
                     for col in 0..k {
                         let dst_base = col * out_dim;
@@ -877,7 +876,6 @@ pub struct GgufCpuModel {
     cuda: Option<CudaBackend>,
     fpga: Option<FpgaBackend>,
     fpga_stats: XdmaJobStats,
-    fpga_jobs: u64,
     profile_enabled: bool,
     profile: ModelProfile,
     q8k_scratch: Vec<Q8KBlock>,
@@ -999,10 +997,13 @@ impl GgufCpuModel {
             let max_fpga_rows = inter.max(h).min(DDR4_RES_SLOT_BYTES / 4);
             let dev = match &fcfg.transport {
                 #[cfg(test)]
-                FpgaSplitTransport::Simulated => {
-                    FpgaBackend::new_simulated_async(profile, max_fpga_rows, fcfg.pin_cpu())
-                        .map_err(GgufModelError::Fpga)?
-                }
+                FpgaSplitTransport::Simulated => FpgaBackend::new_simulated_async(
+                    profile,
+                    max_fpga_rows,
+                    fwe_backend_fpga::KCOLUMN_ENGINE_K_MAX,
+                    fcfg.pin_cpu(),
+                )
+                .map_err(GgufModelError::Fpga)?,
                 FpgaSplitTransport::Xdma { dev_prefix } => FpgaBackend::open_xdma_with_cpu(
                     dev_prefix,
                     profile,
@@ -1463,7 +1464,6 @@ impl GgufCpuModel {
             cuda,
             fpga: fpga_backend,
             fpga_stats: XdmaJobStats::default(),
-            fpga_jobs: 0,
             profile_enabled: false,
             profile: ModelProfile::default(),
             q8k_scratch,
@@ -1546,9 +1546,16 @@ impl GgufCpuModel {
         self.fpga_stats
     }
 
+    /// FPGA engine jobs issued so far (one weight stream each, up to `job_columns` columns).
     #[must_use]
     pub const fn fpga_jobs(&self) -> u64 {
-        self.fpga_jobs
+        self.fpga_stats.jobs
+    }
+
+    /// Columns per FPGA engine job (`K_MAX`), if an FPGA split is active.
+    #[must_use]
+    pub fn fpga_job_columns(&self) -> Option<usize> {
+        self.fpga.as_ref().map(FpgaBackend::job_columns)
     }
 
     pub fn set_profile_enabled(&mut self, enabled: bool) {
@@ -1804,7 +1811,6 @@ impl Qwen35Weights for GgufCpuModel {
             self.cuda.as_mut(),
             self.fpga.as_mut(),
             &mut self.fpga_stats,
-            &mut self.fpga_jobs,
             fpga_wait,
             &mut self.q8k_scratch,
             &mut self.split_fpga_scratch,

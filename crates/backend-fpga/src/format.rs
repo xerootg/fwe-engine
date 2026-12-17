@@ -211,9 +211,75 @@ pub fn pack_q8_k_activation_blob(
     Ok(total_bytes)
 }
 
+/// Packs a K-column activation region: `act_blocks` holds `K` columns of `nb` blocks each, and
+/// column `c`'s blob (`pack_q8_k_activation_blob`) lands at byte `c * activation_blob_len(nb)`.
+///
+/// Returns the region length in bytes (`K * activation_blob_len(nb)`).
+pub fn pack_q8_k_activation_region(
+    act_blocks: &[Q8KBlock],
+    nb: usize,
+    out: &mut [u8],
+) -> Result<usize, FormatError> {
+    let blob_len = activation_blob_len(nb)?;
+    if act_blocks.is_empty() || !act_blocks.len().is_multiple_of(nb) {
+        return Err(FormatError::InputBlockCountMismatch {
+            expected: nb,
+            actual: act_blocks.len(),
+        });
+    }
+    let columns = act_blocks.len() / nb;
+    let region_len = blob_len
+        .checked_mul(columns)
+        .ok_or(FormatError::SizeOverflow)?;
+    if out.len() < region_len {
+        return Err(FormatError::OutputBufferTooSmall {
+            required: region_len,
+            actual: out.len(),
+        });
+    }
+    for (column, blob) in act_blocks
+        .chunks_exact(nb)
+        .zip(out[..region_len].chunks_exact_mut(blob_len))
+    {
+        pack_q8_k_activation_blob(column, blob)?;
+    }
+    Ok(region_len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_region_places_column_blobs_back_to_back() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let nb = 3;
+        let mut blocks = Vec::new();
+        for c in 0..4usize {
+            for b in 0..nb {
+                let mut raw = [0.0_f32; QK_K];
+                for (i, v) in raw.iter_mut().enumerate() {
+                    *v = ((i + 31 * c + 7 * b) as f32 - 128.0) * 0.01;
+                }
+                blocks.push(Q8KBlock::quantize(&raw)?);
+            }
+        }
+        let blob_len = activation_blob_len(nb)?;
+        let mut region = vec![0xAAu8; 4 * blob_len + 64];
+        assert_eq!(
+            pack_q8_k_activation_region(&blocks, nb, &mut region)?,
+            4 * blob_len
+        );
+        let mut one = vec![0u8; blob_len];
+        for c in 0..4 {
+            pack_q8_k_activation_blob(&blocks[c * nb..(c + 1) * nb], &mut one)?;
+            assert_eq!(&region[c * blob_len..(c + 1) * blob_len], &one[..]);
+        }
+        assert!(region[4 * blob_len..].iter().all(|&b| b == 0xAA));
+        assert!(pack_q8_k_activation_region(&blocks[..5], nb, &mut region).is_err());
+        assert!(pack_q8_k_activation_region(&blocks, nb, &mut region[..blob_len]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn burst_repack_roundtrips_and_matches_4row_interleave() -> Result<(), FormatError> {
