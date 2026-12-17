@@ -2649,7 +2649,7 @@ fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         k3,
         fpga_w,
         cpu_w,
-        &acts,
+        &acts[..k3.get() * sb],
         &mut split_out,
     )?;
     for (idx, (&expected, &actual)) in expected[..k3.get() * rows]
