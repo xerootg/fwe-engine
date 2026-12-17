@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use fwe_core::quant::Q8KBlock;
 
-use crate::format::FormatError;
+use crate::format::{FormatError, pack_q8_k_activation_region};
 use crate::job::EngineJob;
 
 /// Expected 32-bit hardware engine identifier (`"FWE1"` in big-endian ASCII).
@@ -383,6 +383,74 @@ impl Drop for AlignedBuffer {
     }
 }
 
+/// Host mirror of the packed activation region the engine last loaded into `DDR4_ACT_SLOT`.
+///
+/// The engine keeps its activation region across jobs, so a job whose packed region matches
+/// the last *successfully* loaded one byte for byte (same `K`, every column `0..K` equal) can
+/// start with `CTRL_START_REUSE_ACT` and skip the H2C transfer. Anything else reloads.
+///
+/// Protocol: [`stage`](Self::stage) packs the next region; on `Some(len)` the caller DMAs
+/// [`region`](Self::region)`(len)` and starts with `LOAD_ACT`, then calls
+/// [`commit`](Self::commit)`(len)` only once the job finished clean. Any fault or timeout
+/// calls [`invalidate`](Self::invalidate), because the engine's copy is then unknown.
+/// Between `stage` and `commit` nothing counts as loaded, so a failed load always reloads.
+#[derive(Debug)]
+pub(crate) struct ActivationCache {
+    loaded: AlignedBuffer,
+    scratch: AlignedBuffer,
+    loaded_len: usize,
+}
+
+impl ActivationCache {
+    /// Allocates both page-aligned halves with room for `region_bytes` each.
+    pub(crate) fn new(region_bytes: usize) -> Result<Self, XdmaError> {
+        Ok(Self {
+            loaded: AlignedBuffer::new_zeroed(region_bytes)?,
+            scratch: AlignedBuffer::new_zeroed(region_bytes)?,
+            loaded_len: 0,
+        })
+    }
+
+    /// Packs `act_blocks` (`K` columns of `nb` blocks) and returns `Some(region_len)` when the
+    /// engine must load it, or `None` when the engine already holds exactly these bytes.
+    pub(crate) fn stage(
+        &mut self,
+        act_blocks: &[Q8KBlock],
+        nb: usize,
+    ) -> Result<Option<usize>, XdmaError> {
+        let len = pack_q8_k_activation_region(act_blocks, nb, self.scratch.as_mut_slice())?;
+        if len == self.loaded_len && self.scratch.as_slice()[..len] == self.loaded.as_slice()[..len]
+        {
+            return Ok(None);
+        }
+        self.loaded_len = 0;
+        core::mem::swap(&mut self.loaded, &mut self.scratch);
+        Ok(Some(len))
+    }
+
+    /// The region staged by the last `stage` call that returned `Some(len)`.
+    #[must_use]
+    pub(crate) fn region(&self, len: usize) -> &[u8] {
+        &self.loaded.as_slice()[..len]
+    }
+
+    /// Records that the engine finished a clean job after loading the staged `len` bytes.
+    pub(crate) const fn commit(&mut self, len: usize) {
+        self.loaded_len = len;
+    }
+
+    /// Forgets the engine's copy so the next `stage` reloads unconditionally.
+    pub(crate) const fn invalidate(&mut self) {
+        self.loaded_len = 0;
+    }
+
+    /// Bytes the engine is known to hold (`0` when nothing is trusted).
+    #[must_use]
+    pub(crate) const fn loaded_len(&self) -> usize {
+        self.loaded_len
+    }
+}
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -394,7 +462,6 @@ mod linux_impl {
     use std::ffi::CString;
     use std::time::Instant;
 
-    use crate::format::pack_q8_k_activation_region;
     use crate::job::{
         EngineRegisters, RegisterShadow, job_columns_from_params2, program_job,
         scatter_row_major_results,
@@ -571,9 +638,7 @@ mod linux_impl {
         in_flight: Option<u32>,
         poll_mode: Option<bool>,
         timeout: Duration,
-        act_cached: AlignedBuffer,
-        act_scratch: AlignedBuffer,
-        act_cached_len: usize,
+        act_cache: ActivationCache,
         res_bounce: AlignedBuffer,
     }
 
@@ -587,7 +652,7 @@ mod linux_impl {
                 .field("job_columns", &self.job_columns)
                 .field("in_flight", &self.in_flight)
                 .field("poll_mode", &self.poll_mode)
-                .field("act_cached_len", &self.act_cached_len)
+                .field("act_loaded_len", &self.act_cache.loaded_len())
                 .finish()
         }
     }
@@ -624,8 +689,7 @@ mod linux_impl {
             let c2h_path = format!("{dev_prefix}_c2h_0");
 
             // Allocate host DMA bounce buffers before opening device nodes so OOM never leaks fds/mmap.
-            let act_cached = AlignedBuffer::new_zeroed(ACT_BOUNCE_BYTES)?;
-            let act_scratch = AlignedBuffer::new_zeroed(ACT_BOUNCE_BYTES)?;
+            let act_cache = ActivationCache::new(ACT_BOUNCE_BYTES)?;
             let res_bounce = AlignedBuffer::new_zeroed(DDR4_RES_SLOT_BYTES)?;
             let poll_mode = read_poll_mode_sysfs();
 
@@ -702,9 +766,7 @@ mod linux_impl {
                 in_flight: None,
                 poll_mode,
                 timeout: DEFAULT_JOB_TIMEOUT,
-                act_cached,
-                act_scratch,
-                act_cached_len: 0,
+                act_cache,
                 res_bounce,
             };
 
@@ -777,7 +839,7 @@ mod linux_impl {
         fn ensure_idle(&mut self) -> Result<(), XdmaError> {
             if let Some(prev_seq) = self.in_flight {
                 // Unknown completion status of the abandoned job: force full activation & register reload.
-                self.act_cached_len = 0;
+                self.act_cache.invalidate();
                 self.shadow.invalidate();
                 let start = Instant::now();
                 loop {
@@ -840,20 +902,16 @@ mod linux_impl {
 
             self.ensure_idle()?;
 
-            let region_len =
-                pack_q8_k_activation_region(act_blocks, nb, self.act_scratch.as_mut_slice())?;
-            let need_load = region_len != self.act_cached_len
-                || self.act_scratch.as_slice()[..region_len]
-                    != self.act_cached.as_slice()[..region_len];
-            let pending_act_len = if need_load {
-                self.act_cached_len = 0;
-                self.write_ddr4(DDR4_ACT_SLOT, &self.act_scratch.as_slice()[..region_len])?;
-                core::mem::swap(&mut self.act_cached, &mut self.act_scratch);
-                // Commit `act_cached_len` only after `finish_job` verifies a clean load.
-                Some(region_len)
-            } else {
-                None
-            };
+            let pending_act_len = self.act_cache.stage(act_blocks, nb)?;
+            if let Some(region_len) = pending_act_len {
+                // The cache trusts nothing until `finish_job` commits a clean load.
+                write_ddr4_fd(
+                    self.h2c_fd,
+                    DDR4_ACT_SLOT,
+                    self.act_cache.region(region_len),
+                )?;
+            }
+            let need_load = pending_act_len.is_some();
 
             let seq = self.seq;
             let mut shadow = core::mem::take(&mut self.shadow);
@@ -917,7 +975,7 @@ mod linux_impl {
                     break st;
                 }
                 if start.elapsed() > self.timeout {
-                    self.act_cached_len = 0;
+                    self.act_cache.invalidate();
                     self.shadow.invalidate();
                     return Err(XdmaError::JobTimeout {
                         seq: inflight.seq,
@@ -942,7 +1000,7 @@ mod linux_impl {
                 || rows_written != expected_results
                 || beats_written != job.weight_beats()
             {
-                self.act_cached_len = 0;
+                self.act_cache.invalidate();
                 self.shadow.invalidate();
                 return Err(XdmaError::EngineFault {
                     seq: inflight.seq,
@@ -956,7 +1014,7 @@ mod linux_impl {
             }
 
             if let Some(region_len) = inflight.pending_act_len {
-                self.act_cached_len = region_len;
+                self.act_cache.commit(region_len);
             }
 
             read_ddr4_fd(
@@ -1088,6 +1146,57 @@ mod tests {
             AlignedBuffer::new_zeroed(usize::MAX),
             Err(XdmaError::AllocationFailed { .. })
         ));
+        Ok(())
+    }
+
+    /// `nb` activation blocks per column; column `c` is filled with `values[c]`.
+    fn columns(nb: usize, values: &[f32]) -> Result<Vec<Q8KBlock>, XdmaError> {
+        let mut blocks = Vec::with_capacity(nb * values.len());
+        for &v in values {
+            let block =
+                Q8KBlock::quantize(&[v; fwe_core::quant::QK_K]).map_err(FormatError::Quant)?;
+            blocks.extend(core::iter::repeat_n(block, nb));
+        }
+        Ok(blocks)
+    }
+
+    #[test]
+    fn activation_cache_reloads_unless_the_whole_packed_region_matches() -> Result<(), XdmaError> {
+        let nb = 20;
+        let blob = crate::format::activation_blob_len(nb)?;
+        let mut cache = ActivationCache::new(DDR4_ACT_SLOT_BYTES)?;
+        let k3 = columns(nb, &[1.0, 2.0, 3.0])?;
+
+        // First job loads; until a clean finish commits it, a repeat still reloads.
+        assert_eq!(cache.stage(&k3, nb)?, Some(3 * blob));
+        assert_eq!(cache.stage(&k3, nb)?, Some(3 * blob));
+        let mut packed = vec![0u8; 3 * blob];
+        pack_q8_k_activation_region(&k3, nb, &mut packed)?;
+        assert_eq!(cache.region(3 * blob), packed.as_slice());
+        cache.commit(3 * blob);
+
+        // Same packed region: no reload.
+        assert_eq!(cache.stage(&k3, nb)?, None);
+        assert_eq!(cache.stage(&columns(nb, &[1.0, 2.0, 3.0])?, nb)?, None);
+
+        // Same K and length, only column c > 0 changed: reload.
+        let k3_col2 = columns(nb, &[1.0, 2.0, 5.0])?;
+        assert_eq!(cache.stage(&k3_col2, nb)?, Some(3 * blob));
+        cache.commit(3 * blob);
+        assert_eq!(cache.stage(&k3_col2, nb)?, None);
+
+        // Different K whose columns are a prefix of the loaded region: reload.
+        let k2_prefix = columns(nb, &[1.0, 2.0])?;
+        assert_eq!(cache.stage(&k2_prefix, nb)?, Some(2 * blob));
+        cache.commit(2 * blob);
+        assert_eq!(cache.stage(&k2_prefix, nb)?, None);
+        let k4 = columns(nb, &[1.0, 2.0, 0.0, 0.0])?;
+        assert_eq!(cache.stage(&k4, nb)?, Some(4 * blob));
+        cache.commit(4 * blob);
+
+        // A fault or timeout forgets the engine's copy.
+        cache.invalidate();
+        assert_eq!(cache.stage(&k4, nb)?, Some(4 * blob));
         Ok(())
     }
 

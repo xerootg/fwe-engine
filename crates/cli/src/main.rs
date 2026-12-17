@@ -2596,11 +2596,20 @@ fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             )
             .into());
         }
-        // Same columns again: every job's activation region is already resident only when
-        // the batch is a single job.
+        // Same columns again: the region is still resident only when the batch was one job.
         let st_again =
             fpga.execute_uploaded_slice(full_slice, &acts[..k * sb], cols, &mut out[..k * rows])?;
         check(k, &out, &format!("K={k} repeat"))?;
+        // A multi-job batch leaves only its last chunk resident, so a repeat reloads every
+        // chunk (the first differs from the last; the rest differ from their predecessor).
+        let want_loads = if k <= job_columns { 0 } else { want_jobs };
+        if st_again.act_loads != want_loads {
+            return Err(format!(
+                "K={k} repeat: expected {want_loads} activation loads over {want_jobs} job(s), got {}",
+                st_again.act_loads
+            )
+            .into());
+        }
         println!(
             "    K={k}: {} job(s), {} cycles ({:.1} us engine), repeat act_loads={}",
             st.jobs,
