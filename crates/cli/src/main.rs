@@ -718,8 +718,11 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
     cpu_ref.finish_row_slice(ref_pending, &mut ref_out)?;
 
     let mut cpu_split = CpuBackend::host_ddr5_profile(shape.rows())?;
-    let mut fpga_split =
-        FpgaBackend::new_simulated(FpgaBoardProfile::kintex_ku5p(false)?, shape.rows());
+    let mut fpga_split = FpgaBackend::new_simulated(
+        FpgaBoardProfile::kintex_ku5p(false)?,
+        shape.rows(),
+        fwe_backend_fpga::KCOLUMN_ENGINE_K_MAX,
+    )?;
     let fpga_weights = &all_weights[..fpga_rows.len() * sb];
     let cpu_weights = &all_weights[fpga_rows.len() * sb..];
     let mut split_out = vec![0.0_f32; cols.get() * shape.rows()];
@@ -2688,7 +2691,8 @@ mod tests {
                 Some(FpgaBackend::new_simulated(
                     FpgaBoardProfile::kintex_ku5p(false)?,
                     inter.max(hidden),
-                ))
+                    fwe_backend_fpga::KCOLUMN_ENGINE_K_MAX,
+                )?)
             } else {
                 None
             };

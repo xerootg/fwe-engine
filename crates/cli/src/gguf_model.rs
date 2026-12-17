@@ -700,7 +700,7 @@ impl LoadedMatrix {
                     let st = fpga_res
                         .map_err(|_| ModelError::WeightProvider("FPGA split finish failed"))?;
                     fpga_stats.saturating_add_assign(st);
-                    *fpga_jobs = fpga_jobs.saturating_add(1);
+                    *fpga_jobs = fpga_jobs.saturating_add(st.jobs);
                 } else {
                     // 2. Run complementary CPU rows concurrently on the AVX2 worker pool.
                     let cpu_res = backend.execute_iq4_xs_direct(
@@ -725,7 +725,7 @@ impl LoadedMatrix {
                     let st = fpga_res
                         .map_err(|_| ModelError::WeightProvider("FPGA split finish failed"))?;
                     fpga_stats.saturating_add_assign(st);
-                    *fpga_jobs = fpga_jobs.saturating_add(k as u64);
+                    *fpga_jobs = fpga_jobs.saturating_add(st.jobs);
                     // 4. Column-major merge: FPGA rows [0..fpga_rows), CPU rows [fpga_rows..out_dim).
                     for col in 0..k {
                         let dst_base = col * out_dim;
@@ -999,10 +999,13 @@ impl GgufCpuModel {
             let max_fpga_rows = inter.max(h).min(DDR4_RES_SLOT_BYTES / 4);
             let dev = match &fcfg.transport {
                 #[cfg(test)]
-                FpgaSplitTransport::Simulated => {
-                    FpgaBackend::new_simulated_async(profile, max_fpga_rows, fcfg.pin_cpu())
-                        .map_err(GgufModelError::Fpga)?
-                }
+                FpgaSplitTransport::Simulated => FpgaBackend::new_simulated_async(
+                    profile,
+                    max_fpga_rows,
+                    fwe_backend_fpga::KCOLUMN_ENGINE_K_MAX,
+                    fcfg.pin_cpu(),
+                )
+                .map_err(GgufModelError::Fpga)?,
                 FpgaSplitTransport::Xdma { dev_prefix } => FpgaBackend::open_xdma_with_cpu(
                     dev_prefix,
                     profile,

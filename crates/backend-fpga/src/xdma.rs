@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use fwe_core::quant::Q8KBlock;
 
-use crate::format::{FPGA_AXI_BEAT_BYTES, FPGA_ROWS_PER_GROUP, FormatError};
+use crate::format::FormatError;
+use crate::job::EngineJob;
 
 /// Expected 32-bit hardware engine identifier (`"FWE1"` in big-endian ASCII).
 pub const ENGINE_ID_FWE1: u32 = 0x4657_4531;
@@ -29,13 +30,16 @@ pub const BAR0_MAP_BYTES: usize = 32_768;
 /// Exclusive upper bound of the Kintex DDR4 weight region (bytes `[0 .. 0x7FF0_0000)`).
 pub const DDR4_WEIGHT_REGION_END: u64 = 0x7FF0_0000;
 
-/// Fixed DDR4 byte address of the activation upload slot.
+/// Fixed DDR4 byte address of the activation upload slot (a job's `K` blobs back to back).
 pub const DDR4_ACT_SLOT: u64 = 0x7FF0_0000;
+
+/// Activation slot capacity in bytes: everything between the activation and result slots.
+pub const DDR4_ACT_SLOT_BYTES: usize = (DDR4_RES_SLOT - DDR4_ACT_SLOT) as usize;
 
 /// Fixed DDR4 byte address of the output result slot.
 pub const DDR4_RES_SLOT: u64 = 0x7FF8_0000;
 
-/// Result slot capacity in bytes (256 KiB = 65,536 `f32` row outputs).
+/// Result slot capacity in bytes (256 KiB = 65,536 `f32` results, `rows * K` per job).
 pub const DDR4_RES_SLOT_BYTES: usize = 0x40000;
 
 /// Default job completion timeout before flagging a hung FPGA engine.
@@ -55,6 +59,10 @@ pub mod reg {
     pub const ACT_NB: usize = 0x028;
     pub const RES_BASE: usize = 0x02C;
     pub const JOB_SEQ: usize = 0x030;
+    /// Columns per job (`1..=K_MAX`), sticky across jobs, latched at `START`.
+    pub const K: usize = 0x038;
+    /// Read-only engine parameters; `[7:0]` is `K_MAX` (`0` on single-column bitstreams).
+    pub const PARAMS2: usize = 0x03C;
     pub const CYC_TOTAL: usize = 0x040;
     pub const BEATS_W: usize = 0x04C;
     pub const ROWS_WR: usize = 0x060;
@@ -88,6 +96,8 @@ pub const fn status_error_bits(status: u32) -> u32 {
 /// Per-job hardware telemetry read from BAR0 counters after completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct XdmaJobStats {
+    /// Engine jobs issued (one weight stream each).
+    pub jobs: u64,
     pub cycles: u64,
     pub beats_written: u64,
     pub rows_written: u64,
@@ -104,6 +114,7 @@ impl XdmaJobStats {
 
     /// Accumulates `other` into `self` using saturating arithmetic so long sessions never wrap.
     pub fn saturating_add_assign(&mut self, other: Self) {
+        self.jobs = self.jobs.saturating_add(other.jobs);
         self.cycles = self.cycles.saturating_add(other.cycles);
         self.beats_written = self.beats_written.saturating_add(other.beats_written);
         self.rows_written = self.rows_written.saturating_add(other.rows_written);
@@ -112,12 +123,11 @@ impl XdmaJobStats {
     }
 }
 
-/// Move-only token representing one single-column job executing on the `FWE1` FPGA engine.
+/// Move-only token representing one K-column job executing on the `FWE1` FPGA engine.
 #[derive(Debug, PartialEq, Eq)]
 pub struct XdmaInFlight {
     seq: u32,
-    n_rows: usize,
-    expected_beats: u32,
+    job: EngineJob,
     act_loaded: bool,
     pending_act_len: Option<usize>,
 }
@@ -129,13 +139,8 @@ impl XdmaInFlight {
     }
 
     #[must_use]
-    pub const fn n_rows(&self) -> usize {
-        self.n_rows
-    }
-
-    #[must_use]
-    pub const fn expected_beats(&self) -> u32 {
-        self.expected_beats
+    pub const fn job(&self) -> &EngineJob {
+        &self.job
     }
 
     #[must_use]
@@ -207,6 +212,10 @@ pub enum XdmaError {
     SequenceMismatch {
         expected: u32,
         actual: u32,
+    },
+    JobColumnsOutOfRange {
+        columns: usize,
+        job_columns: usize,
     },
     Format(FormatError),
 }
@@ -294,6 +303,13 @@ impl fmt::Display for XdmaError {
                 f,
                 "in-flight FPGA sequence mismatch: expected {expected}, got {actual}"
             ),
+            Self::JobColumnsOutOfRange {
+                columns,
+                job_columns,
+            } => write!(
+                f,
+                "{columns} columns per FPGA job outside the engine's 1..={job_columns}"
+            ),
             Self::Format(err) => write!(f, "FPGA format error: {err}"),
         }
     }
@@ -378,7 +394,11 @@ mod linux_impl {
     use std::ffi::CString;
     use std::time::Instant;
 
-    use crate::format::{burst_weight_byte_len, pack_q8_k_activation_blob};
+    use crate::format::pack_q8_k_activation_region;
+    use crate::job::{
+        EngineRegisters, RegisterShadow, job_columns_from_params2, program_job,
+        scatter_row_major_results,
+    };
 
     // Linux x86_64 / aarch64 POSIX constants.
     const O_RDONLY: c_int = 0x0;
@@ -393,11 +413,8 @@ mod linux_impl {
     /// Maximum single `pread`/`pwrite` transfer chunk (1 GiB, below `i32::MAX` kernel limit).
     const MAX_DMA_CHUNK: usize = 0x4000_0000;
 
-    /// Number of 32-bit registers covered by the BAR0 shadow cache (`0x000..0x040`).
-    const SHADOW_REGS: usize = 0x40 / 4;
-
-    /// Bounce buffer capacity for activation blobs (64 KiB, comfortably above `FPGA_ACT_BLOB_MAX_BYTES`).
-    const ACT_BOUNCE_BYTES: usize = 65_536;
+    /// Bounce buffer capacity for one job's activation region (the whole DDR4 activation slot).
+    const ACT_BOUNCE_BYTES: usize = DDR4_ACT_SLOT_BYTES;
 
     unsafe extern "C" {
         fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
@@ -549,8 +566,8 @@ mod linux_impl {
         c2h_fd: c_int,
         bar0: NonNull<u32>,
         seq: u32,
-        shadow: [u32; SHADOW_REGS],
-        shadow_valid: bool,
+        job_columns: usize,
+        shadow: RegisterShadow,
         in_flight: Option<u32>,
         poll_mode: Option<bool>,
         timeout: Duration,
@@ -567,6 +584,7 @@ mod linux_impl {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("XdmaDevice")
                 .field("seq", &self.seq)
+                .field("job_columns", &self.job_columns)
                 .field("in_flight", &self.in_flight)
                 .field("poll_mode", &self.poll_mode)
                 .field("act_cached_len", &self.act_cached_len)
@@ -576,8 +594,9 @@ mod linux_impl {
 
     impl Drop for XdmaDevice {
         fn drop(&mut self) {
-            if self.in_flight.is_some() {
-                let _ = self.ensure_idle();
+            // Leave `K = 1` for hosts that never write it (it is sticky across processes).
+            if self.ensure_idle().is_ok() {
+                self.write_reg(reg::K, 1);
             }
             // SAFETY: `bar0` was returned by `mmap(..., BAR0_MAP_BYTES, ...)` in `open`.
             unsafe {
@@ -678,8 +697,8 @@ mod linux_impl {
                 c2h_fd,
                 bar0,
                 seq: 1,
-                shadow: [0; SHADOW_REGS],
-                shadow_valid: false,
+                job_columns: 1,
+                shadow: RegisterShadow::default(),
                 in_flight: None,
                 poll_mode,
                 timeout: DEFAULT_JOB_TIMEOUT,
@@ -702,7 +721,15 @@ mod linux_impl {
             }
             // Start past any stale DONE sequence left by an earlier process.
             dev.seq = (st >> STATUS_SEQ_SHIFT).wrapping_add(1);
+            dev.job_columns = job_columns_from_params2(dev.read_reg(reg::PARAMS2));
             Ok(dev)
+        }
+
+        /// Columns one job computes at most (`K_MAX` from `PARAMS2`; `1` on single-column
+        /// bitstreams).
+        #[must_use]
+        pub const fn job_columns(&self) -> usize {
+            self.job_columns
         }
 
         /// Returns `/sys/module/xdma/parameters/poll_mode` if readable.
@@ -734,15 +761,6 @@ mod linux_impl {
             }
         }
 
-        fn write_cfg_shadowed(&mut self, reg_offset: usize, value: u32) {
-            let slot = reg_offset / 4;
-            if self.shadow_valid && self.shadow[slot] == value {
-                return;
-            }
-            self.write_reg(reg_offset, value);
-            self.shadow[slot] = value;
-        }
-
         /// Writes `data` to FPGA DDR4 at byte offset `ddr_addr` via synchronous `pwrite`.
         ///
         /// Callers transferring hot buffers should pass 4 KiB-aligned memory (`AlignedBuffer`).
@@ -760,7 +778,7 @@ mod linux_impl {
             if let Some(prev_seq) = self.in_flight {
                 // Unknown completion status of the abandoned job: force full activation & register reload.
                 self.act_cached_len = 0;
-                self.shadow_valid = false;
+                self.shadow.invalidate();
                 let start = Instant::now();
                 loop {
                     let st = self.read_reg(reg::STATUS);
@@ -785,11 +803,13 @@ mod linux_impl {
             Ok(())
         }
 
-        /// Starts a non-blocking single-column IQ4_XS x Q8_K job against a pre-uploaded DDR4 slice.
+        /// Starts a non-blocking K-column IQ4_XS x Q8_K job against a pre-uploaded DDR4 slice.
         ///
-        /// Skips the H2C activation transfer and sets `CTRL = 1` when the activation blob matches
-        /// what is already resident in the engine's on-chip activation buffer.
-        pub fn start_single_column_job(
+        /// `act_blocks` holds the job's columns back to back (`columns * nb` blocks,
+        /// `1 <= columns <= job_columns()`). The packed activation region is compared against
+        /// the region the engine last loaded successfully; when every byte of all `columns`
+        /// blobs matches, the H2C transfer is skipped and the job starts without `LOAD_ACT`.
+        pub fn start_job(
             &mut self,
             weight_ddr_base: u64,
             weight_bytes: u64,
@@ -797,105 +817,53 @@ mod linux_impl {
             n_rows: usize,
             act_blocks: &[Q8KBlock],
         ) -> Result<XdmaInFlight, XdmaError> {
-            let expected_w_len = burst_weight_byte_len(nb, n_rows)? as u64;
-            if weight_bytes != expected_w_len
-                || !weight_ddr_base.is_multiple_of(FPGA_AXI_BEAT_BYTES as u64)
-            {
-                return Err(XdmaError::InvalidDdrAddress {
-                    addr: weight_ddr_base,
-                    len: weight_bytes as usize,
-                });
-            }
-            let w_end =
-                weight_ddr_base
-                    .checked_add(weight_bytes)
-                    .ok_or(XdmaError::InvalidDdrAddress {
-                        addr: weight_ddr_base,
-                        len: weight_bytes as usize,
-                    })?;
-            if w_end > DDR4_WEIGHT_REGION_END {
-                return Err(XdmaError::InvalidDdrAddress {
-                    addr: weight_ddr_base,
-                    len: weight_bytes as usize,
-                });
-            }
-            if act_blocks.len() != nb {
+            if nb == 0 || !act_blocks.len().is_multiple_of(nb) {
                 return Err(XdmaError::Format(FormatError::InputBlockCountMismatch {
                     expected: nb,
                     actual: act_blocks.len(),
                 }));
             }
-            let result_bytes = n_rows
-                .checked_mul(4)
-                .and_then(|b| b.checked_next_multiple_of(FPGA_AXI_BEAT_BYTES))
-                .ok_or(XdmaError::ResultExceedsSlot {
-                    rows: n_rows,
-                    max_bytes: DDR4_RES_SLOT_BYTES,
-                })?;
-            if result_bytes > DDR4_RES_SLOT_BYTES {
+            let job = EngineJob::new(
+                weight_ddr_base,
+                weight_bytes,
+                nb,
+                n_rows,
+                act_blocks.len() / nb,
+                self.job_columns,
+            )?;
+            if job.result_read_bytes() > self.res_bounce.len() {
                 return Err(XdmaError::ResultExceedsSlot {
                     rows: n_rows,
-                    max_bytes: DDR4_RES_SLOT_BYTES,
+                    max_bytes: self.res_bounce.len(),
                 });
             }
-            let w_base_u32 =
-                u32::try_from(weight_ddr_base).map_err(|_| XdmaError::InvalidDdrAddress {
-                    addr: weight_ddr_base,
-                    len: weight_bytes as usize,
-                })?;
-            let w_len_u32 =
-                u32::try_from(weight_bytes).map_err(|_| XdmaError::InvalidDdrAddress {
-                    addr: weight_ddr_base,
-                    len: weight_bytes as usize,
-                })?;
-            let expected_beats = u32::try_from(weight_bytes / (FPGA_AXI_BEAT_BYTES as u64))
-                .map_err(|_| XdmaError::InvalidDdrAddress {
-                    addr: weight_ddr_base,
-                    len: weight_bytes as usize,
-                })?;
 
             self.ensure_idle()?;
 
-            let blob_len = pack_q8_k_activation_blob(act_blocks, self.act_scratch.as_mut_slice())?;
-            let need_load = blob_len != self.act_cached_len
-                || self.act_scratch.as_slice()[..blob_len]
-                    != self.act_cached.as_slice()[..blob_len];
+            let region_len =
+                pack_q8_k_activation_region(act_blocks, nb, self.act_scratch.as_mut_slice())?;
+            let need_load = region_len != self.act_cached_len
+                || self.act_scratch.as_slice()[..region_len]
+                    != self.act_cached.as_slice()[..region_len];
             let pending_act_len = if need_load {
                 self.act_cached_len = 0;
-                self.write_ddr4(DDR4_ACT_SLOT, &self.act_scratch.as_slice()[..blob_len])?;
+                self.write_ddr4(DDR4_ACT_SLOT, &self.act_scratch.as_slice()[..region_len])?;
                 core::mem::swap(&mut self.act_cached, &mut self.act_scratch);
-                // Commit `act_cached_len` only after `finish_single_column_job` verifies clean URAM load.
-                Some(blob_len)
+                // Commit `act_cached_len` only after `finish_job` verifies a clean load.
+                Some(region_len)
             } else {
                 None
             };
 
-            self.write_cfg_shadowed(reg::W_BASE, w_base_u32);
-            self.write_cfg_shadowed(reg::W_LEN, w_len_u32);
-            self.write_cfg_shadowed(reg::NB, nb as u32);
-            self.write_cfg_shadowed(reg::GROUPS, (n_rows / FPGA_ROWS_PER_GROUP) as u32);
-            self.write_cfg_shadowed(reg::ACT_SEL, 0);
-            self.write_cfg_shadowed(reg::ACT_BASE, DDR4_ACT_SLOT as u32);
-            self.write_cfg_shadowed(reg::ACT_NB, nb as u32);
-            self.write_cfg_shadowed(reg::RES_BASE, DDR4_RES_SLOT as u32);
-            self.shadow_valid = true;
-
             let seq = self.seq;
-            self.write_reg(reg::JOB_SEQ, seq);
-            self.write_reg(
-                reg::CTRL,
-                if need_load {
-                    CTRL_START_LOAD_ACT
-                } else {
-                    CTRL_START_REUSE_ACT
-                },
-            );
+            let mut shadow = core::mem::take(&mut self.shadow);
+            program_job(self, &mut shadow, &job, seq, need_load);
+            self.shadow = shadow;
             self.in_flight = Some(seq);
 
             Ok(XdmaInFlight {
                 seq,
-                n_rows,
-                expected_beats,
+                job,
                 act_loaded: need_load,
                 pending_act_len,
             })
@@ -906,15 +874,17 @@ mod linux_impl {
             self.ensure_idle()
         }
 
-        /// Polls BAR0 `STATUS` until `inflight` finishes, validates counters, and copies `f32` outputs.
-        pub fn finish_single_column_job(
+        /// Polls BAR0 `STATUS` until `inflight` finishes, validates its counters, and copies the
+        /// row-major results into column-major `out[c * rows + r]` (`rows * columns` floats).
+        pub fn finish_job(
             &mut self,
             inflight: XdmaInFlight,
             out: &mut [f32],
         ) -> Result<XdmaJobStats, XdmaError> {
-            if out.len() != inflight.n_rows {
+            let job = inflight.job;
+            if out.len() != job.result_count() {
                 return Err(XdmaError::OutputLengthMismatch {
-                    expected: inflight.n_rows,
+                    expected: job.result_count(),
                     actual: out.len(),
                 });
             }
@@ -931,25 +901,12 @@ mod linux_impl {
                     actual: inflight.seq,
                 });
             }
-            let expected_rows_u32 =
-                u32::try_from(inflight.n_rows).map_err(|_| XdmaError::ResultExceedsSlot {
-                    rows: inflight.n_rows,
+            let expected_results =
+                u32::try_from(job.result_count()).map_err(|_| XdmaError::ResultExceedsSlot {
+                    rows: job.n_rows(),
                     max_bytes: DDR4_RES_SLOT_BYTES,
                 })?;
-            let nbytes = inflight
-                .n_rows
-                .checked_mul(4)
-                .and_then(|b| b.checked_next_multiple_of(FPGA_AXI_BEAT_BYTES))
-                .ok_or(XdmaError::ResultExceedsSlot {
-                    rows: inflight.n_rows,
-                    max_bytes: DDR4_RES_SLOT_BYTES,
-                })?;
-            if nbytes > self.res_bounce.len() {
-                return Err(XdmaError::ResultExceedsSlot {
-                    rows: inflight.n_rows,
-                    max_bytes: self.res_bounce.len(),
-                });
-            }
+            let nbytes = job.result_read_bytes();
 
             let start = Instant::now();
             let mut polls = 0u64;
@@ -961,7 +918,7 @@ mod linux_impl {
                 }
                 if start.elapsed() > self.timeout {
                     self.act_cached_len = 0;
-                    self.shadow_valid = false;
+                    self.shadow.invalidate();
                     return Err(XdmaError::JobTimeout {
                         seq: inflight.seq,
                         status: st,
@@ -982,24 +939,24 @@ mod linux_impl {
             self.seq = self.seq.wrapping_add(1);
 
             if error_bits != 0
-                || rows_written != expected_rows_u32
-                || beats_written != inflight.expected_beats
+                || rows_written != expected_results
+                || beats_written != job.weight_beats()
             {
                 self.act_cached_len = 0;
-                self.shadow_valid = false;
+                self.shadow.invalidate();
                 return Err(XdmaError::EngineFault {
                     seq: inflight.seq,
                     status,
                     error_bits,
                     rows_written,
-                    expected_rows: expected_rows_u32,
+                    expected_rows: expected_results,
                     beats_written,
-                    expected_beats: inflight.expected_beats,
+                    expected_beats: job.weight_beats(),
                 });
             }
 
-            if let Some(blob_len) = inflight.pending_act_len {
-                self.act_cached_len = blob_len;
+            if let Some(region_len) = inflight.pending_act_len {
+                self.act_cached_len = region_len;
             }
 
             read_ddr4_fd(
@@ -1007,19 +964,27 @@ mod linux_impl {
                 DDR4_RES_SLOT,
                 &mut self.res_bounce.as_mut_slice()[..nbytes],
             )?;
-
-            let raw = &self.res_bounce.as_slice()[..inflight.n_rows * 4];
-            for (dst, &chunk) in out.iter_mut().zip(raw.as_chunks::<4>().0.iter()) {
-                *dst = f32::from_le_bytes(chunk);
-            }
+            scatter_row_major_results(
+                &self.res_bounce.as_slice()[..nbytes],
+                job.n_rows(),
+                job.columns(),
+                out,
+            )?;
 
             Ok(XdmaJobStats {
+                jobs: 1,
                 cycles: u64::from(cycles),
                 beats_written: u64::from(beats_written),
                 rows_written: u64::from(rows_written),
                 act_loads: u64::from(inflight.act_loaded),
                 polls,
             })
+        }
+    }
+
+    impl EngineRegisters for XdmaDevice {
+        fn write_engine_reg(&mut self, reg_offset: usize, value: u32) {
+            self.write_reg(reg_offset, value);
         }
     }
 }
@@ -1053,7 +1018,12 @@ mod linux_impl {
             Err(XdmaError::UnsupportedPlatform)
         }
 
-        pub fn start_single_column_job(
+        #[must_use]
+        pub const fn job_columns(&self) -> usize {
+            1
+        }
+
+        pub fn start_job(
             &mut self,
             _weight_ddr_base: u64,
             _weight_bytes: u64,
@@ -1068,7 +1038,7 @@ mod linux_impl {
             Err(XdmaError::UnsupportedPlatform)
         }
 
-        pub fn finish_single_column_job(
+        pub fn finish_job(
             &mut self,
             _inflight: XdmaInFlight,
             _out: &mut [f32],

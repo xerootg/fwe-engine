@@ -5,6 +5,7 @@
 //! Alveo U200 cards (with UltraRAM activation tiling and QSFP28 multi-card scaling).
 
 pub mod format;
+pub mod job;
 pub mod ring;
 mod worker;
 pub mod xdma;
@@ -15,21 +16,25 @@ use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSl
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
 use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_BATCH_COLUMNS, WeightFormat};
 
+use crate::job::{run_column_chunks, simulate_job};
 use crate::worker::{AsyncFpgaWorker, WorkerExecutor};
 
 pub use format::{
     FPGA_ACT_BLOB_MAX_BYTES, FPGA_AXI_BEAT_BYTES, FPGA_GROUP_SUPER_BLOCK_BYTES,
     FPGA_MAX_SUPER_BLOCKS, FPGA_ROWS_PER_GROUP, FormatError, activation_blob_len,
-    burst_weight_byte_len, pack_q8_k_activation_blob, repack_iq4_xs_burst_4row,
-    unpack_iq4_xs_burst_4row,
+    burst_weight_byte_len, pack_q8_k_activation_blob, pack_q8_k_activation_region,
+    repack_iq4_xs_burst_4row, unpack_iq4_xs_burst_4row,
+};
+pub use job::{
+    EngineJob, FPGA_MAX_JOB_COLUMNS, KCOLUMN_ENGINE_K_MAX, chunk_columns, job_columns_from_params2,
 };
 pub use ring::{
     CompletionSlot, DescriptorSlot, HostRingPair, RingConsumer, RingError, RingProducer, spsc_ring,
 };
 pub use xdma::{
-    AlignedBuffer, BAR0_ENGINE_BASE, BAR0_MAP_BYTES, DDR4_ACT_SLOT, DDR4_RES_SLOT,
-    DDR4_RES_SLOT_BYTES, DDR4_WEIGHT_REGION_END, ENGINE_CLOCK_HZ, ENGINE_ID_FWE1, XdmaDevice,
-    XdmaError, XdmaInFlight, XdmaJobStats,
+    AlignedBuffer, BAR0_ENGINE_BASE, BAR0_MAP_BYTES, DDR4_ACT_SLOT, DDR4_ACT_SLOT_BYTES,
+    DDR4_RES_SLOT, DDR4_RES_SLOT_BYTES, DDR4_WEIGHT_REGION_END, ENGINE_CLOCK_HZ, ENGINE_ID_FWE1,
+    XdmaDevice, XdmaError, XdmaInFlight, XdmaJobStats,
 };
 
 /// Required 4 KiB page alignment for FPGA DDR4 weight slices.
@@ -103,6 +108,7 @@ pub enum FpgaError {
         expected: u64,
         actual: u64,
     },
+    InvalidJobColumns(usize),
     Format(FormatError),
     Xdma(XdmaError),
     Backend(BackendError),
@@ -167,6 +173,10 @@ impl fmt::Display for FpgaError {
             Self::WorkerSequenceMismatch { expected, actual } => write!(
                 f,
                 "async FPGA worker sequence mismatch: expected {expected}, got {actual}"
+            ),
+            Self::InvalidJobColumns(k) => write!(
+                f,
+                "simulated FPGA columns per job {k} outside 1..={FPGA_MAX_JOB_COLUMNS}"
             ),
             Self::Format(err) => write!(f, "FPGA format error: {err}"),
             Self::Xdma(err) => write!(f, "FPGA XDMA error: {err}"),
@@ -327,6 +337,8 @@ enum FpgaTransport {
     Simulated {
         /// Repacked slices retained in memory so `execute_uploaded_slice` works in tests.
         slices: Vec<(UploadedWeightSlice, Vec<Iq4XsBlock>)>,
+        /// Columns per simulated engine job (the `K_MAX` a bitstream would report).
+        job_columns: usize,
     },
     AsyncWorker(Box<AsyncFpgaWorker>),
 }
@@ -345,31 +357,45 @@ pub struct FpgaBackend {
 }
 
 impl FpgaBackend {
-    /// Creates a simulated FPGA backend with a pre-allocated result buffer sized for `max_rows`.
-    #[must_use]
-    pub fn new_simulated(profile: FpgaBoardProfile, max_rows: usize) -> Self {
+    /// Creates a simulated FPGA backend with a pre-allocated result buffer sized for `max_rows`,
+    /// modelling an engine that computes up to `job_columns` columns per job.
+    pub fn new_simulated(
+        profile: FpgaBoardProfile,
+        max_rows: usize,
+        job_columns: usize,
+    ) -> Result<Self, FpgaError> {
+        let job_columns = validate_job_columns(job_columns)?;
         let cap = profile.weight_region_bytes();
-        Self {
+        Ok(Self {
             profile,
             allocator: Ddr4WeightAllocator::new(cap),
             max_rows,
             scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_BATCH_COLUMNS)],
-            transport: FpgaTransport::Simulated { slices: Vec::new() },
+            transport: FpgaTransport::Simulated {
+                slices: Vec::new(),
+                job_columns,
+            },
             bound_slice: None,
             last_stats: None,
-        }
+        })
     }
 
     /// Creates a simulated FPGA backend driven by the dedicated lock-free SPSC worker thread,
-    /// exercising the exact same cross-thread ring protocol as live XDMA hardware.
+    /// exercising the exact same cross-thread ring protocol and column chunking as live XDMA
+    /// hardware with an engine of `job_columns` columns per job.
     pub fn new_simulated_async(
         profile: FpgaBoardProfile,
         max_rows: usize,
+        job_columns: usize,
         pin_cpu: Option<usize>,
     ) -> Result<Self, FpgaError> {
+        let job_columns = validate_job_columns(job_columns)?;
         let cap = profile.weight_region_bytes();
         let worker = AsyncFpgaWorker::spawn(
-            WorkerExecutor::Simulated { slices: Vec::new() },
+            WorkerExecutor::Simulated {
+                slices: Vec::new(),
+                job_columns,
+            },
             max_rows,
             pin_cpu,
         )?;
@@ -440,6 +466,15 @@ impl FpgaBackend {
         match &self.transport {
             FpgaTransport::Simulated { .. } => false,
             FpgaTransport::AsyncWorker(worker) => worker.is_hardware(),
+        }
+    }
+
+    /// Columns one engine job computes at most (`K_MAX`); wider batches run as several jobs.
+    #[must_use]
+    pub fn job_columns(&self) -> usize {
+        match &self.transport {
+            FpgaTransport::Simulated { job_columns, .. } => *job_columns,
+            FpgaTransport::AsyncWorker(worker) => worker.job_columns(),
         }
     }
 
@@ -533,7 +568,7 @@ impl FpgaBackend {
 
         // Validate and stage bytes before committing the DDR4 allocation cursor.
         match &mut self.transport {
-            FpgaTransport::Simulated { slices } => {
+            FpgaTransport::Simulated { slices, .. } => {
                 let mut tmp = vec![0u8; byte_len];
                 repack_iq4_xs_burst_4row(weight_blocks, nb, n_rows, &mut tmp)?;
                 let roundtripped = unpack_iq4_xs_burst_4row(&tmp, nb, n_rows)?;
@@ -607,7 +642,10 @@ impl FpgaBackend {
             .ok_or(FpgaError::Format(FormatError::SizeOverflow))?;
 
         match &mut self.transport {
-            FpgaTransport::Simulated { slices } => {
+            FpgaTransport::Simulated {
+                slices,
+                job_columns,
+            } => {
                 if output_len > self.scratch.len() {
                     return Err(FpgaError::SliceExceedsScratch {
                         slice_rows: slice.rows,
@@ -619,31 +657,15 @@ impl FpgaBackend {
                         "uploaded weight slice handle not found in simulated FPGA",
                     ),
                 )?;
-                let shape =
-                    fwe_core::tensor::MatrixShape::new(slice.rows, nb * fwe_core::quant::QK_K)
-                        .map_err(|_| {
-                            BackendError::InvalidCapability("uploaded slice geometry invalid")
-                        })?;
-                let rows =
-                    fwe_core::tensor::RowRange::new(0, slice.rows, slice.rows).map_err(|_| {
-                        BackendError::InvalidCapability("uploaded slice row range invalid")
-                    })?;
-                let job = RowSliceJob {
-                    shape,
-                    rows,
-                    columns,
-                    weight_blocks: blocks,
+                let job_columns = *job_columns;
+                let stats = run_column_chunks(
+                    job_columns,
+                    nb,
+                    slice.rows,
                     activation_blocks,
-                };
-                job.eval_reference(&mut self.scratch[..output_len])?;
-                let stats = XdmaJobStats {
-                    cycles: 0,
-                    beats_written: (slice.byte_len / FPGA_AXI_BEAT_BYTES as u64)
-                        .saturating_mul(k as u64),
-                    rows_written: (slice.rows as u64).saturating_mul(k as u64),
-                    act_loads: k as u64,
-                    polls: k as u64,
-                };
+                    &mut self.scratch[..output_len],
+                    |acts, dst| simulate_job(blocks, nb, slice.rows, acts, job_columns, dst),
+                )?;
                 Ok(FpgaPending {
                     output_len,
                     mode: PendingMode::Simulated { stats: Some(stats) },
@@ -717,6 +739,13 @@ impl FpgaBackend {
         let pending = self.submit_uploaded_slice(slice, activation_blocks, columns)?;
         self.finish_uploaded_slice(pending, output)
     }
+}
+
+fn validate_job_columns(job_columns: usize) -> Result<usize, FpgaError> {
+    if job_columns == 0 || job_columns > FPGA_MAX_JOB_COLUMNS {
+        return Err(FpgaError::InvalidJobColumns(job_columns));
+    }
+    Ok(job_columns)
 }
 
 impl RowSliceBackend for FpgaBackend {
@@ -859,7 +888,8 @@ mod tests {
             }
         }
 
-        let mut fpga = FpgaBackend::new_simulated(FpgaBoardProfile::kintex_ku5p(false)?, n_rows);
+        let mut fpga =
+            FpgaBackend::new_simulated(FpgaBoardProfile::kintex_ku5p(false)?, n_rows, 4)?;
         let handle = fpga.upload_iq4_xs_slice(&weights, nb, n_rows)?;
         assert_eq!(handle.ddr_base(), 0);
         assert_eq!(handle.rows(), n_rows);
@@ -878,6 +908,100 @@ mod tests {
                 assert_eq!(expected.to_bits(), actual.to_bits());
             }
         }
+        Ok(())
+    }
+
+    fn synthetic_slice(
+        n_rows: usize,
+        nb: usize,
+        k: usize,
+    ) -> Result<(Vec<Iq4XsBlock>, Vec<Q8KBlock>), Box<dyn std::error::Error>> {
+        let mut weights = Vec::with_capacity(n_rows * nb);
+        for r in 0..n_rows {
+            for b in 0..nb {
+                let mut qs = [0u8; 128];
+                for (i, byte) in qs.iter_mut().enumerate() {
+                    let lo = ((r * 3 + b * 7 + i * 5) & 0x0f) as u8;
+                    let hi = ((r * 9 + b * 11 + i * 3 + 4) & 0x0f) as u8;
+                    *byte = lo | (hi << 4);
+                }
+                weights.push(Iq4XsBlock::from_parts(
+                    [0x3800, 0xb400, 0x2c00][r % 3],
+                    ((r * 131 + b * 17) & 0xffff) as u16,
+                    [r as u8, b as u8, 0x5a, 0xa5],
+                    qs,
+                ));
+            }
+        }
+        let mut acts = Vec::with_capacity(k * nb);
+        for c in 0..k {
+            for b in 0..nb {
+                let mut raw = [0.0_f32; QK_K];
+                for (i, v) in raw.iter_mut().enumerate() {
+                    *v = (((i * 3 + c * 41 + b * 13) % 251) as f32 - 125.0) * 0.011;
+                }
+                acts.push(Q8KBlock::quantize(&raw)?);
+            }
+        }
+        Ok((weights, acts))
+    }
+
+    #[test]
+    fn k_column_jobs_chunk_by_engine_width_and_stay_bit_exact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let n_rows = 12usize;
+        let nb = 3usize;
+        let (weights, acts) = synthetic_slice(n_rows, nb, 8)?;
+        let beats_per_job = (burst_weight_byte_len(nb, n_rows)? / FPGA_AXI_BEAT_BYTES) as u64;
+        for job_columns in 1..=4usize {
+            let profile = FpgaBoardProfile::kintex_ku5p(false)?;
+            let mut sync = FpgaBackend::new_simulated(profile.clone(), n_rows, job_columns)?;
+            let mut asynch = FpgaBackend::new_simulated_async(profile, n_rows, job_columns, None)?;
+            assert_eq!(sync.job_columns(), job_columns);
+            assert_eq!(asynch.job_columns(), job_columns);
+            let h_sync = sync.upload_iq4_xs_slice(&weights, nb, n_rows)?;
+            let h_async = asynch.upload_iq4_xs_slice(&weights, nb, n_rows)?;
+            for k in 1..=8usize {
+                let cols = ColumnBatch::new(k)?;
+                let mut out_sync = vec![f32::NAN; k * n_rows];
+                let mut out_async = vec![f32::NAN; k * n_rows];
+                let st_sync =
+                    sync.execute_uploaded_slice(h_sync, &acts[..k * nb], cols, &mut out_sync)?;
+                let st_async = asynch.execute_uploaded_slice(
+                    h_async,
+                    &acts[..k * nb],
+                    cols,
+                    &mut out_async,
+                )?;
+                let jobs = k.div_ceil(job_columns) as u64;
+                for st in [st_sync, st_async] {
+                    assert_eq!(st.jobs, jobs, "K_MAX={job_columns} k={k}");
+                    assert_eq!(st.rows_written, (k * n_rows) as u64);
+                    assert_eq!(st.beats_written, jobs * beats_per_job);
+                }
+                for c in 0..k {
+                    let a_col = &acts[c * nb..(c + 1) * nb];
+                    for r in 0..n_rows {
+                        let expected = vec_dot_iq4_xs_q8_k(&weights[r * nb..(r + 1) * nb], a_col)?;
+                        assert_eq!(expected.to_bits(), out_sync[c * n_rows + r].to_bits());
+                        assert_eq!(expected.to_bits(), out_async[c * n_rows + r].to_bits());
+                    }
+                }
+            }
+        }
+        assert!(matches!(
+            FpgaBackend::new_simulated(FpgaBoardProfile::kintex_ku5p(false)?, n_rows, 0),
+            Err(FpgaError::InvalidJobColumns(0))
+        ));
+        assert!(matches!(
+            FpgaBackend::new_simulated_async(
+                FpgaBoardProfile::kintex_ku5p(false)?,
+                n_rows,
+                FPGA_MAX_JOB_COLUMNS + 1,
+                None
+            ),
+            Err(FpgaError::InvalidJobColumns(_))
+        ));
         Ok(())
     }
 
@@ -920,6 +1044,7 @@ mod tests {
         let bad_pin = FpgaBackend::new_simulated_async(
             FpgaBoardProfile::kintex_ku5p(false)?,
             n_rows,
+            4,
             Some(9999),
         );
         assert!(matches!(
@@ -927,8 +1052,12 @@ mod tests {
             Err(FpgaError::InvalidCpuAffinity { cpu: 9999, .. })
         ));
 
-        let mut fpga =
-            FpgaBackend::new_simulated_async(FpgaBoardProfile::kintex_ku5p(false)?, n_rows, None)?;
+        let mut fpga = FpgaBackend::new_simulated_async(
+            FpgaBoardProfile::kintex_ku5p(false)?,
+            n_rows,
+            4,
+            None,
+        )?;
         assert!(fpga.is_async_worker());
         assert!(!fpga.is_hardware());
         let handle = fpga.upload_iq4_xs_slice(&weights, nb, n_rows)?;
