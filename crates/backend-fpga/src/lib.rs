@@ -33,9 +33,9 @@ pub use ring::{
     CompletionSlot, DescriptorSlot, HostRingPair, RingConsumer, RingError, RingProducer, spsc_ring,
 };
 pub use xdma::{
-    ACT_SLOTS, ActSlot, AlignedBuffer, BAR0_ENGINE_BASE, BAR0_MAP_BYTES, DDR4_ACT_BASE,
-    DDR4_ACT_SLOT_BYTES, DDR4_RES_SLOT, DDR4_RES_SLOT_BYTES, DDR4_WEIGHT_REGION_END,
-    ENGINE_CLOCK_HZ, ENGINE_ID_FWE1, XdmaDevice, XdmaError, XdmaInFlight, XdmaJobStats,
+    AlignedBuffer, BAR0_ENGINE_BASE, BAR0_MAP_BYTES, DDR4_ACT_SLOT, DDR4_ACT_SLOT_BYTES,
+    DDR4_RES_SLOT, DDR4_RES_SLOT_BYTES, DDR4_WEIGHT_REGION_END, ENGINE_CLOCK_HZ, ENGINE_ID_FWE1,
+    XdmaDevice, XdmaError, XdmaInFlight, XdmaJobStats,
 };
 
 /// Required 4 KiB page alignment for FPGA DDR4 weight slices.

@@ -30,53 +30,11 @@ pub const BAR0_MAP_BYTES: usize = 32_768;
 /// Exclusive upper bound of the Kintex DDR4 weight region (bytes `[0 .. 0x7FF0_0000)`).
 pub const DDR4_WEIGHT_REGION_END: u64 = 0x7FF0_0000;
 
-/// DDR4 byte address of activation staging slot 0 (a job's `K` blobs back to back); slot `s`
-/// starts at `DDR4_ACT_BASE + s * DDR4_ACT_SLOT_BYTES`.
-pub const DDR4_ACT_BASE: u64 = 0x7FF0_0000;
+/// Fixed DDR4 byte address of the activation upload slot (a job's `K` blobs back to back).
+pub const DDR4_ACT_SLOT: u64 = 0x7FF0_0000;
 
-/// Capacity of one activation staging slot in bytes (256 KiB; the widest region, `K = 4` at
-/// `NB = 128`, is 133,120 bytes).
-pub const DDR4_ACT_SLOT_BYTES: usize = 0x40000;
-
-/// Activation buffers the engine keeps resident (`ACT_SEL` halves), each with its own DDR4
-/// staging slot.
-pub const ACT_SLOTS: usize = 2;
-
-// The staging slots sit back to back between the weight region and the result slot.
-const _: () = assert!(DDR4_WEIGHT_REGION_END == DDR4_ACT_BASE);
-const _: () = assert!(DDR4_ACT_BASE + (ACT_SLOTS * DDR4_ACT_SLOT_BYTES) as u64 == DDR4_RES_SLOT);
-
-/// One of the engine's resident activation buffers (the `ACT_SEL` value a job selects) and the
-/// DDR4 staging slot the host uploads its region into before a `LOAD_ACT` job.
-///
-/// The engine tracks per buffer how many columns and super-blocks the last `LOAD_ACT` copied
-/// (`h_k` / `h_nb`), and refuses (`ERR_CFG`) a job without `LOAD_ACT` that would read beyond
-/// them. The host only ever reuses a buffer whose exact region it loaded, so that check never
-/// fires.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ActSlot(u8);
-
-impl ActSlot {
-    /// Every slot, in `ACT_SEL` order.
-    pub const ALL: [Self; ACT_SLOTS] = [Self(0), Self(1)];
-
-    #[must_use]
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
-
-    /// Value of the `ACT_SEL` register selecting this buffer.
-    #[must_use]
-    pub const fn act_sel(self) -> u32 {
-        self.0 as u32
-    }
-
-    /// DDR4 byte address of this buffer's staging slot.
-    #[must_use]
-    pub const fn ddr_base(self) -> u64 {
-        DDR4_ACT_BASE + (self.0 as u64) * (DDR4_ACT_SLOT_BYTES as u64)
-    }
-}
+/// Activation slot capacity in bytes: everything between the activation and result slots.
+pub const DDR4_ACT_SLOT_BYTES: usize = (DDR4_RES_SLOT - DDR4_ACT_SLOT) as usize;
 
 /// Fixed DDR4 byte address of the output result slot.
 pub const DDR4_RES_SLOT: u64 = 0x7FF8_0000;
@@ -170,8 +128,8 @@ impl XdmaJobStats {
 pub struct XdmaInFlight {
     seq: u32,
     job: EngineJob,
-    act_slot: ActSlot,
     act_loaded: bool,
+    pending_act_len: Option<usize>,
 }
 
 impl XdmaInFlight {
@@ -185,13 +143,6 @@ impl XdmaInFlight {
         &self.job
     }
 
-    /// Activation buffer the job reads.
-    #[must_use]
-    pub const fn act_slot(&self) -> ActSlot {
-        self.act_slot
-    }
-
-    /// `true` when the job started with `LOAD_ACT` (its region was uploaded first).
     #[must_use]
     pub const fn act_loaded(&self) -> bool {
         self.act_loaded
@@ -432,129 +383,71 @@ impl Drop for AlignedBuffer {
     }
 }
 
-/// Geometry of a packed activation region: `columns` blobs of `nb` super-blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RegionKey {
-    nb: usize,
-    columns: usize,
-}
-
-/// Host mirror of one engine activation buffer.
-#[derive(Debug)]
-struct ResidentRegion {
-    bytes: AlignedBuffer,
-    key: RegionKey,
-    len: usize,
-    /// Set only once a job that loaded `bytes[..len]` finished clean.
-    trusted: bool,
-}
-
-/// What a job must do to have its activation region in an engine buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StagedActivation {
-    /// The buffer already holds exactly this region: start without `LOAD_ACT`.
-    Resident(ActSlot),
-    /// Upload [`ActivationCache::region`]`(slot)` to `slot.ddr_base()` and start with
-    /// `LOAD_ACT`.
-    Load(ActSlot),
-}
-
-/// Host mirror of the packed activation regions the engine holds in its `ACT_SLOTS` buffers.
+/// Host mirror of the packed activation region the engine last loaded into `DDR4_ACT_SLOT`.
 ///
-/// The engine keeps both buffers across jobs, so a job whose packed region matches a buffer's
-/// last *successfully* loaded one (same `NB` and `K`, every byte of every column equal) starts
-/// on that buffer without `LOAD_ACT` and skips the H2C transfer. Projections that share an
-/// input (FFN gate and up, or the chunks of a batch wider than `K_MAX`) therefore load it once
-/// as long as at most `ACT_SLOTS` distinct regions alternate. A miss loads into an untrusted
-/// buffer if there is one, else into the least recently used.
+/// The engine keeps its activation region across jobs, so a job whose packed region matches
+/// the last *successfully* loaded one byte for byte (same `K`, every column `0..K` equal) can
+/// start with `CTRL_START_REUSE_ACT` and skip the H2C transfer. Anything else reloads.
 ///
-/// Protocol: [`stage`](Self::stage) packs the next region; on `Load(slot)` the caller DMAs
-/// [`region`](Self::region)`(slot)` and starts with `LOAD_ACT`, then calls
-/// [`commit`](Self::commit)`(slot)` only once the job finished clean. Any fault or timeout calls
-/// [`invalidate`](Self::invalidate): the engine's copies are then unknown (it records a load at
-/// accept time, before the copy can fail). Between `stage` and `commit` the loading buffer
-/// counts as empty, so a failed load always reloads.
+/// Protocol: [`stage`](Self::stage) packs the next region; on `Some(len)` the caller DMAs
+/// [`region`](Self::region)`(len)` and starts with `LOAD_ACT`, then calls
+/// [`commit`](Self::commit)`(len)` only once the job finished clean. Any fault or timeout
+/// calls [`invalidate`](Self::invalidate), because the engine's copy is then unknown.
+/// Between `stage` and `commit` nothing counts as loaded, so a failed load always reloads.
 #[derive(Debug)]
 pub(crate) struct ActivationCache {
-    slots: [ResidentRegion; ACT_SLOTS],
+    loaded: AlignedBuffer,
     scratch: AlignedBuffer,
-    /// Index of the slot used most recently (hit or load).
-    mru: usize,
+    loaded_len: usize,
 }
 
 impl ActivationCache {
-    /// Allocates the mirrors and the packing scratch with room for `region_bytes` each.
+    /// Allocates both page-aligned halves with room for `region_bytes` each.
     pub(crate) fn new(region_bytes: usize) -> Result<Self, XdmaError> {
-        let empty = || -> Result<ResidentRegion, XdmaError> {
-            Ok(ResidentRegion {
-                bytes: AlignedBuffer::new_zeroed(region_bytes)?,
-                key: RegionKey { nb: 0, columns: 0 },
-                len: 0,
-                trusted: false,
-            })
-        };
         Ok(Self {
-            slots: [empty()?, empty()?],
+            loaded: AlignedBuffer::new_zeroed(region_bytes)?,
             scratch: AlignedBuffer::new_zeroed(region_bytes)?,
-            mru: 0,
+            loaded_len: 0,
         })
     }
 
-    /// Packs `act_blocks` (`K` columns of `nb` blocks) and decides which buffer the job uses.
+    /// Packs `act_blocks` (`K` columns of `nb` blocks) and returns `Some(region_len)` when the
+    /// engine must load it, or `None` when the engine already holds exactly these bytes.
     pub(crate) fn stage(
         &mut self,
         act_blocks: &[Q8KBlock],
         nb: usize,
-    ) -> Result<StagedActivation, XdmaError> {
+    ) -> Result<Option<usize>, XdmaError> {
         let len = pack_q8_k_activation_region(act_blocks, nb, self.scratch.as_mut_slice())?;
-        let key = RegionKey {
-            nb,
-            columns: act_blocks.len() / nb,
-        };
-        let packed = &self.scratch.as_slice()[..len];
-        if let Some(hit) = self.slots.iter().position(|slot| {
-            slot.trusted && slot.key == key && slot.bytes.as_slice()[..slot.len] == *packed
-        }) {
-            self.mru = hit;
-            return Ok(StagedActivation::Resident(ActSlot::ALL[hit]));
+        if len == self.loaded_len && self.scratch.as_slice()[..len] == self.loaded.as_slice()[..len]
+        {
+            return Ok(None);
         }
-        let victim = self
-            .slots
-            .iter()
-            .position(|slot| !slot.trusted)
-            .unwrap_or((self.mru + 1) % ACT_SLOTS);
-        let slot = &mut self.slots[victim];
-        core::mem::swap(&mut slot.bytes, &mut self.scratch);
-        slot.key = key;
-        slot.len = len;
-        slot.trusted = false;
-        self.mru = victim;
-        Ok(StagedActivation::Load(ActSlot::ALL[victim]))
+        self.loaded_len = 0;
+        core::mem::swap(&mut self.loaded, &mut self.scratch);
+        Ok(Some(len))
     }
 
-    /// The region staged into `slot` by the last `stage` call that returned `Load(slot)`.
+    /// The region staged by the last `stage` call that returned `Some(len)`.
     #[must_use]
-    pub(crate) fn region(&self, slot: ActSlot) -> &[u8] {
-        let region = &self.slots[slot.index()];
-        &region.bytes.as_slice()[..region.len]
+    pub(crate) fn region(&self, len: usize) -> &[u8] {
+        &self.loaded.as_slice()[..len]
     }
 
-    /// Records that the engine finished a clean job after loading `slot`'s staged region.
-    pub(crate) const fn commit(&mut self, slot: ActSlot) {
-        self.slots[slot.index()].trusted = true;
+    /// Records that the engine finished a clean job after loading the staged `len` bytes.
+    pub(crate) const fn commit(&mut self, len: usize) {
+        self.loaded_len = len;
     }
 
-    /// Forgets every engine copy so the next `stage` reloads unconditionally.
-    pub(crate) fn invalidate(&mut self) {
-        for slot in &mut self.slots {
-            slot.trusted = false;
-        }
+    /// Forgets the engine's copy so the next `stage` reloads unconditionally.
+    pub(crate) const fn invalidate(&mut self) {
+        self.loaded_len = 0;
     }
 
-    /// Slots whose region the engine is known to hold.
+    /// Bytes the engine is known to hold (`0` when nothing is trusted).
     #[must_use]
-    pub(crate) fn trusted_slots(&self) -> usize {
-        self.slots.iter().filter(|slot| slot.trusted).count()
+    pub(crate) const fn loaded_len(&self) -> usize {
+        self.loaded_len
     }
 }
 
@@ -584,7 +477,7 @@ mod linux_impl {
     /// Maximum single `pread`/`pwrite` transfer chunk (1 GiB, below `i32::MAX` kernel limit).
     const MAX_DMA_CHUNK: usize = 0x4000_0000;
 
-    /// Bounce buffer capacity for one job's activation region (one DDR4 activation slot).
+    /// Bounce buffer capacity for one job's activation region (the whole DDR4 activation slot).
     const ACT_BOUNCE_BYTES: usize = DDR4_ACT_SLOT_BYTES;
 
     unsafe extern "C" {
@@ -755,7 +648,7 @@ mod linux_impl {
                 .field("job_columns", &self.job_columns)
                 .field("in_flight", &self.in_flight)
                 .field("poll_mode", &self.poll_mode)
-                .field("act_trusted_slots", &self.act_cache.trusted_slots())
+                .field("act_loaded_len", &self.act_cache.loaded_len())
                 .finish()
         }
     }
@@ -996,26 +889,28 @@ mod linux_impl {
             )?;
             self.ensure_idle()?;
 
-            let (act_slot, need_load) = match self.act_cache.stage(act_blocks, nb)? {
-                StagedActivation::Resident(slot) => (slot, false),
-                StagedActivation::Load(slot) => {
-                    // The cache trusts the slot only once `finish_job` commits a clean load.
-                    write_ddr4_fd(self.h2c_fd, slot.ddr_base(), self.act_cache.region(slot))?;
-                    (slot, true)
-                }
-            };
+            let pending_act_len = self.act_cache.stage(act_blocks, nb)?;
+            if let Some(region_len) = pending_act_len {
+                // The cache trusts nothing until `finish_job` commits a clean load.
+                write_ddr4_fd(
+                    self.h2c_fd,
+                    DDR4_ACT_SLOT,
+                    self.act_cache.region(region_len),
+                )?;
+            }
+            let need_load = pending_act_len.is_some();
 
             let seq = self.seq;
             let mut shadow = core::mem::take(&mut self.shadow);
-            program_job(self, &mut shadow, &job, act_slot, seq, need_load);
+            program_job(self, &mut shadow, &job, seq, need_load);
             self.shadow = shadow;
             self.in_flight = Some(seq);
 
             Ok(XdmaInFlight {
                 seq,
                 job,
-                act_slot,
                 act_loaded: need_load,
+                pending_act_len,
             })
         }
 
@@ -1107,8 +1002,8 @@ mod linux_impl {
                 });
             }
 
-            if inflight.act_loaded {
-                self.act_cache.commit(inflight.act_slot);
+            if let Some(region_len) = inflight.pending_act_len {
+                self.act_cache.commit(region_len);
             }
 
             read_ddr4_fd(self.c2h_fd, DDR4_RES_SLOT, &mut raw[..nbytes])?;
@@ -1244,106 +1139,43 @@ mod tests {
         Ok(blocks)
     }
 
-    /// Stages `blocks` and, for a load, checks the staged bytes and commits it like a clean job.
-    fn stage_commit(
-        cache: &mut ActivationCache,
-        blocks: &[Q8KBlock],
-        nb: usize,
-    ) -> Result<StagedActivation, XdmaError> {
-        let staged = cache.stage(blocks, nb)?;
-        if let StagedActivation::Load(slot) = staged {
-            let mut packed = vec![0u8; DDR4_ACT_SLOT_BYTES];
-            let len = pack_q8_k_activation_region(blocks, nb, &mut packed)?;
-            assert_eq!(cache.region(slot), &packed[..len]);
-            cache.commit(slot);
-        }
-        Ok(staged)
-    }
-
     #[test]
     fn activation_cache_reloads_unless_the_whole_packed_region_matches() -> Result<(), XdmaError> {
-        use StagedActivation::{Load, Resident};
-        let [s0, s1] = ActSlot::ALL;
         let nb = 20;
+        let blob = crate::format::activation_blob_len(nb)?;
         let mut cache = ActivationCache::new(DDR4_ACT_SLOT_BYTES)?;
         let k3 = columns(nb, &[1.0, 2.0, 3.0])?;
 
-        // First job loads; until a clean finish commits it, a repeat still reloads (into the
-        // same, still untrusted, slot).
-        assert_eq!(cache.stage(&k3, nb)?, Load(s0));
-        assert_eq!(cache.stage(&k3, nb)?, Load(s0));
-        cache.commit(s0);
+        // First job loads; until a clean finish commits it, a repeat still reloads.
+        assert_eq!(cache.stage(&k3, nb)?, Some(3 * blob));
+        assert_eq!(cache.stage(&k3, nb)?, Some(3 * blob));
+        let mut packed = vec![0u8; 3 * blob];
+        pack_q8_k_activation_region(&k3, nb, &mut packed)?;
+        assert_eq!(cache.region(3 * blob), packed.as_slice());
+        cache.commit(3 * blob);
 
         // Same packed region: no reload.
-        assert_eq!(cache.stage(&k3, nb)?, Resident(s0));
-        assert_eq!(
-            cache.stage(&columns(nb, &[1.0, 2.0, 3.0])?, nb)?,
-            Resident(s0)
-        );
+        assert_eq!(cache.stage(&k3, nb)?, None);
+        assert_eq!(cache.stage(&columns(nb, &[1.0, 2.0, 3.0])?, nb)?, None);
 
-        // Same K and length, only column c > 0 changed: a different region, loaded into the
-        // empty slot; both stay resident.
+        // Same K and length, only column c > 0 changed: reload.
         let k3_col2 = columns(nb, &[1.0, 2.0, 5.0])?;
-        assert_eq!(stage_commit(&mut cache, &k3_col2, nb)?, Load(s1));
-        assert_eq!(cache.stage(&k3, nb)?, Resident(s0));
-        assert_eq!(cache.stage(&k3_col2, nb)?, Resident(s1));
+        assert_eq!(cache.stage(&k3_col2, nb)?, Some(3 * blob));
+        cache.commit(3 * blob);
+        assert_eq!(cache.stage(&k3_col2, nb)?, None);
 
-        // Different K whose columns are a prefix of a loaded region: reload, evicting the
-        // least recently used slot (s0: s1 was used last).
+        // Different K whose columns are a prefix of the loaded region: reload.
         let k2_prefix = columns(nb, &[1.0, 2.0])?;
-        assert_eq!(stage_commit(&mut cache, &k2_prefix, nb)?, Load(s0));
-        assert_eq!(cache.stage(&k2_prefix, nb)?, Resident(s0));
-        assert_eq!(cache.stage(&k3_col2, nb)?, Resident(s1));
-        assert_eq!(stage_commit(&mut cache, &k3, nb)?, Load(s0));
-        assert_eq!(cache.trusted_slots(), 2);
+        assert_eq!(cache.stage(&k2_prefix, nb)?, Some(2 * blob));
+        cache.commit(2 * blob);
+        assert_eq!(cache.stage(&k2_prefix, nb)?, None);
+        let k4 = columns(nb, &[1.0, 2.0, 0.0, 0.0])?;
+        assert_eq!(cache.stage(&k4, nb)?, Some(4 * blob));
+        cache.commit(4 * blob);
 
-        // A fault or timeout forgets both copies.
+        // A fault or timeout forgets the engine's copy.
         cache.invalidate();
-        assert_eq!(cache.trusted_slots(), 0);
-        assert_eq!(cache.stage(&k3, nb)?, Load(s0));
-        assert_eq!(cache.stage(&k3_col2, nb)?, Load(s0));
-        Ok(())
-    }
-
-    #[test]
-    fn activation_cache_alternating_inputs_hit_both_slots_and_evict_lru() -> Result<(), XdmaError> {
-        use StagedActivation::{Load, Resident};
-        let [s0, s1] = ActSlot::ALL;
-        let nb = 4;
-        let mut cache = ActivationCache::new(DDR4_ACT_SLOT_BYTES)?;
-        let x = columns(nb, &[0.5])?;
-        let h = columns(nb, &[-0.25])?;
-        let y = columns(nb, &[0.75])?;
-
-        // gate(x), up(x), down(h), then gate/up of x again: x loads once.
-        assert_eq!(stage_commit(&mut cache, &x, nb)?, Load(s0));
-        assert_eq!(stage_commit(&mut cache, &x, nb)?, Resident(s0));
-        assert_eq!(stage_commit(&mut cache, &h, nb)?, Load(s1));
-        assert_eq!(stage_commit(&mut cache, &x, nb)?, Resident(s0));
-        assert_eq!(stage_commit(&mut cache, &h, nb)?, Resident(s1));
-
-        // A third region evicts the least recently used one (x, s0), then x evicts h.
-        assert_eq!(stage_commit(&mut cache, &y, nb)?, Load(s0));
-        assert_eq!(stage_commit(&mut cache, &h, nb)?, Resident(s1));
-        assert_eq!(stage_commit(&mut cache, &x, nb)?, Load(s0));
-        assert_eq!(stage_commit(&mut cache, &y, nb)?, Load(s1));
-        assert_eq!(stage_commit(&mut cache, &x, nb)?, Resident(s0));
-
-        // An uncommitted load (fault before the clean finish) is never reused, and it is the
-        // slot the next miss loads into.
-        let z = columns(nb, &[2.0])?;
-        assert_eq!(cache.stage(&z, nb)?, Load(s1));
-        assert_eq!(cache.stage(&z, nb)?, Load(s1));
-        assert_eq!(cache.stage(&x, nb)?, Resident(s0));
-        assert_eq!(cache.stage(&h, nb)?, Load(s1));
-
-        // Same bytes under a different geometry never match: one column of 2 * nb blocks is
-        // not two columns of nb blocks.
-        let two = columns(nb, &[1.0, 1.0])?;
-        let one_wide = columns(2 * nb, &[1.0])?;
-        let mut cache = ActivationCache::new(DDR4_ACT_SLOT_BYTES)?;
-        assert_eq!(stage_commit(&mut cache, &two, nb)?, Load(s0));
-        assert_eq!(stage_commit(&mut cache, &one_wide, 2 * nb)?, Load(s1));
+        assert_eq!(cache.stage(&k4, nb)?, Some(4 * blob));
         Ok(())
     }
 

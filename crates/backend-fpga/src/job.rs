@@ -18,12 +18,12 @@ use fwe_core::quant::{Iq4XsBlock, Q8KBlock, vec_dot_iq4_xs_q8_k};
 use crate::FpgaError;
 use crate::format::{FPGA_AXI_BEAT_BYTES, FPGA_ROWS_PER_GROUP, FormatError, activation_blob_len};
 use crate::xdma::{
-    ActSlot, CTRL_START_LOAD_ACT, CTRL_START_REUSE_ACT, DDR4_ACT_BASE, DDR4_ACT_SLOT_BYTES,
-    DDR4_RES_SLOT, DDR4_RES_SLOT_BYTES, DDR4_WEIGHT_REGION_END, XdmaError, XdmaJobStats, reg,
+    CTRL_START_LOAD_ACT, CTRL_START_REUSE_ACT, DDR4_ACT_SLOT, DDR4_ACT_SLOT_BYTES, DDR4_RES_SLOT,
+    DDR4_RES_SLOT_BYTES, DDR4_WEIGHT_REGION_END, XdmaError, XdmaJobStats, reg,
 };
 
-/// Host-side ceiling on columns per job: the most `FPGA_MAX_SUPER_BLOCKS` activation blobs one
-/// DDR4 activation staging slot holds. The engine's own `K_MAX` is usually lower.
+/// Host-side ceiling on columns per job: the most `FPGA_MAX_SUPER_BLOCKS` activation blobs the
+/// fixed DDR4 activation slot holds. The engine's own `K_MAX` is usually lower.
 pub const FPGA_MAX_JOB_COLUMNS: usize = DDR4_ACT_SLOT_BYTES / crate::FPGA_ACT_BLOB_MAX_BYTES;
 
 /// `K_MAX` of the Kintex K-column engine bitstream; simulated transports model this engine.
@@ -116,7 +116,7 @@ impl EngineJob {
             .ok_or(FormatError::SizeOverflow)?;
         if act_bytes > DDR4_ACT_SLOT_BYTES {
             return Err(XdmaError::InvalidDdrAddress {
-                addr: DDR4_ACT_BASE,
+                addr: DDR4_ACT_SLOT,
                 len: act_bytes,
             });
         }
@@ -211,14 +211,12 @@ impl RegisterShadow {
     }
 }
 
-/// Writes `job`'s configuration (reading activation buffer `act`, whose staging slot is the
-/// `LOAD_ACT` source), its `K`, the sequence number and `START` (with `LOAD_ACT` when
+/// Writes `job`'s configuration, its `K`, the sequence number and `START` (with `LOAD_ACT` when
 /// `load_act`). The caller has already staged the activation region and result slot.
 pub fn program_job<R: EngineRegisters>(
     regs: &mut R,
     shadow: &mut RegisterShadow,
     job: &EngineJob,
-    act: ActSlot,
     seq: u32,
     load_act: bool,
 ) {
@@ -226,9 +224,8 @@ pub fn program_job<R: EngineRegisters>(
     shadow.write(regs, reg::W_LEN, job.w_len);
     shadow.write(regs, reg::NB, job.nb);
     shadow.write(regs, reg::GROUPS, job.groups);
-    shadow.write(regs, reg::ACT_SEL, act.act_sel());
-    // Staging slots sit below the 2 GiB result slot, so the address fits the 32-bit register.
-    shadow.write(regs, reg::ACT_BASE, act.ddr_base() as u32);
+    shadow.write(regs, reg::ACT_SEL, 0);
+    shadow.write(regs, reg::ACT_BASE, DDR4_ACT_SLOT as u32);
     shadow.write(regs, reg::ACT_NB, job.nb);
     shadow.write(regs, reg::RES_BASE, DDR4_RES_SLOT as u32);
     shadow.valid = true;
@@ -641,7 +638,7 @@ mod tests {
         let mut regs = RegisterLog::default();
         let mut shadow = RegisterShadow::default();
 
-        program_job(&mut regs, &mut shadow, &job(4)?, ACT0, 7, true);
+        program_job(&mut regs, &mut shadow, &job(4)?, 7, true);
         let first = regs.take();
         assert_eq!(first.len(), 11);
         assert_eq!(
@@ -654,7 +651,7 @@ mod tests {
         );
 
         // Same geometry and K: the shadow skips the configuration, never K.
-        program_job(&mut regs, &mut shadow, &job(4)?, ACT0, 8, false);
+        program_job(&mut regs, &mut shadow, &job(4)?, 8, false);
         assert_eq!(
             regs.take(),
             vec![
@@ -665,7 +662,7 @@ mod tests {
         );
 
         // K = 1 is written explicitly too (a killed process may have left K > 1).
-        program_job(&mut regs, &mut shadow, &job(1)?, ACT0, 9, true);
+        program_job(&mut regs, &mut shadow, &job(1)?, 9, true);
         assert_eq!(
             regs.take(),
             vec![
@@ -676,59 +673,10 @@ mod tests {
         );
 
         shadow.invalidate();
-        program_job(&mut regs, &mut shadow, &job(2)?, ACT0, 10, false);
+        program_job(&mut regs, &mut shadow, &job(2)?, 10, false);
         let full = regs.take();
         assert_eq!(full.len(), 11);
         assert_eq!(full[8], (reg::K, 2));
-        Ok(())
-    }
-
-    const ACT0: ActSlot = ActSlot::ALL[0];
-
-    #[test]
-    fn switching_activation_slot_rewrites_only_act_sel_and_act_base() -> Result<(), XdmaError> {
-        let mut regs = RegisterLog::default();
-        let mut shadow = RegisterShadow::default();
-        let [a0, a1] = ActSlot::ALL;
-        assert_eq!((a0.act_sel(), a0.ddr_base()), (0, DDR4_ACT_BASE));
-        assert_eq!(
-            (a1.act_sel(), a1.ddr_base()),
-            (1, DDR4_ACT_BASE + DDR4_ACT_SLOT_BYTES as u64)
-        );
-        // Slot 1's staging region ends exactly where the result slot starts (no overlap).
-        assert_eq!(a1.ddr_base() + DDR4_ACT_SLOT_BYTES as u64, DDR4_RES_SLOT);
-
-        program_job(&mut regs, &mut shadow, &job(4)?, a0, 1, true);
-        let first = regs.take();
-        assert!(first.contains(&(reg::ACT_SEL, 0)));
-        assert!(first.contains(&(reg::ACT_BASE, DDR4_ACT_BASE as u32)));
-
-        program_job(&mut regs, &mut shadow, &job(4)?, a1, 2, true);
-        assert_eq!(
-            regs.take(),
-            vec![
-                (reg::ACT_SEL, 1),
-                (reg::ACT_BASE, a1.ddr_base() as u32),
-                (reg::K, 4),
-                (reg::JOB_SEQ, 2),
-                (reg::CTRL, CTRL_START_LOAD_ACT)
-            ]
-        );
-        program_job(&mut regs, &mut shadow, &job(4)?, a0, 3, false);
-        assert_eq!(
-            regs.take(),
-            vec![
-                (reg::ACT_SEL, 0),
-                (reg::ACT_BASE, DDR4_ACT_BASE as u32),
-                (reg::K, 4),
-                (reg::JOB_SEQ, 3),
-                (reg::CTRL, CTRL_START_REUSE_ACT)
-            ]
-        );
-        // The widest engine job's region fits one staging slot.
-        let widest = crate::format::activation_blob_len(crate::FPGA_MAX_SUPER_BLOCKS)?
-            * KCOLUMN_ENGINE_K_MAX;
-        assert!(widest <= DDR4_ACT_SLOT_BYTES);
         Ok(())
     }
 
