@@ -462,10 +462,7 @@ mod linux_impl {
     use std::ffi::CString;
     use std::time::Instant;
 
-    use crate::job::{
-        EngineRegisters, RegisterShadow, job_columns_from_params2, program_job,
-        scatter_row_major_results,
-    };
+    use crate::job::{EngineRegisters, RegisterShadow, job_columns_from_params2, program_job};
 
     // Linux x86_64 / aarch64 POSIX constants.
     const O_RDONLY: c_int = 0x0;
@@ -639,7 +636,6 @@ mod linux_impl {
         poll_mode: Option<bool>,
         timeout: Duration,
         act_cache: ActivationCache,
-        res_bounce: AlignedBuffer,
     }
 
     // SAFETY: `XdmaDevice` exclusively owns its BAR0 mmap, file descriptors, and DMA buffers.
@@ -690,7 +686,6 @@ mod linux_impl {
 
             // Allocate host DMA bounce buffers before opening device nodes so OOM never leaks fds/mmap.
             let act_cache = ActivationCache::new(ACT_BOUNCE_BYTES)?;
-            let res_bounce = AlignedBuffer::new_zeroed(DDR4_RES_SLOT_BYTES)?;
             let poll_mode = read_poll_mode_sysfs();
 
             let user_fd = open_node(&user_path, O_RDWR | O_SYNC | O_CLOEXEC)?;
@@ -767,7 +762,6 @@ mod linux_impl {
                 poll_mode,
                 timeout: DEFAULT_JOB_TIMEOUT,
                 act_cache,
-                res_bounce,
             };
 
             let id = dev.read_reg(reg::ID);
@@ -893,13 +887,6 @@ mod linux_impl {
                 act_blocks.len() / nb,
                 self.job_columns,
             )?;
-            if job.result_read_bytes() > self.res_bounce.len() {
-                return Err(XdmaError::ResultExceedsSlot {
-                    rows: n_rows,
-                    max_bytes: self.res_bounce.len(),
-                });
-            }
-
             self.ensure_idle()?;
 
             let pending_act_len = self.act_cache.stage(act_blocks, nb)?;
@@ -932,18 +919,21 @@ mod linux_impl {
             self.ensure_idle()
         }
 
-        /// Polls BAR0 `STATUS` until `inflight` finishes, validates its counters, and copies the
-        /// row-major results into column-major `out[c * rows + r]` (`rows * columns` floats).
+        /// Polls BAR0 `STATUS` until `inflight` finishes, validates its counters, and reads the
+        /// job's row-major results (`rows * columns` little-endian `f32`, row `r` column `c` at
+        /// float `r * columns + c`, padded to whole AXI beats) straight into `raw` with one C2H
+        /// transfer. `raw` should be page-aligned and must hold `job().result_read_bytes()`.
         pub fn finish_job(
             &mut self,
             inflight: XdmaInFlight,
-            out: &mut [f32],
+            raw: &mut [u8],
         ) -> Result<XdmaJobStats, XdmaError> {
             let job = inflight.job;
-            if out.len() != job.result_count() {
+            let nbytes = job.result_read_bytes();
+            if raw.len() < nbytes {
                 return Err(XdmaError::OutputLengthMismatch {
-                    expected: job.result_count(),
-                    actual: out.len(),
+                    expected: nbytes,
+                    actual: raw.len(),
                 });
             }
             if let Some(active_seq) = self.in_flight {
@@ -964,7 +954,6 @@ mod linux_impl {
                     rows: job.n_rows(),
                     max_bytes: DDR4_RES_SLOT_BYTES,
                 })?;
-            let nbytes = job.result_read_bytes();
 
             let start = Instant::now();
             let mut polls = 0u64;
@@ -1017,17 +1006,7 @@ mod linux_impl {
                 self.act_cache.commit(region_len);
             }
 
-            read_ddr4_fd(
-                self.c2h_fd,
-                DDR4_RES_SLOT,
-                &mut self.res_bounce.as_mut_slice()[..nbytes],
-            )?;
-            scatter_row_major_results(
-                &self.res_bounce.as_slice()[..nbytes],
-                job.n_rows(),
-                job.columns(),
-                out,
-            )?;
+            read_ddr4_fd(self.c2h_fd, DDR4_RES_SLOT, &mut raw[..nbytes])?;
 
             Ok(XdmaJobStats {
                 jobs: 1,
@@ -1099,7 +1078,7 @@ mod linux_impl {
         pub fn finish_job(
             &mut self,
             _inflight: XdmaInFlight,
-            _out: &mut [f32],
+            _raw: &mut [u8],
         ) -> Result<XdmaJobStats, XdmaError> {
             Err(XdmaError::UnsupportedPlatform)
         }

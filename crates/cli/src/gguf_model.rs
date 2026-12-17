@@ -14,9 +14,9 @@ use fwe_backend_cuda::{
     CudaLinearMixerHandles, CudaMatrixHandle,
 };
 use fwe_backend_fpga::{
-    DDR4_RES_SLOT_BYTES, FPGA_AXI_BEAT_BYTES, FPGA_MAX_SUPER_BLOCKS, FPGA_ROWS_PER_GROUP,
-    FpgaBackend, FpgaBoardProfile, FpgaError, UploadedWeightSlice, XdmaJobStats,
-    burst_weight_byte_len,
+    ColumnMajorOut, DDR4_RES_SLOT_BYTES, FPGA_AXI_BEAT_BYTES, FPGA_MAX_SUPER_BLOCKS,
+    FPGA_ROWS_PER_GROUP, FpgaBackend, FpgaBoardProfile, FpgaError, UploadedWeightSlice,
+    XdmaJobStats, burst_weight_byte_len,
 };
 use fwe_core::attention::{KvCacheView, KvPrecision};
 use fwe_core::backend::BackendError;
@@ -593,7 +593,6 @@ impl LoadedMatrix {
         fpga_stats: &mut XdmaJobStats,
         fpga_wait_ns: Option<&mut u64>,
         q8k_scratch: &mut [Q8KBlock],
-        split_fpga_scratch: &mut [f32],
         split_cpu_scratch: &mut [f32],
         columns: ColumnBatch,
         input: &[f32],
@@ -661,16 +660,12 @@ impl LoadedMatrix {
                         "invalid FPGA/CPU split block index",
                     ))?;
                 let cpu_blocks = &all_cpu_blocks[split_idx..];
-                let fpga_out_len = k.checked_mul(*fpga_rows).ok_or(ModelError::WeightProvider(
-                    "FPGA split output size overflow",
-                ))?;
                 let cpu_out_len = k
                     .checked_mul(cpu_rows)
                     .ok_or(ModelError::WeightProvider("CPU split output size overflow"))?;
-                if split_fpga_scratch.len() < fpga_out_len || split_cpu_scratch.len() < cpu_out_len
-                {
+                if k > 1 && split_cpu_scratch.len() < cpu_out_len {
                     return Err(ModelError::WeightProvider(
-                        "FPGA-split scratch buffer under-allocated",
+                        "FPGA-split CPU scratch buffer under-allocated",
                     ));
                 }
                 // 1. Kick off FPGA DDR4 slice first on the lock-free async worker so DMA + fabric
@@ -678,62 +673,55 @@ impl LoadedMatrix {
                 let pending = fpga_dev
                     .submit_uploaded_slice(*fpga_slice, q8_acts, columns)
                     .map_err(|_| ModelError::WeightProvider("FPGA split submit failed"))?;
-                if k == 1 {
-                    // Zero-copy K=1 path: write CPU and FPGA slices straight into contiguous `output`.
-                    let (fpga_dst, cpu_dst) = output.split_at_mut(*fpga_rows);
-                    let cpu_res = backend.execute_iq4_xs_direct(
+                // 2. Run complementary CPU rows concurrently on the worker pool. One column writes
+                //    straight into `output[fpga_rows..]`; K columns go through scratch because
+                //    each column's CPU rows sit `out_dim` floats apart in `output`.
+                let cpu_res = if k == 1 {
+                    backend.execute_iq4_xs_direct(
                         cpu_blocks,
                         q8_acts,
                         *sb_per_row,
                         cpu_rows,
                         columns,
-                        cpu_dst,
-                    );
-                    let t_wait = fpga_wait_ns.as_ref().map(|_| Instant::now());
-                    let fpga_res = fpga_dev.finish_uploaded_slice(pending, fpga_dst);
-                    if let (Some(acc), Some(t0)) = (fpga_wait_ns, t_wait) {
-                        *acc = acc.saturating_add(
-                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                        );
-                    }
-                    cpu_res
-                        .map_err(|_| ModelError::WeightProvider("CPU split execution failed"))?;
-                    let st = fpga_res
-                        .map_err(|_| ModelError::WeightProvider("FPGA split finish failed"))?;
-                    fpga_stats.saturating_add_assign(st);
+                        &mut output[*fpga_rows..],
+                    )
                 } else {
-                    // 2. Run complementary CPU rows concurrently on the AVX2 worker pool.
-                    let cpu_res = backend.execute_iq4_xs_direct(
+                    backend.execute_iq4_xs_direct(
                         cpu_blocks,
                         q8_acts,
                         *sb_per_row,
                         cpu_rows,
                         columns,
                         &mut split_cpu_scratch[..cpu_out_len],
-                    );
-                    // 3. Always join the in-flight FPGA job before returning so hardware never stays busy.
-                    let t_wait = fpga_wait_ns.as_ref().map(|_| Instant::now());
-                    let fpga_res = fpga_dev
-                        .finish_uploaded_slice(pending, &mut split_fpga_scratch[..fpga_out_len]);
-                    if let (Some(acc), Some(t0)) = (fpga_wait_ns, t_wait) {
-                        *acc = acc.saturating_add(
-                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                        );
+                    )
+                };
+                // 3. Always join the in-flight FPGA job before returning so hardware never stays
+                //    busy. The engine's row-major readback is transposed straight into rows
+                //    `[0..fpga_rows)` of every output column (stride `out_dim`).
+                let t_wait = fpga_wait_ns.as_ref().map(|_| Instant::now());
+                let fpga_res = match ColumnMajorOut::strided(output, *fpga_rows, k, out_dim) {
+                    Ok(fpga_dst) => fpga_dev.finish_uploaded_slice(pending, fpga_dst),
+                    Err(err) => {
+                        fpga_dev.abandon_pending(pending);
+                        Err(err)
                     }
-                    cpu_res
-                        .map_err(|_| ModelError::WeightProvider("CPU split execution failed"))?;
-                    let st = fpga_res
-                        .map_err(|_| ModelError::WeightProvider("FPGA split finish failed"))?;
-                    fpga_stats.saturating_add_assign(st);
-                    // 4. Column-major merge: FPGA rows [0..fpga_rows), CPU rows [fpga_rows..out_dim).
-                    for col in 0..k {
-                        let dst_base = col * out_dim;
-                        let f_base = col * *fpga_rows;
-                        let c_base = col * cpu_rows;
-                        output[dst_base..dst_base + *fpga_rows]
-                            .copy_from_slice(&split_fpga_scratch[f_base..f_base + *fpga_rows]);
-                        output[dst_base + *fpga_rows..dst_base + out_dim]
-                            .copy_from_slice(&split_cpu_scratch[c_base..c_base + cpu_rows]);
+                };
+                if let (Some(acc), Some(t0)) = (fpga_wait_ns, t_wait) {
+                    *acc = acc
+                        .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
+                cpu_res.map_err(|_| ModelError::WeightProvider("CPU split execution failed"))?;
+                let st =
+                    fpga_res.map_err(|_| ModelError::WeightProvider("FPGA split finish failed"))?;
+                fpga_stats.saturating_add_assign(st);
+                // 4. K columns: place each column's CPU rows `[fpga_rows..out_dim)`.
+                if k > 1 {
+                    for (col, src) in split_cpu_scratch[..cpu_out_len]
+                        .chunks_exact(cpu_rows)
+                        .enumerate()
+                    {
+                        let dst_base = col * out_dim + *fpga_rows;
+                        output[dst_base..dst_base + cpu_rows].copy_from_slice(src);
                     }
                 }
                 Ok(())
@@ -879,7 +867,6 @@ pub struct GgufCpuModel {
     profile_enabled: bool,
     profile: ModelProfile,
     q8k_scratch: Vec<Q8KBlock>,
-    split_fpga_scratch: Vec<f32>,
     split_cpu_scratch: Vec<f32>,
 }
 
@@ -1440,13 +1427,13 @@ impl GgufCpuModel {
             .ok_or(GgufModelError::DimensionOverflow)?;
         let q8k_scratch = vec![Q8KBlock::zero(); q8k_len];
         let fpga_backend = fpga.map(|(dev, _, _)| dev);
-        let (split_fpga_scratch, split_cpu_scratch) = if fpga_backend.is_some() {
+        let split_cpu_scratch = if fpga_backend.is_some() {
             let split_cap = MAX_BATCH_COLUMNS
                 .checked_mul(inter.max(h))
                 .ok_or(GgufModelError::DimensionOverflow)?;
-            (vec![0.0_f32; split_cap], vec![0.0_f32; split_cap])
+            vec![0.0_f32; split_cap]
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
         };
         let backend = CpuBackend::host_ddr5_profile_with_threads(1, num_threads)
             .map_err(GgufModelError::Backend)?;
@@ -1467,7 +1454,6 @@ impl GgufCpuModel {
             profile_enabled: false,
             profile: ModelProfile::default(),
             q8k_scratch,
-            split_fpga_scratch,
             split_cpu_scratch,
         })
     }
@@ -1813,7 +1799,6 @@ impl Qwen35Weights for GgufCpuModel {
             &mut self.fpga_stats,
             fpga_wait,
             &mut self.q8k_scratch,
-            &mut self.split_fpga_scratch,
             &mut self.split_cpu_scratch,
             columns,
             input,

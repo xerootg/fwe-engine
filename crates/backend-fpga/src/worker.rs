@@ -19,7 +19,7 @@ use crate::format::{
     FPGA_MAX_SUPER_BLOCKS, FormatError, burst_weight_byte_len, repack_iq4_xs_burst_4row,
     unpack_iq4_xs_burst_4row,
 };
-use crate::job::{run_column_chunks, simulate_job};
+use crate::job::{BatchLayout, ColumnMajorOut, run_column_chunks, scatter_batch, simulate_job};
 use crate::ring::{CompletionSlot, DescriptorSlot, HostRingPair, RingConsumer, RingProducer};
 use crate::xdma::{AlignedBuffer, XdmaDevice, XdmaError, XdmaJobStats};
 use crate::{FpgaError, UploadedWeightSlice};
@@ -57,8 +57,10 @@ pub(crate) enum WorkerExecutor {
 struct WorkerShared {
     /// Pre-allocated activation staging buffer (`MAX_BATCH_COLUMNS * FPGA_MAX_SUPER_BLOCKS`).
     act_blocks: Box<[UnsafeCell<Q8KBlock>]>,
-    /// Pre-allocated output result staging buffer (`max_rows * MAX_BATCH_COLUMNS`).
-    result_f32: Box<[UnsafeCell<f32>]>,
+    /// Pre-allocated page-aligned C2H readback buffer: each engine job of the in-flight batch
+    /// DMAs its row-major results into its `BatchLayout` region here, and the producer
+    /// transposes them straight into the caller's output columns.
+    result_raw: UnsafeCell<AlignedBuffer>,
     /// Telemetry counters written by the worker before publishing `CompletionSlot`.
     result_stats: UnsafeCell<XdmaJobStats>,
     /// Optional error written by the worker before publishing `CompletionSlot`.
@@ -91,8 +93,9 @@ pub(crate) struct AsyncFpgaWorker {
     thread: Thread,
     handle: Option<JoinHandle<()>>,
     next_seq: u64,
-    /// Currently executing `(sequence, expected_output_len)` job, if any.
-    in_flight: Option<(u64, usize)>,
+    /// Currently executing `(sequence, compute layout)` descriptor, if any (`None` layout for
+    /// uploads).
+    in_flight: Option<(u64, Option<BatchLayout>)>,
     max_rows: usize,
     pin_cpu: Option<usize>,
     poll_mode: Option<bool>,
@@ -121,8 +124,7 @@ impl AsyncFpgaWorker {
         max_rows: usize,
         pin_cpu: Option<usize>,
     ) -> Result<Self, FpgaError> {
-        let result_cap = max_rows
-            .checked_mul(MAX_BATCH_COLUMNS)
+        let result_cap = BatchLayout::readback_capacity(max_rows, MAX_BATCH_COLUMNS)
             .ok_or(FpgaError::Format(FormatError::SizeOverflow))?;
         let act_cap = MAX_BATCH_COLUMNS
             .checked_mul(FPGA_MAX_SUPER_BLOCKS)
@@ -154,14 +156,11 @@ impl AsyncFpgaWorker {
         for _ in 0..act_cap {
             act_vec.push(UnsafeCell::new(Q8KBlock::zero()));
         }
-        let mut res_vec = Vec::with_capacity(result_cap);
-        for _ in 0..result_cap {
-            res_vec.push(UnsafeCell::new(0.0_f32));
-        }
+        let result_raw = AlignedBuffer::new_zeroed(result_cap)?;
 
         let shared = Arc::new(WorkerShared {
             act_blocks: act_vec.into_boxed_slice(),
-            result_f32: res_vec.into_boxed_slice(),
+            result_raw: UnsafeCell::new(result_raw),
             result_stats: UnsafeCell::new(XdmaJobStats::default()),
             result_error: UnsafeCell::new(None),
             upload_ddr_staging: UnsafeCell::new(None),
@@ -251,6 +250,14 @@ impl AsyncFpgaWorker {
         Ok(())
     }
 
+    /// Drains the job `seq` if it is the one in flight; any other sequence is stale and leaves
+    /// live work alone.
+    pub(crate) fn abandon(&mut self, seq: u64) {
+        if matches!(self.in_flight, Some((active, _)) if active == seq) {
+            let _ = self.drain_in_flight();
+        }
+    }
+
     /// Cold-path upload: repacks `weight_blocks` into 4-row burst order and transfers them into
     /// FPGA DDR4 (or simulated slice memory) via the worker thread.
     pub(crate) fn upload_iq4_xs_slice(
@@ -310,7 +317,7 @@ impl AsyncFpgaWorker {
             format_code: 0,
             flags: DESC_FLAG_UPLOAD,
         };
-        self.enqueue_and_wake(desc, 0)?;
+        self.enqueue_and_wake(desc, None)?;
         let comp = self.wait_completion(seq)?;
         if comp.status != COMP_STATUS_OK {
             // SAFETY: completion popped with `Acquire`; producer has exclusive access.
@@ -352,10 +359,10 @@ impl AsyncFpgaWorker {
                 max_rows: self.max_rows,
             });
         }
-        let output_len = k
-            .checked_mul(slice.rows)
-            .ok_or(FpgaError::Format(FormatError::SizeOverflow))?;
-        if output_len > self.shared.result_f32.len() {
+        let layout = BatchLayout::new(self.job_columns, slice.rows, k)?;
+        // SAFETY: the worker is idle (`drain_in_flight` above); the buffer length is immutable.
+        let raw_cap = unsafe { (*self.shared.result_raw.get()).len() };
+        if layout.readback_bytes() > raw_cap {
             return Err(FpgaError::SliceExceedsScratch {
                 slice_rows: slice.rows,
                 max_rows: self.max_rows,
@@ -387,19 +394,19 @@ impl AsyncFpgaWorker {
             format_code: 0,
             flags: DESC_FLAG_COMPUTE,
         };
-        self.enqueue_and_wake(desc, output_len)?;
+        self.enqueue_and_wake(desc, Some(layout))?;
         Ok(seq)
     }
 
     /// Hot-path completion: verifies `expected_seq` matches the active job without disturbing
-    /// unrelated live work, validates exact `output.len()`, waits on the SPSC completion ring,
-    /// and copies column-major `f32` results into `output`.
+    /// unrelated live work, validates the output shape, waits on the SPSC completion ring, and
+    /// transposes the row-major readback straight into the caller's columns.
     pub(crate) fn finish_compute(
         &mut self,
         expected_seq: u64,
-        output: &mut [f32],
+        output: &mut ColumnMajorOut<'_>,
     ) -> Result<XdmaJobStats, FpgaError> {
-        let Some((active_seq, expected_output_len)) = self.in_flight else {
+        let Some((active_seq, layout)) = self.in_flight else {
             return Err(FpgaError::WorkerSequenceMismatch {
                 expected: expected_seq,
                 actual: 0,
@@ -411,12 +418,16 @@ impl AsyncFpgaWorker {
                 actual: active_seq,
             });
         }
-        if output.len() != expected_output_len {
+        let Some(layout) = layout else {
             let _ = self.drain_in_flight();
-            return Err(FpgaError::OutputLengthMismatch {
-                expected: expected_output_len,
-                actual: output.len(),
+            return Err(FpgaError::WorkerSequenceMismatch {
+                expected: expected_seq,
+                actual: active_seq,
             });
+        };
+        if let Err(err) = output.check_shape(layout.n_rows(), layout.columns()) {
+            let _ = self.drain_in_flight();
+            return Err(err);
         }
         let comp = self.wait_completion(expected_seq)?;
         if comp.status != COMP_STATUS_OK {
@@ -424,31 +435,28 @@ impl AsyncFpgaWorker {
             let err = unsafe { (*self.shared.result_error.get()).take() };
             return Err(err.unwrap_or(FpgaError::WorkerDisconnected));
         }
-        if output.len() > self.shared.result_f32.len() {
-            return Err(FpgaError::OutputLengthMismatch {
-                expected: self.shared.result_f32.len(),
-                actual: output.len(),
-            });
-        }
-        // SAFETY: completion popped with `Acquire`; worker finished writing `result_f32` and
-        // `result_stats` before pushing the `CompletionSlot` (`Release`).
-        let stats = unsafe {
-            let src_ptr = self.shared.result_f32.as_ptr().cast::<f32>();
-            core::ptr::copy_nonoverlapping(src_ptr, output.as_mut_ptr(), output.len());
-            *self.shared.result_stats.get()
+        // SAFETY: completion popped with `Acquire`; the worker finished writing `result_raw`
+        // and `result_stats` before pushing the `CompletionSlot` (`Release`), and touches
+        // neither again until the next descriptor is pushed.
+        let (raw, stats) = unsafe {
+            (
+                (*self.shared.result_raw.get()).as_slice(),
+                *self.shared.result_stats.get(),
+            )
         };
+        scatter_batch(&layout, raw, output)?;
         Ok(stats)
     }
 
     fn enqueue_and_wake(
         &mut self,
         desc: DescriptorSlot,
-        expected_output_len: usize,
+        layout: Option<BatchLayout>,
     ) -> Result<(), FpgaError> {
         if self.submit_tx.try_push(desc).is_err() {
             return Err(FpgaError::WorkerRingFull);
         }
-        self.in_flight = Some((desc.sequence, expected_output_len));
+        self.in_flight = Some((desc.sequence, layout));
         fence(Ordering::SeqCst);
         if self.shared.worker_sleeping.load(Ordering::SeqCst) {
             self.thread.unpark();
@@ -603,29 +611,25 @@ fn execute_descriptor(
             let act_len = k
                 .checked_mul(nb)
                 .ok_or(FpgaError::Format(FormatError::SizeOverflow))?;
-            let out_len = k
-                .checked_mul(rows)
-                .ok_or(FpgaError::Format(FormatError::SizeOverflow))?;
-            if act_len > shared.act_blocks.len() || out_len > shared.result_f32.len() {
+            if act_len > shared.act_blocks.len() {
                 return Err(FpgaError::Format(FormatError::SizeOverflow));
             }
-            // SAFETY: worker has exclusive access to `act_blocks` (read) and `result_f32` (write)
+            let job_columns = match executor {
+                WorkerExecutor::Xdma { device } => device.job_columns(),
+                WorkerExecutor::Simulated { job_columns, .. } => *job_columns,
+            };
+            let layout = BatchLayout::new(job_columns, rows, k)?;
+            // SAFETY: worker has exclusive access to `act_blocks` (read) and `result_raw` (write)
             // between popping `desc` (`Acquire`) and pushing `CompletionSlot` (`Release`).
             let act_slice = unsafe {
                 core::slice::from_raw_parts(shared.act_blocks.as_ptr().cast::<Q8KBlock>(), act_len)
             };
-            let res_slice = unsafe {
-                core::slice::from_raw_parts_mut(
-                    shared.result_f32.as_ptr().cast::<f32>().cast_mut(),
-                    out_len,
-                )
-            };
+            let raw = unsafe { (*shared.result_raw.get()).as_mut_slice() };
 
             let weight_byte_len = burst_weight_byte_len(nb, rows)? as u64;
             match executor {
                 WorkerExecutor::Xdma { device } => {
-                    let job_columns = device.job_columns();
-                    run_column_chunks(job_columns, nb, rows, act_slice, res_slice, |acts, dst| {
+                    run_column_chunks(&layout, nb, act_slice, raw, |acts, job_raw| {
                         let inflight = device.start_job(
                             desc.weight_ddr_addr,
                             weight_byte_len,
@@ -633,7 +637,7 @@ fn execute_descriptor(
                             rows,
                             acts,
                         )?;
-                        Ok(device.finish_job(inflight, dst)?)
+                        Ok(device.finish_job(inflight, job_raw)?)
                     })
                 }
                 WorkerExecutor::Simulated {
@@ -652,8 +656,8 @@ fn execute_descriptor(
                         ),
                     )?;
                     let job_columns = *job_columns;
-                    run_column_chunks(job_columns, nb, rows, act_slice, res_slice, |acts, dst| {
-                        simulate_job(blocks, nb, rows, acts, job_columns, dst)
+                    run_column_chunks(&layout, nb, act_slice, raw, |acts, job_raw| {
+                        simulate_job(blocks, nb, rows, acts, job_columns, job_raw)
                     })
                 }
             }
