@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use fwe_backend_cpu::{CpuBackend, DEFAULT_CPU_THREADS};
 use fwe_backend_cuda::{CudaBackend, CudaDeviceProfile};
-use fwe_backend_fpga::{FpgaBackend, FpgaBoardProfile};
+use fwe_backend_fpga::{ACT_SLOTS, FpgaBackend, FpgaBoardProfile};
 use fwe_core::attention::{KvPrecision, gqa_decode_step};
 use fwe_core::backend::{RowSliceBackend, RowSliceJob};
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec, ModelConfig};
@@ -2596,13 +2596,18 @@ fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             )
             .into());
         }
-        // Same columns again: the region is still resident only when the batch was one job.
+        // Same columns again: every chunk is still resident when the batch ran as at most
+        // `ACT_SLOTS` jobs (one engine buffer each).
         let st_again =
             fpga.execute_uploaded_slice(full_slice, &acts[..k * sb], cols, &mut out[..k * rows])?;
         check(k, &out, &format!("K={k} repeat"))?;
-        // A multi-job batch leaves only its last chunk resident, so a repeat reloads every
-        // chunk (the first differs from the last; the rest differ from their predecessor).
-        let want_loads = if k <= job_columns { 0 } else { want_jobs };
+        // Wider batches cycle through the buffers least-recently-used first, so each chunk was
+        // evicted before its repeat and every job reloads.
+        let want_loads = if want_jobs <= ACT_SLOTS as u64 {
+            0
+        } else {
+            want_jobs
+        };
         if st_again.act_loads != want_loads {
             return Err(format!(
                 "K={k} repeat: expected {want_loads} activation loads over {want_jobs} job(s), got {}",
@@ -2633,8 +2638,36 @@ fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
+    // Two inputs alternating (FFN gate/up on x, down on h, then x again) stay resident in the
+    // two engine buffers: h loads once, then neither reloads.
+    let col1 = &acts[sb..2 * sb];
+    let mut alt_loads = Vec::with_capacity(3);
+    for (what, a) in [("h", col1), ("x", &acts[..sb]), ("h again", col1)] {
+        let st =
+            fpga.execute_uploaded_slice(full_slice, a, ColumnBatch::new(1)?, &mut out[..rows])?;
+        let col = usize::from(what != "x");
+        for r in 0..rows {
+            let e = expected[col * rows + r];
+            if e.to_bits() != out[r].to_bits() {
+                return Err(format!(
+                    "FPGA alternating {what} bit mismatch at row={r}: expected 0x{:08x}, got 0x{:08x}",
+                    e.to_bits(),
+                    out[r].to_bits()
+                )
+                .into());
+            }
+        }
+        alt_loads.push(st.act_loads);
+    }
+    if alt_loads != [1, 0, 0] {
+        return Err(format!(
+            "alternating x/h inputs: expected activation loads [1, 0, 0], got {alt_loads:?}"
+        )
+        .into());
+    }
+    println!("    alternating x/h inputs: act_loads {alt_loads:?} (both resident)");
     println!(
-        "  Direct {rows}x{cols} IQ4_XS: PASS bit-exact (K=1 cold/cached, K=2..{MAX_VERIFY_COLUMNS} in jobs of up to {job_columns} columns)"
+        "  Direct {rows}x{cols} IQ4_XS: PASS bit-exact (K=1 cold/cached, K=2..{MAX_VERIFY_COLUMNS} in jobs of up to {job_columns} columns, {ACT_SLOTS} activation buffers)"
     );
     // 2. Live heterogeneous CPU + FPGA overlapped split via SplitMatMulScheduler.
     let fpga_n = rows / 2;
