@@ -1267,8 +1267,9 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let cache_hits = model.fpga_jobs().saturating_sub(st.act_loads);
         let hit_pct = (cache_hits as f64 / model.fpga_jobs() as f64) * 100.0;
         eprintln!(
-            "FPGA: {} jobs, {} rows, {:.2} GB/s avg DDR4, activation cache hits {}/{} ({:.1}%)",
+            "FPGA: {} jobs (K_MAX {}), {} results, {:.2} GB/s avg DDR4, activation cache hits {}/{} ({:.1}%)",
             model.fpga_jobs(),
+            model.fpga_job_columns().unwrap_or(1),
             st.rows_written,
             eff_gbps,
             cache_hits,
@@ -2494,9 +2495,10 @@ fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    const MAX_VERIFY_COLUMNS: usize = 8;
     let k3 = ColumnBatch::new(3)?;
-    let mut acts = Vec::with_capacity(k3.get() * sb);
-    for c in 0..k3.get() {
+    let mut acts = Vec::with_capacity(MAX_VERIFY_COLUMNS * sb);
+    for c in 0..MAX_VERIFY_COLUMNS {
         for b in 0..sb {
             let mut raw = [0.0_f32; QK_K];
             for (idx, v) in raw.iter_mut().enumerate() {
@@ -2505,26 +2507,59 @@ fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             acts.push(Q8KBlock::quantize(&raw)?);
         }
     }
+    let mut expected = vec![0.0_f32; MAX_VERIFY_COLUMNS * rows];
+    for c in 0..MAX_VERIFY_COLUMNS {
+        let a_col = &acts[c * sb..(c + 1) * sb];
+        for r in 0..rows {
+            let w_row = &all_weights[r * sb..(r + 1) * sb];
+            expected[c * rows + r] = fwe_core::quant::vec_dot_iq4_xs_q8_k(w_row, a_col)?;
+        }
+    }
+    let job_columns = fpga.job_columns();
+    println!("  Engine K_MAX (columns per job): {job_columns}");
 
-    // 1. Direct upload + K=1 (cold activation), K=1 (cached activation reuse), and K=3.
+    let check = |k: usize, out: &[f32], what: &str| -> Result<(), String> {
+        for c in 0..k {
+            for r in 0..rows {
+                let e = expected[c * rows + r];
+                let a = out[c * rows + r];
+                if e.to_bits() != a.to_bits() {
+                    return Err(format!(
+                        "FPGA {what} bit mismatch at col={c}, row={r}: expected 0x{:08x} ({e}), got 0x{:08x} ({a})",
+                        e.to_bits(),
+                        a.to_bits()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    // 1. Direct upload; K=1 cold then cached (activation region reuse), then every K from 2 up
+    //    to 8 columns: up to K_MAX columns run as one job, wider batches as ceil(k / K_MAX) jobs.
     let full_slice = fpga.upload_iq4_xs_slice(&all_weights, sb, rows)?;
-    let mut out_k1 = vec![0.0_f32; rows];
-    let st_cold =
-        fpga.execute_uploaded_slice(full_slice, &acts[..sb], ColumnBatch::new(1)?, &mut out_k1)?;
-    if st_cold.act_loads != 1 {
+    let mut out = vec![0.0_f32; MAX_VERIFY_COLUMNS * rows];
+    let st_cold = fpga.execute_uploaded_slice(
+        full_slice,
+        &acts[..sb],
+        ColumnBatch::new(1)?,
+        &mut out[..rows],
+    )?;
+    check(1, &out, "K=1 cold")?;
+    if st_cold.act_loads != 1 || st_cold.jobs != 1 {
         return Err(format!(
-            "expected 1 activation load on cold K=1, got {}",
-            st_cold.act_loads
+            "expected 1 job with 1 activation load on cold K=1, got {} jobs, {} loads",
+            st_cold.jobs, st_cold.act_loads
         )
         .into());
     }
-    let mut out_k1_cached = vec![0.0_f32; rows];
     let st_cached = fpga.execute_uploaded_slice(
         full_slice,
         &acts[..sb],
         ColumnBatch::new(1)?,
-        &mut out_k1_cached,
+        &mut out[..rows],
     )?;
+    check(1, &out, "K=1 cached")?;
     if st_cached.act_loads != 0 {
         return Err(format!(
             "expected 0 activation loads on cached K=1, got {}",
@@ -2532,38 +2567,6 @@ fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    let mut out_k3 = vec![0.0_f32; k3.get() * rows];
-    let st_k3 = fpga.execute_uploaded_slice(full_slice, &acts, k3, &mut out_k3)?;
-
-    for c in 0..k3.get() {
-        let a_col = &acts[c * sb..(c + 1) * sb];
-        for r in 0..rows {
-            let w_row = &all_weights[r * sb..(r + 1) * sb];
-            let expected = fwe_core::quant::vec_dot_iq4_xs_q8_k(w_row, a_col)?;
-            let actual_k3 = out_k3[c * rows + r];
-            if expected.to_bits() != actual_k3.to_bits() {
-                return Err(format!(
-                    "FPGA K=3 bit mismatch at col={c}, row={r}: expected 0x{:08x} ({expected}), got 0x{:08x} ({actual_k3})",
-                    expected.to_bits(),
-                    actual_k3.to_bits()
-                )
-                .into());
-            }
-            if c == 0
-                && (expected.to_bits() != out_k1[r].to_bits()
-                    || expected.to_bits() != out_k1_cached[r].to_bits())
-            {
-                return Err(format!(
-                    "FPGA K=1 bit mismatch at row={r}: expected 0x{:08x}, cold=0x{:08x}, cached=0x{:08x}",
-                    expected.to_bits(),
-                    out_k1[r].to_bits(),
-                    out_k1_cached[r].to_bits()
-                )
-                .into());
-            }
-        }
-    }
-
     let eng_ns = st_cold.engine_time_ns();
     let eff_gbps = if eng_ns > 0.0 {
         (full_slice.byte_len() as f64) / eng_ns
@@ -2571,17 +2574,59 @@ fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         0.0
     };
     println!(
-        "  Direct {rows}x{cols} IQ4_XS: PASS bit-exact (0 differing bits across K=1 cold, K=1 cached, K=3)"
-    );
-    println!(
-        "    K=1 cold: {} cycles ({:.1} us, {:.2} GB/s), K=1 cached act_loads={}, K=3 total cycles={}",
+        "    K=1 cold: {} cycles ({:.1} us, {:.2} GB/s), cached act_loads={}",
         st_cold.cycles,
         eng_ns / 1000.0,
         eff_gbps,
-        st_cached.act_loads,
-        st_k3.cycles
+        st_cached.act_loads
     );
-
+    for k in 2..=MAX_VERIFY_COLUMNS {
+        let cols = ColumnBatch::new(k)?;
+        out.fill(f32::NAN);
+        let st =
+            fpga.execute_uploaded_slice(full_slice, &acts[..k * sb], cols, &mut out[..k * rows])?;
+        check(k, &out, &format!("K={k}"))?;
+        let want_jobs = k.div_ceil(job_columns) as u64;
+        if st.jobs != want_jobs || st.rows_written != (k * rows) as u64 {
+            return Err(format!(
+                "K={k}: expected {want_jobs} jobs writing {} results, got {} jobs, {} results",
+                k * rows,
+                st.jobs,
+                st.rows_written
+            )
+            .into());
+        }
+        // Same columns again: every job's activation region is already resident only when
+        // the batch is a single job.
+        let st_again =
+            fpga.execute_uploaded_slice(full_slice, &acts[..k * sb], cols, &mut out[..k * rows])?;
+        check(k, &out, &format!("K={k} repeat"))?;
+        println!(
+            "    K={k}: {} job(s), {} cycles ({:.1} us engine), repeat act_loads={}",
+            st.jobs,
+            st.cycles,
+            st.engine_time_ns() / 1000.0,
+            st_again.act_loads
+        );
+    }
+    // A narrower batch after a wider one must reload (the resident region holds other columns).
+    let st_back = fpga.execute_uploaded_slice(
+        full_slice,
+        &acts[..sb],
+        ColumnBatch::new(1)?,
+        &mut out[..rows],
+    )?;
+    check(1, &out, "K=1 after wider jobs")?;
+    if st_back.act_loads != 1 {
+        return Err(format!(
+            "expected a reload for K=1 after wider jobs, got {} loads",
+            st_back.act_loads
+        )
+        .into());
+    }
+    println!(
+        "  Direct {rows}x{cols} IQ4_XS: PASS bit-exact (K=1 cold/cached, K=2..{MAX_VERIFY_COLUMNS} in jobs of up to {job_columns} columns)"
+    );
     // 2. Live heterogeneous CPU + FPGA overlapped split via SplitMatMulScheduler.
     let fpga_n = rows / 2;
     let fpga_rows = RowRange::new(0, fpga_n, rows)?;
@@ -2607,7 +2652,11 @@ fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         &acts,
         &mut split_out,
     )?;
-    for (idx, (&expected, &actual)) in out_k3.iter().zip(split_out.iter()).enumerate() {
+    for (idx, (&expected, &actual)) in expected[..k3.get() * rows]
+        .iter()
+        .zip(split_out.iter())
+        .enumerate()
+    {
         if expected.to_bits() != actual.to_bits() {
             return Err(format!(
                 "Live CPU+FPGA split mismatch at idx={idx}: expected 0x{:08x}, got 0x{:08x}",
