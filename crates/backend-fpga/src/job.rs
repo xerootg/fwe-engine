@@ -241,92 +241,279 @@ pub fn program_job<R: EngineRegisters>(
     );
 }
 
-/// Copies a job's row-major results (`raw[(r * K + c) * 4..]`, little-endian `f32`) into the
-/// column-major `out[c * rows + r]` layout the backend returns.
-pub fn scatter_row_major_results(
-    raw: &[u8],
+/// Byte alignment of each job's readback inside a batch's host result buffer, so every C2H
+/// transfer lands on a page boundary.
+const READBACK_JOB_ALIGN: usize = 4096;
+
+/// How a `columns`-wide batch over an `n_rows` slice splits into engine jobs, and where each
+/// job's row-major readback sits in the host result buffer.
+///
+/// Jobs are `width = chunk_columns(job_columns, n_rows)` columns wide (the last may be
+/// narrower). Job `i` covers columns `[i * width, min(columns, (i + 1) * width))` and its
+/// results (`rows * job_columns` floats, row-major as the engine writes them) start at byte
+/// `i * job_stride`, a page-aligned stride that holds a full-width job read back in whole AXI
+/// beats. The submit side (which runs the jobs) and the finish side (which transposes the
+/// readback into the caller's columns) both derive the layout from this one type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatchLayout {
     n_rows: usize,
     columns: usize,
-    out: &mut [f32],
-) -> Result<(), XdmaError> {
-    let count = n_rows
-        .checked_mul(columns)
-        .ok_or(FormatError::SizeOverflow)?;
-    if out.len() != count {
-        return Err(XdmaError::OutputLengthMismatch {
-            expected: count,
-            actual: out.len(),
-        });
+    width: usize,
+    job_stride: usize,
+}
+
+impl BatchLayout {
+    pub(crate) fn new(
+        job_columns: usize,
+        n_rows: usize,
+        columns: usize,
+    ) -> Result<Self, XdmaError> {
+        let width = chunk_columns(job_columns, n_rows)?;
+        if columns == 0 {
+            return Err(XdmaError::JobColumnsOutOfRange {
+                columns,
+                job_columns,
+            });
+        }
+        let job_stride = n_rows
+            .checked_mul(width)
+            .and_then(|f| f.checked_mul(4))
+            .and_then(|b| b.checked_next_multiple_of(READBACK_JOB_ALIGN))
+            .ok_or(FormatError::SizeOverflow)?;
+        Ok(Self {
+            n_rows,
+            columns,
+            width,
+            job_stride,
+        })
     }
-    let raw_len = count.checked_mul(4).ok_or(FormatError::SizeOverflow)?;
-    let Some(raw) = raw.get(..raw_len) else {
-        return Err(XdmaError::Format(FormatError::InputByteLengthMismatch {
-            expected: raw_len,
+
+    /// Host result buffer bytes that hold the readback of any batch of up to `max_columns`
+    /// columns over up to `max_rows` rows: every job's stride is at most its own results plus
+    /// one alignment page, and the last job's stride may cover columns the batch does not
+    /// have (at most `FPGA_MAX_JOB_COLUMNS - 1` of them).
+    pub(crate) fn readback_capacity(max_rows: usize, max_columns: usize) -> Option<usize> {
+        let floats = max_columns
+            .checked_add(FPGA_MAX_JOB_COLUMNS)?
+            .checked_mul(max_rows)?;
+        floats
+            .checked_mul(4)?
+            .checked_add(max_columns.checked_mul(READBACK_JOB_ALIGN)?)
+    }
+
+    #[must_use]
+    pub(crate) const fn n_rows(&self) -> usize {
+        self.n_rows
+    }
+
+    #[must_use]
+    pub(crate) const fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// Engine jobs the batch runs as.
+    #[must_use]
+    pub(crate) const fn jobs(&self) -> usize {
+        self.columns.div_ceil(self.width)
+    }
+
+    /// Bytes of host result buffer the batch's readback occupies.
+    #[must_use]
+    pub(crate) const fn readback_bytes(&self) -> usize {
+        self.jobs() * self.job_stride
+    }
+
+    /// `(first_column, job_columns, readback_offset)` of job `index`.
+    const fn job(&self, index: usize) -> (usize, usize, usize) {
+        let first = index * self.width;
+        let cols = if self.columns - first < self.width {
+            self.columns - first
+        } else {
+            self.width
+        };
+        (first, cols, index * self.job_stride)
+    }
+}
+
+/// Caller-owned column-major destination for one batch: column `c` of `rows` results occupies
+/// `data[c * stride .. c * stride + rows]`. A stride above `rows` lets the FPGA rows of a
+/// row-split projection land directly in their final place inside the full output columns.
+#[derive(Debug)]
+pub struct ColumnMajorOut<'a> {
+    data: &'a mut [f32],
+    rows: usize,
+    columns: usize,
+    stride: usize,
+}
+
+impl<'a> ColumnMajorOut<'a> {
+    /// `columns` columns of `rows` results, `stride` floats apart, inside `data`.
+    pub fn strided(
+        data: &'a mut [f32],
+        rows: usize,
+        columns: usize,
+        stride: usize,
+    ) -> Result<Self, FpgaError> {
+        let needed = columns
+            .checked_sub(1)
+            .and_then(|c| c.checked_mul(stride))
+            .and_then(|o| o.checked_add(rows));
+        match needed {
+            Some(needed) if rows > 0 && stride >= rows && needed <= data.len() => Ok(Self {
+                data,
+                rows,
+                columns,
+                stride,
+            }),
+            _ => Err(FpgaError::InvalidOutputView {
+                rows,
+                columns,
+                stride,
+                len: data.len(),
+            }),
+        }
+    }
+
+    /// Densely packed columns of `rows` results (`data.len()` must be a multiple of `rows`).
+    pub fn contiguous(data: &'a mut [f32], rows: usize) -> Result<Self, FpgaError> {
+        if rows == 0 || !data.len().is_multiple_of(rows) {
+            return Err(FpgaError::InvalidOutputView {
+                rows,
+                columns: 0,
+                stride: rows,
+                len: data.len(),
+            });
+        }
+        let columns = data.len() / rows;
+        Self::strided(data, rows, columns, rows)
+    }
+
+    #[must_use]
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[must_use]
+    pub const fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// Results this view holds (`rows * columns`).
+    #[must_use]
+    pub const fn result_count(&self) -> usize {
+        self.rows * self.columns
+    }
+
+    /// Fails with `OutputLengthMismatch` unless the view is exactly `rows x columns`.
+    pub(crate) const fn check_shape(&self, rows: usize, columns: usize) -> Result<(), FpgaError> {
+        if self.rows == rows && self.columns == columns {
+            Ok(())
+        } else {
+            Err(FpgaError::OutputLengthMismatch {
+                expected: rows * columns,
+                actual: self.result_count(),
+            })
+        }
+    }
+
+    /// Copies densely packed column-major `values` (`rows * columns`) into the view.
+    pub(crate) fn copy_from_contiguous(&mut self, values: &[f32]) -> Result<(), FpgaError> {
+        if values.len() != self.result_count() {
+            return Err(FpgaError::OutputLengthMismatch {
+                expected: self.result_count(),
+                actual: values.len(),
+            });
+        }
+        for (c, src) in values.chunks_exact(self.rows).enumerate() {
+            let at = c * self.stride;
+            self.data[at..at + self.rows].copy_from_slice(src);
+        }
+        Ok(())
+    }
+}
+
+/// Transposes a batch's row-major readback (`raw`, laid out by `layout`) straight into the
+/// caller's column-major destination: job `i`'s row `r`, column `c` (little-endian `f32` at
+/// `offset_i + (r * job_columns_i + c) * 4`) lands at `out[(first_i + c) * stride + r]`.
+pub(crate) fn scatter_batch(
+    layout: &BatchLayout,
+    raw: &[u8],
+    out: &mut ColumnMajorOut<'_>,
+) -> Result<(), FpgaError> {
+    out.check_shape(layout.n_rows, layout.columns)?;
+    if raw.len() < layout.readback_bytes() {
+        return Err(FpgaError::Format(FormatError::InputByteLengthMismatch {
+            expected: layout.readback_bytes(),
             actual: raw.len(),
         }));
-    };
-    let (floats, _) = raw.as_chunks::<4>();
-    for (r, row) in floats.chunks_exact(columns).enumerate() {
-        for (c, bytes) in row.iter().enumerate() {
-            out[c * n_rows + r] = f32::from_le_bytes(*bytes);
+    }
+    let n_rows = layout.n_rows;
+    let stride = out.stride;
+    for index in 0..layout.jobs() {
+        let (first, cols, offset) = layout.job(index);
+        let (floats, _) = raw[offset..offset + n_rows * cols * 4].as_chunks::<4>();
+        let dst = &mut out.data[first * stride..];
+        for (r, row) in floats.chunks_exact(cols).enumerate() {
+            for (c, bytes) in row.iter().enumerate() {
+                dst[c * stride + r] = f32::from_le_bytes(*bytes);
+            }
         }
     }
     Ok(())
 }
 
-/// Runs `k` activation columns (`act_blocks`, `k * nb` blocks) against one `n_rows` slice as
-/// `ceil(k / width)` engine jobs of up to `width = chunk_columns(job_columns, n_rows)` columns,
-/// writing column-major results into `out[c * n_rows + r]` and summing the job counters.
+/// Runs a batch (`act_blocks`, `layout.columns() * nb` blocks) as `layout.jobs()` engine jobs,
+/// each reading its row-major results back into its own region of `raw`, and sums the job
+/// counters.
 ///
-/// `run_job(columns_acts, columns_out)` executes one job; `columns_out` is the contiguous
-/// column-major block for those columns.
+/// `run_job(job_acts, job_raw)` executes one job; `job_raw` is that job's readback region.
 pub(crate) fn run_column_chunks<F>(
-    job_columns: usize,
+    layout: &BatchLayout,
     nb: usize,
-    n_rows: usize,
     act_blocks: &[Q8KBlock],
-    out: &mut [f32],
+    raw: &mut [u8],
     mut run_job: F,
 ) -> Result<XdmaJobStats, FpgaError>
 where
-    F: FnMut(&[Q8KBlock], &mut [f32]) -> Result<XdmaJobStats, FpgaError>,
+    F: FnMut(&[Q8KBlock], &mut [u8]) -> Result<XdmaJobStats, FpgaError>,
 {
-    if nb == 0 || act_blocks.is_empty() || !act_blocks.len().is_multiple_of(nb) {
+    let expected_acts = layout
+        .columns
+        .checked_mul(nb)
+        .ok_or(FormatError::SizeOverflow)?;
+    if nb == 0 || act_blocks.len() != expected_acts {
         return Err(FpgaError::Format(FormatError::InputBlockCountMismatch {
-            expected: nb,
+            expected: expected_acts,
             actual: act_blocks.len(),
         }));
     }
-    let k = act_blocks.len() / nb;
-    let expected_out = k.checked_mul(n_rows).ok_or(FormatError::SizeOverflow)?;
-    if out.len() != expected_out {
+    if raw.len() < layout.readback_bytes() {
         return Err(FpgaError::OutputLengthMismatch {
-            expected: expected_out,
-            actual: out.len(),
+            expected: layout.readback_bytes(),
+            actual: raw.len(),
         });
     }
-    let width = chunk_columns(job_columns, n_rows)?;
     let mut total = XdmaJobStats::default();
-    for (acts, dst) in act_blocks
-        .chunks(width * nb)
-        .zip(out.chunks_mut(width * n_rows))
-    {
-        total.saturating_add_assign(run_job(acts, dst)?);
+    for index in 0..layout.jobs() {
+        let (first, cols, offset) = layout.job(index);
+        let acts = &act_blocks[first * nb..(first + cols) * nb];
+        let job_raw = &mut raw[offset..offset + layout.job_stride];
+        total.saturating_add_assign(run_job(acts, job_raw)?);
     }
     Ok(total)
 }
 
 /// In-process model of one engine job for the simulated transports: computes every
-/// `(row, column)` with the reference `vec_dot_iq4_xs_q8_k` (the engine's bit-exact order),
-/// lays the results out row-major as the engine writes them to DDR4, and reads them back
-/// through `scatter_row_major_results` exactly like the hardware path.
+/// `(row, column)` with the reference `vec_dot_iq4_xs_q8_k` (the engine's bit-exact order) and
+/// writes the results row-major into `raw` exactly as the engine writes them to DDR4, so the
+/// readback goes through the same `scatter_batch` as the hardware path.
 pub(crate) fn simulate_job(
     weight_blocks: &[Iq4XsBlock],
     nb: usize,
     n_rows: usize,
     act_blocks: &[Q8KBlock],
     job_columns: usize,
-    out: &mut [f32],
+    raw: &mut [u8],
 ) -> Result<XdmaJobStats, FpgaError> {
     let weight_bytes = crate::format::burst_weight_byte_len(nb, n_rows)? as u64;
     if weight_blocks.len() != n_rows * nb || nb == 0 || !act_blocks.len().is_multiple_of(nb) {
@@ -343,8 +530,13 @@ pub(crate) fn simulate_job(
         act_blocks.len() / nb,
         job_columns,
     )?;
+    if raw.len() < job.result_read_bytes() {
+        return Err(FpgaError::OutputLengthMismatch {
+            expected: job.result_read_bytes(),
+            actual: raw.len(),
+        });
+    }
     let k = job.columns();
-    let mut raw = vec![0u8; job.result_read_bytes()];
     for (r, w_row) in weight_blocks.chunks_exact(nb).enumerate() {
         for (c, a_col) in act_blocks.chunks_exact(nb).enumerate() {
             let v = vec_dot_iq4_xs_q8_k(w_row, a_col).map_err(FormatError::Quant)?;
@@ -352,7 +544,6 @@ pub(crate) fn simulate_job(
             raw[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
     }
-    scatter_row_major_results(&raw, n_rows, k, out)?;
     Ok(XdmaJobStats {
         jobs: 1,
         cycles: 0,
@@ -490,28 +681,67 @@ mod tests {
     }
 
     #[test]
-    fn row_major_results_transpose_to_column_major() -> Result<(), XdmaError> {
+    fn batch_readback_scatters_into_strided_columns() -> Result<(), FpgaError> {
         let rows = 5;
-        for k in 1..=4usize {
-            let mut raw = vec![0u8; rows * k * 4 + 32];
-            for r in 0..rows {
-                for c in 0..k {
-                    let v = (r * 10 + c) as f32;
-                    raw[(r * k + c) * 4..(r * k + c + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        let stride = 9;
+        for job_columns in 1..=4usize {
+            for k in 1..=7usize {
+                let layout = BatchLayout::new(job_columns, rows, k)?;
+                assert_eq!(layout.jobs(), k.div_ceil(job_columns));
+                let cap =
+                    BatchLayout::readback_capacity(rows, 7).ok_or(FormatError::SizeOverflow)?;
+                assert!(layout.readback_bytes() <= cap);
+                let mut raw = vec![0u8; layout.readback_bytes()];
+                for index in 0..layout.jobs() {
+                    let (first, cols, offset) = layout.job(index);
+                    assert_eq!(offset % READBACK_JOB_ALIGN, 0);
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            let v = (r * 10 + first + c) as f32;
+                            let at = offset + (r * cols + c) * 4;
+                            raw[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
                 }
-            }
-            let mut out = vec![f32::NAN; rows * k];
-            scatter_row_major_results(&raw, rows, k, &mut out)?;
-            for c in 0..k {
-                for r in 0..rows {
-                    assert_eq!(out[c * rows + r].to_bits(), ((r * 10 + c) as f32).to_bits());
+                let mut data = vec![f32::NAN; (k - 1) * stride + rows + 2];
+                let mut out = ColumnMajorOut::strided(&mut data, rows, k, stride)?;
+                scatter_batch(&layout, &raw, &mut out)?;
+                for (i, v) in data.iter().enumerate() {
+                    let (c, r) = (i / stride, i % stride);
+                    if c < k && r < rows {
+                        assert_eq!(v.to_bits(), ((r * 10 + c) as f32).to_bits());
+                    } else {
+                        // Gaps between columns and the tail are never written.
+                        assert!(v.is_nan());
+                    }
                 }
             }
         }
-        let mut short = vec![0.0_f32; 3];
-        assert!(scatter_row_major_results(&[0u8; 64], 2, 2, &mut short).is_err());
-        let mut out = vec![0.0_f32; 8];
-        assert!(scatter_row_major_results(&[0u8; 16], 4, 2, &mut out).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn output_views_reject_shapes_that_do_not_fit() -> Result<(), FpgaError> {
+        let mut data = vec![0.0_f32; 20];
+        assert!(ColumnMajorOut::strided(&mut data, 5, 3, 7).is_ok());
+        assert!(ColumnMajorOut::strided(&mut data, 5, 3, 8).is_err());
+        assert!(ColumnMajorOut::strided(&mut data, 5, 2, 4).is_err());
+        assert!(ColumnMajorOut::strided(&mut data, 0, 1, 1).is_err());
+        assert!(ColumnMajorOut::strided(&mut data, 5, 0, 5).is_err());
+        assert_eq!(ColumnMajorOut::contiguous(&mut data, 5)?.columns(), 4);
+        assert!(ColumnMajorOut::contiguous(&mut data, 6).is_err());
+        let view = ColumnMajorOut::contiguous(&mut data, 4)?;
+        assert!(view.check_shape(4, 5).is_ok());
+        assert!(matches!(
+            view.check_shape(5, 4),
+            Err(FpgaError::OutputLengthMismatch {
+                expected: 20,
+                actual: 20
+            })
+        ));
+        let layout = BatchLayout::new(4, 4, 5)?;
+        let mut short = ColumnMajorOut::contiguous(&mut data, 4)?;
+        assert!(scatter_batch(&layout, &[0u8; 64], &mut short).is_err());
         Ok(())
     }
 }

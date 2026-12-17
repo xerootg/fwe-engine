@@ -16,7 +16,7 @@ use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSl
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
 use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_BATCH_COLUMNS, WeightFormat};
 
-use crate::job::{run_column_chunks, simulate_job};
+use crate::job::{BatchLayout, run_column_chunks, scatter_batch, simulate_job};
 use crate::worker::{AsyncFpgaWorker, WorkerExecutor};
 
 pub use format::{
@@ -26,7 +26,8 @@ pub use format::{
     repack_iq4_xs_burst_4row, unpack_iq4_xs_burst_4row,
 };
 pub use job::{
-    EngineJob, FPGA_MAX_JOB_COLUMNS, KCOLUMN_ENGINE_K_MAX, chunk_columns, job_columns_from_params2,
+    ColumnMajorOut, EngineJob, FPGA_MAX_JOB_COLUMNS, KCOLUMN_ENGINE_K_MAX, chunk_columns,
+    job_columns_from_params2,
 };
 pub use ring::{
     CompletionSlot, DescriptorSlot, HostRingPair, RingConsumer, RingError, RingProducer, spsc_ring,
@@ -89,6 +90,12 @@ pub enum FpgaError {
     OutputLengthMismatch {
         expected: usize,
         actual: usize,
+    },
+    InvalidOutputView {
+        rows: usize,
+        columns: usize,
+        stride: usize,
+        len: usize,
     },
     ActivationLengthMismatch {
         expected: usize,
@@ -156,6 +163,15 @@ impl fmt::Display for FpgaError {
             Self::OutputLengthMismatch { expected, actual } => write!(
                 f,
                 "output length mismatch: expected {expected}, got {actual}"
+            ),
+            Self::InvalidOutputView {
+                rows,
+                columns,
+                stride,
+                len,
+            } => write!(
+                f,
+                "{columns} output columns of {rows} rows at stride {stride} do not fit {len} floats"
             ),
             Self::ActivationLengthMismatch { expected, actual } => write!(
                 f,
@@ -322,14 +338,39 @@ impl Ddr4WeightAllocator {
 /// Move-only pending token for an in-flight FPGA row-slice job.
 #[derive(Debug)]
 pub struct FpgaPending {
-    output_len: usize,
+    rows: usize,
+    columns: usize,
     mode: PendingMode,
+}
+
+impl FpgaPending {
+    /// Rows of each result column (the slice's rows).
+    #[must_use]
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Result columns (`K`).
+    #[must_use]
+    pub const fn columns(&self) -> usize {
+        self.columns
+    }
 }
 
 #[derive(Debug)]
 enum PendingMode {
-    Simulated { stats: Option<XdmaJobStats> },
-    AsyncWorker { seq: u64 },
+    /// Engine-modelled batch whose row-major readback sits in the backend's `readback` buffer.
+    Simulated {
+        stats: XdmaJobStats,
+        layout: BatchLayout,
+    },
+    /// `RowSliceBackend` reference evaluation (densely packed column-major values).
+    Reference {
+        values: Vec<f32>,
+    },
+    AsyncWorker {
+        seq: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -350,7 +391,9 @@ pub struct FpgaBackend {
     profile: FpgaBoardProfile,
     allocator: Ddr4WeightAllocator,
     max_rows: usize,
-    scratch: Vec<f32>,
+    /// Simulated transport's row-major readback buffer (`BatchLayout` regions, as C2H fills it
+    /// on hardware); empty for the async worker, which owns its own.
+    readback: Vec<u8>,
     transport: FpgaTransport,
     bound_slice: Option<UploadedWeightSlice>,
     last_stats: Option<XdmaJobStats>,
@@ -366,11 +409,13 @@ impl FpgaBackend {
     ) -> Result<Self, FpgaError> {
         let job_columns = validate_job_columns(job_columns)?;
         let cap = profile.weight_region_bytes();
+        let readback_cap = BatchLayout::readback_capacity(max_rows, MAX_BATCH_COLUMNS)
+            .ok_or(FpgaError::Format(FormatError::SizeOverflow))?;
         Ok(Self {
             profile,
             allocator: Ddr4WeightAllocator::new(cap),
             max_rows,
-            scratch: vec![0.0_f32; max_rows.saturating_mul(MAX_BATCH_COLUMNS)],
+            readback: vec![0u8; readback_cap],
             transport: FpgaTransport::Simulated {
                 slices: Vec::new(),
                 job_columns,
@@ -403,7 +448,7 @@ impl FpgaBackend {
             profile,
             allocator: Ddr4WeightAllocator::new(cap),
             max_rows,
-            scratch: Vec::new(),
+            readback: Vec::new(),
             transport: FpgaTransport::AsyncWorker(Box::new(worker)),
             bound_slice: None,
             last_stats: None,
@@ -444,7 +489,7 @@ impl FpgaBackend {
             profile,
             allocator: Ddr4WeightAllocator::new(cap),
             max_rows,
-            scratch: Vec::new(),
+            readback: Vec::new(),
             transport: FpgaTransport::AsyncWorker(Box::new(worker)),
             bound_slice: None,
             last_stats: None,
@@ -637,16 +682,14 @@ impl FpgaBackend {
                 max_rows: self.max_rows,
             });
         }
-        let output_len = k
-            .checked_mul(slice.rows)
-            .ok_or(FpgaError::Format(FormatError::SizeOverflow))?;
-
         match &mut self.transport {
             FpgaTransport::Simulated {
                 slices,
                 job_columns,
             } => {
-                if output_len > self.scratch.len() {
+                let job_columns = *job_columns;
+                let layout = BatchLayout::new(job_columns, slice.rows, k)?;
+                if layout.readback_bytes() > self.readback.len() {
                     return Err(FpgaError::SliceExceedsScratch {
                         slice_rows: slice.rows,
                         max_rows: self.max_rows,
@@ -657,58 +700,48 @@ impl FpgaBackend {
                         "uploaded weight slice handle not found in simulated FPGA",
                     ),
                 )?;
-                let job_columns = *job_columns;
                 let stats = run_column_chunks(
-                    job_columns,
+                    &layout,
                     nb,
-                    slice.rows,
                     activation_blocks,
-                    &mut self.scratch[..output_len],
-                    |acts, dst| simulate_job(blocks, nb, slice.rows, acts, job_columns, dst),
+                    &mut self.readback,
+                    |acts, raw| simulate_job(blocks, nb, slice.rows, acts, job_columns, raw),
                 )?;
                 Ok(FpgaPending {
-                    output_len,
-                    mode: PendingMode::Simulated { stats: Some(stats) },
+                    rows: slice.rows,
+                    columns: k,
+                    mode: PendingMode::Simulated { stats, layout },
                 })
             }
             FpgaTransport::AsyncWorker(worker) => {
                 let seq = worker.submit_compute(slice, activation_blocks, columns)?;
                 Ok(FpgaPending {
-                    output_len,
+                    rows: slice.rows,
+                    columns: k,
                     mode: PendingMode::AsyncWorker { seq },
                 })
             }
         }
     }
 
-    /// Completes a pending job started by `submit_uploaded_slice`, writing column-major `f32`
-    /// results into `output` and returning hardware telemetry counters.
+    /// Completes a pending job started by `submit_uploaded_slice`, transposing the engine's
+    /// row-major results straight into `output` (`slice.rows()` rows by `K` columns, at the
+    /// view's column stride) and returning hardware telemetry counters.
     pub fn finish_uploaded_slice(
         &mut self,
         pending: FpgaPending,
-        output: &mut [f32],
+        mut output: ColumnMajorOut<'_>,
     ) -> Result<XdmaJobStats, FpgaError> {
         match pending.mode {
-            PendingMode::Simulated { stats } => {
-                if output.len() != pending.output_len {
-                    return Err(FpgaError::OutputLengthMismatch {
-                        expected: pending.output_len,
-                        actual: output.len(),
-                    });
-                }
-                if pending.output_len > self.scratch.len() {
-                    return Err(FpgaError::OutputLengthMismatch {
-                        expected: self.scratch.len(),
-                        actual: pending.output_len,
-                    });
-                }
-                output.copy_from_slice(&self.scratch[..pending.output_len]);
-                if let Some(st) = stats {
-                    self.last_stats = Some(st);
-                    Ok(st)
-                } else {
-                    Ok(XdmaJobStats::default())
-                }
+            PendingMode::Simulated { stats, layout } => {
+                scatter_batch(&layout, &self.readback, &mut output)?;
+                self.last_stats = Some(stats);
+                Ok(stats)
+            }
+            PendingMode::Reference { values } => {
+                output.check_shape(pending.rows, pending.columns)?;
+                output.copy_from_contiguous(&values)?;
+                Ok(XdmaJobStats::default())
             }
             PendingMode::AsyncWorker { seq } => {
                 let FpgaTransport::AsyncWorker(worker) = &mut self.transport else {
@@ -716,13 +749,23 @@ impl FpgaBackend {
                         "pending async worker token given to synchronous FPGA backend",
                     )));
                 };
-                // Delegate sequence matching first, then exact `output.len()` validation (and
+                // Delegate sequence matching first, then output shape validation (and
                 // matched-job draining on mismatch) so a stale `FpgaPending` never drains an
                 // unrelated active in-flight job.
-                let stats = worker.finish_compute(seq, output)?;
+                let stats = worker.finish_compute(seq, &mut output)?;
                 self.last_stats = Some(stats);
                 Ok(stats)
             }
+        }
+    }
+
+    /// Drops a pending job without reading its results; a live job still in flight is drained
+    /// so the engine is idle again.
+    pub fn abandon_pending(&mut self, pending: FpgaPending) {
+        if let (PendingMode::AsyncWorker { seq }, FpgaTransport::AsyncWorker(worker)) =
+            (pending.mode, &mut self.transport)
+        {
+            worker.abandon(seq);
         }
     }
 
@@ -736,6 +779,7 @@ impl FpgaBackend {
         columns: ColumnBatch,
         output: &mut [f32],
     ) -> Result<XdmaJobStats, FpgaError> {
+        let output = ColumnMajorOut::contiguous(output, slice.rows)?;
         let pending = self.submit_uploaded_slice(slice, activation_blocks, columns)?;
         self.finish_uploaded_slice(pending, output)
     }
@@ -757,20 +801,15 @@ impl RowSliceBackend for FpgaBackend {
 
     fn submit_row_slice(&mut self, job: &RowSliceJob<'_>) -> Result<Self::Pending, BackendError> {
         job.validate()?;
-        let output_len = job.output_len();
 
         match &mut self.transport {
             FpgaTransport::Simulated { .. } => {
-                if output_len > self.scratch.len() {
-                    return Err(BackendError::OutputSliceLengthMismatch {
-                        expected: self.scratch.len(),
-                        actual: output_len,
-                    });
-                }
-                job.eval_reference(&mut self.scratch[..output_len])?;
+                let mut values = vec![0.0_f32; job.output_len()];
+                job.eval_reference(&mut values)?;
                 Ok(FpgaPending {
-                    output_len,
-                    mode: PendingMode::Simulated { stats: None },
+                    rows: job.rows.len(),
+                    columns: job.columns.get(),
+                    mode: PendingMode::Reference { values },
                 })
             }
             FpgaTransport::AsyncWorker(_) => {
@@ -798,7 +837,16 @@ impl RowSliceBackend for FpgaBackend {
         pending: Self::Pending,
         output: &mut [f32],
     ) -> Result<(), BackendError> {
-        self.finish_uploaded_slice(pending, output)
+        let expected = pending.rows * pending.columns;
+        if output.len() != expected {
+            self.abandon_pending(pending);
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected,
+                actual: output.len(),
+            });
+        }
+        ColumnMajorOut::contiguous(output, pending.rows)
+            .and_then(|out| self.finish_uploaded_slice(pending, out))
             .map(|_| ())
             .map_err(|err| match err {
                 FpgaError::OutputLengthMismatch { expected, actual } => {
@@ -1077,17 +1125,31 @@ mod tests {
             }
         }
 
-        // Stale `FpgaPending` (even with wrong `output.len()`) must fail with
+        // Stale `FpgaPending` (even with a wrong output shape) must fail with
         // `WorkerSequenceMismatch` WITHOUT draining or clobbering an active in-flight job.
         let stale_p1 = fpga.submit_uploaded_slice(handle, &acts[..nb], ColumnBatch::new(1)?)?;
         let live_p2 = fpga.submit_uploaded_slice(handle, &acts[..2 * nb], ColumnBatch::new(2)?)?;
         let mut wrong_len = vec![0.0_f32; 3 * n_rows];
         assert!(matches!(
-            fpga.finish_uploaded_slice(stale_p1, &mut wrong_len),
+            fpga.finish_uploaded_slice(
+                stale_p1,
+                ColumnMajorOut::contiguous(&mut wrong_len, n_rows)?
+            ),
             Err(FpgaError::WorkerSequenceMismatch { .. })
         ));
         let mut live_out = vec![0.0_f32; 2 * n_rows];
-        fpga.finish_uploaded_slice(live_p2, &mut live_out)?;
+        // Strided destination: the two columns land `n_rows + 3` floats apart.
+        let stride = n_rows + 3;
+        let mut live_strided = vec![f32::NAN; stride + n_rows];
+        fpga.finish_uploaded_slice(
+            live_p2,
+            ColumnMajorOut::strided(&mut live_strided, n_rows, 2, stride)?,
+        )?;
+        for c in 0..2 {
+            live_out[c * n_rows..(c + 1) * n_rows]
+                .copy_from_slice(&live_strided[c * stride..c * stride + n_rows]);
+        }
+        assert!(live_strided[n_rows..stride].iter().all(|v| v.is_nan()));
         for c in 0..2 {
             let a_col = &acts[c * nb..(c + 1) * nb];
             for r in 0..n_rows {
@@ -1096,11 +1158,11 @@ mod tests {
             }
         }
 
-        // Matched `FpgaPending` with mismatched `output.len()` drains cleanly so subsequent jobs succeed.
+        // Matched `FpgaPending` with a mismatched output shape drains cleanly so subsequent jobs succeed.
         let bad_out_p = fpga.submit_uploaded_slice(handle, &acts[..nb], ColumnBatch::new(1)?)?;
         let mut short_out = vec![0.0_f32; n_rows - 1];
         assert!(matches!(
-            fpga.finish_uploaded_slice(bad_out_p, &mut short_out),
+            fpga.finish_uploaded_slice(bad_out_p, ColumnMajorOut::contiguous(&mut short_out, n_rows - 1)?),
             Err(FpgaError::OutputLengthMismatch { expected, actual })
                 if expected == n_rows && actual == n_rows - 1
         ));
