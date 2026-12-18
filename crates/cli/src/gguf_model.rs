@@ -163,7 +163,18 @@ fn quantize_activations_q8k<'a>(
 ) -> Result<&'a [Q8KBlock], ModelError> {
     backend
         .quantize_q8k_columns(input, in_dim, k, sb_per_row, q8k_scratch)
-        .map_err(|_| ModelError::WeightProvider("Q8_K activation quantization failed"))
+        .map_err(|e| {
+            ModelError::WeightProvider(match e {
+                BackendError::OutputSliceLengthMismatch { .. } => {
+                    "Q8_K activation scratch under-allocated"
+                }
+                BackendError::ActivationSliceLengthMismatch { .. } => {
+                    "Q8_K activation input length mismatch"
+                }
+                BackendError::InvalidCapability(msg) => msg,
+                _ => "Q8_K activation quantization failed",
+            })
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

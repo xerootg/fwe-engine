@@ -94,8 +94,14 @@ pub(crate) fn cmd_bench_q8k(args: &[String]) -> Result<(), Box<dyn std::error::E
     let a = parse_args(args)?;
     let mut serial = CpuBackend::host_ddr5_profile_with_threads(1, 1)?;
     let mut pooled = CpuBackend::host_ddr5_profile_with_threads(1, a.threads)?;
-    let max_len =
-        a.widths.iter().max().copied().unwrap_or(QK_K) * a.ks.iter().max().copied().unwrap_or(1);
+    let max_len = a
+        .widths
+        .iter()
+        .max()
+        .copied()
+        .unwrap_or(QK_K)
+        .checked_mul(a.ks.iter().max().copied().unwrap_or(1))
+        .ok_or("--widths x --k overflows")?;
     let input: Vec<f32> = (0..max_len)
         .map(|i| (((i.wrapping_mul(2_654_435_761)) % 20_011) as f32 - 10_005.0) * 1.0e-3)
         .collect();
