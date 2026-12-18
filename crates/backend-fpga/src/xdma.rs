@@ -15,6 +15,7 @@ use fwe_core::quant::Q8KBlock;
 use crate::format::{FormatError, pack_q8_k_activation_region};
 use crate::job::EngineJob;
 use crate::probe::JobPhaseTimes;
+use crate::queue::{QueueParams, QueuePlan};
 
 /// Expected 32-bit hardware engine identifier (`"FWE1"` in big-endian ASCII).
 pub const ENGINE_ID_FWE1: u32 = 0x4657_4531;
@@ -28,8 +29,10 @@ pub const BAR0_ENGINE_BASE: usize = 0x6000;
 /// Mapped BAR0 user register window length in bytes (32 KiB).
 pub const BAR0_MAP_BYTES: usize = 32_768;
 
-/// Exclusive upper bound of the Kintex DDR4 weight region (bytes `[0 .. 0x7FF0_0000)`).
-pub const DDR4_WEIGHT_REGION_END: u64 = 0x7FF0_0000;
+/// Exclusive upper bound of the Kintex DDR4 weight region (bytes `[0 .. 0x7EF0_0000)`). Above
+/// it: the descriptor queue's staging region and result arena (16 MiB, `crate::queue`), then
+/// the single-job activation and result slots.
+pub const DDR4_WEIGHT_REGION_END: u64 = 0x7EF0_0000;
 
 /// Fixed DDR4 byte address of the activation upload slot (a job's `K` blobs back to back).
 pub const DDR4_ACT_SLOT: u64 = 0x7FF0_0000;
@@ -79,6 +82,9 @@ pub const STATUS_SEQ_SHIFT: u32 = 16;
 /// `CTRL` register command values.
 pub const CTRL_START_REUSE_ACT: u32 = 1;
 pub const CTRL_START_LOAD_ACT: u32 = 3;
+
+/// `CTRL` value that clears `DONE`, the error bits and the queue status of an idle engine.
+pub const CTRL_CLEAR: u32 = 1 << 2;
 
 /// Returns `true` when `status` reports an idle completed job matching `expected_seq`.
 #[must_use]
@@ -150,6 +156,16 @@ impl XdmaInFlight {
     }
 }
 
+/// BAR0 word index of the engine register at byte offset `reg_offset`, checked against the
+/// mapping in every build: an unaligned offset or one past [`BAR0_MAP_BYTES`] is an error, never
+/// an access outside the map.
+pub const fn bar0_word_index(reg_offset: usize) -> Result<usize, XdmaError> {
+    if !reg_offset.is_multiple_of(4) || reg_offset > BAR0_MAP_BYTES - BAR0_ENGINE_BASE - 4 {
+        return Err(XdmaError::RegisterOutOfRange { reg_offset });
+    }
+    Ok((BAR0_ENGINE_BASE + reg_offset) / 4)
+}
+
 /// Hardware XDMA transport and protocol errors.
 #[derive(Debug)]
 pub enum XdmaError {
@@ -217,6 +233,42 @@ pub enum XdmaError {
     JobColumnsOutOfRange {
         columns: usize,
         job_columns: usize,
+    },
+    /// The bitstream has no descriptor queue (`Q_PARAMS` reads 0) or another descriptor format.
+    QueueUnsupported {
+        q_params: u32,
+    },
+    /// The engine refused the batch or failed to fetch its descriptors; no job ran.
+    QueueFetchFault {
+        q_status: u32,
+    },
+    /// Job `index` of a batch finished with error bits (`record` is its completion record).
+    QueueJobFault {
+        index: usize,
+        record: u32,
+    },
+    /// A batch did not finish in time.
+    QueueTimeout {
+        q_status: u32,
+    },
+    /// A batch finished with error bits in `STATUS` or `Q_ERRS` that no job record names (a
+    /// stray AXI response in particular). Its results are not trusted.
+    QueueStatusFault {
+        q_status: u32,
+        status: u32,
+        q_errs: u32,
+    },
+    /// A BAR0 register offset outside the mapped engine bank (or not word-aligned).
+    RegisterOutOfRange {
+        reg_offset: usize,
+    },
+    /// A batch finished clean but its counters disagree with the plan.
+    QueueCountMismatch {
+        q_status: u32,
+        rows_written: u32,
+        expected_rows: u64,
+        beats_written: u32,
+        expected_beats: u64,
     },
     Format(FormatError),
 }
@@ -310,6 +362,54 @@ impl fmt::Display for XdmaError {
             } => write!(
                 f,
                 "{columns} columns per FPGA job outside the engine's 1..={job_columns}"
+            ),
+            Self::QueueUnsupported { q_params } => write!(
+                f,
+                "FPGA bitstream has no descriptor queue this host can drive (Q_PARAMS 0x{q_params:08x})"
+            ),
+            Self::QueueFetchFault { q_status } => write!(
+                f,
+                "FPGA queue batch refused or descriptor fetch failed (Q_STATUS 0x{q_status:08x})"
+            ),
+            Self::QueueJobFault { index, record } => write!(
+                f,
+                "FPGA queue job {index} fault: record 0x{record:08x} (err 0x{:02x})",
+                (record >> 2) & 0x3f
+            ),
+            Self::QueueTimeout { q_status } => write!(
+                f,
+                "FPGA queue batch timed out (Q_STATUS 0x{q_status:08x}); engine may need bitstream reload"
+            ),
+            Self::QueueStatusFault {
+                q_status,
+                status,
+                q_errs,
+            } => write!(
+                f,
+                "FPGA queue batch fault outside any job record: STATUS 0x{status:08x} (err 0x{:02x}{}), \
+                 Q_ERRS 0x{q_errs:08x}, Q_STATUS 0x{q_status:08x}",
+                status_error_bits(*status),
+                if (status_error_bits(*status) | (q_errs >> 2)) & crate::queue::QUEUE_ERR_STRAY != 0
+                {
+                    ", stray AXI response"
+                } else {
+                    ""
+                }
+            ),
+            Self::RegisterOutOfRange { reg_offset } => write!(
+                f,
+                "BAR0 engine register offset 0x{reg_offset:x} is unaligned or outside the mapping"
+            ),
+            Self::QueueCountMismatch {
+                q_status,
+                rows_written,
+                expected_rows,
+                beats_written,
+                expected_beats,
+            } => write!(
+                f,
+                "FPGA queue batch counters: Q_STATUS 0x{q_status:08x}, ROWS_WR {rows_written} \
+                 (expected {expected_rows}), BEATS_W {beats_written} (expected {expected_beats})"
             ),
             Self::Format(err) => write!(f, "FPGA format error: {err}"),
         }
@@ -465,6 +565,11 @@ mod linux_impl {
 
     use crate::job::{EngineRegisters, RegisterShadow, job_columns_from_params2, program_job};
     use crate::probe::{DeviceProbe, span_ns};
+    use crate::queue::{
+        DDR4_QUEUE_RES, DDR4_QUEUE_STAGE, EngineRegisterRead, Q_CTRL_START,
+        check_idle_before_batch, check_queue_batch, next_seq_after_batch, poll_queue_done, qreg,
+        queue_batch_timeout,
+    };
 
     // Linux x86_64 / aarch64 POSIX constants.
     const O_RDONLY: c_int = 0x0;
@@ -637,7 +742,13 @@ mod linux_impl {
         in_flight: Option<u32>,
         poll_mode: Option<bool>,
         timeout: Duration,
+        /// How long `ensure_idle` waits for an abandoned job or batch (a timed-out batch sets
+        /// its own, longer, timeout here).
+        drain_timeout: Duration,
         act_cache: ActivationCache,
+        /// Descriptor queue of the bitstream (`None` before M3).
+        queue: Option<QueueParams>,
+        q_params: u32,
         /// Per-job phase accumulator, present only while the call probe is on.
         probe: Option<DeviceProbe>,
     }
@@ -661,7 +772,7 @@ mod linux_impl {
         fn drop(&mut self) {
             // Leave `K = 1` for hosts that never write it (it is sticky across processes).
             if self.ensure_idle().is_ok() {
-                self.write_reg(reg::K, 1);
+                let _ = self.write_reg(reg::K, 1);
             }
             // SAFETY: `bar0` was returned by `mmap(..., BAR0_MAP_BYTES, ...)` in `open`.
             unsafe {
@@ -765,25 +876,156 @@ mod linux_impl {
                 in_flight: None,
                 poll_mode,
                 timeout: DEFAULT_JOB_TIMEOUT,
+                drain_timeout: DEFAULT_JOB_TIMEOUT,
                 act_cache,
+                queue: None,
+                q_params: 0,
                 probe: None,
             };
 
-            let id = dev.read_reg(reg::ID);
+            let id = dev.read_reg(reg::ID)?;
             if id != ENGINE_ID_FWE1 {
                 return Err(XdmaError::UnexpectedEngineId {
                     expected: ENGINE_ID_FWE1,
                     actual: id,
                 });
             }
-            let st = dev.read_reg(reg::STATUS);
+            let st = dev.read_reg(reg::STATUS)?;
             if (st & STATUS_BUSY) != 0 {
                 return Err(XdmaError::EngineBusy { status: st });
             }
             // Start past any stale DONE sequence left by an earlier process.
             dev.seq = (st >> STATUS_SEQ_SHIFT).wrapping_add(1);
-            dev.job_columns = job_columns_from_params2(dev.read_reg(reg::PARAMS2));
+            dev.job_columns = job_columns_from_params2(dev.read_reg(reg::PARAMS2)?);
+            dev.q_params = dev.read_reg(qreg::Q_PARAMS)?;
+            dev.queue = QueueParams::from_register(dev.q_params);
             Ok(dev)
+        }
+
+        /// The bitstream's descriptor queue, if it has one this host can drive.
+        #[must_use]
+        pub const fn queue_params(&self) -> Option<QueueParams> {
+            self.queue
+        }
+
+        /// Runs a planned batch: one H2C of `stage[..plan.stage_len]` (descriptors and
+        /// activation sets) to the staging region, `Q_BASE`/`Q_COUNT`/`Q_CTRL.START`, `Q_STATUS`
+        /// polling until every record is written, then one C2H of the result arena into
+        /// `results`. The finished batch is judged by [`check_queue_batch`]: `Q_STATUS`, the
+        /// records when it reports an error, `STATUS` and `Q_ERRS` (stray AXI responses), and
+        /// the counters. A stray AXI response that arrived while the engine was idle before the
+        /// batch fails it before it starts ([`check_idle_before_batch`]).
+        ///
+        /// The batch may load either activation half, so the single-job activation cache is
+        /// invalidated whatever the outcome; a failed batch also drops the register shadow.
+        pub(crate) fn run_queue(
+            &mut self,
+            plan: &QueuePlan,
+            stage: &[u8],
+            results: &mut [u8],
+        ) -> Result<XdmaJobStats, XdmaError> {
+            let Some(params) = self.queue else {
+                return Err(XdmaError::QueueUnsupported {
+                    q_params: self.q_params,
+                });
+            };
+            let count = plan.jobs.len();
+            if count == 0 || count > params.depth() {
+                return Err(XdmaError::JobColumnsOutOfRange {
+                    columns: count,
+                    job_columns: params.depth(),
+                });
+            }
+            if results.len() < plan.res_len || stage.len() < plan.stage_len {
+                return Err(XdmaError::OutputLengthMismatch {
+                    expected: plan.res_len,
+                    actual: results.len(),
+                });
+            }
+            self.ensure_idle()?;
+            self.act_cache.invalidate();
+            let outcome = self.run_queue_batch(plan, stage, results);
+            if outcome.is_err() {
+                self.shadow.invalidate();
+            }
+            outcome
+        }
+
+        fn run_queue_batch(
+            &mut self,
+            plan: &QueuePlan,
+            stage: &[u8],
+            results: &mut [u8],
+        ) -> Result<XdmaJobStats, XdmaError> {
+            let count = plan.jobs.len();
+            let t_entry = self.probe_mark();
+            write_ddr4_fd(self.h2c_fd, DDR4_QUEUE_STAGE, &stage[..plan.stage_len])?;
+            let t_loaded = self.probe_mark();
+            // A stray response that arrived while the engine sat idle is in STATUS[7] only, and
+            // the CLEAR below would wipe it unread. Read it as late as possible (after the H2C) so
+            // the unobserved window is one register read to one write.
+            let idle_status = self.read_reg(reg::STATUS)?;
+            if let Err(err) = check_idle_before_batch(self, idle_status) {
+                // Reported now: clear it so the next batch starts clean. The engine is idle
+                // (`ensure_idle`), so the CLEAR takes effect.
+                self.write_reg(reg::CTRL, CTRL_CLEAR)?;
+                return Err(err);
+            }
+            // Clear the last batch's (or job's) DONE and record count first: a status read must
+            // never take an earlier batch with the same job count for this one.
+            self.write_reg(reg::CTRL, CTRL_CLEAR)?;
+            self.write_reg(qreg::Q_BASE, DDR4_QUEUE_STAGE as u32)?;
+            self.write_reg(qreg::Q_COUNT, count as u32)?;
+            self.write_reg(qreg::Q_CTRL, Q_CTRL_START)?;
+            let t_started = self.probe_mark();
+
+            let timeout = queue_batch_timeout(self.timeout, plan);
+            let (q_status, polls) = match poll_queue_done(self, timeout) {
+                Ok(done) => done,
+                Err(err) => {
+                    if matches!(err, XdmaError::QueueTimeout { .. }) {
+                        // Still running: the next call drains it (as long again) and resyncs
+                        // `seq` (`ensure_idle`).
+                        self.in_flight = Some(self.seq);
+                        self.drain_timeout = timeout;
+                    }
+                    return Err(err);
+                }
+            };
+            let t_done = self.probe_mark();
+            let status = self.read_reg(reg::STATUS)?;
+            // Single-job sequences continue past the last record's sequence in STATUS.
+            self.seq = next_seq_after_batch(status);
+
+            let counters = check_queue_batch(self, plan, q_status, status)?;
+            read_ddr4_fd(self.c2h_fd, DDR4_QUEUE_RES, &mut results[..plan.res_len])?;
+
+            if let (Some(p), Some(t0), Some(t1), Some(t2), Some(t3)) =
+                (self.probe.as_mut(), t_entry, t_loaded, t_started, t_done)
+            {
+                let phases = JobPhaseTimes {
+                    jobs: count as u64,
+                    h2c_ns: span_ns(t0, t1),
+                    h2c_bytes: plan.stage_len as u64,
+                    program_ns: span_ns(t1, t2),
+                    done_seen_ns: span_ns(t2, t3),
+                    engine_ns: (f64::from(counters.cycles) / ENGINE_CLOCK_HZ * 1e9) as u64,
+                    polls,
+                    c2h_ns: span_ns(t3, Instant::now()),
+                    c2h_bytes: plan.res_len as u64,
+                    ..JobPhaseTimes::default()
+                };
+                p.phases.saturating_add_assign(phases);
+            }
+
+            Ok(XdmaJobStats {
+                jobs: count as u64,
+                cycles: u64::from(counters.cycles),
+                beats_written: u64::from(counters.beats_written),
+                rows_written: u64::from(counters.rows_written),
+                act_loads: plan.act_loads,
+                polls,
+            })
         }
 
         /// Columns one job computes at most (`K_MAX` from `PARAMS2`; `1` on single-column
@@ -829,26 +1071,22 @@ mod linux_impl {
         }
 
         /// Reads a 32-bit BAR0 engine register at byte offset `reg_offset` from `BAR0_ENGINE_BASE`.
-        #[must_use]
-        fn read_reg(&self, reg_offset: usize) -> u32 {
-            debug_assert!(reg_offset.is_multiple_of(4));
-            debug_assert!(BAR0_ENGINE_BASE + reg_offset + 4 <= BAR0_MAP_BYTES);
-            let word_idx = (BAR0_ENGINE_BASE + reg_offset) / 4;
-            // SAFETY: Private helper only called with `reg::*` constants, all 4-byte aligned
-            // and strictly within `BAR0_ENGINE_BASE..BAR0_MAP_BYTES`.
-            unsafe { core::ptr::read_volatile(self.bar0.as_ptr().add(word_idx)) }
+        fn read_reg(&self, reg_offset: usize) -> Result<u32, XdmaError> {
+            let word_idx = bar0_word_index(reg_offset)?;
+            // SAFETY: `bar0_word_index` checked that the word is aligned and lies strictly
+            // within the `BAR0_MAP_BYTES` mapping.
+            Ok(unsafe { core::ptr::read_volatile(self.bar0.as_ptr().add(word_idx)) })
         }
 
         /// Writes a 32-bit BAR0 engine register at byte offset `reg_offset` from `BAR0_ENGINE_BASE`.
-        fn write_reg(&mut self, reg_offset: usize, value: u32) {
-            debug_assert!(reg_offset.is_multiple_of(4));
-            debug_assert!(BAR0_ENGINE_BASE + reg_offset + 4 <= BAR0_MAP_BYTES);
-            let word_idx = (BAR0_ENGINE_BASE + reg_offset) / 4;
-            // SAFETY: Private helper only called with `reg::*` constants, all 4-byte aligned
-            // and strictly within `BAR0_ENGINE_BASE..BAR0_MAP_BYTES`; `&mut self` serializes writes.
+        fn write_reg(&mut self, reg_offset: usize, value: u32) -> Result<(), XdmaError> {
+            let word_idx = bar0_word_index(reg_offset)?;
+            // SAFETY: `bar0_word_index` checked that the word is aligned and lies strictly
+            // within the `BAR0_MAP_BYTES` mapping; `&mut self` serializes writes.
             unsafe {
                 core::ptr::write_volatile(self.bar0.as_ptr().add(word_idx), value);
             }
+            Ok(())
         }
 
         /// Writes `data` to FPGA DDR4 at byte offset `ddr_addr` via synchronous `pwrite`.
@@ -870,14 +1108,16 @@ mod linux_impl {
                 self.act_cache.invalidate();
                 self.shadow.invalidate();
                 let start = Instant::now();
+                let drain_timeout = self.drain_timeout.max(self.timeout);
                 loop {
-                    let st = self.read_reg(reg::STATUS);
+                    let st = self.read_reg(reg::STATUS)?;
                     if (st & STATUS_BUSY) == 0 {
                         self.in_flight = None;
+                        self.drain_timeout = self.timeout;
                         self.seq = (st >> STATUS_SEQ_SHIFT).wrapping_add(1);
                         break;
                     }
-                    if start.elapsed() > self.timeout {
+                    if start.elapsed() > drain_timeout {
                         return Err(XdmaError::JobTimeout {
                             seq: prev_seq,
                             status: st,
@@ -886,7 +1126,7 @@ mod linux_impl {
                     core::hint::spin_loop();
                 }
             }
-            let st = self.read_reg(reg::STATUS);
+            let st = self.read_reg(reg::STATUS)?;
             if (st & STATUS_BUSY) != 0 {
                 return Err(XdmaError::EngineBusy { status: st });
             }
@@ -939,8 +1179,12 @@ mod linux_impl {
 
             let seq = self.seq;
             let mut shadow = core::mem::take(&mut self.shadow);
-            program_job(self, &mut shadow, &job, seq, need_load);
+            let programmed = program_job(self, &mut shadow, &job, seq, need_load);
             self.shadow = shadow;
+            if let Err(err) = programmed {
+                self.shadow.invalidate();
+                return Err(err);
+            }
             self.in_flight = Some(seq);
 
             if let (Some(p), Some(t0), Some(t1), Some(t2)) =
@@ -1009,7 +1253,7 @@ mod linux_impl {
             let start = Instant::now();
             let mut polls = 0u64;
             let status = loop {
-                let st = self.read_reg(reg::STATUS);
+                let st = self.read_reg(reg::STATUS)?;
                 polls += 1;
                 if status_is_job_done(st, inflight.seq) {
                     break st;
@@ -1032,9 +1276,9 @@ mod linux_impl {
             let t_done = self.probe_mark();
             self.in_flight = None;
             let error_bits = status_error_bits(status);
-            let cycles = self.read_reg(reg::CYC_TOTAL);
-            let rows_written = self.read_reg(reg::ROWS_WR);
-            let beats_written = self.read_reg(reg::BEATS_W);
+            let cycles = self.read_reg(reg::CYC_TOTAL)?;
+            let rows_written = self.read_reg(reg::ROWS_WR)?;
+            let beats_written = self.read_reg(reg::BEATS_W)?;
             self.seq = self.seq.wrapping_add(1);
 
             if error_bits != 0
@@ -1086,8 +1330,14 @@ mod linux_impl {
     }
 
     impl EngineRegisters for XdmaDevice {
-        fn write_engine_reg(&mut self, reg_offset: usize, value: u32) {
-            self.write_reg(reg_offset, value);
+        fn write_engine_reg(&mut self, reg_offset: usize, value: u32) -> Result<(), XdmaError> {
+            self.write_reg(reg_offset, value)
+        }
+    }
+
+    impl EngineRegisterRead for XdmaDevice {
+        fn read_engine_reg(&self, reg_offset: usize) -> Result<u32, XdmaError> {
+            self.read_reg(reg_offset)
         }
     }
 }
@@ -1150,6 +1400,20 @@ mod linux_impl {
         }
 
         pub const fn set_probe(&mut self, _on: bool) {}
+
+        #[must_use]
+        pub const fn queue_params(&self) -> Option<QueueParams> {
+            None
+        }
+
+        pub(crate) fn run_queue(
+            &mut self,
+            _plan: &QueuePlan,
+            _stage: &[u8],
+            _results: &mut [u8],
+        ) -> Result<XdmaJobStats, XdmaError> {
+            Err(XdmaError::UnsupportedPlatform)
+        }
 
         pub const fn reset_probe(&mut self) {}
 

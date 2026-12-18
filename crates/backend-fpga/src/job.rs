@@ -181,7 +181,7 @@ impl EngineJob {
 
 /// Sink for 32-bit engine register writes (byte offsets relative to the engine bank).
 pub trait EngineRegisters {
-    fn write_engine_reg(&mut self, reg_offset: usize, value: u32);
+    fn write_engine_reg(&mut self, reg_offset: usize, value: u32) -> Result<(), XdmaError>;
 }
 
 /// Number of 32-bit registers in the configuration window `0x000..0x040`.
@@ -201,13 +201,19 @@ impl RegisterShadow {
         self.valid = false;
     }
 
-    fn write<R: EngineRegisters>(&mut self, regs: &mut R, reg_offset: usize, value: u32) {
+    fn write<R: EngineRegisters>(
+        &mut self,
+        regs: &mut R,
+        reg_offset: usize,
+        value: u32,
+    ) -> Result<(), XdmaError> {
         let slot = reg_offset / 4;
         if self.valid && self.values[slot] == value {
-            return;
+            return Ok(());
         }
-        regs.write_engine_reg(reg_offset, value);
+        regs.write_engine_reg(reg_offset, value)?;
         self.values[slot] = value;
+        Ok(())
     }
 }
 
@@ -219,18 +225,18 @@ pub fn program_job<R: EngineRegisters>(
     job: &EngineJob,
     seq: u32,
     load_act: bool,
-) {
-    shadow.write(regs, reg::W_BASE, job.w_base);
-    shadow.write(regs, reg::W_LEN, job.w_len);
-    shadow.write(regs, reg::NB, job.nb);
-    shadow.write(regs, reg::GROUPS, job.groups);
-    shadow.write(regs, reg::ACT_SEL, 0);
-    shadow.write(regs, reg::ACT_BASE, DDR4_ACT_SLOT as u32);
-    shadow.write(regs, reg::ACT_NB, job.nb);
-    shadow.write(regs, reg::RES_BASE, DDR4_RES_SLOT as u32);
+) -> Result<(), XdmaError> {
+    shadow.write(regs, reg::W_BASE, job.w_base)?;
+    shadow.write(regs, reg::W_LEN, job.w_len)?;
+    shadow.write(regs, reg::NB, job.nb)?;
+    shadow.write(regs, reg::GROUPS, job.groups)?;
+    shadow.write(regs, reg::ACT_SEL, 0)?;
+    shadow.write(regs, reg::ACT_BASE, DDR4_ACT_SLOT as u32)?;
+    shadow.write(regs, reg::ACT_NB, job.nb)?;
+    shadow.write(regs, reg::RES_BASE, DDR4_RES_SLOT as u32)?;
     shadow.valid = true;
-    regs.write_engine_reg(reg::K, job.columns);
-    regs.write_engine_reg(reg::JOB_SEQ, seq);
+    regs.write_engine_reg(reg::K, job.columns)?;
+    regs.write_engine_reg(reg::JOB_SEQ, seq)?;
     regs.write_engine_reg(
         reg::CTRL,
         if load_act {
@@ -238,7 +244,7 @@ pub fn program_job<R: EngineRegisters>(
         } else {
             CTRL_START_REUSE_ACT
         },
-    );
+    )
 }
 
 /// Byte alignment of each job's readback inside a batch's host result buffer, so every C2H
@@ -416,6 +422,18 @@ impl<'a> ColumnMajorOut<'a> {
         }
     }
 
+    /// Transposes one job's row-major engine results (`rows * columns` little-endian `f32`,
+    /// row `r` column `c` at float `r * columns + c`) into the view. The caller checked the
+    /// shape (`check_shape(rows, columns)`) and that `bytes` holds all results.
+    pub(crate) fn scatter_row_major(&mut self, bytes: &[u8], columns: usize) {
+        let (floats, _) = bytes[..self.rows * columns * 4].as_chunks::<4>();
+        for (r, row) in floats.chunks_exact(columns).enumerate() {
+            for (c, b) in row.iter().enumerate() {
+                self.data[c * self.stride + r] = f32::from_le_bytes(*b);
+            }
+        }
+    }
+
     /// Copies densely packed column-major `values` (`rows * columns`) into the view.
     pub(crate) fn copy_from_contiguous(&mut self, values: &[f32]) -> Result<(), FpgaError> {
         if values.len() != self.result_count() {
@@ -564,8 +582,9 @@ mod tests {
     }
 
     impl EngineRegisters for RegisterLog {
-        fn write_engine_reg(&mut self, reg_offset: usize, value: u32) {
+        fn write_engine_reg(&mut self, reg_offset: usize, value: u32) -> Result<(), XdmaError> {
             self.writes.push((reg_offset, value));
+            Ok(())
         }
     }
 
@@ -638,7 +657,7 @@ mod tests {
         let mut regs = RegisterLog::default();
         let mut shadow = RegisterShadow::default();
 
-        program_job(&mut regs, &mut shadow, &job(4)?, 7, true);
+        program_job(&mut regs, &mut shadow, &job(4)?, 7, true)?;
         let first = regs.take();
         assert_eq!(first.len(), 11);
         assert_eq!(
@@ -651,7 +670,7 @@ mod tests {
         );
 
         // Same geometry and K: the shadow skips the configuration, never K.
-        program_job(&mut regs, &mut shadow, &job(4)?, 8, false);
+        program_job(&mut regs, &mut shadow, &job(4)?, 8, false)?;
         assert_eq!(
             regs.take(),
             vec![
@@ -662,7 +681,7 @@ mod tests {
         );
 
         // K = 1 is written explicitly too (a killed process may have left K > 1).
-        program_job(&mut regs, &mut shadow, &job(1)?, 9, true);
+        program_job(&mut regs, &mut shadow, &job(1)?, 9, true)?;
         assert_eq!(
             regs.take(),
             vec![
@@ -673,7 +692,7 @@ mod tests {
         );
 
         shadow.invalidate();
-        program_job(&mut regs, &mut shadow, &job(2)?, 10, false);
+        program_job(&mut regs, &mut shadow, &job(2)?, 10, false)?;
         let full = regs.take();
         assert_eq!(full.len(), 11);
         assert_eq!(full[8], (reg::K, 2));

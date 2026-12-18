@@ -4,6 +4,7 @@ mod call_trace;
 mod chat;
 mod engine;
 mod fpga_call_bench;
+mod fpga_queue_bench;
 mod gguf_model;
 mod q8k_bench;
 mod qwen4_model;
@@ -96,6 +97,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         "verify-fpga" => cmd_verify_fpga(&args[1..]),
         "bench-fpga-calls" => fpga_call_bench::cmd_bench_fpga_calls(&args[1..]),
+        "bench-fpga-queue" => fpga_queue_bench::cmd_bench_fpga_queue(&args[1..]),
         "bench-q8k" => q8k_bench::cmd_bench_q8k(&args[1..]),
         "verify-split" => {
             if args.len() > 1 {
@@ -152,6 +154,9 @@ fn print_usage() {
     );
     println!(
         "  bench-fpga-calls [--dev /dev/xdma0] [--threads N] [--fpga-cpu N] [--shares 0.05,0.11] [--k 1,2] [--iters N] [--warmup N] [--probe on|off] [--out-dir DIR]  Per-stage latency of FFN calls: CPU, CPU+FPGA split, FPGA alone"
+    );
+    println!(
+        "  bench-fpga-queue [--dev /dev/xdma0 | --sim] [--fpga-cpu N] [--iters N] [--warmup N]  Qwen4 expert-shaped batches: one call per job against one descriptor-queue batch"
     );
     println!(
         "  bench-q8k [--threads N] [--widths 5120,17408] [--k 1,2] [--iters N] [--warmup N]  Q8_K activation quantize time, calling thread vs worker pool"
