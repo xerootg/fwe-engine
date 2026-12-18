@@ -1,0 +1,30 @@
+<|im_start|>system
+You are a careful senior Rust engineer. Answer precisely and concisely.<|im_end|>
+<|im_start|>user
+I am reviewing a small Rust helper in our inference server and I am not sure it is correct. It is supposed to split a stream of UTF-8 bytes coming from the tokenizer into complete characters, keeping any incomplete trailing sequence for the next call.
+
+```rust
+fn flush_utf8(pending: &mut Vec<u8>, out: &mut String) {
+    match std::str::from_utf8(pending) {
+        Ok(s) => {
+            out.push_str(s);
+            pending.clear();
+        }
+        Err(e) => {
+            let valid = e.valid_up_to();
+            out.push_str(std::str::from_utf8(&pending[..valid]).unwrap());
+            pending.drain(..valid);
+        }
+    }
+}
+```
+
+Questions:
+1. What happens if the tokenizer emits a byte sequence that is invalid UTF-8, not just incomplete? Can `pending` grow without bound?
+2. Is the `unwrap()` safe here? Our lint config denies `unwrap_used`, so how would you write it instead?
+3. Please give a corrected version that handles both cases, replaces invalid bytes with U+FFFD, and keeps at most 3 pending bytes. Keep the answer short.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
