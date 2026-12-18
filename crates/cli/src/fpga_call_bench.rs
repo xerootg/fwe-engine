@@ -21,7 +21,30 @@ use crate::call_trace::{self, CallPath, CallRecord, CallSpans, CallTrace};
 use crate::gguf_model::{DEFAULT_FPGA_MAX_K, Iq4XsProjection};
 
 const USAGE: &str = "usage: fwe bench-fpga-calls [--dev /dev/xdma0] [--threads N] [--fpga-cpu N] \
-                     [--shares 0.05,0.11] [--k 1,2] [--iters N] [--warmup N] [--out-dir DIR]";
+                     [--shares 0.05,0.11] [--k 1,2] [--iters N] [--warmup N] [--probe on|off] [--out-dir DIR]";
+
+/// Timestamps one traced split call takes with the probe on: the caller's call timer (2),
+/// `execute`'s span stopwatch (6), the worker producer's submit and finish marks (3 + 3), the
+/// worker thread's pop/done marks (2) and the XDMA device's per-job phase marks (4 + 2).
+const SPLIT_CALL_PROBES: usize = 22;
+/// Of those, the timestamps taken on the calling (CPU critical path) thread.
+const SPLIT_CALL_CALLER_PROBES: usize = 14;
+/// Timestamps of a traced all-CPU call: call timer (2) and span stopwatch (3).
+const CPU_CALL_PROBES: usize = 5;
+
+/// Median cost in ns of one `Instant::now()`, from back-to-back pairs.
+fn probe_cost_ns() -> u64 {
+    const PAIRS: usize = 200_001;
+    let mut deltas: Vec<u64> = (0..PAIRS)
+        .map(|_| {
+            let a = Instant::now();
+            let b = Instant::now();
+            u64::try_from(b.duration_since(a).as_nanos()).unwrap_or(u64::MAX)
+        })
+        .collect();
+    deltas.sort_unstable();
+    deltas[PAIRS / 2]
+}
 
 /// Deterministic xorshift64* stream for synthetic weights and activations.
 struct Rng(u64);
@@ -72,6 +95,8 @@ struct Args {
     ks: Vec<usize>,
     iters: usize,
     warmup: usize,
+    /// Record spans and the FPGA call timeline (`false` keeps only the per-call total).
+    probe: bool,
     out_dir: Option<PathBuf>,
 }
 
@@ -94,6 +119,7 @@ fn parse_args(args: &[String]) -> Result<Args, Box<dyn std::error::Error>> {
         ks: vec![2],
         iters: 100,
         warmup: 5,
+        probe: true,
         out_dir: None,
     };
     let mut i = 0;
@@ -111,6 +137,13 @@ fn parse_args(args: &[String]) -> Result<Args, Box<dyn std::error::Error>> {
             "--iters" => a.iters = value.parse()?,
             "--warmup" => a.warmup = value.parse()?,
             "--out-dir" => a.out_dir = Some(PathBuf::from(value)),
+            "--probe" => {
+                a.probe = match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("`--probe` takes on|off ({USAGE})").into()),
+                }
+            }
             other => return Err(format!("unknown flag `{other}` ({USAGE})").into()),
         }
         i += 2;
@@ -185,12 +218,19 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
     let calls_per_share = a.iters * a.ks.len() * shapes.len() * 3;
     println!(
         "bench-fpga-calls: Qwen3.8 FFN gate/up {inter}x{h}, down {h}x{inter} IQ4_XS, threads={}, \
-         fpga_cpu={:?}, K={:?}, {} iters (+{} warmup) per share",
+         fpga_cpu={:?}, K={:?}, {} iters (+{} warmup) per share, probe={}",
         cpu.num_threads(),
         a.fpga_cpu,
         a.ks,
         a.iters,
-        a.warmup
+        a.warmup,
+        if a.probe { "on" } else { "off" },
+    );
+    let probe_ns = probe_cost_ns();
+    println!(
+        "probe cost: {probe_ns} ns median per timestamp; a traced split call takes          {SPLIT_CALL_PROBES} ({SPLIT_CALL_CALLER_PROBES} on the calling thread, ~{:.2} us),          an all-CPU call {CPU_CALL_PROBES} (~{:.2} us)",
+        (SPLIT_CALL_CALLER_PROBES as u64 * probe_ns) as f64 / 1e3,
+        (CPU_CALL_PROBES as u64 * probe_ns) as f64 / 1e3,
     );
 
     for &share in &a.shares {
@@ -209,7 +249,7 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
         if split.iter().any(|p| p.fpga_rows() == 0) {
             return Err(format!("share {share} placed no FPGA rows on some projection").into());
         }
-        fpga.set_call_probe(true)?;
+        fpga.set_call_probe(a.probe)?;
         let mut trace = CallTrace::with_capacity(calls_per_share);
 
         for iter in 0..a.warmup + a.iters {
@@ -226,13 +266,14 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
                             &x_inter[..k * inter]
                         };
                         let mut spans = CallSpans::default();
+                        let probe = if a.probe { Some(&mut spans) } else { None };
                         let t0 = Instant::now();
                         let fpga_rows = match path {
                             CallPath::Cpu => {
                                 host[idx].execute(
                                     &mut cpu,
                                     None,
-                                    &mut spans,
+                                    probe,
                                     &mut q8k,
                                     &mut split_scratch,
                                     cols,
@@ -245,7 +286,7 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
                                 split[idx].execute(
                                     &mut cpu,
                                     Some(&mut fpga),
-                                    &mut spans,
+                                    probe,
                                     &mut q8k,
                                     &mut split_scratch,
                                     cols,
@@ -258,7 +299,7 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
                                 let rows = split[idx].fpga_rows();
                                 split[idx].execute_fpga_only(
                                     &mut fpga,
-                                    &mut spans,
+                                    probe,
                                     &mut q8k,
                                     cols,
                                     input,

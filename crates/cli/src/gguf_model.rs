@@ -854,13 +854,13 @@ impl Iq4XsProjection {
         self.0.out_dim()
     }
 
-    /// The model's projection call (`LoadedMatrix::execute`), recording `spans`.
+    /// The model's projection call (`LoadedMatrix::execute`), recording `spans` when given.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute(
         &self,
         backend: &mut CpuBackend,
         fpga: Option<&mut FpgaBackend>,
-        spans: &mut CallSpans,
+        spans: Option<&mut CallSpans>,
         q8k_scratch: &mut [Q8KBlock],
         split_cpu_scratch: &mut [f32],
         columns: ColumnBatch,
@@ -873,7 +873,7 @@ impl Iq4XsProjection {
             None,
             fpga,
             &mut stats,
-            Some(spans),
+            spans,
             q8k_scratch,
             split_cpu_scratch,
             columns,
@@ -883,12 +883,12 @@ impl Iq4XsProjection {
     }
 
     /// Only the FPGA rows of a split projection with the CPU idle: quantize, submit, finish.
-    /// `output` holds `fpga_rows` floats per column.
+    /// `output` holds `fpga_rows` floats per column. Records `spans` when given.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_fpga_only(
         &self,
         fpga: &mut FpgaBackend,
-        spans: &mut CallSpans,
+        spans: Option<&mut CallSpans>,
         q8k_scratch: &mut [Q8KBlock],
         columns: ColumnBatch,
         input: &[f32],
@@ -912,7 +912,7 @@ impl Iq4XsProjection {
                 "FPGA-only input/output slice length mismatch",
             ));
         }
-        let mut lap = Lap::start(true);
+        let mut lap = Lap::start(spans.is_some());
         let q8_acts = quantize_activations_q8k(input, *in_dim, k, *sb_per_row, q8k_scratch)?;
         let quant_ns = lap.next();
         let pending = fpga
@@ -923,13 +923,15 @@ impl Iq4XsProjection {
             .map_err(|_| ModelError::WeightProvider("FPGA-only output view invalid"))?;
         fpga.finish_uploaded_slice(pending, dst)
             .map_err(|_| ModelError::WeightProvider("FPGA finish failed"))?;
-        *spans = CallSpans {
-            fpga: true,
-            quant_ns,
-            submit_ns,
-            finish_ns: lap.next(),
-            ..CallSpans::default()
-        };
+        if let Some(s) = spans {
+            *s = CallSpans {
+                fpga: true,
+                quant_ns,
+                submit_ns,
+                finish_ns: lap.next(),
+                ..CallSpans::default()
+            };
+        }
         Ok(())
     }
 }
@@ -3337,7 +3339,7 @@ mod tests {
         host.execute(
             &mut cpu,
             None,
-            &mut spans,
+            Some(&mut spans),
             &mut q8k,
             &mut scratch,
             cols,
@@ -3356,7 +3358,7 @@ mod tests {
         split.execute(
             &mut cpu,
             Some(&mut fpga),
-            &mut spans,
+            Some(&mut spans),
             &mut q8k,
             &mut scratch,
             cols,
@@ -3371,7 +3373,14 @@ mod tests {
         );
 
         let mut fpga_out = vec![0.0_f32; k * rows];
-        split.execute_fpga_only(&mut fpga, &mut spans, &mut q8k, cols, &input, &mut fpga_out)?;
+        split.execute_fpga_only(
+            &mut fpga,
+            Some(&mut spans),
+            &mut q8k,
+            cols,
+            &input,
+            &mut fpga_out,
+        )?;
         assert!(spans.fpga);
         for c in 0..k {
             for r in 0..rows {
@@ -3382,7 +3391,7 @@ mod tests {
             }
         }
         assert!(
-            host.execute_fpga_only(&mut fpga, &mut spans, &mut q8k, cols, &input, &mut fpga_out)
+            host.execute_fpga_only(&mut fpga, None, &mut q8k, cols, &input, &mut fpga_out)
                 .is_err()
         );
         Ok(())
