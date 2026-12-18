@@ -30,11 +30,6 @@ const WORKER_SPIN_ITERS: u32 = 4096;
 /// Minimum row count per thread before engaging background workers.
 const MIN_ROWS_PER_WORKER: usize = 8;
 
-/// Minimum Q8_K super-blocks (256 activations each) per thread before activation quantization
-/// engages background workers; below `2 *` this the caller quantizes alone because waking the
-/// pool costs more than the blocks it would hand off.
-const MIN_Q8K_BLOCKS_PER_WORKER: usize = 2;
-
 /// Type-erased read-only pointer view of a validated 3D MoE expert matrix for parallel dispatch.
 #[derive(Clone, Copy)]
 enum MoeMatrixPtr {
@@ -775,10 +770,11 @@ impl RowWorkerPool {
             return Ok(());
         }
 
-        let active_threads = self
-            .num_threads
-            .min(total_blocks / MIN_Q8K_BLOCKS_PER_WORKER)
-            .max(1);
+        // One super-block per thread is already a win on a 16-thread pool: a 256-value block
+        // costs ~0.8 us to quantize, a dispatch to spinning workers ~1 us, and handing out two
+        // or more blocks beat keeping them on the caller at every width and column count
+        // measured. Only a lone block stays on the calling thread.
+        let active_threads = self.num_threads.min(total_blocks);
 
         if active_threads <= 1 || self.threads.is_empty() {
             for (i, dst) in out.iter_mut().enumerate() {
