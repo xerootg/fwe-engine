@@ -202,6 +202,16 @@ impl ActiveEngine {
         }
     }
 
+    /// Starts the per-call IQ4_XS projection trace (Qwen3.8 only).
+    pub(crate) fn enable_call_trace(&mut self, capacity: usize) -> Result<(), String> {
+        match self {
+            Self::Qwen35 { model, .. } => model
+                .enable_call_trace(capacity)
+                .map_err(|err| err.to_string()),
+            Self::Qwen4 { .. } => Err("`--call-trace` supports qwen35 models only".to_owned()),
+        }
+    }
+
     pub(crate) fn reset_profile(&mut self) {
         match self {
             Self::Qwen35 { model, .. } => model.reset_profile(),

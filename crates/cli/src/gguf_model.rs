@@ -31,6 +31,8 @@ use fwe_formats::gguf::{GgufError, GgufFile};
 use fwe_formats::model_bundle::{ModelBundleError, ModelBundleReader, ModelTensorStorage};
 use fwe_runtime::model::{ModelError, ProjectionOp, Qwen35Weights};
 
+use crate::call_trace::{CallPath, CallRecord, CallSpans, CallTrace};
+
 /// Hard cap on a single 2D matrix tensor payload loaded into host RAM (8 GiB).
 const MAX_SINGLE_MATRIX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
@@ -296,6 +298,25 @@ fn read_bundle_matrix_raw(
     Ok((encoding, raw))
 }
 
+/// Consecutive-span stopwatch that reads the clock only while switched on.
+struct Lap(Option<Instant>);
+
+impl Lap {
+    fn start(on: bool) -> Self {
+        Self(on.then(Instant::now))
+    }
+
+    /// Nanoseconds since the previous mark (`0` while off), starting the next span.
+    fn next(&mut self) -> u64 {
+        self.0.as_mut().map_or(0, |t| {
+            let now = Instant::now();
+            let d = u64::try_from(now.duration_since(*t).as_nanos()).unwrap_or(u64::MAX);
+            *t = now;
+            d
+        })
+    }
+}
+
 #[derive(Debug)]
 enum LoadedMatrix {
     Iq4Xs {
@@ -464,6 +485,15 @@ impl LoadedMatrix {
         }
 
         let cpu_mat = Self::from_raw_cpu(name, encoding, raw, expected_in, expected_out)?;
+        Self::place_on_fpga(cpu_mat, fpga)
+    }
+
+    /// Splits an IQ4_XS host matrix's leading `row_share` rows onto `fpga` (rounded down to
+    /// whole row groups, bounded by the result slot and free DDR4); anything else stays as is.
+    fn place_on_fpga(
+        cpu_mat: Self,
+        fpga: Option<(&mut FpgaBackend, f64, usize)>,
+    ) -> Result<Self, GgufModelError> {
         if let Self::Iq4Xs {
             blocks,
             in_dim,
@@ -538,6 +568,19 @@ impl LoadedMatrix {
         matches!(self, Self::Iq4XsFpgaSplit { .. })
     }
 
+    /// FPGA rows of a split matrix (`0` otherwise).
+    const fn fpga_rows(&self) -> usize {
+        match self {
+            Self::Iq4XsFpgaSplit { fpga_rows, .. } => *fpga_rows,
+            _ => 0,
+        }
+    }
+
+    /// Whether a call on this matrix is traced (the IQ4_XS host and split paths).
+    const fn is_traced(&self) -> bool {
+        matches!(self, Self::Iq4Xs { .. } | Self::Iq4XsFpgaSplit { .. })
+    }
+
     fn dequantize_row_into(&self, row: usize, dst: &mut [f32]) -> Result<(), ModelError> {
         if row >= self.out_dim() || dst.len() != self.in_dim() {
             return Err(ModelError::WeightProvider(
@@ -591,7 +634,7 @@ impl LoadedMatrix {
         cuda: Option<&mut CudaBackend>,
         fpga: Option<&mut FpgaBackend>,
         fpga_stats: &mut XdmaJobStats,
-        fpga_wait_ns: Option<&mut u64>,
+        spans: Option<&mut CallSpans>,
         q8k_scratch: &mut [Q8KBlock],
         split_cpu_scratch: &mut [f32],
         columns: ColumnBatch,
@@ -616,10 +659,20 @@ impl LoadedMatrix {
             Self::Iq4Xs {
                 blocks, sb_per_row, ..
             } => {
+                let mut lap = Lap::start(spans.is_some());
                 let q8_acts = quantize_activations_q8k(input, in_dim, k, *sb_per_row, q8k_scratch)?;
+                let quant_ns = lap.next();
                 backend
                     .execute_iq4_xs_direct(blocks, q8_acts, *sb_per_row, out_dim, columns, output)
-                    .map_err(|_| ModelError::WeightProvider("CPU IQ4_XS execution failed"))
+                    .map_err(|_| ModelError::WeightProvider("CPU IQ4_XS execution failed"))?;
+                if let Some(s) = spans {
+                    *s = CallSpans {
+                        quant_ns,
+                        cpu_ns: lap.next(),
+                        ..CallSpans::default()
+                    };
+                }
+                Ok(())
             }
             Self::Iq4XsFpgaSplit {
                 all_cpu_blocks,
@@ -629,9 +682,11 @@ impl LoadedMatrix {
                 sb_per_row,
                 ..
             } => {
+                let mut lap = Lap::start(spans.is_some());
                 let q8_acts = quantize_activations_q8k(input, in_dim, k, *sb_per_row, q8k_scratch)?;
+                let quant_ns = lap.next();
                 if k > *fpga_max_k {
-                    return backend
+                    backend
                         .execute_iq4_xs_direct(
                             all_cpu_blocks,
                             q8_acts,
@@ -642,7 +697,15 @@ impl LoadedMatrix {
                         )
                         .map_err(|_| {
                             ModelError::WeightProvider("CPU prefill fallback execution failed")
-                        });
+                        })?;
+                    if let Some(s) = spans {
+                        *s = CallSpans {
+                            quant_ns,
+                            cpu_ns: lap.next(),
+                            ..CallSpans::default()
+                        };
+                    }
+                    return Ok(());
                 }
                 let fpga_dev = fpga.ok_or(ModelError::WeightProvider(
                     "FPGA-split matrix scheduled without initialized FPGA backend",
@@ -673,6 +736,7 @@ impl LoadedMatrix {
                 let pending = fpga_dev
                     .submit_uploaded_slice(*fpga_slice, q8_acts, columns)
                     .map_err(|_| ModelError::WeightProvider("FPGA split submit failed"))?;
+                let submit_ns = lap.next();
                 // 2. Run complementary CPU rows concurrently on the worker pool. One column writes
                 //    straight into `output[fpga_rows..]`; K columns go through scratch because
                 //    each column's CPU rows sit `out_dim` floats apart in `output`.
@@ -695,10 +759,10 @@ impl LoadedMatrix {
                         &mut split_cpu_scratch[..cpu_out_len],
                     )
                 };
+                let cpu_ns = lap.next();
                 // 3. Always join the in-flight FPGA job before returning so hardware never stays
                 //    busy. The engine's row-major readback is transposed straight into rows
                 //    `[0..fpga_rows)` of every output column (stride `out_dim`).
-                let t_wait = fpga_wait_ns.as_ref().map(|_| Instant::now());
                 let fpga_res = match ColumnMajorOut::strided(output, *fpga_rows, k, out_dim) {
                     Ok(fpga_dst) => fpga_dev.finish_uploaded_slice(pending, fpga_dst),
                     Err(err) => {
@@ -706,10 +770,7 @@ impl LoadedMatrix {
                         Err(err)
                     }
                 };
-                if let (Some(acc), Some(t0)) = (fpga_wait_ns, t_wait) {
-                    *acc = acc
-                        .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                }
+                let finish_ns = lap.next();
                 cpu_res.map_err(|_| ModelError::WeightProvider("CPU split execution failed"))?;
                 let st =
                     fpga_res.map_err(|_| ModelError::WeightProvider("FPGA split finish failed"))?;
@@ -723,6 +784,16 @@ impl LoadedMatrix {
                         let dst_base = col * out_dim + *fpga_rows;
                         output[dst_base..dst_base + cpu_rows].copy_from_slice(src);
                     }
+                }
+                if let Some(s) = spans {
+                    *s = CallSpans {
+                        fpga: true,
+                        quant_ns,
+                        submit_ns,
+                        cpu_ns,
+                        finish_ns,
+                        place_ns: lap.next(),
+                    };
                 }
                 Ok(())
             }
@@ -740,6 +811,126 @@ impl LoadedMatrix {
                     .map_err(|_| ModelError::WeightProvider("CUDA matrix execution failed"))
             }
         }
+    }
+}
+
+/// One IQ4_XS projection placed exactly as the model loader places it (host-only, or split
+/// with the FPGA), so benchmarks replay the model's per-call path on synthetic weights.
+#[derive(Debug)]
+pub(crate) struct Iq4XsProjection(LoadedMatrix);
+
+impl Iq4XsProjection {
+    /// Places `out_dim` rows of `in_dim / QK_K` blocks each, splitting `row_share` of the rows
+    /// onto the FPGA when `fpga` is given.
+    pub(crate) fn place(
+        blocks: Vec<Iq4XsBlock>,
+        in_dim: usize,
+        out_dim: usize,
+        fpga: Option<(&mut FpgaBackend, f64, usize)>,
+    ) -> Result<Self, GgufModelError> {
+        let sb_per_row = in_dim / QK_K;
+        if !in_dim.is_multiple_of(QK_K) || out_dim.checked_mul(sb_per_row) != Some(blocks.len()) {
+            return Err(GgufModelError::InvalidQuantLayout(
+                "synthetic IQ4_XS projection".to_owned(),
+            ));
+        }
+        let cpu_mat = LoadedMatrix::Iq4Xs {
+            blocks,
+            in_dim,
+            out_dim,
+            sb_per_row,
+        };
+        LoadedMatrix::place_on_fpga(cpu_mat, fpga).map(Self)
+    }
+
+    /// Rows on the FPGA (`0` when the projection stayed on the host).
+    #[must_use]
+    pub(crate) const fn fpga_rows(&self) -> usize {
+        self.0.fpga_rows()
+    }
+
+    #[must_use]
+    pub(crate) const fn out_dim(&self) -> usize {
+        self.0.out_dim()
+    }
+
+    /// The model's projection call (`LoadedMatrix::execute`), recording `spans`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute(
+        &self,
+        backend: &mut CpuBackend,
+        fpga: Option<&mut FpgaBackend>,
+        spans: &mut CallSpans,
+        q8k_scratch: &mut [Q8KBlock],
+        split_cpu_scratch: &mut [f32],
+        columns: ColumnBatch,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), ModelError> {
+        let mut stats = XdmaJobStats::default();
+        self.0.execute(
+            backend,
+            None,
+            fpga,
+            &mut stats,
+            Some(spans),
+            q8k_scratch,
+            split_cpu_scratch,
+            columns,
+            input,
+            output,
+        )
+    }
+
+    /// Only the FPGA rows of a split projection with the CPU idle: quantize, submit, finish.
+    /// `output` holds `fpga_rows` floats per column.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_fpga_only(
+        &self,
+        fpga: &mut FpgaBackend,
+        spans: &mut CallSpans,
+        q8k_scratch: &mut [Q8KBlock],
+        columns: ColumnBatch,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), ModelError> {
+        let LoadedMatrix::Iq4XsFpgaSplit {
+            fpga_slice,
+            in_dim,
+            fpga_rows,
+            sb_per_row,
+            ..
+        } = &self.0
+        else {
+            return Err(ModelError::WeightProvider(
+                "FPGA-only call on a projection without FPGA rows",
+            ));
+        };
+        let k = columns.get();
+        if input.len() != k * in_dim || output.len() != k * fpga_rows {
+            return Err(ModelError::WeightProvider(
+                "FPGA-only input/output slice length mismatch",
+            ));
+        }
+        let mut lap = Lap::start(true);
+        let q8_acts = quantize_activations_q8k(input, *in_dim, k, *sb_per_row, q8k_scratch)?;
+        let quant_ns = lap.next();
+        let pending = fpga
+            .submit_uploaded_slice(*fpga_slice, q8_acts, columns)
+            .map_err(|_| ModelError::WeightProvider("FPGA submit failed"))?;
+        let submit_ns = lap.next();
+        let dst = ColumnMajorOut::contiguous(output, *fpga_rows)
+            .map_err(|_| ModelError::WeightProvider("FPGA-only output view invalid"))?;
+        fpga.finish_uploaded_slice(pending, dst)
+            .map_err(|_| ModelError::WeightProvider("FPGA finish failed"))?;
+        *spans = CallSpans {
+            fpga: true,
+            quant_ns,
+            submit_ns,
+            finish_ns: lap.next(),
+            ..CallSpans::default()
+        };
+        Ok(())
     }
 }
 
@@ -868,6 +1059,8 @@ pub struct GgufCpuModel {
     profile: ModelProfile,
     q8k_scratch: Vec<Q8KBlock>,
     split_cpu_scratch: Vec<f32>,
+    /// Per-call trace of IQ4_XS projections, recorded while profiling is on.
+    call_trace: Option<CallTrace>,
 }
 
 impl GgufCpuModel {
@@ -1455,7 +1648,23 @@ impl GgufCpuModel {
             profile: ModelProfile::default(),
             q8k_scratch,
             split_cpu_scratch,
+            call_trace: None,
         })
+    }
+
+    /// Starts tracing IQ4_XS projection calls (up to `capacity` records, kept while profiling
+    /// is on) and switches on the FPGA backend's per-call latency probe.
+    pub fn enable_call_trace(&mut self, capacity: usize) -> Result<(), GgufModelError> {
+        if let Some(fpga) = self.fpga.as_mut() {
+            fpga.set_call_probe(true).map_err(GgufModelError::Fpga)?;
+        }
+        self.call_trace = Some(CallTrace::with_capacity(capacity));
+        Ok(())
+    }
+
+    #[must_use]
+    pub(crate) const fn call_trace(&self) -> Option<&CallTrace> {
+        self.call_trace.as_ref()
     }
 
     #[must_use]
@@ -1550,6 +1759,9 @@ impl GgufCpuModel {
 
     pub fn reset_profile(&mut self) {
         self.profile = ModelProfile::default();
+        if let Some(trace) = self.call_trace.as_mut() {
+            trace.clear();
+        }
     }
 
     #[must_use]
@@ -1789,15 +2001,13 @@ impl Qwen35Weights for GgufCpuModel {
     ) -> Result<(), ModelError> {
         let t0 = self.profile_enabled.then(Instant::now);
         let mat = self.weights.matrix_for_op(op)?;
-        let fpga_wait = self
-            .profile_enabled
-            .then_some(&mut self.profile.fpga_split_wait_ns);
+        let mut spans = CallSpans::default();
         mat.execute(
             &mut self.backend,
             self.cuda.as_mut(),
             self.fpga.as_mut(),
             &mut self.fpga_stats,
-            fpga_wait,
+            self.profile_enabled.then_some(&mut spans),
             &mut self.q8k_scratch,
             &mut self.split_cpu_scratch,
             columns,
@@ -1806,6 +2016,33 @@ impl Qwen35Weights for GgufCpuModel {
         )?;
         if let Some(start) = t0 {
             let dt = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.profile.fpga_split_wait_ns = self
+                .profile
+                .fpga_split_wait_ns
+                .saturating_add(spans.finish_ns);
+            if let Some(trace) = self.call_trace.as_mut()
+                && mat.is_traced()
+            {
+                trace.push(CallRecord {
+                    op,
+                    path: if spans.fpga {
+                        CallPath::Split
+                    } else {
+                        CallPath::Cpu
+                    },
+                    columns: columns.get(),
+                    in_dim: mat.in_dim(),
+                    out_dim: mat.out_dim(),
+                    fpga_rows: if spans.fpga { mat.fpga_rows() } else { 0 },
+                    total_ns: dt,
+                    spans,
+                    fpga: if spans.fpga {
+                        self.fpga.as_ref().and_then(FpgaBackend::last_call_timing)
+                    } else {
+                        None
+                    },
+                });
+            }
             match mat {
                 LoadedMatrix::Cuda { .. } => {
                     if matches!(op, ProjectionOp::OutputHead | ProjectionOp::MtpOutputHead) {
@@ -3068,6 +3305,86 @@ mod tests {
                 "CPTC bundle K=3 vs K=1 logit mismatch at {i}: k1={a} vs k3={b}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn iq4_xs_projection_split_and_fpga_only_match_the_host_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (in_dim, out_dim, k) = (2 * QK_K, 64usize, 2usize);
+        let sb = in_dim / QK_K;
+        let blocks: Vec<Iq4XsBlock> = (0..out_dim * sb)
+            .map(|i| {
+                let mut qs = [0u8; 128];
+                for (j, q) in qs.iter_mut().enumerate() {
+                    *q = ((i * 7 + j * 13) & 0xff) as u8;
+                }
+                Iq4XsBlock::from_parts(0x3000, (i & 0xffff) as u16, [i as u8, 3, 5, 7], qs)
+            })
+            .collect();
+        let input: Vec<f32> = (0..k * in_dim)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.02)
+            .collect();
+        let cols = ColumnBatch::new(k)?;
+        let mut cpu = CpuBackend::host_ddr5_profile_with_threads(1, 2)?;
+        let mut q8k = vec![Q8KBlock::zero(); k * sb];
+        let mut scratch = vec![0.0_f32; k * out_dim];
+
+        let host = Iq4XsProjection::place(blocks.clone(), in_dim, out_dim, None)?;
+        assert_eq!(host.fpga_rows(), 0);
+        let mut want = vec![0.0_f32; k * out_dim];
+        let mut spans = CallSpans::default();
+        host.execute(
+            &mut cpu,
+            None,
+            &mut spans,
+            &mut q8k,
+            &mut scratch,
+            cols,
+            &input,
+            &mut want,
+        )?;
+        assert!(!spans.fpga);
+
+        let profile = FpgaBoardProfile::kintex_ku5p(false)?;
+        let mut fpga = FpgaBackend::new_simulated_async(profile, out_dim, 4, None)?;
+        let split = Iq4XsProjection::place(blocks, in_dim, out_dim, Some((&mut fpga, 0.25, 4)))?;
+        let rows = split.fpga_rows();
+        assert!(rows > 0 && rows < out_dim);
+
+        let mut got = vec![0.0_f32; k * out_dim];
+        split.execute(
+            &mut cpu,
+            Some(&mut fpga),
+            &mut spans,
+            &mut q8k,
+            &mut scratch,
+            cols,
+            &input,
+            &mut got,
+        )?;
+        assert!(spans.fpga);
+        assert!(
+            want.iter()
+                .zip(&got)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+
+        let mut fpga_out = vec![0.0_f32; k * rows];
+        split.execute_fpga_only(&mut fpga, &mut spans, &mut q8k, cols, &input, &mut fpga_out)?;
+        assert!(spans.fpga);
+        for c in 0..k {
+            for r in 0..rows {
+                assert_eq!(
+                    fpga_out[c * rows + r].to_bits(),
+                    want[c * out_dim + r].to_bits()
+                );
+            }
+        }
+        assert!(
+            host.execute_fpga_only(&mut fpga, &mut spans, &mut q8k, cols, &input, &mut fpga_out)
+                .is_err()
+        );
         Ok(())
     }
 }
