@@ -68,5 +68,6 @@ argument; keep `prompts/long.txt` under that.
 
 ## Results
 
-`results.md` keeps one dated row per config and workload, plus the draft-depth sweep.
+`results.md` keeps one dated row per config and workload, plus the draft-depth sweep;
+`results.csv` has the same rows with full id hashes.
 Add new rows at the bottom; never rewrite old ones.

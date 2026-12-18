@@ -1,0 +1,55 @@
+# Benchmark results
+
+One row per config and workload, newest at the bottom. Produced by
+`python3 bench/fwe_bench.py summarize <log dir> --engine <sha>`; see `README.md` for the
+workloads, configs and columns. Spread is half the min-max range over the reps, as % of
+the median. `ids sha256` is the first 12 hex digits of the hash of the greedy ids (full
+hashes in `results.csv`); rows with the same model, workload and hash produced identical
+tokens.
+
+## 2026-12-17 baseline (engine 9998565)
+
+Machine: the 16-thread desktop with an RTX 3050 6 GB and the Kintex XCKU5P FPGA (K-column
+bitstream, K_MAX 4). Binary built from main 9998565 with CUDA. Pinned `taskset -c 0-15`,
+`--threads 16`; FPGA worker on CPU 16.
+
+Notes:
+- Qwen4 QSA mode: CUDA QSA (default) beats `--no-cuda-qsa` on both quants on `long`
+  (UD: prefill 12.87 vs 10.77 tok/s, decode 8.98 vs 2.93; HW: 16.82 vs 13.57, 11.03 vs
+  3.34), with identical ids. `q4-ud` and `q4-hw` are therefore the Qwen4 configs; the
+  `-hostqsa` rows are the single A/B run. The first `q4-ud`/`q4-hw` `long` rep is the
+  A/B run.
+- GPU-only and GPU+FPGA Qwen3.8 produce identical ids on both workloads.
+- `long` is 30,497 tokens with both tokenizers.
+
+| date | engine | model | config | workload | prompt tok | prefill tok/s | decode tok/s | ms/step | MTP | n-gram | peak RSS GiB | peak GPU MiB | ids sha256 | notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-17 | 9998565 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu | chat | 293 | 11.55 ±6.7% | 5.90 ±3.6% | 169.4 | 107/132 | 8/8 | 9.75 | 5578 | `6cd83839e43f` | n=3 |
+| 2026-12-17 | 9998565 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga | chat | 293 | 11.08 ±0.5% | 6.05 ±0.7% | 165.4 | 107/132 | 8/8 | 9.50 | 5578 | `6cd83839e43f` | n=3; FPGA 7.62 GB/s |
+| 2026-12-17 | 9998565 | Qwen4-35B-A3B UD-Q4_K_XL | q4-ud | chat | 293 | 18.74 ±0.6% | 12.59 ±0.1% | 79.5 | 101/133 | 10/11 | 21.05 | 3452 | `b30f63981e20` | n=3 |
+| 2026-12-17 | 9998565 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 30.70 ±2.3% | 17.82 ±0.1% | 56.1 | 73/88 | 44/50 | 17.02 | 3512 | `950ac1a4eea5` | n=3 |
+| 2026-12-17 | 9998565 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu | long | 30497 | 5.75 ±0.5% | 2.88 ±0.5% | 347.2 | 57/70 | 0/0 | 10.41 | 5578 | `289708942edb` | n=3 |
+| 2026-12-17 | 9998565 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga | long | 30497 | 5.90 ±0.6% | 2.98 ±0.3% | 336.1 | 57/70 | 0/0 | 10.41 | 5578 | `289708942edb` | n=3; FPGA 7.62 GB/s |
+| 2026-12-17 | 9998565 | Qwen4-35B-A3B UD-Q4_K_XL | q4-ud | long | 30497 | 12.98 ±0.5% | 8.98 ±0.4% | 111.4 | 51/74 | 0/1 | 21.24 | 3452 | `9f72830b34c9` | n=3 |
+| 2026-12-17 | 9998565 | Qwen4-35B-A3B UD-Q4_K_XL | q4-ud-hostqsa | long | 30497 | 10.77 n=1 | 2.93 n=1 | 341.0 | 51/73 | 1/1 | 21.57 | 3012 | `9f72830b34c9` | n=1 |
+| 2026-12-17 | 9998565 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 16.82 ±0.2% | 11.01 ±0.3% | 90.8 | 51/66 | 4/5 | 17.22 | 3512 | `c79570c55077` | n=3 |
+| 2026-12-17 | 9998565 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw-hostqsa | long | 30497 | 13.57 n=1 | 3.34 n=1 | 299.6 | 54/65 | 4/4 | 17.55 | 3072 | `c79570c55077` | n=1 |
+
+### Speculative draft-depth sweep (`chat`, `--spec-draft-max` 1/2/3)
+
+MTP and n-gram stay on as in production; `--fpga-max-k 4`, so a depth-3 verify (K=4) is
+one FPGA job. `mean K/verify` is the mean number of columns per trunk verify pass (the
+profiler has no per-K histogram). Qwen4 sweep is on `q4-hw`, the faster Qwen4 config;
+chained MTP drafting works there. Greedy ids are identical across depths for every config.
+
+| date | engine | config | workload | draft max | decode tok/s | MTP acc | n-gram acc | mean K/verify | ms/step | fpga_split ms | FPGA wait ms | cpu_iq4xs ms | ids sha256 | notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-17 | 9998565 | q38-gpu | chat | 1 | 5.90 ±2.4% | 321/396 (81%) | 24/24 (100%) | 2.00 | 169.37 | 0.00 | 0.00 | 82.64 | `6cd83839e43f` | n=3 |
+| 2026-12-17 | 9998565 | q38-gpu | chat | 2 | 5.48 ±0.9% | 429/576 (74%) | 30/30 (100%) | 2.64 | 182.53 | 0.00 | 0.00 | 85.94 | `6cd83839e43f` | n=3 |
+| 2026-12-17 | 9998565 | q38-gpu | chat | 3 | 4.74 ±0.3% | 474/747 (63%) | 30/30 (100%) | 3.07 | 210.84 | 0.00 | 0.00 | 101.18 | `6cd83839e43f` | n=3 |
+| 2026-12-17 | 9998565 | q38-gpu-fpga | chat | 1 | 6.04 ±0.2% | 321/396 (81%) | 24/24 (100%) | 2.00 | 165.59 | 79.37 | 2.05 | 0.00 | `6cd83839e43f` | n=3 |
+| 2026-12-17 | 9998565 | q38-gpu-fpga | chat | 2 | 5.71 ±0.8% | 429/576 (74%) | 30/30 (100%) | 2.64 | 175.28 | 79.32 | 1.66 | 0.00 | `6cd83839e43f` | n=3 |
+| 2026-12-17 | 9998565 | q38-gpu-fpga | chat | 3 | 4.90 ±0.6% | 474/747 (63%) | 30/30 (100%) | 3.07 | 203.94 | 94.32 | 1.56 | 0.00 | `6cd83839e43f` | n=3 |
+| 2026-12-17 | 9998565 | q4-hw | chat | 1 | 17.78 ±0.6% | 219/264 (83%) | 132/150 (88%) | 2.00 | 56.26 | - | - | - | `950ac1a4eea5` | n=3 |
+| 2026-12-17 | 9998565 | q4-hw | chat | 2 | 16.98 ±0.5% | 288/390 (74%) | 177/210 (84%) | 2.74 | 58.91 | - | - | - | `950ac1a4eea5` | n=3 |
+| 2026-12-17 | 9998565 | q4-hw | chat | 3 | 15.11 ±0.4% | 327/525 (62%) | 183/234 (78%) | 3.48 | 66.20 | - | - | - | `950ac1a4eea5` | n=3 |
