@@ -19,6 +19,8 @@
 //! The queue path and the single-job CSR path share the halves. After any batch the
 //! single-job path's activation cache is no longer valid (the device invalidates it).
 
+use std::time::{Duration, Instant};
+
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock, QK_K, vec_dot_iq4_xs_q8_k};
 use fwe_core::tensor::ColumnBatch;
 
@@ -29,7 +31,10 @@ use crate::format::{
     activation_blob_len, pack_q8_k_activation_region,
 };
 use crate::job::{ColumnMajorOut, EngineJob};
-use crate::xdma::{XdmaError, XdmaJobStats};
+use crate::xdma::{
+    BAR0_ENGINE_BASE, BAR0_MAP_BYTES, STATUS_SEQ_SHIFT, XdmaError, XdmaJobStats, reg,
+    status_error_bits,
+};
 
 /// Queue registers (byte offsets from the engine bank, next to [`crate::xdma::reg`]).
 pub mod qreg {
@@ -56,6 +61,25 @@ pub const Q_STATUS_ERR: u32 = 1 << 2;
 pub const Q_STATUS_FETCH_ERR: u32 = 1 << 3;
 /// `Q_STATUS[31:16]`: records written so far.
 pub const Q_STATUS_DONE_SHIFT: u32 = 16;
+
+/// Error-field bit (`STATUS`/`Q_ERRS`/record `[7:2]`, shifted down by 2) of an AXI response
+/// error. A record of a resident job carries it when the half it reads was poisoned by a
+/// failed load.
+pub const QUEUE_ERR_AXI: u32 = 1 << 3;
+/// Error-field bit of a stray AXI read or write response (one nothing was waiting for). No job
+/// owns it, so it shows in `STATUS` and `Q_ERRS`, never in a record.
+pub const QUEUE_ERR_STRAY: u32 = 1 << 5;
+
+/// Completion records the BAR0 mapping holds: the record window runs from [`qreg::RECORDS`] to
+/// the end of the 32 KiB map (engine bank `0x1000..0x1FFF`).
+pub const MAX_QUEUE_RECORDS: usize = (BAR0_MAP_BYTES - BAR0_ENGINE_BASE - qreg::RECORDS) / 4;
+const _: () = assert!(MAX_QUEUE_RECORDS == 1024);
+
+/// Slowest sustained DDR4 rate a batch is assumed to stream at when sizing its timeout
+/// (bytes per second, about a fifth of what the engine measures).
+pub const QUEUE_TIMEOUT_FLOOR_BYTES_PER_SEC: f64 = 2.0e9;
+/// Extra timeout per job of a batch, for batches of many tiny jobs.
+pub const QUEUE_TIMEOUT_PER_JOB: Duration = Duration::from_millis(1);
 
 /// Descriptor format version the engine reports in `Q_PARAMS[23:16]` and this host writes.
 pub const QUEUE_DESC_VERSION: u32 = 1;
@@ -88,13 +112,20 @@ pub struct QueueParams {
 
 impl QueueParams {
     /// `None` on a bitstream without the queue (the register reads 0) or with a descriptor
-    /// format this host does not write.
+    /// format this host does not write. A depth beyond [`MAX_QUEUE_RECORDS`] (a misbuilt
+    /// bitstream or a bad read) is clamped to it: records past that would sit outside the
+    /// BAR0 mapping.
     #[must_use]
     pub const fn from_register(value: u32) -> Option<Self> {
         let depth = (value & 0xffff) as usize;
         if depth == 0 || (value >> 16) & 0xff != QUEUE_DESC_VERSION {
             return None;
         }
+        let depth = if depth > MAX_QUEUE_RECORDS {
+            MAX_QUEUE_RECORDS
+        } else {
+            depth
+        };
         Some(Self { depth })
     }
 
@@ -348,6 +379,8 @@ pub(crate) struct QueuePlan {
     /// Sum of weight beats (the engine's `BEATS_W` for the batch).
     pub(crate) weight_beats: u64,
     pub(crate) act_loads: u64,
+    /// Bytes the engine copies into activation halves (every `LOAD` job's set).
+    pub(crate) act_bytes: u64,
 }
 
 impl QueuePlan {
@@ -465,6 +498,9 @@ impl QueuePlan {
             plan.results += engine_job.result_count() as u64;
             plan.weight_beats += u64::from(engine_job.weight_beats());
             plan.act_loads += u64::from(load);
+            if load {
+                plan.act_bytes += (activation_blob_len(act.nb)? * job.columns) as u64;
+            }
             plan.jobs.push(PlannedJob {
                 rows: slice.rows(),
                 columns: job.columns,
@@ -512,6 +548,146 @@ impl QueuePlan {
         }
         Ok(())
     }
+}
+
+/// How long a batch may run: the base (single-job) timeout, plus the batch's DDR4 traffic
+/// (weights, descriptors, activation copies and results) at
+/// [`QUEUE_TIMEOUT_FLOOR_BYTES_PER_SEC`], plus [`QUEUE_TIMEOUT_PER_JOB`] per job. Never less
+/// than the earlier rule of one base timeout per started 64 jobs.
+pub(crate) fn queue_batch_timeout(base: Duration, plan: &QueuePlan) -> Duration {
+    let count = plan.jobs.len();
+    let by_count = u32::try_from(1 + count / 64)
+        .ok()
+        .and_then(|n| base.checked_mul(n))
+        .unwrap_or(Duration::MAX);
+    let bytes = plan
+        .weight_beats
+        .saturating_mul(FPGA_AXI_BEAT_BYTES as u64)
+        .saturating_add((count * QUEUE_DESC_BYTES) as u64)
+        .saturating_add(plan.act_bytes)
+        .saturating_add(plan.res_len as u64);
+    let stream = Duration::from_secs_f64(bytes as f64 / QUEUE_TIMEOUT_FLOOR_BYTES_PER_SEC);
+    let per_job = u32::try_from(count)
+        .ok()
+        .and_then(|n| QUEUE_TIMEOUT_PER_JOB.checked_mul(n))
+        .unwrap_or(Duration::MAX);
+    let by_work = base.saturating_add(stream).saturating_add(per_job);
+    by_count.max(by_work)
+}
+
+/// Reads of the engine's BAR0 register bank. The device implements it over the mmap; tests
+/// implement it over a register map, so the batch checks below run without hardware.
+pub(crate) trait EngineRegisterRead {
+    fn read_engine_reg(&self, reg_offset: usize) -> Result<u32, XdmaError>;
+}
+
+/// Polls `Q_STATUS` until the batch is done and idle. Returns the final `Q_STATUS` and the
+/// number of reads, or [`XdmaError::QueueTimeout`] once `timeout` has passed.
+pub(crate) fn poll_queue_done<R: EngineRegisterRead>(
+    regs: &R,
+    timeout: Duration,
+) -> Result<(u32, u64), XdmaError> {
+    let start = Instant::now();
+    let mut polls = 0u64;
+    loop {
+        let st = regs.read_engine_reg(qreg::Q_STATUS)?;
+        polls += 1;
+        if st & (Q_STATUS_BUSY | Q_STATUS_DONE) == Q_STATUS_DONE {
+            return Ok((st, polls));
+        }
+        if start.elapsed() > timeout {
+            return Err(XdmaError::QueueTimeout { q_status: st });
+        }
+        // Back off briefly between non-posted BAR0 reads.
+        for _ in 0..32 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Engine counters of a batch that passed [`check_queue_batch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatchCounters {
+    pub(crate) cycles: u32,
+    pub(crate) rows_written: u32,
+    pub(crate) beats_written: u32,
+}
+
+/// Decides whether a finished batch is good, from its final `Q_STATUS`, the `STATUS` word read
+/// after it, and (as needed) its records, `Q_ERRS` and counters. In order:
+///
+/// - `Q_STATUS.FETCH_ERR`: [`XdmaError::QueueFetchFault`] (no job ran).
+/// - `Q_STATUS.ERR` or fewer records than jobs: the first record with error bits, the wrong
+///   sequence or no `done` is a [`XdmaError::QueueJobFault`]. This includes `ERR_AXI` on a
+///   resident job whose half a failed load poisoned. With no such record, a short batch names
+///   the first job without a record (`record` 0); a full one falls through to the next check.
+/// - Error bits in `STATUS` or `Q_ERRS` (a stray AXI response in particular, which no record
+///   carries), or more records than jobs: [`XdmaError::QueueStatusFault`]. The next batch's `CLEAR` would wipe them, so
+///   this is the only place they are seen.
+/// - `ROWS_WR`/`BEATS_W` against the plan: [`XdmaError::QueueCountMismatch`].
+pub(crate) fn check_queue_batch<R: EngineRegisterRead>(
+    regs: &R,
+    plan: &QueuePlan,
+    q_status: u32,
+    status: u32,
+) -> Result<BatchCounters, XdmaError> {
+    if q_status & Q_STATUS_FETCH_ERR != 0 {
+        return Err(XdmaError::QueueFetchFault { q_status });
+    }
+    let count = plan.jobs.len();
+    let written = (q_status >> Q_STATUS_DONE_SHIFT) as usize;
+    if q_status & Q_STATUS_ERR != 0 || written != count {
+        for (index, job) in plan.jobs.iter().enumerate().take(written) {
+            let record = QueueRecord(regs.read_engine_reg(qreg::RECORDS + 4 * index)?);
+            if record.error_bits() != 0 || record.seq() != job.seq || !record.done() {
+                return Err(XdmaError::QueueJobFault {
+                    index,
+                    record: record.0,
+                });
+            }
+        }
+        if written < count {
+            return Err(XdmaError::QueueJobFault {
+                index: written,
+                record: 0,
+            });
+        }
+    }
+    let q_errs = regs.read_engine_reg(qreg::Q_ERRS)?;
+    if status_error_bits(status) != 0
+        || (q_errs >> 2) & 0x3f != 0
+        || q_status & Q_STATUS_ERR != 0
+        || written != count
+    {
+        return Err(XdmaError::QueueStatusFault {
+            q_status,
+            status,
+            q_errs,
+        });
+    }
+    let counters = BatchCounters {
+        cycles: regs.read_engine_reg(reg::CYC_TOTAL)?,
+        rows_written: regs.read_engine_reg(reg::ROWS_WR)?,
+        beats_written: regs.read_engine_reg(reg::BEATS_W)?,
+    };
+    if u64::from(counters.rows_written) != plan.results
+        || u64::from(counters.beats_written) != plan.weight_beats
+    {
+        return Err(XdmaError::QueueCountMismatch {
+            q_status,
+            rows_written: counters.rows_written,
+            expected_rows: plan.results,
+            beats_written: counters.beats_written,
+            expected_beats: plan.weight_beats,
+        });
+    }
+    Ok(counters)
+}
+
+/// Sequence the single-job path continues from after a batch (`STATUS[31:16]` holds the last
+/// record's sequence).
+pub(crate) const fn next_seq_after_batch(status: u32) -> u32 {
+    (status >> STATUS_SEQ_SHIFT).wrapping_add(1)
 }
 
 /// In-process model of a batch for the simulated transports. It runs the batch from the
@@ -670,6 +846,34 @@ mod tests {
             QueueParams::from_register(0x0001_0200).map(|p| p.depth()),
             Some(512)
         );
+        assert_eq!(
+            QueueParams::from_register(0x0001_0400).map(|p| p.depth()),
+            Some(1024)
+        );
+        // A depth past the record window in the BAR0 map is clamped to it.
+        assert_eq!(
+            QueueParams::from_register(0x0001_0800).map(|p| p.depth()),
+            Some(MAX_QUEUE_RECORDS)
+        );
+        assert_eq!(
+            QueueParams::from_register(0x0001_ffff).map(|p| p.depth()),
+            Some(MAX_QUEUE_RECORDS)
+        );
+        // Every record of a full-depth batch is a legal register; the next one is not.
+        let last = qreg::RECORDS + 4 * (MAX_QUEUE_RECORDS - 1);
+        assert!(crate::xdma::bar0_word_index(last).is_ok());
+        assert!(matches!(
+            crate::xdma::bar0_word_index(last + 4),
+            Err(XdmaError::RegisterOutOfRange { .. })
+        ));
+        assert!(matches!(
+            crate::xdma::bar0_word_index(qreg::RECORDS + 2),
+            Err(XdmaError::RegisterOutOfRange { .. })
+        ));
+        assert!(matches!(
+            crate::xdma::bar0_word_index(usize::MAX - 3),
+            Err(XdmaError::RegisterOutOfRange { .. })
+        ));
         let r = QueueRecord(0x1234_0042);
         assert_eq!(r.seq(), 0x1234);
         assert!(r.done());
@@ -782,5 +986,287 @@ mod tests {
         let plan = QueuePlan::build(&big_acts, &big, 4, 512, 0, &mut stage)?;
         assert!(plan.weight_beats < u64::from(u32::MAX));
         Ok(())
+    }
+    /// BAR0 engine bank as a register map, with the same bounds rule as the device.
+    #[derive(Default)]
+    struct MockRegs {
+        regs: std::collections::HashMap<usize, u32>,
+        reads: core::cell::Cell<usize>,
+    }
+
+    impl MockRegs {
+        fn set(&mut self, reg_offset: usize, value: u32) {
+            self.regs.insert(reg_offset, value);
+        }
+    }
+
+    impl EngineRegisterRead for MockRegs {
+        fn read_engine_reg(&self, reg_offset: usize) -> Result<u32, XdmaError> {
+            crate::xdma::bar0_word_index(reg_offset)?;
+            self.reads.set(self.reads.get() + 1);
+            Ok(self.regs.get(&reg_offset).copied().unwrap_or(0))
+        }
+    }
+
+    const DONE_RECORD: u32 = 2;
+    const STATUS_STRAY: u32 = QUEUE_ERR_STRAY << crate::xdma::STATUS_ERR_SHIFT;
+    const RECORD_AXI: u32 = QUEUE_ERR_AXI << 2;
+
+    /// Four jobs over one set: job 0 loads it, jobs 1..3 reuse the half.
+    fn four_job_plan() -> Result<QueuePlan, FpgaError> {
+        let a = act_blocks(8);
+        let acts = [BatchActivation::new(&a, 8)?];
+        let jobs = vec![BatchJob::new(slice(0, 2048, 8), 0, k(1)); 4];
+        let mut stage = vec![0u8; DDR4_QUEUE_STAGE_BYTES];
+        let plan = QueuePlan::build(&acts, &jobs, 4, 512, 0x10, &mut stage)?;
+        assert_eq!(
+            plan.jobs.iter().map(|j| j.load).collect::<Vec<_>>(),
+            [true, false, false, false]
+        );
+        Ok(plan)
+    }
+
+    /// The registers of a clean finished batch of `plan`.
+    fn clean_batch(plan: &QueuePlan) -> MockRegs {
+        let mut regs = MockRegs::default();
+        for (i, job) in plan.jobs.iter().enumerate() {
+            regs.set(
+                qreg::RECORDS + 4 * i,
+                (u32::from(job.seq) << 16) | DONE_RECORD,
+            );
+        }
+        regs.set(reg::CYC_TOTAL, 12_345);
+        regs.set(reg::ROWS_WR, plan.results as u32);
+        regs.set(reg::BEATS_W, plan.weight_beats as u32);
+        regs
+    }
+
+    fn done_q_status(written: usize) -> u32 {
+        ((written as u32) << Q_STATUS_DONE_SHIFT) | Q_STATUS_DONE
+    }
+
+    fn last_seq_status(plan: &QueuePlan) -> u32 {
+        let last = plan.jobs.last().map_or(0, |j| j.seq);
+        (u32::from(last) << STATUS_SEQ_SHIFT) | crate::xdma::STATUS_DONE
+    }
+
+    #[test]
+    fn clean_batch_passes_with_its_counters_and_reads_no_records() -> Result<(), FpgaError> {
+        let plan = four_job_plan()?;
+        let regs = clean_batch(&plan);
+        let status = last_seq_status(&plan);
+        let counters = check_queue_batch(&regs, &plan, done_q_status(4), status)?;
+        assert_eq!(
+            counters,
+            BatchCounters {
+                cycles: 12_345,
+                rows_written: plan.results as u32,
+                beats_written: plan.weight_beats as u32,
+            }
+        );
+        // Q_ERRS and the three counters; records only when something failed.
+        assert_eq!(regs.reads.get(), 4);
+        assert_eq!(next_seq_after_batch(status), 0x14);
+        Ok(())
+    }
+
+    #[test]
+    fn q_status_err_names_the_first_failing_record() -> Result<(), FpgaError> {
+        let plan = four_job_plan()?;
+        let mut regs = clean_batch(&plan);
+        let bad = (u32::from(plan.jobs[2].seq) << 16) | (0x10 << 2) | DONE_RECORD;
+        regs.set(qreg::RECORDS + 8, bad);
+        regs.set(qreg::Q_ERRS, 0x10 << 2);
+        let got = check_queue_batch(
+            &regs,
+            &plan,
+            done_q_status(4) | Q_STATUS_ERR,
+            last_seq_status(&plan),
+        );
+        assert!(matches!(
+            got,
+            Err(XdmaError::QueueJobFault { index: 2, record }) if record == bad
+        ));
+        // A record with the wrong sequence (left from an earlier batch) is a fault too.
+        let mut regs = clean_batch(&plan);
+        regs.set(qreg::RECORDS + 4, (0x99 << 16) | DONE_RECORD);
+        let got = check_queue_batch(
+            &regs,
+            &plan,
+            done_q_status(4) | Q_STATUS_ERR,
+            last_seq_status(&plan),
+        );
+        assert!(matches!(
+            got,
+            Err(XdmaError::QueueJobFault { index: 1, .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_poisoned_half_fails_the_batch_at_the_load_and_at_reuse_jobs() -> Result<(), FpgaError> {
+        let plan = four_job_plan()?;
+        // The load's activation copy failed: the load and every reuse of its half carry ERR_AXI.
+        let mut regs = clean_batch(&plan);
+        for (i, job) in plan.jobs.iter().enumerate() {
+            regs.set(
+                qreg::RECORDS + 4 * i,
+                (u32::from(job.seq) << 16) | RECORD_AXI | DONE_RECORD,
+            );
+        }
+        regs.set(qreg::Q_ERRS, RECORD_AXI);
+        let q_status = done_q_status(4) | Q_STATUS_ERR;
+        let got = check_queue_batch(&regs, &plan, q_status, last_seq_status(&plan));
+        assert!(matches!(
+            got,
+            Err(XdmaError::QueueJobFault { index: 0, record }) if record & RECORD_AXI != 0
+        ));
+        // Only a reuse job's record carries it: the batch still fails, at that job.
+        let mut regs = clean_batch(&plan);
+        regs.set(
+            qreg::RECORDS + 12,
+            (u32::from(plan.jobs[3].seq) << 16) | RECORD_AXI | DONE_RECORD,
+        );
+        regs.set(qreg::Q_ERRS, RECORD_AXI);
+        let got = check_queue_batch(&regs, &plan, q_status, last_seq_status(&plan));
+        assert!(matches!(
+            got,
+            Err(XdmaError::QueueJobFault { index: 3, .. })
+        ));
+        // ERR in Q_ERRS with every record clean (and Q_STATUS.ERR missed) is still a failure.
+        let mut regs = clean_batch(&plan);
+        regs.set(qreg::Q_ERRS, RECORD_AXI);
+        let got = check_queue_batch(&regs, &plan, done_q_status(4), last_seq_status(&plan));
+        assert!(matches!(
+            got,
+            Err(XdmaError::QueueStatusFault {
+                q_errs: RECORD_AXI,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stray_response_fails_a_batch_whose_records_are_clean() -> Result<(), FpgaError> {
+        let plan = four_job_plan()?;
+        let regs = clean_batch(&plan);
+        // Bitstreams before the stray fix: only STATUS[7] shows it.
+        let status = last_seq_status(&plan) | STATUS_STRAY;
+        let got = check_queue_batch(&regs, &plan, done_q_status(4), status);
+        assert!(matches!(
+            got,
+            Err(XdmaError::QueueStatusFault { status: s, .. }) if s == status
+        ));
+        if let Err(err) = got {
+            assert!(err.to_string().contains("stray AXI response"));
+        }
+        // With the fix, Q_ERRS[7] (error-field bit 5) and Q_STATUS.ERR follow it as well; no
+        // record names a job, so the fault is the batch's.
+        let mut regs = clean_batch(&plan);
+        regs.set(qreg::Q_ERRS, STATUS_STRAY);
+        let got = check_queue_batch(
+            &regs,
+            &plan,
+            done_q_status(4) | Q_STATUS_ERR,
+            last_seq_status(&plan),
+        );
+        assert!(matches!(
+            got,
+            Err(XdmaError::QueueStatusFault {
+                q_errs: STATUS_STRAY,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn fewer_records_than_jobs_name_the_first_missing_job() -> Result<(), FpgaError> {
+        let plan = four_job_plan()?;
+        let regs = clean_batch(&plan);
+        let got = check_queue_batch(&regs, &plan, done_q_status(2), last_seq_status(&plan));
+        assert!(matches!(
+            got,
+            Err(XdmaError::QueueJobFault {
+                index: 2,
+                record: 0
+            })
+        ));
+        let got = check_queue_batch(
+            &regs,
+            &plan,
+            done_q_status(0) | Q_STATUS_FETCH_ERR,
+            last_seq_status(&plan),
+        );
+        assert!(matches!(got, Err(XdmaError::QueueFetchFault { .. })));
+        let got = check_queue_batch(&regs, &plan, done_q_status(5), last_seq_status(&plan));
+        assert!(matches!(got, Err(XdmaError::QueueStatusFault { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn counters_that_disagree_with_the_plan_fail_the_batch() -> Result<(), FpgaError> {
+        let plan = four_job_plan()?;
+        let mut regs = clean_batch(&plan);
+        regs.set(reg::BEATS_W, plan.weight_beats as u32 - 1);
+        let got = check_queue_batch(&regs, &plan, done_q_status(4), last_seq_status(&plan));
+        assert!(matches!(got, Err(XdmaError::QueueCountMismatch { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn polling_returns_the_done_status_or_times_out() -> Result<(), FpgaError> {
+        let mut regs = MockRegs::default();
+        regs.set(qreg::Q_STATUS, done_q_status(4));
+        let (q_status, polls) = poll_queue_done(&regs, Duration::from_secs(1))?;
+        assert_eq!((q_status, polls), (done_q_status(4), 1));
+        // DONE with BUSY (a new batch started) is not done.
+        let busy = done_q_status(3) | Q_STATUS_BUSY;
+        regs.set(qreg::Q_STATUS, busy);
+        let got = poll_queue_done(&regs, Duration::from_millis(5));
+        assert!(matches!(got, Err(XdmaError::QueueTimeout { q_status }) if q_status == busy));
+        assert!(regs.reads.get() > 2);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_timeout_follows_the_work_and_never_drops_below_the_old_rule() -> Result<(), FpgaError>
+    {
+        let base = Duration::from_secs(2);
+        // Tiny batch: the old rule (one base timeout per started 64 jobs) holds.
+        let plan = four_job_plan()?;
+        let t = queue_batch_timeout(base, &plan);
+        assert!(t >= base);
+        assert!(t < base + Duration::from_millis(100));
+        let a = act_blocks(8);
+        let acts = [BatchActivation::new(&a, 8)?];
+        let mut stage = vec![0u8; DDR4_QUEUE_STAGE_BYTES];
+        let many = vec![BatchJob::new(slice(0, 64, 8), 0, k(1)); 300];
+        let plan = QueuePlan::build(&acts, &many, 4, 512, 0, &mut stage)?;
+        assert!(queue_batch_timeout(base, &plan) >= base * 5);
+        // 40 jobs of 65,536 x NB 128 stream about 45.6 GB of weights: over 20 s at 2 GB/s.
+        let big_act = act_blocks(128);
+        let big_acts = [BatchActivation::new(&big_act, 128)?];
+        let big = vec![BatchJob::new(slice(0, 65_536, 128), 0, k(1)); 40];
+        let plan = QueuePlan::build(&big_acts, &big, 4, 512, 0, &mut stage)?;
+        let weight_bytes = plan.weight_beats * FPGA_AXI_BEAT_BYTES as u64;
+        assert!(weight_bytes > 45_000_000_000);
+        let t = queue_batch_timeout(base, &plan);
+        let floor =
+            Duration::from_secs_f64(weight_bytes as f64 / QUEUE_TIMEOUT_FLOOR_BYTES_PER_SEC);
+        assert!(t >= base + floor + QUEUE_TIMEOUT_PER_JOB * 40);
+        assert!(t > Duration::from_secs(22));
+        Ok(())
+    }
+
+    #[test]
+    fn register_reads_past_the_record_window_are_errors() {
+        let regs = MockRegs::default();
+        assert!(matches!(
+            regs.read_engine_reg(qreg::RECORDS + 4 * MAX_QUEUE_RECORDS),
+            Err(XdmaError::RegisterOutOfRange { .. })
+        ));
+        assert_eq!(regs.reads.get(), 0);
     }
 }
