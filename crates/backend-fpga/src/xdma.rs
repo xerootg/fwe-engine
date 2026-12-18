@@ -87,6 +87,9 @@ pub const STATUS_SEQ_SHIFT: u32 = 16;
 pub const CTRL_START_REUSE_ACT: u32 = 1;
 pub const CTRL_START_LOAD_ACT: u32 = 3;
 
+/// `CTRL` value that clears `DONE`, the error bits and the queue status of an idle engine.
+pub const CTRL_CLEAR: u32 = 1 << 2;
+
 /// Returns `true` when `status` reports an idle completed job matching `expected_seq`.
 #[must_use]
 pub const fn status_is_job_done(status: u32, expected_seq: u32) -> bool {
@@ -897,6 +900,9 @@ mod linux_impl {
             let t_entry = self.probe_mark();
             write_ddr4_fd(self.h2c_fd, DDR4_QUEUE_STAGE, &stage[..plan.stage_len])?;
             let t_loaded = self.probe_mark();
+            // Clear the last batch's (or job's) DONE and record count first: a status read must
+            // never take an earlier batch with the same job count for this one.
+            self.write_reg(reg::CTRL, CTRL_CLEAR);
             self.write_reg(qreg::Q_BASE, DDR4_QUEUE_STAGE as u32);
             self.write_reg(qreg::Q_COUNT, count as u32);
             self.write_reg(qreg::Q_CTRL, Q_CTRL_START);
@@ -914,6 +920,8 @@ mod linux_impl {
                 }
                 if start.elapsed() > timeout {
                     self.shadow.invalidate();
+                    // Still running: the next call drains it and resyncs `seq` (`ensure_idle`).
+                    self.in_flight = Some(self.seq);
                     return Err(XdmaError::QueueTimeout { q_status: st });
                 }
                 for _ in 0..32 {

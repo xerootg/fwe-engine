@@ -474,6 +474,9 @@ impl QueuePlan {
             });
         }
         plan.res_len = res_cursor;
+        // The engine's BEATS_W and ROWS_WR are 32-bit batch counters. They cannot wrap here: the 12 MiB
+        // result arena holds at most 3 Mi results, and a weight row streams at most 128 * 136 / 32 = 544
+        // beats, so a batch that fits the arena streams under 1.8 G beats (the test below checks one).
 
         for (act, &offset) in acts.iter().zip(&act_offsets) {
             pack_q8_k_activation_region(act.blocks, act.nb, &mut stage[offset..])?;
@@ -772,6 +775,12 @@ mod tests {
             Err(FpgaError::Queue(QueuePlanError::ResultOverflow { .. }))
         ));
         assert!(QueuePlan::build(&wide_acts, &many[..384], 4, 512, 0, &mut stage).is_ok());
+        // 40 jobs of 65,536 x NB 128 (10 MiB of results) stay inside the 32-bit counters.
+        let big_act = act_blocks(128);
+        let big_acts = [BatchActivation::new(&big_act, 128)?];
+        let big = vec![BatchJob::new(slice(0, 65_536, 128), 0, k(1)); 40];
+        let plan = QueuePlan::build(&big_acts, &big, 4, 512, 0, &mut stage)?;
+        assert!(plan.weight_beats < u64::from(u32::MAX));
         Ok(())
     }
 }
