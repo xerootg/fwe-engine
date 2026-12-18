@@ -228,7 +228,9 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
     );
     let probe_ns = probe_cost_ns();
     println!(
-        "probe cost: {probe_ns} ns median per timestamp; a traced split call takes          {SPLIT_CALL_PROBES} ({SPLIT_CALL_CALLER_PROBES} on the calling thread, ~{:.2} us),          an all-CPU call {CPU_CALL_PROBES} (~{:.2} us)",
+        "probe cost: {probe_ns} ns median per timestamp; a traced split call takes \
+         {SPLIT_CALL_PROBES} ({SPLIT_CALL_CALLER_PROBES} on the calling thread, ~{:.2} us), \
+         an all-CPU call {CPU_CALL_PROBES} (~{:.2} us)",
         (SPLIT_CALL_CALLER_PROBES as u64 * probe_ns) as f64 / 1e3,
         (CPU_CALL_PROBES as u64 * probe_ns) as f64 / 1e3,
     );
@@ -339,7 +341,9 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
         );
         print!("{}", call_trace::summarize(trace.records(), None));
         if let Some(dir) = &a.out_dir {
-            let path = dir.join(format!("bench-calls-share-{share:.2}.csv"));
+            // `f64` Display is the shortest exact round-trip form, so distinct shares never
+            // collide on one file the way a fixed precision would.
+            let path = dir.join(format!("bench-calls-share-{share}.csv"));
             trace.write_csv(&path)?;
             println!("wrote {}", path.display());
         }

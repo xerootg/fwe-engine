@@ -149,7 +149,7 @@ fn print_usage() {
         "  verify-split                       Verify bit-exact K=3 CPU+FPGA split vs CPU-only"
     );
     println!(
-        "  bench-fpga-calls [--dev /dev/xdma0] [--threads N] [--fpga-cpu N] [--shares 0.05,0.11] [--k 1,2] [--iters N] [--warmup N] [--out-dir DIR]  Per-stage latency of FFN calls: CPU, CPU+FPGA split, FPGA alone"
+        "  bench-fpga-calls [--dev /dev/xdma0] [--threads N] [--fpga-cpu N] [--shares 0.05,0.11] [--k 1,2] [--iters N] [--warmup N] [--probe on|off] [--out-dir DIR]  Per-stage latency of FFN calls: CPU, CPU+FPGA split, FPGA alone"
     );
 }
 
@@ -765,7 +765,7 @@ const CALL_TRACE_CAPACITY: usize = 1 << 18;
 
 fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]".into());
+        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile] [--call-trace calls.csv]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;

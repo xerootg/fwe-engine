@@ -67,8 +67,12 @@ pub(crate) struct CallRecord {
 }
 
 impl CallRecord {
+    /// Rows the CPU computed in this call (`0` on the FPGA-only path, where the CPU is idle).
     const fn cpu_rows(&self) -> usize {
-        self.out_dim.saturating_sub(self.fpga_rows)
+        match self.path {
+            CallPath::FpgaOnly => 0,
+            CallPath::Cpu | CallPath::Split => self.out_dim.saturating_sub(self.fpga_rows),
+        }
     }
 }
 

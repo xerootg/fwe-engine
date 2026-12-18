@@ -69,11 +69,13 @@ impl JobPhaseTimes {
 pub struct FpgaCallTiming {
     /// Producer: validation and the activation copy into the worker's staging buffer.
     pub stage_copy_ns: u64,
-    /// Producer: descriptor push plus the unpark call when the worker was parked.
+    /// Producer: descriptor push plus the unpark call when the worker was parked. Overlaps
+    /// `wake_ns`: a spinning worker can pop the descriptor before the producer returns.
     pub push_ns: u64,
     /// The worker was parked and had to be unparked for this call.
     pub woke_parked: bool,
-    /// Descriptor pushed to descriptor popped by the worker.
+    /// Descriptor push (stamped just before it, so the worker cannot pop first) to descriptor
+    /// popped by the worker; includes the unpark when the worker was parked.
     pub wake_ns: u64,
     /// Engine-job phases on the worker.
     pub phases: JobPhaseTimes,
@@ -93,8 +95,10 @@ pub struct FpgaCallTiming {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SubmitMarks {
     pub(crate) entered: Instant,
+    /// Staging done; taken immediately before the descriptor push.
     pub(crate) staged: Instant,
-    pub(crate) pushed: Instant,
+    /// The push (and unpark, if any) returned.
+    pub(crate) returned: Instant,
     pub(crate) woke_parked: bool,
 }
 
@@ -125,9 +129,9 @@ impl FpgaCallTiming {
         let (popped, done) = (worker.popped?, worker.done?);
         Some(Self {
             stage_copy_ns: span_ns(submit.entered, submit.staged),
-            push_ns: span_ns(submit.staged, submit.pushed),
+            push_ns: span_ns(submit.staged, submit.returned),
             woke_parked: submit.woke_parked,
-            wake_ns: span_ns(submit.pushed, popped),
+            wake_ns: span_ns(submit.staged, popped),
             phases: worker.phases,
             worker_ns: span_ns(popped, done),
             ready_before_finish_ns: span_ns(done, finish.entered),
@@ -158,7 +162,7 @@ mod tests {
         let submit = SubmitMarks {
             entered: at(0),
             staged: at(2),
-            pushed: at(3),
+            returned: at(3),
             woke_parked: true,
         };
         let worker = WorkerMarks {
@@ -183,7 +187,7 @@ mod tests {
                 stage_copy_ns: 2_000,
                 push_ns: 1_000,
                 woke_parked: true,
-                wake_ns: 7_000,
+                wake_ns: 8_000,
                 phases: worker.phases,
                 worker_ns: 390_000,
                 ready_before_finish_ns: 100_000,
@@ -201,7 +205,7 @@ mod tests {
         let submit = SubmitMarks {
             entered: now,
             staged: now,
-            pushed: now,
+            returned: now,
             woke_parked: false,
         };
         let finish = FinishMarks {

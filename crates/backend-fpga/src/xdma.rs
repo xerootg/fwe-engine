@@ -815,6 +815,14 @@ mod linux_impl {
                 .map_or_else(JobPhaseTimes::default, |p| core::mem::take(&mut p.phases))
         }
 
+        /// Discards everything the probe accumulated, including the START mark of a job that
+        /// never finished (used after a worker panic); the probe stays on if it was on.
+        pub fn reset_probe(&mut self) {
+            if let Some(p) = self.probe.as_mut() {
+                *p = DeviceProbe::default();
+            }
+        }
+
         /// A timestamp while the probe is on.
         fn probe_mark(&self) -> Option<Instant> {
             self.probe.as_ref().map(|_| Instant::now())
@@ -1142,6 +1150,8 @@ mod linux_impl {
         }
 
         pub const fn set_probe(&mut self, _on: bool) {}
+
+        pub const fn reset_probe(&mut self) {}
 
         pub fn take_probe_phases(&mut self) -> JobPhaseTimes {
             JobPhaseTimes::default()

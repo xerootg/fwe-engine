@@ -431,13 +431,16 @@ impl AsyncFpgaWorker {
             format_code: 0,
             flags: DESC_FLAG_COMPUTE,
         };
+        // Stamped before the push: once the descriptor is in the ring (and the worker unparked)
+        // the worker may pop it before this thread runs again, so a later stamp would move
+        // wake time into `push_ns`.
         let t_staged = self.probe.then(Instant::now);
         let woke_parked = self.enqueue_and_wake(desc, Some(layout))?;
         if let (Some(entered), Some(staged)) = (t_entry, t_staged) {
             self.submit_marks = Some(SubmitMarks {
                 entered,
                 staged,
-                pushed: Instant::now(),
+                returned: Instant::now(),
                 woke_parked,
             });
         }
@@ -604,6 +607,11 @@ fn worker_loop(
                     (COMP_STATUS_ERR, 0)
                 }
                 Err(_) => {
+                    // A panic inside the job skipped `take_probe_phases`; drop the partial phases
+                    // and the in-flight START mark so they cannot leak into the next call.
+                    if let WorkerExecutor::Xdma { device } = &mut executor {
+                        device.reset_probe();
+                    }
                     // SAFETY: worker exclusively owns `result_error` until pushing completion.
                     unsafe {
                         *shared.result_error.get() = Some(FpgaError::WorkerPanicked);
