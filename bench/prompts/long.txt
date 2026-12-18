@@ -1,0 +1,2870 @@
+<|im_start|>system
+You are a careful senior Rust engineer. Answer precisely and concisely.<|im_end|>
+<|im_start|>user
+// ===== file: crates/core/src/gdn.rs =====
+//! Gated DeltaNet (linear attention) state and recurrent decode step matching Qwen3.8 (`qwen3_5_text`).
+//!
+//! Matches `Qwen3_5GatedDeltaNet` and `torch_recurrent_gated_delta_rule` in
+//! `docs/spec/qwen3.8-27b/modeling_qwen3_5.py` with heap-boxed state, atomic error safety
+//! (no half-mutated state on failure), and zero hot-path allocations.
+
+use core::fmt;
+
+use crate::config::LinearAttentionSpec;
+use crate::ops::{
+    GdnOutputGateAct, MathError, l2_norm, rms_norm_gated_with_act, sigmoid, silu, softplus_f64,
+};
+
+/// Fixed epsilon used by Q/K L2 normalization inside `torch_recurrent_gated_delta_rule`.
+pub const QK_L2_NORM_EPS: f32 = 1e-6;
+
+/// Storage convention for the per-head decay parameter in Gated DeltaNet layers.
+///
+/// Raw checkpoints store `A_log` (`g = -exp(A_log) * softplus(a + dt_bias)`), while GGUF
+/// (`ssm_a`) pre-computes `-exp(A_log)` (`g = ssm_a * softplus(a + dt_bias)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GdnDecayConvention {
+    /// Raw checkpoint `A_log` parameter (`g = -exp(param) * softplus(a + dt_bias)`).
+    LogA,
+    /// Pre-negated exponential `ssm_a = -exp(A_log)` (`g = param * softplus(a + dt_bias)`).
+    NegExpA,
+}
+
+/// Mapping from value head index `vh` (`0..num_value_heads`) to key/query head index `kh` (`0..num_key_heads`).
+///
+/// HuggingFace PyTorch checkpoints group contiguous value heads (`repeat_interleave`, `kh = vh / group`),
+/// whereas GGUF checkpoints reorder value heads so `kh = vh % num_key_heads` (`ggml_repeat_4d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GdnHeadMapping {
+    /// Contiguous grouped mapping (`kh = vh / (num_value_heads / num_key_heads)`), PyTorch convention.
+    Grouped,
+    /// Cyclic tiled mapping (`kh = vh % num_key_heads`), GGUF convention.
+    Cyclic,
+}
+
+impl GdnHeadMapping {
+    /// Resolves key/query head index for value head `vh`.
+    #[inline]
+    #[must_use]
+    pub const fn key_head(self, vh: usize, num_key_heads: usize, group_size: usize) -> usize {
+        match self {
+            Self::Grouped => vh / group_size,
+            Self::Cyclic => vh % num_key_heads,
+        }
+    }
+}
+
+/// Heap-allocated per-layer recurrent and short-convolution state for one Gated DeltaNet layer.
+#[derive(Debug, Clone)]
+pub struct GdnLayerState {
+    spec: LinearAttentionSpec,
+    conv_dim: usize,
+    /// Depthwise causal conv sliding window: `[conv_dim * conv_kernel_dim]` in `[channel, tap]` order.
+    conv_window: Vec<f32>,
+    /// Float32 recurrent associative memory: `[num_v_heads * key_head_dim * value_head_dim]`.
+    recurrent_state: Vec<f32>,
+    /// Pre-allocated per-head scratch for normalized q, k, and readout (zero hot-path allocs).
+    q_norm_scratch: Vec<f32>,
+    k_norm_scratch: Vec<f32>,
+    head_out_scratch: Vec<f32>,
+    /// Pre-allocated per-head discretization scratch (`(decay, beta)` per value head).
+    discretized_scratch: Vec<(f32, f32)>,
+}
+
+impl GdnLayerState {
+    /// Allocates zero-initialized GDN state on the heap for one linear-attention layer.
+    pub fn new_boxed(spec: LinearAttentionSpec) -> Result<Box<Self>, GdnError> {
+        let key_dim = spec
+            .num_key_heads()
+            .checked_mul(spec.key_head_dim())
+            .ok_or(GdnError::CapacityOverflow)?;
+        let value_dim = spec
+            .num_value_heads()
+            .checked_mul(spec.value_head_dim())
+            .ok_or(GdnError::CapacityOverflow)?;
+        let conv_dim = key_dim
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(value_dim))
+            .ok_or(GdnError::CapacityOverflow)?;
+        let conv_elems = conv_dim
+            .checked_mul(spec.conv_kernel_dim())
+            .ok_or(GdnError::CapacityOverflow)?;
+        let state_elems = spec
+            .num_value_heads()
+            .checked_mul(spec.key_head_dim())
+            .and_then(|v| v.checked_mul(spec.value_head_dim()))
+            .ok_or(GdnError::CapacityOverflow)?;
+        Ok(Box::new(Self {
+            spec,
+            conv_dim,
+            conv_window: vec![0.0_f32; conv_elems],
+            recurrent_state: vec![0.0_f32; state_elems],
+            q_norm_scratch: vec![0.0_f32; spec.key_head_dim()],
+            k_norm_scratch: vec![0.0_f32; spec.key_head_dim()],
+            head_out_scratch: vec![0.0_f32; spec.value_head_dim()],
+            discretized_scratch: vec![(0.0_f32, 0.0_f32); spec.num_value_heads()],
+        }))
+    }
+
+    /// Resets convolution and recurrent state to zero for a fresh sequence.
+    pub fn reset(&mut self) {
+        self.conv_window.fill(0.0);
+        self.recurrent_state.fill(0.0);
+    }
+
+    #[must_use]
+    pub const fn spec(&self) -> LinearAttentionSpec {
+        self.spec
+    }
+
+    #[must_use]
+    pub const fn conv_dim(&self) -> usize {
+        self.conv_dim
+    }
+
+    #[must_use]
+    pub fn recurrent_state(&self) -> &[f32] {
+        &self.recurrent_state
+    }
+
+    #[must_use]
+    pub fn conv_window(&self) -> &[f32] {
+        &self.conv_window
+    }
+
+    /// Restores convolution and recurrent state from previously captured slices atomically.
+    pub fn restore_state(
+        &mut self,
+        conv_window: &[f32],
+        recurrent_state: &[f32],
+    ) -> Result<(), GdnError> {
+        if conv_window.len() != self.conv_window.len() {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "conv_window",
+                expected: self.conv_window.len(),
+                actual: conv_window.len(),
+            });
+        }
+        if recurrent_state.len() != self.recurrent_state.len() {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "recurrent_state",
+                expected: self.recurrent_state.len(),
+                actual: recurrent_state.len(),
+            });
+        }
+        if !all_finite(conv_window) || !all_finite(recurrent_state) {
+            return Err(GdnError::Math(MathError::NonFiniteValue));
+        }
+        self.conv_window.copy_from_slice(conv_window);
+        self.recurrent_state.copy_from_slice(recurrent_state);
+        Ok(())
+    }
+
+    /// Advances the depthwise causal Conv1d window by one token and applies SiLU into `mixed_out`.
+    ///
+    /// Validates all inputs and weights before mutating `conv_window` so errors leave state intact.
+    /// `conv_weight` has layout `[conv_dim * conv_kernel_dim]` (`[channel, tap]` oldest-to-newest).
+    pub fn causal_conv1d_step_silu(
+        &mut self,
+        mixed_qkv_in: &[f32],
+        conv_weight: &[f32],
+        mixed_out: &mut [f32],
+    ) -> Result<(), GdnError> {
+        let k = self.spec.conv_kernel_dim();
+        if mixed_qkv_in.len() != self.conv_dim {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "mixed_qkv_in",
+                expected: self.conv_dim,
+                actual: mixed_qkv_in.len(),
+            });
+        }
+        if mixed_out.len() != self.conv_dim {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "mixed_out",
+                expected: self.conv_dim,
+                actual: mixed_out.len(),
+            });
+        }
+        if conv_weight.len() != self.conv_dim * k {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "conv_weight",
+                expected: self.conv_dim * k,
+                actual: conv_weight.len(),
+            });
+        }
+        if !all_finite(mixed_qkv_in) || !all_finite(conv_weight) {
+            return Err(GdnError::Math(MathError::NonFiniteValue));
+        }
+
+        // Compute all channel outputs before shifting `conv_window` so overflow errors
+        // leave `conv_window` completely untouched.
+        for ch in 0..self.conv_dim {
+            let base = ch * k;
+            let win = &self.conv_window[base..base + k];
+            let w = &conv_weight[base..base + k];
+            let mut acc = 0.0_f32;
+            for tap in 0..(k - 1) {
+                acc = w[tap].mul_add(win[tap + 1], acc);
+            }
+            acc = w[k - 1].mul_add(mixed_qkv_in[ch], acc);
+            let y = silu(acc);
+            if !acc.is_finite() || !y.is_finite() {
+                return Err(GdnError::Math(MathError::NonFiniteValue));
+            }
+            mixed_out[ch] = y;
+        }
+
+        for (win, &x) in self
+            .conv_window
+            .chunks_exact_mut(k)
+            .zip(mixed_qkv_in.iter())
+        {
+            win.copy_within(1..k, 0);
+            win[k - 1] = x;
+        }
+        Ok(())
+    }
+
+    /// Executes one recurrent Gated DeltaNet token update and SiLU-gated RMSNorm into `output`.
+    ///
+    /// Validates all slices, epsilon, and finiteness before mutating `recurrent_state` so any
+    /// error leaves state untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recurrent_step(
+        &mut self,
+        mixed_qkv_conv: &[f32],
+        z: &[f32],
+        a: &[f32],
+        b: &[f32],
+        a_param: &[f32],
+        dt_bias: &[f32],
+        decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
+        norm_weight: &[f32],
+        rms_norm_eps: f32,
+        output: &mut [f32],
+    ) -> Result<(), GdnError> {
+        self.recurrent_step_with_gate_act(
+            mixed_qkv_conv,
+            z,
+            a,
+            b,
+            a_param,
+            dt_bias,
+            decay_convention,
+            head_mapping,
+            GdnOutputGateAct::Silu,
+            norm_weight,
+            rms_norm_eps,
+            output,
+        )
+    }
+
+    /// Executes one recurrent Gated DeltaNet token update with explicit output gate activation
+    /// (`GdnOutputGateAct::Silu` for Qwen3.8, `GdnOutputGateAct::Sigmoid` for Qwen4).
+    ///
+    /// Validates all slices, epsilon, and finiteness before mutating `recurrent_state` so any
+    /// error leaves state untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recurrent_step_with_gate_act(
+        &mut self,
+        mixed_qkv_conv: &[f32],
+        z: &[f32],
+        a: &[f32],
+        b: &[f32],
+        a_param: &[f32],
+        dt_bias: &[f32],
+        decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
+        gate_act: GdnOutputGateAct,
+        norm_weight: &[f32],
+        rms_norm_eps: f32,
+        output: &mut [f32],
+    ) -> Result<(), GdnError> {
+        let nk = self.spec.num_key_heads();
+        let dk = self.spec.key_head_dim();
+        let nv = self.spec.num_value_heads();
+        let dv = self.spec.value_head_dim();
+        let key_dim = nk * dk;
+        let value_dim = nv * dv;
+        let group = nv / nk;
+
+        if mixed_qkv_conv.len() != self.conv_dim {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "mixed_qkv_conv",
+                expected: self.conv_dim,
+                actual: mixed_qkv_conv.len(),
+            });
+        }
+        if z.len() != value_dim {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "z",
+                expected: value_dim,
+                actual: z.len(),
+            });
+        }
+        if output.len() != value_dim {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "output",
+                expected: value_dim,
+                actual: output.len(),
+            });
+        }
+        if a.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "a",
+                expected: nv,
+                actual: a.len(),
+            });
+        }
+        if b.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "b",
+                expected: nv,
+                actual: b.len(),
+            });
+        }
+        if a_param.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "a_param",
+                expected: nv,
+                actual: a_param.len(),
+            });
+        }
+        if dt_bias.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "dt_bias",
+                expected: nv,
+                actual: dt_bias.len(),
+            });
+        }
+        if norm_weight.len() != dv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "norm_weight",
+                expected: dv,
+                actual: norm_weight.len(),
+            });
+        }
+        if !rms_norm_eps.is_finite() || rms_norm_eps <= 0.0 {
+            return Err(GdnError::Math(MathError::InvalidEps));
+        }
+        if !all_finite(mixed_qkv_conv) || !all_finite(z) || !all_finite(norm_weight) {
+            return Err(GdnError::Math(MathError::NonFiniteValue));
+        }
+
+        // Pre-compute and validate all per-head discretizations before mutating state.
+        for vh in 0..nv {
+            self.discretized_scratch[vh] =
+                discretize_head(a[vh], b[vh], a_param[vh], dt_bias[vh], decay_convention)?;
+        }
+
+        let q_all = &mixed_qkv_conv[0..key_dim];
+        let k_all = &mixed_qkv_conv[key_dim..key_dim * 2];
+        let v_all = &mixed_qkv_conv[key_dim * 2..self.conv_dim];
+
+        let q_scale = 1.0_f32 / (dk as f32).sqrt();
+
+        for vh in 0..nv {
+            let kh = head_mapping.key_head(vh, nk, group);
+            let q_raw = &q_all[kh * dk..(kh + 1) * dk];
+            let k_raw = &k_all[kh * dk..(kh + 1) * dk];
+            let v_vec = &v_all[vh * dv..(vh + 1) * dv];
+
+            l2_norm(q_raw, QK_L2_NORM_EPS, &mut self.q_norm_scratch)?;
+            for qv in &mut self.q_norm_scratch {
+                *qv *= q_scale;
+            }
+            l2_norm(k_raw, QK_L2_NORM_EPS, &mut self.k_norm_scratch)?;
+
+            let (decay, beta) = self.discretized_scratch[vh];
+
+            let state_base = vh * dk * dv;
+            let state = &mut self.recurrent_state[state_base..state_base + dk * dv];
+
+            for s in state.iter_mut() {
+                *s *= decay;
+            }
+
+            for j in 0..dv {
+                let v_j = v_vec[j];
+                let mut kv_mem = 0.0_f32;
+                for i in 0..dk {
+                    kv_mem = state[i * dv + j].mul_add(self.k_norm_scratch[i], kv_mem);
+                }
+                let delta_j = (v_j - kv_mem) * beta;
+
+                let mut out_j = 0.0_f32;
+                for i in 0..dk {
+                    let updated = self.k_norm_scratch[i].mul_add(delta_j, state[i * dv + j]);
+                    state[i * dv + j] = updated;
+                    out_j = updated.mul_add(self.q_norm_scratch[i], out_j);
+                }
+                self.head_out_scratch[j] = out_j;
+            }
+
+            let z_head = &z[vh * dv..(vh + 1) * dv];
+            let dst_head = &mut output[vh * dv..(vh + 1) * dv];
+            rms_norm_gated_with_act(
+                &self.head_out_scratch,
+                norm_weight,
+                z_head,
+                gate_act,
+                rms_norm_eps,
+                dst_head,
+            )?;
+        }
+
+        Ok(())
+    }
+}
+
+#[inline]
+fn all_finite(slice: &[f32]) -> bool {
+    slice.iter().all(|v| v.is_finite())
+}
+
+/// Computes `(decay, beta)` for one Gated DeltaNet value head in `f64` precision.
+pub fn discretize_head(
+    a: f32,
+    b: f32,
+    a_param: f32,
+    dt_bias: f32,
+    convention: GdnDecayConvention,
+) -> Result<(f32, f32), GdnError> {
+    if !a.is_finite() || !b.is_finite() || !a_param.is_finite() || !dt_bias.is_finite() {
+        return Err(GdnError::Math(MathError::NonFiniteValue));
+    }
+    if matches!(convention, GdnDecayConvention::NegExpA) && a_param > 0.0 {
+        return Err(GdnError::InvalidDecayParameter);
+    }
+    let sp = softplus_f64(f64::from(a) + f64::from(dt_bias));
+    let g = if sp == 0.0 {
+        0.0_f64
+    } else {
+        match convention {
+            GdnDecayConvention::LogA => -f64::from(a_param).exp() * sp,
+            GdnDecayConvention::NegExpA => f64::from(a_param) * sp,
+        }
+    };
+    let decay = g.exp() as f32;
+    let beta = sigmoid(b);
+    if !decay.is_finite() || !beta.is_finite() {
+        return Err(GdnError::Math(MathError::NonFiniteValue));
+    }
+    Ok((decay, beta))
+}
+
+/// Gated DeltaNet validation and execution errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GdnError {
+    CapacityOverflow,
+    InvalidDecayParameter,
+    SliceLengthMismatch {
+        name: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    Math(MathError),
+}
+
+impl From<MathError> for GdnError {
+    fn from(value: MathError) -> Self {
+        Self::Math(value)
+    }
+}
+
+impl fmt::Display for GdnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CapacityOverflow => write!(f, "GDN state buffer size overflow"),
+            Self::InvalidDecayParameter => {
+                write!(f, "GDN NegExpA decay parameter must be <= 0.0")
+            }
+            Self::SliceLengthMismatch {
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "GDN slice `{name}` length mismatch: expected {expected}, got {actual}"
+            ),
+            Self::Math(err) => write!(f, "GDN math error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for GdnError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn causal_conv1d_shifts_window_and_applies_silu() -> Result<(), Box<dyn std::error::Error>> {
+        let spec = LinearAttentionSpec::new(4, 1, 2, 1, 2)?;
+        let mut state = GdnLayerState::new_boxed(spec)?;
+        let mut w = vec![0.0_f32; state.conv_dim() * 4];
+        for ch in 0..state.conv_dim() {
+            w[ch * 4 + 2] = 1.0;
+        }
+        let step1 = vec![2.0_f32; state.conv_dim()];
+        let step2 = vec![0.0_f32; state.conv_dim()];
+        let mut out = vec![0.0_f32; state.conv_dim()];
+
+        state.causal_conv1d_step_silu(&step1, &w, &mut out)?;
+        assert_eq!(out[0], 0.0);
+
+        state.causal_conv1d_step_silu(&step2, &w, &mut out)?;
+        assert!((out[0] - silu(2.0)).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn recurrent_step_stores_and_retrieves_orthogonal_key_value()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec = LinearAttentionSpec::new(4, 1, 2, 2, 2)?;
+        let mut state = GdnLayerState::new_boxed(spec)?;
+
+        let mixed = [
+            1.0_f32, 0.0, // q (k_head 0)
+            1.0, 0.0, // k (k_head 0)
+            3.0, 1.0, // v (v_head 0)
+            1.0, 5.0, // v (v_head 1)
+        ];
+        let a = [-30.0_f32, -30.0];
+        let b = [20.0_f32, 20.0];
+        let a_log = [0.0_f32, 0.0];
+        let dt_bias = [0.0_f32, 0.0];
+        let z = [10.0_f32; 4];
+        let norm_w = [1.0_f32; 2];
+        let mut out = [0.0_f32; 4];
+
+        state.recurrent_step(
+            &mixed,
+            &z,
+            &a,
+            &b,
+            &a_log,
+            &dt_bias,
+            GdnDecayConvention::LogA,
+            GdnHeadMapping::Grouped,
+            &norm_w,
+            1e-6,
+            &mut out,
+        )?;
+
+        let s = state.recurrent_state();
+        assert!((s[0] - 3.0).abs() < 1e-3);
+        assert!((s[1] - 1.0).abs() < 1e-3);
+        assert!(s[2].abs() < 1e-6);
+        assert!(s[3].abs() < 1e-6);
+        assert!(out[0] > out[1]);
+        assert!(out[3] > out[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn errors_leave_conv_and_recurrent_state_untouched() -> Result<(), Box<dyn std::error::Error>> {
+        let spec = LinearAttentionSpec::new(4, 1, 2, 2, 2)?;
+        let mut state = GdnLayerState::new_boxed(spec)?;
+        let conv_before = state.conv_window().to_vec();
+        let rec_before = state.recurrent_state().to_vec();
+
+        // NaN in last channel of conv input must not mutate earlier channels.
+        let mut bad_in = vec![1.0_f32; state.conv_dim()];
+        bad_in[state.conv_dim() - 1] = f32::NAN;
+        let w = vec![1.0_f32; state.conv_dim() * 4];
+        let mut out_conv = vec![0.0_f32; state.conv_dim()];
+        assert_eq!(
+            state.causal_conv1d_step_silu(&bad_in, &w, &mut out_conv),
+            Err(GdnError::Math(MathError::NonFiniteValue))
+        );
+        assert_eq!(state.conv_window(), conv_before.as_slice());
+
+        // NaN in z of head 1 must not mutate head 0 recurrent state.
+        let mixed = [1.0_f32, 0.0, 1.0, 0.0, 3.0, 1.0, 1.0, 5.0];
+        let a = [-1.0_f32, -1.0];
+        let b = [1.0_f32, 1.0];
+        let a_log = [0.0_f32, 0.0];
+        let dt_bias = [0.0_f32, 0.0];
+        let bad_z = [1.0_f32, 1.0, 1.0, f32::NAN];
+        let norm_w = [1.0_f32; 2];
+        let mut out_rec = [0.0_f32; 4];
+        assert_eq!(
+            state.recurrent_step(
+                &mixed,
+                &bad_z,
+                &a,
+                &b,
+                &a_log,
+                &dt_bias,
+                GdnDecayConvention::LogA,
+                GdnHeadMapping::Grouped,
+                &norm_w,
+                1e-6,
+                &mut out_rec
+            ),
+            Err(GdnError::Math(MathError::NonFiniteValue))
+        );
+        assert_eq!(state.recurrent_state(), rec_before.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn discretize_head_handles_extreme_a_log_and_negative_a() -> Result<(), GdnError> {
+        let (decay, beta) = discretize_head(-120.0, 0.0, 90.0, 0.0, GdnDecayConvention::LogA)?;
+        assert!(decay.is_finite() && (0.0..=1.0).contains(&decay));
+        assert!((beta - 0.5).abs() < 1e-6);
+
+        let (d_log, _) = discretize_head(0.5, 0.0, 1.0, 0.2, GdnDecayConvention::LogA)?;
+        let (d_neg, _) =
+            discretize_head(0.5, 0.0, -1.0_f32.exp(), 0.2, GdnDecayConvention::NegExpA)?;
+        assert!((d_log - d_neg).abs() < 1e-6);
+
+        // Positive a_param is invalid for NegExpA both when softplus > 0 and when softplus == 0.
+        assert_eq!(
+            discretize_head(0.5, 0.0, 0.5, 0.0, GdnDecayConvention::NegExpA),
+            Err(GdnError::InvalidDecayParameter)
+        );
+        assert_eq!(
+            discretize_head(-1000.0, 0.0, 0.5, 0.0, GdnDecayConvention::NegExpA),
+            Err(GdnError::InvalidDecayParameter)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn head_mapping_distinguishes_grouped_and_cyclic_layouts() {
+        // 2 key heads, 6 value heads -> group size 3
+        let grouped: Vec<usize> = (0..6)
+            .map(|vh| GdnHeadMapping::Grouped.key_head(vh, 2, 3))
+            .collect();
+        let cyclic: Vec<usize> = (0..6)
+            .map(|vh| GdnHeadMapping::Cyclic.key_head(vh, 2, 3))
+            .collect();
+        assert_eq!(grouped, vec![0, 0, 0, 1, 1, 1]);
+        assert_eq!(cyclic, vec![0, 1, 0, 1, 0, 1]);
+    }
+}
+
+// ===== file: crates/core/src/attention.rs =====
+//! Grouped-query full attention with Q/K per-head RMSNorm, partial RoPE, and sigmoid output gate.
+//!
+//! Matches `Qwen3_5Attention` in `docs/spec/qwen3.8-27b/modeling_qwen3_5.py` with validated views
+//! and zero heap allocations on the decode step.
+
+use core::fmt;
+
+use crate::config::AttentionSpec;
+use crate::ops::{MathError, RmsNormConvention, rms_norm_with_convention, sigmoid};
+use crate::quant::{Q8_0_BLOCK_BYTES, QK8_0, dot_q8_0_f32, f16_to_f32, mad_q8_0_f32};
+use crate::rope::{MropePosition, RopeError, RopeTable};
+
+/// Storage precision for full-attention KV caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KvPrecision {
+    /// Full IEEE-754 float32 (exact reference baseline).
+    F32,
+    /// IEEE-754 binary16 (2x memory reduction vs F32).
+    F16,
+    /// Block-quantized 8-bit (`Q8_0`, 34 bytes per 32 elements, ~3.76x memory reduction vs F32).
+    Q8_0,
+}
+
+impl KvPrecision {
+    /// Byte length required for one head vector of `head_dim` elements.
+    pub fn head_bytes(self, head_dim: usize) -> Result<usize, AttentionError> {
+        match self {
+            Self::F32 => head_dim
+                .checked_mul(4)
+                .ok_or(AttentionError::CapacityOverflow),
+            Self::F16 => head_dim
+                .checked_mul(2)
+                .ok_or(AttentionError::CapacityOverflow),
+            Self::Q8_0 => {
+                if head_dim == 0 || !head_dim.is_multiple_of(QK8_0) {
+                    return Err(AttentionError::UnalignedQuantizedHeadDim {
+                        head_dim,
+                        block_elems: QK8_0,
+                    });
+                }
+                (head_dim / QK8_0)
+                    .checked_mul(Q8_0_BLOCK_BYTES)
+                    .ok_or(AttentionError::CapacityOverflow)
+            }
+        }
+    }
+}
+
+/// Read-only view of the validated raw backing slices inside a `KvCacheView`.
+#[derive(Debug, Clone, Copy)]
+pub enum KvRawStorage<'a> {
+    F32 { keys: &'a [f32], values: &'a [f32] },
+    F16 { keys: &'a [u16], values: &'a [u16] },
+    Q8_0 { keys: &'a [u8], values: &'a [u8] },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum KvStorage<'a> {
+    F32 { keys: &'a [f32], values: &'a [f32] },
+    F16 { keys: &'a [u16], values: &'a [u16] },
+    Q8_0 { keys: &'a [u8], values: &'a [u8] },
+}
+
+/// Validated immutable view of one full-attention layer's KV cache for `seq_len` tokens.
+///
+/// Supports `F32`, `F16`, and `Q8_0` backing slices with zero-allocation decode access.
+#[derive(Debug, Clone, Copy)]
+pub struct KvCacheView<'a> {
+    spec: AttentionSpec,
+    storage: KvStorage<'a>,
+    seq_len: usize,
+}
+
+impl<'a> KvCacheView<'a> {
+    /// Constructs a validated `F32` KV cache view, guarding against zero length and overflow.
+    pub fn new(
+        spec: AttentionSpec,
+        keys: &'a [f32],
+        values: &'a [f32],
+        seq_len: usize,
+    ) -> Result<Self, AttentionError> {
+        if seq_len == 0 {
+            return Err(AttentionError::EmptyKvCache);
+        }
+        let expected_kv = seq_len
+            .checked_mul(spec.num_key_value_heads())
+            .and_then(|v| v.checked_mul(spec.head_dim()))
+            .ok_or(AttentionError::CapacityOverflow)?;
+        if keys.len() < expected_kv {
+            return Err(AttentionError::SliceLengthMismatch {
+                name: "kv_cache.keys",
+                expected: expected_kv,
+                actual: keys.len(),
+            });
+        }
+        if values.len() < expected_kv {
+            return Err(AttentionError::SliceLengthMismatch {
+                name: "kv_cache.values",
+                expected: expected_kv,
+                actual: values.len(),
+            });
+        }
+        Ok(Self {
+            spec,
+            storage: KvStorage::F32 { keys, values },
+            seq_len,
+        })
+    }
+
+    /// Constructs a validated `F16` KV cache view.
+    pub fn new_f16(
+        spec: AttentionSpec,
+        keys: &'a [u16],
+        values: &'a [u16],
+        seq_len: usize,
+    ) -> Result<Self, AttentionError> {
+        if seq_len == 0 {
+            return Err(AttentionError::EmptyKvCache);
+        }
+        let expected_kv = seq_len
+            .checked_mul(spec.num_key_value_heads())
+            .and_then(|v| v.checked_mul(spec.head_dim()))
+            .ok_or(AttentionError::CapacityOverflow)?;
+        if keys.len() < expected_kv {
+            return Err(AttentionError::SliceLengthMismatch {
+                name: "kv_cache.keys_f16",
+                expected: expected_kv,
+                actual: keys.len(),
+            });
+        }
+        if values.len() < expected_kv {
+            return Err(AttentionError::SliceLengthMismatch {
+                name: "kv_cache.values_f16",
+                expected: expected_kv,
+                actual: values.len(),
+            });
+        }
+        Ok(Self {
+            spec,
+            storage: KvStorage::F16 { keys, values },
+            seq_len,
+        })
+    }
+
+    /// Constructs a validated `Q8_0` KV cache view (`head_dim` must be a multiple of 32).
+    pub fn new_q8_0(
+        spec: AttentionSpec,
+        keys: &'a [u8],
+        values: &'a [u8],
+        seq_len: usize,
+    ) -> Result<Self, AttentionError> {
+        if seq_len == 0 {
+            return Err(AttentionError::EmptyKvCache);
+        }
+        let head_bytes = KvPrecision::Q8_0.head_bytes(spec.head_dim())?;
+        let expected_bytes = seq_len
+            .checked_mul(spec.num_key_value_heads())
+            .and_then(|v| v.checked_mul(head_bytes))
+            .ok_or(AttentionError::CapacityOverflow)?;
+        if keys.len() < expected_bytes {
+            return Err(AttentionError::SliceLengthMismatch {
+                name: "kv_cache.keys_q8_0",
+                expected: expected_bytes,
+                actual: keys.len(),
+            });
+        }
+        if values.len() < expected_bytes {
+            return Err(AttentionError::SliceLengthMismatch {
+                name: "kv_cache.values_q8_0",
+                expected: expected_bytes,
+                actual: values.len(),
+            });
+        }
+        Ok(Self {
+            spec,
+            storage: KvStorage::Q8_0 { keys, values },
+            seq_len,
+        })
+    }
+
+    #[must_use]
+    pub const fn spec(&self) -> AttentionSpec {
+        self.spec
+    }
+
+    #[must_use]
+    pub const fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    #[must_use]
+    pub const fn raw_storage(&self) -> KvRawStorage<'a> {
+        match self.storage {
+            KvStorage::F32 { keys, values } => KvRawStorage::F32 { keys, values },
+            KvStorage::F16 { keys, values } => KvRawStorage::F16 { keys, values },
+            KvStorage::Q8_0 { keys, values } => KvRawStorage::Q8_0 { keys, values },
+        }
+    }
+
+    #[must_use]
+    pub const fn precision(&self) -> KvPrecision {
+        match self.storage {
+            KvStorage::F32 { .. } => KvPrecision::F32,
+            KvStorage::F16 { .. } => KvPrecision::F16,
+            KvStorage::Q8_0 { .. } => KvPrecision::Q8_0,
+        }
+    }
+}
+
+/// Prepares `Q` (with interleaved `[q, gate]` split when `spec.output_gate()`), per-head
+/// `q_norm`/`k_norm`, and partial RoPE for one token into caller-owned buffers (zero heap allocs).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_qkv_step(
+    spec: AttentionSpec,
+    rope: &RopeTable,
+    position: MropePosition,
+    q_proj_interleaved: &[f32],
+    k_proj: &[f32],
+    q_norm_weight: &[f32],
+    k_norm_weight: &[f32],
+    norm_convention: RmsNormConvention,
+    eps: f32,
+    q_out: &mut [f32],
+    mut gate_out: Option<&mut [f32]>,
+    k_out: &mut [f32],
+) -> Result<(), AttentionError> {
+    let q_heads = spec.num_attention_heads();
+    let kv_heads = spec.num_key_value_heads();
+    let head_dim = spec.head_dim();
+
+    let expected_q_proj = if spec.output_gate() {
+        q_heads * head_dim * 2
+    } else {
+        q_heads * head_dim
+    };
+    if q_proj_interleaved.len() != expected_q_proj {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "q_proj_interleaved",
+            expected: expected_q_proj,
+            actual: q_proj_interleaved.len(),
+        });
+    }
+    if k_proj.len() != kv_heads * head_dim {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "k_proj",
+            expected: kv_heads * head_dim,
+            actual: k_proj.len(),
+        });
+    }
+    if q_out.len() != q_heads * head_dim {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "q_out",
+            expected: q_heads * head_dim,
+            actual: q_out.len(),
+        });
+    }
+    if k_out.len() != kv_heads * head_dim {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "k_out",
+            expected: kv_heads * head_dim,
+            actual: k_out.len(),
+        });
+    }
+
+    match (spec.output_gate(), gate_out.as_deref()) {
+        (true, Some(g)) if g.len() == q_heads * head_dim => {}
+        (true, Some(g)) => {
+            return Err(AttentionError::SliceLengthMismatch {
+                name: "gate_out",
+                expected: q_heads * head_dim,
+                actual: g.len(),
+            });
+        }
+        (true, None) => return Err(AttentionError::MissingOutputGate),
+        (false, Some(_)) => return Err(AttentionError::UnexpectedOutputGate),
+        (false, None) => {}
+    }
+
+    for h in 0..q_heads {
+        let dst_q = &mut q_out[h * head_dim..(h + 1) * head_dim];
+        if spec.output_gate() {
+            let src_base = h * head_dim * 2;
+            let raw_q = &q_proj_interleaved[src_base..src_base + head_dim];
+            let raw_gate = &q_proj_interleaved[src_base + head_dim..src_base + head_dim * 2];
+            for &gv in raw_gate {
+                if !gv.is_finite() {
+                    return Err(AttentionError::Math(MathError::NonFiniteValue));
+                }
+            }
+            rms_norm_with_convention(raw_q, q_norm_weight, norm_convention, eps, dst_q)?;
+            if let Some(g_buf) = gate_out.as_deref_mut() {
+                g_buf[h * head_dim..(h + 1) * head_dim].copy_from_slice(raw_gate);
+            }
+        } else {
+            let src_base = h * head_dim;
+            let raw_q = &q_proj_interleaved[src_base..src_base + head_dim];
+            rms_norm_with_convention(raw_q, q_norm_weight, norm_convention, eps, dst_q)?;
+        }
+        rope.apply_head_in_place(dst_q, position)?;
+    }
+
+    prepare_k_step(
+        spec,
+        rope,
+        position,
+        k_proj,
+        k_norm_weight,
+        norm_convention,
+        eps,
+        k_out,
+    )
+}
+
+/// Applies per-head `k_norm` and partial RoPE to one token's projected keys (used both by
+/// `prepare_qkv_step` and KV-only MTP synchronization).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_k_step(
+    spec: AttentionSpec,
+    rope: &RopeTable,
+    position: MropePosition,
+    k_proj: &[f32],
+    k_norm_weight: &[f32],
+    norm_convention: RmsNormConvention,
+    eps: f32,
+    k_out: &mut [f32],
+) -> Result<(), AttentionError> {
+    let kv_heads = spec.num_key_value_heads();
+    let head_dim = spec.head_dim();
+    let expected = kv_heads * head_dim;
+    if k_proj.len() != expected {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "k_proj",
+            expected,
+            actual: k_proj.len(),
+        });
+    }
+    if k_out.len() != expected {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "k_out",
+            expected,
+            actual: k_out.len(),
+        });
+    }
+    for kv_h in 0..kv_heads {
+        let src_k = &k_proj[kv_h * head_dim..(kv_h + 1) * head_dim];
+        let dst_k = &mut k_out[kv_h * head_dim..(kv_h + 1) * head_dim];
+        rms_norm_with_convention(src_k, k_norm_weight, norm_convention, eps, dst_k)?;
+        rope.apply_head_in_place(dst_k, position)?;
+    }
+    Ok(())
+}
+
+/// Evaluates single-token grouped-query causal attention against `kv_cache`, applying the
+/// `sigmoid(gate)` output gate when configured by `spec`.
+///
+/// Uses caller-supplied `scores_scratch` (length >= `kv_cache.seq_len()`) for zero heap allocation.
+pub fn gqa_decode_step(
+    spec: AttentionSpec,
+    query: &[f32],
+    gate: Option<&[f32]>,
+    kv_cache: KvCacheView<'_>,
+    scores_scratch: &mut [f32],
+    output: &mut [f32],
+) -> Result<(), AttentionError> {
+    gqa_decode_positions(
+        spec,
+        query,
+        gate,
+        kv_cache,
+        KvPositionSet::Dense(kv_cache.seq_len),
+        scores_scratch,
+        output,
+    )
+}
+
+/// Computes sparse grouped-query attention over a strictly increasing set of `selected_positions`
+/// in `0..kv_cache.seq_len()` (used by Qwen4 QSA layers), with optional sigmoid output gating.
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_gqa_decode_step(
+    spec: AttentionSpec,
+    query: &[f32],
+    gate: Option<&[f32]>,
+    kv_cache: KvCacheView<'_>,
+    selected_positions: &[usize],
+    scores_scratch: &mut [f32],
+    output: &mut [f32],
+) -> Result<(), AttentionError> {
+    let seq_len = kv_cache.seq_len;
+    if selected_positions.is_empty() {
+        return Err(AttentionError::EmptyKvCache);
+    }
+    let mut prev_pos: Option<usize> = None;
+    for &pos in selected_positions {
+        if pos >= seq_len {
+            return Err(AttentionError::InvalidSelectedPosition { pos, seq_len });
+        }
+        if let Some(prev) = prev_pos
+            && pos <= prev
+        {
+            return Err(AttentionError::UnsortedOrDuplicatePositions);
+        }
+        prev_pos = Some(pos);
+    }
+    gqa_decode_positions(
+        spec,
+        query,
+        gate,
+        kv_cache,
+        KvPositionSet::Sparse(selected_positions),
+        scores_scratch,
+        output,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum KvPositionSet<'a> {
+    Dense(usize),
+    Sparse(&'a [usize]),
+}
+
+impl KvPositionSet<'_> {
+    #[inline]
+    const fn len(self) -> usize {
+        match self {
+            Self::Dense(n) => n,
+            Self::Sparse(slice) => slice.len(),
+        }
+    }
+
+    #[inline]
+    const fn position_at(self, idx: usize) -> usize {
+        match self {
+            Self::Dense(_) => idx,
+            Self::Sparse(slice) => slice[idx],
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gqa_decode_positions(
+    spec: AttentionSpec,
+    query: &[f32],
+    gate: Option<&[f32]>,
+    kv_cache: KvCacheView<'_>,
+    positions: KvPositionSet<'_>,
+    scores_scratch: &mut [f32],
+    output: &mut [f32],
+) -> Result<(), AttentionError> {
+    if kv_cache.spec() != spec {
+        return Err(AttentionError::SpecMismatch);
+    }
+    let q_heads = spec.num_attention_heads();
+    let kv_heads = spec.num_key_value_heads();
+    let head_dim = spec.head_dim();
+    let group_size = spec.query_heads_per_kv();
+    let n_pos = positions.len();
+
+    if query.len() != q_heads * head_dim {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "query",
+            expected: q_heads * head_dim,
+            actual: query.len(),
+        });
+    }
+    if output.len() != q_heads * head_dim {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "output",
+            expected: q_heads * head_dim,
+            actual: output.len(),
+        });
+    }
+    if scores_scratch.len() < n_pos {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "scores_scratch",
+            expected: n_pos,
+            actual: scores_scratch.len(),
+        });
+    }
+    match (spec.output_gate(), gate) {
+        (true, Some(g)) if g.len() == q_heads * head_dim => {}
+        (true, Some(g)) => {
+            return Err(AttentionError::SliceLengthMismatch {
+                name: "gate",
+                expected: q_heads * head_dim,
+                actual: g.len(),
+            });
+        }
+        (true, None) => return Err(AttentionError::MissingOutputGate),
+        (false, Some(_)) => return Err(AttentionError::UnexpectedOutputGate),
+        (false, None) => {}
+    }
+
+    let scale = 1.0_f32 / (head_dim as f32).sqrt();
+    let scores = &mut scores_scratch[..n_pos];
+    let q8_head_bytes = match kv_cache.storage {
+        KvStorage::Q8_0 { .. } => KvPrecision::Q8_0.head_bytes(head_dim)?,
+        _ => 0,
+    };
+
+    for qh in 0..q_heads {
+        let kv_h = qh / group_size;
+        let q_vec = &query[qh * head_dim..(qh + 1) * head_dim];
+
+        let mut max_score = f32::NEG_INFINITY;
+        for (i, score_slot) in scores.iter_mut().enumerate() {
+            let t = positions.position_at(i);
+            let dot = match kv_cache.storage {
+                KvStorage::F32 { keys, .. } => {
+                    let k_base = (t * kv_heads + kv_h) * head_dim;
+                    let k_vec = &keys[k_base..k_base + head_dim];
+                    let mut acc = 0.0_f32;
+                    for (&qv, &kv) in q_vec.iter().zip(k_vec.iter()) {
+                        acc = qv.mul_add(kv, acc);
+                    }
+                    acc
+                }
+                KvStorage::F16 { keys, .. } => {
+                    let k_base = (t * kv_heads + kv_h) * head_dim;
+                    let k_vec = &keys[k_base..k_base + head_dim];
+                    let mut acc = 0.0_f32;
+                    for (&qv, &kv_bits) in q_vec.iter().zip(k_vec.iter()) {
+                        acc = qv.mul_add(f16_to_f32(kv_bits), acc);
+                    }
+                    acc
+                }
+                KvStorage::Q8_0 { keys, .. } => {
+                    let k_base = (t * kv_heads + kv_h) * q8_head_bytes;
+                    let k_bytes = &keys[k_base..k_base + q8_head_bytes];
+                    dot_q8_0_f32(q_vec, k_bytes)
+                        .map_err(|_| AttentionError::Math(MathError::NonFiniteValue))?
+                }
+            };
+            let s = dot * scale;
+            if !s.is_finite() {
+                return Err(AttentionError::Math(MathError::NonFiniteValue));
+            }
+            if s > max_score {
+                max_score = s;
+            }
+            *score_slot = s;
+        }
+
+        let mut sum_exp = 0.0_f32;
+        for s in scores.iter_mut() {
+            let w = (*s - max_score).exp();
+            *s = w;
+            sum_exp += w;
+        }
+        let inv_sum = 1.0_f32 / sum_exp;
+
+        let out_head = &mut output[qh * head_dim..(qh + 1) * head_dim];
+        out_head.fill(0.0_f32);
+        for (i, &w_raw) in scores.iter().enumerate() {
+            let t = positions.position_at(i);
+            let prob = w_raw * inv_sum;
+            match kv_cache.storage {
+                KvStorage::F32 { values, .. } => {
+                    let v_base = (t * kv_heads + kv_h) * head_dim;
+                    let v_vec = &values[v_base..v_base + head_dim];
+                    for (dst, &vv) in out_head.iter_mut().zip(v_vec.iter()) {
+                        if !vv.is_finite() {
+                            return Err(AttentionError::Math(MathError::NonFiniteValue));
+                        }
+                        let updated = prob.mul_add(vv, *dst);
+                        if !updated.is_finite() {
+                            return Err(AttentionError::Math(MathError::NonFiniteValue));
+                        }
+                        *dst = updated;
+                    }
+                }
+                KvStorage::F16 { values, .. } => {
+                    let v_base = (t * kv_heads + kv_h) * head_dim;
+                    let v_vec = &values[v_base..v_base + head_dim];
+                    for (dst, &vv_bits) in out_head.iter_mut().zip(v_vec.iter()) {
+                        let vv = f16_to_f32(vv_bits);
+                        if !vv.is_finite() {
+                            return Err(AttentionError::Math(MathError::NonFiniteValue));
+                        }
+                        let updated = prob.mul_add(vv, *dst);
+                        if !updated.is_finite() {
+                            return Err(AttentionError::Math(MathError::NonFiniteValue));
+                        }
+                        *dst = updated;
+                    }
+                }
+                KvStorage::Q8_0 { values, .. } => {
+                    let v_base = (t * kv_heads + kv_h) * q8_head_bytes;
+                    let v_bytes = &values[v_base..v_base + q8_head_bytes];
+                    mad_q8_0_f32(prob, v_bytes, out_head)
+                        .map_err(|_| AttentionError::Math(MathError::NonFiniteValue))?;
+                }
+            }
+        }
+    }
+
+    if let Some(g) = gate {
+        for (dst, &gv) in output.iter_mut().zip(g.iter()) {
+            if !gv.is_finite() {
+                return Err(AttentionError::Math(MathError::NonFiniteValue));
+            }
+            *dst *= sigmoid(gv);
+        }
+    }
+
+    Ok(())
+}
+
+/// Attention validation and execution errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttentionError {
+    EmptyKvCache,
+    CapacityOverflow,
+    SpecMismatch,
+    MissingOutputGate,
+    UnexpectedOutputGate,
+    InvalidSelectedPosition {
+        pos: usize,
+        seq_len: usize,
+    },
+    UnsortedOrDuplicatePositions,
+    UnalignedQuantizedHeadDim {
+        head_dim: usize,
+        block_elems: usize,
+    },
+    SliceLengthMismatch {
+        name: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    Math(MathError),
+    Rope(RopeError),
+}
+
+impl From<MathError> for AttentionError {
+    fn from(value: MathError) -> Self {
+        Self::Math(value)
+    }
+}
+
+impl From<RopeError> for AttentionError {
+    fn from(value: RopeError) -> Self {
+        Self::Rope(value)
+    }
+}
+
+impl fmt::Display for AttentionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyKvCache => write!(f, "KV cache sequence length must be > 0"),
+            Self::CapacityOverflow => write!(f, "KV cache size calculation overflowed"),
+            Self::SpecMismatch => write!(f, "KV cache AttentionSpec does not match decode spec"),
+            Self::MissingOutputGate => write!(f, "attention spec requires an output gate"),
+            Self::UnexpectedOutputGate => {
+                write!(
+                    f,
+                    "output gate provided for attention spec with output_gate=false"
+                )
+            }
+            Self::InvalidSelectedPosition { pos, seq_len } => write!(
+                f,
+                "selected KV position {pos} out of bounds for sequence length {seq_len}"
+            ),
+            Self::UnsortedOrDuplicatePositions => {
+                write!(
+                    f,
+                    "selected KV positions must be strictly increasing without duplicates"
+                )
+            }
+            Self::UnalignedQuantizedHeadDim {
+                head_dim,
+                block_elems,
+            } => write!(
+                f,
+                "quantized KV head_dim {head_dim} must be a non-zero multiple of {block_elems}"
+            ),
+            Self::SliceLengthMismatch {
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "slice `{name}` length mismatch: expected {expected}, got {actual}"
+            ),
+            Self::Math(err) => write!(f, "math error: {err}"),
+            Self::Rope(err) => write!(f, "rope error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for AttentionError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RopeSpec;
+
+    #[test]
+    fn gqa_interleaved_gate_and_grouped_heads_match_analytic_result()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec = AttentionSpec::new(2, 1, 4, true)?;
+        let rope_spec = RopeSpec::new(10_000.0, 2, 4, false, [1, 0, 0])?;
+        let rope = RopeTable::from_spec(rope_spec);
+
+        let q_proj = [
+            1.0_f32, 0.0, 0.0, 0.0, // q0
+            0.0, 0.0, 0.0, 0.0, // g0 -> sigmoid(0) = 0.5
+            0.0, 1.0, 0.0, 0.0, // q1
+            100.0, 100.0, 100.0, 100.0, // g1 -> sigmoid(100) = 1.0
+        ];
+        let k_proj = [1.0_f32, 0.0, 0.0, 0.0];
+        // Zero-centered Qwen3.5 norm weights (all zeros -> effective scale 1.0)
+        let norm_w = [0.0_f32; 4];
+
+        let mut q_out = [0.0_f32; 8];
+        let mut gate_out = [0.0_f32; 8];
+        let mut k_out = [0.0_f32; 4];
+        prepare_qkv_step(
+            spec,
+            &rope,
+            MropePosition::text(0),
+            &q_proj,
+            &k_proj,
+            &norm_w,
+            &norm_w,
+            RmsNormConvention::ZeroCentered,
+            1e-6,
+            &mut q_out,
+            Some(&mut gate_out),
+            &mut k_out,
+        )?;
+
+        let values = [2.0_f32, 4.0, 6.0, 8.0];
+        let cache = KvCacheView::new(spec, &k_out, &values, 1)?;
+        let mut scores = [0.0_f32; 4];
+        let mut out = [0.0_f32; 8];
+        gqa_decode_step(spec, &q_out, Some(&gate_out), cache, &mut scores, &mut out)?;
+
+        for (got, expected) in out[0..4].iter().zip([1.0_f32, 2.0, 3.0, 4.0].iter()) {
+            assert!((got - expected).abs() < 1e-5);
+        }
+        for (got, expected) in out[4..8].iter().zip([2.0_f32, 4.0, 6.0, 8.0].iter()) {
+            assert!((got - expected).abs() < 1e-5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kv_cache_rejects_overflow_and_nan_values() -> Result<(), Box<dyn std::error::Error>> {
+        let spec = AttentionSpec::new(2, 1, 4, false)?;
+        let keys = [1.0_f32; 4];
+        let bad_values = [1.0_f32, f32::NAN, 0.0, 0.0];
+        assert_eq!(
+            KvCacheView::new(spec, &keys, &bad_values, usize::MAX).err(),
+            Some(AttentionError::CapacityOverflow)
+        );
+        let cache = KvCacheView::new(spec, &keys, &bad_values, 1)?;
+        let query = [1.0_f32; 8];
+        let mut scores = [0.0_f32; 1];
+        let mut out = [0.0_f32; 8];
+        assert_eq!(
+            gqa_decode_step(spec, &query, None, cache, &mut scores, &mut out),
+            Err(AttentionError::Math(MathError::NonFiniteValue))
+        );
+        // Rejects unexpected gate when spec.output_gate() == false
+        assert_eq!(
+            gqa_decode_step(spec, &query, Some(&query), cache, &mut scores, &mut out),
+            Err(AttentionError::UnexpectedOutputGate)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn f16_and_q8_0_kv_views_match_f32_attention_closely() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::quant::{f32_to_f16, quantize_q8_0_block};
+
+        let spec = AttentionSpec::new(2, 1, 32, false)?;
+        let mut keys_f32 = [0.0_f32; 64];
+        let mut vals_f32 = [0.0_f32; 64];
+        let mut query = [0.0_f32; 64];
+        for i in 0..64 {
+            keys_f32[i] = ((i as f32) * 0.13).sin();
+            vals_f32[i] = ((i as f32) * 0.17).cos();
+            query[i] = ((i as f32) * 0.11).sin();
+        }
+
+        let keys_f16: Vec<u16> = keys_f32.iter().copied().map(f32_to_f16).collect();
+        let vals_f16: Vec<u16> = vals_f32.iter().copied().map(f32_to_f16).collect();
+
+        let mut keys_q8 = vec![0u8; 2 * Q8_0_BLOCK_BYTES];
+        let mut vals_q8 = vec![0u8; 2 * Q8_0_BLOCK_BYTES];
+        for t in 0..2 {
+            quantize_q8_0_block(
+                &keys_f32[t * 32..(t + 1) * 32],
+                &mut keys_q8[t * Q8_0_BLOCK_BYTES..(t + 1) * Q8_0_BLOCK_BYTES],
+            )?;
+            quantize_q8_0_block(
+                &vals_f32[t * 32..(t + 1) * 32],
+                &mut vals_q8[t * Q8_0_BLOCK_BYTES..(t + 1) * Q8_0_BLOCK_BYTES],
+            )?;
+        }
+
+        let mut scores = [0.0_f32; 2];
+        let mut out_f32 = [0.0_f32; 64];
+        let mut out_f16 = [0.0_f32; 64];
+        let mut out_q8 = [0.0_f32; 64];
+
+        gqa_decode_step(
+            spec,
+            &query,
+            None,
+            KvCacheView::new(spec, &keys_f32, &vals_f32, 2)?,
+            &mut scores,
+            &mut out_f32,
+        )?;
+        gqa_decode_step(
+            spec,
+            &query,
+            None,
+            KvCacheView::new_f16(spec, &keys_f16, &vals_f16, 2)?,
+            &mut scores,
+            &mut out_f16,
+        )?;
+        gqa_decode_step(
+            spec,
+            &query,
+            None,
+            KvCacheView::new_q8_0(spec, &keys_q8, &vals_q8, 2)?,
+            &mut scores,
+            &mut out_q8,
+        )?;
+
+        for i in 0..64 {
+            assert!(
+                (out_f32[i] - out_f16[i]).abs() < 2e-3,
+                "f16 mismatch at {i}: {} vs {}",
+                out_f32[i],
+                out_f16[i]
+            );
+            assert!(
+                (out_f32[i] - out_q8[i]).abs() < 2e-2,
+                "q8_0 mismatch at {i}: {} vs {}",
+                out_f32[i],
+                out_q8[i]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_gqa_matches_non_contiguous_subset_and_rejects_bad_positions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec = AttentionSpec::new(4, 2, 8, true)?;
+        let stride = 2 * 8;
+        let full_seq = 8usize;
+        let mut full_k = vec![0.0_f32; full_seq * stride];
+        let mut full_v = vec![0.0_f32; full_seq * stride];
+        for (i, slot) in full_k.iter_mut().enumerate() {
+            *slot = (((i * 7 + 3) % 19) as f32 - 9.0) * 0.15;
+        }
+        for (i, slot) in full_v.iter_mut().enumerate() {
+            *slot = (((i * 11 + 5) % 17) as f32 - 8.0) * 0.2;
+        }
+        let query: Vec<f32> = (0..4 * 8)
+            .map(|i| (((i * 5 + 1) % 13) as f32 - 6.0) * 0.12)
+            .collect();
+        let gate: Vec<f32> = (0..4 * 8).map(|i| (i as f32 - 16.0) * 0.08).collect();
+
+        // Non-contiguous selected positions: must match dense GQA over a packed 3-token KV cache.
+        let sel = [1usize, 5, 7];
+        let mut sub_k = Vec::with_capacity(sel.len() * stride);
+        let mut sub_v = Vec::with_capacity(sel.len() * stride);
+        for &pos in &sel {
+            sub_k.extend_from_slice(&full_k[pos * stride..(pos + 1) * stride]);
+            sub_v.extend_from_slice(&full_v[pos * stride..(pos + 1) * stride]);
+        }
+
+        let full_kv = KvCacheView::new(spec, &full_k, &full_v, full_seq)?;
+        let sub_kv = KvCacheView::new(spec, &sub_k, &sub_v, sel.len())?;
+        let mut sparse_out = [0.0_f32; 32];
+        let mut dense_sub_out = [0.0_f32; 32];
+        let mut full_dense_out = [0.0_f32; 32];
+        let mut scores = [0.0_f32; 8];
+
+        sparse_gqa_decode_step(
+            spec,
+            &query,
+            Some(&gate),
+            full_kv,
+            &sel,
+            &mut scores,
+            &mut sparse_out,
+        )?;
+        gqa_decode_step(
+            spec,
+            &query,
+            Some(&gate),
+            sub_kv,
+            &mut scores,
+            &mut dense_sub_out,
+        )?;
+        gqa_decode_step(
+            spec,
+            &query,
+            Some(&gate),
+            full_kv,
+            &mut scores,
+            &mut full_dense_out,
+        )?;
+
+        for (a, b) in sparse_out.iter().zip(dense_sub_out.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert!(
+            sparse_out
+                .iter()
+                .zip(full_dense_out.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-3),
+            "sparse subset output should differ from full dense KV"
+        );
+
+        // Reject empty, unsorted, duplicate, and out-of-bounds selections.
+        assert_eq!(
+            sparse_gqa_decode_step(
+                spec,
+                &query,
+                Some(&gate),
+                full_kv,
+                &[],
+                &mut scores,
+                &mut sparse_out
+            ),
+            Err(AttentionError::EmptyKvCache)
+        );
+        assert_eq!(
+            sparse_gqa_decode_step(
+                spec,
+                &query,
+                Some(&gate),
+                full_kv,
+                &[3, 1],
+                &mut scores,
+                &mut sparse_out
+            ),
+            Err(AttentionError::UnsortedOrDuplicatePositions)
+        );
+        assert_eq!(
+            sparse_gqa_decode_step(
+                spec,
+                &query,
+                Some(&gate),
+                full_kv,
+                &[2, 2],
+                &mut scores,
+                &mut sparse_out
+            ),
+            Err(AttentionError::UnsortedOrDuplicatePositions)
+        );
+        assert_eq!(
+            sparse_gqa_decode_step(
+                spec,
+                &query,
+                Some(&gate),
+                full_kv,
+                &[0, 8],
+                &mut scores,
+                &mut sparse_out
+            ),
+            Err(AttentionError::InvalidSelectedPosition { pos: 8, seq_len: 8 })
+        );
+        Ok(())
+    }
+}
+
+// ===== file: crates/core/src/quant.rs =====
+//! Authoritative IQ4_XS and Q8_K quantization layouts and bit-exact dot reduction.
+//!
+//! The 8-lane reduction order here matches both the x86 AVX2 kernel and the FPGA
+//! hardware pipeline bit-for-bit, so all backends validate against one shared contract.
+
+use core::fmt;
+
+/// Weights per Q8_0 quantization block.
+pub const QK8_0: usize = 32;
+
+/// Encoded byte size of one Q8_0 block (2-byte f16 scale + 32 signed bytes).
+pub const Q8_0_BLOCK_BYTES: usize = 34;
+
+/// Weights per quantization super-block.
+pub const QK_K: usize = 256;
+
+/// Sub-blocks of 32 weights per super-block.
+pub const SUB_BLOCKS_PER_SUPER: usize = 8;
+
+/// Encoded byte size of one IQ4_XS super-block (256 weights).
+pub const IQ4_XS_BLOCK_BYTES: usize = 136;
+
+/// Non-linear 4-bit lookup table for IQ4_XS weights.
+pub const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Validated IQ4_XS super-block (256 weights, 136 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Iq4XsBlock {
+    d_f16: u16,
+    scales_h: u16,
+    scales_l: [u8; 4],
+    qs: [u8; 128],
+}
+
+impl Iq4XsBlock {
+    /// Constructs a super-block from its exact wire components.
+    #[must_use]
+    pub const fn from_parts(d_f16: u16, scales_h: u16, scales_l: [u8; 4], qs: [u8; 128]) -> Self {
+        Self {
+            d_f16,
+            scales_h,
+            scales_l,
+            qs,
+        }
+    }
+
+    /// Parses one IQ4_XS super-block from a 136-byte little-endian slice.
+    pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, QuantError> {
+        if bytes.len() != IQ4_XS_BLOCK_BYTES {
+            return Err(QuantError::InvalidBlockLength {
+                expected: IQ4_XS_BLOCK_BYTES,
+                actual: bytes.len(),
+            });
+        }
+        let d_f16 = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let scales_h = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let scales_l = [bytes[4], bytes[5], bytes[6], bytes[7]];
+        let mut qs = [0u8; 128];
+        qs.copy_from_slice(&bytes[8..136]);
+        Ok(Self {
+            d_f16,
+            scales_h,
+            scales_l,
+            qs,
+        })
+    }
+
+    /// Serializes this super-block into its canonical 136-byte little-endian layout.
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; IQ4_XS_BLOCK_BYTES] {
+        let mut out = [0u8; IQ4_XS_BLOCK_BYTES];
+        out[0..2].copy_from_slice(&self.d_f16.to_le_bytes());
+        out[2..4].copy_from_slice(&self.scales_h.to_le_bytes());
+        out[4..8].copy_from_slice(&self.scales_l);
+        out[8..136].copy_from_slice(&self.qs);
+        out
+    }
+
+    /// Decodes the signed 6-bit sub-block scale (`-32..=31`) for sub-block `ib` (`0..8`).
+    #[must_use]
+    pub const fn sub_block_scale(self, ib: usize) -> i32 {
+        let low = if ib.is_multiple_of(2) {
+            self.scales_l[ib / 2] & 0x0f
+        } else {
+            self.scales_l[ib / 2] >> 4
+        };
+        let high = ((self.scales_h >> (2 * ib)) & 0x03) as u8;
+        let ls = (low | (high << 4)) as i32;
+        ls - 32
+    }
+
+    /// Decodes the signed `i8` k-value at sub-block `ib` (`0..8`), offset `pos` (`0..32`).
+    #[must_use]
+    pub const fn weight_q4(self, ib: usize, pos: usize) -> i8 {
+        let byte = self.qs[16 * ib + (pos & 15)];
+        let idx = if pos < 16 { byte & 0x0f } else { byte >> 4 };
+        KVALUES_IQ4NL[idx as usize]
+    }
+
+    /// Super-block scale decoded to IEEE-754 `f32`.
+    #[must_use]
+    pub fn d(self) -> f32 {
+        f16_to_f32(self.d_f16)
+    }
+
+    /// Raw IEEE-754 binary16 super-block scale bits.
+    #[must_use]
+    pub const fn d_f16(self) -> u16 {
+        self.d_f16
+    }
+
+    /// High 2 bits of all eight 6-bit sub-block scales.
+    #[must_use]
+    pub const fn scales_h(self) -> u16 {
+        self.scales_h
+    }
+
+    /// Low 4 bits of all eight 6-bit sub-block scales (two per byte).
+    #[must_use]
+    pub const fn scales_l(&self) -> &[u8; 4] {
+        &self.scales_l
+    }
+
+    /// Packed 4-bit `KVALUES_IQ4NL` lookup indices (256 weights in 128 bytes).
+    #[must_use]
+    pub const fn qs(&self) -> &[u8; 128] {
+        &self.qs
+    }
+
+    /// Dequantizes all 256 weights in this super-block into `dst` (length must be `QK_K`).
+    pub fn dequantize_into(self, dst: &mut [f32]) -> Result<(), QuantError> {
+        if dst.len() != QK_K {
+            return Err(QuantError::InvalidActivationLength {
+                expected: QK_K,
+                actual: dst.len(),
+            });
+        }
+        let d = self.d();
+        for ib in 0..SUB_BLOCKS_PER_SUPER {
+            let dl = d * (self.sub_block_scale(ib) as f32);
+            let base = ib * 32;
+            for pos in 0..32 {
+                dst[base + pos] = dl * f32::from(self.weight_q4(ib, pos));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Quantized 8-bit activation super-block (256 elements).
+///
+/// Every quantized element stays in `-127..=127` (never `-128`) to match the exact
+/// signed byte-multiply contract used by SIMD and FPGA dot units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Q8KBlock {
+    d: f32,
+    qs: [i8; QK_K],
+}
+
+impl Q8KBlock {
+    /// Returns a valid all-zero activation super-block (`d = 0.0`, all `qs = 0`).
+    #[must_use]
+    pub const fn zero() -> Self {
+        Self {
+            d: 0.0,
+            qs: [0i8; QK_K],
+        }
+    }
+
+    /// Quantizes 256 `f32` activations into one `Q8KBlock` using round-half-to-even.
+    pub fn quantize(input: &[f32]) -> Result<Self, QuantError> {
+        if input.len() != QK_K {
+            return Err(QuantError::InvalidActivationLength {
+                expected: QK_K,
+                actual: input.len(),
+            });
+        }
+        let mut max_val = 0.0_f32;
+        let mut amax = 0.0_f32;
+        for &x in input {
+            if !x.is_finite() {
+                return Err(QuantError::NonFiniteInput);
+            }
+            let ax = x.abs();
+            if ax > amax {
+                amax = ax;
+                max_val = x;
+            }
+        }
+        if amax == 0.0 {
+            return Ok(Self {
+                d: 0.0,
+                qs: [0i8; QK_K],
+            });
+        }
+        let iscale = -127.0_f32 / max_val;
+        let mut qs = [0i8; QK_K];
+        for (dst, &x) in qs.iter_mut().zip(input.iter()) {
+            let v = round_ties_to_even_i32(iscale * x).clamp(-127, 127);
+            *dst = v as i8;
+        }
+        Ok(Self {
+            d: 1.0_f32 / iscale,
+            qs,
+        })
+    }
+
+    /// Constructs a `Q8KBlock` from explicit scale and quantized values, rejecting `-128`.
+    pub fn from_parts(d: f32, qs: [i8; QK_K]) -> Result<Self, QuantError> {
+        if !d.is_finite() {
+            return Err(QuantError::NonFiniteInput);
+        }
+        if qs.contains(&i8::MIN) {
+            return Err(QuantError::ForbiddenMinActivation);
+        }
+        Ok(Self { d, qs })
+    }
+
+    #[must_use]
+    pub const fn d(self) -> f32 {
+        self.d
+    }
+
+    #[must_use]
+    pub const fn qs(&self) -> &[i8; QK_K] {
+        &self.qs
+    }
+}
+
+/// Computes the exact 8-lane IQ4_XS x Q8_K row dot product.
+///
+/// The lane partition, integer sub-block scaling, fused multiply-add accumulation,
+/// and final 8-lane horizontal tree sum reproduce the x86 AVX2 and FPGA reduction
+/// order bit-for-bit.
+pub fn vec_dot_iq4_xs_q8_k(
+    weights: &[Iq4XsBlock],
+    activations: &[Q8KBlock],
+) -> Result<f32, QuantError> {
+    if weights.len() != activations.len() || weights.is_empty() {
+        return Err(QuantError::BlockCountMismatch {
+            weights: weights.len(),
+            activations: activations.len(),
+        });
+    }
+
+    let mut accum = [0.0_f32; 8];
+    for (w_blk, a_blk) in weights.iter().zip(activations.iter()) {
+        let mut sumi1 = [0_i32; 8];
+        let mut sumi2 = [0_i32; 8];
+        for pair in 0..4 {
+            let ib1 = pair * 2;
+            let ib2 = ib1 + 1;
+            let ls1 = w_blk.sub_block_scale(ib1);
+            let ls2 = w_blk.sub_block_scale(ib2);
+            for lane in 0..8 {
+                let base1 = ib1 * 32 + lane * 4;
+                let mut p1 = 0_i32;
+                for k in 0..4 {
+                    let w = i32::from(w_blk.weight_q4(ib1, lane * 4 + k));
+                    let a = i32::from(a_blk.qs[base1 + k]);
+                    p1 += w * a;
+                }
+                sumi1[lane] = sumi1[lane].wrapping_add(p1.wrapping_mul(ls1));
+
+                let base2 = ib2 * 32 + lane * 4;
+                let mut p2 = 0_i32;
+                for k in 0..4 {
+                    let w = i32::from(w_blk.weight_q4(ib2, lane * 4 + k));
+                    let a = i32::from(a_blk.qs[base2 + k]);
+                    p2 += w * a;
+                }
+                sumi2[lane] = sumi2[lane].wrapping_add(p2.wrapping_mul(ls2));
+            }
+        }
+        let d4d8 = w_blk.d() * a_blk.d;
+        for lane in 0..8 {
+            let total = sumi1[lane].wrapping_add(sumi2[lane]);
+            accum[lane] = d4d8.mul_add(total as f32, accum[lane]);
+        }
+    }
+
+    Ok(hsum_float_8(accum))
+}
+
+/// Exact horizontal tree sum matching AVX2 `hsum_float_8`.
+#[must_use]
+pub fn hsum_float_8(x: [f32; 8]) -> f32 {
+    let r0 = x[4] + x[0];
+    let r1 = x[5] + x[1];
+    let r2 = x[6] + x[2];
+    let r3 = x[7] + x[3];
+    let s0 = r0 + r2;
+    let s1 = r1 + r3;
+    s0 + s1
+}
+
+/// Exact IEEE-754 binary16 to binary32 conversion (including subnormals, infinities, NaNs).
+#[must_use]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x03ff);
+
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            let exp32 = (e + 127) as u32;
+            sign | (exp32 << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        if frac == 0 {
+            sign | (0xff << 23)
+        } else {
+            sign | (0xff << 23) | (frac << 13) | 0x0040_0000
+        }
+    } else {
+        let exp32 = exp + (127 - 15);
+        sign | (exp32 << 23) | (frac << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+/// Exact IEEE-754 binary32 to binary16 conversion using round-to-nearest-even.
+#[must_use]
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+
+    if exp == 0xff {
+        if frac == 0 {
+            return sign | 0x7c00;
+        }
+        let nan_payload = ((frac >> 13) as u16).max(1);
+        return sign | 0x7e00 | nan_payload;
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    if unbiased < -14 {
+        // Subnormal f16 (including unbiased == -25 where (2^-25, 2^-24) rounds up to 0x0001).
+        let mant = frac | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 13;
+        let half = 1u32 << (shift - 1);
+        let rem = mant & ((1u32 << shift) - 1);
+        let mut rounded = mant >> shift;
+        if rem > half || (rem == half && (rounded & 1) != 0) {
+            rounded += 1;
+        }
+        return sign | (rounded as u16);
+    }
+
+    let exp16 = (unbiased + 15) as u32;
+    let rem = frac & 0x1fff;
+    let mut rounded = frac >> 13;
+    if rem > 0x1000 || (rem == 0x1000 && (rounded & 1) != 0) {
+        rounded += 1;
+        if rounded == 0x0400 {
+            let next_exp = exp16 + 1;
+            if next_exp >= 31 {
+                return sign | 0x7c00;
+            }
+            return sign | ((next_exp as u16) << 10);
+        }
+    }
+    sign | ((exp16 as u16) << 10) | (rounded as u16)
+}
+
+/// Exact bfloat16 to IEEE-754 binary32 conversion.
+#[must_use]
+pub const fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Quantizes `QK8_0` (32) finite floats into one `Q8_0` block (34 bytes: `f16` scale + 32 `i8`).
+pub fn quantize_q8_0_block(src: &[f32], dst: &mut [u8]) -> Result<(), QuantError> {
+    if src.len() != QK8_0 {
+        return Err(QuantError::InvalidActivationLength {
+            expected: QK8_0,
+            actual: src.len(),
+        });
+    }
+    if dst.len() != Q8_0_BLOCK_BYTES {
+        return Err(QuantError::InvalidBlockLength {
+            expected: Q8_0_BLOCK_BYTES,
+            actual: dst.len(),
+        });
+    }
+    let mut amax = 0.0_f32;
+    for &x in src {
+        if !x.is_finite() {
+            return Err(QuantError::NonFiniteInput);
+        }
+        let ax = x.abs();
+        if ax > amax {
+            amax = ax;
+        }
+    }
+    if amax == 0.0 {
+        dst.fill(0);
+        return Ok(());
+    }
+    let d = amax / 127.0_f32;
+    let d_f16 = f32_to_f16(d);
+    let d_eff = f16_to_f32(d_f16);
+    if !d_eff.is_finite() {
+        return Err(QuantError::NonFiniteInput);
+    }
+    if d_eff == 0.0 {
+        dst.fill(0);
+        return Ok(());
+    }
+    dst[0..2].copy_from_slice(&d_f16.to_le_bytes());
+    let inv_d = 1.0_f32 / d_eff;
+    for (q_dst, &x) in dst[2..Q8_0_BLOCK_BYTES].iter_mut().zip(src.iter()) {
+        let q = round_ties_to_even_i32(x * inv_d).clamp(-127, 127) as i8;
+        *q_dst = q as u8;
+    }
+    Ok(())
+}
+
+/// Dequantizes one `Q8_0` block (34 bytes) into `QK8_0` (32) floats.
+pub fn dequantize_q8_0_block(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    if src.len() != Q8_0_BLOCK_BYTES {
+        return Err(QuantError::InvalidBlockLength {
+            expected: Q8_0_BLOCK_BYTES,
+            actual: src.len(),
+        });
+    }
+    if dst.len() != QK8_0 {
+        return Err(QuantError::InvalidActivationLength {
+            expected: QK8_0,
+            actual: dst.len(),
+        });
+    }
+    let d = f16_to_f32(u16::from_le_bytes([src[0], src[1]]));
+    for (out, &qb) in dst.iter_mut().zip(&src[2..Q8_0_BLOCK_BYTES]) {
+        *out = f32::from(qb as i8) * d;
+    }
+    Ok(())
+}
+
+/// Computes `dot(q, dequant(q8_0_blocks))` without heap allocation.
+pub fn dot_q8_0_f32(query: &[f32], q8_0_bytes: &[u8]) -> Result<f32, QuantError> {
+    if !query.len().is_multiple_of(QK8_0) {
+        return Err(QuantError::InvalidActivationLength {
+            expected: QK8_0,
+            actual: query.len(),
+        });
+    }
+    let nb = query.len() / QK8_0;
+    let expected_bytes = nb * Q8_0_BLOCK_BYTES;
+    if q8_0_bytes.len() != expected_bytes {
+        return Err(QuantError::InvalidBlockLength {
+            expected: expected_bytes,
+            actual: q8_0_bytes.len(),
+        });
+    }
+    let mut sum = 0.0_f32;
+    for b in 0..nb {
+        let blk = &q8_0_bytes[b * Q8_0_BLOCK_BYTES..(b + 1) * Q8_0_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        if !d.is_finite() {
+            return Err(QuantError::NonFiniteInput);
+        }
+        let q_slice = &query[b * QK8_0..(b + 1) * QK8_0];
+        let mut blk_acc = 0.0_f32;
+        for (&qv, &kb) in q_slice.iter().zip(&blk[2..Q8_0_BLOCK_BYTES]) {
+            blk_acc = qv.mul_add(f32::from(kb as i8), blk_acc);
+        }
+        sum = d.mul_add(blk_acc, sum);
+        if !sum.is_finite() {
+            return Err(QuantError::NonFiniteInput);
+        }
+    }
+    Ok(sum)
+}
+
+/// Accumulates `dst[i] += weight * dequant(q8_0_bytes)[i]` without heap allocation.
+pub fn mad_q8_0_f32(weight: f32, q8_0_bytes: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    if !dst.len().is_multiple_of(QK8_0) {
+        return Err(QuantError::InvalidActivationLength {
+            expected: QK8_0,
+            actual: dst.len(),
+        });
+    }
+    let nb = dst.len() / QK8_0;
+    let expected_bytes = nb * Q8_0_BLOCK_BYTES;
+    if q8_0_bytes.len() != expected_bytes {
+        return Err(QuantError::InvalidBlockLength {
+            expected: expected_bytes,
+            actual: q8_0_bytes.len(),
+        });
+    }
+    for b in 0..nb {
+        let blk = &q8_0_bytes[b * Q8_0_BLOCK_BYTES..(b + 1) * Q8_0_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let scale = weight * d;
+        if !scale.is_finite() {
+            return Err(QuantError::NonFiniteInput);
+        }
+        let out_slice = &mut dst[b * QK8_0..(b + 1) * QK8_0];
+        for (out, &vb) in out_slice.iter_mut().zip(&blk[2..Q8_0_BLOCK_BYTES]) {
+            let updated = scale.mul_add(f32::from(vb as i8), *out);
+            if !updated.is_finite() {
+                return Err(QuantError::NonFiniteInput);
+            }
+            *out = updated;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn round_ties_to_even_i32(x: f32) -> i32 {
+    x.round_ties_even() as i32
+}
+
+/// Quantization and dot-product validation errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuantError {
+    InvalidBlockLength { expected: usize, actual: usize },
+    InvalidActivationLength { expected: usize, actual: usize },
+    BlockCountMismatch { weights: usize, activations: usize },
+    NonFiniteInput,
+    ForbiddenMinActivation,
+}
+
+impl fmt::Display for QuantError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidBlockLength { expected, actual } => {
+                write!(f, "expected {expected} block bytes, got {actual}")
+            }
+            Self::InvalidActivationLength { expected, actual } => {
+                write!(f, "expected {expected} activation values, got {actual}")
+            }
+            Self::BlockCountMismatch {
+                weights,
+                activations,
+            } => write!(
+                f,
+                "super-block mismatch: weights={weights}, activations={activations}"
+            ),
+            Self::NonFiniteInput => write!(f, "non-finite float input"),
+            Self::ForbiddenMinActivation => {
+                write!(f, "Q8_K activation cannot contain -128")
+            }
+        }
+    }
+}
+
+impl std::error::Error for QuantError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_conversion_handles_normal_zero_and_subnormal() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xbc00), -1.0);
+        assert_eq!(f16_to_f32(0x3800), 0.5);
+        // Smallest positive subnormal: 2^-24
+        assert_eq!(f16_to_f32(0x0001), 2.0_f32.powi(-24));
+
+        // Round-trip f32 -> f16 -> f32 for exact f16 values and edge cases.
+        for &bits in &[
+            0x0000u16, 0x8000, 0x3c00, 0xbc00, 0x3800, 0x0001, 0x7bff, 0x7c00,
+        ] {
+            let v = f16_to_f32(bits);
+            assert_eq!(f32_to_f16(v), bits, "failed roundtrip for 0x{bits:04x}");
+        }
+        assert_eq!(bf16_to_f32(0x3f80), 1.0);
+        assert_eq!(bf16_to_f32(0xbf80), -1.0);
+
+        // Subnormal halfway boundary: 2^-25 ties to even (0x0000); strictly above rounds to 0x0001.
+        assert_eq!(f32_to_f16(2.0_f32.powi(-25)), 0x0000);
+        assert_eq!(f32_to_f16(2.0_f32.powi(-25) * 1.0001), 0x0001);
+        assert_eq!(f32_to_f16(-2.0_f32.powi(-25) * 1.0001), 0x8001);
+    }
+
+    #[test]
+    fn q8_0_rejects_f16_scale_overflow_without_mutating_dst() {
+        let huge = [1.0e8_f32; QK8_0];
+        let sentinel = [0x5au8; Q8_0_BLOCK_BYTES];
+        let mut dst = sentinel;
+        assert_eq!(
+            quantize_q8_0_block(&huge, &mut dst),
+            Err(QuantError::NonFiniteInput)
+        );
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn q8_0_roundtrip_and_dot_match_reference() -> Result<(), QuantError> {
+        let mut src = [0.0_f32; QK8_0];
+        let mut q = [0.0_f32; QK8_0];
+        for i in 0..QK8_0 {
+            src[i] = ((i as f32) - 16.0) * 0.125;
+            q[i] = ((i as f32) * 0.07).sin();
+        }
+        let mut blk = [0u8; Q8_0_BLOCK_BYTES];
+        quantize_q8_0_block(&src, &mut blk)?;
+        let mut dec = [0.0_f32; QK8_0];
+        dequantize_q8_0_block(&blk, &mut dec)?;
+        for (&a, &b) in src.iter().zip(dec.iter()) {
+            assert!((a - b).abs() < 0.02, "q8_0 error too high: {a} vs {b}");
+        }
+        let exact_dot: f32 = q.iter().zip(dec.iter()).map(|(a, b)| a * b).sum();
+        let fast_dot = dot_q8_0_f32(&q, &blk)?;
+        assert!((exact_dot - fast_dot).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn iq4_xs_roundtrip_and_deterministic_dot() -> Result<(), QuantError> {
+        let mut qs = [0u8; 128];
+        for (i, b) in qs.iter_mut().enumerate() {
+            *b = (((i * 7) & 0x0f) as u8) | ((((i * 11 + 3) & 0x0f) as u8) << 4);
+        }
+        // d = 1.0 (0x3c00), scales = +1 across all 8 sub-blocks (ls = 33 = 0b10_0001)
+        let block = Iq4XsBlock::from_parts(0x3c00, 0xaaaa, [0x11, 0x11, 0x11, 0x11], qs);
+        let decoded = Iq4XsBlock::from_le_bytes(&block.to_le_bytes())?;
+        assert_eq!(decoded, block);
+        for ib in 0..SUB_BLOCKS_PER_SUPER {
+            assert_eq!(decoded.sub_block_scale(ib), 1);
+        }
+
+        let mut act = [0.0_f32; QK_K];
+        for (i, v) in act.iter_mut().enumerate() {
+            *v = ((i as f32) - 128.0) * 0.01;
+        }
+        let q8 = Q8KBlock::quantize(&act)?;
+        let dot_a = vec_dot_iq4_xs_q8_k(&[block], &[q8])?;
+        let dot_b = vec_dot_iq4_xs_q8_k(&[decoded], &[q8])?;
+        assert_eq!(dot_a.to_bits(), dot_b.to_bits());
+        assert!(dot_a.is_finite());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_i8_min_in_q8_k() {
+        let mut qs = [0i8; QK_K];
+        qs[5] = i8::MIN;
+        assert_eq!(
+            Q8KBlock::from_parts(1.0, qs),
+            Err(QuantError::ForbiddenMinActivation)
+        );
+    }
+}
+
+// ===== file: crates/core/src/ops.rs =====
+//! Deterministic reference elementwise, normalization, and MTP fusion math.
+
+use core::fmt;
+
+/// Weight-offset convention for RMSNorm layers.
+///
+/// Raw Qwen3.5/3.8 checkpoints store zero-centered weights (`norm(x) * (1 + w)`), while
+/// offline-packed hardware bundles and GGUF files pre-bake the `+1` offset into effective
+/// weights (`norm(x) * w`). Requiring the convention explicitly prevents silent mismatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RmsNormConvention {
+    /// Canonical effective weights (`x * inv_rms * w`).
+    Effective,
+    /// Raw checkpoint zero-centered weights (`x * inv_rms * (1.0 + w)`).
+    ZeroCentered,
+}
+
+/// Computes standard RMS normalization (`x * inv_rms * weight`) into `output`.
+pub fn rms_norm(
+    input: &[f32],
+    weight: &[f32],
+    eps: f32,
+    output: &mut [f32],
+) -> Result<(), MathError> {
+    rms_norm_with_convention(input, weight, RmsNormConvention::Effective, eps, output)
+}
+
+/// Computes Qwen3.5 zero-centered RMS normalization (`x * inv_rms * (1 + weight)`) into `output`.
+pub fn rms_norm_zero_centered(
+    input: &[f32],
+    weight: &[f32],
+    eps: f32,
+    output: &mut [f32],
+) -> Result<(), MathError> {
+    rms_norm_with_convention(input, weight, RmsNormConvention::ZeroCentered, eps, output)
+}
+
+/// Computes RMS normalization using the caller-specified weight-offset convention.
+pub fn rms_norm_with_convention(
+    input: &[f32],
+    weight: &[f32],
+    convention: RmsNormConvention,
+    eps: f32,
+    output: &mut [f32],
+) -> Result<(), MathError> {
+    if input.is_empty() {
+        return Err(MathError::EmptyInput);
+    }
+    if weight.len() != input.len() {
+        return Err(MathError::LengthMismatch {
+            expected: input.len(),
+            actual: weight.len(),
+        });
+    }
+    if output.len() != input.len() {
+        return Err(MathError::LengthMismatch {
+            expected: input.len(),
+            actual: output.len(),
+        });
+    }
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err(MathError::InvalidEps);
+    }
+
+    let mut mean_sq = 0.0_f64;
+    for &x in input {
+        if !x.is_finite() {
+            return Err(MathError::NonFiniteValue);
+        }
+        let xd = f64::from(x);
+        mean_sq += xd * xd;
+    }
+    mean_sq /= input.len() as f64;
+    // Compute sqrt in f64 before casting to f32 so large finite inputs (|x| > ~1.8e19)
+    // do not overflow mean_sq to +inf and zero out inv_rms.
+    let inv_rms = (1.0_f64 / (mean_sq + f64::from(eps)).sqrt()) as f32;
+    let offset = match convention {
+        RmsNormConvention::Effective => 0.0_f32,
+        RmsNormConvention::ZeroCentered => 1.0_f32,
+    };
+
+    for ((&x, &w), dst) in input.iter().zip(weight.iter()).zip(output.iter_mut()) {
+        if !w.is_finite() {
+            return Err(MathError::NonFiniteValue);
+        }
+        let scale = offset + w;
+        let scaled = (f64::from(x) * f64::from(inv_rms) * f64::from(scale)) as f32;
+        if !scaled.is_finite() {
+            return Err(MathError::NonFiniteValue);
+        }
+        *dst = scaled;
+    }
+    Ok(())
+}
+
+/// Activation applied to the output gate `z` inside Gated DeltaNet's gated RMSNorm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GdnOutputGateAct {
+    /// Qwen3.5 / Qwen3.8 convention (`rms_norm(x) * silu(z)`).
+    Silu,
+    /// Qwen4 convention (`rms_norm(x) * sigmoid(z)`).
+    Sigmoid,
+}
+
+/// Computes grouped RMS normalization over `groups` contiguous chunks of `input.len() / groups`
+/// elements using the caller-specified weight-offset convention.
+pub fn grouped_rms_norm_with_convention(
+    input: &[f32],
+    groups: usize,
+    weight: &[f32],
+    convention: RmsNormConvention,
+    eps: f32,
+    output: &mut [f32],
+) -> Result<(), MathError> {
+    if groups == 0 || input.is_empty() {
+        return Err(MathError::EmptyInput);
+    }
+    if !input.len().is_multiple_of(groups) {
+        return Err(MathError::LengthMismatch {
+            expected: (input.len() / groups)
+                .saturating_add(1)
+                .saturating_mul(groups),
+            actual: input.len(),
+        });
+    }
+    if weight.len() != input.len() {
+        return Err(MathError::LengthMismatch {
+            expected: input.len(),
+            actual: weight.len(),
+        });
+    }
+    if output.len() != input.len() {
+        return Err(MathError::LengthMismatch {
+            expected: input.len(),
+            actual: output.len(),
+        });
+    }
+    let group_dim = input.len() / groups;
+    for g in 0..groups {
+        let base = g * group_dim;
+        rms_norm_with_convention(
+            &input[base..base + group_dim],
+            &weight[base..base + group_dim],
+            convention,
+            eps,
+            &mut output[base..base + group_dim],
+        )?;
+    }
+    Ok(())
+}
+
+/// Computes grouped RMS normalization using effective weights (`norm(x) * w`) per group.
+pub fn grouped_rms_norm(
+    input: &[f32],
+    groups: usize,
+    weight: &[f32],
+    eps: f32,
+    output: &mut [f32],
+) -> Result<(), MathError> {
+    grouped_rms_norm_with_convention(
+        input,
+        groups,
+        weight,
+        RmsNormConvention::Effective,
+        eps,
+        output,
+    )
+}
+
+/// Computes Qwen3.5 gated RMS normalization (`rms_norm(x, weight, eps) * silu(gate)`)
+/// used at the output of each Gated DeltaNet value head (weights are 1-centered).
+pub fn rms_norm_gated(
+    input: &[f32],
+    weight: &[f32],
+    gate: &[f32],
+    eps: f32,
+    output: &mut [f32],
+) -> Result<(), MathError> {
+    rms_norm_gated_with_act(input, weight, gate, GdnOutputGateAct::Silu, eps, output)
+}
+
+/// Computes gated RMS normalization using the caller-specified gate activation (`Silu` or `Sigmoid`).
+pub fn rms_norm_gated_with_act(
+    input: &[f32],
+    weight: &[f32],
+    gate: &[f32],
+    gate_act: GdnOutputGateAct,
+    eps: f32,
+    output: &mut [f32],
+) -> Result<(), MathError> {
+    if gate.len() != input.len() {
+        return Err(MathError::LengthMismatch {
+            expected: input.len(),
+            actual: gate.len(),
+        });
+    }
+    for &g in gate {
+        if !g.is_finite() {
+            return Err(MathError::NonFiniteValue);
+        }
+    }
+    rms_norm(input, weight, eps, output)?;
+    match gate_act {
+        GdnOutputGateAct::Silu => {
+            for (dst, &g) in output.iter_mut().zip(gate.iter()) {
+                *dst *= silu(g);
+            }
+        }
+        GdnOutputGateAct::Sigmoid => {
+            for (dst, &g) in output.iter_mut().zip(gate.iter()) {
+                *dst *= sigmoid(g);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Computes L2 normalization (`x / sqrt(sum(x^2) + eps)`) into `output`.
+pub fn l2_norm(input: &[f32], eps: f32, output: &mut [f32]) -> Result<(), MathError> {
+    if input.is_empty() {
+        return Err(MathError::EmptyInput);
+    }
+    if output.len() != input.len() {
+        return Err(MathError::LengthMismatch {
+            expected: input.len(),
+            actual: output.len(),
+        });
+    }
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err(MathError::InvalidEps);
+    }
+    let mut sum_sq = 0.0_f64;
+    for &x in input {
+        if !x.is_finite() {
+            return Err(MathError::NonFiniteValue);
+        }
+        let xd = f64::from(x);
+        sum_sq += xd * xd;
+    }
+    let inv_norm = 1.0_f64 / (sum_sq + f64::from(eps)).sqrt();
+    for (&x, dst) in input.iter().zip(output.iter_mut()) {
+        *dst = (f64::from(x) * inv_norm) as f32;
+    }
+    Ok(())
+}
+
+/// Evaluates `SiLU(x) = x / (1 + exp(-x))`.
+#[inline]
+#[must_use]
+pub fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
+/// Evaluates numerically stable `sigmoid(x) = 1 / (1 + exp(-x))`.
+#[inline]
+#[must_use]
+pub fn sigmoid(x: f32) -> f32 {
+    if x >= 0.0 {
+        1.0_f32 / (1.0_f32 + (-x).exp())
+    } else {
+        let ex = x.exp();
+        ex / (1.0_f32 + ex)
+    }
+}
+
+/// Evaluates numerically stable `softplus(x) = ln(1 + exp(x))` in `f32`.
+#[inline]
+#[must_use]
+pub fn softplus(x: f32) -> f32 {
+    softplus_f64(f64::from(x)) as f32
+}
+
+/// Evaluates numerically stable `softplus(x) = ln(1 + exp(x))` in `f64`.
+#[inline]
+#[must_use]
+pub fn softplus_f64(x: f64) -> f64 {
+    if x > 40.0 {
+        x
+    } else if x < -40.0 {
+        x.exp()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+/// Evaluates elementwise `SwiGLU(gate, up) = SiLU(gate) * up` into `output`.
+pub fn swiglu(gate: &[f32], up: &[f32], output: &mut [f32]) -> Result<(), MathError> {
+    if gate.is_empty() {
+        return Err(MathError::EmptyInput);
+    }
+    if up.len() != gate.len() {
+        return Err(MathError::LengthMismatch {
+            expected: gate.len(),
+            actual: up.len(),
+        });
+    }
+    if output.len() != gate.len() {
+        return Err(MathError::LengthMismatch {
+            expected: gate.len(),
+            actual: output.len(),
+        });
+    }
+    for ((&g, &u), dst) in gate.iter().zip(up.iter()).zip(output.iter_mut()) {
+        if !g.is_finite() || !u.is_finite() {
+            return Err(MathError::NonFiniteValue);
+        }
+        *dst = silu(g) * u;
+    }
+    Ok(())
+}
+
+/// Fuses normalized token embedding `e` and trunk hidden state `h` into `[e_norm, h_norm]`
+/// for the Qwen3.8 MTP block's `eh_proj` input (zero heap allocation).
+#[allow(clippy::too_many_arguments)]
+pub fn mtp_fuse_inputs(
+    token_embed: &[f32],
+    hidden_state: &[f32],
+    enorm_weight: &[f32],
+    hnorm_weight: &[f32],
+    norm_convention: RmsNormConvention,
+    eps: f32,
+    fused_output: &mut [f32],
+) -> Result<(), MathError> {
+    let n = token_embed.len();
+    if n == 0 {
+        return Err(MathError::EmptyInput);
+    }
+    if hidden_state.len() != n {
+        return Err(MathError::LengthMismatch {
+            expected: n,
+            actual: hidden_state.len(),
+        });
+    }
+    if enorm_weight.len() != n {
+        return Err(MathError::LengthMismatch {
+            expected: n,
+            actual: enorm_weight.len(),
+        });
+    }
+    if hnorm_weight.len() != n {
+        return Err(MathError::LengthMismatch {
+            expected: n,
+            actual: hnorm_weight.len(),
+        });
+    }
+    if fused_output.len() != n * 2 {
+        return Err(MathError::LengthMismatch {
+            expected: n * 2,
+            actual: fused_output.len(),
+        });
+    }
+    let (e_dst, h_dst) = fused_output.split_at_mut(n);
+    rms_norm_with_convention(token_embed, enorm_weight, norm_convention, eps, e_dst)?;
+    rms_norm_with_convention(hidden_state, hnorm_weight, norm_convention, eps, h_dst)?;
+    Ok(())
+}
+
+/// Reference math validation errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MathError {
+    EmptyInput,
+    LengthMismatch { expected: usize, actual: usize },
+    InvalidEps,
+    NonFiniteValue,
+}
+
+impl fmt::Display for MathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyInput => write!(f, "input slice cannot be empty"),
+            Self::LengthMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "slice length mismatch: expected {expected}, got {actual}"
+                )
+            }
+            Self::InvalidEps => write!(f, "epsilon must be finite and positive"),
+            Self::NonFiniteValue => write!(f, "non-finite float encountered"),
+        }
+    }
+}
+
+impl std::error::Error for MathError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rms_norm_unit_weights_normalizes_rms_to_one() -> Result<(), MathError> {
+        let input = [3.0_f32, 4.0, 0.0, 0.0];
+        let weight = [1.0_f32; 4];
+        let mut out = [0.0_f32; 4];
+        rms_norm(&input, &weight, 1e-6, &mut out)?;
+        let mean_sq: f32 = out.iter().map(|v| v * v).sum::<f32>() / 4.0;
+        assert!((mean_sq - 1.0).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn rms_norm_and_l2_norm_survive_large_finite_inputs() -> Result<(), MathError> {
+        let input = [3.0e20_f32, 4.0e20];
+        let weight = [1.0_f32; 2];
+        let mut out = [0.0_f32; 2];
+        rms_norm(&input, &weight, 1e-6, &mut out)?;
+        let mean_sq = (out[0] * out[0] + out[1] * out[1]) / 2.0;
+        assert!((mean_sq - 1.0).abs() < 1e-5);
+
+        l2_norm(&input, 1e-6, &mut out)?;
+        assert!((out[0] - 0.6).abs() < 1e-5);
+        assert!((out[1] - 0.8).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_centered_rms_norm_matches_shifted_standard_norm() -> Result<(), MathError> {
+        let input = [1.0_f32, -2.0, 3.0, -4.0];
+        let raw_w = [0.25_f32, -0.5, 0.0, 1.0];
+        let shifted_w = [1.25_f32, 0.5, 1.0, 2.0];
+        let mut a = [0.0_f32; 4];
+        let mut b = [0.0_f32; 4];
+        rms_norm_zero_centered(&input, &raw_w, 1e-6, &mut a)?;
+        rms_norm(&input, &shifted_w, 1e-6, &mut b)?;
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rms_norm_gated_applies_silu_gate() -> Result<(), MathError> {
+        let input = [2.0_f32, 0.0, 0.0, 0.0];
+        let weight = [1.0_f32; 4];
+        let gate = [0.0_f32, 1.0, -1.0, 2.0];
+        let mut out = [0.0_f32; 4];
+        rms_norm_gated(&input, &weight, &gate, 1e-6, &mut out)?;
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[1], 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn mtp_fuse_concatenates_enorm_then_hnorm_for_zero_centered_weights() -> Result<(), MathError> {
+        let e = [1.0_f32, 0.0];
+        let h = [0.0_f32, 2.0];
+        let ew = [0.0_f32, 0.0];
+        let hw = [0.0_f32, 0.0];
+        let mut fused = [0.0_f32; 4];
+        mtp_fuse_inputs(
+            &e,
+            &h,
+            &ew,
+            &hw,
+            RmsNormConvention::ZeroCentered,
+            1e-6,
+            &mut fused,
+        )?;
+        assert!(fused[0] > 1.0);
+        assert_eq!(fused[1], 0.0);
+        assert_eq!(fused[2], 0.0);
+        assert!(fused[3] > 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn length_mismatch_reports_offending_longer_slice() {
+        let input = [1.0_f32; 4];
+        let weight = [1.0_f32; 4];
+        let mut out = [0.0_f32; 8];
+        assert_eq!(
+            rms_norm(&input, &weight, 1e-6, &mut out),
+            Err(MathError::LengthMismatch {
+                expected: 4,
+                actual: 8
+            })
+        );
+    }
+
+    #[test]
+    fn softplus_and_sigmoid_stay_finite_at_extremes() {
+        assert!(sigmoid(100.0).is_finite());
+        assert!(sigmoid(-100.0).is_finite());
+        assert!((softplus(50.0) - 50.0).abs() < 1e-6);
+        assert!(softplus(-50.0).is_finite());
+    }
+
+    #[test]
+    fn swiglu_rejects_nan() {
+        let mut out = [0.0_f32; 2];
+        assert_eq!(
+            swiglu(&[1.0, f32::NAN], &[1.0, 1.0], &mut out),
+            Err(MathError::NonFiniteValue)
+        );
+    }
+}
+
+// ===== file: crates/core/src/cptc.rs =====
+//! Custom 2-bit CPTC 8-state Ungerboeck Trellis-Coded Quantization (`WeightFormat::FpgaCptcTrellis`).
+//!
+//! Wire layout per row (`cols` must be a positive multiple of `QK_K = 256`):
+//! - Bytes `0..4`: little-endian finite non-negative `f32` row scale.
+//! - Bytes `4..4 + cols / 4`: 2-bit trellis transitions packed 4 per byte LSB-first
+//!   (bits `[1:0]`, `[3:2]`, `[5:4]`, `[7:6]`).
+//! - Trailing bytes up to the 32-byte AXI beat boundary: zero padding.
+//!
+//! At each weight index `i`, starting from `state = 0` (`0..8`), transition `u_i in 0..4` emits
+//! `row_scale * CPTC_CODEBOOK[state][u_i]` and shifts `state = ((state << 1) | (u_i & 1)) & 7`.
+//! This implements a Marcellin-Fischer 8-state TCQ (3 flip-flops + one 32-entry 5-input LUT in
+//! FPGA fabric) while more than doubling effective DDR4 weight throughput vs 4.25-bit `IQ4_XS`.
+
+use core::fmt;
+
+use crate::tensor::{MAX_BATCH_COLUMNS, TensorError, WeightFormat};
+
+/// Number of trellis states in the CPTC 8-state Ungerboeck TCQ FSM.
+pub const CPTC_STATES: usize = 8;
+
+/// Number of outgoing 2-bit transitions per trellis state.
+pub const CPTC_TRANSITIONS: usize = 4;
+
+/// Advances the 3-bit trellis shift-register state on 2-bit transition `u`.
+#[inline]
+#[must_use]
+pub const fn cptc_next_state(state: usize, u: usize) -> usize {
+    ((state << 1) | (u & 1)) & 0x07
+}
+
+/// Maximum absolute centroid magnitude in `CPTC_CODEBOOK`.
+pub const CPTC_MAX_ABS_CENTROID: f32 = 2.1520;
+
+/// Maximum finite `f32` row scale guaranteed not to overflow `scale * CPTC_CODEBOOK[s][u]`.
+pub const CPTC_MAX_VALID_SCALE: f32 = f32::MAX / CPTC_MAX_ABS_CENTROID;
+
+/// Marcellin-Fischer 8-state TCQ codebook over the 8-level unit-variance Gaussian Lloyd-Max
+/// centroids `[-2.1520, -1.3440, -0.7560, -0.2451, +0.2451, +0.7560, +1.3440, +2.1520]`,
+/// partitioned into Ungerboeck cosets `D0..D3` indexed by `[state][u]`.
+pub const CPTC_CODEBOOK: [[f32; CPTC_TRANSITIONS]; CPTC_STATES] = [
+    // Even states (0, 2, 4, 6) emit superset A0 = D0 u D2: {-2.1520, +0.2451} and {-0.7560, +1.3440}
+    // Odd states  (1, 3, 5, 7) emit superset A1 = D1 u D3: {-1.3440, +0.7560} and {-0.2451, +2.1520}
+    [-2.1520, -0.7560, 0.2451, 1.3440], // state 0 (A0, p=0)
+    [-0.2451, -1.3440, 2.1520, 0.7560], // state 1 (A1, p=1)
+    [-2.1520, -0.7560, 0.2451, 1.3440], // state 2 (A0, p=0)
+    [-0.2451, -1.3440, 2.1520, 0.7560], // state 3 (A1, p=1)
+    [-0.7560, -2.1520, 1.3440, 0.2451], // state 4 (A0, p=1)
+    [-1.3440, -0.2451, 0.7560, 2.1520], // state 5 (A1, p=0)
+    [-0.7560, -2.1520, 1.3440, 0.2451], // state 6 (A0, p=1)
+    [-1.3440, -0.2451, 0.7560, 2.1520], // state 7 (A1, p=0)
+];
+
+/// Errors returned by CPTC trellis quantization, dequantization, and dot-product routines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CptcError {
+    Tensor(TensorError),
+    InvalidColumnCount { columns: usize, max: usize },
+    EncodedLengthMismatch { expected: usize, actual: usize },
+    OutputLengthMismatch { expected: usize, actual: usize },
+    ActivationLengthMismatch { expected: usize, actual: usize },
+    InvalidScale,
+    NonZeroPadding,
+    NonFiniteValue,
+}
+
+impl From<TensorError> for CptcError {
+    fn from(value: TensorError) -> Self {
+        Self::Tensor(value)
+    }
+}
+
+
+Above are several source files from a Rust inference engine. Explain in a few short paragraphs how the Gated DeltaNet state update and the full-attention KV cache work together during decoding, naming the main functions involved.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
