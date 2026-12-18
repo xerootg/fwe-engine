@@ -667,18 +667,20 @@ mod tests {
             .collect()
     }
 
-    fn serial_q8k(input: &[f32], in_dim: usize, k: usize, sb_per_row: usize) -> Vec<Q8KBlock> {
+    fn serial_q8k(
+        input: &[f32],
+        in_dim: usize,
+        k: usize,
+        sb_per_row: usize,
+    ) -> Result<Vec<Q8KBlock>, fwe_core::quant::QuantError> {
         let mut out = Vec::with_capacity(k * sb_per_row);
         for col in 0..k {
             for sb in 0..sb_per_row {
                 let base = col * in_dim + sb * QK_K;
-                out.push(
-                    Q8KBlock::quantize(&input[base..base + QK_K])
-                        .unwrap_or_else(|e| panic!("reference quantize failed: {e}")),
-                );
+                out.push(Q8KBlock::quantize(&input[base..base + QK_K])?);
             }
         }
-        out
+        Ok(out)
     }
 
     fn assert_blocks_bit_identical(got: &[Q8KBlock], want: &[Q8KBlock], ctx: &str) {
@@ -700,7 +702,7 @@ mod tests {
             let in_dim = sb_per_row * QK_K;
             for k in 1..=8 {
                 let input = synthetic_activations(k * in_dim, sb_per_row + k);
-                let want = serial_q8k(&input, in_dim, k, sb_per_row);
+                let want = serial_q8k(&input, in_dim, k, sb_per_row)?;
                 let mut scratch = vec![Q8KBlock::zero(); 8 * 68 + 3];
                 let ctx = format!("width {in_dim} k {k}");
                 let got =
@@ -719,7 +721,7 @@ mod tests {
         // Columns wider than the quantized prefix: the tail of each column is skipped.
         let (in_dim, sb_per_row, k) = (9 * QK_K + 40, 9, 5);
         let input = synthetic_activations(k * in_dim, 3);
-        let want = serial_q8k(&input, in_dim, k, sb_per_row);
+        let want = serial_q8k(&input, in_dim, k, sb_per_row)?;
         let mut backend = CpuBackend::host_ddr5_profile_with_threads(1, 4)?;
         let mut scratch = vec![Q8KBlock::zero(); k * sb_per_row];
         let got = backend.quantize_q8k_columns(&input, in_dim, k, sb_per_row, &mut scratch)?;
