@@ -566,8 +566,9 @@ mod linux_impl {
     use crate::job::{EngineRegisters, RegisterShadow, job_columns_from_params2, program_job};
     use crate::probe::{DeviceProbe, span_ns};
     use crate::queue::{
-        DDR4_QUEUE_RES, DDR4_QUEUE_STAGE, EngineRegisterRead, Q_CTRL_START, check_queue_batch,
-        next_seq_after_batch, poll_queue_done, qreg, queue_batch_timeout,
+        DDR4_QUEUE_RES, DDR4_QUEUE_STAGE, EngineRegisterRead, Q_CTRL_START,
+        check_idle_before_batch, check_queue_batch, next_seq_after_batch, poll_queue_done, qreg,
+        queue_batch_timeout,
     };
 
     // Linux x86_64 / aarch64 POSIX constants.
@@ -912,7 +913,8 @@ mod linux_impl {
         /// polling until every record is written, then one C2H of the result arena into
         /// `results`. The finished batch is judged by [`check_queue_batch`]: `Q_STATUS`, the
         /// records when it reports an error, `STATUS` and `Q_ERRS` (stray AXI responses), and
-        /// the counters.
+        /// the counters. A stray AXI response that arrived while the engine was idle before the
+        /// batch fails it before it starts ([`check_idle_before_batch`]).
         ///
         /// The batch may load either activation half, so the single-job activation cache is
         /// invalidated whatever the outcome; a failed batch also drops the register shadow.
@@ -959,6 +961,16 @@ mod linux_impl {
             let t_entry = self.probe_mark();
             write_ddr4_fd(self.h2c_fd, DDR4_QUEUE_STAGE, &stage[..plan.stage_len])?;
             let t_loaded = self.probe_mark();
+            // A stray response that arrived while the engine sat idle is in STATUS[7] only, and
+            // the CLEAR below would wipe it unread. Read it as late as possible (after the H2C) so
+            // the unobserved window is one register read to one write.
+            let idle_status = self.read_reg(reg::STATUS)?;
+            if let Err(err) = check_idle_before_batch(self, idle_status) {
+                // Reported now: clear it so the next batch starts clean. The engine is idle
+                // (`ensure_idle`), so the CLEAR takes effect.
+                self.write_reg(reg::CTRL, CTRL_CLEAR)?;
+                return Err(err);
+            }
             // Clear the last batch's (or job's) DONE and record count first: a status read must
             // never take an earlier batch with the same job count for this one.
             self.write_reg(reg::CTRL, CTRL_CLEAR)?;

@@ -690,6 +690,29 @@ pub(crate) const fn next_seq_after_batch(status: u32) -> u32 {
     (status >> STATUS_SEQ_SHIFT).wrapping_add(1)
 }
 
+/// Checks the idle engine's `STATUS` word, read just before a batch's `CLEAR`, for a stray AXI
+/// response that arrived while no batch ran (after the last batch's own `STATUS` read). The
+/// engine only adds a stray to `Q_ERRS` while busy, so no batch reports such a stray, and the
+/// `CLEAR` would wipe the sticky `STATUS` bit 7 unread. A set bit is a
+/// [`XdmaError::QueueStatusFault`] (with `Q_STATUS` and `Q_ERRS` for the report); the caller
+/// clears it and does not start the batch. Other `STATUS` error bits belong to an earlier
+/// job or batch that has already reported them, so they are ignored here. A stray that the
+/// batch or single job before reported itself is still set and is reported once more, the
+/// same way the single-job path keeps failing on it until a `CLEAR`.
+pub(crate) fn check_idle_before_batch<R: EngineRegisterRead>(
+    regs: &R,
+    status: u32,
+) -> Result<(), XdmaError> {
+    if status_error_bits(status) & QUEUE_ERR_STRAY == 0 {
+        return Ok(());
+    }
+    Err(XdmaError::QueueStatusFault {
+        q_status: regs.read_engine_reg(qreg::Q_STATUS)?,
+        status,
+        q_errs: regs.read_engine_reg(qreg::Q_ERRS)?,
+    })
+}
+
 /// In-process model of a batch for the simulated transports. It runs the batch from the
 /// staging bytes exactly as the engine reads them (descriptor decode, the engine's refusal
 /// rules for resident halves, activation blobs unpacked from the staged region) and writes
@@ -1179,6 +1202,31 @@ mod tests {
             })
         ));
         Ok(())
+    }
+
+    #[test]
+    fn a_stray_while_idle_fails_the_next_batch_before_it_starts() {
+        // Earlier batch: 4 records, done. A stray beat then arrived while idle, so only STATUS[7]
+        // shows it (Q_ERRS and Q_STATUS.ERR follow strays only while busy).
+        let mut regs = MockRegs::default();
+        regs.set(qreg::Q_STATUS, done_q_status(4));
+        let idle = (0x13 << STATUS_SEQ_SHIFT) | crate::xdma::STATUS_DONE;
+        let got = check_idle_before_batch(&regs, idle | STATUS_STRAY);
+        assert!(matches!(
+            got,
+            Err(XdmaError::QueueStatusFault { q_status, status, q_errs: 0 })
+                if q_status == done_q_status(4) && status == idle | STATUS_STRAY
+        ));
+        if let Err(err) = got {
+            assert!(err.to_string().contains("stray AXI response"));
+        }
+        // A clean idle engine, or one whose other error bits an earlier job or batch already
+        // reported, starts the batch without reading anything else.
+        let regs = MockRegs::default();
+        assert!(check_idle_before_batch(&regs, idle).is_ok());
+        let reported = idle | ((QUEUE_ERR_AXI | 1) << crate::xdma::STATUS_ERR_SHIFT);
+        assert!(check_idle_before_batch(&regs, reported).is_ok());
+        assert_eq!(regs.reads.get(), 0);
     }
 
     #[test]
