@@ -51,6 +51,12 @@ DRAFTS="1 2 3" python3 bench/fwe_bench.py run --config q38-gpu-fpga --workload c
 python3 bench/fwe_bench.py summarize "$OUT" --engine <sha>   # markdown rows + CSV rows
 ```
 
+`<sha>` is the engine commit the `fwe` binary was built from: run
+`git rev-parse --short HEAD` in that engine checkout.
+
+`run` exits non-zero if any run failed (non-zero exit, no decode stats, or an id count
+that does not match the generated token count); the failing record's `error` says why.
+
 Each run writes `<config>-<workload>[-d<depth>]-<rep>.log` (full `fwe` output with
 `--print-ids --profile`), a `.cmd` file with the exact command line, and one JSON line in
 `results.jsonl`. `summarize` re-parses the logs and prints, per config and workload, the
@@ -70,4 +76,6 @@ argument; keep `prompts/long.txt` under that.
 
 `results.md` keeps one dated row per config and workload, plus the draft-depth sweep;
 `results.csv` has the same rows with full id hashes.
-Add new rows at the bottom; never rewrite old ones.
+`summarize` prints every config and workload found in the log directory, so copy only
+your config's rows, under a new dated heading at the bottom of `results.md` (and the
+matching CSV rows at the bottom of `results.csv`). Never rewrite old rows.

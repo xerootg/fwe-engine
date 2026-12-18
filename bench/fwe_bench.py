@@ -88,7 +88,9 @@ RE_PREFILL = re.compile(
 RE_MTP = re.compile(r"MTP: (\d+)/(\d+)")
 RE_NGRAM = re.compile(r"N-gram: (\d+)/(\d+)")
 RE_STEP = re.compile(r"total=([\d.]+) ms/step")
-RE_GEN = re.compile(r"^gen\[(\d+)\] = (\d+)$", re.M)
+# `--print-ids` prints each token's text and then `gen[i] = id` on the same line, so the
+# match cannot be anchored at the line start.
+RE_GEN = re.compile(r"gen\[(\d+)\] = (\d+)$", re.M)
 RE_FPGA = re.compile(r"FPGA: (\d+) jobs.*?([\d.]+) GB/s")
 # Qwen3.8 profile: per-stage ms/step and call counts.
 RE_Q38_FPGA = re.compile(r"fpga_split=([\d.]+) \(wait=([\d.]+), (\d+)\)")
@@ -127,11 +129,15 @@ class GpuPeak(threading.Thread):
                 self.peak_mib = v
 
 
-def ids_sha(log: str) -> tuple[str, int]:
-    """sha256 over the generated ids in order, one decimal id per line, each ending in \\n."""
+def ids_sha(log: str) -> tuple[str, int, bool]:
+    """sha256 over the generated ids in order, one decimal id per line, each ending in \\n.
+
+    Also returns the id count and whether the indices are exactly 0..n-1.
+    """
     gen = sorted((int(i), tok) for i, tok in RE_GEN.findall(log))
     text = "".join(f"{tok}\n" for _, tok in gen)
-    return hashlib.sha256(text.encode()).hexdigest(), len(gen)
+    contiguous = [i for i, _ in gen] == list(range(len(gen)))
+    return hashlib.sha256(text.encode()).hexdigest(), len(gen), contiguous
 
 
 def parse_log(log: str) -> dict:
@@ -170,8 +176,29 @@ def parse_log(log: str) -> dict:
         drafted = sum(int(x.split("/")[1]) for x in (r.get("mtp"), r.get("ngram")) if x)
         if passes:
             r["trunk_passes"], r["mean_k"] = passes, round((passes + drafted) / passes, 3)
-    r["ids_sha256"], r["ids_count"] = ids_sha(log)
+    r["ids_sha256"], r["ids_count"], contiguous = ids_sha(log)
+    if not contiguous:
+        r["ids_error"] = "gen[] indices are not 0..n-1"
+    elif "generated" in r and r["ids_count"] != r["generated"]:
+        r["ids_error"] = f"{r['ids_count']} ids parsed, {r['generated']} generated"
     return r
+
+
+def check_record(r: dict) -> None:
+    """Sets r["error"] when the run failed or its ids cannot be trusted; clears a stale one."""
+    errs = []
+    if r.get("rc") != 0 or "decode_tps" not in r:
+        errs.append(r.get("run_error") or f"rc={r.get('rc')}, no decode stats")
+    if r.get("ids_error"):
+        errs.append(r["ids_error"])
+    if errs:
+        r["error"] = "; ".join(errs)
+    else:
+        r.pop("error", None)
+
+
+def is_ok(r: dict) -> bool:
+    return "error" not in r
 
 
 def with_draft(flags: list[str], draft: int | None) -> list[str]:
@@ -226,8 +253,9 @@ def run_one(cfg: str, workload: str, rep: int, out: Path, tag: str, draft: int |
     }
     rec.update(parse_log(log))
     if proc.returncode != 0 or "decode_tps" not in rec:
-        tail = [ln for ln in log.strip().splitlines() if not ln.startswith("gen[")][-3:]
-        rec["error"] = " | ".join(tail)[-400:]
+        tail = [ln for ln in log.strip().splitlines() if not RE_GEN.search(ln)][-3:]
+        rec["run_error"] = " | ".join(tail)[-400:]
+    check_record(rec)
     with open(out / "results.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(rec) + "\n")
     return rec
@@ -237,6 +265,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     drafts = [int(d) for d in a.drafts.replace(",", " ").split()] if a.drafts else [None]
+    failed = 0
     for rep in range(a.first_rep, a.first_rep + a.reps):
         for draft in drafts:
             rec = run_one(a.config, a.workload, rep, out, a.tag, draft)
@@ -246,7 +275,10 @@ def cmd_run(a: argparse.Namespace) -> int:
                 "peak_rss_gib", "gpu_peak_mib", "error")}
             brief["ids"] = rec["ids_sha256"][:12]
             print(json.dumps(brief), flush=True)
-    return 0
+            failed += "error" in rec
+    if failed:
+        print(f"{failed} run(s) failed; see \"error\" above", file=sys.stderr)
+    return 1 if failed else 0
 
 
 def spread(vals: list[float]) -> str:
@@ -262,7 +294,11 @@ def cmd_summarize(a: argparse.Namespace) -> int:
         d = f"-d{r['draft_max']}" if r.get("sweep") else ""
         log = Path(a.dir) / f"{r['config']}-{r['workload']}{d}-{r['rep']}.log"
         if log.exists():
+            r.pop("ids_error", None)
+            if "error" in r and "run_error" not in r:  # records written before run_error
+                r["run_error"] = r["error"]
             r.update(parse_log(log.read_text(encoding="utf-8", errors="replace")))
+        check_record(r)
         r.setdefault("draft_max", 1)
     groups: dict[tuple[str, str], list[dict]] = {}
     for r in recs:
@@ -275,10 +311,11 @@ def cmd_summarize(a: argparse.Namespace) -> int:
            "prefill_spread,decode_tps_median,decode_spread,ms_per_step,mtp,ngram,"
            "peak_rss_gib,peak_gpu_mib,ids_sha256,notes"]
     for (cfg, wl), rs in groups.items():
-        ok = [r for r in rs if "decode_tps" in r and r["rc"] == 0]
+        ok = [r for r in rs if is_ok(r)]
         notes = []
         if len(ok) < len(rs):
-            notes.append(f"{len(rs) - len(ok)} failed: {rs[-1].get('error', '')[:120]}")
+            bad = next(r for r in rs if not is_ok(r))
+            notes.append(f"{len(rs) - len(ok)} failed: {bad['error'][:120]}")
         if not ok:
             md.append(f"| {a.date} | {a.engine} | {rs[0]['model']} | {cfg} | {wl} | | | | | | | | | | "
                       f"{'; '.join(notes)} |")
@@ -287,29 +324,40 @@ def cmd_summarize(a: argparse.Namespace) -> int:
             continue
         pre = [r["prefill_tps"] for r in ok]
         dec = [r["decode_tps"] for r in ok]
-        steps = statistics.median(r.get("ms_per_step", 0.0) for r in ok)
+        steps_v = [r["ms_per_step"] for r in ok if "ms_per_step" in r]
+        steps = f"{statistics.median(steps_v):.1f}" if steps_v else "-"
+        if 0 < len(steps_v) < len(ok):
+            notes.append(f"ms/step from {len(steps_v)} of {len(ok)} reps")
         shas = {r["ids_sha256"] for r in ok}
         sha = ok[0]["ids_sha256"][:12] if len(shas) == 1 else "MISMATCH:" + ",".join(
             s[:8] for s in sorted(shas))
         last = ok[len(ok) // 2]
         rss = max(r["peak_rss_gib"] for r in ok)
-        gpu = max((r["gpu_peak_mib"] or 0) for r in ok)
+        gpu_v = [r["gpu_peak_mib"] for r in ok if r.get("gpu_peak_mib") is not None]
+        gpu = max(gpu_v) if gpu_v else "-"
+        if 0 < len(gpu_v) < len(ok):
+            notes.append(f"peak GPU from {len(gpu_v)} of {len(ok)} reps")
         if any("fpga_gbps" in r for r in ok):
             notes.append(f"FPGA {statistics.median(r.get('fpga_gbps', 0) for r in ok):.2f} GB/s")
         md.append(
             f"| {a.date} | {a.engine} | {ok[0]['model']} | {cfg} | {wl} | {ok[0].get('prompt_tokens')} | "
             f"{statistics.median(pre):.2f} {spread(pre)} | {statistics.median(dec):.2f} {spread(dec)} | "
-            f"{steps:.1f} | {last.get('mtp', '-')} | {last.get('ngram', '-')} | {rss:.2f} | {gpu} | "
+            f"{steps} | {last.get('mtp', '-')} | {last.get('ngram', '-')} | {rss:.2f} | {gpu} | "
             f"`{sha}` | n={len(ok)}{'; ' + '; '.join(notes) if notes else ''} |")
         csv.append(
             f"{a.date},{a.engine},{ok[0]['model']},{cfg},{wl},{len(ok)},{ok[0].get('prompt_tokens')},"
             f"{statistics.median(pre):.2f},{spread(pre)},{statistics.median(dec):.2f},{spread(dec)},"
-            f"{steps:.1f},{last.get('mtp', '')},{last.get('ngram', '')},{rss:.2f},{gpu},"
+            f"{steps if steps_v else ''},{last.get('mtp', '')},{last.get('ngram', '')},{rss:.2f},"
+            f"{gpu if gpu_v else ''},"
             f"{ok[0]['ids_sha256'] if len(shas) == 1 else 'MISMATCH'},\"{'; '.join(notes)}\"")
     print("\n".join(md))
     print()
     print("\n".join(csv))
     sweep_table(recs, a)
+    failed = [r for r in recs if not is_ok(r) and (a.tag is None or r.get("tag") == a.tag)]
+    for r in failed:
+        print(f"failed: {r['config']} {r['workload']} d{r['draft_max']} rep {r['rep']}: "
+              f"{r['error'][:200]}", file=sys.stderr)
     return 0
 
 
@@ -335,16 +383,17 @@ def sweep_table(recs: list[dict], a: argparse.Namespace) -> None:
         return
     by_cfg: dict[tuple[str, str], set[str]] = {}
     for (cfg, wl, _), rs in groups.items():
-        by_cfg.setdefault((cfg, wl), set()).update(r["ids_sha256"] for r in rs if r["rc"] == 0)
+        by_cfg.setdefault((cfg, wl), set()).update(r["ids_sha256"] for r in rs if is_ok(r))
     print()
     print("| date | engine | config | workload | draft max | decode tok/s | MTP acc | n-gram acc | "
           "mean K/verify | ms/step | fpga_split ms | FPGA wait ms | cpu_iq4xs ms | ids sha256 | notes |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for (cfg, wl, d), rs in sorted(groups.items()):
-        ok = [r for r in rs if r["rc"] == 0 and "decode_tps" in r]
+        ok = [r for r in rs if is_ok(r)]
         notes = [f"n={len(ok)}"]
         if len(ok) < len(rs):
-            notes.append(f"{len(rs) - len(ok)} failed: {rs[-1].get('error', '')[:100]}")
+            bad = next(r for r in rs if not is_ok(r))
+            notes.append(f"{len(rs) - len(ok)} failed: {bad['error'][:100]}")
         shas = {r["ids_sha256"] for r in ok}
         if len(by_cfg[(cfg, wl)]) > 1:
             notes.append("IDS DIFFER ACROSS DEPTHS (bug)")

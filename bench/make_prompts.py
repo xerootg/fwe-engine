@@ -30,8 +30,8 @@ CORPUS_FILES = [
 ]
 # `fwe generate --prompt` takes the prompt as one argv string; Linux caps a single
 # argument at 128 KiB (MAX_ARG_STRLEN), so the corpus stays well under that. The size is
-# also set so the Qwen4 tokenizer (~3.1 bytes per token on this corpus, more tokens than
-# Qwen3.8) stays under --max-seq-len 32768 with 128 generated tokens.
+# also set so the prompt plus 128 generated tokens stays under --max-seq-len 32768: both
+# the Qwen3.8 and Qwen4 tokenizers give 30,497 prompt tokens for it.
 LONG_CORPUS_BYTES = 95_000
 
 SYSTEM = "You are a careful senior Rust engineer. Answer precisely and concisely."
