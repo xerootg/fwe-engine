@@ -1,7 +1,9 @@
 //! Host CLI binary for `fwe-engine`: spec inspection, GGUF packing, planning, and exactness checks.
 
+mod call_trace;
 mod chat;
 mod engine;
+mod fpga_call_bench;
 mod gguf_model;
 mod qwen4_model;
 mod server;
@@ -92,6 +94,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             cmd_verify_cuda_state()
         }
         "verify-fpga" => cmd_verify_fpga(&args[1..]),
+        "bench-fpga-calls" => fpga_call_bench::cmd_bench_fpga_calls(&args[1..]),
         "verify-split" => {
             if args.len() > 1 {
                 return Err("usage: fwe verify-split".into());
@@ -128,7 +131,7 @@ fn print_usage() {
         "  bench-cuda                         Benchmark all CUDA GEMV kernels and launch overhead"
     );
     println!(
-        "  generate <path.gguf|bundle-dir> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]"
+        "  generate <path.gguf|bundle-dir> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile] [--call-trace calls.csv]"
     );
     println!(
         "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
@@ -144,6 +147,9 @@ fn print_usage() {
     );
     println!(
         "  verify-split                       Verify bit-exact K=3 CPU+FPGA split vs CPU-only"
+    );
+    println!(
+        "  bench-fpga-calls [--dev /dev/xdma0] [--threads N] [--fpga-cpu N] [--shares 0.05,0.11] [--k 1,2] [--iters N] [--warmup N] [--probe on|off] [--out-dir DIR]  Per-stage latency of FFN calls: CPU, CPU+FPGA split, FPGA alone"
     );
 }
 
@@ -754,9 +760,12 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Call records `--call-trace` keeps (about 100 calls per decode step, so thousands of steps).
+const CALL_TRACE_CAPACITY: usize = 1 << 18;
+
 fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile]".into());
+        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile] [--call-trace calls.csv]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -775,6 +784,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut spec_ngram: usize = 0;
     let mut print_ids = false;
     let mut profile = false;
+    let mut call_trace: Option<String> = None;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -872,6 +882,15 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--profile" => {
                 profile = true;
             }
+            "--call-trace" => {
+                i += 1;
+                call_trace = Some(
+                    args.get(i)
+                        .ok_or("missing value for `--call-trace`")?
+                        .clone(),
+                );
+                profile = true;
+            }
             other => return Err(format!("unknown flag `{other}` for `fwe generate`").into()),
         }
         i += 1;
@@ -911,6 +930,9 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         !no_cuda_qsa,
     )?;
     let load_secs = t_load.elapsed().as_secs_f64();
+    if call_trace.is_some() {
+        engine.enable_call_trace(CALL_TRACE_CAPACITY)?;
+    }
 
     let prompt_tokens = tokenizer.encode(&prompt_text, true);
     if prompt_tokens.is_empty() {
@@ -1332,6 +1354,18 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 p.cpu_cptc_calls,
                 (total_ms - accounted).max(0.0),
             );
+            if let (Some(path), Some(trace)) = (call_trace.as_deref(), model.call_trace()) {
+                trace.write_csv(Path::new(path))?;
+                eprint!(
+                    "{}",
+                    call_trace::summarize(trace.records(), Some(decode_steps))
+                );
+                eprintln!(
+                    "call trace: {} records written to {path} ({} dropped past capacity)",
+                    trace.records().len(),
+                    trace.dropped()
+                );
+            }
         } else if let Some(p) = engine.qwen4_profile() {
             let d = decode_steps as f64;
             let ms = |ns: u64| (ns as f64) / 1e6 / d;

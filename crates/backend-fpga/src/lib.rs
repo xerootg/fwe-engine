@@ -6,6 +6,7 @@
 
 pub mod format;
 pub mod job;
+pub mod probe;
 pub mod ring;
 mod worker;
 pub mod xdma;
@@ -29,6 +30,7 @@ pub use job::{
     ColumnMajorOut, EngineJob, FPGA_MAX_JOB_COLUMNS, KCOLUMN_ENGINE_K_MAX, chunk_columns,
     job_columns_from_params2,
 };
+pub use probe::{FpgaCallTiming, JobPhaseTimes};
 pub use ring::{
     CompletionSlot, DescriptorSlot, HostRingPair, RingConsumer, RingError, RingProducer, spsc_ring,
 };
@@ -759,6 +761,25 @@ impl FpgaBackend {
         }
     }
 
+    /// Turns the per-call latency probe on or off. Only the async worker transport records
+    /// timelines; the simulated transport accepts the switch and records nothing.
+    pub fn set_call_probe(&mut self, on: bool) -> Result<(), FpgaError> {
+        match &mut self.transport {
+            FpgaTransport::Simulated { .. } => Ok(()),
+            FpgaTransport::AsyncWorker(worker) => worker.set_probe(on),
+        }
+    }
+
+    /// Timeline of the last probed call that finished cleanly (`None` while the probe is off,
+    /// on the simulated transport, or before the first probed call).
+    #[must_use]
+    pub fn last_call_timing(&self) -> Option<FpgaCallTiming> {
+        match &self.transport {
+            FpgaTransport::Simulated { .. } => None,
+            FpgaTransport::AsyncWorker(worker) => worker.last_timing(),
+        }
+    }
+
     /// Drops a pending job without reading its results; a live job still in flight is drained
     /// so the engine is idle again.
     pub fn abandon_pending(&mut self, pending: FpgaPending) {
@@ -1186,6 +1207,41 @@ mod tests {
             let expected = vec_dot_iq4_xs_q8_k(&weights[r * nb..(r + 1) * nb], &acts[..nb])?;
             assert_eq!(expected.to_bits(), out1[r].to_bits());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn call_probe_records_one_timeline_per_finished_call_only_while_on()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (n_rows, nb, k) = (8usize, 2usize, 2usize);
+        let (weights, acts) = synthetic_slice(n_rows, nb, k)?;
+        let profile = FpgaBoardProfile::kintex_ku5p(false)?;
+        let mut fpga = FpgaBackend::new_simulated_async(profile, n_rows, 4, None)?;
+        let slice = fpga.upload_iq4_xs_slice(&weights, nb, n_rows)?;
+        let cols = ColumnBatch::new(k)?;
+        let mut out = vec![0.0_f32; k * n_rows];
+
+        fpga.execute_uploaded_slice(slice, &acts, cols, &mut out)?;
+        assert_eq!(fpga.last_call_timing(), None);
+
+        fpga.set_call_probe(true)?;
+        fpga.execute_uploaded_slice(slice, &acts, cols, &mut out)?;
+        let t = fpga
+            .last_call_timing()
+            .ok_or("probed call left no timeline")?;
+        assert!(t.latency_ns >= t.worker_ns);
+        // The simulated executor runs no XDMA jobs, so no host job phases are recorded.
+        assert_eq!(t.phases, JobPhaseTimes::default());
+
+        // A pending call that is abandoned leaves no timeline behind.
+        let pending = fpga.submit_uploaded_slice(slice, &acts, cols)?;
+        assert_eq!(fpga.last_call_timing(), None);
+        fpga.abandon_pending(pending);
+        assert_eq!(fpga.last_call_timing(), None);
+
+        fpga.set_call_probe(false)?;
+        fpga.execute_uploaded_slice(slice, &acts, cols, &mut out)?;
+        assert_eq!(fpga.last_call_timing(), None);
         Ok(())
     }
 }
