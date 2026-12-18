@@ -47,7 +47,7 @@ fn probe_cost_ns() -> u64 {
 }
 
 /// Deterministic xorshift64* stream for synthetic weights and activations.
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
     fn next_u64(&mut self) -> u64 {
@@ -62,13 +62,13 @@ impl Rng {
         ((self.next_u64() >> 40) as f32 / (1u64 << 23) as f32) - 1.0
     }
 
-    fn fill(&mut self, dst: &mut [f32]) {
+    pub(crate) fn fill(&mut self, dst: &mut [f32]) {
         for v in dst {
             *v = self.unit();
         }
     }
 
-    fn iq4_xs_blocks(&mut self, count: usize) -> Vec<Iq4XsBlock> {
+    pub(crate) fn iq4_xs_blocks(&mut self, count: usize) -> Vec<Iq4XsBlock> {
         (0..count)
             .map(|_| {
                 let mut qs = [0u8; 128];
