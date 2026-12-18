@@ -45,7 +45,8 @@ enum FpgaSplitTransport {
     Simulated,
 }
 
-/// Default row share offloaded to the FPGA when `--fpga-dev` is enabled without `--fpga-share`.
+/// Default share of each dense Qwen3.8 FFN matrix's rows offloaded to the FPGA when
+/// `--fpga-dev` is enabled without `--fpga-share`.
 pub const DEFAULT_FPGA_SHARE: f64 = 0.08;
 
 /// Default maximum column width routed through the FPGA row-split path before falling back
@@ -58,19 +59,26 @@ pub const DEFAULT_FPGA_MAX_K: usize = 4;
 #[derive(Debug, Clone)]
 pub struct FpgaSplitConfig {
     transport: FpgaSplitTransport,
-    row_share: f64,
+    /// Explicit row share; `None` lets each model apply its own default.
+    row_share: Option<f64>,
     pin_cpu: Option<usize>,
     max_k: usize,
 }
 
 impl FpgaSplitConfig {
-    /// Validates and constructs a live Linux XDMA FPGA split configuration.
-    pub fn xdma(dev_prefix: impl Into<String>, row_share: f64) -> Result<Self, GgufModelError> {
+    /// Validates and constructs a live Linux XDMA FPGA split configuration; `row_share`
+    /// `None` uses the loaded model's default share.
+    pub fn xdma(
+        dev_prefix: impl Into<String>,
+        row_share: Option<f64>,
+    ) -> Result<Self, GgufModelError> {
         let dev_prefix = dev_prefix.into();
         if dev_prefix.trim().is_empty() || dev_prefix.contains('\0') {
             return Err(GgufModelError::InvalidFpgaDevice(dev_prefix));
         }
-        Self::validate_share(row_share)?;
+        if let Some(share) = row_share {
+            Self::validate_share(share)?;
+        }
         Ok(Self {
             transport: FpgaSplitTransport::Xdma { dev_prefix },
             row_share,
@@ -92,8 +100,7 @@ impl FpgaSplitConfig {
             }
             return Ok(None);
         };
-        let mut cfg =
-            Self::xdma(dev_prefix, row_share.unwrap_or(DEFAULT_FPGA_SHARE))?.with_pin_cpu(pin_cpu);
+        let mut cfg = Self::xdma(dev_prefix, row_share)?.with_pin_cpu(pin_cpu);
         if let Some(mk) = max_k {
             cfg = cfg.with_max_k(mk)?;
         }
@@ -106,7 +113,7 @@ impl FpgaSplitConfig {
         Self::validate_share(row_share)?;
         Ok(Self {
             transport: FpgaSplitTransport::Simulated,
-            row_share,
+            row_share: Some(row_share),
             pin_cpu: None,
             max_k: DEFAULT_FPGA_MAX_K,
         })
@@ -137,14 +144,28 @@ impl FpgaSplitConfig {
         Ok(())
     }
 
+    /// The configured row share, or `default` (the loaded model's) when none was given.
     #[must_use]
-    pub const fn row_share(&self) -> f64 {
-        self.row_share
+    pub fn row_share_or(&self, default: f64) -> f64 {
+        self.row_share.unwrap_or(default)
     }
 
-    #[must_use]
-    pub const fn pin_cpu(&self) -> Option<usize> {
-        self.pin_cpu
+    /// Opens the configured device (Kintex UltraScale+ profile) with an async worker sized for
+    /// slices of up to `max_rows` rows, its worker pinned to the configured CPU.
+    pub(crate) fn open(&self, max_rows: usize) -> Result<FpgaBackend, FpgaError> {
+        let profile = FpgaBoardProfile::kintex_ku5p(false).map_err(FpgaError::Backend)?;
+        match &self.transport {
+            #[cfg(test)]
+            FpgaSplitTransport::Simulated => FpgaBackend::new_simulated_async(
+                profile,
+                max_rows,
+                fwe_backend_fpga::KCOLUMN_ENGINE_K_MAX,
+                self.pin_cpu,
+            ),
+            FpgaSplitTransport::Xdma { dev_prefix } => {
+                FpgaBackend::open_xdma_with_cpu(dev_prefix, profile, max_rows, self.pin_cpu)
+            }
+        }
     }
 
     #[must_use]
@@ -1178,26 +1199,9 @@ impl GgufCpuModel {
         };
 
         let mut fpga = if let Some(fcfg) = fpga_cfg {
-            let profile = FpgaBoardProfile::kintex_ku5p(false).map_err(GgufModelError::Backend)?;
             let max_fpga_rows = inter.max(h).min(DDR4_RES_SLOT_BYTES / 4);
-            let dev = match &fcfg.transport {
-                #[cfg(test)]
-                FpgaSplitTransport::Simulated => FpgaBackend::new_simulated_async(
-                    profile,
-                    max_fpga_rows,
-                    fwe_backend_fpga::KCOLUMN_ENGINE_K_MAX,
-                    fcfg.pin_cpu(),
-                )
-                .map_err(GgufModelError::Fpga)?,
-                FpgaSplitTransport::Xdma { dev_prefix } => FpgaBackend::open_xdma_with_cpu(
-                    dev_prefix,
-                    profile,
-                    max_fpga_rows,
-                    fcfg.pin_cpu(),
-                )
-                .map_err(GgufModelError::Fpga)?,
-            };
-            Some((dev, fcfg.row_share(), fcfg.max_k()))
+            let dev = fcfg.open(max_fpga_rows).map_err(GgufModelError::Fpga)?;
+            Some((dev, fcfg.row_share_or(DEFAULT_FPGA_SHARE), fcfg.max_k()))
         } else {
             None
         };

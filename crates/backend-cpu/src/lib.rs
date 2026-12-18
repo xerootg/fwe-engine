@@ -8,6 +8,7 @@ pub(crate) mod pool;
 
 /// Largest `k * top_k` slot count the grouped MoE batch dispatch accepts in one call.
 pub use crate::pool::MAX_MOE_BATCH_SLOTS;
+pub use crate::pool::moe_swiglu_merge_rows;
 pub(crate) mod simd_mixed_x86;
 pub(crate) mod simd_x86;
 
@@ -337,9 +338,10 @@ impl CpuBackend {
         )
     }
 
-    /// Executes K-column expert-grouped MoE `gate + up + SwiGLU` across `unique_experts` in a
-    /// single worker-pool dispatch, sharing L1-hot expert rows across columns that selected the
-    /// same expert.
+    /// Executes K-column expert-grouped MoE `gate + up + SwiGLU` across `unique_experts` for
+    /// intermediate rows `[first_row..ff)` in a single worker-pool dispatch, sharing L1-hot
+    /// expert rows across columns that selected the same expert. Rows `[0..first_row)` are left
+    /// for [`moe_swiglu_merge_rows`] to fill from another device's gate and up results.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_moe_batch_gate_up_swiglu(
         &mut self,
@@ -351,6 +353,7 @@ impl CpuBackend {
         up_row_offset: usize,
         in_dim: usize,
         ff: usize,
+        first_row: usize,
         num_experts: usize,
         k: usize,
         top_k: usize,
@@ -370,6 +373,7 @@ impl CpuBackend {
             up_row_offset,
             in_dim,
             ff,
+            first_row,
             num_experts,
             k,
             top_k,

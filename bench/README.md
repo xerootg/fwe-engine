@@ -30,6 +30,7 @@ run under `taskset -c 0-15`.
 | `q38-gpu-fpga` | `FWE_MODEL_Q38` | `--gpu-vram-mib 5250 --fpga-dev $FWE_FPGA_DEV --fpga-cpu 16 --fpga-max-k 4 --fpga-share 0.10` |
 | `q4-ud`, `q4-hw` | `FWE_MODEL_Q4_UD`, `FWE_MODEL_Q4_HW` | `--gpu-vram-mib 5000` (CUDA QSA) |
 | `q4-ud-hostqsa`, `q4-hw-hostqsa` | same | `--gpu-vram-mib 5000 --no-cuda-qsa` |
+| `q4-hw-fpga` | `FWE_MODEL_Q4_HW` | `--gpu-vram-mib 5000 --fpga-dev $FWE_FPGA_DEV --fpga-cpu 16 --fpga-max-k 4 --fpga-share 0.11` (share of each routed expert's gate and up rows) |
 
 ## Running
 
@@ -64,7 +65,9 @@ median and spread (half the min-max range, as % of the median) over the reps.
 
 Recorded per run: prompt tokens, prefill and decode tok/s, decode ms/step (profiler
 total), MTP and n-gram acceptance, mean columns per trunk verify pass (`mean K`), FPGA
-`fpga_split` and wait ms/step and `cpu_iq4xs` ms/step (Qwen3.8 profile), peak RSS
+`fpga_split` and wait ms/step and `cpu_iq4xs` ms/step (Qwen3.8 profile; for Qwen4 the
+`fpga_moe` calling-thread and wait ms/step land in the same fields, plus the mean unique
+routed experts per grouped call as `moe_unique`), peak RSS
 (`wait4` `ru_maxrss`), peak GPU memory (total `nvidia-smi` used, sampled once a second;
 `gpu_idle_mib` is the reading before start), and the ids sha256. The profiler has no
 per-K histogram, so the sweep reports the mean K only.

@@ -77,12 +77,6 @@ impl ActiveEngine {
 
         let mut sharded = ShardedGgufFile::open(model_path)?;
         if sharded.architecture() == Some("qwen4exp") {
-            if fpga_cfg.is_some() {
-                return Err(
-                    "`--fpga-dev` row-split is currently supported for Qwen3.8 dense FFN checkpoints; Qwen4 MoE FPGA CPTC cache support is planned in M2"
-                        .into(),
-                );
-            }
             let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
                 max_seq_len,
                 kv_precision,
@@ -95,6 +89,7 @@ impl ActiveEngine {
                 threads,
                 gpu_vram_bytes,
                 cuda_state,
+                fpga_cfg,
             )?;
             let runner = Qwen4Runner::new_boxed(model.config().clone(), max_seq_len, kv_precision)?;
             let snap = if use_speculative {
@@ -215,7 +210,17 @@ impl ActiveEngine {
     pub(crate) fn reset_profile(&mut self) {
         match self {
             Self::Qwen35 { model, .. } => model.reset_profile(),
-            Self::Qwen4 { runner, .. } => runner.reset_profile(),
+            Self::Qwen4 { model, runner, .. } => {
+                runner.reset_profile();
+                model.reset_moe_stats();
+            }
+        }
+    }
+
+    pub(crate) fn qwen4_model(&self) -> Option<&Qwen4GgufModel> {
+        match self {
+            Self::Qwen35 { .. } => None,
+            Self::Qwen4 { model, .. } => Some(model),
         }
     }
 
@@ -256,7 +261,7 @@ impl ActiveEngine {
                 kv_precision,
             ),
             Self::Qwen4 { model, .. } => format!(
-                "Loaded {:.2} GiB resident + {:.2} GiB lazy NVMe Engram in {:.2}s (arch=qwen4exp, threads={}, avx2={}, gpu_vram={:.1} MiB [gdn={}, qsa_kv={}+{}, qsa_idx={}], kv={:?}, {extra})",
+                "Loaded {:.2} GiB resident + {:.2} GiB lazy NVMe Engram in {:.2}s (arch=qwen4exp, threads={}, avx2={}, gpu_vram={:.1} MiB [gdn={}, qsa_kv={}+{}, qsa_idx={}], {}kv={:?}, {extra})",
                 model.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                 model.lazy_engram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                 load_secs,
@@ -267,6 +272,16 @@ impl ActiveEngine {
                 model.cuda_qsa_kv_layers(),
                 usize::from(model.cuda_mtp_qsa_active()),
                 model.cuda_qsa_idx_layers(),
+                model.fpga_split().map_or_else(String::new, |f| format!(
+                    "fpga_ddr4={:.1} MiB [{}/{} layers, {} of {} gate+up rows per expert, max_k={}, cpu={:?}], ",
+                    f.ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
+                    f.placed_layers(),
+                    model.config().num_layers(),
+                    f.rows(),
+                    model.config().moe().expert_intermediate_size(),
+                    f.max_k(),
+                    f.pinned_cpu(),
+                )),
                 kv_precision,
             ),
         }
