@@ -22,6 +22,10 @@ use crate::format::{
 };
 use crate::job::{BatchLayout, ColumnMajorOut, run_column_chunks, scatter_batch, simulate_job};
 use crate::probe::{FinishMarks, FpgaCallTiming, JobPhaseTimes, SubmitMarks, WorkerMarks};
+use crate::queue::{
+    BatchActivation, BatchJob, DDR4_QUEUE_RES_BYTES, DDR4_QUEUE_STAGE_BYTES, QueuePlan,
+    simulate_queue,
+};
 use crate::ring::{CompletionSlot, DescriptorSlot, HostRingPair, RingConsumer, RingProducer};
 use crate::xdma::{AlignedBuffer, XdmaDevice, XdmaError, XdmaJobStats};
 use crate::{FpgaError, UploadedWeightSlice};
@@ -37,6 +41,10 @@ const DESC_FLAG_COMPUTE: u32 = 0;
 
 /// `DescriptorSlot::flags` bit: cold-path DDR4 upload of a repacked weight slice.
 const DESC_FLAG_UPLOAD: u32 = 1;
+
+/// `DescriptorSlot::flags` value: run the batch planned in `WorkerShared::queue_plan` through
+/// the engine's descriptor queue.
+const DESC_FLAG_QUEUE: u32 = 2;
 
 /// `CompletionSlot::status` code for successful job completion.
 const COMP_STATUS_OK: u32 = 0;
@@ -78,6 +86,12 @@ struct WorkerShared {
     upload_ddr_len: UnsafeCell<usize>,
     /// Cold-path simulated slice payload transferred to the worker during upload.
     upload_sim_payload: UnsafeCell<Option<(UploadedWeightSlice, Vec<Iq4XsBlock>)>>,
+    /// Descriptor-queue staging (descriptors and activation sets), allocated on first batch.
+    queue_stage: UnsafeCell<Option<AlignedBuffer>>,
+    /// Descriptor-queue result arena readback, allocated on first batch.
+    queue_results: UnsafeCell<Option<AlignedBuffer>>,
+    /// The batch in flight (written by the producer before the push).
+    queue_plan: UnsafeCell<QueuePlan>,
     /// Dekker sleep flag: `true` only while the worker is about to park or parked.
     worker_sleeping: AtomicBool,
     /// Shutdown signal checked by the worker thread when the submission ring is empty.
@@ -100,9 +114,12 @@ pub(crate) struct AsyncFpgaWorker {
     thread: Thread,
     handle: Option<JoinHandle<()>>,
     next_seq: u64,
-    /// Currently executing `(sequence, compute layout)` descriptor, if any (`None` layout for
-    /// uploads).
-    in_flight: Option<(u64, Option<BatchLayout>)>,
+    /// Currently executing descriptor, if any.
+    in_flight: Option<(u64, InFlight)>,
+    /// Jobs per queue batch (`None`: the bitstream has no descriptor queue).
+    queue_depth: Option<usize>,
+    /// Sequence of the next queued job (16 bits, as the completion records carry it).
+    queue_seq: u16,
     max_rows: usize,
     pin_cpu: Option<usize>,
     poll_mode: Option<bool>,
@@ -114,6 +131,14 @@ pub(crate) struct AsyncFpgaWorker {
     submit_marks: Option<SubmitMarks>,
     /// Timeline of the last probed call that finished cleanly.
     last_timing: Option<FpgaCallTiming>,
+}
+
+/// What the descriptor in flight does, so `finish_*` can check it is finishing the right kind.
+#[derive(Debug, Clone, Copy)]
+enum InFlight {
+    Upload,
+    Compute(BatchLayout),
+    Queue,
 }
 
 impl core::fmt::Debug for AsyncFpgaWorker {
@@ -152,6 +177,10 @@ impl AsyncFpgaWorker {
             WorkerExecutor::Simulated { job_columns, .. } => *job_columns,
             WorkerExecutor::Xdma { device } => device.job_columns(),
         };
+        let queue_depth = match &executor {
+            WorkerExecutor::Simulated { .. } => Some(crate::queue::SIMULATED_QUEUE_DEPTH),
+            WorkerExecutor::Xdma { device } => device.queue_params().map(|q| q.depth()),
+        };
 
         let rings = HostRingPair::new(WORKER_RING_CAPACITY).map_err(|_| {
             FpgaError::Backend(BackendError::InvalidCapability(
@@ -181,6 +210,9 @@ impl AsyncFpgaWorker {
             upload_ddr_staging: UnsafeCell::new(None),
             upload_ddr_len: UnsafeCell::new(0),
             upload_sim_payload: UnsafeCell::new(None),
+            queue_stage: UnsafeCell::new(None),
+            queue_results: UnsafeCell::new(None),
+            queue_plan: UnsafeCell::new(QueuePlan::default()),
             worker_sleeping: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         });
@@ -222,6 +254,8 @@ impl AsyncFpgaWorker {
             handle: Some(handle),
             next_seq: 1,
             in_flight: None,
+            queue_depth,
+            queue_seq: 1,
             max_rows,
             pin_cpu,
             poll_mode,
@@ -351,7 +385,7 @@ impl AsyncFpgaWorker {
             format_code: 0,
             flags: DESC_FLAG_UPLOAD,
         };
-        self.enqueue_and_wake(desc, None)?;
+        self.enqueue_and_wake(desc, InFlight::Upload)?;
         let comp = self.wait_completion(seq)?;
         if comp.status != COMP_STATUS_OK {
             // SAFETY: completion popped with `Acquire`; producer has exclusive access.
@@ -435,7 +469,7 @@ impl AsyncFpgaWorker {
         // the worker may pop it before this thread runs again, so a later stamp would move
         // wake time into `push_ns`.
         let t_staged = self.probe.then(Instant::now);
-        let woke_parked = self.enqueue_and_wake(desc, Some(layout))?;
+        let woke_parked = self.enqueue_and_wake(desc, InFlight::Compute(layout))?;
         if let (Some(entered), Some(staged)) = (t_entry, t_staged) {
             self.submit_marks = Some(SubmitMarks {
                 entered,
@@ -468,7 +502,7 @@ impl AsyncFpgaWorker {
                 actual: active_seq,
             });
         }
-        let Some(layout) = layout else {
+        let InFlight::Compute(layout) = layout else {
             let _ = self.drain_in_flight();
             return Err(FpgaError::WorkerSequenceMismatch {
                 expected: expected_seq,
@@ -510,16 +544,122 @@ impl AsyncFpgaWorker {
         Ok(stats)
     }
 
+    /// Jobs one queue batch may hold (`None` when the bitstream has no descriptor queue).
+    #[must_use]
+    pub(crate) const fn queue_depth(&self) -> Option<usize> {
+        self.queue_depth
+    }
+
+    /// Non-blocking batch submit: lays the batch out (`QueuePlan::build`) straight into the
+    /// shared staging buffer and enqueues one queue descriptor for the worker.
+    pub(crate) fn submit_batch(
+        &mut self,
+        acts: &[BatchActivation<'_>],
+        jobs: &[BatchJob],
+    ) -> Result<u64, FpgaError> {
+        self.submit_marks = None;
+        self.last_timing = None;
+        self.drain_in_flight()?;
+        let Some(depth) = self.queue_depth else {
+            return Err(FpgaError::Xdma(XdmaError::QueueUnsupported { q_params: 0 }));
+        };
+        if let Some(job) = jobs.iter().find(|j| j.slice().rows() > self.max_rows) {
+            return Err(FpgaError::SliceExceedsScratch {
+                slice_rows: job.slice().rows(),
+                max_rows: self.max_rows,
+            });
+        }
+        // SAFETY: the worker is idle (`drain_in_flight` above), so the producer owns the queue
+        // buffers and the plan until the push below.
+        unsafe {
+            let stage_slot = &mut *self.shared.queue_stage.get();
+            if stage_slot.is_none() {
+                *stage_slot = Some(AlignedBuffer::new_zeroed(DDR4_QUEUE_STAGE_BYTES)?);
+                *self.shared.queue_results.get() =
+                    Some(AlignedBuffer::new_zeroed(DDR4_QUEUE_RES_BYTES)?);
+            }
+            let stage = stage_slot
+                .as_mut()
+                .ok_or(XdmaError::AllocationFailed {
+                    bytes: DDR4_QUEUE_STAGE_BYTES,
+                })?
+                .as_mut_slice();
+            *self.shared.queue_plan.get() =
+                QueuePlan::build(acts, jobs, self.job_columns, depth, self.queue_seq, stage)?;
+        }
+        self.queue_seq = self.queue_seq.wrapping_add(jobs.len() as u16);
+
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let desc = DescriptorSlot {
+            sequence: seq,
+            weight_ddr_addr: 0,
+            activation_host_addr: 0,
+            result_host_addr: 0,
+            row_count: 0,
+            super_blocks_per_row: 0,
+            column_count: 0,
+            format_code: 0,
+            flags: DESC_FLAG_QUEUE,
+        };
+        self.enqueue_and_wake(desc, InFlight::Queue)?;
+        Ok(seq)
+    }
+
+    /// Waits for the batch `expected_seq` and transposes every job's results into `outputs`
+    /// (one view per job, in job order).
+    pub(crate) fn finish_batch(
+        &mut self,
+        expected_seq: u64,
+        outputs: &mut [ColumnMajorOut<'_>],
+    ) -> Result<XdmaJobStats, FpgaError> {
+        match self.in_flight {
+            Some((active, InFlight::Queue)) if active == expected_seq => {}
+            Some((active, _)) => {
+                return Err(FpgaError::WorkerSequenceMismatch {
+                    expected: expected_seq,
+                    actual: active,
+                });
+            }
+            None => {
+                return Err(FpgaError::WorkerSequenceMismatch {
+                    expected: expected_seq,
+                    actual: 0,
+                });
+            }
+        }
+        let comp = self.wait_completion(expected_seq)?;
+        if comp.status != COMP_STATUS_OK {
+            // SAFETY: completion popped with `Acquire`; producer owns `result_error`.
+            let err = unsafe { (*self.shared.result_error.get()).take() };
+            return Err(err.unwrap_or(FpgaError::WorkerDisconnected));
+        }
+        // SAFETY: completion popped with `Acquire`; the worker finished the result arena and
+        // stats before pushing the `CompletionSlot` (`Release`).
+        let (plan, raw, stats) = unsafe {
+            (
+                &*self.shared.queue_plan.get(),
+                (*self.shared.queue_results.get())
+                    .as_ref()
+                    .map(AlignedBuffer::as_slice)
+                    .unwrap_or_default(),
+                *self.shared.result_stats.get(),
+            )
+        };
+        plan.scatter(raw, outputs)?;
+        Ok(stats)
+    }
+
     /// Pushes `desc` and unparks the worker if it sleeps; returns whether it had to be unparked.
     fn enqueue_and_wake(
         &mut self,
         desc: DescriptorSlot,
-        layout: Option<BatchLayout>,
+        kind: InFlight,
     ) -> Result<bool, FpgaError> {
         if self.submit_tx.try_push(desc).is_err() {
             return Err(FpgaError::WorkerRingFull);
         }
-        self.in_flight = Some((desc.sequence, layout));
+        self.in_flight = Some((desc.sequence, kind));
         fence(Ordering::SeqCst);
         let sleeping = self.shared.worker_sleeping.load(Ordering::SeqCst);
         if sleeping {
@@ -747,6 +887,35 @@ fn execute_descriptor(
                         simulate_job(blocks, nb, rows, acts, job_columns, job_raw)
                     })
                 }
+            }
+        }
+        DESC_FLAG_QUEUE => {
+            // SAFETY: worker exclusively owns the queue buffers and plan while processing `desc`.
+            let (plan, stage, results) = unsafe {
+                (
+                    &*shared.queue_plan.get(),
+                    (*shared.queue_stage.get()).as_ref(),
+                    (*shared.queue_results.get()).as_mut(),
+                )
+            };
+            let (Some(stage), Some(results)) = (stage, results) else {
+                return Err(FpgaError::Xdma(XdmaError::AllocationFailed {
+                    bytes: DDR4_QUEUE_STAGE_BYTES,
+                }));
+            };
+            match executor {
+                WorkerExecutor::Xdma { device } => {
+                    device.set_probe(probe);
+                    let stats = device.run_queue(plan, stage.as_slice(), results.as_mut_slice());
+                    *phases = device.take_probe_phases();
+                    Ok(stats?)
+                }
+                WorkerExecutor::Simulated { slices, .. } => simulate_queue(
+                    slices,
+                    stage.as_slice(),
+                    plan.jobs.len(),
+                    results.as_mut_slice(),
+                ),
             }
         }
         _ => Err(FpgaError::Backend(BackendError::InvalidCapability(

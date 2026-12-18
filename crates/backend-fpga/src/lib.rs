@@ -7,6 +7,7 @@
 pub mod format;
 pub mod job;
 pub mod probe;
+pub mod queue;
 pub mod ring;
 mod worker;
 pub mod xdma;
@@ -31,6 +32,10 @@ pub use job::{
     job_columns_from_params2,
 };
 pub use probe::{FpgaCallTiming, JobPhaseTimes};
+pub use queue::{
+    BatchActivation, BatchJob, DDR4_QUEUE_RES, DDR4_QUEUE_RES_BYTES, DDR4_QUEUE_STAGE,
+    DDR4_QUEUE_STAGE_BYTES, QueueParams, QueuePlanError, QueueRecord,
+};
 pub use ring::{
     CompletionSlot, DescriptorSlot, HostRingPair, RingConsumer, RingError, RingProducer, spsc_ring,
 };
@@ -118,6 +123,8 @@ pub enum FpgaError {
         actual: u64,
     },
     InvalidJobColumns(usize),
+    /// The batch cannot be laid out for the descriptor queue.
+    Queue(QueuePlanError),
     Format(FormatError),
     Xdma(XdmaError),
     Backend(BackendError),
@@ -196,6 +203,7 @@ impl fmt::Display for FpgaError {
                 f,
                 "simulated FPGA columns per job {k} outside 1..={FPGA_MAX_JOB_COLUMNS}"
             ),
+            Self::Queue(err) => write!(f, "{err}"),
             Self::Format(err) => write!(f, "FPGA format error: {err}"),
             Self::Xdma(err) => write!(f, "FPGA XDMA error: {err}"),
             Self::Backend(err) => write!(f, "FPGA backend error: {err}"),
@@ -806,6 +814,141 @@ impl FpgaBackend {
     }
 }
 
+/// A descriptor-queue batch submitted by [`FpgaBackend::submit_batch`].
+#[derive(Debug)]
+pub struct FpgaBatchPending {
+    jobs: usize,
+    mode: BatchPendingMode,
+}
+
+impl FpgaBatchPending {
+    /// Jobs in the batch (one output view each at finish).
+    #[must_use]
+    pub const fn jobs(&self) -> usize {
+        self.jobs
+    }
+}
+
+#[derive(Debug)]
+enum BatchPendingMode {
+    Simulated {
+        plan: queue::QueuePlan,
+        results: Vec<u8>,
+        stats: XdmaJobStats,
+    },
+    AsyncWorker {
+        seq: u64,
+    },
+}
+
+impl FpgaBackend {
+    /// Jobs one descriptor-queue batch may hold; `None` when the bitstream has no queue (the
+    /// batch API then fails with `XdmaError::QueueUnsupported`, the per-slice API still works).
+    #[must_use]
+    pub fn queue_depth(&self) -> Option<usize> {
+        match &self.transport {
+            FpgaTransport::Simulated { .. } => Some(queue::SIMULATED_QUEUE_DEPTH),
+            FpgaTransport::AsyncWorker(worker) => worker.queue_depth(),
+        }
+    }
+
+    /// Submits a batch of jobs that the engine runs back to back from its descriptor queue:
+    /// one staging transfer, one start, one status poll loop and one result transfer for the
+    /// whole batch. Job `i` multiplies `jobs[i].slice()` by the first `jobs[i].columns()`
+    /// columns of activation set `acts[jobs[i].activation]`; jobs naming the same set reuse
+    /// the engine's resident copy instead of reloading it.
+    pub fn submit_batch(
+        &mut self,
+        acts: &[BatchActivation<'_>],
+        jobs: &[BatchJob],
+    ) -> Result<FpgaBatchPending, FpgaError> {
+        match &mut self.transport {
+            FpgaTransport::Simulated {
+                slices,
+                job_columns,
+            } => {
+                let mut stage = vec![0u8; DDR4_QUEUE_STAGE_BYTES];
+                let plan = queue::QueuePlan::build(
+                    acts,
+                    jobs,
+                    *job_columns,
+                    queue::SIMULATED_QUEUE_DEPTH,
+                    1,
+                    &mut stage,
+                )?;
+                let mut results = vec![0u8; plan.res_len];
+                let stats = queue::simulate_queue(slices, &stage, plan.jobs.len(), &mut results)?;
+                Ok(FpgaBatchPending {
+                    jobs: jobs.len(),
+                    mode: BatchPendingMode::Simulated {
+                        plan,
+                        results,
+                        stats,
+                    },
+                })
+            }
+            FpgaTransport::AsyncWorker(worker) => {
+                let seq = worker.submit_batch(acts, jobs)?;
+                Ok(FpgaBatchPending {
+                    jobs: jobs.len(),
+                    mode: BatchPendingMode::AsyncWorker { seq },
+                })
+            }
+        }
+    }
+
+    /// Completes a batch, transposing job `i`'s results into `outputs[i]` (its slice's rows by
+    /// its columns), and returns the batch's summed counters.
+    pub fn finish_batch(
+        &mut self,
+        pending: FpgaBatchPending,
+        outputs: &mut [ColumnMajorOut<'_>],
+    ) -> Result<XdmaJobStats, FpgaError> {
+        let stats = match pending.mode {
+            BatchPendingMode::Simulated {
+                plan,
+                results,
+                stats,
+            } => {
+                plan.scatter(&results, outputs)?;
+                stats
+            }
+            BatchPendingMode::AsyncWorker { seq } => {
+                let FpgaTransport::AsyncWorker(worker) = &mut self.transport else {
+                    return Err(FpgaError::Backend(BackendError::HardwareUnavailable(
+                        "pending async worker batch given to synchronous FPGA backend",
+                    )));
+                };
+                worker.finish_batch(seq, outputs)?
+            }
+        };
+        self.last_stats = Some(stats);
+        Ok(stats)
+    }
+
+    /// Runs a batch synchronously; `outputs[i]` is job `i`'s column-major result
+    /// (`columns * rows` floats, `output[col * rows + row]`).
+    pub fn execute_batch(
+        &mut self,
+        acts: &[BatchActivation<'_>],
+        jobs: &[BatchJob],
+        outputs: &mut [&mut [f32]],
+    ) -> Result<XdmaJobStats, FpgaError> {
+        if outputs.len() != jobs.len() {
+            return Err(FpgaError::OutputLengthMismatch {
+                expected: jobs.len(),
+                actual: outputs.len(),
+            });
+        }
+        let mut views = Vec::with_capacity(jobs.len());
+        for (out, job) in outputs.iter_mut().zip(jobs) {
+            views.push(ColumnMajorOut::contiguous(out, job.slice().rows())?);
+        }
+        let pending = self.submit_batch(acts, jobs)?;
+        self.finish_batch(pending, &mut views)
+    }
+}
+
 fn validate_job_columns(job_columns: usize) -> Result<usize, FpgaError> {
     if job_columns == 0 || job_columns > FPGA_MAX_JOB_COLUMNS {
         return Err(FpgaError::InvalidJobColumns(job_columns));
@@ -1242,6 +1385,92 @@ mod tests {
         fpga.set_call_probe(false)?;
         fpga.execute_uploaded_slice(slice, &acts, cols, &mut out)?;
         assert_eq!(fpga.last_call_timing(), None);
+        Ok(())
+    }
+
+    /// Batches through both simulated transports: two activation sets, jobs of different
+    /// shapes, `NB` below the set's, resident reuse and a reload when a later job needs more
+    /// columns than its half holds. Every result is bit-exact against the reference dot.
+    #[test]
+    fn queue_batches_are_bit_exact_and_reuse_resident_activation_sets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // (rows, nb, activation set, columns)
+        let shapes = [
+            (16, 8, 0, 1),
+            (32, 8, 0, 1),
+            (8, 5, 1, 2),
+            (16, 6, 0, 3),
+            (4, 8, 0, 2),
+            (12, 4, 1, 1),
+        ];
+        let (_, set_a) = synthetic_slice(4, 8, 3)?;
+        let (_, set_b) = synthetic_slice(4, 5, 2)?;
+        let acts = [
+            BatchActivation::new(&set_a, 8)?,
+            BatchActivation::new(&set_b, 5)?,
+        ];
+        let sets: [(&[Q8KBlock], usize); 2] = [(&set_a, 8), (&set_b, 5)];
+
+        for asynchronous in [false, true] {
+            let profile = FpgaBoardProfile::kintex_ku5p(false)?;
+            let mut fpga = if asynchronous {
+                FpgaBackend::new_simulated_async(profile, 64, 4, None)?
+            } else {
+                FpgaBackend::new_simulated(profile, 64, 4)?
+            };
+            assert_eq!(fpga.queue_depth(), Some(512));
+            let mut weights = Vec::new();
+            let mut jobs = Vec::new();
+            for &(rows, nb, set, k) in &shapes {
+                let (w, _) = synthetic_slice(rows, nb, 1)?;
+                let slice = fpga.upload_iq4_xs_slice(&w, nb, rows)?;
+                jobs.push(BatchJob::new(slice, set, ColumnBatch::new(k)?));
+                weights.push(w);
+            }
+            let mut outs: Vec<Vec<f32>> =
+                shapes.iter().map(|s| vec![f32::NAN; s.0 * s.3]).collect();
+            let mut views: Vec<&mut [f32]> = outs.iter_mut().map(Vec::as_mut_slice).collect();
+            let stats = fpga.execute_batch(&acts, &jobs, &mut views)?;
+            assert_eq!(stats.jobs, shapes.len() as u64);
+            // Loads: A (1 column), B, A again with 3 columns; the rest are resident.
+            assert_eq!(stats.act_loads, 3);
+            let results: usize = shapes.iter().map(|s| s.0 * s.3).sum();
+            assert_eq!(stats.rows_written, results as u64);
+
+            for (((rows, nb, set, k), w), out) in shapes.iter().zip(&weights).zip(&outs) {
+                let (blocks, set_nb) = sets[*set];
+                for c in 0..*k {
+                    let a = &blocks[c * set_nb..c * set_nb + nb];
+                    for r in 0..*rows {
+                        let expected = vec_dot_iq4_xs_q8_k(&w[r * nb..(r + 1) * nb], a)?;
+                        assert_eq!(expected.to_bits(), out[c * rows + r].to_bits());
+                    }
+                }
+            }
+
+            // The single-job path still works after a batch.
+            let mut out = vec![0.0_f32; 16];
+            fpga.execute_uploaded_slice(
+                jobs[0].slice(),
+                &set_a[..8],
+                ColumnBatch::new(1)?,
+                &mut out,
+            )?;
+            assert_eq!(out, outs[0]);
+
+            // A malformed batch fails before anything runs and leaves the backend usable.
+            let bad = [BatchJob::new(jobs[0].slice(), 2, ColumnBatch::new(1)?)];
+            let mut one = vec![0.0_f32; 16];
+            assert!(matches!(
+                fpga.execute_batch(&acts, &bad, &mut [one.as_mut_slice()]),
+                Err(FpgaError::Queue(QueuePlanError::UnknownActivation {
+                    job: 0,
+                    activation: 2
+                }))
+            ));
+            fpga.execute_batch(&acts, &jobs[..1], &mut [one.as_mut_slice()])?;
+            assert_eq!(one, outs[0]);
+        }
         Ok(())
     }
 }

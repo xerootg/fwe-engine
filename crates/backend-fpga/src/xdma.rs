@@ -15,6 +15,11 @@ use fwe_core::quant::Q8KBlock;
 use crate::format::{FormatError, pack_q8_k_activation_region};
 use crate::job::EngineJob;
 use crate::probe::JobPhaseTimes;
+use crate::queue::{
+    DDR4_QUEUE_RES, DDR4_QUEUE_STAGE, Q_CTRL_START, Q_STATUS_BUSY, Q_STATUS_DONE,
+    Q_STATUS_DONE_SHIFT, Q_STATUS_ERR, Q_STATUS_FETCH_ERR, QueueParams, QueuePlan, QueueRecord,
+    qreg,
+};
 
 /// Expected 32-bit hardware engine identifier (`"FWE1"` in big-endian ASCII).
 pub const ENGINE_ID_FWE1: u32 = 0x4657_4531;
@@ -28,8 +33,10 @@ pub const BAR0_ENGINE_BASE: usize = 0x6000;
 /// Mapped BAR0 user register window length in bytes (32 KiB).
 pub const BAR0_MAP_BYTES: usize = 32_768;
 
-/// Exclusive upper bound of the Kintex DDR4 weight region (bytes `[0 .. 0x7FF0_0000)`).
-pub const DDR4_WEIGHT_REGION_END: u64 = 0x7FF0_0000;
+/// Exclusive upper bound of the Kintex DDR4 weight region (bytes `[0 .. 0x7EF0_0000)`). Above
+/// it: the descriptor queue's staging region and result arena (16 MiB, `crate::queue`), then
+/// the single-job activation and result slots.
+pub const DDR4_WEIGHT_REGION_END: u64 = 0x7EF0_0000;
 
 /// Fixed DDR4 byte address of the activation upload slot (a job's `K` blobs back to back).
 pub const DDR4_ACT_SLOT: u64 = 0x7FF0_0000;
@@ -218,6 +225,31 @@ pub enum XdmaError {
         columns: usize,
         job_columns: usize,
     },
+    /// The bitstream has no descriptor queue (`Q_PARAMS` reads 0) or another descriptor format.
+    QueueUnsupported {
+        q_params: u32,
+    },
+    /// The engine refused the batch or failed to fetch its descriptors; no job ran.
+    QueueFetchFault {
+        q_status: u32,
+    },
+    /// Job `index` of a batch finished with error bits (`record` is its completion record).
+    QueueJobFault {
+        index: usize,
+        record: u32,
+    },
+    /// A batch did not finish in time.
+    QueueTimeout {
+        q_status: u32,
+    },
+    /// A batch finished clean but its counters disagree with the plan.
+    QueueCountMismatch {
+        q_status: u32,
+        rows_written: u32,
+        expected_rows: u64,
+        beats_written: u32,
+        expected_beats: u64,
+    },
     Format(FormatError),
 }
 
@@ -310,6 +342,34 @@ impl fmt::Display for XdmaError {
             } => write!(
                 f,
                 "{columns} columns per FPGA job outside the engine's 1..={job_columns}"
+            ),
+            Self::QueueUnsupported { q_params } => write!(
+                f,
+                "FPGA bitstream has no descriptor queue this host can drive (Q_PARAMS 0x{q_params:08x})"
+            ),
+            Self::QueueFetchFault { q_status } => write!(
+                f,
+                "FPGA queue batch refused or descriptor fetch failed (Q_STATUS 0x{q_status:08x})"
+            ),
+            Self::QueueJobFault { index, record } => write!(
+                f,
+                "FPGA queue job {index} fault: record 0x{record:08x} (err 0x{:02x})",
+                (record >> 2) & 0x3f
+            ),
+            Self::QueueTimeout { q_status } => write!(
+                f,
+                "FPGA queue batch timed out (Q_STATUS 0x{q_status:08x}); engine may need bitstream reload"
+            ),
+            Self::QueueCountMismatch {
+                q_status,
+                rows_written,
+                expected_rows,
+                beats_written,
+                expected_beats,
+            } => write!(
+                f,
+                "FPGA queue batch counters: Q_STATUS 0x{q_status:08x}, ROWS_WR {rows_written} \
+                 (expected {expected_rows}), BEATS_W {beats_written} (expected {expected_beats})"
             ),
             Self::Format(err) => write!(f, "FPGA format error: {err}"),
         }
@@ -638,6 +698,9 @@ mod linux_impl {
         poll_mode: Option<bool>,
         timeout: Duration,
         act_cache: ActivationCache,
+        /// Descriptor queue of the bitstream (`None` before M3).
+        queue: Option<QueueParams>,
+        q_params: u32,
         /// Per-job phase accumulator, present only while the call probe is on.
         probe: Option<DeviceProbe>,
     }
@@ -766,6 +829,8 @@ mod linux_impl {
                 poll_mode,
                 timeout: DEFAULT_JOB_TIMEOUT,
                 act_cache,
+                queue: None,
+                q_params: 0,
                 probe: None,
             };
 
@@ -783,7 +848,143 @@ mod linux_impl {
             // Start past any stale DONE sequence left by an earlier process.
             dev.seq = (st >> STATUS_SEQ_SHIFT).wrapping_add(1);
             dev.job_columns = job_columns_from_params2(dev.read_reg(reg::PARAMS2));
+            dev.q_params = dev.read_reg(qreg::Q_PARAMS);
+            dev.queue = QueueParams::from_register(dev.q_params);
             Ok(dev)
+        }
+
+        /// The bitstream's descriptor queue, if it has one this host can drive.
+        #[must_use]
+        pub const fn queue_params(&self) -> Option<QueueParams> {
+            self.queue
+        }
+
+        /// Runs a planned batch: one H2C of `stage[..plan.stage_len]` (descriptors and
+        /// activation sets) to the staging region, `Q_BASE`/`Q_COUNT`/`Q_CTRL.START`, `Q_STATUS`
+        /// polling until every record is written, then one C2H of the result arena into
+        /// `results`. A clean batch (no `Q_STATUS.ERR`) is checked by its counters only; on
+        /// error the records are read to name the first failing job.
+        ///
+        /// The batch may load either activation half, so the single-job activation cache is
+        /// invalidated whatever the outcome.
+        pub(crate) fn run_queue(
+            &mut self,
+            plan: &QueuePlan,
+            stage: &[u8],
+            results: &mut [u8],
+        ) -> Result<XdmaJobStats, XdmaError> {
+            let Some(params) = self.queue else {
+                return Err(XdmaError::QueueUnsupported {
+                    q_params: self.q_params,
+                });
+            };
+            let count = plan.jobs.len();
+            if count == 0 || count > params.depth() {
+                return Err(XdmaError::JobColumnsOutOfRange {
+                    columns: count,
+                    job_columns: params.depth(),
+                });
+            }
+            if results.len() < plan.res_len || stage.len() < plan.stage_len {
+                return Err(XdmaError::OutputLengthMismatch {
+                    expected: plan.res_len,
+                    actual: results.len(),
+                });
+            }
+            self.ensure_idle()?;
+            self.act_cache.invalidate();
+
+            let t_entry = self.probe_mark();
+            write_ddr4_fd(self.h2c_fd, DDR4_QUEUE_STAGE, &stage[..plan.stage_len])?;
+            let t_loaded = self.probe_mark();
+            self.write_reg(qreg::Q_BASE, DDR4_QUEUE_STAGE as u32);
+            self.write_reg(qreg::Q_COUNT, count as u32);
+            self.write_reg(qreg::Q_CTRL, Q_CTRL_START);
+            let t_started = self.probe_mark();
+
+            // Generous bound: the default single-job timeout per 64 jobs of the batch.
+            let timeout = self.timeout * (1 + (count as u32) / 64);
+            let start = Instant::now();
+            let mut polls = 0u64;
+            let q_status = loop {
+                let st = self.read_reg(qreg::Q_STATUS);
+                polls += 1;
+                if st & (Q_STATUS_BUSY | Q_STATUS_DONE) == Q_STATUS_DONE {
+                    break st;
+                }
+                if start.elapsed() > timeout {
+                    self.shadow.invalidate();
+                    return Err(XdmaError::QueueTimeout { q_status: st });
+                }
+                for _ in 0..32 {
+                    core::hint::spin_loop();
+                }
+            };
+            let t_done = self.probe_mark();
+            // Single-job sequences continue past the last record's sequence in STATUS.
+            self.seq = (self.read_reg(reg::STATUS) >> STATUS_SEQ_SHIFT).wrapping_add(1);
+
+            if q_status & Q_STATUS_FETCH_ERR != 0 {
+                return Err(XdmaError::QueueFetchFault { q_status });
+            }
+            let written = (q_status >> Q_STATUS_DONE_SHIFT) as usize;
+            if q_status & Q_STATUS_ERR != 0 || written != count {
+                for (index, job) in plan.jobs.iter().enumerate().take(written) {
+                    let record = QueueRecord(self.read_reg(qreg::RECORDS + 4 * index));
+                    if record.error_bits() != 0 || record.seq() != job.seq || !record.done() {
+                        return Err(XdmaError::QueueJobFault {
+                            index,
+                            record: record.0,
+                        });
+                    }
+                }
+                return Err(XdmaError::QueueJobFault {
+                    index: written,
+                    record: 0,
+                });
+            }
+            let cycles = self.read_reg(reg::CYC_TOTAL);
+            let rows_written = self.read_reg(reg::ROWS_WR);
+            let beats_written = self.read_reg(reg::BEATS_W);
+            if u64::from(rows_written) != plan.results
+                || u64::from(beats_written) != plan.weight_beats
+            {
+                return Err(XdmaError::QueueCountMismatch {
+                    q_status,
+                    rows_written,
+                    expected_rows: plan.results,
+                    beats_written,
+                    expected_beats: plan.weight_beats,
+                });
+            }
+            read_ddr4_fd(self.c2h_fd, DDR4_QUEUE_RES, &mut results[..plan.res_len])?;
+
+            if let (Some(p), Some(t0), Some(t1), Some(t2), Some(t3)) =
+                (self.probe.as_mut(), t_entry, t_loaded, t_started, t_done)
+            {
+                let phases = JobPhaseTimes {
+                    jobs: count as u64,
+                    h2c_ns: span_ns(t0, t1),
+                    h2c_bytes: plan.stage_len as u64,
+                    program_ns: span_ns(t1, t2),
+                    done_seen_ns: span_ns(t2, t3),
+                    engine_ns: (f64::from(cycles) / ENGINE_CLOCK_HZ * 1e9) as u64,
+                    polls,
+                    c2h_ns: span_ns(t3, Instant::now()),
+                    c2h_bytes: plan.res_len as u64,
+                    ..JobPhaseTimes::default()
+                };
+                p.phases.saturating_add_assign(phases);
+            }
+
+            Ok(XdmaJobStats {
+                jobs: count as u64,
+                cycles: u64::from(cycles),
+                beats_written: u64::from(beats_written),
+                rows_written: u64::from(rows_written),
+                act_loads: plan.act_loads,
+                polls,
+            })
         }
 
         /// Columns one job computes at most (`K_MAX` from `PARAMS2`; `1` on single-column
@@ -1150,6 +1351,20 @@ mod linux_impl {
         }
 
         pub const fn set_probe(&mut self, _on: bool) {}
+
+        #[must_use]
+        pub const fn queue_params(&self) -> Option<QueueParams> {
+            None
+        }
+
+        pub(crate) fn run_queue(
+            &mut self,
+            _plan: &QueuePlan,
+            _stage: &[u8],
+            _results: &mut [u8],
+        ) -> Result<XdmaJobStats, XdmaError> {
+            Err(XdmaError::UnsupportedPlatform)
+        }
 
         pub const fn reset_probe(&mut self) {}
 

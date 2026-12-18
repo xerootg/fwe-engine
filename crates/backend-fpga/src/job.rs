@@ -416,6 +416,18 @@ impl<'a> ColumnMajorOut<'a> {
         }
     }
 
+    /// Transposes one job's row-major engine results (`rows * columns` little-endian `f32`,
+    /// row `r` column `c` at float `r * columns + c`) into the view. The caller checked the
+    /// shape (`check_shape(rows, columns)`) and that `bytes` holds all results.
+    pub(crate) fn scatter_row_major(&mut self, bytes: &[u8], columns: usize) {
+        let (floats, _) = bytes[..self.rows * columns * 4].as_chunks::<4>();
+        for (r, row) in floats.chunks_exact(columns).enumerate() {
+            for (c, b) in row.iter().enumerate() {
+                self.data[c * self.stride + r] = f32::from_le_bytes(*b);
+            }
+        }
+    }
+
     /// Copies densely packed column-major `values` (`rows * columns`) into the view.
     pub(crate) fn copy_from_contiguous(&mut self, values: &[f32]) -> Result<(), FpgaError> {
         if values.len() != self.result_count() {
