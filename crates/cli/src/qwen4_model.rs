@@ -1709,28 +1709,15 @@ impl Qwen4GgufModel {
 }
 
 fn quantize_q8k_into<'a>(
+    cpu: &mut CpuBackend,
     input: &[f32],
     in_dim: usize,
     k: usize,
     sb_per_row: usize,
     q8k_scratch: &'a mut [Q8KBlock],
 ) -> Result<&'a [Q8KBlock], Qwen4RunnerError> {
-    let needed = k
-        .checked_mul(sb_per_row)
-        .ok_or_else(|| Qwen4RunnerError::Backend("Q8_K size overflow".to_owned()))?;
-    if q8k_scratch.len() < needed {
-        return Err(Qwen4RunnerError::Backend(
-            "Q8_K activation scratch under-allocated".to_owned(),
-        ));
-    }
-    for col in 0..k {
-        for sb in 0..sb_per_row {
-            let base = col * in_dim + sb * QK_K;
-            q8k_scratch[col * sb_per_row + sb] = Q8KBlock::quantize(&input[base..base + QK_K])
-                .map_err(|err| Qwen4RunnerError::Backend(format!("Q8_K quantize: {err}")))?;
-        }
-    }
-    Ok(&q8k_scratch[..needed])
+    cpu.quantize_q8k_columns(input, in_dim, k, sb_per_row, q8k_scratch)
+        .map_err(|err| Qwen4RunnerError::Backend(format!("Q8_K quantize: {err}")))
 }
 
 fn execute_q4_matrix(
@@ -1786,7 +1773,7 @@ fn execute_q4_matrix(
                     "IQ4_XS matrix input/output dimension mismatch".to_owned(),
                 ));
             }
-            let act = quantize_q8k_into(input, *in_dim, k, *sb_per_row, q8k_scratch)?;
+            let act = quantize_q8k_into(cpu, input, *in_dim, k, *sb_per_row, q8k_scratch)?;
             cpu.execute_iq4_xs_direct(blocks, act, *sb_per_row, *out_dim, cols, output)
                 .map_err(|err| Qwen4RunnerError::Backend(format!("CPU IQ4_XS matmul: {err}")))
         }
@@ -2782,6 +2769,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 ));
             }
             Some(quantize_q8k_into(
+                &mut self.cpu,
                 x_col,
                 h,
                 1,
@@ -2818,6 +2806,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 ));
             }
             Some(quantize_q8k_into(
+                &mut self.cpu,
                 &self.moe_hidden_buf[..hidden_len],
                 ff,
                 active_k,
@@ -2965,7 +2954,14 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                     "IQ4_XS MoE gate+up hidden_size is not a multiple of QK_K".to_owned(),
                 ));
             }
-            Some(quantize_q8k_into(x, h, k, h / QK_K, &mut self.q8k_scratch)?)
+            Some(quantize_q8k_into(
+                &mut self.cpu,
+                x,
+                h,
+                k,
+                h / QK_K,
+                &mut self.q8k_scratch,
+            )?)
         } else {
             None
         };
@@ -3000,6 +2996,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 ));
             }
             Some(quantize_q8k_into(
+                &mut self.cpu,
                 &self.moe_hidden_buf[..hidden_len],
                 ff,
                 total_slots,

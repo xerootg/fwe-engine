@@ -51,6 +51,15 @@ enum MoeMatrixPtr {
 enum TaskPayload {
     /// Calls `call(i)` exactly once for every `i` in `0..total_rows`.
     Indexed { call: *const (dyn Fn(usize) + Sync) },
+    /// Quantizes flat super-block `i` (column `i / sb_per_row`, block `i % sb_per_row`) of
+    /// column-major f32 activations with column stride `in_dim` into `out_ptr[i]`.
+    QuantizeQ8K {
+        input_ptr: *const f32,
+        input_len: usize,
+        in_dim: usize,
+        sb_per_row: usize,
+        out_ptr: *mut Q8KBlock,
+    },
     Iq4Xs {
         weights_ptr: *const Iq4XsBlock,
         weights_len: usize,
@@ -715,6 +724,82 @@ impl RowWorkerPool {
         self.dispatch_task(task)
     }
 
+    /// Quantizes `k` column-major activation columns (stride `in_dim`) into `sb_per_row` Q8_K
+    /// super-blocks each, writing column `c` block `b` to `out[c * sb_per_row + b]`.
+    ///
+    /// Super-blocks are independent, so contiguous flat block ranges go to the worker slots and
+    /// the result is bit-identical to quantizing them in order on one thread. Requires exact
+    /// lengths: `input.len() == k * in_dim` and `out.len() == k * sb_per_row`.
+    pub fn execute_quantize_q8k(
+        &mut self,
+        input: &[f32],
+        in_dim: usize,
+        k: usize,
+        sb_per_row: usize,
+        out: &mut [Q8KBlock],
+    ) -> Result<(), BackendError> {
+        if sb_per_row
+            .checked_mul(QK_K)
+            .is_none_or(|covered| covered > in_dim)
+        {
+            return Err(BackendError::InvalidCapability(
+                "Q8_K super-blocks exceed the activation column width",
+            ));
+        }
+        let req_in = k
+            .checked_mul(in_dim)
+            .ok_or(BackendError::InvalidCapability(
+                "activation slice size overflow",
+            ))?;
+        if input.len() != req_in {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: req_in,
+                actual: input.len(),
+            });
+        }
+        let total_blocks = k
+            .checked_mul(sb_per_row)
+            .ok_or(BackendError::InvalidCapability("Q8_K block count overflow"))?;
+        if out.len() != total_blocks {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: total_blocks,
+                actual: out.len(),
+            });
+        }
+        if total_blocks == 0 {
+            return Ok(());
+        }
+
+        // One super-block per thread is already a win on a 16-thread pool: a 256-value block
+        // costs ~0.8 us to quantize, a dispatch to spinning workers ~1 us, and handing out two
+        // or more blocks beat keeping them on the caller at every width and column count
+        // measured. Only a lone block stays on the calling thread.
+        let active_threads = self.num_threads.min(total_blocks);
+
+        if active_threads <= 1 || self.threads.is_empty() {
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst = quantize_q8k_flat_block(input, in_dim, sb_per_row, i)
+                    .ok_or(BackendError::InvalidCapability(Q8K_QUANTIZE_FAILED))?;
+            }
+            return Ok(());
+        }
+
+        let task = DispatchTask {
+            payload: TaskPayload::QuantizeQ8K {
+                input_ptr: input.as_ptr(),
+                input_len: input.len(),
+                in_dim,
+                sb_per_row,
+                out_ptr: out.as_mut_ptr(),
+            },
+            output_ptr: core::ptr::null_mut(),
+            total_rows: total_blocks,
+            k: 1,
+            active_threads,
+        };
+        self.dispatch_task(task)
+    }
+
     /// Executes fused multi-expert MoE `gate + up + SwiGLU` across `expert_indices` in a single
     /// dispatch (`total_items = top_k * ff`).
     #[allow(clippy::too_many_arguments)]
@@ -1289,6 +1374,7 @@ impl RowWorkerPool {
         if self.shared.worker_failed.load(Ordering::Acquire) {
             let msg = match task.payload {
                 TaskPayload::Indexed { .. } => "indexed worker execution failed",
+                TaskPayload::QuantizeQ8K { .. } => Q8K_QUANTIZE_FAILED,
                 TaskPayload::Iq4Xs { .. } => "IQ4_XS worker execution failed",
                 TaskPayload::MixedQuant { .. } => {
                     "mixed-quant row dequantization or finiteness check failed"
@@ -1326,6 +1412,22 @@ impl Drop for RowWorkerPool {
             let _ = handle.join();
         }
     }
+}
+
+const Q8K_QUANTIZE_FAILED: &str = "Q8_K activation quantization failed (non-finite input)";
+
+/// Quantizes flat super-block `i` of column-major activations with column stride `in_dim`.
+/// Returns `None` when the block holds a non-finite value. Callers validated that every
+/// `i < k * sb_per_row` addresses `QK_K` in-bounds floats.
+#[inline]
+fn quantize_q8k_flat_block(
+    input: &[f32],
+    in_dim: usize,
+    sb_per_row: usize,
+    i: usize,
+) -> Option<Q8KBlock> {
+    let base = (i / sb_per_row) * in_dim + (i % sb_per_row) * QK_K;
+    Q8KBlock::quantize(&input[base..base + QK_K]).ok()
 }
 
 #[inline]
@@ -1424,6 +1526,30 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                 call(i);
             }
             true
+        }
+        TaskPayload::QuantizeQ8K {
+            input_ptr,
+            input_len,
+            in_dim,
+            sb_per_row,
+            out_ptr,
+        } => {
+            // SAFETY: `execute_quantize_q8k` validated `input_len == k * in_dim` with
+            // `sb_per_row * QK_K <= in_dim`, and `JoinGuard` keeps the slice alive until every
+            // worker finishes.
+            let input = unsafe { core::slice::from_raw_parts(input_ptr, input_len) };
+            let mut all_ok = true;
+            for i in row_start..row_end {
+                let block =
+                    quantize_q8k_flat_block(input, in_dim, sb_per_row, i).unwrap_or_else(|| {
+                        all_ok = false;
+                        Q8KBlock::zero()
+                    });
+                // SAFETY: `out_ptr` spans `total_rows` blocks and `row_partition` gives index
+                // `i` to exactly one slot, so no other thread touches `out_ptr[i]`.
+                unsafe { out_ptr.add(i).write(block) };
+            }
+            all_ok
         }
         TaskPayload::Iq4Xs {
             weights_ptr,
