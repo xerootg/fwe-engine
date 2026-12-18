@@ -14,6 +14,7 @@ use fwe_core::quant::Q8KBlock;
 
 use crate::format::{FormatError, pack_q8_k_activation_region};
 use crate::job::EngineJob;
+use crate::probe::JobPhaseTimes;
 
 /// Expected 32-bit hardware engine identifier (`"FWE1"` in big-endian ASCII).
 pub const ENGINE_ID_FWE1: u32 = 0x4657_4531;
@@ -463,6 +464,7 @@ mod linux_impl {
     use std::time::Instant;
 
     use crate::job::{EngineRegisters, RegisterShadow, job_columns_from_params2, program_job};
+    use crate::probe::{DeviceProbe, span_ns};
 
     // Linux x86_64 / aarch64 POSIX constants.
     const O_RDONLY: c_int = 0x0;
@@ -636,6 +638,8 @@ mod linux_impl {
         poll_mode: Option<bool>,
         timeout: Duration,
         act_cache: ActivationCache,
+        /// Per-job phase accumulator, present only while the call probe is on.
+        probe: Option<DeviceProbe>,
     }
 
     // SAFETY: `XdmaDevice` exclusively owns its BAR0 mmap, file descriptors, and DMA buffers.
@@ -762,6 +766,7 @@ mod linux_impl {
                 poll_mode,
                 timeout: DEFAULT_JOB_TIMEOUT,
                 act_cache,
+                probe: None,
             };
 
             let id = dev.read_reg(reg::ID);
@@ -792,6 +797,27 @@ mod linux_impl {
         #[must_use]
         pub const fn poll_mode(&self) -> Option<bool> {
             self.poll_mode
+        }
+
+        /// Turns the per-job phase probe on or off (off drops anything not yet taken).
+        pub fn set_probe(&mut self, on: bool) {
+            match (on, self.probe.is_some()) {
+                (true, false) => self.probe = Some(DeviceProbe::default()),
+                (false, true) => self.probe = None,
+                _ => {}
+            }
+        }
+
+        /// Returns and clears the phases accumulated since the last call (zero while off).
+        pub fn take_probe_phases(&mut self) -> JobPhaseTimes {
+            self.probe
+                .as_mut()
+                .map_or_else(JobPhaseTimes::default, |p| core::mem::take(&mut p.phases))
+        }
+
+        /// A timestamp while the probe is on.
+        fn probe_mark(&self) -> Option<Instant> {
+            self.probe.as_ref().map(|_| Instant::now())
         }
 
         /// Reads a 32-bit BAR0 engine register at byte offset `reg_offset` from `BAR0_ENGINE_BASE`.
@@ -889,7 +915,9 @@ mod linux_impl {
             )?;
             self.ensure_idle()?;
 
+            let t_entry = self.probe_mark();
             let pending_act_len = self.act_cache.stage(act_blocks, nb)?;
+            let t_staged = self.probe_mark();
             if let Some(region_len) = pending_act_len {
                 // The cache trusts nothing until `finish_job` commits a clean load.
                 write_ddr4_fd(
@@ -899,12 +927,27 @@ mod linux_impl {
                 )?;
             }
             let need_load = pending_act_len.is_some();
+            let t_loaded = self.probe_mark();
 
             let seq = self.seq;
             let mut shadow = core::mem::take(&mut self.shadow);
             program_job(self, &mut shadow, &job, seq, need_load);
             self.shadow = shadow;
             self.in_flight = Some(seq);
+
+            if let (Some(p), Some(t0), Some(t1), Some(t2)) =
+                (self.probe.as_mut(), t_entry, t_staged, t_loaded)
+            {
+                let t3 = Instant::now();
+                p.phases.stage_ns = p.phases.stage_ns.saturating_add(span_ns(t0, t1));
+                p.phases.h2c_ns = p.phases.h2c_ns.saturating_add(span_ns(t1, t2));
+                p.phases.h2c_bytes = p
+                    .phases
+                    .h2c_bytes
+                    .saturating_add(pending_act_len.unwrap_or(0) as u64);
+                p.phases.program_ns = p.phases.program_ns.saturating_add(span_ns(t2, t3));
+                p.started = Some(t3);
+            }
 
             Ok(XdmaInFlight {
                 seq,
@@ -978,6 +1021,7 @@ mod linux_impl {
                 }
             };
 
+            let t_done = self.probe_mark();
             self.in_flight = None;
             let error_bits = status_error_bits(status);
             let cycles = self.read_reg(reg::CYC_TOTAL);
@@ -1007,6 +1051,20 @@ mod linux_impl {
             }
 
             read_ddr4_fd(self.c2h_fd, DDR4_RES_SLOT, &mut raw[..nbytes])?;
+
+            if let (Some(p), Some(t_done)) = (self.probe.as_mut(), t_done) {
+                let engine_ns = (f64::from(cycles) / ENGINE_CLOCK_HZ * 1e9) as u64;
+                let phases = JobPhaseTimes {
+                    jobs: 1,
+                    done_seen_ns: p.started.take().map_or(0, |t| span_ns(t, t_done)),
+                    engine_ns,
+                    polls,
+                    c2h_ns: span_ns(t_done, Instant::now()),
+                    c2h_bytes: nbytes as u64,
+                    ..JobPhaseTimes::default()
+                };
+                p.phases.saturating_add_assign(phases);
+            }
 
             Ok(XdmaJobStats {
                 jobs: 1,
@@ -1081,6 +1139,12 @@ mod linux_impl {
             _raw: &mut [u8],
         ) -> Result<XdmaJobStats, XdmaError> {
             Err(XdmaError::UnsupportedPlatform)
+        }
+
+        pub const fn set_probe(&mut self, _on: bool) {}
+
+        pub fn take_probe_phases(&mut self) -> JobPhaseTimes {
+            JobPhaseTimes::default()
         }
     }
 }

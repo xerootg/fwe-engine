@@ -10,6 +10,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle, Thread};
+use std::time::Instant;
 
 use fwe_core::backend::BackendError;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
@@ -20,6 +21,7 @@ use crate::format::{
     unpack_iq4_xs_burst_4row,
 };
 use crate::job::{BatchLayout, ColumnMajorOut, run_column_chunks, scatter_batch, simulate_job};
+use crate::probe::{FinishMarks, FpgaCallTiming, JobPhaseTimes, SubmitMarks, WorkerMarks};
 use crate::ring::{CompletionSlot, DescriptorSlot, HostRingPair, RingConsumer, RingProducer};
 use crate::xdma::{AlignedBuffer, XdmaDevice, XdmaError, XdmaJobStats};
 use crate::{FpgaError, UploadedWeightSlice};
@@ -65,6 +67,11 @@ struct WorkerShared {
     result_stats: UnsafeCell<XdmaJobStats>,
     /// Optional error written by the worker before publishing `CompletionSlot`.
     result_error: UnsafeCell<Option<FpgaError>>,
+    /// Probe marks written by the worker before publishing `CompletionSlot` (probe on only).
+    result_marks: UnsafeCell<WorkerMarks>,
+    /// Call probe switch; the producer flips it only while idle, and the next descriptor push
+    /// (`Release`) publishes it to the worker.
+    probe: AtomicBool,
     /// Cold-path 4 KiB-aligned weight upload buffer for live XDMA DDR4 transfers.
     upload_ddr_staging: UnsafeCell<Option<AlignedBuffer>>,
     /// Byte length of the staged DDR4 upload in `upload_ddr_staging`.
@@ -101,6 +108,12 @@ pub(crate) struct AsyncFpgaWorker {
     poll_mode: Option<bool>,
     is_hardware: bool,
     job_columns: usize,
+    /// Producer copy of the call probe switch.
+    probe: bool,
+    /// Producer marks of the probed call in flight.
+    submit_marks: Option<SubmitMarks>,
+    /// Timeline of the last probed call that finished cleanly.
+    last_timing: Option<FpgaCallTiming>,
 }
 
 impl core::fmt::Debug for AsyncFpgaWorker {
@@ -163,6 +176,8 @@ impl AsyncFpgaWorker {
             result_raw: UnsafeCell::new(result_raw),
             result_stats: UnsafeCell::new(XdmaJobStats::default()),
             result_error: UnsafeCell::new(None),
+            result_marks: UnsafeCell::new(WorkerMarks::default()),
+            probe: AtomicBool::new(false),
             upload_ddr_staging: UnsafeCell::new(None),
             upload_ddr_len: UnsafeCell::new(0),
             upload_sim_payload: UnsafeCell::new(None),
@@ -212,7 +227,26 @@ impl AsyncFpgaWorker {
             poll_mode,
             is_hardware,
             job_columns,
+            probe: false,
+            submit_marks: None,
+            last_timing: None,
         })
+    }
+
+    /// Turns the per-call latency probe on or off once any in-flight job has drained.
+    pub(crate) fn set_probe(&mut self, on: bool) -> Result<(), FpgaError> {
+        self.drain_in_flight()?;
+        self.probe = on;
+        self.submit_marks = None;
+        self.last_timing = None;
+        self.shared.probe.store(on, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Timeline of the last probed compute call that finished cleanly.
+    #[must_use]
+    pub(crate) const fn last_timing(&self) -> Option<FpgaCallTiming> {
+        self.last_timing
     }
 
     #[must_use]
@@ -336,6 +370,9 @@ impl AsyncFpgaWorker {
         activation_blocks: &[Q8KBlock],
         columns: ColumnBatch,
     ) -> Result<u64, FpgaError> {
+        let t_entry = self.probe.then(Instant::now);
+        self.submit_marks = None;
+        self.last_timing = None;
         self.drain_in_flight()?;
         let k = columns.get();
         let nb = slice.super_blocks_per_row;
@@ -394,7 +431,16 @@ impl AsyncFpgaWorker {
             format_code: 0,
             flags: DESC_FLAG_COMPUTE,
         };
-        self.enqueue_and_wake(desc, Some(layout))?;
+        let t_staged = self.probe.then(Instant::now);
+        let woke_parked = self.enqueue_and_wake(desc, Some(layout))?;
+        if let (Some(entered), Some(staged)) = (t_entry, t_staged) {
+            self.submit_marks = Some(SubmitMarks {
+                entered,
+                staged,
+                pushed: Instant::now(),
+                woke_parked,
+            });
+        }
         Ok(seq)
     }
 
@@ -406,6 +452,7 @@ impl AsyncFpgaWorker {
         expected_seq: u64,
         output: &mut ColumnMajorOut<'_>,
     ) -> Result<XdmaJobStats, FpgaError> {
+        let t_entry = self.probe.then(Instant::now);
         let Some((active_seq, layout)) = self.in_flight else {
             return Err(FpgaError::WorkerSequenceMismatch {
                 expected: expected_seq,
@@ -430,38 +477,52 @@ impl AsyncFpgaWorker {
             return Err(err);
         }
         let comp = self.wait_completion(expected_seq)?;
+        let t_popped = self.probe.then(Instant::now);
         if comp.status != COMP_STATUS_OK {
             // SAFETY: completion popped with `Acquire`; producer owns `result_error`.
             let err = unsafe { (*self.shared.result_error.get()).take() };
             return Err(err.unwrap_or(FpgaError::WorkerDisconnected));
         }
-        // SAFETY: completion popped with `Acquire`; the worker finished writing `result_raw`
-        // and `result_stats` before pushing the `CompletionSlot` (`Release`), and touches
-        // neither again until the next descriptor is pushed.
-        let (raw, stats) = unsafe {
+        // SAFETY: completion popped with `Acquire`; the worker finished writing `result_raw`,
+        // `result_stats` and `result_marks` before pushing the `CompletionSlot` (`Release`),
+        // and touches none of them again until the next descriptor is pushed.
+        let (raw, stats, worker_marks) = unsafe {
             (
                 (*self.shared.result_raw.get()).as_slice(),
                 *self.shared.result_stats.get(),
+                *self.shared.result_marks.get(),
             )
         };
         scatter_batch(&layout, raw, output)?;
+        if let (Some(submit), Some(entered), Some(popped)) =
+            (self.submit_marks.take(), t_entry, t_popped)
+        {
+            let finish = FinishMarks {
+                entered,
+                popped,
+                scattered: Instant::now(),
+            };
+            self.last_timing = FpgaCallTiming::join(submit, worker_marks, finish);
+        }
         Ok(stats)
     }
 
+    /// Pushes `desc` and unparks the worker if it sleeps; returns whether it had to be unparked.
     fn enqueue_and_wake(
         &mut self,
         desc: DescriptorSlot,
         layout: Option<BatchLayout>,
-    ) -> Result<(), FpgaError> {
+    ) -> Result<bool, FpgaError> {
         if self.submit_tx.try_push(desc).is_err() {
             return Err(FpgaError::WorkerRingFull);
         }
         self.in_flight = Some((desc.sequence, layout));
         fence(Ordering::SeqCst);
-        if self.shared.worker_sleeping.load(Ordering::SeqCst) {
+        let sleeping = self.shared.worker_sleeping.load(Ordering::SeqCst);
+        if sleeping {
             self.thread.unpark();
         }
-        Ok(())
+        Ok(sleeping)
     }
 
     fn wait_completion(&mut self, expected_seq: u64) -> Result<CompletionSlot, FpgaError> {
@@ -511,9 +572,22 @@ fn worker_loop(
     loop {
         if let Some(desc) = submit_rx.try_pop() {
             spins = 0;
+            let probe = shared.probe.load(Ordering::Relaxed);
+            let popped = probe.then(Instant::now);
+            let mut phases = JobPhaseTimes::default();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                execute_descriptor(&mut executor, &shared, desc)
+                execute_descriptor(&mut executor, &shared, desc, probe, &mut phases)
             }));
+            if probe {
+                // SAFETY: worker exclusively owns `result_marks` until pushing completion.
+                unsafe {
+                    *shared.result_marks.get() = WorkerMarks {
+                        popped,
+                        done: Some(Instant::now()),
+                        phases,
+                    };
+                }
+            }
             let (status, cycles) = match outcome {
                 Ok(Ok(stats)) => {
                     // SAFETY: worker exclusively owns `result_stats` until pushing completion.
@@ -572,6 +646,8 @@ fn execute_descriptor(
     executor: &mut WorkerExecutor,
     shared: &WorkerShared,
     desc: DescriptorSlot,
+    probe: bool,
+    phases: &mut JobPhaseTimes,
 ) -> Result<XdmaJobStats, FpgaError> {
     match desc.flags {
         DESC_FLAG_UPLOAD => match executor {
@@ -629,7 +705,8 @@ fn execute_descriptor(
             let weight_byte_len = burst_weight_byte_len(nb, rows)? as u64;
             match executor {
                 WorkerExecutor::Xdma { device } => {
-                    run_column_chunks(&layout, nb, act_slice, raw, |acts, job_raw| {
+                    device.set_probe(probe);
+                    let stats = run_column_chunks(&layout, nb, act_slice, raw, |acts, job_raw| {
                         let inflight = device.start_job(
                             desc.weight_ddr_addr,
                             weight_byte_len,
@@ -638,7 +715,9 @@ fn execute_descriptor(
                             acts,
                         )?;
                         Ok(device.finish_job(inflight, job_raw)?)
-                    })
+                    });
+                    *phases = device.take_probe_phases();
+                    stats
                 }
                 WorkerExecutor::Simulated {
                     slices,
