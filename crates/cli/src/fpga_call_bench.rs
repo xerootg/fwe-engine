@@ -300,6 +300,7 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
                             CallPath::FpgaOnly => {
                                 let rows = split[idx].fpga_rows();
                                 split[idx].execute_fpga_only(
+                                    &mut cpu,
                                     &mut fpga,
                                     probe,
                                     &mut q8k,

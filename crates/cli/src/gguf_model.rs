@@ -154,28 +154,16 @@ impl FpgaSplitConfig {
 }
 
 fn quantize_activations_q8k<'a>(
+    backend: &mut CpuBackend,
     input: &[f32],
     in_dim: usize,
     k: usize,
     sb_per_row: usize,
     q8k_scratch: &'a mut [Q8KBlock],
 ) -> Result<&'a [Q8KBlock], ModelError> {
-    let needed = k
-        .checked_mul(sb_per_row)
-        .ok_or(ModelError::WeightProvider("Q8_K activation size overflow"))?;
-    if q8k_scratch.len() < needed {
-        return Err(ModelError::WeightProvider(
-            "Q8_K activation scratch under-allocated",
-        ));
-    }
-    for col in 0..k {
-        for sb in 0..sb_per_row {
-            let base = col * in_dim + sb * QK_K;
-            q8k_scratch[col * sb_per_row + sb] = Q8KBlock::quantize(&input[base..base + QK_K])
-                .map_err(|_| ModelError::WeightProvider("Q8_K activation quantization failed"))?;
-        }
-    }
-    Ok(&q8k_scratch[..needed])
+    backend
+        .quantize_q8k_columns(input, in_dim, k, sb_per_row, q8k_scratch)
+        .map_err(|_| ModelError::WeightProvider("Q8_K activation quantization failed"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -660,7 +648,8 @@ impl LoadedMatrix {
                 blocks, sb_per_row, ..
             } => {
                 let mut lap = Lap::start(spans.is_some());
-                let q8_acts = quantize_activations_q8k(input, in_dim, k, *sb_per_row, q8k_scratch)?;
+                let q8_acts =
+                    quantize_activations_q8k(backend, input, in_dim, k, *sb_per_row, q8k_scratch)?;
                 let quant_ns = lap.next();
                 backend
                     .execute_iq4_xs_direct(blocks, q8_acts, *sb_per_row, out_dim, columns, output)
@@ -683,7 +672,8 @@ impl LoadedMatrix {
                 ..
             } => {
                 let mut lap = Lap::start(spans.is_some());
-                let q8_acts = quantize_activations_q8k(input, in_dim, k, *sb_per_row, q8k_scratch)?;
+                let q8_acts =
+                    quantize_activations_q8k(backend, input, in_dim, k, *sb_per_row, q8k_scratch)?;
                 let quant_ns = lap.next();
                 if k > *fpga_max_k {
                     backend
@@ -882,11 +872,13 @@ impl Iq4XsProjection {
         )
     }
 
-    /// Only the FPGA rows of a split projection with the CPU idle: quantize, submit, finish.
-    /// `output` holds `fpga_rows` floats per column. Records `spans` when given.
+    /// Only the FPGA rows of a split projection with the CPU matmul idle: quantize on the `cpu`
+    /// pool, submit, finish. `output` holds `fpga_rows` floats per column. Records `spans` when
+    /// given.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_fpga_only(
         &self,
+        cpu: &mut CpuBackend,
         fpga: &mut FpgaBackend,
         spans: Option<&mut CallSpans>,
         q8k_scratch: &mut [Q8KBlock],
@@ -913,7 +905,7 @@ impl Iq4XsProjection {
             ));
         }
         let mut lap = Lap::start(spans.is_some());
-        let q8_acts = quantize_activations_q8k(input, *in_dim, k, *sb_per_row, q8k_scratch)?;
+        let q8_acts = quantize_activations_q8k(cpu, input, *in_dim, k, *sb_per_row, q8k_scratch)?;
         let quant_ns = lap.next();
         let pending = fpga
             .submit_uploaded_slice(*fpga_slice, q8_acts, columns)
@@ -3374,6 +3366,7 @@ mod tests {
 
         let mut fpga_out = vec![0.0_f32; k * rows];
         split.execute_fpga_only(
+            &mut cpu,
             &mut fpga,
             Some(&mut spans),
             &mut q8k,
@@ -3391,8 +3384,16 @@ mod tests {
             }
         }
         assert!(
-            host.execute_fpga_only(&mut fpga, None, &mut q8k, cols, &input, &mut fpga_out)
-                .is_err()
+            host.execute_fpga_only(
+                &mut cpu,
+                &mut fpga,
+                None,
+                &mut q8k,
+                cols,
+                &input,
+                &mut fpga_out
+            )
+            .is_err()
         );
         Ok(())
     }

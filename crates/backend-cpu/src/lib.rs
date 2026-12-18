@@ -168,6 +168,35 @@ impl CpuBackend {
         self.use_avx2 && Self::has_avx2_mixed_kernel(qtype)
     }
 
+    /// Quantizes `columns` column-major f32 activation columns of `in_dim` floats into
+    /// `sb_per_row` Q8_K super-blocks each, spreading super-blocks over the persistent worker
+    /// pool. Returns the leading `columns * sb_per_row` blocks of `scratch`, laid out
+    /// `[col * sb_per_row + block]`; each block is bit-identical to `Q8KBlock::quantize`.
+    ///
+    /// Requires `input.len() == columns * in_dim` and `sb_per_row * QK_K <= in_dim`.
+    pub fn quantize_q8k_columns<'a>(
+        &mut self,
+        input: &[f32],
+        in_dim: usize,
+        columns: usize,
+        sb_per_row: usize,
+        scratch: &'a mut [Q8KBlock],
+    ) -> Result<&'a [Q8KBlock], BackendError> {
+        let needed = columns
+            .checked_mul(sb_per_row)
+            .ok_or(BackendError::InvalidCapability("Q8_K block count overflow"))?;
+        let available = scratch.len();
+        let out = scratch
+            .get_mut(..needed)
+            .ok_or(BackendError::OutputSliceLengthMismatch {
+                expected: needed,
+                actual: available,
+            })?;
+        self.pool
+            .execute_quantize_q8k(input, in_dim, columns, sb_per_row, out)?;
+        Ok(out)
+    }
+
     /// Executes an IQ4_XS x Q8_K matrix directly into caller-owned `output` (`k * total_rows`)
     /// using the persistent zero-lock worker pool and AVX2+FMA decode-once kernels.
     pub fn execute_iq4_xs_direct(
@@ -623,6 +652,122 @@ mod tests {
                 assert_eq!((seen, calls), (i, 1), "n={n} item {i}");
             }
         }
+        Ok(())
+    }
+
+    /// Deterministic activations with a wide dynamic range and mixed signs, so every super-block
+    /// gets its own scale and some values land on rounding ties.
+    fn synthetic_activations(len: usize, seed: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let x = i.wrapping_mul(2_654_435_761).wrapping_add(seed * 97) % 20_011;
+                let magnitude = 1.0 + ((i / QK_K + seed) % 7) as f32 * 3.5;
+                ((x as f32) - 10_005.0) * 1.0e-4 * magnitude
+            })
+            .collect()
+    }
+
+    fn serial_q8k(input: &[f32], in_dim: usize, k: usize, sb_per_row: usize) -> Vec<Q8KBlock> {
+        let mut out = Vec::with_capacity(k * sb_per_row);
+        for col in 0..k {
+            for sb in 0..sb_per_row {
+                let base = col * in_dim + sb * QK_K;
+                out.push(
+                    Q8KBlock::quantize(&input[base..base + QK_K])
+                        .unwrap_or_else(|e| panic!("reference quantize failed: {e}")),
+                );
+            }
+        }
+        out
+    }
+
+    fn assert_blocks_bit_identical(got: &[Q8KBlock], want: &[Q8KBlock], ctx: &str) {
+        assert_eq!(got.len(), want.len(), "{ctx}: block count");
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert_eq!(g.d().to_bits(), w.d().to_bits(), "{ctx}: block {i} scale");
+            assert_eq!(g.qs(), w.qs(), "{ctx}: block {i} values");
+        }
+    }
+
+    #[test]
+    fn pooled_q8k_quantize_is_bit_identical_to_serial() -> Result<(), Box<dyn std::error::Error>> {
+        // Production FFN widths (5120 hidden, 17408 intermediate) plus odd super-block counts
+        // that leave uneven per-thread remainders and counts below the parallel threshold.
+        let widths_sb = [1usize, 2, 3, 5, 7, 13, 20, 33, 67, 68];
+        let mut pooled = CpuBackend::host_ddr5_profile_with_threads(1, 16)?;
+        let mut single = CpuBackend::host_ddr5_profile_with_threads(1, 1)?;
+        for &sb_per_row in &widths_sb {
+            let in_dim = sb_per_row * QK_K;
+            for k in 1..=8 {
+                let input = synthetic_activations(k * in_dim, sb_per_row + k);
+                let want = serial_q8k(&input, in_dim, k, sb_per_row);
+                let mut scratch = vec![Q8KBlock::zero(); 8 * 68 + 3];
+                let ctx = format!("width {in_dim} k {k}");
+                let got =
+                    pooled.quantize_q8k_columns(&input, in_dim, k, sb_per_row, &mut scratch)?;
+                assert_blocks_bit_identical(got, &want, &ctx);
+                let got =
+                    single.quantize_q8k_columns(&input, in_dim, k, sb_per_row, &mut scratch)?;
+                assert_blocks_bit_identical(got, &want, &ctx);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_q8k_quantize_honours_column_stride() -> Result<(), Box<dyn std::error::Error>> {
+        // Columns wider than the quantized prefix: the tail of each column is skipped.
+        let (in_dim, sb_per_row, k) = (9 * QK_K + 40, 9, 5);
+        let input = synthetic_activations(k * in_dim, 3);
+        let want = serial_q8k(&input, in_dim, k, sb_per_row);
+        let mut backend = CpuBackend::host_ddr5_profile_with_threads(1, 4)?;
+        let mut scratch = vec![Q8KBlock::zero(); k * sb_per_row];
+        let got = backend.quantize_q8k_columns(&input, in_dim, k, sb_per_row, &mut scratch)?;
+        assert_blocks_bit_identical(got, &want, "strided");
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_q8k_quantize_rejects_bad_geometry_and_non_finite_input()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut backend = CpuBackend::host_ddr5_profile_with_threads(1, 4)?;
+        let (in_dim, sb_per_row, k) = (20 * QK_K, 20, 4);
+        let mut input = synthetic_activations(k * in_dim, 1);
+        let mut scratch = vec![Q8KBlock::zero(); k * sb_per_row];
+        assert!(
+            backend
+                .quantize_q8k_columns(&input[1..], in_dim, k, sb_per_row, &mut scratch)
+                .is_err()
+        );
+        assert!(
+            backend
+                .quantize_q8k_columns(&input, in_dim, k, sb_per_row + 1, &mut scratch)
+                .is_err()
+        );
+        assert!(
+            backend
+                .quantize_q8k_columns(&input, in_dim, k, sb_per_row, &mut scratch[1..])
+                .is_err()
+        );
+        // A NaN in the last column's last block fails on a background worker, and one in the
+        // first block fails on the calling thread.
+        for pos in [k * in_dim - 1, 0] {
+            let saved = input[pos];
+            input[pos] = f32::NAN;
+            assert!(
+                backend
+                    .quantize_q8k_columns(&input, in_dim, k, sb_per_row, &mut scratch)
+                    .is_err()
+            );
+            input[pos] = saved;
+        }
+        let mut single = CpuBackend::host_ddr5_profile_with_threads(1, 1)?;
+        input[QK_K + 5] = f32::INFINITY;
+        assert!(
+            single
+                .quantize_q8k_columns(&input, in_dim, k, sb_per_row, &mut scratch)
+                .is_err()
+        );
         Ok(())
     }
 
