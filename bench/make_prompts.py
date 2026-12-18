@@ -29,8 +29,10 @@ CORPUS_FILES = [
     "crates/runtime/src/cache.rs",
 ]
 # `fwe generate --prompt` takes the prompt as one argv string; Linux caps a single
-# argument at 128 KiB (MAX_ARG_STRLEN), so the corpus stays well under that.
-LONG_CORPUS_BYTES = 112_000
+# argument at 128 KiB (MAX_ARG_STRLEN), so the corpus stays well under that. The size is
+# also set so the Qwen4 tokenizer (~3.1 bytes per token on this corpus, more tokens than
+# Qwen3.8) stays under --max-seq-len 32768 with 128 generated tokens.
+LONG_CORPUS_BYTES = 95_000
 
 SYSTEM = "You are a careful senior Rust engineer. Answer precisely and concisely."
 
