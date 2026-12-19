@@ -4,7 +4,8 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use fwe_core::attention::KvPrecision;
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::fake::FakeEngine;
 use super::slot::{GenerationRequest, ModelSlot, SeqId, SlotEngine, SlotSettings, StepStatus};
-use super::{ServerConfig, run_slot_worker, start_http};
+use super::{InferenceJob, ServerConfig, SharedState, StreamEvent, run_slot_worker, start_http};
 use crate::chat::StreamContentSplitter;
 use crate::engine::ActiveEngine;
 
@@ -34,6 +35,13 @@ fn tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error>> {
 /// The acceptor and worker threads live until the test binary exits: the shared state keeps the
 /// job sender alive, and a test server needs no shutdown path.
 fn start(engine: FakeEngine) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    Ok(start_shared(engine)?.0)
+}
+
+/// [`start`], also returning the shared state so a test can queue jobs directly.
+fn start_shared(
+    engine: FakeEngine,
+) -> Result<(SocketAddr, Arc<SharedState>), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let cfg = ServerConfig {
@@ -52,11 +60,12 @@ fn start(engine: FakeEngine) -> Result<SocketAddr, Box<dyn std::error::Error>> {
         created_unix: 0,
     };
     let (shared, jobs) = start_http(listener, cfg, Arc::new(tokenizer()?))?;
+    let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
         let mut engine = engine;
-        run_slot_worker(&mut engine, &shared, &jobs);
+        run_slot_worker(&mut engine, &worker_state, &jobs);
     });
-    Ok(addr)
+    Ok((addr, shared))
 }
 
 fn post(path: &str, body: &Value, key: Option<&str>) -> String {
@@ -241,7 +250,7 @@ fn a_disconnected_stream_stops_the_slot() -> TestResult {
 
 #[test]
 fn concurrent_requests_share_the_engine() -> TestResult {
-    let (engine, log) = FakeEngine::new(vec!["a"; 40], Duration::from_millis(1), 2);
+    let (engine, log) = FakeEngine::new(vec!["a"; 40], Duration::from_millis(5), 2);
     let addr = start(engine)?;
     let clients: Vec<_> = (0..2)
         .map(|_| {
@@ -312,7 +321,6 @@ fn drive(
             let status = slot.step(seq, &cancel, &mut |reasoning, content| {
                 text.push_str(&reasoning);
                 text.push_str(&content);
-                true
             })?;
             if status == StepStatus::Finished {
                 let outcome = slot.retire(seq)?;
@@ -475,5 +483,67 @@ fn interleaved_conversations_equal_their_solo_runs() -> TestResult {
             assert_eq!(again[0], second[0], "{label}: follow-up turn");
         }
     }
+    Ok(())
+}
+
+/// Queues a fake-engine job whose events go to a channel of `depth`.
+fn queue_job(
+    shared: &SharedState,
+    max_tokens: usize,
+    depth: usize,
+) -> Result<(mpsc::Receiver<StreamEvent>, Arc<AtomicBool>), Box<dyn std::error::Error>> {
+    let (event_tx, events) = mpsc::sync_channel(depth);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let job = InferenceJob {
+        request: greedy_request(&[1, 2, 3], max_tokens),
+        cancel: Arc::clone(&cancel),
+        event_tx,
+    };
+    shared
+        .job_tx
+        .lock()
+        .map_err(|_| "job queue poisoned")?
+        .try_send(job)
+        .map_err(|_| "job queue full")?;
+    Ok((events, cancel))
+}
+
+/// A client that stops reading holds back only its own conversation: the other one runs to the
+/// end, and once the stalled client goes away its conversation is cancelled and freed.
+#[test]
+fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["x"; 200], Duration::ZERO, 2);
+    let (_addr, shared) = start_shared(engine)?;
+    let (stalled, _) = queue_job(&shared, 200, 1)?;
+    let (reader, _) = queue_job(&shared, 200, 4)?;
+
+    let mut deltas = 0usize;
+    let finished = loop {
+        match reader.recv_timeout(Duration::from_secs(10))? {
+            StreamEvent::Delta { .. } => deltas += 1,
+            StreamEvent::Finished(outcome) => break outcome?,
+        }
+    };
+    assert_eq!(finished.generated_tokens, 200);
+    assert_eq!(deltas, 200);
+    assert!(
+        matches!(stalled.try_recv(), Ok(StreamEvent::Delta { .. })),
+        "the stalled conversation produced its first piece"
+    );
+    assert!(log.emitted() < 400, "the stalled conversation kept running");
+
+    drop(stalled);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shared.slot_busy.iter().any(|b| b.load(Ordering::Acquire)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        log.stopped_by_client(),
+        "the abandoned conversation was cancelled"
+    );
+    assert!(
+        !shared.slot_busy.iter().any(|b| b.load(Ordering::Acquire)),
+        "both conversations were freed"
+    );
     Ok(())
 }

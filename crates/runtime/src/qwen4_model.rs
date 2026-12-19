@@ -1541,7 +1541,7 @@ impl Qwen4Runner {
         weights: &mut W,
         snapshot: &mut Qwen4TrunkSnapshot,
     ) -> Result<(), Qwen4RunnerError> {
-        self.seq.cache_mut().capture_trunk_snapshot_filtered(
+        self.seq.cache().capture_trunk_snapshot_filtered(
             snapshot,
             Some(&self.accel_gdn_layers),
             self.accel_mtp_qsa,
@@ -1611,7 +1611,7 @@ impl Qwen4Runner {
         weights: &mut W,
         snapshot: &Qwen4TrunkSnapshot,
     ) -> Result<(), Qwen4RunnerError> {
-        if snapshot.cache_id != self.seq.cache_mut().cache_id {
+        if snapshot.cache_id != self.seq.cache().cache_id {
             return Err(Qwen4RunnerError::SnapshotCacheMismatch);
         }
         let gdn_active = self.has_accel_gdn_layers();
@@ -1630,7 +1630,7 @@ impl Qwen4Runner {
             Some(&self.accel_qsa_layers),
             mtp_qsa_active,
         ) {
-            if self.seq.cache_mut().is_poisoned() {
+            if self.seq.cache().is_poisoned() {
                 self.seq.trunk_mut().clear();
                 self.seq.draft_mut().clear();
             }
@@ -1770,16 +1770,16 @@ impl Qwen4Runner {
                 max: MAX_BATCH_COLUMNS,
             });
         }
-        if self.seq.cache_mut().is_poisoned() {
+        if self.seq.cache().is_poisoned() {
             return Err(Qwen4RunnerError::CachePoisoned);
         }
-        let start_pos = self.seq.cache_mut().seq_len();
+        let start_pos = self.seq.cache().seq_len();
         let end_pos = start_pos
             .checked_add(k)
             .ok_or(Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
-        if end_pos > self.seq.cache_mut().max_seq_len() {
+        if end_pos > self.seq.cache().max_seq_len() {
             return Err(Qwen4RunnerError::Cache(CacheError::SequenceFull {
-                max_seq_len: self.seq.cache_mut().max_seq_len(),
+                max_seq_len: self.seq.cache().max_seq_len(),
             }));
         }
         for &tid in token_ids {
@@ -1831,18 +1831,18 @@ impl Qwen4Runner {
                 max: MAX_BATCH_COLUMNS,
             });
         }
-        if self.seq.cache_mut().is_poisoned() {
+        if self.seq.cache().is_poisoned() {
             return Err(Qwen4RunnerError::CachePoisoned);
         }
-        if snap_col0.cache_id != self.seq.cache_mut().cache_id
-            || snap_col0.ple_state.is_some() != self.seq.cache_mut().ple_state.is_some()
+        if snap_col0.cache_id != self.seq.cache().cache_id
+            || snap_col0.ple_state.is_some() != self.seq.cache().ple_state.is_some()
             || snap_col0.last_trunk_hidden.len() != self.dims.hc_dim
-            || snap_col0.mtp_seq_len.is_some() != self.seq.cache_mut().mtp_indexer.is_some()
+            || snap_col0.mtp_seq_len.is_some() != self.seq.cache().mtp_indexer.is_some()
         {
             return Err(Qwen4RunnerError::SnapshotCacheMismatch);
         }
         let mut lin_idx = 0usize;
-        for slot in &self.seq.cache_mut().layers {
+        for slot in &self.seq.cache().layers {
             if let Qwen4LayerSlot::Linear(gdn) = slot {
                 let Some(dst) = snap_col0.linear_states.get(lin_idx) else {
                     return Err(Qwen4RunnerError::SnapshotCacheMismatch);
@@ -1859,13 +1859,13 @@ impl Qwen4Runner {
             return Err(Qwen4RunnerError::SnapshotCacheMismatch);
         }
 
-        let start_pos = self.seq.cache_mut().seq_len();
+        let start_pos = self.seq.cache().seq_len();
         let end_pos = start_pos
             .checked_add(k)
             .ok_or(Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
-        if end_pos > self.seq.cache_mut().max_seq_len() {
+        if end_pos > self.seq.cache().max_seq_len() {
             return Err(Qwen4RunnerError::Cache(CacheError::SequenceFull {
-                max_seq_len: self.seq.cache_mut().max_seq_len(),
+                max_seq_len: self.seq.cache().max_seq_len(),
             }));
         }
         for &tid in token_ids {
@@ -1901,7 +1901,7 @@ impl Qwen4Runner {
             snap_col0.seq_len = start_pos + 1;
             snap_col0.mtp_seq_len = self
                 .seq
-                .cache_mut()
+                .cache()
                 .mtp_indexer
                 .as_deref()
                 .map(QsaIndexerCache::seq_len);
@@ -1909,7 +1909,7 @@ impl Qwen4Runner {
                 .last_trunk_hidden
                 .copy_from_slice(&self.seq.trunk().buffer()[..hc_dim]);
             snap_col0.last_trunk_col_pos = Some(start_pos);
-            snap_col0.generation = Some(self.seq.cache_mut().generation);
+            snap_col0.generation = Some(self.seq.cache().generation);
             self.accel_gdn_snap_counter = self.accel_gdn_snap_counter.wrapping_add(1);
             let seq = self.accel_gdn_snap_counter;
             self.accel_gdn_snap_seq = Some(seq);
@@ -1930,7 +1930,7 @@ impl Qwen4Runner {
         weights: &mut W,
         trunk_col: usize,
     ) -> Result<&[f32], Qwen4RunnerError> {
-        if self.seq.cache_mut().is_poisoned() {
+        if self.seq.cache().is_poisoned() {
             return Err(Qwen4RunnerError::CachePoisoned);
         }
         if trunk_col >= self.seq.trunk().cols() {
@@ -2637,13 +2637,13 @@ impl Qwen4Runner {
                 let (is_dense, g_vis) = {
                     let idx_cache = if is_mtp {
                         self.seq
-                            .cache_mut()
+                            .cache()
                             .mtp_indexer
                             .as_ref()
                             .ok_or(Qwen4RunnerError::MtpNotSupported)?
                     } else {
                         let Qwen4LayerSlot::Full { ref indexer, .. } =
-                            self.seq.cache_mut().layers[layer]
+                            self.seq.cache().layers[layer]
                         else {
                             return Err(Qwen4RunnerError::LayerKindMismatch { layer });
                         };
@@ -2656,13 +2656,13 @@ impl Qwen4Runner {
                 let n_sel = if is_dense {
                     let idx_cache = if is_mtp {
                         self.seq
-                            .cache_mut()
+                            .cache()
                             .mtp_indexer
                             .as_ref()
                             .ok_or(Qwen4RunnerError::MtpNotSupported)?
                     } else {
                         let Qwen4LayerSlot::Full { ref indexer, .. } =
-                            self.seq.cache_mut().layers[layer]
+                            self.seq.cache().layers[layer]
                         else {
                             return Err(Qwen4RunnerError::LayerKindMismatch { layer });
                         };
@@ -2678,13 +2678,13 @@ impl Qwen4Runner {
                     let scored_on_accel = {
                         let idx_cache = if is_mtp {
                             self.seq
-                                .cache_mut()
+                                .cache()
                                 .mtp_indexer
                                 .as_ref()
                                 .ok_or(Qwen4RunnerError::MtpNotSupported)?
                         } else {
                             let Qwen4LayerSlot::Full { ref indexer, .. } =
-                                self.seq.cache_mut().layers[layer]
+                                self.seq.cache().layers[layer]
                             else {
                                 return Err(Qwen4RunnerError::LayerKindMismatch { layer });
                             };
@@ -2719,13 +2719,13 @@ impl Qwen4Runner {
                     };
                     let idx_cache = if is_mtp {
                         self.seq
-                            .cache_mut()
+                            .cache()
                             .mtp_indexer
                             .as_ref()
                             .ok_or(Qwen4RunnerError::MtpNotSupported)?
                     } else {
                         let Qwen4LayerSlot::Full { ref indexer, .. } =
-                            self.seq.cache_mut().layers[layer]
+                            self.seq.cache().layers[layer]
                         else {
                             return Err(Qwen4RunnerError::LayerKindMismatch { layer });
                         };
@@ -2953,7 +2953,7 @@ impl Qwen4Runner {
             let Qwen4LayerSlot::Full {
                 ref indexer,
                 ref kv,
-            } = self.seq.cache_mut().layers[layer]
+            } = self.seq.cache().layers[layer]
             else {
                 return Err(Qwen4RunnerError::LayerKindMismatch { layer });
             };

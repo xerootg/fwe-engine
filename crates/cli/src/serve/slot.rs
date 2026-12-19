@@ -61,8 +61,8 @@ pub(super) enum StepStatus {
 /// The lifecycle of a request is `admit`, then `step` until it returns
 /// [`StepStatus::Finished`] or an error, then `retire`. A step is one prefill chunk or one decode
 /// pass. `on_delta(reasoning, content)` receives text already split by the request's
-/// [`StreamContentSplitter`]; it returns `false` once the client is gone, and the conversation
-/// then finishes. `cancel` may be set by the HTTP side at any time. The worker thread owns the
+/// [`StreamContentSplitter`]. `cancel` is set by the HTTP side or the worker once the client is
+/// gone, and the conversation then finishes at its next token. The worker thread owns the
 /// engine, so an implementation may hold thread-bound accelerator state.
 pub(super) trait SlotEngine {
     /// How many conversations can be admitted at once.
@@ -76,7 +76,7 @@ pub(super) trait SlotEngine {
         &mut self,
         seq: SeqId,
         cancel: &AtomicBool,
-        on_delta: &mut dyn FnMut(String, String) -> bool,
+        on_delta: &mut dyn FnMut(String, String),
     ) -> Result<StepStatus, String>;
 
     /// Frees conversation `seq` for the next request and returns how its request ended.
@@ -316,7 +316,7 @@ impl SlotEngine for ModelSlot {
         &mut self,
         seq: SeqId,
         cancel: &AtomicBool,
-        on_delta: &mut dyn FnMut(String, String) -> bool,
+        on_delta: &mut dyn FnMut(String, String),
     ) -> Result<StepStatus, String> {
         if self
             .conversations
@@ -377,7 +377,7 @@ impl StepContext<'_> {
         self,
         engine: &mut ActiveEngine,
         conv: &mut Conversation,
-        on_delta: &mut dyn FnMut(String, String) -> bool,
+        on_delta: &mut dyn FnMut(String, String),
     ) -> Result<StepStatus, String> {
         let Some(generation) = conv.generation.as_mut() else {
             return Err("conversation has no request".to_owned());
@@ -430,7 +430,7 @@ impl StepContext<'_> {
         &self,
         engine: &mut ActiveEngine,
         conv: &mut Conversation,
-        on_delta: &mut dyn FnMut(String, String) -> bool,
+        on_delta: &mut dyn FnMut(String, String),
     ) -> Result<StepStatus, String> {
         let max_seq_len = self.settings.max_seq_len;
         let use_mtp = self.settings.use_mtp;
@@ -506,7 +506,7 @@ impl StepContext<'_> {
         engine: &mut ActiveEngine,
         conv: &mut Conversation,
         tok: u32,
-        on_delta: &mut dyn FnMut(String, String) -> bool,
+        on_delta: &mut dyn FnMut(String, String),
     ) -> Result<StepStatus, String> {
         let generation = conv.generation.as_ref().ok_or("no request")?;
         let use_speculative = (self.settings.use_mtp || self.settings.spec_ngram > 0)
@@ -534,7 +534,7 @@ impl StepContext<'_> {
         engine: &mut ActiveEngine,
         conv: &mut Conversation,
         next_tok: u32,
-        on_delta: &mut dyn FnMut(String, String) -> bool,
+        on_delta: &mut dyn FnMut(String, String),
     ) -> Result<Option<u32>, String> {
         let max_seq_len = self.settings.max_seq_len;
         let use_mtp = self.settings.use_mtp;
@@ -574,7 +574,7 @@ impl StepContext<'_> {
         engine: &mut ActiveEngine,
         conv: &mut Conversation,
         cur_tok: u32,
-        on_delta: &mut dyn FnMut(String, String) -> bool,
+        on_delta: &mut dyn FnMut(String, String),
     ) -> Result<Option<u32>, String> {
         let cfg = self.settings;
         let max_seq_len = cfg.max_seq_len;
@@ -756,7 +756,7 @@ impl StepContext<'_> {
         &self,
         generation: &mut Generation,
         tok: u32,
-        on_delta: &mut dyn FnMut(String, String) -> bool,
+        on_delta: &mut dyn FnMut(String, String),
     ) -> Result<bool, String> {
         if self.cancel.load(Ordering::Acquire) {
             generation.client_cancelled = true;
@@ -782,11 +782,8 @@ impl StepContext<'_> {
             );
             if !generation.piece_buf.is_empty() {
                 let d = generation.splitter.push_text(generation.piece_buf.as_str());
-                if (!d.reasoning.is_empty() || !d.content.is_empty())
-                    && !on_delta(d.reasoning, d.content)
-                {
-                    generation.client_cancelled = true;
-                    return Ok(true);
+                if !d.reasoning.is_empty() || !d.content.is_empty() {
+                    on_delta(d.reasoning, d.content);
                 }
                 if d.hit_stop {
                     generation.hit_stop_or_eos = true;
@@ -801,7 +798,7 @@ impl StepContext<'_> {
     fn finish(
         &self,
         conv: &mut Conversation,
-        on_delta: &mut dyn FnMut(String, String) -> bool,
+        on_delta: &mut dyn FnMut(String, String),
     ) -> Result<StepStatus, String> {
         let generation = conv.generation.as_mut().ok_or("no request")?;
         // Flush any incomplete trailing UTF-8 sequence on normal completion or EOS (skipping
@@ -815,10 +812,8 @@ impl StepContext<'_> {
             );
             if !generation.piece_buf.is_empty() {
                 let d = generation.splitter.push_text(generation.piece_buf.as_str());
-                if (!d.reasoning.is_empty() || !d.content.is_empty())
-                    && !on_delta(d.reasoning, d.content)
-                {
-                    generation.client_cancelled = true;
+                if !d.reasoning.is_empty() || !d.content.is_empty() {
+                    on_delta(d.reasoning, d.content);
                 }
                 if d.hit_stop {
                     generation.hit_stop_or_eos = true;
@@ -829,7 +824,7 @@ impl StepContext<'_> {
         if !generation.client_cancelled {
             let (tail, calls) = generation.splitter.finish();
             if !tail.reasoning.is_empty() || !tail.content.is_empty() {
-                let _ = on_delta(tail.reasoning, tail.content);
+                on_delta(tail.reasoning, tail.content);
             }
             if tail.hit_stop {
                 generation.hit_stop_or_eos = true;

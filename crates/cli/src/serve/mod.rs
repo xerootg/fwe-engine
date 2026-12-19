@@ -557,7 +557,6 @@ fn run_slot_worker(
             let backlog = &mut job.backlog;
             let status = engine.step(seq, &job.cancel, &mut |reasoning, content| {
                 backlog.push_back(StreamEvent::Delta { reasoning, content });
-                true
             });
             let outcome = match status {
                 Ok(StepStatus::Running) => {

@@ -466,7 +466,7 @@ impl Qwen35Runner {
                 "accelerator-resident layers require restore_trunk_snapshot_with_weights",
             ));
         }
-        let same_pass = snap.pass_seq() == self.seq.cache_mut().pass_seq();
+        let same_pass = snap.pass_seq() == self.seq.cache().pass_seq();
         self.seq.cache_mut().restore_trunk_snapshot(snap)?;
         self.seq.draft_mut().clear();
         if same_pass {
@@ -488,7 +488,7 @@ impl Qwen35Runner {
         if has_accel_gdn && self.accel_gdn_snap_pass_seq != Some(snap.pass_seq()) {
             return Err(ModelError::Cache(CacheError::InvalidSnapshot));
         }
-        let same_pass = snap.pass_seq() == self.seq.cache_mut().pass_seq();
+        let same_pass = snap.pass_seq() == self.seq.cache().pass_seq();
         self.seq
             .cache_mut()
             .restore_trunk_snapshot_with_offload_masks(
@@ -628,7 +628,7 @@ impl Qwen35Runner {
         logit_mode: LogitMode,
         max_cols: usize,
     ) -> Result<(), ModelError> {
-        self.seq.cache_mut().check_healthy()?;
+        self.seq.cache().check_healthy()?;
         if tokens.is_empty() || tokens.len() > max_cols {
             return Err(ModelError::InvalidColumnCount {
                 actual: tokens.len(),
@@ -647,17 +647,17 @@ impl Qwen35Runner {
                     available: k,
                 });
             }
-            if !self.seq.cache_mut().snapshot_matches_cache(snap) {
+            if !self.seq.cache().snapshot_matches_cache(snap) {
                 return Err(ModelError::Cache(CacheError::InvalidSnapshot));
             }
         }
-        let start_pos = self.seq.cache_mut().trunk_position();
+        let start_pos = self.seq.cache().trunk_position();
         let end_pos = start_pos
             .checked_add(k)
             .ok_or(ModelError::CapacityOverflow)?;
-        if end_pos > self.seq.cache_mut().max_seq_len() {
+        if end_pos > self.seq.cache().max_seq_len() {
             return Err(ModelError::Cache(CacheError::SequenceFull {
-                max_seq_len: self.seq.cache_mut().max_seq_len(),
+                max_seq_len: self.seq.cache().max_seq_len(),
             }));
         }
         // Validate every RoPE position fits in u32 before mutating any layer state.
@@ -701,13 +701,13 @@ impl Qwen35Runner {
         self.seq.trunk_mut().set_valid(start_pos, k);
         if let Some((snap, snap_col)) = snapshot {
             snap.finalize(
-                self.seq.cache_mut().generation(),
-                self.seq.cache_mut().pass_seq(),
+                self.seq.cache().generation(),
+                self.seq.cache().pass_seq(),
                 start_pos + snap_col + 1,
                 snap_col + 1,
             );
             if self.accel_gdn_layers.iter().any(|&a| a) {
-                self.accel_gdn_snap_pass_seq = Some(self.seq.cache_mut().pass_seq());
+                self.accel_gdn_snap_pass_seq = Some(self.seq.cache().pass_seq());
             }
         }
         Ok(())
@@ -1289,7 +1289,7 @@ impl Qwen35Runner {
     ) -> Result<(), ModelError> {
         let prev_mtp_len = self
             .seq
-            .cache_mut()
+            .cache()
             .mtp_seq_len()
             .ok_or(ModelError::MtpNotConfigured)?;
         let draft_pos = usize::try_from(pos).map_err(|_| ModelError::InternalInvariant)?;

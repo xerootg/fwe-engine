@@ -113,7 +113,7 @@ impl SlotEngine for FakeEngine {
         &mut self,
         seq: SeqId,
         cancel: &AtomicBool,
-        on_delta: &mut dyn FnMut(String, String) -> bool,
+        on_delta: &mut dyn FnMut(String, String),
     ) -> Result<StepStatus, String> {
         let conv = self
             .conversations
@@ -134,12 +134,10 @@ impl SlotEngine for FakeEngine {
                 conv.next_piece += 1;
                 self.log.emitted.fetch_add(1, Ordering::AcqRel);
                 let delta = conv.request.splitter.push_text(piece);
-                if (!delta.reasoning.is_empty() || !delta.content.is_empty())
-                    && !on_delta(delta.reasoning, delta.content)
-                {
-                    conv.stopped = true;
-                    true
-                } else if delta.hit_stop {
+                if !delta.reasoning.is_empty() || !delta.content.is_empty() {
+                    on_delta(delta.reasoning, delta.content);
+                }
+                if delta.hit_stop {
                     conv.hit_stop = true;
                     true
                 } else {
@@ -156,7 +154,7 @@ impl SlotEngine for FakeEngine {
         } else {
             let (tail, calls) = conv.request.splitter.finish();
             if !tail.reasoning.is_empty() || !tail.content.is_empty() {
-                let _ = on_delta(tail.reasoning, tail.content);
+                on_delta(tail.reasoning, tail.content);
             }
             conv.hit_stop |= tail.hit_stop;
             conv.tool_calls = calls;
