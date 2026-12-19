@@ -124,6 +124,42 @@ impl GgmlType {
         }
     }
 
+    /// The GGUF `ggml_type` u32 discriminant of this type; inverse of [`Self::from_u32`].
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        match self {
+            Self::F32 => 0,
+            Self::F16 => 1,
+            Self::Q4_0 => 2,
+            Self::Q4_1 => 3,
+            Self::Q5_0 => 6,
+            Self::Q5_1 => 7,
+            Self::Q8_0 => 8,
+            Self::Q8_1 => 9,
+            Self::Q2K => 10,
+            Self::Q3K => 11,
+            Self::Q4K => 12,
+            Self::Q5K => 13,
+            Self::Q6K => 14,
+            Self::Q8K => 15,
+            Self::Iq2Xxs => 16,
+            Self::Iq2Xs => 17,
+            Self::Iq3Xxs => 18,
+            Self::Iq1S => 19,
+            Self::Iq4Nl => 20,
+            Self::Iq3S => 21,
+            Self::Iq2S => 22,
+            Self::Iq4Xs => 23,
+            Self::I8 => 24,
+            Self::I16 => 25,
+            Self::I32 => 26,
+            Self::I64 => 27,
+            Self::F64 => 28,
+            Self::Iq1M => 29,
+            Self::Bf16 => 30,
+        }
+    }
+
     /// Returns `(elements_per_block, bytes_per_block)` for this GGML type.
     #[must_use]
     pub const fn block_layout(self) -> (u64, u64) {
@@ -1944,6 +1980,12 @@ pub enum GgufError {
         limit: u64,
     },
     DuplicateMetadataKey(String),
+    /// A tensor payload handed to the writer does not have the byte length its type and dims need.
+    TensorPayloadLen {
+        tensor: String,
+        expected: u64,
+        actual: u64,
+    },
     DuplicateTensorName(String),
     MissingTensor(String),
     MissingMetadata(&'static str),
@@ -1982,6 +2024,14 @@ impl fmt::Display for GgufError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(err) => write!(f, "GGUF I/O error: {err}"),
+            Self::TensorPayloadLen {
+                tensor,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "tensor `{tensor}` payload is {actual} bytes, its type and dims need {expected}"
+            ),
             Self::InvalidMagic(m) => write!(f, "invalid GGUF magic: {m:?}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported GGUF version: {v}"),
             Self::UnsupportedValueType(t) => write!(f, "unsupported GGUF value type: {t}"),
@@ -2054,130 +2104,9 @@ impl fmt::Display for GgufError {
 impl std::error::Error for GgufError {}
 
 #[cfg(test)]
-pub(crate) mod test_helpers {
-    use std::io::Write;
-    use std::path::Path;
-
-    use super::{GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION, align_up};
-
-    pub struct SyntheticTensor<'a> {
-        pub name: &'a str,
-        pub dims: &'a [u64],
-        pub ggml_type: u32,
-        pub payload: &'a [u8],
-    }
-
-    pub enum SyntheticKv<'a> {
-        U32(&'a str, u32),
-        F32(&'a str, f32),
-        Str(&'a str, &'a str),
-        U32Array(&'a str, &'a [u32]),
-        U64Array(&'a str, &'a [u64]),
-        BoolArray(&'a str, &'a [bool]),
-    }
-
-    pub fn write_synthetic_gguf(
-        path: &Path,
-        kvs: &[SyntheticKv<'_>],
-        tensors: &[SyntheticTensor<'_>],
-    ) -> std::io::Result<()> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&GGUF_MAGIC);
-        buf.extend_from_slice(&GGUF_VERSION.to_le_bytes());
-        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
-
-        for kv in kvs {
-            match *kv {
-                SyntheticKv::U32(k, v) => {
-                    write_str(&mut buf, k);
-                    buf.extend_from_slice(&4u32.to_le_bytes());
-                    buf.extend_from_slice(&v.to_le_bytes());
-                }
-                SyntheticKv::F32(k, v) => {
-                    write_str(&mut buf, k);
-                    buf.extend_from_slice(&6u32.to_le_bytes());
-                    buf.extend_from_slice(&v.to_bits().to_le_bytes());
-                }
-                SyntheticKv::Str(k, v) => {
-                    write_str(&mut buf, k);
-                    buf.extend_from_slice(&8u32.to_le_bytes());
-                    write_str(&mut buf, v);
-                }
-                SyntheticKv::U32Array(k, vals) => {
-                    write_str(&mut buf, k);
-                    buf.extend_from_slice(&9u32.to_le_bytes());
-                    buf.extend_from_slice(&4u32.to_le_bytes());
-                    buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
-                    for &v in vals {
-                        buf.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                SyntheticKv::U64Array(k, vals) => {
-                    write_str(&mut buf, k);
-                    buf.extend_from_slice(&9u32.to_le_bytes());
-                    buf.extend_from_slice(&10u32.to_le_bytes());
-                    buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
-                    for &v in vals {
-                        buf.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                SyntheticKv::BoolArray(k, vals) => {
-                    write_str(&mut buf, k);
-                    buf.extend_from_slice(&9u32.to_le_bytes());
-                    buf.extend_from_slice(&7u32.to_le_bytes());
-                    buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
-                    for &v in vals {
-                        buf.push(u8::from(v));
-                    }
-                }
-            }
-        }
-
-        let mut rel_offsets = Vec::with_capacity(tensors.len());
-        let mut cursor = 0u64;
-        for t in tensors {
-            let aligned = align_up(cursor, GGUF_DEFAULT_ALIGNMENT).unwrap_or(cursor);
-            rel_offsets.push(aligned);
-            cursor = aligned + t.payload.len() as u64;
-        }
-
-        for (t, &rel_off) in tensors.iter().zip(rel_offsets.iter()) {
-            write_str(&mut buf, t.name);
-            buf.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
-            for &d in t.dims {
-                buf.extend_from_slice(&d.to_le_bytes());
-            }
-            buf.extend_from_slice(&t.ggml_type.to_le_bytes());
-            buf.extend_from_slice(&rel_off.to_le_bytes());
-        }
-
-        let data_start = align_up(buf.len() as u64, GGUF_DEFAULT_ALIGNMENT).unwrap_or(0) as usize;
-        buf.resize(data_start, 0);
-
-        for (t, &rel_off) in tensors.iter().zip(rel_offsets.iter()) {
-            let target = data_start + rel_off as usize;
-            if buf.len() < target {
-                buf.resize(target, 0);
-            }
-            buf.extend_from_slice(t.payload);
-        }
-
-        let mut file = std::fs::File::create(path)?;
-        file.write_all(&buf)?;
-        file.sync_all()
-    }
-
-    fn write_str(buf: &mut Vec<u8>, s: &str) {
-        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
-        buf.extend_from_slice(s.as_bytes());
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use super::test_helpers::{SyntheticKv, SyntheticTensor, write_synthetic_gguf};
     use super::*;
+    use crate::gguf_writer::{GgufKv, GgufTensorData, write_gguf_file};
     use fwe_core::quant::IQ4_XS_BLOCK_BYTES;
 
     #[test]
@@ -2191,44 +2120,44 @@ mod tests {
             *b = (i % 251) as u8;
         }
         let kvs = [
-            SyntheticKv::Str("general.architecture", "qwen35"),
-            SyntheticKv::U32("qwen35.block_count", 5),
-            SyntheticKv::U32("qwen35.nextn_predict_layers", 1),
-            SyntheticKv::U32("qwen35.embedding_length", 256),
-            SyntheticKv::U32("qwen35.feed_forward_length", 512),
-            SyntheticKv::U32("qwen35.context_length", 4096),
-            SyntheticKv::U32("qwen35.attention.head_count", 4),
-            SyntheticKv::U32("qwen35.attention.head_count_kv", 2),
-            SyntheticKv::U32("qwen35.attention.key_length", 64),
-            SyntheticKv::U32("qwen35.attention.value_length", 64),
-            SyntheticKv::F32("qwen35.attention.layer_norm_rms_epsilon", 1e-6),
-            SyntheticKv::F32("qwen35.rope.freq_base", 10_000_000.0),
-            SyntheticKv::U32("qwen35.rope.dimension_count", 16),
-            SyntheticKv::U32Array("qwen35.rope.dimension_sections", &[3, 3, 2, 0]),
-            SyntheticKv::U32("qwen35.ssm.conv_kernel", 4),
-            SyntheticKv::U32("qwen35.ssm.state_size", 32),
-            SyntheticKv::U32("qwen35.ssm.group_count", 2),
-            SyntheticKv::U32("qwen35.ssm.time_step_rank", 4),
-            SyntheticKv::U32("qwen35.ssm.inner_size", 128),
-            SyntheticKv::U32("qwen35.full_attention_interval", 4),
-            SyntheticKv::U32("tokenizer.ggml.eos_token_id", 2),
+            GgufKv::Str("general.architecture", "qwen35"),
+            GgufKv::U32("qwen35.block_count", 5),
+            GgufKv::U32("qwen35.nextn_predict_layers", 1),
+            GgufKv::U32("qwen35.embedding_length", 256),
+            GgufKv::U32("qwen35.feed_forward_length", 512),
+            GgufKv::U32("qwen35.context_length", 4096),
+            GgufKv::U32("qwen35.attention.head_count", 4),
+            GgufKv::U32("qwen35.attention.head_count_kv", 2),
+            GgufKv::U32("qwen35.attention.key_length", 64),
+            GgufKv::U32("qwen35.attention.value_length", 64),
+            GgufKv::F32("qwen35.attention.layer_norm_rms_epsilon", 1e-6),
+            GgufKv::F32("qwen35.rope.freq_base", 10_000_000.0),
+            GgufKv::U32("qwen35.rope.dimension_count", 16),
+            GgufKv::U32Array("qwen35.rope.dimension_sections", &[3, 3, 2, 0]),
+            GgufKv::U32("qwen35.ssm.conv_kernel", 4),
+            GgufKv::U32("qwen35.ssm.state_size", 32),
+            GgufKv::U32("qwen35.ssm.group_count", 2),
+            GgufKv::U32("qwen35.ssm.time_step_rank", 4),
+            GgufKv::U32("qwen35.ssm.inner_size", 128),
+            GgufKv::U32("qwen35.full_attention_interval", 4),
+            GgufKv::U32("tokenizer.ggml.eos_token_id", 2),
         ];
         let emb_payload = vec![0u8; 256 * 16 * 4];
         let tensors = [
-            SyntheticTensor {
+            GgufTensorData {
                 name: "token_embd.weight",
                 dims: &[256, 16],
-                ggml_type: 0,
+                ggml_type: GgmlType::F32,
                 payload: &emb_payload,
             },
-            SyntheticTensor {
+            GgufTensorData {
                 name: "blk.0.ffn_gate.weight",
                 dims: &[256, 4],
-                ggml_type: 23,
+                ggml_type: GgmlType::Iq4Xs,
                 payload: &payload,
             },
         ];
-        write_synthetic_gguf(&path, &kvs, &tensors)?;
+        write_gguf_file(&path, &kvs, &tensors)?;
 
         let mut gguf = GgufFile::open(&path)?;
         let cfg = gguf.extract_qwen35_config()?;
@@ -2267,13 +2196,13 @@ mod tests {
         // 2. Truncated tensor payload
         let trunc_path = dir.path().join("trunc.gguf");
         let full_payload = vec![0u8; 4 * IQ4_XS_BLOCK_BYTES];
-        write_synthetic_gguf(
+        write_gguf_file(
             &trunc_path,
-            &[SyntheticKv::Str("general.architecture", "qwen35")],
-            &[SyntheticTensor {
+            &[GgufKv::Str("general.architecture", "qwen35")],
+            &[GgufTensorData {
                 name: "blk.0.ffn_gate.weight",
                 dims: &[256, 4],
-                ggml_type: 23,
+                ggml_type: GgmlType::Iq4Xs,
                 payload: &full_payload,
             }],
         )?;
@@ -2304,11 +2233,18 @@ mod tests {
 
         // 4. Duplicate KV key rejected
         let dup_path = dir.path().join("dup.gguf");
-        write_synthetic_gguf(
-            &dup_path,
-            &[SyntheticKv::U32("k", 1), SyntheticKv::U32("k", 2)],
-            &[],
-        )?;
+        let mut dup = Vec::new();
+        dup.extend_from_slice(&GGUF_MAGIC);
+        dup.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+        dup.extend_from_slice(&0u64.to_le_bytes()); // 0 tensors
+        dup.extend_from_slice(&2u64.to_le_bytes()); // 2 kvs
+        for v in [1u32, 2] {
+            dup.extend_from_slice(&1u64.to_le_bytes());
+            dup.push(b'k');
+            dup.extend_from_slice(&4u32.to_le_bytes()); // u32
+            dup.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&dup_path, &dup)?;
         assert!(matches!(
             GgufFile::open(&dup_path),
             Err(GgufError::DuplicateMetadataKey(_))
@@ -2316,11 +2252,11 @@ mod tests {
 
         // 5. Oversized block_count rejected without OOM
         let big_layers_path = dir.path().join("big_layers.gguf");
-        write_synthetic_gguf(
+        write_gguf_file(
             &big_layers_path,
             &[
-                SyntheticKv::Str("general.architecture", "qwen35"),
-                SyntheticKv::U32("qwen35.block_count", u32::MAX),
+                GgufKv::Str("general.architecture", "qwen35"),
+                GgufKv::U32("qwen35.block_count", u32::MAX),
             ],
             &[],
         )?;
@@ -2413,74 +2349,74 @@ mod tests {
             }
         }
 
-        write_synthetic_gguf(
+        write_gguf_file(
             &s1,
             &[
-                SyntheticKv::Str("general.architecture", "qwen4exp"),
-                SyntheticKv::U32("split.no", 0),
-                SyntheticKv::U32("split.count", 2),
-                SyntheticKv::U32("split.tensors.count", 2),
-                SyntheticKv::U32("qwen4exp.block_count", 5),
-                SyntheticKv::U32("qwen4exp.nextn_predict_layers", 1),
-                SyntheticKv::U32("qwen4exp.embedding_length", 16),
-                SyntheticKv::U32("qwen4exp.context_length", 65536),
-                SyntheticKv::F32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6),
-                SyntheticKv::U32("qwen4exp.attention.head_count", 4),
-                SyntheticKv::U32("qwen4exp.attention.head_count_kv", 2),
-                SyntheticKv::U32("qwen4exp.attention.key_length", 16),
-                SyntheticKv::U32("qwen4exp.attention.value_length", 16),
-                SyntheticKv::U32("qwen4exp.rope.dimension_count", 8),
-                SyntheticKv::F32("qwen4exp.rope.freq_base", 10_000_000.0),
-                SyntheticKv::U32Array("qwen4exp.rope.dimension_sections", &[2, 1, 1, 0]),
-                SyntheticKv::BoolArray(
+                GgufKv::Str("general.architecture", "qwen4exp"),
+                GgufKv::U32("split.no", 0),
+                GgufKv::U32("split.count", 2),
+                GgufKv::U32("split.tensors.count", 2),
+                GgufKv::U32("qwen4exp.block_count", 5),
+                GgufKv::U32("qwen4exp.nextn_predict_layers", 1),
+                GgufKv::U32("qwen4exp.embedding_length", 16),
+                GgufKv::U32("qwen4exp.context_length", 65536),
+                GgufKv::F32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6),
+                GgufKv::U32("qwen4exp.attention.head_count", 4),
+                GgufKv::U32("qwen4exp.attention.head_count_kv", 2),
+                GgufKv::U32("qwen4exp.attention.key_length", 16),
+                GgufKv::U32("qwen4exp.attention.value_length", 16),
+                GgufKv::U32("qwen4exp.rope.dimension_count", 8),
+                GgufKv::F32("qwen4exp.rope.freq_base", 10_000_000.0),
+                GgufKv::U32Array("qwen4exp.rope.dimension_sections", &[2, 1, 1, 0]),
+                GgufKv::BoolArray(
                     "qwen4exp.attention.recurrent_layers",
                     &[true, true, true, false, false],
                 ),
-                SyntheticKv::U32("qwen4exp.ssm.conv_kernel", 4),
-                SyntheticKv::U32("qwen4exp.ssm.state_size", 8),
-                SyntheticKv::U32("qwen4exp.ssm.group_count", 2),
-                SyntheticKv::U32("qwen4exp.ssm.time_step_rank", 4),
-                SyntheticKv::U32("qwen4exp.ssm.inner_size", 32),
-                SyntheticKv::U32("qwen4exp.hyper_connection.count", 4),
-                SyntheticKv::U32("qwen4exp.hyper_connection.low_rank", 8),
-                SyntheticKv::U32("qwen4exp.attention.indexer.head_count", 2),
-                SyntheticKv::U32("qwen4exp.attention.indexer.key_length", 16),
-                SyntheticKv::U32("qwen4exp.attention.indexer.top_k", 16),
-                SyntheticKv::U32Array("qwen4exp.attention.compress_ratios", &[0, 0, 0, 4, 4]),
-                SyntheticKv::U32("qwen4exp.expert_count", 8),
-                SyntheticKv::U32("qwen4exp.expert_used_count", 2),
-                SyntheticKv::U32("qwen4exp.expert_feed_forward_length", 16),
-                SyntheticKv::U32("qwen4exp.expert_shared_feed_forward_length", 16),
-                SyntheticKv::U32Array("qwen4exp.ple.layers", &[1]),
-                SyntheticKv::U32("qwen4exp.ple.ngram_size", 3),
-                SyntheticKv::U32("qwen4exp.ple.heads_per_ngram", 2),
-                SyntheticKv::U32("qwen4exp.embedding_length_per_layer_input", 4),
-                SyntheticKv::U32("qwen4exp.ple.conv_kernel", 4),
-                SyntheticKv::U32("qwen4exp.ple.eos_token_id", 2),
-                SyntheticKv::U64Array("qwen4exp.ple.layer_multipliers", &[3, 5, 7]),
-                SyntheticKv::U64Array("qwen4exp.ple.head_offsets", &[0, 7, 16, 27]),
-                SyntheticKv::U64Array("qwen4exp.ple.head_vocab_sizes", &[7, 9, 11, 13]),
-                SyntheticKv::U32("tokenizer.ggml.eos_token_id", 2),
+                GgufKv::U32("qwen4exp.ssm.conv_kernel", 4),
+                GgufKv::U32("qwen4exp.ssm.state_size", 8),
+                GgufKv::U32("qwen4exp.ssm.group_count", 2),
+                GgufKv::U32("qwen4exp.ssm.time_step_rank", 4),
+                GgufKv::U32("qwen4exp.ssm.inner_size", 32),
+                GgufKv::U32("qwen4exp.hyper_connection.count", 4),
+                GgufKv::U32("qwen4exp.hyper_connection.low_rank", 8),
+                GgufKv::U32("qwen4exp.attention.indexer.head_count", 2),
+                GgufKv::U32("qwen4exp.attention.indexer.key_length", 16),
+                GgufKv::U32("qwen4exp.attention.indexer.top_k", 16),
+                GgufKv::U32Array("qwen4exp.attention.compress_ratios", &[0, 0, 0, 4, 4]),
+                GgufKv::U32("qwen4exp.expert_count", 8),
+                GgufKv::U32("qwen4exp.expert_used_count", 2),
+                GgufKv::U32("qwen4exp.expert_feed_forward_length", 16),
+                GgufKv::U32("qwen4exp.expert_shared_feed_forward_length", 16),
+                GgufKv::U32Array("qwen4exp.ple.layers", &[1]),
+                GgufKv::U32("qwen4exp.ple.ngram_size", 3),
+                GgufKv::U32("qwen4exp.ple.heads_per_ngram", 2),
+                GgufKv::U32("qwen4exp.embedding_length_per_layer_input", 4),
+                GgufKv::U32("qwen4exp.ple.conv_kernel", 4),
+                GgufKv::U32("qwen4exp.ple.eos_token_id", 2),
+                GgufKv::U64Array("qwen4exp.ple.layer_multipliers", &[3, 5, 7]),
+                GgufKv::U64Array("qwen4exp.ple.head_offsets", &[0, 7, 16, 27]),
+                GgufKv::U64Array("qwen4exp.ple.head_vocab_sizes", &[7, 9, 11, 13]),
+                GgufKv::U32("tokenizer.ggml.eos_token_id", 2),
             ],
-            &[SyntheticTensor {
+            &[GgufTensorData {
                 name: "token_embd.weight",
                 dims: &[16, 4],
-                ggml_type: 0,
+                ggml_type: GgmlType::F32,
                 payload: &embd_payload,
             }],
         )?;
 
-        write_synthetic_gguf(
+        write_gguf_file(
             &s2,
             &[
-                SyntheticKv::U32("split.no", 1),
-                SyntheticKv::U32("split.count", 2),
-                SyntheticKv::U32("split.tensors.count", 2),
+                GgufKv::U32("split.no", 1),
+                GgufKv::U32("split.count", 2),
+                GgufKv::U32("split.tensors.count", 2),
             ],
-            &[SyntheticTensor {
+            &[GgufTensorData {
                 name: "per_layer_token_embd.weight",
                 dims: &[4, 40],
-                ggml_type: 0,
+                ggml_type: GgmlType::F32,
                 payload: &ple_payload,
             }],
         )?;

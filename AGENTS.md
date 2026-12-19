@@ -30,6 +30,7 @@ Target crate firewalls are defined in [`ARCHITECTURE.md`](ARCHITECTURE.md):
 - **`crates/backend-cpu` (`fwe-backend-cpu`):** Pinned thread-pool orchestration and SIMD decode-once K-column kernels owning CPU-tiled weight layouts. Must match `fwe-core` reference reduction order bit-for-bit.
 - **`crates/backend-cuda` (`fwe-backend-cuda`):** Safe Rust RAII CUDA driver lifecycle (`libcuda` contexts, device arenas, pinned staging rings, streams, events, PTX module loading) around minimal `extern "C"` device compute kernels. Zero C++ host orchestration.
 - **`crates/backend-fpga` (`fwe-backend-fpga`):** Pure Rust userspace driver for XDMA/BAR control, lock-free host-RAM descriptor/completion rings, and board-agnostic DDR4 weight allocation (single-channel Kintex UltraScale+ through multi-channel Alveo U200 + QSFP28).
+- **`crates/glm5-fixture` (`fwe-glm5-fixture`):** Test assets only: the deterministic tiny GLM-5.3-Flash GGUF and the fork's golds for it (`tools/glm5-ref` makes them). Depends on `fwe-core` and `fwe-formats` only; engine crates take it as a dev-dependency, never a normal one.
 - **`crates/cli` (`fwe-cli`, binary `fwe`):** Owns CLI argument handling, offline packing commands, benchmark/exactness runners, HTTP serving, and all OS/network I/O.
 
 ## 3. Code Smell Radar — Actively Hunt & Bubble Up
