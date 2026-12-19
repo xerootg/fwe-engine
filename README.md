@@ -27,7 +27,7 @@ cargo test --workspace
 
 CI builds `ghcr.io/xerootg/fwe-engine` for `linux/amd64` and `linux/arm64` from
 [`docker/fwe.Dockerfile`](docker/fwe.Dockerfile): the `fwe` binary with the CUDA backend on the
-CUDA runtime image. Each image must pass `fwe verify-nvrtc --arch 86,90,121` before it is pushed.
+CUDA base image plus NVRTC, running as user id 10001. Each image must pass `fwe verify-nvrtc --arch 86,90,121` before it is pushed.
 Every push to `main` publishes `:g<commit>` (multi-arch), `:g<commit>-amd64`, `:g<commit>-arm64`
 and `:latest`.
 
