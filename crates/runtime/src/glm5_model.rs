@@ -29,7 +29,7 @@ use fwe_core::glm5_indexer::{IndexerError, IndexerSpec, IndexerWeights, KpoolInd
 use fwe_core::glm5_mla::{
     MlaAttendScratch, MlaError, MlaProjectScratch, MlaWeights, latent_to_cache,
 };
-use fwe_core::kda::{KdaError, KdaState, KdaWeights};
+use fwe_core::kda::{KDA_CONV_KERNEL, KdaError, KdaState, KdaWeights};
 use fwe_core::quant::QuantError;
 use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
@@ -152,6 +152,7 @@ pub enum Glm5RunnerError {
     InvalidTrunkColumn { col: usize, valid_cols: usize },
     SequenceFamilyMismatch,
     SequenceSwapUnsupportedWithAccelState,
+    AccelRollbackUnsupported,
     ConfigMismatch,
     CachePoisoned,
     InvalidSnapshot,
@@ -209,6 +210,9 @@ impl fmt::Display for Glm5RunnerError {
             Self::SequenceSwapUnsupportedWithAccelState => {
                 f.write_str("cannot swap SeqState while accelerator holds layer state")
             }
+            Self::AccelRollbackUnsupported => f.write_str(
+                "cannot roll back or restore non-empty snapshot while accelerator holds layer state",
+            ),
             Self::ConfigMismatch => {
                 f.write_str("weight provider Glm5Config does not match Glm5Runner config")
             }
@@ -452,6 +456,7 @@ pub struct Glm5TrunkSnapshot {
     mtp_seq_len: Option<usize>,
     saved_col0_pos: Option<usize>,
     saved_col0_hidden: Box<[f32]>,
+    saved_col0_hc_mean: Box<[f32]>,
     kda_layers: Vec<KdaSavedState>,
     dsa_layers: Vec<DsaSavedIndexerTail>,
 }
@@ -482,6 +487,7 @@ impl Glm5TrunkSnapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Glm5PrefixSnapshot {
     seq_len: usize,
+    mixers: Box<[Glm5Mixer]>,
     kda_layers: Vec<Glm5KdaPrefixState>,
     dsa_layers: Vec<Glm5DsaPrefixState>,
 }
@@ -503,10 +509,105 @@ pub struct Glm5DsaPrefixState {
 }
 
 impl Glm5PrefixSnapshot {
+    /// Validates every KDA and DSA buffer against `config` at exact token boundary `seq_len`
+    /// (`SPEC.md` §12) and constructs a self-contained [`Glm5PrefixSnapshot`].
+    pub fn new(
+        config: &Glm5Config,
+        seq_len: usize,
+        kda_layers: Vec<Glm5KdaPrefixState>,
+        dsa_layers: Vec<Glm5DsaPrefixState>,
+    ) -> Result<Self, Glm5RunnerError> {
+        if seq_len > config.context_length() {
+            return Err(CacheError::ExceedsModelContext {
+                requested: seq_len,
+                max_position_embeddings: config.context_length(),
+            }
+            .into());
+        }
+        let snap = Self {
+            seq_len,
+            mixers: config.spec().mixers().to_vec().into_boxed_slice(),
+            kda_layers,
+            dsa_layers,
+        };
+        snap.validate_against_config(config, config.context_length())?;
+        Ok(snap)
+    }
+
+    fn validate_against_config(
+        &self,
+        config: &Glm5Config,
+        max_seq_len: usize,
+    ) -> Result<(), Glm5RunnerError> {
+        if self.seq_len > max_seq_len {
+            return Err(CacheError::SequenceFull { max_seq_len }.into());
+        }
+        if self.mixers.as_ref() != config.spec().mixers()
+            || self.kda_layers.len() != config.kda_layer_count()
+            || self.dsa_layers.len() != config.dsa_layer_count()
+        {
+            return Err(Glm5RunnerError::InvalidSnapshot);
+        }
+
+        let kda_spec = config.kda();
+        let expected_conv_len = 3usize
+            .checked_mul(KDA_CONV_KERNEL - 1)
+            .and_then(|n| n.checked_mul(kda_spec.inner()))
+            .ok_or(CacheError::CapacityOverflow)?;
+        let expected_rec_len = kda_spec
+            .heads()
+            .checked_mul(kda_spec.head_dim())
+            .and_then(|n| n.checked_mul(kda_spec.head_dim()))
+            .ok_or(CacheError::CapacityOverflow)?;
+        for saved in &self.kda_layers {
+            if saved.conv_windows.len() != expected_conv_len
+                || saved.recurrent_state.len() != expected_rec_len
+                || !saved.conv_windows.iter().all(|v| v.is_finite())
+                || !saved.recurrent_state.iter().all(|v| v.is_finite())
+            {
+                return Err(Glm5RunnerError::InvalidSnapshot);
+            }
+        }
+
+        let idx_spec = config.indexer();
+        let pool = idx_spec.pool();
+        let d_idx = idx_spec.head_dim();
+        let latent = config.mla().latent();
+        let expected_pools = self.seq_len / pool;
+        let expected_tail = self.seq_len % pool;
+        let expected_latent_len = self
+            .seq_len
+            .checked_mul(latent)
+            .ok_or(CacheError::CapacityOverflow)?;
+        let expected_open_len = expected_tail
+            .checked_mul(2 * d_idx)
+            .ok_or(CacheError::CapacityOverflow)?;
+        let expected_pooled_len = expected_pools
+            .checked_mul(d_idx)
+            .ok_or(CacheError::CapacityOverflow)?;
+
+        for dsa in &self.dsa_layers {
+            if dsa.tail_count != expected_tail
+                || dsa.latent_rows.len() != expected_latent_len
+                || dsa.open_rows.len() != expected_open_len
+                || dsa.pooled_keys.len() != expected_pooled_len
+            {
+                return Err(Glm5RunnerError::InvalidSnapshot);
+            }
+        }
+        Ok(())
+    }
+
     /// Exact token count `N` captured by this checkpoint.
     #[must_use]
     pub const fn seq_len(&self) -> usize {
         self.seq_len
+    }
+
+    /// Per-layer mixer schedule of the model that produced this checkpoint.
+    #[must_use]
+    pub fn mixers(&self) -> &[Glm5Mixer] {
+        &self.mixers
     }
 
     #[must_use]
@@ -517,15 +618,6 @@ impl Glm5PrefixSnapshot {
     #[must_use]
     pub fn dsa_layers(&self) -> &[Glm5DsaPrefixState] {
         &self.dsa_layers
-    }
-
-    /// Deliberately corrupts the recorded token count `seq_len` without altering the underlying
-    /// KDA/DSA/indexer buffers (used in tests to verify `restore_prefix_snapshot` rejects
-    /// `N - 1` misaligned checkpoints).
-    #[must_use]
-    pub fn with_corrupted_seq_len(mut self, bad_seq_len: usize) -> Self {
-        self.seq_len = bad_seq_len;
-        self
     }
 }
 
@@ -539,6 +631,8 @@ pub struct Glm5Cache {
     max_seq_len: usize,
     seq_len: usize,
     poisoned: bool,
+    last_hc_mean: Box<[f32]>,
+    has_last_hc_mean: bool,
     layers: Vec<Glm5LayerSlot>,
     mtp_mla: Option<MlaLatentBuffer>,
     mtp_indexer: Option<Box<KpoolIndexerCache>>,
@@ -608,6 +702,7 @@ impl Glm5Cache {
             (None, None, None)
         };
 
+        let last_hc_mean = vec![0.0_f32; config.hidden()].into_boxed_slice();
         Ok(Box::new(Self {
             cache_id: NEXT_GLM5_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             generation: 0,
@@ -615,6 +710,8 @@ impl Glm5Cache {
             max_seq_len,
             seq_len: 0,
             poisoned: false,
+            last_hc_mean,
+            has_last_hc_mean: false,
             layers,
             mtp_mla,
             mtp_indexer,
@@ -688,9 +785,17 @@ impl Glm5Cache {
 
         Ok(Glm5PrefixSnapshot {
             seq_len: self.seq_len,
+            mixers: self.config.spec().mixers().to_vec().into_boxed_slice(),
             kda_layers,
             dsa_layers,
         })
+    }
+
+    fn validate_prefix_snapshot(
+        &self,
+        snapshot: &Glm5PrefixSnapshot,
+    ) -> Result<(), Glm5RunnerError> {
+        snapshot.validate_against_config(&self.config, self.max_seq_len)
     }
 
     /// Atomically validates and restores a [`Glm5PrefixSnapshot`] into this cache (even after
@@ -699,66 +804,14 @@ impl Glm5Cache {
         &mut self,
         snapshot: &Glm5PrefixSnapshot,
     ) -> Result<(), Glm5RunnerError> {
-        if snapshot.seq_len > self.max_seq_len {
-            return Err(CacheError::SequenceFull {
-                max_seq_len: self.max_seq_len,
-            }
-            .into());
-        }
-        if snapshot.kda_layers.len() != self.config.kda_layer_count()
-            || snapshot.dsa_layers.len() != self.config.dsa_layer_count()
-        {
-            return Err(Glm5RunnerError::InvalidSnapshot);
-        }
+        self.validate_prefix_snapshot(snapshot)?;
 
-        // Pre-validate every layer's exact token boundary `N` before mutating any layer state!
         let idx_spec = self.config.indexer();
-        let pool = idx_spec.pool();
         let d_idx = idx_spec.head_dim();
-        let latent = self.config.mla().latent();
-        let expected_pools = snapshot.seq_len / pool;
-        let expected_tail = snapshot.seq_len % pool;
-        let expected_latent_len = snapshot
-            .seq_len
-            .checked_mul(latent)
-            .ok_or(CacheError::CapacityOverflow)?;
-        let expected_open_len = expected_tail
-            .checked_mul(2 * d_idx)
-            .ok_or(CacheError::CapacityOverflow)?;
-        let expected_pooled_len = expected_pools
-            .checked_mul(d_idx)
-            .ok_or(CacheError::CapacityOverflow)?;
-
-        let mut kda_i = 0usize;
-        let mut dsa_i = 0usize;
-        for slot in &self.layers {
-            match slot {
-                Glm5LayerSlot::Kda(kda) => {
-                    let saved = &snapshot.kda_layers[kda_i];
-                    if saved.conv_windows.len() != kda.total_conv_len()
-                        || saved.recurrent_state.len() != kda.recurrent_state().len()
-                    {
-                        return Err(Glm5RunnerError::InvalidSnapshot);
-                    }
-                    kda_i += 1;
-                }
-                Glm5LayerSlot::Dsa { .. } => {
-                    let dsa = &snapshot.dsa_layers[dsa_i];
-                    if dsa.tail_count != expected_tail
-                        || dsa.latent_rows.len() != expected_latent_len
-                        || dsa.open_rows.len() != expected_open_len
-                        || dsa.pooled_keys.len() != expected_pooled_len
-                    {
-                        return Err(Glm5RunnerError::InvalidSnapshot);
-                    }
-                    dsa_i += 1;
-                }
-            }
-        }
 
         // Commit atomically across all layers.
-        kda_i = 0;
-        dsa_i = 0;
+        let mut kda_i = 0usize;
+        let mut dsa_i = 0usize;
         for slot in &mut self.layers {
             match slot {
                 Glm5LayerSlot::Kda(kda) => {
@@ -782,6 +835,8 @@ impl Glm5Cache {
                 hist[..prev_mtp * 2 * d_idx].fill(0);
             }
         }
+        self.last_hc_mean.fill(0.0);
+        self.has_last_hc_mean = false;
         self.seq_len = snapshot.seq_len;
         self.poisoned = false;
         self.generation = self.generation.wrapping_add(1);
@@ -833,6 +888,7 @@ impl Glm5Cache {
         if snap.cache_id != self.cache_id
             || snap.mtp_seq_len.is_some() != self.mtp_mla.is_some()
             || snap.saved_col0_hidden.len() != self.config.hidden()
+            || snap.saved_col0_hc_mean.len() != self.config.hidden()
             || snap.kda_layers.len() != self.config.kda_layer_count()
             || snap.dsa_layers.len() != self.config.dsa_layer_count()
         {
@@ -877,6 +933,8 @@ impl LayerCache for Glm5Cache {
     fn reset(&mut self) {
         self.seq_len = 0;
         self.poisoned = false;
+        self.last_hc_mean.fill(0.0);
+        self.has_last_hc_mean = false;
         self.generation = self.generation.wrapping_add(1);
         for slot in &mut self.layers {
             match slot {
@@ -951,6 +1009,7 @@ impl LayerCache for Glm5Cache {
             mtp_seq_len: self.mtp_mla.as_ref().map(|_| 0),
             saved_col0_pos: None,
             saved_col0_hidden: vec![0.0_f32; self.config.hidden()].into_boxed_slice(),
+            saved_col0_hc_mean: vec![0.0_f32; self.config.hidden()].into_boxed_slice(),
             kda_layers,
             dsa_layers,
         }))
@@ -961,6 +1020,11 @@ impl LayerCache for Glm5Cache {
             return Err(Glm5RunnerError::CachePoisoned);
         }
         if !self.snapshot_matches_geometry(snapshot) {
+            return Err(Glm5RunnerError::InvalidSnapshot);
+        }
+        if let (Some(mtp_mla), Some(mtp_idx)) = (&self.mtp_mla, &self.mtp_indexer)
+            && mtp_mla.seq_len() != mtp_idx.tokens()
+        {
             return Err(Glm5RunnerError::InvalidSnapshot);
         }
         let pool = self.config.indexer().pool();
@@ -1019,6 +1083,12 @@ impl LayerCache for Glm5Cache {
                 current: self.seq_len,
             }
             .into());
+        }
+        if let (Some(mtp_mla), Some(mtp_idx)) = (&self.mtp_mla, &self.mtp_indexer)
+            && mtp_mla.seq_len() != mtp_idx.tokens()
+        {
+            self.poisoned = true;
+            return Err(Glm5RunnerError::CachePoisoned);
         }
         if let (Some(target_mtp), Some(mtp_mla)) = (snapshot.mtp_seq_len, self.mtp_mla.as_ref())
             && target_mtp > mtp_mla.seq_len()
@@ -1087,7 +1157,7 @@ impl LayerCache for Glm5Cache {
     }
 
     fn allocated_bytes(&self) -> usize {
-        let mut total = 0usize;
+        let mut total = core::mem::size_of_val(&*self.last_hc_mean);
         for slot in &self.layers {
             let b = match slot {
                 Glm5LayerSlot::Kda(kda) => kda.allocated_bytes(),
@@ -1170,7 +1240,6 @@ struct Glm5Scratch {
     hc_mixes: [f32; HC_MIX],
     hc_coeffs: Vec<HcCoefficients>,
     collapsed: Box<[f32]>,
-    last_hc_mean: Box<[f32]>,
     normed_cols: Box<[f32]>,
     sublayer_cols: Box<[f32]>,
     trunk_out_cols: Box<[f32]>,
@@ -1246,7 +1315,6 @@ impl Glm5Scratch {
             hc_mixes: [0.0; HC_MIX],
             hc_coeffs: Vec::with_capacity(max_batch_cols),
             collapsed: vec![0.0; hidden].into_boxed_slice(),
-            last_hc_mean: vec![0.0; hidden].into_boxed_slice(),
             normed_cols: vec![0.0; cols_hidden].into_boxed_slice(),
             sublayer_cols: vec![0.0; cols_hidden].into_boxed_slice(),
             trunk_out_cols: vec![0.0; cols_hidden].into_boxed_slice(),
@@ -1277,7 +1345,6 @@ impl Glm5Scratch {
             + core::mem::size_of_val(&*self.hc_normed)
             + self.hc_coeffs.capacity() * core::mem::size_of::<HcCoefficients>()
             + core::mem::size_of_val(&*self.collapsed)
-            + core::mem::size_of_val(&*self.last_hc_mean)
             + core::mem::size_of_val(&*self.normed_cols)
             + core::mem::size_of_val(&*self.sublayer_cols)
             + core::mem::size_of_val(&*self.trunk_out_cols)
@@ -1408,10 +1475,13 @@ impl Glm5Runner {
     /// column of the most recent trunk pass, or `None` when no valid trunk pass is active.
     #[must_use]
     pub fn last_hc_mean(&self) -> Option<&[f32]> {
-        if self.seq.cache().is_poisoned() || self.seq.trunk().cols() == 0 {
+        if self.seq.cache().is_poisoned()
+            || !self.seq.cache().has_last_hc_mean
+            || self.seq.trunk().cols() == 0
+        {
             None
         } else {
-            Some(&self.scratch.last_hc_mean)
+            Some(&self.seq.cache().last_hc_mean)
         }
     }
 
@@ -1431,8 +1501,13 @@ impl Glm5Runner {
         if weights.config() != &self.config {
             return Err(Glm5RunnerError::ConfigMismatch);
         }
+        if (self.accel_state_latched || weights.has_accel_state()) && snapshot.seq_len > 0 {
+            return Err(Glm5RunnerError::AccelRollbackUnsupported);
+        }
+        self.seq.cache().validate_prefix_snapshot(snapshot)?;
         if let Err(err) = weights.reset_accel_state() {
             self.seq.cache_mut().poisoned = true;
+            self.seq.cache_mut().has_last_hc_mean = false;
             self.seq.trunk_mut().clear();
             self.seq.draft_mut().clear();
             return Err(err);
@@ -1518,32 +1593,32 @@ impl Glm5Runner {
         let spec = config.spec();
         let start_pos = cache.seq_len;
         let mut stage_cursor = 0usize;
-
-        // 1. Token embedding lookup + 4-stream replication (`inp_embd` -> `hc_init`).
-        for (col, &tok) in tokens.iter().enumerate() {
-            weights.embed_token(tok, &mut scratch.embed_row)?;
-            spec.hc_embed(
-                &scratch.embed_row,
-                &mut scratch.streams[col * hc_dim..(col + 1) * hc_dim],
-            )?;
-        }
-        if let Some(stages) = stage_out.as_deref_mut() {
-            record_or_update_stage(
-                stages,
-                &mut stage_cursor,
-                StageId::Embed,
-                &scratch.streams[..k * hc_dim],
-            );
-        }
-
-        // 2. Trunk blocks `0..spec.layers()`. Any error from here on poisons `cache` because
-        // earlier layers in the pass may have already mutated recurrent/latent/indexer state.
         let num_layers = spec.layers();
         let mla_spec = config.mla();
         let idx_spec = config.indexer();
         let q_row = mla_spec.heads() * mla_spec.latent();
 
+        // Any error during embedding or trunk block execution poisons `cache` so multi-column or
+        // multi-step verify callers never observe partially advanced layer state as healthy.
         let step_result = (|| -> Result<(), Glm5RunnerError> {
+            // 1. Token embedding lookup + 4-stream replication (`inp_embd` -> `hc_init`).
+            for (col, &tok) in tokens.iter().enumerate() {
+                weights.embed_token(tok, &mut scratch.embed_row)?;
+                spec.hc_embed(
+                    &scratch.embed_row,
+                    &mut scratch.streams[col * hc_dim..(col + 1) * hc_dim],
+                )?;
+            }
+            if let Some(stages) = stage_out.as_deref_mut() {
+                record_or_update_stage(
+                    stages,
+                    &mut stage_cursor,
+                    StageId::Embed,
+                    &scratch.streams[..k * hc_dim],
+                );
+            }
+
+            // 2. Trunk blocks `0..spec.layers()`.
             for (il, layer_slot) in cache.layers.iter_mut().enumerate().take(num_layers) {
                 let lw = weights.trunk_layer(il)?;
                 if lw.attn_norm.len() != hidden || lw.ffn_norm.len() != hidden {
@@ -1734,22 +1809,75 @@ impl Glm5Runner {
                 // 2e. FFN (`Dense` or `Moe`).
                 match (spec.ffn(il), lw.ffn) {
                     (Some(Glm5Ffn::Dense), Glm5FfnWeights::Dense(swiglu)) => {
-                        let inter = swiglu.inter();
+                        if swiglu.hidden() != hidden {
+                            return Err(Glm5Error::Length {
+                                what: "dense FFN hidden size",
+                                expected: hidden,
+                                actual: swiglu.hidden(),
+                            }
+                            .into());
+                        }
+                        if swiglu.inter() != config.dense_ffn() {
+                            return Err(Glm5Error::Length {
+                                what: "dense FFN intermediate size",
+                                expected: config.dense_ffn(),
+                                actual: swiglu.inter(),
+                            }
+                            .into());
+                        }
                         for col in 0..k {
                             let x = &scratch.normed_cols[col * hidden..(col + 1) * hidden];
                             let y = &mut scratch.sublayer_cols[col * hidden..(col + 1) * hidden];
-                            swiglu.forward_with_ops(
+                            swiglu.forward_with_scratch(
                                 x,
                                 &mut scratch.xq,
-                                &mut scratch.ffn.gate[..inter],
-                                &mut scratch.ffn.up[..inter],
-                                &mut scratch.ffn.act[..inter],
+                                &mut scratch.ffn,
                                 y,
                                 |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
                             )?;
                         }
                     }
                     (Some(Glm5Ffn::Moe), Glm5FfnWeights::Moe(moe)) => {
+                        if moe.hidden() != hidden {
+                            return Err(Glm5Error::Length {
+                                what: "MoE FFN hidden size",
+                                expected: hidden,
+                                actual: moe.hidden(),
+                            }
+                            .into());
+                        }
+                        if moe.num_experts() != config.num_experts() {
+                            return Err(Glm5Error::Length {
+                                what: "MoE routed expert count",
+                                expected: config.num_experts(),
+                                actual: moe.num_experts(),
+                            }
+                            .into());
+                        }
+                        if moe.experts_per_tok() != config.experts_per_tok() {
+                            return Err(Glm5Error::Length {
+                                what: "MoE active experts per token",
+                                expected: config.experts_per_tok(),
+                                actual: moe.experts_per_tok(),
+                            }
+                            .into());
+                        }
+                        if moe.expert_inter() != config.expert_ffn() {
+                            return Err(Glm5Error::Length {
+                                what: "MoE routed expert intermediate size",
+                                expected: config.expert_ffn(),
+                                actual: moe.expert_inter(),
+                            }
+                            .into());
+                        }
+                        if moe.shared_inter() != config.shared_ffn() {
+                            return Err(Glm5Error::Length {
+                                what: "MoE shared expert intermediate size",
+                                expected: config.shared_ffn(),
+                                actual: moe.shared_inter(),
+                            }
+                            .into());
+                        }
                         for col in 0..k {
                             let x = &scratch.normed_cols[col * hidden..(col + 1) * hidden];
                             let y = &mut scratch.sublayer_cols[col * hidden..(col + 1) * hidden];
@@ -1794,7 +1922,8 @@ impl Glm5Runner {
                     &mut scratch.collapsed,
                 )?;
                 if col + 1 == k {
-                    scratch.last_hc_mean.copy_from_slice(&scratch.collapsed);
+                    cache.last_hc_mean.copy_from_slice(&scratch.collapsed);
+                    cache.has_last_hc_mean = true;
                 }
                 let dst_col = dst_col_offset + col;
                 let dst = &mut scratch.trunk_out_cols[dst_col * hidden..(dst_col + 1) * hidden];
@@ -1810,6 +1939,7 @@ impl Glm5Runner {
 
         if let Err(err) = step_result {
             cache.poisoned = true;
+            cache.has_last_hc_mean = false;
             if let Some(stages) = stage_out {
                 stages.clear();
             }
@@ -1963,6 +2093,10 @@ impl ModelRunner for Glm5Runner {
         if let Err(err) =
             weights.project_lm_head(last_col, &mut self.scratch.xq, &mut self.scratch.logits)
         {
+            self.seq.cache_mut().poisoned = true;
+            self.seq.cache_mut().has_last_hc_mean = false;
+            self.seq.trunk_mut().clear();
+            self.seq.draft_mut().clear();
             self.stage_digests.clear();
             return Err(err);
         }
@@ -2054,6 +2188,10 @@ impl ModelRunner for Glm5Runner {
                 stage_opt,
             );
             if let Err(err) = step_res {
+                self.seq.cache_mut().poisoned = true;
+                self.seq.cache_mut().has_last_hc_mean = false;
+                self.seq.trunk_mut().clear();
+                self.seq.draft_mut().clear();
                 snap_col0.generation = None;
                 snap_col0.saved_col0_pos = None;
                 self.stage_digests.clear();
@@ -2062,6 +2200,9 @@ impl ModelRunner for Glm5Runner {
             if col == 0 {
                 if let Err(err) = self.seq.cache().capture_trunk_snapshot(snap_col0) {
                     self.seq.cache_mut().poisoned = true;
+                    self.seq.cache_mut().has_last_hc_mean = false;
+                    self.seq.trunk_mut().clear();
+                    self.seq.draft_mut().clear();
                     snap_col0.generation = None;
                     snap_col0.saved_col0_pos = None;
                     self.stage_digests.clear();
@@ -2070,6 +2211,9 @@ impl ModelRunner for Glm5Runner {
                 snap_col0
                     .saved_col0_hidden
                     .copy_from_slice(&self.scratch.trunk_out_cols[..hidden]);
+                snap_col0
+                    .saved_col0_hc_mean
+                    .copy_from_slice(&self.seq.cache().last_hc_mean);
                 snap_col0.saved_col0_pos = Some(start_pos);
             }
         }
@@ -2089,14 +2233,25 @@ impl ModelRunner for Glm5Runner {
         if weights.config() != &self.config {
             return Err(Glm5RunnerError::ConfigMismatch);
         }
+        if self.accel_state_latched || weights.has_accel_state() {
+            return Err(Glm5RunnerError::AccelRollbackUnsupported);
+        }
         self.seq.cache_mut().restore_trunk(snapshot)?;
         if let Some(pos0) = snapshot.saved_col0_pos {
             let hidden = self.config.hidden();
             self.seq.trunk_mut().buffer_mut()[..hidden]
                 .copy_from_slice(&snapshot.saved_col0_hidden);
             self.seq.trunk_mut().set_valid(pos0, 1);
+            let cache = self.seq.cache_mut();
+            cache
+                .last_hc_mean
+                .copy_from_slice(&snapshot.saved_col0_hc_mean);
+            cache.has_last_hc_mean = true;
         } else {
             self.seq.trunk_mut().clear();
+            let cache = self.seq.cache_mut();
+            cache.last_hc_mean.fill(0.0);
+            cache.has_last_hc_mean = false;
         }
         self.seq.draft_mut().clear();
         Ok(())
@@ -2191,11 +2346,21 @@ mod tests {
         )?)
     }
 
+    struct DenseOverride {
+        gate: Box<[u8]>,
+        up: Box<[u8]>,
+        down: Box<[u8]>,
+        inter: usize,
+    }
+
     struct SyntheticGlm5Weights {
         config: Glm5Config,
         accel_state: bool,
+        reset_accel_calls: usize,
+        fail_on_embed_token: Option<u32>,
         fail_on_lm_head: bool,
         fail_on_layer: Option<usize>,
+        override_dense_ffn: Option<DenseOverride>,
         embed: Box<[f32]>,
         output_norm: Box<[f32]>,
         lm_head: Box<[u8]>,
@@ -2325,8 +2490,11 @@ mod tests {
                 sh_down: make_q8_matrix(h, config.shared_ffn(), 77)?,
                 config,
                 accel_state: false,
+                reset_accel_calls: 0,
+                fail_on_embed_token: None,
                 fail_on_lm_head: false,
                 fail_on_layer: None,
+                override_dense_ffn: None,
             })
         }
     }
@@ -2341,6 +2509,9 @@ mod tests {
         }
 
         fn embed_token(&self, token_id: u32, dst: &mut [f32]) -> Result<(), Glm5RunnerError> {
+            if self.fail_on_embed_token == Some(token_id) {
+                return Err(Glm5RunnerError::ConfigMismatch);
+            }
             let vocab = self.config.vocab_size();
             let row = token_id as usize;
             if row >= vocab {
@@ -2409,14 +2580,27 @@ mod tests {
                 .swiglu_clamp_shexp(layer)
                 .ok_or(Glm5RunnerError::LayerOutOfRange { layer, num_layers })?;
             let ffn = match self.config.spec().ffn(layer) {
-                Some(Glm5Ffn::Dense) => Glm5FfnWeights::Dense(SwiGlu::new(
-                    q8(&self.dense_gate),
-                    q8(&self.dense_up),
-                    q8(&self.dense_down),
-                    h,
-                    self.config.dense_ffn(),
-                    clamp_sh,
-                )?),
+                Some(Glm5Ffn::Dense) => {
+                    if let Some(ref ov) = self.override_dense_ffn {
+                        Glm5FfnWeights::Dense(SwiGlu::new(
+                            q8(&ov.gate),
+                            q8(&ov.up),
+                            q8(&ov.down),
+                            h,
+                            ov.inter,
+                            clamp_sh,
+                        )?)
+                    } else {
+                        Glm5FfnWeights::Dense(SwiGlu::new(
+                            q8(&self.dense_gate),
+                            q8(&self.dense_up),
+                            q8(&self.dense_down),
+                            h,
+                            self.config.dense_ffn(),
+                            clamp_sh,
+                        )?)
+                    }
+                }
                 Some(Glm5Ffn::Moe) => {
                     let clamp_exp = self
                         .config
@@ -2482,6 +2666,11 @@ mod tests {
 
         fn has_accel_state(&self) -> bool {
             self.accel_state
+        }
+
+        fn reset_accel_state(&mut self) -> Result<(), Glm5RunnerError> {
+            self.reset_accel_calls += 1;
+            Ok(())
         }
     }
 
@@ -2720,12 +2909,16 @@ mod tests {
         verify_runner.restore_trunk(&mut weights, &snap)?;
         assert!(verify_runner.stage_digests().is_empty());
 
-        // Error and transition paths clear digests cleanly.
+        // Error and transition paths poison/clear digests cleanly.
         let prefix = runner.capture_prefix_snapshot()?;
         weights.fail_on_lm_head = true;
         assert!(runner.forward_columns(&mut weights, &[9]).is_err());
+        assert!(runner.cache().is_poisoned());
+        assert!(runner.last_hc_mean().is_none());
         assert!(runner.stage_digests().is_empty());
         weights.fail_on_lm_head = false;
+        runner.restore_prefix_snapshot(&mut weights, &prefix)?;
+        assert!(!runner.cache().is_poisoned());
 
         let _ = runner.forward_columns(&mut weights, &[9])?;
         assert!(!runner.stage_digests().is_empty());
@@ -2857,6 +3050,113 @@ mod tests {
         );
         cache.rollback_mtp_to(0)?;
         assert_eq!(cache.mtp_seq_len(), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_runner_guards_hc_mean_verify_poison_ffn_shape_and_accel_rollback() -> TestResult {
+        let cfg = tiny_test_config(4, 1, 1)?;
+        let mut weights = SyntheticGlm5Weights::new(cfg.clone())?;
+        let mut runner = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+
+        // 1. `last_hc_mean` stays per-sequence across `swap_sequence` and restores column 0 after
+        //    `forward_verify_batch` + `restore_trunk`.
+        let _ = runner.forward_columns(&mut weights, &[1, 2])?;
+        let a_hc_mean = runner.last_hc_mean().ok_or("missing A hc_mean")?.to_vec();
+        let mut seq_b = runner.new_sequence()?;
+        runner.swap_sequence(&mut seq_b)?;
+        assert!(runner.last_hc_mean().is_none());
+        let _ = runner.forward_columns(&mut weights, &[7, 8, 9])?;
+        let b_hc_mean = runner.last_hc_mean().ok_or("missing B hc_mean")?.to_vec();
+        assert_ne!(a_hc_mean, b_hc_mean);
+        runner.swap_sequence(&mut seq_b)?;
+        assert_eq!(runner.last_hc_mean(), Some(a_hc_mean.as_slice()));
+
+        // Capture column 0's solo `hc_mean` at position 2 (`token 3`), then run verify `[3, 4, 5]`
+        // and roll back rejected drafts `4, 5`.
+        let mut solo_col0 = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let _ = solo_col0.forward_columns(&mut weights, &[1, 2])?;
+        let _ = solo_col0.forward_columns(&mut weights, &[3])?;
+        let want_col0_hc_mean = solo_col0
+            .last_hc_mean()
+            .ok_or("missing solo col0 hc_mean")?
+            .to_vec();
+
+        let mut snap = runner.allocate_trunk_snapshot()?;
+        runner.forward_verify_batch(&mut weights, &[3, 4, 5], &mut snap)?;
+        assert_ne!(runner.last_hc_mean(), Some(want_col0_hc_mean.as_slice()));
+        runner.restore_trunk(&mut weights, &snap)?;
+        assert_eq!(runner.trunk_position(), 3);
+        assert_eq!(runner.last_hc_mean(), Some(want_col0_hc_mean.as_slice()));
+
+        // 2. Mid-verify `embed_token` failure on column 1 poisons cache and invalidates `snap`.
+        weights.fail_on_embed_token = Some(13);
+        assert!(
+            runner
+                .forward_verify_batch(&mut weights, &[12, 13], &mut snap)
+                .is_err()
+        );
+        assert!(runner.cache().is_poisoned());
+        assert!(!snap.is_valid());
+        assert!(runner.last_hc_mean().is_none());
+        weights.fail_on_embed_token = None;
+        runner.reset(&mut weights)?;
+
+        // 3. Oversized dense FFN returned by provider fails cleanly without panicking.
+        let h = cfg.hidden();
+        let big_inter = cfg.dense_ffn() * 2;
+        weights.override_dense_ffn = Some(DenseOverride {
+            gate: make_q8_matrix(big_inter, h, 90)?,
+            up: make_q8_matrix(big_inter, h, 91)?,
+            down: make_q8_matrix(h, big_inter, 92)?,
+            inter: big_inter,
+        });
+        assert!(matches!(
+            runner.forward_columns(&mut weights, &[1]),
+            Err(Glm5RunnerError::Glm5(Glm5Error::Length { .. }))
+        ));
+        assert!(runner.cache().is_poisoned());
+        weights.override_dense_ffn = None;
+        runner.reset(&mut weights)?;
+
+        // 4. Accelerator-latched state blocks `restore_trunk` and non-empty `restore_prefix_snapshot`,
+        //    and invalid snapshots are rejected BEFORE calling `reset_accel_state()`.
+        let _ = runner.forward_columns(&mut weights, &[1, 2, 3, 4])?;
+        let valid_prefix = runner.capture_prefix_snapshot()?;
+        let mut corrupted_private = valid_prefix.clone();
+        corrupted_private.seq_len = 3;
+        let resets_before = weights.reset_accel_calls;
+        assert_eq!(
+            runner.restore_prefix_snapshot(&mut weights, &corrupted_private),
+            Err(Glm5RunnerError::InvalidSnapshot)
+        );
+        assert_eq!(weights.reset_accel_calls, resets_before);
+
+        // Mismatched mixer schedule with identical KDA/DSA counts is also rejected before reset.
+        let mut swapped_mixers = valid_prefix.clone();
+        swapped_mixers.mixers = vec![
+            Glm5Mixer::Dsa,
+            Glm5Mixer::Kda,
+            Glm5Mixer::Kda,
+            Glm5Mixer::Kda,
+        ]
+        .into_boxed_slice();
+        assert_eq!(
+            runner.restore_prefix_snapshot(&mut weights, &swapped_mixers),
+            Err(Glm5RunnerError::InvalidSnapshot)
+        );
+        assert_eq!(weights.reset_accel_calls, resets_before);
+
+        weights.accel_state = true;
+        runner.forward_verify_batch(&mut weights, &[5, 6], &mut snap)?;
+        assert_eq!(
+            runner.restore_trunk(&mut weights, &snap),
+            Err(Glm5RunnerError::AccelRollbackUnsupported)
+        );
+        assert_eq!(
+            runner.restore_prefix_snapshot(&mut weights, &valid_prefix),
+            Err(Glm5RunnerError::AccelRollbackUnsupported)
+        );
         Ok(())
     }
 }

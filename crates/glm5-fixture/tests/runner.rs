@@ -800,16 +800,25 @@ fn check_snapshot_phase(n: usize) -> TestResult {
         n % 4
     );
 
-    // 4a. Deliberate `N - 1` corrupted snapshot metadata is rejected atomically.
-    let bad_snap = prefix_snap.clone().with_corrupted_seq_len(n - 1);
-    let mut reject_runner = Glm5Runner::new_boxed(weights.config().clone(), 256, KvPrecision::F16)?;
+    // 4a. Canonical `Glm5PrefixSnapshot::new` accepts exact `N` and rejects `N - 1` misaligned
+    //     KDA/DSA/open-tail buffers atomically.
+    let rebuilt = Glm5PrefixSnapshot::new(
+        weights.config(),
+        n,
+        prefix_snap.kda_layers().to_vec(),
+        prefix_snap.dsa_layers().to_vec(),
+    )?;
+    assert_eq!(rebuilt, prefix_snap);
     assert_eq!(
-        reject_runner.restore_prefix_snapshot(&mut weights, &bad_snap),
+        Glm5PrefixSnapshot::new(
+            weights.config(),
+            n - 1,
+            prefix_snap.kda_layers().to_vec(),
+            prefix_snap.dsa_layers().to_vec(),
+        ),
         Err(Glm5RunnerError::InvalidSnapshot),
-        "N={n}: corrupted N-1 snapshot must be rejected"
+        "N={n}: misaligned N-1 prefix snapshot must be rejected"
     );
-    assert_eq!(reject_runner.trunk_position(), 0);
-    assert!(!reject_runner.cache().is_poisoned());
 
     // 4b. Deliberate `N - 1` scheduler-credit mismatch (`2609.15030` off-by-one: restoring
     //     N tokens of state while re-feeding token N-1, or restoring N-1 tokens of state while

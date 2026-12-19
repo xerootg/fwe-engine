@@ -541,6 +541,26 @@ impl KdaState {
         }
         check_len("norm weight", w.norm, spec.head_dim)?;
         w.out.check_shape(out.len(), inner)?;
+        for (mat, cols) in [
+            (w.q, x.len()),
+            (w.k, x.len()),
+            (w.v, x.len()),
+            (w.f_a, x.len()),
+            (w.f_b, spec.head_dim),
+            (w.beta, x.len()),
+            (w.g_a, x.len()),
+            (w.g_b, spec.head_dim),
+            (w.out, inner),
+        ] {
+            let req = mat.weight().activation_format().row_bytes(cols)?;
+            if xq_scratch.len() < req {
+                return Err(QuantError::InvalidBlockLength {
+                    expected: req,
+                    actual: xq_scratch.len(),
+                }
+                .into());
+            }
+        }
         for p in projections {
             let m = match p {
                 KdaProjection::Q => w.q,
@@ -827,6 +847,24 @@ mod tests {
             before.conv_window(KdaProjection::Q)
         );
         let w = KdaWeights { g_b: m(&up), ..w };
+        // Undersized `xq_scratch` (sized for `hidden = 32` instead of `inner = 64`) must fail
+        // before mutating `conv` or `S`.
+        let mut short_xq = vec![0_u8; 34];
+        assert!(matches!(
+            state.forward_with_ops(
+                &w,
+                &vec![1.0; hidden],
+                &mut short_xq,
+                &mut y,
+                |mat, xin, xq, dst| { mat.mat_vec_with_scratch(xin, xq, dst) }
+            ),
+            Err(KdaError::Quant(QuantError::InvalidBlockLength { .. }))
+        ));
+        assert_eq!(state.recurrent_state(), before.recurrent_state());
+        assert_eq!(
+            state.conv_window(KdaProjection::Q),
+            before.conv_window(KdaProjection::Q)
+        );
         // With every weight in place the token goes through: the windows shift and S decays.
         state.forward(&w, &vec![1.0; hidden], &mut y)?;
         assert_ne!(
