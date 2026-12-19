@@ -32,7 +32,105 @@ const TOKEN_TYPE_NORMAL: i32 = 1;
 const TOKEN_TYPE_CONTROL: i32 = 3;
 const TOKEN_TYPE_USER_DEFINED: i32 = 4;
 
-/// Pre-tokenization contract splitting plain UTF-8 text into byte-offset [`Range<usize>`] pieces
+/// Non-empty UTF-8 prefix cursor over the remaining plain-text tail passed to
+/// [`PreTokenizer::next_pretoken`].
+///
+/// Constructed exclusively inside this module at the end of the first UTF-8 scalar of `tail`,
+/// and advanced strictly by whole UTF-8 scalars of `self.rest()`, making zero-length steps,
+/// gaps, overlaps, and mid-scalar splits unrepresentable.
+#[derive(Debug, Clone, Copy)]
+pub struct PreTokenPrefix<'a> {
+    tail: &'a str,
+    first: char,
+    end: usize,
+}
+
+impl<'a> PreTokenPrefix<'a> {
+    #[inline]
+    fn new(tail: &'a str) -> Option<Self> {
+        let first = tail.chars().next()?;
+        Some(Self {
+            tail,
+            first,
+            end: first.len_utf8(),
+        })
+    }
+
+    /// Full remaining UTF-8 slice starting at the beginning of this pre-token.
+    #[inline]
+    #[must_use]
+    pub const fn full_tail(&self) -> &'a str {
+        self.tail
+    }
+
+    /// First Unicode scalar of [`Self::full_tail`].
+    #[inline]
+    #[must_use]
+    pub const fn first_char(&self) -> char {
+        self.first
+    }
+
+    /// Byte length of the currently selected non-empty UTF-8 prefix (`1..=full_tail().len()`).
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.end
+    }
+
+    /// Always `false`: a [`PreTokenPrefix`] covers at least [`Self::first_char`].
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Currently selected non-empty UTF-8 pre-token slice.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &'a str {
+        &self.tail[..self.end]
+    }
+
+    /// Unconsumed suffix following [`Self::as_str`].
+    #[inline]
+    #[must_use]
+    pub fn rest(&self) -> &'a str {
+        &self.tail[self.end..]
+    }
+
+    /// Peeks the next unconsumed Unicode scalar after [`Self::as_str`].
+    #[inline]
+    #[must_use]
+    pub fn peek_char(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    /// Appends the next unconsumed Unicode scalar to this prefix, returning it.
+    #[inline]
+    pub fn advance_char(&mut self) -> Option<char> {
+        let ch = self.rest().chars().next()?;
+        self.end += ch.len_utf8();
+        Some(ch)
+    }
+
+    /// Appends consecutive Unicode scalars satisfying `pred`, returning the number of scalars
+    /// appended.
+    #[inline]
+    pub fn advance_while(&mut self, mut pred: impl FnMut(char) -> bool) -> usize {
+        let mut count = 0usize;
+        for ch in self.rest().chars() {
+            if pred(ch) {
+                self.end += ch.len_utf8();
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        count
+    }
+}
+
+/// Pre-tokenization contract partitioning plain UTF-8 text into contiguous, non-empty pieces
 /// before byte-level BPE encoding.
 ///
 /// Implementations are selected from GGUF `tokenizer.ggml.pre` metadata at load time.
@@ -40,8 +138,32 @@ pub trait PreTokenizer: fmt::Debug + Send + Sync {
     /// Canonical `tokenizer.ggml.pre` identifier for this splitter (for example `"qwen2"` or `"qwen4"`).
     fn id(&self) -> &'static str;
 
-    /// Clears `out` and appends contiguous, non-empty UTF-8 byte ranges covering `text`.
-    fn split(&self, text: &str, out: &mut Vec<Range<usize>>);
+    /// Extends `prefix` (initially covering the first UTF-8 scalar of the remaining text) to the
+    /// complete next pre-token piece and returns it.
+    fn next_pretoken<'a>(&self, prefix: PreTokenPrefix<'a>) -> PreTokenPrefix<'a>;
+}
+
+/// Clears `out` and appends contiguous, non-empty UTF-8 byte [`Range<usize>`] pieces covering
+/// `0..text.len()` according to `pre`.
+pub fn split_pretoken_ranges<P: PreTokenizer + ?Sized>(
+    pre: &P,
+    text: &str,
+    out: &mut Vec<Range<usize>>,
+) {
+    out.clear();
+    let mut offset = 0usize;
+    while let Some(prefix) = PreTokenPrefix::new(&text[offset..]) {
+        let next = offset + pre.next_pretoken(prefix).len();
+        out.push(offset..next);
+        offset = next;
+    }
+}
+
+impl dyn PreTokenizer + '_ {
+    /// Clears `out` and appends contiguous, non-empty UTF-8 byte ranges covering `0..text.len()`.
+    pub fn split(&self, text: &str, out: &mut Vec<Range<usize>>) {
+        split_pretoken_ranges(self, text, out);
+    }
 }
 
 /// Zero-dependency pre-tokenizer matching the Qwen2 / Qwen3.8 and Qwen4 byte-level BPE split
@@ -89,29 +211,19 @@ impl PreTokenizer for Qwen2Split {
         if self.include_marks { "qwen4" } else { "qwen2" }
     }
 
-    fn split(&self, text: &str, out: &mut Vec<Range<usize>>) {
-        out.clear();
-        let mut offset = 0usize;
-        while offset < text.len() {
-            let len = next_qwen_pretoken_len(&text[offset..], self.include_marks);
-            if len == 0 {
-                break;
-            }
-            let next = offset + len;
-            out.push(offset..next);
-            offset = next;
-        }
+    fn next_pretoken<'a>(&self, prefix: PreTokenPrefix<'a>) -> PreTokenPrefix<'a> {
+        next_qwen_pretoken(prefix, self.include_marks)
     }
 }
 
 /// Resolves a GGUF `tokenizer.ggml.pre` identifier into `(Arc<dyn PreTokenizer>, ignore_merges)`.
 pub fn select_pre_tokenizer(
-    pre_name: Option<&str>,
+    pre_name: &str,
 ) -> Result<(Arc<dyn PreTokenizer>, bool), TokenizerError> {
     match pre_name {
-        None | Some("qwen2" | "qwen35") => Ok((Arc::new(Qwen2Split::new()), false)),
-        Some("qwen4") => Ok((Arc::new(Qwen2Split::with_marks()), true)),
-        Some(other) => Err(TokenizerError::UnsupportedPreTokenizer(other.to_owned())),
+        "default" | "qwen2" | "qwen35" => Ok((Arc::new(Qwen2Split::new()), false)),
+        "qwen4" => Ok((Arc::new(Qwen2Split::with_marks()), true)),
+        other => Err(TokenizerError::UnsupportedPreTokenizer(other.to_owned())),
     }
 }
 
@@ -187,11 +299,10 @@ impl BpeTokenizer {
         let eos_token_id = opt_u32_meta_map(metadata, "tokenizer.ggml.eos_token_id");
         let pad_token_id = opt_u32_meta_map(metadata, "tokenizer.ggml.padding_token_id");
         let pre_name = match metadata.get("tokenizer.ggml.pre") {
-            None => None,
-            Some(val) => Some(
-                val.as_str()
-                    .ok_or(TokenizerError::InvalidPreTokenizerMetadata)?,
-            ),
+            None => return Err(TokenizerError::MissingPreTokenizerMetadata),
+            Some(val) => val
+                .as_str()
+                .ok_or(TokenizerError::InvalidPreTokenizerMetadata)?,
         };
         let (pre_tokenizer, ignore_merges) = select_pre_tokenizer(pre_name)?;
 
@@ -210,6 +321,18 @@ impl BpeTokenizer {
     /// Atomically persists this tokenizer into a compact bundle JSON file (`tokenizer.json`)
     /// so subsequent startups skip GGUF string-array parsing.
     pub fn write_bundle_json(&self, path: &Path) -> Result<(), TokenizerError> {
+        let pre_id = self.pre_tokenizer.id();
+        let (canonical_pre, expected_ignore_merges) = select_pre_tokenizer(pre_id)?;
+        if canonical_pre.id() != pre_id {
+            return Err(TokenizerError::UnsupportedPreTokenizer(pre_id.to_owned()));
+        }
+        if self.ignore_merges != expected_ignore_merges {
+            return Err(TokenizerError::PreTokenizerMergePolicyMismatch {
+                pre_tokenizer: pre_id.to_owned(),
+                expected_ignore_merges,
+                actual_ignore_merges: self.ignore_merges,
+            });
+        }
         let mut special_ids: Vec<u32> = self
             .is_special
             .iter()
@@ -231,7 +354,7 @@ impl BpeTokenizer {
             bos_token_id: self.bos_token_id,
             eos_token_id: self.eos_token_id,
             pad_token_id: self.pad_token_id,
-            pre_tokenizer: self.pre_tokenizer.id(),
+            pre_tokenizer: pre_id,
             ignore_merges: self.ignore_merges,
         };
         let payload = serde_json::to_vec(&dto).map_err(TokenizerError::Json)?;
@@ -328,7 +451,18 @@ impl BpeTokenizer {
             }
         }
 
-        let (pre_tokenizer, _) = select_pre_tokenizer(Some(dto.pre_tokenizer.as_str()))?;
+        let (pre_tokenizer, expected_ignore_merges) =
+            select_pre_tokenizer(dto.pre_tokenizer.as_str())?;
+        if pre_tokenizer.id() != dto.pre_tokenizer.as_str() {
+            return Err(TokenizerError::UnsupportedPreTokenizer(dto.pre_tokenizer));
+        }
+        if dto.ignore_merges != expected_ignore_merges {
+            return Err(TokenizerError::PreTokenizerMergePolicyMismatch {
+                pre_tokenizer: dto.pre_tokenizer,
+                expected_ignore_merges,
+                actual_ignore_merges: dto.ignore_merges,
+            });
+        }
         let direct_token_to_id = if dto.ignore_merges {
             let mut map = HashMap::with_capacity(vocab_len);
             for (idx, tok) in dto.vocab.iter().enumerate() {
@@ -388,7 +522,8 @@ impl BpeTokenizer {
         Self::from_parts(vocab, &[], Some(&types), None, eos_id, None)
     }
 
-    /// Constructs a tokenizer from in-memory vocabulary, merges, and optional token types.
+    /// Constructs a tokenizer from in-memory vocabulary, merges, and optional token types using
+    /// [`Qwen2Split::new`] (`ignore_merges = false`).
     pub fn from_parts(
         vocab: Vec<String>,
         merges_raw: &[String],
@@ -397,32 +532,6 @@ impl BpeTokenizer {
         eos_token_id: Option<u32>,
         pad_token_id: Option<u32>,
     ) -> Result<Self, TokenizerError> {
-        Self::from_parts_with_options(
-            vocab,
-            merges_raw,
-            token_types,
-            bos_token_id,
-            eos_token_id,
-            pad_token_id,
-            false,
-        )
-    }
-
-    /// Constructs a tokenizer with explicit `ignore_merges` control (`true` for Qwen4).
-    pub fn from_parts_with_options(
-        vocab: Vec<String>,
-        merges_raw: &[String],
-        token_types: Option<&[i32]>,
-        bos_token_id: Option<u32>,
-        eos_token_id: Option<u32>,
-        pad_token_id: Option<u32>,
-        ignore_merges: bool,
-    ) -> Result<Self, TokenizerError> {
-        let pre_tokenizer: Arc<dyn PreTokenizer> = if ignore_merges {
-            Arc::new(Qwen2Split::with_marks())
-        } else {
-            Arc::new(Qwen2Split::new())
-        };
         Self::from_parts_with_pre_tokenizer(
             vocab,
             merges_raw,
@@ -430,8 +539,8 @@ impl BpeTokenizer {
             bos_token_id,
             eos_token_id,
             pad_token_id,
-            pre_tokenizer,
-            ignore_merges,
+            Arc::new(Qwen2Split::new()),
+            false,
         )
     }
 
@@ -713,18 +822,14 @@ impl BpeTokenizer {
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
-        let mut ranges: Vec<Range<usize>> = Vec::new();
-        self.pre_tokenizer.split(text, &mut ranges);
         let mut ids: Vec<u32> = Vec::new();
         let mut next_ids: Vec<u32> = Vec::new();
         let mut direct_buf = String::new();
-        for range in ranges {
-            let Some(piece) = text.get(range) else {
-                continue;
-            };
-            if piece.is_empty() {
-                continue;
-            }
+        let mut offset = 0usize;
+        while let Some(prefix) = PreTokenPrefix::new(&text[offset..]) {
+            let selected = self.pre_tokenizer.next_pretoken(prefix);
+            let piece = selected.as_str();
+            offset += selected.len();
             if self.ignore_merges {
                 direct_buf.clear();
                 for &b in piece.as_bytes() {
@@ -838,7 +943,7 @@ fn is_newline(c: char) -> bool {
     c == '\r' || c == '\n'
 }
 
-fn match_contraction_len(s: &str) -> Option<usize> {
+fn match_contraction_extra_chars(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     if b.first().copied() != Some(b'\'') || b.len() < 2 {
         return None;
@@ -847,114 +952,87 @@ fn match_contraction_len(s: &str) -> Option<usize> {
     if b.len() >= 3 {
         let c2 = b[2].to_ascii_lowercase();
         if matches!((c1, c2), (b'r', b'e') | (b'v', b'e') | (b'l', b'l')) {
-            return Some(3);
+            return Some(2);
         }
     }
     if matches!(c1, b's' | b't' | b'm' | b'd') {
-        return Some(2);
+        return Some(1);
     }
     None
 }
 
-fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
+fn next_qwen_pretoken<'a>(
+    mut prefix: PreTokenPrefix<'a>,
+    include_marks: bool,
+) -> PreTokenPrefix<'a> {
     // Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
-    if let Some(len) = match_contraction_len(s) {
-        return len;
+    if let Some(extra_chars) = match_contraction_extra_chars(prefix.full_tail()) {
+        for _ in 0..extra_chars {
+            let _ = prefix.advance_char();
+        }
+        return prefix;
     }
 
-    let mut chars = s.char_indices();
-    let Some((_, first)) = chars.next() else {
-        return 0;
-    };
+    let first = prefix.first_char();
 
     // Branch 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ (or \p{L}+ when !include_marks)
     if is_word_body(first, include_marks) {
-        let mut end = first.len_utf8();
-        for (idx, c) in chars {
-            if is_word_body(c, include_marks) {
-                end = idx + c.len_utf8();
-            } else {
-                break;
-            }
-        }
-        return end;
+        prefix.advance_while(|c| is_word_body(c, include_marks));
+        return prefix;
     }
     if !is_newline(first) && !is_letter(first, include_marks) && !is_number(first, include_marks) {
-        let mut look = chars.clone();
-        if let Some((second_idx, second)) = look.next()
+        let mut look = prefix;
+        if let Some(second) = look.advance_char()
             && is_word_body(second, include_marks)
         {
-            let mut end = second_idx + second.len_utf8();
-            for (idx, c) in look {
-                if is_word_body(c, include_marks) {
-                    end = idx + c.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            return end;
+            look.advance_while(|c| is_word_body(c, include_marks));
+            return look;
         }
     }
 
     // Branch 3: \p{N} (single digit)
     if is_number(first, include_marks) {
-        return first.len_utf8();
+        return prefix;
     }
 
     // Branch 4:  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* (or [^\s\p{L}\p{N}] when !include_marks)
-    let punct_start = if first == ' ' {
-        let mut look = chars.clone();
-        match look.next() {
-            Some((idx, c))
+    let punct_prefix = if first == ' ' {
+        let mut look = prefix;
+        match look.advance_char() {
+            Some(c)
                 if !c.is_whitespace()
                     && !is_word_body(c, include_marks)
                     && !is_number(c, include_marks) =>
             {
-                Some((idx, c, look))
+                Some(look)
             }
             _ => None,
         }
     } else if !first.is_whitespace() {
-        Some((0, first, chars.clone()))
+        Some(prefix)
     } else {
         None
     };
-    if let Some((start_idx, c0, mut it)) = punct_start {
-        let mut end = start_idx + c0.len_utf8();
-        let mut trailing_nl = false;
-        for (idx, c) in &mut it {
-            if !trailing_nl
-                && !c.is_whitespace()
-                && !is_word_body(c, include_marks)
-                && !is_number(c, include_marks)
-            {
-                end = idx + c.len_utf8();
-            } else if is_newline(c) {
-                trailing_nl = true;
-                end = idx + c.len_utf8();
-            } else {
-                break;
-            }
-        }
-        return end;
+    if let Some(mut cur) = punct_prefix {
+        cur.advance_while(|c| {
+            !c.is_whitespace() && !is_word_body(c, include_marks) && !is_number(c, include_marks)
+        });
+        cur.advance_while(is_newline);
+        return cur;
     }
 
     // Branches 5, 6, 7: whitespace runs (\s*[\r\n]+ | \s+(?!\S) | \s+)
-    let mut ws_end = first.len_utf8();
-    let mut last_nl_end = if is_newline(first) {
-        Some(first.len_utf8())
-    } else {
-        None
-    };
-    let mut prev_ws_end = 0usize;
+    let mut ws = prefix;
+    let mut last_nl = is_newline(first).then_some(ws);
+    let mut prev_ws: Option<PreTokenPrefix<'a>> = None;
     let mut followed_by_non_ws = false;
 
-    for (idx, c) in chars {
+    while let Some(c) = ws.peek_char() {
         if c.is_whitespace() {
-            prev_ws_end = ws_end;
-            ws_end = idx + c.len_utf8();
+            prev_ws = Some(ws);
+            let _ = ws.advance_char();
             if is_newline(c) {
-                last_nl_end = Some(ws_end);
+                last_nl = Some(ws);
             }
         } else {
             followed_by_non_ws = true;
@@ -963,15 +1041,15 @@ fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
     }
 
     // Branch 5: \s*[\r\n]+
-    if let Some(nl_end) = last_nl_end {
-        return nl_end;
+    if let Some(nl_prefix) = last_nl {
+        return nl_prefix;
     }
     // Branch 6: \s+(?!\S)
-    if followed_by_non_ws && prev_ws_end > 0 {
-        return prev_ws_end;
+    if followed_by_non_ws && let Some(prev) = prev_ws {
+        return prev;
     }
     // Branch 7: \s+
-    ws_end
+    ws
 }
 
 #[derive(Serialize)]
@@ -983,7 +1061,6 @@ struct TokenizerBundleDto<'a> {
     eos_token_id: Option<u32>,
     pad_token_id: Option<u32>,
     pre_tokenizer: &'static str,
-    #[serde(skip_serializing_if = "core::ops::Not::not")]
     ignore_merges: bool,
 }
 
@@ -997,7 +1074,6 @@ struct TokenizerBundleOwnedDto {
     eos_token_id: Option<u32>,
     pad_token_id: Option<u32>,
     pre_tokenizer: String,
-    #[serde(default)]
     ignore_merges: bool,
 }
 
@@ -1009,10 +1085,18 @@ pub enum TokenizerError {
     Io(std::io::Error),
     Json(serde_json::Error),
     EmptyVocabulary,
+    /// `tokenizer.ggml.pre` metadata is absent from GGUF.
+    MissingPreTokenizerMetadata,
     /// `tokenizer.ggml.pre` metadata is present in GGUF but is not a UTF-8 string.
     InvalidPreTokenizerMetadata,
     /// `tokenizer.ggml.pre` names a pre-tokenizer without a registered [`PreTokenizer`] implementation.
     UnsupportedPreTokenizer(String),
+    /// Bundle JSON `pre_tokenizer` and `ignore_merges` fields disagree with the registered policy.
+    PreTokenizerMergePolicyMismatch {
+        pre_tokenizer: String,
+        expected_ignore_merges: bool,
+        actual_ignore_merges: bool,
+    },
     /// The requested end-of-sequence token is not among the control tokens.
     UnknownEosToken(String),
     /// A control token is empty or repeats an existing token.
@@ -1042,12 +1126,23 @@ impl fmt::Display for TokenizerError {
             Self::Io(err) => write!(f, "tokenizer I/O error: {err}"),
             Self::Json(err) => write!(f, "tokenizer JSON error: {err}"),
             Self::EmptyVocabulary => write!(f, "tokenizer vocabulary is empty"),
+            Self::MissingPreTokenizerMetadata => {
+                write!(f, "GGUF missing required `tokenizer.ggml.pre` metadata")
+            }
             Self::InvalidPreTokenizerMetadata => {
                 write!(f, "GGUF `tokenizer.ggml.pre` metadata must be a string")
             }
             Self::UnsupportedPreTokenizer(name) => {
                 write!(f, "unsupported GGUF pre-tokenizer `{name}`")
             }
+            Self::PreTokenizerMergePolicyMismatch {
+                pre_tokenizer,
+                expected_ignore_merges,
+                actual_ignore_merges,
+            } => write!(
+                f,
+                "pre-tokenizer `{pre_tokenizer}` requires ignore_merges={expected_ignore_merges}, got {actual_ignore_merges}"
+            ),
             Self::InvalidControlToken(name) => {
                 write!(
                     f,
@@ -1105,10 +1200,10 @@ mod tests {
 
     impl<'a> PreTokenIter<'a> {
         fn new(text: &'a str, include_marks: bool) -> Self {
-            let splitter = if include_marks {
-                Qwen2Split::with_marks()
+            let splitter: &dyn PreTokenizer = if include_marks {
+                &Qwen2Split::with_marks()
             } else {
-                Qwen2Split::new()
+                &Qwen2Split::new()
             };
             let mut ranges = Vec::new();
             splitter.split(text, &mut ranges);
@@ -1263,13 +1358,14 @@ mod tests {
         let mut vocab: Vec<String> = b2u.iter().map(|ch| ch.to_string()).collect();
         // Token 256 is "hello" with NO merge rules producing it: ignore_merges=true must hit 256 directly.
         vocab.push("hello".to_owned());
-        let tok_q4 = BpeTokenizer::from_parts_with_options(
+        let tok_q4 = BpeTokenizer::from_parts_with_pre_tokenizer(
             vocab.clone(),
             &[],
             None,
             None,
             None,
             None,
+            Arc::new(Qwen2Split::with_marks()),
             true,
         )?;
         let tok_q35 = BpeTokenizer::from_parts(vocab, &[], None, None, None, None)?;
@@ -1291,8 +1387,25 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let b2u = build_gpt2_byte_to_unicode();
         let mut vocab: Vec<String> = b2u.iter().map(|ch| ch.to_string()).collect();
-        vocab.push("hello".to_owned());
+        // Intermediate + merged BPE tokens for `"hello"` (`256..=259`, `"hello"` at `259`).
+        vocab.extend(["he", "hel", "hell", "hello"].map(str::to_owned));
+        let hello_id = 259u32;
+        // Whole-piece tokens with NO merge rules producing them:
+        // - `"unmerged"` (`260`) tests `ignore_merges == true` direct vocabulary lookup.
+        // - `"cafe\u{0301}"` in GPT-2 byte-to-unicode form (`261`) tests `include_marks == true`
+        //   keeping the combining acute accent `\u{0301}` attached to `"cafe"` as one piece.
+        vocab.push("unmerged".to_owned());
+        let unmerged_id = 260u32;
+        let cafe_mark_gpt2: String = "cafe\u{0301}"
+            .as_bytes()
+            .iter()
+            .map(|&b| b2u[usize::from(b)])
+            .collect();
+        vocab.push(cafe_mark_gpt2);
+        let cafe_mark_id = 261u32;
+
         let vocab_refs: Vec<&str> = vocab.iter().map(String::as_str).collect();
+        let merges_refs = ["h e", "he l", "hel l", "hell o"];
         let types = vec![TOKEN_TYPE_NORMAL; vocab.len()];
         let dir = tempfile::tempdir()?;
 
@@ -1301,7 +1414,7 @@ mod tests {
                 let mut kvs = vec![
                     GgufKv::Str("general.architecture", "qwen35"),
                     GgufKv::StrArray("tokenizer.ggml.tokens", &vocab_refs),
-                    GgufKv::StrArray("tokenizer.ggml.merges", &[]),
+                    GgufKv::StrArray("tokenizer.ggml.merges", &merges_refs),
                     GgufKv::I32Array("tokenizer.ggml.token_type", &types),
                 ];
                 if let Some(kv) = pre_kv {
@@ -1313,27 +1426,34 @@ mod tests {
                 Ok(path)
             };
 
-        // Omitted, `"qwen2"`, and `"qwen35"` select `Qwen2Split::new()` (`ignore_merges = false`).
-        for (file, kv) in [
-            ("none.gguf", None),
-            (
-                "qwen2.gguf",
-                Some(GgufKv::Str("tokenizer.ggml.pre", "qwen2")),
-            ),
-            (
-                "qwen35.gguf",
-                Some(GgufKv::Str("tokenizer.ggml.pre", "qwen35")),
-            ),
+        // Omitted `tokenizer.ggml.pre` fails loudly instead of silently defaulting to Qwen2.
+        let missing_path = write_tok_gguf("none.gguf", None)?;
+        let mut missing_gguf = GgufFile::open(&missing_path)?;
+        assert!(matches!(
+            BpeTokenizer::from_gguf(&mut missing_gguf),
+            Err(TokenizerError::MissingPreTokenizerMetadata)
+        ));
+
+        // `"default"`, `"qwen2"`, and `"qwen35"` select `Qwen2Split::new()` (`ignore_merges = false`,
+        // `include_marks = false`): `"hello"` merges via BPE, `"unmerged"` stays 8 bytes, and
+        // `"cafe\u{0301}"` splits `"cafe"` apart from `"\u{0301}"`.
+        for (file, pre_name) in [
+            ("default.gguf", "default"),
+            ("qwen2.gguf", "qwen2"),
+            ("qwen35.gguf", "qwen35"),
         ] {
-            let path = write_tok_gguf(file, kv)?;
+            let path = write_tok_gguf(file, Some(GgufKv::Str("tokenizer.ggml.pre", pre_name)))?;
             let mut gguf = GgufFile::open(&path)?;
             let tok = BpeTokenizer::from_gguf(&mut gguf)?;
             assert_eq!(tok.pre_tokenizer_id(), "qwen2");
             assert!(!tok.ignore_merges());
-            assert_eq!(tok.encode("hello", true).len(), 5);
+            assert_eq!(tok.encode("hello", true), vec![hello_id]);
+            assert_eq!(tok.encode("unmerged", true).len(), 8);
+            assert_eq!(tok.encode("cafe\u{0301}", true).len(), 6);
         }
 
-        // `"qwen4"` selects `Qwen2Split::with_marks()` (`ignore_merges = true`).
+        // `"qwen4"` selects `Qwen2Split::with_marks()` (`ignore_merges = true`, `include_marks = true`):
+        // both `"unmerged"` and `"cafe\u{0301}"` hit their whole-piece vocabulary tokens directly.
         let q4_path = write_tok_gguf(
             "qwen4.gguf",
             Some(GgufKv::Str("tokenizer.ggml.pre", "qwen4")),
@@ -1342,7 +1462,54 @@ mod tests {
         let q4_tok = BpeTokenizer::from_gguf(&mut q4_gguf)?;
         assert_eq!(q4_tok.pre_tokenizer_id(), "qwen4");
         assert!(q4_tok.ignore_merges());
-        assert_eq!(q4_tok.encode("hello", true), vec![256]);
+        assert_eq!(q4_tok.encode("hello", true), vec![hello_id]);
+        assert_eq!(q4_tok.encode("unmerged", true), vec![unmerged_id]);
+        assert_eq!(q4_tok.encode("cafe\u{0301}", true), vec![cafe_mark_id]);
+
+        // Contrast: `Qwen2Split::new()` (`include_marks = false`) even with `ignore_merges = true`
+        // splits `"cafe"` from `"\u{0301}"` and therefore cannot hit `cafe_mark_id`.
+        let q2_ignore_merges = BpeTokenizer::from_parts_with_pre_tokenizer(
+            vocab.clone(),
+            &[],
+            Some(&types),
+            None,
+            None,
+            None,
+            Arc::new(Qwen2Split::new()),
+            true,
+        )?;
+        assert_eq!(q2_ignore_merges.encode("unmerged", true), vec![unmerged_id]);
+        assert_eq!(q2_ignore_merges.encode("cafe\u{0301}", true).len(), 6);
+        // Persisting a mismatched `(pre_tokenizer = "qwen2", ignore_merges = true)` bundle fails loudly.
+        assert!(matches!(
+            q2_ignore_merges.write_bundle_json(&dir.path().join("mismatched_write.json")),
+            Err(TokenizerError::PreTokenizerMergePolicyMismatch { .. })
+        ));
+
+        // Bundle JSON rejects non-canonical GGUF aliases (`"qwen35"`) and desynchronized
+        // `(pre_tokenizer, ignore_merges)` pairs on load.
+        let valid_bundle = dir.path().join("valid_qwen4.json");
+        q4_tok.write_bundle_json(&valid_bundle)?;
+        let raw_bundle = std::fs::read_to_string(&valid_bundle)?;
+
+        let alias_bundle = dir.path().join("alias_qwen35.json");
+        let mut alias_json: serde_json::Value = serde_json::from_str(&raw_bundle)?;
+        alias_json["pre_tokenizer"] = serde_json::Value::from("qwen35");
+        alias_json["ignore_merges"] = serde_json::Value::from(false);
+        std::fs::write(&alias_bundle, serde_json::to_vec(&alias_json)?)?;
+        assert!(matches!(
+            BpeTokenizer::from_bundle_json(&alias_bundle),
+            Err(TokenizerError::UnsupportedPreTokenizer(ref n)) if n == "qwen35"
+        ));
+
+        let desync_bundle = dir.path().join("desync_qwen4.json");
+        let mut desync_json: serde_json::Value = serde_json::from_str(&raw_bundle)?;
+        desync_json["ignore_merges"] = serde_json::Value::from(false);
+        std::fs::write(&desync_bundle, serde_json::to_vec(&desync_json)?)?;
+        assert!(matches!(
+            BpeTokenizer::from_bundle_json(&desync_bundle),
+            Err(TokenizerError::PreTokenizerMergePolicyMismatch { .. })
+        ));
 
         // Unknown string or non-string `tokenizer.ggml.pre` fails loudly instead of falling back.
         let bad_name_path = write_tok_gguf(
@@ -1363,19 +1530,17 @@ mod tests {
             Err(TokenizerError::InvalidPreTokenizerMetadata)
         ));
 
-        // Custom `PreTokenizer` injected into `BpeTokenizer` controls split boundaries directly:
-        // splitting per UTF-8 scalar prevents `"hello"` from merging across characters.
+        // Custom `PreTokenizer` injected into `BpeTokenizer` controls split boundaries directly
+        // without being able to construct gaps, overlaps, or zero-length steps, and refuses
+        // bundle persistence because its `id()` is unregistered.
         #[derive(Debug)]
         struct PerCharSplit;
         impl PreTokenizer for PerCharSplit {
             fn id(&self) -> &'static str {
                 "per-char"
             }
-            fn split(&self, text: &str, out: &mut Vec<Range<usize>>) {
-                out.clear();
-                for (i, ch) in text.char_indices() {
-                    out.push(i..i + ch.len_utf8());
-                }
+            fn next_pretoken<'a>(&self, prefix: PreTokenPrefix<'a>) -> PreTokenPrefix<'a> {
+                prefix
             }
         }
 
@@ -1401,6 +1566,10 @@ mod tests {
         )?;
         assert_eq!(custom_tok.pre_tokenizer_id(), "per-char");
         assert_eq!(custom_tok.encode("hello", false).len(), 5);
+        assert!(matches!(
+            custom_tok.write_bundle_json(&dir.path().join("unregistered.json")),
+            Err(TokenizerError::UnsupportedPreTokenizer(ref n)) if n == "per-char"
+        ));
         Ok(())
     }
 }
