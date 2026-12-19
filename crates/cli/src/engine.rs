@@ -11,7 +11,7 @@ use std::path::Path;
 
 use fwe_core::attention::KvPrecision;
 use fwe_core::tensor::MAX_DECODE_COLUMNS;
-use fwe_formats::gguf::{GgufError, ShardedGgufFile};
+use fwe_formats::gguf::ShardedGgufFile;
 use fwe_formats::model_bundle::{DEFAULT_BUNDLE_MANIFEST, ModelBundleReader};
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::cache::LayerCache;
@@ -1143,26 +1143,15 @@ impl ModelCheckpoint {
             return Ok(("qwen35".to_owned(), Self::Bundle(Box::new(reader))));
         }
         let sharded = ShardedGgufFile::open(model_path)?;
-        let arch = read_gguf_architecture(&sharded)?.to_owned();
+        let arch = sharded.architecture()?.to_owned();
         Ok((arch, Self::Gguf(sharded)))
-    }
-}
-
-fn read_gguf_architecture(gguf: &ShardedGgufFile) -> Result<&str, GgufError> {
-    match gguf.metadata().get("general.architecture") {
-        None => Err(GgufError::MissingMetadata("general.architecture")),
-        Some(val) => val
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or(GgufError::InvalidMetadataValue("general.architecture")),
     }
 }
 
 /// Errors produced by [`ModelLoaderRegistry`] registration and architecture lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModelRegistryError {
-    EmptyKey,
+    InvalidKey(&'static str),
     DuplicateKey(&'static str),
     UnknownArchitecture {
         found: String,
@@ -1173,10 +1162,10 @@ pub(crate) enum ModelRegistryError {
 impl fmt::Display for ModelRegistryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyKey => {
+            Self::InvalidKey(arch) => {
                 write!(
                     f,
-                    "model loader registered an empty architecture identifier"
+                    "model loader architecture key `{arch}` must be non-empty without whitespace"
                 )
             }
             Self::DuplicateKey(arch) => {
@@ -1359,8 +1348,8 @@ impl ModelLoaderRegistry {
         loader: Box<dyn ModelLoader>,
     ) -> Result<(), ModelRegistryError> {
         let arch = loader.architecture();
-        if arch.trim().is_empty() {
-            return Err(ModelRegistryError::EmptyKey);
+        if arch.is_empty() || arch.chars().any(char::is_whitespace) {
+            return Err(ModelRegistryError::InvalidKey(arch));
         }
         if self
             .loaders
@@ -1398,7 +1387,7 @@ impl ModelLoaderRegistry {
         model_name: &str,
         gguf: &ShardedGgufFile,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let arch = read_gguf_architecture(gguf)?;
+        let arch = gguf.architecture()?;
         let loader = self.resolve(arch)?;
         loader.inspect_gguf(model_name, gguf)
     }
@@ -1437,7 +1426,7 @@ pub(crate) fn load_engine(
 
 #[cfg(test)]
 mod tests {
-    use fwe_formats::gguf::GgufFile;
+    use fwe_formats::gguf::{GgufError, GgufFile};
     use fwe_formats::gguf_writer::{GgufKv, write_gguf};
     use fwe_formats::model_bundle::pack_qwen35_model_bundle;
     use fwe_runtime::cache::{HybridLayerCache, TrunkSnapshot};
@@ -2083,75 +2072,142 @@ mod tests {
         let q4_sharded = ShardedGgufFile::open(&q4_shard1)?;
         registry.inspect_gguf("tiny-q4", &q4_sharded)?;
 
-        // 2. Unknown `general.architecture` produces one error naming every registered architecture
-        // on both `load_engine` and `inspect_gguf`.
-        let unknown_path = dir.path().join("unknown_arch.gguf");
-        {
-            let mut f = std::fs::File::create(&unknown_path)?;
-            write_gguf(
-                &mut f,
-                &[GgufKv::Str("general.architecture", "unregistered_model")],
-                &[],
-            )?;
-        }
-        let load_err =
-            match load_engine(&unknown_path, 2, 32, KvPrecision::F32, 0, None, false, true) {
-                Ok(_) => return Err("unknown architecture unexpectedly loaded".into()),
+        // 2. Unknown `general.architecture` (including whitespace-padded names) produces one error
+        // naming every registered architecture on both `load_engine` and `inspect_gguf`.
+        for bad_arch in ["unregistered_model", " qwen35 "] {
+            let unknown_path = dir.path().join(format!("unknown_{}.gguf", bad_arch.trim()));
+            {
+                let mut f = std::fs::File::create(&unknown_path)?;
+                write_gguf(
+                    &mut f,
+                    &[GgufKv::Str("general.architecture", bad_arch)],
+                    &[],
+                )?;
+            }
+            let load_err =
+                match load_engine(&unknown_path, 2, 32, KvPrecision::F32, 0, None, false, true) {
+                    Ok(_) => return Err("unknown architecture unexpectedly loaded".into()),
+                    Err(err) => err.to_string(),
+                };
+            assert_eq!(
+                load_err,
+                format!(
+                    "unsupported GGUF architecture `{bad_arch}` (known architectures: qwen35, qwen4exp)"
+                )
+            );
+
+            let unknown_sharded = ShardedGgufFile::open(&unknown_path)?;
+            let inspect_err = match registry.inspect_gguf("unknown", &unknown_sharded) {
+                Ok(()) => {
+                    return Err("inspect_gguf unexpectedly accepted unknown architecture".into());
+                }
                 Err(err) => err.to_string(),
             };
-        assert_eq!(
-            load_err,
-            "unsupported GGUF architecture `unregistered_model` (known architectures: qwen35, qwen4exp)"
-        );
+            assert_eq!(inspect_err, load_err);
+        }
 
-        let unknown_sharded = ShardedGgufFile::open(&unknown_path)?;
-        let inspect_err = match registry.inspect_gguf("unknown", &unknown_sharded) {
-            Ok(()) => return Err("inspect_gguf unexpectedly accepted unknown architecture".into()),
-            Err(err) => err.to_string(),
-        };
-        assert_eq!(inspect_err, load_err);
-
-        // 3. Missing or non-string `general.architecture` fails loudly before dispatch.
+        // 3. Missing, empty, or non-string `general.architecture` fails loudly with exact
+        // `GgufError` metadata diagnostics before loader dispatch.
         let missing_arch_path = dir.path().join("missing_arch.gguf");
         {
             let mut f = std::fs::File::create(&missing_arch_path)?;
             write_gguf(&mut f, &[GgufKv::Str("general.name", "no-arch")], &[])?;
         }
-        assert!(
-            load_engine(
-                &missing_arch_path,
-                2,
-                32,
-                KvPrecision::F32,
-                0,
-                None,
-                false,
-                true
-            )
-            .is_err()
-        );
+        let missing_err = match load_engine(
+            &missing_arch_path,
+            2,
+            32,
+            KvPrecision::F32,
+            0,
+            None,
+            false,
+            true,
+        ) {
+            Ok(_) => return Err("missing architecture unexpectedly loaded".into()),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            missing_err.downcast_ref::<GgufError>(),
+            Some(GgufError::MissingMetadata("general.architecture"))
+        ));
+        let missing_sharded = ShardedGgufFile::open(&missing_arch_path)?;
+        let missing_inspect_err = match registry.inspect_gguf("missing", &missing_sharded) {
+            Ok(()) => return Err("inspect_gguf accepted missing architecture".into()),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            missing_inspect_err.downcast_ref::<GgufError>(),
+            Some(GgufError::MissingMetadata("general.architecture"))
+        ));
 
-        let bad_type_arch_path = dir.path().join("bad_type_arch.gguf");
-        {
-            let mut f = std::fs::File::create(&bad_type_arch_path)?;
-            write_gguf(&mut f, &[GgufKv::U32("general.architecture", 9)], &[])?;
+        for (file, kv) in [
+            ("bad_type_arch.gguf", GgufKv::U32("general.architecture", 9)),
+            ("empty_arch.gguf", GgufKv::Str("general.architecture", "")),
+        ] {
+            let bad_path = dir.path().join(file);
+            {
+                let mut f = std::fs::File::create(&bad_path)?;
+                write_gguf(&mut f, &[kv], &[])?;
+            }
+            let bad_err =
+                match load_engine(&bad_path, 2, 32, KvPrecision::F32, 0, None, false, true) {
+                    Ok(_) => return Err("invalid architecture metadata unexpectedly loaded".into()),
+                    Err(err) => err,
+                };
+            assert!(matches!(
+                bad_err.downcast_ref::<GgufError>(),
+                Some(GgufError::InvalidMetadataValue("general.architecture"))
+            ));
+            let bad_sharded = ShardedGgufFile::open(&bad_path)?;
+            let bad_inspect_err = match registry.inspect_gguf("bad", &bad_sharded) {
+                Ok(()) => return Err("inspect_gguf accepted invalid architecture".into()),
+                Err(err) => err,
+            };
+            assert!(matches!(
+                bad_inspect_err.downcast_ref::<GgufError>(),
+                Some(GgufError::InvalidMetadataValue("general.architecture"))
+            ));
         }
+
+        // 4. Multi-shard `into_single_shard` returns `Err(self)`, `Qwen35Loader` rejects
+        // multi-shard GGUFs, and `Qwen4Loader` rejects `.fwe` model bundles.
+        let two_shard = ShardedGgufFile::open(&q4_shard1)?;
+        let multi = match two_shard.into_single_shard() {
+            Ok(_) => return Err("2-shard checkpoint unexpectedly unwrapped as 1 shard".into()),
+            Err(multi) => multi,
+        };
+        assert_eq!(multi.shard_count(), 2);
+
+        let default_args = ModelLoadArgs {
+            threads: 1,
+            max_seq_len: 16,
+            kv_precision: KvPrecision::F32,
+            gpu_vram_bytes: 0,
+            cuda_state: None,
+            fpga_cfg: None,
+            use_speculative: false,
+        };
+        let q35_multi_err = match Qwen35Loader.load(ModelCheckpoint::Gguf(multi), &default_args) {
+            Ok(_) => return Err("Qwen35Loader unexpectedly accepted multi-shard GGUF".into()),
+            Err(err) => err.to_string(),
+        };
+        assert!(q35_multi_err.contains("got 2 shards"), "{q35_multi_err}");
+
+        let bundle_reader = ModelBundleReader::open(&bundle_dir)?;
+        let q4_bundle_err = match Qwen4Loader.load(
+            ModelCheckpoint::Bundle(Box::new(bundle_reader)),
+            &default_args,
+        ) {
+            Ok(_) => return Err("Qwen4Loader unexpectedly accepted model bundle".into()),
+            Err(err) => err.to_string(),
+        };
         assert!(
-            load_engine(
-                &bad_type_arch_path,
-                2,
-                32,
-                KvPrecision::F32,
-                0,
-                None,
-                false,
-                true
-            )
-            .is_err()
+            q4_bundle_err.contains("not supported for architecture `qwen4exp`"),
+            "{q4_bundle_err}"
         );
 
-        // 4. Registry enforces non-empty, unique architecture keys and includes newly registered
-        // loaders in unknown-architecture diagnostics and dispatch.
+        // 5. Registry enforces non-empty, whitespace-free, unique architecture keys and includes
+        // newly registered loaders in unknown-architecture diagnostics and dispatch.
         #[derive(Debug)]
         struct SyntheticLoader(&'static str);
         impl ModelLoader for SyntheticLoader {
@@ -2177,8 +2233,12 @@ mod tests {
 
         let mut custom_reg = ModelLoaderRegistry::builtin()?;
         assert_eq!(
-            custom_reg.register(Box::new(SyntheticLoader("   "))),
-            Err(ModelRegistryError::EmptyKey)
+            custom_reg.register(Box::new(SyntheticLoader(""))),
+            Err(ModelRegistryError::InvalidKey(""))
+        );
+        assert_eq!(
+            custom_reg.register(Box::new(SyntheticLoader(" qwen35 "))),
+            Err(ModelRegistryError::InvalidKey(" qwen35 "))
         );
         assert_eq!(
             custom_reg.register(Box::new(SyntheticLoader("qwen35"))),
@@ -2203,16 +2263,7 @@ mod tests {
                 &[],
             )?;
         }
-        let args = ModelLoadArgs {
-            threads: 1,
-            max_seq_len: 16,
-            kv_precision: KvPrecision::F32,
-            gpu_vram_bytes: 0,
-            cuda_state: None,
-            fpga_cfg: None,
-            use_speculative: false,
-        };
-        let dispatched_err = match custom_reg.load_path(&custom_path, &args) {
+        let dispatched_err = match custom_reg.load_path(&custom_path, &default_args) {
             Ok(_) => return Err("synthetic loader unexpectedly returned Ok".into()),
             Err(err) => err.to_string(),
         };
