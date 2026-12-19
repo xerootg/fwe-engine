@@ -13,7 +13,7 @@ use fwe_runtime::speculate::draft_ngram_from_history;
 use serde::Serialize;
 
 use crate::chat::{StreamContentSplitter, ToolCallOut};
-use crate::engine::{ActiveEngine, EngineSeq};
+use crate::engine::EngineHandle;
 use crate::flush_utf8_to_string;
 
 /// Request timings. Times are wall clock from the request's first step: with several
@@ -95,21 +95,19 @@ pub(super) struct SlotSettings {
     pub(super) spec_draft_max: Option<usize>,
 }
 
-/// The model-backed engine: one [`ActiveEngine`] shared by `N` conversations, each with its
+/// The model-backed engine: one [`EngineHandle`] shared by `N` conversations, each with its
 /// own resident state, exact prompt-prefix cache reuse, sampler, and lossless MTP / n-gram
 /// speculative decoding.
 ///
 /// One conversation is bound to the engine at a time; stepping another one swaps its state in
-/// by pointer ([`ActiveEngine::swap_sequence`]), so every conversation produces exactly the
+/// by pointer ([`EngineHandle::bind_conversation`]), so every conversation produces exactly the
 /// tokens it would produce alone.
 pub(super) struct ModelSlot {
-    engine: ActiveEngine,
+    engine: Box<dyn EngineHandle>,
     settings: SlotSettings,
     tokenizer: Arc<BpeTokenizer>,
     stop_token_ids: Vec<u32>,
     conversations: Vec<Conversation>,
-    /// Index of the conversation whose state is in `engine`.
-    bound: usize,
     /// Monotonic admission counter for least-recently-used reuse.
     admissions: u64,
 }
@@ -117,8 +115,6 @@ pub(super) struct ModelSlot {
 /// One conversation: resident state that outlives a request (the prefix cache) plus the
 /// request in flight.
 struct Conversation {
-    /// Engine state while another conversation is bound; `None` while this one is bound.
-    parked: Option<EngineSeq>,
     sampler: TokenSampler,
     /// Exact sequence of tokens resident in this conversation's state
     /// (`len == trunk_position()` while it is valid).
@@ -181,25 +177,17 @@ impl ModelSlot {
     /// Builds an engine of `capacity` conversations (`>= 1`). Conversation 0 uses the state the
     /// engine was loaded with; the others are allocated here.
     pub(super) fn new(
-        engine: ActiveEngine,
+        mut engine: Box<dyn EngineHandle>,
         settings: SlotSettings,
         tokenizer: Arc<BpeTokenizer>,
         vocab_size: usize,
         stop_token_ids: Vec<u32>,
         capacity: usize,
     ) -> Result<Self, String> {
-        if capacity == 0 {
-            return Err("an engine needs at least one conversation".to_owned());
-        }
+        engine.set_conversation_capacity(capacity)?;
         let mut conversations = Vec::with_capacity(capacity);
-        for i in 0..capacity {
-            let parked = if i == 0 {
-                None
-            } else {
-                Some(engine.new_sequence()?)
-            };
+        for _ in 0..capacity {
             conversations.push(Conversation {
-                parked,
                 sampler: TokenSampler::new(vocab_size),
                 committed_tokens: Vec::with_capacity(settings.max_seq_len.min(4096)),
                 last_logits: vec![0.0_f32; vocab_size],
@@ -219,7 +207,6 @@ impl ModelSlot {
             tokenizer,
             stop_token_ids,
             conversations,
-            bound: 0,
             admissions: 0,
         })
     }
@@ -236,24 +223,6 @@ impl ModelSlot {
     #[cfg(test)]
     pub(super) fn full_accepts(&self) -> usize {
         self.conversations.iter().map(|c| c.full_accepts).sum()
-    }
-
-    /// Swaps conversation `seq`'s state into the engine.
-    fn bind(&mut self, seq: SeqId) -> Result<(), String> {
-        if seq == self.bound {
-            return Ok(());
-        }
-        let mut state = self.conversations[seq]
-            .parked
-            .take()
-            .ok_or("conversation state missing")?;
-        if let Err(err) = self.engine.swap_sequence(&mut state) {
-            self.conversations[seq].parked = Some(state);
-            return Err(err);
-        }
-        self.conversations[self.bound].parked = Some(state);
-        self.bound = seq;
-        Ok(())
     }
 }
 
@@ -326,14 +295,14 @@ impl SlotEngine for ModelSlot {
         {
             return Err(format!("conversation {seq} has no request"));
         }
-        let res = self.bind(seq).and_then(|()| {
+        let res = self.engine.bind_conversation(seq).and_then(|()| {
             let ctx = StepContext {
                 settings: &self.settings,
                 tokenizer: &self.tokenizer,
                 stop_token_ids: &self.stop_token_ids,
                 cancel,
             };
-            ctx.step(&mut self.engine, &mut self.conversations[seq], on_delta)
+            ctx.step(&mut *self.engine, &mut self.conversations[seq], on_delta)
         });
         if res.is_err() {
             // A mid-flight failure invalidates the prefix cache so the conversation's next
@@ -375,7 +344,7 @@ struct StepContext<'a> {
 impl StepContext<'_> {
     fn step(
         self,
-        engine: &mut ActiveEngine,
+        engine: &mut dyn EngineHandle,
         conv: &mut Conversation,
         on_delta: &mut dyn FnMut(String, String),
     ) -> Result<StepStatus, String> {
@@ -399,7 +368,7 @@ impl StepContext<'_> {
     /// and resets it otherwise.
     fn reuse_prefix(
         &self,
-        engine: &mut ActiveEngine,
+        engine: &mut dyn EngineHandle,
         conv: &mut Conversation,
     ) -> Result<(), String> {
         let use_mtp = self.settings.use_mtp;
@@ -428,7 +397,7 @@ impl StepContext<'_> {
     /// token.
     fn prefill_chunk(
         &self,
-        engine: &mut ActiveEngine,
+        engine: &mut dyn EngineHandle,
         conv: &mut Conversation,
         on_delta: &mut dyn FnMut(String, String),
     ) -> Result<StepStatus, String> {
@@ -503,7 +472,7 @@ impl StepContext<'_> {
     /// One decode pass: a single token, or one speculative draft-and-verify batch.
     fn decode(
         &self,
-        engine: &mut ActiveEngine,
+        engine: &mut dyn EngineHandle,
         conv: &mut Conversation,
         tok: u32,
         on_delta: &mut dyn FnMut(String, String),
@@ -531,7 +500,7 @@ impl StepContext<'_> {
     /// when the request is done.
     fn decode_single(
         &self,
-        engine: &mut ActiveEngine,
+        engine: &mut dyn EngineHandle,
         conv: &mut Conversation,
         next_tok: u32,
         on_delta: &mut dyn FnMut(String, String),
@@ -571,7 +540,7 @@ impl StepContext<'_> {
     #[allow(clippy::too_many_lines)]
     fn decode_speculative(
         &self,
-        engine: &mut ActiveEngine,
+        engine: &mut dyn EngineHandle,
         conv: &mut Conversation,
         cur_tok: u32,
         on_delta: &mut dyn FnMut(String, String),
@@ -698,7 +667,6 @@ impl StepContext<'_> {
                 pos_t0,
                 use_mtp,
                 max_seq_len,
-                Some(&mut conv.last_logits),
             )?;
             conv.last_h_col = new_col;
             conv.last_h_pos = new_pos;
@@ -713,7 +681,6 @@ impl StepContext<'_> {
                 pos_t0,
                 use_mtp,
                 max_seq_len,
-                Some(&mut conv.last_logits),
             )?;
             conv.committed_tokens.push(cur_tok);
             conv.last_h_col = new_col;
@@ -740,7 +707,6 @@ impl StepContext<'_> {
                 pos_t0,
                 use_mtp,
                 max_seq_len,
-                Some(&mut conv.last_logits),
             )?;
             conv.committed_tokens
                 .extend_from_slice(&conv.verify_buf[..=accepted]);

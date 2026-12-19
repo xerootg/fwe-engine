@@ -48,7 +48,7 @@ use fwe_runtime::planner::{DeviceInventory, FfnSplitPlan, PlacementPlanner, Plac
 use fwe_runtime::scheduler::SplitMatMulScheduler;
 use fwe_runtime::speculate::draft_ngram_from_history;
 
-use crate::engine::ActiveEngine;
+use crate::engine::load_engine;
 use crate::gguf_model::FpgaSplitConfig;
 
 fn main() -> ExitCode {
@@ -803,7 +803,11 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
 /// Call records `--call-trace` keeps (about 100 calls per decode step, so thousands of steps).
 const CALL_TRACE_CAPACITY: usize = 1 << 18;
 
-fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    run_generate(args).map(|_| ())
+}
+
+pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
     if args.is_empty() {
         return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile] [--call-trace calls.csv]".into());
     }
@@ -959,7 +963,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .checked_mul(1024 * 1024)
         .ok_or("--gpu-vram-mib overflow")?;
     let t_load = Instant::now();
-    let (tokenizer, mut engine) = ActiveEngine::load(
+    let (tokenizer, mut engine) = load_engine(
         gguf_path,
         threads,
         max_seq_len,
@@ -1038,29 +1042,9 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         chunk_start += chunk.len();
     }
     let prefill_secs = t_prefill.elapsed().as_secs_f64();
-    if profile
-        && let Some(p) = engine.qwen4_profile()
-        && !prompt_tokens.is_empty()
+    if profile && let Some(line) = engine.format_prefill_profile(prompt_tokens.len(), prefill_secs)
     {
-        let d = prompt_tokens.len() as f64;
-        let ms = |ns: u64| (ns as f64) / 1e6 / d;
-        println!(
-            "Prefill profile (ms/token over {} tokens, total {:.2} s): \
-             gdn={:.2} (step={:.2}) | moe_routed={:.2} | moe_shared={:.2} | moe_router={:.2} | \
-             hc={:.2} | qsa={:.2} | ple={:.2} | mtp={:.2} | lm_head={:.2}",
-            prompt_tokens.len(),
-            prefill_secs,
-            ms(p.gdn_ns),
-            ms(p.gdn_step_ns),
-            ms(p.moe_routed_ns),
-            ms(p.moe_shared_ns),
-            ms(p.moe_router_ns),
-            ms(p.hc_ns),
-            ms(p.qsa_ns),
-            ms(p.ple_ns),
-            ms(p.mtp_ns),
-            ms(p.lm_head_ns),
-        );
+        println!("{line}");
     }
 
     let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
@@ -1239,7 +1223,6 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     pos_t0,
                     use_mtp,
                     max_seq_len,
-                    None,
                 )?;
                 cur_tok = next_tok;
                 cur_h_col = new_col;
@@ -1314,171 +1297,27 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             },
         );
     }
-    if let Some(model) = engine.qwen35_model()
-        && model.fpga_jobs() > 0
-    {
-        let st = model.fpga_stats();
-        let eng_ns = st.engine_time_ns();
-        let weight_bytes =
-            (st.beats_written as f64) * (fwe_backend_fpga::FPGA_AXI_BEAT_BYTES as f64);
-        let eff_gbps = if eng_ns > 0.0 {
-            weight_bytes / eng_ns
-        } else {
-            0.0
-        };
-        let cache_hits = model.fpga_jobs().saturating_sub(st.act_loads);
-        let hit_pct = (cache_hits as f64 / model.fpga_jobs() as f64) * 100.0;
-        eprintln!(
-            "FPGA: {} jobs (K_MAX {}), {} results, {:.2} GB/s avg DDR4, activation cache hits {}/{} ({:.1}%)",
-            model.fpga_jobs(),
-            model.fpga_job_columns().unwrap_or(1),
-            st.rows_written,
-            eff_gbps,
-            cache_hits,
-            model.fpga_jobs(),
-            hit_pct
-        );
+    if let Some(accel_line) = engine.format_accel_summary() {
+        eprintln!("{accel_line}");
     }
     if profile && decode_steps > 0 {
-        if let Some(model) = engine.qwen35_model() {
-            let p = model.profile();
-            let d = decode_steps as f64;
-            let ms = |ns: u64| (ns as f64) / 1e6 / d;
-            let total_ms = (decode_secs * 1000.0) / d;
-            let accounted = ms(p.cuda_lm_head_ns)
-                + ms(p.cuda_mixer_ns)
-                + ms(p.cuda_fused_gdn_ns)
-                + ms(p.cuda_fused_qkv_ns)
-                + ms(p.cuda_kv_gqa_ns)
-                + ms(p.cuda_gdn_ns)
-                + ms(p.cpu_iq4xs_ns)
-                + ms(p.fpga_split_ns)
-                + ms(p.cpu_mixed_ns)
-                + ms(p.cpu_mixed_scalar_ns)
-                + ms(p.cpu_cptc_ns);
-            eprintln!(
-                "Profile (ms/step over {decode_steps} steps, total={total_ms:.2} ms/step):\n  \
-             cuda_fused_gdn={:.2} ({} calls) | cuda_fused_qkv={:.2} ({}) | cuda_mixer={:.2} ({}: qkv={:.2}, z={:.2}, ab={:.2}, ssm_out={:.2}, attn_q={:.2}, attn_kv={:.2}, attn_o={:.2}, gpu_ffn={:.2})\n  \
-             cuda_lm_head={:.2} ({}) | cuda_kv_gqa={:.2} ({}) | cuda_gdn={:.2} ({})\n  \
-             fpga_split={:.2} (wait={:.2}, {}) | cpu_iq4xs={:.2} ({}) | cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | cpu_cptc={:.2} ({}) | other={:.2}",
-                ms(p.cuda_fused_gdn_ns),
-                p.cuda_fused_gdn_calls,
-                ms(p.cuda_fused_qkv_ns),
-                p.cuda_fused_qkv_calls,
-                ms(p.cuda_mixer_ns),
-                p.cuda_mixer_calls,
-                ms(p.cuda_qkv_ns),
-                ms(p.cuda_z_ns),
-                ms(p.cuda_ab_ns),
-                ms(p.cuda_ssm_out_ns),
-                ms(p.cuda_attn_q_ns),
-                ms(p.cuda_attn_kv_ns),
-                ms(p.cuda_attn_o_ns),
-                ms(p.cuda_ffn_ns),
-                ms(p.cuda_lm_head_ns),
-                p.cuda_lm_head_calls,
-                ms(p.cuda_kv_gqa_ns),
-                p.cuda_kv_gqa_calls,
-                ms(p.cuda_gdn_ns),
-                p.cuda_gdn_calls,
-                ms(p.fpga_split_ns),
-                ms(p.fpga_split_wait_ns),
-                p.fpga_split_calls,
-                ms(p.cpu_iq4xs_ns),
-                p.cpu_iq4xs_calls,
-                ms(p.cpu_mixed_ns),
-                p.cpu_mixed_calls,
-                ms(p.cpu_mixed_scalar_ns),
-                p.cpu_mixed_scalar_calls,
-                ms(p.cpu_cptc_ns),
-                p.cpu_cptc_calls,
-                (total_ms - accounted).max(0.0),
+        if let Some(profile_block) = engine.format_decode_profile(decode_steps, decode_secs) {
+            eprintln!("{profile_block}");
+        }
+        if let (Some(path), Some(trace)) = (call_trace.as_deref(), engine.call_trace()) {
+            trace.write_csv(Path::new(path))?;
+            eprint!(
+                "{}",
+                call_trace::summarize(trace.records(), Some(decode_steps))
             );
-            if let (Some(path), Some(trace)) = (call_trace.as_deref(), model.call_trace()) {
-                trace.write_csv(Path::new(path))?;
-                eprint!(
-                    "{}",
-                    call_trace::summarize(trace.records(), Some(decode_steps))
-                );
-                eprintln!(
-                    "call trace: {} records written to {path} ({} dropped past capacity)",
-                    trace.records().len(),
-                    trace.dropped()
-                );
-            }
-        } else if let Some(p) = engine.qwen4_profile() {
-            let d = decode_steps as f64;
-            let ms = |ns: u64| (ns as f64) / 1e6 / d;
-            let total_ms = (decode_secs * 1000.0) / d;
-            let accounted = ms(p.ple_ns)
-                + ms(p.hc_ns)
-                + ms(p.gdn_ns)
-                + ms(p.qsa_ns)
-                + ms(p.moe_router_ns)
-                + ms(p.moe_routed_ns)
-                + ms(p.moe_shared_ns)
-                + ms(p.lm_head_ns)
-                + ms(p.mtp_ns);
             eprintln!(
-                "Profile (ms/step over {decode_steps} steps, {} trunk calls / {} tok, total={total_ms:.2} ms/step):\n  \
-                 gdn={:.2} (step={:.2}) | moe_routed={:.2} | moe_shared={:.2} | moe_router={:.2}\n  \
-                 hc={:.2} | qsa={:.2} | ple={:.2} | mtp={:.2} | lm_head={:.2} | other={:.2}",
-                p.trunk_calls,
-                p.trunk_tokens,
-                ms(p.gdn_ns),
-                ms(p.gdn_step_ns),
-                ms(p.moe_routed_ns),
-                ms(p.moe_shared_ns),
-                ms(p.moe_router_ns),
-                ms(p.hc_ns),
-                ms(p.qsa_ns),
-                ms(p.ple_ns),
-                ms(p.mtp_ns),
-                ms(p.lm_head_ns),
-                (total_ms - accounted).max(0.0),
+                "call trace: {} records written to {path} ({} dropped past capacity)",
+                trace.records().len(),
+                trace.dropped()
             );
-            if let Some(model) = engine.qwen4_model() {
-                eprintln!("  {}", format_qwen4_moe_profile(model, decode_steps));
-            }
         }
     }
-    Ok(())
-}
-
-/// One profile line for the routed experts: mean unique experts per grouped call and, with the
-/// FPGA split, its calling-thread time per step (submit, wait, merge), batches and stream rate.
-fn format_qwen4_moe_profile(model: &qwen4_model::Qwen4GgufModel, steps: usize) -> String {
-    let c = model.moe_counters();
-    let d = steps.max(1) as f64;
-    let mean_u = c.unique_experts as f64 / c.grouped_calls.max(1) as f64;
-    let mut line = format!(
-        "moe_grouped_calls={} (U={mean_u:.1} unique experts/call)",
-        c.grouped_calls
-    );
-    if let Some(f) = model.fpga_moe_stats() {
-        let weight_bytes =
-            (f.xdma.beats_written as f64) * (fwe_backend_fpga::FPGA_AXI_BEAT_BYTES as f64);
-        let engine_ns = f.xdma.engine_time_ns();
-        line.push_str(&format!(
-            " | fpga_moe={:.2} (wait={:.2}, batches={}, jobs={}, engine={:.2} GB/s)",
-            f.total_ns as f64 / 1e6 / d,
-            f.wait_ns as f64 / 1e6 / d,
-            f.batches,
-            f.jobs,
-            if engine_ns > 0.0 {
-                weight_bytes / engine_ns
-            } else {
-                0.0
-            },
-        ));
-    }
-    if model
-        .fpga_split()
-        .is_some_and(qwen4_fpga::MoeFpgaSplit::faulted)
-    {
-        line.push_str(" | fpga_moe FAULTED, routed experts on the CPU");
-    }
-    line
+    Ok(generated)
 }
 
 /// Flushes complete UTF-8 prefixes into `out`, replacing invalid sequences with U+FFFD and
@@ -3300,8 +3139,12 @@ mod tests {
         let mut r_cpu = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
         let mut r_split = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
 
-        let logits_cpu = r_cpu.forward_columns(&mut cpu_only_w, &tokens)?.to_vec();
-        let logits_split = r_split.forward_columns(&mut split_w, &tokens)?.to_vec();
+        let logits_cpu = r_cpu
+            .forward_all_column_logits(&mut cpu_only_w, &tokens)?
+            .to_vec();
+        let logits_split = r_split
+            .forward_all_column_logits(&mut split_w, &tokens)?
+            .to_vec();
 
         assert_eq!(logits_cpu.len(), logits_split.len());
         for (i, (&a, &b)) in logits_cpu.iter().zip(logits_split.iter()).enumerate() {

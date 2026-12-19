@@ -17,7 +17,7 @@ use super::fake::FakeEngine;
 use super::slot::{GenerationRequest, ModelSlot, SeqId, SlotEngine, SlotSettings, StepStatus};
 use super::{InferenceJob, ServerConfig, SharedState, StreamEvent, run_slot_worker, start_http};
 use crate::chat::StreamContentSplitter;
-use crate::engine::ActiveEngine;
+use crate::engine::load_engine;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -353,7 +353,7 @@ fn qwen4_slot(
     capacity: usize,
 ) -> Result<ModelSlot, Box<dyn std::error::Error>> {
     let speculative = settings.use_mtp || settings.spec_ngram > 0;
-    let (tokenizer, engine) = ActiveEngine::load(
+    let (tokenizer, engine) = load_engine(
         shard,
         2,
         settings.max_seq_len,
