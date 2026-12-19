@@ -57,3 +57,90 @@ config (`b5d380bbe7e9` Qwen3.8 GPU and GPU+FPGA, `7f01275c3c17` Qwen4 HW).
 | 2026-12-17 | 9998565 | q4-hw | chat | 1 | 17.78 ±0.6% | 219/264 (83%) | 132/150 (88%) | 2.00 | 56.26 | - | - | - | `7f01275c3c17` | n=3 |
 | 2026-12-17 | 9998565 | q4-hw | chat | 2 | 16.98 ±0.5% | 288/390 (74%) | 177/210 (84%) | 2.74 | 58.91 | - | - | - | `7f01275c3c17` | n=3 |
 | 2026-12-17 | 9998565 | q4-hw | chat | 3 | 15.11 ±0.4% | 327/525 (62%) | 183/234 (78%) | 3.48 | 66.20 | - | - | - | `7f01275c3c17` | n=3 |
+
+## 2026-12-18 Qwen4 routed experts on the FPGA (engine 0bf34c2, quick check)
+
+The binary was 0bf34c2 with the `bench-fpga-moe` change from the next commit; the model
+code is the same.
+
+Same machine and pinning. `q4-hw-fpga` puts the leading gate and up rows of every routed
+expert of all 40 trunk layers on the FPGA (one descriptor-queue batch per layer and decode
+call, `--fpga-max-k 4`). One rep per row, so these are a quick check, not a baseline: the
+`q4-hw` reps of that day ranged from 17.65 to 17.77 tok/s.
+
+| date | engine | config | share (rows of 512) | workload | decode tok/s | ms/step | moe_routed ms/step | fpga_moe ms (wait) | U | ids sha256 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-18 | 0bf34c2 | q4-hw | - | chat | 17.65 | 56.67 | 13.47 | - | 13.1 | `7f01275c3c17` |
+| 2026-12-18 | 0bf34c2 | q4-hw-fpga | 0.11 (56) | chat | 17.64 | 56.68 | 13.72 | 1.25 (1.06) | 13.1 | `7f01275c3c17` |
+| 2026-12-18 | 0bf34c2 | q4-hw | - | chat | 17.77 | 56.28 | 13.16 | - | 13.1 | `7f01275c3c17` |
+| 2026-12-18 | 0bf34c2 | q4-hw-fpga | 0.06 (28) | chat | 17.94 | 55.73 | 12.93 | 0.37 (0.24) | 13.1 | `7f01275c3c17` |
+
+CPU-only (no `--gpu-vram-mib`), same chat prompt: ids identical with the FPGA off, at 0.09
+and at 0.11; `moe_routed` 9.81 ms/step off, 11.29 at 0.09 (wait 1.30), 12.36 at 0.11
+(wait 2.16).
+
+Notes:
+- `U` is the mean number of unique routed experts per grouped call (decode is almost all
+  K=2 verify passes).
+- From 0.09 up the FPGA finishes after the CPU rows, and the calling thread waits for it.
+  The FPGA batch costs a fixed amount plus a cost for each job and column on top of the
+  weight stream. `fwe bench-fpga-moe` (one layer, U=13, K=2, idle machine) measured it
+  alone at 205 µs for 28 rows, 266 µs for 44 rows and 311 µs for 56 rows, against 278 µs
+  for all gate/up rows on the CPU.
+- At 0.06 the FPGA finishes in time, and decode was 1% faster in this single pair of runs.
+  That is the same size as the spread between `q4-hw` runs.
+
+## 2026-12-18 Qwen4 FPGA experts, five interleaved reps (engine cde0727)
+
+Same machine and pinning. Five rounds; each round runs every config once, in the order of
+the table, so drift hits all configs alike. `moe_routed` is the decode profile's routed
+expert time; `fpga_moe` is the calling thread's time in submit, wait and merge.
+
+| date | engine | config | share (rows of 512) | workload | decode tok/s | ms/step | moe_routed ms/step | fpga_moe ms (wait) | ids sha256 |
+|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-18 | cde0727 | q4-hw | - | chat | 17.81 ±0.4% | 56.14 | 13.17 (12.92-13.42) | - | `7f01275c3c17` |
+| 2026-12-18 | cde0727 | q4-hw-fpga | 0.06 (28) | chat | 17.88 ±1.6% | 55.93 | 12.96 (12.94-14.35) | 0.34 (0.19) | `7f01275c3c17` |
+| 2026-12-18 | cde0727 | q4-hw-fpga04 | 0.04 (20) | chat | 17.85 ±0.5% | 56.03 | 13.22 (13.11-13.27) | 0.35 (0.20) | `7f01275c3c17` |
+| 2026-12-18 | cde0727 | q4-hw-cpu | - | chat | 4.64 ±2.9% | 215.68 | 10.03 (9.94-12.03) | - | `baf7dbc9b83f` |
+| 2026-12-18 | cde0727 | q4-hw-cpu-fpga | 0.06 (28) | chat | 4.66 ±1.6% | 214.76 | 10.46 (10.31-12.03) | 0.64 (0.50) | `baf7dbc9b83f` |
+| 2026-12-18 | cde0727 | q4-hw-cpu-fpga04 | 0.04 (20) | chat | 4.64 ±0.5% | 215.63 | 10.55 (10.35-10.88) | 0.60 (0.47) | `baf7dbc9b83f` |
+
+Values are medians over n=5, with the min-max range in brackets.
+
+Notes:
+- Ids are identical with the FPGA on and off in each config. The CPU-only ids differ from
+  the GPU ids, as the QSA paths differ (see the 2026-12-17 notes).
+- GPU config at 0.06: decode 0.4% faster (0.21 ms/step), `moe_routed` 0.21 ms/step lower.
+  Four of five FPGA reps (17.88-17.99 tok/s) beat the fastest `q4-hw` rep (17.85); the fifth
+  (17.40) was the slowest run of all. The gain is real but at the edge of the noise.
+- GPU config at 0.04: no gain.
+- CPU-only: the FPGA is a loss in `moe_routed` (+0.43 ms/step at 0.06, +0.52 at 0.04). The
+  calling thread waits about 0.5 ms/step for the FPGA, because the CPU rows finish sooner
+  without the GPU. Decode tok/s does not move: GDN on the CPU dominates the step.
+- The default share stays 0.06: it is the best measured share for the GPU config, which is
+  the one that serves. CPU-only runs gain nothing from `--fpga-dev`.
+
+## 2026-12-18 Qwen4 FPGA experts, share sweep (engine 0770941)
+
+Same machine and pinning, GPU config, chat workload. Three rounds; each round runs every
+config once in table order. The long workload was not run: the chat result is a clear
+no-gain, so the box went back to serving.
+
+| date | engine | config | share | decode tok/s (3 reps) | ms/step | moe_routed ms/step | FPGA wait ms/step | ids sha256 |
+|---|---|---|---|---|---|---|---|---|
+| 2026-12-18 | 0770941 | q4-hw | - | 17.96, 17.78, 17.82 | 56.13 | 12.97-13.27 | - | `7f01275c3c17` |
+| 2026-12-18 | 0770941 | q4-hw-fpga05 | 0.05 | 17.74, 17.79, 17.61 | 56.36 | 13.09-13.67 | 0.23-0.30 | `7f01275c3c17` |
+| 2026-12-18 | 0770941 | q4-hw-fpga | 0.06 | 17.88, 17.77, 17.90 | 55.92 | 13.00-13.14 | 0.19-0.25 | `7f01275c3c17` |
+| 2026-12-18 | 0770941 | q4-hw-fpga08 | 0.08 | 17.86, 17.86, 17.69 | 55.99 | 13.03-13.53 | 0.32-0.56 | `7f01275c3c17` |
+| 2026-12-18 | 0770941 | q4-hw-fpga10 | 0.10 | 17.75, 17.84, 17.91 | 56.06 | 12.99-13.19 | 0.43-0.59 | `7f01275c3c17` |
+| 2026-12-18 | 0770941 | q4-hw-fpga15 | 0.15 | 17.58, 17.52, 17.40 | 57.07 | 14.30-14.71 | 2.51-2.64 | `7f01275c3c17` |
+| 2026-12-18 | 0770941 | q4-hw-fpga20 | 0.20 | 17.13, 17.15, 17.26 | 58.30 | 15.39-15.56 | 4.28-4.43 | `7f01275c3c17` |
+
+Notes:
+- Ids are identical at every share.
+- Shares 0.05 to 0.10 are indistinguishable from FPGA off: every FPGA rep falls inside or
+  next to the off range (17.78-17.96). The 0.4% seen in the five-rep run does not repeat.
+- From 0.15 up the FPGA is a loss: the calling thread waits 2.5 to 4.4 ms/step for it.
+- Conclusion: on this card the routed-expert split does not speed up Qwen4 decode. The CPU
+  kernels read expert weights several times faster than the card streams them, and each
+  batch has a fixed cost of about 120 µs at K=2. Serving stays GPU-only for Qwen4.

@@ -139,6 +139,7 @@ enum TaskPayload {
         up_row_offset: usize,
         in_dim: usize,
         ff: usize,
+        first_row: usize,
         top_k: usize,
         unique_experts_ptr: *const usize,
         n_uniq: usize,
@@ -1039,9 +1040,11 @@ impl RowWorkerPool {
         self.dispatch_task(task)
     }
 
-    /// Executes K-column expert-grouped MoE `gate + up + SwiGLU` in a single worker-pool dispatch
-    /// (`total_items = unique_experts.len() * ff`), reading each shared expert weight row once
-    /// into L1 cache across all columns that routed to it.
+    /// Executes K-column expert-grouped MoE `gate + up + SwiGLU` for intermediate rows
+    /// `[first_row..ff)` in a single worker-pool dispatch
+    /// (`total_items = unique_experts.len() * (ff - first_row)`), reading each shared expert
+    /// weight row once into L1 cache across all columns that routed to it. Rows
+    /// `[0..first_row)` of `hidden_out` are left untouched for another device to fill.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_moe_batch_gate_up_swiglu(
         &mut self,
@@ -1053,6 +1056,7 @@ impl RowWorkerPool {
         up_row_offset: usize,
         in_dim: usize,
         ff: usize,
+        first_row: usize,
         num_experts: usize,
         k: usize,
         top_k: usize,
@@ -1064,7 +1068,7 @@ impl RowWorkerPool {
         use_avx2: bool,
         hidden_out: &mut [f32],
     ) -> Result<(), BackendError> {
-        if k == 0 || top_k == 0 || ff == 0 || in_dim == 0 || num_experts == 0 {
+        if k == 0 || top_k == 0 || ff == 0 || in_dim == 0 || num_experts == 0 || first_row >= ff {
             return Err(BackendError::InvalidCapability(
                 "invalid geometry for batched MoE gate+up dispatch",
             ));
@@ -1133,7 +1137,7 @@ impl RowWorkerPool {
 
         let n_uniq = unique_experts.len();
         let total_items = n_uniq
-            .checked_mul(ff)
+            .checked_mul(ff - first_row)
             .ok_or(BackendError::InvalidCapability("MoE batch item overflow"))?;
         let active_threads = self
             .num_threads
@@ -1150,6 +1154,7 @@ impl RowWorkerPool {
                 up_row_offset,
                 in_dim,
                 ff,
+                first_row,
                 top_k,
                 unique_experts_ptr: unique_experts.as_ptr(),
                 n_uniq,
@@ -1879,6 +1884,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
             up_row_offset,
             in_dim,
             ff,
+            first_row,
             top_k,
             unique_experts_ptr,
             n_uniq,
@@ -1894,7 +1900,8 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
         } => {
             // SAFETY: `validate_moe_batch_groups` verified that every `slot in 0..total_slots`
             // appears exactly once in `group_slots`, so `(slot, r)` writes into `output_ptr[slot * ff + r]`
-            // are strictly disjoint across all items `g * ff + r` in `[row_start..row_end)`.
+            // are strictly disjoint across all items `g * rows + (r - first_row)` in
+            // `[row_start..row_end)`.
             let unique_experts = unsafe { core::slice::from_raw_parts(unique_experts_ptr, n_uniq) };
             let group_offsets =
                 unsafe { core::slice::from_raw_parts(group_offsets_ptr, n_uniq + 1) };
@@ -1905,10 +1912,11 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
             } else {
                 &[]
             };
+            let rows = ff - first_row;
             let mut all_ok = true;
             for item in row_start..row_end {
-                let g = item / ff;
-                let r = item % ff;
+                let g = item / rows;
+                let r = first_row + item % rows;
                 let exp = unique_experts[g];
                 let gate_row = exp * gate_expert_rows + gate_row_offset + r;
                 let up_row = exp * up_expert_rows + up_row_offset + r;
@@ -2038,6 +2046,57 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
 /// Hard cap on `k * top_k` slots in a single K-column expert-grouped MoE batch (covers up to
 /// `K = 32, top_k = 16` with zero heap allocations).
 pub const MAX_MOE_BATCH_SLOTS: usize = 512;
+
+/// Fills intermediate rows `[0..rows)` of every slot in `slots` from gate and up rows computed
+/// elsewhere (the counterpart of [`RowWorkerPool::execute_moe_batch_gate_up_swiglu`] with
+/// `first_row = rows`), with the kernel's own SwiGLU expression and finiteness rule.
+///
+/// `gate_up` holds `columns` columns of `2 * rows` floats: gate rows `[0..rows)`, then up rows
+/// `[0..rows)`. Slot `s` reads column `s / top_k` and writes `hidden_out[s * ff + r]`.
+pub fn moe_swiglu_merge_rows(
+    gate_up: &[f32],
+    rows: usize,
+    columns: usize,
+    slots: &[usize],
+    top_k: usize,
+    ff: usize,
+    hidden_out: &mut [f32],
+) -> Result<(), BackendError> {
+    let col_len = rows
+        .checked_mul(2)
+        .ok_or(BackendError::InvalidCapability("MoE merge row overflow"))?;
+    if top_k == 0 || rows > ff || gate_up.len() != columns * col_len {
+        return Err(BackendError::InvalidCapability(
+            "invalid geometry for MoE SwiGLU row merge",
+        ));
+    }
+    for &slot in slots {
+        let col = slot / top_k;
+        if col >= columns || (slot + 1) * ff > hidden_out.len() {
+            return Err(BackendError::InvalidCapability(
+                "MoE SwiGLU row merge slot out of range",
+            ));
+        }
+        let src = &gate_up[col * col_len..(col + 1) * col_len];
+        let (gate, up) = src.split_at(rows);
+        let dst = &mut hidden_out[slot * ff..slot * ff + rows];
+        for ((d, &g), &u) in dst.iter_mut().zip(gate).zip(up) {
+            if !g.is_finite() || !u.is_finite() {
+                return Err(BackendError::InvalidCapability(
+                    "MoE SwiGLU row merge input is not finite",
+                ));
+            }
+            let v = silu(g) * u;
+            if !v.is_finite() {
+                return Err(BackendError::InvalidCapability(
+                    "MoE SwiGLU row merge output is not finite",
+                ));
+            }
+            *d = v;
+        }
+    }
+    Ok(())
+}
 
 fn validate_moe_batch_groups(
     unique_experts: &[usize],
@@ -2218,7 +2277,7 @@ unsafe fn eval_moe_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fwe_core::quant::QK_K;
+    use fwe_core::quant::{QK_K, vec_dot_iq4_xs_q8_k};
 
     #[test]
     fn row_partition_covers_all_rows_disjointly() {
@@ -3156,6 +3215,7 @@ mod tests {
                     ff,
                     in_dim,
                     ff,
+                    0,
                     num_experts,
                     k,
                     top_k,
@@ -3263,6 +3323,7 @@ mod tests {
                 0,
                 in_dim,
                 ff,
+                0,
                 num_experts,
                 k,
                 top_k,
@@ -3324,6 +3385,7 @@ mod tests {
                     ff,
                     in_dim,
                     ff,
+                    0,
                     num_experts,
                     k,
                     top_k,
@@ -3356,6 +3418,7 @@ mod tests {
                     ff,
                     in_dim,
                     ff,
+                    0,
                     num_experts,
                     k,
                     top_k,
@@ -3369,6 +3432,155 @@ mod tests {
                 )
                 .is_err()
         );
+        Ok(())
+    }
+
+    /// Gate/up rows `[0..rows)` computed by the reference IQ4_XS x Q8_K dot (what an offload
+    /// device returns) and merged with [`moe_swiglu_merge_rows`], plus the kernel over
+    /// `[rows..ff)`, equal the kernel over all rows bit for bit.
+    #[test]
+    fn moe_row_split_with_merge_matches_full_kernel_bit_for_bit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let in_dim = 512usize;
+        let sb = in_dim / QK_K;
+        let ff = 64usize;
+        let num_experts = 7usize;
+        let top_k = 3usize;
+        let block = |seed: usize| {
+            let mut qs = [0u8; 128];
+            for (i, b) in qs.iter_mut().enumerate() {
+                *b = ((seed * 29 + i * 13) & 0xff) as u8;
+            }
+            Iq4XsBlock::from_parts(
+                0x2800 + (seed % 7) as u16,
+                ((seed * 11) & 0xffff) as u16,
+                [0x12, 0x34, 0x56, 0x78],
+                qs,
+            )
+        };
+        let gate: Vec<Iq4XsBlock> = (0..num_experts * ff * sb).map(|i| block(i + 1)).collect();
+        let up: Vec<Iq4XsBlock> = (0..num_experts * ff * sb)
+            .map(|i| block(50_000 + i))
+            .collect();
+        let gate_m = MoeExpertMatrix::Iq4Xs {
+            blocks: &gate,
+            sb_per_row: sb,
+        };
+        let up_m = MoeExpertMatrix::Iq4Xs {
+            blocks: &up,
+            sb_per_row: sb,
+        };
+        let mut pool = RowWorkerPool::new(4)?;
+        for k in 1..=4usize {
+            let total_slots = k * top_k;
+            // Overlapping routing: column c picks experts (c, c + 1, 5).
+            let indices: Vec<usize> = (0..k)
+                .flat_map(|c| [c % num_experts, (c + 1) % num_experts, 5])
+                .collect();
+            let mut unique = Vec::new();
+            let mut offsets = vec![0usize];
+            let mut slots = Vec::new();
+            for e in 0..num_experts {
+                let start = slots.len();
+                slots.extend(
+                    indices
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &x)| x == e)
+                        .map(|(s, _)| s),
+                );
+                if slots.len() > start {
+                    unique.push(e);
+                    offsets.push(slots.len());
+                }
+            }
+            let x: Vec<f32> = (0..k * in_dim)
+                .map(|i| ((i as f32) * 0.031).sin() * 0.8)
+                .collect();
+            let x_q8k = x
+                .as_chunks::<{ QK_K }>()
+                .0
+                .iter()
+                .map(|c| Q8KBlock::quantize(c))
+                .collect::<Result<Vec<_>, _>>()?;
+            for use_avx2 in [true, false] {
+                let mut full = vec![0.0_f32; total_slots * ff];
+                pool.execute_moe_batch_gate_up_swiglu(
+                    gate_m,
+                    ff,
+                    0,
+                    up_m,
+                    ff,
+                    0,
+                    in_dim,
+                    ff,
+                    0,
+                    num_experts,
+                    k,
+                    top_k,
+                    &unique,
+                    &offsets,
+                    &slots,
+                    &x,
+                    Some(&x_q8k),
+                    use_avx2,
+                    &mut full,
+                )?;
+                for rows in [0usize, 4, 28, 60] {
+                    let mut split = vec![f32::NAN; total_slots * ff];
+                    pool.execute_moe_batch_gate_up_swiglu(
+                        gate_m,
+                        ff,
+                        0,
+                        up_m,
+                        ff,
+                        0,
+                        in_dim,
+                        ff,
+                        rows,
+                        num_experts,
+                        k,
+                        top_k,
+                        &unique,
+                        &offsets,
+                        &slots,
+                        &x,
+                        Some(&x_q8k),
+                        use_avx2,
+                        &mut split,
+                    )?;
+                    for (g, &exp) in unique.iter().enumerate() {
+                        let mut gate_up = vec![0.0_f32; k * 2 * rows];
+                        for c in 0..k {
+                            let xc = &x_q8k[c * sb..(c + 1) * sb];
+                            for r in 0..rows {
+                                let row = (exp * ff + r) * sb;
+                                gate_up[c * 2 * rows + r] =
+                                    vec_dot_iq4_xs_q8_k(&gate[row..row + sb], xc)?;
+                                gate_up[c * 2 * rows + rows + r] =
+                                    vec_dot_iq4_xs_q8_k(&up[row..row + sb], xc)?;
+                            }
+                        }
+                        moe_swiglu_merge_rows(
+                            &gate_up,
+                            rows,
+                            k,
+                            &slots[offsets[g]..offsets[g + 1]],
+                            top_k,
+                            ff,
+                            &mut split,
+                        )?;
+                    }
+                    for (i, (a, b)) in full.iter().zip(&split).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "k={k} rows={rows} avx2={use_avx2} at {i}"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

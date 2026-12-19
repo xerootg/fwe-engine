@@ -100,7 +100,7 @@ struct Args {
     out_dir: Option<PathBuf>,
 }
 
-fn parse_list<T: std::str::FromStr>(v: &str) -> Result<Vec<T>, String> {
+pub(crate) fn parse_list<T: std::str::FromStr>(v: &str) -> Result<Vec<T>, String> {
     v.split(',')
         .map(|s| {
             s.trim()

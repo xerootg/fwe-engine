@@ -4,9 +4,11 @@ mod call_trace;
 mod chat;
 mod engine;
 mod fpga_call_bench;
+mod fpga_moe_bench;
 mod fpga_queue_bench;
 mod gguf_model;
 mod q8k_bench;
+mod qwen4_fpga;
 mod qwen4_model;
 mod server;
 
@@ -98,6 +100,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "verify-fpga" => cmd_verify_fpga(&args[1..]),
         "bench-fpga-calls" => fpga_call_bench::cmd_bench_fpga_calls(&args[1..]),
         "bench-fpga-queue" => fpga_queue_bench::cmd_bench_fpga_queue(&args[1..]),
+        "bench-fpga-moe" => fpga_moe_bench::cmd_bench_fpga_moe(&args[1..]),
         "bench-q8k" => q8k_bench::cmd_bench_q8k(&args[1..]),
         "verify-split" => {
             if args.len() > 1 {
@@ -141,6 +144,9 @@ fn print_usage() {
         "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
     );
     println!(
+        "  --fpga-share: Qwen3.8, share of each dense FFN matrix's rows (default 0.08); Qwen4, share of each routed expert's gate and up rows (default 0.06)"
+    );
+    println!(
         "  verify-cuda                        Verify all 10 CUDA warp kernels against fwe-core"
     );
     println!(
@@ -157,6 +163,9 @@ fn print_usage() {
     );
     println!(
         "  bench-fpga-queue [--dev /dev/xdma0 | --sim] [--fpga-cpu N] [--iters N] [--warmup N]  Qwen4 expert-shaped batches: one call per job against one descriptor-queue batch"
+    );
+    println!(
+        "  bench-fpga-moe [--dev /dev/xdma0 | --sim] [--threads N] [--fpga-cpu N] [--shares 0.06,0.11,0.18] [--k 1,2,4] [--unique N] [--iters N] [--warmup N]  One Qwen4 routed-expert layer: CPU-only against the CPU+FPGA gate/up split, bit-checked"
     );
     println!(
         "  bench-q8k [--threads N] [--widths 5120,17408] [--k 1,2] [--iters N] [--warmup N]  Q8_K activation quantize time, calling thread vs worker pool"
@@ -1407,9 +1416,48 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 ms(p.lm_head_ns),
                 (total_ms - accounted).max(0.0),
             );
+            if let Some(model) = engine.qwen4_model() {
+                eprintln!("  {}", format_qwen4_moe_profile(model, decode_steps));
+            }
         }
     }
     Ok(())
+}
+
+/// One profile line for the routed experts: mean unique experts per grouped call and, with the
+/// FPGA split, its calling-thread time per step (submit, wait, merge), batches and stream rate.
+fn format_qwen4_moe_profile(model: &qwen4_model::Qwen4GgufModel, steps: usize) -> String {
+    let c = model.moe_counters();
+    let d = steps.max(1) as f64;
+    let mean_u = c.unique_experts as f64 / c.grouped_calls.max(1) as f64;
+    let mut line = format!(
+        "moe_grouped_calls={} (U={mean_u:.1} unique experts/call)",
+        c.grouped_calls
+    );
+    if let Some(f) = model.fpga_moe_stats() {
+        let weight_bytes =
+            (f.xdma.beats_written as f64) * (fwe_backend_fpga::FPGA_AXI_BEAT_BYTES as f64);
+        let engine_ns = f.xdma.engine_time_ns();
+        line.push_str(&format!(
+            " | fpga_moe={:.2} (wait={:.2}, batches={}, jobs={}, engine={:.2} GB/s)",
+            f.total_ns as f64 / 1e6 / d,
+            f.wait_ns as f64 / 1e6 / d,
+            f.batches,
+            f.jobs,
+            if engine_ns > 0.0 {
+                weight_bytes / engine_ns
+            } else {
+                0.0
+            },
+        ));
+    }
+    if model
+        .fpga_split()
+        .is_some_and(qwen4_fpga::MoeFpgaSplit::faulted)
+    {
+        line.push_str(" | fpga_moe FAULTED, routed experts on the CPU");
+    }
+    line
 }
 
 /// Flushes complete UTF-8 prefixes into `out`, replacing invalid sequences with U+FFFD and

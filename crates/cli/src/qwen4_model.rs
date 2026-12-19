@@ -15,7 +15,11 @@
 
 use std::fmt;
 
-use crate::gguf_model::CudaStateConfig;
+use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig};
+use crate::qwen4_fpga::{
+    DEFAULT_MOE_FPGA_SHARE, ExpertRows, MoeFpgaError, MoeFpgaPlacement, MoeFpgaSplit, MoeFpgaStats,
+    moe_fpga_rows,
+};
 use fwe_backend_cpu::{CpuBackend, MAX_MOE_BATCH_SLOTS, MoeExpertMatrix};
 use fwe_backend_cuda::{
     CudaBackend, CudaFullAttnQkvHandles, CudaGdnBetaAlphaHandles, CudaGdnLayerHandle,
@@ -50,6 +54,7 @@ pub enum Qwen4GgufError {
     InvalidQuantLayout(String),
     NonFiniteTensor(String),
     DimensionOverflow,
+    Fpga(MoeFpgaError),
 }
 
 impl fmt::Display for Qwen4GgufError {
@@ -73,6 +78,7 @@ impl fmt::Display for Qwen4GgufError {
                 write!(f, "non-finite value in Qwen4 tensor `{name}`")
             }
             Self::DimensionOverflow => write!(f, "Qwen4 dimension arithmetic overflow"),
+            Self::Fpga(err) => write!(f, "{err}"),
         }
     }
 }
@@ -694,6 +700,18 @@ pub struct Qwen4GgufModel {
     shexp_down_buf: Vec<f32>,
     shexp_gate_scores: [f32; MAX_BATCH_COLUMNS],
     ple_row_buf: Vec<u8>,
+    /// FPGA share of the routed experts' gate/up rows (`--fpga-dev`).
+    fpga: Option<MoeFpgaSplit>,
+    moe_counters: MoeCallCounters,
+}
+
+/// Counts of routed-expert calls that went through the expert-grouped path.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MoeCallCounters {
+    /// Grouped calls (one per layer per trunk pass).
+    pub grouped_calls: u64,
+    /// Unique experts summed over those calls (mean U = this / `grouped_calls`).
+    pub unique_experts: u64,
 }
 
 fn read_f32_validated(
@@ -1194,6 +1212,112 @@ fn load_block_weights(
     })
 }
 
+/// Opens the FPGA in `cfg` and places the leading gate/up rows of every trunk layer whose
+/// routed experts are IQ4_XS, layer by layer until card DDR4 runs out. `None` when the
+/// bitstream has no descriptor queue: the model then loads CPU-only, with a warning.
+fn place_experts_on_fpga(
+    cfg: &FpgaSplitConfig,
+    layers: &[Qwen4BlockWeights],
+    config: &Qwen4Config,
+) -> Result<Option<MoeFpgaSplit>, Qwen4GgufError> {
+    let moe = config.moe();
+    let ff = moe.expert_intermediate_size();
+    let n_exp = moe.num_experts();
+    let share = cfg.row_share_or(DEFAULT_MOE_FPGA_SHARE);
+    let rows = moe_fpga_rows(ff, share);
+    if rows == 0 || rows >= ff {
+        return Err(Qwen4GgufError::Fpga(MoeFpgaError::ShareOutOfRange {
+            share,
+            ff,
+        }));
+    }
+    let dev = cfg
+        .open(2 * rows)
+        .map_err(|e| Qwen4GgufError::Fpga(MoeFpgaError::Fpga(e)))?;
+    let max_jobs = MAX_BATCH_COLUMNS
+        .checked_mul(moe.experts_per_tok())
+        .ok_or(Qwen4GgufError::DimensionOverflow)?
+        .min(n_exp);
+    let Some(mut split) = cpu_only_without_queue(MoeFpgaSplit::new(
+        dev,
+        share,
+        ff,
+        layers.len(),
+        cfg.max_k(),
+        max_jobs,
+    ))?
+    else {
+        return Ok(None);
+    };
+    for (il, blk) in layers.iter().enumerate() {
+        let (gate, up) = match &blk.moe.gate_up_exps {
+            MoeGateUpExps::Merged(Q4Experts3d::Iq4Xs { blocks, sb_per_row }) => (
+                ExpertRows {
+                    blocks,
+                    sb_per_row: *sb_per_row,
+                    expert_rows: 2 * ff,
+                    row_offset: 0,
+                },
+                ExpertRows {
+                    blocks,
+                    sb_per_row: *sb_per_row,
+                    expert_rows: 2 * ff,
+                    row_offset: ff,
+                },
+            ),
+            MoeGateUpExps::Separate {
+                gate:
+                    Q4Experts3d::Iq4Xs {
+                        blocks: g,
+                        sb_per_row: gsb,
+                    },
+                up:
+                    Q4Experts3d::Iq4Xs {
+                        blocks: u,
+                        sb_per_row: usb,
+                    },
+            } => (
+                ExpertRows {
+                    blocks: g,
+                    sb_per_row: *gsb,
+                    expert_rows: ff,
+                    row_offset: 0,
+                },
+                ExpertRows {
+                    blocks: u,
+                    sb_per_row: *usb,
+                    expert_rows: ff,
+                    row_offset: 0,
+                },
+            ),
+            _ => continue,
+        };
+        if split
+            .place_layer(il, n_exp, gate, up)
+            .map_err(Qwen4GgufError::Fpga)?
+            == MoeFpgaPlacement::OutOfDdr4
+        {
+            break;
+        }
+    }
+    Ok(Some(split))
+}
+
+/// Maps a bitstream without a descriptor queue to `None` (CPU-only, with a warning), so an
+/// older engine image does not stop the model from loading; other errors stay errors.
+fn cpu_only_without_queue(
+    split: Result<MoeFpgaSplit, MoeFpgaError>,
+) -> Result<Option<MoeFpgaSplit>, Qwen4GgufError> {
+    match split {
+        Ok(split) => Ok(Some(split)),
+        Err(err @ MoeFpgaError::QueueUnsupported) => {
+            eprintln!("warning: {err}; routed experts stay on the CPU");
+            Ok(None)
+        }
+        Err(err) => Err(Qwen4GgufError::Fpga(err)),
+    }
+}
+
 impl Qwen4GgufModel {
     /// Loads a `qwen4exp` single- or multi-shard GGUF checkpoint.
     ///
@@ -1205,15 +1329,17 @@ impl Qwen4GgufModel {
         num_threads: usize,
         gpu_vram_budget_bytes: u64,
     ) -> Result<Self, Qwen4GgufError> {
-        Self::from_sharded_gguf_with_state(gguf, num_threads, gpu_vram_budget_bytes, None)
+        Self::from_sharded_gguf_with_state(gguf, num_threads, gpu_vram_budget_bytes, None, None)
     }
 
-    /// Loads a `qwen4exp` GGUF checkpoint with optional GPU-resident QSA KV + Indexer allocation.
+    /// Loads a `qwen4exp` GGUF checkpoint with optional GPU-resident QSA KV + Indexer allocation
+    /// and, with `fpga_cfg`, a share of every IQ4_XS trunk expert's gate/up rows on the FPGA.
     pub fn from_sharded_gguf_with_state(
         mut gguf: ShardedGgufFile,
         num_threads: usize,
         gpu_vram_budget_bytes: u64,
         cuda_state: Option<CudaStateConfig>,
+        fpga_cfg: Option<&FpgaSplitConfig>,
     ) -> Result<Self, Qwen4GgufError> {
         let config = gguf.extract_qwen4_config().map_err(Qwen4GgufError::Gguf)?;
         let h = config.hidden_size();
@@ -1424,6 +1550,10 @@ impl Qwen4GgufModel {
             layers
                 .push(slot.ok_or_else(|| Qwen4GgufError::MissingTensor("trunk layer".to_owned()))?);
         }
+        let fpga = fpga_cfg
+            .map(|cfg| place_experts_on_fpga(cfg, &layers, &config))
+            .transpose()?
+            .flatten();
 
         // Allocate GPU-resident GDN states (65.9 MiB active + 65.9 MiB snapshot across 30 layers)
         // ahead of optional MTP weights so linear-attention recurrence never falls back to scalar CPU.
@@ -1634,6 +1764,8 @@ impl Qwen4GgufModel {
             shexp_down_buf: vec![0.0_f32; shexp_down_len],
             shexp_gate_scores: [0.0_f32; MAX_BATCH_COLUMNS],
             ple_row_buf: vec![0u8; ple_row_bytes],
+            fpga,
+            moe_counters: MoeCallCounters::default(),
         })
     }
 
@@ -1667,6 +1799,31 @@ impl Qwen4GgufModel {
         self.cpu.avx2_enabled()
     }
 
+    /// The FPGA expert split, when `--fpga-dev` was given.
+    #[must_use]
+    pub const fn fpga_split(&self) -> Option<&MoeFpgaSplit> {
+        self.fpga.as_ref()
+    }
+
+    /// FPGA counters since the last [`Self::reset_moe_stats`].
+    #[must_use]
+    pub fn fpga_moe_stats(&self) -> Option<MoeFpgaStats> {
+        self.fpga.as_ref().map(MoeFpgaSplit::stats)
+    }
+
+    /// Grouped routed-expert call counters since the last [`Self::reset_moe_stats`].
+    #[must_use]
+    pub const fn moe_counters(&self) -> MoeCallCounters {
+        self.moe_counters
+    }
+
+    pub fn reset_moe_stats(&mut self) {
+        self.moe_counters = MoeCallCounters::default();
+        if let Some(f) = self.fpga.as_mut() {
+            f.reset_stats();
+        }
+    }
+
     #[must_use]
     pub fn cuda_vram_allocated_bytes(&self) -> u64 {
         self.cuda
@@ -1692,6 +1849,137 @@ impl Qwen4GgufModel {
     #[must_use]
     pub const fn cuda_mtp_qsa_active(&self) -> bool {
         self.cuda_mtp_kv.is_some()
+    }
+
+    /// One column's routed experts on the CPU (gate+up+SwiGLU, then down and weighted sum).
+    fn execute_moe_routed_experts_cpu(
+        &mut self,
+        layer: usize,
+        x_col: &[f32],
+        expert_indices: &[usize],
+        expert_weights: &[f32],
+        out_col: &mut [f32],
+    ) -> Result<(), Qwen4RunnerError> {
+        let moe_spec = self.config.moe();
+        let ff = moe_spec.expert_intermediate_size();
+        let n_exp = moe_spec.num_experts();
+        let max_top_k = moe_spec.experts_per_tok();
+        let h = self.config.hidden_size();
+        let active_k = expert_indices.len();
+        if active_k != expert_weights.len() {
+            return Err(Qwen4RunnerError::Backend(
+                "MoE expert_indices and expert_weights length mismatch".to_owned(),
+            ));
+        }
+        if active_k > max_top_k {
+            return Err(Qwen4RunnerError::Backend(
+                "MoE active expert count exceeds configured top_k".to_owned(),
+            ));
+        }
+        if x_col.len() != h || out_col.len() != h {
+            return Err(Qwen4RunnerError::Backend(
+                "MoE routed expert input/output length mismatch".to_owned(),
+            ));
+        }
+        let blk = if layer < self.layers.len() {
+            &self.layers[layer]
+        } else if layer == self.layers.len() {
+            &self
+                .mtp
+                .as_ref()
+                .ok_or(Qwen4RunnerError::MtpNotSupported)?
+                .block
+        } else {
+            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+        };
+        if active_k == 0 {
+            out_col.fill(0.0);
+            return Ok(());
+        }
+
+        let (gate_mat, gate_rows, gate_off, up_mat, up_rows, up_off, needs_x_q8k) =
+            match &blk.moe.gate_up_exps {
+                MoeGateUpExps::Merged(exps) => {
+                    let m = exps.as_moe_matrix();
+                    (m, 2 * ff, 0, m, 2 * ff, ff, exps.is_iq4_xs())
+                }
+                MoeGateUpExps::Separate { gate, up } => (
+                    gate.as_moe_matrix(),
+                    ff,
+                    0,
+                    up.as_moe_matrix(),
+                    ff,
+                    0,
+                    gate.is_iq4_xs() || up.is_iq4_xs(),
+                ),
+            };
+        let x_q8k = if needs_x_q8k {
+            if !h.is_multiple_of(QK_K) {
+                return Err(Qwen4RunnerError::Backend(
+                    "IQ4_XS MoE gate+up hidden_size is not a multiple of QK_K".to_owned(),
+                ));
+            }
+            Some(quantize_q8k_into(
+                &mut self.cpu,
+                x_col,
+                h,
+                1,
+                h / QK_K,
+                &mut self.q8k_scratch,
+            )?)
+        } else {
+            None
+        };
+        let hidden_len = active_k * ff;
+        self.cpu
+            .execute_moe_gate_up_swiglu(
+                gate_mat,
+                gate_rows,
+                gate_off,
+                up_mat,
+                up_rows,
+                up_off,
+                h,
+                ff,
+                n_exp,
+                expert_indices,
+                x_col,
+                x_q8k,
+                &mut self.moe_hidden_buf[..hidden_len],
+            )
+            .map_err(|err| Qwen4RunnerError::Backend(format!("MoE gate+up SwiGLU: {err}")))?;
+
+        let down_mat = blk.moe.down_exps.as_moe_matrix();
+        let hidden_q8k = if blk.moe.down_exps.is_iq4_xs() {
+            if !ff.is_multiple_of(QK_K) {
+                return Err(Qwen4RunnerError::Backend(
+                    "IQ4_XS MoE down expert_intermediate_size is not a multiple of QK_K".to_owned(),
+                ));
+            }
+            Some(quantize_q8k_into(
+                &mut self.cpu,
+                &self.moe_hidden_buf[..hidden_len],
+                ff,
+                active_k,
+                ff / QK_K,
+                &mut self.q8k_scratch,
+            )?)
+        } else {
+            None
+        };
+        self.cpu
+            .execute_moe_down_weighted_sum(
+                down_mat,
+                ff,
+                h,
+                n_exp,
+                expert_indices,
+                expert_weights,
+                &self.moe_hidden_buf[..hidden_len],
+                hidden_q8k,
+                out_col,
+            )
+            .map_err(|err| Qwen4RunnerError::Backend(format!("MoE down sum: {err}")))
     }
 
     fn block(&self, layer: usize) -> Result<&Qwen4BlockWeights, Qwen4RunnerError> {
@@ -2709,126 +2997,18 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         expert_weights: &[f32],
         out_col: &mut [f32],
     ) -> Result<(), Qwen4RunnerError> {
-        let moe_spec = self.config.moe();
-        let ff = moe_spec.expert_intermediate_size();
-        let n_exp = moe_spec.num_experts();
-        let max_top_k = moe_spec.experts_per_tok();
-        let h = self.config.hidden_size();
-        let active_k = expert_indices.len();
-        if active_k != expert_weights.len() {
-            return Err(Qwen4RunnerError::Backend(
-                "MoE expert_indices and expert_weights length mismatch".to_owned(),
-            ));
-        }
-        if active_k > max_top_k {
-            return Err(Qwen4RunnerError::Backend(
-                "MoE active expert count exceeds configured top_k".to_owned(),
-            ));
-        }
-        if x_col.len() != h || out_col.len() != h {
-            return Err(Qwen4RunnerError::Backend(
-                "MoE routed expert input/output length mismatch".to_owned(),
-            ));
-        }
-        let blk = if layer < self.layers.len() {
-            &self.layers[layer]
-        } else if layer == self.layers.len() {
-            &self
-                .mtp
-                .as_ref()
-                .ok_or(Qwen4RunnerError::MtpNotSupported)?
-                .block
-        } else {
-            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
-        };
-        if active_k == 0 {
-            out_col.fill(0.0);
-            return Ok(());
-        }
-
-        let (gate_mat, gate_rows, gate_off, up_mat, up_rows, up_off, needs_x_q8k) =
-            match &blk.moe.gate_up_exps {
-                MoeGateUpExps::Merged(exps) => {
-                    let m = exps.as_moe_matrix();
-                    (m, 2 * ff, 0, m, 2 * ff, ff, exps.is_iq4_xs())
-                }
-                MoeGateUpExps::Separate { gate, up } => (
-                    gate.as_moe_matrix(),
-                    ff,
-                    0,
-                    up.as_moe_matrix(),
-                    ff,
-                    0,
-                    gate.is_iq4_xs() || up.is_iq4_xs(),
-                ),
-            };
-        let x_q8k = if needs_x_q8k {
-            if !h.is_multiple_of(QK_K) {
-                return Err(Qwen4RunnerError::Backend(
-                    "IQ4_XS MoE gate+up hidden_size is not a multiple of QK_K".to_owned(),
-                ));
-            }
-            Some(quantize_q8k_into(
-                &mut self.cpu,
+        if !expert_indices.is_empty() && self.fpga.as_ref().is_some_and(|f| f.handles(layer, 1)) {
+            return self.execute_moe_routed_experts_batch(
+                layer,
                 x_col,
-                h,
                 1,
-                h / QK_K,
-                &mut self.q8k_scratch,
-            )?)
-        } else {
-            None
-        };
-        let hidden_len = active_k * ff;
-        self.cpu
-            .execute_moe_gate_up_swiglu(
-                gate_mat,
-                gate_rows,
-                gate_off,
-                up_mat,
-                up_rows,
-                up_off,
-                h,
-                ff,
-                n_exp,
-                expert_indices,
-                x_col,
-                x_q8k,
-                &mut self.moe_hidden_buf[..hidden_len],
-            )
-            .map_err(|err| Qwen4RunnerError::Backend(format!("MoE gate+up SwiGLU: {err}")))?;
-
-        let down_mat = blk.moe.down_exps.as_moe_matrix();
-        let hidden_q8k = if blk.moe.down_exps.is_iq4_xs() {
-            if !ff.is_multiple_of(QK_K) {
-                return Err(Qwen4RunnerError::Backend(
-                    "IQ4_XS MoE down expert_intermediate_size is not a multiple of QK_K".to_owned(),
-                ));
-            }
-            Some(quantize_q8k_into(
-                &mut self.cpu,
-                &self.moe_hidden_buf[..hidden_len],
-                ff,
-                active_k,
-                ff / QK_K,
-                &mut self.q8k_scratch,
-            )?)
-        } else {
-            None
-        };
-        self.cpu
-            .execute_moe_down_weighted_sum(
-                down_mat,
-                ff,
-                h,
-                n_exp,
+                expert_indices.len(),
                 expert_indices,
                 expert_weights,
-                &self.moe_hidden_buf[..hidden_len],
-                hidden_q8k,
                 out_col,
-            )
-            .map_err(|err| Qwen4RunnerError::Backend(format!("MoE down sum: {err}")))
+            );
+        }
+        self.execute_moe_routed_experts_cpu(layer, x_col, expert_indices, expert_weights, out_col)
     }
 
     fn execute_moe_routed_experts_batch(
@@ -2841,8 +3021,15 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         expert_weights: &[f32],
         out: &mut [f32],
     ) -> Result<(), Qwen4RunnerError> {
-        if k == 1 {
-            return self.execute_moe_routed_experts(layer, x, expert_indices, expert_weights, out);
+        let fpga_on = self.fpga.as_ref().is_some_and(|f| f.handles(layer, k));
+        if k == 1 && !fpga_on {
+            return self.execute_moe_routed_experts_cpu(
+                layer,
+                x,
+                expert_indices,
+                expert_weights,
+                out,
+            );
         }
         let moe_spec = self.config.moe();
         let ff = moe_spec.expert_intermediate_size();
@@ -2875,7 +3062,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         }
         if total_slots > MAX_MOE_BATCH_SLOTS {
             for col in 0..k {
-                self.execute_moe_routed_experts(
+                self.execute_moe_routed_experts_cpu(
                     layer,
                     &x[col * h..(col + 1) * h],
                     &expert_indices[col * top_k..(col + 1) * top_k],
@@ -2966,8 +3153,30 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             None
         };
         let hidden_len = total_slots * ff;
-        self.cpu
-            .execute_moe_batch_gate_up_swiglu(
+        self.moe_counters.grouped_calls += 1;
+        self.moe_counters.unique_experts += n_uniq as u64;
+
+        // FPGA rows `[0..first_row)` of every unique expert run as one queue batch while the
+        // CPU pool computes rows `[first_row..ff)`. A failed submit or finish turns the split
+        // off for good (`MoeFpgaSplit::faulted`) and the CPU computes every row instead; it
+        // holds every expert's full weights, so the output stays bit-identical.
+        let fpga = if fpga_on { self.fpga.as_mut() } else { None };
+        let (mut first_row, mut pending) = match (fpga, x_q8k) {
+            (Some(f), Some(q)) if f.takes_experts(n_uniq) => {
+                match f.submit(layer, q, k, &self.moe_uniq_exps[..n_uniq]) {
+                    Ok(pending) => (f.rows(), Some(pending)),
+                    Err(err) => {
+                        eprintln!(
+                            "warning: MoE FPGA submit failed, routed experts stay on the CPU from now on: {err}"
+                        );
+                        (0, None)
+                    }
+                }
+            }
+            _ => (0, None),
+        };
+        let cpu_res = loop {
+            let res = self.cpu.execute_moe_batch_gate_up_swiglu(
                 gate_mat,
                 gate_rows,
                 gate_off,
@@ -2976,6 +3185,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 up_off,
                 h,
                 ff,
+                first_row,
                 n_exp,
                 k,
                 top_k,
@@ -2985,7 +3195,29 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 x,
                 x_q8k,
                 &mut self.moe_hidden_buf[..hidden_len],
-            )
+            );
+            let (Some(pending), Some(f)) = (pending.take(), self.fpga.as_mut()) else {
+                break res;
+            };
+            match f.finish(
+                pending,
+                k,
+                &self.moe_group_offsets[..=n_uniq],
+                &self.moe_group_slots[..total_slots],
+                top_k,
+                ff,
+                &mut self.moe_hidden_buf[..hidden_len],
+            ) {
+                Ok(()) => break res,
+                Err(err) => {
+                    eprintln!(
+                        "warning: MoE FPGA batch failed, recomputing on the CPU; routed experts stay on the CPU from now on: {err}"
+                    );
+                    first_row = 0;
+                }
+            }
+        };
+        cpu_res
             .map_err(|err| Qwen4RunnerError::Backend(format!("MoE batch gate+up SwiGLU: {err}")))?;
 
         let down_mat = blk.moe.down_exps.as_moe_matrix();
@@ -3654,6 +3886,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qwen4_fpga::InjectedFault;
 
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3664,6 +3897,7 @@ mod tests {
     use fwe_runtime::qwen4_model::Qwen4Runner;
 
     use crate::engine::ActiveEngine;
+    use crate::gguf_model::FpgaSplitConfig;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -4508,14 +4742,32 @@ mod tests {
         out
     }
 
-    #[test]
-    fn iq4_xs_3d_experts_and_shared_gate_match_direct_q8k_reference_across_layouts()
-    -> Result<(), Box<dyn std::error::Error>> {
+    /// A two-layer `qwen4exp` GGUF with real IQ4_XS routed experts (h = expert ff = 256, four
+    /// experts, top-2), plus layer 0's raw expert and shared-expert bytes.
+    struct Iq4XsQwen4Fixture {
+        dir: PathBuf,
+        gpath: PathBuf,
+        l0_gate_exps: Vec<Vec<u8>>,
+        l0_up_exps: Vec<Vec<u8>>,
+        l0_down_exps: Vec<Vec<u8>>,
+        l0_shexp_gate_inp: Vec<u8>,
+        l0_shexp_gate: Vec<u8>,
+        l0_shexp_up: Vec<u8>,
+        l0_shexp_down: Vec<u8>,
+    }
+
+    const IQ4_FIXTURE_H: u64 = 256;
+    const IQ4_FIXTURE_EXP_FF: u64 = 256;
+    const IQ4_FIXTURE_SHEXP_FF: u64 = 256;
+
+    fn write_iq4_xs_qwen4_fixture(
+        merged_layout: bool,
+    ) -> Result<Iq4XsQwen4Fixture, Box<dyn std::error::Error>> {
         // Block-aligned h=256, exp_ff=256, shexp_ff=256 exercising real IQ4_XS (GGML type 23)
         // for 3D MoE experts (merged and separate), shared gate `ffn_gate_inp_shexp`, and
         // shared expert projections, checking both direct Q8_K reference and K=3 vs K=1 logits.
         const GGML_IQ4_XS: u32 = 23;
-        let h: u64 = 256;
+        let h = IQ4_FIXTURE_H;
         let hc: u64 = 2;
         let hc_dim = h * hc;
         let lr: u64 = 16;
@@ -4534,364 +4786,397 @@ mod tests {
         let val_dim = lin_v * lin_hd;
         let conv_dim = 2 * lin_k * lin_hd + val_dim;
         let n_exp: u64 = 4;
-        let exp_ff: u64 = 256;
-        let shexp_ff: u64 = 256;
+        let exp_ff = IQ4_FIXTURE_EXP_FF;
+        let shexp_ff = IQ4_FIXTURE_SHEXP_FF;
 
         let (tokens, token_types) = gpt2_byte_vocab_plus_specials()?;
         let vocab = tokens.len() as u64;
 
-        for merged_layout in [true, false] {
-            let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "fwe_qwen4_iq4xs_test_{}_{}_{}",
-                std::process::id(),
-                id,
-                if merged_layout { "merged" } else { "sep" }
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fwe_qwen4_iq4xs_test_{}_{}_{}",
+            std::process::id(),
+            id,
+            if merged_layout { "merged" } else { "sep" }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let gpath = dir.join("tiny-qwen4-iq4xs.gguf");
+
+        let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = vec![
+            (
+                "token_embd.weight".into(),
+                vec![h, vocab],
+                0,
+                det_f32_bytes(1, (h * vocab) as usize),
+            ),
+            (
+                "output_hc_norm.weight".into(),
+                vec![h, hc],
+                0,
+                ones_f32_bytes(hc_dim as usize),
+            ),
+            (
+                "output_hc_down.weight".into(),
+                vec![hc_dim, lr],
+                0,
+                det_f32_bytes(2, (hc_dim * lr) as usize),
+            ),
+            (
+                "output_hc_up.weight".into(),
+                vec![lr, hc_dim],
+                0,
+                det_f32_bytes(3, (lr * hc_dim) as usize),
+            ),
+            (
+                "output.weight".into(),
+                vec![h, vocab],
+                GGML_IQ4_XS,
+                det_iq4_xs_bytes(4, h as usize, vocab as usize),
+            ),
+        ];
+
+        // Keep layer 0's raw IQ4_XS expert & shared-expert bytes for direct reference checks.
+        let mut l0_gate_exps = Vec::new();
+        let mut l0_up_exps = Vec::new();
+        let mut l0_down_exps = Vec::new();
+        let mut l0_shexp_gate_inp = Vec::new();
+        let mut l0_shexp_gate = Vec::new();
+        let mut l0_shexp_up = Vec::new();
+        let mut l0_shexp_down = Vec::new();
+
+        // 2 trunk layers: layer 0 Linear (GDN), layer 1 Full (QSA).
+        for il in 0..2usize {
+            tensors.push((
+                format!("blk.{il}.hc_attn_norm.weight"),
+                vec![h, hc],
+                0,
+                ones_f32_bytes(hc_dim as usize),
             ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir)?;
-            let gpath = dir.join("tiny-qwen4-iq4xs.gguf");
+            tensors.push((
+                format!("blk.{il}.hc_attn_down_inject.weight"),
+                vec![hc_dim, lr + hc],
+                0,
+                det_f32_bytes(10 + il, (hc_dim * (lr + hc)) as usize),
+            ));
+            tensors.push((
+                format!("blk.{il}.hc_attn_up.weight"),
+                vec![lr, hc_dim],
+                0,
+                det_f32_bytes(20 + il, (lr * hc_dim) as usize),
+            ));
 
-            let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = vec![
-                (
-                    "token_embd.weight".into(),
-                    vec![h, vocab],
-                    0,
-                    det_f32_bytes(1, (h * vocab) as usize),
-                ),
-                (
-                    "output_hc_norm.weight".into(),
-                    vec![h, hc],
-                    0,
-                    ones_f32_bytes(hc_dim as usize),
-                ),
-                (
-                    "output_hc_down.weight".into(),
-                    vec![hc_dim, lr],
-                    0,
-                    det_f32_bytes(2, (hc_dim * lr) as usize),
-                ),
-                (
-                    "output_hc_up.weight".into(),
-                    vec![lr, hc_dim],
-                    0,
-                    det_f32_bytes(3, (lr * hc_dim) as usize),
-                ),
-                (
-                    "output.weight".into(),
-                    vec![h, vocab],
-                    GGML_IQ4_XS,
-                    det_iq4_xs_bytes(4, h as usize, vocab as usize),
-                ),
-            ];
-
-            // Keep layer 0's raw IQ4_XS expert & shared-expert bytes for direct reference checks.
-            let mut l0_gate_exps = Vec::new();
-            let mut l0_up_exps = Vec::new();
-            let mut l0_down_exps = Vec::new();
-            let mut l0_shexp_gate_inp = Vec::new();
-            let mut l0_shexp_gate = Vec::new();
-            let mut l0_shexp_up = Vec::new();
-            let mut l0_shexp_down = Vec::new();
-
-            // 2 trunk layers: layer 0 Linear (GDN), layer 1 Full (QSA).
-            for il in 0..2usize {
+            if il == 0 {
                 tensors.push((
-                    format!("blk.{il}.hc_attn_norm.weight"),
-                    vec![h, hc],
+                    format!("blk.{il}.attn_qkv_gate.weight"),
+                    vec![h, conv_dim + val_dim],
                     0,
-                    ones_f32_bytes(hc_dim as usize),
+                    det_f32_bytes(30, (h * (conv_dim + val_dim)) as usize),
                 ));
                 tensors.push((
-                    format!("blk.{il}.hc_attn_down_inject.weight"),
-                    vec![hc_dim, lr + hc],
+                    format!("blk.{il}.ssm_beta_alpha.weight"),
+                    vec![h, 2 * lin_v],
                     0,
-                    det_f32_bytes(10 + il, (hc_dim * (lr + hc)) as usize),
+                    det_f32_bytes(31, (h * 2 * lin_v) as usize),
                 ));
                 tensors.push((
-                    format!("blk.{il}.hc_attn_up.weight"),
-                    vec![lr, hc_dim],
+                    format!("blk.{il}.ssm_conv1d.weight"),
+                    vec![conv_k, conv_dim],
                     0,
-                    det_f32_bytes(20 + il, (lr * hc_dim) as usize),
+                    det_f32_bytes(32, (conv_k * conv_dim) as usize),
                 ));
-
-                if il == 0 {
-                    tensors.push((
-                        format!("blk.{il}.attn_qkv_gate.weight"),
-                        vec![h, conv_dim + val_dim],
-                        0,
-                        det_f32_bytes(30, (h * (conv_dim + val_dim)) as usize),
-                    ));
-                    tensors.push((
-                        format!("blk.{il}.ssm_beta_alpha.weight"),
-                        vec![h, 2 * lin_v],
-                        0,
-                        det_f32_bytes(31, (h * 2 * lin_v) as usize),
-                    ));
-                    tensors.push((
-                        format!("blk.{il}.ssm_conv1d.weight"),
-                        vec![conv_k, conv_dim],
-                        0,
-                        det_f32_bytes(32, (conv_k * conv_dim) as usize),
-                    ));
-                    tensors.push((
-                        format!("blk.{il}.ssm_dt.bias"),
-                        vec![lin_v],
-                        0,
-                        det_f32_bytes(33, lin_v as usize),
-                    ));
-                    let mut neg_a = Vec::with_capacity((lin_v * 4) as usize);
-                    for _ in 0..lin_v {
-                        neg_a.extend_from_slice(&(-0.3_f32).to_le_bytes());
-                    }
-                    tensors.push((format!("blk.{il}.ssm_a"), vec![lin_v], 0, neg_a));
-                    tensors.push((
-                        format!("blk.{il}.ssm_norm.weight"),
-                        vec![lin_hd],
-                        0,
-                        ones_f32_bytes(lin_hd as usize),
-                    ));
-                    tensors.push((
-                        format!("blk.{il}.ssm_out.weight"),
-                        vec![val_dim, h],
-                        0,
-                        det_f32_bytes(34, (val_dim * h) as usize),
-                    ));
-                } else {
-                    tensors.push((
-                        format!("blk.{il}.attn_qkv.weight"),
-                        vec![h, q_gate_dim + 2 * kv_dim],
-                        0,
-                        det_f32_bytes(40, (h * (q_gate_dim + 2 * kv_dim)) as usize),
-                    ));
-                    tensors.push((
-                        format!("blk.{il}.attn_q_norm.weight"),
-                        vec![hd],
-                        0,
-                        ones_f32_bytes(hd as usize),
-                    ));
-                    tensors.push((
-                        format!("blk.{il}.attn_k_norm.weight"),
-                        vec![hd],
-                        0,
-                        ones_f32_bytes(hd as usize),
-                    ));
-                    tensors.push((
-                        format!("blk.{il}.indexer.q_proj.weight"),
-                        vec![h, idx_h * idx_hd],
-                        0,
-                        det_f32_bytes(41, (h * idx_h * idx_hd) as usize),
-                    ));
-                    tensors.push((
-                        format!("blk.{il}.indexer.k_proj.weight"),
-                        vec![h, idx_hd],
-                        0,
-                        det_f32_bytes(42, (h * idx_hd) as usize),
-                    ));
-                    tensors.push((
-                        format!("blk.{il}.indexer.q_norm.weight"),
-                        vec![idx_hd],
-                        0,
-                        ones_f32_bytes(idx_hd as usize),
-                    ));
-                    tensors.push((
-                        format!("blk.{il}.indexer.k_norm.weight"),
-                        vec![idx_hd],
-                        0,
-                        ones_f32_bytes(idx_hd as usize),
-                    ));
-                    tensors.push((
-                        format!("blk.{il}.attn_output.weight"),
-                        vec![q_dim, h],
-                        0,
-                        det_f32_bytes(43, (q_dim * h) as usize),
-                    ));
+                tensors.push((
+                    format!("blk.{il}.ssm_dt.bias"),
+                    vec![lin_v],
+                    0,
+                    det_f32_bytes(33, lin_v as usize),
+                ));
+                let mut neg_a = Vec::with_capacity((lin_v * 4) as usize);
+                for _ in 0..lin_v {
+                    neg_a.extend_from_slice(&(-0.3_f32).to_le_bytes());
                 }
-
+                tensors.push((format!("blk.{il}.ssm_a"), vec![lin_v], 0, neg_a));
                 tensors.push((
-                    format!("blk.{il}.hc_ffn_norm.weight"),
-                    vec![h, hc],
+                    format!("blk.{il}.ssm_norm.weight"),
+                    vec![lin_hd],
                     0,
-                    ones_f32_bytes(hc_dim as usize),
+                    ones_f32_bytes(lin_hd as usize),
                 ));
                 tensors.push((
-                    format!("blk.{il}.hc_ffn_down_inject.weight"),
-                    vec![hc_dim, lr + hc],
+                    format!("blk.{il}.ssm_out.weight"),
+                    vec![val_dim, h],
                     0,
-                    det_f32_bytes(50 + il, (hc_dim * (lr + hc)) as usize),
+                    det_f32_bytes(34, (val_dim * h) as usize),
                 ));
+            } else {
                 tensors.push((
-                    format!("blk.{il}.hc_ffn_up.weight"),
-                    vec![lr, hc_dim],
+                    format!("blk.{il}.attn_qkv.weight"),
+                    vec![h, q_gate_dim + 2 * kv_dim],
                     0,
-                    det_f32_bytes(60 + il, (lr * hc_dim) as usize),
+                    det_f32_bytes(40, (h * (q_gate_dim + 2 * kv_dim)) as usize),
                 ));
                 tensors.push((
-                    format!("blk.{il}.ffn_gate_inp.weight"),
-                    vec![h, n_exp],
+                    format!("blk.{il}.attn_q_norm.weight"),
+                    vec![hd],
                     0,
-                    det_f32_bytes(70 + il, (h * n_exp) as usize),
-                ));
-
-                // Distinct IQ4_XS expert weights per expert index (0..4).
-                let mut per_exp_gate = Vec::new();
-                let mut per_exp_up = Vec::new();
-                let mut per_exp_down = Vec::new();
-                for e in 0..n_exp as usize {
-                    per_exp_gate.push(det_iq4_xs_bytes(
-                        100 + il * 50 + e * 3,
-                        h as usize,
-                        exp_ff as usize,
-                    ));
-                    per_exp_up.push(det_iq4_xs_bytes(
-                        101 + il * 50 + e * 3,
-                        h as usize,
-                        exp_ff as usize,
-                    ));
-                    per_exp_down.push(det_iq4_xs_bytes(
-                        102 + il * 50 + e * 3,
-                        exp_ff as usize,
-                        h as usize,
-                    ));
-                }
-                if merged_layout {
-                    let mut merged_bytes = Vec::new();
-                    for e in 0..n_exp as usize {
-                        merged_bytes.extend_from_slice(&per_exp_gate[e]);
-                        merged_bytes.extend_from_slice(&per_exp_up[e]);
-                    }
-                    tensors.push((
-                        format!("blk.{il}.ffn_gate_up_exps.weight"),
-                        vec![h, 2 * exp_ff, n_exp],
-                        GGML_IQ4_XS,
-                        merged_bytes,
-                    ));
-                } else {
-                    let flat_gate: Vec<u8> = per_exp_gate.iter().flatten().copied().collect();
-                    let flat_up: Vec<u8> = per_exp_up.iter().flatten().copied().collect();
-                    tensors.push((
-                        format!("blk.{il}.ffn_gate_exps.weight"),
-                        vec![h, exp_ff, n_exp],
-                        GGML_IQ4_XS,
-                        flat_gate,
-                    ));
-                    tensors.push((
-                        format!("blk.{il}.ffn_up_exps.weight"),
-                        vec![h, exp_ff, n_exp],
-                        GGML_IQ4_XS,
-                        flat_up,
-                    ));
-                }
-                let flat_down: Vec<u8> = per_exp_down.iter().flatten().copied().collect();
-                tensors.push((
-                    format!("blk.{il}.ffn_down_exps.weight"),
-                    vec![exp_ff, h, n_exp],
-                    GGML_IQ4_XS,
-                    flat_down,
-                ));
-
-                // Shared expert with IQ4_XS gate_inp + IQ4_XS gate/up/down!
-                let sh_gi = det_iq4_xs_bytes(200 + il * 10, h as usize, 1);
-                let sh_g = det_iq4_xs_bytes(201 + il * 10, h as usize, shexp_ff as usize);
-                let sh_u = det_iq4_xs_bytes(202 + il * 10, h as usize, shexp_ff as usize);
-                let sh_d = det_iq4_xs_bytes(203 + il * 10, shexp_ff as usize, h as usize);
-                if il == 0 {
-                    l0_gate_exps = per_exp_gate;
-                    l0_up_exps = per_exp_up;
-                    l0_down_exps = per_exp_down;
-                    l0_shexp_gate_inp = sh_gi.clone();
-                    l0_shexp_gate = sh_g.clone();
-                    l0_shexp_up = sh_u.clone();
-                    l0_shexp_down = sh_d.clone();
-                }
-                tensors.push((
-                    format!("blk.{il}.ffn_gate_inp_shexp.weight"),
-                    vec![h],
-                    GGML_IQ4_XS,
-                    sh_gi,
+                    ones_f32_bytes(hd as usize),
                 ));
                 tensors.push((
-                    format!("blk.{il}.ffn_gate_shexp.weight"),
-                    vec![h, shexp_ff],
-                    GGML_IQ4_XS,
-                    sh_g,
+                    format!("blk.{il}.attn_k_norm.weight"),
+                    vec![hd],
+                    0,
+                    ones_f32_bytes(hd as usize),
                 ));
                 tensors.push((
-                    format!("blk.{il}.ffn_up_shexp.weight"),
-                    vec![h, shexp_ff],
-                    GGML_IQ4_XS,
-                    sh_u,
+                    format!("blk.{il}.indexer.q_proj.weight"),
+                    vec![h, idx_h * idx_hd],
+                    0,
+                    det_f32_bytes(41, (h * idx_h * idx_hd) as usize),
                 ));
                 tensors.push((
-                    format!("blk.{il}.ffn_down_shexp.weight"),
-                    vec![shexp_ff, h],
-                    GGML_IQ4_XS,
-                    sh_d,
+                    format!("blk.{il}.indexer.k_proj.weight"),
+                    vec![h, idx_hd],
+                    0,
+                    det_f32_bytes(42, (h * idx_hd) as usize),
+                ));
+                tensors.push((
+                    format!("blk.{il}.indexer.q_norm.weight"),
+                    vec![idx_hd],
+                    0,
+                    ones_f32_bytes(idx_hd as usize),
+                ));
+                tensors.push((
+                    format!("blk.{il}.indexer.k_norm.weight"),
+                    vec![idx_hd],
+                    0,
+                    ones_f32_bytes(idx_hd as usize),
+                ));
+                tensors.push((
+                    format!("blk.{il}.attn_output.weight"),
+                    vec![q_dim, h],
+                    0,
+                    det_f32_bytes(43, (q_dim * h) as usize),
                 ));
             }
 
-            let kvs = vec![
-                ("general.architecture", KvVal::Str("qwen4exp".into())),
-                ("general.name", KvVal::Str("Synthetic-Qwen4-IQ4XS".into())),
-                ("qwen4exp.block_count", KvVal::U32(2)),
-                ("qwen4exp.embedding_length", KvVal::U32(h as u32)),
-                ("qwen4exp.context_length", KvVal::U32(32)),
-                ("qwen4exp.attention.head_count", KvVal::U32(n_head as u32)),
-                ("qwen4exp.attention.head_count_kv", KvVal::U32(n_kv as u32)),
-                ("qwen4exp.attention.key_length", KvVal::U32(hd as u32)),
-                ("qwen4exp.attention.value_length", KvVal::U32(hd as u32)),
-                (
-                    "qwen4exp.attention.layer_norm_rms_epsilon",
-                    KvVal::F32(1e-6),
-                ),
-                ("qwen4exp.full_attention_interval", KvVal::U32(2)),
-                ("qwen4exp.rope.dimension_count", KvVal::U32(16)),
-                ("qwen4exp.rope.freq_base", KvVal::F32(10_000_000.0)),
-                (
-                    "qwen4exp.rope.dimension_sections",
-                    KvVal::U32Arr(vec![4, 2, 2, 0]),
-                ),
-                ("qwen4exp.ssm.conv_kernel", KvVal::U32(conv_k as u32)),
-                ("qwen4exp.ssm.state_size", KvVal::U32(lin_hd as u32)),
-                ("qwen4exp.ssm.group_count", KvVal::U32(lin_k as u32)),
-                ("qwen4exp.ssm.time_step_rank", KvVal::U32(lin_v as u32)),
-                ("qwen4exp.ssm.inner_size", KvVal::U32(val_dim as u32)),
-                ("qwen4exp.hyper_connection.count", KvVal::U32(hc as u32)),
-                ("qwen4exp.hyper_connection.low_rank", KvVal::U32(lr as u32)),
-                (
-                    "qwen4exp.attention.indexer.head_count",
-                    KvVal::U32(idx_h as u32),
-                ),
-                (
-                    "qwen4exp.attention.indexer.key_length",
-                    KvVal::U32(idx_hd as u32),
-                ),
-                (
-                    "qwen4exp.attention.compress_ratios",
-                    KvVal::U32Arr(vec![0, 4]),
-                ),
-                ("qwen4exp.attention.indexer.top_k", KvVal::U32(8)),
-                ("qwen4exp.expert_count", KvVal::U32(n_exp as u32)),
-                ("qwen4exp.expert_used_count", KvVal::U32(2)),
-                (
-                    "qwen4exp.expert_feed_forward_length",
-                    KvVal::U32(exp_ff as u32),
-                ),
-                (
-                    "qwen4exp.expert_shared_feed_forward_length",
-                    KvVal::U32(shexp_ff as u32),
-                ),
-                ("qwen4exp.nextn_predict_layers", KvVal::U32(0)),
-                ("tokenizer.ggml.pre", KvVal::Str("qwen4".into())),
-                ("tokenizer.ggml.tokens", KvVal::StrArr(tokens.clone())),
-                (
-                    "tokenizer.ggml.token_type",
-                    KvVal::I32Arr(token_types.clone()),
-                ),
-                ("tokenizer.ggml.merges", KvVal::StrArr(Vec::new())),
-                ("tokenizer.ggml.eos_token_id", KvVal::U32(258)),
-            ];
-            write_test_gguf(&gpath, &kvs, &tensors)?;
+            tensors.push((
+                format!("blk.{il}.hc_ffn_norm.weight"),
+                vec![h, hc],
+                0,
+                ones_f32_bytes(hc_dim as usize),
+            ));
+            tensors.push((
+                format!("blk.{il}.hc_ffn_down_inject.weight"),
+                vec![hc_dim, lr + hc],
+                0,
+                det_f32_bytes(50 + il, (hc_dim * (lr + hc)) as usize),
+            ));
+            tensors.push((
+                format!("blk.{il}.hc_ffn_up.weight"),
+                vec![lr, hc_dim],
+                0,
+                det_f32_bytes(60 + il, (lr * hc_dim) as usize),
+            ));
+            tensors.push((
+                format!("blk.{il}.ffn_gate_inp.weight"),
+                vec![h, n_exp],
+                0,
+                det_f32_bytes(70 + il, (h * n_exp) as usize),
+            ));
+
+            // Distinct IQ4_XS expert weights per expert index (0..4).
+            let mut per_exp_gate = Vec::new();
+            let mut per_exp_up = Vec::new();
+            let mut per_exp_down = Vec::new();
+            for e in 0..n_exp as usize {
+                per_exp_gate.push(det_iq4_xs_bytes(
+                    100 + il * 50 + e * 3,
+                    h as usize,
+                    exp_ff as usize,
+                ));
+                per_exp_up.push(det_iq4_xs_bytes(
+                    101 + il * 50 + e * 3,
+                    h as usize,
+                    exp_ff as usize,
+                ));
+                per_exp_down.push(det_iq4_xs_bytes(
+                    102 + il * 50 + e * 3,
+                    exp_ff as usize,
+                    h as usize,
+                ));
+            }
+            if merged_layout {
+                let mut merged_bytes = Vec::new();
+                for e in 0..n_exp as usize {
+                    merged_bytes.extend_from_slice(&per_exp_gate[e]);
+                    merged_bytes.extend_from_slice(&per_exp_up[e]);
+                }
+                tensors.push((
+                    format!("blk.{il}.ffn_gate_up_exps.weight"),
+                    vec![h, 2 * exp_ff, n_exp],
+                    GGML_IQ4_XS,
+                    merged_bytes,
+                ));
+            } else {
+                let flat_gate: Vec<u8> = per_exp_gate.iter().flatten().copied().collect();
+                let flat_up: Vec<u8> = per_exp_up.iter().flatten().copied().collect();
+                tensors.push((
+                    format!("blk.{il}.ffn_gate_exps.weight"),
+                    vec![h, exp_ff, n_exp],
+                    GGML_IQ4_XS,
+                    flat_gate,
+                ));
+                tensors.push((
+                    format!("blk.{il}.ffn_up_exps.weight"),
+                    vec![h, exp_ff, n_exp],
+                    GGML_IQ4_XS,
+                    flat_up,
+                ));
+            }
+            let flat_down: Vec<u8> = per_exp_down.iter().flatten().copied().collect();
+            tensors.push((
+                format!("blk.{il}.ffn_down_exps.weight"),
+                vec![exp_ff, h, n_exp],
+                GGML_IQ4_XS,
+                flat_down,
+            ));
+
+            // Shared expert with IQ4_XS gate_inp + IQ4_XS gate/up/down!
+            let sh_gi = det_iq4_xs_bytes(200 + il * 10, h as usize, 1);
+            let sh_g = det_iq4_xs_bytes(201 + il * 10, h as usize, shexp_ff as usize);
+            let sh_u = det_iq4_xs_bytes(202 + il * 10, h as usize, shexp_ff as usize);
+            let sh_d = det_iq4_xs_bytes(203 + il * 10, shexp_ff as usize, h as usize);
+            if il == 0 {
+                l0_gate_exps = per_exp_gate;
+                l0_up_exps = per_exp_up;
+                l0_down_exps = per_exp_down;
+                l0_shexp_gate_inp = sh_gi.clone();
+                l0_shexp_gate = sh_g.clone();
+                l0_shexp_up = sh_u.clone();
+                l0_shexp_down = sh_d.clone();
+            }
+            tensors.push((
+                format!("blk.{il}.ffn_gate_inp_shexp.weight"),
+                vec![h],
+                GGML_IQ4_XS,
+                sh_gi,
+            ));
+            tensors.push((
+                format!("blk.{il}.ffn_gate_shexp.weight"),
+                vec![h, shexp_ff],
+                GGML_IQ4_XS,
+                sh_g,
+            ));
+            tensors.push((
+                format!("blk.{il}.ffn_up_shexp.weight"),
+                vec![h, shexp_ff],
+                GGML_IQ4_XS,
+                sh_u,
+            ));
+            tensors.push((
+                format!("blk.{il}.ffn_down_shexp.weight"),
+                vec![shexp_ff, h],
+                GGML_IQ4_XS,
+                sh_d,
+            ));
+        }
+
+        let kvs = vec![
+            ("general.architecture", KvVal::Str("qwen4exp".into())),
+            ("general.name", KvVal::Str("Synthetic-Qwen4-IQ4XS".into())),
+            ("qwen4exp.block_count", KvVal::U32(2)),
+            ("qwen4exp.embedding_length", KvVal::U32(h as u32)),
+            ("qwen4exp.context_length", KvVal::U32(32)),
+            ("qwen4exp.attention.head_count", KvVal::U32(n_head as u32)),
+            ("qwen4exp.attention.head_count_kv", KvVal::U32(n_kv as u32)),
+            ("qwen4exp.attention.key_length", KvVal::U32(hd as u32)),
+            ("qwen4exp.attention.value_length", KvVal::U32(hd as u32)),
+            (
+                "qwen4exp.attention.layer_norm_rms_epsilon",
+                KvVal::F32(1e-6),
+            ),
+            ("qwen4exp.full_attention_interval", KvVal::U32(2)),
+            ("qwen4exp.rope.dimension_count", KvVal::U32(16)),
+            ("qwen4exp.rope.freq_base", KvVal::F32(10_000_000.0)),
+            (
+                "qwen4exp.rope.dimension_sections",
+                KvVal::U32Arr(vec![4, 2, 2, 0]),
+            ),
+            ("qwen4exp.ssm.conv_kernel", KvVal::U32(conv_k as u32)),
+            ("qwen4exp.ssm.state_size", KvVal::U32(lin_hd as u32)),
+            ("qwen4exp.ssm.group_count", KvVal::U32(lin_k as u32)),
+            ("qwen4exp.ssm.time_step_rank", KvVal::U32(lin_v as u32)),
+            ("qwen4exp.ssm.inner_size", KvVal::U32(val_dim as u32)),
+            ("qwen4exp.hyper_connection.count", KvVal::U32(hc as u32)),
+            ("qwen4exp.hyper_connection.low_rank", KvVal::U32(lr as u32)),
+            (
+                "qwen4exp.attention.indexer.head_count",
+                KvVal::U32(idx_h as u32),
+            ),
+            (
+                "qwen4exp.attention.indexer.key_length",
+                KvVal::U32(idx_hd as u32),
+            ),
+            (
+                "qwen4exp.attention.compress_ratios",
+                KvVal::U32Arr(vec![0, 4]),
+            ),
+            ("qwen4exp.attention.indexer.top_k", KvVal::U32(8)),
+            ("qwen4exp.expert_count", KvVal::U32(n_exp as u32)),
+            ("qwen4exp.expert_used_count", KvVal::U32(2)),
+            (
+                "qwen4exp.expert_feed_forward_length",
+                KvVal::U32(exp_ff as u32),
+            ),
+            (
+                "qwen4exp.expert_shared_feed_forward_length",
+                KvVal::U32(shexp_ff as u32),
+            ),
+            ("qwen4exp.nextn_predict_layers", KvVal::U32(0)),
+            ("tokenizer.ggml.pre", KvVal::Str("qwen4".into())),
+            ("tokenizer.ggml.tokens", KvVal::StrArr(tokens.clone())),
+            (
+                "tokenizer.ggml.token_type",
+                KvVal::I32Arr(token_types.clone()),
+            ),
+            ("tokenizer.ggml.merges", KvVal::StrArr(Vec::new())),
+            ("tokenizer.ggml.eos_token_id", KvVal::U32(258)),
+        ];
+        write_test_gguf(&gpath, &kvs, &tensors)?;
+        Ok(Iq4XsQwen4Fixture {
+            dir,
+            gpath,
+            l0_gate_exps,
+            l0_up_exps,
+            l0_down_exps,
+            l0_shexp_gate_inp,
+            l0_shexp_gate,
+            l0_shexp_up,
+            l0_shexp_down,
+        })
+    }
+
+    #[test]
+    fn iq4_xs_3d_experts_and_shared_gate_match_direct_q8k_reference_across_layouts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Real IQ4_XS (GGML type 23) for 3D MoE experts (merged and separate), shared gate
+        // `ffn_gate_inp_shexp`, and shared expert projections, checking both direct Q8_K
+        // reference and K=3 vs K=1 logits.
+        let h = IQ4_FIXTURE_H;
+        let exp_ff = IQ4_FIXTURE_EXP_FF;
+        let shexp_ff = IQ4_FIXTURE_SHEXP_FF;
+        for merged_layout in [true, false] {
+            let Iq4XsQwen4Fixture {
+                dir,
+                gpath,
+                l0_gate_exps,
+                l0_up_exps,
+                l0_down_exps,
+                l0_shexp_gate_inp,
+                l0_shexp_gate,
+                l0_shexp_up,
+                l0_shexp_down,
+            } = write_iq4_xs_qwen4_fixture(merged_layout)?;
 
             let sharded = ShardedGgufFile::open(&gpath)?;
             let mut model = Qwen4GgufModel::from_sharded_gguf(sharded, 2, 0)?;
@@ -4989,6 +5274,240 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+        Ok(())
+    }
+
+    /// Logits of `prompt` fed in chunks of `chunk` columns.
+    fn chunked_logits(
+        model: &mut Qwen4GgufModel,
+        prompt: &[u32],
+        chunk: usize,
+    ) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
+        let mut runner = Qwen4Runner::new_boxed(model.config().clone(), 16, KvPrecision::F32)?;
+        let mut out = Vec::new();
+        for c in prompt.chunks(chunk) {
+            out.push(runner.forward_columns(model, c)?.to_vec());
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn fpga_expert_split_matches_cpu_only_bit_for_bit_across_k_and_layouts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let h = IQ4_FIXTURE_H as usize;
+        for merged_layout in [true, false] {
+            let fx = write_iq4_xs_qwen4_fixture(merged_layout)?;
+            let mut cpu =
+                Qwen4GgufModel::from_sharded_gguf(ShardedGgufFile::open(&fx.gpath)?, 2, 0)?;
+            // 0.25 of 256 expert rows = 64 gate + 64 up rows per expert slice; K <= 2 on the FPGA.
+            let cfg = FpgaSplitConfig::simulated(0.25)?.with_max_k(2)?;
+            let mut split = Qwen4GgufModel::from_sharded_gguf_with_state(
+                ShardedGgufFile::open(&fx.gpath)?,
+                2,
+                0,
+                None,
+                Some(&cfg),
+            )?;
+            let fpga = split.fpga_split().ok_or("FPGA split missing")?;
+            assert_eq!(fpga.rows(), 64);
+            assert_eq!(fpga.placed_layers(), 2);
+            assert_eq!(fpga.max_k(), 2);
+            // The MTP block (index `num_layers`) never takes the split path.
+            assert!(!fpga.handles(2, 1));
+
+            // Routed experts directly: all columns on the same experts, all on different ones,
+            // and duplicates inside a column, for K = 1 and 2 (FPGA) and 3 (CPU only).
+            let x: Vec<f32> = (0..3 * h)
+                .map(|i| ((i as f32) * 0.021).sin() * 0.7)
+                .collect();
+            let routings: [&[usize]; 4] = [
+                &[1, 3, 1, 3, 1, 3],
+                &[0, 1, 2, 3, 0, 2],
+                &[2, 2, 0, 1, 3, 3],
+                &[3, 0, 3, 0, 1, 2],
+            ];
+            for idx in routings {
+                for k in 1..=3usize {
+                    let w: Vec<f32> = (0..2 * k).map(|s| 0.2 + 0.1 * s as f32).collect();
+                    let mut want = vec![0.0_f32; k * h];
+                    let mut got = vec![0.0_f32; k * h];
+                    cpu.execute_moe_routed_experts_batch(
+                        0,
+                        &x[..k * h],
+                        k,
+                        2,
+                        &idx[..2 * k],
+                        &w,
+                        &mut want,
+                    )?;
+                    split.reset_moe_stats();
+                    split.execute_moe_routed_experts_batch(
+                        0,
+                        &x[..k * h],
+                        k,
+                        2,
+                        &idx[..2 * k],
+                        &w,
+                        &mut got,
+                    )?;
+                    let batches = split.fpga_moe_stats().ok_or("stats missing")?.batches;
+                    assert_eq!(batches, u64::from(k <= 2), "k={k} batches");
+                    for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "merged={merged_layout} k={k} {idx:?} at {i}"
+                        );
+                    }
+                }
+            }
+
+            // Whole runner: same logits CPU-only and split, chunked K = 1, 2 and 3.
+            let prompt = [3u32, 7, 11, 13, 17, 19];
+            for chunk in [1usize, 2, 3] {
+                split.reset_moe_stats();
+                let want = chunked_logits(&mut cpu, &prompt, chunk)?;
+                let got = chunked_logits(&mut split, &prompt, chunk)?;
+                assert_eq!(want.len(), got.len());
+                for (a, b) in want.iter().flatten().zip(got.iter().flatten()) {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "merged={merged_layout} chunk={chunk}"
+                    );
+                }
+                let st = split.fpga_moe_stats().ok_or("stats missing")?;
+                if chunk <= 2 {
+                    assert_eq!(st.batches, 2 * prompt.len().div_ceil(chunk) as u64);
+                } else {
+                    assert_eq!(st.batches, 0);
+                }
+            }
+
+            // The engine loads a Qwen4 model with an FPGA config and reports the placement.
+            let (_, eng) = ActiveEngine::load(
+                &fx.gpath,
+                2,
+                16,
+                KvPrecision::F32,
+                0,
+                Some(&cfg),
+                false,
+                true,
+            )?;
+            assert!(
+                eng.format_load_summary(0.0, KvPrecision::F32, "")
+                    .contains("fpga_ddr4=")
+            );
+            let _ = std::fs::remove_dir_all(&fx.dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fpga_expert_split_falls_back_to_the_cpu_bit_for_bit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let h = IQ4_FIXTURE_H as usize;
+        let fx = write_iq4_xs_qwen4_fixture(true)?;
+        let cfg = FpgaSplitConfig::simulated(0.25)?.with_max_k(2)?;
+        let load = |fpga: Option<&FpgaSplitConfig>| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(Qwen4GgufModel::from_sharded_gguf_with_state(
+                ShardedGgufFile::open(&fx.gpath)?,
+                2,
+                0,
+                None,
+                fpga,
+            )?)
+        };
+        let x: Vec<f32> = (0..2 * h)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.6)
+            .collect();
+        let w = [0.3_f32, 0.2, 0.4, 0.1];
+        // K = 2 over four unique experts, and over two.
+        let wide = [0usize, 1, 2, 3];
+        let narrow = [1usize, 3, 3, 1];
+        let run = |m: &mut Qwen4GgufModel,
+                   idx: &[usize]|
+         -> Result<(Vec<f32>, u64), Box<dyn std::error::Error>> {
+            let mut out = vec![0.0_f32; 2 * h];
+            m.reset_moe_stats();
+            m.execute_moe_routed_experts_batch(0, &x, 2, 2, idx, &w, &mut out)?;
+            let batches = m.fpga_moe_stats().map_or(0, |s| s.batches);
+            Ok((out, batches))
+        };
+        let assert_bits = |want: &[f32], got: &[f32], what: &str| {
+            for (i, (a, b)) in want.iter().zip(got).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{what} at {i}");
+            }
+        };
+        let mut cpu = load(None)?;
+        let (want_wide, _) = run(&mut cpu, &wide)?;
+        let (want_narrow, _) = run(&mut cpu, &narrow)?;
+
+        // More unique experts than one batch takes: that call runs on the CPU, the split stays on.
+        let mut split = load(Some(&cfg))?;
+        split.fpga.as_mut().ok_or("FPGA split missing")?.cap_jobs(3);
+        let (got, batches) = run(&mut split, &wide)?;
+        assert_bits(&want_wide, &got, "jobs over the cap");
+        assert_eq!(batches, 0);
+        let (got, batches) = run(&mut split, &narrow)?;
+        assert_bits(&want_narrow, &got, "jobs under the cap");
+        assert_eq!(batches, 1);
+        assert!(!split.fpga_split().ok_or("FPGA split missing")?.faulted());
+
+        // A failed submit or finish (after NaN reached the FPGA rows) recomputes on the CPU and
+        // turns the split off for later calls.
+        for fault in [InjectedFault::Submit, InjectedFault::Finish] {
+            let mut split = load(Some(&cfg))?;
+            split
+                .fpga
+                .as_mut()
+                .ok_or("FPGA split missing")?
+                .inject_fault(fault);
+            let (got, batches) = run(&mut split, &wide)?;
+            assert_bits(&want_wide, &got, &format!("{fault:?}"));
+            assert_eq!(batches, 0, "{fault:?}");
+            let fpga = split.fpga_split().ok_or("FPGA split missing")?;
+            assert!(fpga.faulted(), "{fault:?}");
+            assert!(!fpga.handles(0, 1));
+            let (got, batches) = run(&mut split, &narrow)?;
+            assert_bits(&want_narrow, &got, &format!("{fault:?} next call"));
+            assert_eq!(batches, 0, "{fault:?} next call");
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
+        Ok(())
+    }
+
+    #[test]
+    fn bitstream_without_a_queue_loads_cpu_only() {
+        assert!(matches!(
+            cpu_only_without_queue(Err(MoeFpgaError::QueueUnsupported)),
+            Ok(None)
+        ));
+        assert!(matches!(
+            cpu_only_without_queue(Err(MoeFpgaError::ShareOutOfRange {
+                share: 0.001,
+                ff: 512
+            })),
+            Err(Qwen4GgufError::Fpga(MoeFpgaError::ShareOutOfRange { .. }))
+        ));
+    }
+
+    #[test]
+    fn fpga_expert_split_leaves_non_iq4_xs_experts_on_the_cpu()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let shard1 = make_synthetic_two_shard_qwen4(false)?;
+        let cfg = FpgaSplitConfig::simulated(0.25)?;
+        let model = Qwen4GgufModel::from_sharded_gguf_with_state(
+            ShardedGgufFile::open(&shard1)?,
+            2,
+            0,
+            None,
+            Some(&cfg),
+        )?;
+        let fpga = model.fpga_split().ok_or("FPGA split missing")?;
+        assert_eq!(fpga.placed_layers(), 0);
+        assert_eq!(fpga.ddr4_used_bytes(), 0);
         Ok(())
     }
 }
