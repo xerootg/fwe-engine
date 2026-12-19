@@ -188,6 +188,9 @@ fn print_usage() {
     println!(
         "  bench-qsa [--n-pos N] [--iters N]  Qwen4 QSA decode attention step vs serial reference kernel: bit-exactness and timing, one Q8_0 KV layer"
     );
+    println!(
+        "  bench-qsa --sweep                  Same equality check over many context lengths, 1 to 4 columns, dense / Indexer / random selections"
+    );
 }
 
 fn cmd_inspect_spec() -> Result<(), Box<dyn std::error::Error>> {
@@ -1776,9 +1779,10 @@ fn cmd_bench_cuda(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_bench_qsa(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: fwe bench-qsa [--n-pos N] [--iters N]";
+    const USAGE: &str = "usage: fwe bench-qsa [--n-pos N] [--iters N] | --sweep";
     let mut n_pos = 3424usize;
     let mut iters = 20usize;
+    let mut sweep = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let value =
@@ -1791,11 +1795,15 @@ fn cmd_bench_qsa(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         match arg.as_str() {
             "--n-pos" => n_pos = value(&mut it)?,
             "--iters" => iters = value(&mut it)?,
+            "--sweep" => sweep = true,
             other => return Err(format!("unknown flag `{other}`\n{USAGE}").into()),
         }
     }
     // One Q8_0 KV layer plus staging: a few MiB at the default length, more for long contexts.
     let mut gpu = CudaBackend::initialize_with_limits(0, 512 * 1024 * 1024, 256, 256)?;
+    if sweep {
+        return report_qsa_sweep(&gpu.sweep_qsa_equality()?);
+    }
     let report = gpu.bench_qsa_decode(n_pos, iters)?;
     println!(
         "bench-qsa on {}: {} positions in one Q8_0 KV layer, {} q heads x {} kv heads x head_dim {}, {} timed calls each",
@@ -1844,6 +1852,45 @@ fn cmd_bench_qsa(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     } else {
         Err("bench-qsa: FAIL (see the cases above)".into())
+    }
+}
+
+/// Prints every sweep case and fails unless all are bit-exact.
+fn report_qsa_sweep(
+    cases: &[fwe_backend_cuda::qsa_bench::QsaEqualityCase],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut failures = 0usize;
+    for c in cases {
+        let attended: Vec<String> = c.n_attend.iter().map(ToString::to_string).collect();
+        println!(
+            "  seq_len {:5} {:7} x{} column(s) attending [{}]: {}",
+            c.seq_len,
+            c.kind.label(),
+            c.n_cols,
+            attended.join(", "),
+            if c.bit_exact() {
+                "bit-exact".to_owned()
+            } else {
+                failures += 1;
+                format!(
+                    "DIFFERS: {} elements, max abs diff {:.3e}",
+                    c.mismatches, c.max_abs_diff
+                )
+            }
+        );
+    }
+    if failures == 0 {
+        println!(
+            "bench-qsa --sweep: PASS ({} cases bit-exact against the reference kernel)",
+            cases.len()
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "bench-qsa --sweep: FAIL ({failures} of {} cases differ)",
+            cases.len()
+        )
+        .into())
     }
 }
 

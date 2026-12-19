@@ -13,6 +13,11 @@
 //! the raw tail), each as a single column and as a four-column step. A final case feeds a query
 //! that overflows one head's scores to confirm the step rejects the non-finite result exactly
 //! where the reference produces NaN.
+//!
+//! `fwe bench-qsa --sweep` runs the equality check alone over many context lengths (crossing the
+//! recurrence tile, the `prep` chunk and the Indexer budget boundaries), one to four columns per
+//! step, and three selection shapes per column: dense, the Indexer's, and a random subset of
+//! random size.
 
 /// Exactness and timing of one case.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +57,61 @@ pub struct QsaBenchReport {
     pub poison_reference_nan: usize,
 }
 
+/// Which positions a column attends in a bench case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionKind {
+    /// The causal prefix.
+    Dense,
+    /// The Indexer's selection (dense while the context fits the budget).
+    Indexer,
+    /// A sorted random subset of random size, at most `MAX_SELECTED` positions.
+    Random,
+}
+
+impl SelectionKind {
+    /// Short label for reports.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dense => "dense",
+            Self::Indexer => "indexer",
+            Self::Random => "random",
+        }
+    }
+}
+
+/// Exactness of one sweep case.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QsaEqualityCase {
+    /// Selection shape of every column.
+    pub kind: SelectionKind,
+    /// Columns per step.
+    pub n_cols: usize,
+    /// Cache length before the step.
+    pub seq_len: usize,
+    /// Positions each column attended.
+    pub n_attend: Vec<usize>,
+    /// Elements that differ from the reference.
+    pub mismatches: usize,
+    /// Largest absolute difference from the reference.
+    pub max_abs_diff: f32,
+}
+
+impl QsaEqualityCase {
+    /// Whether every output element equals the reference bit for bit.
+    #[must_use]
+    pub const fn bit_exact(&self) -> bool {
+        self.mismatches == 0
+    }
+}
+
+/// Cache lengths the sweep starts each group of cases at. The twelve steps of a group (three
+/// selection kinds, one to four columns) append thirty tokens, so each start covers the thirty
+/// lengths after it: the recurrence tile (128), `prep` chunk boundaries (multiples of 256, among
+/// them 4096 and 8192), the first sparse length (2052, where one step mixes dense and sparse
+/// columns) and the 3.4k profile point.
+pub const SWEEP_START_LENGTHS: [usize; 8] = [1, 100, 230, 1000, 2040, 3424, 4080, 8170];
+
 /// Qwen4-35B-A3B QSA attention geometry.
 pub const Q4_QSA_Q_HEADS: usize = 16;
 pub const Q4_QSA_KV_HEADS: usize = 2;
@@ -61,6 +121,36 @@ pub const Q4_QSA_GROUP_BUDGET: usize = 512;
 pub const Q4_QSA_COMPRESS_RATIO: usize = 4;
 /// Columns in the multi-column cases.
 pub const BENCH_COLUMNS: usize = 4;
+/// Selection staging capacity of the bench layer: the Indexer's largest selection.
+pub const MAX_SELECTED: usize = Q4_QSA_GROUP_BUDGET * Q4_QSA_COMPRESS_RATIO + Q4_QSA_COMPRESS_RATIO;
+
+fn xorshift(x: &mut u32) -> u32 {
+    *x ^= *x << 13;
+    *x ^= *x >> 17;
+    *x ^= *x << 5;
+    *x
+}
+
+/// The first `count` entries of `0..n` after a pseudo-random shuffle, sorted.
+fn random_subset(n: usize, count: usize, x: &mut u32) -> Vec<u32> {
+    let mut items: Vec<u32> = (0..n as u32).collect();
+    for i in 0..count {
+        let j = i + (xorshift(x) as usize) % (n - i);
+        items.swap(i, j);
+    }
+    items.truncate(count);
+    items.sort_unstable();
+    items
+}
+
+/// A sorted random subset of `0..n_pos` with between one and `min(n_pos, MAX_SELECTED)` positions.
+#[must_use]
+pub fn random_selection(n_pos: usize, seed: u32) -> Vec<u32> {
+    let mut x = seed | 1;
+    let bound = n_pos.min(MAX_SELECTED);
+    let count = 1 + (xorshift(&mut x) as usize) % bound;
+    random_subset(n_pos, count, &mut x)
+}
 
 /// The sparse selection the Indexer makes for a token at position `n_pos - 1`: the raw tail
 /// (positions past the last complete pooled block) plus `group_budget` pooled blocks, here chosen
@@ -74,21 +164,8 @@ pub fn sparse_selection(n_pos: usize, seed: u32) -> Option<Vec<u32>> {
         return None;
     }
     let mut x = seed | 1;
-    let mut next = move || {
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        x
-    };
-    // Partial Fisher-Yates: the first `group_budget` entries after shuffling.
-    let mut blocks: Vec<u32> = (0..g_vis as u32).collect();
-    for i in 0..Q4_QSA_GROUP_BUDGET {
-        let j = i + (next() as usize) % (g_vis - i);
-        blocks.swap(i, j);
-    }
-    blocks.truncate(Q4_QSA_GROUP_BUDGET);
-    blocks.sort_unstable();
-    let mut sel = Vec::with_capacity(Q4_QSA_GROUP_BUDGET * r + r);
+    let blocks = random_subset(g_vis, Q4_QSA_GROUP_BUDGET, &mut x);
+    let mut sel = Vec::with_capacity(MAX_SELECTED);
     for b in blocks {
         for k in 0..r as u32 {
             sel.push(b * r as u32 + k);
@@ -110,8 +187,9 @@ mod live {
     use fwe_core::config::AttentionSpec;
 
     use super::{
-        BENCH_COLUMNS, Q4_QSA_COMPRESS_RATIO, Q4_QSA_GROUP_BUDGET, Q4_QSA_HEAD_DIM,
-        Q4_QSA_KV_HEADS, Q4_QSA_Q_HEADS, QsaBenchCase, QsaBenchReport, sparse_selection,
+        BENCH_COLUMNS, MAX_SELECTED, Q4_QSA_HEAD_DIM, Q4_QSA_KV_HEADS, Q4_QSA_Q_HEADS,
+        QsaBenchCase, QsaBenchReport, QsaEqualityCase, SWEEP_START_LENGTHS, SelectionKind,
+        random_selection, sparse_selection,
     };
     use crate::CudaBackend;
     use crate::nvrtc::QSA_BENCH_UNIT;
@@ -241,7 +319,7 @@ mod live {
     }
 
     impl StepInputs {
-        fn new(seq_len: usize, n_cols: usize, sparse: bool, seed: u32) -> Self {
+        fn new(seq_len: usize, n_cols: usize, kind: SelectionKind, seed: u32) -> Self {
             let q_dim = Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM;
             let kv_dim = Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM;
             let mut q = vec![0.0f32; n_cols * q_dim];
@@ -253,15 +331,23 @@ mod live {
             fill_random(&mut k, seed ^ 0x1234_5678, 1.0);
             fill_random(&mut v, seed ^ 0x9abc_def1, 1.0);
             let sel = (0..n_cols)
-                .map(|c| {
-                    if sparse {
-                        sparse_selection(seq_len + c + 1, seed.wrapping_add(c as u32))
-                    } else {
-                        None
-                    }
-                })
+                .map(|c| Self::select(kind, seq_len + c + 1, seed.wrapping_add(c as u32)))
                 .collect();
             Self { q, gate, k, v, sel }
+        }
+
+        /// Column selection of `kind` over `n_pos` visible positions (`None` = dense).
+        fn select(kind: SelectionKind, n_pos: usize, seed: u32) -> Option<Vec<u32>> {
+            match kind {
+                SelectionKind::Dense => None,
+                SelectionKind::Indexer => sparse_selection(n_pos, seed),
+                SelectionKind::Random => Some(random_selection(n_pos, seed)),
+            }
+        }
+
+        /// Positions column `c` attends for a step starting at `seq_len`.
+        fn n_attend(&self, seq_len: usize, c: usize) -> usize {
+            self.sel[c].as_ref().map_or(seq_len + c + 1, Vec::len)
         }
 
         fn columns(&self) -> Vec<AttentionColumn<'_>> {
@@ -281,7 +367,199 @@ mod live {
         }
     }
 
+    /// The compiled reference kernel.
+    struct ReferenceKernel {
+        module: CudaModule,
+        func: CuFunction,
+    }
+
+    impl ReferenceKernel {
+        fn compile(ctx: &Arc<CudaContext>) -> Result<Self, BackendError> {
+            let module = CudaModule::compile_and_load(Arc::clone(ctx), &QSA_BENCH_UNIT)?;
+            let func = module.get_function(c"fwe_qsa_reference_decode_q8_0")?;
+            Ok(Self { module, func })
+        }
+    }
+
+    /// Device copies of a step's queries, gates and selections for the reference kernel.
+    struct ReferenceInputs {
+        d_q: CudaBuffer,
+        d_gate: CudaBuffer,
+        d_sel: Vec<Option<CudaBuffer>>,
+        n_attend: Vec<u32>,
+    }
+
+    impl ReferenceInputs {
+        fn upload(
+            ctx: &Arc<CudaContext>,
+            stream: &CudaStream,
+            inputs: &StepInputs,
+            seq_len: usize,
+        ) -> Result<Self, BackendError> {
+            let d_sel = inputs
+                .sel
+                .iter()
+                .map(|sel| match sel {
+                    Some(s) => upload(ctx, stream, &as_bytes_u32(s)).map(Some),
+                    None => Ok(None),
+                })
+                .collect::<Result<_, _>>()?;
+            let n_attend = (0..inputs.sel.len())
+                .map(|c| inputs.n_attend(seq_len, c) as u32)
+                .collect();
+            Ok(Self {
+                d_q: upload(ctx, stream, &as_bytes_f32(&inputs.q))?,
+                d_gate: upload(ctx, stream, &as_bytes_f32(&inputs.gate))?,
+                d_sel,
+                n_attend,
+            })
+        }
+
+        /// Reference launch for column `c` into `d_out`.
+        fn launch(
+            &self,
+            kernel: &ReferenceKernel,
+            stream: &CudaStream,
+            keys: &CudaBuffer,
+            values: &CudaBuffer,
+            d_out: &CudaBuffer,
+            c: usize,
+        ) -> Result<(), BackendError> {
+            let q_dim = Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM;
+            launch_reference(
+                &kernel.module,
+                kernel.func,
+                stream,
+                self.d_q.device_ptr() + (c * q_dim * 4) as u64,
+                self.d_gate.device_ptr() + (c * q_dim * 4) as u64,
+                keys.device_ptr(),
+                values.device_ptr(),
+                d_out.device_ptr(),
+                self.n_attend[c],
+                self.d_sel[c].as_ref().map_or(0, CudaBuffer::device_ptr),
+            )
+        }
+    }
+
+    /// Elements of `step_out` that differ from the reference, and the largest difference.
+    fn count_mismatches(reference_out: &[f32], step_out: &[f32]) -> (usize, f32) {
+        reference_out
+            .iter()
+            .zip(step_out)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .fold((0usize, 0.0f32), |(n, m), (a, b)| {
+                (n + 1, m.max((a - b).abs()))
+            })
+    }
+
     impl CudaBackend {
+        /// Allocates the bench layer (Q8_0, Indexer-sized selection staging) and fills `n_pos`
+        /// positions through the engine's own quantizing append.
+        fn bench_layer(
+            &mut self,
+            max_seq_len: usize,
+            n_pos: usize,
+        ) -> Result<crate::CudaKvLayerHandle, BackendError> {
+            let spec =
+                AttentionSpec::new(Q4_QSA_Q_HEADS, Q4_QSA_KV_HEADS, Q4_QSA_HEAD_DIM, true)
+                    .map_err(|_| BackendError::InvalidCapability("bench-qsa attention geometry"))?;
+            let layer = self.alloc_kv_layer_sparse(
+                spec,
+                max_seq_len.max(MAX_SELECTED),
+                KvPrecision::Q8_0,
+                MAX_SELECTED,
+            )?;
+            self.fill_layer(layer, n_pos)?;
+            Ok(layer)
+        }
+
+        /// Appends pseudo-random tokens until the layer holds `n_pos` positions.
+        fn fill_layer(
+            &mut self,
+            layer: crate::CudaKvLayerHandle,
+            n_pos: usize,
+        ) -> Result<(), BackendError> {
+            let kv_dim = Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM;
+            let mut kv_f32 = vec![0.0f32; 2 * kv_dim];
+            for t in self.kv_layer_seq_len(layer)?..n_pos {
+                fill_random(&mut kv_f32, (t as u32).wrapping_mul(0x9e37_79b9), 1.0);
+                let (k, v) = kv_f32.split_at(kv_dim);
+                self.kv_append_only(layer, k, v)?;
+            }
+            Ok(())
+        }
+
+        /// Runs one step over `inputs`, then the reference column by column over the same cache,
+        /// and compares bit for bit. Returns the mismatch count and largest difference.
+        fn compare_step(
+            &mut self,
+            layer: crate::CudaKvLayerHandle,
+            reference: &ReferenceKernel,
+            d_out: &CudaBuffer,
+            inputs: &StepInputs,
+        ) -> Result<(usize, f32), BackendError> {
+            let q_dim = Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM;
+            let n_cols = inputs.sel.len();
+            let seq_len = self.kv_layer_seq_len(layer)?;
+            let mut step_out = vec![0.0f32; n_cols * q_dim];
+            self.kv_append_and_gqa_columns(layer, &inputs.columns(), &mut step_out)?;
+
+            let ctx = Arc::clone(&self.live.ctx);
+            let stream = &self.live.stream;
+            let device = ReferenceInputs::upload(&ctx, stream, inputs, seq_len)?;
+            let (keys, values) = self.live.state.kv_layer_buffers(layer.0)?;
+            let mut mismatches = 0usize;
+            let mut max_abs_diff = 0.0f32;
+            for c in 0..n_cols {
+                device.launch(reference, stream, keys, values, d_out, c)?;
+                let reference_out = download_f32(d_out, q_dim, stream)?;
+                let (n, m) =
+                    count_mismatches(&reference_out, &step_out[c * q_dim..(c + 1) * q_dim]);
+                mismatches += n;
+                max_abs_diff = max_abs_diff.max(m);
+            }
+            Ok((mismatches, max_abs_diff))
+        }
+
+        /// Equality sweep: the shipped step against the reference kernel at every length in
+        /// `SWEEP_START_LENGTHS`, one to `BENCH_COLUMNS` columns per step, every selection kind.
+        pub fn sweep_qsa_equality(&mut self) -> Result<Vec<QsaEqualityCase>, BackendError> {
+            let q_dim = Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM;
+            let last = SWEEP_START_LENGTHS[SWEEP_START_LENGTHS.len() - 1];
+            let layer = self.bench_layer(last + APPEND_ROOM, 0)?;
+            let ctx = Arc::clone(&self.live.ctx);
+            let reference = ReferenceKernel::compile(&ctx)?;
+            let d_out = CudaBuffer::alloc(Arc::clone(&ctx), q_dim * 4)?;
+
+            let mut cases = Vec::new();
+            for (group, &start) in SWEEP_START_LENGTHS.iter().enumerate() {
+                self.fill_layer(layer, start)?;
+                for kind in [
+                    SelectionKind::Dense,
+                    SelectionKind::Indexer,
+                    SelectionKind::Random,
+                ] {
+                    for n_cols in 1..=BENCH_COLUMNS {
+                        let seq_len = self.kv_layer_seq_len(layer)?;
+                        let seed = 0x5a11_0000 ^ ((group as u32) << 8) ^ (n_cols as u32);
+                        let inputs = StepInputs::new(seq_len, n_cols, kind, seed);
+                        let n_attend = (0..n_cols).map(|c| inputs.n_attend(seq_len, c)).collect();
+                        let (mismatches, max_abs_diff) =
+                            self.compare_step(layer, &reference, &d_out, &inputs)?;
+                        cases.push(QsaEqualityCase {
+                            kind,
+                            n_cols,
+                            seq_len,
+                            n_attend,
+                            mismatches,
+                            max_abs_diff,
+                        });
+                    }
+                }
+            }
+            Ok(cases)
+        }
+
         /// Checks the shipped decode attention step against the serial reference kernel bit for
         /// bit and times both on one Q8_0 KV layer of `n_pos` positions.
         pub fn bench_qsa_decode(
@@ -294,46 +572,26 @@ mod live {
                     "bench-qsa needs n_pos > 0 and iters > 0",
                 ));
             }
-            let spec =
-                AttentionSpec::new(Q4_QSA_Q_HEADS, Q4_QSA_KV_HEADS, Q4_QSA_HEAD_DIM, true)
-                    .map_err(|_| BackendError::InvalidCapability("bench-qsa attention geometry"))?;
             let q_dim = Q4_QSA_Q_HEADS * Q4_QSA_HEAD_DIM;
-            let kv_dim = Q4_QSA_KV_HEADS * Q4_QSA_HEAD_DIM;
-            let max_sel = Q4_QSA_GROUP_BUDGET * Q4_QSA_COMPRESS_RATIO + Q4_QSA_COMPRESS_RATIO;
-            let max_seq_len = (n_pos + APPEND_ROOM).max(max_sel);
-            let layer =
-                self.alloc_kv_layer_sparse(spec, max_seq_len, KvPrecision::Q8_0, max_sel)?;
-
-            // Fill `n_pos` positions through the engine's own quantizing append.
-            let mut kv_f32 = vec![0.0f32; 2 * kv_dim];
-            for t in 0..n_pos {
-                fill_random(&mut kv_f32, (t as u32).wrapping_mul(0x9e37_79b9), 1.0);
-                let (k, v) = kv_f32.split_at(kv_dim);
-                self.kv_append_only(layer, k, v)?;
-            }
+            let layer = self.bench_layer(n_pos + APPEND_ROOM, n_pos)?;
 
             let ctx = Arc::clone(&self.live.ctx);
-            let reference_module = CudaModule::compile_and_load(Arc::clone(&ctx), &QSA_BENCH_UNIT)?;
-            let reference = reference_module.get_function(c"fwe_qsa_reference_decode_q8_0")?;
+            let reference = ReferenceKernel::compile(&ctx)?;
             let d_out = CudaBuffer::alloc(Arc::clone(&ctx), q_dim * 4)?;
 
             let sparse_possible = sparse_selection(n_pos + 1, 1).is_some();
             let mut cases = Vec::new();
-            for (label, sparse) in [("dense", false), ("sparse", true)] {
-                if sparse && !sparse_possible {
+            for (label, kind) in [
+                ("dense", SelectionKind::Dense),
+                ("sparse", SelectionKind::Indexer),
+            ] {
+                if kind == SelectionKind::Indexer && !sparse_possible {
                     continue;
                 }
                 for n_cols in [1usize, BENCH_COLUMNS] {
-                    cases.push(self.run_case(
-                        layer,
-                        &reference_module,
-                        reference,
-                        &d_out,
-                        label,
-                        sparse,
-                        n_cols,
-                        iters,
-                    )?);
+                    cases.push(
+                        self.run_case(layer, &reference, &d_out, label, kind, n_cols, iters)?,
+                    );
                 }
             }
 
@@ -341,7 +599,7 @@ mod live {
             // the reference leaves exactly that head NaN.
             let (poison_rejected, poison_reference_nan) = {
                 let seq_len = self.kv_layer_seq_len(layer)?;
-                let mut inputs = StepInputs::new(seq_len, 1, false, 0x7001_5000);
+                let mut inputs = StepInputs::new(seq_len, 1, SelectionKind::Dense, 0x7001_5000);
                 for x in &mut inputs.q[3 * Q4_QSA_HEAD_DIM..4 * Q4_QSA_HEAD_DIM] {
                     *x = 3.0e38;
                 }
@@ -352,21 +610,9 @@ mod live {
                 );
                 // The append landed before the rejection, so the reference sees the same cache.
                 let stream = &self.live.stream;
-                let d_q = upload(&ctx, stream, &as_bytes_f32(&inputs.q))?;
-                let d_gate = upload(&ctx, stream, &as_bytes_f32(&inputs.gate))?;
+                let device = ReferenceInputs::upload(&ctx, stream, &inputs, seq_len)?;
                 let (keys, values) = self.live.state.kv_layer_buffers(layer.0)?;
-                launch_reference(
-                    &reference_module,
-                    reference,
-                    stream,
-                    d_q.device_ptr(),
-                    d_gate.device_ptr(),
-                    keys.device_ptr(),
-                    values.device_ptr(),
-                    d_out.device_ptr(),
-                    (seq_len + 1) as u32,
-                    0,
-                )?;
+                device.launch(&reference, stream, keys, values, &d_out, 0)?;
                 let reference_out = download_f32(&d_out, q_dim, stream)?;
                 (
                     rejected,
@@ -388,11 +634,10 @@ mod live {
         fn run_case(
             &mut self,
             layer: crate::CudaKvLayerHandle,
-            reference_module: &CudaModule,
-            reference: CuFunction,
+            reference: &ReferenceKernel,
             d_out: &CudaBuffer,
             label: &'static str,
-            sparse: bool,
+            kind: SelectionKind,
             n_cols: usize,
             iters: usize,
         ) -> Result<QsaBenchCase, BackendError> {
@@ -401,85 +646,31 @@ mod live {
 
             // Exactness: one step, then the reference over the same cache, column by column.
             let seq_len = self.kv_layer_seq_len(layer)?;
-            let inputs = StepInputs::new(seq_len, n_cols, sparse, 0x7357_5eed ^ n_cols as u32);
-            let mut step_out = vec![0.0f32; n_cols * q_dim];
-            self.kv_append_and_gqa_columns(layer, &inputs.columns(), &mut step_out)?;
+            let inputs = StepInputs::new(seq_len, n_cols, kind, 0x7357_5eed ^ n_cols as u32);
+            let first_attend = inputs.n_attend(seq_len, 0);
+            let (mismatches, max_abs_diff) = self.compare_step(layer, reference, d_out, &inputs)?;
 
+            // Reference timing: one launch per column over the cache as it stands now.
             let stream = &self.live.stream;
-            let d_q = upload(&ctx, stream, &as_bytes_f32(&inputs.q))?;
-            let d_gate = upload(&ctx, stream, &as_bytes_f32(&inputs.gate))?;
-            let d_sel: Vec<Option<CudaBuffer>> = inputs
-                .sel
-                .iter()
-                .map(|sel| match sel {
-                    Some(s) => upload(&ctx, stream, &as_bytes_u32(s)).map(Some),
-                    None => Ok(None),
-                })
-                .collect::<Result<_, _>>()?;
+            let device = ReferenceInputs::upload(&ctx, stream, &inputs, seq_len)?;
             let (keys, values) = self.live.state.kv_layer_buffers(layer.0)?;
-            let n_attend = |c: usize| -> u32 {
-                inputs.sel[c]
-                    .as_ref()
-                    .map_or((seq_len + c + 1) as u32, |s| s.len() as u32)
-            };
-            let launch_all = || -> Result<(), BackendError> {
-                for (c, sel) in d_sel.iter().enumerate() {
-                    launch_reference(
-                        reference_module,
-                        reference,
-                        stream,
-                        d_q.device_ptr() + (c * q_dim * 4) as u64,
-                        d_gate.device_ptr() + (c * q_dim * 4) as u64,
-                        keys.device_ptr(),
-                        values.device_ptr(),
-                        d_out.device_ptr(),
-                        n_attend(c),
-                        sel.as_ref().map_or(0, CudaBuffer::device_ptr),
-                    )?;
-                }
-                Ok(())
-            };
-            let mut mismatches = 0usize;
-            let mut max_abs_diff = 0.0f32;
-            for c in 0..n_cols {
-                launch_reference(
-                    reference_module,
-                    reference,
-                    stream,
-                    d_q.device_ptr() + (c * q_dim * 4) as u64,
-                    d_gate.device_ptr() + (c * q_dim * 4) as u64,
-                    keys.device_ptr(),
-                    values.device_ptr(),
-                    d_out.device_ptr(),
-                    n_attend(c),
-                    d_sel[c].as_ref().map_or(0, CudaBuffer::device_ptr),
-                )?;
-                let reference_out = download_f32(d_out, q_dim, stream)?;
-                for (a, b) in reference_out
-                    .iter()
-                    .zip(step_out[c * q_dim..(c + 1) * q_dim].iter())
-                {
-                    if a.to_bits() != b.to_bits() {
-                        mismatches += 1;
-                        max_abs_diff = max_abs_diff.max((a - b).abs());
-                    }
-                }
-            }
-            let reference_ms = time_ms(stream, iters, launch_all)?;
-            let first_attend = n_attend(0) as usize;
-            drop(d_sel);
-            drop(d_q);
-            drop(d_gate);
+            let reference_ms = time_ms(stream, iters, || {
+                (0..n_cols)
+                    .try_for_each(|c| device.launch(reference, stream, keys, values, d_out, c))
+            })?;
+            drop(device);
 
             // Timing of the shipped step: each call appends `n_cols` more tokens, so the attended
             // prefix grows by at most `(WARMUP + iters) * n_cols` over the measurement.
             let mut t_inputs = inputs;
+            let mut step_out = vec![0.0f32; n_cols * q_dim];
             let mut calls = 0usize;
             let mut step = |this: &mut Self| -> Result<(), BackendError> {
                 let seq_len = this.kv_layer_seq_len(layer)?;
-                if sparse {
+                if kind != SelectionKind::Dense {
                     for (c, sel) in t_inputs.sel.iter_mut().enumerate() {
-                        *sel = sparse_selection(seq_len + c + 1, 0x7357_5eed ^ calls as u32);
+                        *sel =
+                            StepInputs::select(kind, seq_len + c + 1, 0x7357_5eed ^ calls as u32);
                     }
                 }
                 calls += 1;
@@ -512,6 +703,15 @@ mod live {
 
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
 impl crate::CudaBackend {
+    /// Equality sweep of the decode attention kernels; needs the `cuda` feature.
+    pub fn sweep_qsa_equality(
+        &mut self,
+    ) -> Result<Vec<QsaEqualityCase>, fwe_core::backend::BackendError> {
+        Err(fwe_core::backend::BackendError::HardwareUnavailable(
+            "compiled without `cuda` feature",
+        ))
+    }
+
     /// Checks and times the decode attention kernels; needs the `cuda` feature.
     pub fn bench_qsa_decode(
         &mut self,
@@ -533,6 +733,23 @@ mod tests {
     fn selection_is_dense_within_budget() {
         assert!(sparse_selection(2048, 1).is_none());
         assert!(sparse_selection(293, 1).is_none());
+    }
+
+    #[test]
+    fn random_selection_is_sorted_unique_and_bounded() {
+        for (n_pos, seed) in [(1usize, 1u32), (2, 7), (129, 3), (3424, 9), (8200, 11)] {
+            let sel = random_selection(n_pos, seed);
+            assert!(!sel.is_empty() && sel.len() <= n_pos.min(MAX_SELECTED));
+            assert!(sel.windows(2).all(|w| w[0] < w[1]));
+            assert!(sel.iter().all(|&p| (p as usize) < n_pos));
+        }
+        assert_eq!(random_selection(1, 5), vec![0]);
+    }
+
+    #[test]
+    fn sweep_starts_are_at_least_a_group_apart() {
+        // Each group appends 3 kinds x (1 + 2 + 3 + 4) = 30 tokens; starts must not overlap.
+        assert!(SWEEP_START_LENGTHS.windows(2).all(|w| w[1] >= w[0] + 30));
     }
 
     #[test]
