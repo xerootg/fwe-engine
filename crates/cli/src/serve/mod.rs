@@ -346,8 +346,9 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             load_secs,
             kv_precision,
             &format!(
-                "alias={model_alias}, dialect={}, ctx={max_seq_len}, parallel={parallel}, mtp={use_mtp}, ngram={spec_ngram}, auth={}",
+                "alias={model_alias}, dialect={} (tool_tag={}), ctx={max_seq_len}, parallel={parallel}, mtp={use_mtp}, ngram={spec_ngram}, auth={}",
                 dialect.id(),
+                dialect.tool_call_grammar().open_tag(),
                 api_key.is_some()
             ),
         )

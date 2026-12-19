@@ -384,7 +384,7 @@ fn greedy_request(prompt: &[u32], max_tokens: usize) -> GenerationRequest {
         prompt_tokens: prompt.to_vec(),
         max_tokens,
         sampling: SamplingParams::default(),
-        splitter: StreamContentSplitter::new(false, false, Vec::new(), Default::default(), 0),
+        splitter: StreamContentSplitter::stop_only(Vec::new()),
     }
 }
 
@@ -555,6 +555,21 @@ fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
 
 #[test]
 fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
+    const BRACKET_GRAMMAR: crate::chat::ToolCallGrammar = match crate::chat::ToolCallGrammar::new(
+        "</thought>",
+        "<call>",
+        "</call>",
+        crate::chat::ToolCallBodyFormat::BareNameKeyValue {
+            arg_key_open: "<arg_key>",
+            arg_key_close: "</arg_key>",
+            arg_value_open: "<arg_value>",
+            arg_value_close: "</arg_value>",
+        },
+    ) {
+        Ok(g) => g,
+        Err(_) => panic!("BRACKET_GRAMMAR constants must be valid"),
+    };
+
     #[derive(Debug)]
     struct BracketDialect;
 
@@ -603,22 +618,17 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         }
 
         fn stop_token_ids(&self, tokenizer: &BpeTokenizer, fallback_eos: u32) -> Vec<u32> {
-            vec![tokenizer.eos_token_id().unwrap_or(fallback_eos)]
+            let mut ids = vec![fallback_eos];
+            if let Some(eos) = tokenizer.eos_token_id()
+                && !ids.contains(&eos)
+            {
+                ids.push(eos);
+            }
+            ids
         }
 
         fn tool_call_grammar(&self) -> crate::chat::ToolCallGrammar {
-            crate::chat::ToolCallGrammar::new(
-                "</thought>",
-                "<call>",
-                "</call>",
-                "<fn=",
-                ">",
-                "</fn>",
-                "<arg=",
-                ">",
-                "</arg>",
-            )
-            .unwrap_or(crate::chat::ToolCallGrammar::CHATML)
+            BRACKET_GRAMMAR
         }
 
         fn splitter(
@@ -627,7 +637,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
             stops: Vec<String>,
             call_id_seed: u64,
         ) -> StreamContentSplitter {
-            StreamContentSplitter::with_grammar(
+            StreamContentSplitter::new(
                 rendered.started_in_think,
                 rendered.has_tools,
                 stops,
@@ -643,12 +653,19 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
             "plan",
             "</thought>\n\n",
             "Answer ",
-            "<call><fn=echo_num><arg=n>42</arg></fn></call>",
+            "<call>echo_num<arg_key>n</arg_key><arg_value>42</arg_value></call>",
+            " ",
+            "<call>ping</call>",
         ],
         Duration::ZERO,
         1,
     );
     let tok = Arc::new(tokenizer()?);
+    let dialect: Arc<dyn crate::chat::ChatDialect> = Arc::new(BracketDialect);
+    assert_eq!(dialect.id(), "bracket-test");
+    assert_eq!(dialect.tool_call_grammar(), BRACKET_GRAMMAR);
+    assert_eq!(dialect.stop_token_ids(&tok, 77), vec![77, 257]);
+
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let cfg = ServerConfig {
@@ -666,7 +683,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         static_dir: None,
         created_unix: 0,
     };
-    let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tok), Arc::new(BracketDialect))?;
+    let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tok), dialect)?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
         let mut engine = engine;
@@ -675,7 +692,10 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
 
     let body = json!({
         "messages": [{"role": "user", "content": "ping<|im_end|>"}],
-        "tools": [{"type": "function", "function": {"name": "echo_num"}}],
+        "tools": [
+            {"type": "function", "function": {"name": "echo_num"}},
+            {"type": "function", "function": {"name": "ping"}}
+        ],
         "max_tokens": 16,
         "stream": false,
     });
@@ -687,7 +707,10 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         parsed["choices"][0]["message"]["reasoning_content"],
         json!("plan")
     );
-    assert_eq!(parsed["choices"][0]["message"]["content"], json!("Answer "));
+    assert_eq!(
+        parsed["choices"][0]["message"]["content"],
+        json!("Answer  ")
+    );
     assert_eq!(
         parsed["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
         json!("echo_num")
@@ -698,6 +721,14 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
             .ok_or("tool arguments string")?,
     )?;
     assert_eq!(call_args["n"], json!(42));
+    assert_eq!(
+        parsed["choices"][0]["message"]["tool_calls"][1]["function"]["name"],
+        json!("ping")
+    );
+    assert_eq!(
+        parsed["choices"][0]["message"]["tool_calls"][1]["function"]["arguments"],
+        json!("{}")
+    );
 
     let prompts = log.prompts();
     assert_eq!(prompts.len(), 1);

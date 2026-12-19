@@ -9,7 +9,7 @@ use fwe_runtime::sampling::SamplingParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::chat::{ChatCompletionRequest, StreamContentSplitter, ToolParamSchemas};
+use crate::chat::{ChatCompletionRequest, StreamContentSplitter};
 
 use super::http::{
     HttpRequest, is_authorized, read_http_request, serve_static_file, unix_now,
@@ -347,8 +347,7 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
         .stop
         .map(crate::chat::StopParam::into_vec)
         .unwrap_or_default();
-    let splitter =
-        StreamContentSplitter::new(false, false, stops, ToolParamSchemas::new(), req_seq);
+    let splitter = StreamContentSplitter::stop_only(stops);
     let response_model = parsed
         .model
         .as_deref()
