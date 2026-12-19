@@ -446,6 +446,14 @@ impl CudaStateArena {
             .checked_mul(max_seq_len)
             .and_then(|v| v.checked_mul(3))
             .ok_or(BackendError::InvalidCapability("KV staging size overflow"))?;
+        if u32::try_from(need_in_f32).is_err()
+            || u32::try_from(need_out_f32).is_err()
+            || u32::try_from(need_attn_f32).is_err()
+        {
+            return Err(BackendError::InvalidCapability(
+                "KV staging geometry exceeds u32 kernel table bounds",
+            ));
+        }
 
         let bytes = Self::check_staging_and_layer_budget(
             &self.staging,
@@ -810,7 +818,12 @@ impl CudaStateArena {
                         ));
                     }
                     let max_valid_pos = (layer.seq_len + c) as u32;
-                    if sel.iter().any(|&p| p > max_valid_pos) {
+                    if !sel.windows(2).all(|w| w[0] < w[1]) {
+                        return Err(BackendError::InvalidCapability(
+                            "sparse CUDA GQA selected_positions must be strictly increasing",
+                        ));
+                    }
+                    if sel[sel.len() - 1] > max_valid_pos {
                         return Err(BackendError::InvalidCapability(
                             "sparse CUDA GQA selected position exceeds appended sequence length",
                         ));
@@ -1001,7 +1014,15 @@ impl CudaStateArena {
                     head_dim_u32,
                     kv_kind_u32
                 );
-                let score_grid = (n_cols_u32 * q_heads_u32 * max_n_pos_u32).div_ceil(8);
+                let score_grid = count
+                    .checked_mul(q_heads)
+                    .and_then(|v| v.checked_mul(max_n_pos))
+                    .map(|v| v.div_ceil(8))
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&g| g <= i32::MAX as u32)
+                    .ok_or(BackendError::InvalidCapability(
+                        "CUDA GQA score grid exceeds 1D launch bounds",
+                    ))?;
                 // SAFETY: `score_params` matches `fwe_qsa_score` (8 warps per 256-thread block).
                 unsafe {
                     module.launch_2d(
@@ -2420,7 +2441,14 @@ impl CudaStateArena {
                 head_dim_u32,
                 n_cols_u32
             );
-            let grid_x = (n_cols_u32 * g_vis_u32).div_ceil(8);
+            let grid_x = n_scores
+                .div_ceil(8)
+                .try_into()
+                .ok()
+                .filter(|&g: &u32| g <= i32::MAX as u32)
+                .ok_or(BackendError::InvalidCapability(
+                    "CUDA QSA indexer score grid exceeds 1D launch bounds",
+                ))?;
             // SAFETY: `params` matches `fwe_qsa_indexer_score` signature (8 warps per 256-thread block).
             unsafe {
                 module.launch_2d(

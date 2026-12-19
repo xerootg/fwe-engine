@@ -107,10 +107,12 @@ impl QsaEqualityCase {
 
 /// Cache lengths the sweep starts each group of cases at. The twelve steps of a group (three
 /// selection kinds, one to four columns) append thirty tokens, so each start covers the thirty
-/// lengths after it: the recurrence tile (128), `prep` chunk boundaries (multiples of 256, among
-/// them 4096 and 8192), the first sparse length (2052, where one step mixes dense and sparse
-/// columns) and the 3.4k profile point.
-pub const SWEEP_START_LENGTHS: [usize; 8] = [1, 100, 230, 1000, 2040, 3424, 4080, 8170];
+/// lengths after it: the first single-token step (`n_pos = 1`), the recurrence tile (128), `prep`
+/// chunk boundaries (multiples of 256: 256, 1024, 4096 and 8192, the last two also splitting a
+/// multi-column step across column groups), the first sparse length (2052, where one two-column
+/// Indexer step mixes a dense column and a sparse column, followed by a full `MAX_SELECTED` tail)
+/// and the 3.4k profile point.
+pub const SWEEP_START_LENGTHS: [usize; 8] = [0, 115, 244, 1018, 2039, 3424, 4090, 8186];
 
 /// Qwen4-35B-A3B QSA attention geometry.
 pub const Q4_QSA_Q_HEADS: usize = 16;
@@ -121,8 +123,10 @@ pub const Q4_QSA_GROUP_BUDGET: usize = 512;
 pub const Q4_QSA_COMPRESS_RATIO: usize = 4;
 /// Columns in the multi-column cases.
 pub const BENCH_COLUMNS: usize = 4;
-/// Selection staging capacity of the bench layer: the Indexer's largest selection.
-pub const MAX_SELECTED: usize = Q4_QSA_GROUP_BUDGET * Q4_QSA_COMPRESS_RATIO + Q4_QSA_COMPRESS_RATIO;
+/// Selection staging capacity of the bench layer: the Indexer's largest selection
+/// (`budget + (compress_ratio - 1)`).
+pub const MAX_SELECTED: usize =
+    Q4_QSA_GROUP_BUDGET * Q4_QSA_COMPRESS_RATIO + (Q4_QSA_COMPRESS_RATIO - 1);
 
 fn xorshift(x: &mut u32) -> u32 {
     *x ^= *x << 13;
@@ -747,9 +751,82 @@ mod tests {
     }
 
     #[test]
-    fn sweep_starts_are_at_least_a_group_apart() {
+    fn geometry_matches_qwen4_35b_a3b_spec() {
+        let Ok(cfg) = fwe_core::qwen4::Qwen4Config::qwen4_35b_a3b() else {
+            unreachable!();
+        };
+        assert_eq!(Q4_QSA_Q_HEADS, cfg.attention().num_attention_heads());
+        assert_eq!(Q4_QSA_KV_HEADS, cfg.attention().num_key_value_heads());
+        assert_eq!(Q4_QSA_HEAD_DIM, cfg.attention().head_dim());
+        assert_eq!(Q4_QSA_GROUP_BUDGET, cfg.indexer().group_budget());
+        assert_eq!(Q4_QSA_COMPRESS_RATIO, cfg.indexer().compress_ratio());
+        assert_eq!(MAX_SELECTED, cfg.indexer().max_selected_positions());
+    }
+
+    #[test]
+    fn sweep_starts_are_at_least_a_group_apart_and_cover_claimed_boundaries() {
         // Each group appends 3 kinds x (1 + 2 + 3 + 4) = 30 tokens; starts must not overlap.
         assert!(SWEEP_START_LENGTHS.windows(2).all(|w| w[1] >= w[0] + 30));
+
+        let mut attended = std::collections::BTreeSet::new();
+        let mut saw_mixed_dense_and_sparse = false;
+        let mut saw_max_selected_sparse = false;
+
+        for (group, &start) in SWEEP_START_LENGTHS.iter().enumerate() {
+            let mut seq_len = start;
+            for kind in [
+                SelectionKind::Dense,
+                SelectionKind::Indexer,
+                SelectionKind::Random,
+            ] {
+                for n_cols in 1..=BENCH_COLUMNS {
+                    let seed = 0x5a11_0000 ^ ((group as u32) << 8) ^ (n_cols as u32);
+                    let mut step_has_dense = false;
+                    let mut step_has_sparse = false;
+                    for c in 0..n_cols {
+                        let n_pos = seq_len + c + 1;
+                        let sel = match kind {
+                            SelectionKind::Dense => None,
+                            SelectionKind::Indexer => {
+                                sparse_selection(n_pos, seed.wrapping_add(c as u32))
+                            }
+                            SelectionKind::Random => {
+                                Some(random_selection(n_pos, seed.wrapping_add(c as u32)))
+                            }
+                        };
+                        match sel {
+                            None => {
+                                step_has_dense = true;
+                                attended.insert(n_pos);
+                            }
+                            Some(s) => {
+                                step_has_sparse = true;
+                                if s.len() == MAX_SELECTED {
+                                    saw_max_selected_sparse = true;
+                                }
+                                attended.insert(s.len());
+                            }
+                        }
+                    }
+                    if step_has_dense && step_has_sparse {
+                        saw_mixed_dense_and_sparse = true;
+                    }
+                    seq_len += n_cols;
+                }
+            }
+        }
+
+        for expected in [
+            1usize, 127, 128, 129, 255, 256, 257, 1023, 1024, 1025, 2048, 2051, 3425, 4095, 4096,
+            4097, 8191, 8192, 8193,
+        ] {
+            assert!(
+                attended.contains(&expected),
+                "sweep missed attended length {expected}"
+            );
+        }
+        assert!(saw_mixed_dense_and_sparse);
+        assert!(saw_max_selected_sparse);
     }
 
     #[test]

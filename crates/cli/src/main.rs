@@ -2521,6 +2521,28 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                 if gpu.kv_layer_seq_len(gpu_kv)? != 19 {
                     return Err("CUDA KV layer seq_len did not advance by the column count".into());
                 }
+                for bad_sel in [&[2u32, 2][..], &[5u32, 3][..]] {
+                    let bad_col = AttentionColumn {
+                        q_normed: &cols[0].q,
+                        gate: Some(&cols[0].g),
+                        k_normed: &cols[0].k,
+                        v: &cols[0].v,
+                        selected_positions: Some(bad_sel),
+                    };
+                    if gpu
+                        .kv_append_and_gqa_columns(gpu_kv, &[bad_col], &mut gpu_out)
+                        .is_ok()
+                    {
+                        return Err(
+                            "CUDA sparse QSA GQA accepted non-increasing selected_positions".into(),
+                        );
+                    }
+                    if gpu.kv_layer_seq_len(gpu_kv)? != 19 {
+                        return Err(
+                            "CUDA KV layer seq_len advanced on rejected selected_positions".into(),
+                        );
+                    }
+                }
                 if max_sp_err > 1e-5 {
                     return Err(format!(
                         "CUDA sparse QSA GQA {prec:?} max_abs_err={max_sp_err:.3e} exceeded 1e-5"

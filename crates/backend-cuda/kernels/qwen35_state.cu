@@ -311,13 +311,13 @@ extern "C" __global__ void fwe_qsa_score(
     u32 kv_kind
 ) {
     u32 lane = threadIdx.x & 31u;
-    u32 idx = blockIdx.x * 8u + (threadIdx.x >> 5);
-    u32 per_col = q_heads * max_n_pos;
-    if (idx >= n_cols * per_col) return;
-    u32 c = idx / per_col;
-    u32 rem = idx - c * per_col;
-    u32 qh = rem / max_n_pos;
-    u32 i = rem - qh * max_n_pos;
+    u64 idx64 = (u64)blockIdx.x * 8ull + (u64)(threadIdx.x >> 5);
+    u64 per_col = (u64)q_heads * (u64)max_n_pos;
+    if (idx64 >= (u64)n_cols * per_col) return;
+    u32 c = (u32)(idx64 / per_col);
+    u64 rem = idx64 - (u64)c * per_col;
+    u32 qh = (u32)(rem / (u64)max_n_pos);
+    u32 i = (u32)(rem - (u64)qh * (u64)max_n_pos);
     u32 n_pos = col_tab[c * COL_TAB_STRIDE];
     if (i >= n_pos) return;
     u32 sel_off = col_tab[c * COL_TAB_STRIDE + 1u];
@@ -614,10 +614,10 @@ extern "C" __global__ void fwe_qsa_indexer_score(
 ) {
     u32 warp_in_block = threadIdx.x >> 5;
     u32 lane = threadIdx.x & 31u;
-    u32 idx = blockIdx.x * 8u + warp_in_block;
-    if (idx >= n_cols * g_vis) return;
-    u32 c = idx / g_vis;
-    u32 g = idx - c * g_vis;
+    u64 idx = (u64)blockIdx.x * 8ull + (u64)warp_in_block;
+    if (idx >= (u64)n_cols * (u64)g_vis) return;
+    u32 c = (u32)(idx / (u64)g_vis);
+    u32 g = (u32)(idx - (u64)c * (u64)g_vis);
 
     const float* kv = pooled_k + (u64)g * (u64)head_dim;
     const float* qc = q_idx + (u64)c * (u64)n_heads * (u64)head_dim;

@@ -1089,7 +1089,7 @@ impl Qwen4ScratchDims {
         // Validate every batched (`k * dim`) buffer size up front so hot paths never overflow.
         for dim in [
             h, hc_dim, lr, hc, conv_dim, val_dim, nv, q_gate_dim, kv_dim, q_dim, idx_q_dim,
-            idx_k_dim, n_exp,
+            idx_k_dim, max_blocks, n_exp,
         ] {
             k.checked_mul(dim).ok_or_else(ovf)?;
         }
@@ -5773,6 +5773,22 @@ mod tests {
         let a1 = r_accel.forward_columns(&mut accel_w, &prompt)?.to_vec();
         for (i, (&h, &a)) in h1.iter().zip(a1.iter()).enumerate() {
             assert_eq!(h.to_bits(), a.to_bits(), "sparse QSA+HC mismatch at {i}");
+        }
+        // Single-column steps across the same dense-to-sparse transition must equal the K=14 batch.
+        {
+            let mut step_w = MockFullAccelQwen4Weights::new(cfg.clone(), 32)?;
+            let mut r_step = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+            let mut step_last = Vec::new();
+            for &tok in &prompt {
+                step_last = r_step.forward_columns(&mut step_w, &[tok])?.to_vec();
+            }
+            for (i, (&s, &a)) in step_last.iter().zip(a1.iter()).enumerate() {
+                assert_eq!(
+                    s.to_bits(),
+                    a.to_bits(),
+                    "K=1 vs K=14 accel QSA mismatch at {i}"
+                );
+            }
         }
         assert!(accel_w.hc_calls > 0 && accel_w.idx_score_calls > 0);
         // Host-only snapshot/restore/reset must be rejected while accel QSA is active.
