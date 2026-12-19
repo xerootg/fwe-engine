@@ -280,6 +280,7 @@ struct ParsedParamDecl {
 /// string literals (replacing string contents with `""` while preserving embedded newlines) so
 /// paths like `.file 1 "/tmp//a/*b*/{}.cu"` cannot spoof comments, braces, or `.entry` headers.
 pub fn strip_ptx_comments(ptx: &str) -> Result<String, BackendError> {
+    let ptx = ptx.trim_end_matches('\0');
     if ptx.as_bytes().contains(&0) {
         return Err(BackendError::InvalidCapability(
             "PTX text contains an interior NUL byte",
@@ -523,20 +524,20 @@ pub fn parse_ptx_kernels(
                         .map(classify_bodyless_param)
                         .collect::<Result<Vec<_>, _>>()?,
                 };
-                match kernels.get(&parsed.name) {
-                    Some((true, _)) if has_body => {
+                match (kernels.get(&parsed.name), has_body) {
+                    (Some((true, _)), true) => {
                         return Err(BackendError::InvalidCapability(
                             "duplicate PTX `.entry` kernel definition in CUDA module",
                         ));
                     }
-                    Some((true, existing)) if !has_body => {
+                    (Some((true, existing)), false) => {
                         if existing.len() != kinds.len() {
                             return Err(BackendError::InvalidCapability(
                                 "PTX `.entry` prototype parameter count disagrees with definition",
                             ));
                         }
                     }
-                    Some((false, existing)) if has_body => {
+                    (Some((false, existing)), true) => {
                         if existing.len() != kinds.len() {
                             return Err(BackendError::InvalidCapability(
                                 "PTX `.entry` definition parameter count disagrees with prototype",
@@ -544,14 +545,14 @@ pub fn parse_ptx_kernels(
                         }
                         kernels.insert(parsed.name, (true, kinds));
                     }
-                    Some((false, existing)) => {
+                    (Some((false, existing)), false) => {
                         if existing.len() != kinds.len() {
                             return Err(BackendError::InvalidCapability(
                                 "conflicting PTX `.entry` prototypes in CUDA module",
                             ));
                         }
                     }
-                    None => {
+                    (None, _) => {
                         kernels.insert(parsed.name, (has_body, kinds));
                     }
                 }
@@ -1100,18 +1101,6 @@ fn analyze_entry_body(
     // bodies is determined strictly by actual global/generic writes (or `call`s) in the body.
     let mut param_writable = vec![false; n];
 
-    let mut raw_taint: HashMap<&str, ParamMask> = HashMap::new();
-    let mut base64_taint: HashMap<&str, ParamMask> = HashMap::new();
-    let mut ptr_taint: HashMap<&str, ParamMask> = HashMap::new();
-    let mut arith_taint: HashMap<&str, ParamMask> = HashMap::new();
-    let mut param_addr_taint: HashMap<&str, ParamMask> = HashMap::new();
-    let mut local_shared_addr_regs: HashSet<&str> = HashSet::from(["%SP", "%SPL", "%sp", "%spl"]);
-    let mut local_shared_mem: (ParamMask, ParamMask, ParamMask, ParamMask) = (
-        ParamMask::EMPTY,
-        ParamMask::EMPTY,
-        ParamMask::EMPTY,
-        ParamMask::EMPTY,
-    );
     let mut mask_8byte_params = ParamMask::EMPTY;
     for (i, p) in params.iter().enumerate() {
         if !p.is_aggregate && p.size_bytes == 8 {
@@ -1119,309 +1108,87 @@ fn analyze_entry_body(
         }
     }
 
-    let max_iters = insts.len().saturating_add(n).saturating_add(4);
-    for _ in 0..max_iters {
-        let mut changed = false;
+    let max_inner_iters = insts.len().saturating_add(n).saturating_add(4);
+    for _ in 0..=n {
+        let mut ptr_set_grew = false;
+        let mut current_ptr_mask = ParamMask::EMPTY;
+        for (i, &is_p) in param_is_ptr.iter().enumerate() {
+            if is_p {
+                current_ptr_mask = current_ptr_mask.bitor(ParamMask::singleton(i));
+            }
+        }
 
-        let union_regs = |map: &HashMap<&str, ParamMask>, text: &str| -> ParamMask {
-            let mut acc = ParamMask::EMPTY;
-            for r in extract_registers(text) {
-                if let Some(&m) = map.get(r) {
-                    acc = acc.bitor(m);
+        let mut raw_taint: HashMap<&str, ParamMask> = HashMap::new();
+        let mut base64_taint: HashMap<&str, ParamMask> = HashMap::new();
+        let mut ptr_taint: HashMap<&str, ParamMask> = HashMap::new();
+        let mut arith_taint: HashMap<&str, ParamMask> = HashMap::new();
+        let mut param_addr_taint: HashMap<&str, ParamMask> = HashMap::new();
+        let mut local_shared_addr_regs: HashSet<&str> =
+            HashSet::from(["%SP", "%SPL", "%sp", "%spl"]);
+        let mut local_shared_mem: (ParamMask, ParamMask, ParamMask, ParamMask) = (
+            ParamMask::EMPTY,
+            ParamMask::EMPTY,
+            ParamMask::EMPTY,
+            ParamMask::EMPTY,
+        );
+
+        for _ in 0..max_inner_iters {
+            let mut changed = false;
+
+            let union_regs = |map: &HashMap<&str, ParamMask>, text: &str| -> ParamMask {
+                let mut acc = ParamMask::EMPTY;
+                for r in extract_registers(text) {
+                    if let Some(&m) = map.get(r) {
+                        acc = acc.bitor(m);
+                    }
                 }
-            }
-            acc
-        };
+                acc
+            };
 
-        let resolve_mem_addr_mask = |addr_expr: &str,
-                                     ptr_map: &HashMap<&str, ParamMask>,
-                                     base64_map: &HashMap<&str, ParamMask>,
-                                     arith_map: &HashMap<&str, ParamMask>|
-         -> ParamMask {
-            let pm = union_regs(ptr_map, addr_expr);
-            if !pm.is_empty() {
-                return pm;
-            }
-            let bm = union_regs(base64_map, addr_expr);
-            let am = union_regs(arith_map, addr_expr);
-            if !bm.is_empty() {
-                let am_8 = ParamMask([
-                    am.0[0] & mask_8byte_params.0[0],
-                    am.0[1] & mask_8byte_params.0[1],
-                    am.0[2] & mask_8byte_params.0[2],
-                    am.0[3] & mask_8byte_params.0[3],
+            let resolve_mem_addr_mask = |addr_expr: &str,
+                                         ptr_map: &HashMap<&str, ParamMask>,
+                                         base64_map: &HashMap<&str, ParamMask>,
+                                         arith_map: &HashMap<&str, ParamMask>,
+                                         known_ptrs: ParamMask|
+             -> ParamMask {
+                let pm = union_regs(ptr_map, addr_expr);
+                let bm = union_regs(base64_map, addr_expr);
+                let am = union_regs(arith_map, addr_expr);
+                let am_ptrs = ParamMask([
+                    am.0[0] & known_ptrs.0[0],
+                    am.0[1] & known_ptrs.0[1],
+                    am.0[2] & known_ptrs.0[2],
+                    am.0[3] & known_ptrs.0[3],
                 ]);
-                bm.bitor(am_8)
-            } else {
-                am
-            }
-        };
-
-        for &(opcode, rest) in &insts {
-            let (base, space) = classify_ptx_opcode(opcode);
-
-            if matches!(base, "ld" | "ldu") && space == PtxSpace::Param {
-                let ops = split_top_level_operands(rest);
-                if ops.len() >= 2
-                    && let Some(inner) = first_bracket_inner(ops[1])
-                {
-                    let sym_mask = extract_bare_param_symbols(inner, &param_index_by_name)
-                        .bitor(union_regs(&param_addr_taint, inner));
-                    let mut ptr_seed = ParamMask::EMPTY;
-                    let mut base64_seed = ParamMask::EMPTY;
-                    for pidx in sym_mask.indices() {
-                        if !param_loaded[pidx] {
-                            param_loaded[pidx] = true;
-                            changed = true;
-                        }
-                        if params[pidx].has_explicit_ptr || param_is_ptr[pidx] {
-                            ptr_seed = ptr_seed.bitor(ParamMask::singleton(pidx));
-                        }
-                        if !params[pidx].is_aggregate && params[pidx].size_bytes == 8 {
-                            base64_seed = base64_seed.bitor(ParamMask::singleton(pidx));
-                        }
-                    }
-                    for dst_r in extract_registers(ops[0]) {
-                        changed |= raw_taint.entry(dst_r).or_default().bitor_assign(sym_mask);
-                        changed |= arith_taint.entry(dst_r).or_default().bitor_assign(sym_mask);
-                        if !base64_seed.is_empty() {
-                            changed |= base64_taint
-                                .entry(dst_r)
-                                .or_default()
-                                .bitor_assign(base64_seed);
-                        }
-                        if !ptr_seed.is_empty() {
-                            changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(ptr_seed);
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if base == "st" && matches!(space, PtxSpace::Local | PtxSpace::Shared) {
-                let ops = split_top_level_operands(rest);
-                if ops.len() >= 2 {
-                    changed |= local_shared_mem
-                        .0
-                        .bitor_assign(union_regs(&raw_taint, ops[1]));
-                    changed |= local_shared_mem
-                        .1
-                        .bitor_assign(union_regs(&base64_taint, ops[1]));
-                    changed |= local_shared_mem
-                        .2
-                        .bitor_assign(union_regs(&ptr_taint, ops[1]));
-                    changed |= local_shared_mem
-                        .3
-                        .bitor_assign(union_regs(&arith_taint, ops[1]));
-                }
-                continue;
-            }
-
-            if matches!(base, "ld" | "ldu") && matches!(space, PtxSpace::Local | PtxSpace::Shared) {
-                let ops = split_top_level_operands(rest);
-                if !ops.is_empty() {
-                    let (rm, bm, pm, am) = local_shared_mem;
-                    for dst_r in extract_registers(ops[0]) {
-                        if !rm.is_empty() {
-                            changed |= raw_taint.entry(dst_r).or_default().bitor_assign(rm);
-                        }
-                        if !bm.is_empty() {
-                            changed |= base64_taint.entry(dst_r).or_default().bitor_assign(bm);
-                        }
-                        if !pm.is_empty() {
-                            changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(pm);
-                        }
-                        if !am.is_empty() {
-                            changed |= arith_taint.entry(dst_r).or_default().bitor_assign(am);
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if base == "cvta" {
-                let ops = split_top_level_operands(rest);
-                if ops.len() >= 2 {
-                    match space {
-                        PtxSpace::Param => {
-                            let pam = extract_bare_param_symbols(ops[1], &param_index_by_name)
-                                .bitor(union_regs(&param_addr_taint, ops[1]));
-                            for pidx in pam.indices() {
-                                if !param_loaded[pidx] {
-                                    param_loaded[pidx] = true;
-                                    changed = true;
-                                }
-                            }
-                            for dst_r in extract_registers(ops[0]) {
-                                if !pam.is_empty() {
-                                    changed |= param_addr_taint
-                                        .entry(dst_r)
-                                        .or_default()
-                                        .bitor_assign(pam);
-                                }
-                            }
-                        }
-                        PtxSpace::Local | PtxSpace::Shared => {
-                            for dst_r in extract_registers(ops[0]) {
-                                changed |= local_shared_addr_regs.insert(dst_r);
-                            }
-                        }
-                        PtxSpace::Const => {}
-                        PtxSpace::Global | PtxSpace::Generic => {
-                            let pm = union_regs(&ptr_taint, ops[1]);
-                            let bm = union_regs(&base64_taint, ops[1]);
-                            let rm = union_regs(&raw_taint, ops[1]);
-                            let am = union_regs(&arith_taint, ops[1]);
-                            let src_m = if !pm.is_empty() {
-                                pm
-                            } else if !bm.is_empty() {
-                                bm
-                            } else if !rm.is_empty() {
-                                rm
-                            } else {
-                                am
-                            };
-                            for pidx in src_m.indices() {
-                                if !param_is_ptr[pidx] {
-                                    param_is_ptr[pidx] = true;
-                                    changed = true;
-                                }
-                            }
-                            for dst_r in extract_registers(ops[0]) {
-                                changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(src_m);
-                                changed |=
-                                    base64_taint.entry(dst_r).or_default().bitor_assign(src_m);
-                                changed |=
-                                    arith_taint.entry(dst_r).or_default().bitor_assign(src_m);
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if base == "call" {
-                let m = union_regs(&ptr_taint, rest)
-                    .bitor(union_regs(&base64_taint, rest))
-                    .bitor(union_regs(&raw_taint, rest))
-                    .bitor(union_regs(&arith_taint, rest))
-                    .bitor(union_regs(&param_addr_taint, rest))
-                    .bitor(extract_bare_param_symbols(rest, &param_index_by_name));
-                for pidx in m.indices() {
-                    if !param_is_ptr[pidx] || !param_writable[pidx] {
-                        param_is_ptr[pidx] = true;
-                        param_writable[pidx] = true;
-                        changed = true;
-                    }
-                }
-                continue;
-            }
-
-            if opcode.starts_with("cp.reduce.async.") {
-                if let Some(dst_addr) = first_bracket_inner(rest) {
-                    let eff =
-                        resolve_mem_addr_mask(dst_addr, &ptr_taint, &base64_taint, &arith_taint);
-                    for pidx in eff.indices() {
-                        if !param_is_ptr[pidx] || !param_writable[pidx] {
-                            param_is_ptr[pidx] = true;
-                            param_writable[pidx] = true;
-                            changed = true;
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if opcode.starts_with("cp.async.") {
-                let brackets = all_bracket_inners(rest);
-                if opcode.contains(".global.shared")
-                    && let Some(&dst_addr) = brackets.first()
-                {
-                    let eff =
-                        resolve_mem_addr_mask(dst_addr, &ptr_taint, &base64_taint, &arith_taint);
-                    for pidx in eff.indices() {
-                        if !param_is_ptr[pidx] || !param_writable[pidx] {
-                            param_is_ptr[pidx] = true;
-                            param_writable[pidx] = true;
-                            changed = true;
-                        }
-                    }
+                let base = if !pm.is_empty() {
+                    pm
+                } else if !bm.is_empty() {
+                    let am_8 = ParamMask([
+                        am.0[0] & mask_8byte_params.0[0],
+                        am.0[1] & mask_8byte_params.0[1],
+                        am.0[2] & mask_8byte_params.0[2],
+                        am.0[3] & mask_8byte_params.0[3],
+                    ]);
+                    bm.bitor(am_8)
                 } else {
-                    let read_bracket = brackets.get(1).or_else(|| brackets.first()).copied();
-                    if let Some(src_addr) = read_bracket {
-                        let eff = resolve_mem_addr_mask(
-                            src_addr,
-                            &ptr_taint,
-                            &base64_taint,
-                            &arith_taint,
-                        );
-                        for pidx in eff.indices() {
-                            if !param_is_ptr[pidx] {
-                                param_is_ptr[pidx] = true;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
+                    am
+                };
+                base.bitor(am_ptrs)
+            };
 
-            let is_write = (matches!(base, "st" | "atom" | "red")
-                && matches!(space, PtxSpace::Global | PtxSpace::Generic))
-                || matches!(base, "sust" | "sured")
-                || (base == "multimem" && (opcode.contains(".st.") || opcode.contains(".red.")));
-            if is_write {
-                let ops = split_top_level_operands(rest);
-                if let Some(addr_expr) = first_bracket_inner(rest) {
-                    let addr_regs = extract_registers(addr_expr);
-                    if base == "st"
-                        && space == PtxSpace::Generic
-                        && !addr_regs.is_empty()
-                        && addr_regs.iter().all(|r| local_shared_addr_regs.contains(r))
-                        && let Some(&val_op) = ops.get(1)
-                    {
-                        changed |= local_shared_mem
-                            .0
-                            .bitor_assign(union_regs(&raw_taint, val_op));
-                        changed |= local_shared_mem
-                            .1
-                            .bitor_assign(union_regs(&base64_taint, val_op));
-                        changed |= local_shared_mem
-                            .2
-                            .bitor_assign(union_regs(&ptr_taint, val_op));
-                        changed |= local_shared_mem
-                            .3
-                            .bitor_assign(union_regs(&arith_taint, val_op));
-                    }
-                    let eff =
-                        resolve_mem_addr_mask(addr_expr, &ptr_taint, &base64_taint, &arith_taint);
-                    for pidx in eff.indices() {
-                        if !param_is_ptr[pidx] || !param_writable[pidx] {
-                            param_is_ptr[pidx] = true;
-                            param_writable[pidx] = true;
-                            changed = true;
-                        }
-                    }
-                }
-                continue;
-            }
+            for &(opcode, rest) in &insts {
+                let (base, space) = classify_ptx_opcode(opcode);
 
-            let is_read = (matches!(base, "ld" | "ldu" | "prefetch" | "prefetchu")
-                && matches!(space, PtxSpace::Global | PtxSpace::Generic))
-                || base == "isspacep"
-                || (base == "multimem" && opcode.contains(".ld_reduce."));
-            if is_read {
-                let ops = split_top_level_operands(rest);
-                if let Some(addr_expr) = first_bracket_inner(rest) {
-                    let pam = union_regs(&param_addr_taint, addr_expr);
-                    if matches!(base, "ld" | "ldu")
-                        && space == PtxSpace::Generic
-                        && !pam.is_empty()
-                        && !ops.is_empty()
+                if matches!(base, "ld" | "ldu") && space == PtxSpace::Param {
+                    let ops = split_top_level_operands(rest);
+                    if ops.len() >= 2
+                        && let Some(inner) = first_bracket_inner(ops[1])
                     {
+                        let sym_mask = extract_bare_param_symbols(inner, &param_index_by_name)
+                            .bitor(union_regs(&param_addr_taint, inner));
                         let mut ptr_seed = ParamMask::EMPTY;
                         let mut base64_seed = ParamMask::EMPTY;
-                        for pidx in pam.indices() {
+                        for pidx in sym_mask.indices() {
                             if !param_loaded[pidx] {
                                 param_loaded[pidx] = true;
                                 changed = true;
@@ -1434,8 +1201,8 @@ fn analyze_entry_body(
                             }
                         }
                         for dst_r in extract_registers(ops[0]) {
-                            changed |= raw_taint.entry(dst_r).or_default().bitor_assign(pam);
-                            changed |= arith_taint.entry(dst_r).or_default().bitor_assign(pam);
+                            changed |= raw_taint.entry(dst_r).or_default().bitor_assign(sym_mask);
+                            changed |= arith_taint.entry(dst_r).or_default().bitor_assign(sym_mask);
                             if !base64_seed.is_empty() {
                                 changed |= base64_taint
                                     .entry(dst_r)
@@ -1447,15 +1214,34 @@ fn analyze_entry_body(
                                     ptr_taint.entry(dst_r).or_default().bitor_assign(ptr_seed);
                             }
                         }
-                        continue;
                     }
+                    continue;
+                }
 
-                    let addr_regs = extract_registers(addr_expr);
-                    if matches!(base, "ld" | "ldu")
-                        && space == PtxSpace::Generic
-                        && !ops.is_empty()
-                        && addr_regs.iter().any(|r| local_shared_addr_regs.contains(r))
-                    {
+                if base == "st" && matches!(space, PtxSpace::Local | PtxSpace::Shared) {
+                    let ops = split_top_level_operands(rest);
+                    if ops.len() >= 2 {
+                        changed |= local_shared_mem
+                            .0
+                            .bitor_assign(union_regs(&raw_taint, ops[1]));
+                        changed |= local_shared_mem
+                            .1
+                            .bitor_assign(union_regs(&base64_taint, ops[1]));
+                        changed |= local_shared_mem
+                            .2
+                            .bitor_assign(union_regs(&ptr_taint, ops[1]));
+                        changed |= local_shared_mem
+                            .3
+                            .bitor_assign(union_regs(&arith_taint, ops[1]));
+                    }
+                    continue;
+                }
+
+                if matches!(base, "ld" | "ldu")
+                    && matches!(space, PtxSpace::Local | PtxSpace::Shared)
+                {
+                    let ops = split_top_level_operands(rest);
+                    if !ops.is_empty() {
                         let (rm, bm, pm, am) = local_shared_mem;
                         for dst_r in extract_registers(ops[0]) {
                             if !rm.is_empty() {
@@ -1472,105 +1258,414 @@ fn analyze_entry_body(
                             }
                         }
                     }
+                    continue;
+                }
 
-                    let eff =
-                        resolve_mem_addr_mask(addr_expr, &ptr_taint, &base64_taint, &arith_taint);
-                    for pidx in eff.indices() {
+                if base == "cvta" {
+                    let ops = split_top_level_operands(rest);
+                    if ops.len() >= 2 {
+                        match space {
+                            PtxSpace::Param => {
+                                let pam = extract_bare_param_symbols(ops[1], &param_index_by_name)
+                                    .bitor(union_regs(&param_addr_taint, ops[1]));
+                                for pidx in pam.indices() {
+                                    if !param_loaded[pidx] {
+                                        param_loaded[pidx] = true;
+                                        changed = true;
+                                    }
+                                }
+                                for dst_r in extract_registers(ops[0]) {
+                                    if !pam.is_empty() {
+                                        changed |= param_addr_taint
+                                            .entry(dst_r)
+                                            .or_default()
+                                            .bitor_assign(pam);
+                                    }
+                                }
+                            }
+                            PtxSpace::Local | PtxSpace::Shared => {
+                                for dst_r in extract_registers(ops[0]) {
+                                    changed |= local_shared_addr_regs.insert(dst_r);
+                                }
+                            }
+                            PtxSpace::Const => {}
+                            PtxSpace::Global | PtxSpace::Generic => {
+                                let pm = union_regs(&ptr_taint, ops[1]);
+                                let bm = union_regs(&base64_taint, ops[1]);
+                                let rm = union_regs(&raw_taint, ops[1]);
+                                let am = union_regs(&arith_taint, ops[1]);
+                                let src_m = if !pm.is_empty() {
+                                    pm
+                                } else if !bm.is_empty() {
+                                    bm
+                                } else if !rm.is_empty() {
+                                    rm
+                                } else {
+                                    am
+                                };
+                                for pidx in src_m.indices() {
+                                    if !param_is_ptr[pidx] {
+                                        param_is_ptr[pidx] = true;
+                                        current_ptr_mask =
+                                            current_ptr_mask.bitor(ParamMask::singleton(pidx));
+                                        ptr_set_grew = true;
+                                        changed = true;
+                                    }
+                                }
+                                for dst_r in extract_registers(ops[0]) {
+                                    changed |=
+                                        ptr_taint.entry(dst_r).or_default().bitor_assign(src_m);
+                                    changed |=
+                                        base64_taint.entry(dst_r).or_default().bitor_assign(src_m);
+                                    changed |=
+                                        arith_taint.entry(dst_r).or_default().bitor_assign(src_m);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if base == "call" {
+                    let m = union_regs(&ptr_taint, rest)
+                        .bitor(union_regs(&base64_taint, rest))
+                        .bitor(union_regs(&raw_taint, rest))
+                        .bitor(union_regs(&arith_taint, rest))
+                        .bitor(union_regs(&param_addr_taint, rest))
+                        .bitor(extract_bare_param_symbols(rest, &param_index_by_name));
+                    for pidx in m.indices() {
                         if !param_is_ptr[pidx] {
                             param_is_ptr[pidx] = true;
+                            current_ptr_mask = current_ptr_mask.bitor(ParamMask::singleton(pidx));
+                            ptr_set_grew = true;
+                            changed = true;
+                        }
+                        if !param_writable[pidx] {
+                            param_writable[pidx] = true;
                             changed = true;
                         }
                     }
+                    continue;
                 }
-                continue;
-            }
 
-            if matches!(
-                base,
-                "ret"
-                    | "exit"
-                    | "bra"
-                    | "bar"
-                    | "barrier"
-                    | "membar"
-                    | "fence"
-                    | "trap"
-                    | "brkpt"
-                    | "setp"
-            ) || (matches!(base, "atom" | "red")
-                && matches!(space, PtxSpace::Shared | PtxSpace::Local))
-                || (matches!(base, "ld" | "ldu" | "prefetch" | "prefetchu")
-                    && space == PtxSpace::Const)
-                || (base == "st" && space == PtxSpace::Param)
-            {
-                continue;
-            }
-
-            let ops = split_top_level_operands(rest);
-            if ops.len() >= 2 {
-                let mut src_arith = ParamMask::EMPTY;
-                let mut src_raw = ParamMask::EMPTY;
-                let mut src_param_addr = ParamMask::EMPTY;
-                let mut any_src_local_shared = false;
-                for &src_op in &ops[1..] {
-                    src_arith = src_arith.bitor(union_regs(&arith_taint, src_op));
-                    src_raw = src_raw.bitor(union_regs(&raw_taint, src_op));
-                    let bare_syms = extract_bare_param_symbols(src_op, &param_index_by_name);
-                    for pidx in bare_syms.indices() {
-                        if !param_loaded[pidx] {
-                            param_loaded[pidx] = true;
-                            changed = true;
+                if opcode.starts_with("cp.reduce.async.") {
+                    if let Some(dst_addr) = first_bracket_inner(rest) {
+                        let eff = resolve_mem_addr_mask(
+                            dst_addr,
+                            &ptr_taint,
+                            &base64_taint,
+                            &arith_taint,
+                            current_ptr_mask,
+                        );
+                        for pidx in eff.indices() {
+                            if !param_is_ptr[pidx] {
+                                param_is_ptr[pidx] = true;
+                                current_ptr_mask =
+                                    current_ptr_mask.bitor(ParamMask::singleton(pidx));
+                                ptr_set_grew = true;
+                                changed = true;
+                            }
+                            if !param_writable[pidx] {
+                                param_writable[pidx] = true;
+                                changed = true;
+                            }
                         }
                     }
-                    src_param_addr = src_param_addr
-                        .bitor(bare_syms)
-                        .bitor(union_regs(&param_addr_taint, src_op));
-                    if extract_registers(src_op)
-                        .iter()
-                        .any(|r| local_shared_addr_regs.contains(r))
+                    continue;
+                }
+
+                if opcode.starts_with("cp.async.") {
+                    let brackets = all_bracket_inners(rest);
+                    if opcode.contains(".global.shared")
+                        && let Some(&dst_addr) = brackets.first()
                     {
-                        any_src_local_shared = true;
+                        let eff = resolve_mem_addr_mask(
+                            dst_addr,
+                            &ptr_taint,
+                            &base64_taint,
+                            &arith_taint,
+                            current_ptr_mask,
+                        );
+                        for pidx in eff.indices() {
+                            if !param_is_ptr[pidx] {
+                                param_is_ptr[pidx] = true;
+                                current_ptr_mask =
+                                    current_ptr_mask.bitor(ParamMask::singleton(pidx));
+                                ptr_set_grew = true;
+                                changed = true;
+                            }
+                            if !param_writable[pidx] {
+                                param_writable[pidx] = true;
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        let read_bracket = brackets.get(1).or_else(|| brackets.first()).copied();
+                        if let Some(src_addr) = read_bracket {
+                            let eff = resolve_mem_addr_mask(
+                                src_addr,
+                                &ptr_taint,
+                                &base64_taint,
+                                &arith_taint,
+                                current_ptr_mask,
+                            );
+                            for pidx in eff.indices() {
+                                if !param_is_ptr[pidx] {
+                                    param_is_ptr[pidx] = true;
+                                    current_ptr_mask =
+                                        current_ptr_mask.bitor(ParamMask::singleton(pidx));
+                                    ptr_set_grew = true;
+                                    changed = true;
+                                }
+                            }
+                        }
                     }
+                    continue;
                 }
 
-                let src_ptr = propagate_pointer_like_alu(base, &ops, &ptr_taint, &arith_taint);
-                let src_base64 =
-                    propagate_pointer_like_alu(base, &ops, &base64_taint, &arith_taint);
+                let is_write = (matches!(base, "st" | "atom" | "red")
+                    && matches!(space, PtxSpace::Global | PtxSpace::Generic))
+                    || matches!(base, "sust" | "sured")
+                    || (base == "multimem"
+                        && (opcode.contains(".st.") || opcode.contains(".red.")));
+                if is_write {
+                    let ops = split_top_level_operands(rest);
+                    if let Some(addr_expr) = first_bracket_inner(rest) {
+                        let addr_regs = extract_registers(addr_expr);
+                        if base == "st"
+                            && space == PtxSpace::Generic
+                            && !addr_regs.is_empty()
+                            && addr_regs.iter().all(|r| local_shared_addr_regs.contains(r))
+                            && let Some(&val_op) = ops.get(1)
+                        {
+                            changed |= local_shared_mem
+                                .0
+                                .bitor_assign(union_regs(&raw_taint, val_op));
+                            changed |= local_shared_mem
+                                .1
+                                .bitor_assign(union_regs(&base64_taint, val_op));
+                            changed |= local_shared_mem
+                                .2
+                                .bitor_assign(union_regs(&ptr_taint, val_op));
+                            changed |= local_shared_mem
+                                .3
+                                .bitor_assign(union_regs(&arith_taint, val_op));
+                        }
+                        let eff = resolve_mem_addr_mask(
+                            addr_expr,
+                            &ptr_taint,
+                            &base64_taint,
+                            &arith_taint,
+                            current_ptr_mask,
+                        );
+                        for pidx in eff.indices() {
+                            if !param_is_ptr[pidx] {
+                                param_is_ptr[pidx] = true;
+                                current_ptr_mask =
+                                    current_ptr_mask.bitor(ParamMask::singleton(pidx));
+                                ptr_set_grew = true;
+                                changed = true;
+                            }
+                            if !param_writable[pidx] {
+                                param_writable[pidx] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
 
-                let is_copy_op = matches!(base, "mov" | "selp");
-                for dst_r in extract_registers(ops[0]) {
-                    if !src_arith.is_empty() {
-                        changed |= arith_taint
-                            .entry(dst_r)
-                            .or_default()
-                            .bitor_assign(src_arith);
+                let is_read = (matches!(base, "ld" | "ldu" | "prefetch" | "prefetchu")
+                    && matches!(space, PtxSpace::Global | PtxSpace::Generic))
+                    || base == "isspacep"
+                    || (base == "multimem" && opcode.contains(".ld_reduce."));
+                if is_read {
+                    let ops = split_top_level_operands(rest);
+                    if let Some(addr_expr) = first_bracket_inner(rest) {
+                        let pam = union_regs(&param_addr_taint, addr_expr);
+                        if matches!(base, "ld" | "ldu")
+                            && space == PtxSpace::Generic
+                            && !pam.is_empty()
+                            && !ops.is_empty()
+                        {
+                            let mut ptr_seed = ParamMask::EMPTY;
+                            let mut base64_seed = ParamMask::EMPTY;
+                            for pidx in pam.indices() {
+                                if !param_loaded[pidx] {
+                                    param_loaded[pidx] = true;
+                                    changed = true;
+                                }
+                                if params[pidx].has_explicit_ptr || param_is_ptr[pidx] {
+                                    ptr_seed = ptr_seed.bitor(ParamMask::singleton(pidx));
+                                }
+                                if !params[pidx].is_aggregate && params[pidx].size_bytes == 8 {
+                                    base64_seed = base64_seed.bitor(ParamMask::singleton(pidx));
+                                }
+                            }
+                            for dst_r in extract_registers(ops[0]) {
+                                changed |= raw_taint.entry(dst_r).or_default().bitor_assign(pam);
+                                changed |= arith_taint.entry(dst_r).or_default().bitor_assign(pam);
+                                if !base64_seed.is_empty() {
+                                    changed |= base64_taint
+                                        .entry(dst_r)
+                                        .or_default()
+                                        .bitor_assign(base64_seed);
+                                }
+                                if !ptr_seed.is_empty() {
+                                    changed |=
+                                        ptr_taint.entry(dst_r).or_default().bitor_assign(ptr_seed);
+                                }
+                            }
+                            continue;
+                        }
+
+                        let addr_regs = extract_registers(addr_expr);
+                        if matches!(base, "ld" | "ldu")
+                            && space == PtxSpace::Generic
+                            && !ops.is_empty()
+                            && addr_regs.iter().any(|r| local_shared_addr_regs.contains(r))
+                        {
+                            let (rm, bm, pm, am) = local_shared_mem;
+                            for dst_r in extract_registers(ops[0]) {
+                                if !rm.is_empty() {
+                                    changed |= raw_taint.entry(dst_r).or_default().bitor_assign(rm);
+                                }
+                                if !bm.is_empty() {
+                                    changed |=
+                                        base64_taint.entry(dst_r).or_default().bitor_assign(bm);
+                                }
+                                if !pm.is_empty() {
+                                    changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(pm);
+                                }
+                                if !am.is_empty() {
+                                    changed |=
+                                        arith_taint.entry(dst_r).or_default().bitor_assign(am);
+                                }
+                            }
+                        }
+
+                        let eff = resolve_mem_addr_mask(
+                            addr_expr,
+                            &ptr_taint,
+                            &base64_taint,
+                            &arith_taint,
+                            current_ptr_mask,
+                        );
+                        for pidx in eff.indices() {
+                            if !param_is_ptr[pidx] {
+                                param_is_ptr[pidx] = true;
+                                current_ptr_mask =
+                                    current_ptr_mask.bitor(ParamMask::singleton(pidx));
+                                ptr_set_grew = true;
+                                changed = true;
+                            }
+                        }
                     }
-                    if is_copy_op && !src_raw.is_empty() {
-                        changed |= raw_taint.entry(dst_r).or_default().bitor_assign(src_raw);
+                    continue;
+                }
+
+                if matches!(
+                    base,
+                    "ret"
+                        | "exit"
+                        | "bra"
+                        | "bar"
+                        | "barrier"
+                        | "membar"
+                        | "fence"
+                        | "trap"
+                        | "brkpt"
+                        | "setp"
+                ) || (matches!(base, "atom" | "red")
+                    && matches!(space, PtxSpace::Shared | PtxSpace::Local))
+                    || (matches!(base, "ld" | "ldu" | "prefetch" | "prefetchu")
+                        && space == PtxSpace::Const)
+                    || (base == "st" && space == PtxSpace::Param)
+                {
+                    continue;
+                }
+
+                let ops = split_top_level_operands(rest);
+                if ops.len() >= 2 {
+                    let mut src_arith = ParamMask::EMPTY;
+                    let mut src_raw = ParamMask::EMPTY;
+                    let mut src_param_addr = ParamMask::EMPTY;
+                    let mut any_src_local_shared = false;
+                    for &src_op in &ops[1..] {
+                        src_arith = src_arith.bitor(union_regs(&arith_taint, src_op));
+                        src_raw = src_raw.bitor(union_regs(&raw_taint, src_op));
+                        let bare_syms = extract_bare_param_symbols(src_op, &param_index_by_name);
+                        for pidx in bare_syms.indices() {
+                            if !param_loaded[pidx] {
+                                param_loaded[pidx] = true;
+                                changed = true;
+                            }
+                        }
+                        src_param_addr = src_param_addr
+                            .bitor(bare_syms)
+                            .bitor(union_regs(&param_addr_taint, src_op));
+                        if extract_registers(src_op)
+                            .iter()
+                            .any(|r| local_shared_addr_regs.contains(r))
+                        {
+                            any_src_local_shared = true;
+                        }
                     }
-                    if !src_base64.is_empty() {
-                        changed |= base64_taint
-                            .entry(dst_r)
-                            .or_default()
-                            .bitor_assign(src_base64);
+
+                    let src_base64 =
+                        propagate_pointer_like_alu(base, &ops, &base64_taint, &arith_taint);
+                    let mut src_ptr =
+                        propagate_pointer_like_alu(base, &ops, &ptr_taint, &arith_taint);
+                    // Adding two unscaled 64-bit `.param` bases (`NullDevPtr + raw_ptr` where only
+                    // `NullDevPtr` ran `cvta`) produces empty `src_base64`; clear `src_ptr` as well
+                    // so `resolve_mem_addr_mask` inspects both 8-byte bases.
+                    if matches!(base, "add" | "addc") && !src_ptr.is_empty() && ops.len() >= 3 {
+                        let b1 = union_regs(&base64_taint, ops[1]);
+                        let b2 = union_regs(&base64_taint, ops[2]);
+                        if !b1.is_empty() && !b2.is_empty() {
+                            src_ptr = ParamMask::EMPTY;
+                        }
                     }
-                    if !src_ptr.is_empty() {
-                        changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(src_ptr);
-                    }
-                    if !src_param_addr.is_empty() {
-                        changed |= param_addr_taint
-                            .entry(dst_r)
-                            .or_default()
-                            .bitor_assign(src_param_addr);
-                    }
-                    if any_src_local_shared {
-                        changed |= local_shared_addr_regs.insert(dst_r);
+
+                    let is_copy_op = matches!(base, "mov" | "selp");
+                    for dst_r in extract_registers(ops[0]) {
+                        if !src_arith.is_empty() {
+                            changed |= arith_taint
+                                .entry(dst_r)
+                                .or_default()
+                                .bitor_assign(src_arith);
+                        }
+                        if is_copy_op && !src_raw.is_empty() {
+                            changed |= raw_taint.entry(dst_r).or_default().bitor_assign(src_raw);
+                        }
+                        if !src_base64.is_empty() {
+                            changed |= base64_taint
+                                .entry(dst_r)
+                                .or_default()
+                                .bitor_assign(src_base64);
+                        }
+                        if !src_ptr.is_empty() {
+                            changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(src_ptr);
+                        }
+                        if !src_param_addr.is_empty() {
+                            changed |= param_addr_taint
+                                .entry(dst_r)
+                                .or_default()
+                                .bitor_assign(src_param_addr);
+                        }
+                        if any_src_local_shared {
+                            changed |= local_shared_addr_regs.insert(dst_r);
+                        }
                     }
                 }
+            }
+
+            if !changed {
+                break;
             }
         }
 
-        if !changed {
+        if !ptr_set_grew {
             break;
         }
     }
