@@ -45,28 +45,39 @@ pub fn cmd_verify_nvrtc(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .join(",");
     println!("NVRTC {major}.{minor}, supported architectures: {supported}");
 
+    let mut failures = 0usize;
     for arch in archs {
         let engine = NvrtcOptions::engine(arch);
         for options in [engine, engine.with_fast_math()] {
+            let mode = if options.fast_math() {
+                "fast-math"
+            } else {
+                "engine"
+            };
             for unit in KERNEL_UNITS {
-                let ptx = compile_to_ptx(&unit, &options)?;
-                let mode = if options.fast_math() {
-                    "fast-math"
-                } else {
-                    "engine"
-                };
-                let target = if ptx.arch() == arch {
-                    arch.to_string()
-                } else {
-                    format!("{arch} -> {} (clamped)", ptx.arch())
-                };
-                println!(
-                    "ok  {:<18} {target:<34} {mode:<9} {} bytes PTX",
-                    unit.name(),
-                    ptx.as_bytes().len()
-                );
+                match compile_to_ptx(&unit, &options) {
+                    Ok(ptx) => {
+                        let target = if ptx.arch() == arch {
+                            arch.to_string()
+                        } else {
+                            format!("{arch} -> {} (clamped)", ptx.arch())
+                        };
+                        println!(
+                            "ok    {:<18} {target:<34} {mode:<9} {} bytes PTX",
+                            unit.name(),
+                            ptx.as_bytes().len()
+                        );
+                    }
+                    Err(err) => {
+                        failures += 1;
+                        println!("FAIL  {:<18} {arch:<34} {mode:<9} {err}", unit.name());
+                    }
+                }
             }
         }
+    }
+    if failures > 0 {
+        return Err(format!("{failures} kernel compile(s) failed").into());
     }
     println!("all kernel units compiled");
     Ok(())

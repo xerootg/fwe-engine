@@ -454,6 +454,7 @@ mod tests {
         let p = ComputeArch::parse;
         assert_eq!(clamp_arch(p("121")?, &[75, 90, 100, 120])?, p("120")?);
         assert_eq!(clamp_arch(p("87")?, &[86, 75, 90])?, p("86")?);
+        assert_eq!(clamp_arch(p("90")?, &[5, 1000, 90])?, p("90")?);
         Ok(())
     }
 
