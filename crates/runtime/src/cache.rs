@@ -616,8 +616,14 @@ impl LayerCache for HybridLayerCache {
     }
 
     fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), Self::Error> {
+        self.check_healthy()?;
         let mtp = self.mtp_kv.as_mut().ok_or(CacheError::MtpNotConfigured)?;
-        mtp.rollback_to(new_seq_len)
+        let prev_len = mtp.seq_len();
+        mtp.rollback_to(new_seq_len)?;
+        if new_seq_len < prev_len {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        Ok(())
     }
 
     fn mtp_seq_len(&self) -> Option<usize> {
@@ -892,8 +898,11 @@ mod tests {
         let bytes_f16 = check_generic_cache_footprint_and_reset(&mut *cache_f16)?;
         let bytes_f32 = check_generic_cache_footprint_and_reset(&mut *cache_f32)?;
         let bytes_no_mtp = check_generic_cache_footprint_and_reset(&mut *cache_no_mtp)?;
-        assert!(bytes_f32 > bytes_f16);
-        assert!(bytes_f32 > bytes_no_mtp);
+        let expected_gdn = GdnLayerState::new_boxed(lin)?.allocated_bytes();
+        assert_eq!(expected_gdn, 2736);
+        assert_eq!(bytes_f16, 2736 + 2048 + 2048);
+        assert_eq!(bytes_f32, 2736 + 4096 + 4096);
+        assert_eq!(bytes_no_mtp, 2736 + 4096);
         assert_eq!(cache_no_mtp.mtp_seq_len(), None);
 
         // Freshly allocated snapshot on HybridLayerCache is invalid until captured.
@@ -970,12 +979,25 @@ mod tests {
             Err(CacheError::InvalidSnapshot)
         );
 
-        // Poisoned cache refuses capture.
+        // Rewinding MTP via `rollback_mtp_to` bumps `generation`, invalidating `snap` before
+        // `mtp_kv[0]` can be overwritten on a new draft branch.
+        cache_f32.capture_trunk_snapshot(&mut snap)?;
+        cache_f32.rollback_mtp_to(0)?;
+        if let Some(mtp) = cache_f32.mtp_kv_mut() {
+            mtp.append_token(&[9.0_f32; 32], &[9.0_f32; 32])?;
+        }
+        assert_eq!(
+            cache_f32.restore_trunk(&snap),
+            Err(CacheError::InvalidSnapshot)
+        );
+
+        // Poisoned cache refuses both capture and `rollback_mtp_to`.
         cache_f32.mark_poisoned();
         assert_eq!(
             cache_f32.capture_trunk_snapshot(&mut snap),
             Err(CacheError::Poisoned)
         );
+        assert_eq!(cache_f32.rollback_mtp_to(0), Err(CacheError::Poisoned));
         cache_f32.reset();
         assert_eq!(cache_f32.trunk_position(), 0);
         assert_eq!(cache_f32.mtp_seq_len(), Some(0));

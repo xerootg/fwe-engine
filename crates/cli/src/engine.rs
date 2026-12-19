@@ -254,7 +254,7 @@ impl ActiveEngine {
     pub(crate) fn mtp_position(&self) -> Option<usize> {
         match self {
             Self::Qwen35 { runner, .. } => runner.mtp_position(),
-            Self::Qwen4 { model, runner, .. } => model.has_mtp().then(|| runner.mtp_seq_len()),
+            Self::Qwen4 { model, runner, .. } => runner.mtp_seq_len().filter(|_| model.has_mtp()),
         }
     }
 
@@ -689,7 +689,7 @@ impl ActiveEngine {
                 if accepted == m {
                     if use_mtp {
                         for (j, &dtok) in drafts.iter().enumerate() {
-                            if runner.mtp_seq_len() < max_seq_len {
+                            if runner.mtp_seq_len().unwrap_or(max_seq_len) < max_seq_len {
                                 runner
                                     .sync_mtp_kv_from_trunk_col(model, j, dtok)
                                     .map_err(|err| err.to_string())?;
@@ -717,7 +717,7 @@ impl ActiveEngine {
                     runner
                         .restore_trunk_with_weights(model, snap_ref)
                         .map_err(|err| err.to_string())?;
-                    if use_mtp && runner.mtp_seq_len() < max_seq_len {
+                    if use_mtp && runner.mtp_seq_len().unwrap_or(max_seq_len) < max_seq_len {
                         runner
                             .sync_mtp_kv_from_trunk_col(model, 0, drafts[0])
                             .map_err(|err| err.to_string())?;
@@ -730,7 +730,7 @@ impl ActiveEngine {
                         .map_err(|err| err.to_string())?;
                     if use_mtp {
                         for (j, &dtok) in replay.iter().enumerate().skip(1) {
-                            if runner.mtp_seq_len() < max_seq_len {
+                            if runner.mtp_seq_len().unwrap_or(max_seq_len) < max_seq_len {
                                 runner
                                     .sync_mtp_kv_from_trunk_col(model, j - 1, dtok)
                                     .map_err(|err| err.to_string())?;
