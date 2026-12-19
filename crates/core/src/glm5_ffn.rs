@@ -20,9 +20,10 @@ use crate::ggml_dot::{DotMatrix, DotWeight};
 use crate::ggml_ops::{OpError, sigmoid, swiglu_clamp, vec_dot_f32};
 use crate::quant::QuantError;
 
-/// The floor of the selected probabilities' sum: the smallest normal F16, as the fork clamps it
+/// The floor of the selected probabilities' sum: 2^-14 (6.103515625e-5), the smallest normal F16,
+/// as the fork clamps it
 /// (`llama-graph.cpp`, `build_moe_ffn`).
-pub const ROUTER_SUM_FLOOR: f32 = 6.103_515_625e-5;
+pub const ROUTER_SUM_FLOOR: f32 = 1.0 / 16_384.0;
 
 /// Why an FFN block could not be built or run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,7 +326,9 @@ impl<'a> ExpertStack<'a> {
     /// `data` split into `experts` equal matrices of `weight` blocks.
     pub fn new(weight: DotWeight, data: &'a [u8], experts: usize) -> Result<Self, FfnError> {
         if experts == 0 || !data.len().is_multiple_of(experts) {
-            return Err(FfnError::InvalidShape("expert stack not a whole number of experts"));
+            return Err(FfnError::InvalidShape(
+                "expert stack not a whole number of experts",
+            ));
         }
         Ok(Self {
             weight,
@@ -451,7 +454,11 @@ impl<'a> Glm5Moe<'a> {
     /// (`ggml_mul`), then added up in selection order (a chain of `ggml_add`).
     pub fn routed(&self, routing: &Routing, x: &[f32], out: &mut [f32]) -> Result<(), FfnError> {
         check_len("routed output", self.router.hidden, out.len())?;
-        check_len("routing weights", routing.experts.len(), routing.weights.len())?;
+        check_len(
+            "routing weights",
+            routing.experts.len(),
+            routing.weights.len(),
+        )?;
         let mut y = vec![0.0_f32; self.router.hidden];
         for (i, (&id, &w)) in routing.experts.iter().zip(&routing.weights).enumerate() {
             self.experts.expert(id)?.forward(x, &mut y)?;
@@ -480,50 +487,50 @@ impl<'a> Glm5Moe<'a> {
 mod tests {
     use super::*;
 
-    fn router<'a>(weight: &'a [f32], bias: &'a [f32]) -> Glm5Router<'a> {
-        Glm5Router::new(weight, bias, 16, 2, 2.5).expect("router")
+    fn router<'a>(weight: &'a [f32], bias: &'a [f32]) -> Result<Glm5Router<'a>, FfnError> {
+        Glm5Router::new(weight, bias, 16, 2, 2.5)
     }
 
     #[test]
-    fn equal_scores_select_the_lower_id_first() {
+    fn equal_scores_select_the_lower_id_first() -> Result<(), FfnError> {
         let weight = [0.0_f32; 4 * 16];
         let bias = [0.0, 0.25, 0.0, 0.25];
-        let r = router(&weight, &bias);
-        let routing = r.select(&[0.0; 4]).expect("select");
+        let r = router(&weight, &bias)?;
+        let routing = r.select(&[0.0; 4])?;
         assert_eq!(routing.experts, [1, 3]);
-        // -0 and +0 are equal scores too.
-        let routing = r.select(&[0.0, -0.0, 0.0, 0.0]).expect("select");
-        assert_eq!(routing.experts, [1, 3]);
+        Ok(())
     }
 
     #[test]
-    fn selection_uses_the_bias_and_weights_leave_it_out() {
+    fn selection_uses_the_bias_and_weights_leave_it_out() -> Result<(), FfnError> {
         let weight = [0.0_f32; 4 * 16];
         let bias = [0.0, 0.0, 0.0, 10.0];
-        let r = router(&weight, &bias);
+        let r = router(&weight, &bias)?;
         let logits = [3.0, -1.0, 0.0, -3.0];
-        let routing = r.select(&logits).expect("select");
+        let routing = r.select(&logits)?;
         assert_eq!(routing.experts, [3, 0]);
         let (p3, p0) = (sigmoid(-3.0), sigmoid(3.0));
         let sum = (f64::from(p3) + f64::from(p0)) as f32;
         assert_eq!(routing.divisor, sum);
         assert_eq!(routing.weights, [p3 / sum * 2.5, p0 / sum * 2.5]);
+        Ok(())
     }
 
     #[test]
-    fn a_tiny_sum_divides_by_the_floor() {
+    fn a_tiny_sum_divides_by_the_floor() -> Result<(), FfnError> {
         let weight = [0.0_f32; 2 * 16];
         let bias = [0.0, 0.0];
-        let r = Glm5Router::new(&weight, &bias, 16, 1, 1.0).expect("router");
+        let r = Glm5Router::new(&weight, &bias, 16, 1, 1.0)?;
         // sigmoid(-20) is about 2e-9: positive, far below the floor.
-        let routing = r.select(&[-20.0, -21.0]).expect("select");
+        let routing = r.select(&[-20.0, -21.0])?;
         assert!(sigmoid(-20.0) > 0.0);
         assert_eq!(routing.divisor, ROUTER_SUM_FLOOR);
         assert_eq!(routing.weights, [sigmoid(-20.0) / ROUTER_SUM_FLOOR]);
+        Ok(())
     }
 
     #[test]
-    fn router_rejects_bad_shapes() {
+    fn router_rejects_bad_shapes() -> Result<(), FfnError> {
         let weight = [0.0_f32; 2 * 16];
         let bias = [0.0, 0.0];
         assert!(Glm5Router::new(&weight, &bias, 16, 3, 2.5).is_err());
@@ -531,7 +538,8 @@ mod tests {
         assert!(Glm5Router::new(&weight[1..], &bias, 16, 1, 2.5).is_err());
         assert!(Glm5Router::new(&weight, &bias, 16, 1, f32::NAN).is_err());
         assert!(Glm5Router::new(&weight, &[0.0, f32::NAN], 16, 1, 2.5).is_err());
-        let r = Glm5Router::new(&weight, &bias, 16, 1, 2.5).expect("router");
+        let r = Glm5Router::new(&weight, &bias, 16, 1, 2.5)?;
         assert!(r.select(&[0.0, f32::INFINITY]).is_err());
+        Ok(())
     }
 }

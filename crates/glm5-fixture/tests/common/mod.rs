@@ -7,14 +7,30 @@ use std::path::{Path, PathBuf};
 /// The fork's dumps: file name to (element type, dims).
 pub struct Dumps {
     dir: PathBuf,
-    dims: HashMap<String, (Element, [usize; 4])>,
+    dims: HashMap<String, (String, [usize; 4])>,
 }
 
-/// The element type of a dump: f32 (F16 is widened by the dumper) or i32 (ids).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Element {
-    F32,
-    I32,
+/// An element type a dump can hold, by its manifest name: f32 (F16 is widened by the dumper)
+/// or i32 (expert ids).
+pub trait DumpValue: Sized {
+    /// The type column of the manifest.
+    const TYPE: &'static str;
+    /// The value whose little-endian bytes are `word`'s.
+    fn from_word(word: u32) -> Self;
+}
+
+impl DumpValue for f32 {
+    const TYPE: &'static str = "f32";
+    fn from_word(word: u32) -> Self {
+        f32::from_bits(word)
+    }
+}
+
+impl DumpValue for i32 {
+    const TYPE: &'static str = "i32";
+    fn from_word(word: u32) -> Self {
+        word as i32
+    }
 }
 
 impl Dumps {
@@ -30,69 +46,45 @@ impl Dumps {
             let [file, _, ty, a, b, c, d] = f[..] else {
                 return Err(format!("bad manifest line {line}").into());
             };
-            let element = match ty {
-                "f32" => Element::F32,
-                "i32" => Element::I32,
-                _ => return Err(format!("unsupported dump type in {line}").into()),
-            };
             dims.insert(
                 file.to_owned(),
-                (element, [a.parse()?, b.parse()?, c.parse()?, d.parse()?]),
+                (
+                    ty.to_owned(),
+                    [a.parse()?, b.parse()?, c.parse()?, d.parse()?],
+                ),
             );
         }
         Ok(Self { dir, dims })
     }
 
     /// Tensor `name` (occurrence `k` within the evaluation) of decode step `step`.
-    pub fn get(
+    pub fn get<T: DumpValue>(
         &self,
         step: usize,
         name: &str,
         k: usize,
-    ) -> Result<(Vec<f32>, [usize; 4]), Box<dyn Error>> {
-        let (words, dims) = self.words(step, name, k, Element::F32)?;
-        Ok((words.into_iter().map(f32::from_bits).collect(), dims))
-    }
-
-    /// An i32 tensor (expert ids), like [`Self::get`].
-    pub fn get_i32(
-        &self,
-        step: usize,
-        name: &str,
-        k: usize,
-    ) -> Result<(Vec<i32>, [usize; 4]), Box<dyn Error>> {
-        let (words, dims) = self.words(step, name, k, Element::I32)?;
-        Ok((words.into_iter().map(|w| w as i32).collect(), dims))
-    }
-
-    fn words(
-        &self,
-        step: usize,
-        name: &str,
-        k: usize,
-        want: Element,
-    ) -> Result<(Vec<u32>, [usize; 4]), Box<dyn Error>> {
+    ) -> Result<(Vec<T>, [usize; 4]), Box<dyn Error>> {
         let file = if k == 0 {
             format!("p0-s{step}-{name}.bin")
         } else {
             format!("p0-s{step}-{name}.{k}.bin")
         };
-        let &(element, dims) = self
+        let (ty, dims) = self
             .dims
             .get(&file)
             .ok_or_else(|| format!("no dump {file}"))?;
-        if element != want {
-            return Err(format!("{file} holds {element:?}, not {want:?}").into());
+        if ty != T::TYPE {
+            return Err(format!("{file} holds {ty}, not {}", T::TYPE).into());
         }
         let bytes = std::fs::read(self.dir.join(&file))?;
-        let words: Vec<u32> = bytes
+        let values: Vec<T> = bytes
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|b| u32::from_le_bytes(*b))
+            .map(|b| T::from_word(u32::from_le_bytes(*b)))
             .collect();
-        assert_eq!(words.len(), dims.iter().product::<usize>(), "{file}");
-        Ok((words, dims))
+        assert_eq!(values.len(), dims.iter().product::<usize>(), "{file}");
+        Ok((values, *dims))
     }
 }
 

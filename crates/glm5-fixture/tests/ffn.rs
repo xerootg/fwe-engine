@@ -136,8 +136,7 @@ fn dense_ffn_matches_the_fork_cpu_build() -> TestResult {
     let dumps = Dumps::open("ffn/layers")?;
     let inter = model.count("feed_forward_length")?;
     for layer in DENSE_LAYERS {
-        let [gate, up, down] =
-            ["ffn_gate", "ffn_up", "ffn_down"].map(|m| model.matrix(layer, m));
+        let [gate, up, down] = ["ffn_gate", "ffn_up", "ffn_down"].map(|m| model.matrix(layer, m));
         let (gate, up, down) = (gate?, up?, down?);
         let limit = model.clamp("swiglu_clamp_shexp", layer)?;
         let ffn = SwiGlu::new(gate.dot(), up.dot(), down.dot(), HIDDEN, inter, limit)?;
@@ -163,7 +162,10 @@ fn moe_ffn_matches_the_fork_cpu_build() -> TestResult {
     let dumps = Dumps::open("ffn/layers")?;
     let top_k = model.count("expert_used_count")?;
     let inter = model.count("expert_feed_forward_length")?;
-    let scale = model.meta("expert_weights_scale")?.as_f64().ok_or("scale")? as f32;
+    let scale = model
+        .meta("expert_weights_scale")?
+        .as_f64()
+        .ok_or("scale")? as f32;
     for layer in MOE_LAYERS {
         let p = |t: &str| format!("blk.{layer}.{t}");
         let router_w = model
@@ -215,14 +217,18 @@ fn moe_ffn_matches_the_fork_cpu_build() -> TestResult {
             assert_eq!(bits(&logits), bits(row(&want, EXPERTS, t)), "logits, {at}");
 
             let routing = moe.router().select(&logits)?;
-            let (ids, _) = dumps.get_i32(step, &format!("ffn_moe_topk-{layer}"), 0)?;
+            let (ids, _) = dumps.get::<i32>(step, &format!("ffn_moe_topk-{layer}"), 0)?;
             let ids: Vec<usize> = row(&ids, top_k, t)
                 .iter()
                 .map(|&i| usize::try_from(i))
                 .collect::<Result<_, _>>()?;
             assert_eq!(routing.experts, ids, "expert ids, {at}");
             let (want, _) = get("ffn_moe_weights_sum_clamped")?;
-            assert_eq!(routing.divisor.to_bits(), want[t].to_bits(), "divisor, {at}");
+            assert_eq!(
+                routing.divisor.to_bits(),
+                want[t].to_bits(),
+                "divisor, {at}"
+            );
             let (want, _) = get("ffn_moe_weights_scaled")?;
             assert_eq!(
                 bits(&routing.weights),
