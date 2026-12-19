@@ -506,6 +506,7 @@ where
         if !self.model.has_mtp() {
             return Err("model checkpoint does not provide MTP draft weights".to_owned());
         }
+        self.pending_verify = None;
         D::sync_mtp_kv(
             &mut self.runner,
             self.model.weights_mut(),
@@ -524,6 +525,7 @@ where
         if !self.model.has_mtp() {
             return Err("model checkpoint does not provide MTP draft weights".to_owned());
         }
+        self.pending_verify = None;
         D::forward_mtp_from_trunk(
             &mut self.runner,
             self.model.weights_mut(),
@@ -537,6 +539,7 @@ where
         if !self.model.has_mtp() {
             return Err("model checkpoint does not provide MTP draft weights".to_owned());
         }
+        self.pending_verify = None;
         D::forward_mtp_from_hidden(
             &mut self.runner,
             self.model.weights_mut(),
@@ -549,6 +552,7 @@ where
         if !self.model.has_mtp() {
             return Err("model checkpoint does not provide MTP draft weights".to_owned());
         }
+        self.pending_verify = None;
         D::rollback_mtp_to(&mut self.runner, self.model.weights_mut(), new_seq_len)
     }
 
@@ -582,9 +586,6 @@ where
         self.runner
             .forward_verify_batch(self.model.weights_mut(), verify_tokens, snap_ref)
             .map_err(|err| err.to_string())?;
-        let mut armed = [0u32; MAX_DECODE_COLUMNS];
-        armed[..verify_tokens.len()].copy_from_slice(verify_tokens);
-        self.pending_verify = Some((armed, verify_tokens.len()));
 
         let mut accepted = 0usize;
         let mut mismatch_tok = 0u32;
@@ -604,7 +605,7 @@ where
                 break;
             }
         }
-        if accepted == m {
+        let outcome = if accepted == m {
             let col_logits = self
                 .runner
                 .project_logits(self.model.weights_mut(), m)
@@ -613,10 +614,14 @@ where
                 dst.copy_from_slice(col_logits);
             }
             let bonus = argmax_token(col_logits).map_err(|err| err.to_string())?;
-            Ok((m, bonus))
+            (m, bonus)
         } else {
-            Ok((accepted, mismatch_tok))
-        }
+            (accepted, mismatch_tok)
+        };
+        let mut armed = [0u32; MAX_DECODE_COLUMNS];
+        armed[..verify_tokens.len()].copy_from_slice(verify_tokens);
+        self.pending_verify = Some((armed, verify_tokens.len()));
+        Ok(outcome)
     }
 
     fn commit_verify_outcome(
