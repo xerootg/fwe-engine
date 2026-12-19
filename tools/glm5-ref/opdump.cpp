@@ -14,10 +14,11 @@
 // so it equals this chain only for the first prompt.
 //
 // --observe turns on the scheduler eval callback, which is needed for the tie detector and the dumps:
-//   ties     every ffn_moe_probs_biased-* column whose n_expert_used-th and next largest values are
-//            equal, and every indexer_score-* column with more finite pools than the pool budget
-//            whose budget-th and next largest are equal (the top-k order between equals is unspecified
-//            in the fork, so a fixture must have none); a non-finite router value fails the run.
+//   ties     every ffn_moe_probs_biased-* column with two equal values among its n_expert_used + 1
+//            largest (the order of the chosen experts is the order their outputs are summed in), and
+//            every indexer_score-* column with more finite pools than the pool budget whose budget-th
+//            and next largest are equal (the top-k order between equals is unspecified in the fork,
+//            so a fixture must have none); a non-finite router value fails the run.
 //            Without --observe too: every greedy step whose largest logit is not unique.
 //   --dump NAMES   comma-separated tensor names as the graph names them (for example hc_pre-3);
 //            every evaluation of each is written to OUT/p<prompt>-s<step>-<name>.bin as raw f32 (F16
@@ -107,8 +108,9 @@ static std::vector<float> dense(const ggml_tensor * t) {
 
 static bool starts_with(const char * s, const char * p) { return strncmp(s, p, strlen(p)) == 0; }
 
-// columns of a [n, cols] score tensor: is the k-th largest (1-based) equal to the (k+1)-th?
-static void check_ties(Observer & o, const ggml_tensor * t, uint32_t k, bool finite_only, uint64_t & checked) {
+// columns of a [n, cols] score tensor: is the k-th largest (1-based) equal to the (k+1)-th, or, with
+// ordered, are any two of the k+1 largest equal?
+static void check_ties(Observer & o, const ggml_tensor * t, uint32_t k, bool finite_only, bool ordered, uint64_t & checked) {
     const std::vector<float> v = dense(t);
     const int64_t n = t->ne[0], cols = ggml_nelements(t) / n;
     for (int64_t c = 0; c < cols; ++c) {
@@ -120,10 +122,13 @@ static void check_ties(Observer & o, const ggml_tensor * t, uint32_t k, bool fin
         if (col.size() <= k) continue;
         std::sort(col.begin(), col.end(), std::greater<float>());
         ++checked;
-        if (col[k - 1] == col[k]) {
-            std::ostringstream s;
-            s << t->name << " prompt " << o.prompt << " step " << o.step << " column " << c << " value " << col[k];
-            o.ties.push_back(s.str());
+        for (uint32_t i = ordered ? 0 : k - 1; i < k; ++i) {
+            if (col[i] == col[i + 1]) {
+                std::ostringstream s;
+                s << t->name << " prompt " << o.prompt << " step " << o.step << " column " << c << " value " << col[i];
+                o.ties.push_back(s.str());
+                break;
+            }
         }
     }
 }
@@ -173,9 +178,9 @@ static bool observe(ggml_tensor * t, bool ask, void * ud) {
         for (float x : dense(t)) {
             if (!std::isfinite(x)) { fprintf(stderr, "non-finite router score in %s\n", t->name); exit(1); }
         }
-        check_ties(o, t, o.n_expert_used, false, o.router_cols);
+        check_ties(o, t, o.n_expert_used, false, true, o.router_cols);
     }
-    if (indexer) check_ties(o, t, o.n_top_pool, true, o.indexer_cols);
+    if (indexer) check_ties(o, t, o.n_top_pool, true, false, o.indexer_cols);
     // the op has run and nothing after it has, so its inputs still hold their values
     for (const auto & in : inputs) write_dump(o, in.first, in.second);
     if (dumped) write_dump(o, t->name, t);

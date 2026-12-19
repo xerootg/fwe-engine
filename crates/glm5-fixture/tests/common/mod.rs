@@ -4,10 +4,33 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-/// The fork's dumps: file name to (dims, values).
+/// The fork's dumps: file name to (element type, dims).
 pub struct Dumps {
     dir: PathBuf,
-    dims: HashMap<String, [usize; 4]>,
+    dims: HashMap<String, (String, [usize; 4])>,
+}
+
+/// An element type a dump can hold, by its manifest name: f32 (F16 is widened by the dumper)
+/// or i32 (expert ids).
+pub trait DumpValue: Sized {
+    /// The type column of the manifest.
+    const TYPE: &'static str;
+    /// The value whose little-endian bytes are `word`'s.
+    fn from_word(word: u32) -> Self;
+}
+
+impl DumpValue for f32 {
+    const TYPE: &'static str = "f32";
+    fn from_word(word: u32) -> Self {
+        f32::from_bits(word)
+    }
+}
+
+impl DumpValue for i32 {
+    const TYPE: &'static str = "i32";
+    fn from_word(word: u32) -> Self {
+        word as i32
+    }
 }
 
 impl Dumps {
@@ -20,42 +43,48 @@ impl Dumps {
         let mut dims = HashMap::new();
         for line in manifest.lines() {
             let f: Vec<&str> = line.split('\t').collect();
-            let [file, _, "f32", a, b, c, d] = f[..] else {
+            let [file, _, ty, a, b, c, d] = f[..] else {
                 return Err(format!("bad manifest line {line}").into());
             };
             dims.insert(
                 file.to_owned(),
-                [a.parse()?, b.parse()?, c.parse()?, d.parse()?],
+                (
+                    ty.to_owned(),
+                    [a.parse()?, b.parse()?, c.parse()?, d.parse()?],
+                ),
             );
         }
         Ok(Self { dir, dims })
     }
 
     /// Tensor `name` (occurrence `k` within the evaluation) of decode step `step`.
-    pub fn get(
+    pub fn get<T: DumpValue>(
         &self,
         step: usize,
         name: &str,
         k: usize,
-    ) -> Result<(Vec<f32>, [usize; 4]), Box<dyn Error>> {
+    ) -> Result<(Vec<T>, [usize; 4]), Box<dyn Error>> {
         let file = if k == 0 {
             format!("p0-s{step}-{name}.bin")
         } else {
             format!("p0-s{step}-{name}.{k}.bin")
         };
-        let dims = *self
+        let (ty, dims) = self
             .dims
             .get(&file)
             .ok_or_else(|| format!("no dump {file}"))?;
+        if ty != T::TYPE {
+            return Err(format!("{file} holds {ty}, not {}", T::TYPE).into());
+        }
         let bytes = std::fs::read(self.dir.join(&file))?;
-        let values: Vec<f32> = bytes
+        let values: Vec<T> = bytes
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|b| f32::from_le_bytes(*b))
+            .map(|b| T::from_word(u32::from_le_bytes(*b)))
             .collect();
         assert_eq!(values.len(), dims.iter().product::<usize>(), "{file}");
-        Ok((values, dims))
+        Ok((values, *dims))
     }
 }
 
