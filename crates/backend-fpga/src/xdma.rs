@@ -5,7 +5,7 @@
 //! - Host-to-card (H2C) and card-to-host (C2H) DDR4 transfers MUST use synchronous POSIX
 //!   `pwrite`/`pread` syscalls directly, NEVER vectored `readv`/`preadv`/`writev`/`pwritev`,
 //!   because the Linux XDMA driver's `read_iter` returns `-EIOCBQUEUED` on synchronous I/O.
-//! - DMA bounce buffers are 4 KiB page-aligned for clean scatter-gather page mapping.
+//! - DMA bounce buffers are 4 KiB-aligned, the scatter-gather granularity of the smallest page size.
 
 use core::fmt;
 use std::time::Duration;
@@ -26,7 +26,9 @@ pub const ENGINE_CLOCK_HZ: f64 = 333.25e6;
 /// BAR0 byte offset of the weight-engine register bank.
 pub const BAR0_ENGINE_BASE: usize = 0x6000;
 
-/// Mapped BAR0 user register window length in bytes (32 KiB).
+/// Mapped BAR0 user register window length in bytes (32 KiB). On a kernel with 64 KiB pages the
+/// kernel rounds the mapping up to one page; the XDMA driver refuses a mapping larger than the BAR,
+/// and `XdmaDevice::open` reports that as a BAR0 mmap error rather than mapping past the BAR.
 pub const BAR0_MAP_BYTES: usize = 32_768;
 
 /// Exclusive upper bound of the Kintex DDR4 weight region (bytes `[0 .. 0x7EF0_0000)`). Above
@@ -418,7 +420,7 @@ impl fmt::Display for XdmaError {
 
 impl std::error::Error for XdmaError {}
 
-/// Page-aligned (4 KiB) owned host DMA bounce buffer.
+/// 4 KiB-aligned owned host DMA bounce buffer.
 pub struct AlignedBuffer {
     ptr: core::ptr::NonNull<u8>,
     len: usize,

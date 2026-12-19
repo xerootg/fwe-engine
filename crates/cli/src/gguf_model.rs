@@ -1110,7 +1110,7 @@ impl GgufCpuModel {
         )
     }
 
-    /// Loads every tensor required by `ModelConfig` from a pre-packed 4 KiB-aligned model bundle,
+    /// Loads every tensor required by `ModelConfig` from a pre-packed model bundle,
     /// using parallel positional reads for CPU-resident FFN weights to minimize startup latency.
     pub fn from_model_bundle(
         bundle: &ModelBundleReader,
@@ -1489,7 +1489,7 @@ impl GgufCpuModel {
         //    priority-0 FFNs are safely resident],
         //   1 = heavier mixed-quant formats (Q6_K / Q5_K / Q4_K / Q8_0 / IQ4_NL),
         //   2 = IQ4_XS / CPTC trellis (fast AVX2 + optional FPGA row-split; loaded in parallel
-        //       when streaming from a 4 KiB-aligned model bundle).
+        //       when streaming from a model bundle).
         let num_layers = config.num_layers();
         let mut ffn_gates: Vec<Option<LoadedMatrix>> = (0..num_layers).map(|_| None).collect();
         let mut ffn_ups: Vec<Option<LoadedMatrix>> = (0..num_layers).map(|_| None).collect();
