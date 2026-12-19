@@ -33,8 +33,10 @@ use crate::tokenizer::{BpeTokenizer, TokenizerError};
 /// Canonical model bundle schema identifier.
 pub const MODEL_BUNDLE_MAGIC: &str = "fwe.model-bundle";
 
-/// Page alignment (4 KiB) enforced for every tensor inside `weights.bin`.
-pub const MODEL_BUNDLE_ALIGNMENT: u64 = 4096;
+/// Alignment of every tensor inside `weights.bin`: 64 KiB, the largest base page size of the
+/// supported Linux targets (aarch64 kernels built with 64 KiB pages), so a tensor's file offset is
+/// a valid `mmap` offset on every host. It is a property of the file, not of the running kernel.
+pub const MODEL_BUNDLE_ALIGNMENT: u64 = 64 * 1024;
 
 /// Default binary weight blob filename.
 pub const DEFAULT_WEIGHTS_BLOB: &str = "weights.bin";

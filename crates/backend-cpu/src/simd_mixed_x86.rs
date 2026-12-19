@@ -22,7 +22,9 @@ use fwe_core::ggml_quant::{dequantize_block, get_scale_min_k4};
 use fwe_core::quant::QuantError;
 #[cfg(target_arch = "x86_64")]
 use fwe_core::quant::{KVALUES_IQ4NL, Q8_0_BLOCK_BYTES, QK_K, QK8_0, f16_to_f32};
-use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
+use fwe_core::tensor::MAX_BATCH_COLUMNS;
+#[cfg(target_arch = "x86_64")]
+use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
 #[cfg(target_arch = "x86_64")]
 use crate::simd_x86::has_avx2_fma;
@@ -479,6 +481,7 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
 mod tests {
     use super::*;
     use fwe_core::ggml_quant::dequantize_row;
+    use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
     const ALL_QUANTS: [QuantType; 13] = [
         QuantType::F32,

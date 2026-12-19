@@ -17,7 +17,9 @@ use core::arch::x86_64::{
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock, vec_dot_iq4_xs_q8_k};
 #[cfg(target_arch = "x86_64")]
 use fwe_core::quant::{KVALUES_IQ4NL, SUB_BLOCKS_PER_SUPER};
-use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
+use fwe_core::tensor::MAX_BATCH_COLUMNS;
+#[cfg(target_arch = "x86_64")]
+use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
 #[cfg(target_arch = "x86_64")]
 const _: () = {
