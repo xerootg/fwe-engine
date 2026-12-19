@@ -21,6 +21,7 @@ use fwe_core::tensor::MAX_DECODE_COLUMNS;
 use fwe_formats::tokenizer::BpeTokenizer;
 use serde_json::json;
 
+use crate::chat::{ChatDialect, select_chat_dialect};
 use crate::engine::load_engine;
 use crate::gguf_model::FpgaSplitConfig;
 
@@ -78,6 +79,7 @@ struct EnqueuedJob {
 struct SharedState {
     cfg: ServerConfig,
     tokenizer: Arc<BpeTokenizer>,
+    dialect: Arc<dyn ChatDialect>,
     job_tx: Mutex<mpsc::SyncSender<InferenceJob>>,
     /// Whether each conversation (`0..parallel`) is serving a request.
     slot_busy: Box<[AtomicBool]>,
@@ -319,17 +321,8 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     }
     let vocab_size = engine.vocab_size();
     let fallback_eos = engine.eos_token_id();
-
-    let mut stop_token_ids = Vec::new();
-    let primary_eos = tokenizer.eos_token_id().unwrap_or(fallback_eos);
-    stop_token_ids.push(primary_eos);
-    for tok in ["<|im_end|>", "<|endoftext|>"] {
-        if let Some(id) = tokenizer.token_id(tok)
-            && !stop_token_ids.contains(&id)
-        {
-            stop_token_ids.push(id);
-        }
-    }
+    let dialect = select_chat_dialect(engine.arch_label())?;
+    let stop_token_ids = dialect.stop_token_ids(&tokenizer, fallback_eos);
 
     let model_alias = alias.unwrap_or_else(|| {
         gguf_path
@@ -353,7 +346,9 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             load_secs,
             kv_precision,
             &format!(
-                "alias={model_alias}, ctx={max_seq_len}, parallel={parallel}, mtp={use_mtp}, ngram={spec_ngram}, auth={}",
+                "alias={model_alias}, dialect={} (tool_tag={}), ctx={max_seq_len}, parallel={parallel}, mtp={use_mtp}, ngram={spec_ngram}, auth={}",
+                dialect.id(),
+                dialect.tool_call_grammar().open_tag(),
                 api_key.is_some()
             ),
         )
@@ -379,7 +374,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         created_unix,
     };
     let settings = cfg.slot;
-    let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tokenizer))?;
+    let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tokenizer), dialect)?;
     // The engine stays on this thread, the one that initialized the CUDA context.
     let mut slot = ModelSlot::new(
         engine,
@@ -399,12 +394,14 @@ fn start_http(
     listener: TcpListener,
     cfg: ServerConfig,
     tokenizer: Arc<BpeTokenizer>,
+    dialect: Arc<dyn ChatDialect>,
 ) -> io::Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>)> {
     let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_QUEUED_JOBS);
     let slot_busy = (0..cfg.parallel).map(|_| AtomicBool::new(false)).collect();
     let shared = Arc::new(SharedState {
         cfg,
         tokenizer,
+        dialect,
         job_tx: Mutex::new(job_tx),
         slot_busy,
         active_conns: AtomicUsize::new(0),
