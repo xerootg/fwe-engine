@@ -10,7 +10,7 @@ mod gguf_model;
 mod q8k_bench;
 mod qwen4_fpga;
 mod qwen4_model;
-mod server;
+mod serve;
 mod verify_nvrtc;
 
 use std::env;
@@ -85,7 +85,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             cmd_bench_cuda()
         }
         "generate" => cmd_generate(&args[1..]),
-        "serve" => server::cmd_serve(&args[1..]),
+        "serve" => serve::cmd_serve(&args[1..]),
         "verify-cuda" => {
             if args.len() > 1 {
                 return Err("usage: fwe verify-cuda".into());

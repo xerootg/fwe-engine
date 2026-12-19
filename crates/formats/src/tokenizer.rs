@@ -26,6 +26,7 @@ pub const MAX_MERGES_COUNT: usize = 524_288;
 pub const MAX_MERGES_BYTES: usize = 64 * 1024 * 1024;
 
 /// GGUF `token_type` discriminants for special/control tokens.
+const TOKEN_TYPE_NORMAL: i32 = 1;
 const TOKEN_TYPE_CONTROL: i32 = 3;
 const TOKEN_TYPE_USER_DEFINED: i32 = 4;
 
@@ -261,6 +262,36 @@ impl BpeTokenizer {
             eos_token_id: dto.eos_token_id,
             pad_token_id: dto.pad_token_id,
         })
+    }
+
+    /// A merge-free byte-level tokenizer: ids `0..256` are the 256 bytes in GPT-2 byte-to-unicode
+    /// order, followed by `controls` as control tokens; `eos`, when given, must name one of them.
+    /// Every UTF-8 string encodes and decodes losslessly.
+    pub fn byte_level(controls: &[&str], eos: Option<&str>) -> Result<Self, TokenizerError> {
+        let mut vocab: Vec<String> = build_gpt2_byte_to_unicode()
+            .iter()
+            .map(char::to_string)
+            .collect();
+        let mut types = vec![TOKEN_TYPE_NORMAL; vocab.len()];
+        for control in controls {
+            if control.is_empty() || vocab.iter().any(|t| t == control) {
+                return Err(TokenizerError::InvalidControlToken((*control).to_owned()));
+            }
+            vocab.push((*control).to_owned());
+            types.push(TOKEN_TYPE_CONTROL);
+        }
+        let eos_id = match eos {
+            None => None,
+            Some(name) => {
+                let index = vocab
+                    .iter()
+                    .skip(256)
+                    .position(|t| t == name)
+                    .ok_or_else(|| TokenizerError::UnknownEosToken(name.to_owned()))?;
+                Some(u32::try_from(256 + index).map_err(|_| TokenizerError::VocabOverflow)?)
+            }
+        };
+        Self::from_parts(vocab, &[], Some(&types), None, eos_id, None)
     }
 
     /// Constructs a tokenizer from in-memory vocabulary, merges, and optional token types.
@@ -865,6 +896,10 @@ pub enum TokenizerError {
     Io(std::io::Error),
     Json(serde_json::Error),
     EmptyVocabulary,
+    /// The requested end-of-sequence token is not among the control tokens.
+    UnknownEosToken(String),
+    /// A control token is empty or repeats an existing token.
+    InvalidControlToken(String),
     VocabOverflow,
     MissingByteToken(u8),
     TokenTypeLengthMismatch {
@@ -890,6 +925,15 @@ impl fmt::Display for TokenizerError {
             Self::Io(err) => write!(f, "tokenizer I/O error: {err}"),
             Self::Json(err) => write!(f, "tokenizer JSON error: {err}"),
             Self::EmptyVocabulary => write!(f, "tokenizer vocabulary is empty"),
+            Self::InvalidControlToken(name) => {
+                write!(
+                    f,
+                    "control token `{name}` is empty or repeats an existing token"
+                )
+            }
+            Self::UnknownEosToken(name) => {
+                write!(f, "end-of-sequence token `{name}` is not a control token")
+            }
             Self::VocabOverflow => write!(f, "tokenizer index exceeds u32"),
             Self::MissingByteToken(b) => {
                 write!(
@@ -957,6 +1001,23 @@ mod tests {
             "hell o".to_owned(),
         ];
         BpeTokenizer::from_parts(vocab, &merges, Some(&types), None, Some(262), None)
+    }
+
+    #[test]
+    fn byte_level_round_trips_text_and_controls() -> Result<(), TokenizerError> {
+        let tok = BpeTokenizer::byte_level(&["<|im_start|>", "<|im_end|>"], Some("<|im_end|>"))?;
+        assert!(BpeTokenizer::byte_level(&["<|im_end|>"], Some("<|eos|>")).is_err());
+        assert!(BpeTokenizer::byte_level(&[""], None).is_err());
+        assert!(BpeTokenizer::byte_level(&["<|x|>", "<|x|>"], None).is_err());
+        assert!(BpeTokenizer::byte_level(&["a"], None).is_err());
+        assert_eq!(tok.vocab_size(), 258);
+        assert_eq!(tok.eos_token_id(), Some(257));
+        let text = "<|im_start|>user\nhé llo<|im_end|>";
+        let ids = tok.encode(text, true);
+        assert_eq!(ids.first(), Some(&256));
+        assert_eq!(ids.last(), Some(&257));
+        assert_eq!(tok.decode(&ids, false)?, text);
+        Ok(())
     }
 
     #[test]
