@@ -381,7 +381,7 @@ mod tests {
         }
         let c = hc.coefficients(&mixes);
         for d in 0..HC_STREAMS {
-            let col: f32 = (0..HC_STREAMS).map(|s| c.comb[s][d]).sum();
+            let col: f32 = c.comb.iter().map(|row| row[d]).sum();
             assert!((col - 1.0).abs() < 1e-5, "column {d} sums to {col}");
         }
         for (s, row) in c.comb.iter().enumerate() {
