@@ -5,7 +5,7 @@
 //!
 //! 1. the q, k and v projections of the normed input, each through its own causal depthwise conv
 //!    over the last [`KDA_CONV_KERNEL`] rows of that projection, then SiLU;
-//! 2. a forget gate per channel, `g = bound * sigmoid(a_h * (f_b(f_a x) + dt_bias))` with
+//! 2. a forget gate per channel, `g = bound * sigmoid(-a_h * (f_b(f_a x) + dt_bias))` with
 //!    `a_h = -exp(A_log_h)` per head ([`KdaSpec::gate`]), and `beta = sigmoid(b x)` per head;
 //! 3. q and k L2-normalised per head ([`KdaSpec::l2_norm`]);
 //! 4. the delta rule per head with a decay `exp(g)` per key channel ([`KdaState::delta_rule`]);
@@ -36,7 +36,7 @@ pub const KDA_L2_EPS: f32 = 1e-6;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GateForm {
     /// `g = bound * sigmoid(-t)` for the pre-activation `t = (f + dt_bias) * ssm_a`, so `g` lies
-    /// in `(bound, 0)`. Equals the model's `bound * sigmoid(exp(A_log) * (f + dt_bias))`. (The
+    /// in `[bound, 0]`. Equals the model's `bound * sigmoid(exp(A_log) * (f + dt_bias))`. (The
     /// fork's softplus form for checkpoints without a bound is used by no GLM checkpoint.)
     LowerBoundSigmoid { bound: f32 },
 }
@@ -146,8 +146,13 @@ impl KdaSpec {
                 "head width is not a positive multiple of the f32 dot step",
             ));
         }
-        if heads.checked_mul(head_dim).is_none() {
-            return Err(KdaError::InvalidSpec("heads times head width overflows"));
+        let fits = heads
+            .checked_mul(head_dim)
+            .and_then(|inner| inner.checked_mul(head_dim.max(KDA_CONV_KERNEL)))
+            .and_then(|n| n.checked_mul(size_of::<f32>()))
+            .is_some_and(|bytes| isize::try_from(bytes).is_ok());
+        if !fits {
+            return Err(KdaError::InvalidSpec("state size overflows"));
         }
         Ok(Self {
             heads,
@@ -287,7 +292,8 @@ impl KdaWeights<'_> {
     }
 }
 
-/// Working rows of [`KdaState::forward`], allocated once with the state.
+/// Working rows of [`KdaState::forward`], allocated once with the state (the projections still
+/// allocate their quantized activation rows).
 #[derive(Debug, Clone)]
 struct Scratch {
     proj: [Vec<f32>; 3],
@@ -426,8 +432,11 @@ impl KdaState {
     }
 
     /// One token through the whole layer: `x` is the layer's normed input (`[hidden]`), `out` the
-    /// mixer output (`[hidden]`). Every projection runs, and every weight size is checked, before
-    /// the conv windows or `S` change, so an error leaves the state as it was.
+    /// mixer output (`[hidden]`). Every projection runs, and every slice and weight size is
+    /// checked, before the conv windows or `S` change, so a size error leaves the state as it was.
+    /// Non-finite values flow through the ops as they do in the fork, except into the output
+    /// projection: quantizing a non-finite row fails with [`QuantError::NonFiniteInput`], and by
+    /// then the state has taken the token.
     pub fn forward(
         &mut self,
         w: &KdaWeights<'_>,

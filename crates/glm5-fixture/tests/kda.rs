@@ -274,7 +274,11 @@ fn check(component: &str, seqs: usize) -> TestResult {
                     "{what}: forward state"
                 );
                 for p in [KdaProjection::Q, KdaProjection::K, KdaProjection::V] {
-                    assert_eq!(state.conv_window(p), parts.conv_window(p), "{what}: {p:?}");
+                    assert_eq!(
+                        bits(state.conv_window(p)),
+                        bits(parts.conv_window(p)),
+                        "{what}: {p:?}"
+                    );
                 }
             }
             let d = spec.head_dim();

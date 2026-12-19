@@ -217,14 +217,15 @@ mod tests {
 
     #[test]
     fn silu_uses_the_vector_exp_for_whole_groups_of_four() {
-        let x = [-3.0_f32, -0.5, 0.0, 0.75, 2.5];
-        let mut y = x;
+        // At -4 ggml's polynomial and libm's expf differ in the last bit (0x3c960aad versus
+        // 0x3c960aae), so SiLU(-4) differs between the vector lanes and the tail.
+        assert_eq!(neon_expf(-4.0).to_bits(), 0x3c96_0aad);
+        assert_eq!((-4.0_f32).exp().to_bits(), 0x3c96_0aae);
+        let mut y = [-4.0_f32, 0.0, 0.0, 0.0, -4.0];
         silu(&mut y);
-        assert_eq!(y[2], 0.0);
-        assert_eq!(y[4], 2.5 / (1.0 + (-2.5_f32).exp()));
-        for (&yv, &xv) in y.iter().zip(&x) {
-            assert!((yv - xv / (1.0 + (-xv).exp())).abs() <= 2.0 * f32::EPSILON);
-        }
+        assert_eq!(y[0].to_bits(), 0xbd93_57d2);
+        assert_eq!(y[4].to_bits(), 0xbd93_57d1);
+        assert_eq!(y[1], 0.0);
     }
 
     #[test]
