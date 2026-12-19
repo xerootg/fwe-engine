@@ -2,13 +2,15 @@
 //! llama.cpp fork's `llama-tokenize` reference dumps (`data/tokenizer/`).
 
 use std::error::Error;
+use std::sync::Arc;
 
 use fwe_core::attention::KvPrecision;
 use fwe_core::glm5::{Glm5Ffn, Glm5Mixer, HC_MIX, McHyperConnection};
 use fwe_core::kda::GateForm;
 use fwe_formats::gguf::{GgufFile, ShardedGgufFile};
 use fwe_formats::tokenizer::{
-    BpeTokenizer, MAX_MERGES_BYTES, MAX_MERGES_COUNT, MAX_VOCAB_BYTES, MAX_VOCAB_SIZE, PreTokenizer,
+    BpeTokenizer, Glm4Split, MAX_MERGES_BYTES, MAX_MERGES_COUNT, MAX_VOCAB_BYTES, MAX_VOCAB_SIZE,
+    Qwen2Split,
 };
 use fwe_glm5_fixture::{
     ADDED_TOKENS, EOS_TOKEN, GLM4_TOKENIZER_GGUF_FORK_FNV, fnv1a64, glm4_tokenizer_gguf,
@@ -138,7 +140,7 @@ fn tiny_and_fixture_tokenizers_match_fork_llama_tokenize_and_kill_mutants() -> T
     // 1. Tiny GGUF parity against fork `llama-tokenize --no-escape --ids`.
     let mut tiny_gguf = GgufFile::open(&tiny_path)?;
     let tiny_tok = BpeTokenizer::from_gguf(&mut tiny_gguf)?;
-    assert_eq!(tiny_tok.pre_tokenizer(), PreTokenizer::Glm4);
+    assert_eq!(tiny_tok.pre_tokenizer_id(), "glm4");
     assert!(tiny_tok.ignore_merges());
     assert_eq!(tiny_tok.bos_token_id(), None);
     assert_eq!(
@@ -176,7 +178,7 @@ fn tiny_and_fixture_tokenizers_match_fork_llama_tokenize_and_kill_mutants() -> T
     // 2. Full 36-special + `ignore_merges` fixture GGUF parity against fork `llama-tokenize`.
     let mut fix_gguf = GgufFile::open(&fix_path)?;
     let fix_tok = BpeTokenizer::from_gguf(&mut fix_gguf)?;
-    assert_eq!(fix_tok.pre_tokenizer(), PreTokenizer::Glm4);
+    assert_eq!(fix_tok.pre_tokenizer_id(), "glm4");
     assert!(fix_tok.ignore_merges());
     assert_eq!(fix_tok.bos_token_id(), None);
 
@@ -246,42 +248,42 @@ fn tiny_and_fixture_tokenizers_match_fork_llama_tokenize_and_kill_mutants() -> T
         fix_gguf.read_string_array("tokenizer.ggml.merges", MAX_MERGES_COUNT, MAX_MERGES_BYTES)?;
     let types = fix_gguf.read_i32_array("tokenizer.ggml.token_type", MAX_VOCAB_SIZE)?;
 
-    // Mutant A: `ignore_merges = false` with `PreTokenizer::Glm4` fails on `" unmerged"` and `"skipmerge"`.
-    let mutant_no_ignore = BpeTokenizer::from_parts_with_pre(
+    // Mutant A: `ignore_merges = false` with `Glm4Split` fails on `" unmerged"` and `"skipmerge"`.
+    let mutant_no_ignore = BpeTokenizer::from_parts_with_pre_tokenizer_and_eos_set(
         vocab.clone(),
         &merges,
         types.as_deref(),
-        PreTokenizer::Glm4,
-        false,
         None,
         fix_tok.eos_token_ids().to_vec(),
         fix_tok.pad_token_id(),
+        Arc::new(Glm4Split),
+        false,
     )?;
     assert_ne!(mutant_no_ignore.encode(CORPUS, true), expected_fix_ids);
 
-    // Mutant B: `PreTokenizer::Qwen4` (`\p{N}` single digit + `\p{M}` word body) fails on `"1234"` and `"cafe\u{0301}"`.
-    let mutant_qwen4 = BpeTokenizer::from_parts_with_pre(
+    // Mutant B: `Qwen2Split::with_marks()` (`\p{N}` single digit + `\p{M}` word body) fails on `"1234"` and `"cafe\u{0301}"`.
+    let mutant_qwen4 = BpeTokenizer::from_parts_with_pre_tokenizer_and_eos_set(
         vocab.clone(),
         &merges,
         types.as_deref(),
-        PreTokenizer::Qwen4,
-        true,
         None,
         fix_tok.eos_token_ids().to_vec(),
         fix_tok.pad_token_id(),
+        Arc::new(Qwen2Split::with_marks()),
+        true,
     )?;
     assert_ne!(mutant_qwen4.encode(CORPUS, true), expected_fix_ids);
 
-    // Mutant C: `PreTokenizer::Qwen2` fails on `"123"` / `"456"` digit runs.
-    let mutant_qwen2 = BpeTokenizer::from_parts_with_pre(
+    // Mutant C: `Qwen2Split::new()` fails on `"123"` / `"456"` digit runs.
+    let mutant_qwen2 = BpeTokenizer::from_parts_with_pre_tokenizer_and_eos_set(
         vocab.clone(),
         &merges,
         types.as_deref(),
-        PreTokenizer::Qwen2,
-        true,
         None,
         fix_tok.eos_token_ids().to_vec(),
         fix_tok.pad_token_id(),
+        Arc::new(Qwen2Split::new()),
+        true,
     )?;
     assert_ne!(mutant_qwen2.encode(CORPUS, true), expected_fix_ids);
 
@@ -293,15 +295,15 @@ fn tiny_and_fixture_tokenizers_match_fork_llama_tokenize_and_kill_mutants() -> T
             *t = 3;
         }
     }
-    let mutant_all_ctrl = BpeTokenizer::from_parts_with_pre(
+    let mutant_all_ctrl = BpeTokenizer::from_parts_with_pre_tokenizer_and_eos_set(
         vocab,
         &merges,
         Some(&all_control_types),
-        PreTokenizer::Glm4,
-        true,
         None,
         fix_tok.eos_token_ids().to_vec(),
         fix_tok.pad_token_id(),
+        Arc::new(Glm4Split),
+        true,
     )?;
     assert_ne!(
         mutant_all_ctrl.encode(CORPUS, false),

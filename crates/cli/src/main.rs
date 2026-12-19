@@ -49,8 +49,9 @@ use fwe_runtime::model::argmax_token;
 use fwe_runtime::planner::{DeviceInventory, FfnSplitPlan, PlacementPlanner, PlacementPolicy};
 use fwe_runtime::scheduler::SplitMatMulScheduler;
 use fwe_runtime::speculate::draft_ngram_from_history;
+use fwe_runtime::stage_digest::{FORK_FNV_BASIS, fork_fnv1a64_update_f32};
 
-use crate::engine::load_engine;
+use crate::engine::{ModelLoaderRegistry, load_engine};
 use crate::gguf_model::FpgaSplitConfig;
 
 fn main() -> ExitCode {
@@ -156,7 +157,7 @@ fn print_usage() {
         "  bench-cuda                         Benchmark all CUDA GEMV kernels and launch overhead"
     );
     println!(
-        "  generate <path.gguf|bundle-dir> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile] [--call-trace calls.csv]"
+        "  generate <path.gguf|bundle-dir> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--stage-digests] [--profile] [--call-trace calls.csv]"
     );
     println!(
         "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
@@ -211,7 +212,7 @@ fn cmd_inspect_spec() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn print_glm5_config(title: &str, cfg: &Glm5Config) {
+pub(crate) fn print_glm5_config(title: &str, cfg: &Glm5Config) {
     println!("=== {title} ===");
     println!(
         "layers: {} ({} KDA linear, {} DSA latent, {} leading dense) + {} NextN, hidden={}, hc={}x, vocab={}, max_ctx={}, cache={:?}",
@@ -253,7 +254,7 @@ fn print_glm5_config(title: &str, cfg: &Glm5Config) {
     );
 }
 
-fn print_qwen4_config(title: &str, cfg: &Qwen4Config) {
+pub(crate) fn print_qwen4_config(title: &str, cfg: &Qwen4Config) {
     println!("=== {title} ===");
     println!(
         "layers: {} ({} GDN linear, {} QSA sparse), hidden={}, hc={}x (dim={}, lowrank={}), vocab={}, max_ctx={}",
@@ -311,19 +312,11 @@ fn cmd_inspect_gguf(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("GGUF Checkpoint");
-    match gguf.architecture() {
-        Some("qwen4exp") => {
-            let cfg = gguf.extract_qwen4_config()?;
-            print_qwen4_config(model_name, &cfg);
-        }
-        Some("glm5-next") => {
-            let cfg = gguf.extract_glm5_config()?;
-            print_glm5_config(model_name, &cfg);
-        }
-        _ => {
-            let cfg = gguf.extract_qwen35_config()?;
-            print_model_config(model_name, &cfg);
-        }
+    if gguf.architecture()? == "glm5-next" {
+        let cfg = gguf.extract_glm5_config()?;
+        print_glm5_config(model_name, &cfg);
+    } else {
+        ModelLoaderRegistry::builtin()?.inspect_gguf(model_name, &gguf)?;
     }
 
     let total_tensors = gguf.tensors().len();
@@ -645,7 +638,7 @@ fn push_ffn_directives(
     Ok(())
 }
 
-fn print_model_config(label: &str, cfg: &ModelConfig) {
+pub(crate) fn print_model_config(label: &str, cfg: &ModelConfig) {
     println!("Model: {label}");
     println!(
         "Layers: {} total ({} linear attention / GDN, {} full attention / GQA)",
@@ -939,13 +932,20 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
 /// Call records `--call-trace` keeps (about 100 calls per decode step, so thousands of steps).
 const CALL_TRACE_CAPACITY: usize = 1 << 18;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GenerateReport {
+    pub(crate) generated_ids: Vec<u32>,
+    pub(crate) stage_digest_lines: Vec<String>,
+    pub(crate) logits_chain: Option<u64>,
+}
+
 pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     run_generate(args).map(|_| ())
 }
 
-pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile] [--call-trace calls.csv]".into());
+        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--stage-digests] [--profile] [--call-trace calls.csv]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -963,6 +963,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::err
     let mut spec_draft_max: Option<usize> = None;
     let mut spec_ngram: usize = 0;
     let mut print_ids = false;
+    let mut stage_digests = false;
     let mut profile = false;
     let mut call_trace: Option<String> = None;
 
@@ -1059,6 +1060,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::err
             "--print-ids" => {
                 print_ids = true;
             }
+            "--stage-digests" => {
+                stage_digests = true;
+            }
             "--profile" => {
                 profile = true;
             }
@@ -1083,6 +1087,12 @@ pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::err
         return Err("--max-tokens must be >= 1".into());
     }
     let use_speculative = use_mtp || spec_ngram > 0;
+    if stage_digests && use_speculative {
+        return Err(
+            "`--stage-digests` requires non-speculative decode (omit `--use-mtp` and `--spec-ngram`)"
+                .into(),
+        );
+    }
     if let Some(dm) = spec_draft_max {
         if !use_speculative {
             return Err("`--spec-draft-max` requires `--use-mtp` or `--spec-ngram <N>`".into());
@@ -1159,11 +1169,17 @@ pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::err
     if profile {
         engine.set_profile_enabled(true);
     }
+    if stage_digests {
+        engine.set_stage_digests_enabled(true);
+    }
+    let arch = engine.arch_label();
+    let mut stage_digest_lines: Vec<String> = Vec::new();
+    let mut logits_chain: u64 = FORK_FNV_BASIS;
     let t_prefill = Instant::now();
     let mut next_token: u32 = 0;
     let mut last_chunk_len: usize = 0;
     let mut chunk_start = 0usize;
-    for chunk in prompt_tokens.chunks(MAX_BATCH_COLUMNS) {
+    for (chunk_idx, chunk) in prompt_tokens.chunks(MAX_BATCH_COLUMNS).enumerate() {
         let is_last = chunk_start + chunk.len() == prompt_tokens.len();
         if chunk_start > 0 && use_mtp && engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len
         {
@@ -1171,7 +1187,19 @@ pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::err
             engine.sync_mtp_kv(chunk[0], last_chunk_len - 1, prev_pos)?;
         }
         if let Some(last_logits) = engine.forward_prefill_chunk(chunk, is_last)? {
+            if stage_digests {
+                logits_chain = fork_fnv1a64_update_f32(logits_chain, last_logits);
+            }
             next_token = argmax_token(last_logits)?;
+        }
+        if stage_digests {
+            for &(stage, digest) in engine.stage_digests() {
+                let line = format!(
+                    "stage_digest arch={arch} pass=prefill.{chunk_idx} stage={stage} fnv1a64={digest:016x}"
+                );
+                eprintln!("{line}");
+                stage_digest_lines.push(line);
+            }
         }
         if use_mtp {
             for c in 0..chunk.len().saturating_sub(1) {
@@ -1373,6 +1401,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::err
             }
         }
     } else {
+        let mut decode_idx = 0usize;
         loop {
             if emit_token(
                 next_token,
@@ -1384,8 +1413,27 @@ pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::err
                 break;
             }
             let logits = engine.forward_single_token(next_token)?;
-            next_token = argmax_token(logits)?;
+            let next_sampled = argmax_token(logits)?;
+            if stage_digests {
+                logits_chain = fork_fnv1a64_update_f32(logits_chain, logits);
+                for &(stage, digest) in engine.stage_digests() {
+                    let line = format!(
+                        "stage_digest arch={arch} pass=decode.{decode_idx} stage={stage} fnv1a64={digest:016x}"
+                    );
+                    eprintln!("{line}");
+                    stage_digest_lines.push(line);
+                }
+            }
+            next_token = next_sampled;
+            decode_idx += 1;
         }
+    }
+
+    if stage_digests {
+        let line =
+            format!("stage_digest arch={arch} pass=chain stage=logits fnv1a64={logits_chain:016x}");
+        eprintln!("{line}");
+        stage_digest_lines.push(line);
     }
 
     flush_utf8_stream(&mut pending_utf8, &mut stdout, true)?;
@@ -1460,7 +1508,11 @@ pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::err
             );
         }
     }
-    Ok(generated)
+    Ok(GenerateReport {
+        generated_ids: generated,
+        stage_digest_lines,
+        logits_chain: stage_digests.then_some(logits_chain),
+    })
 }
 
 /// Flushes complete UTF-8 prefixes into `out`, replacing invalid sequences with U+FFFD and
