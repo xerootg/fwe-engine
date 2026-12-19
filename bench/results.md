@@ -280,3 +280,120 @@ Notes:
   5.0 s via `/proc/<pid>/stat` and `/proc/<pid>/task/*/stat`): main 0.20% process CPU (1
   tick), head 0.00% process CPU (0 ticks), with all 20 threads parked in sleep state `S`
   at both endpoints.
+
+## 2026-12-19 Qwen3.8 FPGA tiled prefill and share sweep (engines 6b2c0f9, e85cf28)
+
+Same machine and pinning (16-thread desktop with RTX 3050 6 GB and Kintex XCKU5P FPGA,
+descriptor-queue bitstream with `K_MAX = 4`, FPGA worker on CPU 16, XDMA polling on CPUs
+17-19, 64 KiB-aligned model bundle). `6b2c0f9` is `main`; `e85cf28` is PR #46
+(`feat/fpga-prefill-tiles`), which splits prefill chunks (`k > --fpga-max-k`) into `K_MAX`
+column tiles submitted as one descriptor batch per matrix. Serving was stopped for every
+section under the box lock.
+
+### Decode and prefill share sweep (`chat`, five interleaved rounds, engine e85cf28)
+
+| date | engine | model | config | workload | prompt tok | prefill tok/s | decode tok/s | ms/step | MTP | n-gram | peak RSS GiB | peak GPU MiB | ids sha256 | notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-19 | e85cf28 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu | chat | 293 | 10.87 ±8.6% | 5.92 ±3.8% | 168.9 | 107/132 | 8/8 | 9.77 | 5578 | `b5d380bbe7e9` | n=5; prefill cpu_iq4xs 44.02 ms/tok (36.29-44.52); decode cpu_iq4xs 82.20 ms/step |
+| 2026-12-19 | e85cf28 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga08 | chat | 293 | 11.64 ±2.5% | 6.09 ±0.7% | 164.3 | 107/132 | 8/8 | 9.51 | 5578 | `b5d380bbe7e9` | n=5; FPGA 7.74 GB/s; prefill fpga_split 40.58 ms/tok (wait 0.12); decode wait 0.91 ms/step |
+| 2026-12-19 | e85cf28 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga10 | chat | 293 | 11.78 ±1.2% | 6.06 ±1.2% | 165.1 | 107/132 | 8/8 | 9.51 | 5578 | `b5d380bbe7e9` | n=5; FPGA 7.75 GB/s; prefill fpga_split 39.78 ms/tok (wait 0.20); decode wait 2.38 ms/step |
+| 2026-12-19 | e85cf28 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga12 | chat | 293 | 11.77 ±0.1% | 5.78 ±1.6% | 173.2 | 107/132 | 8/8 | 9.51 | 5578 | `b5d380bbe7e9` | n=5; FPGA 7.76 GB/s; prefill fpga_split 39.92 ms/tok (wait 1.13); decode wait 15.05 ms/step |
+| 2026-12-19 | e85cf28 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga14 | chat | 293 | 11.44 ±0.9% | 5.43 ±0.6% | 184.0 | 107/132 | 8/8 | 9.51 | 5578 | `b5d380bbe7e9` | n=5; FPGA 7.77 GB/s; prefill fpga_split 42.95 ms/tok (wait 5.41); decode wait 28.55 ms/step |
+
+Min-max ranges over the five rounds (`chat`, 37,664 FPGA jobs and 1,760 tiled prefill calls
+per FPGA run, 0 faults):
+- `q38-gpu`: prefill 10.83-12.69 tok/s, decode 5.90-6.35 tok/s (157.4-169.4 ms/step).
+- `q38-gpu-fpga08`: prefill 11.62-12.20 tok/s (wait 0.11-0.13 ms/tok), decode 6.04-6.13 tok/s (163.1-165.4 ms/step, wait 0.74-1.13).
+- `q38-gpu-fpga10`: prefill 11.67-11.95 tok/s (wait 0.18-0.23 ms/tok), decode 5.98-6.13 tok/s (163.3-167.1 ms/step, wait 2.16-2.68).
+- `q38-gpu-fpga12`: prefill 11.76-11.79 tok/s (wait 1.07-1.15 ms/tok), decode 5.64-5.82 tok/s (171.9-177.4 ms/step, wait 14.13-15.60).
+- `q38-gpu-fpga14`: prefill 11.26-11.46 tok/s (wait 5.33-5.58 ms/tok), decode 5.38-5.44 tok/s (183.7-185.8 ms/step, wait 27.79-29.06).
+
+### Prefill A/B at share 0.12 (`chat` and `prefill`, three interleaved rounds)
+
+`prefill` (`bench/prompts/prefill.txt`) is 1,768 prompt tokens (`--max-tokens 1`, 55 chunks
+of 32 plus 1 chunk of 8 = 9,856 tiled FPGA calls and 77,792 FPGA jobs per run, 0 faults).
+`q38-gpu-fpga12-noprefill` passes `--no-fpga-prefill` so the card holds its 12% weight
+slice in DDR4 but stays idle during prefill.
+
+| date | engine | model | config | workload | prompt tok | prefill tok/s | decode tok/s | ms/step | MTP | n-gram | peak RSS GiB | peak GPU MiB | ids sha256 | notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-19 | 6b2c0f9 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu | chat | 293 | 10.94 ±1.1% | 5.93 ±0.8% | 168.5 | 107/132 | 8/8 | 9.78 | 5578 | `b5d380bbe7e9` | n=3, main (10.87-11.12 prefill, 5.85-5.95 decode) |
+| 2026-12-19 | e85cf28 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu | chat | 293 | 10.87 ±7.0% | 5.92 ±0.3% | 168.8 | 107/132 | 8/8 | 9.69 | 5578 | `b5d380bbe7e9` | n=3; prefill cpu_iq4xs 44.35 ms/tok (37.94-44.60) |
+| 2026-12-19 | e85cf28 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga12-noprefill | chat | 293 | 11.30 ±0.6% | 5.80 ±0.0% | 172.4 | 107/132 | 8/8 | 9.50 | 5578 | `b5d380bbe7e9` | n=3; prefill cpu_iq4xs 43.09 ms/tok (42.97-43.42), tiled=0 |
+| 2026-12-19 | e85cf28 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga12 | chat | 293 | 11.78 ±0.2% | 5.80 ±0.2% | 172.3 | 107/132 | 8/8 | 9.51 | 5578 | `b5d380bbe7e9` | n=3; FPGA 7.76 GB/s; prefill fpga_split 39.80 ms/tok (wait 1.15, 1.10-1.16), tiled=1760 |
+| 2026-12-19 | 6b2c0f9 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu | prefill | 1768 | 10.83 ±1.4% | - | - | - | - | 9.78 | 5578 | `d7d7dbda84b6` | n=3, main (10.54-10.84 prefill) |
+| 2026-12-19 | e85cf28 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu | prefill | 1768 | 10.57 ±0.1% | - | - | - | - | 9.79 | 5578 | `d7d7dbda84b6` | n=3; prefill cpu_iq4xs 44.35 ms/tok (44.34-44.38, 10.57-10.60 tok/s) |
+| 2026-12-19 | e85cf28 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga12-noprefill | prefill | 1768 | 10.76 ±0.4% | - | - | - | - | 9.53 | 5578 | `d7d7dbda84b6` | n=3; prefill cpu_iq4xs 44.12 ms/tok (44.09-44.33, 10.75-10.83 tok/s), tiled=0 |
+| 2026-12-19 | e85cf28 | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga12 | prefill | 1768 | 11.33 ±0.6% | - | - | - | - | 9.55 | 5578 | `d7d7dbda84b6` | n=3; FPGA 7.74 GB/s; prefill fpga_split 40.26 ms/tok (wait 0.38, 11.21-11.35 tok/s), tiled=9856 |
+
+### Supporting probes: per-call overhead, CPU K plateau, and deep speculative draft
+
+- **Per-call FPGA overhead (`fwe bench-fpga-calls --probe on`, 200 iters, shares 0.08-0.14):**
+  calling-thread submit median is 1.5-5.6 µs (stage+copy 0.4-4.6 µs, ring push+unpark 0.9-1.1 µs).
+  On the FPGA worker thread, non-engine cost is ~70-85 µs on uncached calls (`ffn_gate`/`ffn_down`:
+  wake 5-12 µs, Q8_K pack+compare 2.5-18 µs, activation H2C 34-47 µs, BAR0 regs+START 0.7 µs,
+  poll overshoot 2.5-2.8 µs, result C2H 15-24 µs) and ~30-38 µs on activation-cached `ffn_up`
+  (H2C 0.1 µs, regs+START 0.2 µs).
+- **CPU AVX2+FMA batched kernel plateau (`fwe bench-cpu`, `17408x5120` IQ4_XS, 16 threads):**
+  `K=8`: 1.54 ms (0.193 ms/col, 1,158 GFLOP/s); `K=32`: 6.21 ms (0.194 ms/col, 1,148 GFLOP/s);
+  `K=64`: 12.37 ms (0.193 ms/col, 1,153 GFLOP/s); `K=128`: 24.82 ms (0.194 ms/col, 1,149 GFLOP/s);
+  all `out[0]=34521.6953`. The 8-column register micro-panel saturates AVX2+FMA by `K=8`, so
+  raising prefill chunks past `K=32` yields no CPU FFN gain.
+- **Deep speculative verify (`q38-gpu`, `chat`, n=2; `--spec-draft-max` caps at 7 because
+  `MAX_DECODE_COLUMNS = 8` = 1 anchor + 7 drafts):**
+  - `--spec-draft-max 4`: 4.33 ±1.4% decode tok/s (230.8 ms/step, `cpu_iq4xs` 109.0 ms/step),
+    mean K/verify 3.48, accepted/pass 2.23, hist `[0:9 1:19 2:18 3:11 4:22]`, ids `b5d380bbe7e9`.
+  - `--spec-draft-max 7`: 3.22 ±0.3% decode tok/s (310.2 ms/step, `cpu_iq4xs` 140.9 ms/step),
+    mean K/verify 4.87, accepted/pass 2.59, hist `[0:8 1:18 2:16 3:8 4:10 5:2 6:3 7:6]`,
+    ids `b5d380bbe7e9`.
+
+Notes:
+- **Bit-exactness:** every FPGA run (shares 0.08 to 0.14, tiled prefill on and off) produced
+  identical greedy token ids to `q38-gpu` and `main` `6b2c0f9` (`b5d380bbe7e9` on `chat`,
+  `d7d7dbda84b6` on `prefill`), with 0 FPGA faults.
+- **Share 0.12 prefill wait vs prediction:** unlike the report's prediction that share 0.12
+  finishes before the CPU during `K=32` prefill, on the 64 KiB-aligned bundle full-matrix CPU
+  `cpu_iq4xs` runs at 44.0-44.35 ms/tok (faster than the 50.9 ms/tok baseline), so at share
+  0.12 the calling thread waits **0.38 ms/tok on `prefill`** and **1.13-1.15 ms/tok on `chat`**
+  (where the 5-token tail chunk submits 2 tiles for 5 tokens). Even with that wait, tiled
+  prefill at 0.12 cuts prefill FFN time from 44.1-44.4 ms/tok to 39.8-40.3 ms/tok, beating
+  `--no-fpga-prefill` by +4.2% on `chat` (11.78 vs 11.30 tok/s) and +5.3% on `prefill` (11.33
+  vs 10.76 tok/s), and beating `q38-gpu` by +8.4% on `chat` and +7.2% on `prefill` (every
+  `q38-gpu-fpga12` `prefill` rep at 11.21-11.35 tok/s beat every `q38-gpu`, `noprefill`, and
+  `main` rep at 10.54-10.84 tok/s).
+- **Default share stays 0.10 on the 7.75 GB/s bitstream:** at the 7.75 GB/s FPGA stream rate,
+  share 0.10 finishes with negligible prefill wait (0.20 ms/tok, 11.78 tok/s, +8.4%) and wins
+  decode (6.06 tok/s, +2.4%; share 0.08 reaches 6.09 tok/s, +2.9%), whereas share 0.12 crosses
+  the `K=2` decode balance point (15.1 ms/step wait, 5.78-5.80 tok/s). Raising the MIG DDR4
+  stream rate toward 9.6 GB/s moves the zero-wait balance point up to 0.12 (verified below on
+  the 9.86 GB/s M4 bitstream).
+
+### Post-review rerun on the 9.86 GB/s M4 bitstream (engine 1f8f4bf)
+
+Same machine, pinning, and 64 KiB-aligned model bundle, after programming the **9.86 GB/s M4
+bitstream** (333.25 MHz `axi_smc` switchboard, `MIG_STATUS = 0x0000a501`) and landing the
+first-fault CPU bypass latch, load-time `queue_depth()` check, and `bench-fpga-calls` fault
+check (`1f8f4bf`). Three interleaved `chat` rounds across `q38-gpu`, `q38-gpu-fpga10`, and
+`q38-gpu-fpga12`, plus one `prefill` (1,768-token) A/B pass.
+
+| date | engine | model | config | workload | prompt tok | prefill tok/s | decode tok/s | ms/step | MTP | n-gram | peak RSS GiB | peak GPU MiB | ids sha256 | notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-19 | 1f8f4bf | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu | chat | 293 | 11.14 ±8.2% | 5.90 ±3.0% | 169.5 | 107/132 | 8/8 | 9.72 | 5578 | `b5d380bbe7e9` | n=3 (9.86 GB/s M4 bitstream baseline, card off); prefill cpu_iq4xs 44.01 ms/tok (36.58-44.07); decode cpu_iq4xs 83.58 ms/step |
+| 2026-12-19 | 1f8f4bf | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga10 | chat | 293 | 11.85 ±0.2% | 6.17 ±1.1% | 162.0 | 107/132 | 8/8 | 9.52 | 5578 | `b5d380bbe7e9` | n=3 (9.86 GB/s M4 bitstream); FPGA 9.73 GB/s; prefill fpga_split 39.74 ms/tok (wait 0.16, 0.15-0.16); decode wait 0.87 ms/step (0.76-1.24) |
+| 2026-12-19 | 1f8f4bf | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga12 | chat | 293 | 11.93 ±0.3% | 6.23 ±0.2% | 160.6 | 107/132 | 8/8 | 9.52 | 5578 | `b5d380bbe7e9` | n=3 (9.86 GB/s M4 bitstream); FPGA 9.74 GB/s; prefill fpga_split 38.91 ms/tok (wait 0.22, 0.19-0.23); decode wait 1.62 ms/step (1.62-1.97) |
+| 2026-12-19 | 1f8f4bf | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu | prefill | 1768 | 10.76 | - | - | - | - | 9.79 | 5578 | `d7d7dbda84b6` | n=1 (9.86 GB/s M4 bitstream baseline, card off); prefill cpu_iq4xs 44.51 ms/tok |
+| 2026-12-19 | 1f8f4bf | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga12-noprefill | prefill | 1768 | 10.84 | - | - | - | - | 9.54 | 5578 | `d7d7dbda84b6` | n=1 (9.86 GB/s M4 bitstream); prefill cpu_iq4xs 44.29 ms/tok, tiled=0 |
+| 2026-12-19 | 1f8f4bf | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga12 | prefill | 1768 | 11.44 | - | - | - | - | 9.56 | 5578 | `d7d7dbda84b6` | n=1 (9.86 GB/s M4 bitstream); FPGA 9.67 GB/s; prefill fpga_split 39.93 ms/tok (wait 0.19), tiled=9856 |
+
+Notes (9.86 GB/s M4 bitstream):
+- **Ids unchanged, zero faults:** every run matched `b5d380bbe7e9` (`chat`, 37,664 jobs, 1,760
+  tiled calls) and `d7d7dbda84b6` (`prefill`, 77,792 jobs, 9,856 tiled calls) with 0 faults.
+- **In-model DDR4 stream reaches 9.67-9.74 GB/s** (up from 7.74-7.77 GB/s on M3).
+- **Share 0.12 crosses into a full prefill + decode win:** on `chat`, share 0.12 decode wait
+  drops from **15.05 ms/step to 1.62 ms/step** (decode **5.78 -> 6.23 tok/s**, **+5.6%** over
+  `q38-gpu` 5.90 tok/s; 160.6 vs 169.5 ms/step) and prefill wait drops from **1.13 to 0.22
+  ms/tok** (**11.93 tok/s**, **+7.1%** over `q38-gpu` 11.14 tok/s). Share 0.10 reaches **11.85
+  tok/s** prefill (+6.4%, wait 0.16 ms/tok) and **6.17 tok/s** decode (+4.6%, wait 0.87
+  ms/step). On the 1,768-token `prefill` prompt, `q38-gpu-fpga12` reaches **11.44 tok/s**
+  (`fpga_split` 39.93 ms/tok, wait 0.19 ms/tok), **+5.5%** over `--no-fpga-prefill` (10.84
+  tok/s) and **+6.3%** over `q38-gpu` (10.76 tok/s).

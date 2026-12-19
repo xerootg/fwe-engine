@@ -10,6 +10,11 @@ Both prompts are rendered with the Qwen ChatML template that `fwe serve` produce
 request with `enable_thinking: false` (empty think block), because `fwe generate` takes
 raw text and parses the special tokens itself.
 
+The prefill prompt is the first PREFILL_PROMPT_BYTES bytes of the long prompt: an unfinished
+user turn of Rust source (no closing tag, no assistant turn), 1,768 Qwen3.8 tokens. It is
+kept byte-identical to the file the 2026-12-18 find-the-win runs used so those numbers stay
+comparable.
+
 Usage: python3 bench/make_prompts.py [--check]
   --check  rebuild in memory and exit 1 if the checked-in files differ.
 """
@@ -34,6 +39,7 @@ CORPUS_FILES = [
 # staying under --max-seq-len 32768 with 128 generated tokens.
 MEDIUM_CORPUS_BYTES = 12_300
 LONG_CORPUS_BYTES = 95_000
+PREFILL_PROMPT_BYTES = 6_400
 
 SYSTEM = "You are a careful senior Rust engineer. Answer precisely and concisely."
 
@@ -101,10 +107,13 @@ def source_corpus(repo: Path, max_bytes: int) -> str:
 
 
 def build(repo: Path) -> dict[str, str]:
+    long_prompt = chatml(source_corpus(repo, LONG_CORPUS_BYTES) + "\n" + LONG_QUESTION)
+    prefill = long_prompt.encode("utf-8")[:PREFILL_PROMPT_BYTES].decode("utf-8")
     return {
         "chat.txt": chatml(CHAT_USER),
+        "prefill.txt": prefill,
         "medium.txt": chatml(source_corpus(repo, MEDIUM_CORPUS_BYTES) + "\n" + LONG_QUESTION),
-        "long.txt": chatml(source_corpus(repo, LONG_CORPUS_BYTES) + "\n" + LONG_QUESTION),
+        "long.txt": long_prompt,
     }
 
 

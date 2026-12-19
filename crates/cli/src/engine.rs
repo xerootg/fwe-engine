@@ -48,7 +48,12 @@ pub(crate) trait LoadedModel<W: ?Sized> {
 pub(crate) trait RunnerTelemetry<M> {
     fn set_runner_profile_enabled(&mut self, enabled: bool);
     fn reset_runner_profile(&mut self);
-    fn format_prefill_profile(&self, prompt_tokens: usize, prefill_secs: f64) -> Option<String>;
+    fn format_prefill_profile(
+        &self,
+        model: &M,
+        prompt_tokens: usize,
+        prefill_secs: f64,
+    ) -> Option<String>;
     fn format_decode_profile(
         &self,
         model: &M,
@@ -488,7 +493,7 @@ where
 
     fn format_prefill_profile(&self, prompt_tokens: usize, prefill_secs: f64) -> Option<String> {
         self.runner
-            .format_prefill_profile(prompt_tokens, prefill_secs)
+            .format_prefill_profile(&self.model, prompt_tokens, prefill_secs)
     }
 
     fn format_accel_summary(&self) -> Option<String> {
@@ -809,7 +814,7 @@ impl LoadedModel<dyn Qwen35Weights> for GgufCpuModel {
         extra: &str,
     ) -> String {
         format!(
-            "Loaded {:.2} GiB weights in {:.2}s (arch=qwen35, threads={}, avx2={}, gpu_vram={:.1} MiB [kv={}, gdn={}], fpga_ddr4={:.1} MiB [{} matrices, cpu={:?}, poll={:?}], kv={:?}, {extra})",
+            "Loaded {:.2} GiB weights in {:.2}s (arch=qwen35, threads={}, avx2={}, gpu_vram={:.1} MiB [kv={}, gdn={}], fpga_ddr4={:.1} MiB [{} matrices, cpu={:?}, poll={:?}, prefill_tiles={:?}], kv={:?}, {extra})",
             self.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             load_secs,
             self.num_threads(),
@@ -821,35 +826,18 @@ impl LoadedModel<dyn Qwen35Weights> for GgufCpuModel {
             self.fpga_split_matrices(),
             self.fpga_pinned_cpu(),
             self.fpga_poll_mode(),
+            self.fpga_prefill_tiles(),
             kv_precision,
         )
     }
 
     fn format_accel_summary(&self) -> Option<String> {
-        if self.fpga_jobs() == 0 {
-            return None;
-        }
-        let st = self.fpga_stats();
-        let eng_ns = st.engine_time_ns();
-        let weight_bytes =
-            (st.beats_written as f64) * (fwe_backend_fpga::FPGA_AXI_BEAT_BYTES as f64);
-        let eff_gbps = if eng_ns > 0.0 {
-            weight_bytes / eng_ns
-        } else {
-            0.0
-        };
-        let cache_hits = self.fpga_jobs().saturating_sub(st.act_loads);
-        let hit_pct = (cache_hits as f64 / self.fpga_jobs() as f64) * 100.0;
-        Some(format!(
-            "FPGA: {} jobs (K_MAX {}), {} results, {:.2} GB/s avg DDR4, activation cache hits {}/{} ({:.1}%)",
-            self.fpga_jobs(),
-            self.fpga_job_columns().unwrap_or(1),
-            st.rows_written,
-            eff_gbps,
-            cache_hits,
-            self.fpga_jobs(),
-            hit_pct,
-        ))
+        crate::format_qwen35_fpga_summary(
+            self.fpga_stats(),
+            self.fpga_job_columns(),
+            self.fpga_tiled_calls(),
+            self.fpga_faults(),
+        )
     }
 }
 
@@ -858,8 +846,51 @@ impl RunnerTelemetry<GgufCpuModel> for Qwen35Runner {
 
     fn reset_runner_profile(&mut self) {}
 
-    fn format_prefill_profile(&self, _prompt_tokens: usize, _prefill_secs: f64) -> Option<String> {
-        None
+    fn format_prefill_profile(
+        &self,
+        model: &GgufCpuModel,
+        prompt_tokens: usize,
+        prefill_secs: f64,
+    ) -> Option<String> {
+        if prompt_tokens == 0 {
+            return None;
+        }
+        let p = model.profile();
+        let d = prompt_tokens as f64;
+        let ms = |ns: u64| (ns as f64) / 1e6 / d;
+        Some(format!(
+            "Prefill profile (ms/token over {prompt_tokens} tokens, total {prefill_secs:.2} s = {:.2} ms/token): \
+             cuda_fused_gdn={:.2} ({}) | cuda_fused_qkv={:.2} ({}) | cuda_mixer={:.2} ({}) | \
+             cuda_lm_head={:.2} ({}) | cuda_kv_gqa={:.2} ({}) | cuda_gdn={:.2} ({}) | \
+             fpga_split={:.2} (wait={:.2}, {}, tiled={}, faults={}) | cpu_iq4xs={:.2} ({}) | \
+             cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | cpu_cptc={:.2} ({})",
+            prefill_secs * 1000.0 / d,
+            ms(p.cuda_fused_gdn_ns),
+            p.cuda_fused_gdn_calls,
+            ms(p.cuda_fused_qkv_ns),
+            p.cuda_fused_qkv_calls,
+            ms(p.cuda_mixer_ns),
+            p.cuda_mixer_calls,
+            ms(p.cuda_lm_head_ns),
+            p.cuda_lm_head_calls,
+            ms(p.cuda_kv_gqa_ns),
+            p.cuda_kv_gqa_calls,
+            ms(p.cuda_gdn_ns),
+            p.cuda_gdn_calls,
+            ms(p.fpga_split_ns),
+            ms(p.fpga_split_wait_ns),
+            p.fpga_split_calls,
+            model.fpga_tiled_calls(),
+            model.fpga_faults(),
+            ms(p.cpu_iq4xs_ns),
+            p.cpu_iq4xs_calls,
+            ms(p.cpu_mixed_ns),
+            p.cpu_mixed_calls,
+            ms(p.cpu_mixed_scalar_ns),
+            p.cpu_mixed_scalar_calls,
+            ms(p.cpu_cptc_ns),
+            p.cpu_cptc_calls,
+        ))
     }
 
     fn format_decode_profile(
@@ -1011,7 +1042,12 @@ impl RunnerTelemetry<Qwen4GgufModel> for Qwen4Runner {
         self.reset_profile();
     }
 
-    fn format_prefill_profile(&self, prompt_tokens: usize, prefill_secs: f64) -> Option<String> {
+    fn format_prefill_profile(
+        &self,
+        _model: &Qwen4GgufModel,
+        prompt_tokens: usize,
+        prefill_secs: f64,
+    ) -> Option<String> {
         if prompt_tokens == 0 {
             return None;
         }
@@ -1487,7 +1523,12 @@ mod tests {
     impl RunnerTelemetry<TrunkOnlyModel> for Qwen35Runner {
         fn set_runner_profile_enabled(&mut self, _enabled: bool) {}
         fn reset_runner_profile(&mut self) {}
-        fn format_prefill_profile(&self, _n: usize, _s: f64) -> Option<String> {
+        fn format_prefill_profile(
+            &self,
+            _m: &TrunkOnlyModel,
+            _n: usize,
+            _s: f64,
+        ) -> Option<String> {
             None
         }
         fn format_decode_profile(&self, _m: &TrunkOnlyModel, _n: usize, _s: f64) -> Option<String> {
@@ -1501,7 +1542,12 @@ mod tests {
     impl RunnerTelemetry<TrunkOnlyModel> for TrunkOnlyRunner {
         fn set_runner_profile_enabled(&mut self, _enabled: bool) {}
         fn reset_runner_profile(&mut self) {}
-        fn format_prefill_profile(&self, _n: usize, _s: f64) -> Option<String> {
+        fn format_prefill_profile(
+            &self,
+            _m: &TrunkOnlyModel,
+            _n: usize,
+            _s: f64,
+        ) -> Option<String> {
             None
         }
         fn format_decode_profile(&self, _m: &TrunkOnlyModel, _n: usize, _s: f64) -> Option<String> {

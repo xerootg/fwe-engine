@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Small reproducible benchmark suite for `fwe generate`.
 
-Three workloads (prompts in bench/prompts/, rebuilt by make_prompts.py):
+Four workloads (prompts in bench/prompts/, rebuilt by make_prompts.py):
   chat    ~300-token ChatML prompt, greedy, 256 generated tokens
+  prefill 1,768-token prompt (first 6,400 bytes of long), greedy, 64 generated tokens
   medium  ~3.4k-token ChatML prompt (fixed source corpus), greedy, 128 generated tokens
   long    ~30k-token ChatML prompt (fixed source corpus), greedy, 128 generated tokens
 
@@ -43,6 +44,7 @@ HERE = Path(__file__).resolve().parent
 
 WORKLOADS = {
     "chat": {"prompt": "chat.txt", "max_tokens": 256},
+    "prefill": {"prompt": "prefill.txt", "max_tokens": 64},
     "medium": {"prompt": "medium.txt", "max_tokens": 128},
     "long": {"prompt": "long.txt", "max_tokens": 128},
 }
@@ -72,6 +74,16 @@ CONFIGS = {
                 lambda: COMMON + ["--gpu-vram-mib", "5250"]),
     "q38-gpu-fpga": ("FWE_MODEL_Q38", "Qwen3.8-27B cpuffn-IQ4_XS",
                      lambda: COMMON + ["--gpu-vram-mib", "5250"] + fpga_flags("0.10")),
+    # Share sweep: q38-gpu-fpgaNN runs share 0.NN of each dense FFN matrix's rows.
+    **{
+        f"q38-gpu-fpga{nn}": ("FWE_MODEL_Q38", "Qwen3.8-27B cpuffn-IQ4_XS",
+                              lambda nn=nn: COMMON + ["--gpu-vram-mib", "5250"] + fpga_flags(f"0.{nn}"))
+        for nn in ("08", "10", "12", "14")
+    },
+    # Card idle during prefill (decode split only), for the prefill A/B at the same share.
+    "q38-gpu-fpga12-noprefill": ("FWE_MODEL_Q38", "Qwen3.8-27B cpuffn-IQ4_XS",
+                                 lambda: COMMON + ["--gpu-vram-mib", "5250"] + fpga_flags("0.12")
+                                 + ["--no-fpga-prefill"]),
     "q4-ud": ("FWE_MODEL_Q4_UD", "Qwen4-35B-A3B UD-Q4_K_XL",
               lambda: COMMON + ["--gpu-vram-mib", "5000"]),
     "q4-ud-hostqsa": ("FWE_MODEL_Q4_UD", "Qwen4-35B-A3B UD-Q4_K_XL",
@@ -104,14 +116,21 @@ RE_PREFILL = re.compile(
 )
 RE_MTP = re.compile(r"MTP: (\d+)/(\d+)")
 RE_NGRAM = re.compile(r"N-gram: (\d+)/(\d+)")
+# Verify passes by accepted draft length: "Accepted/pass: mean 1.82 over 140 passes, hist [0:12 1:30 2:98]".
+RE_ACCEPTED = re.compile(r"Accepted/pass: mean ([\d.]+) over (\d+) passes, hist \[([^\]]*)\]")
 RE_STEP = re.compile(r"total=([\d.]+) ms/step")
 # `--print-ids` prints each token's text and then `gen[i] = id` on the same line, so the
 # match cannot be anchored at the line start.
 RE_GEN = re.compile(r"gen\[(\d+)\] = (\d+)$", re.M)
 RE_FPGA = re.compile(r"FPGA: (\d+) jobs.*?([\d.]+) GB/s")
-# Qwen3.8 profile: per-stage ms/step and call counts.
-RE_Q38_FPGA = re.compile(r"fpga_split=([\d.]+) \(wait=([\d.]+), (\d+)\)")
+RE_FPGA_FAULTS = re.compile(r"FPGA: .*tiled calls (\d+), faults (\d+)")
+# Qwen3.8 profiles: per-stage ms/step (decode) or ms/token (prefill) and call counts.
+RE_Q38_FPGA = re.compile(r"fpga_split=([\d.]+) \(wait=([\d.]+), (\d+)")
 RE_Q38_CPU = re.compile(r"cpu_iq4xs=([\d.]+) \((\d+)\)")
+RE_Q38_PREFILL = re.compile(r"Prefill profile \(ms/token over (\d+) tokens, total ([\d.]+) s = ([\d.]+) ms/token\)")
+# The Qwen3.8 prefill profile line precedes the decode profile ("Profile (ms/step ...");
+# fields with the same names are parsed from their own section.
+DECODE_PROFILE_MARK = "Profile (ms/step"
 RE_Q38_GDN = re.compile(r"cuda_fused_gdn=[\d.]+ \((\d+) calls\)")
 # Qwen4 profile header: "N trunk calls / M tok".
 RE_Q4_TRUNK = re.compile(r"(\d+) trunk calls / (\d+) tok")
@@ -177,13 +196,29 @@ def parse_log(log: str) -> dict:
         r["mtp"] = f"{m.group(1)}/{m.group(2)}"
     if m := RE_NGRAM.search(log):
         r["ngram"] = f"{m.group(1)}/{m.group(2)}"
+    if m := RE_ACCEPTED.search(log):
+        r["mean_accepted"], r["verify_passes"] = float(m.group(1)), int(m.group(2))
+        r["accept_hist"] = {int(a): int(n) for a, n in (x.split(":") for x in m.group(3).split())}
     if m := RE_STEP.search(log):
         r["ms_per_step"] = float(m.group(1))
     if m := RE_FPGA.search(log):
         r["fpga_jobs"], r["fpga_gbps"] = int(m.group(1)), float(m.group(2))
-    if m := RE_Q38_FPGA.search(log):
+    if m := RE_FPGA_FAULTS.search(log):
+        r["fpga_tiled_calls"], r["fpga_faults"] = int(m.group(1)), int(m.group(2))
+    # Qwen3.8: the prefill profile (ms/token) and the decode profile (ms/step) share field
+    # names, so each is searched in its own part of the log.
+    pre_part, mark, dec_part = log.partition(DECODE_PROFILE_MARK)
+    if m := RE_Q38_PREFILL.search(pre_part):
+        r["prefill_ms_per_token"] = float(m.group(3))
+        pre_line = pre_part[m.start():].split("\n", 1)[0]
+        if m2 := RE_Q38_FPGA.search(pre_line):
+            r["prefill_fpga_split_ms"], r["prefill_fpga_wait_ms"] = float(m2.group(1)), float(m2.group(2))
+        if m2 := RE_Q38_CPU.search(pre_line):
+            r["prefill_cpu_iq4xs_ms"] = float(m2.group(1))
+    decode_part = mark + dec_part if mark else log
+    if m := RE_Q38_FPGA.search(decode_part):
         r["fpga_split_ms"], r["fpga_wait_ms"] = float(m.group(1)), float(m.group(2))
-    if m := RE_Q38_CPU.search(log):
+    if m := RE_Q38_CPU.search(decode_part):
         r["cpu_iq4xs_ms"] = float(m.group(1))
     if m := RE_Q4_FPGA.search(log):
         r["fpga_split_ms"], r["fpga_wait_ms"] = float(m.group(1)), float(m.group(2))
@@ -219,6 +254,8 @@ def check_record(r: dict) -> None:
         errs.append(r.get("run_error") or f"rc={r.get('rc')}, no decode stats")
     if r.get("ids_error"):
         errs.append(r["ids_error"])
+    if r.get("fpga_faults"):
+        errs.append(f"{r['fpga_faults']} FPGA fault(s): the host recomputed the card's rows")
     if errs:
         r["error"] = "; ".join(errs)
     else:
@@ -299,7 +336,8 @@ def cmd_run(a: argparse.Namespace) -> int:
             rec = run_one(a.config, a.workload, rep, out, a.tag, draft)
             brief = {k: rec.get(k) for k in (
                 "config", "workload", "draft_max", "rep", "rc", "prompt_tokens", "prefill_tps",
-                "decode_tps", "ms_per_step", "mtp", "ngram", "mean_k", "fpga_wait_ms",
+                "prefill_cpu_iq4xs_ms", "prefill_fpga_split_ms", "decode_tps", "ms_per_step",
+                "mtp", "ngram", "mean_accepted", "mean_k", "fpga_wait_ms", "fpga_faults",
                 "peak_rss_gib", "gpu_peak_mib", "error")}
             brief["ids"] = rec["ids_sha256"][:12]
             print(json.dumps(brief), flush=True)
@@ -367,6 +405,11 @@ def cmd_summarize(a: argparse.Namespace) -> int:
             notes.append(f"peak GPU from {len(gpu_v)} of {len(ok)} reps")
         if any("fpga_gbps" in r for r in ok):
             notes.append(f"FPGA {statistics.median(r.get('fpga_gbps', 0) for r in ok):.2f} GB/s")
+        if any("prefill_cpu_iq4xs_ms" in r for r in ok):
+            notes.append(f"prefill cpu_iq4xs {med(ok, 'prefill_cpu_iq4xs_ms')} ms/tok, "
+                         f"fpga_split {med(ok, 'prefill_fpga_split_ms')} (wait {med(ok, 'prefill_fpga_wait_ms')})")
+        if any("mean_accepted" in r for r in ok):
+            notes.append(f"accepted/pass {med(ok, 'mean_accepted')}")
         md.append(
             f"| {a.date} | {a.engine} | {ok[0]['model']} | {cfg} | {wl} | {ok[0].get('prompt_tokens')} | "
             f"{statistics.median(pre):.2f} {spread(pre)} | {statistics.median(dec):.2f} {spread(dec)} | "
@@ -414,8 +457,8 @@ def sweep_table(recs: list[dict], a: argparse.Namespace) -> None:
         by_cfg.setdefault((cfg, wl), set()).update(r["ids_sha256"] for r in rs if is_ok(r))
     print()
     print("| date | engine | config | workload | draft max | decode tok/s | MTP acc | n-gram acc | "
-          "mean K/verify | ms/step | fpga_split ms | FPGA wait ms | cpu_iq4xs ms | ids sha256 | notes |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+          "mean K/verify | accepted/pass | ms/step | fpga_split ms | FPGA wait ms | cpu_iq4xs ms | ids sha256 | notes |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for (cfg, wl, d), rs in sorted(groups.items()):
         ok = [r for r in rs if is_ok(r)]
         notes = [f"n={len(ok)}"]
@@ -430,7 +473,7 @@ def sweep_table(recs: list[dict], a: argparse.Namespace) -> None:
         dec = [r["decode_tps"] for r in ok]
         dec_s = f"{statistics.median(dec):.2f} {spread(dec)}" if dec else "-"
         print(f"| {a.date} | {a.engine} | {cfg} | {wl} | {d} | {dec_s} | {acc(ok, 'mtp')} | "
-              f"{acc(ok, 'ngram')} | {med(ok, 'mean_k')} | {med(ok, 'ms_per_step')} | "
+              f"{acc(ok, 'ngram')} | {med(ok, 'mean_k')} | {med(ok, 'mean_accepted')} | {med(ok, 'ms_per_step')} | "
               f"{med(ok, 'fpga_split_ms')} | {med(ok, 'fpga_wait_ms')} | {med(ok, 'cpu_iq4xs_ms')} | "
               f"`{sha}` | {'; '.join(notes)} |")
 
