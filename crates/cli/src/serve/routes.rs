@@ -9,9 +9,7 @@ use fwe_runtime::sampling::SamplingParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::chat::{
-    ChatCompletionRequest, StreamContentSplitter, ToolParamSchemas, render_qwen38_chat_prompt,
-};
+use crate::chat::{ChatCompletionRequest, StreamContentSplitter, ToolParamSchemas};
 
 use super::http::{
     HttpRequest, is_authorized, read_http_request, serve_static_file, unix_now,
@@ -232,7 +230,7 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         }
     };
 
-    let rendered = match render_qwen38_chat_prompt(&parsed) {
+    let rendered = match state.dialect.render(&parsed) {
         Ok(r) => r,
         Err(msg) => {
             let _ = write_json_response(
@@ -276,13 +274,7 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         .stop
         .map(crate::chat::StopParam::into_vec)
         .unwrap_or_default();
-    let splitter = StreamContentSplitter::new(
-        rendered.started_in_think,
-        rendered.has_tools,
-        stops,
-        rendered.tool_schemas,
-        req_seq,
-    );
+    let splitter = state.dialect.splitter(&rendered, stops, req_seq);
     let response_model = parsed
         .model
         .as_deref()

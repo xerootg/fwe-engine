@@ -2,6 +2,8 @@
 //! incremental `<think>` / `<tool_call>` splitting, and bounded stop-sequence matching.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 
 use fwe_formats::tokenizer::BpeTokenizer;
 use serde::{Deserialize, Serialize};
@@ -563,14 +565,242 @@ enum SplitPhase {
     ToolCallBuffer,
 }
 
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validated delimiter grammar governing reasoning and XML tool-call extraction in
+/// [`StreamContentSplitter`].
+///
+/// Every tag and delimiter is guaranteed non-empty, and `open_tag != close_tag`, so incremental
+/// prefix holdback (`tag.len() - 1`) and substring scans never underflow or spin on empty matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ToolCallGrammar {
+    think_close_tag: &'static str,
+    open_tag: &'static str,
+    close_tag: &'static str,
+    function_open_prefix: &'static str,
+    function_open_suffix: &'static str,
+    function_close: &'static str,
+    parameter_open_prefix: &'static str,
+    parameter_open_suffix: &'static str,
+    parameter_close: &'static str,
+}
+
+impl ToolCallGrammar {
+    /// Qwen ChatML `<think>...</think>` and `<tool_call><function=...><parameter=...>...</tool_call>`
+    /// grammar.
+    pub(crate) const CHATML: Self = match Self::new(
+        THINK_CLOSE_TAG,
+        TOOL_OPEN_TAG,
+        TOOL_CLOSE_TAG,
+        "<function=",
+        ">",
+        "</function>",
+        "<parameter=",
+        ">",
+        "</parameter>",
+    ) {
+        Ok(grammar) => grammar,
+        Err(_) => panic!("CHATML tool-call grammar constants must be valid"),
+    };
+
+    /// Constructs a validated tool-call delimiter grammar.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) const fn new(
+        think_close_tag: &'static str,
+        open_tag: &'static str,
+        close_tag: &'static str,
+        function_open_prefix: &'static str,
+        function_open_suffix: &'static str,
+        function_close: &'static str,
+        parameter_open_prefix: &'static str,
+        parameter_open_suffix: &'static str,
+        parameter_close: &'static str,
+    ) -> Result<Self, &'static str> {
+        let tags = [
+            think_close_tag,
+            open_tag,
+            close_tag,
+            function_open_prefix,
+            function_open_suffix,
+            function_close,
+            parameter_open_prefix,
+            parameter_open_suffix,
+            parameter_close,
+        ];
+        let mut i = 0usize;
+        while i < tags.len() {
+            if tags[i].is_empty() {
+                return Err("tool-call grammar delimiters must be non-empty");
+            }
+            i += 1;
+        }
+        if const_str_eq(open_tag, close_tag) {
+            return Err("tool-call open_tag and close_tag must be distinct");
+        }
+        Ok(Self {
+            think_close_tag,
+            open_tag,
+            close_tag,
+            function_open_prefix,
+            function_open_suffix,
+            function_close,
+            parameter_open_prefix,
+            parameter_open_suffix,
+            parameter_close,
+        })
+    }
+
+    #[inline]
+    pub(crate) const fn think_close_tag(&self) -> &'static str {
+        self.think_close_tag
+    }
+
+    #[inline]
+    pub(crate) const fn open_tag(&self) -> &'static str {
+        self.open_tag
+    }
+
+    #[inline]
+    pub(crate) const fn close_tag(&self) -> &'static str {
+        self.close_tag
+    }
+
+    #[inline]
+    pub(crate) const fn function_open_prefix(&self) -> &'static str {
+        self.function_open_prefix
+    }
+
+    #[inline]
+    pub(crate) const fn function_open_suffix(&self) -> &'static str {
+        self.function_open_suffix
+    }
+
+    #[inline]
+    pub(crate) const fn function_close(&self) -> &'static str {
+        self.function_close
+    }
+
+    #[inline]
+    pub(crate) const fn parameter_open_prefix(&self) -> &'static str {
+        self.parameter_open_prefix
+    }
+
+    #[inline]
+    pub(crate) const fn parameter_open_suffix(&self) -> &'static str {
+        self.parameter_open_suffix
+    }
+
+    #[inline]
+    pub(crate) const fn parameter_close(&self) -> &'static str {
+        self.parameter_close
+    }
+}
+
+/// Model chat-template and streaming-output dialect contract used by `/v1/chat/completions`.
+pub(crate) trait ChatDialect: fmt::Debug + Send + Sync {
+    /// Canonical dialect identifier (for example `"chatml"`).
+    fn id(&self) -> &'static str;
+
+    /// Renders an OpenAI chat completion request into control-token-safe prompt segments.
+    fn render(&self, req: &ChatCompletionRequest) -> Result<RenderedChatPrompt, String>;
+
+    /// Returns deduplicated end-of-turn / end-of-sequence token IDs for this dialect.
+    fn stop_token_ids(&self, tokenizer: &BpeTokenizer, fallback_eos: u32) -> Vec<u32>;
+
+    /// Returns the reasoning and tool-call delimiter grammar for this dialect.
+    fn tool_call_grammar(&self) -> ToolCallGrammar;
+
+    /// Builds an incremental output splitter configured for `rendered` and `stops`.
+    fn splitter(
+        &self,
+        rendered: &RenderedChatPrompt,
+        stops: Vec<String>,
+        call_id_seed: u64,
+    ) -> StreamContentSplitter;
+}
+
+/// Qwen ChatML dialect (`<|im_start|>...<|im_end|>`, `<think>...</think>`, XML `<tool_call>`),
+/// shared by `qwen35` and `qwen4exp`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ChatMl;
+
+impl ChatDialect for ChatMl {
+    fn id(&self) -> &'static str {
+        "chatml"
+    }
+
+    fn render(&self, req: &ChatCompletionRequest) -> Result<RenderedChatPrompt, String> {
+        render_qwen38_chat_prompt(req)
+    }
+
+    fn stop_token_ids(&self, tokenizer: &BpeTokenizer, fallback_eos: u32) -> Vec<u32> {
+        let mut stop_token_ids = Vec::new();
+        let primary_eos = tokenizer.eos_token_id().unwrap_or(fallback_eos);
+        stop_token_ids.push(primary_eos);
+        for tok in ["<|im_end|>", "<|endoftext|>"] {
+            if let Some(id) = tokenizer.token_id(tok)
+                && !stop_token_ids.contains(&id)
+            {
+                stop_token_ids.push(id);
+            }
+        }
+        stop_token_ids
+    }
+
+    fn tool_call_grammar(&self) -> ToolCallGrammar {
+        ToolCallGrammar::CHATML
+    }
+
+    fn splitter(
+        &self,
+        rendered: &RenderedChatPrompt,
+        stops: Vec<String>,
+        call_id_seed: u64,
+    ) -> StreamContentSplitter {
+        StreamContentSplitter::with_grammar(
+            rendered.started_in_think,
+            rendered.has_tools,
+            stops,
+            rendered.tool_schemas.clone(),
+            call_id_seed,
+            self.tool_call_grammar(),
+        )
+    }
+}
+
+/// Selects the registered [`ChatDialect`] for a loaded engine's architecture label.
+pub(crate) fn select_chat_dialect(arch: &str) -> Result<Arc<dyn ChatDialect>, String> {
+    match arch {
+        "qwen35" | "qwen4exp" => Ok(Arc::new(ChatMl)),
+        other => Err(format!(
+            "unsupported chat dialect for model architecture `{other}`"
+        )),
+    }
+}
+
 /// Stateful incremental output splitter that handles:
 /// 1. User `stop` sequences without ever leaking a partial stop prefix into streamed output,
-/// 2. `<think> ... </think>` separation into OpenAI `reasoning_content` vs `content`,
-/// 3. Incrementally parsing each `<tool_call>...</tool_call>` block and returning to `Content`
-///    immediately after `</tool_call>` so prose between or after calls streams cleanly.
+/// 2. Reasoning close-tag separation into OpenAI `reasoning_content` vs `content`,
+/// 3. Incrementally parsing each tool-call block according to [`ToolCallGrammar`] and returning
+///    to `Content` immediately after the closing tag so prose between or after calls streams cleanly.
 #[derive(Debug)]
 pub(crate) struct StreamContentSplitter {
     phase: SplitPhase,
+    grammar: ToolCallGrammar,
     stops: Vec<String>,
     max_stop_len: usize,
     stop_buf: String,
@@ -597,6 +827,24 @@ impl StreamContentSplitter {
         tool_schemas: ToolParamSchemas,
         call_id_seed: u64,
     ) -> Self {
+        Self::with_grammar(
+            started_in_think,
+            enable_tool_parsing,
+            stops,
+            tool_schemas,
+            call_id_seed,
+            ToolCallGrammar::CHATML,
+        )
+    }
+
+    pub(crate) fn with_grammar(
+        started_in_think: bool,
+        enable_tool_parsing: bool,
+        stops: Vec<String>,
+        tool_schemas: ToolParamSchemas,
+        call_id_seed: u64,
+        grammar: ToolCallGrammar,
+    ) -> Self {
         let max_stop_len = stops.iter().map(String::len).max().unwrap_or(0);
         Self {
             phase: if started_in_think {
@@ -604,6 +852,7 @@ impl StreamContentSplitter {
             } else {
                 SplitPhase::Content
             },
+            grammar,
             stops,
             max_stop_len,
             stop_buf: String::new(),
@@ -686,11 +935,15 @@ impl StreamContentSplitter {
         }
 
         loop {
+            let think_close = self.grammar.think_close_tag();
+            let tool_open = self.grammar.open_tag();
+            let tool_close = self.grammar.close_tag();
+            let fn_prefix = self.grammar.function_open_prefix();
             match self.phase {
                 SplitPhase::Thinking => {
-                    if let Some(pos) = self.phase_buf.find(THINK_CLOSE_TAG) {
+                    if let Some(pos) = self.phase_buf.find(think_close) {
                         delta.reasoning.push_str(&self.phase_buf[..pos]);
-                        self.phase_buf.drain(..pos + THINK_CLOSE_TAG.len());
+                        self.phase_buf.drain(..pos + think_close.len());
                         self.phase = SplitPhase::SkipThinkGap;
                         self.skip_newlines_left = 2;
                         continue;
@@ -700,7 +953,7 @@ impl StreamContentSplitter {
                         self.phase_buf.clear();
                         break;
                     }
-                    let hold = THINK_CLOSE_TAG.len() - 1;
+                    let hold = think_close.len() - 1;
                     if self.phase_buf.len() > hold {
                         let cut = floor_char_boundary(&self.phase_buf, self.phase_buf.len() - hold);
                         if cut > 0 {
@@ -727,7 +980,7 @@ impl StreamContentSplitter {
                         self.phase_buf.clear();
                         break;
                     }
-                    if let Some(pos) = self.phase_buf.find(TOOL_OPEN_TAG) {
+                    if let Some(pos) = self.phase_buf.find(tool_open) {
                         delta.content.push_str(&self.phase_buf[..pos]);
                         self.tool_buf.push_str(&self.phase_buf[pos..]);
                         self.phase_buf.clear();
@@ -739,7 +992,7 @@ impl StreamContentSplitter {
                         self.phase_buf.clear();
                         break;
                     }
-                    let hold = TOOL_OPEN_TAG.len() - 1;
+                    let hold = tool_open.len() - 1;
                     if self.phase_buf.len() > hold {
                         let cut = floor_char_boundary(&self.phase_buf, self.phase_buf.len() - hold);
                         if cut > 0 {
@@ -750,29 +1003,28 @@ impl StreamContentSplitter {
                     break;
                 }
                 SplitPhase::ToolCallBuffer => {
-                    // If a second `<tool_call>` opens before a closing tag AND the buffered prefix
-                    // has not yet entered `<function=...>` (i.e. prose mention of `<tool_call>`),
+                    // If a second tool-open tag opens before a closing tag AND the buffered prefix
+                    // has not yet entered a function header (i.e. prose mention of the open tag),
                     // emit the unclosed prose prefix and restart buffering at the inner tag.
-                    if let Some(inner_rel) =
-                        self.tool_buf[TOOL_OPEN_TAG.len()..].find(TOOL_OPEN_TAG)
-                    {
-                        let inner_pos = TOOL_OPEN_TAG.len() + inner_rel;
+                    if let Some(inner_rel) = self.tool_buf[tool_open.len()..].find(tool_open) {
+                        let inner_pos = tool_open.len() + inner_rel;
                         let prefix = &self.tool_buf[..inner_pos];
-                        if !prefix.contains(TOOL_CLOSE_TAG) && !prefix.contains("<function=") {
+                        if !prefix.contains(tool_close) && !prefix.contains(fn_prefix) {
                             delta.content.push_str(prefix);
                             self.tool_buf.drain(..inner_pos);
                             continue;
                         }
                     }
 
-                    if let Some(close_pos) = self.tool_buf.find(TOOL_CLOSE_TAG) {
-                        let end = close_pos + TOOL_CLOSE_TAG.len();
+                    if let Some(close_pos) = self.tool_buf.find(tool_close) {
+                        let end = close_pos + tool_close.len();
                         let block = self.tool_buf[..end].to_owned();
                         let remainder = self.tool_buf[end..].to_owned();
                         self.tool_buf.clear();
 
                         if let Some(call) = parse_single_tool_call_block(
                             &block,
+                            &self.grammar,
                             &self.tool_schemas,
                             self.call_id_seed,
                             &mut self.call_seq,
@@ -809,44 +1061,44 @@ fn floor_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
-/// Parses one `<tool_call><function=...><parameter=...>...</parameter></function></tool_call>`
-/// block into an OpenAI `ToolCallOut`.
+/// Parses one tool-call block formatted according to `grammar` into an OpenAI `ToolCallOut`.
 fn parse_single_tool_call_block(
     block: &str,
+    grammar: &ToolCallGrammar,
     tool_schemas: &ToolParamSchemas,
     call_id_seed: u64,
     seq: &mut u64,
 ) -> Option<ToolCallOut> {
     let inner = block
-        .strip_prefix(TOOL_OPEN_TAG)?
-        .strip_suffix(TOOL_CLOSE_TAG)?;
-    let fn_open = inner.find("<function=")?;
-    let after_fn = &inner[fn_open + "<function=".len()..];
-    let fn_gt = after_fn.find('>')?;
+        .strip_prefix(grammar.open_tag())?
+        .strip_suffix(grammar.close_tag())?;
+    let fn_open = inner.find(grammar.function_open_prefix())?;
+    let after_fn = &inner[fn_open + grammar.function_open_prefix().len()..];
+    let fn_gt = after_fn.find(grammar.function_open_suffix())?;
     let fn_name = after_fn[..fn_gt].trim();
     if fn_name.is_empty() {
         return None;
     }
-    let body_start = &after_fn[fn_gt + 1..];
+    let body_start = &after_fn[fn_gt + grammar.function_open_suffix().len()..];
     let fn_body = body_start
-        .find("</function>")
+        .find(grammar.function_close())
         .map_or(body_start, |end| &body_start[..end]);
 
     let schema_for_fn = tool_schemas.get(fn_name);
     let mut args = Map::new();
     let mut p_rest = fn_body;
-    while let Some(p_open) = p_rest.find("<parameter=") {
-        p_rest = &p_rest[p_open + "<parameter=".len()..];
-        let Some(p_gt) = p_rest.find('>') else {
+    while let Some(p_open) = p_rest.find(grammar.parameter_open_prefix()) {
+        p_rest = &p_rest[p_open + grammar.parameter_open_prefix().len()..];
+        let Some(p_gt) = p_rest.find(grammar.parameter_open_suffix()) else {
             break;
         };
         let param_name = p_rest[..p_gt].trim();
-        p_rest = &p_rest[p_gt + 1..];
-        let Some(p_close) = p_rest.find("</parameter>") else {
+        p_rest = &p_rest[p_gt + grammar.parameter_open_suffix().len()..];
+        let Some(p_close) = p_rest.find(grammar.parameter_close()) else {
             break;
         };
         let mut val_raw = &p_rest[..p_close];
-        p_rest = &p_rest[p_close + "</parameter>".len()..];
+        p_rest = &p_rest[p_close + grammar.parameter_close().len()..];
         if param_name.is_empty() {
             continue;
         }
@@ -1014,5 +1266,95 @@ mod tests {
         assert!(p0.get("").is_none());
         let p1: Value = serde_json::from_str(&calls[1].function.arguments).unwrap_or(Value::Null);
         assert_eq!(p1["city"], Value::String("Portland".to_owned()));
+    }
+
+    #[test]
+    fn chatml_dialect_and_custom_tool_grammar_dispatch_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let q35_dialect = select_chat_dialect("qwen35")?;
+        let q4_dialect = select_chat_dialect("qwen4exp")?;
+        assert_eq!(q35_dialect.id(), "chatml");
+        assert_eq!(q4_dialect.id(), "chatml");
+        assert!(select_chat_dialect("unregistered-arch").is_err());
+
+        let tok = BpeTokenizer::byte_level(
+            &["<|im_start|>", "<|im_end|>", "<|endoftext|>"],
+            Some("<|im_end|>"),
+        )?;
+        let stops = q35_dialect.stop_token_ids(&tok, 999);
+        assert_eq!(stops, vec![257, 258]);
+
+        let tok_no_eos = BpeTokenizer::byte_level(&["<|im_start|>", "<|im_end|>"], None)?;
+        let fallback_stops = q35_dialect.stop_token_ids(&tok_no_eos, 257);
+        assert_eq!(fallback_stops, vec![257]);
+
+        // Reject invalid `ToolCallGrammar` definitions.
+        assert!(
+            ToolCallGrammar::new(
+                "", "<call>", "</call>", "<fn=", ">", "</fn>", "<arg=", ">", "</arg>",
+            )
+            .is_err()
+        );
+        assert!(
+            ToolCallGrammar::new(
+                "</thought>",
+                "<call>",
+                "<call>",
+                "<fn=",
+                ">",
+                "</fn>",
+                "<arg=",
+                ">",
+                "</arg>",
+            )
+            .is_err()
+        );
+
+        let custom_grammar = ToolCallGrammar::new(
+            "</thought>",
+            "<call>",
+            "</call>",
+            "<fn=",
+            ">",
+            "</fn>",
+            "<arg=",
+            ">",
+            "</arg>",
+        )?;
+        let mut schemas = ToolParamSchemas::new();
+        let mut params = BTreeMap::new();
+        params.insert("count".to_owned(), "integer".to_owned());
+        schemas.insert("ping".to_owned(), params);
+
+        let mut sp = StreamContentSplitter::with_grammar(
+            true,
+            true,
+            Vec::new(),
+            schemas,
+            11,
+            custom_grammar,
+        );
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for chunk in [
+            "check</tho",
+            "ught>\n\nHi <ca",
+            "ll><fn=ping><arg=count>5</arg></fn></ca",
+            "ll>!",
+        ] {
+            let d = sp.push_text(chunk);
+            reasoning.push_str(&d.reasoning);
+            content.push_str(&d.content);
+        }
+        let (tail, calls) = sp.finish();
+        reasoning.push_str(&tail.reasoning);
+        content.push_str(&tail.content);
+        assert_eq!(reasoning, "check");
+        assert_eq!(content, "Hi !");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "ping");
+        let parsed_args: Value = serde_json::from_str(&calls[0].function.arguments)?;
+        assert_eq!(parsed_args["count"], Value::from(5));
+        Ok(())
     }
 }

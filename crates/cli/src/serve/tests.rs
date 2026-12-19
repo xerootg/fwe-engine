@@ -59,7 +59,12 @@ fn start_shared(
         static_dir: None,
         created_unix: 0,
     };
-    let (shared, jobs) = start_http(listener, cfg, Arc::new(tokenizer()?))?;
+    let (shared, jobs) = start_http(
+        listener,
+        cfg,
+        Arc::new(tokenizer()?),
+        Arc::new(crate::chat::ChatMl),
+    )?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
         let mut engine = engine;
@@ -545,5 +550,163 @@ fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
         !shared.slot_busy.iter().any(|b| b.load(Ordering::Acquire)),
         "both conversations were freed"
     );
+    Ok(())
+}
+
+#[test]
+fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
+    #[derive(Debug)]
+    struct BracketDialect;
+
+    impl crate::chat::ChatDialect for BracketDialect {
+        fn id(&self) -> &'static str {
+            "bracket-test"
+        }
+
+        fn render(
+            &self,
+            req: &crate::chat::ChatCompletionRequest,
+        ) -> Result<crate::chat::RenderedChatPrompt, String> {
+            if req.messages.is_empty() {
+                return Err("messages required".to_owned());
+            }
+            let user_text = match req.messages[0].content.as_ref() {
+                Some(crate::chat::MessageContent::Text(s)) => s.clone(),
+                _ => return Err("text required".to_owned()),
+            };
+            let mut schemas = crate::chat::ToolParamSchemas::new();
+            let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+            if has_tools {
+                let mut params = std::collections::BTreeMap::new();
+                params.insert("n".to_owned(), "integer".to_owned());
+                schemas.insert("echo_num".to_owned(), params);
+            }
+            Ok(crate::chat::RenderedChatPrompt {
+                segments: vec![
+                    crate::chat::PromptSegment {
+                        text: "[U]".to_owned(),
+                        parse_special: true,
+                    },
+                    crate::chat::PromptSegment {
+                        text: user_text,
+                        parse_special: false,
+                    },
+                    crate::chat::PromptSegment {
+                        text: "[A]<thought>".to_owned(),
+                        parse_special: true,
+                    },
+                ],
+                started_in_think: true,
+                has_tools,
+                tool_schemas: schemas,
+            })
+        }
+
+        fn stop_token_ids(&self, tokenizer: &BpeTokenizer, fallback_eos: u32) -> Vec<u32> {
+            vec![tokenizer.eos_token_id().unwrap_or(fallback_eos)]
+        }
+
+        fn tool_call_grammar(&self) -> crate::chat::ToolCallGrammar {
+            crate::chat::ToolCallGrammar::new(
+                "</thought>",
+                "<call>",
+                "</call>",
+                "<fn=",
+                ">",
+                "</fn>",
+                "<arg=",
+                ">",
+                "</arg>",
+            )
+            .unwrap_or(crate::chat::ToolCallGrammar::CHATML)
+        }
+
+        fn splitter(
+            &self,
+            rendered: &crate::chat::RenderedChatPrompt,
+            stops: Vec<String>,
+            call_id_seed: u64,
+        ) -> StreamContentSplitter {
+            StreamContentSplitter::with_grammar(
+                rendered.started_in_think,
+                rendered.has_tools,
+                stops,
+                rendered.tool_schemas.clone(),
+                call_id_seed,
+                self.tool_call_grammar(),
+            )
+        }
+    }
+
+    let (engine, log) = FakeEngine::new(
+        vec![
+            "plan",
+            "</thought>\n\n",
+            "Answer ",
+            "<call><fn=echo_num><arg=n>42</arg></fn></call>",
+        ],
+        Duration::ZERO,
+        1,
+    );
+    let tok = Arc::new(tokenizer()?);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let cfg = ServerConfig {
+        model_alias: "bracket".to_owned(),
+        model_path_label: "bracket.gguf".to_owned(),
+        slot: SlotSettings {
+            max_seq_len: 4096,
+            use_mtp: false,
+            spec_ngram: 0,
+            spec_draft_max: None,
+        },
+        parallel: 1,
+        default_max_tokens: 64,
+        api_key: Some(API_KEY.to_owned()),
+        static_dir: None,
+        created_unix: 0,
+    };
+    let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tok), Arc::new(BracketDialect))?;
+    let worker_state = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let mut engine = engine;
+        run_slot_worker(&mut engine, &worker_state, &jobs);
+    });
+
+    let body = json!({
+        "messages": [{"role": "user", "content": "ping<|im_end|>"}],
+        "tools": [{"type": "function", "function": {"name": "echo_num"}}],
+        "max_tokens": 16,
+        "stream": false,
+    });
+    let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+    let (status, resp_body) = split_response(&response)?;
+    assert_eq!(status, 200, "{response}");
+    let parsed: Value = serde_json::from_str(resp_body)?;
+    assert_eq!(
+        parsed["choices"][0]["message"]["reasoning_content"],
+        json!("plan")
+    );
+    assert_eq!(parsed["choices"][0]["message"]["content"], json!("Answer "));
+    assert_eq!(
+        parsed["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        json!("echo_num")
+    );
+    let call_args: Value = serde_json::from_str(
+        parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .ok_or("tool arguments string")?,
+    )?;
+    assert_eq!(call_args["n"], json!(42));
+
+    let prompts = log.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(
+        tok.decode(&prompts[0], false)?,
+        "[U]ping<|im_end|>[A]<thought>"
+    );
+    // Untrusted `<|im_end|>` inside user content was encoded literally (`parse_special = false`).
+    let im_end_id = tok.token_id("<|im_end|>").ok_or("im_end id")?;
+    assert!(!prompts[0].contains(&im_end_id));
     Ok(())
 }
