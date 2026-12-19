@@ -194,11 +194,12 @@ impl<R: ModelRunner> DraftPolicy<R> for NoDraftHead {
     }
 }
 
-/// Parked per-conversation host cache and paired speculative rollback snapshot while another
-/// conversation is bound into [`Engine`].
+/// Parked per-conversation host cache, paired speculative rollback snapshot, and armed
+/// verification batch while another conversation is bound into [`Engine`].
 struct ParkedSeq<C: LayerCache> {
     seq: Box<SeqState<C>>,
     snap: Option<Box<C::Snapshot>>,
+    pending_verify: Option<([u32; MAX_DECODE_COLUMNS], usize)>,
 }
 
 /// Generic model + runner + multi-conversation slot container implementing [`EngineHandle`].
@@ -206,6 +207,7 @@ pub(crate) struct Engine<R: ModelRunner, M, D = WithDraftHead> {
     model: M,
     runner: Box<R>,
     snap: Option<Box<<R::Cache as LayerCache>::Snapshot>>,
+    pending_verify: Option<([u32; MAX_DECODE_COLUMNS], usize)>,
     parked: Vec<Option<ParkedSeq<R::Cache>>>,
     bound: usize,
     _draft: PhantomData<fn() -> D>,
@@ -226,6 +228,7 @@ where
             model,
             runner,
             snap,
+            pending_verify: None,
             parked: vec![None],
             bound: 0,
             _draft: PhantomData,
@@ -253,6 +256,7 @@ where
             model,
             runner,
             snap,
+            pending_verify: None,
             parked: vec![None],
             bound: 0,
             _draft: PhantomData,
@@ -397,7 +401,11 @@ where
             } else {
                 None
             };
-            extra.push(Some(ParkedSeq { seq, snap }));
+            extra.push(Some(ParkedSeq {
+                seq,
+                snap,
+                pending_verify: None,
+            }));
         }
         self.parked.extend(extra);
         Ok(())
@@ -421,12 +429,14 @@ where
             return Err(err.to_string());
         }
         std::mem::swap(&mut self.snap, &mut state.snap);
+        std::mem::swap(&mut self.pending_verify, &mut state.pending_verify);
         self.parked[self.bound] = Some(state);
         self.bound = seq_id;
         Ok(())
     }
 
     fn reset(&mut self) -> Result<(), String> {
+        self.pending_verify = None;
         self.runner
             .reset(self.model.weights_mut())
             .map_err(|err| err.to_string())
@@ -479,18 +489,23 @@ where
         chunk: &[u32],
         compute_last_logits: bool,
     ) -> Result<Option<&[f32]>, String> {
+        self.pending_verify = None;
         self.runner
             .forward_prefill_chunk(self.model.weights_mut(), chunk, compute_last_logits)
             .map_err(|err| err.to_string())
     }
 
     fn forward_single_token(&mut self, tok: u32) -> Result<&[f32], String> {
+        self.pending_verify = None;
         self.runner
             .forward_columns(self.model.weights_mut(), &[tok])
             .map_err(|err| err.to_string())
     }
 
     fn sync_mtp_kv(&mut self, next_tok: u32, trunk_col: usize, pos_u32: u32) -> Result<(), String> {
+        if !self.model.has_mtp() {
+            return Err("model checkpoint does not provide MTP draft weights".to_owned());
+        }
         D::sync_mtp_kv(
             &mut self.runner,
             self.model.weights_mut(),
@@ -506,6 +521,9 @@ where
         trunk_col: usize,
         pos_u32: u32,
     ) -> Result<&[f32], String> {
+        if !self.model.has_mtp() {
+            return Err("model checkpoint does not provide MTP draft weights".to_owned());
+        }
         D::forward_mtp_from_trunk(
             &mut self.runner,
             self.model.weights_mut(),
@@ -516,6 +534,9 @@ where
     }
 
     fn forward_mtp_from_hidden(&mut self, draft_tok: u32, pos_u32: u32) -> Result<&[f32], String> {
+        if !self.model.has_mtp() {
+            return Err("model checkpoint does not provide MTP draft weights".to_owned());
+        }
         D::forward_mtp_from_hidden(
             &mut self.runner,
             self.model.weights_mut(),
@@ -525,6 +546,9 @@ where
     }
 
     fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), String> {
+        if !self.model.has_mtp() {
+            return Err("model checkpoint does not provide MTP draft weights".to_owned());
+        }
         D::rollback_mtp_to(&mut self.runner, self.model.weights_mut(), new_seq_len)
     }
 
@@ -533,6 +557,7 @@ where
         verify_tokens: &[u32],
         mut last_logits_out: Option<&mut [f32]>,
     ) -> Result<(usize, u32), String> {
+        self.pending_verify = None;
         if !(2..=MAX_DECODE_COLUMNS).contains(&verify_tokens.len()) {
             return Err(format!(
                 "verify batch length {} out of range 2..={MAX_DECODE_COLUMNS}",
@@ -557,6 +582,9 @@ where
         self.runner
             .forward_verify_batch(self.model.weights_mut(), verify_tokens, snap_ref)
             .map_err(|err| err.to_string())?;
+        let mut armed = [0u32; MAX_DECODE_COLUMNS];
+        armed[..verify_tokens.len()].copy_from_slice(verify_tokens);
+        self.pending_verify = Some((armed, verify_tokens.len()));
 
         let mut accepted = 0usize;
         let mut mismatch_tok = 0u32;
@@ -615,6 +643,19 @@ where
         if use_mtp && D::mtp_position(&self.runner, has_mtp).is_none() {
             return Err("MTP KV sync requested on an engine without an MTP draft head".to_owned());
         }
+        if self.snap.is_none() {
+            return Err("missing trunk snapshot for speculative verify commit".to_owned());
+        }
+        let Some((armed_buf, armed_len)) = self.pending_verify else {
+            return Err(
+                "commit_verify_outcome requires an immediately preceding run_verify_batch"
+                    .to_owned(),
+            );
+        };
+        if &armed_buf[..armed_len] != verify_tokens {
+            return Err("commit_verify_outcome tokens do not match armed verify batch".to_owned());
+        }
+        self.pending_verify = None;
         let drafts = &verify_tokens[1..];
         if accepted == m {
             if use_mtp {
@@ -1168,6 +1209,17 @@ mod tests {
         }
     }
 
+    impl RunnerTelemetry<TrunkOnlyModel> for Qwen35Runner {
+        fn set_runner_profile_enabled(&mut self, _enabled: bool) {}
+        fn reset_runner_profile(&mut self) {}
+        fn format_prefill_profile(&self, _n: usize, _s: f64) -> Option<String> {
+            None
+        }
+        fn format_decode_profile(&self, _m: &TrunkOnlyModel, _n: usize, _s: f64) -> Option<String> {
+            None
+        }
+    }
+
     /// Adapter implementing [`ModelRunner`] (without [`DraftHead`]) by delegation.
     struct TrunkOnlyRunner(Box<Qwen35Runner>);
 
@@ -1321,6 +1373,56 @@ mod tests {
         assert_eq!(handle.trunk_position(), 0);
         handle.bind_conversation(0)?;
         assert_eq!(handle.trunk_position(), 4);
+
+        // `commit_verify_outcome` cannot replay or rewind without a fresh `run_verify_batch`,
+        // nor after `forward_single_token` advances past a full-accept commit.
+        assert!(
+            handle
+                .commit_verify_outcome(&verify, 0, 3, false, 32)
+                .is_err()
+        );
+        let next_full = argmax_token(handle.forward_single_token(step2)?)?;
+        let bonus_expected = argmax_token(handle.forward_single_token(next_full)?)?;
+        handle.reset()?;
+        let _ = handle.forward_prefill_chunk(&[2, 4, first, step1], true)?;
+        let full_batch = [step2, next_full];
+        let (acc_full, bonus) = handle.run_verify_batch(&full_batch, None)?;
+        assert_eq!((acc_full, bonus), (1, bonus_expected));
+        // Mismatched verify_tokens rejected without disarming the armed batch.
+        assert!(
+            handle
+                .commit_verify_outcome(&[step2, (next_full + 1) % (vocab as u32)], 1, 4, false, 32)
+                .is_err()
+        );
+        let _ = handle.commit_verify_outcome(&full_batch, 1, 4, false, 32)?;
+        assert_eq!(handle.trunk_position(), 6);
+        let _ = handle.forward_single_token(bonus)?;
+        assert_eq!(handle.trunk_position(), 7);
+        assert!(
+            handle
+                .commit_verify_outcome(&full_batch, 0, 4, false, 32)
+                .is_err()
+        );
+        assert_eq!(handle.trunk_position(), 7);
+
+        // `WithDraftHead` paired with a checkpoint where `has_mtp() == false` (despite runner
+        // cache having MTP capacity) rejects all four MTP operations up front.
+        let mut gguf2 = GgufFile::open(&gguf_path)?;
+        let model2 = GgufCpuModel::from_gguf(&mut gguf2, 2, 0, None, None)?;
+        let runner2 = Qwen35Runner::new_boxed(model2.config().clone(), 32, KvPrecision::F32)?;
+        let mut no_mtp_weights: Box<dyn EngineHandle> =
+            Box::new(Engine::new(TrunkOnlyModel(model2), runner2, false)?);
+        assert!(!no_mtp_weights.has_mtp());
+        assert_eq!(no_mtp_weights.mtp_position(), None);
+        assert!(no_mtp_weights.sync_mtp_kv(1, 0, 0).is_err());
+        assert!(no_mtp_weights.forward_mtp_from_trunk(1, 0, 0).is_err());
+        assert!(no_mtp_weights.forward_mtp_from_hidden(1, 0).is_err());
+        assert!(no_mtp_weights.rollback_mtp_to(0).is_err());
+        assert!(
+            no_mtp_weights
+                .commit_verify_outcome(&[1, 2], 1, 0, false, 32)
+                .is_err()
+        );
         Ok(())
     }
 
