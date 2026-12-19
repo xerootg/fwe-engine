@@ -22,7 +22,7 @@ use fwe_formats::tokenizer::BpeTokenizer;
 use serde_json::json;
 
 use crate::chat::{ChatDialect, select_chat_dialect};
-use crate::engine::load_engine_with_optional_kv;
+use crate::engine::load_engine;
 use crate::gguf_model::FpgaSplitConfig;
 
 #[cfg(test)]
@@ -313,7 +313,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         tokenizer,
         engine,
         kv_precision: resolved_kv,
-    } = load_engine_with_optional_kv(
+    } = load_engine(
         gguf_path,
         threads,
         max_seq_len,

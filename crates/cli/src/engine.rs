@@ -1558,6 +1558,17 @@ impl ModelLoader for Glm5Loader {
         checkpoint: ModelCheckpoint,
         args: &ModelLoadArgs<'_>,
     ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+        if args.kv_precision != KvPrecision::F16 {
+            return Err(
+                fwe_runtime::glm5_model::Glm5RunnerError::UnsupportedKvPrecision {
+                    got: args.kv_precision,
+                }
+                .into(),
+            );
+        }
+        if args.max_seq_len == 0 {
+            return Err(fwe_runtime::cache::CacheError::ZeroMaxSeqLen.into());
+        }
         if args.gpu_vram_bytes > 0 {
             return Err(
                 "GPU VRAM offload (`--gpu-vram-mib`) is not yet wired for architecture `glm5-next`"
@@ -1649,22 +1660,11 @@ impl ModelLoaderRegistry {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn load_path(
-        &self,
-        model_path: &Path,
-        args: &ModelLoadArgs<'_>,
-    ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
-        let (arch, checkpoint) = ModelCheckpoint::open(model_path)?;
-        let loader = self.resolve(&arch)?;
-        loader.load(checkpoint, args)
-    }
-
     /// Opens `model_path` once, resolves its registered [`ModelLoader`], fills in the loader's
     /// [`ModelLoader::default_kv_precision`] when `kv_precision` is `None`, and returns the
     /// initialized [`LoadedEngine`].
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn load_path_with_optional_kv(
+    pub(crate) fn load_path(
         &self,
         model_path: &Path,
         threads: usize,
@@ -1712,37 +1712,11 @@ impl ModelLoaderRegistry {
     }
 }
 
-/// Loads a tokenizer and [`EngineHandle`] from a single/sharded `.gguf` or `.fwe` model bundle
-/// via [`ModelLoaderRegistry::builtin`] with an explicit [`KvPrecision`].
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn load_engine(
-    model_path: &Path,
-    threads: usize,
-    max_seq_len: usize,
-    kv_precision: KvPrecision,
-    gpu_vram_bytes: u64,
-    fpga_cfg: Option<&FpgaSplitConfig>,
-    use_speculative: bool,
-    accel_qsa: bool,
-) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
-    let loaded = load_engine_with_optional_kv(
-        model_path,
-        threads,
-        max_seq_len,
-        Some(kv_precision),
-        gpu_vram_bytes,
-        fpga_cfg,
-        use_speculative,
-        accel_qsa,
-    )?;
-    Ok((loaded.tokenizer, loaded.engine))
-}
-
-/// Loads a [`LoadedEngine`] from `model_path`, using the architecture's
+/// Loads a [`LoadedEngine`] from a single/sharded `.gguf` or `.fwe` model bundle via
+/// [`ModelLoaderRegistry::builtin`], using the architecture's
 /// [`ModelLoader::default_kv_precision`] when `kv_precision` is `None`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn load_engine_with_optional_kv(
+pub(crate) fn load_engine(
     model_path: &Path,
     threads: usize,
     max_seq_len: usize,
@@ -1752,7 +1726,7 @@ pub(crate) fn load_engine_with_optional_kv(
     use_speculative: bool,
     accel_qsa: bool,
 ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
-    ModelLoaderRegistry::builtin()?.load_path_with_optional_kv(
+    ModelLoaderRegistry::builtin()?.load_path(
         model_path,
         threads,
         max_seq_len,
@@ -2078,10 +2052,28 @@ mod tests {
         let q35_path = dir.path().join("tiny_qwen35.gguf");
         crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
 
-        let (_, mut q35_plain) =
-            load_engine(&q35_path, 2, 48, KvPrecision::F32, 0, None, false, true)?;
-        let (_, mut q35_spec) =
-            load_engine(&q35_path, 2, 48, KvPrecision::F32, 0, None, true, true)?;
+        let mut q35_plain = load_engine(
+            &q35_path,
+            2,
+            48,
+            Some(KvPrecision::F32),
+            0,
+            None,
+            false,
+            true,
+        )?
+        .engine;
+        let mut q35_spec = load_engine(
+            &q35_path,
+            2,
+            48,
+            Some(KvPrecision::F32),
+            0,
+            None,
+            true,
+            true,
+        )?
+        .engine;
         assert_eq!(q35_plain.arch_label(), "qwen35");
         q35_plain.enable_call_trace(128)?;
         q35_plain.set_profile_enabled(true);
@@ -2205,7 +2197,8 @@ mod tests {
         assert!(trace_csv.is_file());
 
         let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
-        let (_, mut q4_eng) = load_engine(&shard, 2, 32, KvPrecision::F32, 0, None, false, true)?;
+        let mut q4_eng =
+            load_engine(&shard, 2, 32, Some(KvPrecision::F32), 0, None, false, true)?.engine;
         assert_eq!(q4_eng.arch_label(), "qwen4exp");
         assert!(q4_eng.enable_call_trace(64).is_err());
         assert!(q4_eng.call_trace().is_none());
@@ -2389,8 +2382,9 @@ mod tests {
         // 1. Auto-detect `qwen35` single-file GGUF, packed `.fwe` bundle, and `qwen4exp` sharded GGUF.
         let q35_path = dir.path().join("auto_qwen35.gguf");
         crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
-        let (_, q35_eng) = load_engine(&q35_path, 2, 32, KvPrecision::F32, 0, None, false, true)?;
-        assert_eq!(q35_eng.arch_label(), "qwen35");
+        let q35_loaded = load_engine(&q35_path, 2, 32, None, 0, None, false, true)?;
+        assert_eq!(q35_loaded.engine.arch_label(), "qwen35");
+        assert_eq!(q35_loaded.kv_precision, KvPrecision::Q8_0);
 
         let bundle_dir = dir.path().join("auto_qwen35.fwe");
         {
@@ -2405,16 +2399,36 @@ mod tests {
                 2,
             )?;
         }
-        let (_, bundle_eng) =
-            load_engine(&bundle_dir, 2, 32, KvPrecision::F32, 0, None, false, true)?;
+        let bundle_eng = load_engine(
+            &bundle_dir,
+            2,
+            32,
+            Some(KvPrecision::F32),
+            0,
+            None,
+            false,
+            true,
+        )?
+        .engine;
         assert_eq!(bundle_eng.arch_label(), "qwen35");
 
         let q4_dir = dir.path().join("auto_qwen4");
         let q4_shard1 = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4_with_geometry(
             &q4_dir, false, 16, 8, 16, 64,
         )?;
-        let (_, q4_eng) = load_engine(&q4_shard1, 2, 32, KvPrecision::F32, 0, None, false, true)?;
-        assert_eq!(q4_eng.arch_label(), "qwen4exp");
+        assert_eq!(Qwen4Loader.default_kv_precision(), KvPrecision::Q8_0);
+        let q4_loaded = load_engine(
+            &q4_shard1,
+            2,
+            32,
+            Some(KvPrecision::F32),
+            0,
+            None,
+            false,
+            true,
+        )?;
+        assert_eq!(q4_loaded.engine.arch_label(), "qwen4exp");
+        assert_eq!(q4_loaded.kv_precision, KvPrecision::F32);
 
         let registry = ModelLoaderRegistry::builtin()?;
         let q35_sharded = ShardedGgufFile::open(&q35_path)?;
@@ -2424,8 +2438,7 @@ mod tests {
 
         let glm5_path = dir.path().join("auto_glm5.gguf");
         std::fs::write(&glm5_path, fwe_glm5_fixture::tiny_glm5_gguf()?)?;
-        let glm5_loaded =
-            load_engine_with_optional_kv(&glm5_path, 2, 32, None, 0, None, false, true)?;
+        let glm5_loaded = load_engine(&glm5_path, 2, 32, None, 0, None, false, true)?;
         assert_eq!(glm5_loaded.engine.arch_label(), "glm5-next");
         assert_eq!(glm5_loaded.kv_precision, KvPrecision::F16);
         let glm5_sharded = ShardedGgufFile::open(&glm5_path)?;
@@ -2443,11 +2456,19 @@ mod tests {
                     &[],
                 )?;
             }
-            let load_err =
-                match load_engine(&unknown_path, 2, 32, KvPrecision::F32, 0, None, false, true) {
-                    Ok(_) => return Err("unknown architecture unexpectedly loaded".into()),
-                    Err(err) => err.to_string(),
-                };
+            let load_err = match load_engine(
+                &unknown_path,
+                2,
+                32,
+                Some(KvPrecision::F32),
+                0,
+                None,
+                false,
+                true,
+            ) {
+                Ok(_) => return Err("unknown architecture unexpectedly loaded".into()),
+                Err(err) => err.to_string(),
+            };
             assert_eq!(
                 load_err,
                 format!(
@@ -2476,7 +2497,7 @@ mod tests {
             &missing_arch_path,
             2,
             32,
-            KvPrecision::F32,
+            Some(KvPrecision::F32),
             0,
             None,
             false,
@@ -2508,11 +2529,19 @@ mod tests {
                 let mut f = std::fs::File::create(&bad_path)?;
                 write_gguf(&mut f, &[kv], &[])?;
             }
-            let bad_err =
-                match load_engine(&bad_path, 2, 32, KvPrecision::F32, 0, None, false, true) {
-                    Ok(_) => return Err("invalid architecture metadata unexpectedly loaded".into()),
-                    Err(err) => err,
-                };
+            let bad_err = match load_engine(
+                &bad_path,
+                2,
+                32,
+                Some(KvPrecision::F32),
+                0,
+                None,
+                false,
+                true,
+            ) {
+                Ok(_) => return Err("invalid architecture metadata unexpectedly loaded".into()),
+                Err(err) => err,
+            };
             assert!(matches!(
                 bad_err.downcast_ref::<GgufError>(),
                 Some(GgufError::InvalidMetadataValue("general.architecture"))
@@ -2622,10 +2651,11 @@ mod tests {
                 &[],
             )?;
         }
-        let dispatched_err = match custom_reg.load_path(&custom_path, &default_args) {
-            Ok(_) => return Err("synthetic loader unexpectedly returned Ok".into()),
-            Err(err) => err.to_string(),
-        };
+        let dispatched_err =
+            match custom_reg.load_path(&custom_path, 1, 16, None, 0, None, false, true) {
+                Ok(_) => return Err("synthetic loader unexpectedly returned Ok".into()),
+                Err(err) => err.to_string(),
+            };
         assert_eq!(dispatched_err, "synthetic loader invoked");
         Ok(())
     }

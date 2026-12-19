@@ -291,7 +291,7 @@ impl MlaSpec {
     /// Zero-allocation variant of [`Self::project`] writing into caller-owned slices with custom
     /// `mat_vec_fn` dispatch.
     #[allow(clippy::too_many_arguments)]
-    pub fn project_into_with_ops<F>(
+    pub fn project_into_with_ops<M, E, F>(
         &self,
         w: &MlaWeights<'_>,
         x: &[f32],
@@ -301,9 +301,10 @@ impl MlaSpec {
         q_absorbed_out: &mut [f32],
         latent_out: &mut [f32],
         mut mat_vec_fn: F,
-    ) -> Result<(), MlaError>
+    ) -> Result<(), E>
     where
-        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+        E: From<MlaError> + From<M>,
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), M>,
     {
         check_len("q_a_norm", w.q_a_norm, self.q_rank)?;
         check_len("kv_a_norm", w.kv_a_norm, self.latent)?;
@@ -318,14 +319,19 @@ impl MlaSpec {
         norm(&scratch.low, w.q_a_norm, self.rms_eps, q_resid_out)?;
 
         mat_vec_fn(w.q_b, q_resid_out, xq_scratch, &mut scratch.q)?;
-        w.k_b.check_shape(self.heads * self.latent, self.key_dim)?;
+        w.k_b
+            .check_shape(self.heads * self.latent, self.key_dim)
+            .map_err(MlaError::from)?;
         for (h, (qh, ah)) in scratch
             .q
             .chunks_exact(self.key_dim)
             .zip(q_absorbed_out.chunks_exact_mut(self.latent))
             .enumerate()
         {
-            let head_mat = w.k_b.rows(h * self.latent, self.latent, self.key_dim)?;
+            let head_mat = w
+                .k_b
+                .rows(h * self.latent, self.latent, self.key_dim)
+                .map_err(MlaError::from)?;
             mat_vec_fn(head_mat, qh, xq_scratch, ah)?;
         }
 
@@ -343,7 +349,7 @@ impl MlaSpec {
         let mut q_resid = vec![0.0; self.q_rank];
         let mut q_absorbed = vec![0.0; self.heads * self.latent];
         let mut latent = vec![0.0; self.latent];
-        self.project_into_with_ops(
+        self.project_into_with_ops::<_, MlaError, _>(
             w,
             x,
             &mut xq_scratch,
@@ -446,7 +452,7 @@ impl MlaSpec {
 
     /// Zero-allocation variant of [`Self::output`] using caller-supplied activation quantization
     /// scratch `xq_scratch` and customizable `mat_vec_fn` dispatch.
-    pub fn output_with_ops<F>(
+    pub fn output_with_ops<M, E, F>(
         &self,
         w: &MlaWeights<'_>,
         attn: &[f32],
@@ -454,14 +460,16 @@ impl MlaSpec {
         values: &mut [f32],
         out: &mut [f32],
         mut mat_vec_fn: F,
-    ) -> Result<(), MlaError>
+    ) -> Result<(), E>
     where
-        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+        E: From<MlaError> + From<M>,
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), M>,
     {
         check_len("attention rows", attn, self.heads * self.latent)?;
         check_len("values", values, self.heads * self.value_dim)?;
         w.v_b
-            .check_shape(self.heads * self.value_dim, self.latent)?;
+            .check_shape(self.heads * self.value_dim, self.latent)
+            .map_err(MlaError::from)?;
         for (h, (ah, vh)) in attn
             .chunks_exact(self.latent)
             .zip(values.chunks_exact_mut(self.value_dim))
@@ -469,7 +477,8 @@ impl MlaSpec {
         {
             let head_mat = w
                 .v_b
-                .rows(h * self.value_dim, self.value_dim, self.latent)?;
+                .rows(h * self.value_dim, self.value_dim, self.latent)
+                .map_err(MlaError::from)?;
             mat_vec_fn(head_mat, ah, xq_scratch, vh)?;
         }
         mat_vec_fn(w.out, values, xq_scratch, out)?;

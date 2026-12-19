@@ -52,7 +52,7 @@ use fwe_runtime::scheduler::SplitMatMulScheduler;
 use fwe_runtime::speculate::draft_ngram_from_history;
 use fwe_runtime::stage_digest::{FORK_FNV_BASIS, fork_fnv1a64_f32, fork_fnv1a64_update_f32};
 
-use crate::engine::{ModelLoaderRegistry, load_engine_with_optional_kv};
+use crate::engine::{ModelLoaderRegistry, load_engine};
 use crate::gguf_model::FpgaSplitConfig;
 
 fn main() -> ExitCode {
@@ -1207,7 +1207,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         tokenizer,
         mut engine,
         kv_precision: resolved_kv,
-    } = load_engine_with_optional_kv(
+    } = load_engine(
         gguf_path,
         threads,
         max_seq_len,
@@ -1375,6 +1375,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         Ok(generated.len() >= max_tokens)
     };
 
+    let mut pending_spec_stop_commit: Option<([u32; MAX_DECODE_COLUMNS], usize, usize, u32)> = None;
     if use_speculative {
         if !emit_token(
             next_token,
@@ -1507,8 +1508,10 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                     mtp_accepted += accepted;
                 }
 
-                // 3. Emit verified tokens first so EOS/max_tokens exits without unnecessary replay.
+                // 3. Emit verified tokens first; defer final batch rollback/commit until decode
+                //    timing, profiling, and call-trace records are frozen.
                 let mut stop = false;
+                let mut stop_draft_idx: Option<usize> = None;
                 for (j, &dtok) in drafts[..accepted].iter().enumerate() {
                     if logits_fnv && j < batch_count {
                         let (step_fnv, tied) = batch_fnvs[j];
@@ -1522,6 +1525,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                         &mut stdout,
                     )? {
                         stop = true;
+                        stop_draft_idx = Some(j);
                         break;
                     }
                 }
@@ -1541,15 +1545,12 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                     }
                 }
                 if stop {
-                    if logits_fnv && !stopped_on_eos {
-                        let _ = engine.commit_verify_outcome(
-                            &verify_buf[..=m],
-                            accepted,
-                            pos_t0,
-                            false,
-                            max_seq_len,
-                        )?;
-                    }
+                    pending_spec_stop_commit = Some((
+                        verify_buf,
+                        m + 1,
+                        stop_draft_idx.unwrap_or(accepted),
+                        pos_t0,
+                    ));
                     break;
                 }
 
@@ -1597,19 +1598,63 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         }
     }
 
+    flush_utf8_stream(&mut pending_utf8, &mut stdout, true)?;
+    writeln!(stdout)?;
+    let decode_secs = t_decode.elapsed().as_secs_f64();
+    let decode_steps = generated.len().saturating_sub(1);
+
+    // Freeze profiling, stage-digest recording, accelerator summary, and call-trace records
+    // immediately after the decode loop so post-decode speculative cleanup and `--logits-fnv`
+    // step-`max_tokens` observation never skew throughput, `total_ms`/`other=`, or call traces.
+    if profile {
+        engine.set_profile_enabled(false);
+    }
+    if stage_digests {
+        engine.set_stage_digests_enabled(false);
+    }
+    let accel_line = engine.format_accel_summary();
+    let frozen_call_trace = if profile && decode_steps > 0 {
+        if let (Some(path), Some(trace)) = (call_trace.as_deref(), engine.call_trace()) {
+            trace.write_csv(Path::new(path))?;
+            Some((
+                call_trace::summarize(trace.records(), Some(decode_steps)),
+                format!(
+                    "call trace: {} records written to {path} ({} dropped past capacity)",
+                    trace.records().len(),
+                    trace.dropped()
+                ),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((verify_buf, verify_len, committed_drafts, pos_t0)) = pending_spec_stop_commit {
+        let _ = engine.commit_verify_outcome(
+            &verify_buf[..verify_len],
+            committed_drafts,
+            pos_t0,
+            false,
+            max_seq_len,
+        )?;
+    }
+
+    let decode_profile_block = if profile && decode_steps > 0 {
+        engine.format_decode_profile(decode_steps, decode_secs)
+    } else {
+        None
+    };
+
     // Match the reference rig's `step = 0..=n_gen` digest chain (`opdump.cpp:328-350`): when fixed
     // `--max-tokens` tokens completed without an early EOS stop, evaluate the final committed
-    // token's logits (`step == generated.len()`) without perturbing `--stage-digests` lines.
+    // token's logits (`step == generated.len()`) without perturbing `--stage-digests` lines,
+    // `--profile`, or `--call-trace`.
     if logits_fnv
         && !stopped_on_eos
         && let Some(&last_gen) = generated.last()
     {
-        if stage_digests {
-            engine.set_stage_digests_enabled(false);
-        }
-        if profile {
-            engine.set_profile_enabled(false);
-        }
         let final_logits = engine.forward_single_token(last_gen)?;
         let final_best = argmax_token(final_logits)?;
         fnv_tracker.record(final_logits, final_best, false);
@@ -1631,11 +1676,6 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         eprintln!("{line}");
         stage_digest_lines.push(line);
     }
-
-    flush_utf8_stream(&mut pending_utf8, &mut stdout, true)?;
-    writeln!(stdout)?;
-    let decode_secs = t_decode.elapsed().as_secs_f64();
-    let decode_steps = generated.len().saturating_sub(1);
 
     if use_speculative {
         let mtp_rate = if mtp_drafted == 0 {
@@ -1704,25 +1744,15 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             },
         );
     }
-    if let Some(accel_line) = engine.format_accel_summary() {
+    if let Some(accel_line) = accel_line {
         eprintln!("{accel_line}");
     }
-    if profile && decode_steps > 0 {
-        if let Some(profile_block) = engine.format_decode_profile(decode_steps, decode_secs) {
-            eprintln!("{profile_block}");
-        }
-        if let (Some(path), Some(trace)) = (call_trace.as_deref(), engine.call_trace()) {
-            trace.write_csv(Path::new(path))?;
-            eprint!(
-                "{}",
-                call_trace::summarize(trace.records(), Some(decode_steps))
-            );
-            eprintln!(
-                "call trace: {} records written to {path} ({} dropped past capacity)",
-                trace.records().len(),
-                trace.dropped()
-            );
-        }
+    if let Some(profile_block) = decode_profile_block {
+        eprintln!("{profile_block}");
+    }
+    if let Some((summary, written_line)) = frozen_call_trace {
+        eprint!("{summary}");
+        eprintln!("{written_line}");
     }
     Ok(GenerateReport {
         generated_ids: generated,

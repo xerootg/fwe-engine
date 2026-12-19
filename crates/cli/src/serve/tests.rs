@@ -358,11 +358,13 @@ fn qwen4_slot(
     capacity: usize,
 ) -> Result<ModelSlot, Box<dyn std::error::Error>> {
     let speculative = settings.use_mtp || settings.spec_ngram > 0;
-    let (tokenizer, engine) = load_engine(
+    let crate::engine::LoadedEngine {
+        tokenizer, engine, ..
+    } = load_engine(
         shard,
         2,
         settings.max_seq_len,
-        KvPrecision::F32,
+        Some(KvPrecision::F32),
         0,
         None,
         speculative,

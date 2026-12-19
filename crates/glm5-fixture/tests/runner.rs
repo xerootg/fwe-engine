@@ -638,10 +638,10 @@ fn runner_matches_fork_mhc_dumps_and_all_three_golden_prompts_64_tokens() -> Tes
     //    the running `chain` digest (`opdump.cpp` steps `0..=64`).
     let golden = parse_golden()?;
     assert_eq!(golden.prompts.len(), 3);
-    runner.reset_tie_counts();
 
     for (p_idx, gp) in golden.prompts.iter().enumerate() {
         runner.reset(&mut weights)?;
+        assert_eq!((runner.router_ties(), runner.indexer_cut_ties()), (0, 0));
         let mut logits = runner.forward_columns(&mut weights, &gp.prompt)?.to_vec();
         assert_eq!(gp.generated.len(), 64);
         assert_eq!(gp.logits_fnv.len(), 65);
@@ -675,9 +675,13 @@ fn runner_matches_fork_mhc_dumps_and_all_three_golden_prompts_64_tokens() -> Tes
             gp.chain,
             "prompt {p_idx} chain FNV mismatch"
         );
+        assert_eq!(runner.router_ties(), 0, "prompt {p_idx} router ties");
+        assert_eq!(
+            runner.indexer_cut_ties(),
+            0,
+            "prompt {p_idx} indexer cut ties"
+        );
     }
-    assert_eq!(runner.router_ties(), 0);
-    assert_eq!(runner.indexer_cut_ties(), 0);
     Ok(())
 }
 

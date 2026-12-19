@@ -191,7 +191,7 @@ impl<'a> SwiGlu<'a> {
     /// scratch `xq_scratch`, intermediate slices `(gate, up, act)` (`[inter]` each), and custom
     /// `mat_vec_fn` dispatch.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_with_ops<F>(
+    pub fn forward_with_ops<M, E, F>(
         &self,
         x: &[f32],
         xq_scratch: &mut [u8],
@@ -200,9 +200,10 @@ impl<'a> SwiGlu<'a> {
         act: &mut [f32],
         out: &mut [f32],
         mut mat_vec_fn: F,
-    ) -> Result<(), FfnError>
+    ) -> Result<(), E>
     where
-        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+        E: From<FfnError> + From<M>,
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), M>,
     {
         check_len("FFN input", self.hidden, x.len())?;
         check_len("FFN output", self.hidden, out.len())?;
@@ -211,23 +212,24 @@ impl<'a> SwiGlu<'a> {
         check_len("activation row", self.inter, act.len())?;
         mat_vec_fn(self.up, x, xq_scratch, up)?;
         mat_vec_fn(self.gate, x, xq_scratch, gate)?;
-        swiglu_clamp(gate, up, self.limit, act)?;
+        swiglu_clamp(gate, up, self.limit, act).map_err(FfnError::from)?;
         mat_vec_fn(self.down, act, xq_scratch, out)?;
         Ok(())
     }
 
     /// Zero-allocation variant of [`Self::forward`] using a [`Glm5FfnScratch`] arena and custom
     /// `mat_vec_fn` dispatch, bounds-checking intermediate buffer capacity before executing.
-    pub fn forward_with_scratch<F>(
+    pub fn forward_with_scratch<M, E, F>(
         &self,
         x: &[f32],
         xq_scratch: &mut [u8],
         scratch: &mut Glm5FfnScratch,
         out: &mut [f32],
         mat_vec_fn: F,
-    ) -> Result<(), FfnError>
+    ) -> Result<(), E>
     where
-        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+        E: From<FfnError> + From<M>,
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), M>,
     {
         let inter = self.inter;
         let actual_gate = scratch.gate.len();
@@ -742,16 +744,17 @@ impl<'a> Glm5Moe<'a> {
 
     /// Zero-allocation variant of [`Self::forward`] using [`Glm5FfnScratch`], `xq_scratch`, and
     /// customizable `mat_vec_fn` dispatch, returning `router_tied`.
-    pub fn forward_with_ops<F>(
+    pub fn forward_with_ops<M, E, F>(
         &self,
         x: &[f32],
         xq_scratch: &mut [u8],
         scratch: &mut Glm5FfnScratch,
         out: &mut [f32],
         mut mat_vec_fn: F,
-    ) -> Result<bool, FfnError>
+    ) -> Result<bool, E>
     where
-        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+        E: From<FfnError> + From<M>,
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), M>,
     {
         let n_exp = self.router.experts();
         let top_k = self.router.top_k();
@@ -809,21 +812,24 @@ impl<'a> Glm5Moe<'a> {
                 name: "MoE gate scratch",
                 expected: need_inter,
                 actual: scratch.gate.len(),
-            });
+            }
+            .into());
         }
         if scratch.up.len() < need_inter {
             return Err(FfnError::Length {
                 name: "MoE up scratch",
                 expected: need_inter,
                 actual: scratch.up.len(),
-            });
+            }
+            .into());
         }
         if scratch.act.len() < need_inter {
             return Err(FfnError::Length {
                 name: "MoE act scratch",
                 expected: need_inter,
                 actual: scratch.act.len(),
-            });
+            }
+            .into());
         }
 
         self.router.logits(x, logits)?;
@@ -838,7 +844,7 @@ impl<'a> Glm5Moe<'a> {
 
         for (i, (&id, &w)) in picked_experts.iter().zip(picked_weights.iter()).enumerate() {
             let exp = self.experts.expert(id)?;
-            exp.forward_with_ops(
+            exp.forward_with_ops::<M, E, _>(
                 x,
                 xq_scratch,
                 &mut scratch.gate[..e_inter],
@@ -852,7 +858,7 @@ impl<'a> Glm5Moe<'a> {
                 *o = if i == 0 { weighted } else { *o + weighted };
             }
         }
-        self.shared.forward_with_ops(
+        self.shared.forward_with_ops::<M, E, _>(
             x,
             xq_scratch,
             &mut scratch.gate[..s_inter],

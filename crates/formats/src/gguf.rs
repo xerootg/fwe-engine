@@ -1481,21 +1481,6 @@ impl ShardedGgufFile {
         extract_qwen4_config_from(self.metadata(), |name| self.tensor(name))
     }
 
-    /// Wraps an already-opened single-file [`GgufFile`] as a 1-shard [`ShardedGgufFile`].
-    #[must_use]
-    pub fn from_single_shard(shard: GgufFile) -> Self {
-        let tensors = shard.tensors().to_vec();
-        let mut tensor_map = HashMap::with_capacity(tensors.len());
-        for (idx, info) in tensors.iter().enumerate() {
-            tensor_map.insert(info.name().to_owned(), (0, idx));
-        }
-        Self {
-            shards: vec![shard],
-            tensors,
-            tensor_map,
-        }
-    }
-
     /// Converts all shards into read-only virtual memory mappings ([`ShardedGgufMap`]), validating
     /// every tensor's byte range against its owning shard mapping and closing the raw `File`
     /// handles once mapped.
@@ -3670,8 +3655,7 @@ mod tests {
         ));
 
         // Provenance check rejects handles obtained from a distinct `ShardedGgufMap`.
-        let other_map =
-            ShardedGgufFile::from_single_shard(GgufFile::open(&other)?).into_read_only_map()?;
+        let other_map = ShardedGgufFile::open(&other)?.into_read_only_map()?;
         let foreign_loc = other_map.tensor_slice("blk.0.attn_norm.weight")?;
         assert!(matches!(
             map.bytes(foreign_loc),

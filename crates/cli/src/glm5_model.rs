@@ -478,7 +478,6 @@ struct Glm5CpuExec {
     threads: NonZeroUsize,
     profile_enabled: bool,
     profile: Glm5CpuProfile,
-    last_backend_err: Option<String>,
 }
 
 impl Glm5CpuExec {
@@ -489,7 +488,7 @@ impl Glm5CpuExec {
         xq_scratch: &mut [u8],
         out: &mut [f32],
         is_lm_head: bool,
-    ) -> Result<(), QuantError> {
+    ) -> Result<(), BackendError> {
         let t0 = self.profile_enabled.then(Instant::now);
 
         let weight = matrix.weight();
@@ -498,14 +497,14 @@ impl Glm5CpuExec {
         let cols = x.len();
         let rows = out.len();
         if cols == 0 || rows == 0 {
-            return matrix.mat_vec_with_scratch(x, xq_scratch, out);
+            return Ok(matrix.mat_vec_with_scratch(x, xq_scratch, out)?);
         }
         let row_bytes = weight.quant_type().row_bytes(cols)?;
         let Some(expected_raw) = rows.checked_mul(row_bytes) else {
-            return matrix.mat_vec_with_scratch(x, xq_scratch, out);
+            return Ok(matrix.mat_vec_with_scratch(x, xq_scratch, out)?);
         };
         if raw.len() != expected_raw {
-            return matrix.mat_vec_with_scratch(x, xq_scratch, out);
+            return Ok(matrix.mat_vec_with_scratch(x, xq_scratch, out)?);
         }
         let act_bytes = format.row_bytes(cols)?;
         let actual_scratch = xq_scratch.len();
@@ -524,21 +523,14 @@ impl Glm5CpuExec {
         } else {
             let xq_ref: &[u8] = xq;
             let row_failed = AtomicBool::new(false);
-            let pool_res = self.cpu.for_each_mut(out, &|row_idx, dst| {
+            self.cpu.for_each_mut(out, &|row_idx, dst| {
                 let start = row_idx * row_bytes;
                 let row = &raw[start..start + row_bytes];
                 match vec_dot(weight, row, xq_ref) {
                     Ok(v) => *dst = v,
                     Err(_) => row_failed.store(true, Ordering::Relaxed),
                 }
-            });
-            if let Err(err) = pool_res {
-                self.last_backend_err = Some(err.to_string());
-                return Err(QuantError::InvalidBlockLength {
-                    expected: expected_raw,
-                    actual: 0,
-                });
-            }
+            })?;
             if row_failed.load(Ordering::Relaxed) {
                 for (dst, row) in out.iter_mut().zip(raw.chunks_exact(row_bytes)) {
                     *dst = vec_dot(weight, row, xq_ref)?;
@@ -567,7 +559,7 @@ impl Glm5MatrixOps for Glm5CpuExec {
         x: &[f32],
         xq_scratch: &mut [u8],
         out: &mut [f32],
-    ) -> Result<(), QuantError> {
+    ) -> Result<(), BackendError> {
         self.execute_dot_mat_vec(matrix, x, xq_scratch, out, false)
     }
 }
@@ -1104,7 +1096,6 @@ impl Glm5GgufModel {
                 threads,
                 profile_enabled: false,
                 profile: Glm5CpuProfile::default(),
-                last_backend_err: None,
             },
         })
     }
@@ -2232,6 +2223,96 @@ mod tests {
             ),
             gp2.chain
         );
+
+        // Early-EOS `--logits-fnv` without `--ignore-eos`: Prompt 2 hits `EOS_TOKEN = 480` at
+        // `generated[15]`, so both plain and `--spec-ngram 1` decode stop at 16 emitted tokens
+        // with 16 recorded logit digests (`steps 0..=15`) and identical tie counters.
+        let gp2_ids_early = gp2
+            .prompt
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<String>>()
+            .join(",");
+        let rep_early_plain = crate::run_generate(&[
+            path_str.clone(),
+            "--prompt-ids".to_owned(),
+            gp2_ids_early.clone(),
+            "--max-tokens".to_owned(),
+            "64".to_owned(),
+            "--threads".to_owned(),
+            "2".to_owned(),
+            "--max-seq-len".to_owned(),
+            "256".to_owned(),
+            "--logits-fnv".to_owned(),
+        ])?;
+        let rep_early_spec = crate::run_generate(&[
+            path_str.clone(),
+            "--prompt-ids".to_owned(),
+            gp2_ids_early,
+            "--max-tokens".to_owned(),
+            "64".to_owned(),
+            "--threads".to_owned(),
+            "2".to_owned(),
+            "--max-seq-len".to_owned(),
+            "256".to_owned(),
+            "--spec-ngram".to_owned(),
+            "1".to_owned(),
+            "--spec-draft-max".to_owned(),
+            "3".to_owned(),
+            "--logits-fnv".to_owned(),
+        ])?;
+        assert_eq!(rep_early_plain.generated_ids.len(), 16);
+        assert_eq!(rep_early_plain.generated_ids, &gp2.generated[..16]);
+        assert_eq!(rep_early_plain.generated_ids[15], 480);
+        assert_eq!(rep_early_plain.logits_fnv.len(), 16);
+        let early_fnv_hex: Vec<String> = rep_early_plain
+            .logits_fnv
+            .iter()
+            .map(|h| format!("{h:016x}"))
+            .collect();
+        assert_eq!(early_fnv_hex, &gp2.logits_fnv[..16]);
+        assert_eq!(rep_early_spec, rep_early_plain);
+
+        // `--prompt-ids` CLI validation rejects missing prompt flags, `--prompt` + `--prompt-ids`
+        // together, empty ID lists, non-integers, out-of-vocabulary token IDs (`>= 512`), and
+        // unsupported `--kv` precision before model tensor loading.
+        for bad_args in [
+            vec![path_str.clone()],
+            vec![
+                path_str.clone(),
+                "--prompt".to_owned(),
+                "hi".to_owned(),
+                "--prompt-ids".to_owned(),
+                "1,2".to_owned(),
+            ],
+            vec![
+                path_str.clone(),
+                "--prompt-ids".to_owned(),
+                " , ".to_owned(),
+            ],
+            vec![
+                path_str.clone(),
+                "--prompt-ids".to_owned(),
+                "1,abc".to_owned(),
+            ],
+            vec![
+                path_str.clone(),
+                "--prompt-ids".to_owned(),
+                "1,512".to_owned(),
+            ],
+            vec![
+                path_str.clone(),
+                "--prompt-ids".to_owned(),
+                "1,2".to_owned(),
+                "--kv".to_owned(),
+                "q8_0".to_owned(),
+            ],
+        ] {
+            assert!(
+                crate::run_generate(&bad_args).is_err(),
+                "expected CLI rejection for {bad_args:?}"
+            );
+        }
 
         // Text `--prompt` + `--profile` + `inspect-gguf` also execute cleanly end to end.
         crate::cmd_inspect_gguf(std::slice::from_ref(&path_str))?;
