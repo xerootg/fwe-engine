@@ -298,7 +298,7 @@ impl std::fmt::Debug for GemvKernels {
 struct ResolvedCudaFunction {
     module_index: usize,
     raw: CuFunction,
-    param_layout: Option<Vec<(usize, usize)>>,
+    param_layout: Vec<(usize, usize)>,
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -2797,7 +2797,8 @@ impl Launch for CudaBackend {
                 .get(module.index())
                 .ok_or(BackendError::InvalidCapability("invalid CUDA ModuleHandle"))?;
             let raw_fn = cuda_mod.get_function(name)?;
-            let param_layout = cuda_mod.query_function_params(raw_fn)?;
+            // SAFETY: `raw_fn` was just resolved from `cuda_mod` and remains live for `self`.
+            let param_layout = unsafe { cuda_mod.query_function_params(raw_fn)? };
             let idx = self.live.user_functions.len();
             self.live.user_functions.push(ResolvedCudaFunction {
                 module_index: module.index(),
@@ -2841,7 +2842,7 @@ impl Launch for CudaBackend {
                 .ok_or(BackendError::InvalidCapability("invalid CUDA FnHandle"))?;
             let mod_idx = resolved.module_index;
             let raw_fn = resolved.raw;
-            let mut packed = pack_kernel_args(args, resolved.param_layout.as_deref())?;
+            let mut packed = pack_kernel_args(args, &resolved.param_layout)?;
             let cuda_mod =
                 self.live
                     .user_modules
@@ -2849,14 +2850,18 @@ impl Launch for CudaBackend {
                     .ok_or(BackendError::InvalidCapability(
                         "CUDA module handle out of bounds",
                     ))?;
-            cuda_mod.launch_3d_packed(
-                raw_fn,
-                grid,
-                block,
-                shared_bytes,
-                &self.live.stream,
-                &mut packed,
-            )
+            // SAFETY: `raw_fn` belongs to live `cuda_mod`, `packed` matches its `cuFuncGetParamInfo`
+            // layout, and every `DevPtr` in `args` was validated against live allocations in `self`.
+            unsafe {
+                cuda_mod.launch_3d_packed(
+                    raw_fn,
+                    grid,
+                    block,
+                    shared_bytes,
+                    &self.live.stream,
+                    &mut packed,
+                )
+            }
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
@@ -2920,14 +2925,19 @@ impl DigestHook for CudaBackend {
     }
 }
 
-/// Packs typed [`KernelArg`] values into a zero-initialized, naturally aligned parameter bank for
-/// `CU_LAUNCH_PARAM_BUFFER_POINTER` + `CU_LAUNCH_PARAM_BUFFER_SIZE`, validating count and
-/// per-parameter byte widths whenever `expected_layout` is available from `cuFuncGetParamInfo`.
+/// Packs typed [`KernelArg`] values into a zero-initialized parameter bank matching `expected`
+/// `(offset, size)` metadata queried from `cuFuncGetParamInfo` for
+/// `CU_LAUNCH_PARAM_BUFFER_POINTER` + `CU_LAUNCH_PARAM_BUFFER_SIZE`.
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 fn pack_kernel_args(
     args: &[KernelArg],
-    expected_layout: Option<&[(usize, usize)]>,
+    expected: &[(usize, usize)],
 ) -> Result<Vec<u8>, BackendError> {
+    if args.len() != expected.len() {
+        return Err(BackendError::InvalidCapability(
+            "kernel launch argument count does not match compiled function signature",
+        ));
+    }
     let write_arg = |dst: &mut [u8], arg: KernelArg| match arg {
         KernelArg::DevPtr(p) => dst.copy_from_slice(&p.raw().to_ne_bytes()),
         KernelArg::NullDevPtr => dst.copy_from_slice(&0u64.to_ne_bytes()),
@@ -2947,57 +2957,25 @@ fn pack_kernel_args(
         }
     };
 
-    if let Some(expected) = expected_layout {
-        if args.len() != expected.len() {
+    let mut total_bytes = 0usize;
+    for (&arg, &(offset, size)) in args.iter().zip(expected.iter()) {
+        if arg_size(arg) != size {
             return Err(BackendError::InvalidCapability(
-                "kernel launch argument count does not match compiled function signature",
+                "kernel launch argument byte width does not match compiled function parameter",
             ));
         }
-        let mut total_bytes = 0usize;
-        for (&arg, &(offset, size)) in args.iter().zip(expected.iter()) {
-            if arg_size(arg) != size {
-                return Err(BackendError::InvalidCapability(
-                    "kernel launch argument byte width does not match compiled function parameter",
-                ));
-            }
-            let end = offset
-                .checked_add(size)
-                .ok_or(BackendError::InvalidCapability(
-                    "kernel parameter layout offset overflow",
-                ))?;
-            total_bytes = total_bytes.max(end);
-        }
-        let mut buf = vec![0u8; total_bytes];
-        for (&arg, &(offset, size)) in args.iter().zip(expected.iter()) {
-            write_arg(&mut buf[offset..offset + size], arg);
-        }
-        Ok(buf)
-    } else {
-        let mut offsets = Vec::with_capacity(args.len());
-        let mut cursor = 0usize;
-        for &arg in args {
-            let size = arg_size(arg);
-            let rem = cursor % size;
-            if rem != 0 {
-                cursor = cursor
-                    .checked_add(size - rem)
-                    .ok_or(BackendError::InvalidCapability(
-                        "kernel parameter alignment overflow",
-                    ))?;
-            }
-            offsets.push((cursor, size));
-            cursor = cursor
-                .checked_add(size)
-                .ok_or(BackendError::InvalidCapability(
-                    "kernel parameter buffer overflow",
-                ))?;
-        }
-        let mut buf = vec![0u8; cursor];
-        for (&arg, (offset, size)) in args.iter().zip(offsets) {
-            write_arg(&mut buf[offset..offset + size], arg);
-        }
-        Ok(buf)
+        let end = offset
+            .checked_add(size)
+            .ok_or(BackendError::InvalidCapability(
+                "kernel parameter layout offset overflow",
+            ))?;
+        total_bytes = total_bytes.max(end);
     }
+    let mut buf = vec![0u8; total_bytes];
+    for (&arg, &(offset, size)) in args.iter().zip(expected.iter()) {
+        write_arg(&mut buf[offset..offset + size], arg);
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -3037,22 +3015,18 @@ mod tests {
     -> Result<(), BackendError> {
         let ptr = DevicePtr::new(0x1234_5678_9abc_def0, 64)?;
         let args = [KernelArg::U32(0x1122_3344), KernelArg::DevPtr(ptr)];
+        let layout = [(0usize, 4usize), (8usize, 8usize)];
 
-        // Without driver param layout: U32 at 0..4, zero padding at 4..8, DevPtr at 8..16.
-        let packed = pack_kernel_args(&args, None)?;
+        let packed = pack_kernel_args(&args, &layout)?;
         assert_eq!(packed.len(), 16);
         assert_eq!(&packed[0..4], &0x1122_3344u32.to_ne_bytes());
         assert_eq!(&packed[4..8], &[0, 0, 0, 0]);
         assert_eq!(&packed[8..16], &0x1234_5678_9abc_def0u64.to_ne_bytes());
 
-        // With matching driver param layout: succeeds identically.
-        let layout = [(0usize, 4usize), (8usize, 8usize)];
-        assert_eq!(pack_kernel_args(&args, Some(&layout))?, packed);
-
         // Wrong count, wrong scalar width, or >8-byte struct parameter must all be rejected.
-        assert!(pack_kernel_args(&args[..1], Some(&layout)).is_err());
-        assert!(pack_kernel_args(&args, Some(&[(0, 8), (8, 8)])).is_err());
-        assert!(pack_kernel_args(&[KernelArg::U64(1)], Some(&[(0, 16)])).is_err());
+        assert!(pack_kernel_args(&args[..1], &layout).is_err());
+        assert!(pack_kernel_args(&args, &[(0, 8), (8, 8)]).is_err());
+        assert!(pack_kernel_args(&[KernelArg::U64(1)], &[(0, 16)]).is_err());
         Ok(())
     }
 

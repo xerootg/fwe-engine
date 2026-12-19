@@ -53,7 +53,6 @@ const RTLD_LOCAL: c_int = 0x0000;
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlerror() -> *mut c_char;
     fn dlclose(handle: *mut c_void) -> c_int;
 }
 
@@ -91,7 +90,7 @@ pub struct CudaDriverApi {
     pub cu_module_unload: unsafe extern "C" fn(CuModule) -> CuResult,
     pub cu_module_get_function:
         unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
-    pub cu_func_get_param_info: Option<CuFuncGetParamInfoFn>,
+    pub cu_func_get_param_info: CuFuncGetParamInfoFn,
     pub cu_launch_kernel: unsafe extern "C" fn(
         CuFunction,
         c_uint,
@@ -189,23 +188,6 @@ unsafe fn load_sym<T: Copy>(handle: *mut c_void, sym: &'static CStr) -> Result<T
     Ok(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&ptr) })
 }
 
-/// Loads an optional symbol from a `dlopen` handle, clearing `dlerror()` if absent.
-///
-/// # Safety
-/// `T` must match the exact C ABI function pointer signature of `sym`.
-unsafe fn load_optional_sym<T: Copy>(handle: *mut c_void, sym: &'static CStr) -> Option<T> {
-    // SAFETY: clears any prior dlerror, probes `sym`, and clears any missing-symbol dlerror.
-    let _ = unsafe { dlerror() };
-    let ptr = unsafe { dlsym(handle, sym.as_ptr()) };
-    let _ = unsafe { dlerror() };
-    if ptr.is_null() {
-        None
-    } else {
-        // SAFETY: Caller guarantees `T` is a C function pointer matching `sym`.
-        Some(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&ptr) })
-    }
-}
-
 struct DlGuard(*mut c_void);
 impl Drop for DlGuard {
     fn drop(&mut self) {
@@ -273,7 +255,7 @@ impl CudaDriverApi {
                 cu_module_load_data: load_sym(raw_handle, c"cuModuleLoadData")?,
                 cu_module_unload: load_sym(raw_handle, c"cuModuleUnload")?,
                 cu_module_get_function: load_sym(raw_handle, c"cuModuleGetFunction")?,
-                cu_func_get_param_info: load_optional_sym(raw_handle, c"cuFuncGetParamInfo"),
+                cu_func_get_param_info: load_sym(raw_handle, c"cuFuncGetParamInfo")?,
                 cu_launch_kernel: load_sym(raw_handle, c"cuLaunchKernel")?,
             }
         };

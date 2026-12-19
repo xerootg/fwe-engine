@@ -953,27 +953,28 @@ impl CudaModule {
         Ok(func)
     }
 
-    /// Queries `(offset, size)` parameter layout metadata for `func` when the loaded driver
-    /// exports `cuFuncGetParamInfo` (CUDA 11.4+).
-    pub fn query_function_params(
+    /// Queries `(offset, size)` parameter layout metadata for `func` via `cuFuncGetParamInfo`.
+    ///
+    /// # Safety
+    /// `func` must be a live `CUfunction` resolved from `self`.
+    pub unsafe fn query_function_params(
         &self,
         func: CuFunction,
-    ) -> Result<Option<Vec<(usize, usize)>>, BackendError> {
+    ) -> Result<Vec<(usize, usize)>, BackendError> {
         const MAX_KERNEL_PARAMS: usize = 256;
-        let Some(get_param_info) = self.ctx.api().cu_func_get_param_info else {
-            return Ok(None);
-        };
         self.ctx.make_current()?;
         let mut layout = Vec::new();
         for idx in 0..MAX_KERNEL_PARAMS {
             let mut offset: usize = 0;
             let mut size: usize = 0;
-            // SAFETY: `func` is a live `CUfunction` and both out pointers are valid.
-            let rc = unsafe { get_param_info(func, idx, &mut offset, &mut size) };
+            // SAFETY: caller guarantees `func` is a live `CUfunction`; both out pointers are valid.
+            let rc = unsafe {
+                (self.ctx.api().cu_func_get_param_info)(func, idx, &mut offset, &mut size)
+            };
             if rc == CUDA_SUCCESS {
                 layout.push((offset, size));
             } else if rc == CUDA_ERROR_INVALID_VALUE {
-                return Ok(Some(layout));
+                return Ok(layout);
             } else {
                 return Err(BackendError::HardwareUnavailable(
                     "cuFuncGetParamInfo failed",
@@ -988,7 +989,11 @@ impl CudaModule {
     /// Launches `func` using a flat, length-bounded packed argument byte buffer via
     /// `CU_LAUNCH_PARAM_BUFFER_POINTER` + `CU_LAUNCH_PARAM_BUFFER_SIZE`, so the driver never
     /// dereferences an unbounded `void**` array on the host CPU.
-    pub fn launch_3d_packed(
+    ///
+    /// # Safety
+    /// `func` must be a live `CUfunction` resolved from `self`, and `arg_bytes` must match `func`'s
+    /// parameter bank layout with every embedded device pointer validated against live allocations.
+    pub unsafe fn launch_3d_packed(
         &self,
         func: CuFunction,
         grid: [u32; 3],
