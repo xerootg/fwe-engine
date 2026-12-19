@@ -639,24 +639,24 @@ fn runner_matches_fork_mhc_dumps_and_all_three_golden_prompts_64_tokens() -> Tes
         assert_eq!(gp.logits_fnv.len(), 65);
         let mut chain = FORK_FNV_BASIS;
 
-        for step in 0..=64 {
+        for (step, want_fnv) in gp.logits_fnv.iter().enumerate() {
             let step_fnv = fork_fnv1a64_f32(&logits);
             chain = fork_fnv1a64_update_f32(chain, &logits);
             let fnv_hex = format!("{step_fnv:016x}");
             assert_eq!(
-                fnv_hex, gp.logits_fnv[step],
+                &fnv_hex, want_fnv,
                 "prompt {p_idx} step {step} logit FNV mismatch"
             );
             let stages = runner.stage_digests();
             assert_eq!(
-                format!("{:016x}", find_stage(stages, StageId::Logits)?),
-                gp.logits_fnv[step],
+                &format!("{:016x}", find_stage(stages, StageId::Logits)?),
+                want_fnv,
                 "prompt {p_idx} step {step} StageId::Logits mismatch"
             );
-            if step < 64 {
+            if let Some(&want_tok) = gp.generated.get(step) {
                 let tok = greedy_argmax(&logits)?;
                 assert_eq!(
-                    tok, gp.generated[step],
+                    tok, want_tok,
                     "prompt {p_idx} step {step} greedy token mismatch"
                 );
                 logits = runner.forward_columns(&mut weights, &[tok])?.to_vec();

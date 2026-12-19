@@ -1544,7 +1544,7 @@ impl Glm5Runner {
         let q_row = mla_spec.heads() * mla_spec.latent();
 
         let step_result = (|| -> Result<(), Glm5RunnerError> {
-            for il in 0..num_layers {
+            for (il, layer_slot) in cache.layers.iter_mut().enumerate().take(num_layers) {
                 let lw = weights.trunk_layer(il)?;
                 if lw.attn_norm.len() != hidden || lw.ffn_norm.len() != hidden {
                     return Err(Glm5Error::Length {
@@ -1582,7 +1582,7 @@ impl Glm5Runner {
                 }
 
                 // 2b. Token mixer (`KDA` or `DSA`).
-                match (&mut cache.layers[il], lw.mixer) {
+                match (layer_slot, lw.mixer) {
                     (Glm5LayerSlot::Kda(kda_state), Glm5MixerWeights::Kda(kda_w)) => {
                         for col in 0..k {
                             let x = &scratch.normed_cols[col * hidden..(col + 1) * hidden];
@@ -1689,10 +1689,10 @@ impl Glm5Runner {
                 }
 
                 // 2c. `hc_attn` post-combine.
-                for col in 0..k {
+                for (col, coeff) in scratch.hc_coeffs.iter().enumerate().take(k) {
                     let res_col = &scratch.streams[col * hc_dim..(col + 1) * hc_dim];
                     let y = &scratch.sublayer_cols[col * hidden..(col + 1) * hidden];
-                    scratch.hc_coeffs[col].combine(
+                    coeff.combine(
                         y,
                         res_col,
                         &mut scratch.streams_next[col * hc_dim..(col + 1) * hc_dim],
@@ -1766,10 +1766,10 @@ impl Glm5Runner {
                 }
 
                 // 2f. `hc_ffn` post-combine.
-                for col in 0..k {
+                for (col, coeff) in scratch.hc_coeffs.iter().enumerate().take(k) {
                     let res_col = &scratch.streams[col * hc_dim..(col + 1) * hc_dim];
                     let y = &scratch.sublayer_cols[col * hidden..(col + 1) * hidden];
-                    scratch.hc_coeffs[col].combine(
+                    coeff.combine(
                         y,
                         res_col,
                         &mut scratch.streams_next[col * hc_dim..(col + 1) * hc_dim],
