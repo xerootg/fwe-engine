@@ -5,7 +5,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +32,89 @@ const TOKEN_TYPE_NORMAL: i32 = 1;
 const TOKEN_TYPE_CONTROL: i32 = 3;
 const TOKEN_TYPE_USER_DEFINED: i32 = 4;
 
+/// Pre-tokenization contract splitting plain UTF-8 text into byte-offset [`Range<usize>`] pieces
+/// before byte-level BPE encoding.
+///
+/// Implementations are selected from GGUF `tokenizer.ggml.pre` metadata at load time.
+pub trait PreTokenizer: fmt::Debug + Send + Sync {
+    /// Canonical `tokenizer.ggml.pre` identifier for this splitter (for example `"qwen2"` or `"qwen4"`).
+    fn id(&self) -> &'static str;
+
+    /// Clears `out` and appends contiguous, non-empty UTF-8 byte ranges covering `text`.
+    fn split(&self, text: &str, out: &mut Vec<Range<usize>>);
+}
+
+/// Zero-dependency pre-tokenizer matching the Qwen2 / Qwen3.8 and Qwen4 byte-level BPE split
+/// patterns:
+/// - Qwen2 / Qwen3.8 (`include_marks = false`):
+///   `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// - Qwen4 (`include_marks = true`):
+///   replaces `\p{L}` body/exclusion with `[\p{L}\p{M}]` and uses exact Unicode `L`/`M`/`N` tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen2Split {
+    include_marks: bool,
+}
+
+impl Qwen2Split {
+    /// Standard Qwen2 / Qwen3.8 pre-tokenizer (`include_marks = false`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            include_marks: false,
+        }
+    }
+
+    /// Qwen4 pre-tokenizer (`include_marks = true`).
+    #[must_use]
+    pub const fn with_marks() -> Self {
+        Self {
+            include_marks: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn include_marks(self) -> bool {
+        self.include_marks
+    }
+}
+
+impl Default for Qwen2Split {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PreTokenizer for Qwen2Split {
+    fn id(&self) -> &'static str {
+        if self.include_marks { "qwen4" } else { "qwen2" }
+    }
+
+    fn split(&self, text: &str, out: &mut Vec<Range<usize>>) {
+        out.clear();
+        let mut offset = 0usize;
+        while offset < text.len() {
+            let len = next_qwen_pretoken_len(&text[offset..], self.include_marks);
+            if len == 0 {
+                break;
+            }
+            let next = offset + len;
+            out.push(offset..next);
+            offset = next;
+        }
+    }
+}
+
+/// Resolves a GGUF `tokenizer.ggml.pre` identifier into `(Arc<dyn PreTokenizer>, ignore_merges)`.
+pub fn select_pre_tokenizer(
+    pre_name: Option<&str>,
+) -> Result<(Arc<dyn PreTokenizer>, bool), TokenizerError> {
+    match pre_name {
+        None | Some("qwen2" | "qwen35") => Ok((Arc::new(Qwen2Split::new()), false)),
+        Some("qwen4") => Ok((Arc::new(Qwen2Split::with_marks()), true)),
+        Some(other) => Err(TokenizerError::UnsupportedPreTokenizer(other.to_owned())),
+    }
+}
+
 /// Byte-level BPE tokenizer loaded from a GGUF checkpoint.
 #[derive(Debug, Clone)]
 pub struct BpeTokenizer {
@@ -38,6 +123,7 @@ pub struct BpeTokenizer {
     special_tokens: Vec<(String, u32)>,
     byte_to_id: [u32; 256],
     byte_to_unicode: [char; 256],
+    pre_tokenizer: Arc<dyn PreTokenizer>,
     /// Direct lookup table populated when `ignore_merges == true` (`tokenizer.ggml.pre == "qwen4"`).
     direct_token_to_id: HashMap<String, u32>,
     ignore_merges: bool,
@@ -100,18 +186,23 @@ impl BpeTokenizer {
         let bos_token_id = opt_u32_meta_map(metadata, "tokenizer.ggml.bos_token_id");
         let eos_token_id = opt_u32_meta_map(metadata, "tokenizer.ggml.eos_token_id");
         let pad_token_id = opt_u32_meta_map(metadata, "tokenizer.ggml.padding_token_id");
-        let ignore_merges = metadata
-            .get("tokenizer.ggml.pre")
-            .and_then(GgufValue::as_str)
-            == Some("qwen4");
+        let pre_name = match metadata.get("tokenizer.ggml.pre") {
+            None => None,
+            Some(val) => Some(
+                val.as_str()
+                    .ok_or(TokenizerError::InvalidPreTokenizerMetadata)?,
+            ),
+        };
+        let (pre_tokenizer, ignore_merges) = select_pre_tokenizer(pre_name)?;
 
-        Self::from_parts_with_options(
+        Self::from_parts_with_pre_tokenizer(
             vocab,
             merges_raw,
             token_types,
             bos_token_id,
             eos_token_id,
             pad_token_id,
+            pre_tokenizer,
             ignore_merges,
         )
     }
@@ -140,6 +231,7 @@ impl BpeTokenizer {
             bos_token_id: self.bos_token_id,
             eos_token_id: self.eos_token_id,
             pad_token_id: self.pad_token_id,
+            pre_tokenizer: self.pre_tokenizer.id(),
             ignore_merges: self.ignore_merges,
         };
         let payload = serde_json::to_vec(&dto).map_err(TokenizerError::Json)?;
@@ -236,6 +328,7 @@ impl BpeTokenizer {
             }
         }
 
+        let (pre_tokenizer, _) = select_pre_tokenizer(Some(dto.pre_tokenizer.as_str()))?;
         let direct_token_to_id = if dto.ignore_merges {
             let mut map = HashMap::with_capacity(vocab_len);
             for (idx, tok) in dto.vocab.iter().enumerate() {
@@ -254,6 +347,7 @@ impl BpeTokenizer {
             special_tokens,
             byte_to_id,
             byte_to_unicode,
+            pre_tokenizer,
             direct_token_to_id,
             ignore_merges: dto.ignore_merges,
             merges,
@@ -322,6 +416,36 @@ impl BpeTokenizer {
         bos_token_id: Option<u32>,
         eos_token_id: Option<u32>,
         pad_token_id: Option<u32>,
+        ignore_merges: bool,
+    ) -> Result<Self, TokenizerError> {
+        let pre_tokenizer: Arc<dyn PreTokenizer> = if ignore_merges {
+            Arc::new(Qwen2Split::with_marks())
+        } else {
+            Arc::new(Qwen2Split::new())
+        };
+        Self::from_parts_with_pre_tokenizer(
+            vocab,
+            merges_raw,
+            token_types,
+            bos_token_id,
+            eos_token_id,
+            pad_token_id,
+            pre_tokenizer,
+            ignore_merges,
+        )
+    }
+
+    /// Constructs a tokenizer with an explicit [`PreTokenizer`] implementation and `ignore_merges`
+    /// flag.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_with_pre_tokenizer(
+        vocab: Vec<String>,
+        merges_raw: &[String],
+        token_types: Option<&[i32]>,
+        bos_token_id: Option<u32>,
+        eos_token_id: Option<u32>,
+        pad_token_id: Option<u32>,
+        pre_tokenizer: Arc<dyn PreTokenizer>,
         ignore_merges: bool,
     ) -> Result<Self, TokenizerError> {
         if vocab.is_empty() {
@@ -409,6 +533,7 @@ impl BpeTokenizer {
             special_tokens,
             byte_to_id,
             byte_to_unicode,
+            pre_tokenizer,
             direct_token_to_id,
             ignore_merges,
             merges,
@@ -417,6 +542,16 @@ impl BpeTokenizer {
             eos_token_id,
             pad_token_id,
         })
+    }
+
+    #[must_use]
+    pub fn pre_tokenizer(&self) -> &dyn PreTokenizer {
+        &*self.pre_tokenizer
+    }
+
+    #[must_use]
+    pub fn pre_tokenizer_id(&self) -> &'static str {
+        self.pre_tokenizer.id()
     }
 
     #[must_use]
@@ -578,10 +713,18 @@ impl BpeTokenizer {
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        self.pre_tokenizer.split(text, &mut ranges);
         let mut ids: Vec<u32> = Vec::new();
         let mut next_ids: Vec<u32> = Vec::new();
         let mut direct_buf = String::new();
-        for piece in PreTokenIter::new(text, self.ignore_merges) {
+        for range in ranges {
+            let Some(piece) = text.get(range) else {
+                continue;
+            };
+            if piece.is_empty() {
+                continue;
+            }
             if self.ignore_merges {
                 direct_buf.clear();
                 for &b in piece.as_bytes() {
@@ -665,38 +808,6 @@ fn build_gpt2_byte_to_unicode() -> [char; 256] {
         }
     }
     table
-}
-
-/// Zero-dependency pre-tokenizer matching the Qwen2 / Qwen3.5 / Qwen4 byte-level BPE split pattern:
-/// - Qwen3.5: `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-/// - Qwen4 (`include_marks = true`): replaces `\p{L}` body/exclusion with `[\p{L}\p{M}]` per `tokenizer_config.json`.
-struct PreTokenIter<'a> {
-    rest: &'a str,
-    include_marks: bool,
-}
-
-impl<'a> PreTokenIter<'a> {
-    const fn new(text: &'a str, include_marks: bool) -> Self {
-        Self {
-            rest: text,
-            include_marks,
-        }
-    }
-}
-
-impl<'a> Iterator for PreTokenIter<'a> {
-    type Item = &'a str;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.rest.is_empty() {
-            return None;
-        }
-        let s = self.rest;
-        let len = next_qwen_pretoken_len(s, self.include_marks);
-        let piece = &s[..len];
-        self.rest = &s[len..];
-        Some(piece)
-    }
 }
 
 fn is_letter(c: char, qwen4_mode: bool) -> bool {
@@ -871,6 +982,7 @@ struct TokenizerBundleDto<'a> {
     bos_token_id: Option<u32>,
     eos_token_id: Option<u32>,
     pad_token_id: Option<u32>,
+    pre_tokenizer: &'static str,
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     ignore_merges: bool,
 }
@@ -884,6 +996,7 @@ struct TokenizerBundleOwnedDto {
     bos_token_id: Option<u32>,
     eos_token_id: Option<u32>,
     pad_token_id: Option<u32>,
+    pre_tokenizer: String,
     #[serde(default)]
     ignore_merges: bool,
 }
@@ -896,6 +1009,10 @@ pub enum TokenizerError {
     Io(std::io::Error),
     Json(serde_json::Error),
     EmptyVocabulary,
+    /// `tokenizer.ggml.pre` metadata is present in GGUF but is not a UTF-8 string.
+    InvalidPreTokenizerMetadata,
+    /// `tokenizer.ggml.pre` names a pre-tokenizer without a registered [`PreTokenizer`] implementation.
+    UnsupportedPreTokenizer(String),
     /// The requested end-of-sequence token is not among the control tokens.
     UnknownEosToken(String),
     /// A control token is empty or repeats an existing token.
@@ -925,6 +1042,12 @@ impl fmt::Display for TokenizerError {
             Self::Io(err) => write!(f, "tokenizer I/O error: {err}"),
             Self::Json(err) => write!(f, "tokenizer JSON error: {err}"),
             Self::EmptyVocabulary => write!(f, "tokenizer vocabulary is empty"),
+            Self::InvalidPreTokenizerMetadata => {
+                write!(f, "GGUF `tokenizer.ggml.pre` metadata must be a string")
+            }
+            Self::UnsupportedPreTokenizer(name) => {
+                write!(f, "unsupported GGUF pre-tokenizer `{name}`")
+            }
             Self::InvalidControlToken(name) => {
                 write!(
                     f,
@@ -971,7 +1094,38 @@ impl std::error::Error for TokenizerError {}
 
 #[cfg(test)]
 mod tests {
+    use crate::gguf_writer::{GgufKv, write_gguf};
+
     use super::*;
+
+    struct PreTokenIter<'a> {
+        text: &'a str,
+        ranges: std::vec::IntoIter<Range<usize>>,
+    }
+
+    impl<'a> PreTokenIter<'a> {
+        fn new(text: &'a str, include_marks: bool) -> Self {
+            let splitter = if include_marks {
+                Qwen2Split::with_marks()
+            } else {
+                Qwen2Split::new()
+            };
+            let mut ranges = Vec::new();
+            splitter.split(text, &mut ranges);
+            Self {
+                text,
+                ranges: ranges.into_iter(),
+            }
+        }
+    }
+
+    impl<'a> Iterator for PreTokenIter<'a> {
+        type Item = &'a str;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.ranges.next().map(|r| &self.text[r])
+        }
+    }
 
     fn synthetic_tokenizer() -> Result<BpeTokenizer, TokenizerError> {
         let b2u = build_gpt2_byte_to_unicode();
@@ -1127,7 +1281,126 @@ mod tests {
         tok_q4.write_bundle_json(&path)?;
         let reloaded = BpeTokenizer::from_bundle_json(&path)?;
         assert!(reloaded.ignore_merges());
+        assert_eq!(reloaded.pre_tokenizer_id(), "qwen4");
         assert_eq!(reloaded.encode("hello", true), vec![256]);
+        Ok(())
+    }
+
+    #[test]
+    fn pre_tokenizer_selection_honors_gguf_metadata_and_rejects_unknown_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let b2u = build_gpt2_byte_to_unicode();
+        let mut vocab: Vec<String> = b2u.iter().map(|ch| ch.to_string()).collect();
+        vocab.push("hello".to_owned());
+        let vocab_refs: Vec<&str> = vocab.iter().map(String::as_str).collect();
+        let types = vec![TOKEN_TYPE_NORMAL; vocab.len()];
+        let dir = tempfile::tempdir()?;
+
+        let write_tok_gguf =
+            |name: &str, pre_kv: Option<GgufKv<'_>>| -> Result<_, Box<dyn std::error::Error>> {
+                let mut kvs = vec![
+                    GgufKv::Str("general.architecture", "qwen35"),
+                    GgufKv::StrArray("tokenizer.ggml.tokens", &vocab_refs),
+                    GgufKv::StrArray("tokenizer.ggml.merges", &[]),
+                    GgufKv::I32Array("tokenizer.ggml.token_type", &types),
+                ];
+                if let Some(kv) = pre_kv {
+                    kvs.push(kv);
+                }
+                let path = dir.path().join(name);
+                let mut f = std::fs::File::create(&path)?;
+                write_gguf(&mut f, &kvs, &[])?;
+                Ok(path)
+            };
+
+        // Omitted, `"qwen2"`, and `"qwen35"` select `Qwen2Split::new()` (`ignore_merges = false`).
+        for (file, kv) in [
+            ("none.gguf", None),
+            (
+                "qwen2.gguf",
+                Some(GgufKv::Str("tokenizer.ggml.pre", "qwen2")),
+            ),
+            (
+                "qwen35.gguf",
+                Some(GgufKv::Str("tokenizer.ggml.pre", "qwen35")),
+            ),
+        ] {
+            let path = write_tok_gguf(file, kv)?;
+            let mut gguf = GgufFile::open(&path)?;
+            let tok = BpeTokenizer::from_gguf(&mut gguf)?;
+            assert_eq!(tok.pre_tokenizer_id(), "qwen2");
+            assert!(!tok.ignore_merges());
+            assert_eq!(tok.encode("hello", true).len(), 5);
+        }
+
+        // `"qwen4"` selects `Qwen2Split::with_marks()` (`ignore_merges = true`).
+        let q4_path = write_tok_gguf(
+            "qwen4.gguf",
+            Some(GgufKv::Str("tokenizer.ggml.pre", "qwen4")),
+        )?;
+        let mut q4_gguf = GgufFile::open(&q4_path)?;
+        let q4_tok = BpeTokenizer::from_gguf(&mut q4_gguf)?;
+        assert_eq!(q4_tok.pre_tokenizer_id(), "qwen4");
+        assert!(q4_tok.ignore_merges());
+        assert_eq!(q4_tok.encode("hello", true), vec![256]);
+
+        // Unknown string or non-string `tokenizer.ggml.pre` fails loudly instead of falling back.
+        let bad_name_path = write_tok_gguf(
+            "unknown.gguf",
+            Some(GgufKv::Str("tokenizer.ggml.pre", "unregistered-pre")),
+        )?;
+        let mut bad_name_gguf = GgufFile::open(&bad_name_path)?;
+        assert!(matches!(
+            BpeTokenizer::from_gguf(&mut bad_name_gguf),
+            Err(TokenizerError::UnsupportedPreTokenizer(ref n)) if n == "unregistered-pre"
+        ));
+
+        let bad_type_path =
+            write_tok_gguf("badtype.gguf", Some(GgufKv::U32("tokenizer.ggml.pre", 7)))?;
+        let mut bad_type_gguf = GgufFile::open(&bad_type_path)?;
+        assert!(matches!(
+            BpeTokenizer::from_gguf(&mut bad_type_gguf),
+            Err(TokenizerError::InvalidPreTokenizerMetadata)
+        ));
+
+        // Custom `PreTokenizer` injected into `BpeTokenizer` controls split boundaries directly:
+        // splitting per UTF-8 scalar prevents `"hello"` from merging across characters.
+        #[derive(Debug)]
+        struct PerCharSplit;
+        impl PreTokenizer for PerCharSplit {
+            fn id(&self) -> &'static str {
+                "per-char"
+            }
+            fn split(&self, text: &str, out: &mut Vec<Range<usize>>) {
+                out.clear();
+                for (i, ch) in text.char_indices() {
+                    out.push(i..i + ch.len_utf8());
+                }
+            }
+        }
+
+        let merged_tok = synthetic_tokenizer()?;
+        assert_eq!(merged_tok.encode("hello", false), vec![260]);
+        let mut char_vocab: Vec<String> = b2u.iter().map(|ch| ch.to_string()).collect();
+        char_vocab.extend(["he", "hel", "hell", "hello"].map(str::to_owned));
+        let merges = vec![
+            "h e".to_owned(),
+            "he l".to_owned(),
+            "hel l".to_owned(),
+            "hell o".to_owned(),
+        ];
+        let custom_tok = BpeTokenizer::from_parts_with_pre_tokenizer(
+            char_vocab,
+            &merges,
+            None,
+            None,
+            None,
+            None,
+            Arc::new(PerCharSplit),
+            false,
+        )?;
+        assert_eq!(custom_tok.pre_tokenizer_id(), "per-char");
+        assert_eq!(custom_tok.encode("hello", false).len(), 5);
         Ok(())
     }
 }
