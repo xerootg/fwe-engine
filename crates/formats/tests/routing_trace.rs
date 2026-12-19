@@ -187,3 +187,47 @@ fn ids_and_headers_out_of_range_are_not_records() {
         assert_eq!(damage.gaps, 1);
     }
 }
+
+#[test]
+fn replay_handles_all_uncached_and_mixed_uncached_groups() -> TestResult {
+    let lru = EvictionPolicy::Lru { second_chance: 0 };
+
+    // Reference full-cached totals from `geometry(6)` (`[41, 9, 9]` slots).
+    let cached_geom = geometry(6)?;
+    let mut cached_bank = ExpertBank::new(&cached_geom, lru);
+    let mut cached_reader = TraceReader::new(TRACE, LIMITS);
+    let cached_report = replay(&mut cached_reader, &mut cached_bank)?;
+
+    // Zero-budget bank: all three groups get 0 slots, zero hits, zero fills, and identical
+    // distinct `decode_selected` / `prompt_selected` totals across every record.
+    let zero_geom = geometry(0)?;
+    assert_eq!(slots(&zero_geom), [0, 0, 0]);
+    let mut zero_bank = ExpertBank::new(&zero_geom, lru);
+    let mut zero_reader = TraceReader::new(TRACE, LIMITS);
+    let zero_report = replay(&mut zero_reader, &mut zero_bank)?;
+    assert_eq!(zero_report.records, cached_report.records);
+    assert_eq!(zero_report.decode_selected, cached_report.decode_selected);
+    assert_eq!(zero_report.prompt_selected, cached_report.prompt_selected);
+    assert_eq!(zero_report.decode_hits, 0);
+    assert_eq!(zero_report.decode_fills, 0);
+    assert_eq!(zero_report.prompt_hits, 0);
+
+    // Mixed 3 MiB budget with `n_used = 8`: group 0 caches 20 slots (`>= 16`, holding full-layer
+    // `DecodeColumns` records), while groups 1 and 2 would fit only 4 slots (`< 8`) -> `[20, 0, 0]`.
+    let mixed_layouts = vec![
+        BankGroupLayout::new(vec![0, 1, 2, 3], 65_536, 65_536)?,
+        BankGroupLayout::new(vec![4], 131_072, 131_072)?,
+        BankGroupLayout::new(vec![5], 196_608, 196_608)?,
+    ];
+    let mixed_geom = BankGeometry::plan(3 << 20, 4096, Routing::new(6, 16, 8)?, mixed_layouts)?;
+    assert_eq!(slots(&mixed_geom), [20, 0, 0]);
+    let mut mixed_bank = ExpertBank::new(&mixed_geom, lru);
+    let mut mixed_reader = TraceReader::new(TRACE, LIMITS);
+    let mixed_report = replay(&mut mixed_reader, &mut mixed_bank)?;
+    assert_eq!(mixed_report.records, cached_report.records);
+    assert_eq!(mixed_report.decode_selected, cached_report.decode_selected);
+    assert_eq!(mixed_report.prompt_selected, cached_report.prompt_selected);
+    assert!(mixed_report.decode_hits > 0 && mixed_report.decode_hits < cached_report.decode_hits);
+    assert!(mixed_report.decode_fills > 0);
+    Ok(())
+}

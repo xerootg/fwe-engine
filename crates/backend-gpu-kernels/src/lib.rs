@@ -530,4 +530,280 @@ int main(int argc, char** argv) {
         }
         Ok(())
     }
+
+    fn extract_function_block<'a>(
+        source: &'a str,
+        signature_prefix: &str,
+    ) -> Result<&'a str, String> {
+        let start = source
+            .find(signature_prefix)
+            .ok_or_else(|| format!("missing `{signature_prefix}`"))?;
+        let rest = &source[start..];
+        let end_rel = rest
+            .find("\n}\n")
+            .ok_or_else(|| format!("unterminated `{signature_prefix}`"))?;
+        Ok(&rest[..end_rel + 2])
+    }
+
+    #[test]
+    fn warp_reduce_routes_every_stage_through_fwe_ieee_add_in_both_preludes() -> Result<(), String>
+    {
+        let sig = "__device__ __forceinline__ float fwe_warp_reduce_sum_xor_f32(float val)";
+        let cuda_fn = extract_function_block(CUDA_PRELUDE, sig)?;
+        let hip_fn = extract_function_block(HIP_PRELUDE, sig)?;
+        assert_eq!(
+            cuda_fn, hip_fn,
+            "CUDA and HIP warp butterfly reduce definitions must match line-for-line"
+        );
+        assert!(
+            !cuda_fn.contains('+'),
+            "warp butterfly reduce must not use raw `+` or `+=` operators:\n{cuda_fn}"
+        );
+        let stage_lines: Vec<&str> = cuda_fn
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("val ="))
+            .collect();
+        assert_eq!(
+            stage_lines,
+            [
+                "val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 16));",
+                "val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 8));",
+                "val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 4));",
+                "val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 2));",
+                "val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 1));",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prelude_warp_reduce_matches_unfused_butterfly_and_catches_contraction() -> Result<(), String>
+    {
+        use fwe_core::ieee_lane32::{butterfly_reduce_add_32, ieee_mul};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        struct TempFiles {
+            cpp: std::path::PathBuf,
+            bin: std::path::PathBuf,
+        }
+        impl Drop for TempFiles {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.cpp);
+                let _ = std::fs::remove_file(&self.bin);
+            }
+        }
+
+        let tag = format!(
+            "fwe_warp_reduce_probe_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir();
+        let files = TempFiles {
+            cpp: dir.join(format!("{tag}.cpp")),
+            bin: dir.join(&tag),
+        };
+
+        // Orthogonal XOR basis stub: when a 32-lane warp has non-zeros only at lanes
+        // `{0, 16, 8, 4, 2, 1}`, lane 0 observes `(p16, p8, p4, p2, p1)` across the five
+        // butterfly stages `16 -> 8 -> 4 -> 2 -> 1` without cross-term interference.
+        let stub_and_driver = r#"
+#include <math.h>
+#include <stdio.h>
+#include <stdint.h>
+
+#define __global__
+#define __device__
+#define __shared__
+#define __constant__
+#define __forceinline__ inline
+#define __restrict__
+
+static float g_peer_16 = 0.0f;
+static float g_peer_8  = 0.0f;
+static float g_peer_4  = 0.0f;
+static float g_peer_2  = 0.0f;
+static float g_peer_1  = 0.0f;
+
+template <typename MaskT, typename T>
+inline T __shfl_sync(MaskT, T val, int, int = 32) { return val; }
+
+template <typename MaskT, typename T>
+inline T __shfl_down_sync(MaskT, T val, unsigned int, int = 32) { return val; }
+
+template <typename MaskT>
+inline float __shfl_xor_sync(MaskT, float val, int lane_mask, int = 32) {
+    switch (lane_mask) {
+        case 16: return g_peer_16;
+        case 8:  return g_peer_8;
+        case 4:  return g_peer_4;
+        case 2:  return g_peer_2;
+        case 1:  return g_peer_1;
+        default: return val;
+    }
+}
+
+template <typename MaskT>
+inline unsigned long long __ballot_sync(MaskT, int pred) { return pred ? 1ull : 0ull; }
+"#;
+
+        let main_fn = r#"
+static float contracted_stage16_negative_control(float a, float b) {
+    float val = fwe_fma_f32(a, b, g_peer_16);
+    val = fwe_ieee_add_f32(val, g_peer_8);
+    val = fwe_ieee_add_f32(val, g_peer_4);
+    val = fwe_ieee_add_f32(val, g_peer_2);
+    val = fwe_ieee_add_f32(val, g_peer_1);
+    return val;
+}
+
+int main() {
+    unsigned int ua, ub, u16, u8, u4, u2, u1;
+    while (scanf("%x %x %x %x %x %x %x", &ua, &ub, &u16, &u8, &u4, &u2, &u1) == 7) {
+        const float a = fwe_uint_as_float(ua);
+        const float b = fwe_uint_as_float(ub);
+        g_peer_16 = fwe_uint_as_float(u16);
+        g_peer_8  = fwe_uint_as_float(u8);
+        g_peer_4  = fwe_uint_as_float(u4);
+        g_peer_2  = fwe_uint_as_float(u2);
+        g_peer_1  = fwe_uint_as_float(u1);
+        const float unfused = fwe_warp_reduce_sum_xor_f32(a * b);
+        const float contracted = contracted_stage16_negative_control(a, b);
+        printf("%08x %08x\n", fwe_float_as_uint(unfused), fwe_float_as_uint(contracted));
+    }
+    return 0;
+}
+"#;
+
+        let full_source =
+            format!("{stub_and_driver}\n#line 1 \"prelude_hip.cuh\"\n{HIP_PRELUDE}\n{main_fn}");
+        std::fs::write(&files.cpp, full_source)
+            .map_err(|e| format!("failed writing warp reduce probe C++: {e}"))?;
+
+        let compile = Command::new("c++")
+            .args([
+                "-std=c++20",
+                "-O2",
+                "-ffp-contract=off",
+                "-Wall",
+                "-Wextra",
+                "-Wno-unknown-pragmas",
+            ])
+            .arg(&files.cpp)
+            .arg("-lm")
+            .arg("-o")
+            .arg(&files.bin)
+            .output()
+            .map_err(|e| format!("failed spawning `c++` for warp reduce probe: {e}"))?;
+        if !compile.status.success() {
+            return Err(format!(
+                "`c++` failed compiling warp reduce probe ({}):\n{}",
+                compile.status,
+                String::from_utf8_lossy(&compile.stderr)
+            ));
+        }
+
+        // Probe tuples `(a, b, p16, p8, p4, p2, p1, must_differ_from_contracted)`:
+        // - Case 0: `(1 + 2^-23)^2 = 1 + 2^-22 + 2^-46`; unfused product rounds to `1 + 2^-22`,
+        //   cancelling `p16 = -(1 + 2^-22)` to `+0.0` (`0x0000_0000`), whereas contracted FMA
+        //   retains the `2^-46` tail (`0x2880_0000`).
+        // - Case 1: same cancellation plus sub-ULP `2^-47` (`0x2800_0000`) at stage 2: unfused
+        //   yields `2^-47`, whereas contracted FMA yields `3 * 2^-47` (`0x28c0_0000`).
+        // - Cases 2..5: non-associative cancellation triples placed across adjacent butterfly
+        //   stages so any stage reordering alters the rounded binary32 output.
+        let one_plus_ulp = 0x3f80_0001u32;
+        let neg_one_plus_2ulp = 0xbf80_0002u32;
+        let two_neg47 = 0x2800_0000u32;
+        let big = 1.0e8_f32.to_bits();
+        let neg_big = (-1.0e8_f32).to_bits();
+        let one = 1.0_f32.to_bits();
+        let cases: [([u32; 7], bool); 6] = [
+            (
+                [one_plus_ulp, one_plus_ulp, neg_one_plus_2ulp, 0, 0, 0, 0],
+                true,
+            ),
+            (
+                [
+                    one_plus_ulp,
+                    one_plus_ulp,
+                    neg_one_plus_2ulp,
+                    0,
+                    0,
+                    two_neg47,
+                    0,
+                ],
+                true,
+            ),
+            ([big, one, neg_big, one, 0, 0, 0], false),
+            ([0, one, big, neg_big, one, 0, 0], false),
+            ([0, one, 0, big, neg_big, one, 0], false),
+            ([0, one, 0, 0, big, neg_big, one], false),
+        ];
+
+        let mut input = String::new();
+        for &(vals, _) in &cases {
+            input.push_str(&format!(
+                "{:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}\n",
+                vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6]
+            ));
+        }
+
+        let mut child = Command::new(&files.bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed launching warp reduce probe: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(input.as_bytes())
+                .map_err(|e| format!("failed writing stdin to warp reduce probe: {e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("failed waiting on warp reduce probe: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "warp reduce probe failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), cases.len());
+
+        for ((vals, must_differ), line) in cases.iter().zip(lines.iter()) {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let [got_h, contracted_h] = parts[..] else {
+                return Err(format!("malformed warp reduce output: {line}"));
+            };
+            let got = u32::from_str_radix(got_h, 16).map_err(|e| e.to_string())?;
+            let contracted = u32::from_str_radix(contracted_h, 16).map_err(|e| e.to_string())?;
+
+            let mut lanes = [0.0_f32; 32];
+            lanes[0] = ieee_mul(f32::from_bits(vals[0]), f32::from_bits(vals[1]));
+            lanes[16] = f32::from_bits(vals[2]);
+            lanes[8] = f32::from_bits(vals[3]);
+            lanes[4] = f32::from_bits(vals[4]);
+            lanes[2] = f32::from_bits(vals[5]);
+            lanes[1] = f32::from_bits(vals[6]);
+            let expected = butterfly_reduce_add_32(lanes).to_bits();
+
+            assert_eq!(
+                got, expected,
+                "warp reduce mismatch for {vals:08x?}: prelude=0x{got:08x} rust=0x{expected:08x}"
+            );
+            if *must_differ {
+                assert_ne!(
+                    contracted, expected,
+                    "negative control failed to diverge from unfused butterfly reduce for {vals:08x?}"
+                );
+            }
+        }
+        Ok(())
+    }
 }

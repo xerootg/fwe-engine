@@ -140,15 +140,24 @@ __device__ __forceinline__ double fwe_fma_f64(double a, double b, double c) {
     return __builtin_fma(a, b, c);
 }
 
+#if defined(__clang__)
+#define FWE_NO_FP_CONTRACT _Pragma("clang fp contract(off)")
+#else
+#define FWE_NO_FP_CONTRACT
+#endif
+
 __device__ __forceinline__ float fwe_ieee_add_f32(float a, float b) {
+    FWE_NO_FP_CONTRACT
     return a + b;
 }
 
 __device__ __forceinline__ float fwe_ieee_sub_f32(float a, float b) {
+    FWE_NO_FP_CONTRACT
     return a - b;
 }
 
 __device__ __forceinline__ float fwe_ieee_mul_f32(float a, float b) {
+    FWE_NO_FP_CONTRACT
     return a * b;
 }
 
@@ -245,11 +254,11 @@ __device__ __forceinline__ float fwe_ieee_exp_f32(float x) {
 }
 
 __device__ __forceinline__ float fwe_warp_reduce_sum_xor_f32(float val) {
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 16);
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 8);
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 4);
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 2);
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 1);
+    val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 16));
+    val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 8));
+    val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 4));
+    val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 2));
+    val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 1));
     return val;
 }
 

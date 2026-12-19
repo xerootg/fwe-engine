@@ -2622,34 +2622,30 @@ impl CudaBackend {
             .ok_or(BackendError::InvalidCapability(
                 "device pointer range overflow",
             ))?;
-        let contains = |base: u64, cap_bytes: usize| -> bool {
-            u64::try_from(cap_bytes)
-                .ok()
-                .and_then(|c| base.checked_add(c))
-                .is_some_and(|limit| start >= base && end <= limit)
-        };
-        if self
+        // Read-only registered host regions can only match read-only `DevicePtr` handles; a
+        // writable `DevicePtr::new(raw, len)` forged over a registered address is rejected.
+        let in_device = self
             .live
             .user_device_buffers
             .iter()
-            .any(|b| contains(b.device_ptr(), b.byte_len()))
-            || self
-                .live
-                .user_host_buffers
-                .iter()
-                .filter_map(|(_, h)| h.mapped_device_ptr())
-                .any(|dp| contains(dp.raw(), dp.byte_len()))
-            || self
-                .live
-                .registered_regions
-                .iter()
-                .any(|r| contains(r.device_ptr().raw(), r.byte_len()))
-            || self
-                .live
-                .matrices
-                .iter()
-                .any(|m| contains(m.buffer.device_ptr(), m.buffer.byte_len()))
-        {
+            .any(|b| range_contains(b.device_ptr(), b.byte_len(), start, end));
+        let in_mapped_host = self
+            .live
+            .user_host_buffers
+            .iter()
+            .filter_map(|(_, h)| h.mapped_device_ptr())
+            .any(|dp| range_contains(dp.raw(), dp.byte_len(), start, end));
+        let in_registered = self
+            .live
+            .registered_regions
+            .iter()
+            .any(|r| registered_range_matches(r.device_ptr(), ptr));
+        let in_matrices = self
+            .live
+            .matrices
+            .iter()
+            .any(|m| range_contains(m.buffer.device_ptr(), m.buffer.byte_len(), start, end));
+        if in_device || in_mapped_host || in_registered || in_matrices {
             Ok(())
         } else {
             Err(BackendError::InvalidCapability(
@@ -2657,6 +2653,26 @@ impl CudaBackend {
             ))
         }
     }
+}
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+fn range_contains(base: u64, cap_bytes: usize, start: u64, end: u64) -> bool {
+    u64::try_from(cap_bytes)
+        .ok()
+        .and_then(|c| base.checked_add(c))
+        .is_some_and(|limit| start >= base && end <= limit)
+}
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+fn registered_range_matches(reg_ptr: DevicePtr, query_ptr: DevicePtr) -> bool {
+    let Ok(len_u64) = u64::try_from(query_ptr.byte_len()) else {
+        return false;
+    };
+    let Some(end) = query_ptr.raw().checked_add(len_u64) else {
+        return false;
+    };
+    query_ptr.is_read_only()
+        && range_contains(reg_ptr.raw(), reg_ptr.byte_len(), query_ptr.raw(), end)
 }
 
 impl DeviceAllocator for CudaBackend {
@@ -3180,6 +3196,30 @@ mod tests {
             classify_cuda_memory_topology(false, false, false),
             MemoryTopology::Discrete
         );
+    }
+
+    #[test]
+    fn registered_range_matches_enforces_read_only_and_bounds() -> Result<(), BackendError> {
+        let reg = DevicePtr::new_read_only(0x7000_0000, 128)?;
+        assert!(registered_range_matches(reg, reg));
+        assert!(registered_range_matches(reg, reg.slice(16, 48)?));
+
+        // A writable `DevicePtr` forged over a read-only registered region must be rejected.
+        let forged_writable = DevicePtr::new(0x7000_0000, 128)?;
+        assert!(!registered_range_matches(reg, forged_writable));
+        let forged_sub = DevicePtr::new(0x7000_0010, 48)?;
+        assert!(!registered_range_matches(reg, forged_sub));
+
+        // Out-of-bounds and wrapping read-only ranges must also be rejected.
+        let past_end = DevicePtr::new_read_only(0x7000_0000, 129)?;
+        assert!(!registered_range_matches(reg, past_end));
+        let shifted = DevicePtr::new_read_only(0x7000_0060, 48)?;
+        assert!(!registered_range_matches(reg, shifted));
+        let before_start = DevicePtr::new_read_only(0x6fff_fff0, 32)?;
+        assert!(!registered_range_matches(reg, before_start));
+        assert!(DevicePtr::new_read_only(u64::MAX - 7, 16).is_err());
+        assert!(!range_contains(u64::MAX - 7, 16, u64::MAX - 7, u64::MAX));
+        Ok(())
     }
 
     #[cfg(not(feature = "cuda"))]
