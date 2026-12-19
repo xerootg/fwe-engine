@@ -42,14 +42,15 @@ const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Immutable server configuration shared across connection handler threads.
 #[derive(Debug)]
-pub(crate) struct ServerConfig {
-    pub(crate) model_alias: String,
-    pub(crate) model_path_label: String,
-    pub(crate) max_seq_len: usize,
-    pub(crate) default_max_tokens: usize,
-    pub(crate) api_key: Option<String>,
-    pub(crate) static_dir: Option<PathBuf>,
-    pub(crate) created_unix: u64,
+struct ServerConfig {
+    model_alias: String,
+    model_path_label: String,
+    /// Decode settings; the slot gets its copy from here, the HTTP side reads the context size.
+    slot: SlotSettings,
+    default_max_tokens: usize,
+    api_key: Option<String>,
+    static_dir: Option<PathBuf>,
+    created_unix: u64,
 }
 
 enum StreamEvent {
@@ -353,18 +354,18 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let cfg = ServerConfig {
         model_alias,
         model_path_label,
-        max_seq_len,
+        slot: SlotSettings {
+            max_seq_len,
+            use_mtp,
+            spec_ngram,
+            spec_draft_max,
+        },
         default_max_tokens,
         api_key,
         static_dir: canonical_static,
         created_unix,
     };
-    let settings = SlotSettings {
-        max_seq_len,
-        use_mtp,
-        spec_ngram,
-        spec_draft_max,
-    };
+    let settings = cfg.slot;
     let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tokenizer))?;
     // The slot stays on this thread, the one that initialized the CUDA context.
     let mut slot = ModelSlot::new(engine, settings, tokenizer, vocab_size, stop_token_ids);

@@ -17,13 +17,25 @@ const MAX_STATIC_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(super) struct HttpRequest {
-    pub(super) method: String,
-    pub(super) path: String,
+    method: String,
+    path: String,
     headers: Vec<(String, String)>,
-    pub(super) body: Vec<u8>,
+    body: Vec<u8>,
 }
 
 impl HttpRequest {
+    pub(super) fn method(&self) -> &str {
+        &self.method
+    }
+
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(super) fn body(&self) -> &[u8] {
+        &self.body
+    }
+
     pub(super) fn header(&self, lower_name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -34,7 +46,7 @@ impl HttpRequest {
 
 /// `Read` adapter over `TcpStream` that enforces a single cumulative deadline across every
 /// underlying `read()` syscall, preventing slowloris trickle attacks inside headers or bodies.
-pub(super) struct DeadlineReader<'a> {
+struct DeadlineReader<'a> {
     stream: &'a mut TcpStream,
     deadline: Instant,
 }
@@ -63,7 +75,7 @@ impl Read for DeadlineReader<'_> {
     }
 }
 
-pub(super) fn map_read_err(err: &io::Error, context: &str) -> (u16, &'static str, String) {
+fn map_read_err(err: &io::Error, context: &str) -> (u16, &'static str, String) {
     if err.kind() == io::ErrorKind::TimedOut || err.kind() == io::ErrorKind::WouldBlock {
         (408, "Request Timeout", "HTTP request read timed out".into())
     } else {
@@ -72,7 +84,7 @@ pub(super) fn map_read_err(err: &io::Error, context: &str) -> (u16, &'static str
 }
 
 /// Reads a single `\n`-terminated line without ever buffering more than `max_bytes` bytes.
-pub(super) fn read_line_bounded<R: BufRead>(
+fn read_line_bounded<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
     overflow_status: (u16, &'static str, &'static str),
@@ -114,7 +126,7 @@ pub(super) fn read_line_bounded<R: BufRead>(
     }
 }
 
-pub(super) fn is_valid_header_name(name: &str) -> bool {
+fn is_valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
             b.is_ascii_alphanumeric()
@@ -307,9 +319,7 @@ pub(super) fn read_http_request(
     }))
 }
 
-pub(super) fn read_chunked_body<R: BufRead>(
-    reader: &mut R,
-) -> Result<Vec<u8>, (u16, &'static str, String)> {
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'static str, String)> {
     let mut out = Vec::new();
     loop {
         let Some(raw_size) = read_line_bounded(
@@ -421,7 +431,7 @@ pub(super) fn is_authorized(req: &HttpRequest, expected_key: Option<&str>) -> bo
 }
 
 /// Constant-time secret comparison whose loop trip count depends solely on `expected.len()`.
-pub(super) fn constant_time_eq(candidate: &[u8], expected: &[u8]) -> bool {
+fn constant_time_eq(candidate: &[u8], expected: &[u8]) -> bool {
     let mut diff = candidate.len() ^ expected.len();
     for (i, &exp_byte) in expected.iter().enumerate() {
         let cand_byte = if candidate.is_empty() {
@@ -434,7 +444,7 @@ pub(super) fn constant_time_eq(candidate: &[u8], expected: &[u8]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
-pub(super) fn percent_decode_path(raw: &str) -> Result<String, &'static str> {
+fn percent_decode_path(raw: &str) -> Result<String, &'static str> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -554,7 +564,7 @@ pub(super) fn write_empty_cors(
     stream.flush()
 }
 
-pub(super) fn write_plain_response(
+fn write_plain_response(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,

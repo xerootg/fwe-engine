@@ -26,6 +26,7 @@ pub const MAX_MERGES_COUNT: usize = 524_288;
 pub const MAX_MERGES_BYTES: usize = 64 * 1024 * 1024;
 
 /// GGUF `token_type` discriminants for special/control tokens.
+const TOKEN_TYPE_NORMAL: i32 = 1;
 const TOKEN_TYPE_CONTROL: i32 = 3;
 const TOKEN_TYPE_USER_DEFINED: i32 = 4;
 
@@ -264,32 +265,29 @@ impl BpeTokenizer {
     }
 
     /// A merge-free byte-level tokenizer: ids `0..256` are the 256 bytes in GPT-2 byte-to-unicode
-    /// order, followed by `controls` as control tokens (`eos` is the id of `controls[eos]`
-    /// when given). Every UTF-8 string encodes and decodes losslessly.
-    pub fn byte_level(controls: &[&str], eos: Option<usize>) -> Result<Self, TokenizerError> {
+    /// order, followed by `controls` as control tokens; `eos`, when given, must name one of them.
+    /// Every UTF-8 string encodes and decodes losslessly.
+    pub fn byte_level(controls: &[&str], eos: Option<&str>) -> Result<Self, TokenizerError> {
         let mut vocab: Vec<String> = build_gpt2_byte_to_unicode()
             .iter()
             .map(char::to_string)
             .collect();
-        let mut types = vec![1i32; vocab.len()];
+        let mut types = vec![TOKEN_TYPE_NORMAL; vocab.len()];
         for control in controls {
             vocab.push((*control).to_owned());
             types.push(TOKEN_TYPE_CONTROL);
         }
-        let vocab_size = vocab.len();
-        let eos_id = eos
-            .map(|i| {
-                let id = u32::try_from(256 + i).map_err(|_| TokenizerError::VocabOverflow)?;
-                if i < controls.len() {
-                    Ok(id)
-                } else {
-                    Err(TokenizerError::InvalidTokenId {
-                        token_id: id,
-                        vocab_size,
-                    })
-                }
-            })
-            .transpose()?;
+        let eos_id = match eos {
+            None => None,
+            Some(name) => {
+                let index = vocab
+                    .iter()
+                    .skip(256)
+                    .position(|t| t == name)
+                    .ok_or_else(|| TokenizerError::UnknownEosToken(name.to_owned()))?;
+                Some(u32::try_from(256 + index).map_err(|_| TokenizerError::VocabOverflow)?)
+            }
+        };
         Self::from_parts(vocab, &[], Some(&types), None, eos_id, None)
     }
 
@@ -895,6 +893,8 @@ pub enum TokenizerError {
     Io(std::io::Error),
     Json(serde_json::Error),
     EmptyVocabulary,
+    /// The requested end-of-sequence token is not among the control tokens.
+    UnknownEosToken(String),
     VocabOverflow,
     MissingByteToken(u8),
     TokenTypeLengthMismatch {
@@ -920,6 +920,9 @@ impl fmt::Display for TokenizerError {
             Self::Io(err) => write!(f, "tokenizer I/O error: {err}"),
             Self::Json(err) => write!(f, "tokenizer JSON error: {err}"),
             Self::EmptyVocabulary => write!(f, "tokenizer vocabulary is empty"),
+            Self::UnknownEosToken(name) => {
+                write!(f, "end-of-sequence token `{name}` is not a control token")
+            }
             Self::VocabOverflow => write!(f, "tokenizer index exceeds u32"),
             Self::MissingByteToken(b) => {
                 write!(
@@ -991,7 +994,8 @@ mod tests {
 
     #[test]
     fn byte_level_round_trips_text_and_controls() -> Result<(), TokenizerError> {
-        let tok = BpeTokenizer::byte_level(&["<|im_start|>", "<|im_end|>"], Some(1))?;
+        let tok = BpeTokenizer::byte_level(&["<|im_start|>", "<|im_end|>"], Some("<|im_end|>"))?;
+        assert!(BpeTokenizer::byte_level(&["<|im_end|>"], Some("<|eos|>")).is_err());
         assert_eq!(tok.vocab_size(), 258);
         assert_eq!(tok.eos_token_id(), Some(257));
         let text = "<|im_start|>user\nhé llo<|im_end|>";

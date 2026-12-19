@@ -9,6 +9,7 @@ use fwe_formats::tokenizer::BpeTokenizer;
 use serde_json::{Value, json};
 
 use super::fake::FakeEngine;
+use super::slot::SlotSettings;
 use super::{ServerConfig, run_slot_worker, start_http};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -18,18 +19,26 @@ const API_KEY: &str = "loopback-key";
 fn tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error>> {
     Ok(BpeTokenizer::byte_level(
         &["<|im_start|>", "<|im_end|>", "<think>", "</think>"],
-        Some(1),
+        Some("<|im_end|>"),
     )?)
 }
 
 /// Starts a server on an ephemeral loopback port with `engine` on its own worker thread.
+///
+/// The acceptor and worker threads live until the test binary exits: the shared state keeps the
+/// job sender alive, and a test server needs no shutdown path.
 fn start(engine: FakeEngine) -> Result<SocketAddr, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let cfg = ServerConfig {
         model_alias: "fake".to_owned(),
         model_path_label: "fake.gguf".to_owned(),
-        max_seq_len: 4096,
+        slot: SlotSettings {
+            max_seq_len: 4096,
+            use_mtp: false,
+            spec_ngram: 0,
+            spec_draft_max: None,
+        },
         default_max_tokens: 64,
         api_key: Some(API_KEY.to_owned()),
         static_dir: None,
@@ -219,6 +228,6 @@ fn a_disconnected_stream_stops_the_slot() -> TestResult {
         log.stopped_by_client(),
         "slot kept generating after the client left"
     );
-    assert!(log.emitted() < 2000, "emitted {}", log.emitted());
+    assert!(log.emitted() < 1000, "emitted {}", log.emitted());
     Ok(())
 }

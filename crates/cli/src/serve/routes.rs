@@ -22,7 +22,7 @@ use super::slot::{GenerationOutcome, GenerationRequest};
 use super::{EnqueuedJob, InferenceJob, READ_TIMEOUT, SharedState, StreamEvent, WRITE_TIMEOUT};
 
 #[derive(Debug, Clone, Deserialize)]
-pub(super) struct LegacyCompletionRequest {
+struct LegacyCompletionRequest {
     #[serde(default)]
     model: Option<String>,
     prompt: String,
@@ -45,7 +45,7 @@ pub(super) struct LegacyCompletionRequest {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(super) struct UsageOut {
+struct UsageOut {
     prompt_tokens: usize,
     completion_tokens: usize,
     total_tokens: usize,
@@ -70,14 +70,14 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         }
     };
 
-    let route = req.path.split('?').next().unwrap_or(req.path.as_str());
+    let route = req.path().split('?').next().unwrap_or(req.path());
 
-    if req.method == "OPTIONS" {
+    if req.method() == "OPTIONS" {
         let _ = write_empty_cors(&mut stream, 204, "No Content");
         return;
     }
 
-    if (req.method == "GET" || req.method == "HEAD") && route == "/health" {
+    if (req.method() == "GET" || req.method() == "HEAD") && route == "/health" {
         let payload = br#"{"status":"ok"}"#;
         let _ = write_bytes_response(
             &mut stream,
@@ -85,7 +85,7 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
             "OK",
             "application/json",
             payload,
-            req.method == "HEAD",
+            req.method() == "HEAD",
         );
         return;
     }
@@ -105,7 +105,7 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         return;
     }
 
-    match (req.method.as_str(), route) {
+    match (req.method(), route) {
         ("GET", "/v1/models" | "/models") => {
             let body = json!({
                 "object": "list",
@@ -121,7 +121,7 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         ("GET", "/props") => {
             let body = json!({
                 "default_generation_settings": {
-                    "n_ctx": state.cfg.max_seq_len,
+                    "n_ctx": state.cfg.slot.max_seq_len,
                     "n_predict": state.cfg.default_max_tokens,
                     "model": state.cfg.model_alias
                 },
@@ -138,7 +138,7 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
             let body = json!([{
                 "id": 0,
                 "is_processing": busy,
-                "n_ctx": state.cfg.max_seq_len
+                "n_ctx": state.cfg.slot.max_seq_len
             }]);
             let _ = write_json_response(&mut stream, 200, "OK", &body);
         }
@@ -150,7 +150,7 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         }
         ("GET" | "HEAD", _) if state.cfg.static_dir.is_some() => {
             if let Some(ref root) = state.cfg.static_dir {
-                serve_static_file(root, route, req.method == "HEAD", &mut stream);
+                serve_static_file(root, route, req.method() == "HEAD", &mut stream);
             }
         }
         _ => {
@@ -158,20 +158,20 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
                 &mut stream,
                 404,
                 "Not Found",
-                &json!({"error": {"message": format!("unknown route `{} {}`", req.method, route), "type": "invalid_request_error"}}),
+                &json!({"error": {"message": format!("unknown route `{} {}`", req.method(), route), "type": "invalid_request_error"}}),
             );
         }
     }
 }
 
-pub(super) struct CompletionJobSpec {
+struct CompletionJobSpec {
     prompt_tokens: Vec<u32>,
     max_tokens: usize,
     sampling: SamplingParams,
     splitter: StreamContentSplitter,
 }
 
-pub(super) enum CompletionMode<'a> {
+enum CompletionMode<'a> {
     Chat {
         completion_id: &'a str,
         created: u64,
@@ -187,7 +187,7 @@ pub(super) enum CompletionMode<'a> {
     },
 }
 
-pub(super) fn validate_common_params(
+fn validate_common_params(
     max_tokens: usize,
     temperature: Option<f32>,
     top_p: Option<f32>,
@@ -211,12 +211,8 @@ pub(super) fn validate_common_params(
     Ok(sampling)
 }
 
-pub(super) fn handle_chat_completions(
-    state: &SharedState,
-    req: &HttpRequest,
-    stream: &mut TcpStream,
-) {
-    let parsed: ChatCompletionRequest = match serde_json::from_slice(&req.body) {
+fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut TcpStream) {
+    let parsed: ChatCompletionRequest = match serde_json::from_slice(req.body()) {
         Ok(r) => r,
         Err(err) => {
             let _ = write_json_response(
@@ -310,12 +306,8 @@ pub(super) fn handle_chat_completions(
     );
 }
 
-pub(super) fn handle_legacy_completions(
-    state: &SharedState,
-    req: &HttpRequest,
-    stream: &mut TcpStream,
-) {
-    let parsed: LegacyCompletionRequest = match serde_json::from_slice(&req.body) {
+fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mut TcpStream) {
+    let parsed: LegacyCompletionRequest = match serde_json::from_slice(req.body()) {
         Ok(r) => r,
         Err(err) => {
             let _ = write_json_response(
@@ -383,19 +375,19 @@ pub(super) fn handle_legacy_completions(
     );
 }
 
-pub(super) fn execute_completion_http(
+fn execute_completion_http(
     state: &SharedState,
     stream: &mut TcpStream,
     spec: CompletionJobSpec,
     mode: CompletionMode<'_>,
 ) {
     let prompt_len = spec.prompt_tokens.len();
-    if prompt_len == 0 || prompt_len >= state.cfg.max_seq_len {
+    if prompt_len == 0 || prompt_len >= state.cfg.slot.max_seq_len {
         let _ = write_json_response(
             stream,
             400,
             "Bad Request",
-            &json!({"error": {"message": format!("prompt token count {prompt_len} outside valid range 1..{}", state.cfg.max_seq_len), "type": "invalid_request_error"}}),
+            &json!({"error": {"message": format!("prompt token count {prompt_len} outside valid range 1..{}", state.cfg.slot.max_seq_len), "type": "invalid_request_error"}}),
         );
         return;
     }
@@ -739,7 +731,7 @@ pub(super) fn execute_completion_http(
     }
 }
 
-pub(super) fn enqueue_inference_job(
+fn enqueue_inference_job(
     state: &SharedState,
     spec: CompletionJobSpec,
 ) -> Result<EnqueuedJob, (u16, &'static str, &'static str)> {
