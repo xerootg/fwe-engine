@@ -4,6 +4,7 @@
 //! domain types at load time.
 
 pub mod bundle;
+pub mod expert_store;
 pub mod gguf;
 pub mod gguf_writer;
 pub mod io;

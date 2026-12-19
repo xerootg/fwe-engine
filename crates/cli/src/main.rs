@@ -3,6 +3,7 @@
 mod call_trace;
 mod chat;
 mod engine;
+mod expert_store_cmd;
 mod fpga_call_bench;
 mod fpga_moe_bench;
 mod fpga_queue_bench;
@@ -77,6 +78,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "plan" => cmd_plan(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
         "pack-model" => cmd_pack_model(&args[1..]),
+        "pack-experts" => expert_store_cmd::cmd_pack_experts(&args[1..]),
+        "inspect-store" => expert_store_cmd::cmd_inspect_store(&args[1..]),
+        "verify-store" => expert_store_cmd::cmd_verify_store(&args[1..]),
         "bench-cpu" => cmd_bench_cpu(&args[1..]),
         "bench-cuda" => {
             if args.len() > 1 {
@@ -124,6 +128,11 @@ fn print_usage() {
     println!("Commands:");
     println!("  inspect-spec                       Print canonical Qwen3.8-27B topology");
     println!("  inspect-gguf <path.gguf>           Parse GGUF v3 metadata and tensor breakdown");
+    println!("  pack-experts <in.gguf> <out.k3xs>  Pack every routed expert into a K3XS v1 store");
+    println!("  inspect-store <store.k3xs>         Validate and print a K3XS v1 store's index");
+    println!(
+        "  verify-store <store.k3xs> <in.gguf> [--per-layer N]  Check a store against its GGUF"
+    );
     println!(
         "  plan [--u200] [--cptc]             Compute role-split placement across CPU/GPU/FPGA"
     );
