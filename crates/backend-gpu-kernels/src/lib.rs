@@ -1010,7 +1010,9 @@ int main() {
             Ok(())
         };
 
-        // 1. CUDA prelude under contracting `c++ -ffp-contract=fast`: `__fadd_rn` blocks FMA fusion.
+        // 1. Both CUDA and HIP preludes run unconditionally under contracting `c++ -ffp-contract=fast`:
+        //    CUDA's `__fadd_rn` and HIP's per-function contraction barrier must block FMA fusion
+        //    while `raw_unprotected_warp_reduce` contracts to `0x2880_0000`.
         run_case(
             "c++",
             "-ffp-contract=fast",
@@ -1019,10 +1021,17 @@ int main() {
             "prelude_cuda.cuh",
             CUDA_PRELUDE,
         )?;
+        run_case(
+            "c++",
+            "-ffp-contract=fast",
+            "hip",
+            "",
+            "prelude_hip.cuh",
+            HIP_PRELUDE,
+        )?;
 
-        // 2. HIP prelude under Clang `-ffp-contract=fast-honor-pragmas` (`hipRTC`'s front-end):
-        //    `fwe_ieee_add_f32`'s `_Pragma("clang fp contract(off)")` blocks FMA fusion even when
-        //    compiled without `-ffp-contract=off`.
+        // 2. Also exercise Clang `-ffp-contract=fast-honor-pragmas` (`hipRTC`'s front-end) when
+        //    `clang++` is installed on the host.
         let clang_available = Command::new("clang++")
             .arg("--version")
             .output()
@@ -1031,11 +1040,15 @@ int main() {
             run_case(
                 "clang++",
                 "-ffp-contract=fast-honor-pragmas",
-                "hip",
+                "hip_clang",
                 "",
                 "prelude_hip.cuh",
                 HIP_PRELUDE,
             )?;
+        } else {
+            eprintln!(
+                "note: `clang++` not on PATH; HIP contraction already verified under `c++ -ffp-contract=fast`"
+            );
         }
 
         Ok(())

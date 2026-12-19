@@ -141,23 +141,28 @@ __device__ __forceinline__ double fwe_fma_f64(double a, double b, double c) {
 }
 
 #if defined(__clang__)
-#define FWE_NO_FP_CONTRACT _Pragma("clang fp contract(off)")
+#define FWE_NO_FP_CONTRACT_ATTR
+#define FWE_NO_FP_CONTRACT_STMT _Pragma("clang fp contract(off)")
+#elif defined(__GNUC__)
+#define FWE_NO_FP_CONTRACT_ATTR __attribute__((optimize("fp-contract=off")))
+#define FWE_NO_FP_CONTRACT_STMT
 #else
-#define FWE_NO_FP_CONTRACT
+#define FWE_NO_FP_CONTRACT_ATTR
+#define FWE_NO_FP_CONTRACT_STMT
 #endif
 
-__device__ __forceinline__ float fwe_ieee_add_f32(float a, float b) {
-    FWE_NO_FP_CONTRACT
+__device__ __forceinline__ FWE_NO_FP_CONTRACT_ATTR float fwe_ieee_add_f32(float a, float b) {
+    FWE_NO_FP_CONTRACT_STMT
     return a + b;
 }
 
-__device__ __forceinline__ float fwe_ieee_sub_f32(float a, float b) {
-    FWE_NO_FP_CONTRACT
+__device__ __forceinline__ FWE_NO_FP_CONTRACT_ATTR float fwe_ieee_sub_f32(float a, float b) {
+    FWE_NO_FP_CONTRACT_STMT
     return a - b;
 }
 
-__device__ __forceinline__ float fwe_ieee_mul_f32(float a, float b) {
-    FWE_NO_FP_CONTRACT
+__device__ __forceinline__ FWE_NO_FP_CONTRACT_ATTR float fwe_ieee_mul_f32(float a, float b) {
+    FWE_NO_FP_CONTRACT_STMT
     return a * b;
 }
 

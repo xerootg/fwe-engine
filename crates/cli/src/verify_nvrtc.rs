@@ -8,7 +8,9 @@ use core::ffi::CStr;
 use fwe_backend_cuda::nvrtc::{
     ComputeArch, CudaKernelBundle, CudaTarget, NvrtcCompiler, nvrtc_version,
 };
-use fwe_backend_cuda::ptx_abi::{CudaParamKind, parse_ptx_kernels, strip_ptx_comments};
+use fwe_backend_cuda::ptx_abi::{
+    CudaParamKind, is_ptx_ident_char, parse_ptx_kernels, strip_ptx_comments,
+};
 use fwe_core::backend::{
     CompileOptions, CompiledModule, DeviceCodeCompiler, DeviceTarget, KernelBundle, KernelUnit,
 };
@@ -129,9 +131,10 @@ fn extract_ptx_entry_body<'a>(clean_ptx: &'a str, entry_name: &str) -> Result<&'
             }
             _ => {}
         }
-        if brace_depth == 0 && clean_ptx[pos..].starts_with(".entry") {
-            let after_kw = pos + ".entry".len();
-            if after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace() {
+        if brace_depth == 0 && bytes[pos..].starts_with(b".entry") {
+            let prev_ok = pos == 0 || !is_ptx_ident_char(bytes[pos - 1]);
+            let after_kw = pos + b".entry".len();
+            if prev_ok && after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace() {
                 let rest = clean_ptx[after_kw..].trim_start();
                 if let Some(after_name) = rest.strip_prefix(entry_name)
                     && (after_name.is_empty()
@@ -195,6 +198,43 @@ fn parse_u32_literal(tok: &str) -> Option<u32> {
     }
 }
 
+fn first_top_level_operand(text: &str) -> &str {
+    let mut depth = 0usize;
+    for (i, &b) in text.as_bytes().iter().enumerate() {
+        match b {
+            b'{' | b'[' | b'(' => depth += 1,
+            b'}' | b']' | b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return text[..i].trim(),
+            _ => {}
+        }
+    }
+    text.trim()
+}
+
+fn invalidate_dst_registers<'a>(
+    dst_op: &'a str,
+    const_u32: &mut std::collections::HashMap<&'a str, u32>,
+) {
+    let bytes = dst_op.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            if i > start + 1 {
+                const_u32.remove(&dst_op[start..i]);
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Verifies that `ptx` compiled from [`WARP_REDUCE_PROBE_SOURCE`] scopes to the
 /// `fwe_warp_reduce_contraction_probe` `.entry` body and lowers all five butterfly stages of
 /// `fwe_warp_reduce_sum_xor_f32` in exact interleaved order `[16, 8, 4, 2, 1]` paired one-for-one
@@ -241,15 +281,25 @@ fn verify_uncontracted_warp_reduce_ptx(ptx: &str, fast_math: bool) -> Result<(),
         let rest = s[opcode.len()..].trim();
 
         if matches!(opcode, "mov.u32" | "mov.b32" | "mov.s32") {
-            let mut parts = rest.split(',').map(str::trim);
-            if let (Some(dst), Some(src), None) = (parts.next(), parts.next(), parts.next()) {
+            let dst_op = first_top_level_operand(rest);
+            let after_dst = rest
+                .get(dst_op.len()..)
+                .and_then(|tail| tail.trim_start().strip_prefix(','))
+                .map(str::trim);
+            if !dst_op.contains('{')
+                && !dst_op.contains('|')
+                && let Some(src) = after_dst
+                && !src.contains(',')
+            {
                 if let Some(val) = parse_u32_literal(src) {
-                    const_u32.insert(dst, val);
+                    const_u32.insert(dst_op, val);
                 } else if let Some(&aliased) = const_u32.get(src) {
-                    const_u32.insert(dst, aliased);
+                    const_u32.insert(dst_op, aliased);
                 } else {
-                    const_u32.remove(dst);
+                    invalidate_dst_registers(dst_op, &mut const_u32);
                 }
+            } else {
+                invalidate_dst_registers(dst_op, &mut const_u32);
             }
             continue;
         }
@@ -288,9 +338,16 @@ fn verify_uncontracted_warp_reduce_ptx(ptx: &str, fast_math: bool) -> Result<(),
             continue;
         }
 
-        // Any other register-writing instruction invalidates tracked constant value in its dst.
-        if let Some(dst_op) = rest.split(',').next().map(str::trim) {
-            const_u32.remove(dst_op);
+        // Any other register-writing instruction (including `{ %r10, %r11 }` vector unpacking)
+        // invalidates tracked constants in all destination registers.
+        if !matches!(opcode, "ret" | "exit" | "trap" | "brkpt")
+            && !opcode.starts_with("st.")
+            && !opcode.starts_with("bra")
+            && !opcode.starts_with("bar")
+            && !opcode.starts_with("membar")
+            && !opcode.starts_with("fence")
+        {
+            invalidate_dst_registers(first_top_level_operand(rest), &mut const_u32);
         }
     }
 
@@ -590,5 +647,21 @@ mod tests {
         // Unrounded `add.ftz.f32` is rejected in both modes.
         let unrounded_ptx = valid_ptx.replace("add.rn.f32", "add.ftz.f32");
         assert!(verify_uncontracted_warp_reduce_ptx(&unrounded_ptx, true).is_err());
+
+        // Multi-byte UTF-8 in `.file` / top-level directives, `foo.entry` identifier prefixes, and
+        // `{ %r10, %r11 }` vector-destination constant clobbers must be handled safely without panic.
+        let utf8_and_prefix_ptx = format!(
+            ".file 1 \"/tmp//\u{03bb}_dir/*x*/probe.cu\"\n// \u{03bb}\n.global .u32 foo.entry;\n{valid_ptx}"
+        );
+        assert_eq!(
+            verify_uncontracted_warp_reduce_ptx(&utf8_and_prefix_ptx, false),
+            Ok(())
+        );
+        let vec_clobber_ptx = valid_ptx.replacen(
+            "mov.u32 \t%r11, 8;",
+            "mov.u32 \t%r11, 8;\n\tmov.b64 \t{%r10, %r11}, %rd0;",
+            1,
+        );
+        assert!(verify_uncontracted_warp_reduce_ptx(&vec_clobber_ptx, false).is_err());
     }
 }
