@@ -172,9 +172,13 @@ impl Glm5Spec {
         if hidden == 0 {
             return Err(Glm5Error::ZeroSize("hidden size"));
         }
-        if hidden.checked_mul(HC_STREAMS).is_none() {
+        if hidden
+            .checked_mul(HC_STREAMS)
+            .and_then(|n| n.checked_mul(core::mem::size_of::<f32>()))
+            .is_none_or(|b| isize::try_from(b).is_err())
+        {
             return Err(Glm5Error::InvalidConfig(
-                "hidden size * HC_STREAMS overflows usize",
+                "hidden size * HC_STREAMS overflows allocation limit",
             ));
         }
         if mixers.is_empty() {
@@ -499,6 +503,20 @@ impl Glm5FfnSpec {
         }
         if shared_ffn == 0 {
             return Err(Glm5Error::ZeroSize("shared expert intermediate size"));
+        }
+        let f32_fits = [dense_ffn, expert_ffn, shared_ffn, num_experts]
+            .iter()
+            .all(|&n| {
+                n.checked_mul(core::mem::size_of::<f32>())
+                    .is_some_and(|b| isize::try_from(b).is_ok())
+            });
+        let idx_fits = num_experts
+            .checked_mul(core::mem::size_of::<usize>())
+            .is_some_and(|b| isize::try_from(b).is_ok());
+        if !f32_fits || !idx_fits {
+            return Err(Glm5Error::InvalidConfig(
+                "FFN width or expert count overflows allocation limit",
+            ));
         }
         if !(routed_scale.is_finite() && routed_scale > 0.0) {
             return Err(Glm5Error::InvalidConfig(

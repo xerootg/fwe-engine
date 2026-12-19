@@ -255,6 +255,43 @@ pub fn vec_dot(weight: DotWeight, row: &[u8], activation: &[u8]) -> Result<f32, 
     })
 }
 
+/// Upper-bound scratch bytes needed to quantize any activation row up to `max_cols` elements into
+/// either [`ActivationFormat::Q8_0`] or [`ActivationFormat::Q8K`].
+#[must_use]
+pub const fn max_activation_scratch_bytes(max_cols: usize) -> Option<usize> {
+    let Some(padded) = max_cols.checked_next_multiple_of(QK_K) else {
+        return None;
+    };
+    (padded / QK_K).checked_mul(Q8_K_BLOCK_BYTES)
+}
+
+/// Zero-allocation variant of [`mat_vec`] using caller-supplied `xq_scratch` (`>=` the target
+/// [`ActivationFormat::row_bytes`] for `x.len()`).
+pub fn mat_vec_with_scratch(
+    weight: DotWeight,
+    matrix: &[u8],
+    x: &[f32],
+    xq_scratch: &mut [u8],
+    out: &mut [f32],
+) -> Result<(), QuantError> {
+    check_matrix(weight, matrix, out.len(), x.len())?;
+    let row_bytes = weight.quant_type().row_bytes(x.len())?;
+    let format = weight.activation_format();
+    let req = format.row_bytes(x.len())?;
+    let scratch_len = xq_scratch.len();
+    let xq = xq_scratch
+        .get_mut(..req)
+        .ok_or(QuantError::InvalidActivationLength {
+            expected: req,
+            actual: scratch_len,
+        })?;
+    quantize_activation_row(format, x, xq)?;
+    for (o, row) in out.iter_mut().zip(matrix.chunks_exact(row_bytes)) {
+        *o = vec_dot(weight, row, xq)?;
+    }
+    Ok(())
+}
+
 /// ggml's CPU `mul_mat` of an `out.len()`-row quantized `matrix` with one activation column `x`:
 /// `x` is quantized once to the weight's activation format, then each row is a [`vec_dot`].
 pub fn mat_vec(
@@ -263,15 +300,8 @@ pub fn mat_vec(
     x: &[f32],
     out: &mut [f32],
 ) -> Result<(), QuantError> {
-    check_matrix(weight, matrix, out.len(), x.len())?;
-    let row_bytes = weight.quant_type().row_bytes(x.len())?;
-    let format = weight.activation_format();
-    let mut xq = vec![0_u8; format.row_bytes(x.len())?];
-    quantize_activation_row(format, x, &mut xq)?;
-    for (o, row) in out.iter_mut().zip(matrix.chunks_exact(row_bytes)) {
-        *o = vec_dot(weight, row, &xq)?;
-    }
-    Ok(())
+    let mut xq = vec![0_u8; weight.activation_format().row_bytes(x.len())?];
+    mat_vec_with_scratch(weight, matrix, x, &mut xq, out)
 }
 
 fn check_matrix(
@@ -304,6 +334,16 @@ impl<'a> DotMatrix<'a> {
         Self { weight, data }
     }
 
+    #[must_use]
+    pub const fn weight(&self) -> DotWeight {
+        self.weight
+    }
+
+    #[must_use]
+    pub const fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
     /// Checks that the matrix holds exactly `rows` rows of `cols` values.
     pub fn check_shape(&self, rows: usize, cols: usize) -> Result<(), QuantError> {
         check_matrix(self.weight, self.data, rows, cols)
@@ -333,6 +373,16 @@ impl<'a> DotMatrix<'a> {
     /// [`mat_vec`] of this matrix.
     pub fn mat_vec(&self, x: &[f32], out: &mut [f32]) -> Result<(), QuantError> {
         mat_vec(self.weight, self.data, x, out)
+    }
+
+    /// Zero-allocation [`mat_vec_with_scratch`] of this matrix.
+    pub fn mat_vec_with_scratch(
+        &self,
+        x: &[f32],
+        xq_scratch: &mut [u8],
+        out: &mut [f32],
+    ) -> Result<(), QuantError> {
+        mat_vec_with_scratch(self.weight, self.data, x, xq_scratch, out)
     }
 }
 

@@ -187,15 +187,139 @@ impl<'a> SwiGlu<'a> {
         Ok(())
     }
 
+    /// Zero-allocation variant of [`Self::forward`] using caller-owned activation quantization
+    /// scratch `xq_scratch`, intermediate slices `(gate, up, act)` (`[inter]` each), and custom
+    /// `mat_vec_fn` dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_ops<F>(
+        &self,
+        x: &[f32],
+        xq_scratch: &mut [u8],
+        gate: &mut [f32],
+        up: &mut [f32],
+        act: &mut [f32],
+        out: &mut [f32],
+        mut mat_vec_fn: F,
+    ) -> Result<(), FfnError>
+    where
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+    {
+        check_len("FFN input", self.hidden, x.len())?;
+        check_len("FFN output", self.hidden, out.len())?;
+        check_len("gate row", self.inter, gate.len())?;
+        check_len("up row", self.inter, up.len())?;
+        check_len("activation row", self.inter, act.len())?;
+        mat_vec_fn(self.up, x, xq_scratch, up)?;
+        mat_vec_fn(self.gate, x, xq_scratch, gate)?;
+        swiglu_clamp(gate, up, self.limit, act)?;
+        mat_vec_fn(self.down, act, xq_scratch, out)?;
+        Ok(())
+    }
+
+    /// Zero-allocation variant of [`Self::forward`] using a [`Glm5FfnScratch`] arena and custom
+    /// `mat_vec_fn` dispatch, bounds-checking intermediate buffer capacity before executing.
+    pub fn forward_with_scratch<F>(
+        &self,
+        x: &[f32],
+        xq_scratch: &mut [u8],
+        scratch: &mut Glm5FfnScratch,
+        out: &mut [f32],
+        mat_vec_fn: F,
+    ) -> Result<(), FfnError>
+    where
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+    {
+        let inter = self.inter;
+        let actual_gate = scratch.gate.len();
+        let gate = scratch.gate.get_mut(..inter).ok_or(FfnError::Length {
+            name: "FFN gate scratch",
+            expected: inter,
+            actual: actual_gate,
+        })?;
+        let actual_up = scratch.up.len();
+        let up = scratch.up.get_mut(..inter).ok_or(FfnError::Length {
+            name: "FFN up scratch",
+            expected: inter,
+            actual: actual_up,
+        })?;
+        let actual_act = scratch.act.len();
+        let act = scratch.act.get_mut(..inter).ok_or(FfnError::Length {
+            name: "FFN activation scratch",
+            expected: inter,
+            actual: actual_act,
+        })?;
+        self.forward_with_ops(x, xq_scratch, gate, up, act, out, mat_vec_fn)
+    }
+
     /// The block's output for one token.
     pub fn forward(&self, x: &[f32], out: &mut [f32]) -> Result<(), FfnError> {
-        check_len("FFN output", self.hidden, out.len())?;
+        let max_cols = self.hidden.max(self.inter);
+        let xq_len = crate::ggml_dot::max_activation_scratch_bytes(max_cols).unwrap_or(0);
+        let mut xq_scratch = vec![0_u8; xq_len];
         let mut gate = vec![0.0_f32; self.inter];
         let mut up = vec![0.0_f32; self.inter];
         let mut act = vec![0.0_f32; self.inter];
-        self.activate(x, &mut gate, &mut up, &mut act)?;
-        self.down.mat_vec(&act, out)?;
-        Ok(())
+        self.forward_with_ops(
+            x,
+            &mut xq_scratch,
+            &mut gate,
+            &mut up,
+            &mut act,
+            out,
+            |m, xin, xq, dst| m.mat_vec_with_scratch(xin, xq, dst),
+        )
+    }
+}
+
+/// Reusable intermediate buffers for [`SwiGlu::forward_with_scratch`] and
+/// [`Glm5Moe::forward_with_ops`] so hot decode/prefill loops perform zero heap allocations.
+#[derive(Debug, Clone)]
+pub struct Glm5FfnScratch {
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    act: Vec<f32>,
+    logits: Vec<f32>,
+    probs: Vec<f32>,
+    scores: Vec<f32>,
+    order: Vec<usize>,
+    picked_experts: Vec<usize>,
+    picked_weights: Vec<f32>,
+    expert_out: Vec<f32>,
+}
+
+impl Glm5FfnScratch {
+    /// Pre-allocates scratch buffers covering dense FFN (`dense_inter`), routed/shared MoE FFN
+    /// (`expert_inter`, `shared_inter`), `num_experts`, and `top_k` active experts.
+    #[must_use]
+    pub fn new(hidden: usize, max_inter: usize, num_experts: usize, top_k: usize) -> Self {
+        Self {
+            gate: vec![0.0; max_inter],
+            up: vec![0.0; max_inter],
+            act: vec![0.0; max_inter],
+            logits: vec![0.0; num_experts],
+            probs: vec![0.0; num_experts],
+            scores: vec![0.0; num_experts],
+            order: vec![0; num_experts],
+            picked_experts: vec![0; top_k],
+            picked_weights: vec![0.0; top_k],
+            expert_out: vec![0.0; hidden],
+        }
+    }
+
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        let f32_elems = self.gate.len()
+            + self.up.len()
+            + self.act.len()
+            + self.logits.len()
+            + self.probs.len()
+            + self.scores.len()
+            + self.picked_weights.len()
+            + self.expert_out.len();
+        let usize_elems = self.order.len() + self.picked_experts.len();
+        f32_elems
+            .saturating_mul(core::mem::size_of::<f32>())
+            .saturating_add(usize_elems.saturating_mul(core::mem::size_of::<usize>()))
     }
 }
 
@@ -307,38 +431,92 @@ impl<'a> Glm5Router<'a> {
         Ok(())
     }
 
-    /// Chooses the experts for one token from its logits.
-    pub fn select(&self, logits: &[f32]) -> Result<Routing, FfnError> {
-        check_len("router logits", self.experts(), logits.len())?;
+    /// Zero-allocation expert selection from `logits` (`[experts]`) writing chosen expert IDs into
+    /// `picked_experts` (`[top_k]`) and normalized scaled weights into `picked_weights` (`[top_k]`),
+    /// returning the normalization `divisor`.
+    pub fn select_into(
+        &self,
+        logits: &[f32],
+        probs_scratch: &mut [f32],
+        scores_scratch: &mut [f32],
+        order_scratch: &mut [usize],
+        picked_experts: &mut [usize],
+        picked_weights: &mut [f32],
+    ) -> Result<f32, FfnError> {
+        let n = self.experts();
+        check_len("router logits", n, logits.len())?;
+        check_len("router probs scratch", n, probs_scratch.len())?;
+        check_len("router scores scratch", n, scores_scratch.len())?;
+        check_len("router order scratch", n, order_scratch.len())?;
+        check_len("router picked_experts", self.top_k, picked_experts.len())?;
+        check_len("router picked_weights", self.top_k, picked_weights.len())?;
         if !logits.iter().all(|l| l.is_finite()) {
             return Err(FfnError::NonFinite("router logits"));
         }
-        let probs: Vec<f32> = logits.iter().map(|&l| sigmoid(l)).collect();
-        let scores: Vec<f32> = probs.iter().zip(self.bias).map(|(&p, &b)| p + b).collect();
-        let mut experts: Vec<usize> = (0..scores.len()).collect();
-        // Every score is finite, so this is a total order: descending score, then ascending id.
-        experts.sort_by(|&a, &b| {
-            if scores[a] > scores[b] {
+        for ((p, s), (&l, &b)) in probs_scratch
+            .iter_mut()
+            .zip(scores_scratch.iter_mut())
+            .zip(logits.iter().zip(self.bias))
+        {
+            let prob = sigmoid(l);
+            *p = prob;
+            *s = prob + b;
+        }
+        for (i, slot) in order_scratch.iter_mut().enumerate() {
+            *slot = i;
+        }
+        // Every score is finite, so this is a strict total order on distinct indices `0..n`:
+        // descending score, then ascending id. Use `core::slice` unstable selection + sort so no
+        // heap buffer is ever allocated even when `experts > 512`.
+        let cmp = |&a: &usize, &b: &usize| {
+            if scores_scratch[a] > scores_scratch[b] {
                 Ordering::Less
-            } else if scores[a] < scores[b] {
+            } else if scores_scratch[a] < scores_scratch[b] {
                 Ordering::Greater
             } else {
                 a.cmp(&b)
             }
-        });
-        experts.truncate(self.top_k);
-        let mut weights: Vec<f32> = experts.iter().map(|&e| probs[e]).collect();
+        };
+        if self.top_k < n {
+            order_scratch.select_nth_unstable_by(self.top_k - 1, cmp);
+            order_scratch[..self.top_k].sort_unstable_by(cmp);
+        } else {
+            order_scratch.sort_unstable_by(cmp);
+        }
+        picked_experts.copy_from_slice(&order_scratch[..self.top_k]);
+        for (w, &e) in picked_weights.iter_mut().zip(picked_experts.iter()) {
+            *w = probs_scratch[e];
+        }
         // ggml_sum_rows (`ggml_vec_sum_f32`: an f64 sum in order), then
         // ggml_clamp(sum, 2^-14, inf) = MAX(MIN(sum, inf), 2^-14).
-        let sum = weights.iter().map(|&w| f64::from(w)).sum::<f64>() as f32;
+        let sum = picked_weights.iter().map(|&w| f64::from(w)).sum::<f64>() as f32;
         let divisor = if sum > ROUTER_SUM_FLOOR {
             sum
         } else {
             ROUTER_SUM_FLOOR
         };
-        for w in &mut weights {
+        for w in picked_weights.iter_mut() {
             *w = *w / divisor * self.scale;
         }
+        Ok(divisor)
+    }
+
+    /// Chooses the experts for one token from its logits.
+    pub fn select(&self, logits: &[f32]) -> Result<Routing, FfnError> {
+        let n = self.experts();
+        let mut probs = vec![0.0_f32; n];
+        let mut scores = vec![0.0_f32; n];
+        let mut order = vec![0_usize; n];
+        let mut experts = vec![0_usize; self.top_k];
+        let mut weights = vec![0.0_f32; self.top_k];
+        let divisor = self.select_into(
+            logits,
+            &mut probs,
+            &mut scores,
+            &mut order,
+            &mut experts,
+            &mut weights,
+        )?;
         Ok(Routing {
             experts,
             weights,
@@ -438,6 +616,12 @@ impl<'a> RoutedExperts<'a> {
         self.gate.experts()
     }
 
+    /// Routed intermediate width (`inter`).
+    #[must_use]
+    pub const fn inter(&self) -> usize {
+        self.inter
+    }
+
     /// Expert `id` as a clamped SwiGLU block.
     pub fn expert(&self, id: usize) -> Result<SwiGlu<'a>, FfnError> {
         let no_expert = FfnError::NoExpert {
@@ -493,6 +677,36 @@ impl<'a> Glm5Moe<'a> {
         &self.shared
     }
 
+    /// Hidden width (`hidden`).
+    #[must_use]
+    pub const fn hidden(&self) -> usize {
+        self.router.hidden
+    }
+
+    /// Total routed expert count (`num_experts`).
+    #[must_use]
+    pub fn num_experts(&self) -> usize {
+        self.router.experts()
+    }
+
+    /// Active routed experts per token (`experts_per_tok`).
+    #[must_use]
+    pub const fn experts_per_tok(&self) -> usize {
+        self.router.top_k()
+    }
+
+    /// Routed-expert intermediate width.
+    #[must_use]
+    pub const fn expert_inter(&self) -> usize {
+        self.experts.inter()
+    }
+
+    /// Shared-expert intermediate width.
+    #[must_use]
+    pub const fn shared_inter(&self) -> usize {
+        self.shared.inter()
+    }
+
     /// The routed part (`ffn_moe_out`): each selected expert's output times its weight, rounded
     /// (`ggml_mul`), then added up in selection order (a chain of `ggml_add`).
     pub fn routed(&self, routing: &Routing, x: &[f32], out: &mut [f32]) -> Result<(), FfnError> {
@@ -508,16 +722,142 @@ impl<'a> Glm5Moe<'a> {
         Ok(())
     }
 
-    /// The layer's output for one token (`ffn_out`): routed part plus shared expert.
-    pub fn forward(&self, x: &[f32], out: &mut [f32]) -> Result<(), FfnError> {
-        let routing = self.router.route(x)?;
-        self.routed(&routing, x, out)?;
-        let mut shared = vec![0.0_f32; self.router.hidden];
-        self.shared.forward(x, &mut shared)?;
-        for (o, &s) in out.iter_mut().zip(&shared) {
+    /// Zero-allocation variant of [`Self::forward`] using [`Glm5FfnScratch`], `xq_scratch`, and
+    /// customizable `mat_vec_fn` dispatch.
+    pub fn forward_with_ops<F>(
+        &self,
+        x: &[f32],
+        xq_scratch: &mut [u8],
+        scratch: &mut Glm5FfnScratch,
+        out: &mut [f32],
+        mut mat_vec_fn: F,
+    ) -> Result<(), FfnError>
+    where
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+    {
+        let n_exp = self.router.experts();
+        let top_k = self.router.top_k();
+        let hidden = self.router.hidden;
+        let e_inter = self.experts.inter;
+        let s_inter = self.shared.inter();
+        let need_inter = e_inter.max(s_inter);
+        check_len("MoE output", hidden, out.len())?;
+        check_len("MoE expert_out scratch", hidden, scratch.expert_out.len())?;
+
+        let actual_logits = scratch.logits.len();
+        let logits = scratch.logits.get_mut(..n_exp).ok_or(FfnError::Length {
+            name: "MoE router logits scratch",
+            expected: n_exp,
+            actual: actual_logits,
+        })?;
+        let actual_probs = scratch.probs.len();
+        let probs = scratch.probs.get_mut(..n_exp).ok_or(FfnError::Length {
+            name: "MoE router probs scratch",
+            expected: n_exp,
+            actual: actual_probs,
+        })?;
+        let actual_scores = scratch.scores.len();
+        let scores = scratch.scores.get_mut(..n_exp).ok_or(FfnError::Length {
+            name: "MoE router scores scratch",
+            expected: n_exp,
+            actual: actual_scores,
+        })?;
+        let actual_order = scratch.order.len();
+        let order = scratch.order.get_mut(..n_exp).ok_or(FfnError::Length {
+            name: "MoE router order scratch",
+            expected: n_exp,
+            actual: actual_order,
+        })?;
+        let actual_pe = scratch.picked_experts.len();
+        let picked_experts = scratch
+            .picked_experts
+            .get_mut(..top_k)
+            .ok_or(FfnError::Length {
+                name: "MoE picked_experts scratch",
+                expected: top_k,
+                actual: actual_pe,
+            })?;
+        let actual_pw = scratch.picked_weights.len();
+        let picked_weights = scratch
+            .picked_weights
+            .get_mut(..top_k)
+            .ok_or(FfnError::Length {
+                name: "MoE picked_weights scratch",
+                expected: top_k,
+                actual: actual_pw,
+            })?;
+        if scratch.gate.len() < need_inter {
+            return Err(FfnError::Length {
+                name: "MoE gate scratch",
+                expected: need_inter,
+                actual: scratch.gate.len(),
+            });
+        }
+        if scratch.up.len() < need_inter {
+            return Err(FfnError::Length {
+                name: "MoE up scratch",
+                expected: need_inter,
+                actual: scratch.up.len(),
+            });
+        }
+        if scratch.act.len() < need_inter {
+            return Err(FfnError::Length {
+                name: "MoE act scratch",
+                expected: need_inter,
+                actual: scratch.act.len(),
+            });
+        }
+
+        self.router.logits(x, logits)?;
+        self.router
+            .select_into(logits, probs, scores, order, picked_experts, picked_weights)?;
+
+        for (i, (&id, &w)) in picked_experts.iter().zip(picked_weights.iter()).enumerate() {
+            let exp = self.experts.expert(id)?;
+            exp.forward_with_ops(
+                x,
+                xq_scratch,
+                &mut scratch.gate[..e_inter],
+                &mut scratch.up[..e_inter],
+                &mut scratch.act[..e_inter],
+                &mut scratch.expert_out,
+                &mut mat_vec_fn,
+            )?;
+            for (o, &v) in out.iter_mut().zip(&scratch.expert_out) {
+                let weighted = v * w;
+                *o = if i == 0 { weighted } else { *o + weighted };
+            }
+        }
+        self.shared.forward_with_ops(
+            x,
+            xq_scratch,
+            &mut scratch.gate[..s_inter],
+            &mut scratch.up[..s_inter],
+            &mut scratch.act[..s_inter],
+            &mut scratch.expert_out,
+            &mut mat_vec_fn,
+        )?;
+        for (o, &s) in out.iter_mut().zip(&scratch.expert_out) {
             *o += s;
         }
         Ok(())
+    }
+
+    /// The layer's output for one token (`ffn_out`): routed part plus shared expert.
+    pub fn forward(&self, x: &[f32], out: &mut [f32]) -> Result<(), FfnError> {
+        let max_inter = self.experts.inter.max(self.shared.inter());
+        let max_cols = self.router.hidden.max(max_inter);
+        let xq_len = crate::ggml_dot::max_activation_scratch_bytes(max_cols).unwrap_or(0);
+        let mut xq_scratch = vec![0_u8; xq_len];
+        let mut scratch = Glm5FfnScratch::new(
+            self.router.hidden,
+            max_inter,
+            self.router.experts(),
+            self.router.top_k(),
+        );
+        self.forward_with_ops(x, &mut xq_scratch, &mut scratch, out, |m, xin, xq, dst| {
+            m.mat_vec_with_scratch(xin, xq, dst)
+        })
     }
 }
 
@@ -591,7 +931,48 @@ mod tests {
         let m = DotMatrix::new(DotWeight::Q8_0, &data);
         assert!(SwiGlu::new(m, m, m, 32, 32, SWIGLU_MIN_LIMIT).is_err());
         assert!(SwiGlu::new(m, m, m, 32, 32, f32::INFINITY).is_err());
-        assert!(SwiGlu::new(m, m, m, 32, 32, 2.0 * SWIGLU_MIN_LIMIT).is_ok());
+        let blk = SwiGlu::new(m, m, m, 32, 32, 2.0 * SWIGLU_MIN_LIMIT)?;
+        // Undersized `Glm5FfnScratch` returns `FfnError::Length` without panicking.
+        let mut short_scratch = Glm5FfnScratch::new(32, 16, 2, 1);
+        let mut xq = [0_u8; 68];
+        let mut out = [0.0_f32; 32];
+        assert!(matches!(
+            blk.forward_with_scratch(
+                &[0.0; 32],
+                &mut xq,
+                &mut short_scratch,
+                &mut out,
+                |mat, xin, xqs, dst| { mat.mat_vec_with_scratch(xin, xqs, dst) }
+            ),
+            Err(FfnError::Length { .. })
+        ));
+
+        let router = Glm5Router::new(&[0.0; 4 * 32], &[0.0; 4], 32, 2, 2.5)?;
+        let stack_bytes = [0_u8; 4 * 32 * 34];
+        let stack = ExpertStack::new(DotWeight::Q8_0, &stack_bytes, 4)?;
+        let experts = RoutedExperts::new(stack, stack, stack, 32, 32, 7.0)?;
+        let moe = Glm5Moe::new(router, experts, blk)?;
+        assert!(matches!(
+            moe.forward_with_ops(
+                &[0.0; 32],
+                &mut xq,
+                &mut short_scratch,
+                &mut out,
+                |mat, xin, xqs, dst| { mat.mat_vec_with_scratch(xin, xqs, dst) }
+            ),
+            Err(FfnError::Length { .. })
+        ));
+
+        // Router selection over > 512 experts preserves exact tie-breaking without heap driftsort.
+        let big_n = 600usize;
+        let big_w = vec![0.0_f32; big_n * 16];
+        let mut big_bias = vec![0.0_f32; big_n];
+        big_bias[513] = 0.5;
+        big_bias[599] = 0.5;
+        big_bias[12] = 0.5;
+        let big_router = Glm5Router::new(&big_w, &big_bias, 16, 3, 2.5)?;
+        let big_routing = big_router.select(&vec![0.0; big_n])?;
+        assert_eq!(big_routing.experts(), &[12, 513, 599]);
         Ok(())
     }
 }
