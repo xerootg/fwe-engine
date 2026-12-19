@@ -431,3 +431,128 @@ extern "C" __global__ void fwe_qsa_bench_recur_tiled(
     }
     output[(u64)qh * (u64)head_dim + (u64)d] = res;
 }
+
+// ---------- Split design, kernel 3 (pipelined): loader warps feed one compute warp ----------
+// Block of 160 threads per (query head, 32-wide block of head_dim): warp 0 runs the serial
+// recurrence on one tile of `RECUR_TILE` positions from shared memory while warps 1..4 fetch
+// the next tile into the other buffer (16 threads per position, one u16 each, so every Q8_0
+// block comes in as whole sectors). Same math as `fwe_qsa_bench_recur`.
+#define PIPE_THREADS 160u
+#define PIPE_WORDS 17u
+
+__device__ __forceinline__ void pipe_load_tile(
+    u32 loader,
+    u32 n_loaders,
+    u32 base,
+    u32 tile,
+    const u8* __restrict__ values,
+    const float* __restrict__ al,
+    const float* __restrict__ pp,
+    const u32* __restrict__ selected_positions,
+    u64 token_bytes,
+    u64 blk_base,
+    float* s_alpha,
+    float* s_p,
+    u16* s_raw
+) {
+    for (u32 j = loader; j < tile; j += n_loaders) {
+        u32 i = base + j;
+        s_alpha[j] = al[i];
+        s_p[j] = pp[i];
+    }
+    // 16 threads per position: words 0..15 from thread `word`, word 16 from thread 0 of the
+    // group. The selection index is re-read from global memory (one broadcast load per group)
+    // so the loader warps never wait on each other.
+    u32 word = loader & 15u;
+    u32 slot = loader >> 4;
+    u32 slots = n_loaders >> 4;
+    for (u32 j = slot; j < tile; j += slots) {
+        u32 i = base + j;
+        u32 t = (selected_positions != 0) ? selected_positions[i] : i;
+        const u16* vb = (const u16*)(values + (u64)t * token_bytes + blk_base);
+        s_raw[j * PIPE_WORDS + word] = vb[word];
+        if (word == 0u) {
+            s_raw[j * PIPE_WORDS + 16u] = vb[16];
+        }
+    }
+}
+
+extern "C" __global__ void fwe_qsa_bench_recur_pipe(
+    const float* __restrict__ gate,
+    const u8* __restrict__ values,
+    const float* __restrict__ alpha_in,
+    const float* __restrict__ p_in,
+    float* __restrict__ output,
+    u32 n_pos,
+    u32 q_heads,
+    u32 kv_heads,
+    u32 head_dim,
+    u32 has_gate,
+    const u32* __restrict__ selected_positions
+) {
+    __shared__ float s_alpha[2][RECUR_TILE];
+    __shared__ float s_p[2][RECUR_TILE];
+    __shared__ __align__(4) u16 s_raw[2][RECUR_TILE * PIPE_WORDS];
+
+    u32 blocks_per_head = head_dim >> 5;
+    u32 qh = blockIdx.x / blocks_per_head;
+    u32 blk = blockIdx.x - qh * blocks_per_head;
+    u32 tid = threadIdx.x;
+    if (qh >= q_heads || n_pos == 0u) return;
+    u32 lane = tid & 31u;
+    u32 warp = tid >> 5;
+    u32 d = blk * 32u + lane;
+
+    u32 group = q_heads / kv_heads;
+    u32 kv_h = qh / group;
+    u64 head_bytes = (u64)blocks_per_head * 34ull;
+    u64 token_bytes = (u64)kv_heads * head_bytes;
+    u64 blk_base = (u64)kv_h * head_bytes + (u64)blk * 34ull;
+    const float* al = alpha_in + (u64)qh * (u64)n_pos;
+    const float* pp = p_in + (u64)qh * (u64)n_pos;
+
+    // Prologue: every thread helps with the first tile.
+    u32 first = n_pos < RECUR_TILE ? n_pos : RECUR_TILE;
+    pipe_load_tile(tid, PIPE_THREADS, 0u, first, values, al, pp, selected_positions,
+                   token_bytes, blk_base, s_alpha[0], s_p[0], s_raw[0]);
+    __syncthreads();
+
+    float l = 0.0f;
+    float acc = 0.0f;
+    u32 buf = 0u;
+    for (u32 base = 0u; base < n_pos; base += RECUR_TILE) {
+        u32 tile = n_pos - base;
+        if (tile > RECUR_TILE) tile = RECUR_TILE;
+        u32 next_base = base + RECUR_TILE;
+        if (warp == 0u) {
+            const float* a = s_alpha[buf];
+            const float* p = s_p[buf];
+            const u8* raw = (const u8*)s_raw[buf];
+            for (u32 j = 0u; j < tile; ++j) {
+                const u8* vb = raw + j * (PIPE_WORDS * 2u);
+                float vd = f16_to_f32((u16)vb[0] | ((u16)vb[1] << 8));
+                float v_val = vd * (float)((i8)vb[2u + lane]);
+                float alpha = a[j];
+                float pj = p[j];
+                l = l * alpha + pj;
+                acc = acc * alpha + pj * v_val;
+            }
+        } else if (next_base < n_pos) {
+            u32 next_tile = n_pos - next_base;
+            if (next_tile > RECUR_TILE) next_tile = RECUR_TILE;
+            pipe_load_tile(tid - 32u, PIPE_THREADS - 32u, next_base, next_tile, values, al, pp,
+                           selected_positions, token_bytes, blk_base, s_alpha[buf ^ 1u],
+                           s_p[buf ^ 1u], s_raw[buf ^ 1u]);
+        }
+        __syncthreads();
+        buf ^= 1u;
+    }
+
+    if (warp != 0u) return;
+    float res = acc / l;
+    if (has_gate != 0u) {
+        float g = gate[(u64)qh * (u64)head_dim + (u64)d];
+        res *= 1.0f / (1.0f + expf(-g));
+    }
+    output[(u64)qh * (u64)head_dim + (u64)d] = res;
+}
