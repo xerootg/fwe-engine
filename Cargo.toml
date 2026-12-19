@@ -8,6 +8,7 @@ members = [
     "crates/backend-cuda",
     "crates/backend-fpga",
     "crates/cli",
+    "crates/glm5-fixture",
 ]
 
 [workspace.package]

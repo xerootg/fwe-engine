@@ -81,6 +81,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fwe-glm5-fixture"
+version = "0.1.0"
+dependencies = [
+ "fwe-core",
+ "fwe-formats",
+ "serde_json",
+]
+
+[[package]]
 name = "fwe-runtime"
 version = "0.1.0"
 dependencies = [
