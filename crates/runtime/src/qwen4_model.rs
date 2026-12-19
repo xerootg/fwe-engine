@@ -884,6 +884,20 @@ pub trait Qwen4WeightProvider {
         Ok(())
     }
 
+    /// Adds `alpha[s] * sublayer_out` into every Hyper-Connection stream of one column.
+    ///
+    /// Providers with an FMA build of the same loop override this; the result must stay
+    /// bit-identical to `fwe_core::qwen4::hc_combine_in_place`.
+    fn hc_combine(
+        &self,
+        streams: &mut [f32],
+        alpha: &[f32],
+        sublayer_out: &[f32],
+    ) -> Result<(), Qwen4RunnerError> {
+        hc_combine_in_place(streams, alpha, sublayer_out)?;
+        Ok(())
+    }
+
     // --- Optional accelerator QSA + Hyper-Connection fusion hooks ---
 
     /// Optional fused accelerator hook executing Hyper-Connection `down_inject`,
@@ -2040,7 +2054,7 @@ impl Qwen4Runner {
                 }
             }
             for col in 0..k {
-                hc_combine_in_place(
+                weights.hc_combine(
                     &mut self.scratch.streams[col * hc_dim..(col + 1) * hc_dim],
                     &self.scratch.hc_alpha[col * hc..(col + 1) * hc],
                     &self.scratch.sublayer_out[col * h..(col + 1) * h],
@@ -2057,7 +2071,7 @@ impl Qwen4Runner {
             }
             self.run_moe_ffn(weights, layer, k, false)?;
             for col in 0..k {
-                hc_combine_in_place(
+                weights.hc_combine(
                     &mut self.scratch.streams[col * hc_dim..(col + 1) * hc_dim],
                     &self.scratch.hc_alpha[col * hc..(col + 1) * hc],
                     &self.scratch.sublayer_out[col * h..(col + 1) * h],
@@ -3416,7 +3430,7 @@ impl Qwen4Runner {
 
         self.run_hc_mix(weights, mtp_layer, HcSublayer::Attention, 1)?;
         self.run_qsa_mixer(weights, mtp_layer, 1, mtp_pos, true)?;
-        hc_combine_in_place(
+        weights.hc_combine(
             &mut self.scratch.streams[..hc_dim],
             &self.scratch.hc_alpha[..hc],
             &self.scratch.sublayer_out[..h],
@@ -3424,7 +3438,7 @@ impl Qwen4Runner {
 
         self.run_hc_mix(weights, mtp_layer, HcSublayer::Ffn, 1)?;
         self.run_moe_ffn(weights, mtp_layer, 1, true)?;
-        hc_combine_in_place(
+        weights.hc_combine(
             &mut self.scratch.streams[..hc_dim],
             &self.scratch.hc_alpha[..hc],
             &self.scratch.sublayer_out[..h],

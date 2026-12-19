@@ -1483,7 +1483,7 @@ impl GgufCpuModel {
         };
 
         // Load trunk FFN weights in descending CPU-cost priority:
-        //   0 = formats lacking CPU AVX2 kernels (IQ3_S / IQ3_XXS / Q2_K / Q3_K) — placed BEFORE
+        //   0 = formats lacking CPU AVX2 kernels (F16 / BF16 / IQ3_S / IQ3_XXS / Q2_K / Q3_K) — placed BEFORE
         //       long-context GPU KV caches so scalar CPU fallbacks never stall decode,
         //   [GPU-resident KV caches allocated here after all 64 mixers, 48 GDN states, MTP, and
         //    priority-0 FFNs are safely resident],

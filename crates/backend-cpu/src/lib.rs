@@ -9,6 +9,7 @@ pub(crate) mod pool;
 /// Largest `k * top_k` slot count the grouped MoE batch dispatch accepts in one call.
 pub use crate::pool::MAX_MOE_BATCH_SLOTS;
 pub use crate::pool::moe_swiglu_merge_rows;
+pub(crate) mod scalar_fma_x86;
 pub(crate) mod simd_mixed_x86;
 pub(crate) mod simd_x86;
 
@@ -17,6 +18,7 @@ use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSl
 use fwe_core::config::AttentionSpec;
 use fwe_core::ggml_quant::QuantType;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
+use fwe_core::qwen4::Qwen4Error;
 use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_BATCH_COLUMNS, WeightFormat};
 
 use crate::gqa_x86::{
@@ -150,6 +152,11 @@ impl CpuBackend {
 
     /// Returns `true` if `fwe-backend-cpu` has a dedicated register-level AVX2+FMA mixed-quant
     /// kernel for `qtype` (rather than falling back to scalar dequantize + tiled dot).
+    ///
+    /// `F16` and `BF16` stay `false` on purpose: their `scalar_fma_x86` path keeps the
+    /// reference's sequential reduction order (one FMA per weight, no SIMD across the row), and
+    /// callers use this predicate to decide which FFN matrices may stay CPU-resident when the
+    /// GPU is full. Half-precision rows belong on the GPU first.
     #[must_use]
     pub const fn has_avx2_mixed_kernel(qtype: QuantType) -> bool {
         matches!(
@@ -161,6 +168,18 @@ impl CpuBackend {
                 | QuantType::Q5K
                 | QuantType::Q6K
         )
+    }
+
+    /// Adds `alpha[s] * sublayer_out` into every Hyper-Connection stream, bit-identical to
+    /// `fwe_core::qwen4::hc_combine_in_place`, using FMA instructions when this backend runs
+    /// its AVX2 kernels.
+    pub fn hc_combine_in_place(
+        &self,
+        streams: &mut [f32],
+        alpha: &[f32],
+        sublayer_out: &[f32],
+    ) -> Result<(), Qwen4Error> {
+        scalar_fma_x86::hc_combine_in_place(streams, alpha, sublayer_out, self.use_avx2)
     }
 
     /// Returns `true` if this backend instance executes `qtype` via a dedicated AVX2+FMA kernel.
@@ -641,6 +660,25 @@ mod tests {
     use super::*;
     use fwe_core::quant::{Iq4XsBlock, Q8KBlock, QK_K, vec_dot_iq4_xs_q8_k};
     use fwe_core::tensor::{ColumnBatch, MatrixShape, RowRange};
+
+    #[test]
+    fn half_precision_rows_are_not_avx2_mixed_kernels() {
+        // Load placement keeps F16/BF16 FFN matrices GPU-first; only the register-level
+        // AVX2 formats may stay CPU-resident when the GPU is full.
+        for half in [QuantType::F16, QuantType::Bf16] {
+            assert!(!CpuBackend::has_avx2_mixed_kernel(half), "{half:?}");
+        }
+        for simd in [
+            QuantType::F32,
+            QuantType::Q8_0,
+            QuantType::Iq4Nl,
+            QuantType::Q4K,
+            QuantType::Q5K,
+            QuantType::Q6K,
+        ] {
+            assert!(CpuBackend::has_avx2_mixed_kernel(simd), "{simd:?}");
+        }
+    }
 
     #[test]
     fn for_each_mut_visits_every_item_once_across_threads() -> Result<(), Box<dyn std::error::Error>>

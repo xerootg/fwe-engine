@@ -5,6 +5,8 @@
 //! accumulator for all remaining GGML block formats (`Q2_K`, `Q3_K`, `IQ3_XXS`, `IQ3_S`,
 //! `IQ4_XS`). Every column `c` maintains an independent `__m256` accumulator (tiled in
 //! 8-column micro-panels for `K > 8`) so `K=1..=32` yields bit-identical outputs per column.
+//! `F16` and `BF16` rows keep the reference's sequential reduction order and go through
+//! `crate::scalar_fma_x86` instead.
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
@@ -26,6 +28,7 @@ use fwe_core::tensor::MAX_BATCH_COLUMNS;
 #[cfg(target_arch = "x86_64")]
 use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
+use crate::scalar_fma_x86::{HalfType, dot_half_rows_k_columns};
 #[cfg(target_arch = "x86_64")]
 use crate::simd_x86::has_avx2_fma;
 
@@ -69,6 +72,20 @@ pub fn dot_mixed_row_k_columns(
             expected: expected_acts,
             actual: activations.len(),
         });
+    }
+
+    if let Some(half) = HalfType::from_quant(qtype) {
+        return dot_half_rows_k_columns(
+            half,
+            row_bytes,
+            in_dim,
+            1,
+            k,
+            use_avx2,
+            activations,
+            out_cols,
+            1,
+        );
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -437,6 +454,7 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
             }
         }
         QuantType::F16 | QuantType::Bf16 => {
+            // Sequential-order kernel; `dot_mixed_row_k_columns` routes half types there first.
             return dot_row_k_columns(qtype, row_bytes, in_dim, K, activations, out_cols);
         }
         QuantType::Q2K

@@ -75,6 +75,7 @@ name = "fwe-formats"
 version = "0.1.0"
 dependencies = [
  "fwe-core",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
