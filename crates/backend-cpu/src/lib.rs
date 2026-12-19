@@ -150,15 +150,18 @@ impl CpuBackend {
         self.use_avx2
     }
 
-    /// Returns `true` if `fwe-backend-cpu` has a dedicated AVX2+FMA mixed-quant kernel for
-    /// `qtype` (rather than falling back to scalar dequantize + tiled dot).
+    /// Returns `true` if `fwe-backend-cpu` has a dedicated register-level AVX2+FMA mixed-quant
+    /// kernel for `qtype` (rather than falling back to scalar dequantize + tiled dot).
+    ///
+    /// `F16` and `BF16` stay `false` on purpose: their `scalar_fma_x86` path keeps the
+    /// reference's sequential reduction order (one FMA per weight, no SIMD across the row), and
+    /// callers use this predicate to decide which FFN matrices may stay CPU-resident when the
+    /// GPU is full. Half-precision rows belong on the GPU first.
     #[must_use]
     pub const fn has_avx2_mixed_kernel(qtype: QuantType) -> bool {
         matches!(
             qtype,
             QuantType::F32
-                | QuantType::F16
-                | QuantType::Bf16
                 | QuantType::Q8_0
                 | QuantType::Iq4Nl
                 | QuantType::Q4K
@@ -657,6 +660,25 @@ mod tests {
     use super::*;
     use fwe_core::quant::{Iq4XsBlock, Q8KBlock, QK_K, vec_dot_iq4_xs_q8_k};
     use fwe_core::tensor::{ColumnBatch, MatrixShape, RowRange};
+
+    #[test]
+    fn half_precision_rows_are_not_avx2_mixed_kernels() {
+        // Load placement keeps F16/BF16 FFN matrices GPU-first; only the register-level
+        // AVX2 formats may stay CPU-resident when the GPU is full.
+        for half in [QuantType::F16, QuantType::Bf16] {
+            assert!(!CpuBackend::has_avx2_mixed_kernel(half), "{half:?}");
+        }
+        for simd in [
+            QuantType::F32,
+            QuantType::Q8_0,
+            QuantType::Iq4Nl,
+            QuantType::Q4K,
+            QuantType::Q5K,
+            QuantType::Q6K,
+        ] {
+            assert!(CpuBackend::has_avx2_mixed_kernel(simd), "{simd:?}");
+        }
+    }
 
     #[test]
     fn for_each_mut_visits_every_item_once_across_threads() -> Result<(), Box<dyn std::error::Error>>

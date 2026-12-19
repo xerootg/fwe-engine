@@ -619,7 +619,9 @@ impl GgufFile {
     /// Tells the kernel that `[rel_byte_offset .. rel_byte_offset + len)` of `tensor_name` will
     /// be read soon (`posix_fadvise(POSIX_FADV_WILLNEED)`), so several upcoming `pread`s of a
     /// cold file queue on the device together instead of one at a time. Validates the range on
-    /// every platform; the hint itself is issued on Linux.
+    /// every platform like a read; the hint itself is issued on Linux and is advisory only:
+    /// a filesystem that declines it does not fail this call. A zero-length range is a no-op
+    /// (to `posix_fadvise` a zero length would mean "to end of file").
     pub fn advise_tensor_slice_willneed(
         &self,
         tensor_name: &str,
@@ -627,23 +629,24 @@ impl GgufFile {
         len: u64,
     ) -> Result<(), GgufError> {
         let abs_offset = self.tensor_slice_abs_offset(tensor_name, rel_byte_offset, len)?;
+        if len == 0 {
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
             let offset = libc::off_t::try_from(abs_offset).map_err(|_| GgufError::SizeOverflow)?;
             let len = libc::off_t::try_from(len).map_err(|_| GgufError::SizeOverflow)?;
             // SAFETY: `posix_fadvise` only reads its scalar arguments; the descriptor belongs to
-            // the open `File` borrowed through `self` for the duration of the call.
-            let rc = unsafe {
+            // the open `File` borrowed through `self` for the duration of the call. The return
+            // value is deliberately ignored: the hint must never fail the read that follows.
+            unsafe {
                 libc::posix_fadvise(
                     self.file.as_raw_fd(),
                     offset,
                     len,
                     libc::POSIX_FADV_WILLNEED,
-                )
-            };
-            if rc != 0 {
-                return Err(GgufError::Io(std::io::Error::from_raw_os_error(rc)));
+                );
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -2519,6 +2522,12 @@ mod tests {
         // Read-ahead hints validate the range like a read does.
         sharded.advise_tensor_slice_willneed("per_layer_token_embd.weight", 17 * 16, 16)?;
         sharded.advise_tensor_slice_willneed("per_layer_token_embd.weight", 39 * 16, 16)?;
+        // A zero-length hint is a no-op (never "to end of file") but is still range-checked.
+        sharded.advise_tensor_slice_willneed("per_layer_token_embd.weight", 40 * 16, 0)?;
+        assert!(matches!(
+            sharded.advise_tensor_slice_willneed("per_layer_token_embd.weight", 40 * 16 + 1, 0),
+            Err(GgufError::SliceOutOfBounds { .. })
+        ));
         assert!(matches!(
             sharded.advise_tensor_slice_willneed("per_layer_token_embd.weight", 40 * 16, 16),
             Err(GgufError::SliceOutOfBounds { .. })
