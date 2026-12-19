@@ -4,63 +4,25 @@
 // order with a block-wide reduction per position; it is slow, and it exists only so the bench can
 // time the shipped kernels against it and compare their outputs. The engine never loads this unit.
 //
-// Same rules as the other units: zero host glue, zero external headers.
+// Same rules as the other units: zero host glue, zero external headers, vendor prelude prepended.
 
-typedef unsigned char u8;
-typedef signed char i8;
-typedef unsigned short u16;
-typedef unsigned int u32;
-typedef unsigned long long u64;
-
-__device__ __forceinline__ float f16_to_f32(u16 bits) {
-    u32 sign = ((u32)(bits >> 15)) << 31;
-    u32 exp  = (u32)((bits >> 10) & 0x1fu);
-    u32 frac = (u32)(bits & 0x03ffu);
-    u32 f32_bits;
-    if (exp == 0u) {
-        if (frac == 0u) {
-            f32_bits = sign;
-        } else {
-            u32 m = frac;
-            int e = -14;
-            while ((m & 0x0400u) == 0u) {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03ffu;
-            u32 exp32 = (u32)(e + 127);
-            f32_bits = sign | (exp32 << 23) | (m << 13);
-        }
-    } else if (exp == 31u) {
-        if (frac == 0u) {
-            f32_bits = sign | (0xffu << 23);
-        } else {
-            f32_bits = sign | (0xffu << 23) | (frac << 13) | 0x00400000u;
-        }
-    } else {
-        u32 exp32 = exp + (127u - 15u);
-        f32_bits = sign | (exp32 << 23) | (frac << 13);
-    }
-    return __uint_as_float(f32_bits);
-}
-
-// Block-wide sum over `n_threads` (a multiple of 32, at most 256): a shuffle tree per warp, then
-// the same tree over the warp partials in warp 0 with the idle lanes holding zero.
+// Block-wide sum over `n_threads` (a multiple of `FWE_WARP`, at most 256): a shuffle tree per warp,
+// then the same tree over the warp partials in warp 0 with the idle lanes holding zero.
 __device__ __forceinline__ float block_reduce_sum(
     float val,
     u32 tid,
     u32 n_threads,
     float* warp_sums
 ) {
-    val += __shfl_down_sync(0xffffffffu, val, 16);
-    val += __shfl_down_sync(0xffffffffu, val, 8);
-    val += __shfl_down_sync(0xffffffffu, val, 4);
-    val += __shfl_down_sync(0xffffffffu, val, 2);
-    val += __shfl_down_sync(0xffffffffu, val, 1);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 16);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 8);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 4);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 2);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 1);
 
-    u32 lane = tid & 31u;
-    u32 warp_id = tid >> 5;
-    u32 n_warps = n_threads >> 5;
+    u32 lane = tid & (FWE_WARP - 1u);
+    u32 warp_id = tid / FWE_WARP;
+    u32 n_warps = n_threads / FWE_WARP;
     if (lane == 0u) {
         warp_sums[warp_id] = val;
     }
@@ -69,11 +31,11 @@ __device__ __forceinline__ float block_reduce_sum(
     float total = 0.0f;
     if (warp_id == 0u) {
         total = (lane < n_warps) ? warp_sums[lane] : 0.0f;
-        total += __shfl_down_sync(0xffffffffu, total, 16);
-        total += __shfl_down_sync(0xffffffffu, total, 8);
-        total += __shfl_down_sync(0xffffffffu, total, 4);
-        total += __shfl_down_sync(0xffffffffu, total, 2);
-        total += __shfl_down_sync(0xffffffffu, total, 1);
+        total += fwe_shfl_down_sync(FWE_FULL_MASK, total, 16);
+        total += fwe_shfl_down_sync(FWE_FULL_MASK, total, 8);
+        total += fwe_shfl_down_sync(FWE_FULL_MASK, total, 4);
+        total += fwe_shfl_down_sync(FWE_FULL_MASK, total, 2);
+        total += fwe_shfl_down_sync(FWE_FULL_MASK, total, 1);
         if (lane == 0u) {
             warp_sums[0] = total;
         }
@@ -124,13 +86,13 @@ extern "C" __global__ void fwe_qsa_reference_decode_q8_0(
         u32 t = (selected_positions != 0) ? selected_positions[i] : i;
         u64 blk_off = (u64)t * token_bytes + (u64)kv_h * head_bytes + (u64)blk * 34ull;
         const u8* kb = keys + blk_off;
-        float kd = f16_to_f32((u16)kb[0] | ((u16)kb[1] << 8));
+        float kd = fwe_f16_to_f32((u16)kb[0] | ((u16)kb[1] << 8));
         float k_val = kd * (float)((i8)kb[2u + in_blk]);
 
         float dot = block_reduce_sum(q_val * k_val, d, head_dim, warp_sums);
         float score = dot * scale;
-        if (!isfinite(score)) {
-            float nan_val = __int_as_float(0x7fc00000);
+        if (!fwe_isfinite_f32(score)) {
+            float nan_val = fwe_int_as_float(0x7fc00000);
             l = nan_val;
             acc = nan_val;
         } else {
@@ -141,7 +103,7 @@ extern "C" __global__ void fwe_qsa_reference_decode_q8_0(
             m = m_new;
 
             const u8* vb = values + blk_off;
-            float vd = f16_to_f32((u16)vb[0] | ((u16)vb[1] << 8));
+            float vd = fwe_f16_to_f32((u16)vb[0] | ((u16)vb[1] << 8));
             float v_val = vd * (float)((i8)vb[2u + in_blk]);
             acc = acc * alpha + p * v_val;
         }

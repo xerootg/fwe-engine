@@ -15,4 +15,5 @@ default = []
 cuda = []
 
 [dependencies]
+fwe-backend-gpu-kernels.workspace = true
 fwe-core.workspace = true
