@@ -14,9 +14,10 @@ use fwe_backend_cuda::{
     CudaLinearMixerHandles, CudaMatrixHandle,
 };
 use fwe_backend_fpga::{
-    ColumnMajorOut, DDR4_RES_SLOT_BYTES, FPGA_AXI_BEAT_BYTES, FPGA_MAX_SUPER_BLOCKS,
-    FPGA_ROWS_PER_GROUP, FpgaBackend, FpgaBoardProfile, FpgaError, UploadedWeightSlice,
-    XdmaJobStats, burst_weight_byte_len,
+    BatchActivation, BatchJob, ColumnMajorOut, DDR4_RES_SLOT_BYTES, FPGA_AXI_BEAT_BYTES,
+    FPGA_MAX_SUPER_BLOCKS, FPGA_ROWS_PER_GROUP, FpgaBackend, FpgaBatchPending, FpgaBoardProfile,
+    FpgaError, FpgaPending, QueuePlanError, UploadedWeightSlice, XdmaJobStats,
+    burst_weight_byte_len,
 };
 use fwe_core::attention::{KvCacheView, KvPrecision};
 use fwe_core::backend::BackendError;
@@ -49,11 +50,19 @@ enum FpgaSplitTransport {
 /// `--fpga-dev` is enabled without `--fpga-share`.
 pub const DEFAULT_FPGA_SHARE: f64 = 0.08;
 
-/// Default maximum column width routed through the FPGA row-split path before falling back
-/// to register-tiled host AVX2 prefill. Matches the K-column engine's `K_MAX`, so every
-/// decode pass up to that width is one FPGA job; wider batches would be split into several
-/// weight streams and stall K=32 prefill.
+/// Default widest column batch sent to the FPGA as one job. Matches the K-column engine's
+/// `K_MAX`, so every decode pass up to that width is one FPGA job; wider prefill chunks are
+/// tiled into one descriptor-queue batch of jobs no wider than this.
 pub const DEFAULT_FPGA_MAX_K: usize = 4;
+
+/// How a model places its IQ4_XS rows on an opened FPGA: the row share per matrix, the
+/// widest single-job batch and whether wider prefill chunks are tiled onto the card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FpgaRowSplit {
+    pub(crate) share: f64,
+    pub(crate) max_k: usize,
+    pub(crate) prefill_tiles: bool,
+}
 
 /// Validated configuration for live (or simulated) FPGA FFN row-splitting inside `GgufCpuModel`.
 #[derive(Debug, Clone)]
@@ -63,6 +72,7 @@ pub struct FpgaSplitConfig {
     row_share: Option<f64>,
     pin_cpu: Option<usize>,
     max_k: usize,
+    prefill_tiles: bool,
 }
 
 impl FpgaSplitConfig {
@@ -84,23 +94,29 @@ impl FpgaSplitConfig {
             row_share,
             pin_cpu: None,
             max_k: DEFAULT_FPGA_MAX_K,
+            prefill_tiles: true,
         })
     }
 
     /// Validates and constructs an optional `FpgaSplitConfig` from shared CLI flag values.
+    /// `prefill_tiles` is `--no-fpga-prefill` negated: whether prefill chunks wider than
+    /// `max_k` are tiled onto the card or keep it idle.
     pub fn from_cli_args(
         dev_prefix: Option<String>,
         row_share: Option<f64>,
         pin_cpu: Option<usize>,
         max_k: Option<usize>,
+        prefill_tiles: bool,
     ) -> Result<Option<Self>, GgufModelError> {
         let Some(dev_prefix) = dev_prefix else {
-            if row_share.is_some() || pin_cpu.is_some() || max_k.is_some() {
+            if row_share.is_some() || pin_cpu.is_some() || max_k.is_some() || !prefill_tiles {
                 return Err(GgufModelError::FpgaOptionsRequireDevice);
             }
             return Ok(None);
         };
-        let mut cfg = Self::xdma(dev_prefix, row_share)?.with_pin_cpu(pin_cpu);
+        let mut cfg = Self::xdma(dev_prefix, row_share)?
+            .with_pin_cpu(pin_cpu)
+            .with_prefill_tiles(prefill_tiles);
         if let Some(mk) = max_k {
             cfg = cfg.with_max_k(mk)?;
         }
@@ -116,6 +132,7 @@ impl FpgaSplitConfig {
             row_share: Some(row_share),
             pin_cpu: None,
             max_k: DEFAULT_FPGA_MAX_K,
+            prefill_tiles: true,
         })
     }
 
@@ -127,14 +144,23 @@ impl FpgaSplitConfig {
         self
     }
 
-    /// Sets the maximum column batch width (`1..=MAX_BATCH_COLUMNS`) routed through the FPGA;
-    /// wider prefill batches (`k > max_k`) execute on the host AVX2 kernel directly.
+    /// Sets the widest column batch (`1..=MAX_BATCH_COLUMNS`) the FPGA runs as one job; wider
+    /// batches are tiled into a descriptor-queue batch of jobs no wider than this (or run on
+    /// the host alone when prefill tiling is off).
     pub fn with_max_k(mut self, max_k: usize) -> Result<Self, GgufModelError> {
         if max_k == 0 || max_k > MAX_BATCH_COLUMNS {
             return Err(GgufModelError::InvalidFpgaMaxK(max_k));
         }
         self.max_k = max_k;
         Ok(self)
+    }
+
+    /// Whether prefill chunks wider than `max_k` are tiled onto the card (`true`, the default)
+    /// or leave it idle and run every row on the host.
+    #[must_use]
+    pub const fn with_prefill_tiles(mut self, on: bool) -> Self {
+        self.prefill_tiles = on;
+        self
     }
 
     fn validate_share(row_share: f64) -> Result<(), GgufModelError> {
@@ -171,6 +197,21 @@ impl FpgaSplitConfig {
     #[must_use]
     pub const fn max_k(&self) -> usize {
         self.max_k
+    }
+
+    #[must_use]
+    pub const fn prefill_tiles(&self) -> bool {
+        self.prefill_tiles
+    }
+
+    /// The placement a model applies to its IQ4_XS matrices, with `default_share` when no
+    /// share was given.
+    pub(crate) fn row_split(&self, default_share: f64) -> FpgaRowSplit {
+        FpgaRowSplit {
+            share: self.row_share_or(default_share),
+            max_k: self.max_k,
+            prefill_tiles: self.prefill_tiles,
+        }
     }
 }
 
@@ -347,13 +388,16 @@ enum LoadedMatrix {
     },
     Iq4XsFpgaSplit {
         /// Full row-major host copy (`[0..out_dim)`); rows `[fpga_rows..out_dim)` run on CPU in
-        /// parallel with FPGA for `k <= fpga_max_k`, and all rows run on CPU for wider prefill.
+        /// parallel with the FPGA, which takes `k <= fpga_max_k` as one job and wider prefill
+        /// chunks as one descriptor-queue batch of column tiles (or sits idle when
+        /// `prefill_tiles` is off). On a card fault the CPU computes the card's rows too.
         all_cpu_blocks: Vec<Iq4XsBlock>,
         fpga_slice: UploadedWeightSlice,
         in_dim: usize,
         out_dim: usize,
         fpga_rows: usize,
         fpga_max_k: usize,
+        prefill_tiles: bool,
         sb_per_row: usize,
     },
     Mixed {
@@ -473,7 +517,7 @@ impl LoadedMatrix {
         expected_in: usize,
         expected_out: usize,
         cuda: Option<&mut CudaBackend>,
-        fpga: Option<(&mut FpgaBackend, f64, usize)>,
+        fpga: Option<(&mut FpgaBackend, FpgaRowSplit)>,
     ) -> Result<Self, GgufModelError> {
         let (encoding, raw) = source.read_matrix_raw(name, expected_in, expected_out)?;
         let MatrixEncoding::Quant(qtype) = encoding else {
@@ -512,7 +556,7 @@ impl LoadedMatrix {
     /// whole row groups, bounded by the result slot and free DDR4); anything else stays as is.
     fn place_on_fpga(
         cpu_mat: Self,
-        fpga: Option<(&mut FpgaBackend, f64, usize)>,
+        fpga: Option<(&mut FpgaBackend, FpgaRowSplit)>,
     ) -> Result<Self, GgufModelError> {
         if let Self::Iq4Xs {
             blocks,
@@ -521,11 +565,12 @@ impl LoadedMatrix {
             sb_per_row,
         } = cpu_mat
         {
-            if let Some((fpga_dev, row_share, fpga_max_k)) = fpga
+            if let Some((fpga_dev, split)) = fpga
                 && sb_per_row <= FPGA_MAX_SUPER_BLOCKS
             {
                 let max_slot_rows = fpga_dev.max_rows().min(DDR4_RES_SLOT_BYTES / 4);
-                let raw_rows = (((out_dim as f64) * row_share).floor() as usize).min(max_slot_rows);
+                let raw_rows =
+                    (((out_dim as f64) * split.share).floor() as usize).min(max_slot_rows);
                 let fpga_rows = (raw_rows / FPGA_ROWS_PER_GROUP) * FPGA_ROWS_PER_GROUP;
                 let res_bytes = fpga_rows
                     .checked_mul(4)
@@ -549,7 +594,8 @@ impl LoadedMatrix {
                         in_dim,
                         out_dim,
                         fpga_rows,
-                        fpga_max_k,
+                        fpga_max_k: split.max_k,
+                        prefill_tiles: split.prefill_tiles,
                         sb_per_row,
                     });
                 }
@@ -653,7 +699,7 @@ impl LoadedMatrix {
         backend: &mut CpuBackend,
         cuda: Option<&mut CudaBackend>,
         fpga: Option<&mut FpgaBackend>,
-        fpga_stats: &mut XdmaJobStats,
+        fpga_counters: &mut FpgaCounters,
         spans: Option<&mut CallSpans>,
         q8k_scratch: &mut [Q8KBlock],
         split_cpu_scratch: &mut [f32],
@@ -700,6 +746,7 @@ impl LoadedMatrix {
                 fpga_slice,
                 fpga_rows,
                 fpga_max_k,
+                prefill_tiles,
                 sb_per_row,
                 ..
             } => {
@@ -707,7 +754,9 @@ impl LoadedMatrix {
                 let q8_acts =
                     quantize_activations_q8k(backend, input, in_dim, k, *sb_per_row, q8k_scratch)?;
                 let quant_ns = lap.next();
-                if k > *fpga_max_k {
+                let tiled = k > *fpga_max_k;
+                if tiled && !*prefill_tiles {
+                    // Prefill tiling switched off: the card idles and the host takes every row.
                     backend
                         .execute_iq4_xs_direct(
                             all_cpu_blocks,
@@ -717,9 +766,7 @@ impl LoadedMatrix {
                             columns,
                             output,
                         )
-                        .map_err(|_| {
-                            ModelError::WeightProvider("CPU prefill fallback execution failed")
-                        })?;
+                        .map_err(|_| ModelError::WeightProvider("CPU prefill execution failed"))?;
                     if let Some(s) = spans {
                         *s = CallSpans {
                             quant_ns,
@@ -744,20 +791,28 @@ impl LoadedMatrix {
                     .ok_or(ModelError::WeightProvider(
                         "invalid FPGA/CPU split block index",
                     ))?;
-                let cpu_blocks = &all_cpu_blocks[split_idx..];
+                let (fpga_blocks, cpu_blocks) = all_cpu_blocks.split_at(split_idx);
                 let cpu_out_len = k
                     .checked_mul(cpu_rows)
                     .ok_or(ModelError::WeightProvider("CPU split output size overflow"))?;
-                if k > 1 && split_cpu_scratch.len() < cpu_out_len {
+                // K columns stage both row ranges in scratch (`k * out_dim` floats: the CPU
+                // rows always, the card's rows only after a fault); one column writes in place.
+                if k > 1 && split_cpu_scratch.len() < k * out_dim {
                     return Err(ModelError::WeightProvider(
                         "FPGA-split CPU scratch buffer under-allocated",
                     ));
                 }
-                // 1. Kick off FPGA DDR4 slice first on the lock-free async worker so DMA + fabric
-                //    overlap 100% with the host P-core worker pool.
-                let pending = fpga_dev
-                    .submit_uploaded_slice(*fpga_slice, q8_acts, columns)
-                    .map_err(|_| ModelError::WeightProvider("FPGA split submit failed"))?;
+                // 1. Kick off the FPGA DDR4 slice first on the lock-free async worker so DMA +
+                //    fabric overlap 100% with the host P-core worker pool: one job up to
+                //    `fpga_max_k` columns, one descriptor batch of column tiles beyond that.
+                let submitted = if tiled {
+                    submit_column_tiles(fpga_dev, *fpga_slice, q8_acts, k, *sb_per_row, *fpga_max_k)
+                        .map(FpgaWork::Tiles)
+                } else {
+                    fpga_dev
+                        .submit_uploaded_slice(*fpga_slice, q8_acts, columns)
+                        .map(FpgaWork::Single)
+                };
                 let submit_ns = lap.next();
                 // 2. Run complementary CPU rows concurrently on the worker pool. One column writes
                 //    straight into `output[fpga_rows..]`; K columns go through scratch because
@@ -782,22 +837,77 @@ impl LoadedMatrix {
                     )
                 };
                 let cpu_ns = lap.next();
-                // 3. Always join the in-flight FPGA job before returning so hardware never stays
+                // 3. Always join the in-flight FPGA work before returning so hardware never stays
                 //    busy. The engine's row-major readback is transposed straight into rows
                 //    `[0..fpga_rows)` of every output column (stride `out_dim`).
-                let fpga_res = match ColumnMajorOut::strided(output, *fpga_rows, k, out_dim) {
-                    Ok(fpga_dst) => fpga_dev.finish_uploaded_slice(pending, fpga_dst),
-                    Err(err) => {
-                        fpga_dev.abandon_pending(pending);
-                        Err(err)
+                let fpga_res = match submitted {
+                    Ok(FpgaWork::Single(pending)) => {
+                        match ColumnMajorOut::strided(output, *fpga_rows, k, out_dim) {
+                            Ok(fpga_dst) => fpga_dev.finish_uploaded_slice(pending, fpga_dst),
+                            Err(err) => {
+                                fpga_dev.abandon_pending(pending);
+                                Err(err)
+                            }
+                        }
                     }
+                    Ok(FpgaWork::Tiles(pending)) => finish_column_tiles(
+                        fpga_dev,
+                        pending,
+                        output,
+                        *fpga_rows,
+                        k,
+                        out_dim,
+                        *fpga_max_k,
+                    ),
+                    Err(err) => Err(err),
                 };
                 let finish_ns = lap.next();
                 cpu_res.map_err(|_| ModelError::WeightProvider("CPU split execution failed"))?;
-                let st =
-                    fpga_res.map_err(|_| ModelError::WeightProvider("FPGA split finish failed"))?;
-                fpga_stats.saturating_add_assign(st);
-                // 4. K columns: place each column's CPU rows `[fpga_rows..out_dim)`.
+                // 4. A card fault (submit, finish or a job the engine flagged) never fails the
+                //    call: the host computes the card's rows with the same kernel, so the output
+                //    stays bit-exact, and the fault is counted for the profile line.
+                match fpga_res {
+                    Ok(st) => fpga_counters.stats.saturating_add_assign(st),
+                    Err(_) => {
+                        fpga_counters.faults = fpga_counters.faults.saturating_add(1);
+                        if k == 1 {
+                            backend.execute_iq4_xs_direct(
+                                fpga_blocks,
+                                q8_acts,
+                                *sb_per_row,
+                                *fpga_rows,
+                                columns,
+                                &mut output[..*fpga_rows],
+                            )
+                        } else {
+                            let fallback = &mut split_cpu_scratch[cpu_out_len..k * out_dim];
+                            backend
+                                .execute_iq4_xs_direct(
+                                    fpga_blocks,
+                                    q8_acts,
+                                    *sb_per_row,
+                                    *fpga_rows,
+                                    columns,
+                                    fallback,
+                                )
+                                .map(|()| {
+                                    for (col, src) in fallback.chunks_exact(*fpga_rows).enumerate()
+                                    {
+                                        let dst_base = col * out_dim;
+                                        output[dst_base..dst_base + *fpga_rows]
+                                            .copy_from_slice(src);
+                                    }
+                                })
+                        }
+                        .map_err(|_| {
+                            ModelError::WeightProvider("CPU fallback for FPGA rows failed")
+                        })?;
+                    }
+                }
+                if tiled {
+                    fpga_counters.tiled_calls = fpga_counters.tiled_calls.saturating_add(1);
+                }
+                // 5. K columns: place each column's CPU rows `[fpga_rows..out_dim)`.
                 if k > 1 {
                     for (col, src) in split_cpu_scratch[..cpu_out_len]
                         .chunks_exact(cpu_rows)
@@ -836,6 +946,113 @@ impl LoadedMatrix {
     }
 }
 
+/// Per-model FPGA call counters: the card's telemetry plus host-side bookkeeping the
+/// telemetry cannot see.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FpgaCounters {
+    /// Summed hardware telemetry of every job that completed.
+    pub stats: XdmaJobStats,
+    /// Calls whose FPGA rows the host recomputed after a card fault (submit, finish or a
+    /// flagged job). Every one of them is a wedged or misprogrammed card; zero is normal.
+    pub faults: u64,
+    /// Calls wider than `fpga_max_k` that ran as one descriptor-queue batch of column tiles.
+    pub tiled_calls: u64,
+}
+
+/// FPGA work in flight for one split call.
+enum FpgaWork {
+    Single(FpgaPending),
+    Tiles(FpgaBatchPending),
+}
+
+/// Column tiles of a `k`-column batch as `(first_column, columns)`, each at most `tile`
+/// columns wide, in column order. `tile` of zero is treated as one.
+fn column_tiles(k: usize, tile: usize) -> impl Iterator<Item = (usize, usize)> {
+    let tile = tile.max(1);
+    (0..k)
+        .step_by(tile)
+        .map(move |start| (start, tile.min(k - start)))
+}
+
+/// Columns per job when a `k > max_k` chunk is tiled: the engine's `K_MAX`, and never wider
+/// than the configured single-job width.
+fn tile_columns(fpga_dev: &FpgaBackend, max_k: usize) -> usize {
+    fpga_dev.job_columns().min(max_k).max(1)
+}
+
+/// Submits a `k`-column activation set against `slice` as one descriptor-queue batch: one
+/// job per column tile, every job reading its own `nb`-block columns of `q8_acts` and the
+/// same resident weights. Fails (before any DMA) when the bitstream has no queue or the
+/// batch would not fit its depth.
+fn submit_column_tiles(
+    fpga_dev: &mut FpgaBackend,
+    slice: UploadedWeightSlice,
+    q8_acts: &[Q8KBlock],
+    k: usize,
+    nb: usize,
+    max_k: usize,
+) -> Result<FpgaBatchPending, FpgaError> {
+    let tile = tile_columns(fpga_dev, max_k);
+    let n_tiles = k.div_ceil(tile);
+    let depth = fpga_dev.queue_depth().unwrap_or(0);
+    if n_tiles > depth {
+        return Err(FpgaError::Queue(QueuePlanError::TooManyJobs {
+            jobs: n_tiles,
+            depth,
+        }));
+    }
+    // Two short vectors per tiled call (at most `MAX_BATCH_COLUMNS` entries each); the batch
+    // planner below allocates its plan per call as well, and this is the prefill path.
+    let mut acts = Vec::with_capacity(n_tiles);
+    let mut jobs = Vec::with_capacity(n_tiles);
+    for (index, (start, cols)) in column_tiles(k, tile).enumerate() {
+        let blocks = q8_acts.get(start * nb..(start + cols) * nb).ok_or(
+            FpgaError::ActivationLengthMismatch {
+                expected: k * nb,
+                actual: q8_acts.len(),
+            },
+        )?;
+        acts.push(BatchActivation::new(blocks, nb)?);
+        let columns = ColumnBatch::new(cols).map_err(|_| FpgaError::InvalidJobColumns(cols))?;
+        jobs.push(BatchJob::new(slice, index, columns));
+    }
+    fpga_dev.submit_batch(&acts, &jobs)
+}
+
+/// Joins a tiled batch, transposing tile `t`'s results into rows `[0..fpga_rows)` of its
+/// columns inside `output` (`k` columns of `out_dim` floats). A bad output view abandons the
+/// batch so the engine is idle again.
+fn finish_column_tiles(
+    fpga_dev: &mut FpgaBackend,
+    pending: FpgaBatchPending,
+    output: &mut [f32],
+    fpga_rows: usize,
+    k: usize,
+    out_dim: usize,
+    max_k: usize,
+) -> Result<XdmaJobStats, FpgaError> {
+    let tile = tile_columns(fpga_dev, max_k);
+    let mut views = Vec::with_capacity(pending.jobs());
+    for (chunk, (_, cols)) in output.chunks_mut(tile * out_dim).zip(column_tiles(k, tile)) {
+        match ColumnMajorOut::strided(chunk, fpga_rows, cols, out_dim) {
+            Ok(view) => views.push(view),
+            Err(err) => {
+                fpga_dev.abandon_batch(pending);
+                return Err(err);
+            }
+        }
+    }
+    if views.len() != pending.jobs() {
+        let err = FpgaError::OutputLengthMismatch {
+            expected: pending.jobs(),
+            actual: views.len(),
+        };
+        fpga_dev.abandon_batch(pending);
+        return Err(err);
+    }
+    fpga_dev.finish_batch(pending, &mut views)
+}
+
 /// One IQ4_XS projection placed exactly as the model loader places it (host-only, or split
 /// with the FPGA), so benchmarks replay the model's per-call path on synthetic weights.
 #[derive(Debug)]
@@ -848,7 +1065,7 @@ impl Iq4XsProjection {
         blocks: Vec<Iq4XsBlock>,
         in_dim: usize,
         out_dim: usize,
-        fpga: Option<(&mut FpgaBackend, f64, usize)>,
+        fpga: Option<(&mut FpgaBackend, FpgaRowSplit)>,
     ) -> Result<Self, GgufModelError> {
         let sb_per_row = in_dim / QK_K;
         if !in_dim.is_multiple_of(QK_K) || out_dim.checked_mul(sb_per_row) != Some(blocks.len()) {
@@ -876,7 +1093,8 @@ impl Iq4XsProjection {
         self.0.out_dim()
     }
 
-    /// The model's projection call (`LoadedMatrix::execute`), recording `spans` when given.
+    /// The model's projection call (`LoadedMatrix::execute`), recording `spans` when given;
+    /// returns the call's FPGA counters (all zero on a host-only call).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute(
         &self,
@@ -888,20 +1106,21 @@ impl Iq4XsProjection {
         columns: ColumnBatch,
         input: &[f32],
         output: &mut [f32],
-    ) -> Result<(), ModelError> {
-        let mut stats = XdmaJobStats::default();
+    ) -> Result<FpgaCounters, ModelError> {
+        let mut counters = FpgaCounters::default();
         self.0.execute(
             backend,
             None,
             fpga,
-            &mut stats,
+            &mut counters,
             spans,
             q8k_scratch,
             split_cpu_scratch,
             columns,
             input,
             output,
-        )
+        )?;
+        Ok(counters)
     }
 
     /// Only the FPGA rows of a split projection with the CPU matmul idle: quantize on the `cpu`
@@ -1080,7 +1299,9 @@ pub struct GgufCpuModel {
     backend: CpuBackend,
     cuda: Option<CudaBackend>,
     fpga: Option<FpgaBackend>,
-    fpga_stats: XdmaJobStats,
+    fpga_counters: FpgaCounters,
+    /// Whether prefill chunks wider than the single-job width are tiled onto the card.
+    fpga_prefill_tiles: bool,
     profile_enabled: bool,
     profile: ModelProfile,
     q8k_scratch: Vec<Q8KBlock>,
@@ -1201,7 +1422,7 @@ impl GgufCpuModel {
         let mut fpga = if let Some(fcfg) = fpga_cfg {
             let max_fpga_rows = inter.max(h).min(DDR4_RES_SLOT_BYTES / 4);
             let dev = fcfg.open(max_fpga_rows).map_err(GgufModelError::Fpga)?;
-            Some((dev, fcfg.row_share_or(DEFAULT_FPGA_SHARE), fcfg.max_k()))
+            Some((dev, fcfg.row_split(DEFAULT_FPGA_SHARE)))
         } else {
             None
         };
@@ -1589,7 +1810,7 @@ impl GgufCpuModel {
                     in_d,
                     out_d,
                     cuda.as_mut(),
-                    fpga.as_mut().map(|(d, s, mk)| (d, *s, *mk)),
+                    fpga.as_mut().map(|(d, split)| (d, *split)),
                 )?;
                 match slot_id {
                     0 => ffn_gates[il] = Some(mat),
@@ -1628,7 +1849,7 @@ impl GgufCpuModel {
             .checked_mul(max_sb)
             .ok_or(GgufModelError::DimensionOverflow)?;
         let q8k_scratch = vec![Q8KBlock::zero(); q8k_len];
-        let fpga_backend = fpga.map(|(dev, _, _)| dev);
+        let fpga_backend = fpga.map(|(dev, _)| dev);
         let split_cpu_scratch = if fpga_backend.is_some() {
             let split_cap = MAX_BATCH_COLUMNS
                 .checked_mul(inter.max(h))
@@ -1652,7 +1873,8 @@ impl GgufCpuModel {
             backend,
             cuda,
             fpga: fpga_backend,
-            fpga_stats: XdmaJobStats::default(),
+            fpga_counters: FpgaCounters::default(),
+            fpga_prefill_tiles: fpga_cfg.is_some_and(FpgaSplitConfig::prefill_tiles),
             profile_enabled: false,
             profile: ModelProfile::default(),
             q8k_scratch,
@@ -1747,13 +1969,32 @@ impl GgufCpuModel {
 
     #[must_use]
     pub const fn fpga_stats(&self) -> XdmaJobStats {
-        self.fpga_stats
+        self.fpga_counters.stats
     }
 
     /// FPGA engine jobs issued so far (one weight stream each, up to `job_columns` columns).
     #[must_use]
     pub const fn fpga_jobs(&self) -> u64 {
-        self.fpga_stats.jobs
+        self.fpga_counters.stats.jobs
+    }
+
+    /// Whether prefill chunks wider than `fpga_max_k` are tiled onto the card (`None` without
+    /// an FPGA).
+    #[must_use]
+    pub fn fpga_prefill_tiles(&self) -> Option<bool> {
+        self.fpga.is_some().then_some(self.fpga_prefill_tiles)
+    }
+
+    /// Split calls whose FPGA rows the host recomputed after a card fault.
+    #[must_use]
+    pub const fn fpga_faults(&self) -> u64 {
+        self.fpga_counters.faults
+    }
+
+    /// Split calls wider than `fpga_max_k` that ran as one tiled descriptor-queue batch.
+    #[must_use]
+    pub const fn fpga_tiled_calls(&self) -> u64 {
+        self.fpga_counters.tiled_calls
     }
 
     /// Columns per FPGA engine job (`K_MAX`), if an FPGA split is active.
@@ -2015,7 +2256,7 @@ impl Qwen35Weights for GgufCpuModel {
             &mut self.backend,
             self.cuda.as_mut(),
             self.fpga.as_mut(),
-            &mut self.fpga_stats,
+            &mut self.fpga_counters,
             self.profile_enabled.then_some(&mut spans),
             &mut self.q8k_scratch,
             &mut self.split_cpu_scratch,
@@ -2113,15 +2354,15 @@ impl Qwen35Weights for GgufCpuModel {
                     self.profile.cpu_iq4xs_ns = self.profile.cpu_iq4xs_ns.saturating_add(dt);
                     self.profile.cpu_iq4xs_calls = self.profile.cpu_iq4xs_calls.saturating_add(1);
                 }
-                LoadedMatrix::Iq4XsFpgaSplit { fpga_max_k, .. } => {
-                    if columns.get() > *fpga_max_k {
-                        self.profile.cpu_iq4xs_ns = self.profile.cpu_iq4xs_ns.saturating_add(dt);
-                        self.profile.cpu_iq4xs_calls =
-                            self.profile.cpu_iq4xs_calls.saturating_add(1);
-                    } else {
+                LoadedMatrix::Iq4XsFpgaSplit { .. } => {
+                    if spans.fpga {
                         self.profile.fpga_split_ns = self.profile.fpga_split_ns.saturating_add(dt);
                         self.profile.fpga_split_calls =
                             self.profile.fpga_split_calls.saturating_add(1);
+                    } else {
+                        self.profile.cpu_iq4xs_ns = self.profile.cpu_iq4xs_ns.saturating_add(dt);
+                        self.profile.cpu_iq4xs_calls =
+                            self.profile.cpu_iq4xs_calls.saturating_add(1);
                     }
                 }
                 LoadedMatrix::Mixed { qtype, .. } => {
@@ -3193,12 +3434,38 @@ mod tests {
             );
         }
 
-        // Verify `fpga_max_k` prefill bypass: with `max_k = 2`, a K=3 batch must run 100% on CPU
-        // (zero FPGA jobs) and produce bit-identical logits, while K=1 still uses the async FPGA.
-        let bypass_cfg = FpgaSplitConfig::simulated(0.25)?.with_max_k(2)?;
+        // `max_k = 2`: a K=3 chunk is wider than one job, so it runs as one tiled batch of two
+        // jobs per split matrix (tile width 2), bit-identical to the host.
+        let tiles_cfg = FpgaSplitConfig::simulated(0.25)?.with_max_k(2)?;
+        let mut gguf_tiles = GgufFile::open(&gguf_path)?;
+        let mut tiles_model =
+            GgufCpuModel::from_gguf(&mut gguf_tiles, 4, 0, None, Some(&tiles_cfg))?;
+        assert_eq!(tiles_model.fpga_prefill_tiles(), Some(true));
+        let mut r_tiles = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let tiles_logits = r_tiles
+            .forward_columns(&mut tiles_model, &prompt_ids)?
+            .to_vec();
+        let split_matrices = tiles_model.fpga_split_matrices() as u64;
+        assert_eq!(tiles_model.fpga_tiled_calls(), split_matrices);
+        assert_eq!(tiles_model.fpga_jobs(), 2 * split_matrices);
+        assert_eq!(tiles_model.fpga_faults(), 0);
+        for (i, (&a, &b)) in batch_logits.iter().zip(tiles_logits.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "FPGA tiled K=3 logit mismatch at {i}: cpu={a} vs tiles={b}"
+            );
+        }
+
+        // `--no-fpga-prefill`: the same K=3 chunk runs 100% on the CPU (zero FPGA jobs) and
+        // stays bit-identical, while K=1 decode still uses the async FPGA.
+        let bypass_cfg = FpgaSplitConfig::simulated(0.25)?
+            .with_max_k(2)?
+            .with_prefill_tiles(false);
         let mut gguf_bypass = GgufFile::open(&gguf_path)?;
         let mut bypass_model =
             GgufCpuModel::from_gguf(&mut gguf_bypass, 4, 0, None, Some(&bypass_cfg))?;
+        assert_eq!(bypass_model.fpga_prefill_tiles(), Some(false));
         let mut r_bypass = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
         let bypass_logits = r_bypass
             .forward_columns(&mut bypass_model, &prompt_ids)?
@@ -3206,7 +3473,7 @@ mod tests {
         assert_eq!(
             bypass_model.fpga_jobs(),
             0,
-            "K=3 batch should bypass FPGA when max_k=2"
+            "K=3 batch should leave the FPGA idle with prefill tiles off"
         );
         for (i, (&a, &b)) in batch_logits.iter().zip(bypass_logits.iter()).enumerate() {
             assert_eq!(
@@ -3218,7 +3485,7 @@ mod tests {
         let _ = r_bypass.forward_columns(&mut bypass_model, &[prompt_ids[0]])?;
         assert!(
             bypass_model.fpga_jobs() > 0,
-            "K=1 decode should still use async FPGA when max_k=2"
+            "K=1 decode should still use async FPGA with prefill tiles off"
         );
 
         // Exercise full runnable model bundle packing & parallel loading (lossless + CPTC FFN).
@@ -3317,12 +3584,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn iq4_xs_projection_split_and_fpga_only_match_the_host_rows()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (in_dim, out_dim, k) = (2 * QK_K, 64usize, 2usize);
-        let sb = in_dim / QK_K;
-        let blocks: Vec<Iq4XsBlock> = (0..out_dim * sb)
+    /// `out_dim` rows of `in_dim / QK_K` distinct IQ4_XS blocks.
+    fn synthetic_iq4xs_blocks(in_dim: usize, out_dim: usize) -> Vec<Iq4XsBlock> {
+        (0..out_dim * (in_dim / QK_K))
             .map(|i| {
                 let mut qs = [0u8; 128];
                 for (j, q) in qs.iter_mut().enumerate() {
@@ -3330,34 +3594,356 @@ mod tests {
                 }
                 Iq4XsBlock::from_parts(0x3000, (i & 0xffff) as u16, [i as u8, 3, 5, 7], qs)
             })
-            .collect();
-        let input: Vec<f32> = (0..k * in_dim)
+            .collect()
+    }
+
+    /// `k` columns of `in_dim` activations, every column different.
+    fn synthetic_columns(k: usize, in_dim: usize) -> Vec<f32> {
+        (0..k * in_dim)
             .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.02)
-            .collect();
+            .collect()
+    }
+
+    /// Every row of `k` columns on the host: the reference the split paths must match bit for bit.
+    fn host_reference(
+        cpu: &mut CpuBackend,
+        blocks: &[Iq4XsBlock],
+        in_dim: usize,
+        out_dim: usize,
+        k: usize,
+    ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        let host = Iq4XsProjection::place(blocks.to_vec(), in_dim, out_dim, None)?;
+        assert_eq!(host.fpga_rows(), 0);
+        let input = synthetic_columns(k, in_dim);
+        let mut q8k = vec![Q8KBlock::zero(); k * (in_dim / QK_K)];
+        let mut scratch = vec![0.0_f32; k * out_dim];
+        let mut want = vec![0.0_f32; k * out_dim];
+        let mut spans = CallSpans::default();
+        let counters = host.execute(
+            cpu,
+            None,
+            Some(&mut spans),
+            &mut q8k,
+            &mut scratch,
+            ColumnBatch::new(k)?,
+            &input,
+            &mut want,
+        )?;
+        assert!(!spans.fpga);
+        assert_eq!(counters.stats.jobs, 0);
+        Ok(want)
+    }
+
+    fn assert_bit_exact(want: &[f32], got: &[f32], what: &str) {
+        assert_eq!(want.len(), got.len(), "{what}: length");
+        for (i, (a, b)) in want.iter().zip(got).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{what}: mismatch at {i}: {a} vs {b}"
+            );
+        }
+    }
+
+    const SPLIT_QUARTER: FpgaRowSplit = FpgaRowSplit {
+        share: 0.25,
+        max_k: 4,
+        prefill_tiles: true,
+    };
+
+    #[test]
+    fn column_tiles_cover_k_in_order_with_at_most_tile_columns() {
+        let tiles = |k: usize| column_tiles(k, 4).collect::<Vec<_>>();
+        assert_eq!(tiles(1), vec![(0, 1)]);
+        assert_eq!(tiles(4), vec![(0, 4)]);
+        assert_eq!(tiles(5), vec![(0, 4), (4, 1)]);
+        assert_eq!(tiles(32), (0..8).map(|t| (4 * t, 4)).collect::<Vec<_>>());
+        let t37 = tiles(37);
+        assert_eq!(t37.len(), 10);
+        assert_eq!(t37[9], (36, 1));
+        for k in [1, 4, 5, 32, 37] {
+            let mut next = 0;
+            for (start, cols) in tiles(k) {
+                assert_eq!(start, next, "k={k}: tiles are contiguous and in order");
+                assert!((1..=4).contains(&cols), "k={k}: tile width {cols}");
+                next += cols;
+            }
+            assert_eq!(next, k, "k={k}: tiles cover every column once");
+        }
+        assert_eq!(column_tiles(0, 4).count(), 0);
+        // A zero tile width degrades to one column per tile instead of panicking.
+        assert_eq!(
+            column_tiles(3, 0).collect::<Vec<_>>(),
+            vec![(0, 1), (1, 1), (2, 1)]
+        );
+    }
+
+    #[test]
+    fn tiled_prefill_matches_the_host_bit_for_bit_in_one_batch_per_matrix()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (in_dim, out_dim) = (2 * QK_K, 64usize);
+        let sb = in_dim / QK_K;
+        let blocks = synthetic_iq4xs_blocks(in_dim, out_dim);
+        let mut cpu = CpuBackend::host_ddr5_profile_with_threads(1, 2)?;
+        let profile = FpgaBoardProfile::kintex_ku5p(false)?;
+        let mut fpga = FpgaBackend::new_simulated_async(profile, out_dim, 4, None)?;
+        let split = Iq4XsProjection::place(
+            blocks.clone(),
+            in_dim,
+            out_dim,
+            Some((&mut fpga, SPLIT_QUARTER)),
+        )?;
+        let rows = split.fpga_rows();
+        assert!(rows > 0 && rows < out_dim);
+
+        // k = 4 is the single-job decode path; 5 and 32 are tiled (2 and 8 jobs, one batch).
+        for (k, jobs, tiled) in [(4usize, 1u64, 0u64), (5, 2, 1), (32, 8, 1)] {
+            let want = host_reference(&mut cpu, &blocks, in_dim, out_dim, k)?;
+            let input = synthetic_columns(k, in_dim);
+            let mut q8k = vec![Q8KBlock::zero(); k * sb];
+            let mut scratch = vec![0.0_f32; k * out_dim];
+            let mut got = vec![0.0_f32; k * out_dim];
+            let mut spans = CallSpans::default();
+            let counters = split.execute(
+                &mut cpu,
+                Some(&mut fpga),
+                Some(&mut spans),
+                &mut q8k,
+                &mut scratch,
+                ColumnBatch::new(k)?,
+                &input,
+                &mut got,
+            )?;
+            assert!(spans.fpga, "k={k}");
+            assert_eq!(counters.stats.jobs, jobs, "k={k}: engine jobs");
+            assert_eq!(counters.tiled_calls, tiled, "k={k}: tiled calls");
+            assert_eq!(counters.faults, 0, "k={k}: faults");
+            assert_eq!(
+                counters.stats.rows_written,
+                (rows * k) as u64,
+                "k={k}: results"
+            );
+            assert_bit_exact(&want, &got, &format!("k={k} split vs host"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_results_scatter_into_their_own_columns() -> Result<(), Box<dyn std::error::Error>> {
+        // Tile width 2 over k = 5: tiles (0,2) (2,2) (4,1). Each column's FPGA rows must land in
+        // that column, which the host reference pins down because every column differs.
+        let (in_dim, out_dim, k) = (QK_K, 32usize, 5usize);
+        let sb = in_dim / QK_K;
+        let blocks = synthetic_iq4xs_blocks(in_dim, out_dim);
+        let mut cpu = CpuBackend::host_ddr5_profile_with_threads(1, 2)?;
+        let want = host_reference(&mut cpu, &blocks, in_dim, out_dim, k)?;
+        let profile = FpgaBoardProfile::kintex_ku5p(false)?;
+        let mut fpga = FpgaBackend::new_simulated_async(profile, out_dim, 4, None)?;
+        let split = Iq4XsProjection::place(
+            blocks,
+            in_dim,
+            out_dim,
+            Some((
+                &mut fpga,
+                FpgaRowSplit {
+                    max_k: 2,
+                    ..SPLIT_QUARTER
+                },
+            )),
+        )?;
+        let rows = split.fpga_rows();
+        let input = synthetic_columns(k, in_dim);
+        let mut q8k = vec![Q8KBlock::zero(); k * sb];
+        let mut scratch = vec![0.0_f32; k * out_dim];
+        // Poison the output so an unwritten result would show.
+        let mut got = vec![f32::NAN; k * out_dim];
+        let counters = split.execute(
+            &mut cpu,
+            Some(&mut fpga),
+            None,
+            &mut q8k,
+            &mut scratch,
+            ColumnBatch::new(k)?,
+            &input,
+            &mut got,
+        )?;
+        assert_eq!(counters.stats.jobs, 3);
+        assert_eq!(counters.tiled_calls, 1);
+        assert_bit_exact(&want, &got, "k=5 tile width 2");
+        // The column-swapped reference differs, so the comparison above is not vacuous.
+        let mut swapped = want.clone();
+        swapped[..out_dim].copy_from_slice(&want[out_dim..2 * out_dim]);
+        assert!(
+            swapped[..rows]
+                .iter()
+                .zip(&got[..rows])
+                .any(|(a, b)| a.to_bits() != b.to_bits())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn card_fault_falls_back_to_the_host_rows_bit_for_bit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (in_dim, out_dim) = (2 * QK_K, 64usize);
+        let sb = in_dim / QK_K;
+        let blocks = synthetic_iq4xs_blocks(in_dim, out_dim);
+        let mut cpu = CpuBackend::host_ddr5_profile_with_threads(1, 2)?;
+        let profile = FpgaBoardProfile::kintex_ku5p(false)?;
+        let mut placed_on = FpgaBackend::new_simulated_async(profile.clone(), out_dim, 4, None)?;
+        let split = Iq4XsProjection::place(
+            blocks.clone(),
+            in_dim,
+            out_dim,
+            Some((&mut placed_on, SPLIT_QUARTER)),
+        )?;
+        // A card that never saw the upload: every job it is given faults, in both the
+        // single-job (k = 1 in place, k = 2 through scratch) and the tiled (k = 5) path.
+        let mut faulty = FpgaBackend::new_simulated_async(profile, out_dim, 4, None)?;
+        for (k, tiled) in [(1usize, 0u64), (2, 0), (5, 1)] {
+            let want = host_reference(&mut cpu, &blocks, in_dim, out_dim, k)?;
+            let input = synthetic_columns(k, in_dim);
+            let mut q8k = vec![Q8KBlock::zero(); k * sb];
+            let mut scratch = vec![0.0_f32; k * out_dim];
+            let mut got = vec![f32::NAN; k * out_dim];
+            let mut spans = CallSpans::default();
+            let counters = split.execute(
+                &mut cpu,
+                Some(&mut faulty),
+                Some(&mut spans),
+                &mut q8k,
+                &mut scratch,
+                ColumnBatch::new(k)?,
+                &input,
+                &mut got,
+            )?;
+            assert!(spans.fpga, "k={k}: the card was attempted");
+            assert_eq!(counters.faults, 1, "k={k}: one fault counted");
+            assert_eq!(counters.stats.jobs, 0, "k={k}: no job completed");
+            assert_eq!(counters.tiled_calls, tiled, "k={k}");
+            assert_bit_exact(&want, &got, &format!("k={k} fault fallback vs host"));
+        }
+        // The healthy card still works afterwards (the fallback touched nothing shared).
+        let k = 5;
+        let want = host_reference(&mut cpu, &blocks, in_dim, out_dim, k)?;
+        let input = synthetic_columns(k, in_dim);
+        let mut q8k = vec![Q8KBlock::zero(); k * sb];
+        let mut scratch = vec![0.0_f32; k * out_dim];
+        let mut got = vec![0.0_f32; k * out_dim];
+        let counters = split.execute(
+            &mut cpu,
+            Some(&mut placed_on),
+            None,
+            &mut q8k,
+            &mut scratch,
+            ColumnBatch::new(k)?,
+            &input,
+            &mut got,
+        )?;
+        assert_eq!((counters.faults, counters.stats.jobs), (0, 2));
+        assert_bit_exact(&want, &got, "healthy card after faults");
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_tiles_off_keeps_the_card_idle_for_wide_chunks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (in_dim, out_dim) = (QK_K, 32usize);
+        let sb = in_dim / QK_K;
+        let blocks = synthetic_iq4xs_blocks(in_dim, out_dim);
+        let mut cpu = CpuBackend::host_ddr5_profile_with_threads(1, 2)?;
+        let profile = FpgaBoardProfile::kintex_ku5p(false)?;
+        let mut fpga = FpgaBackend::new_simulated_async(profile, out_dim, 4, None)?;
+        let split = Iq4XsProjection::place(
+            blocks.clone(),
+            in_dim,
+            out_dim,
+            Some((
+                &mut fpga,
+                FpgaRowSplit {
+                    prefill_tiles: false,
+                    ..SPLIT_QUARTER
+                },
+            )),
+        )?;
+        for (k, on_card) in [(5usize, false), (2, true)] {
+            let want = host_reference(&mut cpu, &blocks, in_dim, out_dim, k)?;
+            let input = synthetic_columns(k, in_dim);
+            let mut q8k = vec![Q8KBlock::zero(); k * sb];
+            let mut scratch = vec![0.0_f32; k * out_dim];
+            let mut got = vec![0.0_f32; k * out_dim];
+            let mut spans = CallSpans::default();
+            let counters = split.execute(
+                &mut cpu,
+                Some(&mut fpga),
+                Some(&mut spans),
+                &mut q8k,
+                &mut scratch,
+                ColumnBatch::new(k)?,
+                &input,
+                &mut got,
+            )?;
+            assert_eq!(spans.fpga, on_card, "k={k}");
+            assert_eq!(counters.stats.jobs, u64::from(on_card), "k={k}");
+            assert_eq!(counters.tiled_calls, 0, "k={k}");
+            assert_bit_exact(&want, &got, &format!("k={k} prefill tiles off"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_fpga_prefill_flag_requires_a_device() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(matches!(
+            FpgaSplitConfig::from_cli_args(None, None, None, None, false),
+            Err(GgufModelError::FpgaOptionsRequireDevice)
+        ));
+        assert!(FpgaSplitConfig::from_cli_args(None, None, None, None, true)?.is_none());
+        let cfg = FpgaSplitConfig::from_cli_args(
+            Some("/dev/xdma0".to_owned()),
+            Some(0.12),
+            None,
+            Some(2),
+            false,
+        )?
+        .ok_or("device given, config expected")?;
+        assert!(!cfg.prefill_tiles());
+        assert_eq!(
+            cfg.row_split(DEFAULT_FPGA_SHARE),
+            FpgaRowSplit {
+                share: 0.12,
+                max_k: 2,
+                prefill_tiles: false,
+            }
+        );
+        let default_cfg = FpgaSplitConfig::xdma("/dev/xdma0", None)?;
+        assert!(default_cfg.prefill_tiles());
+        assert_eq!(
+            default_cfg.row_split(DEFAULT_FPGA_SHARE).share,
+            DEFAULT_FPGA_SHARE
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn iq4_xs_projection_split_and_fpga_only_match_the_host_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (in_dim, out_dim, k) = (2 * QK_K, 64usize, 2usize);
+        let sb = in_dim / QK_K;
+        let blocks = synthetic_iq4xs_blocks(in_dim, out_dim);
+        let input = synthetic_columns(k, in_dim);
         let cols = ColumnBatch::new(k)?;
         let mut cpu = CpuBackend::host_ddr5_profile_with_threads(1, 2)?;
         let mut q8k = vec![Q8KBlock::zero(); k * sb];
         let mut scratch = vec![0.0_f32; k * out_dim];
 
         let host = Iq4XsProjection::place(blocks.clone(), in_dim, out_dim, None)?;
-        assert_eq!(host.fpga_rows(), 0);
-        let mut want = vec![0.0_f32; k * out_dim];
+        let want = host_reference(&mut cpu, &blocks, in_dim, out_dim, k)?;
         let mut spans = CallSpans::default();
-        host.execute(
-            &mut cpu,
-            None,
-            Some(&mut spans),
-            &mut q8k,
-            &mut scratch,
-            cols,
-            &input,
-            &mut want,
-        )?;
-        assert!(!spans.fpga);
 
         let profile = FpgaBoardProfile::kintex_ku5p(false)?;
         let mut fpga = FpgaBackend::new_simulated_async(profile, out_dim, 4, None)?;
-        let split = Iq4XsProjection::place(blocks, in_dim, out_dim, Some((&mut fpga, 0.25, 4)))?;
+        let split =
+            Iq4XsProjection::place(blocks, in_dim, out_dim, Some((&mut fpga, SPLIT_QUARTER)))?;
         let rows = split.fpga_rows();
         assert!(rows > 0 && rows < out_dim);
 

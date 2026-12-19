@@ -319,7 +319,7 @@ impl ActiveEngine {
     ) -> String {
         match self {
             Self::Qwen35 { model, .. } => format!(
-                "Loaded {:.2} GiB weights in {:.2}s (arch=qwen35, threads={}, avx2={}, gpu_vram={:.1} MiB [kv={}, gdn={}], fpga_ddr4={:.1} MiB [{} matrices, cpu={:?}, poll={:?}], kv={:?}, {extra})",
+                "Loaded {:.2} GiB weights in {:.2}s (arch=qwen35, threads={}, avx2={}, gpu_vram={:.1} MiB [kv={}, gdn={}], fpga_ddr4={:.1} MiB [{} matrices, cpu={:?}, poll={:?}, prefill_tiles={:?}], kv={:?}, {extra})",
                 model.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                 load_secs,
                 model.num_threads(),
@@ -331,6 +331,7 @@ impl ActiveEngine {
                 model.fpga_split_matrices(),
                 model.fpga_pinned_cpu(),
                 model.fpga_poll_mode(),
+                model.fpga_prefill_tiles(),
                 kv_precision,
             ),
             Self::Qwen4 { model, .. } => format!(

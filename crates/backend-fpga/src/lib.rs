@@ -926,6 +926,16 @@ impl FpgaBackend {
         Ok(stats)
     }
 
+    /// Drops a batch without reading its results; a live batch still in flight is drained so
+    /// the engine is idle again (the batch counterpart of [`Self::abandon_pending`]).
+    pub fn abandon_batch(&mut self, pending: FpgaBatchPending) {
+        if let (BatchPendingMode::AsyncWorker { seq }, FpgaTransport::AsyncWorker(worker)) =
+            (pending.mode, &mut self.transport)
+        {
+            worker.abandon(seq);
+        }
+    }
+
     /// Runs a batch synchronously; `outputs[i]` is job `i`'s column-major result
     /// (`columns * rows` floats, `output[col * rows + row]`).
     pub fn execute_batch(

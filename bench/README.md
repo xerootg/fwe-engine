@@ -8,6 +8,7 @@ time and across hardware paths (GPU only, GPU + FPGA, later Qwen4 + FPGA).
 | name | prompt | generated | what it shows |
 |---|---|---|---|
 | `chat` | `prompts/chat.txt`, ~300 tokens, ChatML, no thinking | 256 | interactive decode speed |
+| `medium` | `prompts/medium.txt`, 1,768 tokens (the first 6,400 bytes of `long.txt`, an unfinished user turn) | 64 | prefill speed on a mid-length prompt; byte-identical to the 2026-12-18 find-the-win prompt |
 | `long` | `prompts/long.txt`, ~30k tokens (fixed Rust source corpus), ChatML | 128 | prefill speed and decode at long context |
 
 Both are greedy (`fwe generate` takes the argmax), so the generated ids are deterministic
@@ -28,6 +29,8 @@ run under `taskset -c 0-15`.
 |---|---|---|
 | `q38-gpu` | `FWE_MODEL_Q38` | `--gpu-vram-mib 5250` |
 | `q38-gpu-fpga` | `FWE_MODEL_Q38` | `--gpu-vram-mib 5250 --fpga-dev $FWE_FPGA_DEV --fpga-cpu 16 --fpga-max-k 4 --fpga-share 0.10` |
+| `q38-gpu-fpga08`, `q38-gpu-fpga10`, `q38-gpu-fpga12`, `q38-gpu-fpga14` | `FWE_MODEL_Q38` | as `q38-gpu-fpga` with `--fpga-share 0.08`, `0.10`, `0.12`, `0.14` (the decode share sweep) |
+| `q38-gpu-fpga12-noprefill` | `FWE_MODEL_Q38` | as `q38-gpu-fpga12` plus `--no-fpga-prefill`: the card idles during prefill, so the pair isolates the prefill tiling at one share |
 | `q4-ud`, `q4-hw` | `FWE_MODEL_Q4_UD`, `FWE_MODEL_Q4_HW` | `--gpu-vram-mib 5000` (CUDA QSA) |
 | `q4-ud-hostqsa`, `q4-hw-hostqsa` | same | `--gpu-vram-mib 5000 --no-cuda-qsa` |
 | `q4-hw-fpga` | `FWE_MODEL_Q4_HW` | `--gpu-vram-mib 5000 --fpga-dev $FWE_FPGA_DEV --fpga-cpu 16 --fpga-max-k 4 --fpga-share 0.06` (share of each routed expert's gate and up rows) |
@@ -52,6 +55,19 @@ python3 bench/fwe_bench.py run --config q4-ud   --workload long --reps 3 --out "
 # Speculative draft-depth sweep (overrides --spec-draft-max, keeps MTP and n-gram):
 DRAFTS="1 2 3" python3 bench/fwe_bench.py run --config q38-gpu-fpga --workload chat --reps 3 --out "$OUT"
 
+# Interleaved share sweep: one rep of every share per round, so drift hits all shares alike.
+for rep in 1 2 3 4 5; do
+  for cfg in q38-gpu q38-gpu-fpga08 q38-gpu-fpga10 q38-gpu-fpga12 q38-gpu-fpga14; do
+    python3 bench/fwe_bench.py run --config $cfg --workload chat --reps 1 --first-rep $rep --out "$OUT"
+  done
+done
+# Prefill A/B at one share, chat and medium prompts:
+for wl in chat medium; do
+  for cfg in q38-gpu q38-gpu-fpga12-noprefill q38-gpu-fpga12; do
+    python3 bench/fwe_bench.py run --config $cfg --workload $wl --reps 3 --out "$OUT"
+  done
+done
+
 python3 bench/fwe_bench.py summarize "$OUT" --engine <sha>   # markdown rows + CSV rows
 ```
 
@@ -67,13 +83,16 @@ Each run writes `<config>-<workload>[-d<depth>]-<rep>.log` (full `fwe` output wi
 median and spread (half the min-max range, as % of the median) over the reps.
 
 Recorded per run: prompt tokens, prefill and decode tok/s, decode ms/step (profiler
-total), MTP and n-gram acceptance, mean columns per trunk verify pass (`mean K`), FPGA
-`fpga_split` and wait ms/step and `cpu_iq4xs` ms/step (Qwen3.8 profile; for Qwen4 the
-`fpga_moe` calling-thread and wait ms/step land in the same fields, plus the mean unique
-routed experts per grouped call as `moe_unique`), peak RSS
-(`wait4` `ru_maxrss`), peak GPU memory (total `nvidia-smi` used, sampled once a second;
-`gpu_idle_mib` is the reading before start), and the ids sha256. The profiler has no
-per-K histogram, so the sweep reports the mean K only.
+total), MTP and n-gram acceptance, mean columns per trunk verify pass (`mean K`), the
+verify passes by accepted draft length (`accept_hist`, `mean_accepted`, `verify_passes`),
+FPGA `fpga_split` and wait ms/step and `cpu_iq4xs` ms/step (Qwen3.8 decode profile; for
+Qwen4 the `fpga_moe` calling-thread and wait ms/step land in the same fields, plus the
+mean unique routed experts per grouped call as `moe_unique`), the Qwen3.8 prefill profile
+as ms/token (`prefill_ms_per_token`, `prefill_cpu_iq4xs_ms`, `prefill_fpga_split_ms`,
+`prefill_fpga_wait_ms`), the FPGA tiled-call and fault counts (`fpga_tiled_calls`,
+`fpga_faults`; a fault means the host recomputed the card's rows, so the run is marked
+failed), peak RSS (`wait4` `ru_maxrss`), peak GPU memory (total `nvidia-smi` used, sampled
+once a second; `gpu_idle_mib` is the reading before start), and the ids sha256.
 
 The `long` prompt is passed through argv, which Linux caps at 128 KiB for a single
 argument; keep `prompts/long.txt` under that.
