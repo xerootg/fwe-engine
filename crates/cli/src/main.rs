@@ -1380,31 +1380,14 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     if let Some(model) = engine.qwen35_model()
-        && model.fpga_jobs() > 0
-    {
-        let st = model.fpga_stats();
-        let eng_ns = st.engine_time_ns();
-        let weight_bytes =
-            (st.beats_written as f64) * (fwe_backend_fpga::FPGA_AXI_BEAT_BYTES as f64);
-        let eff_gbps = if eng_ns > 0.0 {
-            weight_bytes / eng_ns
-        } else {
-            0.0
-        };
-        let cache_hits = model.fpga_jobs().saturating_sub(st.act_loads);
-        let hit_pct = (cache_hits as f64 / model.fpga_jobs() as f64) * 100.0;
-        eprintln!(
-            "FPGA: {} jobs (K_MAX {}), {} results, {:.2} GB/s avg DDR4, activation cache hits {}/{} ({:.1}%), tiled calls {}, faults {}",
-            model.fpga_jobs(),
-            model.fpga_job_columns().unwrap_or(1),
-            st.rows_written,
-            eff_gbps,
-            cache_hits,
-            model.fpga_jobs(),
-            hit_pct,
+        && let Some(line) = format_qwen35_fpga_summary(
+            model.fpga_stats(),
+            model.fpga_job_columns(),
             model.fpga_tiled_calls(),
             model.fpga_faults(),
-        );
+        )
+    {
+        eprintln!("{line}");
     }
     if profile && decode_steps > 0 {
         if let Some(model) = engine.qwen35_model() {
@@ -1546,6 +1529,44 @@ fn format_qwen4_moe_profile(model: &qwen4_model::Qwen4GgufModel, steps: usize) -
         line.push_str(" | fpga_moe FAULTED, routed experts on the CPU");
     }
     line
+}
+
+/// Formats the Qwen3.8 FPGA summary line whenever at least one job completed or at least one
+/// split call faulted onto the CPU (so an all-faulted run still reports its fault count).
+fn format_qwen35_fpga_summary(
+    st: fwe_backend_fpga::XdmaJobStats,
+    job_columns: Option<usize>,
+    tiled_calls: u64,
+    faults: u64,
+) -> Option<String> {
+    if st.jobs == 0 && faults == 0 {
+        return None;
+    }
+    let eng_ns = st.engine_time_ns();
+    let weight_bytes = (st.beats_written as f64) * (fwe_backend_fpga::FPGA_AXI_BEAT_BYTES as f64);
+    let eff_gbps = if eng_ns > 0.0 {
+        weight_bytes / eng_ns
+    } else {
+        0.0
+    };
+    let cache_hits = st.jobs.saturating_sub(st.act_loads);
+    let hit_pct = if st.jobs > 0 {
+        (cache_hits as f64 / st.jobs as f64) * 100.0
+    } else {
+        0.0
+    };
+    Some(format!(
+        "FPGA: {} jobs (K_MAX {}), {} results, {:.2} GB/s avg DDR4, activation cache hits {}/{} ({:.1}%), tiled calls {}, faults {}",
+        st.jobs,
+        job_columns.unwrap_or(1),
+        st.rows_written,
+        eff_gbps,
+        cache_hits,
+        st.jobs,
+        hit_pct,
+        tiled_calls,
+        faults,
+    ))
 }
 
 /// Flushes complete UTF-8 prefixes into `out`, replacing invalid sequences with U+FFFD and
@@ -3192,5 +3213,17 @@ mod tests {
         assert_eq!(std::str::from_utf8(&out)?, "\u{FFFD}hi🌍\u{FFFD}");
         assert!(pending.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn qwen35_fpga_summary_reports_all_faulted_runs_without_nan() {
+        let idle = fwe_backend_fpga::XdmaJobStats::default();
+        assert_eq!(format_qwen35_fpga_summary(idle, None, 0, 0), None);
+        assert_eq!(
+            format_qwen35_fpga_summary(idle, Some(4), 176, 352).as_deref(),
+            Some(
+                "FPGA: 0 jobs (K_MAX 4), 0 results, 0.00 GB/s avg DDR4, activation cache hits 0/0 (0.0%), tiled calls 176, faults 352"
+            )
+        );
     }
 }

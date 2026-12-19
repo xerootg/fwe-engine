@@ -17,7 +17,7 @@ use fwe_backend_fpga::{
     BatchActivation, BatchJob, ColumnMajorOut, DDR4_RES_SLOT_BYTES, FPGA_AXI_BEAT_BYTES,
     FPGA_MAX_SUPER_BLOCKS, FPGA_ROWS_PER_GROUP, FpgaBackend, FpgaBatchPending, FpgaBoardProfile,
     FpgaError, FpgaPending, QueuePlanError, UploadedWeightSlice, XdmaJobStats,
-    burst_weight_byte_len,
+    burst_weight_byte_len, chunk_columns,
 };
 use fwe_core::attention::{KvCacheView, KvPrecision};
 use fwe_core::backend::BackendError;
@@ -974,10 +974,12 @@ fn column_tiles(k: usize, tile: usize) -> impl Iterator<Item = (usize, usize)> {
         .map(move |start| (start, tile.min(k - start)))
 }
 
-/// Columns per job when a `k > max_k` chunk is tiled: the engine's `K_MAX`, and never wider
-/// than the configured single-job width.
-fn tile_columns(fpga_dev: &FpgaBackend, max_k: usize) -> usize {
-    fpga_dev.job_columns().min(max_k).max(1)
+/// Columns per job when a `k > max_k` chunk is tiled: bounded by the engine's `K_MAX`, the
+/// per-job DDR4 result slot for `n_rows`, and the configured single-job width.
+fn tile_columns(fpga_dev: &FpgaBackend, n_rows: usize, max_k: usize) -> Result<usize, FpgaError> {
+    Ok(chunk_columns(fpga_dev.job_columns(), n_rows)?
+        .min(max_k)
+        .max(1))
 }
 
 /// Submits a `k`-column activation set against `slice` as one descriptor-queue batch: one
@@ -992,7 +994,7 @@ fn submit_column_tiles(
     nb: usize,
     max_k: usize,
 ) -> Result<FpgaBatchPending, FpgaError> {
-    let tile = tile_columns(fpga_dev, max_k);
+    let tile = tile_columns(fpga_dev, slice.rows(), max_k)?;
     let n_tiles = k.div_ceil(tile);
     let depth = fpga_dev.queue_depth().unwrap_or(0);
     if n_tiles > depth {
@@ -1031,7 +1033,13 @@ fn finish_column_tiles(
     out_dim: usize,
     max_k: usize,
 ) -> Result<XdmaJobStats, FpgaError> {
-    let tile = tile_columns(fpga_dev, max_k);
+    let tile = match tile_columns(fpga_dev, fpga_rows, max_k) {
+        Ok(tile) => tile,
+        Err(err) => {
+            fpga_dev.abandon_batch(pending);
+            return Err(err);
+        }
+    };
     let mut views = Vec::with_capacity(pending.jobs());
     for (chunk, (_, cols)) in output.chunks_mut(tile * out_dim).zip(column_tiles(k, tile)) {
         match ColumnMajorOut::strided(chunk, fpga_rows, cols, out_dim) {
@@ -1973,6 +1981,7 @@ impl GgufCpuModel {
     }
 
     /// FPGA engine jobs issued so far (one weight stream each, up to `job_columns` columns).
+    #[cfg(test)]
     #[must_use]
     pub const fn fpga_jobs(&self) -> u64 {
         self.fpga_counters.stats.jobs
@@ -3996,6 +4005,59 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_prefill_narrows_tile_width_when_slice_rows_exceed_four_column_result_slot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 20,888 FPGA rows fit the 256 KiB per-job result slot up to K = 3 (250,656 B), not K = 4
+        // (334,208 B). Both the single-job path (k = 4) and the tiled queue path (k = 5, 10) must
+        // narrow jobs to 3 columns rather than rejecting the batch as a card fault.
+        let (in_dim, out_dim) = (QK_K, 24_576usize);
+        let sb = in_dim / QK_K;
+        let blocks = synthetic_iq4xs_blocks(in_dim, out_dim);
+        let mut cpu = CpuBackend::host_ddr5_profile_with_threads(1, 2)?;
+        let profile = FpgaBoardProfile::kintex_ku5p(false)?;
+        let mut fpga = FpgaBackend::new_simulated_async(profile, out_dim, 4, None)?;
+        let split = Iq4XsProjection::place(
+            blocks.clone(),
+            in_dim,
+            out_dim,
+            Some((
+                &mut fpga,
+                FpgaRowSplit {
+                    share: 0.85,
+                    max_k: 4,
+                    prefill_tiles: true,
+                },
+            )),
+        )?;
+        let rows = split.fpga_rows();
+        assert_eq!(rows, 20_888);
+        assert_eq!(chunk_columns(4, rows)?, 3);
+
+        for (k, jobs, tiled) in [(4usize, 2u64, 0u64), (5, 2, 1), (10, 4, 1)] {
+            let want = host_reference(&mut cpu, &blocks, in_dim, out_dim, k)?;
+            let input = synthetic_columns(k, in_dim);
+            let mut q8k = vec![Q8KBlock::zero(); k * sb];
+            let mut scratch = vec![0.0_f32; k * out_dim];
+            let mut got = vec![f32::NAN; k * out_dim];
+            let counters = split.execute(
+                &mut cpu,
+                Some(&mut fpga),
+                None,
+                &mut q8k,
+                &mut scratch,
+                ColumnBatch::new(k)?,
+                &input,
+                &mut got,
+            )?;
+            assert_eq!(counters.faults, 0, "k={k}: zero faults");
+            assert_eq!(counters.stats.jobs, jobs, "k={k}: narrowed to 3-col jobs");
+            assert_eq!(counters.tiled_calls, tiled, "k={k}: tiled calls");
+            assert_bit_exact(&want, &got, &format!("k={k} large-row split vs host"));
+        }
         Ok(())
     }
 }
