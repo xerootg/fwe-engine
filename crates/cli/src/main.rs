@@ -1,5 +1,6 @@
 //! Host CLI binary for `fwe-engine`: spec inspection, GGUF packing, planning, and exactness checks.
 
+mod bank_bench;
 mod call_trace;
 mod chat;
 mod engine;
@@ -81,6 +82,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "pack-experts" => expert_store_cmd::cmd_pack_experts(&args[1..]),
         "inspect-store" => expert_store_cmd::cmd_inspect_store(&args[1..]),
         "verify-store" => expert_store_cmd::cmd_verify_store(&args[1..]),
+        "bench-bank" => bank_bench::cmd_bench_bank(&args[1..]),
         "bench-cpu" => cmd_bench_cpu(&args[1..]),
         "bench-cuda" => cmd_bench_cuda(&args[1..]),
         "generate" => cmd_generate(&args[1..]),
@@ -127,6 +129,9 @@ fn print_usage() {
     println!("  inspect-store <store.k3xs>         Validate and print a K3XS v1 store's index");
     println!(
         "  verify-store <store.k3xs> <in.gguf> [--per-layer N]  Check a store against its GGUF"
+    );
+    println!(
+        "  bench-bank <trace> --bank-mib N --policy P --group L:B ...  Replay a routing trace through an expert bank"
     );
     println!(
         "  plan [--u200] [--cptc]             Compute role-split placement across CPU/GPU/FPGA"
