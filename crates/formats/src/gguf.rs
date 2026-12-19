@@ -17,6 +17,10 @@ use fwe_core::config::{
     AttentionSpec, ConfigError, LayerKind, LinearAttentionSpec, ModelConfig, MtpSpec, RopeSpec,
 };
 use fwe_core::ggml_quant::{QuantType, dequantize_row};
+use fwe_core::glm5::{Glm5Config, Glm5Error, Glm5FfnSpec, Glm5Mixer, Glm5Spec, HC_STREAMS};
+use fwe_core::glm5_indexer::IndexerSpec;
+use fwe_core::glm5_mla::MlaSpec;
+use fwe_core::kda::{GateForm, KDA_CONV_KERNEL, KdaSpec};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, QK_K};
 use fwe_core::qwen4::{
     HyperConnectionSpec, MoeSpec, PleSpec, QsaIndexerSpec, Qwen4Config, Qwen4Error,
@@ -285,6 +289,14 @@ impl GgufValue {
         match *self {
             Self::F32(v) => Some(f64::from(v)),
             Self::F64(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_bool(&self) -> Option<bool> {
+        match *self {
+            Self::Bool(b) => Some(b),
             _ => None,
         }
     }
@@ -956,6 +968,11 @@ impl GgufFile {
         extract_qwen4_config_from(&self.metadata, |name| self.tensor(name))
     }
 
+    /// Extracts a validated GLM-5.3-Flash (`glm5-next`) `Glm5Config` from this single-file GGUF.
+    pub fn extract_glm5_config(&self) -> Result<Glm5Config, GgufError> {
+        extract_glm5_config_from(&self.metadata, |name| self.tensor(name))
+    }
+
     fn opt_present_u64(&self, key: &'static str) -> Result<Option<u64>, GgufError> {
         meta_opt_u64(&self.metadata, key)
     }
@@ -1206,6 +1223,11 @@ impl ShardedGgufFile {
     /// Extracts a validated Qwen4 MoE (`qwen4exp`) `Qwen4Config` across all shards.
     pub fn extract_qwen4_config(&self) -> Result<Qwen4Config, GgufError> {
         extract_qwen4_config_from(self.metadata(), |name| self.tensor(name))
+    }
+
+    /// Extracts a validated GLM-5.3-Flash (`glm5-next`) `Glm5Config` across all shards.
+    pub fn extract_glm5_config(&self) -> Result<Glm5Config, GgufError> {
+        extract_glm5_config_from(self.metadata(), |name| self.tensor(name))
     }
 }
 
@@ -1813,6 +1835,340 @@ fn extract_qwen4_config_from<'a>(
     )?)
 }
 
+fn meta_opt_bool(
+    metadata: &HashMap<String, GgufValue>,
+    key: &'static str,
+) -> Result<Option<bool>, GgufError> {
+    match metadata.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or(GgufError::InvalidMetadataValue(key)),
+    }
+}
+
+fn meta_opt_f32_or_array(
+    metadata: &HashMap<String, GgufValue>,
+    key: &'static str,
+    expected_len: usize,
+) -> Result<Option<Vec<f32>>, GgufError> {
+    let Some(entry) = metadata.get(key) else {
+        return Ok(None);
+    };
+    match entry {
+        GgufValue::Array(items) => {
+            if items.len() != expected_len {
+                return Err(GgufError::InvalidMetadataValue(key));
+            }
+            let mut out = Vec::with_capacity(expected_len);
+            for item in items {
+                let v = item.as_f64().ok_or(GgufError::InvalidMetadataValue(key))? as f32;
+                out.push(v);
+            }
+            Ok(Some(out))
+        }
+        scalar => {
+            let v = scalar
+                .as_f64()
+                .ok_or(GgufError::InvalidMetadataValue(key))? as f32;
+            Ok(Some(vec![v; expected_len]))
+        }
+    }
+}
+
+fn extract_glm5_config_from<'a>(
+    metadata: &HashMap<String, GgufValue>,
+    lookup_tensor: impl Fn(&str) -> Option<&'a GgufTensorInfo>,
+) -> Result<Glm5Config, GgufError> {
+    let arch = metadata
+        .get("general.architecture")
+        .and_then(GgufValue::as_str)
+        .ok_or(GgufError::MissingMetadata("general.architecture"))?;
+    if arch != "glm5-next" {
+        return Err(GgufError::UnsupportedArchitecture(arch.to_owned()));
+    }
+
+    let block_count = meta_req_usize(metadata, "glm5-next.block_count")?;
+    if block_count == 0 || block_count > MAX_MODEL_LAYERS {
+        return Err(GgufError::LimitExceeded {
+            field: "glm5-next.block_count",
+            actual: block_count as u64,
+            limit: MAX_MODEL_LAYERS as u64,
+        });
+    }
+    let nextn_layers = meta_opt_usize(metadata, "glm5-next.nextn_predict_layers")?.unwrap_or(0);
+    if nextn_layers >= block_count || nextn_layers > 1 {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.nextn_predict_layers",
+        ));
+    }
+    let trunk_layers = block_count - nextn_layers;
+
+    let hidden = meta_req_usize(metadata, "glm5-next.embedding_length")?;
+    let context_length = meta_req_usize(metadata, "glm5-next.context_length")?;
+    let dense_ffn = meta_req_uniform_usize(metadata, "glm5-next.feed_forward_length")?;
+    let heads = meta_req_uniform_usize(metadata, "glm5-next.attention.head_count")?;
+    let rms_eps = meta_req_f64(metadata, "glm5-next.attention.layer_norm_rms_epsilon")? as f32;
+    let norm_eps = match metadata.get("glm5-next.attention.layer_norm_epsilon") {
+        Some(v) => v.as_f64().ok_or(GgufError::InvalidMetadataValue(
+            "glm5-next.attention.layer_norm_epsilon",
+        ))? as f32,
+        None => 1e-5_f32,
+    };
+
+    let head_count_kv = meta_req_u64_array(metadata, "glm5-next.attention.head_count_kv")?;
+    let valid_kv_len = head_count_kv.len() == block_count
+        || (nextn_layers == 0 && head_count_kv.len() == trunk_layers);
+    if !valid_kv_len {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.attention.head_count_kv",
+        ));
+    }
+    let mut mixers = Vec::with_capacity(trunk_layers);
+    for &kv in &head_count_kv[..trunk_layers] {
+        match kv {
+            0 => mixers.push(Glm5Mixer::Kda),
+            1 => mixers.push(Glm5Mixer::Dsa),
+            _ => {
+                return Err(GgufError::InvalidMetadataValue(
+                    "glm5-next.attention.head_count_kv",
+                ));
+            }
+        }
+    }
+    if nextn_layers == 1 && head_count_kv[trunk_layers] != 1 {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.attention.head_count_kv",
+        ));
+    }
+
+    if let Some(rope_dim) = meta_opt_usize(metadata, "glm5-next.rope.dimension_count")?
+        && rope_dim != 0
+    {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.rope.dimension_count",
+        ));
+    }
+
+    let q_rank = meta_req_usize(metadata, "glm5-next.attention.q_lora_rank")?;
+    let latent = meta_req_usize(metadata, "glm5-next.attention.kv_lora_rank")?;
+    if let Some(k_len) = meta_opt_usize(metadata, "glm5-next.attention.key_length")?
+        && k_len != latent
+    {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.attention.key_length",
+        ));
+    }
+    if let Some(v_len) = meta_opt_usize(metadata, "glm5-next.attention.value_length")?
+        && v_len != latent
+    {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.attention.value_length",
+        ));
+    }
+    let key_dim_mla = meta_req_usize(metadata, "glm5-next.attention.key_length_mla")?;
+    let val_dim_mla = meta_req_usize(metadata, "glm5-next.attention.value_length_mla")?;
+
+    let conv_kernel = meta_req_usize(metadata, "glm5-next.ssm.conv_kernel")?;
+    if conv_kernel != KDA_CONV_KERNEL {
+        return Err(GgufError::InvalidMetadataValue("glm5-next.ssm.conv_kernel"));
+    }
+    let kda_head_dim = meta_req_usize(metadata, "glm5-next.kda.head_dim")?;
+    let kda_gate_bound = meta_req_f64(metadata, "glm5-next.kda.gate_lower_bound")? as f32;
+
+    let idx_heads = meta_req_usize(metadata, "glm5-next.attention.indexer.head_count")?;
+    let idx_head_dim = meta_req_usize(metadata, "glm5-next.attention.indexer.key_length")?;
+    let idx_top_k = meta_req_usize(metadata, "glm5-next.attention.indexer.top_k")?;
+    let idx_kpool = meta_req_usize(metadata, "glm5-next.attention.indexer.kpool")?;
+    if meta_opt_bool(metadata, "glm5-next.attention.indexer.kpool_select_tail")? == Some(false) {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.attention.indexer.kpool_select_tail",
+        ));
+    }
+    if let Some(entry) = metadata.get("glm5-next.attention.indexer.types") {
+        let GgufValue::Array(items) = entry else {
+            return Err(GgufError::InvalidMetadataValue(
+                "glm5-next.attention.indexer.types",
+            ));
+        };
+        if items.len() != trunk_layers && items.len() != block_count {
+            return Err(GgufError::InvalidMetadataValue(
+                "glm5-next.attention.indexer.types",
+            ));
+        }
+        for item in &items[..trunk_layers] {
+            let is_full = item.as_bool() == Some(true) || item.as_u64() == Some(1);
+            if !is_full {
+                return Err(GgufError::InvalidMetadataValue(
+                    "glm5-next.attention.indexer.types",
+                ));
+            }
+        }
+    }
+
+    let hc_count = meta_req_usize(metadata, "glm5-next.hyper_connection.count")?;
+    if hc_count != HC_STREAMS {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.hyper_connection.count",
+        ));
+    }
+    let sinkhorn_iters_usize =
+        meta_req_usize(metadata, "glm5-next.hyper_connection.sinkhorn_iterations")?;
+    let sinkhorn_iterations = u32::try_from(sinkhorn_iters_usize).map_err(|_| {
+        GgufError::InvalidMetadataValue("glm5-next.hyper_connection.sinkhorn_iterations")
+    })?;
+    let hc_eps = meta_req_f64(metadata, "glm5-next.hyper_connection.epsilon")? as f32;
+
+    let dense_lead = meta_opt_usize(metadata, "glm5-next.leading_dense_block_count")?.unwrap_or(0);
+    let num_experts = meta_req_usize(metadata, "glm5-next.expert_count")?;
+    let experts_per_tok = meta_req_uniform_usize(metadata, "glm5-next.expert_used_count")?;
+    let group_count = meta_opt_usize(metadata, "glm5-next.expert_group_count")?.unwrap_or(1);
+    if group_count > 1 {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.expert_group_count",
+        ));
+    }
+    let group_used = meta_opt_usize(metadata, "glm5-next.expert_group_used_count")?.unwrap_or(1);
+    if group_used > 1 || (group_count == 1 && group_used == 0) {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.expert_group_used_count",
+        ));
+    }
+    let gating_func = meta_opt_u64(metadata, "glm5-next.expert_gating_func")?.unwrap_or(2);
+    if gating_func != 0 && gating_func != 2 {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.expert_gating_func",
+        ));
+    }
+    if meta_opt_bool(metadata, "glm5-next.expert_weights_norm")? != Some(true) {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.expert_weights_norm",
+        ));
+    }
+    let routed_scale = meta_req_f64(metadata, "glm5-next.expert_weights_scale")? as f32;
+    let expert_ffn = meta_req_uniform_usize(metadata, "glm5-next.expert_feed_forward_length")?;
+    let shared_count = meta_req_usize(metadata, "glm5-next.expert_shared_count")?;
+    if shared_count != 1 {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.expert_shared_count",
+        ));
+    }
+    let expected_shared_ffn = expert_ffn
+        .checked_mul(shared_count)
+        .ok_or(GgufError::SizeOverflow)?;
+    if let Some(shared_ffn_meta) =
+        meta_opt_usize(metadata, "glm5-next.expert_shared_feed_forward_length")?
+        && shared_ffn_meta != expected_shared_ffn
+    {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.expert_shared_feed_forward_length",
+        ));
+    }
+
+    let swiglu_clamp_exp =
+        meta_opt_f32_or_array(metadata, "glm5-next.swiglu_clamp_exp", block_count)?
+            .ok_or(GgufError::MissingMetadata("glm5-next.swiglu_clamp_exp"))?;
+    let swiglu_clamp_shexp =
+        match meta_opt_f32_or_array(metadata, "glm5-next.swiglu_clamp_shexp", block_count)? {
+            Some(v) => v,
+            None => swiglu_clamp_exp.clone(),
+        };
+
+    let vocab_u64 = match meta_opt_u64(metadata, "glm5-next.vocab_size")? {
+        Some(v) if v > 0 => v,
+        Some(_) => return Err(GgufError::InvalidMetadataValue("glm5-next.vocab_size")),
+        None => lookup_tensor("output.weight")
+            .and_then(|t| t.dims().get(1).copied())
+            .or_else(|| lookup_tensor("token_embd.weight").and_then(|t| t.dims().get(1).copied()))
+            .or_else(|| {
+                metadata
+                    .get("tokenizer.ggml.tokens")
+                    .and_then(GgufValue::array_len)
+                    .filter(|&n| n > 0)
+            })
+            .ok_or(GgufError::MissingMetadata("vocab_size"))?,
+    };
+    let vocab_size =
+        usize::try_from(vocab_u64).map_err(|_| GgufError::InvalidMetadataValue("vocab_size"))?;
+
+    for tensor_name in ["token_embd.weight", "output.weight"] {
+        if let Some(info) = lookup_tensor(tensor_name)
+            && info.dims() != [hidden as u64, vocab_size as u64]
+        {
+            return Err(GgufError::TensorShapeMismatch {
+                tensor: tensor_name.to_owned(),
+                expected: vec![hidden as u64, vocab_size as u64],
+                actual: info.dims().to_vec(),
+            });
+        }
+    }
+
+    let tie_word_embeddings = lookup_tensor("output.weight").is_none();
+
+    let mut eos_token_ids = Vec::with_capacity(3);
+    for key in [
+        "tokenizer.ggml.eos_token_id",
+        "tokenizer.ggml.eot_token_id",
+        "tokenizer.ggml.eom_token_id",
+    ] {
+        if let Some(raw) = meta_opt_u64(metadata, key)? {
+            let id = u32::try_from(raw).map_err(|_| GgufError::InvalidMetadataValue(key))?;
+            if !eos_token_ids.contains(&id) {
+                eos_token_ids.push(id);
+            }
+        }
+    }
+    if eos_token_ids.is_empty() {
+        eos_token_ids.push(0);
+    }
+
+    let spec = Glm5Spec::new(
+        hidden,
+        mixers,
+        dense_lead,
+        nextn_layers,
+        rms_eps,
+        hc_eps,
+        sinkhorn_iterations,
+    )?;
+    let kda = KdaSpec::new(
+        heads,
+        kda_head_dim,
+        GateForm::LowerBoundSigmoid {
+            bound: kda_gate_bound,
+        },
+        rms_eps,
+    )
+    .map_err(Glm5Error::from)?;
+    let mla = MlaSpec::new(heads, q_rank, latent, key_dim_mla, val_dim_mla, rms_eps)
+        .map_err(Glm5Error::from)?;
+    let indexer = IndexerSpec::new(idx_heads, idx_head_dim, idx_kpool, idx_top_k, norm_eps)
+        .map_err(Glm5Error::from)?;
+    let ffn = Glm5FfnSpec::new(
+        dense_ffn,
+        num_experts,
+        experts_per_tok,
+        expert_ffn,
+        expected_shared_ffn,
+        routed_scale,
+        swiglu_clamp_exp,
+        swiglu_clamp_shexp,
+    )?;
+
+    Ok(Glm5Config::new(
+        spec,
+        vocab_size,
+        context_length,
+        tie_word_embeddings,
+        eos_token_ids,
+        kda,
+        mla,
+        indexer,
+        ffn,
+    )?)
+}
+
 fn align_up(offset: u64, alignment: u64) -> Option<u64> {
     let rem = offset % alignment;
     if rem == 0 {
@@ -2074,6 +2430,7 @@ pub enum GgufError {
     },
     Config(ConfigError),
     Qwen4(Qwen4Error),
+    Glm5(Glm5Error),
 }
 
 impl From<ConfigError> for GgufError {
@@ -2085,6 +2442,12 @@ impl From<ConfigError> for GgufError {
 impl From<Qwen4Error> for GgufError {
     fn from(value: Qwen4Error) -> Self {
         Self::Qwen4(value)
+    }
+}
+
+impl From<Glm5Error> for GgufError {
+    fn from(value: Glm5Error) -> Self {
+        Self::Glm5(value)
     }
 }
 
@@ -2165,6 +2528,7 @@ impl fmt::Display for GgufError {
             }
             Self::Config(err) => write!(f, "model config error: {err}"),
             Self::Qwen4(err) => write!(f, "Qwen4 config error: {err}"),
+            Self::Glm5(err) => write!(f, "GLM-5.3-Flash config error: {err}"),
         }
     }
 }

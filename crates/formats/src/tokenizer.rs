@@ -1,9 +1,11 @@
-//! Pure-Rust GPT-2 byte-level BPE tokenizer for Qwen3.8 (`qwen35`) GGUF checkpoints.
+//! Pure-Rust GPT-2 byte-level BPE tokenizer for Qwen (`qwen35`, `qwen4`) and GLM-5.3-Flash
+//! (`glm4` / `glm5`) GGUF checkpoints.
 //!
-//! Zero external tokenizer/regex dependencies: loads vocabulary, merge ranks, and special
-//! token metadata directly from a `GgufFile` under strict memory caps.
+//! Zero external tokenizer/regex dependencies: loads vocabulary, merge ranks, pre-tokenizer
+//! mode, and special/added token metadata directly from a `GgufFile` under strict memory caps.
 
-use std::collections::HashMap;
+use core::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 use std::path::Path;
 
@@ -25,26 +27,59 @@ pub const MAX_MERGES_COUNT: usize = 524_288;
 /// Hard cap on total UTF-8 merge string bytes (64 MiB).
 pub const MAX_MERGES_BYTES: usize = 64 * 1024 * 1024;
 
-/// GGUF `token_type` discriminants for special/control tokens.
-const TOKEN_TYPE_NORMAL: i32 = 1;
-const TOKEN_TYPE_CONTROL: i32 = 3;
-const TOKEN_TYPE_USER_DEFINED: i32 = 4;
+/// GGUF `token_type` discriminants (`llama_token_type`).
+pub const TOKEN_TYPE_NORMAL: i32 = 1;
+pub const TOKEN_TYPE_UNKNOWN: i32 = 2;
+pub const TOKEN_TYPE_CONTROL: i32 = 3;
+pub const TOKEN_TYPE_USER_DEFINED: i32 = 4;
+pub const TOKEN_TYPE_UNUSED: i32 = 5;
+pub const TOKEN_TYPE_BYTE: i32 = 6;
+
+/// Pre-tokenization regex family selected by `tokenizer.ggml.pre`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreTokenizer {
+    /// Qwen2 / Qwen3.8 (`qwen2`, `qwen35`, `default`, or omitted): single-digit `\p{N}`.
+    Qwen2,
+    /// Qwen4 (`qwen4`): single-digit `\p{N}` and `[\p{L}\p{M}]+` word bodies.
+    Qwen4,
+    /// GLM-4 / GLM-5.3-Flash (`glm4`, `glm5`): `\p{N}{1,3}` 1-to-3 digit runs and `\p{L}+` words.
+    Glm4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenKind {
+    Normal,
+    Control,
+    UserDefined,
+    Unused,
+}
+
+#[derive(Debug, Clone)]
+struct AddedToken {
+    text: String,
+    id: u32,
+    is_control: bool,
+}
 
 /// Byte-level BPE tokenizer loaded from a GGUF checkpoint.
 #[derive(Debug, Clone)]
 pub struct BpeTokenizer {
     vocab: Vec<String>,
-    is_special: Vec<bool>,
-    special_tokens: Vec<(String, u32)>,
+    token_kinds: Vec<TokenKind>,
+    added_tokens: Vec<AddedToken>,
+    added_first_bytes_all: [bool; 256],
+    added_first_bytes_user: [bool; 256],
     byte_to_id: [u32; 256],
     byte_to_unicode: [char; 256],
-    /// Direct lookup table populated when `ignore_merges == true` (`tokenizer.ggml.pre == "qwen4"`).
+    /// Direct lookup table populated when `ignore_merges == true` (`qwen4`, `glm4`, `glm5`).
     direct_token_to_id: HashMap<String, u32>,
+    pre_tokenizer: PreTokenizer,
     ignore_merges: bool,
     merges: HashMap<(u32, u32), (u32, u32)>,
     unicode_to_byte: HashMap<char, u8>,
     bos_token_id: Option<u32>,
-    eos_token_id: Option<u32>,
+    eos_token_ids: Vec<u32>,
     pad_token_id: Option<u32>,
 }
 
@@ -97,35 +132,92 @@ impl BpeTokenizer {
                 token_types_len: tt.len(),
             });
         }
-        let bos_token_id = opt_u32_meta_map(metadata, "tokenizer.ggml.bos_token_id");
-        let eos_token_id = opt_u32_meta_map(metadata, "tokenizer.ggml.eos_token_id");
-        let pad_token_id = opt_u32_meta_map(metadata, "tokenizer.ggml.padding_token_id");
-        let ignore_merges = metadata
-            .get("tokenizer.ggml.pre")
-            .and_then(GgufValue::as_str)
-            == Some("qwen4");
+        if let Some(model_val) = metadata.get("tokenizer.ggml.model") {
+            let model_str =
+                model_val
+                    .as_str()
+                    .ok_or(TokenizerError::Gguf(GgufError::InvalidMetadataValue(
+                        "tokenizer.ggml.model",
+                    )))?;
+            if model_str != "gpt2" {
+                return Err(TokenizerError::UnsupportedModel(model_str.to_owned()));
+            }
+        }
 
-        Self::from_parts_with_options(
+        let (pre_tokenizer, ignore_merges) = match metadata.get("tokenizer.ggml.pre") {
+            None => (PreTokenizer::Qwen2, false),
+            Some(val) => {
+                let pre =
+                    val.as_str()
+                        .ok_or(TokenizerError::Gguf(GgufError::InvalidMetadataValue(
+                            "tokenizer.ggml.pre",
+                        )))?;
+                match pre {
+                    "default" | "qwen2" | "qwen35" => (PreTokenizer::Qwen2, false),
+                    "qwen4" => (PreTokenizer::Qwen4, true),
+                    "glm4" | "glm5" => (PreTokenizer::Glm4, true),
+                    other => return Err(TokenizerError::UnsupportedPreTokenizer(other.to_owned())),
+                }
+            }
+        };
+
+        let add_bos = match metadata.get("tokenizer.ggml.add_bos_token") {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or(TokenizerError::Gguf(GgufError::InvalidMetadataValue(
+                    "tokenizer.ggml.add_bos_token",
+                )))?,
+        };
+        let bos_token_id = if pre_tokenizer == PreTokenizer::Glm4 && !add_bos {
+            // GLM-5.3-Flash has no BOS token (`SPEC.md` §9, `llama-vocab.cpp` `glm4`/`glm5`
+            // pre-type), even though GGUF conversion writes `[gMASK]` to `bos_token_id`.
+            None
+        } else {
+            checked_opt_u32_meta(metadata, "tokenizer.ggml.bos_token_id")?
+        };
+
+        let mut eos_token_ids = Vec::with_capacity(3);
+        for key in [
+            "tokenizer.ggml.eos_token_id",
+            "tokenizer.ggml.eot_token_id",
+            "tokenizer.ggml.eom_token_id",
+        ] {
+            if let Some(id) = checked_opt_u32_meta(metadata, key)?
+                && !eos_token_ids.contains(&id)
+            {
+                eos_token_ids.push(id);
+            }
+        }
+        let pad_token_id = checked_opt_u32_meta(metadata, "tokenizer.ggml.padding_token_id")?;
+
+        Self::from_parts_with_pre(
             vocab,
             merges_raw,
             token_types,
-            bos_token_id,
-            eos_token_id,
-            pad_token_id,
+            pre_tokenizer,
             ignore_merges,
+            bos_token_id,
+            eos_token_ids,
+            pad_token_id,
         )
     }
 
     /// Atomically persists this tokenizer into a compact bundle JSON file (`tokenizer.json`)
     /// so subsequent startups skip GGUF string-array parsing.
     pub fn write_bundle_json(&self, path: &Path) -> Result<(), TokenizerError> {
-        let mut special_ids: Vec<u32> = self
-            .is_special
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &flag)| flag.then_some(i as u32))
-            .collect();
-        special_ids.sort_unstable();
+        let mut special_ids = Vec::new();
+        let mut user_defined_ids = Vec::new();
+        let mut unused_ids = Vec::new();
+        for (i, &kind) in self.token_kinds.iter().enumerate() {
+            let id = i as u32;
+            match kind {
+                TokenKind::Normal => {}
+                TokenKind::Control => special_ids.push(id),
+                TokenKind::UserDefined => user_defined_ids.push(id),
+                TokenKind::Unused => unused_ids.push(id),
+            }
+        }
         let mut merges: Vec<[u32; 4]> = self
             .merges
             .iter()
@@ -136,11 +228,14 @@ impl BpeTokenizer {
         let dto = TokenizerBundleDto {
             vocab: &self.vocab,
             special_ids,
+            user_defined_ids,
+            unused_ids,
             merges,
-            bos_token_id: self.bos_token_id,
-            eos_token_id: self.eos_token_id,
-            pad_token_id: self.pad_token_id,
+            pre_tokenizer: self.pre_tokenizer,
             ignore_merges: self.ignore_merges,
+            bos_token_id: self.bos_token_id,
+            eos_token_ids: &self.eos_token_ids,
+            pad_token_id: self.pad_token_id,
         };
         let payload = serde_json::to_vec(&dto).map_err(TokenizerError::Json)?;
         write_atomic(path, &payload).map_err(TokenizerError::Io)
@@ -155,7 +250,11 @@ impl BpeTokenizer {
         if dto.vocab.is_empty() {
             return Err(TokenizerError::EmptyVocabulary);
         }
-        if dto.vocab.len() > MAX_VOCAB_SIZE || dto.special_ids.len() > MAX_VOCAB_SIZE {
+        if dto.vocab.len() > MAX_VOCAB_SIZE
+            || dto.special_ids.len() > MAX_VOCAB_SIZE
+            || dto.user_defined_ids.len() > MAX_VOCAB_SIZE
+            || dto.unused_ids.len() > MAX_VOCAB_SIZE
+        {
             return Err(TokenizerError::VocabOverflow);
         }
         let vocab_len = dto.vocab.len();
@@ -178,22 +277,31 @@ impl BpeTokenizer {
             byte_to_id[byte_val] = id;
         }
 
-        let mut is_special = vec![false; vocab_len];
-        let mut special_tokens = Vec::with_capacity(dto.special_ids.len().min(vocab_len));
-        for id in dto.special_ids {
-            let idx = id as usize;
-            if idx >= vocab_len {
-                return Err(TokenizerError::InvalidTokenId {
-                    token_id: id,
-                    vocab_size: vocab_len,
-                });
-            }
-            if !is_special[idx] && !dto.vocab[idx].is_empty() {
-                is_special[idx] = true;
-                special_tokens.push((dto.vocab[idx].clone(), id));
+        let mut token_kinds = vec![TokenKind::Normal; vocab_len];
+        for (ids, kind) in [
+            (&dto.unused_ids, TokenKind::Unused),
+            (&dto.user_defined_ids, TokenKind::UserDefined),
+            (&dto.special_ids, TokenKind::Control),
+        ] {
+            for &id in ids {
+                let idx = id as usize;
+                if idx >= vocab_len {
+                    return Err(TokenizerError::InvalidTokenId {
+                        token_id: id,
+                        vocab_size: vocab_len,
+                    });
+                }
+                if token_kinds[idx] != TokenKind::Normal && token_kinds[idx] != kind {
+                    return Err(TokenizerError::InvalidTokenId {
+                        token_id: id,
+                        vocab_size: vocab_len,
+                    });
+                }
+                token_kinds[idx] = kind;
             }
         }
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+        let (added_tokens, added_first_bytes_all, added_first_bytes_user) =
+            build_added_tokens(&dto.vocab, &token_kinds);
 
         if dto.merges.len() > MAX_MERGES_COUNT {
             return Err(TokenizerError::VocabOverflow);
@@ -224,9 +332,10 @@ impl BpeTokenizer {
             merges.entry((l, r)).or_insert((rank, merged));
         }
 
-        for opt_id in [dto.bos_token_id, dto.eos_token_id, dto.pad_token_id]
+        for opt_id in [dto.bos_token_id, dto.pad_token_id]
             .into_iter()
             .flatten()
+            .chain(dto.eos_token_ids.iter().copied())
         {
             if (opt_id as usize) >= vocab_len {
                 return Err(TokenizerError::InvalidTokenId {
@@ -235,31 +344,30 @@ impl BpeTokenizer {
                 });
             }
         }
-
-        let direct_token_to_id = if dto.ignore_merges {
-            let mut map = HashMap::with_capacity(vocab_len);
-            for (idx, tok) in dto.vocab.iter().enumerate() {
-                if !is_special[idx] {
-                    map.entry(tok.clone()).or_insert(idx as u32);
-                }
+        let mut eos_token_ids = Vec::with_capacity(dto.eos_token_ids.len());
+        for id in dto.eos_token_ids {
+            if !eos_token_ids.contains(&id) {
+                eos_token_ids.push(id);
             }
-            map
-        } else {
-            HashMap::new()
-        };
+        }
+
+        let direct_token_to_id = build_direct_lookup(&dto.vocab, &token_kinds, dto.ignore_merges);
 
         Ok(Self {
             vocab: dto.vocab,
-            is_special,
-            special_tokens,
+            token_kinds,
+            added_tokens,
+            added_first_bytes_all,
+            added_first_bytes_user,
             byte_to_id,
             byte_to_unicode,
             direct_token_to_id,
+            pre_tokenizer: dto.pre_tokenizer,
             ignore_merges: dto.ignore_merges,
             merges,
             unicode_to_byte,
             bos_token_id: dto.bos_token_id,
-            eos_token_id: dto.eos_token_id,
+            eos_token_ids,
             pad_token_id: dto.pad_token_id,
         })
     }
@@ -324,8 +432,41 @@ impl BpeTokenizer {
         pad_token_id: Option<u32>,
         ignore_merges: bool,
     ) -> Result<Self, TokenizerError> {
+        let pre = if ignore_merges {
+            PreTokenizer::Qwen4
+        } else {
+            PreTokenizer::Qwen2
+        };
+        Self::from_parts_with_pre(
+            vocab,
+            merges_raw,
+            token_types,
+            pre,
+            ignore_merges,
+            bos_token_id,
+            eos_token_id.into_iter().collect(),
+            pad_token_id,
+        )
+    }
+
+    /// Constructs a tokenizer with an explicit pre-tokenizer regex family, `ignore_merges` flag,
+    /// and ordered end-of-sequence token IDs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_with_pre(
+        vocab: Vec<String>,
+        merges_raw: &[String],
+        token_types: Option<&[i32]>,
+        pre_tokenizer: PreTokenizer,
+        ignore_merges: bool,
+        bos_token_id: Option<u32>,
+        eos_token_ids: Vec<u32>,
+        pad_token_id: Option<u32>,
+    ) -> Result<Self, TokenizerError> {
         if vocab.is_empty() {
             return Err(TokenizerError::EmptyVocabulary);
+        }
+        if vocab.len() > MAX_VOCAB_SIZE || merges_raw.len() > MAX_MERGES_COUNT {
+            return Err(TokenizerError::VocabOverflow);
         }
         if let Some(tt) = token_types
             && tt.len() != vocab.len()
@@ -336,7 +477,27 @@ impl BpeTokenizer {
             });
         }
 
-        let mut token_to_id: HashMap<&str, u32> = HashMap::with_capacity(vocab.len());
+        let vocab_len = vocab.len();
+        for opt_id in [bos_token_id, pad_token_id]
+            .into_iter()
+            .flatten()
+            .chain(eos_token_ids.iter().copied())
+        {
+            if (opt_id as usize) >= vocab_len {
+                return Err(TokenizerError::InvalidTokenId {
+                    token_id: opt_id,
+                    vocab_size: vocab_len,
+                });
+            }
+        }
+        let mut unique_eos = Vec::with_capacity(eos_token_ids.len());
+        for id in eos_token_ids {
+            if !unique_eos.contains(&id) {
+                unique_eos.push(id);
+            }
+        }
+
+        let mut token_to_id: HashMap<&str, u32> = HashMap::with_capacity(vocab_len);
         for (idx, tok) in vocab.iter().enumerate() {
             let id = u32::try_from(idx).map_err(|_| TokenizerError::VocabOverflow)?;
             token_to_id.entry(tok.as_str()).or_insert(id);
@@ -376,47 +537,45 @@ impl BpeTokenizer {
             }
         }
 
-        let mut is_special = vec![false; vocab.len()];
-        let mut special_tokens = Vec::new();
+        let mut token_kinds = vec![TokenKind::Normal; vocab_len];
         if let Some(tt) = token_types {
             for (idx, &t) in tt.iter().enumerate() {
-                if (t == TOKEN_TYPE_CONTROL || t == TOKEN_TYPE_USER_DEFINED)
-                    && !vocab[idx].is_empty()
-                {
-                    is_special[idx] = true;
-                    special_tokens.push((vocab[idx].clone(), idx as u32));
-                }
+                token_kinds[idx] = match t {
+                    TOKEN_TYPE_NORMAL => TokenKind::Normal,
+                    TOKEN_TYPE_CONTROL | TOKEN_TYPE_UNKNOWN => TokenKind::Control,
+                    TOKEN_TYPE_USER_DEFINED => TokenKind::UserDefined,
+                    TOKEN_TYPE_UNUSED => TokenKind::Unused,
+                    TOKEN_TYPE_BYTE => return Err(TokenizerError::ByteFallbackNotSupported),
+                    _ => TokenKind::Unused,
+                };
             }
         }
-        // Sort special tokens longest-first so greedy prefix matching prefers longest match.
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
-
-        let direct_token_to_id = if ignore_merges {
-            let mut map = HashMap::with_capacity(vocab.len());
-            for (idx, tok) in vocab.iter().enumerate() {
-                if !is_special[idx] {
-                    map.entry(tok.clone()).or_insert(idx as u32);
-                }
-            }
-            map
-        } else {
-            HashMap::new()
-        };
+        let (added_tokens, added_first_bytes_all, added_first_bytes_user) =
+            build_added_tokens(&vocab, &token_kinds);
+        let direct_token_to_id = build_direct_lookup(&vocab, &token_kinds, ignore_merges);
 
         Ok(Self {
             vocab,
-            is_special,
-            special_tokens,
+            token_kinds,
+            added_tokens,
+            added_first_bytes_all,
+            added_first_bytes_user,
             byte_to_id,
             byte_to_unicode,
             direct_token_to_id,
+            pre_tokenizer,
             ignore_merges,
             merges,
             unicode_to_byte,
             bos_token_id,
-            eos_token_id,
+            eos_token_ids: unique_eos,
             pad_token_id,
         })
+    }
+
+    #[must_use]
+    pub const fn pre_tokenizer(&self) -> PreTokenizer {
+        self.pre_tokenizer
     }
 
     #[must_use]
@@ -434,9 +593,22 @@ impl BpeTokenizer {
         self.bos_token_id
     }
 
+    /// Primary EOS token ID (`tokenizer.ggml.eos_token_id`), if configured.
     #[must_use]
-    pub const fn eos_token_id(&self) -> Option<u32> {
-        self.eos_token_id
+    pub fn eos_token_id(&self) -> Option<u32> {
+        self.eos_token_ids.first().copied()
+    }
+
+    /// All end-of-sequence stop token IDs (`eos_token_id`, `eot_token_id`, `eom_token_id`).
+    #[must_use]
+    pub fn eos_token_ids(&self) -> &[u32] {
+        &self.eos_token_ids
+    }
+
+    /// Returns whether `token_id` is one of the configured end-of-sequence stop tokens.
+    #[must_use]
+    pub fn is_eos_token(&self, token_id: u32) -> bool {
+        self.eos_token_ids.contains(&token_id)
     }
 
     #[must_use]
@@ -444,20 +616,27 @@ impl BpeTokenizer {
         self.pad_token_id
     }
 
-    /// Returns whether `token_id` is a control/user-defined special token.
+    /// Returns whether `token_id` is a special control token (`TOKEN_TYPE_CONTROL`).
     #[must_use]
     pub fn is_special_token(&self, token_id: u32) -> bool {
-        self.is_special
+        self.token_kinds
             .get(token_id as usize)
-            .copied()
-            .unwrap_or(false)
+            .is_some_and(|&k| k == TokenKind::Control)
     }
 
-    /// Looks up the token ID for an exact vocabulary or special token string.
+    /// Returns whether `token_id` is a non-special added token (`TOKEN_TYPE_USER_DEFINED`).
+    #[must_use]
+    pub fn is_user_defined_token(&self, token_id: u32) -> bool {
+        self.token_kinds
+            .get(token_id as usize)
+            .is_some_and(|&k| k == TokenKind::UserDefined)
+    }
+
+    /// Looks up the token ID for an exact vocabulary or added token string.
     #[must_use]
     pub fn token_id(&self, token: &str) -> Option<u32> {
-        if let Some(&(_, id)) = self.special_tokens.iter().find(|(s, _)| s == token) {
-            return Some(id);
+        if let Some(added) = self.added_tokens.iter().find(|a| a.text == token) {
+            return Some(added.id);
         }
         self.vocab
             .iter()
@@ -465,39 +644,72 @@ impl BpeTokenizer {
             .and_then(|idx| u32::try_from(idx).ok())
     }
 
-    /// Encodes `text` into token IDs, matching special tokens greedily before Qwen3.5
-    /// pre-tokenization and byte-level BPE merging.
+    /// Encodes `text` into token IDs, partitioning added tokens longest-first (`llama-vocab.cpp`
+    /// `tokenizer_st_partition`: user-defined added tokens always, control tokens only when
+    /// `parse_special` is `true`) before pre-tokenization and byte-level BPE merging.
     #[must_use]
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<u32> {
         if text.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
-        let mut cursor = 0usize;
-        let mut plain_start = 0usize;
+        let mut scratch = BpeEncodeScratch::default();
+        let first_bytes = if parse_special {
+            &self.added_first_bytes_all
+        } else {
+            &self.added_first_bytes_user
+        };
+        if !text.bytes().any(|b| first_bytes[usize::from(b)]) {
+            self.encode_plain(text, &mut scratch, &mut out);
+            return out;
+        }
 
-        while cursor < text.len() {
-            if parse_special && let Some((tok_len, tok_id)) = self.match_special_at(&text[cursor..])
-            {
-                if plain_start < cursor {
-                    self.encode_plain(&text[plain_start..cursor], &mut out);
-                }
-                out.push(tok_id);
-                cursor += tok_len;
-                plain_start = cursor;
+        let mut fragments = vec![TextFragment::Raw(text)];
+        let mut next_fragments = Vec::new();
+        for added in &self.added_tokens {
+            if !parse_special && added.is_control {
                 continue;
             }
-            let ch_len = text[cursor..].chars().next().map_or(1, char::len_utf8);
-            cursor += ch_len;
+            let pat = added.text.as_str();
+            let mut changed = false;
+            next_fragments.clear();
+            for &frag in &fragments {
+                match frag {
+                    TextFragment::Token(id) => next_fragments.push(TextFragment::Token(id)),
+                    TextFragment::Raw(raw) => {
+                        let mut rest = raw;
+                        while let Some(pos) = rest.find(pat) {
+                            changed = true;
+                            if pos > 0 {
+                                next_fragments.push(TextFragment::Raw(&rest[..pos]));
+                            }
+                            next_fragments.push(TextFragment::Token(added.id));
+                            rest = &rest[pos + pat.len()..];
+                        }
+                        if !rest.is_empty() {
+                            next_fragments.push(TextFragment::Raw(rest));
+                        }
+                    }
+                }
+            }
+            if changed {
+                core::mem::swap(&mut fragments, &mut next_fragments);
+            }
         }
-        if plain_start < text.len() {
-            self.encode_plain(&text[plain_start..], &mut out);
+
+        for frag in fragments {
+            match frag {
+                TextFragment::Token(id) => out.push(id),
+                TextFragment::Raw(raw) => self.encode_plain(raw, &mut scratch, &mut out),
+            }
         }
         out
     }
 
     /// Decodes a sequence of token IDs into UTF-8 text (losslessly recombining multi-byte UTF-8
-    /// sequences split across adjacent byte-level BPE tokens).
+    /// sequences split across adjacent byte-level BPE tokens). Control tokens are omitted when
+    /// `skip_special` is `true`; user-defined added tokens (e.g. `<think>`, `<tool_call>`) render
+    /// their literal text regardless of `skip_special`.
     pub fn decode(&self, tokens: &[u32], skip_special: bool) -> Result<String, TokenizerError> {
         let mut out = String::new();
         let mut pending_bytes: Vec<u8> = Vec::new();
@@ -510,21 +722,31 @@ impl BpeTokenizer {
                     vocab_size: self.vocab.len(),
                 });
             };
-            if self.is_special[idx] {
-                if !pending_bytes.is_empty() {
-                    out.push_str(&String::from_utf8_lossy(&pending_bytes));
-                    pending_bytes.clear();
+            match self.token_kinds[idx] {
+                TokenKind::Control | TokenKind::Unused => {
+                    if !pending_bytes.is_empty() {
+                        out.push_str(&String::from_utf8_lossy(&pending_bytes));
+                        pending_bytes.clear();
+                    }
+                    if !skip_special {
+                        out.push_str(piece);
+                    }
                 }
-                if !skip_special {
+                TokenKind::UserDefined => {
+                    if !pending_bytes.is_empty() {
+                        out.push_str(&String::from_utf8_lossy(&pending_bytes));
+                        pending_bytes.clear();
+                    }
                     out.push_str(piece);
                 }
-            } else {
-                for ch in piece.chars() {
-                    if let Some(&b) = self.unicode_to_byte.get(&ch) {
-                        pending_bytes.push(b);
-                    } else {
-                        let mut buf = [0u8; 4];
-                        pending_bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                TokenKind::Normal => {
+                    for ch in piece.chars() {
+                        if let Some(&b) = self.unicode_to_byte.get(&ch) {
+                            pending_bytes.push(b);
+                        } else {
+                            let mut buf = [0u8; 4];
+                            pending_bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
                     }
                 }
             }
@@ -548,95 +770,256 @@ impl BpeTokenizer {
                 vocab_size: self.vocab.len(),
             });
         };
-        if self.is_special[idx] {
-            return Ok(if skip_special {
+        match self.token_kinds[idx] {
+            TokenKind::Control | TokenKind::Unused => Ok(if skip_special {
                 Vec::new()
             } else {
                 piece.as_bytes().to_vec()
-            });
-        }
-        let mut bytes = Vec::with_capacity(piece.len());
-        for ch in piece.chars() {
-            if let Some(&b) = self.unicode_to_byte.get(&ch) {
-                bytes.push(b);
-            } else {
-                let mut buf = [0u8; 4];
-                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-            }
-        }
-        Ok(bytes)
-    }
-
-    fn match_special_at(&self, tail: &str) -> Option<(usize, u32)> {
-        let first = tail.as_bytes()[0];
-        for (tok, id) in &self.special_tokens {
-            if tok.as_bytes()[0] == first && tail.starts_with(tok.as_str()) {
-                return Some((tok.len(), *id));
-            }
-        }
-        None
-    }
-
-    fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
-        let mut ids: Vec<u32> = Vec::new();
-        let mut next_ids: Vec<u32> = Vec::new();
-        let mut direct_buf = String::new();
-        for piece in PreTokenIter::new(text, self.ignore_merges) {
-            if self.ignore_merges {
-                direct_buf.clear();
-                for &b in piece.as_bytes() {
-                    direct_buf.push(self.byte_to_unicode[usize::from(b)]);
+            }),
+            TokenKind::UserDefined => Ok(piece.as_bytes().to_vec()),
+            TokenKind::Normal => {
+                let mut bytes = Vec::with_capacity(piece.len());
+                for ch in piece.chars() {
+                    if let Some(&b) = self.unicode_to_byte.get(&ch) {
+                        bytes.push(b);
+                    } else {
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
                 }
-                if let Some(&tok_id) = self.direct_token_to_id.get(direct_buf.as_str()) {
+                Ok(bytes)
+            }
+        }
+    }
+
+    fn encode_plain(&self, text: &str, scratch: &mut BpeEncodeScratch, out: &mut Vec<u32>) {
+        for piece in PreTokenIter::new(text, self.pre_tokenizer) {
+            if self.ignore_merges {
+                scratch.direct_buf.clear();
+                for &b in piece.as_bytes() {
+                    scratch
+                        .direct_buf
+                        .push(self.byte_to_unicode[usize::from(b)]);
+                }
+                if let Some(&tok_id) = self.direct_token_to_id.get(scratch.direct_buf.as_str()) {
                     out.push(tok_id);
                     continue;
                 }
             }
-            ids.clear();
-            for &b in piece.as_bytes() {
-                ids.push(self.byte_to_id[usize::from(b)]);
+            let bytes = piece.as_bytes();
+            if bytes.len() == 1 {
+                out.push(self.byte_to_id[usize::from(bytes[0])]);
+                continue;
             }
-            while ids.len() >= 2 {
-                let mut best_rank = u32::MAX;
-                let mut best_pair = (0u32, 0u32);
-                let mut best_merged = 0u32;
-                let mut found = false;
-                for win in ids.windows(2) {
-                    if let Some(&(rank, merged)) = self.merges.get(&(win[0], win[1]))
-                        && rank < best_rank
+
+            scratch.symbols.clear();
+            scratch.heap.clear();
+            let n = bytes.len();
+            for (i, &b) in bytes.iter().enumerate() {
+                scratch.symbols.push(BpeSymbol {
+                    id: self.byte_to_id[usize::from(b)],
+                    prev: if i == 0 { -1 } else { (i - 1) as i32 },
+                    next: if i + 1 == n { -1 } else { (i + 1) as i32 },
+                    generation: 0,
+                    alive: true,
+                });
+            }
+            for i in 0..(n - 1) {
+                let l_id = scratch.symbols[i].id;
+                let r_id = scratch.symbols[i + 1].id;
+                if let Some(&(rank, merged)) = self.merges.get(&(l_id, r_id)) {
+                    scratch.heap.push(BpeBigram {
+                        rank,
+                        left: i as u32,
+                        right: (i + 1) as u32,
+                        left_gen: 0,
+                        right_gen: 0,
+                        merged,
+                    });
+                }
+            }
+
+            while let Some(bigram) = scratch.heap.pop() {
+                let l = bigram.left as usize;
+                let r = bigram.right as usize;
+                if !scratch.symbols[l].alive
+                    || !scratch.symbols[r].alive
+                    || scratch.symbols[l].generation != bigram.left_gen
+                    || scratch.symbols[r].generation != bigram.right_gen
+                {
+                    continue;
+                }
+
+                scratch.symbols[l].id = bigram.merged;
+                scratch.symbols[l].generation += 1;
+                scratch.symbols[r].alive = false;
+                let next = scratch.symbols[r].next;
+                scratch.symbols[l].next = next;
+                if next >= 0 {
+                    scratch.symbols[next as usize].prev = l as i32;
+                }
+
+                let prev = scratch.symbols[l].prev;
+                if prev >= 0 {
+                    let p = prev as usize;
+                    if let Some(&(rank, merged)) = self
+                        .merges
+                        .get(&(scratch.symbols[p].id, scratch.symbols[l].id))
                     {
-                        best_rank = rank;
-                        best_pair = (win[0], win[1]);
-                        best_merged = merged;
-                        found = true;
+                        scratch.heap.push(BpeBigram {
+                            rank,
+                            left: p as u32,
+                            right: l as u32,
+                            left_gen: scratch.symbols[p].generation,
+                            right_gen: scratch.symbols[l].generation,
+                            merged,
+                        });
                     }
                 }
-                if !found {
-                    break;
-                }
-                next_ids.clear();
-                let mut i = 0usize;
-                while i < ids.len() {
-                    if i + 1 < ids.len() && ids[i] == best_pair.0 && ids[i + 1] == best_pair.1 {
-                        next_ids.push(best_merged);
-                        i += 2;
-                    } else {
-                        next_ids.push(ids[i]);
-                        i += 1;
+                if next >= 0 {
+                    let nx = next as usize;
+                    if let Some(&(rank, merged)) = self
+                        .merges
+                        .get(&(scratch.symbols[l].id, scratch.symbols[nx].id))
+                    {
+                        scratch.heap.push(BpeBigram {
+                            rank,
+                            left: l as u32,
+                            right: nx as u32,
+                            left_gen: scratch.symbols[l].generation,
+                            right_gen: scratch.symbols[nx].generation,
+                            merged,
+                        });
                     }
                 }
-                core::mem::swap(&mut ids, &mut next_ids);
             }
-            out.extend_from_slice(&ids);
+
+            let mut cur = 0i32;
+            while cur >= 0 {
+                let sym = &scratch.symbols[cur as usize];
+                if sym.alive {
+                    out.push(sym.id);
+                }
+                cur = sym.next;
+            }
         }
     }
 }
 
-fn opt_u32_meta_map(metadata: &HashMap<String, GgufValue>, key: &str) -> Option<u32> {
-    metadata
-        .get(key)
-        .and_then(GgufValue::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
+#[derive(Clone, Copy)]
+enum TextFragment<'a> {
+    Raw(&'a str),
+    Token(u32),
+}
+
+#[derive(Default)]
+struct BpeEncodeScratch {
+    direct_buf: String,
+    symbols: Vec<BpeSymbol>,
+    heap: BinaryHeap<BpeBigram>,
+}
+
+struct BpeSymbol {
+    id: u32,
+    prev: i32,
+    next: i32,
+    generation: u32,
+    alive: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BpeBigram {
+    rank: u32,
+    left: u32,
+    right: u32,
+    left_gen: u32,
+    right_gen: u32,
+    merged: u32,
+}
+
+impl Ord for BpeBigram {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // BinaryHeap is a max-heap; invert so smallest `rank`, then smallest `left`, pops first
+        // (`llama-vocab.cpp` `llm_bigram_bpe::comparator`).
+        other
+            .rank
+            .cmp(&self.rank)
+            .then_with(|| other.left.cmp(&self.left))
+    }
+}
+
+impl PartialOrd for BpeBigram {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn build_added_tokens(
+    vocab: &[String],
+    token_kinds: &[TokenKind],
+) -> (Vec<AddedToken>, [bool; 256], [bool; 256]) {
+    let mut added = Vec::new();
+    let mut first_all = [false; 256];
+    let mut first_user = [false; 256];
+    for (idx, (&kind, text)) in token_kinds.iter().zip(vocab).enumerate() {
+        if text.is_empty() {
+            continue;
+        }
+        let is_control = match kind {
+            TokenKind::Control => true,
+            TokenKind::UserDefined => false,
+            TokenKind::Normal | TokenKind::Unused => continue,
+        };
+        let b0 = usize::from(text.as_bytes()[0]);
+        first_all[b0] = true;
+        if !is_control {
+            first_user[b0] = true;
+        }
+        added.push(AddedToken {
+            text: text.clone(),
+            id: idx as u32,
+            is_control,
+        });
+    }
+    added.sort_by(|a, b| {
+        b.text
+            .len()
+            .cmp(&a.text.len())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    (added, first_all, first_user)
+}
+
+fn build_direct_lookup(
+    vocab: &[String],
+    token_kinds: &[TokenKind],
+    ignore_merges: bool,
+) -> HashMap<String, u32> {
+    if !ignore_merges {
+        return HashMap::new();
+    }
+    let mut map = HashMap::with_capacity(vocab.len());
+    for (idx, (tok, &kind)) in vocab.iter().zip(token_kinds).enumerate() {
+        if kind == TokenKind::Normal {
+            map.entry(tok.clone()).or_insert(idx as u32);
+        }
+    }
+    map
+}
+
+fn checked_opt_u32_meta(
+    metadata: &HashMap<String, GgufValue>,
+    key: &'static str,
+) -> Result<Option<u32>, TokenizerError> {
+    let Some(val) = metadata.get(key) else {
+        return Ok(None);
+    };
+    let raw = val
+        .as_u64()
+        .ok_or(TokenizerError::Gguf(GgufError::InvalidMetadataValue(key)))?;
+    u32::try_from(raw)
+        .map(Some)
+        .map_err(|_| TokenizerError::Gguf(GgufError::InvalidMetadataValue(key)))
 }
 
 /// Builds the canonical GPT-2 256-byte -> Unicode scalar bijection table.
@@ -667,20 +1050,18 @@ fn build_gpt2_byte_to_unicode() -> [char; 256] {
     table
 }
 
-/// Zero-dependency pre-tokenizer matching the Qwen2 / Qwen3.5 / Qwen4 byte-level BPE split pattern:
-/// - Qwen3.5: `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-/// - Qwen4 (`include_marks = true`): replaces `\p{L}` body/exclusion with `[\p{L}\p{M}]` per `tokenizer_config.json`.
+/// Zero-dependency pre-tokenizer matching Qwen2/Qwen3.8, Qwen4, and GLM-4/GLM-5 (`glm4`):
+/// - Qwen2 / Qwen3.8: `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// - Qwen4: `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// - Glm4: `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 struct PreTokenIter<'a> {
     rest: &'a str,
-    include_marks: bool,
+    mode: PreTokenizer,
 }
 
 impl<'a> PreTokenIter<'a> {
-    const fn new(text: &'a str, include_marks: bool) -> Self {
-        Self {
-            rest: text,
-            include_marks,
-        }
+    const fn new(text: &'a str, mode: PreTokenizer) -> Self {
+        Self { rest: text, mode }
     }
 }
 
@@ -692,34 +1073,39 @@ impl<'a> Iterator for PreTokenIter<'a> {
             return None;
         }
         let s = self.rest;
-        let len = next_qwen_pretoken_len(s, self.include_marks);
+        let len = next_pretoken_len(s, self.mode);
         let piece = &s[..len];
         self.rest = &s[len..];
         Some(piece)
     }
 }
 
-fn is_letter(c: char, qwen4_mode: bool) -> bool {
-    if qwen4_mode {
-        is_unicode_letter(c)
-    } else {
-        c.is_alphabetic()
+fn is_letter(c: char, mode: PreTokenizer) -> bool {
+    match mode {
+        PreTokenizer::Qwen2 => c.is_alphabetic(),
+        PreTokenizer::Qwen4 | PreTokenizer::Glm4 => is_unicode_letter(c),
     }
 }
 
-fn is_word_body(c: char, qwen4_mode: bool) -> bool {
-    if qwen4_mode {
-        is_unicode_letter(c) || is_unicode_mark(c)
-    } else {
-        c.is_alphabetic()
+fn is_word_body(c: char, mode: PreTokenizer) -> bool {
+    match mode {
+        PreTokenizer::Qwen2 => c.is_alphabetic(),
+        PreTokenizer::Qwen4 => is_unicode_letter(c) || is_unicode_mark(c),
+        PreTokenizer::Glm4 => is_unicode_letter(c),
     }
 }
 
-fn is_number(c: char, qwen4_mode: bool) -> bool {
-    if qwen4_mode {
-        is_unicode_number(c)
-    } else {
-        c.is_numeric()
+fn is_number(c: char, mode: PreTokenizer) -> bool {
+    match mode {
+        PreTokenizer::Qwen2 => c.is_numeric(),
+        PreTokenizer::Qwen4 | PreTokenizer::Glm4 => is_unicode_number(c),
+    }
+}
+
+const fn max_number_run(mode: PreTokenizer) -> usize {
+    match mode {
+        PreTokenizer::Qwen2 | PreTokenizer::Qwen4 => 1,
+        PreTokenizer::Glm4 => 3,
     }
 }
 
@@ -745,7 +1131,7 @@ fn match_contraction_len(s: &str) -> Option<usize> {
     None
 }
 
-fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
+fn next_pretoken_len(s: &str, mode: PreTokenizer) -> usize {
     // Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
     if let Some(len) = match_contraction_len(s) {
         return len;
@@ -756,11 +1142,11 @@ fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
         return 0;
     };
 
-    // Branch 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ (or \p{L}+ when !include_marks)
-    if is_word_body(first, include_marks) {
+    // Branch 2: [^\r\n\p{L}\p{N}]?\p{L}+ (or [\p{L}\p{M}]+ for Qwen4)
+    if is_word_body(first, mode) {
         let mut end = first.len_utf8();
         for (idx, c) in chars {
-            if is_word_body(c, include_marks) {
+            if is_word_body(c, mode) {
                 end = idx + c.len_utf8();
             } else {
                 break;
@@ -768,14 +1154,14 @@ fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
         }
         return end;
     }
-    if !is_newline(first) && !is_letter(first, include_marks) && !is_number(first, include_marks) {
+    if !is_newline(first) && !is_letter(first, mode) && !is_number(first, mode) {
         let mut look = chars.clone();
         if let Some((second_idx, second)) = look.next()
-            && is_word_body(second, include_marks)
+            && is_word_body(second, mode)
         {
             let mut end = second_idx + second.len_utf8();
             for (idx, c) in look {
-                if is_word_body(c, include_marks) {
+                if is_word_body(c, mode) {
                     end = idx + c.len_utf8();
                 } else {
                     break;
@@ -785,19 +1171,28 @@ fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
         }
     }
 
-    // Branch 3: \p{N} (single digit)
-    if is_number(first, include_marks) {
-        return first.len_utf8();
+    // Branch 3: \p{N} (Qwen) or \p{N}{1,3} (Glm4)
+    if is_number(first, mode) {
+        let limit = max_number_run(mode);
+        let mut count = 1usize;
+        let mut end = first.len_utf8();
+        for (idx, c) in chars {
+            if count < limit && is_number(c, mode) {
+                count += 1;
+                end = idx + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        return end;
     }
 
-    // Branch 4:  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* (or [^\s\p{L}\p{N}] when !include_marks)
+    // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n]* (or [^\s\p{L}\p{M}\p{N}] for Qwen4)
     let punct_start = if first == ' ' {
         let mut look = chars.clone();
         match look.next() {
             Some((idx, c))
-                if !c.is_whitespace()
-                    && !is_word_body(c, include_marks)
-                    && !is_number(c, include_marks) =>
+                if !c.is_whitespace() && !is_word_body(c, mode) && !is_number(c, mode) =>
             {
                 Some((idx, c, look))
             }
@@ -812,11 +1207,7 @@ fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
         let mut end = start_idx + c0.len_utf8();
         let mut trailing_nl = false;
         for (idx, c) in &mut it {
-            if !trailing_nl
-                && !c.is_whitespace()
-                && !is_word_body(c, include_marks)
-                && !is_number(c, include_marks)
-            {
+            if !trailing_nl && !c.is_whitespace() && !is_word_body(c, mode) && !is_number(c, mode) {
                 end = idx + c.len_utf8();
             } else if is_newline(c) {
                 trailing_nl = true;
@@ -867,12 +1258,17 @@ fn next_qwen_pretoken_len(s: &str, include_marks: bool) -> usize {
 struct TokenizerBundleDto<'a> {
     vocab: &'a [String],
     special_ids: Vec<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    user_defined_ids: Vec<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unused_ids: Vec<u32>,
     merges: Vec<[u32; 4]>,
-    bos_token_id: Option<u32>,
-    eos_token_id: Option<u32>,
-    pad_token_id: Option<u32>,
+    pre_tokenizer: PreTokenizer,
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     ignore_merges: bool,
+    bos_token_id: Option<u32>,
+    eos_token_ids: &'a [u32],
+    pad_token_id: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -880,12 +1276,17 @@ struct TokenizerBundleDto<'a> {
 struct TokenizerBundleOwnedDto {
     vocab: Vec<String>,
     special_ids: Vec<u32>,
+    #[serde(default)]
+    user_defined_ids: Vec<u32>,
+    #[serde(default)]
+    unused_ids: Vec<u32>,
     merges: Vec<[u32; 4]>,
-    bos_token_id: Option<u32>,
-    eos_token_id: Option<u32>,
-    pad_token_id: Option<u32>,
+    pre_tokenizer: PreTokenizer,
     #[serde(default)]
     ignore_merges: bool,
+    bos_token_id: Option<u32>,
+    eos_token_ids: Vec<u32>,
+    pad_token_id: Option<u32>,
 }
 
 /// Errors encountered while loading or using a GGUF or bundle BPE tokenizer.
@@ -896,6 +1297,12 @@ pub enum TokenizerError {
     Io(std::io::Error),
     Json(serde_json::Error),
     EmptyVocabulary,
+    /// `tokenizer.ggml.model` is not `"gpt2"`.
+    UnsupportedModel(String),
+    /// `tokenizer.ggml.pre` names an unimplemented pre-tokenizer regex family.
+    UnsupportedPreTokenizer(String),
+    /// SentencePiece-style `<0xXX>` byte-fallback tokens (`TOKEN_TYPE_BYTE`) are rejected.
+    ByteFallbackNotSupported,
     /// The requested end-of-sequence token is not among the control tokens.
     UnknownEosToken(String),
     /// A control token is empty or repeats an existing token.
@@ -925,6 +1332,18 @@ impl fmt::Display for TokenizerError {
             Self::Io(err) => write!(f, "tokenizer I/O error: {err}"),
             Self::Json(err) => write!(f, "tokenizer JSON error: {err}"),
             Self::EmptyVocabulary => write!(f, "tokenizer vocabulary is empty"),
+            Self::UnsupportedModel(m) => {
+                write!(f, "unsupported tokenizer model `{m}` (expected `gpt2`)")
+            }
+            Self::UnsupportedPreTokenizer(p) => {
+                write!(f, "unsupported pre-tokenizer `{p}`")
+            }
+            Self::ByteFallbackNotSupported => {
+                write!(
+                    f,
+                    "byte-fallback tokens are not supported in byte-level BPE"
+                )
+            }
             Self::InvalidControlToken(name) => {
                 write!(
                     f,
@@ -1035,16 +1454,45 @@ mod tests {
 
     #[test]
     fn qwen_pretokenizer_splits_contractions_digits_and_spaces() {
-        let pieces: Vec<&str> = PreTokenIter::new("Hello, I'm 42!\n  next", false).collect();
+        let pieces: Vec<&str> =
+            PreTokenIter::new("Hello, I'm 42!\n  next", PreTokenizer::Qwen2).collect();
         assert_eq!(
             pieces,
             vec!["Hello", ",", " I", "'m", " ", "4", "2", "!\n", " ", " next"]
         );
         // Qwen4 mode preserves combining marks (\p{M}) and uses exact Unicode \p{L} (splitting Nl `Ⅲ`).
-        let q4_pieces: Vec<&str> = PreTokenIter::new("cafe\u{0301}! \u{2162}abc", true).collect();
+        let q4_pieces: Vec<&str> =
+            PreTokenIter::new("cafe\u{0301}! \u{2162}abc", PreTokenizer::Qwen4).collect();
         assert_eq!(q4_pieces, vec!["cafe\u{0301}", "!", " ", "\u{2162}", "abc"]);
-        let q35_pieces: Vec<&str> = PreTokenIter::new("cafe\u{0301}!", false).collect();
+        let q35_pieces: Vec<&str> =
+            PreTokenIter::new("cafe\u{0301}!", PreTokenizer::Qwen2).collect();
         assert_eq!(q35_pieces, vec!["cafe", "\u{0301}!"]);
+        // Glm4 mode groups 1..=3 Unicode numbers (\p{N}{1,3}) and keeps \p{M} out of \p{L}+.
+        let glm4_pieces: Vec<&str> = PreTokenIter::new(
+            "cafe\u{0301}! 2026 1234567 \u{2162}\u{2162}\u{2162}\u{2162}abc I'LL",
+            PreTokenizer::Glm4,
+        )
+        .collect();
+        assert_eq!(
+            glm4_pieces,
+            vec![
+                "cafe",
+                "\u{0301}!",
+                " ",
+                "202",
+                "6",
+                " ",
+                "123",
+                "456",
+                "7",
+                " ",
+                "\u{2162}\u{2162}\u{2162}",
+                "\u{2162}",
+                "abc",
+                " I",
+                "'LL",
+            ]
+        );
     }
 
     #[test]

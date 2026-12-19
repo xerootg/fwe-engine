@@ -280,6 +280,18 @@ impl IndexerSpec {
         self.pool_budget
     }
 
+    /// Token budget before appending the open-pool tail (`pool_budget * pool`).
+    #[must_use]
+    pub const fn top_k(&self) -> usize {
+        self.pool_budget * self.pool
+    }
+
+    /// LayerNorm epsilon of the indexer key norm (`indexer.k_norm`).
+    #[must_use]
+    pub const fn norm_eps(&self) -> f32 {
+        self.norm_eps
+    }
+
     /// The head weights' scale, `1 / sqrtf(head_dim * heads)` as the fork computes it.
     #[must_use]
     pub fn weight_scale(&self) -> f32 {
