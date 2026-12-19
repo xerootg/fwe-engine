@@ -89,9 +89,31 @@ pub struct MoeFpgaSplit {
     /// Job `j`'s column-major results (`k * 2 * rows` floats) at `j * job_stride`.
     gate_up_out: Vec<f32>,
     job_stride: usize,
+    /// Most unique experts one batch takes: the preallocated jobs, capped at the queue depth.
+    jobs_cap: usize,
     jobs: Vec<BatchJob>,
     staging: Vec<Iq4XsBlock>,
     stats: MoeFpgaStats,
+    /// Set by the first failed submit or finish; from then on no call takes the split path.
+    faulted: bool,
+    #[cfg(test)]
+    inject: Option<InjectedFault>,
+}
+
+/// Test-only failure injected into the next submit or finish.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InjectedFault {
+    /// The next submit fails before anything reaches the device.
+    Submit,
+    /// The next finish completes the device batch, writes NaN into rows `[0..rows)` of the
+    /// slots it would merge, then fails (as a timeout after a partial merge would look).
+    Finish,
+}
+
+#[cfg(test)]
+fn injected_error() -> FpgaError {
+    FpgaError::Backend(BackendError::InvalidCapability("injected MoE FPGA fault"))
 }
 
 /// Errors raised while setting up the split.
@@ -161,9 +183,13 @@ impl MoeFpgaSplit {
             layers: vec![None; num_layers],
             gate_up_out: vec![0.0; max_jobs * job_stride],
             job_stride,
+            jobs_cap: max_jobs,
             jobs: Vec::with_capacity(max_jobs),
             staging: Vec::new(),
             stats: MoeFpgaStats::default(),
+            faulted: false,
+            #[cfg(test)]
+            inject: None,
         })
     }
 
@@ -179,10 +205,35 @@ impl MoeFpgaSplit {
         self.max_k
     }
 
-    /// Whether a `k`-column call on `layer` takes the split path.
+    /// Whether a `k`-column call on `layer` takes the split path. False for every call once
+    /// the device has faulted.
     #[must_use]
     pub fn handles(&self, layer: usize, k: usize) -> bool {
-        k <= self.max_k && self.layers.get(layer).is_some_and(Option::is_some)
+        !self.faulted && k <= self.max_k && self.layers.get(layer).is_some_and(Option::is_some)
+    }
+
+    /// Whether one batch takes `unique_experts` jobs; wider calls run on the CPU.
+    #[must_use]
+    pub const fn takes_experts(&self, unique_experts: usize) -> bool {
+        unique_experts > 0 && unique_experts <= self.jobs_cap
+    }
+
+    /// Whether a submit or finish has failed; the split is then off for good.
+    #[must_use]
+    pub const fn faulted(&self) -> bool {
+        self.faulted
+    }
+
+    /// Makes the next submit or finish fail as `fault` describes.
+    #[cfg(test)]
+    pub const fn inject_fault(&mut self, fault: InjectedFault) {
+        self.inject = Some(fault);
+    }
+
+    /// Lowers the unique experts one batch takes, as a shallower queue would.
+    #[cfg(test)]
+    pub fn cap_jobs(&mut self, jobs: usize) {
+        self.jobs_cap = self.jobs_cap.min(jobs);
     }
 
     #[must_use]
@@ -270,7 +321,7 @@ impl MoeFpgaSplit {
 
     /// Submits one batch for `layer`: every expert in `unique_experts` against the `k` columns
     /// of `x_q8k` (`sb_per_row` blocks each). The caller runs the CPU rows `[rows..ff)` and then
-    /// calls [`Self::finish`].
+    /// calls [`Self::finish`]. An error marks the split faulted.
     pub fn submit(
         &mut self,
         layer: usize,
@@ -278,6 +329,23 @@ impl MoeFpgaSplit {
         k: usize,
         unique_experts: &[usize],
     ) -> Result<FpgaBatchPending, FpgaError> {
+        let res = self.submit_batch(layer, x_q8k, k, unique_experts);
+        self.faulted |= res.is_err();
+        res
+    }
+
+    fn submit_batch(
+        &mut self,
+        layer: usize,
+        x_q8k: &[Q8KBlock],
+        k: usize,
+        unique_experts: &[usize],
+    ) -> Result<FpgaBatchPending, FpgaError> {
+        #[cfg(test)]
+        if self.inject == Some(InjectedFault::Submit) {
+            self.inject = None;
+            return Err(injected_error());
+        }
         let t = Instant::now();
         let slices = self
             .layers
@@ -286,9 +354,7 @@ impl MoeFpgaSplit {
             .ok_or(FpgaError::Backend(BackendError::InvalidCapability(
                 "MoE FPGA batch for a layer without slices",
             )))?;
-        let jobs_cap = self.gate_up_out.len() / self.job_stride;
-        if k == 0 || k > self.max_k || unique_experts.is_empty() || unique_experts.len() > jobs_cap
-        {
+        if k == 0 || k > self.max_k || !self.takes_experts(unique_experts.len()) {
             return Err(FpgaError::Backend(BackendError::InvalidCapability(
                 "MoE FPGA batch shape exceeds the preallocated jobs",
             )));
@@ -328,9 +394,34 @@ impl MoeFpgaSplit {
 
     /// Completes `pending` and writes intermediate rows `[0..rows)` of every slot: group `g`
     /// (expert `unique_experts[g]`, slots `group_slots[group_offsets[g]..group_offsets[g + 1]]`)
-    /// reads job `g`'s results, slot `s` its column `s / top_k`.
+    /// reads job `g`'s results, slot `s` its column `s / top_k`. An error marks the split
+    /// faulted and may leave rows `[0..rows)` of any slot partly written.
     #[allow(clippy::too_many_arguments)]
     pub fn finish(
+        &mut self,
+        pending: FpgaBatchPending,
+        k: usize,
+        group_offsets: &[usize],
+        group_slots: &[usize],
+        top_k: usize,
+        ff: usize,
+        hidden_out: &mut [f32],
+    ) -> Result<(), FpgaError> {
+        let res = self.finish_batch(
+            pending,
+            k,
+            group_offsets,
+            group_slots,
+            top_k,
+            ff,
+            hidden_out,
+        );
+        self.faulted |= res.is_err();
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_batch(
         &mut self,
         pending: FpgaBatchPending,
         k: usize,
@@ -352,6 +443,16 @@ impl MoeFpgaSplit {
         drop(views);
         let waited = t.elapsed().as_nanos() as u64;
         let st = finished?;
+        #[cfg(test)]
+        if self.inject == Some(InjectedFault::Finish) {
+            self.inject = None;
+            for &slot in group_slots {
+                if let Some(row) = hidden_out.get_mut(slot * ff..slot * ff + self.rows) {
+                    row.fill(f32::NAN);
+                }
+            }
+            return Err(injected_error());
+        }
         self.stats.xdma.saturating_add_assign(st);
         if group_offsets.len() != n_jobs + 1 {
             return Err(FpgaError::OutputLengthMismatch {

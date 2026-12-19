@@ -1451,6 +1451,12 @@ fn format_qwen4_moe_profile(model: &qwen4_model::Qwen4GgufModel, steps: usize) -
             },
         ));
     }
+    if model
+        .fpga_split()
+        .is_some_and(qwen4_fpga::MoeFpgaSplit::faulted)
+    {
+        line.push_str(" | fpga_moe FAULTED, routed experts on the CPU");
+    }
     line
 }
 

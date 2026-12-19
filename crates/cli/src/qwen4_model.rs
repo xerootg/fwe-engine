@@ -1213,12 +1213,13 @@ fn load_block_weights(
 }
 
 /// Opens the FPGA in `cfg` and places the leading gate/up rows of every trunk layer whose
-/// routed experts are IQ4_XS, layer by layer until card DDR4 runs out.
+/// routed experts are IQ4_XS, layer by layer until card DDR4 runs out. `None` when the
+/// bitstream has no descriptor queue: the model then loads CPU-only, with a warning.
 fn place_experts_on_fpga(
     cfg: &FpgaSplitConfig,
     layers: &[Qwen4BlockWeights],
     config: &Qwen4Config,
-) -> Result<MoeFpgaSplit, Qwen4GgufError> {
+) -> Result<Option<MoeFpgaSplit>, Qwen4GgufError> {
     let moe = config.moe();
     let ff = moe.expert_intermediate_size();
     let n_exp = moe.num_experts();
@@ -1237,8 +1238,17 @@ fn place_experts_on_fpga(
         .checked_mul(moe.experts_per_tok())
         .ok_or(Qwen4GgufError::DimensionOverflow)?
         .min(n_exp);
-    let mut split = MoeFpgaSplit::new(dev, share, ff, layers.len(), cfg.max_k(), max_jobs)
-        .map_err(Qwen4GgufError::Fpga)?;
+    let Some(mut split) = cpu_only_without_queue(MoeFpgaSplit::new(
+        dev,
+        share,
+        ff,
+        layers.len(),
+        cfg.max_k(),
+        max_jobs,
+    ))?
+    else {
+        return Ok(None);
+    };
     for (il, blk) in layers.iter().enumerate() {
         let (gate, up) = match &blk.moe.gate_up_exps {
             MoeGateUpExps::Merged(Q4Experts3d::Iq4Xs { blocks, sb_per_row }) => (
@@ -1290,7 +1300,22 @@ fn place_experts_on_fpga(
             break;
         }
     }
-    Ok(split)
+    Ok(Some(split))
+}
+
+/// Maps a bitstream without a descriptor queue to `None` (CPU-only, with a warning), so an
+/// older engine image does not stop the model from loading; other errors stay errors.
+fn cpu_only_without_queue(
+    split: Result<MoeFpgaSplit, MoeFpgaError>,
+) -> Result<Option<MoeFpgaSplit>, Qwen4GgufError> {
+    match split {
+        Ok(split) => Ok(Some(split)),
+        Err(err @ MoeFpgaError::QueueUnsupported) => {
+            eprintln!("warning: {err}; routed experts stay on the CPU");
+            Ok(None)
+        }
+        Err(err) => Err(Qwen4GgufError::Fpga(err)),
+    }
 }
 
 impl Qwen4GgufModel {
@@ -1527,7 +1552,8 @@ impl Qwen4GgufModel {
         }
         let fpga = fpga_cfg
             .map(|cfg| place_experts_on_fpga(cfg, &layers, &config))
-            .transpose()?;
+            .transpose()?
+            .flatten();
 
         // Allocate GPU-resident GDN states (65.9 MiB active + 65.9 MiB snapshot across 30 layers)
         // ahead of optional MTP weights so linear-attention recurrence never falls back to scalar CPU.
@@ -3131,39 +3157,49 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         self.moe_counters.unique_experts += n_uniq as u64;
 
         // FPGA rows `[0..first_row)` of every unique expert run as one queue batch while the
-        // CPU pool computes rows `[first_row..ff)`.
+        // CPU pool computes rows `[first_row..ff)`. A failed submit or finish turns the split
+        // off for good (`MoeFpgaSplit::faulted`) and the CPU computes every row instead; it
+        // holds every expert's full weights, so the output stays bit-identical.
         let fpga = if fpga_on { self.fpga.as_mut() } else { None };
-        let (first_row, pending) = match (fpga, x_q8k) {
-            (Some(f), Some(q)) => {
-                let pending = f
-                    .submit(layer, q, k, &self.moe_uniq_exps[..n_uniq])
-                    .map_err(|err| Qwen4RunnerError::Backend(format!("MoE FPGA submit: {err}")))?;
-                (f.rows(), Some(pending))
+        let (mut first_row, mut pending) = match (fpga, x_q8k) {
+            (Some(f), Some(q)) if f.takes_experts(n_uniq) => {
+                match f.submit(layer, q, k, &self.moe_uniq_exps[..n_uniq]) {
+                    Ok(pending) => (f.rows(), Some(pending)),
+                    Err(err) => {
+                        eprintln!(
+                            "warning: MoE FPGA submit failed, routed experts stay on the CPU from now on: {err}"
+                        );
+                        (0, None)
+                    }
+                }
             }
             _ => (0, None),
         };
-        let cpu_res = self.cpu.execute_moe_batch_gate_up_swiglu(
-            gate_mat,
-            gate_rows,
-            gate_off,
-            up_mat,
-            up_rows,
-            up_off,
-            h,
-            ff,
-            first_row,
-            n_exp,
-            k,
-            top_k,
-            &self.moe_uniq_exps[..n_uniq],
-            &self.moe_group_offsets[..=n_uniq],
-            &self.moe_group_slots[..total_slots],
-            x,
-            x_q8k,
-            &mut self.moe_hidden_buf[..hidden_len],
-        );
-        if let (Some(pending), Some(f)) = (pending, self.fpga.as_mut()) {
-            f.finish(
+        let cpu_res = loop {
+            let res = self.cpu.execute_moe_batch_gate_up_swiglu(
+                gate_mat,
+                gate_rows,
+                gate_off,
+                up_mat,
+                up_rows,
+                up_off,
+                h,
+                ff,
+                first_row,
+                n_exp,
+                k,
+                top_k,
+                &self.moe_uniq_exps[..n_uniq],
+                &self.moe_group_offsets[..=n_uniq],
+                &self.moe_group_slots[..total_slots],
+                x,
+                x_q8k,
+                &mut self.moe_hidden_buf[..hidden_len],
+            );
+            let (Some(pending), Some(f)) = (pending.take(), self.fpga.as_mut()) else {
+                break res;
+            };
+            match f.finish(
                 pending,
                 k,
                 &self.moe_group_offsets[..=n_uniq],
@@ -3171,9 +3207,16 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 top_k,
                 ff,
                 &mut self.moe_hidden_buf[..hidden_len],
-            )
-            .map_err(|err| Qwen4RunnerError::Backend(format!("MoE FPGA finish: {err}")))?;
-        }
+            ) {
+                Ok(()) => break res,
+                Err(err) => {
+                    eprintln!(
+                        "warning: MoE FPGA batch failed, recomputing on the CPU; routed experts stay on the CPU from now on: {err}"
+                    );
+                    first_row = 0;
+                }
+            }
+        };
         cpu_res
             .map_err(|err| Qwen4RunnerError::Backend(format!("MoE batch gate+up SwiGLU: {err}")))?;
 
@@ -3843,6 +3886,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qwen4_fpga::InjectedFault;
 
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -5358,6 +5402,95 @@ mod tests {
             let _ = std::fs::remove_dir_all(&fx.dir);
         }
         Ok(())
+    }
+
+    #[test]
+    fn fpga_expert_split_falls_back_to_the_cpu_bit_for_bit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let h = IQ4_FIXTURE_H as usize;
+        let fx = write_iq4_xs_qwen4_fixture(true)?;
+        let cfg = FpgaSplitConfig::simulated(0.25)?.with_max_k(2)?;
+        let load = |fpga: Option<&FpgaSplitConfig>| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(Qwen4GgufModel::from_sharded_gguf_with_state(
+                ShardedGgufFile::open(&fx.gpath)?,
+                2,
+                0,
+                None,
+                fpga,
+            )?)
+        };
+        let x: Vec<f32> = (0..2 * h)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.6)
+            .collect();
+        let w = [0.3_f32, 0.2, 0.4, 0.1];
+        // K = 2 over four unique experts, and over two.
+        let wide = [0usize, 1, 2, 3];
+        let narrow = [1usize, 3, 3, 1];
+        let run = |m: &mut Qwen4GgufModel,
+                   idx: &[usize]|
+         -> Result<(Vec<f32>, u64), Box<dyn std::error::Error>> {
+            let mut out = vec![0.0_f32; 2 * h];
+            m.reset_moe_stats();
+            m.execute_moe_routed_experts_batch(0, &x, 2, 2, idx, &w, &mut out)?;
+            let batches = m.fpga_moe_stats().map_or(0, |s| s.batches);
+            Ok((out, batches))
+        };
+        let assert_bits = |want: &[f32], got: &[f32], what: &str| {
+            for (i, (a, b)) in want.iter().zip(got).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{what} at {i}");
+            }
+        };
+        let mut cpu = load(None)?;
+        let (want_wide, _) = run(&mut cpu, &wide)?;
+        let (want_narrow, _) = run(&mut cpu, &narrow)?;
+
+        // More unique experts than one batch takes: that call runs on the CPU, the split stays on.
+        let mut split = load(Some(&cfg))?;
+        split.fpga.as_mut().ok_or("FPGA split missing")?.cap_jobs(3);
+        let (got, batches) = run(&mut split, &wide)?;
+        assert_bits(&want_wide, &got, "jobs over the cap");
+        assert_eq!(batches, 0);
+        let (got, batches) = run(&mut split, &narrow)?;
+        assert_bits(&want_narrow, &got, "jobs under the cap");
+        assert_eq!(batches, 1);
+        assert!(!split.fpga_split().ok_or("FPGA split missing")?.faulted());
+
+        // A failed submit or finish (after NaN reached the FPGA rows) recomputes on the CPU and
+        // turns the split off for later calls.
+        for fault in [InjectedFault::Submit, InjectedFault::Finish] {
+            let mut split = load(Some(&cfg))?;
+            split
+                .fpga
+                .as_mut()
+                .ok_or("FPGA split missing")?
+                .inject_fault(fault);
+            let (got, batches) = run(&mut split, &wide)?;
+            assert_bits(&want_wide, &got, &format!("{fault:?}"));
+            assert_eq!(batches, 0, "{fault:?}");
+            let fpga = split.fpga_split().ok_or("FPGA split missing")?;
+            assert!(fpga.faulted(), "{fault:?}");
+            assert!(!fpga.handles(0, 1));
+            let (got, batches) = run(&mut split, &narrow)?;
+            assert_bits(&want_narrow, &got, &format!("{fault:?} next call"));
+            assert_eq!(batches, 0, "{fault:?} next call");
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
+        Ok(())
+    }
+
+    #[test]
+    fn bitstream_without_a_queue_loads_cpu_only() {
+        assert!(matches!(
+            cpu_only_without_queue(Err(MoeFpgaError::QueueUnsupported)),
+            Ok(None)
+        ));
+        assert!(matches!(
+            cpu_only_without_queue(Err(MoeFpgaError::ShareOutOfRange {
+                share: 0.001,
+                ff: 512
+            })),
+            Err(Qwen4GgufError::Fpga(MoeFpgaError::ShareOutOfRange { .. }))
+        ));
     }
 
     #[test]
