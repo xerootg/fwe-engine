@@ -41,6 +41,7 @@ dependencies = [
 name = "fwe-backend-cuda"
 version = "0.1.0"
 dependencies = [
+ "fwe-backend-gpu-kernels",
  "fwe-core",
 ]
 
@@ -52,12 +53,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "fwe-backend-gpu-kernels"
+version = "0.1.0"
+dependencies = [
+ "fwe-core",
+]
+
+[[package]]
+name = "fwe-backend-hip"
+version = "0.1.0"
+dependencies = [
+ "fwe-backend-gpu-kernels",
+ "fwe-core",
+]
+
+[[package]]
 name = "fwe-cli"
 version = "0.1.0"
 dependencies = [
  "fwe-backend-cpu",
  "fwe-backend-cuda",
  "fwe-backend-fpga",
+ "fwe-backend-hip",
  "fwe-core",
  "fwe-formats",
  "fwe-glm5-fixture",

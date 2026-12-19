@@ -37,12 +37,9 @@ impl DeviceInventory {
             });
         }
         if let Some(ref g) = gpu
-            && g.device() != DeviceKind::Cuda
+            && !g.device().is_gpu()
         {
-            return Err(PlanError::WrongDeviceKind {
-                expected: DeviceKind::Cuda,
-                actual: g.device(),
-            });
+            return Err(PlanError::ExpectedGpuDevice { actual: g.device() });
         }
         if let Some(ref f) = fpga
             && f.device() != DeviceKind::Fpga
@@ -148,17 +145,13 @@ impl PlacementPlanner {
             && !gpu.supports_format(WeightFormat::GpuWarpIq4Xs)
         {
             return Err(PlanError::UnsupportedWeightFormat {
-                device: DeviceKind::Cuda,
+                device: gpu.device(),
                 format: WeightFormat::GpuWarpIq4Xs,
             });
         }
 
-        let gpu_present = inventory.gpu().is_some();
-        let output_head_device = if gpu_present {
-            DeviceKind::Cuda
-        } else {
-            DeviceKind::Cpu
-        };
+        let gpu_device = inventory.gpu().map(DeviceCapabilities::device);
+        let output_head_device = gpu_device.unwrap_or(DeviceKind::Cpu);
 
         let (fpga_format, fpga_bw_share, fpga_budget_bytes) = match inventory.fpga() {
             Some(fpga) => {
@@ -200,17 +193,15 @@ impl PlacementPlanner {
 
             let (token_mixer_device, ffn_device) = match policy {
                 PlacementPolicy::RoleSplit => {
-                    let mixer = if gpu_present {
-                        DeviceKind::Cuda
-                    } else {
-                        DeviceKind::Cpu
-                    };
+                    let mixer = gpu_device.unwrap_or(DeviceKind::Cpu);
                     (mixer, DeviceKind::Cpu)
                 }
                 PlacementPolicy::LayerSplit { gpu_tail_layers } => {
                     let cutoff = model.num_layers().saturating_sub(gpu_tail_layers);
-                    if gpu_present && raw_idx >= cutoff {
-                        (DeviceKind::Cuda, DeviceKind::Cuda)
+                    if let Some(gpu_dev) = gpu_device
+                        && raw_idx >= cutoff
+                    {
+                        (gpu_dev, gpu_dev)
                     } else {
                         (DeviceKind::Cpu, DeviceKind::Cpu)
                     }
@@ -306,6 +297,9 @@ pub enum PlanError {
         expected: DeviceKind,
         actual: DeviceKind,
     },
+    ExpectedGpuDevice {
+        actual: DeviceKind,
+    },
     UnsupportedWeightFormat {
         device: DeviceKind,
         format: WeightFormat,
@@ -325,6 +319,9 @@ impl fmt::Display for PlanError {
         match self {
             Self::WrongDeviceKind { expected, actual } => {
                 write!(f, "device slot expects {expected:?}, got {actual:?}")
+            }
+            Self::ExpectedGpuDevice { actual } => {
+                write!(f, "GPU device slot expects Cuda or Hip, got {actual:?}")
             }
             Self::UnsupportedWeightFormat { device, format } => {
                 write!(
@@ -353,6 +350,7 @@ mod tests {
         let cpu = DeviceCapabilities::new(
             DeviceKind::Cpu,
             "Host DDR5 CPU",
+            fwe_core::backend::MemoryTopology::UnifiedFlat,
             32 * 1024 * 1024 * 1024,
             70.0,
             25 * 1024 * 1024,
@@ -362,6 +360,7 @@ mod tests {
         let gpu = DeviceCapabilities::new(
             DeviceKind::Cuda,
             "Discrete 6 GB GPU",
+            fwe_core::backend::MemoryTopology::Discrete,
             6 * 1024 * 1024 * 1024,
             168.0,
             2 * 1024 * 1024,
@@ -371,6 +370,7 @@ mod tests {
         let fpga = DeviceCapabilities::new(
             DeviceKind::Fpga,
             "Kintex UltraScale+ KU5P",
+            fwe_core::backend::MemoryTopology::Discrete,
             2 * 1024 * 1024 * 1024,
             7.66,
             2_304 * 1024,
@@ -401,6 +401,7 @@ mod tests {
         let cpu_ok = DeviceCapabilities::new(
             DeviceKind::Cpu,
             "Host DDR5 CPU",
+            fwe_core::backend::MemoryTopology::UnifiedFlat,
             32 * 1024 * 1024 * 1024,
             70.0,
             25 * 1024 * 1024,
@@ -410,6 +411,7 @@ mod tests {
         let gguf_only_fpga = DeviceCapabilities::new(
             DeviceKind::Fpga,
             "GGUF-only FPGA",
+            fwe_core::backend::MemoryTopology::Discrete,
             2 * 1024 * 1024 * 1024,
             7.66,
             2_304 * 1024,
@@ -427,13 +429,14 @@ mod tests {
         let gguf_only_gpu = DeviceCapabilities::new(
             DeviceKind::Cuda,
             "GGUF-only GPU",
+            fwe_core::backend::MemoryTopology::Discrete,
             6 * 1024 * 1024 * 1024,
             168.0,
             2 * 1024 * 1024,
             Vec::new(),
             vec![QuantType::Q4K],
         )?;
-        let inv_bad_gpu = DeviceInventory::new(cpu_ok, Some(gguf_only_gpu), None)?;
+        let inv_bad_gpu = DeviceInventory::new(cpu_ok.clone(), Some(gguf_only_gpu), None)?;
         assert_eq!(
             PlacementPlanner::plan(&model, &inv_bad_gpu, PlacementPolicy::RoleSplit),
             Err(PlanError::UnsupportedWeightFormat {
@@ -441,6 +444,23 @@ mod tests {
                 format: WeightFormat::GpuWarpIq4Xs,
             })
         );
+        let hip_gpu = DeviceCapabilities::new(
+            DeviceKind::Hip,
+            "40-CU RDNA 3.5 APU (gfx1151)",
+            fwe_core::backend::MemoryTopology::UnifiedWithCarveOut,
+            192 * 1024 * 1024 * 1024,
+            256.0,
+            32 * 1024 * 1024,
+            vec![WeightFormat::GpuWarpIq4Xs],
+            vec![QuantType::Q4K, QuantType::Iq4Xs],
+        )?;
+        let inv_hip = DeviceInventory::new(cpu_ok, Some(hip_gpu), None)?;
+        let hip_plan = PlacementPlanner::plan(&model, &inv_hip, PlacementPolicy::RoleSplit)?;
+        assert_eq!(hip_plan.output_head_device(), DeviceKind::Hip);
+        for layer in hip_plan.layers() {
+            assert_eq!(layer.token_mixer_device, DeviceKind::Hip);
+            assert_eq!(layer.ffn_device, DeviceKind::Cpu);
+        }
         Ok(())
     }
 }

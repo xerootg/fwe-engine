@@ -14,7 +14,9 @@ pub(crate) mod simd_mixed_x86;
 pub(crate) mod simd_x86;
 
 use fwe_core::attention::{KvCacheView, KvPrecision};
-use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSliceJob};
+use fwe_core::backend::{
+    BackendError, DeviceCapabilities, MemoryTopology, RowSliceBackend, RowSliceJob,
+};
 use fwe_core::config::AttentionSpec;
 use fwe_core::ggml_quant::QuantType;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
@@ -76,6 +78,7 @@ impl CpuBackend {
         let capabilities = DeviceCapabilities::new(
             DeviceKind::Cpu,
             name,
+            MemoryTopology::UnifiedFlat,
             memory_bytes,
             sustained_bandwidth_gbps,
             l3_cache_bytes,
@@ -90,6 +93,7 @@ impl CpuBackend {
         DeviceCapabilities::new(
             DeviceKind::Cpu,
             "Host CPU (AVX2/AVX-VNNI DDR5)",
+            MemoryTopology::UnifiedFlat,
             32 * 1024 * 1024 * 1024,
             70.0,
             25 * 1024 * 1024,
@@ -150,6 +154,17 @@ impl CpuBackend {
     #[must_use]
     pub const fn avx2_enabled(&self) -> bool {
         self.use_avx2
+    }
+
+    /// Wakes the leading `active_threads.saturating_sub(1)` background workers ahead of an
+    /// upcoming CPU dispatch so kernel wake latency overlaps the preceding accelerator stage.
+    pub fn prewake(&mut self, active_threads: usize) {
+        self.pool.prewake(active_threads);
+    }
+
+    /// Wakes all background workers ahead of a full-width CPU dispatch.
+    pub fn prewake_all(&mut self) {
+        self.pool.prewake_all();
     }
 
     /// Returns `true` if `fwe-backend-cpu` has a dedicated register-level AVX2+FMA mixed-quant
@@ -928,6 +943,26 @@ mod tests {
                 assert_eq!(out[c * rows + r].to_bits(), expected.to_bits());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_backend_prewake_and_narrow_to_wide_quantize_stays_bit_exact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut backend = CpuBackend::host_ddr5_profile_with_threads(64, 8)?;
+        let mut scratch = vec![Q8KBlock::zero(); 32];
+
+        backend.prewake(3);
+        let narrow_in = synthetic_activations(3 * QK_K, 11);
+        let narrow_want = serial_q8k(&narrow_in, 3 * QK_K, 1, 3)?;
+        let narrow_got = backend.quantize_q8k_columns(&narrow_in, 3 * QK_K, 1, 3, &mut scratch)?;
+        assert_blocks_bit_identical(narrow_got, &narrow_want, "prewake narrow");
+
+        backend.prewake_all();
+        let wide_in = synthetic_activations(2 * 8 * QK_K, 23);
+        let wide_want = serial_q8k(&wide_in, 8 * QK_K, 2, 8)?;
+        let wide_got = backend.quantize_q8k_columns(&wide_in, 8 * QK_K, 2, 8, &mut scratch)?;
+        assert_blocks_bit_identical(wide_got, &wide_want, "prewake wide");
         Ok(())
     }
 }

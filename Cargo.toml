@@ -5,7 +5,9 @@ members = [
     "crates/formats",
     "crates/runtime",
     "crates/backend-cpu",
+    "crates/backend-gpu-kernels",
     "crates/backend-cuda",
+    "crates/backend-hip",
     "crates/backend-fpga",
     "crates/cli",
     "crates/glm5-fixture",
@@ -36,7 +38,9 @@ fwe-core = { path = "crates/core" }
 fwe-formats = { path = "crates/formats" }
 fwe-runtime = { path = "crates/runtime" }
 fwe-backend-cpu = { path = "crates/backend-cpu" }
+fwe-backend-gpu-kernels = { path = "crates/backend-gpu-kernels" }
 fwe-backend-cuda = { path = "crates/backend-cuda" }
+fwe-backend-hip = { path = "crates/backend-hip" }
 fwe-backend-fpga = { path = "crates/backend-fpga" }
 fwe-glm5-fixture = { path = "crates/glm5-fixture" }
 serde = { version = "1.0", features = ["derive"] }

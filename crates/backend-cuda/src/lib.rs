@@ -27,7 +27,8 @@ use fwe_core::attention::{AttentionColumn, KvPrecision};
 use fwe_core::backend::DevicePtr;
 use fwe_core::backend::{
     BackendError, CompiledModule, DeviceAllocator, DeviceCapabilities, DigestHook, FnHandle,
-    HostBuffer, HostKind, KernelArg, Launch, ModuleHandle, SharedHostRegion, StreamHandle,
+    HostBuffer, HostKind, KernelArg, Launch, MemoryTopology, ModuleHandle, SharedHostRegion,
+    StreamHandle,
 };
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec};
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -207,7 +208,29 @@ pub const CUDA_SUPPORTED_QUANTS: [QuantType; 10] = [
     QuantType::Iq4Xs,
 ];
 
-/// Hardware descriptor for a discrete CUDA device participating in role-split execution.
+/// Classifies a CUDA device's [`MemoryTopology`] from driver device attributes:
+/// - `integrated` (`CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`): [`MemoryTopology::UnifiedFlat`]
+/// - non-integrated with `pageable_access` (`CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS != 0`) and
+///   `uses_host_page_tables` (`CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES != 0`):
+///   coherent chip-to-chip HBM + host RAM sharing host page tables ([`MemoryTopology::TwoTierNuma`])
+/// - otherwise (including PCIe discrete GPUs with OS HMM where `uses_host_page_tables == false`):
+///   [`MemoryTopology::Discrete`].
+#[must_use]
+pub const fn classify_cuda_memory_topology(
+    integrated: bool,
+    pageable_access: bool,
+    uses_host_page_tables: bool,
+) -> MemoryTopology {
+    if integrated {
+        MemoryTopology::UnifiedFlat
+    } else if pageable_access && uses_host_page_tables {
+        MemoryTopology::TwoTierNuma
+    } else {
+        MemoryTopology::Discrete
+    }
+}
+
+/// Hardware descriptor for a CUDA device participating in role-split execution.
 #[derive(Debug, Clone)]
 pub struct CudaDeviceProfile {
     capabilities: DeviceCapabilities,
@@ -224,6 +247,7 @@ impl CudaDeviceProfile {
         let capabilities = DeviceCapabilities::new(
             DeviceKind::Cuda,
             "Discrete Ampere 6 GB GPU (sm_86)",
+            MemoryTopology::Discrete,
             6 * 1024 * 1024 * 1024,
             168.0,
             2 * 1024 * 1024,
@@ -456,9 +480,11 @@ impl CudaBackend {
                 ctx.shared_bytes_per_block(),
                 ctx.unified_memory(),
             )?;
+            let topology = ctx.memory_topology();
             let capabilities = DeviceCapabilities::new(
                 DeviceKind::Cuda,
                 format!("{} (sm_{}{})", ctx.device_name(), cc.0, cc.1),
+                topology,
                 total_bytes,
                 DEFAULT_DEVICE_BANDWIDTH_GBPS,
                 DEFAULT_DEVICE_L2_BYTES,
@@ -762,8 +788,33 @@ impl CudaBackend {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<(), BackendError> {
+        self.execute_matrix_k_columns_impl(handle, columns, input, output, None::<fn()>)
+    }
+
+    /// Same as [`Self::execute_matrix_k_columns`], invoking `on_submit` immediately after flushing
+    /// the first tile's device work to the GPU and before blocking on stream completion.
+    pub fn execute_matrix_k_columns_with_on_submit<F: FnOnce()>(
+        &mut self,
+        handle: CudaMatrixHandle,
+        columns: ColumnBatch,
+        input: &[f32],
+        output: &mut [f32],
+        on_submit: F,
+    ) -> Result<(), BackendError> {
+        self.execute_matrix_k_columns_impl(handle, columns, input, output, Some(on_submit))
+    }
+
+    fn execute_matrix_k_columns_impl<F: FnOnce()>(
+        &mut self,
+        handle: CudaMatrixHandle,
+        columns: ColumnBatch,
+        input: &[f32],
+        output: &mut [f32],
+        on_submit: Option<F>,
+    ) -> Result<(), BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
+            let mut on_submit = on_submit;
             let Some(mat) = self.live.matrices.get(handle.0) else {
                 return Err(BackendError::InvalidCapability("invalid CudaMatrixHandle"));
             };
@@ -826,7 +877,10 @@ impl CudaBackend {
                     }
                     Ok(())
                 })();
-                let sync_result = self.live.stream.synchronize();
+                let sync_result = match (run_result.is_ok(), on_submit.take()) {
+                    (true, Some(cb)) => self.live.stream.flush_run_and_synchronize(cb),
+                    _ => self.live.stream.synchronize(),
+                };
                 run_result?;
                 sync_result?;
 
@@ -843,7 +897,7 @@ impl CudaBackend {
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
-            let _ = (handle, columns, input, output);
+            let _ = (handle, columns, input, output, on_submit);
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
             ))
@@ -1932,8 +1986,59 @@ impl CudaBackend {
         mixed_out: &mut [f32],
         alpha_out: &mut [f32],
     ) -> Result<(), BackendError> {
+        self.execute_qwen4_hc_mix_fused_impl(
+            down_inject,
+            up,
+            hc_count,
+            columns,
+            normed_streams,
+            mixed_out,
+            alpha_out,
+            None::<fn()>,
+        )
+    }
+
+    /// Same as [`Self::execute_qwen4_hc_mix_fused`], invoking `on_submit` immediately after
+    /// flushing the final tile's device work to the GPU and before blocking on stream completion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_qwen4_hc_mix_fused_with_on_submit<F: FnOnce()>(
+        &mut self,
+        down_inject: CudaHcDownInjectHandles,
+        up: CudaMatrixHandle,
+        hc_count: usize,
+        columns: ColumnBatch,
+        normed_streams: &[f32],
+        mixed_out: &mut [f32],
+        alpha_out: &mut [f32],
+        on_submit: F,
+    ) -> Result<(), BackendError> {
+        self.execute_qwen4_hc_mix_fused_impl(
+            down_inject,
+            up,
+            hc_count,
+            columns,
+            normed_streams,
+            mixed_out,
+            alpha_out,
+            Some(on_submit),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_qwen4_hc_mix_fused_impl<F: FnOnce()>(
+        &mut self,
+        down_inject: CudaHcDownInjectHandles,
+        up: CudaMatrixHandle,
+        hc_count: usize,
+        columns: ColumnBatch,
+        normed_streams: &[f32],
+        mixed_out: &mut [f32],
+        alpha_out: &mut [f32],
+        on_submit: Option<F>,
+    ) -> Result<(), BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
+            let mut on_submit = on_submit;
             if hc_count < 2 {
                 return Err(BackendError::InvalidCapability(
                     "HC count must be >= 2 for fused HC mix",
@@ -2179,7 +2284,16 @@ impl CudaBackend {
                     }
                     Ok(())
                 })();
-                let sync_res = self.live.stream.synchronize();
+                let is_last_tile = c0 + tile_k >= k;
+                let cb = if run_res.is_ok() && is_last_tile {
+                    on_submit.take()
+                } else {
+                    None
+                };
+                let sync_res = match cb {
+                    Some(cb) => self.live.stream.flush_run_and_synchronize(cb),
+                    None => self.live.stream.synchronize(),
+                };
                 run_res?;
                 sync_res?;
 
@@ -2206,6 +2320,7 @@ impl CudaBackend {
                 normed_streams,
                 mixed_out,
                 alpha_out,
+                on_submit,
             );
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
@@ -2988,6 +3103,10 @@ mod tests {
 
         let profile = CudaDeviceProfile::discrete_ampere_6gb()?;
         assert_eq!(profile.capabilities().device(), DeviceKind::Cuda);
+        assert_eq!(
+            profile.capabilities().memory_topology(),
+            MemoryTopology::Discrete
+        );
         assert_eq!(profile.compute_capability(), (8, 6));
         assert_eq!(profile.target().id(), "compute_86");
         assert_eq!(profile.target().lane_width(), 32);
@@ -3028,6 +3147,32 @@ mod tests {
         assert!(pack_kernel_args(&args, &[(0, 8), (8, 8)]).is_err());
         assert!(pack_kernel_args(&[KernelArg::U64(1)], &[(0, 16)]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn classify_cuda_memory_topology_distinguishes_integrated_two_tier_numa_and_discrete() {
+        assert_eq!(
+            classify_cuda_memory_topology(true, false, false),
+            MemoryTopology::UnifiedFlat
+        );
+        assert_eq!(
+            classify_cuda_memory_topology(true, true, true),
+            MemoryTopology::UnifiedFlat
+        );
+        assert_eq!(
+            classify_cuda_memory_topology(false, true, true),
+            MemoryTopology::TwoTierNuma
+        );
+        // PCIe discrete GPU with HMM (`pageable_access` without hardware host page-table sharing)
+        // remains `Discrete`.
+        assert_eq!(
+            classify_cuda_memory_topology(false, true, false),
+            MemoryTopology::Discrete
+        );
+        assert_eq!(
+            classify_cuda_memory_topology(false, false, false),
+            MemoryTopology::Discrete
+        );
     }
 
     #[cfg(not(feature = "cuda"))]

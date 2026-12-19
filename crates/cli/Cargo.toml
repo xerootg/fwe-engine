@@ -16,11 +16,13 @@ workspace = true
 [features]
 default = []
 cuda = ["fwe-backend-cuda/cuda"]
+hip = ["fwe-backend-hip/hip"]
 
 [dependencies]
 fwe-backend-cpu.workspace = true
 fwe-backend-cuda.workspace = true
 fwe-backend-fpga.workspace = true
+fwe-backend-hip.workspace = true
 fwe-core.workspace = true
 fwe-formats.workspace = true
 fwe-runtime.workspace = true

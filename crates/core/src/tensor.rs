@@ -18,7 +18,19 @@ pub const MAX_BATCH_COLUMNS: usize = 32;
 pub enum DeviceKind {
     Cpu,
     Cuda,
+    Hip,
     Fpga,
+}
+
+impl DeviceKind {
+    /// Returns `true` when this device class represents a GPU backend (`Cuda` or `Hip`).
+    #[must_use]
+    pub const fn is_gpu(self) -> bool {
+        match self {
+            Self::Cuda | Self::Hip => true,
+            Self::Cpu | Self::Fpga => false,
+        }
+    }
 }
 
 /// Hardware-native packed weight format.
@@ -35,13 +47,20 @@ pub enum WeightFormat {
 }
 
 impl WeightFormat {
-    /// The device class that natively executes this packed format.
+    /// Returns `true` when `device` belongs to the hardware class that natively executes this
+    /// packed format.
     #[must_use]
-    pub const fn native_device(self) -> DeviceKind {
-        match self {
-            Self::CpuTiledIq4Xs => DeviceKind::Cpu,
-            Self::GpuWarpIq4Xs => DeviceKind::Cuda,
-            Self::FpgaBurstIq4Xs | Self::FpgaCptcTrellis => DeviceKind::Fpga,
+    pub const fn matches_device(self, device: DeviceKind) -> bool {
+        match (self, device) {
+            (Self::CpuTiledIq4Xs, DeviceKind::Cpu) => true,
+            (Self::CpuTiledIq4Xs, DeviceKind::Cuda | DeviceKind::Hip | DeviceKind::Fpga) => false,
+            (Self::GpuWarpIq4Xs, DeviceKind::Cuda | DeviceKind::Hip) => true,
+            (Self::GpuWarpIq4Xs, DeviceKind::Cpu | DeviceKind::Fpga) => false,
+            (Self::FpgaBurstIq4Xs | Self::FpgaCptcTrellis, DeviceKind::Fpga) => true,
+            (
+                Self::FpgaBurstIq4Xs | Self::FpgaCptcTrellis,
+                DeviceKind::Cpu | DeviceKind::Cuda | DeviceKind::Hip,
+            ) => false,
         }
     }
 
