@@ -1,0 +1,285 @@
+//! K3XS v1 expert store: packing a tiny two-shard GGUF reproduces the reference repacker's
+//! store byte for byte, and a packed store reads back and verifies against its GGUF.
+
+use std::path::{Path, PathBuf};
+
+use fwe_formats::expert_store::{
+    ExpertMatrix, ExpertSample, ExpertStore, StoreError, StoreLayout, verify_store,
+    write_store_file,
+};
+use fwe_formats::gguf::{GgmlType, ShardedGgufFile};
+use fwe_formats::gguf_writer::{GgufKv, GgufTensorData, write_gguf_file};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// The store `tools/repack-experts.py` (kimi-k3-spark) writes for [`write_fixture`]'s GGUF.
+const REFERENCE_STORE: &[u8] = include_bytes!("data/tiny.k3xs");
+
+/// Deterministic payload bytes for a tensor.
+fn payload(seed: u32, len: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as u8
+        })
+        .collect()
+}
+
+struct Tensor {
+    name: &'static str,
+    dims: &'static [u64],
+    ggml_type: GgmlType,
+}
+
+/// Writes a two-shard GGUF to `dir` and returns the first shard. Three MoE layers (1, 3, 5)
+/// with three experts each, mixed quant types, a record larger than one page, a gateless layer
+/// (5), a layer split across shards (1), and dense tensors the store must skip.
+fn write_fixture(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let shards: [&[Tensor]; 2] = [
+        &[
+            Tensor {
+                name: "token_embd.weight",
+                dims: &[32, 8],
+                ggml_type: GgmlType::F32,
+            },
+            Tensor {
+                name: "blk.0.ffn_gate.weight",
+                dims: &[32, 4],
+                ggml_type: GgmlType::Bf16,
+            },
+            Tensor {
+                name: "blk.1.ffn_gate_exps.weight",
+                dims: &[256, 3, 3],
+                ggml_type: GgmlType::Q4K,
+            },
+            Tensor {
+                name: "blk.1.ffn_up_exps.weight",
+                dims: &[256, 3, 3],
+                ggml_type: GgmlType::Q4K,
+            },
+        ],
+        &[
+            Tensor {
+                name: "blk.1.ffn_down_exps.weight",
+                dims: &[256, 2, 3],
+                ggml_type: GgmlType::Q6K,
+            },
+            Tensor {
+                name: "blk.3.ffn_gate_exps.weight",
+                dims: &[64, 5, 3],
+                ggml_type: GgmlType::Q8_0,
+            },
+            Tensor {
+                name: "blk.3.ffn_up_exps.weight",
+                dims: &[1024, 4, 3],
+                ggml_type: GgmlType::Q8_0,
+            },
+            Tensor {
+                name: "blk.3.ffn_down_exps.weight",
+                dims: &[32, 7, 3],
+                ggml_type: GgmlType::Bf16,
+            },
+            Tensor {
+                name: "blk.5.ffn_up_exps.weight",
+                dims: &[256, 2, 3],
+                ggml_type: GgmlType::Iq4Xs,
+            },
+            Tensor {
+                name: "blk.5.ffn_down_exps.weight",
+                dims: &[64, 3, 3],
+                ggml_type: GgmlType::Q8_0,
+            },
+            Tensor {
+                name: "output_norm.weight",
+                dims: &[32],
+                ggml_type: GgmlType::F32,
+            },
+        ],
+    ];
+    let mut first = None;
+    let mut seed = 1u32;
+    for (no, tensors) in shards.iter().enumerate() {
+        let payloads = tensors
+            .iter()
+            .map(|t| {
+                seed += 1;
+                Ok(payload(seed, t.ggml_type.tensor_byte_len(t.dims)?))
+            })
+            .collect::<Result<Vec<_>, fwe_formats::gguf::GgufError>>()?;
+        let data: Vec<GgufTensorData<'_>> = tensors
+            .iter()
+            .zip(&payloads)
+            .map(|(t, p)| GgufTensorData {
+                name: t.name,
+                dims: t.dims,
+                ggml_type: t.ggml_type,
+                payload: p,
+            })
+            .collect();
+        let path = dir.join(format!("tiny-{:05}-of-00002.gguf", no + 1));
+        write_gguf_file(
+            &path,
+            &[
+                GgufKv::Str("general.architecture", "tiny"),
+                GgufKv::U32("split.no", u32::try_from(no)?),
+                GgufKv::U32("split.count", 2),
+            ],
+            &data,
+        )?;
+        first.get_or_insert(path);
+    }
+    Ok(first.ok_or("no shard written")?)
+}
+
+#[test]
+fn packing_reproduces_the_reference_store() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let gguf = ShardedGgufFile::open(&write_fixture(dir.path())?)?;
+    let layout = StoreLayout::plan(&gguf)?;
+    let store_path = dir.path().join("tiny.k3xs");
+    write_store_file(&gguf, &layout, &store_path)?;
+    let packed = std::fs::read(&store_path)?;
+    assert_eq!(packed.len(), REFERENCE_STORE.len());
+    assert!(
+        packed == REFERENCE_STORE,
+        "packed store differs from the reference"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_packed_store_reads_back_and_verifies() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let gguf = ShardedGgufFile::open(&write_fixture(dir.path())?)?;
+    let layout = StoreLayout::plan(&gguf)?;
+    let store_path = dir.path().join("tiny.k3xs");
+    write_store_file(&gguf, &layout, &store_path)?;
+    let store = ExpertStore::open(&store_path)?;
+    assert_eq!(store.layout(), &layout);
+    assert_eq!(layout.n_expert(), 3);
+    let layers: Vec<u32> = layout.layers().iter().map(|l| l.layer()).collect();
+    assert_eq!(layers, [1, 3, 5]);
+    let gateless = layout.layer(5).ok_or("layer 5")?;
+    assert_eq!(gateless.part(ExpertMatrix::Gate), None);
+    let big = layout.layer(3).ok_or("layer 3")?;
+    assert_eq!(
+        big.record_size(),
+        8192,
+        "a record past one page rounds up to two"
+    );
+
+    let report = verify_store(&store, &gguf, ExpertSample::All)?;
+    assert_eq!(report.layers, 3);
+    assert_eq!(report.records, 9);
+
+    // Expert 2's up rows of layer 3 sit at its record offset plus the gate bytes.
+    let up = big.part_range(ExpertMatrix::Up).ok_or("up range")?;
+    let mut record = vec![0u8; usize::try_from(big.record_size())?];
+    store.read_record(big, 2, &mut record)?;
+    let mut want = vec![0u8; usize::try_from(up.end - up.start)?];
+    gguf.read_tensor_slice_at(
+        "blk.3.ffn_up_exps.weight",
+        2 * (up.end - up.start),
+        &mut want,
+    )?;
+    assert!(record[usize::try_from(up.start)?..usize::try_from(up.end)?] == want[..]);
+    Ok(())
+}
+
+#[test]
+fn verify_names_the_first_corrupt_byte() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let gguf = ShardedGgufFile::open(&write_fixture(dir.path())?)?;
+    let layout = StoreLayout::plan(&gguf)?;
+    let store_path = dir.path().join("tiny.k3xs");
+    write_store_file(&gguf, &layout, &store_path)?;
+    let layer = layout.layer(3).ok_or("layer 3")?;
+    let down = layer.part_range(ExpertMatrix::Down).ok_or("down range")?;
+
+    let mut bytes = std::fs::read(&store_path)?;
+    let at = layer.base_offset() + layer.record_size() + down.start + 5;
+    bytes[usize::try_from(at)?] ^= 0x40;
+    std::fs::write(&store_path, &bytes)?;
+    let store = ExpertStore::open(&store_path)?;
+    match verify_store(&store, &gguf, ExpertSample::All) {
+        Err(StoreError::RecordMismatch {
+            layer: 3,
+            expert: 1,
+            place,
+            byte,
+        }) => {
+            assert_eq!(place, "down");
+            assert_eq!(byte, down.start + 5);
+        }
+        other => return Err(format!("expected a record mismatch, got {other:?}").into()),
+    }
+    // Sampling only experts 0 and 2 skips the corrupt record.
+    let report = verify_store(&store, &gguf, ExpertSample::PerLayer(2))?;
+    assert_eq!(report.records, 6);
+
+    // A non-zero padding byte is corruption too.
+    bytes[usize::try_from(at)?] ^= 0x40;
+    let pad = layer.base_offset() + layer.payload_bytes();
+    bytes[usize::try_from(pad)?] = 1;
+    std::fs::write(&store_path, &bytes)?;
+    let store = ExpertStore::open(&store_path)?;
+    match verify_store(&store, &gguf, ExpertSample::PerLayer(1)) {
+        Err(StoreError::RecordMismatch { place, .. }) => assert_eq!(place, "padding"),
+        other => return Err(format!("expected a padding mismatch, got {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn open_rejects_a_damaged_header_or_index() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bad.k3xs");
+    let damage = |at: usize, value: u8| -> Result<StoreError, Box<dyn std::error::Error>> {
+        let mut bytes = REFERENCE_STORE.to_vec();
+        bytes[at] = value;
+        std::fs::write(&path, &bytes)?;
+        ExpertStore::open(&path)
+            .err()
+            .ok_or_else(|| format!("byte {at} = {value} was accepted").into())
+    };
+    assert!(
+        matches!(damage(0, b'X')?, StoreError::BadHeader(_)),
+        "magic"
+    );
+    assert!(matches!(damage(4, 2)?, StoreError::BadHeader(_)), "version");
+    assert!(
+        matches!(damage(16, 1)?, StoreError::BadHeader(_)),
+        "alignment"
+    );
+    // Layer 1's record size (index entry 0, byte 40) no longer matches its parts.
+    assert!(matches!(
+        damage(4096 + 41, 0x30)?,
+        StoreError::BadEntry { layer: 1, .. }
+    ));
+    // Layer 3's base offset (entry 1, byte 48) no longer follows layer 1's records.
+    assert!(matches!(
+        damage(4096 + 64 + 49, 0x77)?,
+        StoreError::BadEntry { layer: 3, .. }
+    ));
+
+    let mut short = REFERENCE_STORE.to_vec();
+    short.truncate(short.len() - 4096);
+    std::fs::write(&path, &short)?;
+    assert!(matches!(
+        ExpertStore::open(&path),
+        Err(StoreError::BadHeader(_))
+    ));
+    Ok(())
+}
+
+/// Writes the fixture GGUF to the system temp directory so the reference repacker can be run on
+/// it: `repack-experts.py --gguf <dir>/tiny-00001-of-00002.gguf --out tests/data/tiny.k3xs`.
+#[test]
+#[ignore = "writes the fixture GGUF for the reference repacker"]
+fn write_reference_inputs() -> TestResult {
+    let dir = std::env::temp_dir().join("fwe-expert-store-fixture");
+    std::fs::create_dir_all(&dir)?;
+    println!("{}", write_fixture(&dir)?.display());
+    Ok(())
+}
