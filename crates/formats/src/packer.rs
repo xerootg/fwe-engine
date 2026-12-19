@@ -453,7 +453,7 @@ impl std::error::Error for PackError {}
 mod tests {
     use super::*;
     use crate::bundle::DEFAULT_MAX_SLICE_READ_BYTES;
-    use crate::gguf::test_helpers::{SyntheticKv, SyntheticTensor, write_synthetic_gguf};
+    use crate::gguf_writer::{GgufKv, GgufTensorData, write_gguf_file};
     use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock};
 
     #[test]
@@ -476,42 +476,42 @@ mod tests {
         }
 
         let kvs = [
-            SyntheticKv::Str("general.architecture", "qwen35"),
-            SyntheticKv::U32("qwen35.block_count", 5),
-            SyntheticKv::U32("qwen35.nextn_predict_layers", 1),
-            SyntheticKv::U32("qwen35.embedding_length", 256),
-            SyntheticKv::U32("qwen35.feed_forward_length", 8),
-            SyntheticKv::U32("qwen35.context_length", 2048),
-            SyntheticKv::U32("qwen35.attention.head_count", 4),
-            SyntheticKv::U32("qwen35.attention.head_count_kv", 2),
-            SyntheticKv::U32("qwen35.attention.key_length", 64),
-            SyntheticKv::F32("qwen35.attention.layer_norm_rms_epsilon", 1e-6),
-            SyntheticKv::F32("qwen35.rope.freq_base", 10_000_000.0),
-            SyntheticKv::U32("qwen35.rope.dimension_count", 16),
-            SyntheticKv::U32Array("qwen35.rope.dimension_sections", &[3, 3, 2, 0]),
-            SyntheticKv::U32("qwen35.ssm.conv_kernel", 4),
-            SyntheticKv::U32("qwen35.ssm.state_size", 32),
-            SyntheticKv::U32("qwen35.ssm.group_count", 2),
-            SyntheticKv::U32("qwen35.ssm.time_step_rank", 4),
-            SyntheticKv::U32("qwen35.full_attention_interval", 4),
-            SyntheticKv::U32("tokenizer.ggml.eos_token_id", 1),
+            GgufKv::Str("general.architecture", "qwen35"),
+            GgufKv::U32("qwen35.block_count", 5),
+            GgufKv::U32("qwen35.nextn_predict_layers", 1),
+            GgufKv::U32("qwen35.embedding_length", 256),
+            GgufKv::U32("qwen35.feed_forward_length", 8),
+            GgufKv::U32("qwen35.context_length", 2048),
+            GgufKv::U32("qwen35.attention.head_count", 4),
+            GgufKv::U32("qwen35.attention.head_count_kv", 2),
+            GgufKv::U32("qwen35.attention.key_length", 64),
+            GgufKv::F32("qwen35.attention.layer_norm_rms_epsilon", 1e-6),
+            GgufKv::F32("qwen35.rope.freq_base", 10_000_000.0),
+            GgufKv::U32("qwen35.rope.dimension_count", 16),
+            GgufKv::U32Array("qwen35.rope.dimension_sections", &[3, 3, 2, 0]),
+            GgufKv::U32("qwen35.ssm.conv_kernel", 4),
+            GgufKv::U32("qwen35.ssm.state_size", 32),
+            GgufKv::U32("qwen35.ssm.group_count", 2),
+            GgufKv::U32("qwen35.ssm.time_step_rank", 4),
+            GgufKv::U32("qwen35.full_attention_interval", 4),
+            GgufKv::U32("tokenizer.ggml.eos_token_id", 1),
         ];
         let emb_payload = vec![0u8; 256 * 16 * 4];
         let tensors = [
-            SyntheticTensor {
+            GgufTensorData {
                 name: "token_embd.weight",
                 dims: &[256, 16],
-                ggml_type: 0,
+                ggml_type: GgmlType::F32,
                 payload: &emb_payload,
             },
-            SyntheticTensor {
+            GgufTensorData {
                 name: "blk.0.ffn_gate.weight",
                 dims: &[256, 8],
-                ggml_type: 23,
+                ggml_type: GgmlType::Iq4Xs,
                 payload: &payload,
             },
         ];
-        write_synthetic_gguf(&gguf_path, &kvs, &tensors)?;
+        write_gguf_file(&gguf_path, &kvs, &tensors)?;
 
         let mut gguf = GgufFile::open(&gguf_path)?;
         let cfg = gguf.extract_qwen35_config()?;
