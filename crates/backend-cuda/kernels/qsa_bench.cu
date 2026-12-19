@@ -335,3 +335,99 @@ extern "C" __global__ void fwe_qsa_bench_recur(
     }
     output[(u64)qh * (u64)head_dim + (u64)d] = res;
 }
+
+// ---------- Split design, kernel 3 (tiled): the recurrence with staged loads ----------
+// Same math and same launch shape as `fwe_qsa_bench_recur`, but the positions are walked in
+// tiles of `RECUR_TILE`: the warp first issues every load of a tile (selection, scales, alpha,
+// p, and one quantized byte per lane) into shared memory, then runs the serial recurrence from
+// shared memory. The serial chain is unchanged (`l = l*alpha + p`, `acc = acc*alpha + p*v` in
+// position order); only the memory latency stops being paid once per position.
+#define RECUR_TILE 128u
+
+extern "C" __global__ void fwe_qsa_bench_recur_tiled(
+    const float* __restrict__ gate,
+    const u8* __restrict__ values,
+    const float* __restrict__ alpha_in,
+    const float* __restrict__ p_in,
+    float* __restrict__ output,
+    u32 n_pos,
+    u32 q_heads,
+    u32 kv_heads,
+    u32 head_dim,
+    u32 has_gate,
+    const u32* __restrict__ selected_positions
+) {
+    __shared__ float s_alpha[RECUR_TILE];
+    __shared__ float s_p[RECUR_TILE];
+    __shared__ float s_vd[RECUR_TILE];
+    __shared__ u32 s_sel[RECUR_TILE];
+    __shared__ u8 s_vq[RECUR_TILE * 32u];
+
+    u32 blocks_per_head = head_dim >> 5;
+    u32 qh = blockIdx.x / blocks_per_head;
+    u32 blk = blockIdx.x - qh * blocks_per_head;
+    u32 lane = threadIdx.x;
+    if (qh >= q_heads || lane >= 32u || n_pos == 0u) return;
+    u32 d = blk * 32u + lane;
+
+    u32 group = q_heads / kv_heads;
+    u32 kv_h = qh / group;
+    u64 head_bytes = (u64)blocks_per_head * 34ull;
+    u64 token_bytes = (u64)kv_heads * head_bytes;
+    u64 blk_base = (u64)kv_h * head_bytes + (u64)blk * 34ull;
+    const float* al = alpha_in + (u64)qh * (u64)n_pos;
+    const float* pp = p_in + (u64)qh * (u64)n_pos;
+
+    float l = 0.0f;
+    float acc = 0.0f;
+    for (u32 base = 0u; base < n_pos; base += RECUR_TILE) {
+        u32 tile = n_pos - base;
+        if (tile > RECUR_TILE) tile = RECUR_TILE;
+
+        // Phase 1: selection, alpha, p (coalesced, 4 per lane).
+#pragma unroll
+        for (u32 k = 0u; k < RECUR_TILE / 32u; ++k) {
+            u32 j = k * 32u + lane;
+            if (j < tile) {
+                u32 i = base + j;
+                s_sel[j] = (selected_positions != 0) ? selected_positions[i] : i;
+                s_alpha[j] = al[i];
+                s_p[j] = pp[i];
+            }
+        }
+        __syncwarp();
+        // Phase 2: one quantized byte per lane per position, plus the block scale (4 per lane).
+#pragma unroll 16
+        for (u32 j = 0u; j < RECUR_TILE; ++j) {
+            if (j < tile) {
+                const u8* vb = values + (u64)s_sel[j] * token_bytes + blk_base;
+                s_vq[j * 32u + lane] = vb[2u + lane];
+            }
+        }
+#pragma unroll
+        for (u32 k = 0u; k < RECUR_TILE / 32u; ++k) {
+            u32 j = k * 32u + lane;
+            if (j < tile) {
+                const u8* vb = values + (u64)s_sel[j] * token_bytes + blk_base;
+                s_vd[j] = f16_to_f32((u16)vb[0] | ((u16)vb[1] << 8));
+            }
+        }
+        __syncwarp();
+        // Phase 3: the serial recurrence from shared memory.
+        for (u32 j = 0u; j < tile; ++j) {
+            float v_val = s_vd[j] * (float)((i8)s_vq[j * 32u + lane]);
+            float alpha = s_alpha[j];
+            float p = s_p[j];
+            l = l * alpha + p;
+            acc = acc * alpha + p * v_val;
+        }
+        __syncwarp();
+    }
+
+    float res = acc / l;
+    if (has_gate != 0u) {
+        float g = gate[(u64)qh * (u64)head_dim + (u64)d];
+        res *= 1.0f / (1.0f + expf(-g));
+    }
+    output[(u64)qh * (u64)head_dim + (u64)d] = res;
+}
