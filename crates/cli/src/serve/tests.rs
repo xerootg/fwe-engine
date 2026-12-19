@@ -279,13 +279,22 @@ fn concurrent_requests_share_the_engine() -> TestResult {
     Ok(())
 }
 
+/// How one request ended on a [`ModelSlot`].
+#[derive(Debug, Clone, PartialEq)]
+struct Run {
+    text: String,
+    generated: usize,
+    cache_n: usize,
+    /// Tokens resident in the request's conversation afterwards.
+    committed: Vec<u32>,
+}
+
 /// Runs `requests` on `slot`, admitting each as soon as a conversation is free and stepping every
-/// admitted conversation once per round. Returns each request's text, token count, cached prompt
-/// length and the tokens resident in its conversation afterwards.
+/// admitted conversation once per round.
 fn drive(
     slot: &mut ModelSlot,
     requests: Vec<GenerationRequest>,
-) -> Result<Vec<(String, usize, usize, Vec<u32>)>, Box<dyn std::error::Error>> {
+) -> Result<Vec<Run>, Box<dyn std::error::Error>> {
     let n = requests.len();
     let mut pending: std::collections::VecDeque<_> = requests.into_iter().enumerate().collect();
     let mut active: Vec<(usize, SeqId, String)> = Vec::new();
@@ -311,12 +320,12 @@ fn drive(
                     .committed_tokens(seq)
                     .ok_or("missing conversation")?
                     .to_vec();
-                results[index] = Some((
+                results[index] = Some(Run {
                     text,
-                    outcome.generated_tokens,
-                    outcome.timings.cache_n,
+                    generated: outcome.generated_tokens,
+                    cache_n: outcome.timings.cache_n,
                     committed,
-                ));
+                });
             } else {
                 still.push((index, seq, text));
             }
@@ -385,12 +394,15 @@ fn interleaved_conversations_equal_their_solo_runs() -> TestResult {
         };
         let mut solo_a = qwen4_slot(&shard, settings, 1)?;
         let first = drive(&mut solo_a, vec![greedy_request(&long, max_tokens)])?;
-        let mut follow_up = first[0].3.clone();
+        let mut follow_up = first[0].committed.clone();
         follow_up.extend_from_slice(&[32, 98]);
         let second = drive(&mut solo_a, vec![greedy_request(&follow_up, max_tokens)])?;
         let mut solo_b = qwen4_slot(&shard, settings, 1)?;
         let other = drive(&mut solo_b, vec![greedy_request(&short, max_tokens)])?;
-        assert!(second[0].2 > 0, "the follow-up turn reused its prefix");
+        assert!(
+            second[0].cache_n > 0,
+            "the follow-up turn reused its prefix"
+        );
 
         let mut shared = qwen4_slot(&shard, settings, 2)?;
         let both = drive(
@@ -405,7 +417,10 @@ fn interleaved_conversations_equal_their_solo_runs() -> TestResult {
         assert_eq!(both[0], first[0], "{label}: first conversation");
         assert_eq!(both[1], other[0], "{label}: second conversation");
         assert_eq!(again[0], second[0], "{label}: follow-up turn");
-        assert_eq!(first[0].1, max_tokens, "{label}: generated every token");
+        assert_eq!(
+            first[0].generated, max_tokens,
+            "{label}: generated every token"
+        );
     }
     Ok(())
 }

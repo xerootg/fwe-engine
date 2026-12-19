@@ -1451,7 +1451,7 @@ impl Qwen4Runner {
 
     #[must_use]
     pub fn cache(&self) -> &Qwen4Cache {
-        &self.seq.cache()
+        self.seq.cache()
     }
 
     #[must_use]
