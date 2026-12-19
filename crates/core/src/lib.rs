@@ -7,6 +7,7 @@ pub mod attention;
 pub mod backend;
 pub mod config;
 pub mod cptc;
+pub mod expert_bank;
 pub mod gdn;
 pub mod ggml_quant;
 pub mod ops;
