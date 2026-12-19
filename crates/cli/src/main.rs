@@ -24,7 +24,7 @@ use std::time::Instant;
 use fwe_backend_cpu::{CpuBackend, DEFAULT_CPU_THREADS};
 use fwe_backend_cuda::{CudaBackend, CudaDeviceProfile};
 use fwe_backend_fpga::{FpgaBackend, FpgaBoardProfile};
-use fwe_core::attention::{KvPrecision, gqa_decode_step};
+use fwe_core::attention::{AttentionColumn, KvPrecision, gqa_decode_step};
 use fwe_core::backend::{RowSliceBackend, RowSliceJob};
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec, ModelConfig};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping, GdnLayerState};
@@ -186,7 +186,7 @@ fn print_usage() {
         "  bench-q8k [--threads N] [--widths 5120,17408] [--k 1,2] [--iters N] [--warmup N]  Q8_K activation quantize time, calling thread vs worker pool"
     );
     println!(
-        "  bench-qsa [--n-pos N] [--iters N]  Qwen4 QSA decode attention: serial kernel vs barrier-free stub vs split design, one Q8_0 KV layer"
+        "  bench-qsa [--n-pos N] [--iters N]  Qwen4 QSA decode attention step vs serial reference kernel: bit-exactness and timing, one Q8_0 KV layer"
     );
 }
 
@@ -1794,11 +1794,11 @@ fn cmd_bench_qsa(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             other => return Err(format!("unknown flag `{other}`\n{USAGE}").into()),
         }
     }
-    // Small budget: the bench allocates its own buffers (a few MiB) outside the staging arena.
-    let mut gpu = CudaBackend::initialize_with_limits(0, 16 * 1024 * 1024, 256, 256)?;
+    // One Q8_0 KV layer plus staging: a few MiB at the default length, more for long contexts.
+    let mut gpu = CudaBackend::initialize_with_limits(0, 512 * 1024 * 1024, 256, 256)?;
     let report = gpu.bench_qsa_decode(n_pos, iters)?;
     println!(
-        "bench-qsa on {}: {} positions in one Q8_0 KV layer, {} q heads x {} kv heads x head_dim {}, {} timed launches each",
+        "bench-qsa on {}: {} positions in one Q8_0 KV layer, {} q heads x {} kv heads x head_dim {}, {} timed calls each",
         report.device,
         report.n_pos,
         fwe_backend_cuda::qsa_bench::Q4_QSA_Q_HEADS,
@@ -1806,47 +1806,45 @@ fn cmd_bench_qsa(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         fwe_backend_cuda::qsa_bench::Q4_QSA_HEAD_DIM,
         report.iters
     );
+    let mut all_exact = true;
     for c in &report.cases {
         println!(
-            "  {:6} ({:4} positions): serial {:.3} ms | stub (no barriers) {:.3} ms | split {:.3} ms = score {:.3} + prep {:.3} + recur {:.3} | tiled recurrence: split {:.3} ms (recur {:.3}) | pipelined recurrence: split {:.3} ms (recur {:.3})",
+            "  {:6} x{} column(s) ({:4} positions): step {:.3} ms/call (append + attention, with transfers and sync) | reference kernel {:.3} ms/call | {}",
             c.label,
+            c.n_cols,
             c.n_attend,
-            c.serial_ms,
-            c.stub_ms,
-            c.split_ms,
-            c.score_ms,
-            c.prep_ms,
-            c.recur_ms,
-            c.split_tiled_ms,
-            c.recur_tiled_ms,
-            c.split_pipe_ms,
-            c.recur_pipe_ms,
+            c.step_ms,
+            c.reference_ms,
+            if c.bit_exact {
+                "bit-exact".to_owned()
+            } else {
+                format!(
+                    "DIFFERS: {} elements, max abs diff {:.3e}",
+                    c.mismatches, c.max_abs_diff
+                )
+            }
         );
-        let total = fwe_backend_cuda::qsa_bench::Q4_QSA_Q_HEADS
-            * fwe_backend_cuda::qsa_bench::Q4_QSA_HEAD_DIM;
-        if c.bit_exact {
-            println!("          split output bit-exact against the serial kernel");
-        } else {
-            println!(
-                "          split output differs: {} of {total} elements, max abs diff {:.3e}",
-                c.mismatches, c.max_abs_diff
-            );
-        }
-        for (name, exact) in [
-            ("tiled", c.tiled_bit_exact),
-            ("pipelined", c.pipe_bit_exact),
-        ] {
-            println!(
-                "          {name} recurrence output {}",
-                if exact {
-                    "bit-exact against the serial kernel"
-                } else {
-                    "DIFFERS from the serial kernel"
-                }
-            );
-        }
+        all_exact &= c.bit_exact;
     }
-    Ok(())
+    let head_dim = fwe_backend_cuda::qsa_bench::Q4_QSA_HEAD_DIM;
+    let poison_ok = report.poison_rejected && report.poison_reference_nan == head_dim;
+    println!(
+        "  overflowing query: step {} the non-finite result; reference left {} of {} elements NaN (one head = {})",
+        if report.poison_rejected {
+            "rejected"
+        } else {
+            "did NOT reject"
+        },
+        report.poison_reference_nan,
+        fwe_backend_cuda::qsa_bench::Q4_QSA_Q_HEADS * head_dim,
+        head_dim
+    );
+    if all_exact && poison_ok {
+        println!("bench-qsa: PASS (every case bit-exact against the reference kernel)");
+        Ok(())
+    } else {
+        Err("bench-qsa: FAIL (see the cases above)".into())
+    }
 }
 
 fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
@@ -2353,33 +2351,54 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
-        // 4. Verify sparse QSA GQA (with non-zero first selected position across F32/F16/Q8_0)
-        //    and GPU QSA Indexer pooled-block scorer vs host reference.
+        // 4. Verify dense and sparse QSA GQA (non-zero first selected position, F32/F16/Q8_0),
+        //    single columns and a mixed dense/sparse K-column step, plus the GPU QSA Indexer
+        //    pooled-block scorer for one and several queries against the host reference.
         {
             let sp_spec = AttentionSpec::new(4, 2, 64, true)?;
             let sp_q_dim = 4 * 64;
             let sp_kv_dim = 2 * 64;
             let sp_max_seq = 24usize;
+            struct ColInputs {
+                q: Vec<f32>,
+                g: Vec<f32>,
+                k: Vec<f32>,
+                v: Vec<f32>,
+            }
+            let make_col = |pos: usize| -> ColInputs {
+                let q: Vec<f32> = (0..sp_q_dim)
+                    .map(|i| (((pos * 13 + i * 5) as f32) * 0.033).sin() * 0.5)
+                    .collect();
+                let g: Vec<f32> = (0..sp_q_dim)
+                    .map(|i| (((pos * 7 + i * 3) as f32) * 0.027).cos() * 0.7)
+                    .collect();
+                let k_v: Vec<f32> = (0..sp_kv_dim)
+                    .map(|i| (((pos * 11 + i * 7) as f32) * 0.041).sin() * 0.45)
+                    .collect();
+                let v_v: Vec<f32> = (0..sp_kv_dim)
+                    .map(|i| (((pos * 17 + i * 2) as f32) * 0.023).cos() * 0.4)
+                    .collect();
+                ColInputs {
+                    q,
+                    g,
+                    k: k_v,
+                    v: v_v,
+                }
+            };
             for prec in [KvPrecision::F32, KvPrecision::F16, KvPrecision::Q8_0] {
                 let gpu_kv = gpu.alloc_kv_layer_sparse(sp_spec, sp_max_seq, prec, 8)?;
                 let mut host_kv = LayerKvBuffer::new(sp_spec, sp_max_seq, prec)?;
-                let mut host_scores = vec![0.0_f32; 8];
+                let mut host_scores = vec![0.0_f32; 24];
                 let mut host_out = vec![0.0_f32; sp_q_dim];
                 let mut gpu_out = vec![0.0_f32; sp_q_dim];
                 let mut max_sp_err = 0.0_f32;
                 for pos in 0..16usize {
-                    let q: Vec<f32> = (0..sp_q_dim)
-                        .map(|i| (((pos * 13 + i * 5) as f32) * 0.033).sin() * 0.5)
-                        .collect();
-                    let g: Vec<f32> = (0..sp_q_dim)
-                        .map(|i| (((pos * 7 + i * 3) as f32) * 0.027).cos() * 0.7)
-                        .collect();
-                    let k_v: Vec<f32> = (0..sp_kv_dim)
-                        .map(|i| (((pos * 11 + i * 7) as f32) * 0.041).sin() * 0.45)
-                        .collect();
-                    let v_v: Vec<f32> = (0..sp_kv_dim)
-                        .map(|i| (((pos * 17 + i * 2) as f32) * 0.023).cos() * 0.4)
-                        .collect();
+                    let ColInputs {
+                        q,
+                        g,
+                        k: k_v,
+                        v: v_v,
+                    } = make_col(pos);
                     host_kv.append_token(&k_v, &v_v)?;
                     let (sel_usize, sel_u32): (Vec<usize>, Option<Vec<u32>>) = if pos < 7 {
                         ((0..=pos).collect(), None)
@@ -2398,18 +2417,62 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                         &mut host_scores,
                         &mut host_out,
                     )?;
-                    gpu.kv_append_and_sparse_gqa_step(
-                        gpu_kv,
-                        &q,
-                        Some(&g),
-                        &k_v,
-                        &v_v,
-                        sel_u32.as_deref(),
-                        &mut gpu_out,
-                    )?;
+                    let column = AttentionColumn {
+                        q_normed: &q,
+                        gate: Some(&g),
+                        k_normed: &k_v,
+                        v: &v_v,
+                        selected_positions: sel_u32.as_deref(),
+                    };
+                    gpu.kv_append_and_gqa_columns(gpu_kv, &[column], &mut gpu_out)?;
                     for (&a, &b) in host_out.iter().zip(gpu_out.iter()) {
                         max_sp_err = max_sp_err.max((a - b).abs());
                     }
+                }
+                // Three columns in one step: dense, sparse, dense; each sees the cache through
+                // its own position.
+                let cols: Vec<ColInputs> = (16..19).map(make_col).collect();
+                let sel_mid: Vec<u32> = vec![0, 3, 9, 15, 17];
+                let columns: Vec<AttentionColumn<'_>> = cols
+                    .iter()
+                    .enumerate()
+                    .map(|(c, col)| AttentionColumn {
+                        q_normed: &col.q,
+                        gate: Some(&col.g),
+                        k_normed: &col.k,
+                        v: &col.v,
+                        selected_positions: (c == 1).then_some(sel_mid.as_slice()),
+                    })
+                    .collect();
+                let mut gpu_batch = vec![0.0_f32; 3 * sp_q_dim];
+                gpu.kv_append_and_gqa_columns(gpu_kv, &columns, &mut gpu_batch)?;
+                for col in &cols {
+                    host_kv.append_token(&col.k, &col.v)?;
+                }
+                for (c, col) in cols.iter().enumerate() {
+                    let sel_usize: Vec<usize> = if c == 1 {
+                        sel_mid.iter().map(|&p| p as usize).collect()
+                    } else {
+                        (0..=16 + c).collect()
+                    };
+                    fwe_core::attention::sparse_gqa_decode_step(
+                        sp_spec,
+                        &col.q,
+                        Some(&col.g),
+                        host_kv.as_view()?,
+                        &sel_usize,
+                        &mut host_scores,
+                        &mut host_out,
+                    )?;
+                    for (&a, &b) in host_out
+                        .iter()
+                        .zip(gpu_batch[c * sp_q_dim..(c + 1) * sp_q_dim].iter())
+                    {
+                        max_sp_err = max_sp_err.max((a - b).abs());
+                    }
+                }
+                if gpu.kv_layer_seq_len(gpu_kv)? != 19 {
+                    return Err("CUDA KV layer seq_len did not advance by the column count".into());
                 }
                 if max_sp_err > 1e-5 {
                     return Err(format!(
@@ -2417,7 +2480,9 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .into());
                 }
-                println!("  Sparse QSA GQA {prec:?}: PASS (max_abs_err={max_sp_err:.3e})");
+                println!(
+                    "  Dense + sparse QSA GQA {prec:?} (single and 3-column steps): PASS (max_abs_err={max_sp_err:.3e})"
+                );
             }
 
             let idx_heads = 4usize;
@@ -2427,30 +2492,41 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
             let pooled_k: Vec<f32> = (0..max_blocks * idx_hd)
                 .map(|i| (((i * 19 + 5) as f32) * 0.029).sin() * 0.6)
                 .collect();
-            let q_idx: Vec<f32> = (0..idx_heads * idx_hd)
+            // Two indexer queries scored in one call.
+            let q_idx: Vec<f32> = (0..2 * idx_heads * idx_hd)
                 .map(|i| (((i * 11 + 3) as f32) * 0.037).cos() * 0.5)
                 .collect();
-            let mut gpu_scores = vec![0.0_f32; max_blocks];
+            let mut gpu_scores = vec![0.0_f32; 2 * max_blocks];
             // Score first 12 blocks, then 25 blocks (incremental sync), then truncate to 10 & rescore.
             for g_vis in [12usize, 25, 10] {
                 if g_vis == 10 {
                     gpu.qsa_indexer_truncate(gpu_idx, 10)?;
                 }
-                gpu.qsa_indexer_score_blocks(gpu_idx, &pooled_k, g_vis, &q_idx, &mut gpu_scores)?;
+                gpu.qsa_indexer_score_columns(
+                    gpu_idx,
+                    &pooled_k,
+                    g_vis,
+                    2,
+                    &q_idx,
+                    &mut gpu_scores,
+                )?;
                 let scale = 1.0_f32 / (idx_hd as f32).sqrt();
                 let mut max_idx_err = 0.0_f32;
-                for g in 0..g_vis {
-                    let kv = &pooled_k[g * idx_hd..(g + 1) * idx_hd];
-                    let mut sum = 0.0_f32;
-                    for ih in 0..idx_heads {
-                        let qv = &q_idx[ih * idx_hd..(ih + 1) * idx_hd];
-                        let dot: f32 = qv.iter().zip(kv.iter()).map(|(&a, &b)| a * b).sum();
-                        if dot > 0.0 {
-                            sum += dot;
+                for c in 0..2 {
+                    for g in 0..g_vis {
+                        let kv = &pooled_k[g * idx_hd..(g + 1) * idx_hd];
+                        let mut sum = 0.0_f32;
+                        for ih in 0..idx_heads {
+                            let qv = &q_idx
+                                [(c * idx_heads + ih) * idx_hd..(c * idx_heads + ih + 1) * idx_hd];
+                            let dot: f32 = qv.iter().zip(kv.iter()).map(|(&a, &b)| a * b).sum();
+                            if dot > 0.0 {
+                                sum += dot;
+                            }
                         }
+                        let expected = sum * scale;
+                        max_idx_err = max_idx_err.max((expected - gpu_scores[c * g_vis + g]).abs());
                     }
-                    let expected = sum * scale;
-                    max_idx_err = max_idx_err.max((expected - gpu_scores[g]).abs());
                 }
                 if max_idx_err > 1e-5 {
                     return Err(format!(
@@ -2459,7 +2535,7 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                     .into());
                 }
             }
-            println!("  QSA Indexer GPU scorer (incremental sync + truncate): PASS");
+            println!("  QSA Indexer GPU scorer (two queries, incremental sync + truncate): PASS");
         }
 
         // 5. Verify fused Qwen4 Shared Expert + fused Qwen4 HC Mix (Merged & Separate, K=1/3/10).
