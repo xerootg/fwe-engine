@@ -31,7 +31,7 @@ use fwe_core::qwen4::{
 use fwe_core::rope::{MropePosition, RopeError, RopeTable};
 use fwe_core::tensor::MAX_BATCH_COLUMNS;
 
-use crate::cache::{CacheError, LayerKvBuffer};
+use crate::cache::{CacheError, LayerCache, LayerKvBuffer};
 use crate::seq_state::{SeqFamily, SeqState};
 
 static NEXT_QWEN4_CACHE_ID: AtomicU64 = AtomicU64::new(1);
@@ -195,13 +195,6 @@ impl Qwen4Cache {
     }
 
     #[must_use]
-    pub fn mtp_seq_len(&self) -> usize {
-        self.mtp_indexer
-            .as_deref()
-            .map_or(0, QsaIndexerCache::seq_len)
-    }
-
-    #[must_use]
     pub const fn max_seq_len(&self) -> usize {
         self.max_seq_len
     }
@@ -209,36 +202,6 @@ impl Qwen4Cache {
     #[must_use]
     pub const fn is_poisoned(&self) -> bool {
         self.poisoned
-    }
-
-    /// Resets all layer states, PLE state, and MTP caches without reallocating.
-    pub fn reset(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.seq_len = 0;
-        self.poisoned = false;
-        for slot in &mut self.layers {
-            match slot {
-                Qwen4LayerSlot::Linear(gdn) => gdn.reset(),
-                Qwen4LayerSlot::Full { kv, indexer } => {
-                    kv.reset();
-                    indexer.reset();
-                }
-            }
-        }
-        if let Some(ref mut ple) = self.ple_state {
-            ple.reset();
-        }
-        if let Some(ref mut kv) = self.mtp_kv {
-            kv.reset();
-        }
-        if let Some(ref mut idx) = self.mtp_indexer {
-            idx.reset();
-        }
-    }
-
-    /// Rolls back the MTP KV and Indexer caches to `new_seq_len`.
-    pub fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), Qwen4RunnerError> {
-        self.rollback_mtp_to_filtered(new_seq_len, false)
     }
 
     fn rollback_mtp_to_filtered(
@@ -272,60 +235,11 @@ impl Qwen4Cache {
         Ok(())
     }
 
-    /// Pre-allocates a reusable `Qwen4TrunkSnapshot` buffer on the heap so subsequent
-    /// `capture_trunk_snapshot` calls perform zero heap allocations.
-    pub fn allocate_trunk_snapshot(&self) -> Result<Box<Qwen4TrunkSnapshot>, Qwen4RunnerError> {
-        self.allocate_trunk_snapshot_filtered(None, false)
-    }
-
-    fn allocate_trunk_snapshot_filtered(
-        &self,
-        accel_gdn_layers: Option<&[bool]>,
-        accel_mtp_qsa: bool,
-    ) -> Result<Box<Qwen4TrunkSnapshot>, Qwen4RunnerError> {
-        let mut linear_states = Vec::with_capacity(self.config.linear_attention_layer_count());
-        for slot in &self.layers {
-            if let Qwen4LayerSlot::Linear(gdn) = slot {
-                linear_states.push(GdnSavedState {
-                    conv_window: vec![0.0_f32; gdn.conv_window().len()].into_boxed_slice(),
-                    recurrent_state: vec![0.0_f32; gdn.recurrent_state().len()].into_boxed_slice(),
-                });
-            }
-        }
-        let ple_state = match self.config.ple() {
-            Some(ple_spec) => Some(PleState::new_boxed(ple_spec, self.config.hc_dim())?),
-            None => None,
-        };
-        let mut snap = Box::new(Qwen4TrunkSnapshot {
-            cache_id: self.cache_id,
-            generation: None,
-            seq_len: 0,
-            mtp_seq_len: self.mtp_kv.as_ref().map(|_| 0),
-            last_trunk_col_pos: None,
-            last_trunk_hidden: vec![0.0_f32; self.config.hc_dim()].into_boxed_slice(),
-            linear_states,
-            ple_state,
-            accel_gdn_snap_seq: None,
-        });
-        if !self.poisoned {
-            self.capture_trunk_snapshot_filtered(&mut snap, accel_gdn_layers, accel_mtp_qsa)?;
-        }
-        Ok(snap)
-    }
-
-    /// Captures the current trunk + MTP cursor state into a pre-allocated `snapshot`
-    /// with zero heap allocations.
-    pub fn capture_trunk_snapshot(
-        &self,
-        snapshot: &mut Qwen4TrunkSnapshot,
-    ) -> Result<(), Qwen4RunnerError> {
-        self.capture_trunk_snapshot_filtered(snapshot, None, false)
-    }
-
     fn capture_trunk_snapshot_filtered(
         &self,
         snapshot: &mut Qwen4TrunkSnapshot,
         accel_gdn_layers: Option<&[bool]>,
+        accel_qsa_layers: Option<&[bool]>,
         accel_mtp_qsa: bool,
     ) -> Result<(), Qwen4RunnerError> {
         if self.poisoned {
@@ -351,17 +265,29 @@ impl Qwen4Cache {
             return Err(Qwen4RunnerError::SnapshotCacheMismatch);
         }
         let mut lin_idx = 0usize;
-        for slot in &self.layers {
-            if let Qwen4LayerSlot::Linear(gdn) = slot {
-                let Some(dst) = snapshot.linear_states.get(lin_idx) else {
-                    return Err(Qwen4RunnerError::SnapshotCacheMismatch);
-                };
-                if dst.conv_window.len() != gdn.conv_window().len()
-                    || dst.recurrent_state.len() != gdn.recurrent_state().len()
-                {
-                    return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+        for (layer_idx, slot) in self.layers.iter().enumerate() {
+            match slot {
+                Qwen4LayerSlot::Linear(gdn) => {
+                    let Some(dst) = snapshot.linear_states.get(lin_idx) else {
+                        return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+                    };
+                    if dst.conv_window.len() != gdn.conv_window().len()
+                        || dst.recurrent_state.len() != gdn.recurrent_state().len()
+                    {
+                        return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+                    }
+                    lin_idx += 1;
                 }
-                lin_idx += 1;
+                Qwen4LayerSlot::Full { kv, indexer } => {
+                    let on_accel = accel_qsa_layers
+                        .and_then(|flags| flags.get(layer_idx).copied())
+                        .unwrap_or(false);
+                    if (!on_accel && kv.seq_len() != self.seq_len)
+                        || indexer.seq_len() != self.seq_len
+                    {
+                        return Err(Qwen4RunnerError::CachePoisoned);
+                    }
+                }
             }
         }
         if lin_idx != snapshot.linear_states.len() {
@@ -395,16 +321,9 @@ impl Qwen4Cache {
 
     /// Convenience helper that allocates and captures a fresh `Qwen4TrunkSnapshot`.
     pub fn snapshot_trunk(&self) -> Result<Box<Qwen4TrunkSnapshot>, Qwen4RunnerError> {
-        if self.poisoned {
-            return Err(Qwen4RunnerError::CachePoisoned);
-        }
-        self.allocate_trunk_snapshot()
-    }
-
-    /// Atomically restores trunk + MTP state to `snapshot`, bumping `generation` so any
-    /// snapshot from a discarded speculative branch is rejected as `StaleSnapshot`.
-    pub fn restore_trunk(&mut self, snapshot: &Qwen4TrunkSnapshot) -> Result<(), Qwen4RunnerError> {
-        self.restore_trunk_filtered(snapshot, None, None, false)
+        let mut snap = self.allocate_trunk_snapshot()?;
+        self.capture_trunk_snapshot(&mut snap)?;
+        Ok(snap)
     }
 
     fn restore_trunk_filtered(
@@ -537,6 +456,105 @@ impl Qwen4Cache {
         self.generation = self.generation.wrapping_add(1);
         self.poisoned = false;
         Ok(())
+    }
+}
+
+impl LayerCache for Qwen4Cache {
+    type Snapshot = Qwen4TrunkSnapshot;
+    type Error = Qwen4RunnerError;
+
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.seq_len = 0;
+        self.poisoned = false;
+        for slot in &mut self.layers {
+            match slot {
+                Qwen4LayerSlot::Linear(gdn) => gdn.reset(),
+                Qwen4LayerSlot::Full { kv, indexer } => {
+                    kv.reset();
+                    indexer.reset();
+                }
+            }
+        }
+        if let Some(ref mut ple) = self.ple_state {
+            ple.reset();
+        }
+        if let Some(ref mut kv) = self.mtp_kv {
+            kv.reset();
+        }
+        if let Some(ref mut idx) = self.mtp_indexer {
+            idx.reset();
+        }
+    }
+
+    fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), Self::Error> {
+        self.rollback_mtp_to_filtered(new_seq_len, false)
+    }
+
+    fn mtp_seq_len(&self) -> Option<usize> {
+        self.mtp_indexer.as_deref().map(QsaIndexerCache::seq_len)
+    }
+
+    fn allocate_trunk_snapshot(&self) -> Result<Box<Self::Snapshot>, Self::Error> {
+        let mut linear_states = Vec::with_capacity(self.config.linear_attention_layer_count());
+        for slot in &self.layers {
+            if let Qwen4LayerSlot::Linear(gdn) = slot {
+                linear_states.push(GdnSavedState {
+                    conv_window: vec![0.0_f32; gdn.conv_window().len()].into_boxed_slice(),
+                    recurrent_state: vec![0.0_f32; gdn.recurrent_state().len()].into_boxed_slice(),
+                });
+            }
+        }
+        let ple_state = match self.config.ple() {
+            Some(ple_spec) => Some(PleState::new_boxed(ple_spec, self.config.hc_dim())?),
+            None => None,
+        };
+        Ok(Box::new(Qwen4TrunkSnapshot {
+            cache_id: self.cache_id,
+            generation: None,
+            seq_len: 0,
+            mtp_seq_len: self.mtp_kv.as_ref().map(|_| 0),
+            last_trunk_col_pos: None,
+            last_trunk_hidden: vec![0.0_f32; self.config.hc_dim()].into_boxed_slice(),
+            linear_states,
+            ple_state,
+            accel_gdn_snap_seq: None,
+        }))
+    }
+
+    fn capture_trunk_snapshot(&self, snapshot: &mut Self::Snapshot) -> Result<(), Self::Error> {
+        self.capture_trunk_snapshot_filtered(snapshot, None, None, false)
+    }
+
+    fn restore_trunk(&mut self, snapshot: &Self::Snapshot) -> Result<(), Self::Error> {
+        self.restore_trunk_filtered(snapshot, None, None, false)
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        let mut total = self
+            .ple_state
+            .as_deref()
+            .map_or(0, PleState::allocated_bytes)
+            .saturating_add(
+                self.mtp_kv
+                    .as_ref()
+                    .map_or(0, LayerKvBuffer::allocated_bytes),
+            )
+            .saturating_add(
+                self.mtp_indexer
+                    .as_deref()
+                    .map_or(0, QsaIndexerCache::allocated_bytes),
+            );
+        for slot in &self.layers {
+            let slot_bytes = match slot {
+                Qwen4LayerSlot::Linear(gdn) => gdn.allocated_bytes(),
+                Qwen4LayerSlot::Full { kv, indexer } => kv
+                    .allocated_bytes()
+                    .saturating_add(indexer.allocated_bytes()),
+            };
+            total = total.saturating_add(slot_bytes);
+        }
+        total
     }
 }
 
@@ -1467,8 +1485,9 @@ impl Qwen4Runner {
         self.seq.cache()
     }
 
+    /// Current MTP draft cache sequence length, or `None` when MTP is not configured.
     #[must_use]
-    pub fn mtp_seq_len(&self) -> usize {
+    pub fn mtp_seq_len(&self) -> Option<usize> {
         self.seq.cache().mtp_seq_len()
     }
 
@@ -1518,17 +1537,10 @@ impl Qwen4Runner {
         Ok(())
     }
 
-    /// Pre-allocates a reusable trunk snapshot buffer on the heap (capturing the current
-    /// trunk + MTP + last-column HC-wide hidden state when the cache is not poisoned).
+    /// Pre-allocates an uncaptured reusable trunk snapshot buffer on the heap for subsequent
+    /// [`Self::capture_trunk_snapshot`] or speculative verification calls.
     pub fn allocate_trunk_snapshot(&self) -> Result<Box<Qwen4TrunkSnapshot>, Qwen4RunnerError> {
-        let mut snap = self
-            .seq
-            .cache()
-            .allocate_trunk_snapshot_filtered(Some(&self.accel_gdn_layers), self.accel_mtp_qsa)?;
-        if !self.seq.cache().is_poisoned() {
-            self.capture_trunk_hidden_into(&mut snap);
-        }
-        Ok(snap)
+        self.seq.cache().allocate_trunk_snapshot()
     }
 
     /// Captures the current host trunk + MTP + last-column HC-wide hidden state into a
@@ -1558,6 +1570,7 @@ impl Qwen4Runner {
         self.seq.cache().capture_trunk_snapshot_filtered(
             snapshot,
             Some(&self.accel_gdn_layers),
+            Some(&self.accel_qsa_layers),
             self.accel_mtp_qsa,
         )?;
         self.capture_trunk_hidden_into(snapshot);
@@ -4379,7 +4392,7 @@ mod tests {
                 return Ok(());
             }
             self.chain_pending = false;
-            let verified = runner.mtp_seq_len();
+            let verified = runner.mtp_seq_len().ok_or("MTP disabled")?;
             let chained = runner.forward_mtp_draft_from_mtp_hidden(weights, 23)?;
             self.bits.extend(chained.iter().map(|v| v.to_bits()));
             runner.rollback_mtp_to_with_weights(weights, verified)?;
@@ -4480,7 +4493,7 @@ mod tests {
         }
         assert_eq!(r_seq.cache().seq_len(), tokens.len());
         assert_eq!(r_batch.cache().seq_len(), tokens.len());
-        assert_eq!(r_batch.mtp_seq_len(), tokens.len() - 1);
+        assert_eq!(r_batch.mtp_seq_len(), Some(tokens.len() - 1));
         for (i, (&a, &b)) in seq_logits.iter().zip(batch_logits.iter()).enumerate() {
             assert_eq!(
                 a.to_bits(),
@@ -4497,7 +4510,7 @@ mod tests {
                 actual: 13
             })
         ));
-        assert_eq!(r_seq.mtp_seq_len(), 0);
+        assert_eq!(r_seq.mtp_seq_len(), Some(0));
         // Out-of-order column on synced runner (abs_pos 12 when mtp_seq_len == 13) also rejected.
         assert!(matches!(
             r_batch.sync_mtp_kv_from_trunk_col(&mut weights, 0, 22),
@@ -4506,10 +4519,16 @@ mod tests {
                 actual: 12
             })
         ));
-        assert_eq!(r_batch.mtp_seq_len(), 13);
+        assert_eq!(r_batch.mtp_seq_len(), Some(13));
 
-        // Capture pre-allocated reusable snapshot at trunk=14, mtp=13 (pre-draft).
+        // Pre-allocate reusable snapshot (uncaptured until `capture_trunk_snapshot`), then capture
+        // at trunk=14, mtp=13 (pre-draft).
         let mut snap = r_batch.allocate_trunk_snapshot()?;
+        assert!(matches!(
+            r_batch.restore_trunk(&snap),
+            Err(Qwen4RunnerError::StaleSnapshot)
+        ));
+        r_batch.capture_trunk_snapshot(&mut snap)?;
         assert_eq!(snap.seq_len(), tokens.len());
         assert_eq!(snap.mtp_seq_len(), Some(tokens.len() - 1));
 
@@ -4522,13 +4541,13 @@ mod tests {
             .to_vec();
         assert!(mtp1.iter().all(|v| v.is_finite()));
         assert!(mtp2.iter().all(|v| v.is_finite()));
-        assert_eq!(r_batch.mtp_seq_len(), tokens.len() + 1);
+        assert_eq!(r_batch.mtp_seq_len(), Some(tokens.len() + 1));
 
         // Verify rollback_mtp_to(13) discards both draft entries and invalidates abandoned
         // MTP-branch snapshots.
         let mtp_branch_snap = r_batch.snapshot_trunk()?;
         r_batch.rollback_mtp_to(tokens.len() - 1)?;
-        assert_eq!(r_batch.mtp_seq_len(), tokens.len() - 1);
+        assert_eq!(r_batch.mtp_seq_len(), Some(tokens.len() - 1));
         assert!(matches!(
             r_batch.forward_mtp_draft_from_mtp_hidden(&mut weights, 23),
             Err(Qwen4RunnerError::MtpHiddenUnavailable)
@@ -4544,7 +4563,7 @@ mod tests {
         let _ = r_batch.forward_columns(&mut weights, &[22, 30])?;
         r_batch.restore_trunk(&snap)?;
         assert_eq!(r_batch.cache().seq_len(), tokens.len());
-        assert_eq!(r_batch.mtp_seq_len(), tokens.len() - 1);
+        assert_eq!(r_batch.mtp_seq_len(), Some(tokens.len() - 1));
         let mtp1_replay = r_batch
             .forward_mtp_draft_from_trunk_col(&mut weights, 0, 22)?
             .to_vec();
@@ -4581,13 +4600,13 @@ mod tests {
         let mtp_at_14 = r_batch
             .forward_mtp_draft_from_trunk_col(&mut weights, 0, 30)?
             .to_vec();
-        assert_eq!(r_batch.mtp_seq_len(), tokens.len() + 1);
+        assert_eq!(r_batch.mtp_seq_len(), Some(tokens.len() + 1));
 
         // Restore to `snap`: must roll back BOTH trunk (17 -> 14) and MTP (15 -> 14),
         // AND invalidate `branch1_snap` as StaleSnapshot so divergent branches never corrupt cache!
         r_batch.restore_trunk(&snap)?;
         assert_eq!(r_batch.cache().seq_len(), tokens.len());
-        assert_eq!(r_batch.mtp_seq_len(), tokens.len());
+        assert_eq!(r_batch.mtp_seq_len(), Some(tokens.len()));
 
         let replayed = r_batch
             .forward_columns(&mut weights, &[22, 30, 31])?
@@ -5774,8 +5793,14 @@ mod tests {
             assert_eq!(h.to_bits(), a.to_bits(), "MTP QSA mismatch at {i}");
         }
         assert!(r_accel.rollback_mtp_to(last_col).is_err());
-        // Allocating a fresh trunk snapshot while accel_mtp_qsa is active (mtp_seq_len > 0) must succeed.
-        let _late_snap = r_accel.allocate_trunk_snapshot()?;
+        // Allocating a fresh trunk snapshot while accel_mtp_qsa is active (mtp_seq_len > 0) must succeed
+        // both through the runner and directly through `LayerCache`, while host-only capture on
+        // `runner.cache()` must fail because QSA KV lives on the accelerator.
+        let mut late_snap = r_accel.cache().allocate_trunk_snapshot()?;
+        assert!(matches!(
+            r_accel.cache().capture_trunk_snapshot(&mut late_snap),
+            Err(Qwen4RunnerError::CachePoisoned)
+        ));
         r_host.rollback_mtp_to(last_col)?;
         r_accel.rollback_mtp_to_with_weights(&mut accel_w, last_col)?;
 
@@ -5974,6 +5999,142 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_cache_implements_layer_cache_contract() -> Result<(), Box<dyn std::error::Error>> {
+        fn inspect_footprint<C: LayerCache>(cache: &C) -> (usize, Option<usize>) {
+            (cache.allocated_bytes(), cache.mtp_seq_len())
+        }
+
+        let cfg_mtp = tiny_qwen4_config()?;
+        let cfg_no_mtp = Qwen4Config::new(
+            16,
+            64,
+            64,
+            1e-6,
+            false,
+            2,
+            cfg_mtp.layer_kinds().to_vec(),
+            cfg_mtp.hyper_connection(),
+            cfg_mtp.attention(),
+            cfg_mtp.indexer(),
+            cfg_mtp.linear_attention(),
+            cfg_mtp.moe(),
+            cfg_mtp.rope(),
+            None,
+            fwe_core::config::MtpSpec::new(0, false),
+        )?;
+
+        assert_eq!(
+            GdnLayerState::new_boxed(cfg_mtp.linear_attention())?.allocated_bytes(),
+            2176
+        );
+        let ple_spec = cfg_mtp.ple().ok_or("missing PLE spec")?;
+        assert_eq!(
+            PleState::new_boxed(ple_spec, cfg_mtp.hc_dim())?.allocated_bytes(),
+            2312
+        );
+        assert_eq!(
+            QsaIndexerCache::new_boxed(cfg_mtp.indexer(), 32)?.allocated_bytes(),
+            2784
+        );
+
+        let cache_small = Qwen4Cache::new_boxed(cfg_mtp.clone(), 16, KvPrecision::F16)?;
+        let cache_large = Qwen4Cache::new_boxed(cfg_mtp.clone(), 32, KvPrecision::F32)?;
+        let mut cache_plain = Qwen4Cache::new_boxed(cfg_no_mtp, 32, KvPrecision::F32)?;
+
+        assert_eq!(inspect_footprint(&*cache_small), (15_848, Some(0)));
+        assert_eq!(inspect_footprint(&*cache_large), (30_792, Some(0)));
+        assert_eq!(inspect_footprint(&*cache_plain), (17_504, None));
+        assert!(matches!(
+            cache_plain.rollback_mtp_to(0),
+            Err(Qwen4RunnerError::MtpNotSupported)
+        ));
+
+        // Drive state transitions on a runner, then exercise `LayerCache` directly on its `SeqState` cache.
+        let mut weights = SyntheticQwen4Weights::new(cfg_mtp.clone());
+        let mut runner = Qwen4Runner::new_boxed(cfg_mtp.clone(), 32, KvPrecision::F32)?;
+        assert_eq!(runner.mtp_seq_len(), Some(0));
+
+        // Freshly allocated snapshot is uncaptured even after advancing the cache; restoring it fails.
+        let uncaptured = runner.cache().allocate_trunk_snapshot()?;
+        let _ = runner.forward_columns(&mut weights, &[3, 7])?;
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 0, 7)?;
+        let _ = runner.forward_mtp_draft_from_trunk_col(&mut weights, 1, 11)?;
+        assert_eq!(runner.cache().seq_len(), 2);
+        assert_eq!(runner.cache().mtp_seq_len(), Some(2));
+        assert!(matches!(
+            runner.seq.cache_mut().restore_trunk(&uncaptured),
+            Err(Qwen4RunnerError::StaleSnapshot)
+        ));
+        assert_eq!(runner.cache().seq_len(), 2);
+
+        // Capture through `LayerCache`, record GDN + PLE state, diverge trunk + MTP, then restore.
+        let mut snap = runner.cache().allocate_trunk_snapshot()?;
+        runner.cache().capture_trunk_snapshot(&mut snap)?;
+        let saved_gdn_rec = match &runner.cache().layers[0] {
+            Qwen4LayerSlot::Linear(g) => g.recurrent_state().to_vec(),
+            Qwen4LayerSlot::Full { .. } => return Err("expected linear layer 0".into()),
+        };
+        let saved_ple_hist = runner
+            .cache()
+            .ple_state
+            .as_ref()
+            .ok_or("missing PLE state")?
+            .conv_history()
+            .to_vec();
+
+        // Foreign cache rejects both capture and restore.
+        let mut foreign = Qwen4Cache::new_boxed(cfg_mtp, 32, KvPrecision::F32)?;
+        assert!(matches!(
+            foreign.capture_trunk_snapshot(&mut snap),
+            Err(Qwen4RunnerError::SnapshotCacheMismatch)
+        ));
+        assert!(matches!(
+            foreign.restore_trunk(&snap),
+            Err(Qwen4RunnerError::SnapshotCacheMismatch)
+        ));
+
+        let _ = runner.forward_columns(&mut weights, &[15, 19])?;
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 0, 19)?;
+        assert_eq!(runner.cache().seq_len(), 4);
+        assert_eq!(runner.cache().mtp_seq_len(), Some(3));
+        let mut discarded_snap = runner.cache().allocate_trunk_snapshot()?;
+        runner.cache().capture_trunk_snapshot(&mut discarded_snap)?;
+
+        runner.seq.cache_mut().restore_trunk(&snap)?;
+        assert_eq!(runner.cache().seq_len(), 2);
+        assert_eq!(runner.cache().mtp_seq_len(), Some(2));
+        match &runner.cache().layers[0] {
+            Qwen4LayerSlot::Linear(g) => assert_eq!(g.recurrent_state(), saved_gdn_rec.as_slice()),
+            Qwen4LayerSlot::Full { .. } => return Err("expected linear layer 0".into()),
+        }
+        assert_eq!(
+            runner
+                .cache()
+                .ple_state
+                .as_ref()
+                .ok_or("missing PLE state")?
+                .conv_history(),
+            saved_ple_hist.as_slice()
+        );
+        assert!(matches!(
+            runner.seq.cache_mut().restore_trunk(&discarded_snap),
+            Err(Qwen4RunnerError::StaleSnapshot)
+        ));
+
+        // Poisoned cache refuses capture; `LayerCache::reset` clears poison and rewinds cursors.
+        runner.seq.cache_mut().poisoned = true;
+        assert!(matches!(
+            runner.cache().capture_trunk_snapshot(&mut snap),
+            Err(Qwen4RunnerError::CachePoisoned)
+        ));
+        runner.seq.cache_mut().reset();
+        assert!(!runner.cache().is_poisoned());
+        assert_eq!(runner.cache().seq_len(), 0);
+        assert_eq!(runner.cache().mtp_seq_len(), Some(0));
         Ok(())
     }
 }

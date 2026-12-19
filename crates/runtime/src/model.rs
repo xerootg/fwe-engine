@@ -17,7 +17,7 @@ use fwe_core::ops::{
 use fwe_core::rope::{MropePosition, RopeTable};
 use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
-use crate::cache::{CacheError, HybridLayerCache, LayerStateSlot, TrunkSnapshot};
+use crate::cache::{CacheError, HybridLayerCache, LayerCache, LayerStateSlot, TrunkSnapshot};
 use crate::seq_state::{SeqFamily, SeqState};
 
 /// Exhaustive linear projection operation identifier for Qwen3.8 trunk and MTP layers.
@@ -447,9 +447,8 @@ impl Qwen35Runner {
     }
 
     /// Pre-allocates a reusable heap-boxed trunk snapshot for lossless MTP speculative rollback.
-    #[must_use]
-    pub fn allocate_trunk_snapshot(&self) -> Box<TrunkSnapshot> {
-        self.seq.cache().allocate_trunk_snapshot()
+    pub fn allocate_trunk_snapshot(&self) -> Result<Box<TrunkSnapshot>, ModelError> {
+        Ok(self.seq.cache().allocate_trunk_snapshot()?)
     }
 
     /// Atomically restores trunk KV cursors, GDN recurrent/conv states, and position from `snap`.
@@ -467,7 +466,7 @@ impl Qwen35Runner {
             ));
         }
         let same_pass = snap.pass_seq() == self.seq.cache().pass_seq();
-        self.seq.cache_mut().restore_trunk_snapshot(snap)?;
+        self.seq.cache_mut().restore_trunk(snap)?;
         self.seq.draft_mut().clear();
         if same_pass {
             self.seq.trunk_mut().truncate(snap.preserved_columns());
@@ -489,13 +488,11 @@ impl Qwen35Runner {
             return Err(ModelError::Cache(CacheError::InvalidSnapshot));
         }
         let same_pass = snap.pass_seq() == self.seq.cache().pass_seq();
-        self.seq
-            .cache_mut()
-            .restore_trunk_snapshot_with_offload_masks(
-                snap,
-                &self.accel_kv_layers,
-                &self.accel_gdn_layers,
-            )?;
+        self.seq.cache_mut().restore_trunk_with_offload_masks(
+            snap,
+            &self.accel_kv_layers,
+            &self.accel_gdn_layers,
+        )?;
         self.accel_gdn_snap_pass_seq = None;
         self.seq.draft_mut().clear();
         if (has_accel_kv || has_accel_gdn)
@@ -704,6 +701,7 @@ impl Qwen35Runner {
                 self.seq.cache().generation(),
                 self.seq.cache().pass_seq(),
                 start_pos + snap_col + 1,
+                self.seq.cache().mtp_seq_len(),
                 snap_col + 1,
             );
             if self.accel_gdn_layers.iter().any(|&a| a) {
@@ -1923,7 +1921,7 @@ mod tests {
         // Speculative path: [5], then K=2 [11, 17 (wrong draft)] with snapshot after col 0,
         // rollback to post-11 state, then verify [23] matches K=1 bit-for-bit!
         let mut spec_runner = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
-        let mut snap = spec_runner.allocate_trunk_snapshot();
+        let mut snap = spec_runner.allocate_trunk_snapshot()?;
         assert!(!snap.is_valid());
         let _ = spec_runner.forward_columns(&mut weights, &[5])?;
         let _ = spec_runner.forward_columns_with_snapshot(
@@ -1989,8 +1987,8 @@ mod tests {
 
         let mut runner_a = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
         let mut runner_b = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
-        let mut snap_a = runner_a.allocate_trunk_snapshot();
-        let mut snap_a2 = runner_a.allocate_trunk_snapshot();
+        let mut snap_a = runner_a.allocate_trunk_snapshot()?;
+        let mut snap_a2 = runner_a.allocate_trunk_snapshot()?;
 
         let _ = runner_a.forward_columns_with_snapshot(
             &mut weights,
@@ -2176,7 +2174,7 @@ mod tests {
 
         // Speculative K=2 MTP decode (exercises chunked prefill sync, rejections, rollbacks, and rem==1).
         let mut mtp_runner = Qwen35Runner::new_boxed(cfg, 64, KvPrecision::F32)?;
-        let mut snap = mtp_runner.allocate_trunk_snapshot();
+        let mut snap = mtp_runner.allocate_trunk_snapshot()?;
         let mut chunk_start = 0usize;
         let mut last_chunk_len = 0usize;
         let mut first_tok = 0u32;
@@ -2494,8 +2492,8 @@ mod tests {
         let mut host_runner = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
         let mut accel_runner = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
 
-        let mut host_snap = host_runner.allocate_trunk_snapshot();
-        let mut accel_snap = accel_runner.allocate_trunk_snapshot();
+        let mut host_snap = host_runner.allocate_trunk_snapshot()?;
+        let mut accel_snap = accel_runner.allocate_trunk_snapshot()?;
 
         // Prefill + speculative K=2 pass + rollback + continuation must match bit-for-bit.
         let _ = host_runner.forward_columns(&mut host_weights, &[2, 5, 9])?;
@@ -2517,7 +2515,7 @@ mod tests {
         assert!(accel_runner.reset().is_err());
 
         // Overwriting the single device GDN snapshot slot with a second pass invalidates earlier snapshots.
-        let mut accel_snap_stale = accel_runner.allocate_trunk_snapshot();
+        let mut accel_snap_stale = accel_runner.allocate_trunk_snapshot()?;
         let _ = accel_runner.forward_columns_with_snapshot(
             &mut accel_weights,
             &[3, 4],
@@ -2816,8 +2814,8 @@ mod tests {
         let mut host_runner = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
         let mut fused_runner = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
 
-        let mut host_snap = host_runner.allocate_trunk_snapshot();
-        let mut fused_snap = fused_runner.allocate_trunk_snapshot();
+        let mut host_snap = host_runner.allocate_trunk_snapshot()?;
+        let mut fused_snap = fused_runner.allocate_trunk_snapshot()?;
 
         let _ = host_runner.forward_columns(&mut host_weights, &[2, 5, 9])?;
         let _ = fused_runner.forward_columns(&mut fused_weights, &[2, 5, 9])?;

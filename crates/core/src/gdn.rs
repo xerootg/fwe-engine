@@ -128,6 +128,17 @@ impl GdnLayerState {
         &self.conv_window
     }
 
+    /// Total heap bytes backing this layer's convolution window, recurrent state, and scratch slices.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        core::mem::size_of_val(self.conv_window.as_slice())
+            .saturating_add(core::mem::size_of_val(self.recurrent_state.as_slice()))
+            .saturating_add(core::mem::size_of_val(self.q_norm_scratch.as_slice()))
+            .saturating_add(core::mem::size_of_val(self.k_norm_scratch.as_slice()))
+            .saturating_add(core::mem::size_of_val(self.head_out_scratch.as_slice()))
+            .saturating_add(core::mem::size_of_val(self.discretized_scratch.as_slice()))
+    }
+
     /// Restores convolution and recurrent state from previously captured slices atomically.
     pub fn restore_state(
         &mut self,
