@@ -21,6 +21,7 @@ use fwe_core::config::AttentionSpec;
 use fwe_core::ggml_quant::QuantType;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
 use fwe_core::qwen4::Qwen4Error;
+use fwe_core::reference_order::ReferenceOrder;
 use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_BATCH_COLUMNS, WeightFormat};
 
 use crate::gqa_x86::{
@@ -29,6 +30,9 @@ use crate::gqa_x86::{
 };
 use crate::pool::RowWorkerPool;
 use crate::simd_x86::has_avx2_fma;
+
+/// Compile-time floating-point reference order implemented by `fwe-backend-cpu` on GGML models.
+pub const REFERENCE_ORDER: ReferenceOrder = ReferenceOrder::GgmlCpuNeon;
 
 /// Default worker thread count targeting DDR5 bandwidth saturation on workstation P-cores.
 pub const DEFAULT_CPU_THREADS: usize = 8;
