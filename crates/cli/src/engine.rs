@@ -1676,7 +1676,17 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let q35_path = dir.path().join("tiny_qwen35.gguf");
         crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
-        let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+        // Widen all Qwen4 projection dimensions to >= 32 (`4 * MIN_ROWS_PER_WORKER`) and
+        // `context_length` to 128 so every linear/MoE/shared-expert projection fans out across
+        // worker threads and multi-chunk prefill + decode crosses `seq_len >= 64`.
+        let q4_dir = dir.path().join("qwen4");
+        let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4_with_geometry(
+            &q4_dir, false, 32, 32, 32, 128,
+        )?;
+        // 68-byte prompt spans three prefill chunks (`32 + 32 + 4`) and reaches `seq_len >= 68`,
+        // crossing the `seq_len >= 64` split-GQA boundary on Qwen3.8 during both prefill and decode.
+        let long_prompt = "Stage digest stability check across multiple prefill chunks & splits";
+        assert_eq!(long_prompt.len(), 68);
 
         for (model_path, arch) in [
             (q35_path.as_path(), "qwen35"),
@@ -1688,11 +1698,11 @@ mod tests {
                     "--prompt".to_owned(),
                     prompt.to_owned(),
                     "--max-tokens".to_owned(),
-                    "5".to_owned(),
+                    "6".to_owned(),
                     "--threads".to_owned(),
                     threads.to_owned(),
                     "--max-seq-len".to_owned(),
-                    "48".to_owned(),
+                    "96".to_owned(),
                     "--kv".to_owned(),
                     "f32".to_owned(),
                     "--stage-digests".to_owned(),
@@ -1705,10 +1715,16 @@ mod tests {
             assert!(run_with("Hello world!", "2", &["--use-mtp"]).is_err());
             assert!(run_with("Hello world!", "2", &["--spec-ngram", "1"]).is_err());
 
-            let rep_t1_a = run_with("Hello world!", "1", &[])?;
-            let rep_t1_b = run_with("Hello world!", "1", &[])?;
-            let rep_t4 = run_with("Hello world!", "4", &[])?;
-            let rep_other = run_with("Different!", "1", &[])?;
+            let rep_t1_a = run_with(long_prompt, "1", &[])?;
+            let rep_t1_b = run_with(long_prompt, "1", &[])?;
+            let rep_t2 = run_with(long_prompt, "2", &[])?;
+            let rep_t4 = run_with(long_prompt, "4", &[])?;
+            let rep_t8 = run_with(long_prompt, "8", &[])?;
+            let rep_other = run_with(
+                "Alternate 68-byte prompt checking stage digest sensitivity on chunks",
+                "1",
+                &[],
+            )?;
 
             assert!(!rep_t1_a.stage_digest_lines.is_empty());
             assert!(
@@ -1718,6 +1734,25 @@ mod tests {
                     .any(|l| l.contains(&format!("arch={arch} pass=prefill.0 stage=embed")))
             );
             assert!(
+                !rep_t1_a
+                    .stage_digest_lines
+                    .iter()
+                    .any(|l| l.contains(&format!("arch={arch} pass=prefill.0 stage=logits"))),
+                "{arch}: non-final prefill chunk must not emit stage=logits"
+            );
+            assert!(
+                rep_t1_a
+                    .stage_digest_lines
+                    .iter()
+                    .any(|l| l.contains(&format!("arch={arch} pass=prefill.1 stage=embed")))
+            );
+            assert!(
+                rep_t1_a
+                    .stage_digest_lines
+                    .iter()
+                    .any(|l| l.contains(&format!("arch={arch} pass=prefill.2 stage=logits")))
+            );
+            assert!(
                 rep_t1_a
                     .stage_digest_lines
                     .last()
@@ -1725,7 +1760,9 @@ mod tests {
             );
             assert!(rep_t1_a.logits_chain.is_some());
             assert_eq!(rep_t1_a, rep_t1_b, "{arch}: repeated 1-thread run");
+            assert_eq!(rep_t1_a, rep_t2, "{arch}: 1-thread vs 2-thread run");
             assert_eq!(rep_t1_a, rep_t4, "{arch}: 1-thread vs 4-thread run");
+            assert_eq!(rep_t1_a, rep_t8, "{arch}: 1-thread vs 8-thread run");
             assert_ne!(
                 rep_t1_a.logits_chain, rep_other.logits_chain,
                 "{arch}: distinct prompts must produce distinct digest chains"
@@ -1736,9 +1773,6 @@ mod tests {
             );
         }
 
-        if let Some(parent) = shard.parent() {
-            let _ = std::fs::remove_dir_all(parent);
-        }
         Ok(())
     }
 }

@@ -86,17 +86,13 @@ pub const GOLDEN_JSON: &str = include_str!("../data/golden.json");
 /// Token id of `<|endoftext|>` in the tiny vocabulary (154820 in the real one).
 pub const EOS_TOKEN: u32 = 480;
 
-/// Offset basis of the fork's `LLAMA_LOGITS_FNV` digest (`src/llama-context.cpp`). It is
-/// `1469598103934665603`, one decimal digit short of the standard FNV-1a 64 basis
-/// `14695981039346656037`; the golds use the fork's value so they compare with its logs.
-pub const FORK_FNV_BASIS: u64 = 1_469_598_103_934_665_603;
+/// Offset basis of the fork's `LLAMA_LOGITS_FNV` digest (`src/llama-context.cpp`).
+pub use fwe_core::digest::FORK_FNV_BASIS;
 
 /// FNV-1a 64 with the fork's offset basis: the digest of every logits row and file in the golds.
 #[must_use]
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(FORK_FNV_BASIS, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+    fwe_core::digest::fork_fnv1a64_bytes(bytes)
 }
 
 /// `true` for the layers whose token mixer is KDA; the others are nope-MLA with the indexer.

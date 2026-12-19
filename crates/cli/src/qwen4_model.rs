@@ -4092,15 +4092,26 @@ pub(crate) mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
+        make_synthetic_two_shard_qwen4_with_geometry(&dir, merged_layout, 16, 8, 16, 64)
+    }
 
+    /// Writes a two-shard synthetic Qwen4 GGUF into `dir` with configurable projection widths
+    /// (`h` must be divisible by `4` so 4 PLE heads match `h`) and `context_length`.
+    pub(crate) fn make_synthetic_two_shard_qwen4_with_geometry(
+        dir: &Path,
+        merged_layout: bool,
+        h: u64,
+        lr: u64,
+        exp_ff: u64,
+        ctx_len: u32,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        std::fs::create_dir_all(dir)?;
         let s1 = dir.join("tiny-qwen4-00001-of-00002.gguf");
         let s2 = dir.join("tiny-qwen4-00002-of-00002.gguf");
 
         let (tokens, token_types) = gpt2_byte_vocab_plus_specials()?;
-        let h: u64 = 16;
         let hc: u64 = 4;
         let hc_dim = h * hc;
-        let lr: u64 = 8;
         let vocab: u64 = tokens.len() as u64;
         let n_head: u64 = 4;
         let n_kv: u64 = 2;
@@ -4117,9 +4128,8 @@ pub(crate) mod tests {
         let val_dim = lin_v * lin_hd;
         let conv_dim = 2 * lin_k * lin_hd + val_dim;
         let n_exp: u64 = 4;
-        let exp_ff: u64 = 16;
-        let shexp_ff: u64 = 16;
-        let ple_hd: u64 = 4; // ple_heads(4) * ple_hd(4) == h(16)
+        let shexp_ff: u64 = exp_ff;
+        let ple_hd: u64 = h / 4; // ple_heads(4) * ple_hd == h
         let ple_rows: u64 = 40;
 
         let mut t1: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
@@ -4463,7 +4473,7 @@ pub(crate) mod tests {
             ("split.tensors.count", KvVal::U32(total_tensors)),
             ("qwen4exp.block_count", KvVal::U32(5)),
             ("qwen4exp.embedding_length", KvVal::U32(h as u32)),
-            ("qwen4exp.context_length", KvVal::U32(64)),
+            ("qwen4exp.context_length", KvVal::U32(ctx_len)),
             ("qwen4exp.attention.head_count", KvVal::U32(n_head as u32)),
             ("qwen4exp.attention.head_count_kv", KvVal::U32(n_kv as u32)),
             ("qwen4exp.attention.key_length", KvVal::U32(hd as u32)),

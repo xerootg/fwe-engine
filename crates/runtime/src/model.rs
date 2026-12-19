@@ -3056,7 +3056,8 @@ mod tests {
             ]
         );
 
-        // MTP draft records `MtpLogits`; failed call, swap, restore, and disable all clear digests.
+        // MTP draft records `MtpLogits`; rollback, mid-pass failure, reset, swap, restore, and
+        // disable all clear non-empty digests.
         let mtp_logits = runner
             .forward_mtp_draft_from_trunk_col(&mut weights, 7, 1, 0)?
             .to_vec();
@@ -3065,7 +3066,24 @@ mod tests {
             &[(StageId::MtpLogits, fork_fnv1a64_f32(&mtp_logits))]
         );
         assert_eq!(runner.stage_digests.capacity(), preallocated_cap);
+        runner.rollback_mtp_to(&mut weights, 0)?;
+        assert!(runner.stage_digests().is_empty());
 
+        let _ = runner.forward_columns(&mut weights, &[8])?;
+        assert!(!runner.stage_digests().is_empty());
+        weights.fail_on_op = Some(ProjectionOp::OutputHead);
+        assert!(runner.forward_columns(&mut weights, &[9]).is_err());
+        assert!(runner.stage_digests().is_empty());
+        weights.fail_on_op = None;
+        runner.reset(&mut weights)?;
+
+        let _ = runner.forward_columns(&mut weights, &[6])?;
+        assert!(!runner.stage_digests().is_empty());
+        runner.reset(&mut weights)?;
+        assert!(runner.stage_digests().is_empty());
+
+        let _ = runner.forward_columns(&mut weights, &[6])?;
+        assert!(!runner.stage_digests().is_empty());
         let bad_tok = runner.config().vocab_size() as u32;
         assert!(runner.forward_columns(&mut weights, &[bad_tok]).is_err());
         assert!(runner.stage_digests().is_empty());

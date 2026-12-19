@@ -494,13 +494,8 @@ impl CpuBackend {
             return false;
         };
         let num_kv = spec.num_key_value_heads();
-        let max_splits = if self.pool.num_threads() <= num_kv {
-            1
-        } else {
-            (self.pool.num_threads() / num_kv).clamp(1, MAX_KV_SEQ_SPLITS)
-        };
         let Some(max_req_partials) = num_kv
-            .checked_mul(max_splits)
+            .checked_mul(MAX_KV_SEQ_SPLITS)
             .and_then(|t| t.checked_mul(task_stride))
         else {
             return false;
@@ -575,14 +570,7 @@ impl CpuBackend {
 
         let seq_len = kv_cache.seq_len();
         let num_kv = spec.num_key_value_heads();
-        let splits = if seq_len < 64 || self.pool.num_threads() <= num_kv {
-            1
-        } else {
-            (self.pool.num_threads() / num_kv)
-                .clamp(1, MAX_KV_SEQ_SPLITS)
-                .min(seq_len / 32)
-                .max(1)
-        };
+        let splits = gqa_kv_splits(seq_len);
         let req_partials = num_kv
             .checked_mul(splits)
             .and_then(|t| t.checked_mul(task_stride))
@@ -608,6 +596,24 @@ impl CpuBackend {
             ));
         }
         Ok(())
+    }
+}
+
+/// Fixed KV-sequence partition count for host GQA online-softmax reduction.
+///
+/// Kept independent of `RowWorkerPool::num_threads` so host CPU outputs and stage digests are
+/// bit-identical across every thread count.
+#[inline]
+const fn gqa_kv_splits(seq_len: usize) -> usize {
+    if seq_len < 64 {
+        1
+    } else {
+        let s = seq_len / 32;
+        if s > MAX_KV_SEQ_SPLITS {
+            MAX_KV_SEQ_SPLITS
+        } else {
+            s
+        }
     }
 }
 

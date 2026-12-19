@@ -6281,7 +6281,8 @@ mod tests {
             (StageId::Logits, fork_fnv1a64_f32(&col1_logits))
         );
 
-        // MTP sync + draft records `MtpLogits`; failed call, swap, restore, and disable clear digests.
+        // MTP sync + draft records `MtpLogits`; rollback, mid-pass failure, reset, swap, restore,
+        // and disable all clear non-empty digests.
         runner.sync_mtp_kv_from_trunk_col(&mut weights, 7, 0, 1)?;
         let mtp_logits = runner
             .forward_mtp_draft_from_trunk_col(&mut weights, 9, 1, 2)?
@@ -6291,12 +6292,19 @@ mod tests {
             &[(StageId::MtpLogits, fork_fnv1a64_f32(&mtp_logits))]
         );
         assert_eq!(runner.stage_digests.capacity(), preallocated_cap);
+        runner.rollback_mtp_to(&mut weights, 0)?;
+        assert!(runner.stage_digests().is_empty());
 
         weights.fail_on_lm_head = true;
         assert!(runner.forward_columns(&mut weights, &[11]).is_err());
         assert!(runner.stage_digests().is_empty());
         weights.fail_on_lm_head = false;
         runner.reset(&mut weights)?;
+
+        let _ = runner.forward_columns(&mut weights, &[5])?;
+        assert!(!runner.stage_digests().is_empty());
+        runner.reset(&mut weights)?;
+        assert!(runner.stage_digests().is_empty());
 
         let mut snap = runner.allocate_trunk_snapshot()?;
         runner.forward_verify_batch(&mut weights, &[9, 11], &mut snap)?;
