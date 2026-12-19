@@ -60,6 +60,7 @@ dependencies = [
  "fwe-backend-fpga",
  "fwe-core",
  "fwe-formats",
+ "fwe-glm5-fixture",
  "fwe-runtime",
  "serde",
  "serde_json",

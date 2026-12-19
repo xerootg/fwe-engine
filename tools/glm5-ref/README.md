@@ -117,3 +117,24 @@ for n in 1 3 4 5 31 32 33 34 128 129 130 131; do
   cp /tmp/idx$n/manifest.tsv /tmp/idx$n/*.bin $d/
 done
 ```
+
+`tokenizer/` (same build): `llama-tokenize` reference IDs on `corpus.txt` for both the tiny GGUF and
+the compact `glm4` tokenizer fixture GGUF (`--tokenizer`, carrying all 36 added tokens and the
+`ignore_merges` cases):
+
+```sh
+cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny -- /tmp/tiny.gguf
+cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny -- --tokenizer /tmp/glm4_tok.gguf
+/path/to/llama-fork/build-cpu/bin/llama-tokenize -m /tmp/tiny.gguf \
+  -f crates/glm5-fixture/data/tokenizer/corpus.txt --no-escape --ids \
+  > crates/glm5-fixture/data/tokenizer/tiny_ids.txt
+/path/to/llama-fork/build-cpu/bin/llama-tokenize -m /tmp/tiny.gguf \
+  -f crates/glm5-fixture/data/tokenizer/corpus.txt --no-parse-special --no-escape --ids \
+  > crates/glm5-fixture/data/tokenizer/tiny_no_special_ids.txt
+/path/to/llama-fork/build-cpu/bin/llama-tokenize -m /tmp/glm4_tok.gguf \
+  -f crates/glm5-fixture/data/tokenizer/corpus.txt --no-escape --ids \
+  > crates/glm5-fixture/data/tokenizer/fixture_ids.txt
+/path/to/llama-fork/build-cpu/bin/llama-tokenize -m /tmp/glm4_tok.gguf \
+  -f crates/glm5-fixture/data/tokenizer/corpus.txt --no-parse-special --no-escape --ids \
+  > crates/glm5-fixture/data/tokenizer/fixture_no_special_ids.txt
+```
