@@ -588,7 +588,8 @@ impl CudaModule {
         Ok(func)
     }
 
-    /// Launches a 1D grid of `(block_x, block_y, 1)` thread blocks on `stream`.
+    /// Launches a 1D grid of `(block_x, block_y, 1)` thread blocks on `stream` with no dynamic
+    /// shared memory.
     ///
     /// # Safety
     /// `params` must point to valid kernel argument storage matching `func`'s ABI signature
@@ -600,6 +601,27 @@ impl CudaModule {
         grid_x: u32,
         block_x: u32,
         block_y: u32,
+        stream: &CudaStream,
+        params: &mut [*mut c_void],
+    ) -> Result<(), BackendError> {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.launch_2d_shared(func, grid_x, block_x, block_y, 0, stream, params) }
+    }
+
+    /// Launches a 1D grid of `(block_x, block_y, 1)` thread blocks on `stream`, giving each block
+    /// `shared_bytes` of dynamic shared memory (the kernel's `extern __shared__` array).
+    ///
+    /// # Safety
+    /// `params` must point to valid kernel argument storage matching `func`'s ABI signature
+    /// until `cuLaunchKernel` returns (CUDA driver copies argument values synchronously on launch).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_2d_shared(
+        &self,
+        func: CuFunction,
+        grid_x: u32,
+        block_x: u32,
+        block_y: u32,
+        shared_bytes: u32,
         stream: &CudaStream,
         params: &mut [*mut c_void],
     ) -> Result<(), BackendError> {
@@ -615,7 +637,7 @@ impl CudaModule {
                     block_x as c_uint,
                     block_y as c_uint,
                     1,
-                    0,
+                    shared_bytes as c_uint,
                     stream.raw(),
                     params.as_mut_ptr(),
                     core::ptr::null_mut(),

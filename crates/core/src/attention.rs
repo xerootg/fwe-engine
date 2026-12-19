@@ -412,6 +412,34 @@ pub fn sparse_gqa_decode_step(
     )
 }
 
+/// One query column of a K-column attention step against a shared KV cache: the token's
+/// normalized query, its output gate (present exactly when the layer is gated), the normalized key
+/// and value to append for it, and the positions it attends. `selected_positions` is strictly
+/// increasing and bounded by the token's own position; `None` attends the whole causal prefix up
+/// to and including the token itself.
+///
+/// Columns in a step are consecutive tokens: column `c` is appended at `seq_len + c`, and every
+/// column's positions refer to the cache after all columns of the step have been appended.
+#[derive(Debug, Clone, Copy)]
+pub struct AttentionColumn<'a> {
+    pub q_normed: &'a [f32],
+    pub gate: Option<&'a [f32]>,
+    pub k_normed: &'a [f32],
+    pub v: &'a [f32],
+    pub selected_positions: Option<&'a [u32]>,
+}
+
+impl AttentionColumn<'static> {
+    /// A column with no data, for filling fixed-size column arrays before they are populated.
+    pub const EMPTY: Self = Self {
+        q_normed: &[],
+        gate: None,
+        k_normed: &[],
+        v: &[],
+        selected_positions: None,
+    };
+}
+
 #[derive(Clone, Copy)]
 enum KvPositionSet<'a> {
     Dense(usize),

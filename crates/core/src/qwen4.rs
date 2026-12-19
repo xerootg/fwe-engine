@@ -1609,6 +1609,13 @@ impl QsaIndexerCache {
         Ok(cursor)
     }
 
+    /// Whether the token at `prefix_len - 1` attends its whole causal prefix: true while the pooled
+    /// blocks complete within the first `prefix_len` tokens fit the group budget, so block
+    /// selection is skipped and `select_visible_positions_at` returns `0..prefix_len`.
+    pub fn attends_densely_at(&self, prefix_len: usize) -> Result<bool, Qwen4Error> {
+        Ok(self.pooled_blocks_at(prefix_len)? <= self.spec.group_budget())
+    }
+
     /// Number of pooled blocks complete within the first `prefix_len` cached tokens.
     fn pooled_blocks_at(&self, prefix_len: usize) -> Result<usize, Qwen4Error> {
         if self.seq_len == 0 {
