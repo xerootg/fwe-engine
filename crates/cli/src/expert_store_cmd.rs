@@ -1,9 +1,11 @@
 //! `fwe pack-experts`, `fwe inspect-store` and `fwe verify-store`: the K3XS v1 expert store.
 
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use fwe_formats::expert_store::{
-    ExpertMatrix, ExpertSample, ExpertStore, StoreLayout, verify_store, write_store_file,
+    ExpertMatrix, ExpertSample, ExpertStore, StoreError, StoreLayout, verify_store,
+    write_store_file,
 };
 use fwe_formats::gguf::ShardedGgufFile;
 
@@ -13,14 +15,15 @@ pub(crate) fn cmd_pack_experts(args: &[String]) -> Result<(), Box<dyn std::error
         return Err("usage: fwe pack-experts <first-shard.gguf> <out.k3xs>".into());
     };
     let out = Path::new(out);
-    // Fails fast before planning; `write_store_file` creates the file exclusively regardless.
-    if out.exists() {
-        return Err(format!("{} already exists; refusing to overwrite", out.display()).into());
-    }
     let gguf = ShardedGgufFile::open(Path::new(gguf))?;
     let layout = StoreLayout::plan(&gguf)?;
     print_layout(&layout);
-    write_store_file(&gguf, &layout, out)?;
+    match write_store_file(&gguf, &layout, out) {
+        Err(StoreError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("{} already exists; refusing to overwrite", out.display()).into());
+        }
+        other => other?,
+    }
     println!("wrote {} ({} bytes)", out.display(), layout.total_bytes());
     Ok(())
 }
@@ -40,9 +43,11 @@ pub(crate) fn cmd_verify_store(args: &[String]) -> Result<(), Box<dyn std::error
     let usage = "usage: fwe verify-store <store.k3xs> <first-shard.gguf> [--per-layer N]";
     let (store, gguf, sample) = match args {
         [store, gguf] => (store, gguf, ExpertSample::All),
-        [store, gguf, flag, n] if flag == "--per-layer" => match n.parse::<u32>() {
-            Ok(n) if n > 0 => (store, gguf, ExpertSample::PerLayer(n)),
-            _ => return Err(format!("--per-layer takes a count of at least 1\n{usage}").into()),
+        [store, gguf, flag, n] if flag == "--per-layer" => match n.parse::<NonZeroU32>() {
+            Ok(n) => (store, gguf, ExpertSample::PerLayer(n)),
+            Err(_) => {
+                return Err(format!("--per-layer takes a count of at least 1\n{usage}").into());
+            }
         },
         _ => return Err(usage.into()),
     };

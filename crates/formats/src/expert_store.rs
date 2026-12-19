@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::Write;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use crate::gguf::{GgmlType, GgufError, ShardedGgufFile};
@@ -646,17 +647,17 @@ pub enum ExpertSample {
     /// Every expert of every layer.
     All,
     /// `n` experts per layer spread evenly from expert 0 to the last expert.
-    PerLayer(u32),
+    PerLayer(NonZeroU32),
 }
 
 impl ExpertSample {
     fn experts(self, n_expert: u32) -> Vec<u32> {
         match self {
             Self::All => (0..n_expert).collect(),
-            Self::PerLayer(n) if n >= n_expert => (0..n_expert).collect(),
-            Self::PerLayer(0) => Vec::new(),
-            Self::PerLayer(1) => vec![0],
+            Self::PerLayer(n) if n.get() >= n_expert => (0..n_expert).collect(),
+            Self::PerLayer(n) if n.get() == 1 => vec![0],
             Self::PerLayer(n) => {
+                let n = n.get();
                 let last = u64::from(n_expert - 1);
                 let steps = u64::from(n - 1);
                 (0..u64::from(n))

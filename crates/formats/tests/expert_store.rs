@@ -1,6 +1,7 @@
 //! K3XS v1 expert store: packing a tiny two-shard GGUF reproduces the reference repacker's
 //! store byte for byte, and a packed store reads back and verifies against its GGUF.
 
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use fwe_formats::expert_store::{
@@ -189,6 +190,17 @@ fn a_packed_store_reads_back_and_verifies() -> TestResult {
         store.read_record(2, 0, &mut record),
         Err(StoreError::BadRequest { layer: 2, .. })
     ));
+    assert!(matches!(
+        store.read_record(3, 3, &mut record),
+        Err(StoreError::BadRequest {
+            layer: 3,
+            expert: 3
+        })
+    ));
+    assert!(matches!(
+        store.read_record(3, 0, &mut record[..4096]),
+        Err(StoreError::BadRequest { layer: 3, .. })
+    ));
     let mut want = vec![0u8; usize::try_from(up.end - up.start)?];
     gguf.read_tensor_slice_at(
         "blk.3.ffn_up_exps.weight",
@@ -227,7 +239,11 @@ fn verify_names_the_first_corrupt_byte() -> TestResult {
         other => return Err(format!("expected a record mismatch, got {other:?}").into()),
     }
     // Sampling only experts 0 and 2 skips the corrupt record.
-    let report = verify_store(&store, &gguf, ExpertSample::PerLayer(2))?;
+    let report = verify_store(
+        &store,
+        &gguf,
+        ExpertSample::PerLayer(NonZeroU32::new(2).ok_or("two")?),
+    )?;
     assert_eq!(report.records, 6);
 
     // A non-zero padding byte is corruption too.
@@ -236,7 +252,7 @@ fn verify_names_the_first_corrupt_byte() -> TestResult {
     bytes[usize::try_from(pad)?] = 1;
     std::fs::write(&store_path, &bytes)?;
     let store = ExpertStore::open(&store_path)?;
-    match verify_store(&store, &gguf, ExpertSample::PerLayer(1)) {
+    match verify_store(&store, &gguf, ExpertSample::PerLayer(NonZeroU32::MIN)) {
         Err(StoreError::RecordMismatch { place, .. }) => assert_eq!(place, "padding"),
         other => return Err(format!("expected a padding mismatch, got {other:?}").into()),
     }
@@ -290,6 +306,11 @@ fn open_rejects_a_damaged_header_or_index() -> TestResult {
             layer: 12,
             reason: "part sizes overflow"
         }
+    ));
+    // Layer 12 is gateless; a gate type with zero gate bytes (entry 2, byte 4) is malformed.
+    assert!(matches!(
+        patch(4096 + 128 + 4, &[8])?,
+        StoreError::BadEntry { layer: 12, .. }
     ));
     // Junk between the header and the index, or between the index and the records.
     assert!(matches!(patch(100, &[1])?, StoreError::BadHeader(_)));
