@@ -8,9 +8,9 @@
 use std::num::NonZeroU32;
 
 use fwe_core::expert_bank::{
-    BankError, BankGeometry, BankGroupLayout, EvictionPolicy, ExpertBank, RoutingKind,
+    BankError, BankGeometry, BankGroupLayout, EvictionPolicy, ExpertBank, Routing, RoutingKind,
 };
-use fwe_formats::routing_trace::{TraceDamage, TraceLimits, TraceReader, replay};
+use fwe_formats::routing_trace::{ReplayError, TraceDamage, TraceLimits, TraceReader, replay};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -21,7 +21,6 @@ const LIMITS: TraceLimits = TraceLimits {
     n_expert: 16,
     max_ids: 20_000,
 };
-const N_USED: u32 = 4;
 
 fn geometry(bank_mib: u64) -> Result<BankGeometry, BankError> {
     let layouts = vec![
@@ -29,7 +28,7 @@ fn geometry(bank_mib: u64) -> Result<BankGeometry, BankError> {
         BankGroupLayout::new(vec![4], 131_072, 131_072)?,
         BankGroupLayout::new(vec![5], 196_608, 196_608)?,
     ];
-    BankGeometry::plan(bank_mib << 20, 4096, 16, N_USED, layouts)
+    BankGeometry::plan(bank_mib << 20, 4096, Routing::new(6, 16, 4)?, layouts)
 }
 
 fn slots(g: &BankGeometry) -> Vec<u32> {
@@ -57,13 +56,19 @@ fn replay_matches_the_fork_planner() -> TestResult {
         let geometry = geometry(mib)?;
         let mut bank = ExpertBank::new(&geometry, policy);
         let mut reader = TraceReader::new(TRACE, LIMITS);
-        let result = replay(&mut reader, &mut bank, N_USED);
+        let result = replay(&mut reader, &mut bank);
         if f[2] == "fails" {
-            assert_eq!(slots(&geometry), [27, 6, 6]);
-            let layer = f[3].parse()?;
-            assert_eq!(result.err(), Some(BankError::NoEvictableSlot { layer }));
-        } else {
             assert_eq!(slots(&geometry), [34, 7, 7]);
+            let (record, layer) = (f[3].parse()?, f[4].parse()?);
+            assert_eq!(
+                result.err(),
+                Some(ReplayError {
+                    record,
+                    source: BankError::NoEvictableSlot { layer }
+                })
+            );
+        } else {
+            assert_eq!(slots(&geometry), [41, 9, 9]);
             let r = result?;
             let got = format!(
                 "{} {} {} {} {} {:016x}",
@@ -75,12 +80,15 @@ fn replay_matches_the_fork_planner() -> TestResult {
                 r.digest
             );
             assert_eq!(got, f[2..].join(" "), "{line}");
-            assert_eq!(r.records, [1305, 155, 12, 6]);
+            assert_eq!(r.records, [1304, 188, 12, 7]);
+            // The cut header is skipped; the cut payload's count happens to swallow the next
+            // record's header as two plausible ids and is read as one record, the ambiguity the
+            // reader documents (the fork's harness reads the same).
             assert_eq!(
                 reader.damage(),
                 TraceDamage {
-                    gaps: 2,
-                    gap_bytes: 44,
+                    gaps: 1,
+                    gap_bytes: 8,
                     trailing_bytes: 8
                 }
             );
@@ -137,7 +145,7 @@ fn a_whole_trace_reads_back_record_for_record() {
 
 #[test]
 fn a_record_cut_by_a_restart_is_skipped_and_the_next_one_read() {
-    // A payload cut short: its count says four ids, then the next record's header follows at once.
+    // A payload cut short: its count says two ids but only one follows, then the next record's header follows at once.
     // The next header's fields would pass as ids, but what follows them is no header, so the
     // torn record is rejected and the reader resynchronises on the next whole record.
     let mut data = record(2, 0, &[1, 2, 3, 4]);

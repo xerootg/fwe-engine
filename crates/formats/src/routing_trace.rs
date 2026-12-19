@@ -15,7 +15,9 @@
 //! advances four bytes at a time to the next whole record. Near a tear the boundary can be
 //! ambiguous; the skipped byte count bounds the ids that can be miscounted.
 
-use fwe_core::expert_bank::{BankError, ExpertBank, ReplayOutcome, RoutingKind};
+use core::fmt;
+
+use fwe_core::expert_bank::{BankError, ExpertBank, RoutingKind, Selection};
 
 const HEADER_BYTES: usize = 12;
 
@@ -127,7 +129,7 @@ impl<'a> TraceReader<'a> {
     fn record_at(&self, o: usize) -> Option<(RoutingRecord<'a>, usize)> {
         let (layer, n_ids, kind) = self.header_fields(o)?;
         let start = o + HEADER_BYTES;
-        let end = start + 4 * n_ids;
+        let end = n_ids.checked_mul(4)?.checked_add(start)?;
         if end > self.data.len() {
             return None;
         }
@@ -221,7 +223,22 @@ fn fnv_u32(mut h: u64, v: u32) -> u64 {
     h
 }
 
-/// Replays every whole record of `reader` through `bank` ([`ExpertBank::replay`]).
+/// A record the bank refused, by its index among the whole records read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayError {
+    pub record: u64,
+    pub source: BankError,
+}
+
+impl fmt::Display for ReplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "trace record {}: {}", self.record, self.source)
+    }
+}
+
+impl std::error::Error for ReplayError {}
+
+/// Replays every whole record of `reader` through `bank` ([`ExpertBank::select`]).
 ///
 /// The digest folds, per record, little-endian `u32`s: layer, kind (0 to 3), then for a plan
 /// the hit count, the fill count and each fill's expert and slot; for a lookup the selected
@@ -229,8 +246,7 @@ fn fnv_u32(mut h: u64, v: u32) -> u64 {
 pub fn replay(
     reader: &mut TraceReader<'_>,
     bank: &mut ExpertBank,
-    n_used: u32,
-) -> Result<ReplayReport, BankError> {
+) -> Result<ReplayReport, ReplayError> {
     let mut report = ReplayReport {
         digest: FNV_BASIS,
         ..ReplayReport::default()
@@ -247,8 +263,16 @@ pub fn replay(
         };
         report.records[kind_index as usize] += 1;
         let mut h = fnv_u32(fnv_u32(report.digest, record.layer), kind_index);
-        match bank.replay(record.layer, record.kind, &ids, n_used)? {
-            ReplayOutcome::Planned(plan) => {
+        // The record just counted, numbered from zero.
+        let index = report.records.iter().sum::<u64>() - 1;
+        let selection = bank
+            .select(record.layer, record.kind, &ids)
+            .map_err(|source| ReplayError {
+                record: index,
+                source,
+            })?;
+        match selection {
+            Selection::Planned(plan) => {
                 report.decode_selected += plan.selected as u64;
                 report.decode_hits += plan.hits as u64;
                 report.decode_fills += plan.fills.len() as u64;
@@ -258,7 +282,7 @@ pub fn replay(
                     h = fnv_u32(fnv_u32(h, f.expert), f.slot);
                 }
             }
-            ReplayOutcome::Looked { selected, hits } => {
+            Selection::Looked { selected, hits } => {
                 report.prompt_selected += selected as u64;
                 report.prompt_hits += hits as u64;
                 h = fnv_u32(h, u32::try_from(selected).unwrap_or(u32::MAX));

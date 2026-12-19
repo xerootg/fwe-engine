@@ -165,7 +165,8 @@ int main(int argc, char ** argv) {
             protect_layer(il, ids.data(), ids.size());
             size_t n_hit = 0;
             if (!g.plan(il, ids.data(), ids.size(), fills, n_hit, ids.size() <= (size_t) 32 * n_used)) {
-                fprintf(stderr, "plan failed at layer %d\n", il); return 1;
+                const uint64_t index = records[0] + records[1] + records[2] + records[3] - 1;
+                fprintf(stderr, "plan failed at record %llu layer %d\n", (unsigned long long) index, il); return 1;
             }
             dsel += g.uniq.size(); dhit += n_hit; dfill += fills.size();
             h = fnv(fnv(h, (uint32_t) n_hit), (uint32_t) fills.size());

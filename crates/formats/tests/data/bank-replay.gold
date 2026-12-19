@@ -1,5 +1,5 @@
 # policy bank_mib decode_selected decode_hits decode_fills prompt_selected prompt_hits digest
-lfu:50 5 6526 4756 1770 239 118 c77462a9b7657cd2
-lru:2 5 6526 4766 1760 239 120 80ec0e83f271892e
-lru:0 5 6526 4594 1932 239 119 f7bc9b6da550df47
-lfu:50 4 fails 3
+lfu:50 6 6729 5304 1425 240 146 273e218fa1e8594c
+lru:2 6 6729 5301 1428 240 146 0480ce7419dc1edd
+lru:0 6 6729 5247 1482 240 142 5ed95df01326c816
+lfu:50 5 fails 1264 3

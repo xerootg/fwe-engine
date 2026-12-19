@@ -3,7 +3,7 @@
 use std::num::NonZeroU32;
 use std::path::Path;
 
-use fwe_core::expert_bank::{BankGeometry, BankGroupLayout, EvictionPolicy, ExpertBank};
+use fwe_core::expert_bank::{BankGeometry, BankGroupLayout, EvictionPolicy, ExpertBank, Routing};
 use fwe_formats::expert_store::STORE_ALIGN;
 use fwe_formats::io::read_bounded;
 use fwe_formats::routing_trace::{TraceLimits, TraceReader, replay};
@@ -138,7 +138,8 @@ pub(crate) fn cmd_bench_bank(args: &[String]) -> Result<(), Box<dyn std::error::
         .bank_mib
         .checked_mul(1 << 20)
         .ok_or("--bank-mib too large")?;
-    let geometry = BankGeometry::plan(budget, a.slot_align, a.n_expert, a.n_used, a.groups)?;
+    let routing = Routing::new(a.n_layer, a.n_expert, a.n_used)?;
+    let geometry = BankGeometry::plan(budget, a.slot_align, routing, a.groups)?;
     for g in geometry.groups() {
         println!(
             "group of {} layers (first {}): record {} B, slot stride {} B, budget {} B, {} slots",
@@ -159,7 +160,7 @@ pub(crate) fn cmd_bench_bank(args: &[String]) -> Result<(), Box<dyn std::error::
     let mut reader = TraceReader::new(&data, limits);
     let mut bank = ExpertBank::new(&geometry, a.policy);
     let started = std::time::Instant::now();
-    let report = replay(&mut reader, &mut bank, a.n_used)?;
+    let report = replay(&mut reader, &mut bank)?;
     let damage = reader.damage();
     let [decode, columns, prompt_bank, prompt_staged] = report.records;
     println!(
@@ -229,7 +230,8 @@ mod tests {
         .map(|s| (*s).to_owned())
         .collect();
         let a = parse_args(&args)?;
-        let g = BankGeometry::plan(1 << 20, 4096, 288, 8, a.groups).map_err(|e| e.to_string())?;
+        let routing = Routing::new(2, 288, 8).map_err(|e| e.to_string())?;
+        let g = BankGeometry::plan(1 << 20, 4096, routing, a.groups).map_err(|e| e.to_string())?;
         assert_eq!(g.groups()[0].record_bytes(), 8192);
         Ok(())
     }

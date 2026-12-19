@@ -27,6 +27,18 @@
 //!   evict the working set of the generation that follows.
 //!
 //! Plans reuse buffers sized at construction; planning allocates nothing.
+//!
+//! The one public operation is [`ExpertBank::select`], which applies a selection the way the
+//! fork's cache does for the path that made it (protect, then plan or look up), so the order
+//! the protection window depends on cannot be skipped.
+//!
+//! Not part of the bank here, because the fork drives them from outside the planner and the
+//! store's I/O and memory work owns them: slots a speculative read holds busy (and the
+//! prediction plans and reclaims that make them), the prefill lookahead's plans with a skipped
+//! layer, experts a remote tier takes out of a plan, the accelerator-memory tier's exchanges and
+//! slots the memory valve parks. A group too small for one token is an error here; the fork
+//! leaves such a group uncached. Slots always use byte stride; the fork's block-padded stride
+//! (byte stride off) is not offered.
 
 use core::fmt;
 use core::num::NonZeroU32;
@@ -43,6 +55,54 @@ pub enum EvictionPolicy {
     Lru { second_chance: u8 },
     /// Least frequently used with exponential decay; `half_life` counts planned unique ids.
     Lfu { half_life: NonZeroU32 },
+}
+
+/// The routing the bank serves: layer ids are below `n_layer`, expert ids below `n_expert`, and
+/// one token selects `n_used` experts per layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Routing {
+    n_layer: u32,
+    n_expert: u32,
+    n_used: u32,
+}
+
+impl Routing {
+    /// Every `(layer, expert)` key must fit below `u32::MAX`, the bank's empty marker.
+    pub fn new(n_layer: u32, n_expert: u32, n_used: u32) -> Result<Self, BankError> {
+        let keys = u64::from(n_layer) * u64::from(n_expert);
+        if n_layer == 0
+            || n_expert == 0
+            || n_used == 0
+            || n_used > n_expert
+            || keys >= u64::from(NIL)
+        {
+            return Err(BankError::BadRouting {
+                n_layer,
+                n_expert,
+                n_used,
+            });
+        }
+        Ok(Self {
+            n_layer,
+            n_expert,
+            n_used,
+        })
+    }
+
+    #[must_use]
+    pub const fn n_layer(&self) -> u32 {
+        self.n_layer
+    }
+
+    #[must_use]
+    pub const fn n_expert(&self) -> u32 {
+        self.n_expert
+    }
+
+    #[must_use]
+    pub const fn n_used(&self) -> u32 {
+        self.n_used
+    }
 }
 
 /// The record layout of one group: its layers and the bytes of one expert.
@@ -127,7 +187,7 @@ impl GroupGeometry {
 /// The sized groups of a bank.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BankGeometry {
-    n_expert: u32,
+    routing: Routing,
     groups: Vec<GroupGeometry>,
 }
 
@@ -135,24 +195,24 @@ impl BankGeometry {
     /// Splits `budget_bytes` among `layouts` by their share of the expert bytes and gives each
     /// group as many slots as fit, at most one per `(layer, expert)`.
     ///
-    /// `slot_align` must be a power of two. A group that would get fewer than `n_used` slots
-    /// (the experts one token selects in a layer) cannot serve a token and is an error.
+    /// `slot_align` must be a power of two. A group that would get fewer slots than the experts
+    /// one token selects in a layer cannot serve a token and is an error.
     pub fn plan(
         budget_bytes: u64,
         slot_align: u64,
-        n_expert: u32,
-        n_used: u32,
+        routing: Routing,
         layouts: Vec<BankGroupLayout>,
     ) -> Result<Self, BankError> {
         if !slot_align.is_power_of_two() {
             return Err(BankError::BadAlignment(slot_align));
         }
-        if n_expert == 0 || n_used == 0 || n_used > n_expert {
-            return Err(BankError::BadExpertCount { n_expert, n_used });
-        }
+        let (n_expert, n_used) = (routing.n_expert, routing.n_used);
         let mut seen: Vec<u32> = Vec::new();
         for layout in &layouts {
             for &layer in &layout.layers {
+                if layer >= routing.n_layer {
+                    return Err(BankError::LayerOutOfRange(layer));
+                }
                 if seen.contains(&layer) {
                     return Err(BankError::LayerInTwoGroups(layer));
                 }
@@ -205,7 +265,7 @@ impl BankGeometry {
                 n_slots,
             });
         }
-        Ok(Self { n_expert, groups })
+        Ok(Self { routing, groups })
     }
 
     #[must_use]
@@ -214,8 +274,8 @@ impl BankGeometry {
     }
 
     #[must_use]
-    pub const fn n_expert(&self) -> u32 {
-        self.n_expert
+    pub const fn routing(&self) -> Routing {
+        self.routing
     }
 }
 
@@ -245,10 +305,12 @@ pub enum BankError {
         record_bytes: u64,
     },
     BadAlignment(u64),
-    BadExpertCount {
+    BadRouting {
+        n_layer: u32,
         n_expert: u32,
         n_used: u32,
     },
+    LayerOutOfRange(u32),
     LayerInTwoGroups(u32),
     SizeOverflow,
     GroupTooSmall {
@@ -288,10 +350,15 @@ impl fmt::Display for BankError {
             Self::BadAlignment(a) => {
                 write!(f, "expert bank: slot alignment {a} is not a power of two")
             }
-            Self::BadExpertCount { n_expert, n_used } => write!(
+            Self::BadRouting {
+                n_layer,
+                n_expert,
+                n_used,
+            } => write!(
                 f,
-                "expert bank: {n_used} experts per token out of {n_expert} is not a routing"
+                "expert bank: {n_used} of {n_expert} experts per token in {n_layer} layers is not a routing"
             ),
+            Self::LayerOutOfRange(l) => write!(f, "expert bank: layer {l} is out of range"),
             Self::LayerInTwoGroups(l) => write!(f, "expert bank: layer {l} is in two groups"),
             Self::SizeOverflow => write!(f, "expert bank: size overflow"),
             Self::GroupTooSmall {
@@ -479,6 +546,7 @@ impl GroupBank {
 #[derive(Debug)]
 pub struct ExpertBank {
     n_expert: u32,
+    n_used: u32,
     policy: EvictionPolicy,
     groups: Vec<GroupBank>,
     /// `[max layer + 1]` (group, local layer) of each layer, or NIL.
@@ -494,15 +562,9 @@ impl ExpertBank {
     /// An empty bank: every slot free, every frequency zero.
     #[must_use]
     pub fn new(geometry: &BankGeometry, policy: EvictionPolicy) -> Self {
-        let n_expert = geometry.n_expert;
+        let n_expert = geometry.routing.n_expert;
         let lfu = matches!(policy, EvictionPolicy::Lfu { .. });
-        let max_layer = geometry
-            .groups
-            .iter()
-            .flat_map(|g| g.layers.iter().copied())
-            .max()
-            .map_or(0, |l| l as usize + 1);
-        let mut layer_of = vec![(NIL, NIL); max_layer];
+        let mut layer_of = vec![(NIL, NIL); geometry.routing.n_layer as usize];
         for (gi, g) in geometry.groups.iter().enumerate() {
             for (li, &layer) in g.layers.iter().enumerate() {
                 layer_of[layer as usize] = (gi as u32, li as u32);
@@ -510,6 +572,7 @@ impl ExpertBank {
         }
         Self {
             n_expert,
+            n_used: geometry.routing.n_used,
             policy,
             groups: geometry
                 .groups
@@ -556,7 +619,7 @@ impl ExpertBank {
 
     /// Records that the accelerator may read `layer`'s selected `ids` from their slots until
     /// four other layers have been looked up. Every lookup protects its layer before it plans.
-    pub fn protect(&mut self, layer: u32, ids: &[u32]) -> Result<(), BankError> {
+    fn protect(&mut self, layer: u32, ids: &[u32]) -> Result<(), BankError> {
         self.locate(layer)?;
         self.check_ids(layer, ids)?;
         self.window.protect(layer, ids);
@@ -576,12 +639,7 @@ impl ExpertBank {
     /// the caller must read before anything uses the slots. Every error is found before the
     /// bank changes, except a search that finds no victim after the up-front checks passed,
     /// which the checks make unreachable and which is reported rather than assumed.
-    pub fn plan(
-        &mut self,
-        layer: u32,
-        ids: &[u32],
-        promote: bool,
-    ) -> Result<FillPlan<'_>, BankError> {
+    fn plan(&mut self, layer: u32, ids: &[u32], promote: bool) -> Result<FillPlan<'_>, BankError> {
         let (gi, local) = self.locate(layer)?;
         self.check_ids(layer, ids)?;
         let n_expert = self.n_expert as usize;
@@ -724,7 +782,9 @@ impl ExpertBank {
             } else {
                 g.slot_of[old as usize] = NIL;
             }
-            let key = u32::try_from(base + e as usize).map_err(|_| BankError::SizeOverflow)?;
+            // Below n_layer * n_expert, which Routing keeps below u32::MAX.
+            #[allow(clippy::cast_possible_truncation)]
+            let key = (base + e as usize) as u32;
             g.key_of[s as usize] = key;
             g.slot_of[base + e as usize] = s;
             g.chance[s as usize] = 0;
@@ -760,9 +820,9 @@ pub enum RoutingKind {
     PromptStaged,
 }
 
-/// The effect of one replayed selection.
+/// The effect of one selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReplayOutcome<'a> {
+pub enum Selection<'a> {
     /// The bank planned the selection.
     Planned(FillPlan<'a>),
     /// The selection only looked the bank up.
@@ -770,22 +830,21 @@ pub enum ReplayOutcome<'a> {
 }
 
 impl ExpertBank {
-    /// Applies one recorded selection the way the fork's cache does: decode lookups protect
-    /// their layer and plan (promoting unless the batch is larger than 32 tokens of `n_used`
-    /// experts each); a prefill-bank batch protects its layer and only looks up; a staged
-    /// batch only looks up.
-    pub fn replay(
+    /// Applies the experts `ids` that `layer` selected on the path `kind`, the way the fork's
+    /// cache does: decode lookups protect their layer and plan (promoting unless the batch is
+    /// larger than 32 tokens' worth of selections); a prefill-bank batch protects its layer
+    /// and only looks up; a staged batch only looks up.
+    pub fn select(
         &mut self,
         layer: u32,
         kind: RoutingKind,
         ids: &[u32],
-        n_used: u32,
-    ) -> Result<ReplayOutcome<'_>, BankError> {
+    ) -> Result<Selection<'_>, BankError> {
         match kind {
             RoutingKind::Decode | RoutingKind::DecodeColumns => {
                 self.protect(layer, ids)?;
-                let promote = ids.len() <= 32 * n_used as usize;
-                self.plan(layer, ids, promote).map(ReplayOutcome::Planned)
+                let promote = ids.len() <= 32 * self.n_used as usize;
+                self.plan(layer, ids, promote).map(Selection::Planned)
             }
             RoutingKind::PromptBank => {
                 self.protect(layer, ids)?;
@@ -795,7 +854,7 @@ impl ExpertBank {
         }
     }
 
-    fn look_up(&mut self, layer: u32, ids: &[u32]) -> Result<ReplayOutcome<'_>, BankError> {
+    fn look_up(&mut self, layer: u32, ids: &[u32]) -> Result<Selection<'_>, BankError> {
         let (g, local) = self.locate(layer)?;
         self.check_ids(layer, ids)?;
         self.next_generation();
@@ -808,7 +867,7 @@ impl ExpertBank {
                 hits += usize::from(self.groups[g].slot_of[base + e as usize] != NIL);
             }
         }
-        Ok(ReplayOutcome::Looked { selected, hits })
+        Ok(Selection::Looked { selected, hits })
     }
 }
 
@@ -826,7 +885,7 @@ mod tests {
     fn bank(layers: u32, n_slots: u32, policy: EvictionPolicy) -> Result<ExpertBank, BankError> {
         let layout = BankGroupLayout::new((0..layers).collect(), 4096, 4096)?;
         let budget = 4096 * (u64::from(n_slots) + 1);
-        let geometry = BankGeometry::plan(budget, 4096, 8, 2, vec![layout])?;
+        let geometry = BankGeometry::plan(budget, 4096, Routing::new(layers, 8, 2)?, vec![layout])?;
         assert_eq!(geometry.groups()[0].n_slots(), n_slots);
         Ok(ExpertBank::new(&geometry, policy))
     }
@@ -956,6 +1015,53 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_batch_through_the_prefill_bank_protects_its_layer() -> TestResult {
+        for (kind, kept) in [
+            (RoutingKind::PromptBank, true),
+            (RoutingKind::PromptStaged, false),
+        ] {
+            let mut b = bank(6, 4, LFU)?;
+            b.select(1, RoutingKind::Decode, &[0, 1])?;
+            // Four other layers' prompt lookups move layer 1 out of the protection window.
+            for layer in 2..6 {
+                b.select(layer, RoutingKind::PromptBank, &[7])?;
+            }
+            // Layer 1's prompt batch finds both residents; on the bank path it protects them.
+            let looked = b.select(1, kind, &[0, 1, 1])?;
+            assert_eq!(
+                looked,
+                Selection::Looked {
+                    selected: 2,
+                    hits: 2
+                }
+            );
+            // Three misses, two free slots: only an unprotected layer-1 expert makes room.
+            let planned = b.select(0, RoutingKind::Decode, &[0, 1, 2]);
+            if kept {
+                assert_eq!(planned.err(), Some(BankError::NoEvictableSlot { layer: 0 }));
+            } else {
+                assert!(planned.is_ok());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_batches_beyond_32_tokens_take_the_scan_path() -> TestResult {
+        // 32 tokens of 2 selections promote; one more selection is a prefill scan.
+        for (n_ids, parked) in [(64, false), (65, true)] {
+            let mut b = bank(1, 4, EvictionPolicy::Lru { second_chance: 0 })?;
+            b.select(0, RoutingKind::Decode, &[0, 1, 2, 3])?;
+            let mut ids = vec![4; n_ids];
+            ids[0] = 3;
+            b.select(0, RoutingKind::DecodeColumns, &ids)?;
+            let slot = b.resident_slot(0, 4)?;
+            assert_eq!(slot == Some(b.groups[0].head), parked, "{n_ids} ids");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lfu_keeps_the_frequent_expert_and_evicts_the_rare_one() -> TestResult {
         let mut b = bank(1, 2, LFU)?;
         for _ in 0..5 {
@@ -1024,7 +1130,7 @@ mod tests {
             BankGroupLayout::new(vec![11], 10_878_976, 10_878_976)?,
             BankGroupLayout::new(vec![12, 44], 9_306_112, 9_306_112)?,
         ];
-        let g = BankGeometry::plan(78_000 << 20, 2 << 20, 288, 8, layouts)?;
+        let g = BankGeometry::plan(78_000 << 20, 2 << 20, Routing::new(46, 288, 8)?, layouts)?;
         let got: Vec<(u64, u32)> = g
             .groups()
             .iter()
@@ -1074,16 +1180,37 @@ mod tests {
     #[test]
     fn geometry_rejects_bad_layouts() -> TestResult {
         let l = |layers: Vec<u32>| BankGroupLayout::new(layers, 4096, 4096);
+        let r = Routing::new(4, 8, 2)?;
         assert_eq!(
-            BankGeometry::plan(1 << 20, 3000, 8, 2, vec![l(vec![0])?]).err(),
+            BankGeometry::plan(1 << 20, 4096, r, vec![l(vec![4])?]).err(),
+            Some(BankError::LayerOutOfRange(4))
+        );
+        for (n_layer, n_expert, n_used) in [
+            (0, 8, 2),
+            (4, 0, 1),
+            (4, 8, 0),
+            (4, 8, 9),
+            (1 << 16, 1 << 16, 8),
+        ] {
+            assert_eq!(
+                Routing::new(n_layer, n_expert, n_used).err(),
+                Some(BankError::BadRouting {
+                    n_layer,
+                    n_expert,
+                    n_used
+                })
+            );
+        }
+        assert_eq!(
+            BankGeometry::plan(1 << 20, 3000, r, vec![l(vec![0])?]).err(),
             Some(BankError::BadAlignment(3000))
         );
         assert_eq!(
-            BankGeometry::plan(1 << 20, 4096, 8, 2, vec![l(vec![0, 1])?, l(vec![1])?]).err(),
+            BankGeometry::plan(1 << 20, 4096, r, vec![l(vec![0, 1])?, l(vec![1])?]).err(),
             Some(BankError::LayerInTwoGroups(1))
         );
         assert_eq!(
-            BankGeometry::plan(4096 * 2, 4096, 8, 2, vec![l(vec![0])?]).err(),
+            BankGeometry::plan(4096 * 2, 4096, r, vec![l(vec![0])?]).err(),
             Some(BankError::GroupTooSmall {
                 first_layer: 0,
                 n_slots: 1,
@@ -1098,7 +1225,7 @@ mod tests {
             })
         );
         // Never more slots than keys.
-        let g = BankGeometry::plan(1 << 30, 4096, 8, 2, vec![l(vec![0])?])?;
+        let g = BankGeometry::plan(1 << 30, 4096, r, vec![l(vec![0])?])?;
         assert_eq!(g.groups()[0].n_slots(), 8);
         Ok(())
     }
