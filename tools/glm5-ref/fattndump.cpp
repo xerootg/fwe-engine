@@ -1,8 +1,8 @@
 // fattndump: the fork CPU build's flash attention at GLM-5.3-Flash's real latent width (512) on built
 // inputs, as the latent attention layers call it (F32 queries, an F16 cache whose rows are keys and
 // values both, an F16 selection mask of 0 and -inf, scale 1/16). The tiny GGUF's latent is 64
-// wide, one F16 dot chunk; these cases cover the 8-chunk dot, partial and multiple cache tiles and
-// queries that see nothing.
+// wide, one F16 dot chunk, and its cache views are 256 cells; these cases cover the 8-chunk dot,
+// partial and multiple cache tiles, queries that see nothing and the split-KV path.
 //
 // usage: fattndump OUT_DIR
 //
@@ -12,10 +12,15 @@
 //   <case>_cache  [512, cells] F16         the F16 rounding of 2 h(d + 512 c + 2^24)
 //   <case>_mask   [cells, n_q] F16         0 where query i sees cell c, else -inf: i % 7 == 5 sees
 //                                          nothing; otherwise c <= LAST + i and h(c + 4096 i + 2^25) > -0.4
-//   <case>_out    [512, heads, n_q] F32    ggml_flash_attn_ext(q, cache, cache, mask, 1/16)
-// Cases: rows (n_q 3, heads 64, cells 300, LAST 150: fewer queries than a tile, so one query at a
-// time) and tiled (n_q 64, heads 2, cells 200, LAST 100: the tiled path over three full tiles and a
-// partial one). h is clampdump.cpp's libm-free hash, so any implementation can rebuild the inputs.
+//   <case>_out    [512, heads, n_q] F32    ggml_flash_attn_ext(q, cache, cache, mask, 1/16) on
+//                                          THREADS threads
+// Only the outputs need committing: h is clampdump.cpp's libm-free hash, so any implementation can
+// rebuild the inputs. Cases (name: n_q, heads, cells, LAST, THREADS):
+//   rows: 6, 64, 300, 150, 1       fewer queries than a tile, so one query at a time
+//   tiled: 64, 2, 200, 150, 1      the tiled path over three full cache tiles and a partial one
+//   split1, split4, split16: 1, 64, 700, 600, 1 / 4 / 16
+//                                  one query over 512 cells or more: the cells split into one
+//                                  chunk per thread (the last chunks of 16 see nothing)
 #include "ggml.h"
 #include "ggml-cpu.h"
 #include <cmath>
@@ -48,7 +53,7 @@ static void dump(std::ofstream & manifest, const std::string & out, const std::s
 }
 
 static void run(std::ofstream & manifest, const std::string & out, const char * name, int64_t n_q, int64_t heads,
-                int64_t cells, int64_t last) {
+                int64_t cells, int64_t last, int threads) {
     ggml_init_params cp = { 256u << 20, nullptr, false };
     ggml_context * ctx = ggml_init(cp);
     ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n_q, heads);
@@ -72,7 +77,7 @@ static void run(std::ofstream & manifest, const std::string & out, const char * 
     ggml_prec_set_acc(o, GGML_PREC_F32); // as build_attn_mha sets it
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, o);
-    if (ggml_graph_compute_with_ctx(ctx, gf, 1) != GGML_STATUS_SUCCESS) { fprintf(stderr, "compute failed\n"); exit(1); }
+    if (ggml_graph_compute_with_ctx(ctx, gf, threads) != GGML_STATUS_SUCCESS) { fprintf(stderr, "compute failed\n"); exit(1); }
     const std::string n = name;
     dump(manifest, out, n + "_q", q);
     dump(manifest, out, n + "_cache", k);
@@ -86,7 +91,10 @@ int main(int argc, char ** argv) {
     ggml_cpu_init();
     const std::string out = argv[1];
     std::ofstream manifest(out + "/manifest.tsv");
-    run(manifest, out, "rows", 3, 64, 300, 150);
-    run(manifest, out, "tiled", 64, 2, 200, 100);
+    run(manifest, out, "rows", 6, 64, 300, 150, 1);
+    run(manifest, out, "tiled", 64, 2, 200, 150, 1);
+    run(manifest, out, "split1", 1, 64, 700, 600, 1);
+    run(manifest, out, "split4", 1, 64, 700, 600, 4);
+    run(manifest, out, "split16", 1, 64, 700, 600, 16);
     return 0;
 }

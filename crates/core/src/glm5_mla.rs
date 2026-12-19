@@ -21,6 +21,7 @@
 //! `mul_add`.
 
 use core::fmt;
+use core::num::NonZeroUsize;
 
 use crate::ggml_dot::DotMatrix;
 use crate::ggml_ops::{F16_DOT_CHUNK, OpError, rms_norm, soft_max_f32, vec_dot_f16_f32};
@@ -31,8 +32,9 @@ use crate::quant::{QuantError, f16_to_f32, f32_to_f16};
 /// tiled path.
 pub const FA_TILE: usize = 64;
 
-/// From this many cache cells on, a call with a single query takes ggml's split-KV path, whose
-/// rounding depends on the thread count. [`MlaSpec::attend`] refuses that case.
+/// From this many cache cells on, a call with a single query takes ggml's split-KV path: the cells
+/// are cut into one chunk per thread, each chunk runs the row path without its final division,
+/// and the chunks are merged. Its rounding depends on the thread count.
 pub const FA_SPLIT_KV_CELLS: usize = 512;
 
 /// Why a latent attention step could not run.
@@ -46,9 +48,12 @@ pub enum MlaError {
         expected: usize,
         actual: usize,
     },
-    /// One query over [`FA_SPLIT_KV_CELLS`] or more cells: the fork splits the cells over its
-    /// threads there, and that path is not reproduced.
-    SplitKv { cells: usize },
+    /// A slice whose length must be a positive multiple of a row is not.
+    NotRows {
+        name: &'static str,
+        row: usize,
+        actual: usize,
+    },
     /// A weight matrix's size does not fit its shape, or an activation could not be quantized.
     Quant(QuantError),
     /// A ggml op refused its input.
@@ -76,10 +81,9 @@ impl fmt::Display for MlaError {
                 expected,
                 actual,
             } => write!(f, "{name}: expected {expected} values, got {actual}"),
-            Self::SplitKv { cells } => write!(
+            Self::NotRows { name, row, actual } => write!(
                 f,
-                "one query over {cells} cache cells takes the fork's split-KV path, which is not \
-                 reproduced"
+                "{name}: {actual} values are not a positive number of {row}-value rows"
             ),
             Self::Quant(e) => write!(f, "MLA weight: {e}"),
             Self::Op(e) => write!(f, "MLA op: {e}"),
@@ -243,33 +247,37 @@ impl MlaSpec {
         })
     }
 
-    /// Flash attention of `queries` (`[n][heads][latent]`, absorbed) over the F16 latent cache
-    /// `cache` (`[cells][latent]`, a cell's index is its place in the fork's cache view).
-    /// `attends[i * cells + c]` says whether query `i` sees cell `c` (the selection mask: 0 where
-    /// true, `-inf` where false). `out` is `[n][heads][latent]`.
+    /// Flash attention of one sequence's `queries` (`[n][heads][latent]`, absorbed) over the F16
+    /// latent cache `cache` (`[cells][latent]`): the whole cache view the fork's attention gets
+    /// for the call, its `n_kv` cells, unused ones included, a cell's index being its place in
+    /// the view. `attends[i * cells + c]` says whether query `i` sees cell `c` (the selection
+    /// mask: 0 where true, `-inf` where false). `threads` is the fork's thread count for the op.
+    /// `out` is `[n][heads][latent]`.
     ///
-    /// The path is the fork's: fewer than [`FA_TILE`] queries run one at a time in cell order with
-    /// an online softmax; [`FA_TILE`] or more run tiled, [`FA_TILE`] cells per tile. One query
-    /// over [`FA_SPLIT_KV_CELLS`] cells or more fails with [`MlaError::SplitKv`].
+    /// The path is the fork's for one stream: fewer than [`FA_TILE`] queries run one at a time in
+    /// cell order with an online softmax, [`FA_TILE`] or more run tiled, and one query over
+    /// [`FA_SPLIT_KV_CELLS`] cells or more runs split over `threads` chunks of cells. Only the
+    /// split path depends on `threads`.
     pub fn attend(
         &self,
         queries: &[f32],
         cache: &[u16],
         attends: &[bool],
+        threads: NonZeroUsize,
         out: &mut [f32],
     ) -> Result<(), MlaError> {
         let row = self.heads * self.latent;
         if queries.is_empty() || !queries.len().is_multiple_of(row) {
-            return Err(MlaError::Length {
+            return Err(MlaError::NotRows {
                 name: "queries",
-                expected: row,
+                row,
                 actual: queries.len(),
             });
         }
         if cache.is_empty() || !cache.len().is_multiple_of(self.latent) {
-            return Err(MlaError::Length {
+            return Err(MlaError::NotRows {
                 name: "cache",
-                expected: self.latent,
+                row: self.latent,
                 actual: cache.len(),
             });
         }
@@ -277,16 +285,22 @@ impl MlaSpec {
         let cells = cache.len() / self.latent;
         check_len("attends", attends, n.saturating_mul(cells))?;
         check_len("attention out", out, queries.len())?;
-        if n == 1 && cells >= FA_SPLIT_KV_CELLS {
-            return Err(MlaError::SplitKv { cells });
-        }
         let scale = self.kq_scale();
         let rows = queries.chunks_exact(self.latent);
         let outs = out.chunks_exact_mut(self.latent);
+        if n == 1 && cells >= FA_SPLIT_KV_CELLS {
+            let chunk = cells.div_ceil(threads.get());
+            let mut part = vec![0.0; self.latent];
+            for (q, o) in rows.zip(outs) {
+                split_kv(q, cache, attends, scale, chunk, &mut part, o)?;
+            }
+            return Ok(());
+        }
         if n < FA_TILE {
             for (i, (q, o)) in rows.zip(outs).enumerate() {
                 let seen = &attends[i / self.heads * cells..][..cells];
-                attend_row(q, cache, seen, scale, o)?;
+                let (_, sum) = accumulate(q, cache, seen, scale, o)?;
+                divide(o, sum);
             }
             return Ok(());
         }
@@ -348,20 +362,21 @@ fn norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<(), MlaE
 }
 
 /// One query head over the cache in cell order (`ggml_compute_forward_flash_attn_ext_f16_heads`;
-/// the one-head path rounds the same). For each seen cell: the score `dot * scale + 0` (the mask
-/// value of a seen cell; three ops, no fusion), then either a new maximum (`ms = expf(old - new)`
-/// scales the accumulator, `vs = 1`) or `vs = expf(s - max)`; the value row is added as
-/// `acc = v * vs + acc` (`fmla`) and the sum as `S = S * ms + vs` (GCC's `fmadd`). At the end
-/// the accumulator is scaled by `1 / S` (0 when nothing was seen).
-fn attend_row(
+/// the one-head path rounds the same), without the final division: `acc` receives the weighted
+/// value sum, and the running maximum and weight sum are returned. For each seen cell: the score
+/// `dot * scale + 0` (the mask value of a seen cell; three ops, no fusion), then either a new
+/// maximum (`ms = expf(old - new)` scales the accumulator, `vs = 1`) or `vs = expf(s - max)`; the
+/// value row is added as `acc = v * vs + acc` (`fmla`) and the sum as `S = S * ms + vs` (GCC's
+/// `fmadd`).
+fn accumulate(
     q: &[f32],
     cache: &[u16],
     seen: &[bool],
     scale: f32,
-    out: &mut [f32],
-) -> Result<(), MlaError> {
+    acc: &mut [f32],
+) -> Result<(f32, f32), MlaError> {
     let d = q.len();
-    out.fill(0.0);
+    acc.fill(0.0);
     let mut sum = 0.0_f32;
     let mut max = f32::NEG_INFINITY;
     for (k, _) in cache.chunks_exact(d).zip(seen).filter(|&(_, &s)| s) {
@@ -370,22 +385,62 @@ fn attend_row(
             let old = max;
             max = s;
             let ms = (old - max).exp();
-            for o in out.iter_mut() {
+            for o in acc.iter_mut() {
                 *o *= ms;
             }
             (ms, 1.0)
         } else {
             (1.0, (s - max).exp())
         };
-        for (o, &v) in out.iter_mut().zip(k) {
+        for (o, &v) in acc.iter_mut().zip(k) {
             *o = f16_to_f32(v).mul_add(vs, *o);
         }
         sum = sum.mul_add(ms, vs);
     }
+    Ok((max, sum))
+}
+
+/// The end of every path: `out *= 1 / sum`, or by 0 when nothing was seen.
+fn divide(out: &mut [f32], sum: f32) {
     let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
     for o in out.iter_mut() {
         *o *= inv;
     }
+}
+
+/// One query head through ggml's split-KV path (`ggml_flash_attn_ext_reduce_partials`): the
+/// cells in chunks of `chunk` from cell 0, each [`accumulate`]d on its own, then merged in chunk
+/// order, skipping chunks that saw nothing: `new = fmaxf(max, chunk max)`, `old = expf(max -
+/// new)`, `fresh = expf(chunk max - new)`, `acc = acc * old + (part * fresh)` and the same for the
+/// sum, the product with `old` fused (GCC's `fmadd` and `fmla`). Then [`divide`].
+fn split_kv(
+    q: &[f32],
+    cache: &[u16],
+    seen: &[bool],
+    scale: f32,
+    chunk: usize,
+    part: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), MlaError> {
+    let d = q.len();
+    out.fill(0.0);
+    let mut sum = 0.0_f32;
+    let mut max = f32::NEG_INFINITY;
+    for (cells, seen) in cache.chunks(chunk * d).zip(seen.chunks(chunk)) {
+        let (part_max, part_sum) = accumulate(q, cells, seen, scale, part)?;
+        if part_sum == 0.0 {
+            continue;
+        }
+        let new = max.max(part_max);
+        let old = (max - new).exp();
+        let fresh = (part_max - new).exp();
+        for (o, &p) in out.iter_mut().zip(part.iter()) {
+            *o = o.mul_add(old, p * fresh);
+        }
+        sum = sum.mul_add(old, part_sum * fresh);
+        max = new;
+    }
+    divide(out, sum);
     Ok(())
 }
 
@@ -408,7 +463,9 @@ impl Tile {
     /// (`ggml_compute_forward_flash_attn_ext_tiled`), cells in tiles of [`FA_TILE`] from cell 0.
     /// Per tile: each score is a chain of fused multiply-adds over the latent channels from 0
     /// (`simd_gemm`), scaled, padded with `-inf` past the last cell and added to the mask; a tile
-    /// with no seen cell is skipped. Otherwise the new maximum `max(old, tile max)` rescales the
+    /// that this query does not see is skipped (ggml skips a tile no query of its query tile sees
+    /// and otherwise adds the tile's rows with weight 0, which changes nothing unless the
+    /// accumulator holds -0). Otherwise the new maximum `max(old, tile max)` rescales the
     /// accumulator and the sum by `expf(old - new)` when it grew, [`soft_max_f32`] over the whole
     /// tile adds its `f64` sum to the `f32` sum (rounded once), and each accumulator channel takes
     /// a chain of fused multiply-adds over the tile's 64 weights (`simd_gemm`; the weights of
@@ -423,6 +480,9 @@ impl Tile {
     ) -> Result<(), MlaError> {
         let d = q.len();
         out.fill(0.0);
+        // ggml zeroes its value tile once per query tile; a partial cache tile leaves the rows past
+        // its end as the previous tile left them, weighted by 0.
+        self.rows.fill(0.0);
         let mut sum = 0.0_f32;
         let mut max = f32::NEG_INFINITY;
         for (cells, seen) in cache.chunks(FA_TILE * d).zip(seen.chunks(FA_TILE)) {
@@ -466,16 +526,13 @@ impl Tile {
             sum = (f64::from(sum) + tile_sum) as f32;
             for (j, o) in out.iter_mut().enumerate() {
                 let mut acc = *o;
-                for (c, &p) in self.kq.iter().enumerate().take(cells.len() / d) {
+                for (c, &p) in self.kq.iter().enumerate() {
                     acc = self.rows[c * d + j].mul_add(p, acc);
                 }
                 *o = acc;
             }
         }
-        let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
-        for o in out.iter_mut() {
-            *o *= inv;
-        }
+        divide(out, sum);
         Ok(())
     }
 }
@@ -483,6 +540,8 @@ impl Tile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ONE: NonZeroUsize = NonZeroUsize::MIN;
 
     fn spec() -> Result<MlaSpec, MlaError> {
         MlaSpec::new(2, 4, 64, 16, 8, 1e-6)
@@ -498,10 +557,12 @@ mod tests {
             .collect()
     }
 
-    /// The same latent rows at other cells give the same bits: nothing in the attention depends
-    /// on where a row sits, so no rotation or position enters.
+    /// The same latent rows at other cells give the same bits: `attend` has no position input,
+    /// and nothing in it depends on where a row sits. (That the projections take no position is
+    /// shown by the fixture test: the fork's queries and latents at every position match
+    /// projections computed from the layer input alone.)
     #[test]
-    fn attention_does_not_depend_on_cell_positions() -> Result<(), MlaError> {
+    fn moving_the_seen_rows_to_other_cells_keeps_every_bit() -> Result<(), MlaError> {
         let s = spec()?;
         let (latent, cells) = (s.latent(), 40);
         let queries: Vec<f32> = (0..s.heads() * latent)
@@ -515,7 +576,7 @@ mod tests {
                 *a = true;
             }
             let mut out = vec![0.0; queries.len()];
-            s.attend(&queries, &cache, &attends, &mut out)?;
+            s.attend(&queries, &cache, &attends, ONE, &mut out)?;
             Ok::<_, MlaError>(out)
         };
         let at_start = run(0)?;
@@ -538,29 +599,82 @@ mod tests {
         let queries = vec![1.0; s.heads() * latent];
         let cache = row(3, latent).repeat(4);
         let mut out = vec![7.0; queries.len()];
-        s.attend(&queries, &cache, &[false; 4], &mut out)?;
+        s.attend(&queries, &cache, &[false; 4], ONE, &mut out)?;
         assert!(out.iter().all(|&v| v.to_bits() == 0));
         Ok(())
     }
 
+    /// A Q8_0 matrix of `rows` rows of `cols` built values.
+    fn q8_matrix(seed: usize, rows: usize, cols: usize) -> Result<Vec<u8>, MlaError> {
+        use crate::ggml_dot::{ActivationFormat, quantize_activation_row};
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|i| ((seed * 7919 + i * 31) % 211) as f32 / 105.5 - 1.0)
+            .collect();
+        let mut out = vec![0_u8; ActivationFormat::Q8_0.row_bytes(cols)? * rows];
+        let row_bytes = out.len() / rows;
+        for (xr, or) in x.chunks_exact(cols).zip(out.chunks_exact_mut(row_bytes)) {
+            quantize_activation_row(ActivationFormat::Q8_0, xr, or)?;
+        }
+        Ok(out)
+    }
+
+    /// With every width distinct, `k_b` and `v_b` are cut per head as the GGUF stacks them: head
+    /// `h` of `k_b` is its `latent` rows of `key_dim` from row `h * latent`, head `h` of `v_b` its
+    /// `value_dim` rows of `latent` from row `h * value_dim`.
     #[test]
-    fn one_query_over_the_split_threshold_is_refused() -> Result<(), MlaError> {
-        let s = spec()?;
-        let latent = s.latent();
-        let queries = vec![0.5; s.heads() * latent];
-        let cache = vec![0_u16; FA_SPLIT_KV_CELLS * latent];
-        let attends = vec![true; FA_SPLIT_KV_CELLS];
-        let mut out = vec![0.0; queries.len()];
-        assert_eq!(
-            s.attend(&queries, &cache, &attends, &mut out),
-            Err(MlaError::SplitKv {
-                cells: FA_SPLIT_KV_CELLS
-            })
-        );
-        let two = queries.repeat(2);
-        let mut out = vec![0.0; two.len()];
-        let attends = vec![true; 2 * FA_SPLIT_KV_CELLS];
-        s.attend(&two, &cache, &attends, &mut out)?;
+    fn per_head_blocks_follow_the_gguf_layout() -> Result<(), MlaError> {
+        use crate::ggml_dot::DotWeight;
+        let (heads, hidden, q_rank, latent, key, value) = (3, 96, 32, 64, 160, 128);
+        let s = MlaSpec::new(heads, q_rank, latent, key, value, 1e-6)?;
+        let q_a = q8_matrix(1, q_rank, hidden)?;
+        let q_b = q8_matrix(2, heads * key, q_rank)?;
+        let kv_a = q8_matrix(3, latent, hidden)?;
+        let k_heads: Vec<Vec<u8>> = (0..heads)
+            .map(|h| q8_matrix(10 + h, latent, key))
+            .collect::<Result<_, _>>()?;
+        let v_heads: Vec<Vec<u8>> = (0..heads)
+            .map(|h| q8_matrix(20 + h, value, latent))
+            .collect::<Result<_, _>>()?;
+        let out_w = q8_matrix(4, hidden, heads * value)?;
+        let (k_b, v_b) = (k_heads.concat(), v_heads.concat());
+        let norm_q = vec![1.0; q_rank];
+        let norm_kv = vec![1.0; latent];
+        fn m(d: &[u8]) -> DotMatrix<'_> {
+            DotMatrix::new(DotWeight::Q8_0, d)
+        }
+        let w = MlaWeights {
+            q_a: m(&q_a),
+            q_a_norm: &norm_q,
+            q_b: m(&q_b),
+            kv_a: m(&kv_a),
+            kv_a_norm: &norm_kv,
+            k_b: m(&k_b),
+            v_b: m(&v_b),
+            out: m(&out_w),
+        };
+        let x: Vec<f32> = (0..hidden).map(|i| (i % 17) as f32 / 8.5 - 1.0).collect();
+        let p = s.project(&w, &x)?;
+        for (h, kh) in k_heads.iter().enumerate() {
+            let mut want = vec![0.0; latent];
+            DotMatrix::new(DotWeight::Q8_0, kh).mat_vec(&p.q[h * key..(h + 1) * key], &mut want)?;
+            assert_eq!(
+                p.q_absorbed[h * latent..(h + 1) * latent],
+                want[..],
+                "k_b head {h}"
+            );
+        }
+        let attn: Vec<f32> = (0..heads * latent)
+            .map(|i| (i % 23) as f32 / 11.5 - 1.0)
+            .collect();
+        let mut values = vec![0.0; heads * value];
+        let mut out = vec![0.0; hidden];
+        s.output(&w, &attn, &mut values, &mut out)?;
+        for (h, vh) in v_heads.iter().enumerate() {
+            let mut want = vec![0.0; value];
+            DotMatrix::new(DotWeight::Q8_0, vh)
+                .mat_vec(&attn[h * latent..(h + 1) * latent], &mut want)?;
+            assert_eq!(values[h * value..(h + 1) * value], want[..], "v_b head {h}");
+        }
         Ok(())
     }
 
@@ -584,22 +698,22 @@ mod tests {
         let cache = vec![0_u16; 3 * latent];
         let mut out = vec![0.0; queries.len()];
         assert!(matches!(
-            s.attend(&queries, &cache, &[true; 2], &mut out),
+            s.attend(&queries, &cache, &[true; 2], ONE, &mut out),
             Err(MlaError::Length {
                 name: "attends",
                 ..
             })
         ));
         assert!(matches!(
-            s.attend(&queries[1..], &cache, &[true; 3], &mut out),
-            Err(MlaError::Length {
+            s.attend(&queries[1..], &cache, &[true; 3], ONE, &mut out),
+            Err(MlaError::NotRows {
                 name: "queries",
                 ..
             })
         ));
         assert!(matches!(
-            s.attend(&queries, &cache[1..], &[true; 3], &mut out),
-            Err(MlaError::Length { name: "cache", .. })
+            s.attend(&queries, &cache[1..], &[true; 3], ONE, &mut out),
+            Err(MlaError::NotRows { name: "cache", .. })
         ));
         Ok(())
     }

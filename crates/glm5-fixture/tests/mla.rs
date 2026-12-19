@@ -12,14 +12,16 @@
 //! walk three cache tiles.
 //!
 //! `data/mla/wide/` holds the fork's flash attention at the real latent width of 512 on built
-//! inputs (`tools/glm5-ref/fattndump.cpp`): 64 heads and three queries one at a time, and 64
-//! queries through the tiled path over three full cache tiles and a partial one, some queries
-//! seeing no cell at all.
+//! inputs (`tools/glm5-ref/fattndump.cpp`): 64 heads and six queries one at a time, 64 queries
+//! through the tiled path over three full cache tiles and a partial one, some queries seeing no
+//! cell at all, and one query over 700 cells, which the fork splits over its threads, at 1, 4
+//! and 16 threads (three different results).
 
 mod built;
 mod common;
 
 use std::error::Error;
+use std::num::NonZeroUsize;
 
 use built::h;
 use common::{Dumps, bits};
@@ -204,7 +206,7 @@ fn check(prompt: usize) -> TestResult {
             })
             .collect();
         let mut attn = vec![0.0; queries.len()];
-        spec.attend(&queries, &cache, &attends, &mut attn)?;
+        spec.attend(&queries, &cache, &attends, NonZeroUsize::MIN, &mut attn)?;
         let path = if tokens >= FA_TILE { "tiled" } else { "rows" };
         assert_eq!(
             bits(&attn),
@@ -289,7 +291,14 @@ fn tiled_prompt_over_three_cache_tiles_matches_the_fork() -> TestResult {
 /// One `fattndump` case: `n` queries of `heads` heads at the real latent width over `cells` cells,
 /// the queries up to `last + i` seeing their cells; the inputs are rebuilt from `h` as
 /// `fattndump.cpp` builds them, the output is the fork's.
-fn check_wide(case: &str, n: usize, heads: usize, cells: usize, last: usize) -> TestResult {
+fn check_wide(
+    case: &str,
+    n: usize,
+    heads: usize,
+    cells: usize,
+    last: usize,
+    threads: usize,
+) -> TestResult {
     const LATENT: usize = 512;
     let spec = MlaSpec::new(heads, 1, LATENT, 256, 256, 1e-6)?;
     let dumps = Dumps::open("mla/wide")?;
@@ -314,7 +323,8 @@ fn check_wide(case: &str, n: usize, heads: usize, cells: usize, last: usize) -> 
         })
         .collect();
     let mut out = vec![0.0; queries.len()];
-    spec.attend(&queries, &cache, &attends, &mut out)?;
+    let threads = NonZeroUsize::new(threads).ok_or("no threads")?;
+    spec.attend(&queries, &cache, &attends, threads, &mut out)?;
     assert_eq!(bits(&out), bits(&want), "{case}");
     assert!(out.iter().any(|&v| v != 0.0), "{case}: all zero");
     Ok(())
@@ -322,10 +332,25 @@ fn check_wide(case: &str, n: usize, heads: usize, cells: usize, last: usize) -> 
 
 #[test]
 fn real_width_queries_one_at_a_time_match_the_fork() -> TestResult {
-    check_wide("rows", 3, 64, 300, 150)
+    check_wide("rows", 6, 64, 300, 150, 1)
 }
 
 #[test]
 fn real_width_tiled_queries_match_the_fork() -> TestResult {
-    check_wide("tiled", 64, 2, 200, 100)
+    check_wide("tiled", 64, 2, 200, 150, 1)
+}
+
+#[test]
+fn real_width_split_kv_on_one_thread_matches_the_fork() -> TestResult {
+    check_wide("split1", 1, 64, 700, 600, 1)
+}
+
+#[test]
+fn real_width_split_kv_on_four_threads_matches_the_fork() -> TestResult {
+    check_wide("split4", 1, 64, 700, 600, 4)
+}
+
+#[test]
+fn real_width_split_kv_on_sixteen_threads_matches_the_fork() -> TestResult {
+    check_wide("split16", 1, 64, 700, 600, 16)
 }
