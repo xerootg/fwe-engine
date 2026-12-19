@@ -9,8 +9,8 @@
 //!    the bias, three roundings), the pool gate `gate x`, and the head weights `proj x` scaled by
 //!    `1 / sqrtf(head_dim * heads)`.
 //! 2. [`KpoolIndexerCache::push`]: the key and gate join the cache as F16 (the fork's indexer
-//!    cache has the attention cache's type, F16 by default, and fwe follows that default). Every [`IndexerSpec::pool`] tokens close a pool: per channel, a
-//!    softmax over the members of `gate + ape` weights the members' keys, and their sum is the
+//!    cache has the attention cache's type, F16 by default, and fwe follows that default). Every
+//!    [`IndexerSpec::pool`] tokens close a pool: per channel, a softmax over the members of `gate + ape` weights the members' keys, and their sum is the
 //!    pool's key, kept as F16 too. The members of the open pool are carried to the next step.
 //! 3. [`IndexerSpec::scores`]: per pool visible to the query at position `p` (the first
 //!    `(p + 1) / pool` pools: a pool is visible once its last member is at or before the query),
@@ -157,6 +157,7 @@ pub struct Selection {
     pool: usize,
     pools: Vec<usize>,
     tail: core::ops::Range<usize>,
+    cut_tied: bool,
 }
 
 impl Selection {
@@ -166,7 +167,16 @@ impl Selection {
         &self.pools
     }
 
-    /// The token positions of the open pool, attended whether or not any pool is picked.
+    /// `true` when the budget cut fell between equal scores. fwe then took the earlier pool; the
+    /// fork's top-k leaves the choice to its implementation, so such a query is not comparable
+    /// with the fork.
+    #[must_use]
+    pub const fn cut_tied(&self) -> bool {
+        self.cut_tied
+    }
+
+    /// The tail: the query's own pool from its first member up to the query, attended whether or
+    /// not any pool is picked (empty when the query is its pool's last member).
     #[must_use]
     pub fn tail(&self) -> core::ops::Range<usize> {
         self.tail.clone()
@@ -393,6 +403,7 @@ impl IndexerSpec {
         let mut pools: Vec<usize> = (0..scores.len())
             .filter(|&g| scores[g] > f32::NEG_INFINITY)
             .collect();
+        let mut cut_tied = false;
         if pools.len() > self.pool_budget {
             pools.select_nth_unstable_by(self.pool_budget - 1, |&a, &b| {
                 // No NaN is left, so `partial_cmp` is total here; -0 and +0 are equal.
@@ -401,6 +412,9 @@ impl IndexerSpec {
                     .unwrap_or(core::cmp::Ordering::Equal)
                     .then_with(|| a.cmp(&b))
             });
+            // The lowest picked score against the highest left out.
+            let last = scores[pools[self.pool_budget - 1]];
+            cut_tied = pools[self.pool_budget..].iter().any(|&g| scores[g] == last);
             pools.truncate(self.pool_budget);
             pools.sort_unstable();
         }
@@ -408,6 +422,7 @@ impl IndexerSpec {
             pool: self.pool,
             pools,
             tail: visible * self.pool..position + 1,
+            cut_tied,
         })
     }
 }
@@ -453,7 +468,7 @@ impl KpoolIndexerCache {
         self.pooled.len() / self.head_dim
     }
 
-    /// Members of the open pool (the tail's length).
+    /// Members of the open pool.
     #[must_use]
     pub fn open_len(&self) -> usize {
         self.open.len() / (2 * self.head_dim)
@@ -600,8 +615,10 @@ mod tests {
         let c = cache(&s, 17)?;
         let sel = s.select(&c, 16, &[1.0, 3.0, 2.0, 3.0])?;
         assert_eq!(sel.pools(), &[1, 3]);
+        assert!(!sel.cut_tied(), "the tie is inside the picked pools");
         let sel = s.select(&c, 16, &[2.0, 3.0, 2.0, 1.0])?;
         assert_eq!(sel.pools(), &[0, 1]);
+        assert!(sel.cut_tied());
         assert_eq!(
             sel.positions().collect::<Vec<_>>(),
             vec![0, 1, 2, 3, 4, 5, 6, 7, 16]
@@ -651,6 +668,7 @@ mod tests {
         let c = cache(&s, 12)?;
         let sel = s.select(&c, 11, &[-0.0, 0.0, 1.0])?;
         assert_eq!(sel.pools(), &[0, 2]);
+        assert!(sel.cut_tied());
         Ok(())
     }
 

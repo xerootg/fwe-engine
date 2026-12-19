@@ -72,7 +72,8 @@ pub fn rms_norm(x: &[f32], eps: f32, out: &mut [f32]) -> Result<(), OpError> {
 /// `1 / sqrtf(variance + eps)`.
 pub fn norm(x: &[f32], eps: f32, out: &mut [f32]) -> Result<(), OpError> {
     check_lengths(x, out.len())?;
-    let sum = x.iter().map(|&v| f64::from(v)).sum::<f64>() as f32;
+    // From +0 as ggml starts (Iterator::sum starts from -0).
+    let sum = x.iter().fold(0.0_f64, |s, &v| s + f64::from(v)) as f32;
     let mean = sum / x.len() as f32;
     for (o, &v) in out.iter_mut().zip(x) {
         *o = v - mean;

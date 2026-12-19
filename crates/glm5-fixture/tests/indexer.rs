@@ -225,6 +225,7 @@ fn check(prompt: usize) -> Result<usize, Box<dyn Error>> {
                     "tie at the budget, {what}"
                 );
                 assert_eq!(selection.pools().len(), spec.pool_budget(), "{what}");
+                assert!(!selection.cut_tied(), "{what}");
             } else {
                 assert_eq!(selection.pools().len(), visible, "{what}");
             }
