@@ -25,8 +25,24 @@ use crate::scalar_fma_x86::{HalfType, dot_half_rows_k_columns};
 use crate::simd_mixed_x86::dot_mixed_row_k_columns;
 use crate::simd_x86::eval_rows_k_col;
 
-/// Iterations workers spin before parking to eliminate wake latency between adjacent matmuls.
+/// Post-task spin iterations (~0.15 ms) bridging adjacent matmuls within one FFN/MoE block
+/// before workers park so idle periods and non-CPU stages burn zero background CPU.
 const WORKER_SPIN_ITERS: u32 = 4096;
+
+/// Prewake spin iterations (~1.2 ms) keeping prewoken workers hot across the preceding GPU
+/// stage (`hc_ffn` / `moe_router`) until the CPU dispatch arrives, while re-parking cleanly if
+/// no dispatch claims them.
+const PREWAKE_SPIN_ITERS: u32 = 32_768;
+
+/// Bit 63 of `PoolShared::state`: signals all workers to exit.
+const STATE_SHUTDOWN: u64 = 1u64 << 63;
+
+/// Low 12 bits of `PoolShared::state` and `PoolShared::wake_state` hold the active/prewoken
+/// background worker count (`0..=MAX_BG_WORKERS`), leaving 51 bits for the monotonic epoch.
+const STATE_EPOCH_SHIFT: u32 = 12;
+const STATE_ACTIVE_MASK: u64 = (1u64 << STATE_EPOCH_SHIFT) - 1;
+const MAX_BG_WORKERS: usize = STATE_ACTIVE_MASK as usize;
+const MAX_DISPATCH_EPOCH: u64 = (1u64 << (63 - STATE_EPOCH_SHIFT)) - 1;
 
 /// Minimum row count per thread before engaging background workers.
 const MIN_ROWS_PER_WORKER: usize = 8;
@@ -179,7 +195,7 @@ enum TaskPayload {
 ///
 /// Exclusive `&mut self` on `RowWorkerPool::execute_*` guarantees at most one active
 /// `DispatchTask` at any instant; all input/output pointers remain valid until
-/// `done_count == bg_total`, and each worker writes strictly disjoint row ranges.
+/// `done_count == active_threads - 1`, and each active worker writes strictly disjoint row ranges.
 struct DispatchTask {
     payload: TaskPayload,
     output_ptr: *mut f32,
@@ -194,19 +210,27 @@ unsafe impl Sync for DispatchTask {}
 unsafe impl Send for DispatchTask {}
 
 struct PoolShared {
-    epoch: AtomicU64,
+    /// Packed `STATE_SHUTDOWN | (epoch << STATE_EPOCH_SHIFT) | active_bg`.
+    state: AtomicU64,
+    /// Packed `(wake_epoch << STATE_EPOCH_SHIFT) | wake_bg`.
+    wake_state: AtomicU64,
     done_count: AtomicUsize,
-    shutdown: AtomicBool,
     worker_panicked: AtomicBool,
     worker_failed: AtomicBool,
     task_ptr: AtomicPtr<DispatchTask>,
     sleeping: Vec<AtomicBool>,
+    #[cfg(test)]
+    wake_events: Vec<AtomicU64>,
+    #[cfg(test)]
+    task_events: Vec<AtomicU64>,
 }
 
 /// Persistent row-parallel worker pool with zero locks and zero hot-path allocations.
 #[derive(Debug)]
 pub(crate) struct RowWorkerPool {
     num_threads: usize,
+    epoch: u64,
+    wake_epoch: u64,
     shared: Arc<PoolShared>,
     handles: Vec<JoinHandle<()>>,
     threads: Vec<Thread>,
@@ -214,8 +238,10 @@ pub(crate) struct RowWorkerPool {
 
 impl std::fmt::Debug for PoolShared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = self.state.load(Ordering::Relaxed);
         f.debug_struct("PoolShared")
-            .field("epoch", &self.epoch.load(Ordering::Relaxed))
+            .field("epoch", &((s & !STATE_SHUTDOWN) >> STATE_EPOCH_SHIFT))
+            .field("active_bg", &(s & STATE_ACTIVE_MASK))
             .field("workers", &self.sleeping.len())
             .finish()
     }
@@ -227,6 +253,12 @@ impl RowWorkerPool {
     pub fn new(num_threads: usize) -> Result<Self, std::io::Error> {
         let num_threads = num_threads.max(1);
         let bg_count = num_threads - 1;
+        if bg_count > MAX_BG_WORKERS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "worker pool thread count exceeds maximum",
+            ));
+        }
 
         let mut sleeping = Vec::with_capacity(bg_count);
         for _ in 0..bg_count {
@@ -234,13 +266,17 @@ impl RowWorkerPool {
         }
 
         let shared = Arc::new(PoolShared {
-            epoch: AtomicU64::new(0),
+            state: AtomicU64::new(0),
+            wake_state: AtomicU64::new(0),
             done_count: AtomicUsize::new(0),
-            shutdown: AtomicBool::new(false),
             worker_panicked: AtomicBool::new(false),
             worker_failed: AtomicBool::new(false),
             task_ptr: AtomicPtr::new(core::ptr::null_mut()),
             sleeping,
+            #[cfg(test)]
+            wake_events: (0..bg_count).map(|_| AtomicU64::new(0)).collect(),
+            #[cfg(test)]
+            task_events: (0..bg_count).map(|_| AtomicU64::new(0)).collect(),
         });
 
         let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(bg_count);
@@ -257,7 +293,7 @@ impl RowWorkerPool {
                     handles.push(handle);
                 }
                 Err(err) => {
-                    shared.shutdown.store(true, Ordering::SeqCst);
+                    shared.state.store(STATE_SHUTDOWN, Ordering::SeqCst);
                     for t in &threads {
                         t.unpark();
                     }
@@ -271,10 +307,50 @@ impl RowWorkerPool {
 
         Ok(Self {
             num_threads,
+            epoch: 0,
+            wake_epoch: 0,
             shared,
             handles,
             threads,
         })
+    }
+
+    /// Wakes the leading `active_threads.saturating_sub(1)` background workers ahead of an
+    /// upcoming CPU dispatch so kernel wake and core C-state exit overlap the preceding stage.
+    ///
+    /// Prewoken workers spin up to `PREWAKE_SPIN_ITERS` and park again if no task claims them.
+    pub fn prewake(&mut self, active_threads: usize) {
+        let wake_bg = active_threads.saturating_sub(1).min(self.threads.len());
+        if wake_bg == 0 {
+            return;
+        }
+        self.wake_epoch = if self.wake_epoch >= MAX_DISPATCH_EPOCH {
+            1
+        } else {
+            self.wake_epoch + 1
+        };
+        let packed = (self.wake_epoch << STATE_EPOCH_SHIFT) | (wake_bg as u64);
+        self.shared.wake_state.store(packed, Ordering::SeqCst);
+        for (i, thread) in self.threads[..wake_bg].iter().enumerate() {
+            if self.shared.sleeping[i].load(Ordering::SeqCst) {
+                thread.unpark();
+            }
+        }
+    }
+
+    /// Wakes all background workers ahead of a full-width dispatch.
+    pub fn prewake_all(&mut self) {
+        self.prewake(self.num_threads);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn sleeping_worker_count(&self) -> usize {
+        self.shared
+            .sleeping
+            .iter()
+            .filter(|s| s.load(Ordering::SeqCst))
+            .count()
     }
 
     #[must_use]
@@ -1331,20 +1407,44 @@ impl RowWorkerPool {
         self.dispatch_task(task)
     }
 
-    fn dispatch_task(&mut self, task: DispatchTask) -> Result<(), BackendError> {
-        let bg_total = self.threads.len();
-        let active_threads = task.active_threads;
+    fn dispatch_task(&mut self, mut task: DispatchTask) -> Result<(), BackendError> {
         let total_rows = task.total_rows;
+        let active_threads = task
+            .active_threads
+            .min(total_rows)
+            .min(self.num_threads)
+            .max(1);
+        task.active_threads = active_threads;
 
-        // Guard guarantees we always wait for every background worker before returning
-        // and clear `task_ptr` so borrowed slices cannot dangle even on unwind.
+        if active_threads <= 1 || self.threads.is_empty() {
+            // SAFETY: caller validated all input/output slices across `[0..total_rows)`.
+            let ok = unsafe { run_worker_slice(&task, 0, total_rows) };
+            return if ok {
+                Ok(())
+            } else {
+                Err(BackendError::InvalidCapability(task_failure_message(
+                    &task.payload,
+                )))
+            };
+        }
+        if self.epoch >= MAX_DISPATCH_EPOCH {
+            return Err(BackendError::InvalidCapability(
+                "worker pool dispatch epoch exhausted",
+            ));
+        }
+        let active_bg = active_threads - 1;
+
+        // Guard guarantees we always wait for every active background worker (`0..active_bg`)
+        // before returning and clear `task_ptr` so borrowed slices cannot dangle even on unwind.
+        // Inactive workers (`active_bg..bg_total`) neither dereference `task_ptr` nor increment
+        // `done_count`.
         struct JoinGuard<'a> {
             shared: &'a PoolShared,
-            bg_total: usize,
+            active_bg: usize,
         }
         impl Drop for JoinGuard<'_> {
             fn drop(&mut self) {
-                while self.shared.done_count.load(Ordering::Acquire) < self.bg_total {
+                while self.shared.done_count.load(Ordering::Acquire) < self.active_bg {
                     hint::spin_loop();
                 }
                 self.shared
@@ -1361,16 +1461,18 @@ impl RowWorkerPool {
         self.shared.done_count.store(0, Ordering::Release);
         self.shared.worker_panicked.store(false, Ordering::Release);
         self.shared.worker_failed.store(false, Ordering::Release);
+        self.epoch += 1;
+        let packed_state = (self.epoch << STATE_EPOCH_SHIFT) | (active_bg as u64);
 
         {
             let _guard = JoinGuard {
                 shared: &self.shared,
-                bg_total,
+                active_bg,
             };
 
-            // Dekker SeqCst release of new epoch, then unpark any sleeping background workers.
-            self.shared.epoch.fetch_add(1, Ordering::SeqCst);
-            for (i, thread) in self.threads.iter().enumerate() {
+            // Dekker SeqCst release of `(epoch, active_bg)`, then unpark only sleeping active workers.
+            self.shared.state.store(packed_state, Ordering::SeqCst);
+            for (i, thread) in self.threads[..active_bg].iter().enumerate() {
                 if self.shared.sleeping[i].load(Ordering::SeqCst) {
                     thread.unpark();
                 }
@@ -1385,7 +1487,7 @@ impl RowWorkerPool {
                     self.shared.worker_failed.store(true, Ordering::Release);
                 }
             }
-            // `_guard` drops here, joining all `bg_total` workers and clearing `task_ptr`.
+            // `_guard` drops here, joining the `active_bg` active workers and clearing `task_ptr`.
         }
 
         if self.shared.worker_panicked.load(Ordering::Acquire) {
@@ -1394,39 +1496,42 @@ impl RowWorkerPool {
             ));
         }
         if self.shared.worker_failed.load(Ordering::Acquire) {
-            let msg = match task.payload {
-                TaskPayload::Indexed { .. } => "indexed worker execution failed",
-                TaskPayload::QuantizeQ8K { .. } => Q8K_QUANTIZE_FAILED,
-                TaskPayload::Iq4Xs { .. } => "IQ4_XS worker execution failed",
-                TaskPayload::MixedQuant { .. } => {
-                    "mixed-quant row dequantization or finiteness check failed"
-                }
-                TaskPayload::CptcTrellis { .. } => {
-                    "CPTC trellis row decode or finiteness check failed"
-                }
-                TaskPayload::GqaDecode { .. } => "host GQA step failed",
-                TaskPayload::MoeGateUpSwiglu { .. } => {
-                    "fused MoE gate+up SwiGLU execution or finiteness check failed"
-                }
-                TaskPayload::MoeDownWeightedSum { .. } => {
-                    "fused MoE down execution or finiteness check failed"
-                }
-                TaskPayload::MoeBatchGateUpSwiglu { .. } => {
-                    "batched MoE gate+up SwiGLU execution or finiteness check failed"
-                }
-                TaskPayload::MoeBatchDownWeightedSum { .. } => {
-                    "batched MoE down execution or finiteness check failed"
-                }
-            };
-            return Err(BackendError::InvalidCapability(msg));
+            return Err(BackendError::InvalidCapability(task_failure_message(
+                &task.payload,
+            )));
         }
         Ok(())
     }
 }
 
+const fn task_failure_message(payload: &TaskPayload) -> &'static str {
+    match payload {
+        TaskPayload::Indexed { .. } => "indexed worker execution failed",
+        TaskPayload::QuantizeQ8K { .. } => Q8K_QUANTIZE_FAILED,
+        TaskPayload::Iq4Xs { .. } => "IQ4_XS worker execution failed",
+        TaskPayload::MixedQuant { .. } => {
+            "mixed-quant row dequantization or finiteness check failed"
+        }
+        TaskPayload::CptcTrellis { .. } => "CPTC trellis row decode or finiteness check failed",
+        TaskPayload::GqaDecode { .. } => "host GQA step failed",
+        TaskPayload::MoeGateUpSwiglu { .. } => {
+            "fused MoE gate+up SwiGLU execution or finiteness check failed"
+        }
+        TaskPayload::MoeDownWeightedSum { .. } => {
+            "fused MoE down execution or finiteness check failed"
+        }
+        TaskPayload::MoeBatchGateUpSwiglu { .. } => {
+            "batched MoE gate+up SwiGLU execution or finiteness check failed"
+        }
+        TaskPayload::MoeBatchDownWeightedSum { .. } => {
+            "batched MoE down execution or finiteness check failed"
+        }
+    }
+}
+
 impl Drop for RowWorkerPool {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::SeqCst);
+        self.shared.state.store(STATE_SHUTDOWN, Ordering::SeqCst);
         for thread in &self.threads {
             thread.unpark();
         }
@@ -1466,63 +1571,99 @@ const fn row_partition(slot: usize, total_slots: usize, total_rows: usize) -> (u
 
 fn worker_loop(worker_idx: usize, worker_slot: usize, shared: Arc<PoolShared>) {
     let mut seen_epoch: u64 = 0;
+    let mut seen_wake: u64 = 0;
+    let mut spins: u32 = 0;
+    let mut spin_limit: u32 = WORKER_SPIN_ITERS;
 
     loop {
-        let mut spins = 0u32;
-        let next_epoch = loop {
-            let cur = shared.epoch.load(Ordering::Acquire);
-            if cur != seen_epoch {
-                break cur;
-            }
-            if shared.shutdown.load(Ordering::Acquire) {
+        let (next_epoch, active_bg) = loop {
+            let s = shared.state.load(Ordering::Acquire);
+            if s & STATE_SHUTDOWN != 0 {
                 return;
             }
-            if spins < WORKER_SPIN_ITERS {
+            let cur_epoch = s >> STATE_EPOCH_SHIFT;
+            if cur_epoch != seen_epoch {
+                break (cur_epoch, (s & STATE_ACTIVE_MASK) as usize);
+            }
+            let ws = shared.wake_state.load(Ordering::Acquire);
+            let w_epoch = ws >> STATE_EPOCH_SHIFT;
+            if w_epoch != seen_wake {
+                seen_wake = w_epoch;
+                let wake_bg = (ws & STATE_ACTIVE_MASK) as usize;
+                if worker_idx < wake_bg {
+                    #[cfg(test)]
+                    shared.wake_events[worker_idx].fetch_add(1, Ordering::Relaxed);
+                    spins = 0;
+                    spin_limit = PREWAKE_SPIN_ITERS;
+                }
+            }
+            if spins < spin_limit {
                 spins += 1;
                 hint::spin_loop();
             } else {
-                // Dekker fence: publish sleeping=true with SeqCst before rechecking epoch/shutdown.
+                // Dekker fence: publish sleeping=true with SeqCst before rechecking state & wake_state.
                 shared.sleeping[worker_idx].store(true, Ordering::SeqCst);
-                let cur2 = shared.epoch.load(Ordering::SeqCst);
-                if cur2 != seen_epoch {
-                    shared.sleeping[worker_idx].store(false, Ordering::Release);
-                    break cur2;
-                }
-                if shared.shutdown.load(Ordering::SeqCst) {
+                let s2 = shared.state.load(Ordering::SeqCst);
+                if s2 & STATE_SHUTDOWN != 0 {
                     shared.sleeping[worker_idx].store(false, Ordering::Release);
                     return;
                 }
+                let cur_epoch2 = s2 >> STATE_EPOCH_SHIFT;
+                if cur_epoch2 != seen_epoch {
+                    shared.sleeping[worker_idx].store(false, Ordering::Release);
+                    break (cur_epoch2, (s2 & STATE_ACTIVE_MASK) as usize);
+                }
+                let ws2 = shared.wake_state.load(Ordering::SeqCst);
+                let w_epoch2 = ws2 >> STATE_EPOCH_SHIFT;
+                if w_epoch2 != seen_wake {
+                    seen_wake = w_epoch2;
+                    let wake_bg2 = (ws2 & STATE_ACTIVE_MASK) as usize;
+                    if worker_idx < wake_bg2 {
+                        shared.sleeping[worker_idx].store(false, Ordering::Release);
+                        #[cfg(test)]
+                        shared.wake_events[worker_idx].fetch_add(1, Ordering::Relaxed);
+                        spins = 0;
+                        spin_limit = PREWAKE_SPIN_ITERS;
+                        continue;
+                    }
+                }
                 thread::park();
                 shared.sleeping[worker_idx].store(false, Ordering::Release);
-                spins = 0;
             }
         };
 
         seen_epoch = next_epoch;
-        let ptr = shared.task_ptr.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                // SAFETY: caller holds `&mut self` and keeps `DispatchTask` and its backing
-                // slices alive until `done_count == bg_total`; this worker only writes its
-                // disjoint `[start..end)` row range.
-                unsafe {
-                    let task = &*ptr;
-                    let (start, end) =
-                        row_partition(worker_slot, task.active_threads, task.total_rows);
-                    if start < end {
-                        let ok = run_worker_slice(task, start, end);
-                        if !ok {
-                            shared.worker_failed.store(true, Ordering::Release);
+        if worker_idx < active_bg {
+            #[cfg(test)]
+            shared.task_events[worker_idx].fetch_add(1, Ordering::Relaxed);
+            let ptr = shared.task_ptr.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    // SAFETY: caller holds `&mut self` and keeps `DispatchTask` and its backing
+                    // slices alive until `done_count == active_bg`; this worker (`worker_idx < active_bg`)
+                    // only writes its disjoint `[start..end)` row range.
+                    unsafe {
+                        let task = &*ptr;
+                        let (start, end) =
+                            row_partition(worker_slot, task.active_threads, task.total_rows);
+                        if start < end {
+                            let ok = run_worker_slice(task, start, end);
+                            if !ok {
+                                shared.worker_failed.store(true, Ordering::Release);
+                            }
                         }
                     }
+                }));
+                if result.is_err() {
+                    shared.worker_panicked.store(true, Ordering::Release);
                 }
-            }));
-            if result.is_err() {
-                shared.worker_panicked.store(true, Ordering::Release);
             }
+            seen_wake = shared.wake_state.load(Ordering::Acquire) >> STATE_EPOCH_SHIFT;
+            spins = 0;
+            spin_limit = WORKER_SPIN_ITERS;
+            // Always signal completion even on unwind so caller never deadlocks.
+            shared.done_count.fetch_add(1, Ordering::Release);
         }
-        // Always signal completion even on unwind so caller never deadlocks.
-        shared.done_count.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -3618,6 +3759,145 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn wait_until_all_workers_park(pool: &RowWorkerPool) -> Result<(), &'static str> {
+        let want = pool.num_threads().saturating_sub(1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pool.sleeping_worker_count() != want {
+            if std::time::Instant::now() >= deadline {
+                return Err("timed out waiting for background workers to park");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    fn wait_until_wake_events(
+        pool: &RowWorkerPool,
+        worker_range: core::ops::Range<usize>,
+        want: u64,
+    ) -> Result<(), &'static str> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        for slot in &pool.shared.wake_events[worker_range] {
+            while slot.load(Ordering::Relaxed) < want {
+                if std::time::Instant::now() >= deadline {
+                    return Err("timed out waiting for prewoken worker to observe wake_state");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prewake_wakes_requested_workers_and_reparks_when_idle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(RowWorkerPool::new(MAX_BG_WORKERS + 2).is_err());
+
+        let mut pool = RowWorkerPool::new(8)?;
+        wait_until_all_workers_park(&pool)?;
+
+        // `prewake(0)` and `prewake(1)` request zero background workers.
+        pool.prewake(0);
+        pool.prewake(1);
+        assert_eq!(pool.sleeping_worker_count(), 7);
+        for c in &pool.shared.wake_events {
+            assert_eq!(c.load(Ordering::Relaxed), 0);
+        }
+
+        // `prewake(4)` wakes only the leading 3 background workers; without a follow-up task,
+        // those 3 finish their bounded spin window and re-park so idle CPU returns to zero.
+        pool.prewake(4);
+        wait_until_wake_events(&pool, 0..3, 1)?;
+        wait_until_all_workers_park(&pool)?;
+        for (idx, slot) in pool.shared.wake_events[..3].iter().enumerate() {
+            assert_eq!(
+                slot.load(Ordering::Relaxed),
+                1,
+                "worker {idx} should observe prewake(4)"
+            );
+        }
+        for (off, slot) in pool.shared.wake_events[3..7].iter().enumerate() {
+            let idx = 3 + off;
+            assert_eq!(
+                slot.load(Ordering::Relaxed),
+                0,
+                "worker {idx} must remain undisturbed by prewake(4)"
+            );
+        }
+
+        // `prewake_all()` wakes all 7 background workers and all 7 re-park when idle.
+        pool.prewake_all();
+        wait_until_wake_events(&pool, 0..3, 2)?;
+        wait_until_wake_events(&pool, 3..7, 1)?;
+        wait_until_all_workers_park(&pool)?;
+        for slot in &pool.shared.wake_events[..3] {
+            assert_eq!(slot.load(Ordering::Relaxed), 2);
+        }
+        for slot in &pool.shared.wake_events[3..7] {
+            assert_eq!(slot.load(Ordering::Relaxed), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_dispatch_wakes_and_joins_only_assigned_workers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut pool = RowWorkerPool::new(8)?;
+        wait_until_all_workers_park(&pool)?;
+
+        // `n = 3` uses caller + 2 background workers (`0..2`); workers `2..7` stay parked.
+        let seen = [
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ];
+        pool.execute_indexed(3, &|i| {
+            seen[i].fetch_add(1, Ordering::Relaxed);
+        })?;
+        for (i, slot) in seen.iter().enumerate() {
+            assert_eq!(slot.load(Ordering::Relaxed), 1, "index {i}");
+        }
+        for slot in &pool.shared.task_events[..2] {
+            assert_eq!(slot.load(Ordering::Relaxed), 1);
+        }
+        for (off, (task_slot, sleep_slot)) in pool.shared.task_events[2..7]
+            .iter()
+            .zip(&pool.shared.sleeping[2..7])
+            .enumerate()
+        {
+            let idx = 2 + off;
+            assert_eq!(task_slot.load(Ordering::Relaxed), 0);
+            assert!(
+                sleep_slot.load(Ordering::SeqCst),
+                "inactive worker {idx} should stay parked across narrow dispatch"
+            );
+        }
+
+        // Prewake all workers, run a narrow 3-item dispatch (leaving workers `2..7` prewoken),
+        // then immediately run a wide 16-item dispatch and verify every worker participates cleanly.
+        wait_until_all_workers_park(&pool)?;
+        pool.prewake_all();
+        let wide: Vec<AtomicUsize> = (0..16).map(|_| AtomicUsize::new(0)).collect();
+        pool.execute_indexed(3, &|i| {
+            wide[i].fetch_add(10, Ordering::Relaxed);
+        })?;
+        pool.execute_indexed(16, &|i| {
+            wide[i].fetch_add(1, Ordering::Relaxed);
+        })?;
+        for (i, slot) in wide.iter().enumerate() {
+            let want = if i < 3 { 11 } else { 1 };
+            assert_eq!(slot.load(Ordering::Relaxed), want, "wide index {i}");
+        }
+        for slot in &pool.shared.task_events[..2] {
+            assert_eq!(slot.load(Ordering::Relaxed), 3);
+        }
+        for slot in &pool.shared.task_events[2..7] {
+            assert_eq!(slot.load(Ordering::Relaxed), 1);
+        }
+        wait_until_all_workers_park(&pool)?;
         Ok(())
     }
 }
