@@ -19,7 +19,9 @@
 //            Without --observe too: every greedy step whose largest logit is not unique.
 //   --dump NAMES   comma-separated tensor names as the graph names them (for example hc_pre-3);
 //            every evaluation of each is written to OUT/p<prompt>-s<step>-<name>.bin as raw f32 (F16
-//            is widened, I32 written as is), one line per file in OUT/manifest.tsv:
+//            is widened, I32 written as is); a name the graph uses k > 0 times before in the same
+//            evaluation (hc_mixes-3 for the attention and then the FFN side) gets <name>.<k>.bin.
+//            One line per file in OUT/manifest.tsv:
 //            file, name, type, ne0..ne3
 // The golds must not depend on --observe; run_fork.sh checks that.
 //
@@ -37,6 +39,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -65,6 +68,8 @@ struct Observer {
     uint64_t router_cols = 0, indexer_cols = 0;
     std::vector<std::string> ties;
     std::ofstream manifest;
+    std::string evaluation;            // p<prompt>-s<step> of the occurrences counted below
+    std::map<std::string, int> occurrences;
 };
 
 static float elem_f32(const ggml_tensor * t, const std::vector<uint8_t> & buf, int64_t i0, int64_t i1, int64_t i2, int64_t i3) {
@@ -132,7 +137,10 @@ static bool observe(ggml_tensor * t, bool ask, void * ud) {
     if (indexer) check_ties(o, t, o.n_top_pool, true, o.indexer_cols);
     if (dumped) {
         const std::vector<float> v = dense(t);
-        const std::string file = "p" + std::to_string(o.prompt) + "-s" + std::to_string(o.step) + "-" + t->name + ".bin";
+        const std::string evaluation = "p" + std::to_string(o.prompt) + "-s" + std::to_string(o.step);
+        if (evaluation != o.evaluation) { o.evaluation = evaluation; o.occurrences.clear(); }
+        const int k = o.occurrences[t->name]++;
+        const std::string file = evaluation + "-" + t->name + (k ? "." + std::to_string(k) : "") + ".bin";
         std::ofstream f(o.out + "/" + file, std::ios::binary);
         f.write((const char *) v.data(), v.size()*sizeof(float));
         o.manifest << file << '\t' << t->name << '\t' << ggml_type_name(t->type) << '\t'
