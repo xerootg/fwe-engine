@@ -155,6 +155,54 @@ pub struct MlaProjection {
     pub latent: Vec<f32>,
 }
 
+/// Reusable intermediate buffers for [`MlaSpec::project_into_with_ops`] so hot decode/prefill loops
+/// perform zero heap allocations.
+#[derive(Debug, Clone)]
+pub struct MlaProjectScratch {
+    low: Vec<f32>,
+    q: Vec<f32>,
+    kv_raw: Vec<f32>,
+}
+
+impl MlaProjectScratch {
+    #[must_use]
+    pub fn new(spec: &MlaSpec) -> Self {
+        Self {
+            low: vec![0.0; spec.q_rank],
+            q: vec![0.0; spec.heads * spec.key_dim],
+            kv_raw: vec![0.0; spec.latent],
+        }
+    }
+
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        (self.low.len() + self.q.len() + self.kv_raw.len()) * core::mem::size_of::<f32>()
+    }
+}
+
+/// Reusable buffers for [`MlaSpec::attend_with_scratch`] (split-KV partial accumulator and
+/// 64-wide tile buffer) so attention performs zero heap allocations.
+#[derive(Debug, Clone)]
+pub struct MlaAttendScratch {
+    part: Vec<f32>,
+    tile: Tile,
+}
+
+impl MlaAttendScratch {
+    #[must_use]
+    pub fn new(spec: &MlaSpec) -> Self {
+        Self {
+            part: vec![0.0; spec.latent],
+            tile: Tile::new(spec.latent),
+        }
+    }
+
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        (self.part.len() + self.tile.rows.len() + FA_TILE) * core::mem::size_of::<f32>()
+    }
+}
+
 impl MlaSpec {
     /// Checks that the ops can run at this shape: every size positive, a latent width that is a
     /// whole number of [`F16_DOT_CHUNK`]s (the key dot of the attention), and a finite positive
@@ -234,39 +282,137 @@ impl MlaSpec {
         1.0 / (self.key_dim as f32).sqrt()
     }
 
-    /// One token's projections from the layer's normed input `x` (`[hidden]`).
-    pub fn project(&self, w: &MlaWeights<'_>, x: &[f32]) -> Result<MlaProjection, MlaError> {
+    /// Zero-allocation variant of [`Self::project`] writing into caller-owned slices with custom
+    /// `mat_vec_fn` dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_into_with_ops<F>(
+        &self,
+        w: &MlaWeights<'_>,
+        x: &[f32],
+        xq_scratch: &mut [u8],
+        scratch: &mut MlaProjectScratch,
+        q_resid_out: &mut [f32],
+        q_absorbed_out: &mut [f32],
+        latent_out: &mut [f32],
+        mut mat_vec_fn: F,
+    ) -> Result<(), MlaError>
+    where
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+    {
         check_len("q_a_norm", w.q_a_norm, self.q_rank)?;
         check_len("kv_a_norm", w.kv_a_norm, self.latent)?;
-        let mut low = vec![0.0; self.q_rank];
-        w.q_a.mat_vec(x, &mut low)?;
-        let mut q_resid = vec![0.0; self.q_rank];
-        norm(&low, w.q_a_norm, self.rms_eps, &mut q_resid)?;
+        check_len("mla low scratch", &scratch.low, self.q_rank)?;
+        check_len("mla q scratch", &scratch.q, self.heads * self.key_dim)?;
+        check_len("mla kv scratch", &scratch.kv_raw, self.latent)?;
+        check_len("q_resid_out", q_resid_out, self.q_rank)?;
+        check_len("q_absorbed_out", q_absorbed_out, self.heads * self.latent)?;
+        check_len("latent_out", latent_out, self.latent)?;
 
-        let mut q = vec![0.0; self.heads * self.key_dim];
-        w.q_b.mat_vec(&q_resid, &mut q)?;
+        mat_vec_fn(w.q_a, x, xq_scratch, &mut scratch.low)?;
+        norm(&scratch.low, w.q_a_norm, self.rms_eps, q_resid_out)?;
+
+        mat_vec_fn(w.q_b, q_resid_out, xq_scratch, &mut scratch.q)?;
         w.k_b.check_shape(self.heads * self.latent, self.key_dim)?;
-        let mut q_absorbed = vec![0.0; self.heads * self.latent];
-        for (h, (qh, ah)) in q
+        for (h, (qh, ah)) in scratch
+            .q
             .chunks_exact(self.key_dim)
-            .zip(q_absorbed.chunks_exact_mut(self.latent))
+            .zip(q_absorbed_out.chunks_exact_mut(self.latent))
             .enumerate()
         {
-            w.k_b
-                .rows(h * self.latent, self.latent, self.key_dim)?
-                .mat_vec(qh, ah)?;
+            let head_mat = w.k_b.rows(h * self.latent, self.latent, self.key_dim)?;
+            mat_vec_fn(head_mat, qh, xq_scratch, ah)?;
         }
 
-        let mut kv = vec![0.0; self.latent];
-        w.kv_a.mat_vec(x, &mut kv)?;
+        mat_vec_fn(w.kv_a, x, xq_scratch, &mut scratch.kv_raw)?;
+        norm(&scratch.kv_raw, w.kv_a_norm, self.rms_eps, latent_out)?;
+        Ok(())
+    }
+
+    /// One token's projections from the layer's normed input `x` (`[hidden]`).
+    pub fn project(&self, w: &MlaWeights<'_>, x: &[f32]) -> Result<MlaProjection, MlaError> {
+        let max_cols = x.len().max(self.q_rank).max(self.key_dim);
+        let xq_len = crate::ggml_dot::max_activation_scratch_bytes(max_cols).unwrap_or(0);
+        let mut xq_scratch = vec![0_u8; xq_len];
+        let mut scratch = MlaProjectScratch::new(self);
+        let mut q_resid = vec![0.0; self.q_rank];
+        let mut q_absorbed = vec![0.0; self.heads * self.latent];
         let mut latent = vec![0.0; self.latent];
-        norm(&kv, w.kv_a_norm, self.rms_eps, &mut latent)?;
+        self.project_into_with_ops(
+            w,
+            x,
+            &mut xq_scratch,
+            &mut scratch,
+            &mut q_resid,
+            &mut q_absorbed,
+            &mut latent,
+            |m, xin, xq, dst| m.mat_vec_with_scratch(xin, xq, dst),
+        )?;
         Ok(MlaProjection {
             q_resid,
-            q,
+            q: scratch.q,
             q_absorbed,
             latent,
         })
+    }
+
+    /// Zero-allocation variant of [`Self::attend`] using pre-allocated [`MlaAttendScratch`].
+    pub fn attend_with_scratch(
+        &self,
+        queries: &[f32],
+        cache: &[u16],
+        attends: &[bool],
+        threads: NonZeroUsize,
+        scratch: &mut MlaAttendScratch,
+        out: &mut [f32],
+    ) -> Result<(), MlaError> {
+        let row = self.heads * self.latent;
+        if queries.is_empty() || !queries.len().is_multiple_of(row) {
+            return Err(MlaError::NotRows {
+                name: "queries",
+                row,
+                actual: queries.len(),
+            });
+        }
+        if cache.is_empty() || !cache.len().is_multiple_of(self.latent) {
+            return Err(MlaError::NotRows {
+                name: "cache",
+                row: self.latent,
+                actual: cache.len(),
+            });
+        }
+        check_len("mla split part scratch", &scratch.part, self.latent)?;
+        check_len(
+            "mla tile rows scratch",
+            &scratch.tile.rows,
+            FA_TILE * self.latent,
+        )?;
+        let n = queries.len() / row;
+        let cells = cache.len() / self.latent;
+        check_len("attends", attends, n.saturating_mul(cells))?;
+        check_len("attention out", out, queries.len())?;
+        let scale = self.kq_scale();
+        let rows = queries.chunks_exact(self.latent);
+        let outs = out.chunks_exact_mut(self.latent);
+        if n == 1 && cells >= FA_SPLIT_KV_CELLS {
+            let chunk = cells.div_ceil(threads.get());
+            for (q, o) in rows.zip(outs) {
+                split_kv(q, cache, attends, scale, chunk, &mut scratch.part, o)?;
+            }
+            return Ok(());
+        }
+        if n < FA_TILE {
+            for (i, (q, o)) in rows.zip(outs).enumerate() {
+                let seen = &attends[i / self.heads * cells..][..cells];
+                let (_, sum) = accumulate(q, cache, seen, scale, o)?;
+                divide(o, sum);
+            }
+            return Ok(());
+        }
+        for (i, (q, o)) in rows.zip(outs).enumerate() {
+            let seen = &attends[i / self.heads * cells..][..cells];
+            scratch.tile.attend(q, cache, seen, scale, o)?;
+        }
+        Ok(())
     }
 
     /// Flash attention of one sequence's `queries` (`[n][heads][latent]`, absorbed) over the F16
@@ -288,51 +434,39 @@ impl MlaSpec {
         threads: NonZeroUsize,
         out: &mut [f32],
     ) -> Result<(), MlaError> {
-        let row = self.heads * self.latent;
-        if queries.is_empty() || !queries.len().is_multiple_of(row) {
-            return Err(MlaError::NotRows {
-                name: "queries",
-                row,
-                actual: queries.len(),
-            });
+        let mut scratch = MlaAttendScratch::new(self);
+        self.attend_with_scratch(queries, cache, attends, threads, &mut scratch, out)
+    }
+
+    /// Zero-allocation variant of [`Self::output`] using caller-supplied activation quantization
+    /// scratch `xq_scratch` and customizable `mat_vec_fn` dispatch.
+    pub fn output_with_ops<F>(
+        &self,
+        w: &MlaWeights<'_>,
+        attn: &[f32],
+        xq_scratch: &mut [u8],
+        values: &mut [f32],
+        out: &mut [f32],
+        mut mat_vec_fn: F,
+    ) -> Result<(), MlaError>
+    where
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+    {
+        check_len("attention rows", attn, self.heads * self.latent)?;
+        check_len("values", values, self.heads * self.value_dim)?;
+        w.v_b
+            .check_shape(self.heads * self.value_dim, self.latent)?;
+        for (h, (ah, vh)) in attn
+            .chunks_exact(self.latent)
+            .zip(values.chunks_exact_mut(self.value_dim))
+            .enumerate()
+        {
+            let head_mat = w
+                .v_b
+                .rows(h * self.value_dim, self.value_dim, self.latent)?;
+            mat_vec_fn(head_mat, ah, xq_scratch, vh)?;
         }
-        if cache.is_empty() || !cache.len().is_multiple_of(self.latent) {
-            return Err(MlaError::NotRows {
-                name: "cache",
-                row: self.latent,
-                actual: cache.len(),
-            });
-        }
-        let n = queries.len() / row;
-        let cells = cache.len() / self.latent;
-        check_len("attends", attends, n.saturating_mul(cells))?;
-        check_len("attention out", out, queries.len())?;
-        let scale = self.kq_scale();
-        let rows = queries.chunks_exact(self.latent);
-        let outs = out.chunks_exact_mut(self.latent);
-        if n == 1 && cells >= FA_SPLIT_KV_CELLS {
-            let chunk = cells.div_ceil(threads.get());
-            let mut part = vec![0.0; self.latent];
-            for (q, o) in rows.zip(outs) {
-                split_kv(q, cache, attends, scale, chunk, &mut part, o)?;
-            }
-            return Ok(());
-        }
-        if n < FA_TILE {
-            for (i, (q, o)) in rows.zip(outs).enumerate() {
-                let seen = &attends[i / self.heads * cells..][..cells];
-                let (_, sum) = accumulate(q, cache, seen, scale, o)?;
-                divide(o, sum);
-            }
-            return Ok(());
-        }
-        // The tiled path walks the queries of one head together; every query's arithmetic is
-        // its own, so the tiles' grouping of queries does not change the result.
-        let mut tile = Tile::new(self.latent);
-        for (i, (q, o)) in rows.zip(outs).enumerate() {
-            let seen = &attends[i / self.heads * cells..][..cells];
-            tile.attend(q, cache, seen, scale, o)?;
-        }
+        mat_vec_fn(w.out, values, xq_scratch, out)?;
         Ok(())
     }
 
@@ -346,21 +480,12 @@ impl MlaSpec {
         values: &mut [f32],
         out: &mut [f32],
     ) -> Result<(), MlaError> {
-        check_len("attention rows", attn, self.heads * self.latent)?;
-        check_len("values", values, self.heads * self.value_dim)?;
-        w.v_b
-            .check_shape(self.heads * self.value_dim, self.latent)?;
-        for (h, (ah, vh)) in attn
-            .chunks_exact(self.latent)
-            .zip(values.chunks_exact_mut(self.value_dim))
-            .enumerate()
-        {
-            w.v_b
-                .rows(h * self.value_dim, self.value_dim, self.latent)?
-                .mat_vec(ah, vh)?;
-        }
-        w.out.mat_vec(values, out)?;
-        Ok(())
+        let max_cols = self.latent.max(self.heads * self.value_dim);
+        let xq_len = crate::ggml_dot::max_activation_scratch_bytes(max_cols).unwrap_or(0);
+        let mut xq_scratch = vec![0_u8; xq_len];
+        self.output_with_ops(w, attn, &mut xq_scratch, values, out, |m, xin, xq, dst| {
+            m.mat_vec_with_scratch(xin, xq, dst)
+        })
     }
 }
 
@@ -468,6 +593,7 @@ fn split_kv(
 
 /// Scratch rows of the tiled path for one query: the tile's scores and its latent rows widened
 /// to `f32` (keys and values are the same rows).
+#[derive(Debug, Clone)]
 struct Tile {
     kq: [f32; FA_TILE],
     rows: Vec<f32>,
