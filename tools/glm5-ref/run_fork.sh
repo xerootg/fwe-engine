@@ -11,8 +11,9 @@ set -euo pipefail
 FORK_COMMIT=028082ef8
 fork=$(cd "$1" && pwd); mkdir -p "$2"; out=$(cd "$2" && pwd); threads=${3:-16}
 here=$(cd "$(dirname "$0")" && pwd)
-head=$(git -C "$fork" rev-parse --short=9 HEAD)
-[ "$head" = "$FORK_COMMIT" ] || { echo "fork is at $head, the golds need $FORK_COMMIT" >&2; exit 1; }
+head=$(git -C "$fork" rev-parse HEAD)
+[[ $head == "$FORK_COMMIT"* ]] || { echo "fork is at $head, the golds need $FORK_COMMIT" >&2; exit 1; }
+git -C "$fork" diff --quiet HEAD || { echo "fork tree has uncommitted changes" >&2; exit 1; }
 flags=$(grep -E '^(CMAKE_BUILD_TYPE|GGML_(CUDA|NATIVE|CPU_ARM_ARCH|AVX|AVX2|AVX512|FMA|F16C|BMI2|CPU_REPACK|LLAMAFILE|OPENMP)):' \
     "$fork/build-cpu/CMakeCache.txt" | sort)
 # the x86 options keep their defaults in an aarch64 cache but do nothing there, and the converse

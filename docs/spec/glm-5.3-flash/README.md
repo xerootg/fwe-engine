@@ -19,7 +19,7 @@ The model repository ships no `modeling_*.py` of its own: `config.json` names
 lives in the transformers package. `modeling_glm5_next.py` is generated from
 `modular_glm5_next.py` in that repository; the modular file and `tokenizer.json` (20 MB),
 `model.safetensors.index.json` (8 MB) and the supporting transformers modules
-(`masking_utils.py`, `cache_utils.py`, `conversion_mapping.py`, `vision_utils.py`) are kept in
+(`masking_utils.py`, `cache_utils.py`, `conversion_mapping.py`, `vision_utils.py`) are kept
 outside this repository and are not copied here.
 
 The transformers implementation does not include the MTP (NextN) layer. The checkpoint does

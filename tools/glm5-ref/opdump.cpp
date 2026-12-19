@@ -250,6 +250,9 @@ int main(int argc, char ** argv) {
             chain = fnv_step(chain, (const uint8_t *) logits, (size_t) n_vocab*sizeof(float));
             fnvs += (step ? ", \"" : "\"") + hex(h) + "\"";
             if (step == n_gen) break;
+            for (int i = 0; i < n_vocab; ++i) {
+                if (!std::isfinite(logits[i])) { fprintf(stderr, "non-finite logit at prompt %zu step %d\n", pi, step); return 1; }
+            }
             next = 0;
             for (int i = 1; i < n_vocab; ++i) if (logits[i] > logits[next]) next = i;
             for (int i = next + 1; i < n_vocab; ++i) {
