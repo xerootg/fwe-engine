@@ -17,12 +17,11 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use crate::ggml_dot::{DotMatrix, DotWeight};
-use crate::ggml_ops::{OpError, sigmoid, swiglu_clamp, vec_dot_f32};
+use crate::ggml_ops::{F32_DOT_STEP, OpError, sigmoid, swiglu_clamp, vec_dot_f32};
 use crate::quant::QuantError;
 
-/// The floor of the selected probabilities' sum: 2^-14 (6.103515625e-5), the smallest normal F16,
-/// as the fork clamps it
-/// (`llama-graph.cpp`, `build_moe_ffn`).
+/// The floor of the selected probabilities' sum: 2^-14 (6.103515625e-5), the smallest normal
+/// F16, as the fork clamps it (`llama-graph.cpp`, `build_moe_ffn`).
 pub const ROUTER_SUM_FLOOR: f32 = 1.0 / 16_384.0;
 
 /// Why an FFN block could not be built or run.
@@ -30,7 +29,7 @@ pub const ROUTER_SUM_FLOOR: f32 = 1.0 / 16_384.0;
 pub enum FfnError {
     /// A size or count that must be positive is zero, or `top_k` exceeds the expert count.
     InvalidShape(&'static str),
-    /// A limit or scale that must be positive and finite is not.
+    /// A clamp limit or scaling factor out of its range.
     BadParameter(&'static str),
     /// A slice has the wrong length.
     Length {
@@ -64,7 +63,7 @@ impl fmt::Display for FfnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidShape(what) => write!(f, "invalid FFN shape: {what}"),
-            Self::BadParameter(what) => write!(f, "{what} must be positive and finite"),
+            Self::BadParameter(what) => write!(f, "bad FFN parameter: {what}"),
             Self::Length {
                 name,
                 expected,
@@ -99,6 +98,20 @@ fn check_positive(value: f32, what: &'static str) -> Result<f32, FfnError> {
         Ok(value)
     } else {
         Err(FfnError::BadParameter(what))
+    }
+}
+
+/// The smallest clamp limit the fork applies: at or below it, `build_ffn` and `build_moe_ffn` use
+/// the unclamped SwiGLU instead, which no GLM-5.3-Flash layer does.
+pub const SWIGLU_MIN_LIMIT: f32 = 1e-6;
+
+fn check_limit(limit: f32) -> Result<f32, FfnError> {
+    if limit.is_finite() && limit > SWIGLU_MIN_LIMIT {
+        Ok(limit)
+    } else {
+        Err(FfnError::BadParameter(
+            "SwiGLU clamp limit must be finite and above 1e-6",
+        ))
     }
 }
 
@@ -139,7 +152,7 @@ impl<'a> SwiGlu<'a> {
             down,
             hidden,
             inter,
-            limit: check_positive(limit, "SwiGLU clamp limit")?,
+            limit: check_limit(limit)?,
         })
     }
 
@@ -186,15 +199,33 @@ impl<'a> SwiGlu<'a> {
 }
 
 /// The experts chosen for one token and their weights, in the router's selection order (the
-/// order the routed outputs are summed in).
+/// order the routed outputs are summed in). Only [`Glm5Router::select`] makes one, so it always
+/// holds `top_k` ids of the router's bank, each with its weight.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Routing {
+    experts: Vec<usize>,
+    weights: Vec<f32>,
+    divisor: f32,
+}
+
+impl Routing {
     /// Expert ids, best selection score first.
-    pub experts: Vec<usize>,
+    #[must_use]
+    pub fn experts(&self) -> &[usize] {
+        &self.experts
+    }
+
     /// Each expert's sigmoid probability (the selection bias left out), normalised and scaled.
-    pub weights: Vec<f32>,
+    #[must_use]
+    pub fn weights(&self) -> &[f32] {
+        &self.weights
+    }
+
     /// The selected probabilities' sum after the floor: the normalisation divisor.
-    pub divisor: f32,
+    #[must_use]
+    pub const fn divisor(&self) -> f32 {
+        self.divisor
+    }
 }
 
 /// The sigmoid router (`noaux_tc` with one group): logits from an `f32` matrix, probabilities
@@ -203,8 +234,9 @@ pub struct Routing {
 ///
 /// Selection order is descending biased score, then ascending expert id between equal scores.
 /// The fork's top-k (`ggml_argsort`, `std::sort`) leaves the order between equal scores
-/// unspecified, so a gold is only valid where the `top_k`-th and next scores differ; the fork
-/// rig's tie detector checks that for every router column.
+/// unspecified, and the selection order is the order the routed outputs are summed in, so a gold
+/// is only valid where the `top_k + 1` largest scores are all different; the fork rig's tie
+/// detector checks that for every router column.
 #[derive(Debug, Clone, Copy)]
 pub struct Glm5Router<'a> {
     weight: &'a [f32],
@@ -231,6 +263,11 @@ impl<'a> Glm5Router<'a> {
         if top_k == 0 || top_k > experts {
             return Err(FfnError::InvalidShape("top_k outside 1..=experts"));
         }
+        if !hidden.is_multiple_of(F32_DOT_STEP) {
+            return Err(FfnError::InvalidShape(
+                "router width not a multiple of the f32 dot step",
+            ));
+        }
         check_len("router weight", experts * hidden, weight.len())?;
         if !bias.iter().all(|b| b.is_finite()) {
             return Err(FfnError::NonFinite("router selection bias"));
@@ -240,7 +277,7 @@ impl<'a> Glm5Router<'a> {
             bias,
             hidden,
             top_k,
-            scale: check_positive(scale, "routed scaling factor")?,
+            scale: check_positive(scale, "routed scaling factor must be positive and finite")?,
         })
     }
 
@@ -344,9 +381,11 @@ impl<'a> ExpertStack<'a> {
     }
 
     fn matrix(&self, id: usize) -> Option<DotMatrix<'a>> {
+        if id >= self.experts {
+            return None;
+        }
         let size = self.data.len() / self.experts;
-        let start = id.checked_mul(size)?;
-        let bytes = self.data.get(start..start + size)?;
+        let bytes = self.data.get(id * size..(id + 1) * size)?;
         Some(DotMatrix::new(self.weight, bytes))
     }
 }
@@ -456,11 +495,11 @@ impl<'a> Glm5Moe<'a> {
         check_len("routed output", self.router.hidden, out.len())?;
         check_len(
             "routing weights",
-            routing.experts.len(),
-            routing.weights.len(),
+            routing.experts().len(),
+            routing.weights().len(),
         )?;
         let mut y = vec![0.0_f32; self.router.hidden];
-        for (i, (&id, &w)) in routing.experts.iter().zip(&routing.weights).enumerate() {
+        for (i, (&id, &w)) in routing.experts().iter().zip(routing.weights()).enumerate() {
             self.experts.expert(id)?.forward(x, &mut y)?;
             for (o, &v) in out.iter_mut().zip(&y) {
                 let weighted = v * w;
@@ -497,7 +536,7 @@ mod tests {
         let bias = [0.0, 0.25, 0.0, 0.25];
         let r = router(&weight, &bias)?;
         let routing = r.select(&[0.0; 4])?;
-        assert_eq!(routing.experts, [1, 3]);
+        assert_eq!(routing.experts(), [1, 3]);
         Ok(())
     }
 
@@ -508,11 +547,11 @@ mod tests {
         let r = router(&weight, &bias)?;
         let logits = [3.0, -1.0, 0.0, -3.0];
         let routing = r.select(&logits)?;
-        assert_eq!(routing.experts, [3, 0]);
+        assert_eq!(routing.experts(), [3, 0]);
         let (p3, p0) = (sigmoid(-3.0), sigmoid(3.0));
         let sum = (f64::from(p3) + f64::from(p0)) as f32;
-        assert_eq!(routing.divisor, sum);
-        assert_eq!(routing.weights, [p3 / sum * 2.5, p0 / sum * 2.5]);
+        assert_eq!(routing.divisor(), sum);
+        assert_eq!(routing.weights(), [p3 / sum * 2.5, p0 / sum * 2.5]);
         Ok(())
     }
 
@@ -524,8 +563,8 @@ mod tests {
         // sigmoid(-20) is about 2e-9: positive, far below the floor.
         let routing = r.select(&[-20.0, -21.0])?;
         assert!(sigmoid(-20.0) > 0.0);
-        assert_eq!(routing.divisor, ROUTER_SUM_FLOOR);
-        assert_eq!(routing.weights, [sigmoid(-20.0) / ROUTER_SUM_FLOOR]);
+        assert_eq!(routing.divisor(), ROUTER_SUM_FLOOR);
+        assert_eq!(routing.weights(), [sigmoid(-20.0) / ROUTER_SUM_FLOOR]);
         Ok(())
     }
 
@@ -540,6 +579,19 @@ mod tests {
         assert!(Glm5Router::new(&weight, &[0.0, f32::NAN], 16, 1, 2.5).is_err());
         let r = Glm5Router::new(&weight, &bias, 16, 1, 2.5)?;
         assert!(r.select(&[0.0, f32::INFINITY]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn swiglu_refuses_limits_the_fork_would_not_clamp_at() -> Result<(), FfnError> {
+        use crate::ggml_dot::DotWeight;
+        // 32 Q8_0 rows of 32 zero values (2 scale bytes and 32 quants each): square, so it fits
+        // gate, up and down of a 32-wide block.
+        let data = [0_u8; 32 * 34];
+        let m = DotMatrix::new(DotWeight::Q8_0, &data);
+        assert!(SwiGlu::new(m, m, m, 32, 32, SWIGLU_MIN_LIMIT).is_err());
+        assert!(SwiGlu::new(m, m, m, 32, 32, f32::INFINITY).is_err());
+        assert!(SwiGlu::new(m, m, m, 32, 32, 2.0 * SWIGLU_MIN_LIMIT).is_ok());
         Ok(())
     }
 }

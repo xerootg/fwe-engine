@@ -12,7 +12,7 @@
 // The limit is blk.0's entry of glm5-next.swiglu_clamp_shexp. The built values are libm-free so any
 // implementation can rebuild them exactly (quantdump.cpp's activation, h(c) in [-1, 1)):
 //   swiglu_gate[c] = SPECIAL[c] for c < 14, else 24 h(c);  swiglu_up[c] = 24 h(c + 4096)
-//   ffn_x[c, j]    = 4^(j+1) h(c + 256 j)  (column j scaled by 4, 16, 64: none, some and most of
+//   ffn_x[c, j]    = 4^(j+1) h(c + N_EMBD j)  (column j scaled by 4, 16, 64: none, some and most of
 //                                           the gate and up values past the limit)
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -52,7 +52,11 @@ int main(int argc, char ** argv) {
     gguf_context * g = gguf_init_from_file(argv[1], params);
     if (!g) { fprintf(stderr, "open failed\n"); return 1; }
     const int64_t key = gguf_find_key(g, "glm5-next.swiglu_clamp_shexp");
-    if (key < 0) { fprintf(stderr, "no swiglu_clamp_shexp\n"); return 1; }
+    if (key < 0 || gguf_get_kv_type(g, key) != GGUF_TYPE_ARRAY || gguf_get_arr_type(g, key) != GGUF_TYPE_FLOAT32 ||
+        gguf_get_arr_n(g, key) == 0) {
+        fprintf(stderr, "no f32 array swiglu_clamp_shexp\n");
+        return 1;
+    }
     const float limit = ((const float *) gguf_get_arr_data(g, key))[0];
     ggml_tensor * w_gate = ggml_get_tensor(wctx, "blk.0.ffn_gate.weight");
     ggml_tensor * w_up   = ggml_get_tensor(wctx, "blk.0.ffn_up.weight");

@@ -222,16 +222,16 @@ fn moe_ffn_matches_the_fork_cpu_build() -> TestResult {
                 .iter()
                 .map(|&i| usize::try_from(i))
                 .collect::<Result<_, _>>()?;
-            assert_eq!(routing.experts, ids, "expert ids, {at}");
+            assert_eq!(routing.experts(), ids, "expert ids, {at}");
             let (want, _) = get("ffn_moe_weights_sum_clamped")?;
             assert_eq!(
-                routing.divisor.to_bits(),
+                routing.divisor().to_bits(),
                 want[t].to_bits(),
                 "divisor, {at}"
             );
             let (want, _) = get("ffn_moe_weights_scaled")?;
             assert_eq!(
-                bits(&routing.weights),
+                bits(routing.weights()),
                 bits(row(&want, top_k, t)),
                 "weights, {at}"
             );

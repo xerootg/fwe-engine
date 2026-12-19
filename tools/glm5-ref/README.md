@@ -31,7 +31,8 @@ cp /tmp/glm5-golds/ggml_dots.txt crates/glm5-fixture/data/ggml_dots.txt   # from
 The order between equal scores is unspecified in the fork's CPU top-k and different in its CUDA
 top-k; fwe orders by descending score, then ascending index. A gold is only a valid reference where
 no top-k decision falls between equal scores, so `opdump --observe` checks every router column
-(`ffn_moe_probs_biased`: is the 8th largest equal to the 9th?) and every indexer column with more
+(`ffn_moe_probs_biased`: are any two of the 9 largest equal? The order of the chosen 8 is the order
+their outputs are summed in, so a tie inside them matters too) and every indexer column with more
 visible pools than the pool budget (`indexer_score`: is the budget-th largest equal to the next?).
 `golden.json` records the counts checked and every tie found; the tiny GGUF's golds have none.
 
