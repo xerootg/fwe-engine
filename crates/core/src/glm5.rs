@@ -7,7 +7,12 @@
 //! RMS-normalised, flattened streams (`docs/spec/glm-5.3-flash/SPEC.md` §5). The fork keeps all of
 //! it in `f32` (the model code rounds `post`, `comb` and the collapse to bf16); fwe follows the fork.
 
-use crate::ggml_ops::{OpError, rms_norm, sigmoid};
+use crate::attention::KvPrecision;
+use crate::ggml_ops::{F32_DOT_STEP, OpError, rms_norm, sigmoid};
+use crate::glm5_ffn::SWIGLU_MIN_LIMIT;
+use crate::glm5_indexer::{IndexerError, IndexerSpec};
+use crate::glm5_mla::{MlaError, MlaSpec};
+use crate::kda::{GateForm, KdaError, KdaSpec};
 
 /// Residual streams per token. The fork supports no other count.
 pub const HC_STREAMS: usize = 4;
@@ -45,7 +50,7 @@ pub struct Glm5Spec {
     sinkhorn_iterations: u32,
 }
 
-/// Why a `Glm5Spec` or a hyper-connection could not be built.
+/// Why a `Glm5Spec`, `Glm5Config`, or hyper-connection could not be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Glm5Error {
     /// A size that must be positive is zero.
@@ -56,6 +61,16 @@ pub enum Glm5Error {
     BadEpsilon(&'static str),
     /// A parameter tensor holds a NaN or an infinity.
     NonFinite(&'static str),
+    /// A configuration invariant was violated.
+    InvalidConfig(&'static str),
+    /// A special/EOS token ID exceeds `vocab_size`.
+    InvalidTokenId { token_id: u32, vocab_size: usize },
+    /// Invalid KDA mixer specification.
+    Kda(KdaError),
+    /// Invalid MLA latent attention specification.
+    Mla(MlaError),
+    /// Invalid k-pool indexer specification.
+    Indexer(IndexerError),
     /// A reference op refused its slices.
     Op(OpError),
     /// A tensor or buffer has the wrong length.
@@ -75,6 +90,17 @@ impl core::fmt::Display for Glm5Error {
             }
             Self::BadEpsilon(what) => write!(f, "{what} must be positive and finite"),
             Self::NonFinite(what) => write!(f, "{what} holds a non-finite value"),
+            Self::InvalidConfig(why) => write!(f, "invalid GLM-5.3-Flash config: {why}"),
+            Self::InvalidTokenId {
+                token_id,
+                vocab_size,
+            } => write!(
+                f,
+                "token ID {token_id} out of range for vocabulary size {vocab_size}"
+            ),
+            Self::Kda(e) => write!(f, "{e}"),
+            Self::Mla(e) => write!(f, "{e}"),
+            Self::Indexer(e) => write!(f, "{e}"),
             Self::Op(e) => write!(f, "{e}"),
             Self::Length {
                 what,
@@ -90,6 +116,24 @@ impl std::error::Error for Glm5Error {}
 impl From<OpError> for Glm5Error {
     fn from(e: OpError) -> Self {
         Self::Op(e)
+    }
+}
+
+impl From<KdaError> for Glm5Error {
+    fn from(e: KdaError) -> Self {
+        Self::Kda(e)
+    }
+}
+
+impl From<MlaError> for Glm5Error {
+    fn from(e: MlaError) -> Self {
+        Self::Mla(e)
+    }
+}
+
+impl From<IndexerError> for Glm5Error {
+    fn from(e: IndexerError) -> Self {
+        Self::Indexer(e)
     }
 }
 
@@ -128,6 +172,11 @@ impl Glm5Spec {
         if hidden == 0 {
             return Err(Glm5Error::ZeroSize("hidden size"));
         }
+        if hidden.checked_mul(HC_STREAMS).is_none() {
+            return Err(Glm5Error::InvalidConfig(
+                "hidden size * HC_STREAMS overflows usize",
+            ));
+        }
         if mixers.is_empty() {
             return Err(Glm5Error::ZeroSize("trunk layer count"));
         }
@@ -161,6 +210,18 @@ impl Glm5Spec {
     #[must_use]
     pub fn layers(&self) -> usize {
         self.mixers.len()
+    }
+
+    /// Leading trunk layers that use a dense SwiGLU FFN instead of MoE.
+    #[must_use]
+    pub const fn dense_lead(&self) -> usize {
+        self.dense_lead
+    }
+
+    /// The per-layer mixer schedule of the trunk.
+    #[must_use]
+    pub fn mixers(&self) -> &[Glm5Mixer] {
+        &self.mixers
     }
 
     /// The mixer of trunk layer `layer`, or `None` past the trunk.
@@ -395,6 +456,412 @@ impl HcCoefficients {
     }
 }
 
+/// Validated FFN and MoE geometry of a GLM-5.3-Flash checkpoint (`SPEC.md` §3.5, §3.6, §8).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Glm5FfnSpec {
+    dense_ffn: usize,
+    num_experts: usize,
+    experts_per_tok: usize,
+    expert_ffn: usize,
+    shared_ffn: usize,
+    routed_scale: f32,
+    swiglu_clamp_exp: Vec<f32>,
+    swiglu_clamp_shexp: Vec<f32>,
+}
+
+impl Glm5FfnSpec {
+    /// Validates dense and MoE widths, router top-k and scale, and per-block SwiGLU clamp limits
+    /// across all `total_blocks` (`trunk_layers + nextn_layers`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        dense_ffn: usize,
+        num_experts: usize,
+        experts_per_tok: usize,
+        expert_ffn: usize,
+        shared_ffn: usize,
+        routed_scale: f32,
+        swiglu_clamp_exp: Vec<f32>,
+        swiglu_clamp_shexp: Vec<f32>,
+    ) -> Result<Self, Glm5Error> {
+        if dense_ffn == 0 {
+            return Err(Glm5Error::ZeroSize("dense FFN intermediate size"));
+        }
+        if num_experts == 0 {
+            return Err(Glm5Error::ZeroSize("routed expert count"));
+        }
+        if experts_per_tok == 0 || experts_per_tok > num_experts {
+            return Err(Glm5Error::InvalidConfig(
+                "experts_per_tok must lie in 1..=num_experts",
+            ));
+        }
+        if expert_ffn == 0 {
+            return Err(Glm5Error::ZeroSize("routed expert intermediate size"));
+        }
+        if shared_ffn == 0 {
+            return Err(Glm5Error::ZeroSize("shared expert intermediate size"));
+        }
+        if !(routed_scale.is_finite() && routed_scale > 0.0) {
+            return Err(Glm5Error::InvalidConfig(
+                "routed scaling factor must be finite and positive",
+            ));
+        }
+        if swiglu_clamp_exp.is_empty() {
+            return Err(Glm5Error::ZeroSize("SwiGLU clamp table"));
+        }
+        check_len(
+            "swiglu_clamp_shexp",
+            swiglu_clamp_exp.len(),
+            swiglu_clamp_shexp.len(),
+        )?;
+        if swiglu_clamp_exp
+            .iter()
+            .chain(&swiglu_clamp_shexp)
+            .any(|&v| !(v.is_finite() && v > SWIGLU_MIN_LIMIT))
+        {
+            return Err(Glm5Error::InvalidConfig(
+                "SwiGLU clamp limits must be finite and above 1e-6",
+            ));
+        }
+        Ok(Self {
+            dense_ffn,
+            num_experts,
+            experts_per_tok,
+            expert_ffn,
+            shared_ffn,
+            routed_scale,
+            swiglu_clamp_exp,
+            swiglu_clamp_shexp,
+        })
+    }
+
+    #[must_use]
+    pub const fn dense_ffn(&self) -> usize {
+        self.dense_ffn
+    }
+
+    #[must_use]
+    pub const fn num_experts(&self) -> usize {
+        self.num_experts
+    }
+
+    #[must_use]
+    pub const fn experts_per_tok(&self) -> usize {
+        self.experts_per_tok
+    }
+
+    #[must_use]
+    pub const fn expert_ffn(&self) -> usize {
+        self.expert_ffn
+    }
+
+    #[must_use]
+    pub const fn shared_ffn(&self) -> usize {
+        self.shared_ffn
+    }
+
+    #[must_use]
+    pub const fn routed_scale(&self) -> f32 {
+        self.routed_scale
+    }
+
+    #[must_use]
+    pub fn swiglu_clamp_exp(&self) -> &[f32] {
+        &self.swiglu_clamp_exp
+    }
+
+    #[must_use]
+    pub fn swiglu_clamp_shexp(&self) -> &[f32] {
+        &self.swiglu_clamp_shexp
+    }
+}
+
+/// Complete validated GLM-5.3-Flash (`glm5-next`) model configuration (`SPEC.md` §§1–10).
+///
+/// Owns every shape and schedule invariant shared by the loader, runtime runner, and reference
+/// math specs (`Glm5Spec`, `KdaSpec`, `MlaSpec`, `IndexerSpec`, `Glm5FfnSpec`), pins latent and
+/// indexer cache storage to `KvPrecision::F16`, carries no BOS token, and records the full set of
+/// end-of-sequence stop token IDs (`[154820, 154827, 154829]` in the production checkpoint).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Glm5Config {
+    spec: Glm5Spec,
+    vocab_size: usize,
+    context_length: usize,
+    tie_word_embeddings: bool,
+    eos_token_ids: Vec<u32>,
+    kda: KdaSpec,
+    mla: MlaSpec,
+    indexer: IndexerSpec,
+    ffn: Glm5FfnSpec,
+}
+
+impl Glm5Config {
+    /// Validates cross-component invariants and builds a `Glm5Config`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        spec: Glm5Spec,
+        vocab_size: usize,
+        context_length: usize,
+        tie_word_embeddings: bool,
+        eos_token_ids: Vec<u32>,
+        kda: KdaSpec,
+        mla: MlaSpec,
+        indexer: IndexerSpec,
+        ffn: Glm5FfnSpec,
+    ) -> Result<Self, Glm5Error> {
+        if vocab_size == 0 {
+            return Err(Glm5Error::ZeroSize("vocabulary size"));
+        }
+        if context_length == 0 {
+            return Err(Glm5Error::ZeroSize("context length"));
+        }
+        if !spec.hidden().is_multiple_of(F32_DOT_STEP) {
+            return Err(Glm5Error::InvalidConfig(
+                "hidden size must be a multiple of the f32 dot step",
+            ));
+        }
+        if spec.nextn_layers() > 1 {
+            return Err(Glm5Error::InvalidConfig(
+                "at most one NextN draft block is supported",
+            ));
+        }
+        if kda.heads() != mla.heads() {
+            return Err(Glm5Error::InvalidConfig(
+                "KDA and MLA head counts must match",
+            ));
+        }
+        if spec.rms_eps().to_bits() != kda.rms_eps().to_bits()
+            || spec.rms_eps().to_bits() != mla.rms_eps().to_bits()
+        {
+            return Err(Glm5Error::InvalidConfig(
+                "trunk, KDA, and MLA RMSNorm epsilons must match",
+            ));
+        }
+        if indexer.pool() < 2 {
+            return Err(Glm5Error::InvalidConfig(
+                "indexer k-pool size must be at least 2",
+            ));
+        }
+        let total_blocks = spec
+            .layers()
+            .checked_add(spec.nextn_layers())
+            .ok_or(Glm5Error::InvalidConfig("block count overflows"))?;
+        check_len(
+            "swiglu_clamp_exp",
+            total_blocks,
+            ffn.swiglu_clamp_exp().len(),
+        )?;
+
+        if eos_token_ids.is_empty() {
+            return Err(Glm5Error::ZeroSize("EOS token ID list"));
+        }
+        let mut unique_eos = Vec::with_capacity(eos_token_ids.len());
+        for id in eos_token_ids {
+            if (id as usize) >= vocab_size {
+                return Err(Glm5Error::InvalidTokenId {
+                    token_id: id,
+                    vocab_size,
+                });
+            }
+            if !unique_eos.contains(&id) {
+                unique_eos.push(id);
+            }
+        }
+
+        Ok(Self {
+            spec,
+            vocab_size,
+            context_length,
+            tie_word_embeddings,
+            eos_token_ids: unique_eos,
+            kda,
+            mla,
+            indexer,
+            ffn,
+        })
+    }
+
+    /// Canonical production `GLM-5.3-Flash` (`glm5_next`, 320B-A18B) configuration (`SPEC.md` §§1–9).
+    pub fn glm5_3_flash() -> Result<Self, Glm5Error> {
+        let mixers = (0..45)
+            .map(|i| {
+                if i % 4 == 3 {
+                    Glm5Mixer::Dsa
+                } else {
+                    Glm5Mixer::Kda
+                }
+            })
+            .collect();
+        let spec = Glm5Spec::new(4096, mixers, 3, 1, 1e-5, 1e-6, 20)?;
+        let kda = KdaSpec::new(64, 128, GateForm::LowerBoundSigmoid { bound: -5.0 }, 1e-5)?;
+        let mla = MlaSpec::new(64, 1536, 512, 256, 256, 1e-5)?;
+        let indexer = IndexerSpec::new(32, 128, 4, 2048, 1e-6)?;
+        let ffn = Glm5FfnSpec::new(
+            12_288,
+            288,
+            8,
+            2048,
+            2048,
+            2.5,
+            vec![10.0; 46],
+            vec![10.0; 46],
+        )?;
+        Self::new(
+            spec,
+            154_880,
+            1_048_576,
+            false,
+            vec![154_820, 154_827, 154_829],
+            kda,
+            mla,
+            indexer,
+            ffn,
+        )
+    }
+
+    #[must_use]
+    pub const fn spec(&self) -> &Glm5Spec {
+        &self.spec
+    }
+
+    #[must_use]
+    pub const fn hidden(&self) -> usize {
+        self.spec.hidden()
+    }
+
+    #[must_use]
+    pub const fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    #[must_use]
+    pub const fn context_length(&self) -> usize {
+        self.context_length
+    }
+
+    #[must_use]
+    pub const fn tie_word_embeddings(&self) -> bool {
+        self.tie_word_embeddings
+    }
+
+    /// GLM-5.3-Flash has no BOS token (`SPEC.md` §9); prompts begin explicitly with `[gMASK]<sop>`.
+    #[must_use]
+    pub const fn bos_token_id(&self) -> Option<u32> {
+        None
+    }
+
+    /// Primary EOS token ID (`<|endoftext|>`).
+    #[must_use]
+    pub fn eos_token_id(&self) -> u32 {
+        self.eos_token_ids[0]
+    }
+
+    /// All end-of-sequence stop token IDs (`<|endoftext|>`, `<|user|>`, `<|observation|>`).
+    #[must_use]
+    pub fn eos_token_ids(&self) -> &[u32] {
+        &self.eos_token_ids
+    }
+
+    /// Returns whether `token_id` is one of the model's end-of-sequence stop tokens.
+    #[must_use]
+    pub fn is_eos_token(&self, token_id: u32) -> bool {
+        self.eos_token_ids.contains(&token_id)
+    }
+
+    /// Both the MLA latent cache and the k-pool indexer cache store `F16` rows (`SPEC.md` §7.4).
+    #[must_use]
+    pub const fn cache_precision(&self) -> KvPrecision {
+        KvPrecision::F16
+    }
+
+    /// Total GGUF blocks (`trunk_layers + nextn_layers`).
+    #[must_use]
+    pub fn total_blocks(&self) -> usize {
+        self.spec.layers() + self.spec.nextn_layers()
+    }
+
+    /// Count of KDA linear-attention trunk layers.
+    #[must_use]
+    pub fn kda_layer_count(&self) -> usize {
+        self.spec
+            .mixers()
+            .iter()
+            .filter(|&&m| m == Glm5Mixer::Kda)
+            .count()
+    }
+
+    /// Count of DSA latent-attention trunk layers (excluding any NextN draft block).
+    #[must_use]
+    pub fn dsa_layer_count(&self) -> usize {
+        self.spec
+            .mixers()
+            .iter()
+            .filter(|&&m| m == Glm5Mixer::Dsa)
+            .count()
+    }
+
+    #[must_use]
+    pub const fn kda(&self) -> KdaSpec {
+        self.kda
+    }
+
+    #[must_use]
+    pub const fn mla(&self) -> MlaSpec {
+        self.mla
+    }
+
+    #[must_use]
+    pub const fn indexer(&self) -> IndexerSpec {
+        self.indexer
+    }
+
+    #[must_use]
+    pub const fn ffn(&self) -> &Glm5FfnSpec {
+        &self.ffn
+    }
+
+    #[must_use]
+    pub const fn dense_ffn(&self) -> usize {
+        self.ffn.dense_ffn()
+    }
+
+    #[must_use]
+    pub const fn num_experts(&self) -> usize {
+        self.ffn.num_experts()
+    }
+
+    #[must_use]
+    pub const fn experts_per_tok(&self) -> usize {
+        self.ffn.experts_per_tok()
+    }
+
+    #[must_use]
+    pub const fn expert_ffn(&self) -> usize {
+        self.ffn.expert_ffn()
+    }
+
+    #[must_use]
+    pub const fn shared_ffn(&self) -> usize {
+        self.ffn.shared_ffn()
+    }
+
+    #[must_use]
+    pub const fn routed_scale(&self) -> f32 {
+        self.ffn.routed_scale()
+    }
+
+    /// Routed-expert SwiGLU clamp limit for block `block` (`0..total_blocks()`).
+    #[must_use]
+    pub fn swiglu_clamp_exp(&self, block: usize) -> Option<f32> {
+        self.ffn.swiglu_clamp_exp().get(block).copied()
+    }
+
+    /// Dense / shared-expert SwiGLU clamp limit for block `block` (`0..total_blocks()`).
+    #[must_use]
+    pub fn swiglu_clamp_shexp(&self, block: usize) -> Option<f32> {
+        self.ffn.swiglu_clamp_shexp().get(block).copied()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,6 +926,63 @@ mod tests {
         assert_eq!(
             McHyperConnection::new(&spec, &[1.0, f32::NAN, 1.0], &[0.0; HC_MIX]),
             Err(Glm5Error::NonFinite("hyper-connection scale or base"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_glm5_3_flash_config_matches_spec() -> Result<(), Glm5Error> {
+        let cfg = Glm5Config::glm5_3_flash()?;
+        assert_eq!(cfg.hidden(), 4096);
+        assert_eq!(cfg.vocab_size(), 154_880);
+        assert_eq!(cfg.context_length(), 1_048_576);
+        assert!(!cfg.tie_word_embeddings());
+        assert_eq!(cfg.bos_token_id(), None);
+        assert_eq!(cfg.eos_token_id(), 154_820);
+        assert_eq!(cfg.eos_token_ids(), &[154_820, 154_827, 154_829]);
+        assert!(cfg.is_eos_token(154_827));
+        assert!(!cfg.is_eos_token(154_822));
+        assert_eq!(cfg.cache_precision(), KvPrecision::F16);
+        assert_eq!(cfg.spec().layers(), 45);
+        assert_eq!(cfg.spec().nextn_layers(), 1);
+        assert_eq!(cfg.total_blocks(), 46);
+        assert_eq!(cfg.kda_layer_count(), 34);
+        assert_eq!(cfg.dsa_layer_count(), 11);
+        assert_eq!(cfg.spec().dense_lead(), 3);
+        assert_eq!(cfg.dense_ffn(), 12_288);
+        assert_eq!(cfg.num_experts(), 288);
+        assert_eq!(cfg.experts_per_tok(), 8);
+        assert_eq!(cfg.expert_ffn(), 2048);
+        assert_eq!(cfg.shared_ffn(), 2048);
+        assert_eq!(cfg.routed_scale(), 2.5);
+        assert_eq!(cfg.swiglu_clamp_exp(45), Some(10.0));
+        assert_eq!(cfg.swiglu_clamp_shexp(0), Some(10.0));
+        assert_eq!(cfg.swiglu_clamp_exp(46), None);
+
+        assert!(
+            Glm5Spec::new(usize::MAX, vec![Glm5Mixer::Kda], 0, 0, 1e-5, 1e-6, 20).is_err(),
+            "hidden * HC_STREAMS overflow must be rejected"
+        );
+        let mismatched_kda = KdaSpec::new(
+            cfg.kda().heads(),
+            cfg.kda().head_dim(),
+            cfg.kda().gate_form(),
+            1e-6,
+        )?;
+        assert!(
+            Glm5Config::new(
+                cfg.spec().clone(),
+                cfg.vocab_size(),
+                cfg.context_length(),
+                cfg.tie_word_embeddings(),
+                cfg.eos_token_ids().to_vec(),
+                mismatched_kda,
+                cfg.mla(),
+                cfg.indexer(),
+                cfg.ffn().clone(),
+            )
+            .is_err(),
+            "mismatched KDA rms_eps must be rejected"
         );
         Ok(())
     }

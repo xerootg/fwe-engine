@@ -786,8 +786,15 @@ impl ChatDialect for ChatMl {
 
     fn stop_token_ids(&self, tokenizer: &BpeTokenizer, fallback_eos: u32) -> Vec<u32> {
         let mut stop_token_ids = Vec::new();
-        let primary_eos = tokenizer.eos_token_id().unwrap_or(fallback_eos);
-        stop_token_ids.push(primary_eos);
+        if tokenizer.eos_token_ids().is_empty() {
+            stop_token_ids.push(fallback_eos);
+        } else {
+            for &id in tokenizer.eos_token_ids() {
+                if !stop_token_ids.contains(&id) {
+                    stop_token_ids.push(id);
+                }
+            }
+        }
         for tok in ["<|im_end|>", "<|endoftext|>"] {
             if let Some(id) = tokenizer.token_id(tok)
                 && !stop_token_ids.contains(&id)

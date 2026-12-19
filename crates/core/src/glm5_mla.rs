@@ -223,6 +223,11 @@ impl MlaSpec {
         self.value_dim
     }
 
+    #[must_use]
+    pub const fn rms_eps(&self) -> f32 {
+        self.rms_eps
+    }
+
     /// The attention's score scale, `1 / sqrtf(key_dim)` as the fork computes it.
     #[must_use]
     pub fn kq_scale(&self) -> f32 {
