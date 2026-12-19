@@ -13,6 +13,7 @@ pub mod ggml_dot;
 pub mod ggml_ops;
 pub mod ggml_quant;
 pub mod glm5;
+pub mod kda;
 pub mod ops;
 pub mod quant;
 pub mod qwen4;
