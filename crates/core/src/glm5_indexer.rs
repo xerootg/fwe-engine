@@ -1,0 +1,471 @@
+//! GLM-5.3-Flash's k-pool indexer in the llama.cpp fork's CPU rounding
+//! (`docs/spec/glm-5.3-flash/SPEC.md` §7.3 and §7.4): which cached tokens each query of a latent
+//! attention layer attends to.
+//!
+//! One token through one layer, in four parts:
+//!
+//! 1. [`IndexerSpec::project`]: the indexer query heads `q_b q_resid` (from the attention's
+//!    `q_resid`), the key `LayerNorm(k x)` (ggml's `norm`, then `mul` by the weight and `add` of
+//!    the bias, three roundings), the pool gate `gate x`, and the head weights `proj x` scaled by
+//!    `1 / sqrtf(head_dim * heads)`.
+//! 2. [`KpoolIndexerCache::push`]: the key and gate join the cache as F16 (the fork keeps them in
+//!    its F16 indexer cache). Every [`IndexerSpec::pool`] tokens close a pool: per channel, a
+//!    softmax over the members of `gate + ape` weights the members' keys, and their sum is the
+//!    pool's key, kept as F16 too. The members of the open pool are carried to the next step.
+//! 3. [`IndexerSpec::scores`]: per pool visible to the query (every closed pool: a pool closes
+//!    with its last member, so it never holds a later token), `sum_h w_h * max(q_h . K, 0)` as a
+//!    chain of fused multiply-adds over the heads in order.
+//! 4. [`IndexerSpec::select`]: every visible pool while they fit the pool budget, else the budget's
+//!    worth of highest scores (descending score, then ascending pool), each pool expanded to its
+//!    members, plus the open pool's members (the tail, which holds the query itself unless the
+//!    query closed a pool). A query whose own pool is not picked does not see itself.
+//!
+//! The fork pools and scores a whole batch at once, but a pool's key depends only on its members
+//! and a score only on the query and the pool, so one token at a time gives the same bits. The
+//! order of the picked pools does not matter: the selection is a mask over the cache.
+
+use core::fmt;
+
+use crate::ggml_dot::DotMatrix;
+use crate::ggml_ops::{F32_DOT_STEP, OpError, norm, soft_max_f32, vec_dot_f32};
+use crate::quant::{QuantError, f16_to_f32, f32_to_f16};
+
+/// Why an indexer step could not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexerError {
+    /// The spec is not one the ops can run.
+    InvalidSpec(&'static str),
+    /// A slice has the wrong length.
+    Length {
+        name: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    /// A visible pool's score is NaN, which no ordering can rank (the fork's top-k is undefined
+    /// on it).
+    NanScore { pool: usize },
+    /// A weight matrix's size does not fit its shape, or an activation could not be quantized.
+    Quant(QuantError),
+    /// A ggml op refused its input.
+    Op(OpError),
+}
+
+impl From<QuantError> for IndexerError {
+    fn from(e: QuantError) -> Self {
+        Self::Quant(e)
+    }
+}
+
+impl From<OpError> for IndexerError {
+    fn from(e: OpError) -> Self {
+        Self::Op(e)
+    }
+}
+
+impl fmt::Display for IndexerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSpec(why) => write!(f, "invalid indexer spec: {why}"),
+            Self::Length {
+                name,
+                expected,
+                actual,
+            } => write!(f, "{name}: expected {expected} values, got {actual}"),
+            Self::NanScore { pool } => write!(f, "indexer score of pool {pool} is NaN"),
+            Self::Quant(e) => write!(f, "indexer weight: {e}"),
+            Self::Op(e) => write!(f, "indexer op: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for IndexerError {}
+
+fn check_len<T>(name: &'static str, slice: &[T], expected: usize) -> Result<(), IndexerError> {
+    if slice.len() == expected {
+        Ok(())
+    } else {
+        Err(IndexerError::Length {
+            name,
+            expected,
+            actual: slice.len(),
+        })
+    }
+}
+
+/// Shape of a k-pool indexer: `heads` query heads of `head_dim`, pools of `pool` tokens, a budget
+/// of `top_k` tokens (`top_k / pool` pools), and the epsilon of the key's LayerNorm.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IndexerSpec {
+    heads: usize,
+    head_dim: usize,
+    pool: usize,
+    pool_budget: usize,
+    norm_eps: f32,
+}
+
+/// The weights of one layer's indexer, as the fork's GGUF stores them.
+#[derive(Debug, Clone, Copy)]
+pub struct IndexerWeights<'a> {
+    /// `indexer.attn_q_b`: `heads * head_dim` rows of the attention's `q_rank`.
+    pub q_b: DotMatrix<'a>,
+    /// `indexer.attn_k`: `head_dim` rows of `hidden`.
+    pub k: DotMatrix<'a>,
+    /// `indexer.k_norm.weight`: `[head_dim]`.
+    pub k_norm: &'a [f32],
+    /// `indexer.k_norm.bias`: `[head_dim]`.
+    pub k_norm_bias: &'a [f32],
+    /// `indexer_compressor_gate`: `head_dim` rows of `hidden`.
+    pub gate: DotMatrix<'a>,
+    /// `indexer.proj` (F32): `heads` rows of `hidden`.
+    pub proj: &'a [f32],
+    /// `indexer_compressor_ape` (F32): `[pool][head_dim]`, added to the gates of a pool's
+    /// members by their place in the pool.
+    pub ape: &'a [f32],
+}
+
+/// One token's indexer projections ([`IndexerSpec::project`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexerProjection {
+    /// The query heads: `[heads][head_dim]`.
+    pub q: Vec<f32>,
+    /// The normed key: `[head_dim]`.
+    pub key: Vec<f32>,
+    /// The pool gate: `[head_dim]`.
+    pub gate: Vec<f32>,
+    /// The scaled head weights: `[heads]`.
+    pub weights: Vec<f32>,
+}
+
+/// The pools one query attends to ([`IndexerSpec::select`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pool: usize,
+    pools: Vec<usize>,
+    tail: core::ops::Range<usize>,
+}
+
+impl Selection {
+    /// The picked pools, ascending.
+    #[must_use]
+    pub fn pools(&self) -> &[usize] {
+        &self.pools
+    }
+
+    /// The token positions of the open pool, attended whether or not any pool is picked.
+    #[must_use]
+    pub fn tail(&self) -> core::ops::Range<usize> {
+        self.tail.clone()
+    }
+
+    /// Every selected token position, ascending: each picked pool's members, then the tail.
+    pub fn positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.pools
+            .iter()
+            .flat_map(|&g| g * self.pool..(g + 1) * self.pool)
+            .chain(self.tail.clone())
+    }
+
+    /// Sets `attends[p]` for every selected position `p` and clears the rest; `attends` covers at
+    /// least every position up to the query's.
+    pub fn mark(&self, attends: &mut [bool]) -> Result<(), IndexerError> {
+        if attends.len() < self.tail.end {
+            return Err(IndexerError::Length {
+                name: "attends",
+                expected: self.tail.end,
+                actual: attends.len(),
+            });
+        }
+        attends.fill(false);
+        for p in self.positions() {
+            attends[p] = true;
+        }
+        Ok(())
+    }
+}
+
+impl IndexerSpec {
+    /// Checks that the ops can run at this shape: every size positive, a head width that is a
+    /// whole number of [`F32_DOT_STEP`]s (the score dot), a token budget that is a positive
+    /// multiple of the pool size, and a finite positive LayerNorm epsilon.
+    pub fn new(
+        heads: usize,
+        head_dim: usize,
+        pool: usize,
+        top_k: usize,
+        norm_eps: f32,
+    ) -> Result<Self, IndexerError> {
+        if heads == 0 || pool == 0 {
+            return Err(IndexerError::InvalidSpec("a size is zero"));
+        }
+        if head_dim == 0 || !head_dim.is_multiple_of(F32_DOT_STEP) {
+            return Err(IndexerError::InvalidSpec(
+                "head width is not a positive multiple of the f32 dot step",
+            ));
+        }
+        if top_k == 0 || !top_k.is_multiple_of(pool) {
+            return Err(IndexerError::InvalidSpec(
+                "token budget is not a positive multiple of the pool size",
+            ));
+        }
+        if !(norm_eps.is_finite() && norm_eps > 0.0) {
+            return Err(IndexerError::InvalidSpec(
+                "LayerNorm epsilon is not finite and positive",
+            ));
+        }
+        if heads.checked_mul(head_dim).is_none() || pool.checked_mul(2 * head_dim).is_none() {
+            return Err(IndexerError::InvalidSpec("head sizes overflow"));
+        }
+        Ok(Self {
+            heads,
+            head_dim,
+            pool,
+            pool_budget: top_k / pool,
+            norm_eps,
+        })
+    }
+
+    #[must_use]
+    pub const fn heads(&self) -> usize {
+        self.heads
+    }
+
+    #[must_use]
+    pub const fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
+    /// Tokens per pool.
+    #[must_use]
+    pub const fn pool(&self) -> usize {
+        self.pool
+    }
+
+    /// Pools a query picks at most, besides its tail.
+    #[must_use]
+    pub const fn pool_budget(&self) -> usize {
+        self.pool_budget
+    }
+
+    /// The head weights' scale, `1 / sqrtf(head_dim * heads)` as the fork computes it.
+    #[must_use]
+    pub fn weight_scale(&self) -> f32 {
+        1.0 / ((self.head_dim * self.heads) as f32).sqrt()
+    }
+
+    /// One token's projections from the layer's normed input `x` (`[hidden]`) and the
+    /// attention's `q_resid`.
+    pub fn project(
+        &self,
+        w: &IndexerWeights<'_>,
+        x: &[f32],
+        q_resid: &[f32],
+    ) -> Result<IndexerProjection, IndexerError> {
+        let d = self.head_dim;
+        if x.is_empty() {
+            return Err(OpError::Empty.into());
+        }
+        check_len("k_norm", w.k_norm, d)?;
+        check_len("k_norm_bias", w.k_norm_bias, d)?;
+        check_len("indexer proj", w.proj, self.heads * x.len())?;
+
+        let mut q = vec![0.0; self.heads * d];
+        w.q_b.mat_vec(q_resid, &mut q)?;
+
+        let mut raw = vec![0.0; d];
+        w.k.mat_vec(x, &mut raw)?;
+        let mut key = vec![0.0; d];
+        norm(&raw, self.norm_eps, &mut key)?;
+        for ((k, &nw), &nb) in key.iter_mut().zip(w.k_norm).zip(w.k_norm_bias) {
+            *k = *k * nw + nb;
+        }
+
+        let mut gate = vec![0.0; d];
+        w.gate.mat_vec(x, &mut gate)?;
+
+        // ggml_mul_mat of f32 rows, then ggml_scale (a plain multiply).
+        let scale = self.weight_scale();
+        let mut weights = vec![0.0; self.heads];
+        for (o, row) in weights.iter_mut().zip(w.proj.chunks_exact(x.len())) {
+            *o = vec_dot_f32(row, x)? * scale;
+        }
+        Ok(IndexerProjection {
+            q,
+            key,
+            gate,
+            weights,
+        })
+    }
+
+    /// The scores of every pool in `cache` for one query (`q`: `[heads][head_dim]`, `weights`:
+    /// `[heads]`), into `out` (`[cache.pools()]`): ggml's CPU `lightning_indexer`, per pool
+    /// `score = fma(max(q_h . K, 0), w_h, score)` over the heads in order from 0, then the mask's
+    /// `+ 0`.
+    pub fn scores(
+        &self,
+        cache: &KpoolIndexerCache,
+        q: &[f32],
+        weights: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), IndexerError> {
+        let d = self.head_dim;
+        check_len("indexer q", q, self.heads * d)?;
+        check_len("indexer weights", weights, self.heads)?;
+        check_len("scores", out, cache.pools())?;
+        cache.check(self)?;
+        let mut key = vec![0.0; d];
+        for (o, pooled) in out.iter_mut().zip(cache.pooled.chunks_exact(d)) {
+            for (k, &h) in key.iter_mut().zip(pooled) {
+                *k = f16_to_f32(h);
+            }
+            let mut score = 0.0_f32;
+            for (qh, &wh) in q.chunks_exact(d).zip(weights) {
+                let qk = vec_dot_f32(qh, &key)?;
+                // MAX(qk, 0.0f): `fcsel` on qk > 0, so -0 and NaN become +0.
+                let relu = if qk > 0.0 { qk } else { 0.0 };
+                score = relu.mul_add(wh, score);
+            }
+            *o = score + 0.0;
+        }
+        Ok(())
+    }
+
+    /// The selection of a query that has just joined `cache`, from its pool `scores`
+    /// ([`Self::scores`]). A pool whose score is `-inf` is never picked (the fork's mask drops
+    /// it); a NaN score is refused.
+    pub fn select(
+        &self,
+        cache: &KpoolIndexerCache,
+        scores: &[f32],
+    ) -> Result<Selection, IndexerError> {
+        check_len("scores", scores, cache.pools())?;
+        cache.check(self)?;
+        if let Some(pool) = scores.iter().position(|s| s.is_nan()) {
+            return Err(IndexerError::NanScore { pool });
+        }
+        let mut pools: Vec<usize> = (0..scores.len())
+            .filter(|&g| scores[g] > f32::NEG_INFINITY)
+            .collect();
+        if pools.len() > self.pool_budget {
+            pools.select_nth_unstable_by(self.pool_budget - 1, |&a, &b| {
+                scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b))
+            });
+            pools.truncate(self.pool_budget);
+            pools.sort_unstable();
+        }
+        Ok(Selection {
+            pool: self.pool,
+            pools,
+            tail: cache.pools() * self.pool..cache.tokens(),
+        })
+    }
+}
+
+/// One sequence's indexer cache for one layer: the pooled key of every closed pool and the key
+/// and gate rows of the open pool's members, all F16 as in the fork's indexer cache. Cloning it
+/// is a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KpoolIndexerCache {
+    head_dim: usize,
+    pool: usize,
+    /// `[members][key | gate]` of the open pool, fewer than `pool` rows.
+    open: Vec<u16>,
+    /// `[pools][head_dim]`.
+    pooled: Vec<u16>,
+}
+
+impl KpoolIndexerCache {
+    /// An empty cache for `spec`'s shape.
+    #[must_use]
+    pub fn new(spec: &IndexerSpec) -> Self {
+        Self {
+            head_dim: spec.head_dim,
+            pool: spec.pool,
+            open: Vec::new(),
+            pooled: Vec::new(),
+        }
+    }
+
+    fn check(&self, spec: &IndexerSpec) -> Result<(), IndexerError> {
+        if self.head_dim == spec.head_dim && self.pool == spec.pool {
+            Ok(())
+        } else {
+            Err(IndexerError::InvalidSpec(
+                "the cache was made for another indexer shape",
+            ))
+        }
+    }
+
+    /// Closed pools.
+    #[must_use]
+    pub fn pools(&self) -> usize {
+        self.pooled.len() / self.head_dim
+    }
+
+    /// Members of the open pool (the tail's length).
+    #[must_use]
+    pub fn open_len(&self) -> usize {
+        self.open.len() / (2 * self.head_dim)
+    }
+
+    /// Tokens the cache has taken.
+    #[must_use]
+    pub fn tokens(&self) -> usize {
+        self.pools() * self.pool + self.open_len()
+    }
+
+    /// Pool `g`'s key, F16.
+    #[must_use]
+    pub fn pooled_key(&self, g: usize) -> Option<&[u16]> {
+        self.pooled
+            .get(g * self.head_dim..(g + 1) * self.head_dim)
+    }
+
+    /// Appends one token's `key` and `gate` (each `[head_dim]`, rounded to F16 here). When the
+    /// token closes a pool, its pooled key is written to `pooled` (`[head_dim]`, before the F16
+    /// rounding the cache applies) and `true` is returned. `ape` is the layer's
+    /// `[pool][head_dim]` table.
+    ///
+    /// Per channel `c`: `l_m = gate_m[c] + ape[m][c]` over the members `m`, then ggml's
+    /// `soft_max` of the `l` (maximum, [`soft_max_f32`], times `1 / sum` rounded to `f32`), each
+    /// weight times the member's key, and the products summed in `f64` in member order
+    /// (`sum_rows`).
+    pub fn push(
+        &mut self,
+        spec: &IndexerSpec,
+        ape: &[f32],
+        key: &[f32],
+        gate: &[f32],
+        pooled: &mut [f32],
+    ) -> Result<bool, IndexerError> {
+        self.check(spec)?;
+        let d = self.head_dim;
+        check_len("key", key, d)?;
+        check_len("gate", gate, d)?;
+        check_len("ape", ape, self.pool * d)?;
+        check_len("pooled", pooled, d)?;
+        self.open.extend(key.iter().chain(gate).map(|&v| f32_to_f16(v)));
+        if self.open_len() < self.pool {
+            return Ok(false);
+        }
+        let mut logits = vec![0.0; self.pool];
+        let mut probs = vec![0.0; self.pool];
+        for (c, out) in pooled.iter_mut().enumerate() {
+            for (m, l) in logits.iter_mut().enumerate() {
+                *l = f16_to_f32(self.open[m * 2 * d + d + c]) + ape[m * d + c];
+            }
+            let max = logits
+                .iter()
+                .fold(f32::NEG_INFINITY, |a, &b| if a > b { a } else { b });
+            let sum = soft_max_f32(&logits, max, &mut probs)?;
+            let inv = (1.0 / sum) as f32;
+            let mut acc = 0.0_f64;
+            for (m, &p) in probs.iter().enumerate() {
+                acc += f64::from(p * inv * f16_to_f32(self.open[m * 2 * d + c]));
+            }
+            *out = acc as f32;
+        }
+        self.pooled.extend(pooled.iter().map(|&v| f32_to_f16(v)));
+        self.open.clear();
+        Ok(true)
+    }
+}

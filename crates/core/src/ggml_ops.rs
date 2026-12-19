@@ -64,6 +64,35 @@ pub fn rms_norm(x: &[f32], eps: f32, out: &mut [f32]) -> Result<(), OpError> {
     Ok(())
 }
 
+/// `ggml_norm` (no weight, no bias) on a NEON build: the mean is the `f64` sum of the row in
+/// order, rounded to `f32`, divided by the length in `f32`; the variance (`ggml_vec_cvar_f32`)
+/// sums the squared deviations in `f64`, each whole group of four from the row's start added as
+/// `(d0 + d1) + (d2 + d3)` (`vaddvq_f32`) before widening and the last `len % 4` one by one, and
+/// is rounded to `f32` after the division; every deviation is then multiplied by
+/// `1 / sqrtf(variance + eps)`.
+pub fn norm(x: &[f32], eps: f32, out: &mut [f32]) -> Result<(), OpError> {
+    check_lengths(x, out.len())?;
+    let sum = x.iter().map(|&v| f64::from(v)).sum::<f64>() as f32;
+    let mean = sum / x.len() as f32;
+    for (o, &v) in out.iter_mut().zip(x) {
+        *o = v - mean;
+    }
+    let vector = x.len() - x.len() % 4;
+    let mut squares = 0.0_f64;
+    for d in out[..vector].as_chunks::<4>().0 {
+        squares += f64::from((d[0] * d[0] + d[1] * d[1]) + (d[2] * d[2] + d[3] * d[3]));
+    }
+    for &d in &out[vector..] {
+        squares += f64::from(d * d);
+    }
+    let variance = (squares / x.len() as f64) as f32;
+    let scale = 1.0 / (variance + eps).sqrt();
+    for o in out.iter_mut() {
+        *o *= scale;
+    }
+    Ok(())
+}
+
 /// `ggml_sigmoid`: `1 / (1 + expf(-x))`.
 #[must_use]
 pub fn sigmoid(x: f32) -> f32 {
