@@ -15,7 +15,8 @@
 //! inputs (`tools/glm5-ref/fattndump.cpp`): 64 heads and six queries one at a time, 64 queries
 //! through the tiled path over three full cache tiles and a partial one, some queries seeing no
 //! cell at all, and one query over 700 cells, which the fork splits over its threads, at 1, 4
-//! and 16 threads (three different results).
+//! and 16 threads (three different results), one query over exactly 512 cells (the first view
+//! that splits) and four queries over 700 cells (not split).
 
 mod built;
 mod common;
@@ -353,4 +354,14 @@ fn real_width_split_kv_on_four_threads_matches_the_fork() -> TestResult {
 #[test]
 fn real_width_split_kv_on_sixteen_threads_matches_the_fork() -> TestResult {
     check_wide("split16", 1, 64, 700, 600, 16)
+}
+
+#[test]
+fn real_width_split_kv_from_exactly_512_cells_matches_the_fork() -> TestResult {
+    check_wide("edge4", 1, 64, 512, 511, 4)
+}
+
+#[test]
+fn real_width_queries_over_many_cells_do_not_split() -> TestResult {
+    check_wide("few4", 4, 8, 700, 600, 4)
 }

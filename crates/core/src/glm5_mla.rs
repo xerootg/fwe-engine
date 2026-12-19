@@ -9,9 +9,11 @@
 //!    [`latent_to_cache`]). No position enters anywhere: the model has no rotary part.
 //! 2. [`MlaSpec::attend`]: every head of every query attends over the cached latent rows that its
 //!    selection lets through, with keys and values both the latent row, scaled by
-//!    `1 / sqrt(key_dim)`. This is ggml's CPU `flash_attn_ext` with an F32 query and an F16 cache:
-//!    one query at a time with an online softmax ([`attend`]'s row path), or, once a call holds
-//!    [`FA_TILE`] queries or more, the tiled path that the fork's CPU build takes then.
+//!    `1 / sqrt(key_dim)`. This is ggml's CPU `flash_attn_ext` with an F32 query and an F16 cache,
+//!    on the path the fork takes for the call: one query at a time with an online softmax, the
+//!    tiled path once a call holds [`FA_TILE`] queries or more, or, for a single query over
+//!    [`FA_SPLIT_KV_CELLS`] cells or more (every decode step past that view size), the split-KV
+//!    path whose result depends on the thread count.
 //! 3. [`MlaSpec::output`]: each head's attention output through its `v_b` block, then `o_proj`.
 //!
 //! The fork absorbs `k_b` into the query and applies `v_b` after the attention, where the model
@@ -206,6 +208,21 @@ impl MlaSpec {
         self.latent
     }
 
+    #[must_use]
+    pub const fn q_rank(&self) -> usize {
+        self.q_rank
+    }
+
+    #[must_use]
+    pub const fn key_dim(&self) -> usize {
+        self.key_dim
+    }
+
+    #[must_use]
+    pub const fn value_dim(&self) -> usize {
+        self.value_dim
+    }
+
     /// The attention's score scale, `1 / sqrtf(key_dim)` as the fork computes it.
     #[must_use]
     pub fn kq_scale(&self) -> f32 {
@@ -364,7 +381,7 @@ fn norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<(), MlaE
 /// One query head over the cache in cell order (`ggml_compute_forward_flash_attn_ext_f16_heads`;
 /// the one-head path rounds the same), without the final division: `acc` receives the weighted
 /// value sum, and the running maximum and weight sum are returned. For each seen cell: the score
-/// `dot * scale + 0` (the mask value of a seen cell; three ops, no fusion), then either a new
+/// `dot * scale + 0` (the mask value of a seen cell; fused or not, the same bits), then either a new
 /// maximum (`ms = expf(old - new)` scales the accumulator, `vs = 1`) or `vs = expf(s - max)`; the
 /// value row is added as `acc = v * vs + acc` (`fmla`) and the sum as `S = S * ms + vs` (GCC's
 /// `fmadd`).
@@ -557,10 +574,11 @@ mod tests {
             .collect()
     }
 
-    /// The same latent rows at other cells give the same bits: `attend` has no position input,
-    /// and nothing in it depends on where a row sits. (That the projections take no position is
-    /// shown by the fixture test: the fork's queries and latents at every position match
-    /// projections computed from the layer input alone.)
+    /// On the one-query-at-a-time path, the same latent rows at other cells give the same bits:
+    /// `attend` has no position input. (The tiled and split paths round by tile and chunk, so
+    /// moving rows across those boundaries changes the rounding, as in the fork. That the
+    /// projections take no position is shown by the fixture test: the fork's queries and latents
+    /// at every position match projections computed from the layer input alone.)
     #[test]
     fn moving_the_seen_rows_to_other_cells_keeps_every_bit() -> Result<(), MlaError> {
         let s = spec()?;

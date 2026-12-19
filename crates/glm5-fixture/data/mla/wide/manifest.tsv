@@ -3,3 +3,5 @@ p0-s0-tiled_out.bin	tiled_out	f32	512	2	64	1
 p0-s0-split1_out.bin	split1_out	f32	512	64	1	1
 p0-s0-split4_out.bin	split4_out	f32	512	64	1	1
 p0-s0-split16_out.bin	split16_out	f32	512	64	1	1
+p0-s0-edge4_out.bin	edge4_out	f32	512	64	1	1
+p0-s0-few4_out.bin	few4_out	f32	512	8	4	1

@@ -322,8 +322,9 @@ impl<'a> DotMatrix<'a> {
                 weight: self.weight,
                 data: &self.data[start..end],
             }),
+            // The bytes the matrix would need to hold the requested rows.
             _ => Err(QuantError::InvalidBlockLength {
-                expected: end.unwrap_or(usize::MAX),
+                expected: first.saturating_add(rows).saturating_mul(row_bytes),
                 actual: self.data.len(),
             }),
         }

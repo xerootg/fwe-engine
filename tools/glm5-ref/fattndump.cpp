@@ -21,6 +21,8 @@
 //   split1, split4, split16: 1, 64, 700, 600, 1 / 4 / 16
 //                                  one query over 512 cells or more: the cells split into one
 //                                  chunk per thread (the last chunks of 16 see nothing)
+//   edge4: 1, 64, 512, 511, 4      one query over exactly 512 cells: the first view size that splits
+//   few4: 4, 8, 700, 600, 4        several queries over 700 cells do not split: one query at a time
 #include "ggml.h"
 #include "ggml-cpu.h"
 #include <cmath>
@@ -96,5 +98,7 @@ int main(int argc, char ** argv) {
     run(manifest, out, "split1", 1, 64, 700, 600, 1);
     run(manifest, out, "split4", 1, 64, 700, 600, 4);
     run(manifest, out, "split16", 1, 64, 700, 600, 16);
+    run(manifest, out, "edge4", 1, 64, 512, 511, 4);
+    run(manifest, out, "few4", 4, 8, 700, 600, 4);
     return 0;
 }
