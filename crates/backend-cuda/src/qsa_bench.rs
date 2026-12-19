@@ -32,14 +32,20 @@ pub struct QsaBenchCase {
     pub recur_ms: f64,
     /// Split design: recurrence kernel with tiled loads, ms per call.
     pub recur_tiled_ms: f64,
+    /// Split design: recurrence kernel with loader warps and double buffering, ms per call.
+    pub recur_pipe_ms: f64,
     /// Split design: score, prep and recurrence back to back, ms per call.
     pub split_ms: f64,
     /// Split design: score, prep and the tiled recurrence back to back, ms per call.
     pub split_tiled_ms: f64,
+    /// Split design: score, prep and the pipelined recurrence back to back, ms per call.
+    pub split_pipe_ms: f64,
     /// Whether the split design's output equals the serial kernel's bit for bit.
     pub bit_exact: bool,
     /// Whether the tiled variant's output equals the serial kernel's bit for bit.
     pub tiled_bit_exact: bool,
+    /// Whether the pipelined variant's output equals the serial kernel's bit for bit.
+    pub pipe_bit_exact: bool,
     /// Largest absolute difference between the serial and split outputs.
     pub max_abs_diff: f32,
     /// Number of output elements that differ between the serial and split outputs.
@@ -150,6 +156,7 @@ mod live {
         prep: CuFunction,
         recur: CuFunction,
         recur_tiled: CuFunction,
+        recur_pipe: CuFunction,
     }
 
     macro_rules! param_ptrs {
@@ -205,6 +212,7 @@ mod live {
     fn launch_recur(
         k: &Kernels<'_>,
         func: CuFunction,
+        block: u32,
         pr: &Params,
         stream: &CudaStream,
     ) -> Result<(), BackendError> {
@@ -219,8 +227,9 @@ mod live {
         );
         let mut params = param_ptrs!(gate, values, alpha, p, out, n, qh, kvh, hd, hg, sel);
         let grid = pr.q_heads * (pr.head_dim / 32);
-        // SAFETY: `params` matches the `fwe_qsa_bench_recur{,_tiled}` signature (one warp per block).
-        unsafe { k.bench.launch_2d(func, grid, 32, 1, stream, &mut params) }
+        // SAFETY: `params` matches the `fwe_qsa_bench_recur{,_tiled,_pipe}` signature; `block` is
+        // 32 for the single-warp variants and 160 for the pipelined one.
+        unsafe { k.bench.launch_2d(func, grid, block, 1, stream, &mut params) }
     }
 
     /// Runs `f` `WARMUP` times untimed, then `iters` times between two stream syncs; ms per call.
@@ -319,6 +328,7 @@ mod live {
                 prep: bench.get_function(c"fwe_qsa_bench_prep")?,
                 recur: bench.get_function(c"fwe_qsa_bench_recur")?,
                 recur_tiled: bench.get_function(c"fwe_qsa_bench_recur_tiled")?,
+                recur_pipe: bench.get_function(c"fwe_qsa_bench_recur_pipe")?,
             };
 
             let q_heads = Q4_QSA_Q_HEADS;
@@ -409,22 +419,32 @@ mod live {
 
                 let score_ms = time_ms(stream, iters, || launch_score(k, &pr, stream))?;
                 let prep_ms = time_ms(stream, iters, || launch_prep(k, &pr, stream))?;
-                let recur_ms = time_ms(stream, iters, || launch_recur(k, k.recur, &pr, stream))?;
+                let recur_ms =
+                    time_ms(stream, iters, || launch_recur(k, k.recur, 32, &pr, stream))?;
                 let split_ms = time_ms(stream, iters, || {
                     launch_score(k, &pr, stream)?;
                     launch_prep(k, &pr, stream)?;
-                    launch_recur(k, k.recur, &pr, stream)
+                    launch_recur(k, k.recur, 32, &pr, stream)
                 })?;
                 let split_out = download_f32(&d_out, q_dim, stream)?;
                 let recur_tiled_ms = time_ms(stream, iters, || {
-                    launch_recur(k, k.recur_tiled, &pr, stream)
+                    launch_recur(k, k.recur_tiled, 32, &pr, stream)
                 })?;
                 let split_tiled_ms = time_ms(stream, iters, || {
                     launch_score(k, &pr, stream)?;
                     launch_prep(k, &pr, stream)?;
-                    launch_recur(k, k.recur_tiled, &pr, stream)
+                    launch_recur(k, k.recur_tiled, 32, &pr, stream)
                 })?;
                 let tiled_out = download_f32(&d_out, q_dim, stream)?;
+                let recur_pipe_ms = time_ms(stream, iters, || {
+                    launch_recur(k, k.recur_pipe, 160, &pr, stream)
+                })?;
+                let split_pipe_ms = time_ms(stream, iters, || {
+                    launch_score(k, &pr, stream)?;
+                    launch_prep(k, &pr, stream)?;
+                    launch_recur(k, k.recur_pipe, 160, &pr, stream)
+                })?;
+                let pipe_out = download_f32(&d_out, q_dim, stream)?;
 
                 let mut mismatches = 0usize;
                 let mut max_abs_diff = 0.0f32;
@@ -434,10 +454,14 @@ mod live {
                         max_abs_diff = max_abs_diff.max((a - b).abs());
                     }
                 }
-                let tiled_bit_exact = serial_out
-                    .iter()
-                    .zip(tiled_out.iter())
-                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                let same_bits = |other: &[f32]| {
+                    serial_out
+                        .iter()
+                        .zip(other.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                };
+                let tiled_bit_exact = same_bits(&tiled_out);
+                let pipe_bit_exact = same_bits(&pipe_out);
                 cases.push(QsaBenchCase {
                     label,
                     n_attend,
@@ -447,10 +471,13 @@ mod live {
                     prep_ms,
                     recur_ms,
                     recur_tiled_ms,
+                    recur_pipe_ms,
                     split_ms,
                     split_tiled_ms,
+                    split_pipe_ms,
                     bit_exact: mismatches == 0,
                     tiled_bit_exact,
+                    pipe_bit_exact,
                     max_abs_diff,
                     mismatches,
                 });
