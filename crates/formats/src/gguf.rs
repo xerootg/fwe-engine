@@ -2903,4 +2903,215 @@ mod tests {
         ));
         Ok(())
     }
+
+    fn write_test_glm5_gguf(
+        path: &Path,
+        overrides: &[(&'static str, GgufValue)],
+        out_dims: &[u64],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut meta: Vec<(&'static str, GgufValue)> = vec![
+            (
+                "general.architecture",
+                GgufValue::String("glm5-next".into()),
+            ),
+            ("glm5-next.block_count", GgufValue::U32(5)),
+            ("glm5-next.nextn_predict_layers", GgufValue::U32(1)),
+            ("glm5-next.context_length", GgufValue::U32(1_048_576)),
+            ("glm5-next.embedding_length", GgufValue::U32(64)),
+            ("glm5-next.feed_forward_length", GgufValue::U32(128)),
+            ("glm5-next.attention.head_count", GgufValue::U32(2)),
+            (
+                "glm5-next.attention.layer_norm_rms_epsilon",
+                GgufValue::F32(1e-5),
+            ),
+            (
+                "glm5-next.attention.layer_norm_epsilon",
+                GgufValue::F32(1e-6),
+            ),
+            (
+                "glm5-next.attention.head_count_kv",
+                GgufValue::Array(vec![
+                    GgufValue::U32(0),
+                    GgufValue::U32(0),
+                    GgufValue::U32(0),
+                    GgufValue::U32(1),
+                    GgufValue::U32(1),
+                ]),
+            ),
+            ("glm5-next.rope.dimension_count", GgufValue::U32(0)),
+            ("glm5-next.attention.q_lora_rank", GgufValue::U32(32)),
+            ("glm5-next.attention.kv_lora_rank", GgufValue::U32(64)),
+            ("glm5-next.attention.key_length", GgufValue::U32(64)),
+            ("glm5-next.attention.value_length", GgufValue::U32(64)),
+            ("glm5-next.attention.key_length_mla", GgufValue::U32(32)),
+            ("glm5-next.attention.value_length_mla", GgufValue::U32(32)),
+            ("glm5-next.ssm.conv_kernel", GgufValue::U32(4)),
+            ("glm5-next.kda.head_dim", GgufValue::U32(32)),
+            ("glm5-next.kda.gate_lower_bound", GgufValue::F32(-5.0)),
+            ("glm5-next.attention.indexer.head_count", GgufValue::U32(4)),
+            ("glm5-next.attention.indexer.key_length", GgufValue::U32(16)),
+            ("glm5-next.attention.indexer.top_k", GgufValue::U32(16)),
+            ("glm5-next.attention.indexer.kpool", GgufValue::U32(4)),
+            ("glm5-next.hyper_connection.count", GgufValue::U32(4)),
+            (
+                "glm5-next.hyper_connection.sinkhorn_iterations",
+                GgufValue::U32(20),
+            ),
+            ("glm5-next.hyper_connection.epsilon", GgufValue::F32(1e-6)),
+            ("glm5-next.leading_dense_block_count", GgufValue::U32(3)),
+            ("glm5-next.expert_count", GgufValue::U32(8)),
+            ("glm5-next.expert_used_count", GgufValue::U32(2)),
+            ("glm5-next.expert_group_count", GgufValue::U32(1)),
+            ("glm5-next.expert_group_used_count", GgufValue::U32(1)),
+            ("glm5-next.expert_gating_func", GgufValue::U32(2)),
+            ("glm5-next.expert_weights_norm", GgufValue::Bool(true)),
+            ("glm5-next.expert_weights_scale", GgufValue::F32(2.5)),
+            ("glm5-next.expert_feed_forward_length", GgufValue::U32(64)),
+            ("glm5-next.expert_shared_count", GgufValue::U32(1)),
+            (
+                "glm5-next.expert_shared_feed_forward_length",
+                GgufValue::U32(64),
+            ),
+            ("glm5-next.swiglu_clamp_exp", GgufValue::F32(10.0)),
+            ("glm5-next.vocab_size", GgufValue::U32(300)),
+            ("tokenizer.ggml.eos_token_id", GgufValue::U32(280)),
+            ("tokenizer.ggml.eot_token_id", GgufValue::U32(287)),
+            ("tokenizer.ggml.eom_token_id", GgufValue::U32(289)),
+        ];
+        for (k, v) in overrides {
+            if let Some(slot) = meta.iter_mut().find(|(ek, _)| ek == k) {
+                slot.1 = v.clone();
+            } else {
+                meta.push((k, v.clone()));
+            }
+        }
+
+        let mut u32_arrays: Vec<Vec<u32>> = Vec::new();
+        for (_, v) in &meta {
+            if let GgufValue::Array(items) = v {
+                u32_arrays.push(
+                    items
+                        .iter()
+                        .filter_map(GgufValue::as_u64)
+                        .map(|x| x as u32)
+                        .collect(),
+                );
+            }
+        }
+        let mut u32_idx = 0usize;
+        let mut kvs: Vec<GgufKv<'_>> = Vec::with_capacity(meta.len());
+        for (k, v) in &meta {
+            let kv = match v {
+                GgufValue::String(s) => GgufKv::Str(k, s.as_str()),
+                GgufValue::U32(x) => GgufKv::U32(k, *x),
+                GgufValue::F32(x) => GgufKv::F32(k, *x),
+                GgufValue::Bool(b) => GgufKv::Bool(k, *b),
+                GgufValue::Array(_) => {
+                    let slice = &u32_arrays[u32_idx];
+                    u32_idx += 1;
+                    GgufKv::U32Array(k, slice)
+                }
+                other => return Err(format!("unsupported test kv {other:?}").into()),
+            };
+            kvs.push(kv);
+        }
+
+        let embd_bytes = vec![0u8; (64 * 300 * 4) as usize];
+        let out_elems: u64 = out_dims.iter().product();
+        let out_bytes = vec![0u8; (out_elems * 4) as usize];
+        let tensors = [
+            GgufTensorData {
+                name: "token_embd.weight",
+                dims: &[64, 300],
+                ggml_type: GgmlType::F32,
+                payload: &embd_bytes,
+            },
+            GgufTensorData {
+                name: "output.weight",
+                dims: out_dims,
+                ggml_type: GgmlType::F32,
+                payload: &out_bytes,
+            },
+        ];
+        write_gguf_file(path, &kvs, &tensors)?;
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_glm5_config_and_rejects_invalid_metadata() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let ok_path = dir.path().join("glm5_ok.gguf");
+        write_test_glm5_gguf(&ok_path, &[], &[64, 300])?;
+
+        let cfg = GgufFile::open(&ok_path)?.extract_glm5_config()?;
+        let sharded_cfg = ShardedGgufFile::open(&ok_path)?.extract_glm5_config()?;
+        assert_eq!(cfg, sharded_cfg);
+        assert_eq!(cfg.hidden(), 64);
+        assert_eq!(cfg.vocab_size(), 300);
+        assert_eq!(cfg.context_length(), 1_048_576);
+        assert!(!cfg.tie_word_embeddings());
+        assert_eq!(cfg.bos_token_id(), None);
+        assert_eq!(cfg.eos_token_ids(), &[280, 287, 289]);
+        assert_eq!(cfg.cache_precision(), fwe_core::attention::KvPrecision::F16);
+        assert_eq!(cfg.spec().layers(), 4);
+        assert_eq!(cfg.spec().nextn_layers(), 1);
+        assert_eq!(cfg.kda_layer_count(), 3);
+        assert_eq!(cfg.dsa_layer_count(), 1);
+        assert_eq!(cfg.swiglu_clamp_exp(4), Some(10.0));
+        // Missing `swiglu_clamp_shexp` falls back to `swiglu_clamp_exp`.
+        assert_eq!(cfg.swiglu_clamp_shexp(0), Some(10.0));
+
+        let bad_cases: &[(&str, GgufValue)] = &[
+            (
+                "glm5-next.attention.indexer.kpool_select_tail",
+                GgufValue::Bool(false),
+            ),
+            ("glm5-next.rope.dimension_count", GgufValue::U32(64)),
+            ("glm5-next.hyper_connection.count", GgufValue::U32(2)),
+            ("glm5-next.ssm.conv_kernel", GgufValue::U32(3)),
+            (
+                "glm5-next.attention.indexer.types",
+                GgufValue::Array(vec![
+                    GgufValue::U32(1),
+                    GgufValue::U32(1),
+                    GgufValue::U32(1),
+                    GgufValue::U32(0),
+                ]),
+            ),
+            ("glm5-next.expert_gating_func", GgufValue::U32(1)),
+            ("glm5-next.expert_weights_norm", GgufValue::Bool(false)),
+            ("glm5-next.expert_group_count", GgufValue::U32(2)),
+            ("glm5-next.expert_shared_count", GgufValue::U32(2)),
+            ("glm5-next.nextn_predict_layers", GgufValue::U32(2)),
+            (
+                "glm5-next.attention.head_count_kv",
+                GgufValue::Array(vec![
+                    GgufValue::U32(0),
+                    GgufValue::U32(0),
+                    GgufValue::U32(0),
+                    GgufValue::U32(1),
+                    GgufValue::U32(0),
+                ]),
+            ),
+            ("tokenizer.ggml.eot_token_id", GgufValue::U32(300)),
+        ];
+
+        for (idx, (key, val)) in bad_cases.iter().enumerate() {
+            let p = dir.path().join(format!("glm5_bad_{idx}.gguf"));
+            write_test_glm5_gguf(&p, &[(key, val.clone())], &[64, 300])?;
+            assert!(
+                GgufFile::open(&p)?.extract_glm5_config().is_err(),
+                "expected rejection for `{key}` = {val:?}"
+            );
+        }
+
+        let shape_bad = dir.path().join("glm5_bad_shape.gguf");
+        write_test_glm5_gguf(&shape_bad, &[], &[64, 299])?;
+        assert!(matches!(
+            GgufFile::open(&shape_bad)?.extract_glm5_config(),
+            Err(GgufError::TensorShapeMismatch { .. })
+        ));
+        Ok(())
+    }
 }

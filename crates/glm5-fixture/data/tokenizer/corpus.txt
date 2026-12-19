@@ -1,0 +1,12 @@
+[gMASK]<sop><|system|>Reasoning Effort: Max
+<|user|>Hello, I'm testing GLM'S 're/'VE/'ll/'LL/'d/'D/'t/'T and 'x ''s!
+Numbers: 0 42 256 1234 12345 123456 1234567890 Ⅲ ⅢⅢⅢⅢabc ０１２３４ ١٢٣٤٥	5
+Marks & scripts: café! ́cafe _ident !bang Привет мир مرحبا 中文测试 한국어 αβγ 🌍🚀👨‍👩‍👧‍👦
+Whitespace:   two_before    four_before   
+  after_nl	tab_word 　unicode_ws
+Ignore merges: the unmerged skipmerge skipmerges
+<|assistant|><think>check 1234 café</think><tool_call>read<arg_key>path</arg_key><arg_value>/a/b</arg_value></tool_call><|observation|><tool_response>ok</tool_response>/nothink<eop>[MASK][sMASK]<|code_prefix|>fn f()<|code_middle|>{ 1 }<|code_suffix|><|begin_of_image|><|image|><|end_of_image|><|begin_of_video|><|video|><|end_of_video|><|begin_of_audio|><|end_of_audio|><|begin_of_transcription|><|end_of_transcription|><|begin_of_box|>box<|end_of_box|><|endoftext|>trailing  
+CRLF line 1!
+  CRLF line 2
+
+NEL:end

@@ -398,22 +398,32 @@ fn cmd_tokenize(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // Read vocabulary directly from the single file (or shard 0 header) without opening weight shards.
     let mut gguf = GgufFile::open(Path::new(gguf_arg))?;
     let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
-    let tokens = tokenizer.encode(&input, parse_special);
-
     let mut stdout = io::stdout().lock();
+    write_tokenized_output(&tokenizer, &input, parse_special, ids_only, &mut stdout)?;
+    Ok(())
+}
+
+fn write_tokenized_output(
+    tokenizer: &BpeTokenizer,
+    input: &str,
+    parse_special: bool,
+    ids_only: bool,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tokens = tokenizer.encode(input, parse_special);
     if ids_only {
-        write!(stdout, "[")?;
+        write!(out, "[")?;
         for (idx, &id) in tokens.iter().enumerate() {
             if idx > 0 {
-                write!(stdout, ", ")?;
+                write!(out, ", ")?;
             }
-            write!(stdout, "{id}")?;
+            write!(out, "{id}")?;
         }
-        writeln!(stdout, "]")?;
+        writeln!(out, "]")?;
     } else {
         for &id in &tokens {
             let bytes = tokenizer.decode_token_bytes(id, false)?;
-            writeln!(stdout, "{id:6} -> '{}'", String::from_utf8_lossy(&bytes))?;
+            writeln!(out, "{id:6} -> '{}'", String::from_utf8_lossy(&bytes))?;
         }
     }
     Ok(())
@@ -3473,6 +3483,52 @@ mod tests {
         flush_utf8_stream(&mut pending, &mut out, true)?;
         assert_eq!(std::str::from_utf8(&out)?, "\u{FFFD}hi🌍\u{FFFD}");
         assert!(pending.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cli_inspect_and_tokenize_commands_handle_glm5_fixtures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        cmd_inspect_spec()?;
+
+        let dir = tempfile::tempdir()?;
+        let tiny_path = dir.path().join("tiny.gguf");
+        std::fs::write(&tiny_path, fwe_glm5_fixture::tiny_glm5_gguf()?)?;
+        let tiny_arg = tiny_path
+            .to_str()
+            .ok_or("non-utf8 tempdir path")?
+            .to_owned();
+        cmd_inspect_gguf(std::slice::from_ref(&tiny_arg))?;
+
+        let tok_path = dir.path().join("glm4_tok.gguf");
+        std::fs::write(&tok_path, fwe_glm5_fixture::glm4_tokenizer_gguf()?)?;
+        let mut gguf = GgufFile::open(&tok_path)?;
+        let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
+
+        let mut buf = Vec::new();
+        write_tokenized_output(&tokenizer, "[gMASK]<sop>skipmerge", true, true, &mut buf)?;
+        let ids_str = String::from_utf8(buf)?;
+        let ids: Vec<u32> = serde_json::from_str(ids_str.trim())?;
+        assert_eq!(ids.len(), 3);
+
+        let mut buf_no_sp = Vec::new();
+        write_tokenized_output(&tokenizer, "[gMASK]", false, true, &mut buf_no_sp)?;
+        let ids_no_sp: Vec<u32> = serde_json::from_str(String::from_utf8(buf_no_sp)?.trim())?;
+        assert!(ids_no_sp.len() > 1);
+
+        // Reject mutually exclusive or missing input flags.
+        let tok_arg = tok_path.to_str().ok_or("non-utf8 path")?.to_owned();
+        assert!(cmd_tokenize(std::slice::from_ref(&tok_arg)).is_err());
+        assert!(
+            cmd_tokenize(&[
+                tok_arg,
+                "--prompt".into(),
+                "a".into(),
+                "--file".into(),
+                "b".into(),
+            ])
+            .is_err()
+        );
         Ok(())
     }
 }

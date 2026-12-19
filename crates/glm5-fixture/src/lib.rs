@@ -716,6 +716,9 @@ impl Vocab {
     }
 }
 
+/// [`fnv1a64`] of the bytes [`glm4_tokenizer_gguf`] returns, pinning `data/tokenizer/fixture_ids.txt`.
+pub const GLM4_TOKENIZER_GGUF_FORK_FNV: u64 = 0xfa07_d11d_f96c_8a34;
+
 /// First added token ID in the production `GLM-5.3-Flash` vocabulary (`<|endoftext|>`, `SPEC.md` §9).
 pub const PRODUCTION_ADDED_TOKEN_BASE: u32 = 154_820;
 

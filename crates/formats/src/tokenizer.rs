@@ -1578,4 +1578,158 @@ mod tests {
         assert_eq!(reloaded.encode("hello", true), vec![256]);
         Ok(())
     }
+
+    #[test]
+    fn glm4_production_special_ids_eos_set_no_bos_and_no_byte_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const ADDED: [&str; 36] = [
+            "<|endoftext|>",
+            "[MASK]",
+            "[gMASK]",
+            "[sMASK]",
+            "<sop>",
+            "<eop>",
+            "<|system|>",
+            "<|user|>",
+            "<|assistant|>",
+            "<|observation|>",
+            "<|begin_of_image|>",
+            "<|end_of_image|>",
+            "<|begin_of_video|>",
+            "<|end_of_video|>",
+            "<|begin_of_audio|>",
+            "<|end_of_audio|>",
+            "<|begin_of_transcription|>",
+            "<|end_of_transcription|>",
+            "<|code_prefix|>",
+            "<|code_middle|>",
+            "<|code_suffix|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
+            "<arg_key>",
+            "</arg_key>",
+            "<arg_value>",
+            "</arg_value>",
+            "/nothink",
+            "<|begin_of_box|>",
+            "<|end_of_box|>",
+            "<|image|>",
+            "<|video|>",
+        ];
+
+        let b2u = build_gpt2_byte_to_unicode();
+        let mut vocab: Vec<String> = Vec::with_capacity(154_880);
+        let mut types: Vec<i32> = Vec::with_capacity(154_880);
+        for ch in b2u {
+            vocab.push(ch.to_string());
+            types.push(TOKEN_TYPE_NORMAL);
+        }
+        // Token 256: whole pre-token `"Ġdirect"` with no merge rule (`ignore_merges` hit).
+        vocab.push("\u{0120}direct".to_owned());
+        types.push(TOKEN_TYPE_NORMAL);
+        while vocab.len() < 154_820 {
+            vocab.push(format!("tok_{}", vocab.len()));
+            types.push(TOKEN_TYPE_NORMAL);
+        }
+        for (i, &tok_str) in ADDED.iter().enumerate() {
+            vocab.push(tok_str.to_owned());
+            types.push(if i < 18 {
+                TOKEN_TYPE_CONTROL
+            } else {
+                TOKEN_TYPE_USER_DEFINED
+            });
+        }
+        while vocab.len() < 154_880 {
+            vocab.push(format!("[PAD{}]", vocab.len()));
+            types.push(TOKEN_TYPE_UNUSED);
+        }
+
+        let dir = tempfile::tempdir()?;
+        let gguf_path = dir.path().join("glm4_vocab.gguf");
+        {
+            use crate::gguf_writer::{GgufKv, write_gguf_file};
+            let token_refs: Vec<&str> = vocab.iter().map(String::as_str).collect();
+            let kvs = [
+                GgufKv::Str("general.architecture", "glm5-next"),
+                GgufKv::Str("tokenizer.ggml.model", "gpt2"),
+                GgufKv::Str("tokenizer.ggml.pre", "glm4"),
+                GgufKv::StrArray("tokenizer.ggml.tokens", &token_refs),
+                GgufKv::I32Array("tokenizer.ggml.token_type", &types),
+                GgufKv::StrArray("tokenizer.ggml.merges", &[]),
+                GgufKv::U32("tokenizer.ggml.eos_token_id", 154_820),
+                GgufKv::U32("tokenizer.ggml.padding_token_id", 154_820),
+                GgufKv::U32("tokenizer.ggml.bos_token_id", 154_822),
+                GgufKv::U32("tokenizer.ggml.eot_token_id", 154_827),
+                GgufKv::U32("tokenizer.ggml.eom_token_id", 154_829),
+            ];
+            write_gguf_file(&gguf_path, &kvs, &[])?;
+        }
+
+        let mut gguf = GgufFile::open(&gguf_path)?;
+        let tok = BpeTokenizer::from_gguf(&mut gguf)?;
+        assert_eq!(tok.pre_tokenizer(), PreTokenizer::Glm4);
+        assert!(tok.ignore_merges());
+        assert_eq!(tok.bos_token_id(), None);
+        assert_eq!(tok.eos_token_id(), Some(154_820));
+        assert_eq!(tok.eos_token_ids(), &[154_820, 154_827, 154_829]);
+        assert!(tok.is_eos_token(154_820));
+        assert!(tok.is_eos_token(154_827));
+        assert!(tok.is_eos_token(154_829));
+        assert!(!tok.is_eos_token(154_822));
+        assert_eq!(tok.encode(" direct", true), vec![256]);
+
+        for (i, &tok_str) in ADDED.iter().enumerate() {
+            let id = 154_820 + i as u32;
+            assert_eq!(tok.token_id(tok_str), Some(id));
+            assert_eq!(tok.encode(tok_str, true), vec![id]);
+            assert_eq!(tok.decode(&[id], false)?, tok_str);
+            if i < 18 {
+                assert!(tok.is_special_token(id));
+                assert!(!tok.is_user_defined_token(id));
+                assert_eq!(tok.decode(&[id], true)?, "");
+                assert_ne!(tok.encode(tok_str, false), vec![id]);
+            } else {
+                assert!(!tok.is_special_token(id));
+                assert!(tok.is_user_defined_token(id));
+                assert_eq!(tok.decode(&[id], true)?, tok_str);
+                assert_eq!(tok.encode(tok_str, false), vec![id]);
+            }
+        }
+
+        let bundle_path = dir.path().join("glm4_bundle.json");
+        tok.write_bundle_json(&bundle_path)?;
+        let reloaded = BpeTokenizer::from_bundle_json(&bundle_path)?;
+        assert_eq!(reloaded.pre_tokenizer(), PreTokenizer::Glm4);
+        assert_eq!(reloaded.bos_token_id(), None);
+        assert_eq!(reloaded.eos_token_ids(), &[154_820, 154_827, 154_829]);
+        for (i, &tok_str) in ADDED.iter().enumerate() {
+            let id = 154_820 + i as u32;
+            assert_eq!(reloaded.encode(tok_str, true), vec![id]);
+            assert_eq!(reloaded.decode(&[id], false)?, tok_str);
+        }
+
+        // Byte-fallback (`TOKEN_TYPE_BYTE`) must be rejected.
+        let mut bad_types = vec![TOKEN_TYPE_NORMAL; 257];
+        bad_types[256] = TOKEN_TYPE_BYTE;
+        let mut small_vocab: Vec<String> = b2u.iter().map(char::to_string).collect();
+        small_vocab.push("<0x00>".to_owned());
+        assert!(matches!(
+            BpeTokenizer::from_parts_with_pre(
+                small_vocab,
+                &[],
+                Some(&bad_types),
+                PreTokenizer::Glm4,
+                true,
+                None,
+                vec![],
+                None,
+            ),
+            Err(TokenizerError::ByteFallbackNotSupported)
+        ));
+        Ok(())
+    }
 }
