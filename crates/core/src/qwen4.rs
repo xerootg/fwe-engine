@@ -964,6 +964,13 @@ impl PleState {
         &self.conv_history
     }
 
+    /// Total heap bytes backing the n-gram predecessor window and dilated convolution history.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        core::mem::size_of_val(&*self.prev_tokens)
+            .saturating_add(core::mem::size_of_val(&*self.conv_history))
+    }
+
     /// Pushes `token_id` as the newest predecessor token (`prev_tokens[0] = token_id`).
     pub fn push_token(&mut self, token_id: u32) {
         if !self.prev_tokens.is_empty() {
@@ -1279,6 +1286,16 @@ impl QsaIndexerCache {
     #[must_use]
     pub const fn pooled_blocks(&self) -> usize {
         self.pooled_blocks
+    }
+
+    /// Total heap bytes backing raw keys, pooled block keys, block positions, and scratch slices.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        core::mem::size_of_val(&*self.raw_k)
+            .saturating_add(core::mem::size_of_val(&*self.pooled_k))
+            .saturating_add(core::mem::size_of_val(&*self.block_first_pos))
+            .saturating_add(core::mem::size_of_val(&*self.mean_scratch))
+            .saturating_add(core::mem::size_of_val(&*self.pooled_scratch))
     }
 
     /// Returns the flat `[pooled_blocks * head_dim]` slice of completed pooled indexer keys.
@@ -1607,6 +1624,13 @@ impl QsaIndexerCache {
             cursor += 1;
         }
         Ok(cursor)
+    }
+
+    /// Whether the token at `prefix_len - 1` attends its whole causal prefix: true while the pooled
+    /// blocks complete within the first `prefix_len` tokens fit the group budget, so block
+    /// selection is skipped and `select_visible_positions_at` returns `0..prefix_len`.
+    pub fn attends_densely_at(&self, prefix_len: usize) -> Result<bool, Qwen4Error> {
+        Ok(self.pooled_blocks_at(prefix_len)? <= self.spec.group_budget())
     }
 
     /// Number of pooled blocks complete within the first `prefix_len` cached tokens.

@@ -162,4 +162,192 @@ impl GdnLayerState {
 
     /// Advances the depthwise causal Conv1d window by one token and applies SiLU into `mixed_out`.
     ///
-    /// Validates all inputs and weights before mutating `conv_window` so errors leave 
+    /// Validates all inputs and weights before mutating `conv_window` so errors leave state intact.
+    /// `conv_weight` has layout `[conv_dim * conv_kernel_dim]` (`[channel, tap]` oldest-to-newest).
+    pub fn causal_conv1d_step_silu(
+        &mut self,
+        mixed_qkv_in: &[f32],
+        conv_weight: &[f32],
+        mixed_out: &mut [f32],
+    ) -> Result<(), GdnError> {
+        let k = self.spec.conv_kernel_dim();
+        if mixed_qkv_in.len() != self.conv_dim {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "mixed_qkv_in",
+                expected: self.conv_dim,
+                actual: mixed_qkv_in.len(),
+            });
+        }
+        if mixed_out.len() != self.conv_dim {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "mixed_out",
+                expected: self.conv_dim,
+                actual: mixed_out.len(),
+            });
+        }
+        if conv_weight.len() != self.conv_dim * k {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "conv_weight",
+                expected: self.conv_dim * k,
+                actual: conv_weight.len(),
+            });
+        }
+        if !all_finite(mixed_qkv_in) || !all_finite(conv_weight) {
+            return Err(GdnError::Math(MathError::NonFiniteValue));
+        }
+
+        // Compute all channel outputs before shifting `conv_window` so overflow errors
+        // leave `conv_window` completely untouched.
+        for ch in 0..self.conv_dim {
+            let base = ch * k;
+            let win = &self.conv_window[base..base + k];
+            let w = &conv_weight[base..base + k];
+            let mut acc = 0.0_f32;
+            for tap in 0..(k - 1) {
+                acc = w[tap].mul_add(win[tap + 1], acc);
+            }
+            acc = w[k - 1].mul_add(mixed_qkv_in[ch], acc);
+            let y = silu(acc);
+            if !acc.is_finite() || !y.is_finite() {
+                return Err(GdnError::Math(MathError::NonFiniteValue));
+            }
+            mixed_out[ch] = y;
+        }
+
+        for (win, &x) in self
+            .conv_window
+            .chunks_exact_mut(k)
+            .zip(mixed_qkv_in.iter())
+        {
+            win.copy_within(1..k, 0);
+            win[k - 1] = x;
+        }
+        Ok(())
+    }
+
+    /// Executes one recurrent Gated DeltaNet token update and SiLU-gated RMSNorm into `output`.
+    ///
+    /// Validates all slices, epsilon, and finiteness before mutating `recurrent_state` so any
+    /// error leaves state untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recurrent_step(
+        &mut self,
+        mixed_qkv_conv: &[f32],
+        z: &[f32],
+        a: &[f32],
+        b: &[f32],
+        a_param: &[f32],
+        dt_bias: &[f32],
+        decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
+        norm_weight: &[f32],
+        rms_norm_eps: f32,
+        output: &mut [f32],
+    ) -> Result<(), GdnError> {
+        self.recurrent_step_with_gate_act(
+            mixed_qkv_conv,
+            z,
+            a,
+            b,
+            a_param,
+            dt_bias,
+            decay_convention,
+            head_mapping,
+            GdnOutputGateAct::Silu,
+            norm_weight,
+            rms_norm_eps,
+            output,
+        )
+    }
+
+    /// Executes one recurrent Gated DeltaNet token update with explicit output gate activation
+    /// (`GdnOutputGateAct::Silu` for Qwen3.8, `GdnOutputGateAct::Sigmoid` for Qwen4).
+    ///
+    /// Validates all slices, epsilon, and finiteness before mutating `recurrent_state` so any
+    /// error leaves state untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recurrent_step_with_gate_act(
+        &mut self,
+        mixed_qkv_conv: &[f32],
+        z: &[f32],
+        a: &[f32],
+        b: &[f32],
+        a_param: &[f32],
+        dt_bias: &[f32],
+        decay_convention: GdnDecayConvention,
+        head_mapping: GdnHeadMapping,
+        gate_act: GdnOutputGateAct,
+        norm_weight: &[f32],
+        rms_norm_eps: f32,
+        output: &mut [f32],
+    ) -> Result<(), GdnError> {
+        let nk = self.spec.num_key_heads();
+        let dk = self.spec.key_head_dim();
+        let nv = self.spec.num_value_heads();
+        let dv = self.spec.value_head_dim();
+        let key_dim = nk * dk;
+        let value_dim = nv * dv;
+        let group = nv / nk;
+
+        if mixed_qkv_conv.len() != self.conv_dim {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "mixed_qkv_conv",
+                expected: self.conv_dim,
+                actual: mixed_qkv_conv.len(),
+            });
+        }
+        if z.len() != value_dim {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "z",
+                expected: value_dim,
+                actual: z.len(),
+            });
+        }
+        if output.len() != value_dim {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "output",
+                expected: value_dim,
+                actual: output.len(),
+            });
+        }
+        if a.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "a",
+                expected: nv,
+                actual: a.len(),
+            });
+        }
+        if b.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "b",
+                expected: nv,
+                actual: b.len(),
+            });
+        }
+        if a_param.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "a_param",
+                expected: nv,
+                actual: a_param.len(),
+            });
+        }
+        if dt_bias.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "dt_bias",
+                expected: nv,
+                actual: dt_bias.len(),
+            });
+        }
+        if norm_weight.len() != dv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "norm_weight",
+                expected: dv,
+                actual: norm_weight.len(),
+            });
+
+Above are several source files from a Rust inference engine. Explain in a few short paragraphs how the Gated DeltaNet state update and the full-attention KV cache work together during decoding, naming the main functions involved.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

@@ -42,3 +42,12 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 libc = "0.2"
 tempfile = "3.19"
+
+# The fork-gold tests build the tiny GGUF and run the reference dots over whole fixtures;
+# unoptimised they take minutes. Optimising these two crates in dev builds changes no result (Rust
+# never contracts or reorders float operations) and keeps overflow checks and debug assertions on.
+[profile.dev.package.fwe-core]
+opt-level = 3
+
+[profile.dev.package.fwe-glm5-fixture]
+opt-level = 3

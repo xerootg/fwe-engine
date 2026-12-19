@@ -134,8 +134,14 @@ pub(crate) const STATE_UNIT: KernelUnit = KernelUnit {
     source: include_str!("../kernels/qwen35_state.cu"),
 };
 
-/// Every kernel unit the backend loads at runtime.
-pub const KERNEL_UNITS: [KernelUnit; 2] = [GEMV_UNIT, STATE_UNIT];
+/// Micro-bench kernels for the QSA decode attention step (`fwe bench-qsa`).
+pub(crate) const QSA_BENCH_UNIT: KernelUnit = KernelUnit {
+    name: "qsa_bench.cu",
+    source: include_str!("../kernels/qsa_bench.cu"),
+};
+
+/// Every kernel unit the backend can load at runtime.
+pub const KERNEL_UNITS: [KernelUnit; 3] = [GEMV_UNIT, STATE_UNIT, QSA_BENCH_UNIT];
 
 /// PTX text from one successful compile, NUL-terminated for `cuModuleLoadData`.
 #[derive(Debug, Clone, PartialEq, Eq)]

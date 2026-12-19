@@ -8,10 +8,11 @@ time and across hardware paths (GPU only, GPU + FPGA, later Qwen4 + FPGA).
 | name | prompt | generated | what it shows |
 |---|---|---|---|
 | `chat` | `prompts/chat.txt`, ~300 tokens, ChatML, no thinking | 256 | interactive decode speed |
-| `medium` | `prompts/medium.txt`, 1,768 tokens (the first 6,400 bytes of `long.txt`, an unfinished user turn) | 64 | prefill speed on a mid-length prompt; byte-identical to the 2026-12-18 find-the-win prompt |
+| `prefill` | `prompts/prefill.txt`, 1,768 tokens (the first 6,400 bytes of `long.txt`, an unfinished user turn) | 64 | prefill speed on a mid-length prompt; byte-identical to the 2026-12-18 find-the-win prompt |
+| `medium` | `prompts/medium.txt`, ~3.4k tokens (fixed Rust source corpus), ChatML | 128 | prefill and decode past the sparse QSA threshold |
 | `long` | `prompts/long.txt`, ~30k tokens (fixed Rust source corpus), ChatML | 128 | prefill speed and decode at long context |
 
-Both are greedy (`fwe generate` takes the argmax), so the generated ids are deterministic
+All four are greedy (`fwe generate` takes the argmax), so the generated ids are deterministic
 for a given engine, model and config. The ids are hashed (sha256 over one decimal id per
 line) to catch correctness changes: a different hash after a "pure speed" change is a bug
 until explained.
@@ -61,8 +62,8 @@ for rep in 1 2 3 4 5; do
     python3 bench/fwe_bench.py run --config $cfg --workload chat --reps 1 --first-rep $rep --out "$OUT"
   done
 done
-# Prefill A/B at one share, chat and medium prompts:
-for wl in chat medium; do
+# Prefill A/B at one share, chat and prefill prompts:
+for wl in chat prefill; do
   for cfg in q38-gpu q38-gpu-fpga12-noprefill q38-gpu-fpga12; do
     python3 bench/fwe_bench.py run --config $cfg --workload $wl --reps 3 --out "$OUT"
   done

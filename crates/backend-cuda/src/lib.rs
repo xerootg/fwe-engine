@@ -4,7 +4,16 @@
 //! and NVRTC PTX module loading live in safe Rust. Device-side CUDA C under `kernels/`
 //! contains strictly minimal `extern "C" __global__` compute loops with zero C++ host glue.
 
+/// Builds the `*mut c_void` argument array `cuLaunchKernel` takes from `mut` locals, in order.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+macro_rules! param_ptrs {
+    ($($v:ident),* $(,)?) => {
+        [$(core::ptr::from_mut(&mut $v).cast::<core::ffi::c_void>(),)*]
+    };
+}
+
 pub mod nvrtc;
+pub mod qsa_bench;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod raii;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -12,7 +21,7 @@ mod state;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod sys;
 
-use fwe_core::attention::KvPrecision;
+use fwe_core::attention::{AttentionColumn, KvPrecision};
 use fwe_core::backend::{BackendError, DeviceCapabilities};
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
@@ -1348,7 +1357,8 @@ impl CudaBackend {
         }
     }
 
-    /// Appends one token's `(k_normed, v)` into GPU VRAM and runs online Flash-Decoding gated GQA.
+    /// Appends one token's `(k_normed, v)` into GPU VRAM and attends it over the whole causal
+    /// prefix (dense gated GQA).
     pub fn kv_append_and_gqa_step(
         &mut self,
         handle: CudaKvLayerHandle,
@@ -1358,39 +1368,34 @@ impl CudaBackend {
         v: &[f32],
         out: &mut [f32],
     ) -> Result<(), BackendError> {
-        self.kv_append_and_sparse_gqa_step(handle, q_normed, gate, k_normed, v, None, out)
+        let column = AttentionColumn {
+            q_normed,
+            gate,
+            k_normed,
+            v,
+            selected_positions: None,
+        };
+        self.kv_append_and_gqa_columns(handle, core::slice::from_ref(&column), out)
     }
 
-    /// Appends one token's `(k_normed, v)` into GPU VRAM and runs online Flash-Decoding gated GQA
-    /// (dense over `0..seq_len` when `selected_positions` is `None`, or sparse over
-    /// `selected_positions` when `Some`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn kv_append_and_sparse_gqa_step(
+    /// Appends every column's `(k_normed, v)` into GPU VRAM and attends each column over its own
+    /// positions (dense causal prefix or sparse selection) in one stream pass with one
+    /// synchronization. `out` is `[columns][q_heads * head_dim]`.
+    pub fn kv_append_and_gqa_columns(
         &mut self,
         handle: CudaKvLayerHandle,
-        q_normed: &[f32],
-        gate: Option<&[f32]>,
-        k_normed: &[f32],
-        v: &[f32],
-        selected_positions: Option<&[u32]>,
+        columns: &[AttentionColumn<'_>],
         out: &mut [f32],
     ) -> Result<(), BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
-            self.live.state.kv_append_and_gqa_step_with_selected(
-                &self.live.stream,
-                handle.0,
-                q_normed,
-                gate,
-                k_normed,
-                v,
-                selected_positions,
-                out,
-            )
+            self.live
+                .state
+                .kv_append_and_gqa_columns(&self.live.stream, handle.0, columns, out)
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
-            let _ = (handle, q_normed, gate, k_normed, v, selected_positions, out);
+            let _ = (handle, columns, out);
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
             ))
@@ -1461,29 +1466,34 @@ impl CudaBackend {
         }
     }
 
-    /// Lazily uploads unsynced `pooled_k` blocks and computes `g_vis` QSA block scores on GPU.
-    pub fn qsa_indexer_score_blocks(
+    /// Lazily uploads unsynced `pooled_k` blocks and scores `g_vis` QSA pooled blocks against each
+    /// of `n_cols` indexer queries on the GPU (`q_idx` is `[n_cols][n_heads * head_dim]`,
+    /// `scores_out` is `[n_cols][g_vis]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexer_score_columns(
         &mut self,
         handle: CudaQsaIndexerHandle,
         pooled_k_all: &[f32],
         g_vis: usize,
+        n_cols: usize,
         q_idx: &[f32],
         scores_out: &mut [f32],
     ) -> Result<(), BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
-            self.live.state.qsa_indexer_score_blocks(
+            self.live.state.qsa_indexer_score_columns(
                 &self.live.stream,
                 handle.0,
                 pooled_k_all,
                 g_vis,
+                n_cols,
                 q_idx,
                 scores_out,
             )
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
-            let _ = (handle, pooled_k_all, g_vis, q_idx, scores_out);
+            let _ = (handle, pooled_k_all, g_vis, n_cols, q_idx, scores_out);
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
             ))

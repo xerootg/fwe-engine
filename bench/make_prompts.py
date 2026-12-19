@@ -10,10 +10,10 @@ Both prompts are rendered with the Qwen ChatML template that `fwe serve` produce
 request with `enable_thinking: false` (empty think block), because `fwe generate` takes
 raw text and parses the special tokens itself.
 
-The medium prompt is the first MEDIUM_PROMPT_BYTES bytes of the long prompt: an unfinished
+The prefill prompt is the first PREFILL_PROMPT_BYTES bytes of the long prompt: an unfinished
 user turn of Rust source (no closing tag, no assistant turn), 1,768 Qwen3.8 tokens. It is
-the prefill workload between chat and long, and it is kept byte-identical to the file the
-2026-12-18 find-the-win runs used so those numbers stay comparable.
+kept byte-identical to the file the 2026-12-18 find-the-win runs used so those numbers stay
+comparable.
 
 Usage: python3 bench/make_prompts.py [--check]
   --check  rebuild in memory and exit 1 if the checked-in files differ.
@@ -34,11 +34,12 @@ CORPUS_FILES = [
     "crates/runtime/src/cache.rs",
 ]
 # `fwe generate --prompt` takes the prompt as one argv string; Linux caps a single
-# argument at 128 KiB (MAX_ARG_STRLEN), so the corpus stays well under that. The size is
-# also set so the prompt plus 128 generated tokens stays under --max-seq-len 32768: both
-# the Qwen3.8 and Qwen4 tokenizers give 30,497 prompt tokens for it.
+# argument at 128 KiB (MAX_ARG_STRLEN), so the corpus stays well under that. The sizes
+# give 3,424 (`medium`) and 30,497 (`long`) prompt tokens with the Qwen4 tokenizer, both
+# staying under --max-seq-len 32768 with 128 generated tokens.
+MEDIUM_CORPUS_BYTES = 12_300
 LONG_CORPUS_BYTES = 95_000
-MEDIUM_PROMPT_BYTES = 6_400
+PREFILL_PROMPT_BYTES = 6_400
 
 SYSTEM = "You are a careful senior Rust engineer. Answer precisely and concisely."
 
@@ -89,14 +90,14 @@ def git_show(repo: Path, path: str) -> str:
     ).stdout
 
 
-def long_corpus(repo: Path) -> str:
+def source_corpus(repo: Path, max_bytes: int) -> str:
     parts = []
     used = 0
     for path in CORPUS_FILES:
         header = f"// ===== file: {path} =====\n"
         for line in [header] + git_show(repo, path).splitlines(keepends=True):
             n = len(line.encode("utf-8"))
-            if used + n > LONG_CORPUS_BYTES:
+            if used + n > max_bytes:
                 return "".join(parts)
             parts.append(line)
             used += n
@@ -106,11 +107,12 @@ def long_corpus(repo: Path) -> str:
 
 
 def build(repo: Path) -> dict[str, str]:
-    long_prompt = chatml(long_corpus(repo) + "\n" + LONG_QUESTION)
-    medium = long_prompt.encode("utf-8")[:MEDIUM_PROMPT_BYTES].decode("utf-8")
+    long_prompt = chatml(source_corpus(repo, LONG_CORPUS_BYTES) + "\n" + LONG_QUESTION)
+    prefill = long_prompt.encode("utf-8")[:PREFILL_PROMPT_BYTES].decode("utf-8")
     return {
         "chat.txt": chatml(CHAT_USER),
-        "medium.txt": medium,
+        "prefill.txt": prefill,
+        "medium.txt": chatml(source_corpus(repo, MEDIUM_CORPUS_BYTES) + "\n" + LONG_QUESTION),
         "long.txt": long_prompt,
     }
 

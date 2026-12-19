@@ -24,7 +24,7 @@ use std::time::Instant;
 use fwe_backend_cpu::{CpuBackend, DEFAULT_CPU_THREADS};
 use fwe_backend_cuda::{CudaBackend, CudaDeviceProfile};
 use fwe_backend_fpga::{FpgaBackend, FpgaBoardProfile};
-use fwe_core::attention::{KvPrecision, gqa_decode_step};
+use fwe_core::attention::{AttentionColumn, KvPrecision, gqa_decode_step};
 use fwe_core::backend::{RowSliceBackend, RowSliceJob};
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec, ModelConfig};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping, GdnLayerState};
@@ -48,7 +48,7 @@ use fwe_runtime::planner::{DeviceInventory, FfnSplitPlan, PlacementPlanner, Plac
 use fwe_runtime::scheduler::SplitMatMulScheduler;
 use fwe_runtime::speculate::draft_ngram_from_history;
 
-use crate::engine::ActiveEngine;
+use crate::engine::load_engine;
 use crate::gguf_model::FpgaSplitConfig;
 
 fn main() -> ExitCode {
@@ -105,6 +105,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "bench-fpga-queue" => fpga_queue_bench::cmd_bench_fpga_queue(&args[1..]),
         "bench-fpga-moe" => fpga_moe_bench::cmd_bench_fpga_moe(&args[1..]),
         "bench-q8k" => q8k_bench::cmd_bench_q8k(&args[1..]),
+        "bench-qsa" => cmd_bench_qsa(&args[1..]),
         "verify-split" => {
             if args.len() > 1 {
                 return Err("usage: fwe verify-split".into());
@@ -183,6 +184,12 @@ fn print_usage() {
     );
     println!(
         "  bench-q8k [--threads N] [--widths 5120,17408] [--k 1,2] [--iters N] [--warmup N]  Q8_K activation quantize time, calling thread vs worker pool"
+    );
+    println!(
+        "  bench-qsa [--n-pos N] [--iters N]  Qwen4 QSA decode attention step vs serial reference kernel: bit-exactness and timing, one Q8_0 KV layer"
+    );
+    println!(
+        "  bench-qsa --sweep                  Same equality check over many context lengths, 1 to 4 columns, dense / Indexer / random selections"
     );
 }
 
@@ -796,7 +803,11 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
 /// Call records `--call-trace` keeps (about 100 calls per decode step, so thousands of steps).
 const CALL_TRACE_CAPACITY: usize = 1 << 18;
 
-fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    run_generate(args).map(|_| ())
+}
+
+pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
     if args.is_empty() {
         return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile] [--call-trace calls.csv]".into());
     }
@@ -957,7 +968,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .checked_mul(1024 * 1024)
         .ok_or("--gpu-vram-mib overflow")?;
     let t_load = Instant::now();
-    let (tokenizer, mut engine) = ActiveEngine::load(
+    let (tokenizer, mut engine) = load_engine(
         gguf_path,
         threads,
         max_seq_len,
@@ -1036,73 +1047,9 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         chunk_start += chunk.len();
     }
     let prefill_secs = t_prefill.elapsed().as_secs_f64();
-    if profile
-        && let Some(p) = engine.qwen4_profile()
-        && !prompt_tokens.is_empty()
+    if profile && let Some(line) = engine.format_prefill_profile(prompt_tokens.len(), prefill_secs)
     {
-        let d = prompt_tokens.len() as f64;
-        let ms = |ns: u64| (ns as f64) / 1e6 / d;
-        println!(
-            "Prefill profile (ms/token over {} tokens, total {:.2} s): \
-             gdn={:.2} (step={:.2}) | moe_routed={:.2} | moe_shared={:.2} | moe_router={:.2} | \
-             hc={:.2} | qsa={:.2} | ple={:.2} | mtp={:.2} | lm_head={:.2}",
-            prompt_tokens.len(),
-            prefill_secs,
-            ms(p.gdn_ns),
-            ms(p.gdn_step_ns),
-            ms(p.moe_routed_ns),
-            ms(p.moe_shared_ns),
-            ms(p.moe_router_ns),
-            ms(p.hc_ns),
-            ms(p.qsa_ns),
-            ms(p.ple_ns),
-            ms(p.mtp_ns),
-            ms(p.lm_head_ns),
-        );
-    }
-
-    if profile
-        && let Some(model) = engine.qwen35_model()
-        && !prompt_tokens.is_empty()
-    {
-        let p = model.profile();
-        let d = prompt_tokens.len() as f64;
-        let ms = |ns: u64| (ns as f64) / 1e6 / d;
-        eprintln!(
-            "Prefill profile (ms/token over {} tokens, total {:.2} s = {:.2} ms/token): \
-             cuda_fused_gdn={:.2} ({}) | cuda_fused_qkv={:.2} ({}) | cuda_mixer={:.2} ({}) | \
-             cuda_lm_head={:.2} ({}) | cuda_kv_gqa={:.2} ({}) | cuda_gdn={:.2} ({}) | \
-             fpga_split={:.2} (wait={:.2}, {}, tiled={}, faults={}) | cpu_iq4xs={:.2} ({}) | \
-             cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | cpu_cptc={:.2} ({})",
-            prompt_tokens.len(),
-            prefill_secs,
-            prefill_secs * 1000.0 / d,
-            ms(p.cuda_fused_gdn_ns),
-            p.cuda_fused_gdn_calls,
-            ms(p.cuda_fused_qkv_ns),
-            p.cuda_fused_qkv_calls,
-            ms(p.cuda_mixer_ns),
-            p.cuda_mixer_calls,
-            ms(p.cuda_lm_head_ns),
-            p.cuda_lm_head_calls,
-            ms(p.cuda_kv_gqa_ns),
-            p.cuda_kv_gqa_calls,
-            ms(p.cuda_gdn_ns),
-            p.cuda_gdn_calls,
-            ms(p.fpga_split_ns),
-            ms(p.fpga_split_wait_ns),
-            p.fpga_split_calls,
-            model.fpga_tiled_calls(),
-            model.fpga_faults(),
-            ms(p.cpu_iq4xs_ns),
-            p.cpu_iq4xs_calls,
-            ms(p.cpu_mixed_ns),
-            p.cpu_mixed_calls,
-            ms(p.cpu_mixed_scalar_ns),
-            p.cpu_mixed_scalar_calls,
-            ms(p.cpu_cptc_ns),
-            p.cpu_cptc_calls,
-        );
+        eprintln!("{line}");
     }
 
     let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
@@ -1284,7 +1231,6 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     pos_t0,
                     use_mtp,
                     max_seq_len,
-                    None,
                 )?;
                 cur_tok = next_tok;
                 cur_h_col = new_col;
@@ -1379,161 +1325,32 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             },
         );
     }
-    if let Some(model) = engine.qwen35_model()
-        && let Some(line) = format_qwen35_fpga_summary(
-            model.fpga_stats(),
-            model.fpga_job_columns(),
-            model.fpga_tiled_calls(),
-            model.fpga_faults(),
-        )
-    {
-        eprintln!("{line}");
+    if let Some(accel_line) = engine.format_accel_summary() {
+        eprintln!("{accel_line}");
     }
     if profile && decode_steps > 0 {
-        if let Some(model) = engine.qwen35_model() {
-            let p = model.profile();
-            let d = decode_steps as f64;
-            let ms = |ns: u64| (ns as f64) / 1e6 / d;
-            let total_ms = (decode_secs * 1000.0) / d;
-            let accounted = ms(p.cuda_lm_head_ns)
-                + ms(p.cuda_mixer_ns)
-                + ms(p.cuda_fused_gdn_ns)
-                + ms(p.cuda_fused_qkv_ns)
-                + ms(p.cuda_kv_gqa_ns)
-                + ms(p.cuda_gdn_ns)
-                + ms(p.cpu_iq4xs_ns)
-                + ms(p.fpga_split_ns)
-                + ms(p.cpu_mixed_ns)
-                + ms(p.cpu_mixed_scalar_ns)
-                + ms(p.cpu_cptc_ns);
-            eprintln!(
-                "Profile (ms/step over {decode_steps} steps, total={total_ms:.2} ms/step):\n  \
-             cuda_fused_gdn={:.2} ({} calls) | cuda_fused_qkv={:.2} ({}) | cuda_mixer={:.2} ({}: qkv={:.2}, z={:.2}, ab={:.2}, ssm_out={:.2}, attn_q={:.2}, attn_kv={:.2}, attn_o={:.2}, gpu_ffn={:.2})\n  \
-             cuda_lm_head={:.2} ({}) | cuda_kv_gqa={:.2} ({}) | cuda_gdn={:.2} ({})\n  \
-             fpga_split={:.2} (wait={:.2}, {}) | cpu_iq4xs={:.2} ({}) | cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | cpu_cptc={:.2} ({}) | other={:.2}",
-                ms(p.cuda_fused_gdn_ns),
-                p.cuda_fused_gdn_calls,
-                ms(p.cuda_fused_qkv_ns),
-                p.cuda_fused_qkv_calls,
-                ms(p.cuda_mixer_ns),
-                p.cuda_mixer_calls,
-                ms(p.cuda_qkv_ns),
-                ms(p.cuda_z_ns),
-                ms(p.cuda_ab_ns),
-                ms(p.cuda_ssm_out_ns),
-                ms(p.cuda_attn_q_ns),
-                ms(p.cuda_attn_kv_ns),
-                ms(p.cuda_attn_o_ns),
-                ms(p.cuda_ffn_ns),
-                ms(p.cuda_lm_head_ns),
-                p.cuda_lm_head_calls,
-                ms(p.cuda_kv_gqa_ns),
-                p.cuda_kv_gqa_calls,
-                ms(p.cuda_gdn_ns),
-                p.cuda_gdn_calls,
-                ms(p.fpga_split_ns),
-                ms(p.fpga_split_wait_ns),
-                p.fpga_split_calls,
-                ms(p.cpu_iq4xs_ns),
-                p.cpu_iq4xs_calls,
-                ms(p.cpu_mixed_ns),
-                p.cpu_mixed_calls,
-                ms(p.cpu_mixed_scalar_ns),
-                p.cpu_mixed_scalar_calls,
-                ms(p.cpu_cptc_ns),
-                p.cpu_cptc_calls,
-                (total_ms - accounted).max(0.0),
+        if let Some(profile_block) = engine.format_decode_profile(decode_steps, decode_secs) {
+            eprintln!("{profile_block}");
+        }
+        if let (Some(path), Some(trace)) = (call_trace.as_deref(), engine.call_trace()) {
+            trace.write_csv(Path::new(path))?;
+            eprint!(
+                "{}",
+                call_trace::summarize(trace.records(), Some(decode_steps))
             );
-            if let (Some(path), Some(trace)) = (call_trace.as_deref(), model.call_trace()) {
-                trace.write_csv(Path::new(path))?;
-                eprint!(
-                    "{}",
-                    call_trace::summarize(trace.records(), Some(decode_steps))
-                );
-                eprintln!(
-                    "call trace: {} records written to {path} ({} dropped past capacity)",
-                    trace.records().len(),
-                    trace.dropped()
-                );
-            }
-        } else if let Some(p) = engine.qwen4_profile() {
-            let d = decode_steps as f64;
-            let ms = |ns: u64| (ns as f64) / 1e6 / d;
-            let total_ms = (decode_secs * 1000.0) / d;
-            let accounted = ms(p.ple_ns)
-                + ms(p.hc_ns)
-                + ms(p.gdn_ns)
-                + ms(p.qsa_ns)
-                + ms(p.moe_router_ns)
-                + ms(p.moe_routed_ns)
-                + ms(p.moe_shared_ns)
-                + ms(p.lm_head_ns)
-                + ms(p.mtp_ns);
             eprintln!(
-                "Profile (ms/step over {decode_steps} steps, {} trunk calls / {} tok, total={total_ms:.2} ms/step):\n  \
-                 gdn={:.2} (step={:.2}) | moe_routed={:.2} | moe_shared={:.2} | moe_router={:.2}\n  \
-                 hc={:.2} | qsa={:.2} | ple={:.2} | mtp={:.2} | lm_head={:.2} | other={:.2}",
-                p.trunk_calls,
-                p.trunk_tokens,
-                ms(p.gdn_ns),
-                ms(p.gdn_step_ns),
-                ms(p.moe_routed_ns),
-                ms(p.moe_shared_ns),
-                ms(p.moe_router_ns),
-                ms(p.hc_ns),
-                ms(p.qsa_ns),
-                ms(p.ple_ns),
-                ms(p.mtp_ns),
-                ms(p.lm_head_ns),
-                (total_ms - accounted).max(0.0),
+                "call trace: {} records written to {path} ({} dropped past capacity)",
+                trace.records().len(),
+                trace.dropped()
             );
-            if let Some(model) = engine.qwen4_model() {
-                eprintln!("  {}", format_qwen4_moe_profile(model, decode_steps));
-            }
         }
     }
-    Ok(())
-}
-
-/// One profile line for the routed experts: mean unique experts per grouped call and, with the
-/// FPGA split, its calling-thread time per step (submit, wait, merge), batches and stream rate.
-fn format_qwen4_moe_profile(model: &qwen4_model::Qwen4GgufModel, steps: usize) -> String {
-    let c = model.moe_counters();
-    let d = steps.max(1) as f64;
-    let mean_u = c.unique_experts as f64 / c.grouped_calls.max(1) as f64;
-    let mut line = format!(
-        "moe_grouped_calls={} (U={mean_u:.1} unique experts/call)",
-        c.grouped_calls
-    );
-    if let Some(f) = model.fpga_moe_stats() {
-        let weight_bytes =
-            (f.xdma.beats_written as f64) * (fwe_backend_fpga::FPGA_AXI_BEAT_BYTES as f64);
-        let engine_ns = f.xdma.engine_time_ns();
-        line.push_str(&format!(
-            " | fpga_moe={:.2} (wait={:.2}, batches={}, jobs={}, engine={:.2} GB/s)",
-            f.total_ns as f64 / 1e6 / d,
-            f.wait_ns as f64 / 1e6 / d,
-            f.batches,
-            f.jobs,
-            if engine_ns > 0.0 {
-                weight_bytes / engine_ns
-            } else {
-                0.0
-            },
-        ));
-    }
-    if model
-        .fpga_split()
-        .is_some_and(qwen4_fpga::MoeFpgaSplit::faulted)
-    {
-        line.push_str(" | fpga_moe FAULTED, routed experts on the CPU");
-    }
-    line
+    Ok(generated)
 }
 
 /// Formats the Qwen3.8 FPGA summary line whenever at least one job completed or at least one
 /// split call faulted onto the CPU (so an all-faulted run still reports its fault count).
-fn format_qwen35_fpga_summary(
+pub(crate) fn format_qwen35_fpga_summary(
     st: fwe_backend_fpga::XdmaJobStats,
     job_columns: Option<usize>,
     tiled_calls: u64,
@@ -1864,6 +1681,122 @@ fn cmd_bench_cuda(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!("{line}");
     }
     Ok(())
+}
+
+fn cmd_bench_qsa(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    const USAGE: &str = "usage: fwe bench-qsa [--n-pos N] [--iters N] | --sweep";
+    let mut n_pos = 3424usize;
+    let mut iters = 20usize;
+    let mut sweep = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let value =
+            |it: &mut std::slice::Iter<'_, String>| -> Result<usize, Box<dyn std::error::Error>> {
+                it.next()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| USAGE.into())
+            };
+        match arg.as_str() {
+            "--n-pos" => n_pos = value(&mut it)?,
+            "--iters" => iters = value(&mut it)?,
+            "--sweep" => sweep = true,
+            other => return Err(format!("unknown flag `{other}`\n{USAGE}").into()),
+        }
+    }
+    // One Q8_0 KV layer plus staging: a few MiB at the default length, more for long contexts.
+    let mut gpu = CudaBackend::initialize_with_limits(0, 512 * 1024 * 1024, 256, 256)?;
+    if sweep {
+        return report_qsa_sweep(&gpu.sweep_qsa_equality()?);
+    }
+    let report = gpu.bench_qsa_decode(n_pos, iters)?;
+    println!(
+        "bench-qsa on {}: {} positions in one Q8_0 KV layer, {} q heads x {} kv heads x head_dim {}, {} timed calls each",
+        report.device,
+        report.n_pos,
+        fwe_backend_cuda::qsa_bench::Q4_QSA_Q_HEADS,
+        fwe_backend_cuda::qsa_bench::Q4_QSA_KV_HEADS,
+        fwe_backend_cuda::qsa_bench::Q4_QSA_HEAD_DIM,
+        report.iters
+    );
+    let mut all_exact = true;
+    for c in &report.cases {
+        println!(
+            "  {:6} x{} column(s) ({:4} positions): step {:.3} ms/call (append + attention, with transfers and sync) | reference kernel {:.3} ms/call | {}",
+            c.label,
+            c.n_cols,
+            c.n_attend,
+            c.step_ms,
+            c.reference_ms,
+            if c.bit_exact {
+                "bit-exact".to_owned()
+            } else {
+                format!(
+                    "DIFFERS: {} elements, max abs diff {:.3e}",
+                    c.mismatches, c.max_abs_diff
+                )
+            }
+        );
+        all_exact &= c.bit_exact;
+    }
+    let head_dim = fwe_backend_cuda::qsa_bench::Q4_QSA_HEAD_DIM;
+    let poison_ok = report.poison_rejected && report.poison_reference_nan == head_dim;
+    println!(
+        "  overflowing query: step {} the non-finite result; reference left {} of {} elements NaN (one head = {})",
+        if report.poison_rejected {
+            "rejected"
+        } else {
+            "did NOT reject"
+        },
+        report.poison_reference_nan,
+        fwe_backend_cuda::qsa_bench::Q4_QSA_Q_HEADS * head_dim,
+        head_dim
+    );
+    if all_exact && poison_ok {
+        println!("bench-qsa: PASS (every case bit-exact against the reference kernel)");
+        Ok(())
+    } else {
+        Err("bench-qsa: FAIL (see the cases above)".into())
+    }
+}
+
+/// Prints every sweep case and fails unless all are bit-exact.
+fn report_qsa_sweep(
+    cases: &[fwe_backend_cuda::qsa_bench::QsaEqualityCase],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut failures = 0usize;
+    for c in cases {
+        let attended: Vec<String> = c.n_attend.iter().map(ToString::to_string).collect();
+        println!(
+            "  seq_len {:5} {:7} x{} column(s) attending [{}]: {}",
+            c.seq_len,
+            c.kind.label(),
+            c.n_cols,
+            attended.join(", "),
+            if c.bit_exact() {
+                "bit-exact".to_owned()
+            } else {
+                failures += 1;
+                format!(
+                    "DIFFERS: {} elements, max abs diff {:.3e}",
+                    c.mismatches, c.max_abs_diff
+                )
+            }
+        );
+    }
+    if failures == 0 {
+        println!(
+            "bench-qsa --sweep: PASS ({} cases bit-exact against the reference kernel)",
+            cases.len()
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "bench-qsa --sweep: FAIL ({failures} of {} cases differ)",
+            cases.len()
+        )
+        .into())
+    }
 }
 
 fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
@@ -2370,33 +2303,54 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
-        // 4. Verify sparse QSA GQA (with non-zero first selected position across F32/F16/Q8_0)
-        //    and GPU QSA Indexer pooled-block scorer vs host reference.
+        // 4. Verify dense and sparse QSA GQA (non-zero first selected position, F32/F16/Q8_0),
+        //    single columns and a mixed dense/sparse K-column step, plus the GPU QSA Indexer
+        //    pooled-block scorer for one and several queries against the host reference.
         {
             let sp_spec = AttentionSpec::new(4, 2, 64, true)?;
             let sp_q_dim = 4 * 64;
             let sp_kv_dim = 2 * 64;
             let sp_max_seq = 24usize;
+            struct ColInputs {
+                q: Vec<f32>,
+                g: Vec<f32>,
+                k: Vec<f32>,
+                v: Vec<f32>,
+            }
+            let make_col = |pos: usize| -> ColInputs {
+                let q: Vec<f32> = (0..sp_q_dim)
+                    .map(|i| (((pos * 13 + i * 5) as f32) * 0.033).sin() * 0.5)
+                    .collect();
+                let g: Vec<f32> = (0..sp_q_dim)
+                    .map(|i| (((pos * 7 + i * 3) as f32) * 0.027).cos() * 0.7)
+                    .collect();
+                let k_v: Vec<f32> = (0..sp_kv_dim)
+                    .map(|i| (((pos * 11 + i * 7) as f32) * 0.041).sin() * 0.45)
+                    .collect();
+                let v_v: Vec<f32> = (0..sp_kv_dim)
+                    .map(|i| (((pos * 17 + i * 2) as f32) * 0.023).cos() * 0.4)
+                    .collect();
+                ColInputs {
+                    q,
+                    g,
+                    k: k_v,
+                    v: v_v,
+                }
+            };
             for prec in [KvPrecision::F32, KvPrecision::F16, KvPrecision::Q8_0] {
                 let gpu_kv = gpu.alloc_kv_layer_sparse(sp_spec, sp_max_seq, prec, 8)?;
                 let mut host_kv = LayerKvBuffer::new(sp_spec, sp_max_seq, prec)?;
-                let mut host_scores = vec![0.0_f32; 8];
+                let mut host_scores = vec![0.0_f32; 24];
                 let mut host_out = vec![0.0_f32; sp_q_dim];
                 let mut gpu_out = vec![0.0_f32; sp_q_dim];
                 let mut max_sp_err = 0.0_f32;
                 for pos in 0..16usize {
-                    let q: Vec<f32> = (0..sp_q_dim)
-                        .map(|i| (((pos * 13 + i * 5) as f32) * 0.033).sin() * 0.5)
-                        .collect();
-                    let g: Vec<f32> = (0..sp_q_dim)
-                        .map(|i| (((pos * 7 + i * 3) as f32) * 0.027).cos() * 0.7)
-                        .collect();
-                    let k_v: Vec<f32> = (0..sp_kv_dim)
-                        .map(|i| (((pos * 11 + i * 7) as f32) * 0.041).sin() * 0.45)
-                        .collect();
-                    let v_v: Vec<f32> = (0..sp_kv_dim)
-                        .map(|i| (((pos * 17 + i * 2) as f32) * 0.023).cos() * 0.4)
-                        .collect();
+                    let ColInputs {
+                        q,
+                        g,
+                        k: k_v,
+                        v: v_v,
+                    } = make_col(pos);
                     host_kv.append_token(&k_v, &v_v)?;
                     let (sel_usize, sel_u32): (Vec<usize>, Option<Vec<u32>>) = if pos < 7 {
                         ((0..=pos).collect(), None)
@@ -2415,17 +2369,83 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                         &mut host_scores,
                         &mut host_out,
                     )?;
-                    gpu.kv_append_and_sparse_gqa_step(
-                        gpu_kv,
-                        &q,
-                        Some(&g),
-                        &k_v,
-                        &v_v,
-                        sel_u32.as_deref(),
-                        &mut gpu_out,
-                    )?;
+                    let column = AttentionColumn {
+                        q_normed: &q,
+                        gate: Some(&g),
+                        k_normed: &k_v,
+                        v: &v_v,
+                        selected_positions: sel_u32.as_deref(),
+                    };
+                    gpu.kv_append_and_gqa_columns(gpu_kv, &[column], &mut gpu_out)?;
                     for (&a, &b) in host_out.iter().zip(gpu_out.iter()) {
                         max_sp_err = max_sp_err.max((a - b).abs());
+                    }
+                }
+                // Three columns in one step: dense, sparse, dense; each sees the cache through
+                // its own position.
+                let cols: Vec<ColInputs> = (16..19).map(make_col).collect();
+                let sel_mid: Vec<u32> = vec![0, 3, 9, 15, 17];
+                let columns: Vec<AttentionColumn<'_>> = cols
+                    .iter()
+                    .enumerate()
+                    .map(|(c, col)| AttentionColumn {
+                        q_normed: &col.q,
+                        gate: Some(&col.g),
+                        k_normed: &col.k,
+                        v: &col.v,
+                        selected_positions: (c == 1).then_some(sel_mid.as_slice()),
+                    })
+                    .collect();
+                let mut gpu_batch = vec![0.0_f32; 3 * sp_q_dim];
+                gpu.kv_append_and_gqa_columns(gpu_kv, &columns, &mut gpu_batch)?;
+                for col in &cols {
+                    host_kv.append_token(&col.k, &col.v)?;
+                }
+                for (c, col) in cols.iter().enumerate() {
+                    let sel_usize: Vec<usize> = if c == 1 {
+                        sel_mid.iter().map(|&p| p as usize).collect()
+                    } else {
+                        (0..=16 + c).collect()
+                    };
+                    fwe_core::attention::sparse_gqa_decode_step(
+                        sp_spec,
+                        &col.q,
+                        Some(&col.g),
+                        host_kv.as_view()?,
+                        &sel_usize,
+                        &mut host_scores,
+                        &mut host_out,
+                    )?;
+                    for (&a, &b) in host_out
+                        .iter()
+                        .zip(gpu_batch[c * sp_q_dim..(c + 1) * sp_q_dim].iter())
+                    {
+                        max_sp_err = max_sp_err.max((a - b).abs());
+                    }
+                }
+                if gpu.kv_layer_seq_len(gpu_kv)? != 19 {
+                    return Err("CUDA KV layer seq_len did not advance by the column count".into());
+                }
+                for bad_sel in [&[2u32, 2][..], &[5u32, 3][..]] {
+                    let bad_col = AttentionColumn {
+                        q_normed: &cols[0].q,
+                        gate: Some(&cols[0].g),
+                        k_normed: &cols[0].k,
+                        v: &cols[0].v,
+                        selected_positions: Some(bad_sel),
+                    };
+                    if gpu
+                        .kv_append_and_gqa_columns(gpu_kv, &[bad_col], &mut gpu_out)
+                        .is_ok()
+                    {
+                        return Err(
+                            "CUDA sparse QSA GQA accepted non-increasing selected_positions".into(),
+                        );
+                    }
+                    if gpu.kv_layer_seq_len(gpu_kv)? != 19 {
+                        return Err(
+                            "CUDA KV layer seq_len advanced on rejected selected_positions".into(),
+                        );
                     }
                 }
                 if max_sp_err > 1e-5 {
@@ -2434,7 +2454,9 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .into());
                 }
-                println!("  Sparse QSA GQA {prec:?}: PASS (max_abs_err={max_sp_err:.3e})");
+                println!(
+                    "  Dense + sparse QSA GQA {prec:?} (single and 3-column steps): PASS (max_abs_err={max_sp_err:.3e})"
+                );
             }
 
             let idx_heads = 4usize;
@@ -2444,30 +2466,41 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
             let pooled_k: Vec<f32> = (0..max_blocks * idx_hd)
                 .map(|i| (((i * 19 + 5) as f32) * 0.029).sin() * 0.6)
                 .collect();
-            let q_idx: Vec<f32> = (0..idx_heads * idx_hd)
+            // Two indexer queries scored in one call.
+            let q_idx: Vec<f32> = (0..2 * idx_heads * idx_hd)
                 .map(|i| (((i * 11 + 3) as f32) * 0.037).cos() * 0.5)
                 .collect();
-            let mut gpu_scores = vec![0.0_f32; max_blocks];
+            let mut gpu_scores = vec![0.0_f32; 2 * max_blocks];
             // Score first 12 blocks, then 25 blocks (incremental sync), then truncate to 10 & rescore.
             for g_vis in [12usize, 25, 10] {
                 if g_vis == 10 {
                     gpu.qsa_indexer_truncate(gpu_idx, 10)?;
                 }
-                gpu.qsa_indexer_score_blocks(gpu_idx, &pooled_k, g_vis, &q_idx, &mut gpu_scores)?;
+                gpu.qsa_indexer_score_columns(
+                    gpu_idx,
+                    &pooled_k,
+                    g_vis,
+                    2,
+                    &q_idx,
+                    &mut gpu_scores,
+                )?;
                 let scale = 1.0_f32 / (idx_hd as f32).sqrt();
                 let mut max_idx_err = 0.0_f32;
-                for g in 0..g_vis {
-                    let kv = &pooled_k[g * idx_hd..(g + 1) * idx_hd];
-                    let mut sum = 0.0_f32;
-                    for ih in 0..idx_heads {
-                        let qv = &q_idx[ih * idx_hd..(ih + 1) * idx_hd];
-                        let dot: f32 = qv.iter().zip(kv.iter()).map(|(&a, &b)| a * b).sum();
-                        if dot > 0.0 {
-                            sum += dot;
+                for c in 0..2 {
+                    for g in 0..g_vis {
+                        let kv = &pooled_k[g * idx_hd..(g + 1) * idx_hd];
+                        let mut sum = 0.0_f32;
+                        for ih in 0..idx_heads {
+                            let qv = &q_idx
+                                [(c * idx_heads + ih) * idx_hd..(c * idx_heads + ih + 1) * idx_hd];
+                            let dot: f32 = qv.iter().zip(kv.iter()).map(|(&a, &b)| a * b).sum();
+                            if dot > 0.0 {
+                                sum += dot;
+                            }
                         }
+                        let expected = sum * scale;
+                        max_idx_err = max_idx_err.max((expected - gpu_scores[c * g_vis + g]).abs());
                     }
-                    let expected = sum * scale;
-                    max_idx_err = max_idx_err.max((expected - gpu_scores[g]).abs());
                 }
                 if max_idx_err > 1e-5 {
                     return Err(format!(
@@ -2476,7 +2509,7 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                     .into());
                 }
             }
-            println!("  QSA Indexer GPU scorer (incremental sync + truncate): PASS");
+            println!("  QSA Indexer GPU scorer (two queries, incremental sync + truncate): PASS");
         }
 
         // 5. Verify fused Qwen4 Shared Expert + fused Qwen4 HC Mix (Merged & Separate, K=1/3/10).
@@ -3172,8 +3205,12 @@ mod tests {
         let mut r_cpu = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
         let mut r_split = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
 
-        let logits_cpu = r_cpu.forward_columns(&mut cpu_only_w, &tokens)?.to_vec();
-        let logits_split = r_split.forward_columns(&mut split_w, &tokens)?.to_vec();
+        let logits_cpu = r_cpu
+            .forward_all_column_logits(&mut cpu_only_w, &tokens)?
+            .to_vec();
+        let logits_split = r_split
+            .forward_all_column_logits(&mut split_w, &tokens)?
+            .to_vec();
 
         assert_eq!(logits_cpu.len(), logits_split.len());
         for (i, (&a, &b)) in logits_cpu.iter().zip(logits_split.iter()).enumerate() {

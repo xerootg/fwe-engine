@@ -48,4 +48,5 @@ On a workstation combining a DDR5 host CPU, a VRAM-constrained discrete GPU, and
 ## Exactness Contract
 
 - **Same weight format across backends:** Every backend implementing a given `WeightFormat` must reproduce `fwe-core`'s deterministic reduction order bit-for-bit.
+- **Fork-parity models (GLM-5.3-Flash):** the reference is the llama.cpp fork's CPU build; `fwe-core`'s `ggml_dot` (ggml's aarch64 NEON dot order), `ggml_ops`, `glm5`, `kda` and `glm5_ffn` reproduce its rounding, and every backend's GLM path is checked against them.
 - **New weight formats (e.g., CPTC trellis):** Gated by KL divergence against reference high-precision logits and tool-call JSON validity on code/edit workloads.

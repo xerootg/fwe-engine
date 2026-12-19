@@ -22,7 +22,7 @@ Read [`ARCHITECTURE.md`](ARCHITECTURE.md) and this file before designing, editin
 
 Target crate firewalls are defined in [`ARCHITECTURE.md`](ARCHITECTURE.md):
 
-- **`crates/core` (`fwe-core`):** Pure Qwen3.8 domain model, topology types, tensor shapes, weight format specs, backend trait contracts, and pure deterministic reference math. **Zero `serde`, zero I/O, zero `unsafe`, zero external crate dependencies.**
+- **`crates/core` (`fwe-core`):** Pure Qwen3.8 and GLM-5.3-Flash domain models, topology types, tensor shapes, weight format specs, backend trait contracts, and pure deterministic reference math. **Zero `serde`, zero I/O, zero `unsafe`, zero external crate dependencies.**
 - **`crates/formats` (`fwe-formats`):** Edge persistence, `serde` bundle manifests, bounded byte I/O (`read_bounded`), and offline hardware-native weight packing/loading. Constructs strictly validated `fwe-core` domain values with zero runtime hooks into `runtime` or backends.
 - **`crates/runtime` (`fwe-runtime`):** Placement planner, pre-allocated typed arenas, immutable execution plan, native K-column (MTP / n-gram) scheduler, and lock-free async overlap orchestration.
   - **Hot-path safety:** Zero heap allocations, zero locks (`Mutex`/`RwLock`), zero unbounded channels (`mpsc::channel`), and zero `.unwrap()` / `.expect()` / `panic!` on decode/dispatch paths.

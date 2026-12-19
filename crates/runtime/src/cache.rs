@@ -234,17 +234,55 @@ pub enum LayerStateSlot {
     LinearAttention(Box<GdnLayerState>),
 }
 
+/// Host-resident per-sequence layer cache stack managed inside a [`crate::seq_state::SeqState`].
+///
+/// Implementations own their snapshot provenance, generation/staleness, and geometry validation,
+/// so [`Self::capture_trunk_snapshot`] and [`Self::restore_trunk`] carry no default bodies.
+pub trait LayerCache {
+    /// Pre-allocated rollback buffer paired with this cache type.
+    type Snapshot;
+
+    /// Error returned by rollback and snapshot operations.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Resets all trunk and MTP layer cursors and recurrent states to position zero without
+    /// reallocating, clearing any poison flag and invalidating prior snapshots.
+    fn reset(&mut self);
+
+    /// Rewinds the MTP draft cache cursor to `new_seq_len`.
+    fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), Self::Error>;
+
+    /// Current MTP draft cache sequence length, or `None` when MTP is not configured.
+    fn mtp_seq_len(&self) -> Option<usize>;
+
+    /// Pre-allocates a reusable [`Self::Snapshot`] bound to this cache instance so subsequent
+    /// captures and restores perform zero heap allocations.
+    fn allocate_trunk_snapshot(&self) -> Result<Box<Self::Snapshot>, Self::Error>;
+
+    /// Captures the current host trunk and MTP state into a pre-allocated `snapshot` with
+    /// zero heap allocations.
+    fn capture_trunk_snapshot(&self, snapshot: &mut Self::Snapshot) -> Result<(), Self::Error>;
+
+    /// Atomically restores host layer cursors and recurrent state from `snapshot`, advancing
+    /// the cache generation so snapshots from discarded branches are rejected.
+    fn restore_trunk(&mut self, snapshot: &Self::Snapshot) -> Result<(), Self::Error>;
+
+    /// Total heap bytes backing all pre-allocated layer and MTP buffers in this cache.
+    fn allocated_bytes(&self) -> usize;
+}
+
 /// Heap-allocated trunk state snapshot for zero-allocation MTP speculative rollback.
 ///
-/// Captures owning cache provenance, generation/pass binding, `trunk_position`, and every
-/// `LinearAttention` layer's `(conv_window, recurrent_state)` buffers; `FullAttention`
-/// layers roll back in O(1) via their KV cursors.
+/// Captures owning cache provenance, generation/pass binding, `trunk_position`, optional MTP KV
+/// cursor, and every `LinearAttention` layer's `(conv_window, recurrent_state)` buffers;
+/// `FullAttention` layers roll back in O(1) via their KV cursors.
 #[derive(Debug)]
 pub struct TrunkSnapshot {
     cache_id: u64,
     generation: u64,
     pass_seq: u64,
     trunk_position: usize,
+    mtp_seq_len: Option<usize>,
     preserved_columns: usize,
     valid: bool,
     gdn_layers: Vec<(Vec<f32>, Vec<f32>)>,
@@ -259,6 +297,11 @@ impl TrunkSnapshot {
     #[must_use]
     pub const fn trunk_position(&self) -> usize {
         self.trunk_position
+    }
+
+    #[must_use]
+    pub const fn mtp_seq_len(&self) -> Option<usize> {
+        self.mtp_seq_len
     }
 
     #[must_use]
@@ -293,11 +336,13 @@ impl TrunkSnapshot {
         generation: u64,
         pass_seq: u64,
         trunk_position: usize,
+        mtp_seq_len: Option<usize>,
         preserved_columns: usize,
     ) {
         self.generation = generation;
         self.pass_seq = pass_seq;
         self.trunk_position = trunk_position;
+        self.mtp_seq_len = mtp_seq_len;
         self.preserved_columns = preserved_columns;
         self.valid = true;
     }
@@ -411,41 +456,6 @@ impl HybridLayerCache {
         self.layers.get(index.get())
     }
 
-    /// Current MTP draft KV sequence length, or `None` when MTP is disabled.
-    #[must_use]
-    pub fn mtp_seq_len(&self) -> Option<usize> {
-        self.mtp_kv.as_ref().map(LayerKvBuffer::seq_len)
-    }
-
-    /// Rewinds the MTP KV cache to `new_seq_len` (e.g. after rejecting speculative drafts).
-    pub fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), CacheError> {
-        let mtp = self.mtp_kv.as_mut().ok_or(CacheError::MtpNotConfigured)?;
-        mtp.rollback_to(new_seq_len)
-    }
-
-    /// Pre-allocates a reusable `TrunkSnapshot` bound to this cache instance.
-    #[must_use]
-    pub fn allocate_trunk_snapshot(&self) -> Box<TrunkSnapshot> {
-        let mut gdn_layers = Vec::new();
-        for slot in &self.layers {
-            if let LayerStateSlot::LinearAttention(gdn) = slot {
-                gdn_layers.push((
-                    vec![0.0_f32; gdn.conv_window().len()],
-                    vec![0.0_f32; gdn.recurrent_state().len()],
-                ));
-            }
-        }
-        Box::new(TrunkSnapshot {
-            cache_id: self.cache_id,
-            generation: self.generation,
-            pass_seq: 0,
-            trunk_position: 0,
-            preserved_columns: 0,
-            valid: false,
-            gdn_layers,
-        })
-    }
-
     #[must_use]
     pub(crate) const fn generation(&self) -> u64 {
         self.generation
@@ -456,10 +466,10 @@ impl HybridLayerCache {
         self.pass_seq
     }
 
-    /// Returns `true` if `snap` was allocated for this exact cache and matches GDN geometry.
+    /// Returns `true` if `snap` was allocated for this exact cache and matches GDN/MTP geometry.
     #[must_use]
     pub(crate) fn snapshot_matches_cache(&self, snap: &TrunkSnapshot) -> bool {
-        if snap.cache_id != self.cache_id {
+        if snap.cache_id != self.cache_id || snap.mtp_seq_len.is_some() != self.mtp_kv.is_some() {
             return false;
         }
         let mut gdn_idx = 0usize;
@@ -478,16 +488,10 @@ impl HybridLayerCache {
         gdn_idx == snap.gdn_layers.len()
     }
 
-    /// Atomically rolls back all full-attention KV cursors and linear-attention GDN states
-    /// to a previously captured `TrunkSnapshot` from the current generation (zero heap allocs).
-    pub fn restore_trunk_snapshot(&mut self, snap: &TrunkSnapshot) -> Result<(), CacheError> {
-        self.restore_trunk_snapshot_with_offload_masks(snap, &[], &[])
-    }
-
-    /// Atomically rolls back host KV/GDN state while skipping layers whose authoritative state
+    /// Atomically rolls back host KV/GDN/MTP state while skipping layers whose authoritative state
     /// lives on an accelerator backend (e.g. CUDA GDDR6 KV/GDN layers rolled back by the weights
     /// provider).
-    pub(crate) fn restore_trunk_snapshot_with_offload_masks(
+    pub(crate) fn restore_trunk_with_offload_masks(
         &mut self,
         snap: &TrunkSnapshot,
         accel_kv_mask: &[bool],
@@ -502,6 +506,18 @@ impl HybridLayerCache {
                 target: snap.trunk_position,
                 current: self.trunk_position,
             });
+        }
+        match (snap.mtp_seq_len, self.mtp_kv.as_ref()) {
+            (Some(target_mtp), Some(mtp)) => {
+                if target_mtp > mtp.seq_len() {
+                    return Err(CacheError::InvalidRollback {
+                        target: target_mtp,
+                        current: mtp.seq_len(),
+                    });
+                }
+            }
+            (None, None) => {}
+            _ => return Err(CacheError::InvalidSnapshot),
         }
         // Pre-validate every host-resident full-attention cursor before mutating any state.
         // Private `TrunkSnapshot` slices are populated solely from validated finite GDN states;
@@ -534,27 +550,13 @@ impl HybridLayerCache {
                 }
             }
         }
+        if let (Some(target_mtp), Some(mtp)) = (snap.mtp_seq_len, self.mtp_kv.as_mut()) {
+            mtp.rollback_to(target_mtp)?;
+        }
         self.trunk_position = snap.trunk_position;
         self.generation = self.generation.wrapping_add(1);
         self.pass_seq = self.pass_seq.wrapping_add(1);
         Ok(())
-    }
-
-    /// Resets all trunk KV buffers, GDN recurrent/conv states, MTP KV state, and clears poison.
-    pub fn reset(&mut self) {
-        self.trunk_position = 0;
-        self.generation = self.generation.wrapping_add(1);
-        self.pass_seq = self.pass_seq.wrapping_add(1);
-        self.poisoned = false;
-        for slot in &mut self.layers {
-            match slot {
-                LayerStateSlot::FullAttention(kv) => kv.reset(),
-                LayerStateSlot::LinearAttention(gdn) => gdn.reset(),
-            }
-        }
-        if let Some(mtp) = &mut self.mtp_kv {
-            mtp.reset();
-        }
     }
 
     pub(crate) fn check_healthy(&self) -> Result<(), CacheError> {
@@ -590,6 +592,112 @@ impl HybridLayerCache {
 
     pub(crate) fn mtp_kv_mut(&mut self) -> Option<&mut LayerKvBuffer> {
         self.mtp_kv.as_mut()
+    }
+}
+
+impl LayerCache for HybridLayerCache {
+    type Snapshot = TrunkSnapshot;
+    type Error = CacheError;
+
+    fn reset(&mut self) {
+        self.trunk_position = 0;
+        self.generation = self.generation.wrapping_add(1);
+        self.pass_seq = self.pass_seq.wrapping_add(1);
+        self.poisoned = false;
+        for slot in &mut self.layers {
+            match slot {
+                LayerStateSlot::FullAttention(kv) => kv.reset(),
+                LayerStateSlot::LinearAttention(gdn) => gdn.reset(),
+            }
+        }
+        if let Some(mtp) = &mut self.mtp_kv {
+            mtp.reset();
+        }
+    }
+
+    fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), Self::Error> {
+        self.check_healthy()?;
+        let mtp = self.mtp_kv.as_mut().ok_or(CacheError::MtpNotConfigured)?;
+        let prev_len = mtp.seq_len();
+        mtp.rollback_to(new_seq_len)?;
+        if new_seq_len < prev_len {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    fn mtp_seq_len(&self) -> Option<usize> {
+        self.mtp_kv.as_ref().map(LayerKvBuffer::seq_len)
+    }
+
+    fn allocate_trunk_snapshot(&self) -> Result<Box<Self::Snapshot>, Self::Error> {
+        let mut gdn_layers = Vec::new();
+        for slot in &self.layers {
+            if let LayerStateSlot::LinearAttention(gdn) = slot {
+                gdn_layers.push((
+                    vec![0.0_f32; gdn.conv_window().len()],
+                    vec![0.0_f32; gdn.recurrent_state().len()],
+                ));
+            }
+        }
+        Ok(Box::new(TrunkSnapshot {
+            cache_id: self.cache_id,
+            generation: self.generation,
+            pass_seq: 0,
+            trunk_position: 0,
+            mtp_seq_len: self.mtp_kv.as_ref().map(|_| 0),
+            preserved_columns: 0,
+            valid: false,
+            gdn_layers,
+        }))
+    }
+
+    fn capture_trunk_snapshot(&self, snapshot: &mut Self::Snapshot) -> Result<(), Self::Error> {
+        self.check_healthy()?;
+        if !self.snapshot_matches_cache(snapshot) {
+            return Err(CacheError::InvalidSnapshot);
+        }
+        for slot in &self.layers {
+            if let LayerStateSlot::FullAttention(kv) = slot
+                && kv.seq_len() != self.trunk_position
+            {
+                return Err(CacheError::InvalidSnapshot);
+            }
+        }
+        let mut gdn_idx = 0usize;
+        for slot in &self.layers {
+            if let LayerStateSlot::LinearAttention(gdn) = slot {
+                snapshot.write_gdn_layer(gdn_idx, gdn)?;
+                gdn_idx += 1;
+            }
+        }
+        snapshot.finalize(
+            self.generation,
+            self.pass_seq,
+            self.trunk_position,
+            self.mtp_seq_len(),
+            0,
+        );
+        Ok(())
+    }
+
+    fn restore_trunk(&mut self, snapshot: &Self::Snapshot) -> Result<(), Self::Error> {
+        self.restore_trunk_with_offload_masks(snapshot, &[], &[])
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        let mut total = self
+            .mtp_kv
+            .as_ref()
+            .map_or(0, LayerKvBuffer::allocated_bytes);
+        for slot in &self.layers {
+            let slot_bytes = match slot {
+                LayerStateSlot::FullAttention(kv) => kv.allocated_bytes(),
+                LayerStateSlot::LinearAttention(gdn) => gdn.allocated_bytes(),
+            };
+            total = total.saturating_add(slot_bytes);
+        }
+        total
     }
 }
 
@@ -731,6 +839,168 @@ mod tests {
             &mut out,
         )?;
         assert!(out.iter().all(|v| v.is_finite()));
+        Ok(())
+    }
+
+    fn check_generic_cache_footprint_and_reset<C: LayerCache>(
+        cache: &mut C,
+    ) -> Result<usize, C::Error> {
+        let bytes = cache.allocated_bytes();
+        let mut snap = cache.allocate_trunk_snapshot()?;
+        cache.capture_trunk_snapshot(&mut snap)?;
+        cache.restore_trunk(&snap)?;
+        cache.reset();
+        Ok(bytes)
+    }
+
+    #[test]
+    fn hybrid_cache_implements_layer_cache_snapshot_rollback_and_footprint()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use fwe_core::config::{LinearAttentionSpec, MtpSpec, RopeSpec};
+
+        let attn = AttentionSpec::new(2, 1, 32, true)?;
+        let lin = LinearAttentionSpec::new(2, 16, 4, 16, 4)?;
+        let rope = RopeSpec::new(10_000.0, 8, 32, false, [2, 1, 1])?;
+        let kinds = vec![LayerKind::LinearAttention, LayerKind::FullAttention];
+        let cfg_mtp = ModelConfig::new(
+            128,
+            128,
+            256,
+            128,
+            1e-6,
+            false,
+            0,
+            kinds.clone(),
+            attn,
+            lin,
+            rope,
+            MtpSpec::new(1, false),
+        )?;
+        let cfg_no_mtp = ModelConfig::new(
+            128,
+            128,
+            256,
+            128,
+            1e-6,
+            false,
+            0,
+            kinds,
+            attn,
+            lin,
+            rope,
+            MtpSpec::new(0, false),
+        )?;
+
+        let mut cache_f16 = HybridLayerCache::new_boxed(&cfg_mtp, 16, KvPrecision::F16)?;
+        let mut cache_f32 = HybridLayerCache::new_boxed(&cfg_mtp, 16, KvPrecision::F32)?;
+        let mut cache_no_mtp = HybridLayerCache::new_boxed(&cfg_no_mtp, 16, KvPrecision::F32)?;
+
+        let bytes_f16 = check_generic_cache_footprint_and_reset(&mut *cache_f16)?;
+        let bytes_f32 = check_generic_cache_footprint_and_reset(&mut *cache_f32)?;
+        let bytes_no_mtp = check_generic_cache_footprint_and_reset(&mut *cache_no_mtp)?;
+        let expected_gdn = GdnLayerState::new_boxed(lin)?.allocated_bytes();
+        assert_eq!(expected_gdn, 2736);
+        assert_eq!(bytes_f16, 2736 + 2048 + 2048);
+        assert_eq!(bytes_f32, 2736 + 4096 + 4096);
+        assert_eq!(bytes_no_mtp, 2736 + 4096);
+        assert_eq!(cache_no_mtp.mtp_seq_len(), None);
+
+        // Freshly allocated snapshot on HybridLayerCache is invalid until captured.
+        let uncaptured = cache_f32.allocate_trunk_snapshot()?;
+        assert_eq!(
+            cache_f32.restore_trunk(&uncaptured),
+            Err(CacheError::InvalidSnapshot)
+        );
+
+        // Advance GDN, KV, and MTP state, capture boundary snapshot, diverge, then restore.
+        let l0 = cfg_mtp.layer_index(0)?;
+        let l1 = cfg_mtp.layer_index(1)?;
+        let conv_dim = match cache_f32.layer(l0) {
+            Some(LayerStateSlot::LinearAttention(g)) => g.conv_dim(),
+            _ => return Err("missing linear layer".into()),
+        };
+        let conv_w = vec![0.5_f32; conv_dim * lin.conv_kernel_dim()];
+        let mut conv_out = vec![0.0_f32; conv_dim];
+        if let Some(LayerStateSlot::LinearAttention(g)) = cache_f32.layer_mut(l0) {
+            g.causal_conv1d_step_silu(&vec![1.25_f32; conv_dim], &conv_w, &mut conv_out)?;
+        }
+        if let Some(LayerStateSlot::FullAttention(kv)) = cache_f32.layer_mut(l1) {
+            kv.append_token(&[0.5_f32; 32], &[0.75_f32; 32])?;
+        }
+        cache_f32.advance_trunk_position(1)?;
+        if let Some(mtp) = cache_f32.mtp_kv_mut() {
+            mtp.append_token(&[0.25_f32; 32], &[0.5_f32; 32])?;
+        }
+        let saved_conv = match cache_f32.layer(l0) {
+            Some(LayerStateSlot::LinearAttention(g)) => g.conv_window().to_vec(),
+            _ => return Err("missing linear layer".into()),
+        };
+
+        let mut snap = cache_f32.allocate_trunk_snapshot()?;
+        cache_f32.capture_trunk_snapshot(&mut snap)?;
+        assert_eq!(snap.trunk_position(), 1);
+        assert_eq!(snap.mtp_seq_len(), Some(1));
+
+        // Foreign cache rejects both capture and restore.
+        let mut other = HybridLayerCache::new_boxed(&cfg_mtp, 16, KvPrecision::F32)?;
+        assert_eq!(
+            other.capture_trunk_snapshot(&mut snap),
+            Err(CacheError::InvalidSnapshot)
+        );
+        assert_eq!(other.restore_trunk(&snap), Err(CacheError::InvalidSnapshot));
+
+        // Diverge trunk and MTP state, capture a branch snapshot, then roll back to `snap`.
+        if let Some(LayerStateSlot::LinearAttention(g)) = cache_f32.layer_mut(l0) {
+            g.causal_conv1d_step_silu(&vec![-2.0_f32; conv_dim], &conv_w, &mut conv_out)?;
+        }
+        if let Some(LayerStateSlot::FullAttention(kv)) = cache_f32.layer_mut(l1) {
+            kv.append_token(&[-1.0_f32; 32], &[-1.5_f32; 32])?;
+        }
+        cache_f32.advance_trunk_position(1)?;
+        if let Some(mtp) = cache_f32.mtp_kv_mut() {
+            mtp.append_token(&[-0.5_f32; 32], &[-0.25_f32; 32])?;
+        }
+        let mut branch_snap = cache_f32.allocate_trunk_snapshot()?;
+        cache_f32.capture_trunk_snapshot(&mut branch_snap)?;
+
+        cache_f32.restore_trunk(&snap)?;
+        assert_eq!(cache_f32.trunk_position(), 1);
+        assert_eq!(cache_f32.mtp_seq_len(), Some(1));
+        if let Some(LayerStateSlot::LinearAttention(g)) = cache_f32.layer(l0) {
+            assert_eq!(g.conv_window(), saved_conv.as_slice());
+        }
+        if let Some(LayerStateSlot::FullAttention(kv)) = cache_f32.layer(l1) {
+            assert_eq!(kv.seq_len(), 1);
+        }
+
+        // Snapshot from the discarded branch is now stale even if trunk advances past position 2.
+        assert_eq!(
+            cache_f32.restore_trunk(&branch_snap),
+            Err(CacheError::InvalidSnapshot)
+        );
+
+        // Rewinding MTP via `rollback_mtp_to` bumps `generation`, invalidating `snap` before
+        // `mtp_kv[0]` can be overwritten on a new draft branch.
+        cache_f32.capture_trunk_snapshot(&mut snap)?;
+        cache_f32.rollback_mtp_to(0)?;
+        if let Some(mtp) = cache_f32.mtp_kv_mut() {
+            mtp.append_token(&[9.0_f32; 32], &[9.0_f32; 32])?;
+        }
+        assert_eq!(
+            cache_f32.restore_trunk(&snap),
+            Err(CacheError::InvalidSnapshot)
+        );
+
+        // Poisoned cache refuses both capture and `rollback_mtp_to`.
+        cache_f32.mark_poisoned();
+        assert_eq!(
+            cache_f32.capture_trunk_snapshot(&mut snap),
+            Err(CacheError::Poisoned)
+        );
+        assert_eq!(cache_f32.rollback_mtp_to(0), Err(CacheError::Poisoned));
+        cache_f32.reset();
+        assert_eq!(cache_f32.trunk_position(), 0);
+        assert_eq!(cache_f32.mtp_seq_len(), Some(0));
         Ok(())
     }
 }

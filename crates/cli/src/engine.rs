@@ -1,469 +1,579 @@
-//! Unified inference engine abstraction over Qwen3.8 (`qwen35`) and Qwen4 (`qwen4exp`).
+//! Model-neutral inference engine over [`ModelRunner`] and [`DraftHead`].
 //!
-//! Auto-detects checkpoint architecture from `.gguf` (single or multi-shard) or `.fwe` model
-//! bundles so `fwe generate` and `fwe serve` execute both model families through one shared
-//! prefill, decode, prefix-cache, and speculative verification pipeline.
+//! Wraps any `(LoadedModel, ModelRunner)` pair in [`Engine`] behind [`EngineHandle`] so
+//! `fwe generate` and `fwe serve` execute prefill, decode, multi-conversation prefix caching,
+//! capability queries (`--call-trace`, telemetry), and speculative verification without
+//! per-architecture enum ladders or downcasts.
 
+use std::marker::PhantomData;
 use std::path::Path;
 
 use fwe_core::attention::KvPrecision;
+use fwe_core::tensor::MAX_DECODE_COLUMNS;
 use fwe_formats::gguf::{GgufFile, ShardedGgufFile};
 use fwe_formats::model_bundle::{DEFAULT_BUNDLE_MANIFEST, ModelBundleReader};
 use fwe_formats::tokenizer::BpeTokenizer;
-use fwe_runtime::cache::{HybridLayerCache, TrunkSnapshot};
-use fwe_runtime::model::{Qwen35Runner, argmax_token};
-use fwe_runtime::qwen4_model::{Qwen4Cache, Qwen4ForwardProfile, Qwen4Runner, Qwen4TrunkSnapshot};
+use fwe_runtime::cache::LayerCache;
+use fwe_runtime::model::{Qwen35Runner, Qwen35Weights, argmax_token};
+use fwe_runtime::qwen4_model::{Qwen4Runner, Qwen4WeightProvider};
+use fwe_runtime::runner::{DraftHead, ModelRunner};
 use fwe_runtime::seq_state::SeqState;
 
+use crate::call_trace::CallTrace;
 use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
 use crate::qwen4_model::Qwen4GgufModel;
 
-/// Active model + runner + optional speculative snapshot for either Qwen3.8 or Qwen4.
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum ActiveEngine {
-    Qwen35 {
-        model: GgufCpuModel,
-        runner: Box<Qwen35Runner>,
-        snap: Option<Box<TrunkSnapshot>>,
-    },
-    Qwen4 {
-        model: Qwen4GgufModel,
-        runner: Box<Qwen4Runner>,
-        snap: Option<Box<Qwen4TrunkSnapshot>>,
-    },
+/// Model-side metadata, weight access, and optional capability hooks paired with a [`ModelRunner`].
+pub(crate) trait LoadedModel<W: ?Sized> {
+    fn arch_label(&self) -> &'static str;
+    fn vocab_size(&self) -> usize;
+    fn eos_token_id(&self) -> u32;
+    fn has_mtp(&self) -> bool;
+    fn weights_mut(&mut self) -> &mut W;
+
+    fn enable_call_trace(&mut self, capacity: usize) -> Result<(), String>;
+    fn call_trace(&self) -> Option<&CallTrace>;
+
+    fn set_model_profile_enabled(&mut self, enabled: bool);
+    fn reset_model_profile(&mut self);
+
+    fn format_load_summary(&self, load_secs: f64, kv_precision: KvPrecision, extra: &str)
+    -> String;
+    fn format_accel_summary(&self) -> Option<String>;
 }
 
-/// One conversation's engine state while another conversation is bound to the engine.
-///
-/// Holds the runner's [`SeqState`] and the conversation's own speculative snapshot (a snapshot
-/// belongs to the cache it was allocated from).
-pub(crate) enum EngineSeq {
-    Qwen35 {
-        seq: Box<SeqState<HybridLayerCache>>,
-        snap: Option<Box<TrunkSnapshot>>,
-    },
-    Qwen4 {
-        seq: Box<SeqState<Qwen4Cache>>,
-        snap: Option<Box<Qwen4TrunkSnapshot>>,
-    },
+/// Runner-side prefill and decode profiling hooks paired with a specific [`LoadedModel`].
+pub(crate) trait RunnerTelemetry<M> {
+    fn set_runner_profile_enabled(&mut self, enabled: bool);
+    fn reset_runner_profile(&mut self);
+    fn format_prefill_profile(
+        &self,
+        model: &M,
+        prompt_tokens: usize,
+        prefill_secs: f64,
+    ) -> Option<String>;
+    fn format_decode_profile(
+        &self,
+        model: &M,
+        decode_steps: usize,
+        decode_secs: f64,
+    ) -> Option<String>;
 }
 
-impl ActiveEngine {
-    /// Allocates an empty conversation for [`Self::swap_sequence`], with a speculative snapshot
-    /// when the engine was loaded for speculative decoding.
-    pub(crate) fn new_sequence(&self) -> Result<EngineSeq, String> {
-        match self {
-            Self::Qwen35 { runner, snap, .. } => {
-                let seq = runner.new_sequence().map_err(|err| err.to_string())?;
-                let snap = snap
-                    .is_some()
-                    .then(|| seq.cache().allocate_trunk_snapshot());
-                Ok(EngineSeq::Qwen35 { seq, snap })
-            }
-            Self::Qwen4 { runner, snap, .. } => {
-                let seq = runner.new_sequence().map_err(|err| err.to_string())?;
-                let snap = match snap {
-                    Some(_) => Some(
-                        seq.cache()
-                            .allocate_trunk_snapshot()
-                            .map_err(|err| err.to_string())?,
-                    ),
-                    None => None,
-                };
-                Ok(EngineSeq::Qwen4 { seq, snap })
-            }
-        }
+/// Compile-time draft-head policy so trunk-only runners (`NoDraftHead`) and MTP-capable runners
+/// (`WithDraftHead`) share [`Engine`] without stub [`DraftHead`] implementations.
+pub(crate) trait DraftPolicy<R: ModelRunner> {
+    fn mtp_position(runner: &R, has_mtp: bool) -> Option<usize>;
+
+    fn sync_mtp_kv(
+        runner: &mut R,
+        weights: &mut R::Weights,
+        next_tok: u32,
+        trunk_col: usize,
+        pos: u32,
+    ) -> Result<(), String>;
+
+    fn forward_mtp_from_trunk<'a>(
+        runner: &'a mut R,
+        weights: &mut R::Weights,
+        draft_tok: u32,
+        trunk_col: usize,
+        pos: u32,
+    ) -> Result<&'a [f32], String>;
+
+    fn forward_mtp_from_hidden<'a>(
+        runner: &'a mut R,
+        weights: &mut R::Weights,
+        draft_tok: u32,
+        pos: u32,
+    ) -> Result<&'a [f32], String>;
+
+    fn rollback_mtp_to(
+        runner: &mut R,
+        weights: &mut R::Weights,
+        new_seq_len: usize,
+    ) -> Result<(), String>;
+}
+
+/// Draft policy for architectures implementing [`DraftHead`].
+#[derive(Debug)]
+pub(crate) struct WithDraftHead;
+
+/// Draft policy for trunk-only architectures (supports n-gram speculation while rejecting MTP
+/// calls cleanly).
+#[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct NoDraftHead;
+
+impl<R: DraftHead> DraftPolicy<R> for WithDraftHead {
+    fn mtp_position(runner: &R, has_mtp: bool) -> Option<usize> {
+        runner.mtp_position().filter(|_| has_mtp)
     }
 
-    /// Binds `parked` and leaves the previously bound conversation in its place.
-    ///
-    /// Nothing moves on error (accelerator-resident state, or a conversation of another engine).
-    pub(crate) fn swap_sequence(&mut self, parked: &mut EngineSeq) -> Result<(), String> {
-        match (self, parked) {
-            (
-                Self::Qwen35 { runner, snap, .. },
-                EngineSeq::Qwen35 {
-                    seq,
-                    snap: parked_snap,
-                },
-            ) => {
-                runner.swap_sequence(seq).map_err(|err| err.to_string())?;
-                std::mem::swap(snap, parked_snap);
-                Ok(())
-            }
-            (
-                Self::Qwen4 { runner, snap, .. },
-                EngineSeq::Qwen4 {
-                    seq,
-                    snap: parked_snap,
-                },
-            ) => {
-                runner.swap_sequence(seq).map_err(|err| err.to_string())?;
-                std::mem::swap(snap, parked_snap);
-                Ok(())
-            }
-            _ => Err("conversation state belongs to another model family".to_owned()),
-        }
+    fn sync_mtp_kv(
+        runner: &mut R,
+        weights: &mut R::Weights,
+        next_tok: u32,
+        trunk_col: usize,
+        pos: u32,
+    ) -> Result<(), String> {
+        runner
+            .sync_mtp_kv_from_trunk_col(weights, next_tok, trunk_col, pos)
+            .map_err(|err| err.to_string())
     }
 
-    /// Loads a tokenizer and active engine from a single/sharded `.gguf` or `.fwe` model bundle.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn load(
-        model_path: &Path,
-        threads: usize,
-        max_seq_len: usize,
-        kv_precision: KvPrecision,
-        gpu_vram_bytes: u64,
-        fpga_cfg: Option<&FpgaSplitConfig>,
+    fn forward_mtp_from_trunk<'a>(
+        runner: &'a mut R,
+        weights: &mut R::Weights,
+        draft_tok: u32,
+        trunk_col: usize,
+        pos: u32,
+    ) -> Result<&'a [f32], String> {
+        runner
+            .forward_mtp_draft_from_trunk_col(weights, draft_tok, trunk_col, pos)
+            .map_err(|err| err.to_string())
+    }
+
+    fn forward_mtp_from_hidden<'a>(
+        runner: &'a mut R,
+        weights: &mut R::Weights,
+        draft_tok: u32,
+        pos: u32,
+    ) -> Result<&'a [f32], String> {
+        runner
+            .forward_mtp_draft_from_mtp_hidden(weights, draft_tok, pos)
+            .map_err(|err| err.to_string())
+    }
+
+    fn rollback_mtp_to(
+        runner: &mut R,
+        weights: &mut R::Weights,
+        new_seq_len: usize,
+    ) -> Result<(), String> {
+        runner
+            .rollback_mtp_to(weights, new_seq_len)
+            .map_err(|err| err.to_string())
+    }
+}
+
+impl<R: ModelRunner> DraftPolicy<R> for NoDraftHead {
+    fn mtp_position(_runner: &R, _has_mtp: bool) -> Option<usize> {
+        None
+    }
+
+    fn sync_mtp_kv(
+        _runner: &mut R,
+        _weights: &mut R::Weights,
+        _next_tok: u32,
+        _trunk_col: usize,
+        _pos: u32,
+    ) -> Result<(), String> {
+        Err("model architecture does not provide an MTP draft head".to_owned())
+    }
+
+    fn forward_mtp_from_trunk<'a>(
+        _runner: &'a mut R,
+        _weights: &mut R::Weights,
+        _draft_tok: u32,
+        _trunk_col: usize,
+        _pos: u32,
+    ) -> Result<&'a [f32], String> {
+        Err("model architecture does not provide an MTP draft head".to_owned())
+    }
+
+    fn forward_mtp_from_hidden<'a>(
+        _runner: &'a mut R,
+        _weights: &mut R::Weights,
+        _draft_tok: u32,
+        _pos: u32,
+    ) -> Result<&'a [f32], String> {
+        Err("model architecture does not provide an MTP draft head".to_owned())
+    }
+
+    fn rollback_mtp_to(
+        _runner: &mut R,
+        _weights: &mut R::Weights,
+        _new_seq_len: usize,
+    ) -> Result<(), String> {
+        Err("model architecture does not provide an MTP draft head".to_owned())
+    }
+}
+
+/// Parked per-conversation host cache, paired speculative rollback snapshot, and armed
+/// verification batch while another conversation is bound into [`Engine`].
+struct ParkedSeq<C: LayerCache> {
+    seq: Box<SeqState<C>>,
+    snap: Option<Box<C::Snapshot>>,
+    pending_verify: Option<([u32; MAX_DECODE_COLUMNS], usize)>,
+}
+
+/// Generic model + runner + multi-conversation slot container implementing [`EngineHandle`].
+pub(crate) struct Engine<R: ModelRunner, M, D = WithDraftHead> {
+    model: M,
+    runner: Box<R>,
+    snap: Option<Box<<R::Cache as LayerCache>::Snapshot>>,
+    pending_verify: Option<([u32; MAX_DECODE_COLUMNS], usize)>,
+    parked: Vec<Option<ParkedSeq<R::Cache>>>,
+    bound: usize,
+    _draft: PhantomData<fn() -> D>,
+}
+
+impl<R, M> Engine<R, M, WithDraftHead>
+where
+    R: DraftHead + RunnerTelemetry<M>,
+    M: LoadedModel<R::Weights>,
+{
+    pub(crate) fn new(model: M, runner: Box<R>, use_speculative: bool) -> Result<Self, R::Error> {
+        let snap = if use_speculative {
+            Some(runner.allocate_trunk_snapshot()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            model,
+            runner,
+            snap,
+            pending_verify: None,
+            parked: vec![None],
+            bound: 0,
+            _draft: PhantomData,
+        })
+    }
+}
+
+impl<R, M> Engine<R, M, NoDraftHead>
+where
+    R: ModelRunner + RunnerTelemetry<M>,
+    M: LoadedModel<R::Weights>,
+{
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn without_draft_head(
+        model: M,
+        runner: Box<R>,
         use_speculative: bool,
-        accel_qsa: bool,
-    ) -> Result<(BpeTokenizer, Self), Box<dyn std::error::Error>> {
-        let is_bundle = model_path.is_dir() || model_path.join(DEFAULT_BUNDLE_MANIFEST).is_file();
-        if is_bundle {
-            let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
-                max_seq_len,
-                kv_precision,
-                enable_snapshots: use_speculative,
-                accel_qsa,
-            });
-            let reader = ModelBundleReader::open(model_path)?;
-            let tokenizer = reader.load_tokenizer()?;
-            let model = GgufCpuModel::from_model_bundle(
-                &reader,
-                threads,
-                gpu_vram_bytes,
-                cuda_state,
-                fpga_cfg,
-            )?;
-            let runner =
-                Qwen35Runner::new_boxed(model.config().clone(), max_seq_len, kv_precision)?;
-            let snap = use_speculative.then(|| runner.allocate_trunk_snapshot());
-            return Ok((
-                tokenizer,
-                Self::Qwen35 {
-                    model,
-                    runner,
-                    snap,
-                },
-            ));
-        }
+    ) -> Result<Self, R::Error> {
+        let snap = if use_speculative {
+            Some(runner.allocate_trunk_snapshot()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            model,
+            runner,
+            snap,
+            pending_verify: None,
+            parked: vec![None],
+            bound: 0,
+            _draft: PhantomData,
+        })
+    }
+}
 
-        let mut sharded = ShardedGgufFile::open(model_path)?;
-        if sharded.architecture() == Some("qwen4exp") {
-            let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
-                max_seq_len,
-                kv_precision,
-                enable_snapshots: use_speculative,
-                accel_qsa,
-            });
-            let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
-            let model = Qwen4GgufModel::from_sharded_gguf_with_state(
-                sharded,
-                threads,
-                gpu_vram_bytes,
-                cuda_state,
-                fpga_cfg,
-            )?;
-            let runner = Qwen4Runner::new_boxed(model.config().clone(), max_seq_len, kv_precision)?;
-            let snap = if use_speculative {
-                Some(runner.allocate_trunk_snapshot()?)
+/// Object-safe runtime handle used by `fwe generate` and `fwe serve`.
+pub(crate) trait EngineHandle {
+    fn arch_label(&self) -> &'static str;
+    fn vocab_size(&self) -> usize;
+    fn eos_token_id(&self) -> u32;
+    fn has_mtp(&self) -> bool;
+    fn trunk_position(&self) -> usize;
+    fn mtp_position(&self) -> Option<usize>;
+    fn has_last_hidden(&self, col: usize) -> bool;
+
+    /// Resizes the engine's conversation table (`>= 1`), pre-allocating host [`SeqState`] and
+    /// paired speculative snapshots for slots `1..capacity`.
+    fn set_conversation_capacity(&mut self, capacity: usize) -> Result<(), String>;
+
+    /// Swaps conversation `seq_id` (`0..capacity`) into the runner in O(1) pointer swaps.
+    fn bind_conversation(&mut self, seq_id: usize) -> Result<(), String>;
+
+    fn reset(&mut self) -> Result<(), String>;
+    fn set_profile_enabled(&mut self, enabled: bool);
+    fn reset_profile(&mut self);
+
+    /// Enables opt-in per-call projection tracing when supported by the loaded model.
+    fn enable_call_trace(&mut self, capacity: usize) -> Result<(), String>;
+
+    /// Returns the recorded projection call trace when supported and enabled.
+    fn call_trace(&self) -> Option<&CallTrace>;
+
+    fn format_load_summary(&self, load_secs: f64, kv_precision: KvPrecision, extra: &str)
+    -> String;
+    fn format_prefill_profile(&self, prompt_tokens: usize, prefill_secs: f64) -> Option<String>;
+    fn format_accel_summary(&self) -> Option<String>;
+    fn format_decode_profile(&self, decode_steps: usize, decode_secs: f64) -> Option<String>;
+
+    fn forward_prefill_chunk(
+        &mut self,
+        chunk: &[u32],
+        compute_last_logits: bool,
+    ) -> Result<Option<&[f32]>, String>;
+
+    fn forward_single_token(&mut self, tok: u32) -> Result<&[f32], String>;
+
+    fn sync_mtp_kv(&mut self, next_tok: u32, trunk_col: usize, pos_u32: u32) -> Result<(), String>;
+
+    fn forward_mtp_from_trunk(
+        &mut self,
+        draft_tok: u32,
+        trunk_col: usize,
+        pos_u32: u32,
+    ) -> Result<&[f32], String>;
+
+    fn forward_mtp_from_hidden(&mut self, draft_tok: u32, pos_u32: u32) -> Result<&[f32], String>;
+
+    fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), String>;
+
+    /// Runs a greedy speculative verification batch `verify_tokens = [cur_tok, drafts[0..m]]`,
+    /// capturing the post-column-0 rollback snapshot and returning `(accepted, next_tok)`.
+    ///
+    /// Writes the logits emitted for the last committed token (`verify_tokens[accepted]`) into
+    /// `last_logits_out` (when `Some`) for every `accepted` in `0..=m`, avoiding redundant output
+    /// head projection on partial-acceptance replay.
+    fn run_verify_batch(
+        &mut self,
+        verify_tokens: &[u32],
+        last_logits_out: Option<&mut [f32]>,
+    ) -> Result<(usize, u32), String>;
+
+    /// Commits a verified prefix (`accepted` in `0..=m`) after [`Self::run_verify_batch`],
+    /// rolling back any rejected suffix, replaying `drafts[..accepted]` without recomputing logits
+    /// when `0 < accepted < m`, syncing MTP KV when `use_mtp`, and returning `(new_h_col, new_h_pos)`.
+    fn commit_verify_outcome(
+        &mut self,
+        verify_tokens: &[u32],
+        accepted: usize,
+        pos_t0: u32,
+        use_mtp: bool,
+        max_seq_len: usize,
+    ) -> Result<(usize, u32), String>;
+}
+
+impl<R, M, D> EngineHandle for Engine<R, M, D>
+where
+    R: ModelRunner + RunnerTelemetry<M>,
+    M: LoadedModel<R::Weights>,
+    D: DraftPolicy<R>,
+{
+    fn arch_label(&self) -> &'static str {
+        self.model.arch_label()
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.model.vocab_size()
+    }
+
+    fn eos_token_id(&self) -> u32 {
+        self.model.eos_token_id()
+    }
+
+    fn has_mtp(&self) -> bool {
+        self.model.has_mtp()
+    }
+
+    fn trunk_position(&self) -> usize {
+        self.runner.trunk_position()
+    }
+
+    fn mtp_position(&self) -> Option<usize> {
+        D::mtp_position(&self.runner, self.model.has_mtp())
+    }
+
+    fn has_last_hidden(&self, col: usize) -> bool {
+        self.runner.trunk_hidden_col(col).is_some()
+    }
+
+    fn set_conversation_capacity(&mut self, capacity: usize) -> Result<(), String> {
+        if capacity == 0 {
+            return Err("an engine needs at least one conversation".to_owned());
+        }
+        if capacity < self.parked.len() {
+            if self.bound >= capacity {
+                self.bind_conversation(0)?;
+            }
+            self.parked.truncate(capacity);
+            return Ok(());
+        }
+        let needed = capacity - self.parked.len();
+        let mut extra = Vec::with_capacity(needed);
+        for _ in 0..needed {
+            let seq = self.runner.new_sequence().map_err(|err| err.to_string())?;
+            let snap = if self.snap.is_some() {
+                Some(
+                    seq.cache()
+                        .allocate_trunk_snapshot()
+                        .map_err(|err| err.to_string())?,
+                )
             } else {
                 None
             };
-            return Ok((
-                tokenizer,
-                Self::Qwen4 {
-                    model,
-                    runner,
-                    snap,
-                },
+            extra.push(Some(ParkedSeq {
+                seq,
+                snap,
+                pending_verify: None,
+            }));
+        }
+        self.parked.extend(extra);
+        Ok(())
+    }
+
+    fn bind_conversation(&mut self, seq_id: usize) -> Result<(), String> {
+        if seq_id >= self.parked.len() {
+            return Err(format!(
+                "conversation {seq_id} out of range for capacity {}",
+                self.parked.len()
             ));
         }
-        drop(sharded);
-
-        let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
-            max_seq_len,
-            kv_precision,
-            enable_snapshots: use_speculative,
-            accel_qsa,
-        });
-        let mut gguf = GgufFile::open(model_path)?;
-        let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
-        let model =
-            GgufCpuModel::from_gguf(&mut gguf, threads, gpu_vram_bytes, cuda_state, fpga_cfg)?;
-        let runner = Qwen35Runner::new_boxed(model.config().clone(), max_seq_len, kv_precision)?;
-        let snap = use_speculative.then(|| runner.allocate_trunk_snapshot());
-        Ok((
-            tokenizer,
-            Self::Qwen35 {
-                model,
-                runner,
-                snap,
-            },
-        ))
-    }
-
-    pub(crate) fn arch_label(&self) -> &'static str {
-        match self {
-            Self::Qwen35 { .. } => "qwen35",
-            Self::Qwen4 { .. } => "qwen4exp",
+        if seq_id == self.bound {
+            return Ok(());
         }
-    }
-
-    pub(crate) fn vocab_size(&self) -> usize {
-        match self {
-            Self::Qwen35 { model, .. } => model.config().vocab_size(),
-            Self::Qwen4 { model, .. } => model.config().vocab_size(),
+        let mut state = self.parked[seq_id]
+            .take()
+            .ok_or_else(|| "conversation state missing".to_owned())?;
+        if let Err(err) = self.runner.swap_sequence(&mut state.seq) {
+            self.parked[seq_id] = Some(state);
+            return Err(err.to_string());
         }
+        std::mem::swap(&mut self.snap, &mut state.snap);
+        std::mem::swap(&mut self.pending_verify, &mut state.pending_verify);
+        self.parked[self.bound] = Some(state);
+        self.bound = seq_id;
+        Ok(())
     }
 
-    pub(crate) fn eos_token_id(&self) -> u32 {
-        match self {
-            Self::Qwen35 { model, .. } => model.config().eos_token_id(),
-            Self::Qwen4 { model, .. } => model.config().eos_token_id(),
-        }
+    fn reset(&mut self) -> Result<(), String> {
+        self.pending_verify = None;
+        self.runner
+            .reset(self.model.weights_mut())
+            .map_err(|err| err.to_string())
     }
 
-    pub(crate) fn has_mtp(&self) -> bool {
-        match self {
-            Self::Qwen35 { model, .. } => model.has_mtp(),
-            Self::Qwen4 { model, .. } => model.has_mtp(),
-        }
+    fn set_profile_enabled(&mut self, enabled: bool) {
+        self.model.set_model_profile_enabled(enabled);
+        self.runner.set_runner_profile_enabled(enabled);
     }
 
-    pub(crate) fn trunk_position(&self) -> usize {
-        match self {
-            Self::Qwen35 { runner, .. } => runner.trunk_position(),
-            Self::Qwen4 { runner, .. } => runner.trunk_position(),
-        }
+    fn reset_profile(&mut self) {
+        self.model.reset_model_profile();
+        self.runner.reset_runner_profile();
     }
 
-    pub(crate) fn mtp_position(&self) -> Option<usize> {
-        match self {
-            Self::Qwen35 { runner, .. } => runner.mtp_position(),
-            Self::Qwen4 { model, runner, .. } => model.has_mtp().then(|| runner.mtp_seq_len()),
-        }
+    fn enable_call_trace(&mut self, capacity: usize) -> Result<(), String> {
+        self.model.enable_call_trace(capacity)
     }
 
-    pub(crate) fn has_last_hidden(&self, col: usize) -> bool {
-        match self {
-            Self::Qwen35 { runner, .. } => runner.last_normed_hidden(col).is_some(),
-            Self::Qwen4 { runner, .. } => runner.has_last_trunk_col(col),
-        }
+    fn call_trace(&self) -> Option<&CallTrace> {
+        self.model.call_trace()
     }
 
-    pub(crate) fn reset(&mut self) -> Result<(), String> {
-        match self {
-            Self::Qwen35 { model, runner, .. } => runner
-                .reset_with_weights(model)
-                .map_err(|err| err.to_string()),
-            Self::Qwen4 { model, runner, .. } => runner
-                .reset_with_weights(model)
-                .map_err(|err| err.to_string()),
-        }
-    }
-
-    pub(crate) fn set_profile_enabled(&mut self, enabled: bool) {
-        match self {
-            Self::Qwen35 { model, .. } => model.set_profile_enabled(enabled),
-            Self::Qwen4 { runner, .. } => runner.set_profile_enabled(enabled),
-        }
-    }
-
-    /// Starts the per-call IQ4_XS projection trace (Qwen3.8 only).
-    pub(crate) fn enable_call_trace(&mut self, capacity: usize) -> Result<(), String> {
-        match self {
-            Self::Qwen35 { model, .. } => model
-                .enable_call_trace(capacity)
-                .map_err(|err| err.to_string()),
-            Self::Qwen4 { .. } => Err("`--call-trace` supports qwen35 models only".to_owned()),
-        }
-    }
-
-    pub(crate) fn reset_profile(&mut self) {
-        match self {
-            Self::Qwen35 { model, .. } => model.reset_profile(),
-            Self::Qwen4 { model, runner, .. } => {
-                runner.reset_profile();
-                model.reset_moe_stats();
-            }
-        }
-    }
-
-    pub(crate) fn qwen4_model(&self) -> Option<&Qwen4GgufModel> {
-        match self {
-            Self::Qwen35 { .. } => None,
-            Self::Qwen4 { model, .. } => Some(model),
-        }
-    }
-
-    pub(crate) fn qwen35_model(&self) -> Option<&GgufCpuModel> {
-        match self {
-            Self::Qwen35 { model, .. } => Some(model),
-            Self::Qwen4 { .. } => None,
-        }
-    }
-
-    pub(crate) fn qwen4_profile(&self) -> Option<Qwen4ForwardProfile> {
-        match self {
-            Self::Qwen35 { .. } => None,
-            Self::Qwen4 { runner, .. } => Some(runner.profile()),
-        }
-    }
-
-    pub(crate) fn format_load_summary(
+    fn format_load_summary(
         &self,
         load_secs: f64,
         kv_precision: KvPrecision,
         extra: &str,
     ) -> String {
-        match self {
-            Self::Qwen35 { model, .. } => format!(
-                "Loaded {:.2} GiB weights in {:.2}s (arch=qwen35, threads={}, avx2={}, gpu_vram={:.1} MiB [kv={}, gdn={}], fpga_ddr4={:.1} MiB [{} matrices, cpu={:?}, poll={:?}, prefill_tiles={:?}], kv={:?}, {extra})",
-                model.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-                load_secs,
-                model.num_threads(),
-                model.avx2_enabled(),
-                model.cuda_vram_allocated_bytes() as f64 / (1024.0 * 1024.0),
-                model.cuda_kv_layers(),
-                model.cuda_gdn_layers(),
-                model.fpga_ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
-                model.fpga_split_matrices(),
-                model.fpga_pinned_cpu(),
-                model.fpga_poll_mode(),
-                model.fpga_prefill_tiles(),
-                kv_precision,
-            ),
-            Self::Qwen4 { model, .. } => format!(
-                "Loaded {:.2} GiB resident + {:.2} GiB lazy NVMe Engram in {:.2}s (arch=qwen4exp, threads={}, avx2={}, gpu_vram={:.1} MiB [gdn={}, qsa_kv={}+{}, qsa_idx={}], {}kv={:?}, {extra})",
-                model.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-                model.lazy_engram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-                load_secs,
-                model.num_threads(),
-                model.avx2_enabled(),
-                model.cuda_vram_allocated_bytes() as f64 / (1024.0 * 1024.0),
-                model.cuda_gdn_layers(),
-                model.cuda_qsa_kv_layers(),
-                usize::from(model.cuda_mtp_qsa_active()),
-                model.cuda_qsa_idx_layers(),
-                model.fpga_split().map_or_else(String::new, |f| format!(
-                    "fpga_ddr4={:.1} MiB [{}/{} layers, {} of {} gate+up rows per expert, max_k={}, cpu={:?}], ",
-                    f.ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
-                    f.placed_layers(),
-                    model.config().num_layers(),
-                    f.rows(),
-                    model.config().moe().expert_intermediate_size(),
-                    f.max_k(),
-                    f.pinned_cpu(),
-                )),
-                kv_precision,
-            ),
-        }
+        self.model
+            .format_load_summary(load_secs, kv_precision, extra)
     }
 
-    pub(crate) fn forward_prefill_chunk(
+    fn format_prefill_profile(&self, prompt_tokens: usize, prefill_secs: f64) -> Option<String> {
+        self.runner
+            .format_prefill_profile(&self.model, prompt_tokens, prefill_secs)
+    }
+
+    fn format_accel_summary(&self) -> Option<String> {
+        self.model.format_accel_summary()
+    }
+
+    fn format_decode_profile(&self, decode_steps: usize, decode_secs: f64) -> Option<String> {
+        self.runner
+            .format_decode_profile(&self.model, decode_steps, decode_secs)
+    }
+
+    fn forward_prefill_chunk(
         &mut self,
         chunk: &[u32],
         compute_last_logits: bool,
     ) -> Result<Option<&[f32]>, String> {
-        match self {
-            Self::Qwen35 { model, runner, .. } => runner
-                .forward_prefill_chunk(model, chunk, compute_last_logits)
-                .map_err(|err| err.to_string()),
-            Self::Qwen4 { model, runner, .. } => runner
-                .forward_prefill_chunk(model, chunk, compute_last_logits)
-                .map_err(|err| err.to_string()),
-        }
+        self.pending_verify = None;
+        self.runner
+            .forward_prefill_chunk(self.model.weights_mut(), chunk, compute_last_logits)
+            .map_err(|err| err.to_string())
     }
 
-    pub(crate) fn forward_single_token(&mut self, tok: u32) -> Result<&[f32], String> {
-        match self {
-            Self::Qwen35 { model, runner, .. } => {
-                let vocab = model.config().vocab_size();
-                let logits = runner
-                    .forward_columns(model, &[tok])
-                    .map_err(|err| err.to_string())?;
-                Ok(&logits[..vocab])
-            }
-            Self::Qwen4 { model, runner, .. } => runner
-                .forward_columns(model, &[tok])
-                .map_err(|err| err.to_string()),
-        }
+    fn forward_single_token(&mut self, tok: u32) -> Result<&[f32], String> {
+        self.pending_verify = None;
+        self.runner
+            .forward_columns(self.model.weights_mut(), &[tok])
+            .map_err(|err| err.to_string())
     }
 
-    pub(crate) fn sync_mtp_kv(
-        &mut self,
-        next_tok: u32,
-        trunk_col: usize,
-        pos_u32: u32,
-    ) -> Result<(), String> {
-        match self {
-            Self::Qwen35 { model, runner, .. } => runner
-                .sync_mtp_kv_from_trunk_col(model, next_tok, trunk_col, pos_u32)
-                .map_err(|err| err.to_string()),
-            Self::Qwen4 { model, runner, .. } => runner
-                .sync_mtp_kv_from_trunk_col(model, trunk_col, next_tok)
-                .map_err(|err| err.to_string()),
+    fn sync_mtp_kv(&mut self, next_tok: u32, trunk_col: usize, pos_u32: u32) -> Result<(), String> {
+        if !self.model.has_mtp() {
+            return Err("model checkpoint does not provide MTP draft weights".to_owned());
         }
+        self.pending_verify = None;
+        D::sync_mtp_kv(
+            &mut self.runner,
+            self.model.weights_mut(),
+            next_tok,
+            trunk_col,
+            pos_u32,
+        )
     }
 
-    pub(crate) fn forward_mtp_from_trunk(
+    fn forward_mtp_from_trunk(
         &mut self,
         draft_tok: u32,
         trunk_col: usize,
         pos_u32: u32,
     ) -> Result<&[f32], String> {
-        match self {
-            Self::Qwen35 { model, runner, .. } => runner
-                .forward_mtp_draft_from_trunk_col(model, draft_tok, trunk_col, pos_u32)
-                .map_err(|err| err.to_string()),
-            Self::Qwen4 { model, runner, .. } => runner
-                .forward_mtp_draft_from_trunk_col(model, trunk_col, draft_tok)
-                .map_err(|err| err.to_string()),
+        if !self.model.has_mtp() {
+            return Err("model checkpoint does not provide MTP draft weights".to_owned());
         }
+        self.pending_verify = None;
+        D::forward_mtp_from_trunk(
+            &mut self.runner,
+            self.model.weights_mut(),
+            draft_tok,
+            trunk_col,
+            pos_u32,
+        )
     }
 
-    pub(crate) fn forward_mtp_from_hidden(
-        &mut self,
-        draft_tok: u32,
-        pos_u32: u32,
-    ) -> Result<&[f32], String> {
-        match self {
-            Self::Qwen35 { model, runner, .. } => runner
-                .forward_mtp_draft_from_mtp_hidden(model, draft_tok, pos_u32)
-                .map_err(|err| err.to_string()),
-            Self::Qwen4 { model, runner, .. } => runner
-                .forward_mtp_draft_from_mtp_hidden(model, draft_tok)
-                .map_err(|err| err.to_string()),
+    fn forward_mtp_from_hidden(&mut self, draft_tok: u32, pos_u32: u32) -> Result<&[f32], String> {
+        if !self.model.has_mtp() {
+            return Err("model checkpoint does not provide MTP draft weights".to_owned());
         }
+        self.pending_verify = None;
+        D::forward_mtp_from_hidden(
+            &mut self.runner,
+            self.model.weights_mut(),
+            draft_tok,
+            pos_u32,
+        )
     }
 
-    pub(crate) fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), String> {
-        match self {
-            Self::Qwen35 { runner, .. } => runner
-                .rollback_mtp_to(new_seq_len)
-                .map_err(|err| err.to_string()),
-            Self::Qwen4 { model, runner, .. } => runner
-                .rollback_mtp_to_with_weights(model, new_seq_len)
-                .map_err(|err| err.to_string()),
+    fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), String> {
+        if !self.model.has_mtp() {
+            return Err("model checkpoint does not provide MTP draft weights".to_owned());
         }
+        self.pending_verify = None;
+        D::rollback_mtp_to(&mut self.runner, self.model.weights_mut(), new_seq_len)
     }
 
-    /// Runs a greedy speculative verification batch `verify_tokens = [cur_tok, drafts[0..m]]`,
-    /// capturing the pre-rejection rollback snapshot and returning `(accepted, next_tok)`.
-    ///
-    /// Writes the winning column's logits into `last_logits_out` (when `Some`) for `accepted == m`
-    /// and `accepted == 0` on Qwen3.8, and for every `accepted` (`0..=m`) on Qwen4 (avoiding a
-    /// redundant `lm_head` projection during partial-acceptance replay).
-    pub(crate) fn run_verify_batch(
+    fn run_verify_batch(
         &mut self,
         verify_tokens: &[u32],
         mut last_logits_out: Option<&mut [f32]>,
     ) -> Result<(usize, u32), String> {
-        if verify_tokens.len() < 2 {
-            return Err("verify batch requires at least 2 tokens".to_owned());
+        self.pending_verify = None;
+        if !(2..=MAX_DECODE_COLUMNS).contains(&verify_tokens.len()) {
+            return Err(format!(
+                "verify batch length {} out of range 2..={MAX_DECODE_COLUMNS}",
+                verify_tokens.len()
+            ));
         }
-        let vocab_size = self.vocab_size();
+        let vocab_size = self.model.vocab_size();
         if let Some(ref dst) = last_logits_out
             && dst.len() != vocab_size
         {
@@ -474,106 +584,64 @@ impl ActiveEngine {
         }
         let m = verify_tokens.len() - 1;
         let drafts = &verify_tokens[1..];
-        match self {
-            Self::Qwen35 {
-                model,
-                runner,
-                snap,
-            } => {
-                let vocab = model.config().vocab_size();
-                let snap_ref = snap
-                    .as_mut()
-                    .ok_or_else(|| "missing Qwen3.8 trunk snapshot".to_owned())?;
-                let logits = runner
-                    .forward_columns_with_snapshot(model, verify_tokens, Some((snap_ref, 0)))
-                    .map_err(|err| err.to_string())?;
-                let mut accepted = 0usize;
-                let mut mismatch_tok = 0u32;
-                for (j, &draft) in drafts.iter().enumerate() {
-                    let v_next = argmax_token(&logits[j * vocab..(j + 1) * vocab])
-                        .map_err(|err| err.to_string())?;
-                    if v_next == draft {
-                        accepted += 1;
-                    } else {
-                        mismatch_tok = v_next;
-                        break;
-                    }
+        let snap_ref = self
+            .snap
+            .as_mut()
+            .ok_or_else(|| "missing trunk snapshot for speculative verify".to_owned())?;
+        self.runner
+            .forward_verify_batch(self.model.weights_mut(), verify_tokens, snap_ref)
+            .map_err(|err| err.to_string())?;
+
+        let mut accepted = 0usize;
+        let mut mismatch_tok = 0u32;
+        for (j, &draft) in drafts.iter().enumerate() {
+            let col_logits = self
+                .runner
+                .project_logits(self.model.weights_mut(), j)
+                .map_err(|err| err.to_string())?;
+            let v_next = argmax_token(col_logits).map_err(|err| err.to_string())?;
+            if v_next == draft {
+                accepted += 1;
+            } else {
+                if let Some(dst) = last_logits_out.as_deref_mut() {
+                    dst.copy_from_slice(col_logits);
                 }
-                if accepted == m {
-                    let col_logits = &logits[m * vocab..(m + 1) * vocab];
-                    if let Some(dst) = last_logits_out {
-                        dst.copy_from_slice(col_logits);
-                    }
-                    let bonus = argmax_token(col_logits).map_err(|err| err.to_string())?;
-                    Ok((m, bonus))
-                } else {
-                    if accepted == 0
-                        && let Some(dst) = last_logits_out
-                    {
-                        dst.copy_from_slice(&logits[..vocab]);
-                    }
-                    Ok((accepted, mismatch_tok))
-                }
-            }
-            Self::Qwen4 {
-                model,
-                runner,
-                snap,
-            } => {
-                let snap_ref = snap
-                    .as_mut()
-                    .ok_or_else(|| "missing Qwen4 trunk snapshot".to_owned())?;
-                let _ = runner
-                    .forward_prefill_chunk_with_col0_snapshot(model, verify_tokens, false, snap_ref)
-                    .map_err(|err| err.to_string())?;
-                let mut accepted = 0usize;
-                let mut mismatch_tok = 0u32;
-                for (j, &draft) in drafts.iter().enumerate() {
-                    let col_logits = runner
-                        .project_trunk_col_logits(model, j)
-                        .map_err(|err| err.to_string())?;
-                    let v_next = argmax_token(col_logits).map_err(|err| err.to_string())?;
-                    if v_next == draft {
-                        accepted += 1;
-                    } else {
-                        if let Some(dst) = last_logits_out.as_deref_mut() {
-                            dst.copy_from_slice(col_logits);
-                        }
-                        mismatch_tok = v_next;
-                        break;
-                    }
-                }
-                if accepted == m {
-                    let col_logits = runner
-                        .project_trunk_col_logits(model, m)
-                        .map_err(|err| err.to_string())?;
-                    if let Some(dst) = last_logits_out {
-                        dst.copy_from_slice(col_logits);
-                    }
-                    let bonus = argmax_token(col_logits).map_err(|err| err.to_string())?;
-                    Ok((m, bonus))
-                } else {
-                    Ok((accepted, mismatch_tok))
-                }
+                mismatch_tok = v_next;
+                break;
             }
         }
+        let outcome = if accepted == m {
+            let col_logits = self
+                .runner
+                .project_logits(self.model.weights_mut(), m)
+                .map_err(|err| err.to_string())?;
+            if let Some(dst) = last_logits_out {
+                dst.copy_from_slice(col_logits);
+            }
+            let bonus = argmax_token(col_logits).map_err(|err| err.to_string())?;
+            (m, bonus)
+        } else {
+            (accepted, mismatch_tok)
+        };
+        let mut armed = [0u32; MAX_DECODE_COLUMNS];
+        armed[..verify_tokens.len()].copy_from_slice(verify_tokens);
+        self.pending_verify = Some((armed, verify_tokens.len()));
+        Ok(outcome)
     }
 
-    /// Commits a verified prefix (`accepted` in `0..=m`) after `run_verify_batch`, rolling back
-    /// any rejected suffix, replaying only the verified prefix if `0 < accepted < m`, syncing MTP
-    /// KV if `use_mtp`, and returning `(new_h_col, new_h_pos)`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn commit_verify_outcome(
+    fn commit_verify_outcome(
         &mut self,
         verify_tokens: &[u32],
         accepted: usize,
         pos_t0: u32,
         use_mtp: bool,
         max_seq_len: usize,
-        last_logits_out: Option<&mut [f32]>,
     ) -> Result<(usize, u32), String> {
-        if verify_tokens.len() < 2 {
-            return Err("verify batch requires at least 2 tokens".to_owned());
+        if !(2..=MAX_DECODE_COLUMNS).contains(&verify_tokens.len()) {
+            return Err(format!(
+                "verify batch length {} out of range 2..={MAX_DECODE_COLUMNS}",
+                verify_tokens.len()
+            ));
         }
         let m = verify_tokens.len() - 1;
         if accepted > m {
@@ -581,158 +649,1037 @@ impl ActiveEngine {
                 "accepted draft count {accepted} exceeds draft count {m}"
             ));
         }
-        let vocab_size = self.vocab_size();
-        if let Some(ref dst) = last_logits_out
-            && dst.len() != vocab_size
-        {
-            return Err(format!(
-                "last_logits_out length {} does not match vocab_size {vocab_size}",
-                dst.len()
-            ));
+        let has_mtp = self.model.has_mtp();
+        if use_mtp && D::mtp_position(&self.runner, has_mtp).is_none() {
+            return Err("MTP KV sync requested on an engine without an MTP draft head".to_owned());
         }
+        if self.snap.is_none() {
+            return Err("missing trunk snapshot for speculative verify commit".to_owned());
+        }
+        let Some((armed_buf, armed_len)) = self.pending_verify else {
+            return Err(
+                "commit_verify_outcome requires an immediately preceding run_verify_batch"
+                    .to_owned(),
+            );
+        };
+        if &armed_buf[..armed_len] != verify_tokens {
+            return Err("commit_verify_outcome tokens do not match armed verify batch".to_owned());
+        }
+        self.pending_verify = None;
         let drafts = &verify_tokens[1..];
-        match self {
-            Self::Qwen35 {
-                model,
-                runner,
-                snap,
-            } => {
-                let vocab = model.config().vocab_size();
-                if accepted == m {
-                    if use_mtp {
-                        for (j, &dtok) in drafts.iter().enumerate() {
-                            if runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                                let sync_pos = pos_t0
-                                    .checked_add(
-                                        u32::try_from(j).map_err(|_| "pos overflow".to_owned())?,
-                                    )
-                                    .ok_or("MTP sync position overflow")?;
-                                runner
-                                    .sync_mtp_kv_from_trunk_col(model, dtok, j, sync_pos)
-                                    .map_err(|err| err.to_string())?;
-                            }
-                        }
+        if accepted == m {
+            if use_mtp {
+                for (j, &dtok) in drafts.iter().enumerate() {
+                    let mtp_pos = D::mtp_position(&self.runner, has_mtp).ok_or_else(|| {
+                        "MTP KV sync requested on an engine without an MTP draft head".to_owned()
+                    })?;
+                    if mtp_pos < max_seq_len {
+                        let sync_pos = pos_t0
+                            .checked_add(u32::try_from(j).map_err(|_| "pos overflow".to_owned())?)
+                            .ok_or("MTP sync position overflow")?;
+                        D::sync_mtp_kv(
+                            &mut self.runner,
+                            self.model.weights_mut(),
+                            dtok,
+                            j,
+                            sync_pos,
+                        )?;
                     }
-                    let new_pos = pos_t0
-                        .checked_add(u32::try_from(m).map_err(|_| "pos overflow".to_owned())?)
-                        .ok_or("trunk position overflow")?;
-                    Ok((m, new_pos))
-                } else if accepted == 0 {
-                    let snap_ref = snap
-                        .as_ref()
-                        .ok_or_else(|| "missing Qwen3.8 trunk snapshot".to_owned())?;
-                    runner
-                        .restore_trunk_snapshot_with_weights(model, snap_ref)
-                        .map_err(|err| err.to_string())?;
-                    Ok((0, pos_t0))
-                } else {
-                    let snap_ref = snap
-                        .as_ref()
-                        .ok_or_else(|| "missing Qwen3.8 trunk snapshot".to_owned())?;
-                    runner
-                        .restore_trunk_snapshot_with_weights(model, snap_ref)
-                        .map_err(|err| err.to_string())?;
-                    if use_mtp && runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                        runner
-                            .sync_mtp_kv_from_trunk_col(model, drafts[0], 0, pos_t0)
-                            .map_err(|err| err.to_string())?;
-                    }
-                    let replay = &drafts[..accepted];
-                    let replay_logits = runner
-                        .forward_columns(model, replay)
-                        .map_err(|err| err.to_string())?;
-                    let last_rep = accepted - 1;
-                    if let Some(dst) = last_logits_out {
-                        dst.copy_from_slice(
-                            &replay_logits[last_rep * vocab..(last_rep + 1) * vocab],
-                        );
-                    }
-                    if use_mtp {
-                        for (j, &dtok) in replay.iter().enumerate().skip(1) {
-                            if runner.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                                let sync_pos = pos_t0
-                                    .checked_add(
-                                        u32::try_from(j).map_err(|_| "pos overflow".to_owned())?,
-                                    )
-                                    .ok_or("MTP sync position overflow")?;
-                                runner
-                                    .sync_mtp_kv_from_trunk_col(model, dtok, j - 1, sync_pos)
-                                    .map_err(|err| err.to_string())?;
-                            }
-                        }
-                    }
-                    let new_pos = pos_t0
-                        .checked_add(
-                            u32::try_from(accepted).map_err(|_| "pos overflow".to_owned())?,
-                        )
-                        .ok_or("trunk position overflow")?;
-                    Ok((last_rep, new_pos))
                 }
             }
-            Self::Qwen4 {
-                model,
-                runner,
-                snap,
-            } => {
-                if accepted == m {
-                    if use_mtp {
-                        for (j, &dtok) in drafts.iter().enumerate() {
-                            if runner.mtp_seq_len() < max_seq_len {
-                                runner
-                                    .sync_mtp_kv_from_trunk_col(model, j, dtok)
-                                    .map_err(|err| err.to_string())?;
-                            }
-                        }
-                    }
-                    let new_pos = pos_t0
-                        .checked_add(u32::try_from(m).map_err(|_| "pos overflow".to_owned())?)
-                        .ok_or("trunk position overflow")?;
-                    Ok((m, new_pos))
-                } else if accepted == 0 {
-                    // Post-col-0 snapshot already includes `verify_tokens[0]` (`cur_tok`) and its
-                    // hidden state at `last_trunk_col = 0`, so zero-acceptance requires zero replay.
-                    let snap_ref = snap
-                        .as_ref()
-                        .ok_or_else(|| "missing Qwen4 trunk snapshot".to_owned())?;
-                    runner
-                        .restore_trunk_with_weights(model, snap_ref)
-                        .map_err(|err| err.to_string())?;
-                    Ok((0, pos_t0))
-                } else {
-                    let snap_ref = snap
-                        .as_ref()
-                        .ok_or_else(|| "missing Qwen4 trunk snapshot".to_owned())?;
-                    runner
-                        .restore_trunk_with_weights(model, snap_ref)
-                        .map_err(|err| err.to_string())?;
-                    if use_mtp && runner.mtp_seq_len() < max_seq_len {
-                        runner
-                            .sync_mtp_kv_from_trunk_col(model, 0, drafts[0])
-                            .map_err(|err| err.to_string())?;
-                    }
-                    let replay = &drafts[..accepted];
-                    // Winning mismatch logits were already captured in `run_verify_batch`, so skip
-                    // recomputing `output_hc_*` + `lm_head` during rollback replay.
-                    let _ = runner
-                        .forward_prefill_chunk(model, replay, false)
-                        .map_err(|err| err.to_string())?;
-                    if use_mtp {
-                        for (j, &dtok) in replay.iter().enumerate().skip(1) {
-                            if runner.mtp_seq_len() < max_seq_len {
-                                runner
-                                    .sync_mtp_kv_from_trunk_col(model, j - 1, dtok)
-                                    .map_err(|err| err.to_string())?;
-                            }
-                        }
-                    }
-                    let new_pos = pos_t0
-                        .checked_add(
-                            u32::try_from(accepted).map_err(|_| "pos overflow".to_owned())?,
-                        )
-                        .ok_or("trunk position overflow")?;
-                    Ok((accepted - 1, new_pos))
+            let new_pos = pos_t0
+                .checked_add(u32::try_from(m).map_err(|_| "pos overflow".to_owned())?)
+                .ok_or("trunk position overflow")?;
+            Ok((m, new_pos))
+        } else if accepted == 0 {
+            let snap_ref = self
+                .snap
+                .as_ref()
+                .ok_or_else(|| "missing trunk snapshot for speculative rollback".to_owned())?;
+            self.runner
+                .restore_trunk(self.model.weights_mut(), snap_ref)
+                .map_err(|err| err.to_string())?;
+            Ok((0, pos_t0))
+        } else {
+            let snap_ref = self
+                .snap
+                .as_ref()
+                .ok_or_else(|| "missing trunk snapshot for speculative rollback".to_owned())?;
+            self.runner
+                .restore_trunk(self.model.weights_mut(), snap_ref)
+                .map_err(|err| err.to_string())?;
+            if use_mtp {
+                let mtp_pos = D::mtp_position(&self.runner, has_mtp).ok_or_else(|| {
+                    "MTP KV sync requested on an engine without an MTP draft head".to_owned()
+                })?;
+                if mtp_pos < max_seq_len {
+                    D::sync_mtp_kv(
+                        &mut self.runner,
+                        self.model.weights_mut(),
+                        drafts[0],
+                        0,
+                        pos_t0,
+                    )?;
                 }
             }
+            let replay = &drafts[..accepted];
+            let _ = self
+                .runner
+                .forward_prefill_chunk(self.model.weights_mut(), replay, false)
+                .map_err(|err| err.to_string())?;
+            if use_mtp {
+                for (j, &dtok) in replay.iter().enumerate().skip(1) {
+                    let mtp_pos = D::mtp_position(&self.runner, has_mtp).ok_or_else(|| {
+                        "MTP KV sync requested on an engine without an MTP draft head".to_owned()
+                    })?;
+                    if mtp_pos < max_seq_len {
+                        let sync_pos = pos_t0
+                            .checked_add(u32::try_from(j).map_err(|_| "pos overflow".to_owned())?)
+                            .ok_or("MTP sync position overflow")?;
+                        D::sync_mtp_kv(
+                            &mut self.runner,
+                            self.model.weights_mut(),
+                            dtok,
+                            j - 1,
+                            sync_pos,
+                        )?;
+                    }
+                }
+            }
+            let new_pos = pos_t0
+                .checked_add(u32::try_from(accepted).map_err(|_| "pos overflow".to_owned())?)
+                .ok_or("trunk position overflow")?;
+            Ok((accepted - 1, new_pos))
         }
+    }
+}
+
+impl LoadedModel<dyn Qwen35Weights> for GgufCpuModel {
+    fn arch_label(&self) -> &'static str {
+        "qwen35"
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.config().vocab_size()
+    }
+
+    fn eos_token_id(&self) -> u32 {
+        self.config().eos_token_id()
+    }
+
+    fn has_mtp(&self) -> bool {
+        GgufCpuModel::has_mtp(self)
+    }
+
+    fn weights_mut(&mut self) -> &mut (dyn Qwen35Weights + 'static) {
+        self
+    }
+
+    fn enable_call_trace(&mut self, capacity: usize) -> Result<(), String> {
+        GgufCpuModel::enable_call_trace(self, capacity).map_err(|err| err.to_string())
+    }
+
+    fn call_trace(&self) -> Option<&CallTrace> {
+        GgufCpuModel::call_trace(self)
+    }
+
+    fn set_model_profile_enabled(&mut self, enabled: bool) {
+        self.set_profile_enabled(enabled);
+    }
+
+    fn reset_model_profile(&mut self) {
+        self.reset_profile();
+    }
+
+    fn format_load_summary(
+        &self,
+        load_secs: f64,
+        kv_precision: KvPrecision,
+        extra: &str,
+    ) -> String {
+        format!(
+            "Loaded {:.2} GiB weights in {:.2}s (arch=qwen35, threads={}, avx2={}, gpu_vram={:.1} MiB [kv={}, gdn={}], fpga_ddr4={:.1} MiB [{} matrices, cpu={:?}, poll={:?}, prefill_tiles={:?}], kv={:?}, {extra})",
+            self.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            load_secs,
+            self.num_threads(),
+            self.avx2_enabled(),
+            self.cuda_vram_allocated_bytes() as f64 / (1024.0 * 1024.0),
+            self.cuda_kv_layers(),
+            self.cuda_gdn_layers(),
+            self.fpga_ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
+            self.fpga_split_matrices(),
+            self.fpga_pinned_cpu(),
+            self.fpga_poll_mode(),
+            self.fpga_prefill_tiles(),
+            kv_precision,
+        )
+    }
+
+    fn format_accel_summary(&self) -> Option<String> {
+        crate::format_qwen35_fpga_summary(
+            self.fpga_stats(),
+            self.fpga_job_columns(),
+            self.fpga_tiled_calls(),
+            self.fpga_faults(),
+        )
+    }
+}
+
+impl RunnerTelemetry<GgufCpuModel> for Qwen35Runner {
+    fn set_runner_profile_enabled(&mut self, _enabled: bool) {}
+
+    fn reset_runner_profile(&mut self) {}
+
+    fn format_prefill_profile(
+        &self,
+        model: &GgufCpuModel,
+        prompt_tokens: usize,
+        prefill_secs: f64,
+    ) -> Option<String> {
+        if prompt_tokens == 0 {
+            return None;
+        }
+        let p = model.profile();
+        let d = prompt_tokens as f64;
+        let ms = |ns: u64| (ns as f64) / 1e6 / d;
+        Some(format!(
+            "Prefill profile (ms/token over {prompt_tokens} tokens, total {prefill_secs:.2} s = {:.2} ms/token): \
+             cuda_fused_gdn={:.2} ({}) | cuda_fused_qkv={:.2} ({}) | cuda_mixer={:.2} ({}) | \
+             cuda_lm_head={:.2} ({}) | cuda_kv_gqa={:.2} ({}) | cuda_gdn={:.2} ({}) | \
+             fpga_split={:.2} (wait={:.2}, {}, tiled={}, faults={}) | cpu_iq4xs={:.2} ({}) | \
+             cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | cpu_cptc={:.2} ({})",
+            prefill_secs * 1000.0 / d,
+            ms(p.cuda_fused_gdn_ns),
+            p.cuda_fused_gdn_calls,
+            ms(p.cuda_fused_qkv_ns),
+            p.cuda_fused_qkv_calls,
+            ms(p.cuda_mixer_ns),
+            p.cuda_mixer_calls,
+            ms(p.cuda_lm_head_ns),
+            p.cuda_lm_head_calls,
+            ms(p.cuda_kv_gqa_ns),
+            p.cuda_kv_gqa_calls,
+            ms(p.cuda_gdn_ns),
+            p.cuda_gdn_calls,
+            ms(p.fpga_split_ns),
+            ms(p.fpga_split_wait_ns),
+            p.fpga_split_calls,
+            model.fpga_tiled_calls(),
+            model.fpga_faults(),
+            ms(p.cpu_iq4xs_ns),
+            p.cpu_iq4xs_calls,
+            ms(p.cpu_mixed_ns),
+            p.cpu_mixed_calls,
+            ms(p.cpu_mixed_scalar_ns),
+            p.cpu_mixed_scalar_calls,
+            ms(p.cpu_cptc_ns),
+            p.cpu_cptc_calls,
+        ))
+    }
+
+    fn format_decode_profile(
+        &self,
+        model: &GgufCpuModel,
+        decode_steps: usize,
+        decode_secs: f64,
+    ) -> Option<String> {
+        if decode_steps == 0 {
+            return None;
+        }
+        let p = model.profile();
+        let d = decode_steps as f64;
+        let ms = |ns: u64| (ns as f64) / 1e6 / d;
+        let total_ms = (decode_secs * 1000.0) / d;
+        let accounted = ms(p.cuda_lm_head_ns)
+            + ms(p.cuda_mixer_ns)
+            + ms(p.cuda_fused_gdn_ns)
+            + ms(p.cuda_fused_qkv_ns)
+            + ms(p.cuda_kv_gqa_ns)
+            + ms(p.cuda_gdn_ns)
+            + ms(p.cpu_iq4xs_ns)
+            + ms(p.fpga_split_ns)
+            + ms(p.cpu_mixed_ns)
+            + ms(p.cpu_mixed_scalar_ns)
+            + ms(p.cpu_cptc_ns);
+        Some(format!(
+            "Profile (ms/step over {decode_steps} steps, total={total_ms:.2} ms/step):\n  \
+             cuda_fused_gdn={:.2} ({} calls) | cuda_fused_qkv={:.2} ({}) | cuda_mixer={:.2} ({}: qkv={:.2}, z={:.2}, ab={:.2}, ssm_out={:.2}, attn_q={:.2}, attn_kv={:.2}, attn_o={:.2}, gpu_ffn={:.2})\n  \
+             cuda_lm_head={:.2} ({}) | cuda_kv_gqa={:.2} ({}) | cuda_gdn={:.2} ({})\n  \
+             fpga_split={:.2} (wait={:.2}, {}) | cpu_iq4xs={:.2} ({}) | cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | cpu_cptc={:.2} ({}) | other={:.2}",
+            ms(p.cuda_fused_gdn_ns),
+            p.cuda_fused_gdn_calls,
+            ms(p.cuda_fused_qkv_ns),
+            p.cuda_fused_qkv_calls,
+            ms(p.cuda_mixer_ns),
+            p.cuda_mixer_calls,
+            ms(p.cuda_qkv_ns),
+            ms(p.cuda_z_ns),
+            ms(p.cuda_ab_ns),
+            ms(p.cuda_ssm_out_ns),
+            ms(p.cuda_attn_q_ns),
+            ms(p.cuda_attn_kv_ns),
+            ms(p.cuda_attn_o_ns),
+            ms(p.cuda_ffn_ns),
+            ms(p.cuda_lm_head_ns),
+            p.cuda_lm_head_calls,
+            ms(p.cuda_kv_gqa_ns),
+            p.cuda_kv_gqa_calls,
+            ms(p.cuda_gdn_ns),
+            p.cuda_gdn_calls,
+            ms(p.fpga_split_ns),
+            ms(p.fpga_split_wait_ns),
+            p.fpga_split_calls,
+            ms(p.cpu_iq4xs_ns),
+            p.cpu_iq4xs_calls,
+            ms(p.cpu_mixed_ns),
+            p.cpu_mixed_calls,
+            ms(p.cpu_mixed_scalar_ns),
+            p.cpu_mixed_scalar_calls,
+            ms(p.cpu_cptc_ns),
+            p.cpu_cptc_calls,
+            (total_ms - accounted).max(0.0),
+        ))
+    }
+}
+
+impl LoadedModel<dyn Qwen4WeightProvider> for Qwen4GgufModel {
+    fn arch_label(&self) -> &'static str {
+        "qwen4exp"
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.config().vocab_size()
+    }
+
+    fn eos_token_id(&self) -> u32 {
+        self.config().eos_token_id()
+    }
+
+    fn has_mtp(&self) -> bool {
+        Qwen4GgufModel::has_mtp(self)
+    }
+
+    fn weights_mut(&mut self) -> &mut (dyn Qwen4WeightProvider + 'static) {
+        self
+    }
+
+    fn enable_call_trace(&mut self, _capacity: usize) -> Result<(), String> {
+        Err(format!(
+            "`--call-trace` is not supported for `{}` models",
+            self.arch_label()
+        ))
+    }
+
+    fn call_trace(&self) -> Option<&CallTrace> {
+        None
+    }
+
+    fn set_model_profile_enabled(&mut self, _enabled: bool) {}
+
+    fn reset_model_profile(&mut self) {
+        self.reset_moe_stats();
+    }
+
+    fn format_load_summary(
+        &self,
+        load_secs: f64,
+        kv_precision: KvPrecision,
+        extra: &str,
+    ) -> String {
+        format!(
+            "Loaded {:.2} GiB resident + {:.2} GiB lazy NVMe Engram in {:.2}s (arch=qwen4exp, threads={}, avx2={}, gpu_vram={:.1} MiB [gdn={}, qsa_kv={}+{}, qsa_idx={}], {}kv={:?}, {extra})",
+            self.resident_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            self.lazy_engram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            load_secs,
+            self.num_threads(),
+            self.avx2_enabled(),
+            self.cuda_vram_allocated_bytes() as f64 / (1024.0 * 1024.0),
+            self.cuda_gdn_layers(),
+            self.cuda_qsa_kv_layers(),
+            usize::from(self.cuda_mtp_qsa_active()),
+            self.cuda_qsa_idx_layers(),
+            self.fpga_split().map_or_else(String::new, |f| format!(
+                "fpga_ddr4={:.1} MiB [{}/{} layers, {} of {} gate+up rows per expert, max_k={}, cpu={:?}], ",
+                f.ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
+                f.placed_layers(),
+                self.config().num_layers(),
+                f.rows(),
+                self.config().moe().expert_intermediate_size(),
+                f.max_k(),
+                f.pinned_cpu(),
+            )),
+            kv_precision,
+        )
+    }
+
+    fn format_accel_summary(&self) -> Option<String> {
+        None
+    }
+}
+
+impl RunnerTelemetry<Qwen4GgufModel> for Qwen4Runner {
+    fn set_runner_profile_enabled(&mut self, enabled: bool) {
+        self.set_profile_enabled(enabled);
+    }
+
+    fn reset_runner_profile(&mut self) {
+        self.reset_profile();
+    }
+
+    fn format_prefill_profile(
+        &self,
+        _model: &Qwen4GgufModel,
+        prompt_tokens: usize,
+        prefill_secs: f64,
+    ) -> Option<String> {
+        if prompt_tokens == 0 {
+            return None;
+        }
+        let p = self.profile();
+        let d = prompt_tokens as f64;
+        let ms = |ns: u64| (ns as f64) / 1e6 / d;
+        Some(format!(
+            "Prefill profile (ms/token over {prompt_tokens} tokens, total {prefill_secs:.2} s): \
+             gdn={:.2} (step={:.2}) | moe_routed={:.2} | moe_shared={:.2} | moe_router={:.2} | \
+             hc={:.2} | qsa={:.2} | ple={:.2} | mtp={:.2} | lm_head={:.2}",
+            ms(p.gdn_ns),
+            ms(p.gdn_step_ns),
+            ms(p.moe_routed_ns),
+            ms(p.moe_shared_ns),
+            ms(p.moe_router_ns),
+            ms(p.hc_ns),
+            ms(p.qsa_ns),
+            ms(p.ple_ns),
+            ms(p.mtp_ns),
+            ms(p.lm_head_ns),
+        ))
+    }
+
+    fn format_decode_profile(
+        &self,
+        model: &Qwen4GgufModel,
+        decode_steps: usize,
+        decode_secs: f64,
+    ) -> Option<String> {
+        if decode_steps == 0 {
+            return None;
+        }
+        let p = self.profile();
+        let d = decode_steps as f64;
+        let ms = |ns: u64| (ns as f64) / 1e6 / d;
+        let total_ms = (decode_secs * 1000.0) / d;
+        let accounted = ms(p.ple_ns)
+            + ms(p.hc_ns)
+            + ms(p.gdn_ns)
+            + ms(p.qsa_ns)
+            + ms(p.moe_router_ns)
+            + ms(p.moe_routed_ns)
+            + ms(p.moe_shared_ns)
+            + ms(p.lm_head_ns)
+            + ms(p.mtp_ns);
+        Some(format!(
+            "Profile (ms/step over {decode_steps} steps, {} trunk calls / {} tok, total={total_ms:.2} ms/step):\n  \
+             gdn={:.2} (step={:.2}) | moe_routed={:.2} | moe_shared={:.2} | moe_router={:.2}\n  \
+             hc={:.2} | qsa={:.2} | ple={:.2} | mtp={:.2} | lm_head={:.2} | other={:.2}\n  {}",
+            p.trunk_calls,
+            p.trunk_tokens,
+            ms(p.gdn_ns),
+            ms(p.gdn_step_ns),
+            ms(p.moe_routed_ns),
+            ms(p.moe_shared_ns),
+            ms(p.moe_router_ns),
+            ms(p.hc_ns),
+            ms(p.qsa_ns),
+            ms(p.ple_ns),
+            ms(p.mtp_ns),
+            ms(p.lm_head_ns),
+            (total_ms - accounted).max(0.0),
+            format_qwen4_moe_profile(model, decode_steps),
+        ))
+    }
+}
+
+/// One profile line for the routed experts: mean unique experts per grouped call and, with the
+/// FPGA split, its calling-thread time per step (submit, wait, merge), batches and stream rate.
+fn format_qwen4_moe_profile(model: &Qwen4GgufModel, steps: usize) -> String {
+    let c = model.moe_counters();
+    let d = steps.max(1) as f64;
+    let mean_u = c.unique_experts as f64 / c.grouped_calls.max(1) as f64;
+    let mut line = format!(
+        "moe_grouped_calls={} (U={mean_u:.1} unique experts/call)",
+        c.grouped_calls
+    );
+    if let Some(f) = model.fpga_moe_stats() {
+        let weight_bytes =
+            (f.xdma.beats_written as f64) * (fwe_backend_fpga::FPGA_AXI_BEAT_BYTES as f64);
+        let engine_ns = f.xdma.engine_time_ns();
+        line.push_str(&format!(
+            " | fpga_moe={:.2} (wait={:.2}, batches={}, jobs={}, engine={:.2} GB/s)",
+            f.total_ns as f64 / 1e6 / d,
+            f.wait_ns as f64 / 1e6 / d,
+            f.batches,
+            f.jobs,
+            if engine_ns > 0.0 {
+                weight_bytes / engine_ns
+            } else {
+                0.0
+            },
+        ));
+    }
+    if model
+        .fpga_split()
+        .is_some_and(crate::qwen4_fpga::MoeFpgaSplit::faulted)
+    {
+        line.push_str(" | fpga_moe FAULTED, routed experts on the CPU");
+    }
+    line
+}
+
+/// Loads a tokenizer and [`EngineHandle`] from a single/sharded `.gguf` or `.fwe` model bundle.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_engine(
+    model_path: &Path,
+    threads: usize,
+    max_seq_len: usize,
+    kv_precision: KvPrecision,
+    gpu_vram_bytes: u64,
+    fpga_cfg: Option<&FpgaSplitConfig>,
+    use_speculative: bool,
+    accel_qsa: bool,
+) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+    let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
+        max_seq_len,
+        kv_precision,
+        enable_snapshots: use_speculative,
+        accel_qsa,
+    });
+    let is_bundle = model_path.is_dir() || model_path.join(DEFAULT_BUNDLE_MANIFEST).is_file();
+    if is_bundle {
+        let reader = ModelBundleReader::open(model_path)?;
+        let tokenizer = reader.load_tokenizer()?;
+        let model = GgufCpuModel::from_model_bundle(
+            &reader,
+            threads,
+            gpu_vram_bytes,
+            cuda_state,
+            fpga_cfg,
+        )?;
+        let runner = Qwen35Runner::new_boxed(model.config().clone(), max_seq_len, kv_precision)?;
+        let engine = Engine::new(model, runner, use_speculative)?;
+        return Ok((tokenizer, Box::new(engine)));
+    }
+
+    let mut sharded = ShardedGgufFile::open(model_path)?;
+    if sharded.architecture() == Some("qwen4exp") {
+        let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
+        let model = Qwen4GgufModel::from_sharded_gguf_with_state(
+            sharded,
+            threads,
+            gpu_vram_bytes,
+            cuda_state,
+            fpga_cfg,
+        )?;
+        let runner = Qwen4Runner::new_boxed(model.config().clone(), max_seq_len, kv_precision)?;
+        let engine = Engine::new(model, runner, use_speculative)?;
+        return Ok((tokenizer, Box::new(engine)));
+    }
+    drop(sharded);
+
+    let mut gguf = GgufFile::open(model_path)?;
+    let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
+    let model = GgufCpuModel::from_gguf(&mut gguf, threads, gpu_vram_bytes, cuda_state, fpga_cfg)?;
+    let runner = Qwen35Runner::new_boxed(model.config().clone(), max_seq_len, kv_precision)?;
+    let engine = Engine::new(model, runner, use_speculative)?;
+    Ok((tokenizer, Box::new(engine)))
+}
+
+#[cfg(test)]
+mod tests {
+    use fwe_runtime::cache::{HybridLayerCache, TrunkSnapshot};
+    use fwe_runtime::model::ModelError;
+
+    use super::*;
+
+    /// Adapter exposing [`GgufCpuModel`] as a trunk-only model (`has_mtp = false`) without
+    /// `--call-trace`.
+    struct TrunkOnlyModel(GgufCpuModel);
+
+    impl LoadedModel<dyn Qwen35Weights> for TrunkOnlyModel {
+        fn arch_label(&self) -> &'static str {
+            "trunk-only"
+        }
+
+        fn vocab_size(&self) -> usize {
+            self.0.config().vocab_size()
+        }
+
+        fn eos_token_id(&self) -> u32 {
+            self.0.config().eos_token_id()
+        }
+
+        fn has_mtp(&self) -> bool {
+            false
+        }
+
+        fn weights_mut(&mut self) -> &mut (dyn Qwen35Weights + 'static) {
+            &mut self.0
+        }
+
+        fn enable_call_trace(&mut self, _capacity: usize) -> Result<(), String> {
+            Err("call trace unsupported on trunk-only adapter".to_owned())
+        }
+
+        fn call_trace(&self) -> Option<&CallTrace> {
+            None
+        }
+
+        fn set_model_profile_enabled(&mut self, _enabled: bool) {}
+        fn reset_model_profile(&mut self) {}
+
+        fn format_load_summary(
+            &self,
+            _load_secs: f64,
+            _kv_precision: KvPrecision,
+            extra: &str,
+        ) -> String {
+            format!("trunk-only ({extra})")
+        }
+
+        fn format_accel_summary(&self) -> Option<String> {
+            None
+        }
+    }
+
+    impl RunnerTelemetry<TrunkOnlyModel> for Qwen35Runner {
+        fn set_runner_profile_enabled(&mut self, _enabled: bool) {}
+        fn reset_runner_profile(&mut self) {}
+        fn format_prefill_profile(
+            &self,
+            _m: &TrunkOnlyModel,
+            _n: usize,
+            _s: f64,
+        ) -> Option<String> {
+            None
+        }
+        fn format_decode_profile(&self, _m: &TrunkOnlyModel, _n: usize, _s: f64) -> Option<String> {
+            None
+        }
+    }
+
+    /// Adapter implementing [`ModelRunner`] (without [`DraftHead`]) by delegation.
+    struct TrunkOnlyRunner(Box<Qwen35Runner>);
+
+    impl RunnerTelemetry<TrunkOnlyModel> for TrunkOnlyRunner {
+        fn set_runner_profile_enabled(&mut self, _enabled: bool) {}
+        fn reset_runner_profile(&mut self) {}
+        fn format_prefill_profile(
+            &self,
+            _m: &TrunkOnlyModel,
+            _n: usize,
+            _s: f64,
+        ) -> Option<String> {
+            None
+        }
+        fn format_decode_profile(&self, _m: &TrunkOnlyModel, _n: usize, _s: f64) -> Option<String> {
+            None
+        }
+    }
+
+    impl ModelRunner for TrunkOnlyRunner {
+        type Cache = HybridLayerCache;
+        type Weights = dyn Qwen35Weights;
+        type Error = ModelError;
+
+        fn new_sequence(&self) -> Result<Box<SeqState<Self::Cache>>, Self::Error> {
+            self.0.new_sequence()
+        }
+
+        fn swap_sequence(
+            &mut self,
+            seq: &mut Box<SeqState<Self::Cache>>,
+        ) -> Result<(), Self::Error> {
+            self.0.swap_sequence(seq)
+        }
+
+        fn allocate_trunk_snapshot(&self) -> Result<Box<TrunkSnapshot>, Self::Error> {
+            self.0.allocate_trunk_snapshot()
+        }
+
+        fn reset(&mut self, weights: &mut Self::Weights) -> Result<(), Self::Error> {
+            self.0.reset(weights)
+        }
+
+        fn trunk_position(&self) -> usize {
+            self.0.trunk_position()
+        }
+
+        fn trunk_hidden_col(&self, col: usize) -> Option<&[f32]> {
+            self.0.trunk_hidden_col(col)
+        }
+
+        fn forward_columns(
+            &mut self,
+            weights: &mut Self::Weights,
+            tokens: &[u32],
+        ) -> Result<&[f32], Self::Error> {
+            self.0.forward_columns(weights, tokens)
+        }
+
+        fn forward_prefill_chunk(
+            &mut self,
+            weights: &mut Self::Weights,
+            tokens: &[u32],
+            compute_last_logits: bool,
+        ) -> Result<Option<&[f32]>, Self::Error> {
+            self.0
+                .forward_prefill_chunk(weights, tokens, compute_last_logits)
+        }
+
+        fn project_logits(
+            &mut self,
+            weights: &mut Self::Weights,
+            trunk_col: usize,
+        ) -> Result<&[f32], Self::Error> {
+            self.0.project_logits(weights, trunk_col)
+        }
+
+        fn forward_verify_batch(
+            &mut self,
+            weights: &mut Self::Weights,
+            tokens: &[u32],
+            snap_col0: &mut TrunkSnapshot,
+        ) -> Result<(), Self::Error> {
+            self.0.forward_verify_batch(weights, tokens, snap_col0)
+        }
+
+        fn restore_trunk(
+            &mut self,
+            weights: &mut Self::Weights,
+            snapshot: &TrunkSnapshot,
+        ) -> Result<(), Self::Error> {
+            self.0.restore_trunk(weights, snapshot)
+        }
+    }
+
+    #[test]
+    fn trunk_only_runner_works_behind_engine_handle_without_draft_head()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let gguf_path = dir.path().join("tiny_qwen35.gguf");
+        crate::gguf_model::tests::write_tiny_qwen35_gguf(&gguf_path)?;
+        let mut gguf = GgufFile::open(&gguf_path)?;
+        let model = GgufCpuModel::from_gguf(&mut gguf, 2, 0, None, None)?;
+        let runner = Qwen35Runner::new_boxed(model.config().clone(), 32, KvPrecision::F32)?;
+        let vocab = model.config().vocab_size();
+
+        let mut handle: Box<dyn EngineHandle> = Box::new(Engine::without_draft_head(
+            TrunkOnlyModel(model),
+            Box::new(TrunkOnlyRunner(runner)),
+            true,
+        )?);
+        assert_eq!(handle.arch_label(), "trunk-only");
+        assert!(!handle.has_mtp());
+        assert_eq!(handle.mtp_position(), None);
+        assert!(handle.sync_mtp_kv(1, 0, 0).is_err());
+        assert!(handle.forward_mtp_from_trunk(1, 0, 0).is_err());
+        assert!(handle.forward_mtp_from_hidden(1, 0).is_err());
+        assert!(handle.rollback_mtp_to(0).is_err());
+        assert!(handle.enable_call_trace(16).is_err());
+
+        // Speculative verify + partial rollback works purely through ModelRunner without DraftHead.
+        handle.set_conversation_capacity(2)?;
+        let first = argmax_token(
+            handle
+                .forward_prefill_chunk(&[2, 4], true)?
+                .ok_or("missing logits")?,
+        )?;
+        let step1 = argmax_token(handle.forward_single_token(first)?)?;
+        let step2 = argmax_token(handle.forward_single_token(step1)?)?;
+        handle.reset()?;
+        let _ = handle.forward_prefill_chunk(&[2, 4], true)?;
+        let verify = [first, step1, (step2 + 1) % (vocab as u32)];
+        assert!(handle.run_verify_batch(&[first], None).is_err());
+        assert!(
+            handle
+                .run_verify_batch(&[1u32; MAX_DECODE_COLUMNS + 1], None)
+                .is_err()
+        );
+        let mut saved = vec![0.0_f32; vocab];
+        let (acc, next_tok) = handle.run_verify_batch(&verify, Some(&mut saved))?;
+        assert_eq!(acc, 1);
+        assert_eq!(next_tok, step2);
+        assert_eq!(argmax_token(&saved)?, step2);
+        // Requesting `use_mtp: true` on a trunk-only engine must fail loudly, not skip silently.
+        assert!(
+            handle
+                .commit_verify_outcome(&verify, acc, 2, true, 32)
+                .is_err()
+        );
+        let (col, pos) = handle.commit_verify_outcome(&verify, acc, 2, false, 32)?;
+        assert_eq!((col, pos), (0, 3));
+        assert_eq!(handle.trunk_position(), 4);
+
+        // Conversation 1 is isolated from conversation 0.
+        handle.bind_conversation(1)?;
+        assert_eq!(handle.trunk_position(), 0);
+        handle.bind_conversation(0)?;
+        assert_eq!(handle.trunk_position(), 4);
+
+        // `commit_verify_outcome` cannot replay or rewind without a fresh `run_verify_batch`,
+        // nor after `forward_single_token` advances past a full-accept commit.
+        assert!(
+            handle
+                .commit_verify_outcome(&verify, 0, 3, false, 32)
+                .is_err()
+        );
+        let next_full = argmax_token(handle.forward_single_token(step2)?)?;
+        let bonus_expected = argmax_token(handle.forward_single_token(next_full)?)?;
+        handle.reset()?;
+        let _ = handle.forward_prefill_chunk(&[2, 4, first, step1], true)?;
+        let full_batch = [step2, next_full];
+        let (acc_full, bonus) = handle.run_verify_batch(&full_batch, None)?;
+        assert_eq!((acc_full, bonus), (1, bonus_expected));
+        // Mismatched verify_tokens rejected without disarming the armed batch.
+        assert!(
+            handle
+                .commit_verify_outcome(&[step2, (next_full + 1) % (vocab as u32)], 1, 4, false, 32)
+                .is_err()
+        );
+        let _ = handle.commit_verify_outcome(&full_batch, 1, 4, false, 32)?;
+        assert_eq!(handle.trunk_position(), 6);
+        let _ = handle.forward_single_token(bonus)?;
+        assert_eq!(handle.trunk_position(), 7);
+        assert!(
+            handle
+                .commit_verify_outcome(&full_batch, 0, 4, false, 32)
+                .is_err()
+        );
+        assert_eq!(handle.trunk_position(), 7);
+
+        // `WithDraftHead` paired with a checkpoint where `has_mtp() == false` (despite runner
+        // cache having MTP capacity) rejects all four MTP operations up front.
+        let mut gguf2 = GgufFile::open(&gguf_path)?;
+        let model2 = GgufCpuModel::from_gguf(&mut gguf2, 2, 0, None, None)?;
+        let runner2 = Qwen35Runner::new_boxed(model2.config().clone(), 32, KvPrecision::F32)?;
+        let mut no_mtp_weights: Box<dyn EngineHandle> =
+            Box::new(Engine::new(TrunkOnlyModel(model2), runner2, false)?);
+        assert!(!no_mtp_weights.has_mtp());
+        assert_eq!(no_mtp_weights.mtp_position(), None);
+        assert!(no_mtp_weights.sync_mtp_kv(1, 0, 0).is_err());
+        assert!(no_mtp_weights.forward_mtp_from_trunk(1, 0, 0).is_err());
+        assert!(no_mtp_weights.forward_mtp_from_hidden(1, 0).is_err());
+        assert!(no_mtp_weights.rollback_mtp_to(0).is_err());
+        assert!(
+            no_mtp_weights
+                .commit_verify_outcome(&[1, 2], 1, 0, false, 32)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_and_qwen4_engines_verify_speculation_and_call_trace_capability()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Qwen3.8 through `load_engine`: call-trace capability works and speculative verify
+        // matches K=1 greedy token IDs across rejected, partial, and full batches.
+        let dir = tempfile::tempdir()?;
+        let q35_path = dir.path().join("tiny_qwen35.gguf");
+        crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
+
+        let (_, mut q35_plain) =
+            load_engine(&q35_path, 2, 48, KvPrecision::F32, 0, None, false, true)?;
+        let (_, mut q35_spec) =
+            load_engine(&q35_path, 2, 48, KvPrecision::F32, 0, None, true, true)?;
+        assert_eq!(q35_plain.arch_label(), "qwen35");
+        q35_plain.enable_call_trace(128)?;
+        q35_plain.set_profile_enabled(true);
+
+        let prompt = [3u32, 5, 7, 11];
+        let first = argmax_token(
+            q35_plain
+                .forward_prefill_chunk(&prompt, true)?
+                .ok_or("missing logits")?,
+        )?;
+        let mut expected = vec![first];
+        let mut cur = first;
+        for _ in 0..6 {
+            cur = argmax_token(q35_plain.forward_single_token(cur)?)?;
+            expected.push(cur);
+        }
+        let trace = q35_plain.call_trace().ok_or("expected qwen35 call trace")?;
+        assert!(!trace.records().is_empty());
+
+        let spec_first = argmax_token(
+            q35_spec
+                .forward_prefill_chunk(&prompt, true)?
+                .ok_or("missing logits")?,
+        )?;
+        assert_eq!(spec_first, expected[0]);
+        for c in 0..prompt.len() - 1 {
+            q35_spec.sync_mtp_kv(prompt[c + 1], c, c as u32)?;
+        }
+        // Forced mismatch (accepted = 0), partial (accepted = 1), and full (accepted = 2):
+        let _ = q35_spec.forward_mtp_from_trunk(
+            expected[0],
+            prompt.len() - 1,
+            (prompt.len() - 1) as u32,
+        )?;
+        let v0 = [expected[0], (expected[1] + 1) % 256, 0];
+        let mut logits_buf = vec![0.0_f32; q35_spec.vocab_size()];
+        let (acc0, tok0) = q35_spec.run_verify_batch(&v0, Some(&mut logits_buf))?;
+        assert_eq!((acc0, tok0), (0, expected[1]));
+        assert_eq!(argmax_token(&logits_buf)?, expected[1]);
+        let (col0, pos0) = q35_spec.commit_verify_outcome(&v0, 0, prompt.len() as u32, true, 48)?;
+
+        let _ = q35_spec.forward_mtp_from_trunk(expected[1], col0, pos0)?;
+        let v1 = [expected[1], expected[2], (expected[3] + 1) % 256];
+        let (acc1, tok1) = q35_spec.run_verify_batch(&v1, Some(&mut logits_buf))?;
+        assert_eq!((acc1, tok1), (1, expected[3]));
+        assert_eq!(argmax_token(&logits_buf)?, expected[3]);
+        let (col1, pos1) =
+            q35_spec.commit_verify_outcome(&v1, 1, (prompt.len() + 1) as u32, true, 48)?;
+
+        let _ = q35_spec.forward_mtp_from_trunk(expected[3], col1, pos1)?;
+        let v2 = [expected[3], expected[4], expected[5]];
+        let (acc2, tok2) = q35_spec.run_verify_batch(&v2, Some(&mut logits_buf))?;
+        assert_eq!((acc2, tok2), (2, expected[6]));
+        assert_eq!(argmax_token(&logits_buf)?, expected[6]);
+        let _ = q35_spec.commit_verify_outcome(&v2, 2, (prompt.len() + 3) as u32, true, 48)?;
+        assert_eq!(q35_spec.mtp_position(), Some(q35_spec.trunk_position() - 1));
+
+        // 2. Verify `fwe generate` (`run_generate`) produces identical token IDs to sequential
+        // K=1 runner execution on both Qwen3.8 and Qwen4 across plain, MTP, and n-gram decode,
+        // and routes `--call-trace` strictly through the capability method.
+        let q35_ref_ids = {
+            let mut gguf = GgufFile::open(&q35_path)?;
+            let tok = BpeTokenizer::from_gguf(&mut gguf)?;
+            let mut model = GgufCpuModel::from_gguf(&mut gguf, 2, 0, None, None)?;
+            let eos = tok.eos_token_id().unwrap_or(model.config().eos_token_id());
+            let mut runner = Qwen35Runner::new_boxed(model.config().clone(), 48, KvPrecision::F32)?;
+            let p_ids = tok.encode("Hi!", true);
+            let mut logits = &[][..];
+            for &t in &p_ids {
+                logits = runner.forward_columns(&mut model, &[t])?;
+            }
+            let mut next = argmax_token(logits)?;
+            let mut out = Vec::new();
+            loop {
+                out.push(next);
+                if next == eos || out.len() >= 6 {
+                    break;
+                }
+                next = argmax_token(runner.forward_columns(&mut model, &[next])?)?;
+            }
+            out
+        };
+        assert!(!q35_ref_ids.is_empty());
+
+        let base_q35_args = |extra: &[&str]| -> Vec<String> {
+            let mut v = vec![
+                q35_path.display().to_string(),
+                "--prompt".to_owned(),
+                "Hi!".to_owned(),
+                "--max-tokens".to_owned(),
+                "6".to_owned(),
+                "--threads".to_owned(),
+                "2".to_owned(),
+                "--max-seq-len".to_owned(),
+                "48".to_owned(),
+                "--kv".to_owned(),
+                "f32".to_owned(),
+            ];
+            v.extend(extra.iter().map(|s| (*s).to_owned()));
+            v
+        };
+        let trace_csv = dir.path().join("qwen35_calls.csv");
+        let trace_str = trace_csv.display().to_string();
+        let q35_gen_plain = crate::run_generate(&base_q35_args(&[]))?;
+        let q35_gen_mtp = crate::run_generate(&base_q35_args(&[
+            "--use-mtp",
+            "--spec-draft-max",
+            "2",
+            "--call-trace",
+            &trace_str,
+        ]))?;
+        let q35_gen_ngram = crate::run_generate(&base_q35_args(&[
+            "--spec-ngram",
+            "1",
+            "--spec-draft-max",
+            "2",
+        ]))?;
+        assert_eq!(q35_gen_plain, q35_ref_ids);
+        assert_eq!(q35_gen_mtp, q35_ref_ids);
+        assert_eq!(q35_gen_ngram, q35_ref_ids);
+        assert!(trace_csv.is_file());
+
+        let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+        let (_, mut q4_eng) = load_engine(&shard, 2, 32, KvPrecision::F32, 0, None, false, true)?;
+        assert_eq!(q4_eng.arch_label(), "qwen4exp");
+        assert!(q4_eng.enable_call_trace(64).is_err());
+        assert!(q4_eng.call_trace().is_none());
+
+        let q4_ref_ids = {
+            let mut sharded = ShardedGgufFile::open(&shard)?;
+            let tok = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
+            let mut model = Qwen4GgufModel::from_sharded_gguf(sharded, 2, 0)?;
+            let eos = tok.eos_token_id().unwrap_or(model.config().eos_token_id());
+            let mut runner = Qwen4Runner::new_boxed(model.config().clone(), 48, KvPrecision::F32)?;
+            let p_ids = tok.encode("Hi!", true);
+            let mut logits = &[][..];
+            for &t in &p_ids {
+                logits = runner.forward_columns(&mut model, &[t])?;
+            }
+            let mut next = argmax_token(logits)?;
+            let mut out = Vec::new();
+            loop {
+                out.push(next);
+                if next == eos || out.len() >= 6 {
+                    break;
+                }
+                next = argmax_token(runner.forward_columns(&mut model, &[next])?)?;
+            }
+            out
+        };
+        assert!(!q4_ref_ids.is_empty());
+
+        let base_q4_args = |extra: &[&str]| -> Vec<String> {
+            let mut v = vec![
+                shard.display().to_string(),
+                "--prompt".to_owned(),
+                "Hi!".to_owned(),
+                "--max-tokens".to_owned(),
+                "6".to_owned(),
+                "--threads".to_owned(),
+                "2".to_owned(),
+                "--max-seq-len".to_owned(),
+                "48".to_owned(),
+                "--kv".to_owned(),
+                "f32".to_owned(),
+            ];
+            v.extend(extra.iter().map(|s| (*s).to_owned()));
+            v
+        };
+        let q4_bad_trace = dir.path().join("qwen4_calls.csv").display().to_string();
+        assert!(crate::run_generate(&base_q4_args(&["--call-trace", &q4_bad_trace])).is_err());
+        let q4_gen_plain = crate::run_generate(&base_q4_args(&[]))?;
+        let q4_gen_mtp = crate::run_generate(&base_q4_args(&[
+            "--use-mtp",
+            "--spec-draft-max",
+            "2",
+            "--profile",
+        ]))?;
+        let q4_gen_ngram = crate::run_generate(&base_q4_args(&[
+            "--spec-ngram",
+            "1",
+            "--spec-draft-max",
+            "2",
+        ]))?;
+        assert_eq!(q4_gen_plain, q4_ref_ids);
+        assert_eq!(q4_gen_mtp, q4_ref_ids);
+        assert_eq!(q4_gen_ngram, q4_ref_ids);
+        if let Some(parent) = shard.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 }

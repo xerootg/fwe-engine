@@ -2,6 +2,8 @@
 //
 // For each prompt (one line of space-separated token ids in PROMPTS), in a fresh context: decode the
 // prompt as one batch, then N_GEN greedy tokens one at a time (argmax, lowest id on equal logits).
+// With --seqs all prompts (of one length) are sequences 0, 1, ... of one context instead: one batch
+// holds every prompt, then each step one batch holds every sequence's next token.
 // Prints one JSON document on stdout:
 //   {"gguf_fnv1a64": hex, "prompts": [{"prompt": [ids], "generated": [ids],
 //     "logits_fnv": [hex per step], "chain": hex}], "ties": {...}}
@@ -12,18 +14,36 @@
 // so it equals this chain only for the first prompt.
 //
 // --observe turns on the scheduler eval callback, which is needed for the tie detector and the dumps:
-//   ties     every ffn_moe_probs_biased-* column whose n_expert_used-th and next largest values are
-//            equal, and every indexer_score-* column with more finite pools than the pool budget
-//            whose budget-th and next largest are equal (the top-k order between equals is unspecified
-//            in the fork, so a fixture must have none); a non-finite router value fails the run.
+//   ties     every ffn_moe_probs_biased-* column with two equal values among its n_expert_used + 1
+//            largest (the order of the chosen experts is the order their outputs are summed in), and
+//            every indexer_score-* column with more finite pools than the pool budget whose budget-th
+//            and next largest are equal (the top-k order between equals is unspecified in the fork,
+//            so a fixture must have none); a non-finite router value fails the run.
 //            Without --observe too: every greedy step whose largest logit is not unique.
 //   --dump NAMES   comma-separated tensor names as the graph names them (for example hc_pre-3);
 //            every evaluation of each is written to OUT/p<prompt>-s<step>-<name>.bin as raw f32 (F16
-//            is widened, I32 written as is), one line per file in OUT/manifest.tsv:
+//            is widened, I32 written as is); a name the graph uses k > 0 times before in the same
+//            evaluation (hc_mixes-3 for the attention and then the FFN side) gets <name>.<k>.bin.
+//            One line per file in OUT/manifest.tsv:
 //            file, name, type, ne0..ne3
+//            Inputs of fused ops that the graph leaves unnamed can be asked for by these names
+//            (IL is the layer):
+//              kda_{q,k,v}_conv_x-IL  ssm_conv's input window: the conv state, then the new columns
+//              kda_{q,k}_l2-IL        gated_delta_net's L2-normalised q and k
+//              kda_gated-IL           the input of the output projection kda_out-IL
+//              mla_q-IL               the per-head queries that attn_k_b absorbs (q_absorbed-IL)
+//              mla_cache-IL           the latent cache rows flash attention reads (F16, every cell
+//                                     of the view)
+//              mla_mask-IL            the mask flash attention reads (the selection, F16)
+//              mla_fattn-IL           flash attention's output, before attn_v_b
+//              kpool_pool_mask-IL     the pool visibility mask the lightning indexer adds (F16)
+//              kpool_top_k-IL         the top-k pool ids the selection mask keeps (I32, unordered)
+//              kpool_pool_idxs-IL     each listed pool's member cells (I32, n_kv for padding)
+//              kpool_tail-IL          each token's tail cells (I32, n_kv where there is none)
+//            With --seqs, every file is named after prompt 0.
 // The golds must not depend on --observe; run_fork.sh checks that.
 //
-// usage: opdump MODEL PROMPTS N_GEN THREADS [--observe] [--dump NAMES --out DIR]
+// usage: opdump MODEL PROMPTS N_GEN THREADS [--observe] [--seqs] [--dump NAMES --out DIR]
 
 #include "llama.h"
 #include "ggml.h"
@@ -37,6 +57,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -65,6 +86,8 @@ struct Observer {
     uint64_t router_cols = 0, indexer_cols = 0;
     std::vector<std::string> ties;
     std::ofstream manifest;
+    std::string evaluation;            // p<prompt>-s<step> of the occurrences counted below
+    std::map<std::string, int> occurrences;
 };
 
 static float elem_f32(const ggml_tensor * t, const std::vector<uint8_t> & buf, int64_t i0, int64_t i1, int64_t i2, int64_t i3) {
@@ -94,8 +117,9 @@ static std::vector<float> dense(const ggml_tensor * t) {
 
 static bool starts_with(const char * s, const char * p) { return strncmp(s, p, strlen(p)) == 0; }
 
-// columns of a [n, cols] score tensor: is the k-th largest (1-based) equal to the (k+1)-th?
-static void check_ties(Observer & o, const ggml_tensor * t, uint32_t k, bool finite_only, uint64_t & checked) {
+// columns of a [n, cols] score tensor: is the k-th largest (1-based) equal to the (k+1)-th, or, with
+// ordered, are any two of the k+1 largest equal?
+static void check_ties(Observer & o, const ggml_tensor * t, uint32_t k, bool finite_only, bool ordered, uint64_t & checked) {
     const std::vector<float> v = dense(t);
     const int64_t n = t->ne[0], cols = ggml_nelements(t) / n;
     for (int64_t c = 0; c < cols; ++c) {
@@ -107,12 +131,59 @@ static void check_ties(Observer & o, const ggml_tensor * t, uint32_t k, bool fin
         if (col.size() <= k) continue;
         std::sort(col.begin(), col.end(), std::greater<float>());
         ++checked;
-        if (col[k - 1] == col[k]) {
-            std::ostringstream s;
-            s << t->name << " prompt " << o.prompt << " step " << o.step << " column " << c << " value " << col[k];
-            o.ties.push_back(s.str());
+        for (uint32_t i = ordered ? 0 : k - 1; i < k; ++i) {
+            if (col[i] == col[i + 1]) {
+                std::ostringstream s;
+                s << t->name << " prompt " << o.prompt << " step " << o.step << " column " << c << " value " << col[i];
+                o.ties.push_back(s.str());
+                break;
+            }
         }
     }
+}
+
+// the unnamed fused-op inputs (see the header) that node t carries, by dump name
+static std::vector<std::pair<std::string, const ggml_tensor *>> op_inputs(const ggml_tensor * t) {
+    int il;
+    char x;
+    if (t->op == GGML_OP_SSM_CONV && sscanf(t->src[1]->name, "blk.%d.ssm_conv1d_%c.weight", &il, &x) == 2) {
+        return {{std::string("kda_") + x + "_conv_x-" + std::to_string(il), t->src[0]}};
+    }
+    if (t->op == GGML_OP_GATED_DELTA_NET && sscanf(t->src[3]->name, "kda_g1-%d", &il) == 1) {
+        const std::string l = "-" + std::to_string(il);
+        return {{"kda_q_l2" + l, t->src[0]}, {"kda_k_l2" + l, t->src[1]}};
+    }
+    if (t->op == GGML_OP_MUL_MAT && sscanf(t->name, "kda_out-%d", &il) == 1) {
+        return {{"kda_gated-" + std::to_string(il), t->src[1]}};
+    }
+    if (t->op == GGML_OP_MUL_MAT && sscanf(t->src[0]->name, "blk.%d.", &il) == 1 &&
+            std::string(t->src[0]->name) == "blk." + std::to_string(il) + ".attn_k_b.weight") {
+        return {{"mla_q-" + std::to_string(il), t->src[1]}};
+    }
+    if (t->op == GGML_OP_FLASH_ATTN_EXT && t->src[3] && sscanf(t->src[3]->name, "kq_mask_dsa-%d", &il) == 1) {
+        const std::string l = "-" + std::to_string(il);
+        return {{"mla_cache" + l, t->src[1]}, {"mla_mask" + l, t->src[3]}, {"mla_fattn" + l, t}};
+    }
+    if (t->op == GGML_OP_LIGHTNING_INDEXER && sscanf(t->name, "indexer_score-%d", &il) == 1) {
+        return {{"kpool_pool_mask-" + std::to_string(il), t->src[3]}};
+    }
+    if (t->op == GGML_OP_TOP_K_MASK && sscanf(t->name, "indexer_sel-%d", &il) == 1) {
+        const std::string l = "-" + std::to_string(il);
+        return {{"kpool_top_k" + l, t->src[1]}, {"kpool_pool_idxs" + l, t->src[3]}, {"kpool_tail" + l, t->src[4]}};
+    }
+    return {};
+}
+
+static void write_dump(Observer & o, const std::string & name, const ggml_tensor * t) {
+    const std::vector<float> v = dense(t);
+    const std::string evaluation = "p" + std::to_string(o.prompt) + "-s" + std::to_string(o.step);
+    if (evaluation != o.evaluation) { o.evaluation = evaluation; o.occurrences.clear(); }
+    const int k = o.occurrences[name]++;
+    const std::string file = evaluation + "-" + name + (k ? "." + std::to_string(k) : "") + ".bin";
+    std::ofstream f(o.out + "/" + file, std::ios::binary);
+    f.write((const char *) v.data(), v.size()*sizeof(float));
+    o.manifest << file << '\t' << name << '\t' << ggml_type_name(t->type) << '\t'
+               << t->ne[0] << '\t' << t->ne[1] << '\t' << t->ne[2] << '\t' << t->ne[3] << '\n';
 }
 
 static bool observe(ggml_tensor * t, bool ask, void * ud) {
@@ -120,24 +191,23 @@ static bool observe(ggml_tensor * t, bool ask, void * ud) {
     const bool router = starts_with(t->name, "ffn_moe_probs_biased-");
     const bool indexer = starts_with(t->name, "indexer_score-");
     const bool dumped = o.dump.count(t->name) != 0;
+    std::vector<std::pair<std::string, const ggml_tensor *>> inputs;
+    for (const auto & in : op_inputs(t)) {
+        if (o.dump.count(in.first)) inputs.push_back(in);
+    }
     if (ask) {
-        return router || indexer || dumped;
+        return router || indexer || dumped || !inputs.empty();
     }
     if (router) {
         for (float x : dense(t)) {
             if (!std::isfinite(x)) { fprintf(stderr, "non-finite router score in %s\n", t->name); exit(1); }
         }
-        check_ties(o, t, o.n_expert_used, false, o.router_cols);
+        check_ties(o, t, o.n_expert_used, false, true, o.router_cols);
     }
-    if (indexer) check_ties(o, t, o.n_top_pool, true, o.indexer_cols);
-    if (dumped) {
-        const std::vector<float> v = dense(t);
-        const std::string file = "p" + std::to_string(o.prompt) + "-s" + std::to_string(o.step) + "-" + t->name + ".bin";
-        std::ofstream f(o.out + "/" + file, std::ios::binary);
-        f.write((const char *) v.data(), v.size()*sizeof(float));
-        o.manifest << file << '\t' << t->name << '\t' << ggml_type_name(t->type) << '\t'
-                   << t->ne[0] << '\t' << t->ne[1] << '\t' << t->ne[2] << '\t' << t->ne[3] << '\n';
-    }
+    if (indexer) check_ties(o, t, o.n_top_pool, true, false, o.indexer_cols);
+    // the op has run and nothing after it has, so its inputs still hold their values
+    for (const auto & in : inputs) write_dump(o, in.first, in.second);
+    if (dumped) write_dump(o, t->name, t);
     return true;
 }
 
@@ -169,7 +239,7 @@ static uint64_t file_fnv(const char * path) {
 
 int main(int argc, char ** argv) {
     if (argc < 5) {
-        fprintf(stderr, "usage: opdump MODEL PROMPTS N_GEN THREADS [--observe] [--dump NAMES --out DIR]\n");
+        fprintf(stderr, "usage: opdump MODEL PROMPTS N_GEN THREADS [--observe] [--seqs] [--dump NAMES --out DIR]\n");
         return 2;
     }
     const char * model_path = argv[1];
@@ -178,9 +248,11 @@ int main(int argc, char ** argv) {
     const int threads = atoi(argv[4]);
     Observer obs;
     bool observe_on = false;
+    bool seqs = false;
     for (int i = 5; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--observe") observe_on = true;
+        else if (a == "--seqs") seqs = true;
         else if (a == "--dump" && i + 1 < argc) {
             std::stringstream s(argv[++i]);
             std::string n;
@@ -214,16 +286,30 @@ int main(int argc, char ** argv) {
         obs.n_top_pool = meta_u32("glm5-next.attention.indexer.top_k") / meta_u32("glm5-next.attention.indexer.kpool");
     }
 
+    // groups of prompts decoded together in one context: each prompt alone, or with --seqs all of
+    // them as parallel sequences (prompt i is sequence i)
+    std::vector<std::vector<size_t>> groups;
+    if (seqs) {
+        groups.emplace_back();
+        for (size_t pi = 0; pi < prompts.size(); ++pi) {
+            if (prompts[pi].size() != prompts[0].size()) { fprintf(stderr, "--seqs needs prompts of one length\n"); return 2; }
+            groups[0].push_back(pi);
+        }
+    } else {
+        for (size_t pi = 0; pi < prompts.size(); ++pi) groups.push_back({pi});
+    }
     size_t max_prompt = 0;
     for (const auto & p : prompts) max_prompt = std::max(max_prompt, p.size());
 
+    struct Result { std::vector<llama_token> generated; std::string fnvs; uint64_t chain = FNV_INIT; };
+    std::vector<Result> results(prompts.size());
     std::vector<std::string> argmax_ties;
-    std::string json = "{\"gguf_fnv1a64\": \"" + hex(file_fnv(model_path)) + "\", \"prompts\": [";
-    for (size_t pi = 0; pi < prompts.size(); ++pi) {
+    for (const auto & group : groups) {
+        const uint32_t n_seq = (uint32_t) group.size();
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = (uint32_t) (max_prompt + n_gen + 16);
-        cp.n_batch = cp.n_ubatch = (uint32_t) max_prompt;
-        cp.n_seq_max = 1;
+        cp.n_ctx = n_seq * (uint32_t) (max_prompt + n_gen + 16);
+        cp.n_batch = cp.n_ubatch = n_seq * (uint32_t) max_prompt;
+        cp.n_seq_max = n_seq;
         cp.n_threads = cp.n_threads_batch = threads;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         cp.no_perf = true;
@@ -234,44 +320,64 @@ int main(int argc, char ** argv) {
         llama_context * ctx = llama_init_from_model(model, cp);
         if (!ctx) { fprintf(stderr, "context failed\n"); return 1; }
 
-        obs.prompt = (int) pi;
-        std::vector<llama_token> prompt = prompts[pi];
-        std::vector<llama_token> generated;
-        std::string fnvs;
-        uint64_t chain = FNV_INIT;
-        llama_token next = 0;
+        obs.prompt = (int) group[0];
+        llama_batch b = llama_batch_init((int32_t) (n_seq * max_prompt), 0, 1);
+        std::vector<int32_t> last(n_seq); // batch index of each sequence's logits row
+        std::vector<llama_token> next(n_seq, 0);
         for (int step = 0; step <= n_gen; ++step) {
             obs.step = step;
-            llama_batch b = step == 0 ? llama_batch_get_one(prompt.data(), (int32_t) prompt.size())
-                                      : llama_batch_get_one(&next, 1);
-            if (llama_decode(ctx, b) != 0) { fprintf(stderr, "decode failed at step %d\n", step); return 1; }
-            const float * logits = llama_get_logits_ith(ctx, -1);
-            const uint64_t h = fnv_step(FNV_INIT, (const uint8_t *) logits, (size_t) n_vocab*sizeof(float));
-            chain = fnv_step(chain, (const uint8_t *) logits, (size_t) n_vocab*sizeof(float));
-            fnvs += (step ? ", \"" : "\"") + hex(h) + "\"";
-            if (step == n_gen) break;
-            for (int i = 0; i < n_vocab; ++i) {
-                if (!std::isfinite(logits[i])) { fprintf(stderr, "non-finite logit at prompt %zu step %d\n", pi, step); return 1; }
-            }
-            next = 0;
-            for (int i = 1; i < n_vocab; ++i) if (logits[i] > logits[next]) next = i;
-            for (int i = next + 1; i < n_vocab; ++i) {
-                if (logits[i] == logits[next]) {
-                    argmax_ties.push_back("argmax prompt " + std::to_string(pi) + " step " + std::to_string(step));
-                    break;
+            b.n_tokens = 0;
+            for (uint32_t s = 0; s < n_seq; ++s) {
+                const auto & prompt = prompts[group[s]];
+                const size_t n = step == 0 ? prompt.size() : 1;
+                for (size_t t = 0; t < n; ++t) {
+                    const int32_t i = b.n_tokens++;
+                    b.token[i] = step == 0 ? prompt[t] : next[s];
+                    b.pos[i] = (llama_pos) (step == 0 ? t : prompt.size() - 1 + step);
+                    b.n_seq_id[i] = 1;
+                    b.seq_id[i][0] = (llama_seq_id) s;
+                    b.logits[i] = t + 1 == n;
+                    last[s] = i;
                 }
             }
-            generated.push_back(next);
+            if (llama_decode(ctx, b) != 0) { fprintf(stderr, "decode failed at step %d\n", step); return 1; }
+            for (uint32_t s = 0; s < n_seq; ++s) {
+                const size_t pi = group[s];
+                Result & r = results[pi];
+                const float * logits = llama_get_logits_ith(ctx, last[s]);
+                const uint64_t h = fnv_step(FNV_INIT, (const uint8_t *) logits, (size_t) n_vocab*sizeof(float));
+                r.chain = fnv_step(r.chain, (const uint8_t *) logits, (size_t) n_vocab*sizeof(float));
+                r.fnvs += (step ? ", \"" : "\"") + hex(h) + "\"";
+                if (step == n_gen) continue;
+                for (int i = 0; i < n_vocab; ++i) {
+                    if (!std::isfinite(logits[i])) { fprintf(stderr, "non-finite logit at prompt %zu step %d\n", pi, step); return 1; }
+                }
+                llama_token best = 0;
+                for (int i = 1; i < n_vocab; ++i) if (logits[i] > logits[best]) best = i;
+                for (int i = best + 1; i < n_vocab; ++i) {
+                    if (logits[i] == logits[best]) {
+                        argmax_ties.push_back("argmax prompt " + std::to_string(pi) + " step " + std::to_string(step));
+                        break;
+                    }
+                }
+                next[s] = best;
+                r.generated.push_back(best);
+            }
         }
+        llama_batch_free(b);
         llama_free(ctx);
+    }
 
-        auto ids = [](const std::vector<llama_token> & v) {
-            std::string s = "[";
-            for (size_t i = 0; i < v.size(); ++i) s += (i ? ", " : "") + std::to_string(v[i]);
-            return s + "]";
-        };
-        json += std::string(pi ? ", " : "") + "{\"prompt\": " + ids(prompt) + ", \"generated\": " + ids(generated) +
-                ", \"logits_fnv\": [" + fnvs + "], \"chain\": \"" + hex(chain) + "\"}";
+    auto ids = [](const std::vector<llama_token> & v) {
+        std::string s = "[";
+        for (size_t i = 0; i < v.size(); ++i) s += (i ? ", " : "") + std::to_string(v[i]);
+        return s + "]";
+    };
+    std::string json = "{\"gguf_fnv1a64\": \"" + hex(file_fnv(model_path)) + "\", \"prompts\": [";
+    for (size_t pi = 0; pi < prompts.size(); ++pi) {
+        const Result & r = results[pi];
+        json += std::string(pi ? ", " : "") + "{\"prompt\": " + ids(prompts[pi]) + ", \"generated\": " + ids(r.generated) +
+                ", \"logits_fnv\": [" + r.fnvs + "], \"chain\": \"" + hex(r.chain) + "\"}";
     }
     json += "]";
     std::vector<std::string> found = argmax_ties;

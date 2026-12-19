@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Small reproducible benchmark suite for `fwe generate`.
 
-Three workloads (prompts in bench/prompts/, rebuilt by make_prompts.py):
+Four workloads (prompts in bench/prompts/, rebuilt by make_prompts.py):
   chat    ~300-token ChatML prompt, greedy, 256 generated tokens
-  medium  1,768-token prompt (first 6,400 bytes of long), greedy, 64 generated tokens
+  prefill 1,768-token prompt (first 6,400 bytes of long), greedy, 64 generated tokens
+  medium  ~3.4k-token ChatML prompt (fixed source corpus), greedy, 128 generated tokens
   long    ~30k-token ChatML prompt (fixed source corpus), greedy, 128 generated tokens
 
 Each run is one `fwe generate --print-ids --profile` process pinned like production
@@ -43,7 +44,8 @@ HERE = Path(__file__).resolve().parent
 
 WORKLOADS = {
     "chat": {"prompt": "chat.txt", "max_tokens": 256},
-    "medium": {"prompt": "medium.txt", "max_tokens": 64},
+    "prefill": {"prompt": "prefill.txt", "max_tokens": 64},
+    "medium": {"prompt": "medium.txt", "max_tokens": 128},
     "long": {"prompt": "long.txt", "max_tokens": 128},
 }
 

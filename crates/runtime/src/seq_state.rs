@@ -14,6 +14,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::cache::LayerCache;
+
 static NEXT_FAMILY: AtomicU64 = AtomicU64::new(1);
 
 /// Identity of the runner shape a [`SeqState`] was allocated for.
@@ -152,14 +154,14 @@ impl DraftHidden {
 
 /// One conversation's resident state for a runner whose layer caches are `C`.
 #[derive(Debug)]
-pub struct SeqState<C> {
+pub struct SeqState<C: LayerCache> {
     family: SeqFamily,
     cache: Box<C>,
     trunk: TrunkHidden,
     draft: DraftHidden,
 }
 
-impl<C> SeqState<C> {
+impl<C: LayerCache> SeqState<C> {
     /// Wraps `cache` with empty hidden buffers: `trunk_width * max_trunk_cols` values for the
     /// trunk columns and `draft_width` for the draft step. Returns `None` on size overflow.
     #[must_use]
@@ -210,16 +212,84 @@ impl<C> SeqState<C> {
     pub(crate) fn draft_mut(&mut self) -> &mut DraftHidden {
         &mut self.draft
     }
+
+    /// Total heap bytes backing the layer cache plus the trunk and draft hidden buffers.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        self.cache
+            .allocated_bytes()
+            .saturating_add(core::mem::size_of_val(self.trunk.buffer()))
+            .saturating_add(core::mem::size_of_val(self.draft.values()))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use core::fmt;
+
     use super::*;
+
+    #[derive(Debug)]
+    struct StubCache {
+        bytes: usize,
+    }
+
+    #[derive(Debug)]
+    struct StubCacheError;
+
+    impl fmt::Display for StubCacheError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "stub cache error")
+        }
+    }
+
+    impl std::error::Error for StubCacheError {}
+
+    impl LayerCache for StubCache {
+        type Snapshot = ();
+        type Error = StubCacheError;
+
+        fn reset(&mut self) {}
+
+        fn rollback_mtp_to(&mut self, _new_seq_len: usize) -> Result<(), Self::Error> {
+            Err(StubCacheError)
+        }
+
+        fn mtp_seq_len(&self) -> Option<usize> {
+            None
+        }
+
+        fn allocate_trunk_snapshot(&self) -> Result<Box<Self::Snapshot>, Self::Error> {
+            Ok(Box::new(()))
+        }
+
+        fn capture_trunk_snapshot(
+            &self,
+            _snapshot: &mut Self::Snapshot,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn restore_trunk(&mut self, _snapshot: &Self::Snapshot) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn allocated_bytes(&self) -> usize {
+            self.bytes
+        }
+    }
 
     #[test]
     fn trunk_columns_are_valid_only_after_a_pass() -> Result<(), &'static str> {
-        let mut seq =
-            SeqState::new(SeqFamily::unique(), Box::new(()), 3, 2, 3).ok_or("size overflow")?;
+        let mut seq = SeqState::new(
+            SeqFamily::unique(),
+            Box::new(StubCache { bytes: 64 }),
+            3,
+            2,
+            3,
+        )
+        .ok_or("size overflow")?;
+        assert_eq!(seq.allocated_bytes(), 64 + (3 * 2 + 3) * 4);
         assert!(seq.trunk().col(0).is_none());
         seq.trunk_mut().buffer_mut()[3..6].copy_from_slice(&[1.0, 2.0, 3.0]);
         seq.trunk_mut().set_valid(7, 2);
@@ -237,8 +307,14 @@ mod tests {
 
     #[test]
     fn draft_hidden_tracks_its_position() -> Result<(), &'static str> {
-        let mut seq =
-            SeqState::new(SeqFamily::unique(), Box::new(()), 1, 1, 2).ok_or("size overflow")?;
+        let mut seq = SeqState::new(
+            SeqFamily::unique(),
+            Box::new(StubCache { bytes: 0 }),
+            1,
+            1,
+            2,
+        )
+        .ok_or("size overflow")?;
         assert_eq!(seq.draft().pos(), None);
         seq.draft_mut().values_mut().copy_from_slice(&[4.0, 5.0]);
         seq.draft_mut().set_valid(11);
