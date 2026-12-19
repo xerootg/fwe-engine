@@ -1925,7 +1925,10 @@ fn extract_glm5_config_from<'a>(
     }
 
     let block_count = meta_req_usize(metadata, "glm5-next.block_count")?;
-    if block_count == 0 || block_count > MAX_MODEL_LAYERS {
+    if block_count == 0 {
+        return Err(GgufError::InvalidMetadataValue("glm5-next.block_count"));
+    }
+    if block_count > MAX_MODEL_LAYERS {
         return Err(GgufError::LimitExceeded {
             field: "glm5-next.block_count",
             actual: block_count as u64,
@@ -3206,6 +3209,36 @@ mod tests {
                 "expected rejection when `{missing_key}` is omitted"
             );
         }
+
+        let zero_blocks = dir.path().join("glm5_zero_blocks.gguf");
+        write_test_glm5_gguf(
+            &zero_blocks,
+            &[("glm5-next.block_count", GgufValue::U32(0))],
+            &[],
+            &[64, 300],
+        )?;
+        assert!(matches!(
+            GgufFile::open(&zero_blocks)?.extract_glm5_config(),
+            Err(GgufError::InvalidMetadataValue("glm5-next.block_count"))
+        ));
+
+        let over_blocks = dir.path().join("glm5_over_blocks.gguf");
+        write_test_glm5_gguf(
+            &over_blocks,
+            &[(
+                "glm5-next.block_count",
+                GgufValue::U32((MAX_MODEL_LAYERS + 1) as u32),
+            )],
+            &[],
+            &[64, 300],
+        )?;
+        assert!(matches!(
+            GgufFile::open(&over_blocks)?.extract_glm5_config(),
+            Err(GgufError::LimitExceeded {
+                field: "glm5-next.block_count",
+                ..
+            })
+        ));
 
         let shape_bad = dir.path().join("glm5_bad_shape.gguf");
         write_test_glm5_gguf(&shape_bad, &[], &[], &[64, 299])?;

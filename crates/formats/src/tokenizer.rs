@@ -767,8 +767,8 @@ impl BpeTokenizer {
                     _ => TokenKind::Unused,
                 };
             }
-            apply_fork_token_attr_overrides(&vocab, &mut token_kinds);
         }
+        apply_fork_token_attr_overrides(&vocab, &mut token_kinds);
         let (added_tokens, added_first_bytes_all, added_first_bytes_user) =
             build_added_tokens(&vocab, &token_kinds);
         let direct_token_to_id = build_direct_lookup(&vocab, &token_kinds, ignore_merges);
@@ -2345,6 +2345,23 @@ mod tests {
             assert_eq!(reloaded.decode(&[id], false)?, tok_str);
         }
         assert_eq!(reloaded.decode(&[154_856], false)?, "");
+
+        // Omitting `token_type` (`None`) still promotes fork-recognized EOG/FIM tokens to `Control`.
+        let untyped = BpeTokenizer::from_parts_with_pre_tokenizer(
+            vocab.clone(),
+            &[],
+            None,
+            None,
+            Some(154_820),
+            None,
+            Arc::new(Glm4Split),
+            true,
+        )?;
+        assert!(untyped.is_special_token(154_820)); // `<|endoftext|>`
+        assert!(untyped.is_special_token(154_838)); // `<|code_prefix|>`
+        assert_eq!(untyped.encode("<|code_prefix|>", true), vec![154_838]);
+        assert_ne!(untyped.encode("<|code_prefix|>", false), vec![154_838]);
+        assert_eq!(untyped.decode(&[154_838], true)?, "");
 
         // Byte-fallback (`TOKEN_TYPE_BYTE`) must be rejected.
         let mut bad_types = types;

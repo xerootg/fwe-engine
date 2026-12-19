@@ -820,11 +820,6 @@ impl Glm5Config {
     }
 
     #[must_use]
-    pub const fn ffn_spec(&self) -> &Glm5FfnSpec {
-        &self.ffn
-    }
-
-    #[must_use]
     pub const fn dense_ffn(&self) -> usize {
         self.ffn.dense_ffn()
     }
