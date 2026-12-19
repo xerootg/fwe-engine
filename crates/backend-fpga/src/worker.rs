@@ -58,6 +58,8 @@ pub(crate) enum WorkerExecutor {
         slices: Vec<(UploadedWeightSlice, Vec<Iq4XsBlock>)>,
         /// Columns per simulated engine job (the `K_MAX` a bitstream would report).
         job_columns: usize,
+        /// Whether the simulated bitstream exposes a descriptor queue (`Q_PARAMS != 0`).
+        has_queue: bool,
     },
     Xdma {
         device: Box<XdmaDevice>,
@@ -178,7 +180,9 @@ impl AsyncFpgaWorker {
             WorkerExecutor::Xdma { device } => device.job_columns(),
         };
         let queue_depth = match &executor {
-            WorkerExecutor::Simulated { .. } => Some(crate::queue::SIMULATED_QUEUE_DEPTH),
+            WorkerExecutor::Simulated { has_queue, .. } => {
+                has_queue.then_some(crate::queue::SIMULATED_QUEUE_DEPTH)
+            }
             WorkerExecutor::Xdma { device } => device.queue_params().map(|q| q.depth()),
         };
 
@@ -870,6 +874,7 @@ fn execute_descriptor(
                 WorkerExecutor::Simulated {
                     slices,
                     job_columns,
+                    ..
                 } => {
                     let expected_handle = UploadedWeightSlice {
                         ddr_base: desc.weight_ddr_addr,
