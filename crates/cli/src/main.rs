@@ -105,6 +105,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "bench-fpga-queue" => fpga_queue_bench::cmd_bench_fpga_queue(&args[1..]),
         "bench-fpga-moe" => fpga_moe_bench::cmd_bench_fpga_moe(&args[1..]),
         "bench-q8k" => q8k_bench::cmd_bench_q8k(&args[1..]),
+        "bench-qsa" => cmd_bench_qsa(&args[1..]),
         "verify-split" => {
             if args.len() > 1 {
                 return Err("usage: fwe verify-split".into());
@@ -183,6 +184,9 @@ fn print_usage() {
     );
     println!(
         "  bench-q8k [--threads N] [--widths 5120,17408] [--k 1,2] [--iters N] [--warmup N]  Q8_K activation quantize time, calling thread vs worker pool"
+    );
+    println!(
+        "  bench-qsa [--n-pos N] [--iters N]  Qwen4 QSA decode attention: serial kernel vs barrier-free stub vs split design, one Q8_0 KV layer"
     );
 }
 
@@ -1767,6 +1771,64 @@ fn cmd_bench_cuda(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             ));
         }
         println!("{line}");
+    }
+    Ok(())
+}
+
+fn cmd_bench_qsa(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    const USAGE: &str = "usage: fwe bench-qsa [--n-pos N] [--iters N]";
+    let mut n_pos = 3424usize;
+    let mut iters = 20usize;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let value =
+            |it: &mut std::slice::Iter<'_, String>| -> Result<usize, Box<dyn std::error::Error>> {
+                it.next()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| USAGE.into())
+            };
+        match arg.as_str() {
+            "--n-pos" => n_pos = value(&mut it)?,
+            "--iters" => iters = value(&mut it)?,
+            other => return Err(format!("unknown flag `{other}`\n{USAGE}").into()),
+        }
+    }
+    // Small budget: the bench allocates its own buffers (a few MiB) outside the staging arena.
+    let mut gpu = CudaBackend::initialize_with_limits(0, 16 * 1024 * 1024, 256, 256)?;
+    let report = gpu.bench_qsa_decode(n_pos, iters)?;
+    println!(
+        "bench-qsa on {}: {} positions in one Q8_0 KV layer, {} q heads x {} kv heads x head_dim {}, {} timed launches each",
+        report.device,
+        report.n_pos,
+        fwe_backend_cuda::qsa_bench::Q4_QSA_Q_HEADS,
+        fwe_backend_cuda::qsa_bench::Q4_QSA_KV_HEADS,
+        fwe_backend_cuda::qsa_bench::Q4_QSA_HEAD_DIM,
+        report.iters
+    );
+    for c in &report.cases {
+        println!(
+            "  {:6} ({:4} positions): serial {:.3} ms | stub (no barriers) {:.3} ms | split {:.3} ms = score {:.3} + prep {:.3} + recur {:.3} | {}",
+            c.label,
+            c.n_attend,
+            c.serial_ms,
+            c.stub_ms,
+            c.split_ms,
+            c.score_ms,
+            c.prep_ms,
+            c.recur_ms,
+            if c.bit_exact {
+                "split output bit-exact".to_owned()
+            } else {
+                format!(
+                    "split output differs: {} of {} elements, max abs diff {:.3e}",
+                    c.mismatches,
+                    fwe_backend_cuda::qsa_bench::Q4_QSA_Q_HEADS
+                        * fwe_backend_cuda::qsa_bench::Q4_QSA_HEAD_DIM,
+                    c.max_abs_diff
+                )
+            }
+        );
     }
     Ok(())
 }
