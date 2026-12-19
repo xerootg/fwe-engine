@@ -11,6 +11,7 @@ fork's CPU build at the commit and flags pinned in `docs/spec/glm-5.3-flash/READ
 | `quantdump.cpp` | For every quantized tensor: digests of the dequantized rows, of the `vec_dot` results against a fixed activation and of that activation's quantized bytes, one long `vec_dot` over the whole tensor, and the quantization of an activation built to hit rounding ties. Line format in its header. `run_fork.sh` writes its output as `ggml_dots.txt`. |
 | `dump_ops.sh FORK_DIR OUT NAMES [SEQS [TOKENS]]` | Named graph tensors of the tiny GGUF for the component tests: the first three tokens of the first prompt as one batch, then two decode steps, one thread (opdump `--observe --dump`). With `SEQS` > 1, that many sequences of three tokens share every batch (opdump `--seqs`). With `TOKENS` (one sequence only), the batch is the first `TOKENS` tokens of the first prompt that long. |
 | `clampdump.cpp` | The fork's `ggml_swiglu_clamp` on a built row with values on, inside and past both limits, and layer 0's dense FFN on built inputs scaled until most gate and up values are clamped (the tiny GGUF's own activations never reach the limit). Built values and file names in its header. |
+| `fattndump.cpp` | The fork's CPU flash attention at the real latent width (512) on built inputs, one query at a time with 64 heads and through the tiled path, including queries that see no cell. Built values and file names in its header. |
 | `prompts.txt` | The three prompts of the golds, as token ids (5, 37 and 131 tokens). |
 | `inventory.py OUT SHARD...` | Metadata, per-role tensor types and the embedded chat template of a GGUF, from its headers only. Needs the fork's `gguf-py`. |
 
@@ -78,4 +79,28 @@ g++ -O2 -std=c++17 -I /path/to/llama-fork/ggml/include tools/glm5-ref/clampdump.
   -L /path/to/llama-fork/build-cpu/bin -Wl,-rpath,/path/to/llama-fork/build-cpu/bin -lggml -lggml-base -lggml-cpu
 mkdir -p /tmp/clamp && /tmp/clampdump /tmp/ffn/tiny.gguf /tmp/clamp
 cp /tmp/clamp/*.bin /tmp/clamp/manifest.tsv crates/glm5-fixture/data/ffn/clamp/
+```
+
+`mla/tokens-N/` for N in 1, 3, 4, 5, 37, 64 and 131 (same build): layer 3, the first latent
+attention layer, with the first N tokens of a gold prompt as one batch; only the last step's cache
+is kept (it holds every row):
+
+```sh
+names=attn_norm-3,q_resid-3,kv_cmpr-3,mla_q-3,q_absorbed-3,mla_cache-3,mla_mask-3,mla_fattn-3,fattn_mla-3,kqv_out-3,attn_out-3
+for n in 1 3 4 5 37 64 131; do
+  tools/glm5-ref/dump_ops.sh /path/to/llama-fork /tmp/mla$n "$names" 1 $n
+  d=crates/glm5-fixture/data/mla/tokens-$n; mkdir -p $d
+  grep -v -E '^p0-s[01]-mla_cache' /tmp/mla$n/manifest.tsv > $d/manifest.tsv
+  for f in $(cut -f1 $d/manifest.tsv); do cp /tmp/mla$n/$f $d/; done
+done
+```
+
+`mla/wide/` (same build), only the outputs; the test rebuilds the inputs:
+
+```sh
+g++ -O2 -std=c++17 -I /path/to/llama-fork/ggml/include tools/glm5-ref/fattndump.cpp -o /tmp/fattndump \
+  -L /path/to/llama-fork/build-cpu/bin -Wl,-rpath,/path/to/llama-fork/build-cpu/bin -lggml -lggml-base -lggml-cpu
+mkdir -p /tmp/fattn && /tmp/fattndump /tmp/fattn
+grep _out /tmp/fattn/manifest.tsv > crates/glm5-fixture/data/mla/wide/manifest.tsv
+cp /tmp/fattn/p0-s0-*_out.bin crates/glm5-fixture/data/mla/wide/
 ```

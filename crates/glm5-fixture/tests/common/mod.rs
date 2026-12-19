@@ -73,7 +73,9 @@ impl Dumps {
             .dims
             .get(&file)
             .ok_or_else(|| format!("no dump {file}"))?;
-        if ty != T::TYPE {
+        // The dumper widens F16 tensors to f32.
+        let stored = if ty == "f16" { "f32" } else { ty.as_str() };
+        if stored != T::TYPE {
             return Err(format!("{file} holds {ty}, not {}", T::TYPE).into());
         }
         let bytes = std::fs::read(self.dir.join(&file))?;

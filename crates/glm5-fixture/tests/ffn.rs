@@ -12,10 +12,12 @@
 //! values on, inside and past both limits, and layer 0's dense FFN on built inputs scaled until
 //! most gate and up values are clamped.
 
+mod built;
 mod common;
 
 use std::error::Error;
 
+use built::h;
 use common::{Dumps, bits};
 
 use fwe_core::ggml_dot::{DotMatrix, DotWeight};
@@ -252,15 +254,6 @@ fn moe_ffn_matches_the_fork_cpu_build() -> TestResult {
         assert_eq!(tokens, TOKENS);
     }
     Ok(())
-}
-
-/// clampdump.cpp's built values: quantdump.cpp's libm-free activation `h(c)` in `[-1, 1)`.
-fn h(c: u32) -> f32 {
-    let mut x = c.wrapping_mul(0x9E37_79B1);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x2C1B_3C6D);
-    x ^= x >> 12;
-    ((x >> 8) as i32 - 0x80_0000) as f32 / 8_388_608.0
 }
 
 /// clampdump.cpp's special gate values, on, inside and past both limits.

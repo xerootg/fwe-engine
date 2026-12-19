@@ -9,6 +9,8 @@
 //! follows the intrinsics lane by lane; `vfmaq_f32` and `vfmsq_f32` are single roundings, so they
 //! are `mul_add` too.
 
+use crate::quant::f16_to_f32;
+
 /// Why an op could not run on the slices it was given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpError {
@@ -112,6 +114,72 @@ pub fn vec_dot_f32(x: &[f32], y: &[f32]) -> Result<f32, OpError> {
     Ok((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
 }
 
+/// Values `ggml_vec_dot_f16_f32` widens and dots per step on a NEON build.
+pub const F16_DOT_CHUNK: usize = 64;
+
+/// `ggml_vec_dot_f16_f32` (NEON build without AVX): `x` (F16 bits) is widened to `f32` in chunks
+/// of [`F16_DOT_CHUNK`], each chunk is a [`vec_dot_f32`] with the matching part of `y`, and the
+/// chunk results are summed in `f64` in order and rounded to `f32` once. The fork's last, shorter
+/// chunk would go through `ggml_vec_dot_f32`'s tail loop, so rows that are not whole chunks are
+/// refused.
+pub fn vec_dot_f16_f32(x: &[u16], y: &[f32]) -> Result<f32, OpError> {
+    if x.is_empty() {
+        return Err(OpError::Empty);
+    }
+    if y.len() != x.len() {
+        return Err(OpError::Length {
+            expected: x.len(),
+            actual: y.len(),
+        });
+    }
+    if !x.len().is_multiple_of(F16_DOT_CHUNK) {
+        return Err(OpError::Step {
+            step: F16_DOT_CHUNK,
+            actual: x.len(),
+        });
+    }
+    let mut sum = 0.0_f64;
+    let mut wide = [0.0_f32; F16_DOT_CHUNK];
+    for (xs, ys) in x
+        .as_chunks::<F16_DOT_CHUNK>()
+        .0
+        .iter()
+        .zip(y.as_chunks::<F16_DOT_CHUNK>().0)
+    {
+        for (w, &h) in wide.iter_mut().zip(xs) {
+            *w = f16_to_f32(h);
+        }
+        sum += f64::from(vec_dot_f32(&wide, ys)?);
+    }
+    Ok(sum as f32)
+}
+
+/// `ggml_vec_soft_max_f32` on a NEON build: `y[i] = exp(x[i] - max)` and the sum of the `y`, in
+/// `f64`. Each whole group of four from the row's start takes ggml's polynomial `ggml_v_expf` and
+/// adds its four values as `(y0 + y1) + (y2 + y3)` (`vaddvq_f32`) before widening; the last
+/// `len % 4` values use the C library's `expf` and are widened one by one.
+pub fn soft_max_f32(x: &[f32], max: f32, y: &mut [f32]) -> Result<f64, OpError> {
+    check_lengths(x, y.len())?;
+    let vector = x.len() - x.len() % 4;
+    let mut sum = 0.0_f64;
+    for (xs, ys) in x[..vector]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(y[..vector].as_chunks_mut::<4>().0)
+    {
+        for (o, &v) in ys.iter_mut().zip(xs) {
+            *o = neon_expf(v - max);
+        }
+        sum += f64::from((ys[0] + ys[1]) + (ys[2] + ys[3]));
+    }
+    for (o, &v) in y[vector..].iter_mut().zip(&x[vector..]) {
+        *o = (v - max).exp();
+        sum += f64::from(*o);
+    }
+    Ok(sum)
+}
+
 /// `ggml_vec_mad_f32`: `y[i] += x[i] * v`, one fused multiply-add per element (the NEON loop and
 /// the scalar tail both fuse).
 pub fn vec_mad_f32(y: &mut [f32], x: &[f32], v: f32) -> Result<(), OpError> {
@@ -198,6 +266,45 @@ fn neon_expf(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vec_dot_f16_f32_takes_whole_chunks_and_sums_them_in_f64() {
+        let one = crate::quant::f32_to_f16(1.0);
+        let x = [one; 2 * F16_DOT_CHUNK];
+        let y = [0.5_f32; 2 * F16_DOT_CHUNK];
+        assert_eq!(vec_dot_f16_f32(&x, &y), Ok(64.0));
+        assert_eq!(
+            vec_dot_f16_f32(&x[..F16_DOT_CHUNK - 16], &y[..F16_DOT_CHUNK - 16]),
+            Err(OpError::Step {
+                step: F16_DOT_CHUNK,
+                actual: F16_DOT_CHUNK - 16
+            })
+        );
+        assert!(matches!(
+            vec_dot_f16_f32(&x, &y[1..]),
+            Err(OpError::Length { .. })
+        ));
+        // Chunk sums 2^24, 1 and 1: an f32 running sum would round 2^24 + 1 to 2^24 twice; the
+        // f64 sum is exact and rounds once.
+        let x = [one; 3 * F16_DOT_CHUNK];
+        let mut y = [0.0_f32; 3 * F16_DOT_CHUNK];
+        y[0] = 16_777_216.0;
+        y[F16_DOT_CHUNK] = 1.0;
+        y[2 * F16_DOT_CHUNK] = 1.0;
+        assert_eq!(vec_dot_f16_f32(&x, &y), Ok(16_777_218.0));
+    }
+
+    #[test]
+    fn soft_max_f32_sums_groups_of_four_then_the_tail() {
+        let x = [0.0_f32; 6];
+        let mut y = [0.0_f32; 6];
+        assert_eq!(soft_max_f32(&x, 0.0, &mut y), Ok(6.0));
+        assert!(y.iter().all(|&v| v == 1.0));
+        let x = [f32::NEG_INFINITY; 4];
+        let mut y = [1.0_f32; 4];
+        assert_eq!(soft_max_f32(&x, 0.0, &mut y), Ok(0.0));
+        assert!(y.iter().all(|&v| v.to_bits() == 0));
+    }
 
     #[test]
     fn vec_dot_f32_takes_whole_steps_only() {

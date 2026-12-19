@@ -14,6 +14,7 @@ pub mod ggml_ops;
 pub mod ggml_quant;
 pub mod glm5;
 pub mod glm5_ffn;
+pub mod glm5_mla;
 pub mod kda;
 pub mod ops;
 pub mod quant;
