@@ -38,7 +38,14 @@ use fwe_core::ggml_quant::QuantType;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use fwe_core::ggml_quant::{IQ3S_GRID, IQ3XXS_GRID};
 use fwe_core::ops::GdnOutputGateAct;
+use fwe_core::reference_order::{CudaFloatProfile, ReferenceOrder, RowOrder};
 use fwe_core::tensor::{ColumnBatch, DeviceKind, WeightFormat};
+
+/// Compile-time floating-point reference order implemented by `fwe-backend-cuda` dense GEMV.
+pub const REFERENCE_ORDER: ReferenceOrder = ReferenceOrder::CudaMmvq {
+    rows: RowOrder::FourWarp,
+    float: CudaFloatProfile::CudaFastMath,
+};
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use core::ffi::c_void;
