@@ -77,10 +77,10 @@ pub trait ModelRunner {
         trunk_col: usize,
     ) -> Result<&[f32], Self::Error>;
 
-    /// Advances a speculative verification batch `tokens` (`[cur_tok, drafts..]`) while capturing
-    /// the post-column-0 rollback snapshot into `snap_col0` so [`Self::restore_trunk`] can rewind
-    /// rejected draft tokens in place. Subsequent [`Self::project_logits`] calls inspect columns
-    /// `0..tokens.len()`.
+    /// Advances a speculative verification batch `tokens` (`2..=MAX_DECODE_COLUMNS`,
+    /// `[cur_tok, drafts..]`) while capturing the post-column-0 rollback snapshot into `snap_col0`
+    /// so [`Self::restore_trunk`] can rewind rejected draft tokens in place. Subsequent
+    /// [`Self::project_logits`] calls inspect columns `0..tokens.len()`.
     fn forward_verify_batch(
         &mut self,
         weights: &mut Self::Weights,

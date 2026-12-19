@@ -400,58 +400,6 @@ impl Qwen35Runner {
         &self.config
     }
 
-    /// Rewinds the host MTP KV cache to `new_seq_len` without touching weights.
-    pub fn rollback_mtp_host_to(&mut self, new_seq_len: usize) -> Result<(), ModelError> {
-        self.seq.cache_mut().rollback_mtp_to(new_seq_len)?;
-        self.seq.draft_mut().clear();
-        Ok(())
-    }
-
-    /// Atomically restores host-only trunk KV cursors, GDN recurrent/conv states, and position
-    /// from `snap`.
-    ///
-    /// Preserves `trunk_hidden_col(col)` for columns `0..snap.preserved_columns()` only when
-    /// `snap` was captured on the immediately preceding pass; otherwise clears trunk columns
-    /// so stale hidden states from an intervening pass can never be read.
-    ///
-    /// Fails cleanly if any layer currently holds accelerator-resident state (use
-    /// [`ModelRunner::restore_trunk`] instead).
-    pub fn restore_trunk_host(&mut self, snap: &TrunkSnapshot) -> Result<(), ModelError> {
-        if self.accel_kv_layers.iter().any(|&a| a) || self.accel_gdn_layers.iter().any(|&a| a) {
-            return Err(ModelError::WeightProvider(
-                "accelerator-resident layers require ModelRunner::restore_trunk",
-            ));
-        }
-        let same_pass = snap.pass_seq() == self.seq.cache().pass_seq();
-        self.seq.cache_mut().restore_trunk(snap)?;
-        self.projected_logit_cols = 0;
-        self.seq.draft_mut().clear();
-        if same_pass {
-            self.seq.trunk_mut().truncate(snap.preserved_columns());
-        } else {
-            self.seq.trunk_mut().clear();
-        }
-        Ok(())
-    }
-
-    /// Resets host KV and GDN state (including any poisoned status) for a fresh sequence.
-    ///
-    /// Fails cleanly if any layer currently holds active accelerator-resident state (use
-    /// [`ModelRunner::reset`] instead).
-    pub fn reset_host(&mut self) -> Result<(), ModelError> {
-        if self.accel_kv_layers.iter().any(|&a| a) || self.accel_gdn_layers.iter().any(|&a| a) {
-            return Err(ModelError::WeightProvider(
-                "accelerator-resident layers require ModelRunner::reset",
-            ));
-        }
-        self.seq.cache_mut().reset();
-        self.projected_logit_cols = 0;
-        self.accel_gdn_snap_pass_seq = None;
-        self.seq.trunk_mut().clear();
-        self.seq.draft_mut().clear();
-        Ok(())
-    }
-
     /// Executes one K-column (`1..=MAX_DECODE_COLUMNS`) trunk forward pass and returns
     /// column-major logits for all `tokens.len()` columns (`tokens.len() * vocab_size`) with
     /// zero hot-path heap allocations.
@@ -460,23 +408,12 @@ impl Qwen35Runner {
         weights: &mut W,
         tokens: &[u32],
     ) -> Result<&[f32], ModelError> {
-        self.forward_columns_with_snapshot(weights, tokens, None)
-    }
-
-    /// Executes one K-column trunk pass while optionally capturing a rollback `TrunkSnapshot`
-    /// immediately after column `snap_col` (`snap_col < tokens.len()`) in every GDN layer.
-    pub fn forward_columns_with_snapshot<W: Qwen35Weights + ?Sized>(
-        &mut self,
-        weights: &mut W,
-        tokens: &[u32],
-        snapshot: Option<(&mut TrunkSnapshot, usize)>,
-    ) -> Result<&[f32], ModelError> {
         let k = tokens.len();
         let d_vocab = self.scratch.dims.vocab;
         self.forward_trunk_impl(
             weights,
             tokens,
-            snapshot,
+            None,
             LogitMode::AllColumns,
             MAX_DECODE_COLUMNS,
         )?;
@@ -927,46 +864,6 @@ impl Qwen35Runner {
         Ok(())
     }
 
-    /// Runs the single-layer Qwen3.8 MTP draft head for `draft_token` fused with caller-supplied
-    /// `trunk_hidden` at sequence position `pos`, returning next-draft logits (`vocab_size`).
-    ///
-    /// Atomic on error: if any step fails after appending to the MTP KV cache, the MTP KV cursor
-    /// is rolled back to its pre-call length.
-    pub fn forward_mtp_draft<W: Qwen35Weights + ?Sized>(
-        &mut self,
-        weights: &mut W,
-        draft_token: u32,
-        trunk_hidden: &[f32],
-        pos: u32,
-    ) -> Result<&[f32], ModelError> {
-        let d = self.scratch.dims;
-        if trunk_hidden.len() != d.hidden {
-            return Err(ModelError::DimensionMismatch {
-                expected: d.hidden,
-                actual: trunk_hidden.len(),
-            });
-        }
-        self.validate_mtp_preconditions(draft_token)?;
-
-        let eps = self.config.rms_norm_eps();
-        let norm_conv = weights.norm_convention();
-        weights.embed_token(draft_token, &mut self.scratch.normed[..d.hidden])?;
-        let enorm_w = weights.mtp_enorm_weight()?;
-        let hnorm_w = weights.mtp_hnorm_weight()?;
-        mtp_fuse_inputs(
-            &self.scratch.normed[..d.hidden],
-            trunk_hidden,
-            enorm_w,
-            hnorm_w,
-            norm_conv,
-            eps,
-            &mut self.scratch.mtp_fused,
-        )?;
-
-        self.run_mtp_body_atomic(weights, pos)?;
-        Ok(&self.scratch.logits[..d.vocab])
-    }
-
     fn validate_mtp_preconditions(&self, draft_token: u32) -> Result<(), ModelError> {
         self.seq.cache().check_healthy()?;
         if self.config.mtp().num_hidden_layers() == 0 {
@@ -1206,16 +1103,6 @@ impl Qwen35Runner {
 
         Ok(())
     }
-
-    /// Runs a single greedy decode step for `token`, returning the argmax next token ID.
-    pub fn decode_greedy_step<W: Qwen35Weights + ?Sized>(
-        &mut self,
-        weights: &mut W,
-        token: u32,
-    ) -> Result<u32, ModelError> {
-        let logits = self.forward_all_column_logits(weights, &[token])?;
-        argmax_token(logits)
-    }
 }
 
 impl ModelRunner for Qwen35Runner {
@@ -1348,6 +1235,12 @@ impl ModelRunner for Qwen35Runner {
         tokens: &[u32],
         snap_col0: &mut TrunkSnapshot,
     ) -> Result<(), Self::Error> {
+        if tokens.len() < 2 || tokens.len() > MAX_DECODE_COLUMNS {
+            return Err(ModelError::InvalidColumnCount {
+                actual: tokens.len(),
+                max: MAX_DECODE_COLUMNS,
+            });
+        }
         self.forward_trunk_impl(
             weights,
             tokens,
@@ -1524,7 +1417,9 @@ impl DraftHead for Qwen35Runner {
         _weights: &mut Self::Weights,
         new_seq_len: usize,
     ) -> Result<(), Self::Error> {
-        self.rollback_mtp_host_to(new_seq_len)
+        self.seq.cache_mut().rollback_mtp_to(new_seq_len)?;
+        self.seq.draft_mut().clear();
+        Ok(())
     }
 }
 
@@ -1973,11 +1868,7 @@ mod tests {
         let mut snap = spec_runner.allocate_trunk_snapshot()?;
         assert!(!snap.is_valid());
         let _ = spec_runner.forward_columns(&mut weights, &[5])?;
-        let _ = spec_runner.forward_columns_with_snapshot(
-            &mut weights,
-            &[11, 17],
-            Some((&mut snap, 0)),
-        )?;
+        spec_runner.forward_verify_batch(&mut weights, &[11, 17], &mut snap)?;
         assert!(snap.is_valid());
         assert_eq!(spec_runner.trunk_position(), 3);
         assert_eq!(snap.trunk_position(), 2);
@@ -2039,12 +1930,18 @@ mod tests {
         let mut snap_a = runner_a.allocate_trunk_snapshot()?;
         let mut snap_a2 = runner_a.allocate_trunk_snapshot()?;
 
-        let _ = runner_a.forward_columns_with_snapshot(
-            &mut weights,
-            &[3, 7],
-            Some((&mut snap_a, 0)),
-        )?;
+        runner_a.forward_verify_batch(&mut weights, &[3, 7], &mut snap_a)?;
         let _ = runner_b.forward_columns(&mut weights, &[3, 7])?;
+
+        // 0. Verify-batch column bounds (`2..=MAX_DECODE_COLUMNS`).
+        assert!(matches!(
+            runner_a.forward_verify_batch(&mut weights, &[5], &mut snap_a2),
+            Err(ModelError::InvalidColumnCount { actual: 1, .. })
+        ));
+        assert!(matches!(
+            runner_a.forward_verify_batch(&mut weights, &[1, 2, 3, 4, 5], &mut snap_a2),
+            Err(ModelError::InvalidColumnCount { actual: 5, .. })
+        ));
 
         // 1. Cross-cache rejection (both on capture and on restore).
         assert_eq!(
@@ -2052,7 +1949,7 @@ mod tests {
             Err(ModelError::Cache(CacheError::InvalidSnapshot))
         );
         assert_eq!(
-            runner_b.forward_columns_with_snapshot(&mut weights, &[5], Some((&mut snap_a, 0))),
+            runner_b.forward_verify_batch(&mut weights, &[5, 6], &mut snap_a),
             Err(ModelError::Cache(CacheError::InvalidSnapshot))
         );
         // Failed precondition on runner_b did not corrupt `snap_a`.
@@ -2062,17 +1959,13 @@ mod tests {
         let bad_tok = runner_a.config().vocab_size() as u32;
         assert!(
             runner_a
-                .forward_columns_with_snapshot(&mut weights, &[bad_tok], Some((&mut snap_a, 0)))
+                .forward_verify_batch(&mut weights, &[bad_tok, 5], &mut snap_a)
                 .is_err()
         );
         assert!(snap_a.is_valid());
 
         // 3. Intervening pass clears `trunk_hidden_col` upon restoring an earlier snapshot.
-        let _ = runner_a.forward_columns_with_snapshot(
-            &mut weights,
-            &[9, 12],
-            Some((&mut snap_a2, 0)),
-        )?;
+        runner_a.forward_verify_batch(&mut weights, &[9, 12], &mut snap_a2)?;
         assert!(snap_a2.is_valid());
         runner_a.restore_trunk(&mut weights, &snap_a)?;
         assert_eq!(runner_a.trunk_position(), 1);
@@ -2086,11 +1979,7 @@ mod tests {
         );
 
         // 5. Post-reset stale snapshot must be rejected even after new sequence reaches same position.
-        let _ = runner_a.forward_columns_with_snapshot(
-            &mut weights,
-            &[1, 2],
-            Some((&mut snap_a, 0)),
-        )?;
+        runner_a.forward_verify_batch(&mut weights, &[1, 2], &mut snap_a)?;
         runner_a.reset(&mut weights)?;
         let _ = runner_a.forward_columns(&mut weights, &[1, 2, 3, 4, 5, 6])?;
         assert_eq!(
@@ -2265,13 +2154,9 @@ mod tests {
             )?;
             let d1 = argmax_token(mtp_logits)?;
             let pos_t0 = u32::try_from(trunk_pos)?;
-            let logits = mtp_runner.forward_columns_with_snapshot(
-                &mut weights,
-                &[cur_tok, d1],
-                Some((&mut snap, 0)),
-            )?;
-            let v1 = argmax_token(&logits[..vocab])?;
-            let v2 = argmax_token(&logits[vocab..2 * vocab])?;
+            mtp_runner.forward_verify_batch(&mut weights, &[cur_tok, d1], &mut snap)?;
+            let v1 = argmax_token(mtp_runner.project_logits(&mut weights, 0)?)?;
+            let v2 = argmax_token(mtp_runner.project_logits(&mut weights, 1)?)?;
             if v1 == d1 {
                 mtp_gen.push(d1);
                 if mtp_gen.len() >= max_tokens {
@@ -2548,28 +2433,12 @@ mod tests {
         let _ = host_runner.forward_columns(&mut host_weights, &[2, 5, 9])?;
         let _ = accel_runner.forward_columns(&mut accel_weights, &[2, 5, 9])?;
 
-        let _ = host_runner.forward_columns_with_snapshot(
-            &mut host_weights,
-            &[13, 17],
-            Some((&mut host_snap, 0)),
-        )?;
-        let _ = accel_runner.forward_columns_with_snapshot(
-            &mut accel_weights,
-            &[13, 17],
-            Some((&mut accel_snap, 0)),
-        )?;
-
-        // Host-only restore and reset must fail cleanly when accelerator layers are active.
-        assert!(accel_runner.restore_trunk_host(&accel_snap).is_err());
-        assert!(accel_runner.reset_host().is_err());
+        host_runner.forward_verify_batch(&mut host_weights, &[13, 17], &mut host_snap)?;
+        accel_runner.forward_verify_batch(&mut accel_weights, &[13, 17], &mut accel_snap)?;
 
         // Overwriting the single device GDN snapshot slot with a second pass invalidates earlier snapshots.
         let mut accel_snap_stale = accel_runner.allocate_trunk_snapshot()?;
-        let _ = accel_runner.forward_columns_with_snapshot(
-            &mut accel_weights,
-            &[3, 4],
-            Some((&mut accel_snap_stale, 0)),
-        )?;
+        accel_runner.forward_verify_batch(&mut accel_weights, &[3, 4], &mut accel_snap_stale)?;
         assert_eq!(
             accel_runner.restore_trunk(&mut accel_weights, &accel_snap),
             Err(ModelError::Cache(CacheError::InvalidSnapshot))
@@ -2581,16 +2450,8 @@ mod tests {
 
         let _ = host_runner.forward_columns(&mut host_weights, &[2, 5, 9])?;
         let _ = accel_runner.forward_columns(&mut accel_weights, &[2, 5, 9])?;
-        let _ = host_runner.forward_columns_with_snapshot(
-            &mut host_weights,
-            &[13, 17],
-            Some((&mut host_snap, 0)),
-        )?;
-        let _ = accel_runner.forward_columns_with_snapshot(
-            &mut accel_weights,
-            &[13, 17],
-            Some((&mut accel_snap, 0)),
-        )?;
+        host_runner.forward_verify_batch(&mut host_weights, &[13, 17], &mut host_snap)?;
+        accel_runner.forward_verify_batch(&mut accel_weights, &[13, 17], &mut accel_snap)?;
 
         host_runner.restore_trunk(&mut host_weights, &host_snap)?;
         accel_runner.restore_trunk(&mut accel_weights, &accel_snap)?;
@@ -2870,16 +2731,8 @@ mod tests {
         let _ = fused_runner.forward_columns(&mut fused_weights, &[2, 5, 9])?;
         assert!(fused_weights.fused_hits > 0);
 
-        let _ = host_runner.forward_columns_with_snapshot(
-            &mut host_weights,
-            &[13, 17, 21],
-            Some((&mut host_snap, 0)),
-        )?;
-        let _ = fused_runner.forward_columns_with_snapshot(
-            &mut fused_weights,
-            &[13, 17, 21],
-            Some((&mut fused_snap, 0)),
-        )?;
+        host_runner.forward_verify_batch(&mut host_weights, &[13, 17, 21], &mut host_snap)?;
+        fused_runner.forward_verify_batch(&mut fused_weights, &[13, 17, 21], &mut fused_snap)?;
         host_runner.restore_trunk(&mut host_weights, &host_snap)?;
         fused_runner.restore_trunk(&mut fused_weights, &fused_snap)?;
 
@@ -2917,11 +2770,7 @@ mod tests {
         ));
         // A fresh MTP draft makes `mtp_last_valid = true`, then a trunk pass must clear it.
         let _ = fused_runner.forward_mtp_draft_from_trunk_col(&mut fused_weights, 4, 0, 1)?;
-        let _ = fused_runner.forward_columns_with_snapshot(
-            &mut fused_weights,
-            &[9, 10],
-            Some((&mut fused_snap, 0)),
-        )?;
+        fused_runner.forward_verify_batch(&mut fused_weights, &[9, 10], &mut fused_snap)?;
         assert!(matches!(
             fused_runner.forward_mtp_draft_from_mtp_hidden(&mut fused_weights, 9, 2),
             Err(ModelError::MtpHiddenUnavailable)

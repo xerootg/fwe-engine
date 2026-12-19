@@ -9,6 +9,7 @@ use std::marker::PhantomData;
 use std::path::Path;
 
 use fwe_core::attention::KvPrecision;
+use fwe_core::tensor::MAX_DECODE_COLUMNS;
 use fwe_formats::gguf::{GgufFile, ShardedGgufFile};
 use fwe_formats::model_bundle::{DEFAULT_BUNDLE_MANIFEST, ModelBundleReader};
 use fwe_formats::tokenizer::BpeTokenizer;
@@ -532,8 +533,11 @@ where
         verify_tokens: &[u32],
         mut last_logits_out: Option<&mut [f32]>,
     ) -> Result<(usize, u32), String> {
-        if verify_tokens.len() < 2 {
-            return Err("verify batch requires at least 2 tokens".to_owned());
+        if verify_tokens.len() < 2 || verify_tokens.len() > MAX_DECODE_COLUMNS {
+            return Err(format!(
+                "verify batch length {} out of range 2..={MAX_DECODE_COLUMNS}",
+                verify_tokens.len()
+            ));
         }
         let vocab_size = self.model.vocab_size();
         if let Some(ref dst) = last_logits_out
@@ -595,8 +599,11 @@ where
         use_mtp: bool,
         max_seq_len: usize,
     ) -> Result<(usize, u32), String> {
-        if verify_tokens.len() < 2 {
-            return Err("verify batch requires at least 2 tokens".to_owned());
+        if verify_tokens.len() < 2 || verify_tokens.len() > MAX_DECODE_COLUMNS {
+            return Err(format!(
+                "verify batch length {} out of range 2..={MAX_DECODE_COLUMNS}",
+                verify_tokens.len()
+            ));
         }
         let m = verify_tokens.len() - 1;
         if accepted > m {
@@ -605,11 +612,17 @@ where
             ));
         }
         let has_mtp = self.model.has_mtp();
+        if use_mtp && D::mtp_position(&self.runner, has_mtp).is_none() {
+            return Err("MTP KV sync requested on an engine without an MTP draft head".to_owned());
+        }
         let drafts = &verify_tokens[1..];
         if accepted == m {
             if use_mtp {
                 for (j, &dtok) in drafts.iter().enumerate() {
-                    if D::mtp_position(&self.runner, has_mtp).unwrap_or(max_seq_len) < max_seq_len {
+                    let mtp_pos = D::mtp_position(&self.runner, has_mtp).ok_or_else(|| {
+                        "MTP KV sync requested on an engine without an MTP draft head".to_owned()
+                    })?;
+                    if mtp_pos < max_seq_len {
                         let sync_pos = pos_t0
                             .checked_add(u32::try_from(j).map_err(|_| "pos overflow".to_owned())?)
                             .ok_or("MTP sync position overflow")?;
@@ -644,16 +657,19 @@ where
             self.runner
                 .restore_trunk(self.model.weights_mut(), snap_ref)
                 .map_err(|err| err.to_string())?;
-            if use_mtp
-                && D::mtp_position(&self.runner, has_mtp).unwrap_or(max_seq_len) < max_seq_len
-            {
-                D::sync_mtp_kv(
-                    &mut self.runner,
-                    self.model.weights_mut(),
-                    drafts[0],
-                    0,
-                    pos_t0,
-                )?;
+            if use_mtp {
+                let mtp_pos = D::mtp_position(&self.runner, has_mtp).ok_or_else(|| {
+                    "MTP KV sync requested on an engine without an MTP draft head".to_owned()
+                })?;
+                if mtp_pos < max_seq_len {
+                    D::sync_mtp_kv(
+                        &mut self.runner,
+                        self.model.weights_mut(),
+                        drafts[0],
+                        0,
+                        pos_t0,
+                    )?;
+                }
             }
             let replay = &drafts[..accepted];
             let _ = self
@@ -662,7 +678,10 @@ where
                 .map_err(|err| err.to_string())?;
             if use_mtp {
                 for (j, &dtok) in replay.iter().enumerate().skip(1) {
-                    if D::mtp_position(&self.runner, has_mtp).unwrap_or(max_seq_len) < max_seq_len {
+                    let mtp_pos = D::mtp_position(&self.runner, has_mtp).ok_or_else(|| {
+                        "MTP KV sync requested on an engine without an MTP draft head".to_owned()
+                    })?;
+                    if mtp_pos < max_seq_len {
                         let sync_pos = pos_t0
                             .checked_add(u32::try_from(j).map_err(|_| "pos overflow".to_owned())?)
                             .ok_or("MTP sync position overflow")?;
@@ -1276,11 +1295,19 @@ mod tests {
         handle.reset()?;
         let _ = handle.forward_prefill_chunk(&[2, 4], true)?;
         let verify = [first, step1, (step2 + 1) % (vocab as u32)];
+        assert!(handle.run_verify_batch(&[first], None).is_err());
+        assert!(handle.run_verify_batch(&[first, 1, 2, 3, 4], None).is_err());
         let mut saved = vec![0.0_f32; vocab];
         let (acc, next_tok) = handle.run_verify_batch(&verify, Some(&mut saved))?;
         assert_eq!(acc, 1);
         assert_eq!(next_tok, step2);
         assert_eq!(argmax_token(&saved)?, step2);
+        // Requesting `use_mtp: true` on a trunk-only engine must fail loudly, not skip silently.
+        assert!(
+            handle
+                .commit_verify_outcome(&verify, acc, 2, true, 32)
+                .is_err()
+        );
         let (col, pos) = handle.commit_verify_outcome(&verify, acc, 2, false, 32)?;
         assert_eq!((col, pos), (0, 3));
         assert_eq!(handle.trunk_position(), 4);
@@ -1363,27 +1390,69 @@ mod tests {
         let _ = q35_spec.commit_verify_outcome(&v2, 2, (prompt.len() + 3) as u32, true, 48)?;
         assert_eq!(q35_spec.mtp_position(), Some(q35_spec.trunk_position() - 1));
 
-        // 2. Qwen4 rejects `--call-trace` via the capability method rather than a match arm,
-        // while `fwe generate` runs both architectures end to end through `EngineHandle`.
+        // 2. Verify `fwe generate` (`run_generate`) produces identical token IDs to sequential
+        // K=1 runner execution on both Qwen3.8 and Qwen4 across plain, MTP, and n-gram decode,
+        // and routes `--call-trace` strictly through the capability method.
+        let q35_ref_ids = {
+            let mut gguf = GgufFile::open(&q35_path)?;
+            let tok = BpeTokenizer::from_gguf(&mut gguf)?;
+            let mut model = GgufCpuModel::from_gguf(&mut gguf, 2, 0, None, None)?;
+            let eos = tok.eos_token_id().unwrap_or(model.config().eos_token_id());
+            let mut runner = Qwen35Runner::new_boxed(model.config().clone(), 48, KvPrecision::F32)?;
+            let p_ids = tok.encode("Hi!", true);
+            let mut logits = &[][..];
+            for &t in &p_ids {
+                logits = runner.forward_columns(&mut model, &[t])?;
+            }
+            let mut next = argmax_token(logits)?;
+            let mut out = Vec::new();
+            loop {
+                out.push(next);
+                if next == eos || out.len() >= 6 {
+                    break;
+                }
+                next = argmax_token(runner.forward_columns(&mut model, &[next])?)?;
+            }
+            out
+        };
+        assert!(!q35_ref_ids.is_empty());
+
+        let base_q35_args = |extra: &[&str]| -> Vec<String> {
+            let mut v = vec![
+                q35_path.display().to_string(),
+                "--prompt".to_owned(),
+                "Hi!".to_owned(),
+                "--max-tokens".to_owned(),
+                "6".to_owned(),
+                "--threads".to_owned(),
+                "2".to_owned(),
+                "--max-seq-len".to_owned(),
+                "48".to_owned(),
+                "--kv".to_owned(),
+                "f32".to_owned(),
+            ];
+            v.extend(extra.iter().map(|s| (*s).to_owned()));
+            v
+        };
         let trace_csv = dir.path().join("qwen35_calls.csv");
-        crate::cmd_generate(&[
-            q35_path.display().to_string(),
-            "--prompt".to_owned(),
-            "Hi!".to_owned(),
-            "--max-tokens".to_owned(),
-            "6".to_owned(),
-            "--threads".to_owned(),
-            "2".to_owned(),
-            "--max-seq-len".to_owned(),
-            "48".to_owned(),
-            "--kv".to_owned(),
-            "f32".to_owned(),
-            "--use-mtp".to_owned(),
-            "--spec-draft-max".to_owned(),
-            "2".to_owned(),
-            "--call-trace".to_owned(),
-            trace_csv.display().to_string(),
-        ])?;
+        let trace_str = trace_csv.display().to_string();
+        let q35_gen_plain = crate::run_generate(&base_q35_args(&[]))?;
+        let q35_gen_mtp = crate::run_generate(&base_q35_args(&[
+            "--use-mtp",
+            "--spec-draft-max",
+            "2",
+            "--call-trace",
+            &trace_str,
+        ]))?;
+        let q35_gen_ngram = crate::run_generate(&base_q35_args(&[
+            "--spec-ngram",
+            "1",
+            "--spec-draft-max",
+            "2",
+        ]))?;
+        assert_eq!(q35_gen_plain, q35_ref_ids);
+        assert_eq!(q35_gen_mtp, q35_ref_ids);
+        assert_eq!(q35_gen_ngram, q35_ref_ids);
         assert!(trace_csv.is_file());
 
         let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
@@ -1391,39 +1460,66 @@ mod tests {
         assert_eq!(q4_eng.arch_label(), "qwen4exp");
         assert!(q4_eng.enable_call_trace(64).is_err());
         assert!(q4_eng.call_trace().is_none());
-        assert!(
-            crate::cmd_generate(&[
+
+        let q4_ref_ids = {
+            let mut sharded = ShardedGgufFile::open(&shard)?;
+            let tok = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
+            let mut model = Qwen4GgufModel::from_sharded_gguf(sharded, 2, 0)?;
+            let eos = tok.eos_token_id().unwrap_or(model.config().eos_token_id());
+            let mut runner = Qwen4Runner::new_boxed(model.config().clone(), 48, KvPrecision::F32)?;
+            let p_ids = tok.encode("Hi!", true);
+            let mut logits = &[][..];
+            for &t in &p_ids {
+                logits = runner.forward_columns(&mut model, &[t])?;
+            }
+            let mut next = argmax_token(logits)?;
+            let mut out = Vec::new();
+            loop {
+                out.push(next);
+                if next == eos || out.len() >= 6 {
+                    break;
+                }
+                next = argmax_token(runner.forward_columns(&mut model, &[next])?)?;
+            }
+            out
+        };
+        assert!(!q4_ref_ids.is_empty());
+
+        let base_q4_args = |extra: &[&str]| -> Vec<String> {
+            let mut v = vec![
                 shard.display().to_string(),
                 "--prompt".to_owned(),
                 "Hi!".to_owned(),
                 "--max-tokens".to_owned(),
-                "4".to_owned(),
+                "6".to_owned(),
                 "--threads".to_owned(),
                 "2".to_owned(),
                 "--max-seq-len".to_owned(),
                 "48".to_owned(),
-                "--call-trace".to_owned(),
-                dir.path().join("qwen4_calls.csv").display().to_string(),
-            ])
-            .is_err()
-        );
-        crate::cmd_generate(&[
-            shard.display().to_string(),
-            "--prompt".to_owned(),
-            "Hi!".to_owned(),
-            "--max-tokens".to_owned(),
-            "6".to_owned(),
-            "--threads".to_owned(),
-            "2".to_owned(),
-            "--max-seq-len".to_owned(),
-            "48".to_owned(),
-            "--kv".to_owned(),
-            "f32".to_owned(),
-            "--use-mtp".to_owned(),
-            "--spec-draft-max".to_owned(),
-            "2".to_owned(),
-            "--profile".to_owned(),
-        ])?;
+                "--kv".to_owned(),
+                "f32".to_owned(),
+            ];
+            v.extend(extra.iter().map(|s| (*s).to_owned()));
+            v
+        };
+        let q4_bad_trace = dir.path().join("qwen4_calls.csv").display().to_string();
+        assert!(crate::run_generate(&base_q4_args(&["--call-trace", &q4_bad_trace])).is_err());
+        let q4_gen_plain = crate::run_generate(&base_q4_args(&[]))?;
+        let q4_gen_mtp = crate::run_generate(&base_q4_args(&[
+            "--use-mtp",
+            "--spec-draft-max",
+            "2",
+            "--profile",
+        ]))?;
+        let q4_gen_ngram = crate::run_generate(&base_q4_args(&[
+            "--spec-ngram",
+            "1",
+            "--spec-draft-max",
+            "2",
+        ]))?;
+        assert_eq!(q4_gen_plain, q4_ref_ids);
+        assert_eq!(q4_gen_mtp, q4_ref_ids);
+        assert_eq!(q4_gen_ngram, q4_ref_ids);
         if let Some(parent) = shard.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }

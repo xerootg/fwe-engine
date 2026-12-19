@@ -797,6 +797,10 @@ fn verify_k3_split_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
 const CALL_TRACE_CAPACITY: usize = 1 << 18;
 
 pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    run_generate(args).map(|_| ())
+}
+
+pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
     if args.is_empty() {
         return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile] [--call-trace calls.csv]".into());
     }
@@ -1306,7 +1310,7 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
             );
         }
     }
-    Ok(())
+    Ok(generated)
 }
 
 /// Flushes complete UTF-8 prefixes into `out`, replacing invalid sequences with U+FFFD and

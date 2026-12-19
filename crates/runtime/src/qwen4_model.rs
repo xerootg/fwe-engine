@@ -29,7 +29,7 @@ use fwe_core::qwen4::{
     moe_route_top_k, ple_build_ngram_window, ple_compute_row_indices, ple_gate_conv_and_inject,
 };
 use fwe_core::rope::{MropePosition, RopeError, RopeTable};
-use fwe_core::tensor::MAX_BATCH_COLUMNS;
+use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
 use crate::cache::{CacheError, LayerCache, LayerKvBuffer};
 use crate::runner::{DraftHead, ModelRunner};
@@ -318,13 +318,6 @@ impl Qwen4Cache {
         snapshot.last_trunk_col_pos = None;
         snapshot.accel_gdn_snap_seq = None;
         Ok(())
-    }
-
-    /// Convenience helper that allocates and captures a fresh `Qwen4TrunkSnapshot`.
-    pub fn snapshot_trunk(&self) -> Result<Box<Qwen4TrunkSnapshot>, Qwen4RunnerError> {
-        let mut snap = self.allocate_trunk_snapshot()?;
-        self.capture_trunk_snapshot(&mut snap)?;
-        Ok(snap)
     }
 
     fn restore_trunk_filtered(
@@ -1451,21 +1444,6 @@ impl Qwen4Runner {
         self.seq.cache()
     }
 
-    /// Resets all host recurrent, KV, Indexer, PLE, and MTP caches for a new sequence.
-    ///
-    /// Rejects calls while accelerator-resident GDN or QSA layers are active; use
-    /// [`ModelRunner::reset`] so GPU VRAM state is zeroed alongside host caches.
-    pub fn reset_host(&mut self) -> Result<(), Qwen4RunnerError> {
-        if self.has_accel_state() {
-            return Err(Qwen4RunnerError::Backend(
-                "ModelRunner::reset is required when accelerator GDN/QSA layers are active"
-                    .to_owned(),
-            ));
-        }
-        self.reset_host_state();
-        Ok(())
-    }
-
     fn reset_host_state(&mut self) {
         self.seq.cache_mut().reset();
         self.accel_gdn_layers.fill(false);
@@ -1476,23 +1454,6 @@ impl Qwen4Runner {
         self.accel_gdn_snap_seq = None;
         self.seq.trunk_mut().clear();
         self.seq.draft_mut().clear();
-    }
-
-    /// Captures the current host trunk + MTP + last-column HC-wide hidden state into a
-    /// pre-allocated snapshot with zero heap allocations.
-    pub fn capture_trunk_host_snapshot(
-        &self,
-        snapshot: &mut Qwen4TrunkSnapshot,
-    ) -> Result<(), Qwen4RunnerError> {
-        if self.has_accel_state() {
-            return Err(Qwen4RunnerError::Backend(
-                "capture_trunk_snapshot_with_weights is required when accelerator GDN/QSA layers are active"
-                    .to_owned(),
-            ));
-        }
-        self.seq.cache().capture_trunk_snapshot(snapshot)?;
-        self.capture_trunk_hidden_into(snapshot);
-        Ok(())
     }
 
     /// Captures both host caches and device-resident GDN snapshots into `snapshot` with zero
@@ -1520,20 +1481,6 @@ impl Qwen4Runner {
         Ok(())
     }
 
-    /// Allocates and captures a fresh host trunk snapshot (including the last trunk column's
-    /// HC-wide hidden state so MTP drafting/sync can resume immediately after rollback).
-    pub fn snapshot_trunk(&self) -> Result<Box<Qwen4TrunkSnapshot>, Qwen4RunnerError> {
-        if self.has_accel_state() {
-            return Err(Qwen4RunnerError::Backend(
-                "allocate_trunk_snapshot + capture_trunk_snapshot_with_weights required when accelerator GDN/QSA layers are active"
-                    .to_owned(),
-            ));
-        }
-        let mut snap = self.seq.cache().snapshot_trunk()?;
-        self.capture_trunk_hidden_into(&mut snap);
-        Ok(snap)
-    }
-
     fn capture_trunk_hidden_into(&self, snapshot: &mut Qwen4TrunkSnapshot) {
         if self.seq.trunk().cols() > 0 {
             let hc_dim = self.dims.hc_dim;
@@ -1545,29 +1492,6 @@ impl Qwen4Runner {
         } else {
             snapshot.last_trunk_col_pos = None;
         }
-    }
-
-    /// Restores host trunk + MTP + last-column HC-wide hidden state to `snapshot` and invalidates
-    /// discarded-branch snapshots.
-    pub fn restore_trunk_host(
-        &mut self,
-        snapshot: &Qwen4TrunkSnapshot,
-    ) -> Result<(), Qwen4RunnerError> {
-        if self.has_accel_state() {
-            return Err(Qwen4RunnerError::Backend(
-                "ModelRunner::restore_trunk is required when accelerator GDN/QSA layers are active"
-                    .to_owned(),
-            ));
-        }
-        if let Err(err) = self.seq.cache_mut().restore_trunk(snapshot) {
-            if self.seq.cache_mut().is_poisoned() {
-                self.seq.trunk_mut().clear();
-                self.seq.draft_mut().clear();
-            }
-            return Err(err);
-        }
-        self.restore_trunk_hidden_from(snapshot);
-        Ok(())
     }
 
     fn restore_trunk_with_weights_inner<W: Qwen4WeightProvider + ?Sized>(
@@ -1644,19 +1568,6 @@ impl Qwen4Runner {
             self.seq.trunk_mut().clear();
         }
         self.seq.draft_mut().clear();
-    }
-
-    /// Rolls back only the host MTP KV + Indexer caches to `new_seq_len`.
-    pub fn rollback_mtp_host_to(&mut self, new_seq_len: usize) -> Result<(), Qwen4RunnerError> {
-        if self.accel_mtp_qsa || self.accel_mtp_qsa_idx {
-            return Err(Qwen4RunnerError::Backend(
-                "DraftHead::rollback_mtp_to is required when accelerator MTP QSA is active"
-                    .to_owned(),
-            ));
-        }
-        self.seq.cache_mut().rollback_mtp_to(new_seq_len)?;
-        self.seq.draft_mut().clear();
-        Ok(())
     }
 
     fn rollback_mtp_with_weights_inner<W: Qwen4WeightProvider + ?Sized>(
@@ -1739,24 +1650,20 @@ impl Qwen4Runner {
         }
     }
 
-    /// Runs `k >= 1` tokens through the Qwen4 trunk while capturing a post-column-0 rollback
-    /// snapshot (`seq_len = start_pos + 1`) directly into `snap_col0` in the same forward pass.
-    ///
-    /// Used by speculative verification (`verify_tokens = [cur_tok, drafts..]`) so `accepted == 0`
-    /// rolls back cleanly to after `cur_tok` with zero replay, and `0 < accepted < m` replays only
-    /// `drafts[..accepted]`.
-    pub fn forward_prefill_chunk_with_col0_snapshot<W: Qwen4WeightProvider + ?Sized>(
+    /// Runs `k` (`2..=MAX_DECODE_COLUMNS`) tokens through the Qwen4 trunk while capturing a
+    /// post-column-0 rollback snapshot (`seq_len = start_pos + 1`) directly into `snap_col0` in
+    /// the same forward pass.
+    fn forward_verify_batch_inner<W: Qwen4WeightProvider + ?Sized>(
         &mut self,
         weights: &mut W,
         token_ids: &[u32],
-        compute_last_logits: bool,
         snap_col0: &mut Qwen4TrunkSnapshot,
-    ) -> Result<Option<&[f32]>, Qwen4RunnerError> {
+    ) -> Result<(), Qwen4RunnerError> {
         let k = token_ids.len();
-        if k == 0 || k > MAX_BATCH_COLUMNS {
+        if k < 2 || k > MAX_DECODE_COLUMNS {
             return Err(Qwen4RunnerError::InvalidBatchColumns {
                 actual: k,
-                max: MAX_BATCH_COLUMNS,
+                max: MAX_DECODE_COLUMNS,
             });
         }
         if self.seq.cache().is_poisoned() {
@@ -1813,13 +1720,7 @@ impl Qwen4Runner {
         self.seq.trunk_mut().clear();
         self.seq.draft_mut().clear();
 
-        let res = self.forward_columns_inner(
-            weights,
-            token_ids,
-            start_pos,
-            compute_last_logits,
-            Some(snap_col0),
-        );
+        let res = self.forward_columns_inner(weights, token_ids, start_pos, false, Some(snap_col0));
         if res.is_ok() {
             self.seq.cache_mut().seq_len = end_pos;
             self.seq.cache_mut().poisoned = false;
@@ -1843,12 +1744,7 @@ impl Qwen4Runner {
             self.accel_gdn_snap_seq = Some(seq);
             snap_col0.accel_gdn_snap_seq = Some(seq);
         }
-        res?;
-        if compute_last_logits {
-            Ok(Some(&self.scratch.logits))
-        } else {
-            Ok(None)
-        }
+        res
     }
 
     fn project_trunk_col_logits_inner<W: Qwen4WeightProvider + ?Sized>(
@@ -3445,8 +3341,7 @@ impl ModelRunner for Qwen4Runner {
         tokens: &[u32],
         snap_col0: &mut Qwen4TrunkSnapshot,
     ) -> Result<(), Self::Error> {
-        let _ = self.forward_prefill_chunk_with_col0_snapshot(weights, tokens, false, snap_col0)?;
-        Ok(())
+        self.forward_verify_batch_inner(weights, tokens, snap_col0)
     }
 
     fn restore_trunk(
@@ -4574,14 +4469,14 @@ mod tests {
         ));
         assert_eq!(r_batch.mtp_position(), Some(13));
 
-        // Pre-allocate reusable snapshot (uncaptured until `capture_trunk_host_snapshot`), then capture
-        // at trunk=14, mtp=13 (pre-draft).
+        // Pre-allocate reusable snapshot (uncaptured until `capture_trunk_snapshot_with_weights`),
+        // then capture at trunk=14, mtp=13 (pre-draft).
         let mut snap = r_batch.allocate_trunk_snapshot()?;
         assert!(matches!(
             r_batch.restore_trunk(&mut weights, &snap),
             Err(Qwen4RunnerError::StaleSnapshot)
         ));
-        r_batch.capture_trunk_host_snapshot(&mut snap)?;
+        r_batch.capture_trunk_snapshot_with_weights(&mut weights, &mut snap)?;
         assert_eq!(snap.seq_len(), tokens.len());
         assert_eq!(snap.mtp_seq_len(), Some(tokens.len() - 1));
 
@@ -4598,7 +4493,8 @@ mod tests {
 
         // Verify rollback_mtp_to(13) discards both draft entries and invalidates abandoned
         // MTP-branch snapshots.
-        let mtp_branch_snap = r_batch.snapshot_trunk()?;
+        let mut mtp_branch_snap = r_batch.allocate_trunk_snapshot()?;
+        r_batch.capture_trunk_snapshot_with_weights(&mut weights, &mut mtp_branch_snap)?;
         r_batch.rollback_mtp_to(&mut weights, tokens.len() - 1)?;
         assert_eq!(r_batch.mtp_position(), Some(tokens.len() - 1));
         assert!(matches!(
@@ -4612,7 +4508,7 @@ mod tests {
         // Re-capture pre-draft snapshot on the new generation, overwrite the trunk columns
         // with speculative trunk tokens, then restore_trunk(&snap) and verify MTP resumes
         // immediately from the restored column 13 hidden state bit-identically!
-        r_batch.capture_trunk_host_snapshot(&mut snap)?;
+        r_batch.capture_trunk_snapshot_with_weights(&mut weights, &mut snap)?;
         let _ = r_batch.forward_columns(&mut weights, &[22, 30])?;
         r_batch.restore_trunk(&mut weights, &snap)?;
         assert_eq!(r_batch.cache().seq_len(), tokens.len());
@@ -4641,12 +4537,13 @@ mod tests {
         // Now capture an accepted-draft snapshot at trunk=14, mtp=14 (after pos 13 draft),
         // run chained speculative pos 14 + trunk verify batch [22, 30, 31], then restore!
         r_batch.rollback_mtp_to(&mut weights, tokens.len())?;
-        r_batch.capture_trunk_host_snapshot(&mut snap)?;
+        r_batch.capture_trunk_snapshot_with_weights(&mut weights, &mut snap)?;
         assert_eq!(snap.mtp_seq_len(), Some(tokens.len()));
         let after_spec = r_batch
             .forward_columns(&mut weights, &[22, 30, 31])?
             .to_vec();
-        let branch1_snap = r_batch.snapshot_trunk()?;
+        let mut branch1_snap = r_batch.allocate_trunk_snapshot()?;
+        r_batch.capture_trunk_snapshot_with_weights(&mut weights, &mut branch1_snap)?;
         assert_eq!(r_batch.cache().seq_len(), tokens.len() + 3);
         // Run an extra speculative MTP draft at pos 14 (from trunk col 0 of [22, 30, 31])
         // to prove restore_trunk also rolls back MTP KV+Indexer from 15 -> 14 and replays identically.
@@ -4722,7 +4619,7 @@ mod tests {
         }
 
         // Re-capture into the pre-allocated snapshot and verify mid-step error poisoning & recovery.
-        r_batch.capture_trunk_host_snapshot(&mut snap)?;
+        r_batch.capture_trunk_snapshot_with_weights(&mut weights, &mut snap)?;
         weights.fail_on_lm_head = true;
         assert!(matches!(
             r_batch.forward_columns(&mut weights, &[40]),
@@ -5193,12 +5090,8 @@ mod tests {
             }
             assert!(r_accel.profile().trunk_calls == 1 && r_accel.profile().trunk_tokens == 3);
 
-            // Host-only snapshot/restore/reset must be rejected when accel GDN is active.
             let mut snap1 = r_accel.allocate_trunk_snapshot()?;
             let mut snap2 = r_accel.allocate_trunk_snapshot()?;
-            assert!(r_accel.capture_trunk_host_snapshot(&mut snap1).is_err());
-            assert!(r_accel.restore_trunk_host(&snap1).is_err());
-            assert!(r_accel.reset_host().is_err());
 
             // Cross-runner snapshot must return SnapshotCacheMismatch even while accel is active.
             let other_snap = r_host.allocate_trunk_snapshot()?;
@@ -5209,7 +5102,7 @@ mod tests {
 
             // Capture snap1, advance speculative branch, restore snap1, diverge, verify parity.
             let mut host_snap = r_host.allocate_trunk_snapshot()?;
-            r_host.capture_trunk_host_snapshot(&mut host_snap)?;
+            r_host.capture_trunk_snapshot_with_weights(&mut host_w, &mut host_snap)?;
             r_accel.capture_trunk_snapshot_with_weights(&mut accel_w, &mut snap1)?;
 
             let _ = r_host.forward_columns(&mut host_w, &[40, 41])?;
@@ -5222,7 +5115,7 @@ mod tests {
             ));
 
             // Re-run clean rollback check from snap2 vs host.
-            r_host.capture_trunk_host_snapshot(&mut host_snap)?;
+            r_host.capture_trunk_snapshot_with_weights(&mut host_w, &mut host_snap)?;
             let _ = r_host.forward_columns(&mut host_w, &[50, 51])?;
             let _ = r_accel.forward_columns(&mut accel_w, &[50, 51])?;
             r_host.restore_trunk(&mut host_w, &host_snap)?;
@@ -5277,15 +5170,11 @@ mod tests {
             accel_w.enabled = true;
             assert!(r.forward_columns(&mut accel_w, &[11]).is_err());
 
-            // 2. Error inside try_accel_gdn_* at start_pos == 0 still marks accel active so
-            //    host-only reset/restore cannot unpoison dirty device state.
             let mut r_err = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
             let mut s0 = r_err.allocate_trunk_snapshot()?;
             r_err.capture_trunk_snapshot_with_weights(&mut accel_w, &mut s0)?;
             accel_w.fail_gdn = true;
             assert!(r_err.forward_columns(&mut accel_w, &[5]).is_err());
-            assert!(r_err.reset_host().is_err());
-            assert!(r_err.restore_trunk_host(&s0).is_err());
             // Restoring with weights still invokes restore_accel_gdn_snapshots and fails if dirty.
             accel_w.fail_restore = true;
             assert!(r_err.restore_trunk(&mut accel_w, &s0).is_err());
@@ -5829,11 +5718,7 @@ mod tests {
             assert_eq!(h.to_bits(), a.to_bits(), "sparse QSA+HC mismatch at {i}");
         }
         assert!(accel_w.hc_calls > 0 && accel_w.idx_score_calls > 0);
-        // Host-only snapshot/restore/reset must be rejected while accel QSA is active.
         let mut snap = r_accel.allocate_trunk_snapshot()?;
-        assert!(r_accel.capture_trunk_host_snapshot(&mut snap).is_err());
-        assert!(r_accel.restore_trunk_host(&snap).is_err());
-        assert!(r_accel.reset_host().is_err());
 
         // Sync MTP on both host & accel, draft 2 tokens, verify bit-exact parity, then rollback MTP.
         for j in 0..(prompt.len() - 1) {
@@ -5852,7 +5737,6 @@ mod tests {
         for (i, (&h, &a)) in hm1.iter().zip(am1.iter()).enumerate() {
             assert_eq!(h.to_bits(), a.to_bits(), "MTP QSA mismatch at {i}");
         }
-        assert!(r_accel.rollback_mtp_host_to(last_col).is_err());
         // Allocating a fresh trunk snapshot while accel_mtp_qsa is active (mtp_seq_len > 0) must succeed
         // both through the runner and directly through `LayerCache`, while host-only capture on
         // `runner.cache()` must fail because QSA KV lives on the accelerator.
@@ -5866,7 +5750,7 @@ mod tests {
 
         // Capture trunk snapshot, run speculative tokens, restore, and diverge.
         let mut host_snap = r_host.allocate_trunk_snapshot()?;
-        r_host.capture_trunk_host_snapshot(&mut host_snap)?;
+        r_host.capture_trunk_snapshot_with_weights(&mut host_w, &mut host_snap)?;
         r_accel.capture_trunk_snapshot_with_weights(&mut accel_w, &mut snap)?;
         let _ = r_host.forward_columns(&mut host_w, &[50, 51, 52])?;
         let _ = r_accel.forward_columns(&mut accel_w, &[50, 51, 52])?;
@@ -5928,6 +5812,16 @@ mod tests {
                 .forward_columns(&mut w_ref, &diverge_after_0)?
                 .to_vec();
 
+            // Verify-batch column bounds (`2..=MAX_DECODE_COLUMNS`).
+            assert!(matches!(
+                r_col0.forward_verify_batch(&mut w_col0, &[27], &mut snap),
+                Err(Qwen4RunnerError::InvalidBatchColumns { actual: 1, .. })
+            ));
+            assert!(matches!(
+                r_col0.forward_verify_batch(&mut w_col0, &[27, 31, 35, 39, 43], &mut snap),
+                Err(Qwen4RunnerError::InvalidBatchColumns { actual: 5, .. })
+            ));
+
             // Col-0 snapshot verify batch of K=4, capture col0 snapshot, restore to col-0 snapshot!
             r_col0.forward_verify_batch(&mut w_col0, &verify_batch, &mut snap)?;
             let got_h0 = r_col0
@@ -5942,7 +5836,7 @@ mod tests {
             assert_eq!(r_col0.cache().seq_len(), prefix.len() + 1);
             // Restore bumped the cache generation, so re-capture the col-0 state now —
             // a snapshot is single-shot once the cache moves past it.
-            r_col0.capture_trunk_host_snapshot(&mut snap)?;
+            r_col0.capture_trunk_snapshot_with_weights(&mut w_col0, &mut snap)?;
             let got_l0 = r_col0
                 .forward_columns(&mut w_col0, &diverge_after_0)?
                 .to_vec();
