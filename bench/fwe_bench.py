@@ -81,6 +81,14 @@ CONFIGS = {
     # Share = each routed expert's gate/up rows on the FPGA.
     "q4-hw-fpga": ("FWE_MODEL_Q4_HW", "Qwen4-35B-A3B FWE-IQ4XS-HW",
                    lambda: COMMON + ["--gpu-vram-mib", "5000"] + fpga_flags("0.06")),
+    "q4-hw-fpga04": ("FWE_MODEL_Q4_HW", "Qwen4-35B-A3B FWE-IQ4XS-HW",
+                     lambda: COMMON + ["--gpu-vram-mib", "5000"] + fpga_flags("0.04")),
+    # CPU-only (no GPU placement), with and without the FPGA expert share.
+    "q4-hw-cpu": ("FWE_MODEL_Q4_HW", "Qwen4-35B-A3B FWE-IQ4XS-HW", lambda: COMMON),
+    "q4-hw-cpu-fpga": ("FWE_MODEL_Q4_HW", "Qwen4-35B-A3B FWE-IQ4XS-HW",
+                       lambda: COMMON + fpga_flags("0.06")),
+    "q4-hw-cpu-fpga04": ("FWE_MODEL_Q4_HW", "Qwen4-35B-A3B FWE-IQ4XS-HW",
+                         lambda: COMMON + fpga_flags("0.04")),
 }
 
 RE_LOADED = re.compile(r"prompt_tokens=(\d+)")
@@ -103,6 +111,8 @@ RE_Q38_GDN = re.compile(r"cuda_fused_gdn=[\d.]+ \((\d+) calls\)")
 RE_Q4_TRUNK = re.compile(r"(\d+) trunk calls / (\d+) tok")
 # Qwen4 routed experts: mean unique experts per grouped call, FPGA split ms/step.
 RE_Q4_UNIQUE = re.compile(r"U=([\d.]+) unique experts/call")
+# Qwen4 routed-expert time per step; the last match is the decode profile line.
+RE_Q4_MOE = re.compile(r"moe_routed=([\d.]+)")
 RE_Q4_FPGA = re.compile(r"fpga_moe=([\d.]+) \(wait=([\d.]+), batches=(\d+)")
 Q38_GDN_LAYERS = 48
 
@@ -173,6 +183,8 @@ def parse_log(log: str) -> dict:
         r["fpga_split_ms"], r["fpga_wait_ms"] = float(m.group(1)), float(m.group(2))
     if m := RE_Q4_UNIQUE.search(log):
         r["moe_unique"] = float(m.group(1))
+    if moe := RE_Q4_MOE.findall(log):
+        r["moe_routed_ms"] = float(moe[-1])
     # Mean columns (K) per trunk verify pass during decode. Every trunk pass processes the
     # current token plus its drafts, so K = (passes + drafted) / passes. Qwen3.8 has no
     # pass counter, but each pass runs every GDN layer once, so passes = gdn calls / 48.
