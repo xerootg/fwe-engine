@@ -263,6 +263,36 @@ impl BpeTokenizer {
         })
     }
 
+    /// A merge-free byte-level tokenizer: ids `0..256` are the 256 bytes in GPT-2 byte-to-unicode
+    /// order, followed by `controls` as control tokens (`eos` is the id of `controls[eos]`
+    /// when given). Every UTF-8 string encodes and decodes losslessly.
+    pub fn byte_level(controls: &[&str], eos: Option<usize>) -> Result<Self, TokenizerError> {
+        let mut vocab: Vec<String> = build_gpt2_byte_to_unicode()
+            .iter()
+            .map(char::to_string)
+            .collect();
+        let mut types = vec![1i32; vocab.len()];
+        for control in controls {
+            vocab.push((*control).to_owned());
+            types.push(TOKEN_TYPE_CONTROL);
+        }
+        let vocab_size = vocab.len();
+        let eos_id = eos
+            .map(|i| {
+                let id = u32::try_from(256 + i).map_err(|_| TokenizerError::VocabOverflow)?;
+                if i < controls.len() {
+                    Ok(id)
+                } else {
+                    Err(TokenizerError::InvalidTokenId {
+                        token_id: id,
+                        vocab_size,
+                    })
+                }
+            })
+            .transpose()?;
+        Self::from_parts(vocab, &[], Some(&types), None, eos_id, None)
+    }
+
     /// Constructs a tokenizer from in-memory vocabulary, merges, and optional token types.
     pub fn from_parts(
         vocab: Vec<String>,
@@ -957,6 +987,19 @@ mod tests {
             "hell o".to_owned(),
         ];
         BpeTokenizer::from_parts(vocab, &merges, Some(&types), None, Some(262), None)
+    }
+
+    #[test]
+    fn byte_level_round_trips_text_and_controls() -> Result<(), TokenizerError> {
+        let tok = BpeTokenizer::byte_level(&["<|im_start|>", "<|im_end|>"], Some(1))?;
+        assert_eq!(tok.vocab_size(), 258);
+        assert_eq!(tok.eos_token_id(), Some(257));
+        let text = "<|im_start|>user\nhé llo<|im_end|>";
+        let ids = tok.encode(text, true);
+        assert_eq!(ids.first(), Some(&256));
+        assert_eq!(ids.last(), Some(&257));
+        assert_eq!(tok.decode(&ids, false)?, text);
+        Ok(())
     }
 
     #[test]
