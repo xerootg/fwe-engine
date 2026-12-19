@@ -8,6 +8,7 @@ use core::ffi::CStr;
 use fwe_backend_cuda::nvrtc::{
     ComputeArch, CudaKernelBundle, CudaTarget, NvrtcCompiler, nvrtc_version,
 };
+use fwe_backend_cuda::ptx_abi::{CudaParamKind, parse_ptx_kernels, strip_ptx_comments};
 use fwe_core::backend::{
     CompileOptions, CompiledModule, DeviceCodeCompiler, DeviceTarget, KernelBundle, KernelUnit,
 };
@@ -70,89 +71,244 @@ fn ptx_declares_entry(ptx: &str, sym: &CStr) -> bool {
     })
 }
 
-/// Verifies that every entry point advertised by `entry_points` is present in `compiled_units`.
+/// Verifies that every entry point advertised by `entry_points` is present in `compiled_units`
+/// and parses cleanly through [`parse_ptx_kernels`].
 fn verify_declared_entry_points(
     entry_points: &[&CStr],
     compiled_units: &[CompiledModule],
 ) -> Result<(), String> {
+    let mut exported = std::collections::HashSet::new();
     let ptx_texts: Vec<std::borrow::Cow<'_, str>> = compiled_units
         .iter()
         .map(|m| String::from_utf8_lossy(m.as_bytes()))
         .collect();
+    for module in compiled_units {
+        let parsed = parse_ptx_kernels(module.as_bytes()).map_err(|err| {
+            format!(
+                "failed parsing PTX `.entry` ABI metadata for `{}`: {err}",
+                module.unit_name()
+            )
+        })?;
+        exported.extend(parsed.into_keys());
+    }
     for &sym in entry_points {
-        if !ptx_texts.iter().any(|ptx| ptx_declares_entry(ptx, sym)) {
+        let name = sym
+            .to_str()
+            .map_err(|_| "non-UTF-8 kernel entry point name".to_owned())?;
+        if !exported.contains(name) || !ptx_texts.iter().any(|ptx| ptx_declares_entry(ptx, sym)) {
             return Err(format!(
-                "declared kernel entry point `{}` missing from compiled PTX units",
-                sym.to_string_lossy()
+                "declared kernel entry point `{name}` missing from compiled PTX units"
             ));
         }
     }
     Ok(())
 }
 
-/// Verifies that `ptx` compiled from [`WARP_REDUCE_PROBE_SOURCE`] lowers all five butterfly
-/// stages of `fwe_warp_reduce_sum_xor_f32` to explicit round-to-nearest `add.rn` instructions
-/// (`add.rn.f32` in engine mode, `add.rn.ftz.f32` under `--use_fast_math`) with zero `fma.*`
-/// contractions, even when its argument is an unguarded `a[tid] * b[tid]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarpReduceStageEvent {
+    ShflBfly(u32),
+    AddRn,
+}
+
+/// Extracts the `{ ... }` body of `.entry <entry_name>` from comment-stripped PTX text.
+fn extract_ptx_entry_body<'a>(clean_ptx: &'a str, entry_name: &str) -> Result<&'a str, String> {
+    let bytes = clean_ptx.as_bytes();
+    let mut pos = 0usize;
+    let mut brace_depth = 0usize;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'{' => {
+                brace_depth += 1;
+                pos += 1;
+                continue;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                pos += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if brace_depth == 0 && clean_ptx[pos..].starts_with(".entry") {
+            let after_kw = pos + ".entry".len();
+            if after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace() {
+                let rest = clean_ptx[after_kw..].trim_start();
+                if let Some(after_name) = rest.strip_prefix(entry_name)
+                    && (after_name.is_empty()
+                        || after_name.starts_with('(')
+                        || after_name.starts_with('{')
+                        || after_name.as_bytes()[0].is_ascii_whitespace())
+                {
+                    let mut idx = clean_ptx.len() - after_name.len();
+                    if idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                            idx += 1;
+                        }
+                    }
+                    if idx < bytes.len() && bytes[idx] == b'(' {
+                        let mut pdepth = 1usize;
+                        idx += 1;
+                        while idx < bytes.len() && pdepth > 0 {
+                            if bytes[idx] == b'(' {
+                                pdepth += 1;
+                            } else if bytes[idx] == b')' {
+                                pdepth -= 1;
+                            }
+                            idx += 1;
+                        }
+                    }
+                    while idx < bytes.len() && bytes[idx] != b'{' && bytes[idx] != b';' {
+                        idx += 1;
+                    }
+                    if idx < bytes.len() && bytes[idx] == b'{' {
+                        let body_start = idx + 1;
+                        let mut bdepth = 1usize;
+                        idx += 1;
+                        while idx < bytes.len() && bdepth > 0 {
+                            if bytes[idx] == b'{' {
+                                bdepth += 1;
+                            } else if bytes[idx] == b'}' {
+                                bdepth -= 1;
+                            }
+                            idx += 1;
+                        }
+                        if bdepth == 0 {
+                            return Ok(&clean_ptx[body_start..idx - 1]);
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+    Err(format!(
+        "contraction probe entry `{entry_name}` body missing from compiled PTX"
+    ))
+}
+
+fn parse_u32_literal(tok: &str) -> Option<u32> {
+    let t = tok.trim().trim_end_matches('U').trim_end_matches('u');
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u32>().ok()
+    }
+}
+
+/// Verifies that `ptx` compiled from [`WARP_REDUCE_PROBE_SOURCE`] scopes to the
+/// `fwe_warp_reduce_contraction_probe` `.entry` body and lowers all five butterfly stages of
+/// `fwe_warp_reduce_sum_xor_f32` in exact interleaved order `[16, 8, 4, 2, 1]` paired one-for-one
+/// with explicit round-to-nearest `add.rn` instructions (`add.rn.f32` in engine mode,
+/// `add.rn.ftz.f32` under `--use_fast_math`) and zero `fma.*` contractions.
 fn verify_uncontracted_warp_reduce_ptx(ptx: &str, fast_math: bool) -> Result<(), String> {
+    let entry_name = WARP_REDUCE_PROBE_ENTRY
+        .to_str()
+        .map_err(|_| "invalid probe entry symbol".to_owned())?;
     if !ptx_declares_entry(ptx, WARP_REDUCE_PROBE_ENTRY) {
         return Err(format!(
-            "contraction probe entry `{}` missing from compiled PTX",
-            WARP_REDUCE_PROBE_ENTRY.to_string_lossy()
+            "contraction probe entry `{entry_name}` missing from compiled PTX"
         ));
     }
+    let clean = strip_ptx_comments(ptx).map_err(|e| e.to_string())?;
+    let body = extract_ptx_entry_body(&clean, entry_name)?;
 
     let expected_add = if fast_math {
         "add.rn.ftz.f32"
     } else {
         "add.rn.f32"
     };
-    let mut add_rn = 0usize;
-    let mut bfly_shfl = 0usize;
-    for raw_line in ptx.lines() {
-        let without_comment = raw_line.split("//").next().unwrap_or("").trim();
-        if without_comment.is_empty() {
+    let mut const_u32: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let mut events: Vec<WarpReduceStageEvent> = Vec::with_capacity(10);
+
+    for raw_stmt in body.split(';') {
+        let mut s = raw_stmt.trim();
+        loop {
+            s = s.trim_start_matches(['{', '}']).trim_start();
+            if s.is_empty() {
+                break;
+            }
+            let first = s.split_whitespace().next().unwrap_or("");
+            if first.ends_with(':') || first.starts_with('@') {
+                s = s[first.len()..].trim_start();
+                continue;
+            }
+            break;
+        }
+        if s.is_empty() || s.starts_with('.') {
             continue;
         }
-        let mut tokens = without_comment.split_whitespace().peekable();
-        if tokens.peek().is_some_and(|t| t.ends_with(':')) {
-            let _ = tokens.next();
-        }
-        if tokens.peek().is_some_and(|t| t.starts_with('@')) {
-            let _ = tokens.next();
-        }
-        let Some(opcode) = tokens.next() else {
+        let opcode = s.split_whitespace().next().unwrap_or("");
+        let rest = s[opcode.len()..].trim();
+
+        if matches!(opcode, "mov.u32" | "mov.b32" | "mov.s32") {
+            let mut parts = rest.split(',').map(str::trim);
+            if let (Some(dst), Some(src), None) = (parts.next(), parts.next(), parts.next()) {
+                if let Some(val) = parse_u32_literal(src) {
+                    const_u32.insert(dst, val);
+                } else if let Some(&aliased) = const_u32.get(src) {
+                    const_u32.insert(dst, aliased);
+                } else {
+                    const_u32.remove(dst);
+                }
+            }
             continue;
-        };
-        if opcode.starts_with('.') || opcode.starts_with('{') || opcode.starts_with('}') {
-            continue;
         }
+
         if opcode.starts_with("fma.") {
             return Err(format!(
-                "warp butterfly reduce contracted into `{opcode}` in `{without_comment}`"
+                "warp butterfly reduce contracted into `{opcode}` in `{s}`"
             ));
         }
         if opcode.starts_with("add.") && opcode.ends_with(".f32") {
             if opcode != expected_add {
                 return Err(format!(
-                    "warp butterfly reduce emitted `{opcode}` (expected `{expected_add}`) in `{without_comment}`"
+                    "warp butterfly reduce emitted `{opcode}` (expected `{expected_add}`) in `{s}`"
                 ));
             }
-            add_rn += 1;
+            events.push(WarpReduceStageEvent::AddRn);
+            continue;
         }
         if opcode.starts_with("shfl.sync.bfly.") {
-            bfly_shfl += 1;
+            let operands: Vec<&str> = rest.split(',').map(str::trim).collect();
+            let Some(&mask_op) = operands.get(2) else {
+                return Err(format!("malformed `{opcode}` operands in `{s}`"));
+            };
+            let mask = parse_u32_literal(mask_op)
+                .or_else(|| const_u32.get(mask_op).copied())
+                .ok_or_else(|| {
+                    format!("unable to resolve constant butterfly lane mask `{mask_op}` in `{s}`")
+                })?;
+            // Destination register(s) of `shfl` no longer hold a prior `mov` constant.
+            if let Some(&dst_op) = operands.first() {
+                for reg in dst_op.split('|').map(str::trim) {
+                    const_u32.remove(reg);
+                }
+            }
+            events.push(WarpReduceStageEvent::ShflBfly(mask));
+            continue;
+        }
+
+        // Any other register-writing instruction invalidates tracked constant value in its dst.
+        if let Some(dst_op) = rest.split(',').next().map(str::trim) {
+            const_u32.remove(dst_op);
         }
     }
 
-    if bfly_shfl != 5 {
+    const EXPECTED_STAGE_SEQUENCE: [WarpReduceStageEvent; 10] = [
+        WarpReduceStageEvent::ShflBfly(16),
+        WarpReduceStageEvent::AddRn,
+        WarpReduceStageEvent::ShflBfly(8),
+        WarpReduceStageEvent::AddRn,
+        WarpReduceStageEvent::ShflBfly(4),
+        WarpReduceStageEvent::AddRn,
+        WarpReduceStageEvent::ShflBfly(2),
+        WarpReduceStageEvent::AddRn,
+        WarpReduceStageEvent::ShflBfly(1),
+        WarpReduceStageEvent::AddRn,
+    ];
+    if events != EXPECTED_STAGE_SEQUENCE {
         return Err(format!(
-            "expected 5 `shfl.sync.bfly.*` instructions in warp reduce probe, found {bfly_shfl}"
-        ));
-    }
-    if add_rn != 5 {
-        return Err(format!(
-            "expected 5 `{expected_add}` instructions in warp reduce probe, found {add_rn}"
+            "expected interleaved butterfly sequence `[16, +, 8, +, 4, +, 2, +, 1, +]`, got {events:?}"
         ));
     }
     Ok(())
@@ -228,7 +384,24 @@ pub fn cmd_verify_nvrtc(args: &[String]) -> Result<(), Box<dyn std::error::Error
                     } else {
                         format!("{} -> {} (clamped)", target.id(), compiled.target())
                     };
-                    match verify_uncontracted_warp_reduce_ptx(&ptx, options.fast_math()) {
+                    let abi_check = parse_ptx_kernels(compiled.as_bytes())
+                        .map_err(|e| e.to_string())
+                        .and_then(|map| {
+                            let expected = [
+                                CudaParamKind::Pointer { writable: false },
+                                CudaParamKind::Pointer { writable: false },
+                                CudaParamKind::Pointer { writable: true },
+                            ];
+                            match map.get("fwe_warp_reduce_contraction_probe") {
+                                Some(kinds) if kinds.as_slice() == expected => Ok(()),
+                                other => Err(format!(
+                                    "unexpected probe PTX parameter classification: {other:?}"
+                                )),
+                            }
+                        });
+                    match verify_uncontracted_warp_reduce_ptx(&ptx, options.fast_math())
+                        .and(abi_check)
+                    {
                         Ok(()) => {
                             let add_op = if options.fast_math() {
                                 "add.rn.ftz.f32"
@@ -236,7 +409,7 @@ pub fn cmd_verify_nvrtc(args: &[String]) -> Result<(), Box<dyn std::error::Error
                                 "add.rn.f32"
                             };
                             println!(
-                                "ok    {:<18} {target_label:<34} {mode:<9} 5 {add_op}, 0 fma",
+                                "ok    {:<18} {target_label:<34} {mode:<9} 5 {add_op} [16,8,4,2,1], 0 fma",
                                 probe_unit.name()
                             );
                         }
@@ -304,7 +477,7 @@ mod tests {
         let m2 = CompiledModule::new(
             "b.cu",
             "compute_86",
-            b".entry fwe_beta (.param .u32 n) { ret; }\n".to_vec(),
+            b".version 8.0\n.entry fwe_beta (.param .u32 n) { ret; }\n".to_vec(),
         )?;
         assert!(
             verify_declared_entry_points(&[c"fwe_alpha", c"fwe_beta"], &[m1.clone(), m2.clone()])
@@ -316,10 +489,17 @@ mod tests {
     }
 
     #[test]
-    fn warp_reduce_ptx_verifier_accepts_unfused_add_rn_and_rejects_fma_contraction() {
+    fn warp_reduce_ptx_verifier_enforces_entry_scope_stage_order_add_rn_and_zero_fma() {
         let valid_ptx = "\
 .version 8.5
 .target sm_90
+
+.func (.reg .f32 %ret) unrelated_helper(.reg .f32 %a, .reg .f32 %b, .reg .f32 %c)
+{
+\tfma.rn.f32 \t%ret, %a, %b, %c;
+\tret;
+}
+
 .visible .entry fwe_warp_reduce_contraction_probe(
 \t.param .u64 p_a,
 \t.param .u64 p_b,
@@ -327,9 +507,11 @@ mod tests {
 )
 {
 \tmul.f32 \t%f3, %f1, %f2;
-\tshfl.sync.bfly.b32 \t%r1, %r0, 16, 31, -1;
+\tmov.u32 \t%r10, 16;
+\tshfl.sync.bfly.b32 \t%r1|%p1, %r0, %r10, 31, -1;
 \tadd.rn.f32 \t%f4, %f3, %f10;
-\tshfl.sync.bfly.b32 \t%r2, %r1, 8, 31, -1;
+\tmov.u32 \t%r11, 8;
+\tshfl.sync.bfly.b32 \t%r2|%p2, %r1, %r11, 31, -1;
 \tadd.rn.f32 \t%f5, %f4, %f11;
 \tshfl.sync.bfly.b32 \t%r3, %r2, 4, 31, -1;
 \tadd.rn.f32 \t%f6, %f5, %f12;
@@ -340,13 +522,14 @@ mod tests {
 \tret;
 }
 ";
+        // `.func unrelated_helper` containing `fma.rn.f32` outside `.entry` does not cause a
+        // false positive, and both register-loaded (`16, 8`) and immediate (`4, 2, 1`) masks pass.
         assert_eq!(
             verify_uncontracted_warp_reduce_ptx(valid_ptx, false),
             Ok(())
         );
 
-        // Stage-1 contraction into `fma.rn.f32` (what NVRTC `--fmad=true` emits for raw `val +=`)
-        // must be rejected.
+        // Stage-1 contraction into `fma.rn.f32` inside `.entry` must be rejected.
         let contracted_ptx = valid_ptx
             .replacen("mul.f32 \t%f3, %f1, %f2;\n", "", 1)
             .replacen(
@@ -359,6 +542,41 @@ mod tests {
             matches!(&contracted_res, Err(err) if err.contains("fma.rn.f32")),
             "expected fma.rn.f32 rejection, got: {contracted_res:?}"
         );
+
+        // Unqualified `add.f32` (what NVRTC emits for raw `val += ...`, allowing `ptxas` to fuse
+        // into SASS `FFMA`) must be rejected.
+        let unguarded_add_ptx = valid_ptx.replacen("add.rn.f32", "add.f32", 1);
+        let unguarded_res = verify_uncontracted_warp_reduce_ptx(&unguarded_add_ptx, false);
+        assert!(
+            matches!(&unguarded_res, Err(err) if err.contains("add.f32")),
+            "expected add.f32 rejection, got: {unguarded_res:?}"
+        );
+
+        // Misordered (`16, 8, 4, 1, 2`) and duplicate (`16, 16, 4, 2, 1`) butterfly lane masks
+        // must be rejected.
+        let swapped_ptx = valid_ptx
+            .replacen(
+                "shfl.sync.bfly.b32 \t%r4, %r3, 2,",
+                "shfl.sync.bfly.b32 \t%r4, %r3, 1,",
+                1,
+            )
+            .replacen(
+                "shfl.sync.bfly.b32 \t%r5, %r4, 1,",
+                "shfl.sync.bfly.b32 \t%r5, %r4, 2,",
+                1,
+            );
+        assert!(verify_uncontracted_warp_reduce_ptx(&swapped_ptx, false).is_err());
+
+        let dup_mask_ptx = valid_ptx.replacen("mov.u32 \t%r11, 8;", "mov.u32 \t%r11, 16;", 1);
+        assert!(verify_uncontracted_warp_reduce_ptx(&dup_mask_ptx, false).is_err());
+
+        // Non-interleaved `shfl` before `add.rn.f32` must be rejected.
+        let non_interleaved = valid_ptx.replacen(
+            "add.rn.f32 \t%f4, %f3, %f10;\n\tmov.u32 \t%r11, 8;\n\tshfl.sync.bfly.b32 \t%r2|%p2, %r1, %r11, 31, -1;",
+            "mov.u32 \t%r11, 8;\n\tshfl.sync.bfly.b32 \t%r2|%p2, %r1, %r11, 31, -1;\n\tadd.rn.f32 \t%f4, %f3, %f10;",
+            1,
+        );
+        assert!(verify_uncontracted_warp_reduce_ptx(&non_interleaved, false).is_err());
 
         // Flush-to-zero `add.rn.ftz.f32` is rejected in engine mode (`fast_math == false`) and
         // accepted (still round-to-nearest, zero `fma`) in fast-math mode (`fast_math == true`).
