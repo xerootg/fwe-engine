@@ -137,6 +137,27 @@ pub fn silu(row: &mut [f32]) {
     }
 }
 
+/// `ggml_swiglu_clamp` (`GGML_GLU_OP_SWIGLU_CLAMP`, the fork's CPU op): per element,
+/// `g = min(gate, limit)`, `u = clamp(up, -limit, limit)`, `out = g / (1 + expf(-g)) * u`, each
+/// operation rounded on its own (the op is a scalar loop around the C library's `expf`; nothing is
+/// fused). `min` and `clamp` are `std::min` and `std::clamp`: a value equal to a bound is kept.
+pub fn swiglu_clamp(gate: &[f32], up: &[f32], limit: f32, out: &mut [f32]) -> Result<(), OpError> {
+    check_lengths(gate, up.len())?;
+    check_lengths(gate, out.len())?;
+    for ((o, &g), &u) in out.iter_mut().zip(gate).zip(up) {
+        let g = if limit < g { limit } else { g };
+        let u = if u < -limit {
+            -limit
+        } else if limit < u {
+            limit
+        } else {
+            u
+        };
+        *o = g / (1.0 + (-g).exp()) * u;
+    }
+    Ok(())
+}
+
 /// One lane of ggml's NEON `ggml_v_expf` (`ggml/src/ggml-cpu/vec.h`): range reduction by
 /// `n = round(x / ln 2)`, a degree-5 polynomial in the remainder, and a scale by `2^n` built in the
 /// exponent bits, with a second scaling for `|n| > 126` that overflows to infinity and underflows to

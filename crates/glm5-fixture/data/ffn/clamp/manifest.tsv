@@ -1,0 +1,8 @@
+p0-s0-swiglu_gate.bin	swiglu_gate	f32	256	1	1	1
+p0-s0-swiglu_up.bin	swiglu_up	f32	256	1	1	1
+p0-s0-swiglu_out.bin	swiglu_out	f32	256	1	1	1
+p0-s0-ffn_x.bin	ffn_x	f32	256	3	1	1
+p0-s0-ffn_gate.bin	ffn_gate	f32	512	3	1	1
+p0-s0-ffn_up.bin	ffn_up	f32	512	3	1	1
+p0-s0-ffn_swiglu.bin	ffn_swiglu	f32	512	3	1	1
+p0-s0-ffn_out.bin	ffn_out	f32	256	3	1	1

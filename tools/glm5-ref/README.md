@@ -9,7 +9,8 @@ fork's CPU build at the commit and flags pinned in `docs/spec/glm-5.3-flash/READ
 | `run_fork.sh FORK_DIR OUT [THREADS]` | Generates the tiny GGUF (`cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny`), builds `opdump`, and makes `OUT/golden.json`. Fails unless the golds are identical at 1 and THREADS threads and with the eval callback observing the graph, and unless the tie detector finds no tie. |
 | `opdump.cpp` | Greedy decode of every prompt in `prompts.txt` with a logit digest per step, each prompt in its own context or all as parallel sequences of one (`--seqs`); the tie detector; raw f32 dumps of named graph tensors and of the unnamed inputs of the fused KDA ops (`--dump NAMES --out DIR`). Usage in its header. |
 | `quantdump.cpp` | For every quantized tensor: digests of the dequantized rows, of the `vec_dot` results against a fixed activation and of that activation's quantized bytes, one long `vec_dot` over the whole tensor, and the quantization of an activation built to hit rounding ties. Line format in its header. `run_fork.sh` writes its output as `ggml_dots.txt`. |
-| `dump_ops.sh FORK_DIR OUT NAMES [SEQS]` | Named graph tensors of the tiny GGUF for the component tests: the first three tokens of the first prompt as one batch, then two decode steps, one thread (opdump `--observe --dump`). With `SEQS` > 1, that many sequences of three tokens share every batch (opdump `--seqs`). |
+| `dump_ops.sh FORK_DIR OUT NAMES [SEQS [TOKENS]]` | Named graph tensors of the tiny GGUF for the component tests: the first three tokens of the first prompt as one batch, then two decode steps, one thread (opdump `--observe --dump`). With `SEQS` > 1, that many sequences of three tokens share every batch (opdump `--seqs`). With `TOKENS` (one sequence only), the batch is the first `TOKENS` tokens of the first prompt that long. |
+| `clampdump.cpp` | The fork's `ggml_swiglu_clamp` on a built row with values on, inside and past both limits, and layer 0's dense FFN on built inputs scaled until most gate and up values are clamped (the tiny GGUF's own activations never reach the limit). Built values and file names in its header. |
 | `prompts.txt` | The three prompts of the golds, as token ids (5, 37 and 131 tokens). |
 | `inventory.py OUT SHARD...` | Metadata, per-role tensor types and the embedded chat template of a GGUF, from its headers only. Needs the fork's `gguf-py`. |
 
@@ -30,7 +31,8 @@ cp /tmp/glm5-golds/ggml_dots.txt crates/glm5-fixture/data/ggml_dots.txt   # from
 The order between equal scores is unspecified in the fork's CPU top-k and different in its CUDA
 top-k; fwe orders by descending score, then ascending index. A gold is only a valid reference where
 no top-k decision falls between equal scores, so `opdump --observe` checks every router column
-(`ffn_moe_probs_biased`: is the 8th largest equal to the 9th?) and every indexer column with more
+(`ffn_moe_probs_biased`: are any two of the 9 largest equal? The order of the chosen 8 is the order
+their outputs are summed in, so a tie inside them matters too) and every indexer column with more
 visible pools than the pool budget (`indexer_score`: is the budget-th largest equal to the next?).
 `golden.json` records the counts checked and every tie found; the tiny GGUF's golds have none.
 
@@ -55,4 +57,25 @@ cp /tmp/mhc/*.bin /tmp/mhc/manifest.tsv crates/glm5-fixture/data/mhc/
 tools/glm5-ref/dump_ops.sh /path/to/llama-fork /tmp/kda1 \
   attn_norm-0,kda_q_conv_x-0,kda_k_conv_x-0,kda_v_conv_x-0,kda_q_conv-0,kda_k_conv-0,kda_v_conv-0,kda_g1-0,kda_beta-0,kda_q_l2-0,kda_k_l2-0,kda_scan_out-0,new_state-0,kda_g2-0,kda_normed-0,kda_gated-0,kda_out-0
 cp /tmp/kda1/*.bin /tmp/kda1/manifest.tsv crates/glm5-fixture/data/kda/one-sequence/
+```
+
+`ffn/layers/` (fork 028082ef8, aarch64 CPU build): the dense layers 0 to 2 and the MoE layers 3 to 7
+(every routed expert type pair of the fixture), 64 prompt tokens in one batch:
+
+```sh
+names=$(for l in 0 1 2; do printf 'ffn_norm-%s,ffn_out-%s,' $l $l; done
+        for l in 3 4 5 6 7; do for n in ffn_norm ffn_moe_logits ffn_moe_topk \
+            ffn_moe_weights_sum_clamped ffn_moe_weights_scaled ffn_moe_out ffn_shexp ffn_out; do
+          printf '%s-%s,' $n $l; done; done)
+tools/glm5-ref/dump_ops.sh /path/to/llama-fork /tmp/ffn "${names%,}" 1 64
+cp /tmp/ffn/*.bin /tmp/ffn/manifest.tsv crates/glm5-fixture/data/ffn/layers/
+```
+
+`ffn/clamp/` (same build), with the tiny GGUF that `dump_ops.sh` wrote:
+
+```sh
+g++ -O2 -std=c++17 -I /path/to/llama-fork/ggml/include tools/glm5-ref/clampdump.cpp -o /tmp/clampdump \
+  -L /path/to/llama-fork/build-cpu/bin -Wl,-rpath,/path/to/llama-fork/build-cpu/bin -lggml -lggml-base -lggml-cpu
+mkdir -p /tmp/clamp && /tmp/clampdump /tmp/ffn/tiny.gguf /tmp/clamp
+cp /tmp/clamp/*.bin /tmp/clamp/manifest.tsv crates/glm5-fixture/data/ffn/clamp/
 ```
