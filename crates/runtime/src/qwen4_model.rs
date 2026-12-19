@@ -622,12 +622,14 @@ pub trait Qwen4WeightProvider {
     fn project_output_hc_down(
         &mut self,
         normed_streams: &[f32],
+        k: usize,
         down_out: &mut [f32],
     ) -> Result<(), Qwen4RunnerError>;
 
     fn project_output_hc_up(
         &mut self,
         low_rank: &[f32],
+        k: usize,
         up_out: &mut [f32],
     ) -> Result<(), Qwen4RunnerError>;
 
@@ -791,6 +793,7 @@ pub trait Qwen4WeightProvider {
     fn project_lm_head(
         &mut self,
         hidden: &[f32],
+        k: usize,
         logits_out: &mut [f32],
     ) -> Result<(), Qwen4RunnerError>;
 
@@ -1106,6 +1109,9 @@ impl Qwen4ScratchDims {
         ] {
             k.checked_mul(dim).ok_or_else(ovf)?;
         }
+        MAX_DECODE_COLUMNS
+            .checked_mul(config.vocab_size())
+            .ok_or_else(ovf)?;
 
         Ok(Self {
             h,
@@ -1300,11 +1306,11 @@ impl Qwen4Scratch {
             router_logits: vec![0.0; k * dims.n_exp].into_boxed_slice(),
             expert_indices: vec![0usize; k * dims.top_k].into_boxed_slice(),
             expert_weights: vec![0.0; k * dims.top_k].into_boxed_slice(),
-            final_hidden: vec![0.0; dims.h].into_boxed_slice(),
+            final_hidden: vec![0.0; MAX_DECODE_COLUMNS * dims.h].into_boxed_slice(),
             mtp_e_norm: vec![0.0; dims.h].into_boxed_slice(),
             mtp_h_norm: vec![0.0; dims.hc_dim].into_boxed_slice(),
             mtp_eh_concat: vec![0.0; dims.mtp_eh_dim].into_boxed_slice(),
-            logits: vec![0.0; vocab_size].into_boxed_slice(),
+            logits: vec![0.0; MAX_DECODE_COLUMNS * vocab_size].into_boxed_slice(),
         })
     }
 }
@@ -1327,6 +1333,13 @@ enum MtpHiddenSource {
     LastMtpStreams,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Qwen4LogitMode {
+    None,
+    LastColumnOnly,
+    AllColumns,
+}
+
 /// Complete heap-allocated Qwen4-35B-A3B forward runner (`K = 1..=32` columns).
 #[derive(Debug)]
 pub struct Qwen4Runner {
@@ -1339,6 +1352,10 @@ pub struct Qwen4Runner {
     /// The bound conversation: layer caches plus the hidden columns the next step reads.
     seq: Box<SeqState<Qwen4Cache>>,
     scratch: Box<Qwen4Scratch>,
+    /// Number of valid column-major logit vectors `[0..projected_logit_cols]` currently resident
+    /// in `scratch.logits` for the bound sequence (`> 0` only immediately after an all-columns
+    /// verify or trunk projection before any swap, restore, reset, trunk pass, or MTP draft).
+    projected_logit_cols: usize,
     accel_gdn_layers: Vec<bool>,
     accel_qsa_layers: Vec<bool>,
     accel_qsa_idx_layers: Vec<bool>,
@@ -1378,6 +1395,7 @@ impl Qwen4Runner {
             family,
             seq,
             scratch,
+            projected_logit_cols: 0,
             accel_gdn_layers: vec![false; num_layers],
             accel_qsa_layers: vec![false; num_layers],
             accel_qsa_idx_layers: vec![false; num_layers],
@@ -1454,6 +1472,7 @@ impl Qwen4Runner {
     fn reset_host_state(&mut self) {
         self.stage_digests.clear();
         self.seq.cache_mut().reset();
+        self.projected_logit_cols = 0;
         self.accel_gdn_layers.fill(false);
         self.accel_qsa_layers.fill(false);
         self.accel_qsa_idx_layers.fill(false);
@@ -1528,6 +1547,7 @@ impl Qwen4Runner {
             mtp_qsa_active,
         ) {
             if self.seq.cache().is_poisoned() {
+                self.projected_logit_cols = 0;
                 self.seq.trunk_mut().clear();
                 self.seq.draft_mut().clear();
             }
@@ -1548,11 +1568,13 @@ impl Qwen4Runner {
         })();
         if let Err(err) = device_res {
             self.seq.cache_mut().poisoned = true;
+            self.projected_logit_cols = 0;
             self.accel_gdn_snap_seq = None;
             self.seq.trunk_mut().clear();
             self.seq.draft_mut().clear();
             return Err(err);
         }
+        self.projected_logit_cols = 0;
         self.accel_gdn_snap_seq = None;
         if snapshot.seq_len == 0 {
             self.accel_gdn_layers.fill(false);
@@ -1642,12 +1664,17 @@ impl Qwen4Runner {
         }
 
         // Mark cache poisoned until the full forward step commits cleanly.
+        self.projected_logit_cols = 0;
         self.seq.cache_mut().poisoned = true;
         self.seq.trunk_mut().clear();
         self.seq.draft_mut().clear();
 
-        let res =
-            self.forward_columns_inner(weights, token_ids, start_pos, compute_last_logits, None);
+        let logit_mode = if compute_last_logits {
+            Qwen4LogitMode::LastColumnOnly
+        } else {
+            Qwen4LogitMode::None
+        };
+        let res = self.forward_columns_inner(weights, token_ids, start_pos, logit_mode, None);
         if res.is_ok() {
             self.seq.cache_mut().seq_len = end_pos;
             self.seq.cache_mut().poisoned = false;
@@ -1657,7 +1684,7 @@ impl Qwen4Runner {
         }
         res?;
         if compute_last_logits {
-            Ok(Some(&self.scratch.logits))
+            Ok(Some(&self.scratch.logits[..self.config.vocab_size()]))
         } else {
             Ok(None)
         }
@@ -1727,6 +1754,7 @@ impl Qwen4Runner {
         }
 
         // Invalidate snapshot and poison cache until every layer commits cleanly.
+        self.projected_logit_cols = 0;
         snap_col0.generation = None;
         snap_col0.accel_gdn_snap_seq = None;
         self.accel_gdn_snap_seq = None;
@@ -1734,11 +1762,18 @@ impl Qwen4Runner {
         self.seq.trunk_mut().clear();
         self.seq.draft_mut().clear();
 
-        let res = self.forward_columns_inner(weights, token_ids, start_pos, false, Some(snap_col0));
+        let res = self.forward_columns_inner(
+            weights,
+            token_ids,
+            start_pos,
+            Qwen4LogitMode::AllColumns,
+            Some(snap_col0),
+        );
         if res.is_ok() {
             self.seq.cache_mut().seq_len = end_pos;
             self.seq.cache_mut().poisoned = false;
             self.seq.trunk_mut().set_valid(start_pos, k);
+            self.projected_logit_cols = k;
 
             let hc_dim = self.dims.hc_dim;
             snap_col0.seq_len = start_pos + 1;
@@ -1772,14 +1807,68 @@ impl Qwen4Runner {
         if self.seq.cache().is_poisoned() {
             return Err(Qwen4RunnerError::CachePoisoned);
         }
-        if trunk_col >= self.seq.trunk().cols() {
+        let avail = self.seq.trunk().cols();
+        if trunk_col >= avail {
             return Err(Qwen4RunnerError::InvalidBatchColumns {
                 actual: trunk_col.saturating_add(1),
-                max: self.seq.trunk().cols(),
+                max: avail,
             });
         }
+        let vocab = self.config.vocab_size();
+        if trunk_col < self.projected_logit_cols {
+            let h = self.dims.h;
+            let out_range = trunk_col * vocab..(trunk_col + 1) * vocab;
+            if self.stage_digests_enabled {
+                self.stage_digests.push((
+                    StageId::FinalNorm,
+                    fork_fnv1a64_f32(
+                        &self.scratch.final_hidden[trunk_col * h..(trunk_col + 1) * h],
+                    ),
+                ));
+                self.stage_digests.push((
+                    StageId::Logits,
+                    fork_fnv1a64_f32(&self.scratch.logits[out_range.clone()]),
+                ));
+            }
+            return Ok(&self.scratch.logits[out_range]);
+        }
+        self.project_trunk_columns_logits(weights, trunk_col, 1)
+    }
+
+    /// Projects column-major logits (`col_count * vocab_size`) for contiguous saved trunk columns
+    /// `col_start..col_start + col_count` (`1..=MAX_DECODE_COLUMNS`) in a single batched
+    /// `output_hc_*` collapse and `K = col_count` `lm_head` projection without mutating any cache.
+    pub fn project_trunk_columns_logits<W: Qwen4WeightProvider + ?Sized>(
+        &mut self,
+        weights: &mut W,
+        col_start: usize,
+        col_count: usize,
+    ) -> Result<&[f32], Qwen4RunnerError> {
+        self.stage_digests.clear();
+        if self.seq.cache().is_poisoned() {
+            return Err(Qwen4RunnerError::CachePoisoned);
+        }
+        if col_count == 0 || col_count > MAX_DECODE_COLUMNS {
+            return Err(Qwen4RunnerError::InvalidBatchColumns {
+                actual: col_count,
+                max: MAX_DECODE_COLUMNS,
+            });
+        }
+        let avail = self.seq.trunk().cols();
+        if col_start
+            .checked_add(col_count)
+            .is_none_or(|end| end > avail)
+        {
+            return Err(Qwen4RunnerError::InvalidBatchColumns {
+                actual: col_start.saturating_add(col_count),
+                max: avail,
+            });
+        }
+        self.projected_logit_cols = 0;
+        let h = self.dims.h;
+        let vocab = self.config.vocab_size();
         let t0 = self.profile_enabled.then(Instant::now);
-        self.run_hc_collapse(weights, trunk_col, HcCollapseTarget::TrunkOutput)?;
+        self.run_hc_collapse_columns(weights, col_start, col_count, HcCollapseTarget::TrunkOutput)?;
         if let Some(t) = t0 {
             self.profile.hc_ns = self
                 .profile
@@ -1787,7 +1876,11 @@ impl Qwen4Runner {
                 .saturating_add(t.elapsed().as_nanos() as u64);
         }
         let t1 = self.profile_enabled.then(Instant::now);
-        weights.project_lm_head(&self.scratch.final_hidden, &mut self.scratch.logits)?;
+        weights.project_lm_head(
+            &self.scratch.final_hidden[..col_count * h],
+            col_count,
+            &mut self.scratch.logits[..col_count * vocab],
+        )?;
         if let Some(t) = t1 {
             self.profile.lm_head_ns = self
                 .profile
@@ -1797,12 +1890,17 @@ impl Qwen4Runner {
         if self.stage_digests_enabled {
             self.stage_digests.push((
                 StageId::FinalNorm,
-                fork_fnv1a64_f32(&self.scratch.final_hidden),
+                fork_fnv1a64_f32(&self.scratch.final_hidden[..col_count * h]),
             ));
-            self.stage_digests
-                .push((StageId::Logits, fork_fnv1a64_f32(&self.scratch.logits)));
+            self.stage_digests.push((
+                StageId::Logits,
+                fork_fnv1a64_f32(&self.scratch.logits[..col_count * vocab]),
+            ));
         }
-        Ok(&self.scratch.logits)
+        if col_start == 0 {
+            self.projected_logit_cols = col_count;
+        }
+        Ok(&self.scratch.logits[..col_count * vocab])
     }
 
     fn forward_columns_inner<W: Qwen4WeightProvider + ?Sized>(
@@ -1810,7 +1908,7 @@ impl Qwen4Runner {
         weights: &mut W,
         token_ids: &[u32],
         start_pos: usize,
-        compute_last_logits: bool,
+        logit_mode: Qwen4LogitMode,
         mut snap_col0: Option<&mut Qwen4TrunkSnapshot>,
     ) -> Result<(), Qwen4RunnerError> {
         let k = token_ids.len();
@@ -1936,10 +2034,21 @@ impl Qwen4Runner {
         self.seq.trunk_mut().buffer_mut()[..k * hc_dim]
             .copy_from_slice(&self.scratch.streams[..k * hc_dim]);
 
-        // 3. Final output Hyper-Connection collapse (last column `k - 1` only) -> `lm_head`.
-        if compute_last_logits {
+        // 3. Final output Hyper-Connection collapse -> `lm_head`.
+        let proj_range = match logit_mode {
+            Qwen4LogitMode::None => None,
+            Qwen4LogitMode::LastColumnOnly => Some((k - 1, 1)),
+            Qwen4LogitMode::AllColumns => Some((0, k)),
+        };
+        if let Some((col_start, col_count)) = proj_range {
+            let vocab = self.config.vocab_size();
             let t_hc = prof.then(Instant::now);
-            self.run_hc_collapse(weights, k - 1, HcCollapseTarget::TrunkOutput)?;
+            self.run_hc_collapse_columns(
+                weights,
+                col_start,
+                col_count,
+                HcCollapseTarget::TrunkOutput,
+            )?;
             if let Some(t) = t_hc {
                 self.profile.hc_ns = self
                     .profile
@@ -1949,11 +2058,15 @@ impl Qwen4Runner {
             if self.stage_digests_enabled {
                 self.stage_digests.push((
                     StageId::FinalNorm,
-                    fork_fnv1a64_f32(&self.scratch.final_hidden),
+                    fork_fnv1a64_f32(&self.scratch.final_hidden[..col_count * h]),
                 ));
             }
             let t_lm = prof.then(Instant::now);
-            weights.project_lm_head(&self.scratch.final_hidden, &mut self.scratch.logits)?;
+            weights.project_lm_head(
+                &self.scratch.final_hidden[..col_count * h],
+                col_count,
+                &mut self.scratch.logits[..col_count * vocab],
+            )?;
             if let Some(t) = t_lm {
                 self.profile.lm_head_ns = self
                     .profile
@@ -1961,8 +2074,10 @@ impl Qwen4Runner {
                     .saturating_add(t.elapsed().as_nanos() as u64);
             }
             if self.stage_digests_enabled {
-                self.stage_digests
-                    .push((StageId::Logits, fork_fnv1a64_f32(&self.scratch.logits)));
+                self.stage_digests.push((
+                    StageId::Logits,
+                    fork_fnv1a64_f32(&self.scratch.logits[..col_count * vocab]),
+                ));
             }
         }
         Ok(())
@@ -2064,12 +2179,14 @@ impl Qwen4Runner {
         Ok(())
     }
 
-    fn run_hc_collapse<W: Qwen4WeightProvider + ?Sized>(
+    fn run_hc_collapse_columns<W: Qwen4WeightProvider + ?Sized>(
         &mut self,
         weights: &mut W,
-        stream_col: usize,
+        col_start: usize,
+        col_count: usize,
         target: HcCollapseTarget,
     ) -> Result<(), Qwen4RunnerError> {
+        let h = self.dims.h;
         let hc = self.dims.hc;
         let hc_dim = self.dims.hc_dim;
         let lr = self.dims.lr;
@@ -2080,57 +2197,66 @@ impl Qwen4Runner {
             let (norm_w, src_streams) = match target {
                 HcCollapseTarget::TrunkOutput => (
                     weights.output_hc_norm_weight()?,
-                    &self.seq.trunk().buffer()[stream_col * hc_dim..(stream_col + 1) * hc_dim],
+                    &self.seq.trunk().buffer()
+                        [col_start * hc_dim..(col_start + col_count) * hc_dim],
                 ),
                 HcCollapseTarget::MtpHead => (
                     weights.mtp_hc_head_norm_weight()?,
-                    &self.scratch.streams[stream_col * hc_dim..(stream_col + 1) * hc_dim],
+                    &self.scratch.streams[col_start * hc_dim..(col_start + col_count) * hc_dim],
                 ),
             };
-            grouped_rms_norm_with_convention(
-                src_streams,
-                hc,
-                norm_w,
-                norm_conv,
-                eps,
-                &mut self.scratch.normed_streams[..hc_dim],
-            )?;
+            for c in 0..col_count {
+                grouped_rms_norm_with_convention(
+                    &src_streams[c * hc_dim..(c + 1) * hc_dim],
+                    hc,
+                    norm_w,
+                    norm_conv,
+                    eps,
+                    &mut self.scratch.normed_streams[c * hc_dim..(c + 1) * hc_dim],
+                )?;
+            }
         }
         match target {
             HcCollapseTarget::TrunkOutput => {
                 weights.project_output_hc_down(
-                    &self.scratch.normed_streams[..hc_dim],
-                    &mut self.scratch.hc_down[..lr],
+                    &self.scratch.normed_streams[..col_count * hc_dim],
+                    col_count,
+                    &mut self.scratch.hc_down[..col_count * lr],
                 )?;
             }
             HcCollapseTarget::MtpHead => {
+                debug_assert_eq!(col_count, 1);
                 weights.project_mtp_hc_head_down(
                     &self.scratch.normed_streams[..hc_dim],
                     &mut self.scratch.hc_down[..lr],
                 )?;
             }
         }
-        hc_scale_and_silu_in_place(&mut self.scratch.hc_down[..lr], hc)?;
+        hc_scale_and_silu_in_place(&mut self.scratch.hc_down[..col_count * lr], hc)?;
         match target {
             HcCollapseTarget::TrunkOutput => {
                 weights.project_output_hc_up(
-                    &self.scratch.hc_down[..lr],
-                    &mut self.scratch.hc_up[..hc_dim],
+                    &self.scratch.hc_down[..col_count * lr],
+                    col_count,
+                    &mut self.scratch.hc_up[..col_count * hc_dim],
                 )?;
             }
             HcCollapseTarget::MtpHead => {
+                debug_assert_eq!(col_count, 1);
                 weights.project_mtp_hc_head_up(
                     &self.scratch.hc_down[..lr],
                     &mut self.scratch.hc_up[..hc_dim],
                 )?;
             }
         }
-        hc_apply_gates_and_mean(
-            &self.scratch.normed_streams[..hc_dim],
-            &self.scratch.hc_up[..hc_dim],
-            hc,
-            &mut self.scratch.final_hidden,
-        )?;
+        for c in 0..col_count {
+            hc_apply_gates_and_mean(
+                &self.scratch.normed_streams[c * hc_dim..(c + 1) * hc_dim],
+                &self.scratch.hc_up[c * hc_dim..(c + 1) * hc_dim],
+                hc,
+                &mut self.scratch.final_hidden[c * h..(c + 1) * h],
+            )?;
+        }
         Ok(())
     }
 
@@ -3262,6 +3388,7 @@ impl Qwen4Runner {
     ) -> Result<&[f32], Qwen4RunnerError> {
         self.stage_digests.clear();
         let mtp_pos = self.validate_mtp_preconditions(source, draft_token_id, pos)?;
+        self.projected_logit_cols = 0;
         let t_mtp = self.profile_enabled.then(Instant::now);
         let res = self.forward_mtp_draft_inner(weights, source, draft_token_id, mtp_pos);
         if let Some(t) = t_mtp {
@@ -3275,11 +3402,14 @@ impl Qwen4Runner {
             self.seq.draft_mut().clear();
         }
         res?;
+        let vocab = self.config.vocab_size();
         if self.stage_digests_enabled {
-            self.stage_digests
-                .push((StageId::MtpLogits, fork_fnv1a64_f32(&self.scratch.logits)));
+            self.stage_digests.push((
+                StageId::MtpLogits,
+                fork_fnv1a64_f32(&self.scratch.logits[..vocab]),
+            ));
         }
-        Ok(&self.scratch.logits)
+        Ok(&self.scratch.logits[..vocab])
     }
 
     fn forward_mtp_draft_inner<W: Qwen4WeightProvider + ?Sized>(
@@ -3317,8 +3447,13 @@ impl Qwen4Runner {
             .copy_from_slice(&self.scratch.streams[..hc_dim]);
         draft.set_valid(mtp_pos);
 
-        self.run_hc_collapse(weights, 0, HcCollapseTarget::MtpHead)?;
-        weights.project_lm_head(&self.scratch.final_hidden, &mut self.scratch.logits)?;
+        self.run_hc_collapse_columns(weights, 0, 1, HcCollapseTarget::MtpHead)?;
+        let vocab = self.config.vocab_size();
+        weights.project_lm_head(
+            &self.scratch.final_hidden[..h],
+            1,
+            &mut self.scratch.logits[..vocab],
+        )?;
         Ok(())
     }
 }
@@ -3350,6 +3485,7 @@ impl ModelRunner for Qwen4Runner {
             ));
         }
         std::mem::swap(&mut self.seq, seq);
+        self.projected_logit_cols = 0;
         self.accel_gdn_snap_seq = None;
         self.stage_digests.clear();
         Ok(())
@@ -3366,6 +3502,7 @@ impl ModelRunner for Qwen4Runner {
             .and_then(|()| weights.reset_accel_qsa_layers())
         {
             self.seq.cache_mut().poisoned = true;
+            self.projected_logit_cols = 0;
             self.accel_gdn_snap_seq = None;
             self.seq.trunk_mut().clear();
             self.seq.draft_mut().clear();
@@ -3659,6 +3796,7 @@ mod tests {
         gdn_dt: Vec<f32>,
         fail_on_lm_head: bool,
         reverse_qsa_columns: bool,
+        lm_head_calls: usize,
     }
 
     impl SyntheticQwen4Weights {
@@ -3685,6 +3823,7 @@ mod tests {
                 cfg,
                 fail_on_lm_head: false,
                 reverse_qsa_columns: false,
+                lm_head_calls: 0,
             }
         }
 
@@ -3856,18 +3995,36 @@ mod tests {
         fn project_output_hc_down(
             &mut self,
             normed_streams: &[f32],
+            k: usize,
             down_out: &mut [f32],
         ) -> Result<(), Qwen4RunnerError> {
-            Self::det_mat_vec(9001, normed_streams, down_out);
+            let hc_dim = self.cfg.hc_dim();
+            let lr = self.cfg.hyper_connection().low_rank();
+            for col in 0..k {
+                Self::det_mat_vec(
+                    9001,
+                    &normed_streams[col * hc_dim..(col + 1) * hc_dim],
+                    &mut down_out[col * lr..(col + 1) * lr],
+                );
+            }
             Ok(())
         }
 
         fn project_output_hc_up(
             &mut self,
             low_rank: &[f32],
+            k: usize,
             up_out: &mut [f32],
         ) -> Result<(), Qwen4RunnerError> {
-            Self::det_mat_vec(9002, low_rank, up_out);
+            let lr = self.cfg.hyper_connection().low_rank();
+            let hc_dim = self.cfg.hc_dim();
+            for col in 0..k {
+                Self::det_mat_vec(
+                    9002,
+                    &low_rank[col * lr..(col + 1) * lr],
+                    &mut up_out[col * hc_dim..(col + 1) * hc_dim],
+                );
+            }
             Ok(())
         }
 
@@ -4172,12 +4329,22 @@ mod tests {
         fn project_lm_head(
             &mut self,
             hidden: &[f32],
+            k: usize,
             logits_out: &mut [f32],
         ) -> Result<(), Qwen4RunnerError> {
             if self.fail_on_lm_head {
                 return Err(Qwen4RunnerError::Backend("injected failure".to_owned()));
             }
-            Self::det_mat_vec(9999, hidden, logits_out);
+            self.lm_head_calls += 1;
+            let h = self.cfg.hidden_size();
+            let vocab = self.cfg.vocab_size();
+            for col in 0..k {
+                Self::det_mat_vec(
+                    9999,
+                    &hidden[col * h..(col + 1) * h],
+                    &mut logits_out[col * vocab..(col + 1) * vocab],
+                );
+            }
             Ok(())
         }
 
@@ -4857,16 +5024,18 @@ mod tests {
         fn project_output_hc_down(
             &mut self,
             x: &[f32],
+            k: usize,
             d: &mut [f32],
         ) -> Result<(), Qwen4RunnerError> {
-            self.inner.project_output_hc_down(x, d)
+            self.inner.project_output_hc_down(x, k, d)
         }
         fn project_output_hc_up(
             &mut self,
             x: &[f32],
+            k: usize,
             u: &mut [f32],
         ) -> Result<(), Qwen4RunnerError> {
-            self.inner.project_output_hc_up(x, u)
+            self.inner.project_output_hc_up(x, k, u)
         }
         fn ple_lookup_concat(
             &mut self,
@@ -5008,8 +5177,13 @@ mod tests {
         ) -> Result<(), Qwen4RunnerError> {
             self.inner.add_moe_shared_expert(layer, x, k, io)
         }
-        fn project_lm_head(&mut self, h: &[f32], l: &mut [f32]) -> Result<(), Qwen4RunnerError> {
-            self.inner.project_lm_head(h, l)
+        fn project_lm_head(
+            &mut self,
+            h: &[f32],
+            k: usize,
+            l: &mut [f32],
+        ) -> Result<(), Qwen4RunnerError> {
+            self.inner.project_lm_head(h, k, l)
         }
 
         fn try_accel_gdn_mixer(
@@ -5428,16 +5602,18 @@ mod tests {
         fn project_output_hc_down(
             &mut self,
             x: &[f32],
+            k: usize,
             d: &mut [f32],
         ) -> Result<(), Qwen4RunnerError> {
-            self.inner.project_output_hc_down(x, d)
+            self.inner.project_output_hc_down(x, k, d)
         }
         fn project_output_hc_up(
             &mut self,
             x: &[f32],
+            k: usize,
             u: &mut [f32],
         ) -> Result<(), Qwen4RunnerError> {
-            self.inner.project_output_hc_up(x, u)
+            self.inner.project_output_hc_up(x, k, u)
         }
         fn ple_lookup_concat(&mut self, r: &[u64], o: &mut [f32]) -> Result<(), Qwen4RunnerError> {
             self.inner.ple_lookup_concat(r, o)
@@ -5575,8 +5751,13 @@ mod tests {
         ) -> Result<(), Qwen4RunnerError> {
             self.inner.add_moe_shared_expert(layer, x, k, io)
         }
-        fn project_lm_head(&mut self, h: &[f32], l: &mut [f32]) -> Result<(), Qwen4RunnerError> {
-            self.inner.project_lm_head(h, l)
+        fn project_lm_head(
+            &mut self,
+            h: &[f32],
+            k: usize,
+            l: &mut [f32],
+        ) -> Result<(), Qwen4RunnerError> {
+            self.inner.project_lm_head(h, k, l)
         }
         fn mtp_enorm_weight(&self) -> Result<&[f32], Qwen4RunnerError> {
             self.inner.mtp_enorm_weight()
@@ -6322,6 +6503,129 @@ mod tests {
         assert!(!runner.stage_digests().is_empty());
         runner.set_stage_digests_enabled(false);
         assert!(runner.stage_digests().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn batched_trunk_columns_logits_matches_per_column_in_single_lm_head_call()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_qwen4_config()?;
+        let vocab = cfg.vocab_size();
+        let mut weights = SyntheticQwen4Weights::new(cfg.clone());
+        let mut runner = Qwen4Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        runner.set_stage_digests_enabled(true);
+        let mut snap = runner.allocate_trunk_snapshot()?;
+
+        let _ = runner.forward_columns(&mut weights, &[2, 5])?;
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 5, 0, 0)?;
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 7, 1, 1)?;
+        let verify = [7u32, 11, 13, 19];
+        weights.lm_head_calls = 0;
+        runner.forward_verify_batch(&mut weights, &verify, &mut snap)?;
+        assert_eq!(weights.lm_head_calls, 1);
+
+        // `ModelRunner::project_logits` reads the cached K-column batch without re-running `lm_head`.
+        let mut cached = Vec::with_capacity(verify.len() * vocab);
+        let mut cached_digests = Vec::with_capacity(verify.len());
+        for c in 0..verify.len() {
+            cached.extend_from_slice(runner.project_logits(&mut weights, c)?);
+            cached_digests.push(runner.stage_digests().to_vec());
+        }
+        assert_eq!(weights.lm_head_calls, 1);
+
+        // Direct single-column projections match every column and its stage digests bit-for-bit.
+        for (c, cached_dig) in cached_digests.iter().enumerate() {
+            let single = runner.project_trunk_columns_logits(&mut weights, c, 1)?;
+            assert_eq!(single.len(), vocab);
+            for (i, (&got, &want)) in cached[c * vocab..(c + 1) * vocab]
+                .iter()
+                .zip(single.iter())
+                .enumerate()
+            {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "batched vs single trunk logits mismatch at col={c}, idx={i}"
+                );
+            }
+            assert_eq!(runner.stage_digests(), cached_dig.as_slice());
+        }
+        assert_eq!(weights.lm_head_calls, 1 + verify.len());
+
+        // Sub-range `[1..3)` projects columns 1 and 2 in one `lm_head` call and invalidates col-0 cache.
+        weights.lm_head_calls = 0;
+        let sub = runner
+            .project_trunk_columns_logits(&mut weights, 1, 2)?
+            .to_vec();
+        assert_eq!(weights.lm_head_calls, 1);
+        for (i, (&got, &want)) in sub.iter().zip(cached[vocab..3 * vocab].iter()).enumerate() {
+            assert_eq!(got.to_bits(), want.to_bits(), "sub-range mismatch at {i}");
+        }
+        let c0_reproj = runner.project_logits(&mut weights, 0)?.to_vec();
+        assert_eq!(weights.lm_head_calls, 2);
+        for (i, (&got, &want)) in c0_reproj.iter().zip(cached[..vocab].iter()).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "reprojected col 0 mismatch at {i}"
+            );
+        }
+
+        // MTP draft, trunk restore, and sequence swap invalidate `projected_logit_cols` so `project_logits` never reads stale scratch.
+        let _ = runner.project_trunk_columns_logits(&mut weights, 0, verify.len())?;
+        let _ = runner.forward_mtp_draft_from_trunk_col(&mut weights, 11, 0, 2)?;
+        weights.lm_head_calls = 0;
+        let c0_after_mtp = runner.project_logits(&mut weights, 0)?.to_vec();
+        assert_eq!(weights.lm_head_calls, 1);
+        for (i, (&got, &want)) in c0_after_mtp.iter().zip(cached[..vocab].iter()).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "post-MTP col 0 mismatch at {i}"
+            );
+        }
+
+        let mut seq_b = runner.new_sequence()?;
+        runner.swap_sequence(&mut seq_b)?;
+        let expected_b1 = runner
+            .forward_prefill_chunk(&mut weights, &[17, 23], true)?
+            .ok_or(Qwen4RunnerError::CachePoisoned)?
+            .to_vec();
+        runner.swap_sequence(&mut seq_b)?;
+        let _ = runner.project_trunk_columns_logits(&mut weights, 0, verify.len())?;
+        runner.swap_sequence(&mut seq_b)?;
+        weights.lm_head_calls = 0;
+        let got_b1 = runner.project_logits(&mut weights, 1)?.to_vec();
+        assert_eq!(weights.lm_head_calls, 1);
+        for (i, (&got, &want)) in got_b1.iter().zip(expected_b1.iter()).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "post-swap col 1 mismatch at {i}"
+            );
+        }
+        runner.swap_sequence(&mut seq_b)?;
+
+        // Bounds and poison checks reject without invoking `project_lm_head`.
+        weights.lm_head_calls = 0;
+        assert!(matches!(
+            runner.project_trunk_columns_logits(&mut weights, 0, 0),
+            Err(Qwen4RunnerError::InvalidBatchColumns { .. })
+        ));
+        assert!(matches!(
+            runner.project_trunk_columns_logits(&mut weights, 0, MAX_DECODE_COLUMNS + 1),
+            Err(Qwen4RunnerError::InvalidBatchColumns { .. })
+        ));
+        assert!(matches!(
+            runner.project_trunk_columns_logits(&mut weights, 2, 3),
+            Err(Qwen4RunnerError::InvalidBatchColumns { .. })
+        ));
+        runner.seq.cache_mut().poisoned = true;
+        assert!(matches!(
+            runner.project_trunk_columns_logits(&mut weights, 0, 2),
+            Err(Qwen4RunnerError::CachePoisoned)
+        ));
+        assert_eq!(weights.lm_head_calls, 0);
         Ok(())
     }
 }
