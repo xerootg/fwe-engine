@@ -29,6 +29,7 @@ use fwe_core::backend::{RowSliceBackend, RowSliceJob};
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec, ModelConfig};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping, GdnLayerState};
 use fwe_core::ggml_quant::{QuantType, dot_row_k_columns};
+use fwe_core::glm5::{Glm5Config, HC_STREAMS};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
 use fwe_core::qwen4::Qwen4Config;
 use fwe_core::tensor::{
@@ -36,6 +37,7 @@ use fwe_core::tensor::{
     WeightFormat,
 };
 use fwe_formats::gguf::{GgmlType, GgufFile, ShardedGgufFile};
+use fwe_formats::io::read_bounded;
 use fwe_formats::model_bundle::pack_qwen35_model_bundle;
 use fwe_formats::packer::{PackDirective, pack_iq4_xs_bundle};
 use fwe_formats::tokenizer::BpeTokenizer;
@@ -76,6 +78,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             cmd_inspect_spec()
         }
         "inspect-gguf" => cmd_inspect_gguf(&args[1..]),
+        "tokenize" => cmd_tokenize(&args[1..]),
         "plan" => cmd_plan(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
         "pack-model" => cmd_pack_model(&args[1..]),
@@ -126,6 +129,9 @@ fn print_usage() {
     println!("Commands:");
     println!("  inspect-spec                       Print canonical Qwen3.8-27B topology");
     println!("  inspect-gguf <path.gguf>           Parse GGUF v3 metadata and tensor breakdown");
+    println!(
+        "  tokenize <path.gguf> (--prompt <text> | --file <path>) [--no-parse-special] [--ids]"
+    );
     println!("  pack-experts <in.gguf> <out.k3xs>  Pack every routed expert into a K3XS v1 store");
     println!("  inspect-store <store.k3xs>         Validate and print a K3XS v1 store's index");
     println!(
@@ -199,7 +205,52 @@ fn cmd_inspect_spec() -> Result<(), Box<dyn std::error::Error>> {
     println!();
     let q4 = Qwen4Config::qwen4_35b_a3b()?;
     print_qwen4_config("Qwen4-35B-A3B (qwen4_moe_text)", &q4);
+    println!();
+    let glm5 = Glm5Config::glm5_3_flash()?;
+    print_glm5_config("GLM-5.3-Flash (glm5_next)", &glm5);
     Ok(())
+}
+
+fn print_glm5_config(title: &str, cfg: &Glm5Config) {
+    println!("=== {title} ===");
+    println!(
+        "layers: {} ({} KDA linear, {} DSA latent, {} leading dense) + {} NextN, hidden={}, hc={}x, vocab={}, max_ctx={}, cache={:?}",
+        cfg.spec().layers(),
+        cfg.kda_layer_count(),
+        cfg.dsa_layer_count(),
+        cfg.spec().dense_lead(),
+        cfg.spec().nextn_layers(),
+        cfg.hidden(),
+        HC_STREAMS,
+        cfg.vocab_size(),
+        cfg.context_length(),
+        cfg.cache_precision(),
+    );
+    println!(
+        "KDA: heads={}x{}d; MLA: heads={} q_rank={} latent={} k={}d v={}d; indexer: {}h/{}d pool={} top_k={}",
+        cfg.kda().heads(),
+        cfg.kda().head_dim(),
+        cfg.mla().heads(),
+        cfg.mla().q_rank(),
+        cfg.mla().latent(),
+        cfg.mla().key_dim(),
+        cfg.mla().value_dim(),
+        cfg.indexer().heads(),
+        cfg.indexer().head_dim(),
+        cfg.indexer().pool(),
+        cfg.indexer().top_k(),
+    );
+    println!(
+        "FFN: dense={}, MoE={} experts (top-{} active, scale={}, ffn={}), shared_ffn={}, eos={:?}, bos={:?}",
+        cfg.dense_ffn(),
+        cfg.num_experts(),
+        cfg.experts_per_tok(),
+        cfg.routed_scale(),
+        cfg.expert_ffn(),
+        cfg.shared_ffn(),
+        cfg.eos_token_ids(),
+        cfg.bos_token_id(),
+    );
 }
 
 fn print_qwen4_config(title: &str, cfg: &Qwen4Config) {
@@ -265,6 +316,10 @@ fn cmd_inspect_gguf(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let cfg = gguf.extract_qwen4_config()?;
             print_qwen4_config(model_name, &cfg);
         }
+        Some("glm5-next") => {
+            let cfg = gguf.extract_glm5_config()?;
+            print_glm5_config(model_name, &cfg);
+        }
         _ => {
             let cfg = gguf.extract_qwen35_config()?;
             print_model_config(model_name, &cfg);
@@ -290,6 +345,87 @@ fn cmd_inspect_gguf(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         iq4xs_tensors,
         total_payload_mib
     );
+    Ok(())
+}
+
+/// Hard cap on input corpus file size for `fwe tokenize --file` (64 MiB).
+const MAX_TOKENIZE_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
+fn cmd_tokenize(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    const USAGE: &str = "usage: fwe tokenize <path.gguf> (--prompt <text> | --file <path>) [--no-parse-special] [--ids]";
+    let Some(gguf_arg) = args.first() else {
+        return Err(USAGE.into());
+    };
+    let mut prompt_text: Option<String> = None;
+    let mut file_path: Option<&Path> = None;
+    let mut parse_special = true;
+    let mut ids_only = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prompt" => {
+                i += 1;
+                prompt_text = Some(args.get(i).ok_or("--prompt requires a value")?.clone());
+                i += 1;
+            }
+            "--file" => {
+                i += 1;
+                let p = args.get(i).ok_or("--file requires a value")?;
+                file_path = Some(Path::new(p));
+                i += 1;
+            }
+            "--no-parse-special" => {
+                parse_special = false;
+                i += 1;
+            }
+            "--ids" => {
+                ids_only = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown flag `{other}` ({USAGE})").into()),
+        }
+    }
+    let input = match (prompt_text, file_path) {
+        (Some(_), Some(_)) => return Err("specify either --prompt or --file, not both".into()),
+        (None, None) => return Err(USAGE.into()),
+        (Some(s), None) => s,
+        (None, Some(path)) => {
+            let bytes = read_bounded(path, MAX_TOKENIZE_INPUT_BYTES)?;
+            String::from_utf8(bytes)?
+        }
+    };
+
+    // Read vocabulary directly from the single file (or shard 0 header) without opening weight shards.
+    let mut gguf = GgufFile::open(Path::new(gguf_arg))?;
+    let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
+    let mut stdout = io::stdout().lock();
+    write_tokenized_output(&tokenizer, &input, parse_special, ids_only, &mut stdout)?;
+    Ok(())
+}
+
+fn write_tokenized_output(
+    tokenizer: &BpeTokenizer,
+    input: &str,
+    parse_special: bool,
+    ids_only: bool,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tokens = tokenizer.encode(input, parse_special);
+    if ids_only {
+        write!(out, "[")?;
+        for (idx, &id) in tokens.iter().enumerate() {
+            if idx > 0 {
+                write!(out, ", ")?;
+            }
+            write!(out, "{id}")?;
+        }
+        writeln!(out, "]")?;
+    } else {
+        for &id in &tokens {
+            let bytes = tokenizer.decode_token_bytes(id, false)?;
+            writeln!(out, "{id:6} -> '{}'", String::from_utf8_lossy(&bytes))?;
+        }
+    }
     Ok(())
 }
 
@@ -997,7 +1133,14 @@ pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::err
     if use_mtp && !engine.has_mtp() {
         return Err("`--use-mtp` requested, but GGUF model has no MTP draft layer".into());
     }
-    let eos_id = tokenizer.eos_token_id().unwrap_or(engine.eos_token_id());
+    let fallback_eos = engine.eos_token_id();
+    let is_eos = |tok: u32| {
+        if tokenizer.eos_token_ids().is_empty() {
+            tok == fallback_eos
+        } else {
+            tokenizer.is_eos_token(tok)
+        }
+    };
 
     eprintln!(
         "{}",
@@ -1072,7 +1215,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::err
         if print_ids {
             eprintln!("gen[{step}] = {tok}");
         }
-        if tok == eos_id {
+        if is_eos(tok) {
             return Ok(true);
         }
         let piece = tokenizer.decode_token_bytes(tok, false)?;
@@ -1133,7 +1276,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::err
                     m = 1;
                     mtp_drafted += 1;
 
-                    if mtp_cap >= 2 && prev_draft != eos_id {
+                    if mtp_cap >= 2 && !is_eos(prev_draft) {
                         let mtp_verified_pos = engine.mtp_position().unwrap_or(0);
                         for (step, slot) in drafts.iter_mut().enumerate().take(mtp_cap).skip(1) {
                             if engine.mtp_position().unwrap_or(max_seq_len) >= max_seq_len {
@@ -1149,7 +1292,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<Vec<u32>, Box<dyn std::err
                             m += 1;
                             mtp_drafted += 1;
                             prev_draft = next_draft;
-                            if prev_draft == eos_id {
+                            if is_eos(prev_draft) {
                                 break;
                             }
                         }
@@ -3183,6 +3326,52 @@ mod tests {
         flush_utf8_stream(&mut pending, &mut out, true)?;
         assert_eq!(std::str::from_utf8(&out)?, "\u{FFFD}hi🌍\u{FFFD}");
         assert!(pending.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cli_inspect_and_tokenize_commands_handle_glm5_fixtures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        cmd_inspect_spec()?;
+
+        let dir = tempfile::tempdir()?;
+        let tiny_path = dir.path().join("tiny.gguf");
+        std::fs::write(&tiny_path, fwe_glm5_fixture::tiny_glm5_gguf()?)?;
+        let tiny_arg = tiny_path
+            .to_str()
+            .ok_or("non-utf8 tempdir path")?
+            .to_owned();
+        cmd_inspect_gguf(std::slice::from_ref(&tiny_arg))?;
+
+        let tok_path = dir.path().join("glm4_tok.gguf");
+        std::fs::write(&tok_path, fwe_glm5_fixture::glm4_tokenizer_gguf()?)?;
+        let mut gguf = GgufFile::open(&tok_path)?;
+        let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
+
+        let mut buf = Vec::new();
+        write_tokenized_output(&tokenizer, "[gMASK]<sop>skipmerge", true, true, &mut buf)?;
+        let ids_str = String::from_utf8(buf)?;
+        let ids: Vec<u32> = serde_json::from_str(ids_str.trim())?;
+        assert_eq!(ids.len(), 3);
+
+        let mut buf_no_sp = Vec::new();
+        write_tokenized_output(&tokenizer, "[gMASK]", false, true, &mut buf_no_sp)?;
+        let ids_no_sp: Vec<u32> = serde_json::from_str(String::from_utf8(buf_no_sp)?.trim())?;
+        assert!(ids_no_sp.len() > 1);
+
+        // Reject mutually exclusive or missing input flags.
+        let tok_arg = tok_path.to_str().ok_or("non-utf8 path")?.to_owned();
+        assert!(cmd_tokenize(std::slice::from_ref(&tok_arg)).is_err());
+        assert!(
+            cmd_tokenize(&[
+                tok_arg,
+                "--prompt".into(),
+                "a".into(),
+                "--file".into(),
+                "b".into(),
+            ])
+            .is_err()
+        );
         Ok(())
     }
 }

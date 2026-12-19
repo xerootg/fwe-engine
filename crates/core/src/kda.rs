@@ -184,6 +184,16 @@ impl KdaSpec {
         self.head_dim
     }
 
+    #[must_use]
+    pub const fn gate_form(&self) -> GateForm {
+        self.gate
+    }
+
+    #[must_use]
+    pub const fn rms_eps(&self) -> f32 {
+        self.rms_eps
+    }
+
     /// Channels of q, k, v, the gate and the output before `o_proj`: `heads * head_dim`.
     #[must_use]
     pub const fn inner(&self) -> usize {

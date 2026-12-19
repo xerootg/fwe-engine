@@ -716,6 +716,154 @@ impl Vocab {
     }
 }
 
+/// [`fnv1a64`] of the bytes [`glm4_tokenizer_gguf`] returns, pinning `data/tokenizer/fixture_ids.txt`.
+pub const GLM4_TOKENIZER_GGUF_FORK_FNV: u64 = 0xfa07_d11d_f96c_8a34;
+
+/// First added token ID in the production `GLM-5.3-Flash` vocabulary (`<|endoftext|>`, `SPEC.md` §9).
+pub const PRODUCTION_ADDED_TOKEN_BASE: u32 = 154_820;
+
+/// Count of leading `ADDED_TOKENS` marked `special = true` (`TOKEN_TYPE_CONTROL = 3`); the
+/// remaining 18 entries are `special = false` (`TOKEN_TYPE_USER_DEFINED = 4`, `SPEC.md` §9).
+pub const N_CONTROL_ADDED_TOKENS: usize = 18;
+
+/// All 36 added tokens of `GLM-5.3-Flash` in ID order (`154820..=154855`, `SPEC.md` §9).
+pub const ADDED_TOKENS: [&str; 36] = [
+    "<|endoftext|>",
+    "[MASK]",
+    "[gMASK]",
+    "[sMASK]",
+    "<sop>",
+    "<eop>",
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|observation|>",
+    "<|begin_of_image|>",
+    "<|end_of_image|>",
+    "<|begin_of_video|>",
+    "<|end_of_video|>",
+    "<|begin_of_audio|>",
+    "<|end_of_audio|>",
+    "<|begin_of_transcription|>",
+    "<|end_of_transcription|>",
+    "<|code_prefix|>",
+    "<|code_middle|>",
+    "<|code_suffix|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+    "<arg_key>",
+    "</arg_key>",
+    "<arg_value>",
+    "</arg_value>",
+    "/nothink",
+    "<|begin_of_box|>",
+    "<|end_of_box|>",
+    "<|image|>",
+    "<|video|>",
+];
+
+/// Builds a compact vocab-only `glm5-next` (`tokenizer.ggml.pre = "glm4"`) GGUF exercising:
+/// - the `glm4` pre-tokenizer (`\p{N}{1,3}`, `\p{L}+` vs `\p{M}`, contractions, whitespace/CRLF),
+/// - `ignore_merges` whole-piece direct lookup (`"Ġunmerged"` with no merge rule, and `"skipmerge"`
+///   bypassing `"k i"` / `"e r"` merges that fire on `"skipmerges"`),
+/// - all 36 `SPEC.md` §9 added tokens (18 control + 18 user-defined) and trailing unused slots,
+/// - `[eos_token_id, eot_token_id, eom_token_id]` and an ignored `bos_token_id` (`[gMASK]`).
+pub fn glm4_tokenizer_gguf() -> Result<Vec<u8>, GgufError> {
+    let mut tokens: Vec<String> = (0u8..=255).map(|b| byte_symbol(b).to_string()).collect();
+    let mut types = vec![1i32; 256];
+    let mut merges: Vec<String> = Vec::new();
+
+    let mut add_merged = |left: &str, right: &str| {
+        merges.push(format!("{left} {right}"));
+        tokens.push(format!("{left}{right}"));
+        types.push(1);
+    };
+
+    // Standard BPE merges covering words, whitespace runs, contractions, digits, UTF-8, and marks.
+    add_merged("\u{0120}", "t");
+    add_merged("h", "e");
+    add_merged("\u{0120}t", "he");
+    add_merged("i", "n");
+    add_merged("in", "g");
+    add_merged("1", "2");
+    add_merged("12", "3");
+    // Merge across 4 digits: `glm4` splits `"1234"` into `"123"` and `"4"`, so this never fires on `"1234"`.
+    add_merged("123", "4");
+    add_merged("4", "5");
+    add_merged("45", "6");
+    add_merged("c", "a");
+    add_merged("f", "e");
+    add_merged("ca", "fe");
+    // Combining acute accent U+0301 is UTF-8 `0xCC 0x81` -> `'\u{00CC}'` + `'\u{0123}'`.
+    let acute = format!("{}{}", byte_symbol(0xCC), byte_symbol(0x81));
+    add_merged(
+        &byte_symbol(0xCC).to_string(),
+        &byte_symbol(0x81).to_string(),
+    );
+    // Cross-mark merge: `glm4` splits `"cafe"` and `"\u{0301}"` apart, so `"cafe"` + acute stays split.
+    add_merged("cafe", &acute);
+
+    add_merged("'", "s");
+    add_merged("'", "S");
+    add_merged("'", "l");
+    add_merged("'l", "l");
+    add_merged("'", "L");
+    add_merged("'L", "L");
+    add_merged("'", "r");
+    add_merged("'r", "e");
+    add_merged("\u{0120}", "\u{0120}");
+    add_merged("\u{0120}\u{0120}", "\u{0120}\u{0120}");
+    add_merged("\u{010A}", "\u{010A}");
+    add_merged("k", "i");
+    add_merged("e", "r");
+
+    // `ignore_merges` cases:
+    // 1. `"Ġunmerged"` has no merge chain at all; only direct pre-token lookup reaches it.
+    tokens.push("\u{0120}unmerged".to_owned());
+    types.push(1);
+    // 2. `"skipmerge"` sits in the vocab while `"k i"` and `"e r"` have low-rank merges with no
+    //    continuation to `"skipmerge"`: `"skipmerge"` emits one direct token, `"skipmerges"` runs BPE.
+    tokens.push("skipmerge".to_owned());
+    types.push(1);
+
+    let added_base = u32::try_from(tokens.len()).map_err(|_| GgufError::SizeOverflow)?;
+    for (i, &s) in ADDED_TOKENS.iter().enumerate() {
+        tokens.push(s.to_owned());
+        types.push(if i < N_CONTROL_ADDED_TOKENS { 3 } else { 4 });
+    }
+    // Trailing unused padding slots (`[PAD...]`, `TOKEN_TYPE_UNUSED = 5`) as in the 154,880-row vocab.
+    for pad in ["[PAD0]", "[PAD1]"] {
+        tokens.push(pad.to_owned());
+        types.push(5);
+    }
+
+    let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    let merge_refs: Vec<&str> = merges.iter().map(String::as_str).collect();
+    let kvs = [
+        GgufKv::Str("general.architecture", "glm5-next"),
+        GgufKv::Str("general.type", "model"),
+        GgufKv::Str("general.name", "glm4 tokenizer fixture"),
+        GgufKv::Str("tokenizer.ggml.model", "gpt2"),
+        GgufKv::Str("tokenizer.ggml.pre", "glm4"),
+        GgufKv::StrArray("tokenizer.ggml.tokens", &token_refs),
+        GgufKv::I32Array("tokenizer.ggml.token_type", &types),
+        GgufKv::StrArray("tokenizer.ggml.merges", &merge_refs),
+        GgufKv::U32("tokenizer.ggml.eos_token_id", added_base),
+        GgufKv::U32("tokenizer.ggml.padding_token_id", added_base),
+        GgufKv::U32("tokenizer.ggml.bos_token_id", added_base + 2),
+        GgufKv::U32("tokenizer.ggml.eot_token_id", added_base + 7),
+        GgufKv::U32("tokenizer.ggml.unknown_token_id", added_base),
+        GgufKv::U32("tokenizer.ggml.eom_token_id", added_base + 9),
+    ];
+    let mut out = Vec::new();
+    write_gguf(&mut out, &kvs, &[])?;
+    Ok(out)
+}
+
 /// GPT-2's byte-to-unicode map: printable Latin-1 bytes map to themselves, the rest to U+0100 on.
 fn byte_symbol(b: u8) -> char {
     let printable = |c: u8| {
