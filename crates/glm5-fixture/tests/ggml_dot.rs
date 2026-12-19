@@ -8,7 +8,7 @@
 use std::error::Error;
 
 use fwe_core::ggml_dot::{ActivationFormat, DotWeight, quantize_activation_row, vec_dot};
-use fwe_core::ggml_quant::dequantize_row;
+use fwe_core::ggml_quant::{QuantType, dequantize_row};
 use fwe_formats::gguf::{GgmlType, GgufFile};
 use fwe_glm5_fixture::{fnv1a64, tiny_glm5_gguf};
 
@@ -113,10 +113,19 @@ fn every_quantized_tensor_matches_the_fork_cpu_build() -> Result<(), Box<dyn Err
     for gold in &golds {
         let info = gguf.tensor(gold.name).ok_or("tensor vanished")?;
         let qtype = info.ggml_type().to_core_quant_type()?;
-        assert_eq!(
-            format!("{qtype:?}").to_lowercase().replace('_', ""),
-            gold.ggml_type.replace('_', "").to_lowercase()
-        );
+        let gold_type = match gold.ggml_type {
+            "q8_0" => QuantType::Q8_0,
+            "q2_K" => QuantType::Q2K,
+            "q3_K" => QuantType::Q3K,
+            "q4_K" => QuantType::Q4K,
+            "q5_K" => QuantType::Q5K,
+            "q6_K" => QuantType::Q6K,
+            "iq2_xs" => QuantType::Iq2Xs,
+            "iq3_xxs" => QuantType::Iq3Xxs,
+            "iq4_xs" => QuantType::Iq4Xs,
+            other => return Err(format!("unknown ggml type {other}").into()),
+        };
+        assert_eq!(qtype, gold_type, "{}", gold.name);
         let weight = DotWeight::try_from(qtype)?;
         let expected_format = match gold.vec_dot_type {
             "q8_0" => ActivationFormat::Q8_0,

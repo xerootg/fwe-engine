@@ -4,7 +4,7 @@
 # usage: tools/glm5-ref/run_fork.sh FORK_DIR OUT_DIR [THREADS]
 #   FORK_DIR  a fork checkout at FORK_COMMIT below, built with build_fork.sh into FORK_DIR/build-cpu
 #   OUT_DIR   receives tiny.gguf, opdump, golden-1.json, golden-N.json, golden-observed.json, golden.json,
-#             quantdump and ggml_dots.txt
+#             quantdump and ggml_dots.txt (ggml_dots.<arch>.txt off aarch64)
 #   THREADS   the second thread count (default 16)
 # Fails unless the fork is at FORK_COMMIT, unless the golds at 1 and THREADS threads, and with the eval
 # callback on, are byte-identical, and unless the tie detector found no ties.
@@ -26,15 +26,16 @@ cargo run -q --release -p fwe-glm5-fixture --bin fwe-glm5-tiny "$out/tiny.gguf"
 g++ -O2 -std=c++17 -Wno-deprecated-declarations -I "$fork/include" -I "$fork/ggml/include" \
     "$here/opdump.cpp" -o "$out/opdump" -L "$fork/build-cpu/bin" -Wl,-rpath,"$fork/build-cpu/bin" \
     -lllama -lggml -lggml-base
-# fwe's reference dot is the NEON order, so these golds only mean something from an aarch64 build
-[ "$(uname -m)" = aarch64 ] || echo "warning: ggml_dots.txt from $(uname -m) will not match fwe-core (aarch64 order)" >&2
+# fwe's reference dot is the NEON order: only an aarch64 build writes ggml_dots.txt
+dots=ggml_dots.txt
+[ "$(uname -m)" = aarch64 ] || dots=ggml_dots.$(uname -m).txt
 g++ -O2 -std=c++17 -I "$fork/ggml/include" "$here/quantdump.cpp" -o "$out/quantdump" \
     -L "$fork/build-cpu/bin" -Wl,-rpath,"$fork/build-cpu/bin" -lggml -lggml-base -lggml-cpu
 {
     echo "# ggml dequantization and vec_dot golds for the tiny GGUF, from tools/glm5-ref/quantdump.cpp"
     echo "# fork $FORK_COMMIT, $(uname -m) CPU build (flags as in golden.json); line format in quantdump.cpp"
     "$out/quantdump" "$out/tiny.gguf"
-} > "$out/ggml_dots.txt"
+} > "$out/$dots"
 run() { "$out/opdump" "$out/tiny.gguf" "$here/prompts.txt" 64 "$@" 2>>"$out/opdump.log"; }
 run 1 > "$out/golden-1.json"
 run "$threads" > "$out/golden-N.json"
