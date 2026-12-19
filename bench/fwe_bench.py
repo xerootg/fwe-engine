@@ -81,8 +81,12 @@ CONFIGS = {
     # Share = each routed expert's gate/up rows on the FPGA.
     "q4-hw-fpga": ("FWE_MODEL_Q4_HW", "Qwen4-35B-A3B FWE-IQ4XS-HW",
                    lambda: COMMON + ["--gpu-vram-mib", "5000"] + fpga_flags("0.06")),
-    "q4-hw-fpga04": ("FWE_MODEL_Q4_HW", "Qwen4-35B-A3B FWE-IQ4XS-HW",
-                     lambda: COMMON + ["--gpu-vram-mib", "5000"] + fpga_flags("0.04")),
+    # Share sweep: q4-hw-fpgaNN runs share 0.NN.
+    **{
+        f"q4-hw-fpga{nn}": ("FWE_MODEL_Q4_HW", "Qwen4-35B-A3B FWE-IQ4XS-HW",
+                            lambda nn=nn: COMMON + ["--gpu-vram-mib", "5000"] + fpga_flags(f"0.{nn}"))
+        for nn in ("04", "05", "08", "10", "15", "20")
+    },
     # CPU-only (no GPU placement), with and without the FPGA expert share.
     "q4-hw-cpu": ("FWE_MODEL_Q4_HW", "Qwen4-35B-A3B FWE-IQ4XS-HW", lambda: COMMON),
     "q4-hw-cpu-fpga": ("FWE_MODEL_Q4_HW", "Qwen4-35B-A3B FWE-IQ4XS-HW",

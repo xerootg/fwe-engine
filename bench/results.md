@@ -119,3 +119,28 @@ Notes:
   without the GPU. Decode tok/s does not move: GDN on the CPU dominates the step.
 - The default share stays 0.06: it is the best measured share for the GPU config, which is
   the one that serves. CPU-only runs gain nothing from `--fpga-dev`.
+
+## 2026-12-18 Qwen4 FPGA experts, share sweep (engine 0770941)
+
+Same machine and pinning, GPU config, chat workload. Three rounds; each round runs every
+config once in table order. The long workload was not run: the chat result is a clear
+no-gain, so the box went back to serving.
+
+| date | engine | config | share | decode tok/s (3 reps) | ms/step | moe_routed ms/step | FPGA wait ms/step | ids sha256 |
+|---|---|---|---|---|---|---|---|---|
+| 2026-12-18 | 0770941 | q4-hw | - | 17.96, 17.78, 17.82 | 56.13 | 12.97-13.27 | - | `7f01275c3c17` |
+| 2026-12-18 | 0770941 | q4-hw-fpga05 | 0.05 | 17.74, 17.79, 17.61 | 56.36 | 13.09-13.67 | 0.23-0.30 | `7f01275c3c17` |
+| 2026-12-18 | 0770941 | q4-hw-fpga | 0.06 | 17.88, 17.77, 17.90 | 55.92 | 13.00-13.14 | 0.19-0.25 | `7f01275c3c17` |
+| 2026-12-18 | 0770941 | q4-hw-fpga08 | 0.08 | 17.86, 17.86, 17.69 | 55.99 | 13.03-13.53 | 0.32-0.56 | `7f01275c3c17` |
+| 2026-12-18 | 0770941 | q4-hw-fpga10 | 0.10 | 17.75, 17.84, 17.91 | 56.06 | 12.99-13.19 | 0.43-0.59 | `7f01275c3c17` |
+| 2026-12-18 | 0770941 | q4-hw-fpga15 | 0.15 | 17.58, 17.52, 17.40 | 57.07 | 14.30-14.71 | 2.51-2.64 | `7f01275c3c17` |
+| 2026-12-18 | 0770941 | q4-hw-fpga20 | 0.20 | 17.13, 17.15, 17.26 | 58.30 | 15.39-15.56 | 4.28-4.43 | `7f01275c3c17` |
+
+Notes:
+- Ids are identical at every share.
+- Shares 0.05 to 0.10 are indistinguishable from FPGA off: every FPGA rep falls inside or
+  next to the off range (17.78-17.96). The 0.4% seen in the five-rep run does not repeat.
+- From 0.15 up the FPGA is a loss: the calling thread waits 2.5 to 4.4 ms/step for it.
+- Conclusion: on this card the routed-expert split does not speed up Qwen4 decode. The CPU
+  kernels read expert weights several times faster than the card streams them, and each
+  batch has a fixed cost of about 120 µs at K=2. Serving stays GPU-only for Qwen4.
