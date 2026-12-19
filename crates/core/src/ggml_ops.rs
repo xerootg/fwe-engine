@@ -297,10 +297,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn norm_centres_and_scales_by_the_variance() {
+    fn norm_centres_and_scales_by_the_variance() -> Result<(), OpError> {
         let x = [1.0, 2.0, 3.0, 4.0, 10.0];
         let mut y = [0.0; 5];
-        norm(&x, 1e-6, &mut y).expect("norm");
+        norm(&x, 1e-6, &mut y)?;
         // Mean 4, variance (9 + 4 + 1 + 0 + 36) / 5 = 10.
         let scale = 1.0 / (10.0_f32 + 1e-6).sqrt();
         assert_eq!(y, [-3.0, -2.0, -1.0, 0.0, 6.0].map(|d: f32| d * scale));
@@ -309,6 +309,7 @@ mod tests {
             norm(&x, 1e-6, &mut y[..4]),
             Err(OpError::Length { .. })
         ));
+        Ok(())
     }
 
     #[test]

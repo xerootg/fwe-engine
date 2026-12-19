@@ -206,15 +206,9 @@ fn check(prompt: usize) -> Result<usize, Box<dyn Error>> {
             let mut scores = vec![0.0; visible];
             spec.scores(&cache, &proj.q, &proj.weights, &mut scores)?;
             let score_row = &score[t * n_pool..(t + 1) * n_pool];
-            assert_eq!(
-                bits(&scores),
-                bits(&score_row[..visible]),
-                "scores, {what}"
-            );
+            assert_eq!(bits(&scores), bits(&score_row[..visible]), "scores, {what}");
             assert!(
-                score_row[visible..]
-                    .iter()
-                    .all(|&s| s == f32::NEG_INFINITY),
+                score_row[visible..].iter().all(|&s| s == f32::NEG_INFINITY),
                 "scores past the visible pools, {what}"
             );
 
@@ -273,7 +267,10 @@ fn check(prompt: usize) -> Result<usize, Box<dyn Error>> {
 
         // The pools this step closed, in order; the fork pads the list with entries it never reads.
         assert_eq!(new_dims[0], d);
-        assert!(new_dims[1] >= closed.len().max(1), "{component} step {step}");
+        assert!(
+            new_dims[1] >= closed.len().max(1),
+            "{component} step {step}"
+        );
         for (i, c) in closed.iter().enumerate() {
             assert_eq!(
                 bits(c),
