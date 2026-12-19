@@ -27,7 +27,8 @@ pub const ROUTER_SUM_FLOOR: f32 = 1.0 / 16_384.0;
 /// Why an FFN block could not be built or run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FfnError {
-    /// A size or count that must be positive is zero, or `top_k` exceeds the expert count.
+    /// A size or count that must be positive is zero, `top_k` exceeds the expert count, a router
+    /// width is not a multiple of the f32 dot step, or an expert stack does not split evenly.
     InvalidShape(&'static str),
     /// A clamp limit or scaling factor out of its range.
     BadParameter(&'static str),
@@ -101,8 +102,8 @@ fn check_positive(value: f32, what: &'static str) -> Result<f32, FfnError> {
     }
 }
 
-/// The smallest clamp limit the fork applies: at or below it, `build_ffn` and `build_moe_ffn` use
-/// the unclamped SwiGLU instead, which no GLM-5.3-Flash layer does.
+/// The fork clamps only above this limit: at or below it, `build_ffn` and `build_moe_ffn` use the
+/// unclamped SwiGLU instead, which no GLM-5.3-Flash layer does.
 pub const SWIGLU_MIN_LIMIT: f32 = 1e-6;
 
 fn check_limit(limit: f32) -> Result<f32, FfnError> {
@@ -268,7 +269,10 @@ impl<'a> Glm5Router<'a> {
                 "router width not a multiple of the f32 dot step",
             ));
         }
-        check_len("router weight", experts * hidden, weight.len())?;
+        let size = experts
+            .checked_mul(hidden)
+            .ok_or(FfnError::InvalidShape("router size overflows"))?;
+        check_len("router weight", size, weight.len())?;
         if !bias.iter().all(|b| b.is_finite()) {
             return Err(FfnError::NonFinite("router selection bias"));
         }
@@ -493,11 +497,6 @@ impl<'a> Glm5Moe<'a> {
     /// (`ggml_mul`), then added up in selection order (a chain of `ggml_add`).
     pub fn routed(&self, routing: &Routing, x: &[f32], out: &mut [f32]) -> Result<(), FfnError> {
         check_len("routed output", self.router.hidden, out.len())?;
-        check_len(
-            "routing weights",
-            routing.experts().len(),
-            routing.weights().len(),
-        )?;
         let mut y = vec![0.0_f32; self.router.hidden];
         for (i, (&id, &w)) in routing.experts().iter().zip(routing.weights()).enumerate() {
             self.experts.expert(id)?.forward(x, &mut y)?;
@@ -575,6 +574,7 @@ mod tests {
         assert!(Glm5Router::new(&weight, &bias, 16, 3, 2.5).is_err());
         assert!(Glm5Router::new(&weight, &bias, 16, 0, 2.5).is_err());
         assert!(Glm5Router::new(&weight[1..], &bias, 16, 1, 2.5).is_err());
+        assert!(Glm5Router::new(&weight[..16], &bias, 8, 1, 2.5).is_err());
         assert!(Glm5Router::new(&weight, &bias, 16, 1, f32::NAN).is_err());
         assert!(Glm5Router::new(&weight, &[0.0, f32::NAN], 16, 1, 2.5).is_err());
         let r = Glm5Router::new(&weight, &bias, 16, 1, 2.5)?;

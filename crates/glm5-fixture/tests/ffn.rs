@@ -273,6 +273,8 @@ fn clamped_swiglu_matches_the_fork_cpu_build_past_the_limit() -> TestResult {
     let mut model = Model::open()?;
     let dumps = Dumps::open("ffn/clamp")?;
     let limit = model.clamp("swiglu_clamp_shexp", 0)?;
+    // SPECIAL (and clampdump.cpp) place values on, inside and past this limit.
+    assert_eq!(limit, 10.0);
 
     // The op on its own: the built row is the one the fork computed.
     let gate: Vec<f32> = (0..HIDDEN as u32)
