@@ -221,7 +221,7 @@ pub fn select_pre_tokenizer(
     pre_name: &str,
 ) -> Result<(Arc<dyn PreTokenizer>, bool), TokenizerError> {
     match pre_name {
-        "default" | "qwen2" | "qwen35" => Ok((Arc::new(Qwen2Split::new()), false)),
+        "qwen2" | "qwen35" => Ok((Arc::new(Qwen2Split::new()), false)),
         "qwen4" => Ok((Arc::new(Qwen2Split::with_marks()), true)),
         other => Err(TokenizerError::UnsupportedPreTokenizer(other.to_owned())),
     }
@@ -1434,14 +1434,10 @@ mod tests {
             Err(TokenizerError::MissingPreTokenizerMetadata)
         ));
 
-        // `"default"`, `"qwen2"`, and `"qwen35"` select `Qwen2Split::new()` (`ignore_merges = false`,
+        // `"qwen2"` and `"qwen35"` select `Qwen2Split::new()` (`ignore_merges = false`,
         // `include_marks = false`): `"hello"` merges via BPE, `"unmerged"` stays 8 bytes, and
         // `"cafe\u{0301}"` splits `"cafe"` apart from `"\u{0301}"`.
-        for (file, pre_name) in [
-            ("default.gguf", "default"),
-            ("qwen2.gguf", "qwen2"),
-            ("qwen35.gguf", "qwen35"),
-        ] {
+        for (file, pre_name) in [("qwen2.gguf", "qwen2"), ("qwen35.gguf", "qwen35")] {
             let path = write_tok_gguf(file, Some(GgufKv::Str("tokenizer.ggml.pre", pre_name)))?;
             let mut gguf = GgufFile::open(&path)?;
             let tok = BpeTokenizer::from_gguf(&mut gguf)?;
@@ -1511,16 +1507,20 @@ mod tests {
             Err(TokenizerError::PreTokenizerMergePolicyMismatch { .. })
         ));
 
-        // Unknown string or non-string `tokenizer.ggml.pre` fails loudly instead of falling back.
-        let bad_name_path = write_tok_gguf(
-            "unknown.gguf",
-            Some(GgufKv::Str("tokenizer.ggml.pre", "unregistered-pre")),
-        )?;
-        let mut bad_name_gguf = GgufFile::open(&bad_name_path)?;
-        assert!(matches!(
-            BpeTokenizer::from_gguf(&mut bad_name_gguf),
-            Err(TokenizerError::UnsupportedPreTokenizer(ref n)) if n == "unregistered-pre"
-        ));
+        // Unknown string (including GPT-2 `"default"`) or non-string `tokenizer.ggml.pre` fails
+        // loudly instead of falling back to Qwen2.
+        for (file, bad_pre) in [
+            ("default.gguf", "default"),
+            ("unknown.gguf", "unregistered-pre"),
+        ] {
+            let bad_name_path =
+                write_tok_gguf(file, Some(GgufKv::Str("tokenizer.ggml.pre", bad_pre)))?;
+            let mut bad_name_gguf = GgufFile::open(&bad_name_path)?;
+            assert!(matches!(
+                BpeTokenizer::from_gguf(&mut bad_name_gguf),
+                Err(TokenizerError::UnsupportedPreTokenizer(ref n)) if n == bad_pre
+            ));
+        }
 
         let bad_type_path =
             write_tok_gguf("badtype.gguf", Some(GgufKv::U32("tokenizer.ggml.pre", 7)))?;
