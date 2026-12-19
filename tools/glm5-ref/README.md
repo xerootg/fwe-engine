@@ -128,7 +128,13 @@ cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny -- --tokenizer /tmp/glm4_tok.g
 /path/to/llama-fork/build-cpu/bin/llama-tokenize -m /tmp/tiny.gguf \
   -f crates/glm5-fixture/data/tokenizer/corpus.txt --no-escape --ids \
   > crates/glm5-fixture/data/tokenizer/tiny_ids.txt
+/path/to/llama-fork/build-cpu/bin/llama-tokenize -m /tmp/tiny.gguf \
+  -f crates/glm5-fixture/data/tokenizer/corpus.txt --no-parse-special --no-escape --ids \
+  > crates/glm5-fixture/data/tokenizer/tiny_no_special_ids.txt
 /path/to/llama-fork/build-cpu/bin/llama-tokenize -m /tmp/glm4_tok.gguf \
   -f crates/glm5-fixture/data/tokenizer/corpus.txt --no-escape --ids \
   > crates/glm5-fixture/data/tokenizer/fixture_ids.txt
+/path/to/llama-fork/build-cpu/bin/llama-tokenize -m /tmp/glm4_tok.gguf \
+  -f crates/glm5-fixture/data/tokenizer/corpus.txt --no-parse-special --no-escape --ids \
+  > crates/glm5-fixture/data/tokenizer/fixture_no_special_ids.txt
 ```

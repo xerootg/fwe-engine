@@ -11,15 +11,19 @@ use fwe_formats::tokenizer::{
     BpeTokenizer, MAX_MERGES_BYTES, MAX_MERGES_COUNT, MAX_VOCAB_BYTES, MAX_VOCAB_SIZE, PreTokenizer,
 };
 use fwe_glm5_fixture::{
-    ADDED_TOKENS, EOS_TOKEN, GLM4_TOKENIZER_GGUF_FORK_FNV, N_CONTROL_ADDED_TOKENS, fnv1a64,
-    glm4_tokenizer_gguf, is_kda_layer, shape, tiny_glm5_gguf,
+    ADDED_TOKENS, EOS_TOKEN, GLM4_TOKENIZER_GGUF_FORK_FNV, fnv1a64, glm4_tokenizer_gguf,
+    is_converted_control_added_token, is_kda_layer, shape, tiny_glm5_gguf,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
 
 const CORPUS: &str = include_str!("../data/tokenizer/corpus.txt");
 const TINY_FORK_IDS_JSON: &str = include_str!("../data/tokenizer/tiny_ids.txt");
+const TINY_NO_SPECIAL_FORK_IDS_JSON: &str =
+    include_str!("../data/tokenizer/tiny_no_special_ids.txt");
 const FIXTURE_FORK_IDS_JSON: &str = include_str!("../data/tokenizer/fixture_ids.txt");
+const FIXTURE_NO_SPECIAL_FORK_IDS_JSON: &str =
+    include_str!("../data/tokenizer/fixture_no_special_ids.txt");
 
 fn parse_fork_ids(raw: &str) -> Result<Vec<u32>, Box<dyn Error>> {
     let ids: Vec<u32> = serde_json::from_str(raw.trim())?;
@@ -147,11 +151,26 @@ fn tiny_and_fixture_tokenizers_match_fork_llama_tokenize_and_kill_mutants() -> T
     assert_eq!(actual_tiny_ids, expected_tiny_ids);
     assert_eq!(tiny_tok.decode(&actual_tiny_ids, false)?, CORPUS);
 
-    // Every one of the 32 added tokens present in `tiny_glm5_gguf()` round-trips.
+    let expected_tiny_no_special_ids = parse_fork_ids(TINY_NO_SPECIAL_FORK_IDS_JSON)?;
+    let actual_tiny_no_special_ids = tiny_tok.encode(CORPUS, false);
+    assert_eq!(actual_tiny_no_special_ids, expected_tiny_no_special_ids);
+    assert_eq!(tiny_tok.decode(&actual_tiny_no_special_ids, false)?, CORPUS);
+
+    // Every one of the 32 added tokens present in `tiny_glm5_gguf()` round-trips and honors
+    // `llama-vocab.cpp`'s load-time control override on `<|code_prefix|>`..`<|code_suffix|>`.
     for (i, &tok_str) in ADDED_TOKENS[..32].iter().enumerate() {
         let id = EOS_TOKEN + i as u32;
         assert_eq!(tiny_tok.encode(tok_str, true), vec![id]);
         assert_eq!(tiny_tok.decode(&[id], false)?, tok_str);
+        if is_converted_control_added_token(i) {
+            assert!(tiny_tok.is_special_token(id));
+            assert_eq!(tiny_tok.decode(&[id], true)?, "");
+            assert_ne!(tiny_tok.encode(tok_str, false), vec![id]);
+        } else {
+            assert!(tiny_tok.is_user_defined_token(id));
+            assert_eq!(tiny_tok.decode(&[id], true)?, tok_str);
+            assert_eq!(tiny_tok.encode(tok_str, false), vec![id]);
+        }
     }
 
     // 2. Full 36-special + `ignore_merges` fixture GGUF parity against fork `llama-tokenize`.
@@ -166,6 +185,11 @@ fn tiny_and_fixture_tokenizers_match_fork_llama_tokenize_and_kill_mutants() -> T
     assert_eq!(actual_fix_ids, expected_fix_ids);
     assert_eq!(fix_tok.decode(&actual_fix_ids, false)?, CORPUS);
 
+    let expected_fix_no_special_ids = parse_fork_ids(FIXTURE_NO_SPECIAL_FORK_IDS_JSON)?;
+    let actual_fix_no_special_ids = fix_tok.encode(CORPUS, false);
+    assert_eq!(actual_fix_no_special_ids, expected_fix_no_special_ids);
+    assert_eq!(fix_tok.decode(&actual_fix_no_special_ids, false)?, CORPUS);
+
     // Every one of the 36 `SPEC.md` §9 added tokens round-trips and honors control vs user-defined rules.
     let added_base = fix_tok
         .token_id("<|endoftext|>")
@@ -179,16 +203,24 @@ fn tiny_and_fixture_tokenizers_match_fork_llama_tokenize_and_kill_mutants() -> T
         assert_eq!(fix_tok.token_id(tok_str), Some(id));
         assert_eq!(fix_tok.encode(tok_str, true), vec![id]);
         assert_eq!(fix_tok.decode(&[id], false)?, tok_str);
-        if i < N_CONTROL_ADDED_TOKENS {
+        if is_converted_control_added_token(i) {
             assert!(fix_tok.is_special_token(id));
             assert!(!fix_tok.is_user_defined_token(id));
             assert_eq!(fix_tok.decode(&[id], true)?, "");
+            assert_ne!(fix_tok.encode(tok_str, false), vec![id]);
         } else {
             assert!(!fix_tok.is_special_token(id));
             assert!(fix_tok.is_user_defined_token(id));
             assert_eq!(fix_tok.decode(&[id], true)?, tok_str);
+            assert_eq!(fix_tok.encode(tok_str, false), vec![id]);
         }
     }
+    // Trailing `TOKEN_TYPE_UNUSED` slots (`[PAD0]`, `[PAD1]`) suppress output for any `skip_special`.
+    let pad0_id = added_base + ADDED_TOKENS.len() as u32;
+    assert_eq!(fix_tok.decode(&[pad0_id], false)?, "");
+    assert_eq!(fix_tok.decode(&[pad0_id], true)?, "");
+    assert!(fix_tok.decode_token_bytes(pad0_id, false)?.is_empty());
+    assert!(fix_tok.decode_token_bytes(pad0_id, true)?.is_empty());
 
     // Explicit `ignore_merges` checks on the fixture vocabulary:
     // - `" unmerged"` hits `"Ġunmerged"` as one direct token even though no merge rule produces it.
@@ -242,7 +274,7 @@ fn tiny_and_fixture_tokenizers_match_fork_llama_tokenize_and_kill_mutants() -> T
 
     // Mutant C: `PreTokenizer::Qwen2` fails on `"123"` / `"456"` digit runs.
     let mutant_qwen2 = BpeTokenizer::from_parts_with_pre(
-        vocab,
+        vocab.clone(),
         &merges,
         types.as_deref(),
         PreTokenizer::Qwen2,
@@ -252,5 +284,28 @@ fn tiny_and_fixture_tokenizers_match_fork_llama_tokenize_and_kill_mutants() -> T
         fix_tok.pad_token_id(),
     )?;
     assert_ne!(mutant_qwen2.encode(CORPUS, true), expected_fix_ids);
+
+    // Mutant D: Treating `USER_DEFINED` tokens (`<think>`..`/nothink`) as `CONTROL` fails
+    // `parse_special = false` (`--no-parse-special`) against the fork.
+    let mut all_control_types = types.ok_or("missing token_type array")?;
+    for t in &mut all_control_types {
+        if *t == 4 {
+            *t = 3;
+        }
+    }
+    let mutant_all_ctrl = BpeTokenizer::from_parts_with_pre(
+        vocab,
+        &merges,
+        Some(&all_control_types),
+        PreTokenizer::Glm4,
+        true,
+        None,
+        fix_tok.eos_token_ids().to_vec(),
+        fix_tok.pad_token_id(),
+    )?;
+    assert_ne!(
+        mutant_all_ctrl.encode(CORPUS, false),
+        expected_fix_no_special_ids
+    );
     Ok(())
 }

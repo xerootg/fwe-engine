@@ -717,14 +717,24 @@ impl Vocab {
 }
 
 /// [`fnv1a64`] of the bytes [`glm4_tokenizer_gguf`] returns, pinning `data/tokenizer/fixture_ids.txt`.
-pub const GLM4_TOKENIZER_GGUF_FORK_FNV: u64 = 0xfa07_d11d_f96c_8a34;
+pub const GLM4_TOKENIZER_GGUF_FORK_FNV: u64 = 0xbb30_f828_f696_767b;
 
 /// First added token ID in the production `GLM-5.3-Flash` vocabulary (`<|endoftext|>`, `SPEC.md` §9).
 pub const PRODUCTION_ADDED_TOKEN_BASE: u32 = 154_820;
 
-/// Count of leading `ADDED_TOKENS` marked `special = true` (`TOKEN_TYPE_CONTROL = 3`); the
-/// remaining 18 entries are `special = false` (`TOKEN_TYPE_USER_DEFINED = 4`, `SPEC.md` §9).
+/// Count of leading `ADDED_TOKENS` marked `special = true` in `tokenizer.json` (`154820..=154837`).
 pub const N_CONTROL_ADDED_TOKENS: usize = 18;
+
+/// Returns whether `ADDED_TOKENS[idx]` is emitted as `TOKEN_TYPE_CONTROL` (`3`) by the fork's
+/// `convert_hf_to_gguf.py` (`special = true` or `does_token_look_special`, i.e., `<|...|>`).
+/// The remaining 11 tokens (`<think>`..`/nothink`, indices `21..32`) are `TOKEN_TYPE_USER_DEFINED` (`4`).
+#[must_use]
+pub fn is_converted_control_added_token(idx: usize) -> bool {
+    let Some(&tok) = ADDED_TOKENS.get(idx) else {
+        return false;
+    };
+    idx < N_CONTROL_ADDED_TOKENS || (tok.starts_with("<|") && tok.ends_with("|>"))
+}
 
 /// All 36 added tokens of `GLM-5.3-Flash` in ID order (`154820..=154855`, `SPEC.md` §9).
 pub const ADDED_TOKENS: [&str; 36] = [
@@ -770,7 +780,8 @@ pub const ADDED_TOKENS: [&str; 36] = [
 /// - the `glm4` pre-tokenizer (`\p{N}{1,3}`, `\p{L}+` vs `\p{M}`, contractions, whitespace/CRLF),
 /// - `ignore_merges` whole-piece direct lookup (`"Ġunmerged"` with no merge rule, and `"skipmerge"`
 ///   bypassing `"k i"` / `"e r"` merges that fire on `"skipmerges"`),
-/// - all 36 `SPEC.md` §9 added tokens (18 control + 18 user-defined) and trailing unused slots,
+/// - all 36 `SPEC.md` §9 added tokens (25 control + 11 user-defined, matching `convert_hf_to_gguf.py`)
+///   and trailing unused slots,
 /// - `[eos_token_id, eot_token_id, eom_token_id]` and an ignored `bos_token_id` (`[gMASK]`).
 pub fn glm4_tokenizer_gguf() -> Result<Vec<u8>, GgufError> {
     let mut tokens: Vec<String> = (0u8..=255).map(|b| byte_symbol(b).to_string()).collect();
@@ -833,7 +844,11 @@ pub fn glm4_tokenizer_gguf() -> Result<Vec<u8>, GgufError> {
     let added_base = u32::try_from(tokens.len()).map_err(|_| GgufError::SizeOverflow)?;
     for (i, &s) in ADDED_TOKENS.iter().enumerate() {
         tokens.push(s.to_owned());
-        types.push(if i < N_CONTROL_ADDED_TOKENS { 3 } else { 4 });
+        types.push(if is_converted_control_added_token(i) {
+            3
+        } else {
+            4
+        });
     }
     // Trailing unused padding slots (`[PAD...]`, `TOKEN_TYPE_UNUSED = 5`) as in the 154,880-row vocab.
     for pad in ["[PAD0]", "[PAD1]"] {

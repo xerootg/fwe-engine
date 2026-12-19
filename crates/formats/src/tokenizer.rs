@@ -549,6 +549,7 @@ impl BpeTokenizer {
                     _ => TokenKind::Unused,
                 };
             }
+            apply_fork_token_attr_overrides(&vocab, &mut token_kinds);
         }
         let (added_tokens, added_first_bytes_all, added_first_bytes_user) =
             build_added_tokens(&vocab, &token_kinds);
@@ -723,7 +724,13 @@ impl BpeTokenizer {
                 });
             };
             match self.token_kinds[idx] {
-                TokenKind::Control | TokenKind::Unused => {
+                TokenKind::Unused => {
+                    if !pending_bytes.is_empty() {
+                        out.push_str(&String::from_utf8_lossy(&pending_bytes));
+                        pending_bytes.clear();
+                    }
+                }
+                TokenKind::Control => {
                     if !pending_bytes.is_empty() {
                         out.push_str(&String::from_utf8_lossy(&pending_bytes));
                         pending_bytes.clear();
@@ -771,7 +778,8 @@ impl BpeTokenizer {
             });
         };
         match self.token_kinds[idx] {
-            TokenKind::Control | TokenKind::Unused => Ok(if skip_special {
+            TokenKind::Unused => Ok(Vec::new()),
+            TokenKind::Control => Ok(if skip_special {
                 Vec::new()
             } else {
                 piece.as_bytes().to_vec()
@@ -988,6 +996,169 @@ fn build_added_tokens(
             .then_with(|| a.id.cmp(&b.id))
     });
     (added, first_all, first_user)
+}
+
+/// Applies `llama-vocab.cpp`'s load-time attribute overrides (`lines 3075-3436`) so control-looking
+/// FIM/EOG tokens marked `TOKEN_TYPE_USER_DEFINED` in GGUF metadata (such as `<|code_prefix|>`,
+/// `<|code_middle|>`, `<|code_suffix|>`) behave as control tokens under `parse_special == false`
+/// and `decode(..., skip_special = true)`.
+fn apply_fork_token_attr_overrides(vocab: &[String], token_kinds: &mut [TokenKind]) {
+    let mut fim_pre_set = false;
+    let mut fim_suf_set = false;
+    let mut fim_mid_set = false;
+    let mut fim_pad_set = false;
+    let mut fim_rep_set = false;
+    let mut fim_sep_set = false;
+    let mut has_return = false;
+    let mut has_call = false;
+    let mut has_flush = false;
+    let mut end_idx: Option<usize> = None;
+    let mut s_idx: Option<usize> = None;
+    let mut has_normal_s_marker = false;
+
+    for (idx, tok) in vocab.iter().enumerate() {
+        let s = tok.as_str();
+        if matches!(
+            s,
+            "<rfl:parameter name=\"" | "<|tool_response>" | "<|plamo:eos|>"
+        ) {
+            has_normal_s_marker = true;
+        }
+        if s == "<|return|>" {
+            has_return = true;
+        } else if s == "<|call|>" || s == "<|calls|>" {
+            has_call = true;
+        } else if s == "<|flush|>" {
+            has_flush = true;
+        } else if s == "<|end|>" {
+            end_idx = Some(idx);
+        } else if s == "</s>" {
+            s_idx = Some(idx);
+        }
+
+        let mut force_control = matches!(
+            s,
+            "<|eot_id|>"
+                | "<|eot|>"
+                | "<|im_end|>"
+                | "<|end|>"
+                | "<|return|>"
+                | "<|call|>"
+                | "<|flush|>"
+                | "<|calls|>"
+                | "<end_of_turn>"
+                | "<|endoftext|>"
+                | "</s>"
+                | "<|eom_id|>"
+                | "<EOT>"
+                | "_<EOT>"
+                | "[EOT]"
+                | "[EOS]"
+                | "<|end_of_text|>"
+                | "<end_of_utterance>"
+                | "<eos>"
+                | "<turn|>"
+                | "<|tool_response>"
+                | "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>"
+                | "[e~["
+                | "<|ifm|im_end|>"
+        );
+
+        if !fim_pre_set
+            && matches!(
+                s,
+                "<|fim_prefix|>"
+                    | "<fim-prefix>"
+                    | "<fim_prefix>"
+                    | "<\u{ff5c}fim\u{2581}begin\u{ff5c}>"
+                    | "<PRE>"
+                    | "\u{2581}<PRE>"
+                    | "<|code_prefix|>"
+                    | "<|prefix|>"
+                    | "<|plamo:fim_prefix|>"
+            )
+        {
+            fim_pre_set = true;
+            force_control = true;
+        }
+        if !fim_suf_set
+            && matches!(
+                s,
+                "<|fim_suffix|>"
+                    | "<fim-suffix>"
+                    | "<fim_suffix>"
+                    | "<\u{ff5c}fim\u{2581}hole\u{ff5c}>"
+                    | "<SUF>"
+                    | "\u{2581}<SUF>"
+                    | "<|code_suffix|>"
+                    | "<|suffix|>"
+                    | "<|plamo:fim_suffix|>"
+            )
+        {
+            fim_suf_set = true;
+            force_control = true;
+        }
+        if !fim_mid_set
+            && matches!(
+                s,
+                "<|fim_middle|>"
+                    | "<fim-middle>"
+                    | "<fim_middle>"
+                    | "<\u{ff5c}fim\u{2581}end\u{ff5c}>"
+                    | "<MID>"
+                    | "\u{2581}<MID>"
+                    | "<|code_middle|>"
+                    | "<|middle|>"
+                    | "<|plamo:fim_middle|>"
+            )
+        {
+            fim_mid_set = true;
+            force_control = true;
+        }
+        if !fim_pad_set
+            && matches!(
+                s,
+                "<|fim_pad|>" | "<fim-pad>" | "<fim_pad>" | "<PAD>" | "[PAD]"
+            )
+        {
+            fim_pad_set = true;
+            force_control = true;
+        }
+        if !fim_rep_set
+            && matches!(
+                s,
+                "<|fim_repo|>" | "<|repo_name|>" | "<fim-repo>" | "<REPO>" | "<reponame>"
+            )
+        {
+            fim_rep_set = true;
+            force_control = true;
+        }
+        if !fim_sep_set && matches!(s, "<|file_sep|>" | "<|plamo:file_separator|>") {
+            fim_sep_set = true;
+            force_control = true;
+        }
+
+        if force_control && token_kinds[idx] != TokenKind::Unused {
+            token_kinds[idx] = TokenKind::Control;
+        }
+        if matches!(
+            s,
+            "<|channel|>" | "<|message|>" | "<|start|>" | "<|constrain|>"
+        ) {
+            token_kinds[idx] = TokenKind::UserDefined;
+        }
+    }
+
+    if let Some(idx) = end_idx
+        && ((has_return && has_call) || (has_call && has_flush))
+    {
+        token_kinds[idx] = TokenKind::UserDefined;
+    }
+    if let Some(idx) = s_idx
+        && has_normal_s_marker
+    {
+        token_kinds[idx] = TokenKind::Normal;
+    }
 }
 
 fn build_direct_lookup(
@@ -1637,7 +1808,8 @@ mod tests {
         }
         for (i, &tok_str) in ADDED.iter().enumerate() {
             vocab.push(tok_str.to_owned());
-            types.push(if i < 18 {
+            let is_ctrl = i < 18 || (tok_str.starts_with("<|") && tok_str.ends_with("|>"));
+            types.push(if is_ctrl {
                 TOKEN_TYPE_CONTROL
             } else {
                 TOKEN_TYPE_USER_DEFINED
@@ -1684,10 +1856,11 @@ mod tests {
 
         for (i, &tok_str) in ADDED.iter().enumerate() {
             let id = 154_820 + i as u32;
+            let is_ctrl = i < 18 || (tok_str.starts_with("<|") && tok_str.ends_with("|>"));
             assert_eq!(tok.token_id(tok_str), Some(id));
             assert_eq!(tok.encode(tok_str, true), vec![id]);
             assert_eq!(tok.decode(&[id], false)?, tok_str);
-            if i < 18 {
+            if is_ctrl {
                 assert!(tok.is_special_token(id));
                 assert!(!tok.is_user_defined_token(id));
                 assert_eq!(tok.decode(&[id], true)?, "");
@@ -1699,6 +1872,11 @@ mod tests {
                 assert_eq!(tok.encode(tok_str, false), vec![id]);
             }
         }
+        // `TOKEN_TYPE_UNUSED` (`[PAD154856]`..`[PAD154879]`) suppresses output regardless of `skip_special`.
+        assert_eq!(tok.decode(&[154_856], false)?, "");
+        assert_eq!(tok.decode(&[154_856], true)?, "");
+        assert!(tok.decode_token_bytes(154_856, false)?.is_empty());
+        assert!(tok.decode_token_bytes(154_856, true)?.is_empty());
 
         let bundle_path = dir.path().join("glm4_bundle.json");
         tok.write_bundle_json(&bundle_path)?;

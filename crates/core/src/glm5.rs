@@ -172,6 +172,11 @@ impl Glm5Spec {
         if hidden == 0 {
             return Err(Glm5Error::ZeroSize("hidden size"));
         }
+        if hidden.checked_mul(HC_STREAMS).is_none() {
+            return Err(Glm5Error::InvalidConfig(
+                "hidden size * HC_STREAMS overflows usize",
+            ));
+        }
         if mixers.is_empty() {
             return Err(Glm5Error::ZeroSize("trunk layer count"));
         }
@@ -624,6 +629,13 @@ impl Glm5Config {
                 "KDA and MLA head counts must match",
             ));
         }
+        if spec.rms_eps().to_bits() != kda.rms_eps().to_bits()
+            || spec.rms_eps().to_bits() != mla.rms_eps().to_bits()
+        {
+            return Err(Glm5Error::InvalidConfig(
+                "trunk, KDA, and MLA RMSNorm epsilons must match",
+            ));
+        }
         if indexer.pool() < 2 {
             return Err(Glm5Error::InvalidConfig(
                 "indexer k-pool size must be at least 2",
@@ -803,6 +815,11 @@ impl Glm5Config {
     }
 
     #[must_use]
+    pub const fn ffn(&self) -> &Glm5FfnSpec {
+        &self.ffn
+    }
+
+    #[must_use]
     pub const fn ffn_spec(&self) -> &Glm5FfnSpec {
         &self.ffn
     }
@@ -946,6 +963,32 @@ mod tests {
         assert_eq!(cfg.swiglu_clamp_exp(45), Some(10.0));
         assert_eq!(cfg.swiglu_clamp_shexp(0), Some(10.0));
         assert_eq!(cfg.swiglu_clamp_exp(46), None);
+
+        assert!(
+            Glm5Spec::new(usize::MAX, vec![Glm5Mixer::Kda], 0, 0, 1e-5, 1e-6, 20).is_err(),
+            "hidden * HC_STREAMS overflow must be rejected"
+        );
+        let mismatched_kda = KdaSpec::new(
+            cfg.kda().heads(),
+            cfg.kda().head_dim(),
+            cfg.kda().gate_form(),
+            1e-6,
+        )?;
+        assert!(
+            Glm5Config::new(
+                cfg.spec().clone(),
+                cfg.vocab_size(),
+                cfg.context_length(),
+                cfg.tie_word_embeddings(),
+                cfg.eos_token_ids().to_vec(),
+                mismatched_kda,
+                cfg.mla(),
+                cfg.indexer(),
+                cfg.ffn().clone(),
+            )
+            .is_err(),
+            "mismatched KDA rms_eps must be rejected"
+        );
         Ok(())
     }
 }
