@@ -7,21 +7,22 @@
 //! with `-ffp-contract=off -fno-gpu-flush-denormals-to-zero`, and Intel Level Zero / OpenCL
 //! compiled with `FP_CONTRACT OFF` and subnormals preserved).
 //!
-//! ## 1. Elementary `f32` Rules & Source-Defined Reciprocal
+//! ## 1. Elementary `f32` Rules & Source-Defined Transcendentals
 //! - **Rounding:** IEEE-754 binary32 round-to-nearest-even (RNE) on every `f32` operation.
 //! - **Subnormals:** Preserved everywhere on both inputs and outputs (never flushed to zero).
 //! - **Contraction:** Disabled (`-ffp-contract=off`); unfused `+`, `-`, and `*` round once each via
 //!   [`ieee_add`], [`ieee_sub`], and [`ieee_mul`], and every fused multiply-add site is spelled
 //!   explicitly via [`ieee_fma`] (`f32::mul_add`).
-//! - **Symmetric maximum ([`ieee_max`]):** Commutative, associative IEEE `maxNum` primitive:
-//!   `(NaN, NaN) -> 0x7fc0_0000`, `(x, NaN) | (NaN, x) -> x`, `(+0.0, -0.0) | (-0.0, +0.0) -> +0.0`
-//!   (`0x0000_0000`), and `if a > b { a } else { b }` otherwise.
+//! - **Symmetric maximum ([`ieee_max`], `fwe_ieee_max_f32`):** Commutative, associative IEEE
+//!   `maxNum` primitive: `(NaN, NaN) -> 0x7fc0_0000`, `(x, NaN) | (NaN, x) -> x`,
+//!   `(+0.0, -0.0) | (-0.0, +0.0) -> +0.0` (`0x0000_0000`), and `if a > b { a } else { b }`
+//!   otherwise.
 //! - **Binary16 boundary:** `f16` weight and `Q8_1` scales widen to `f32` exactly via
 //!   [`crate::quant::f16_to_f32`] (including binary16 subnormals) and narrow via IEEE RNE
 //!   [`crate::quant::f32_to_f16`] (preserving signed zero and binary16 subnormals).
 //! - **No hardware special functions or division in kernels:** Kernels never issue hardware `/`,
-//!   `sqrt`, or vendor `rcp`/`exp` approximations.
-//! - **Source-defined reciprocal ([`ieee_rcp_f32`]):**
+//!   `sqrt`, or vendor `rcp`/`exp` approximations (`MUFU`, `v_rcp_f32`, `v_exp_f32`, `ocml`).
+//! - **Source-defined reciprocal ([`ieee_rcp_f32`], `fwe_ieee_rcp_f32`):**
 //!   1. `±0.0 -> ±Inf`, `±Inf -> ±0.0`, `NaN -> quiet NaN (u | 0x0040_0000)`.
 //!   2. Decompose `|x| = 2^exp * (1 + frac * 2^-23)` (normalizing binary32 subnormals by leading-
 //!      zero shift `shift = clz(abs_u) - 8`, `exp = -126 - shift`).
@@ -34,6 +35,18 @@
 //!   5. Apply input sign to `y3`, split `neg_exp = -exp` into `s1 = neg_exp / 2` and
 //!      `s2 = neg_exp - s1` (both normal powers of two in `[-64, 75]`), and return
 //!      `ieee_mul(ieee_mul(signed_y3, 2^s1), 2^s2)`.
+//! - **Source-defined exponential ([`ieee_exp_f32`], `fwe_ieee_exp_f32`):**
+//!   1. `NaN -> quiet NaN (u | 0x0040_0000)`, `x >= 0x42b1_7218` (`88.72283935546875`) `-> +Inf`,
+//!      `x <= 0xc2cf_f1b5` (`-103.97208404541016`) `-> +0.0`.
+//!   2. Cody-Waite range reduction with `INV_LN2 = 0x3fb8_aa3b`, `MAGIC = 0x4b40_0000`
+//!      (`12_582_912.0`), `LN2_HI = 0x3f31_7200`, `LN2_LO = 0x35bf_be8e`:
+//!      `kf = ieee_sub(ieee_fma(x, INV_LN2, MAGIC), MAGIC)`, `k = kf as i32`,
+//!      `r = ieee_fma(-kf, LN2_LO, ieee_fma(-kf, LN2_HI, x))`.
+//!   3. Degree-7 Horner `fma` polynomial on `r in [-ln(2)/2, ln(2)/2]` with coefficients
+//!      `C7 = 0x3950_0d01`, `C6 = 0x3ab6_0b61`, `C5 = 0x3c08_8889`, `C4 = 0x3d2a_aaab`,
+//!      `C3 = 0x3e2a_aaab`, `C2 = 0x3f00_0000`, `C1 = 1.0`, `C0 = 1.0`.
+//!   4. Split `k in [-150, 128]` into `s1 = k / 2` and `s2 = k - s1` (both normal powers of two in
+//!      `[-75, 64]`), returning `ieee_mul(ieee_mul(poly, 2^s1), 2^s2)`.
 //! - **32-lane xor butterfly tree:** Every cross-lane sum or maximum over 32 virtual lanes
 //!   (`lane = 0..32`) executes five xor stages `off = 16, 8, 4, 2, 1`
 //!   ([`butterfly_reduce_add_32`], [`butterfly_reduce_max_32`]). A 16-lane sub-group device
@@ -45,9 +58,8 @@
 //! 1. `a[l] = f32::from_bits(x[l].to_bits() & 0x7fff_ffff)` (exact `|x[l]|`, subnormals kept).
 //! 2. `amax = butterfly_reduce_max_32(a)` and `sum = butterfly_reduce_add_32(x)`.
 //! 3. `d = amax / 127` via the division-free sequence with `C_127 = 0x3c01_0204` (`1/127` in `f32`):
-//!    - `q0 = ieee_mul(amax, C_127)`
-//!    - `rem = ieee_fma(-127.0, q0, amax)`
-//!    - `d = ieee_fma(rem, C_127, q0)`
+//!    `q0 = ieee_mul(amax, C_127)`, `rem = ieee_fma(-127.0, q0, amax)`,
+//!    `d = ieee_fma(rem, C_127, q0)`.
 //! 4. If `d == 0.0`, `qs = [0; 32]`. If `d` is a nonzero binary32 subnormal (`d.to_bits() <
 //!    0x0080_0000`, where direct `1 / d` could exceed `f32::MAX`), pre-scale both `d` and `x[l]`
 //!    by exact `2^24` (`0x4b80_0000`) before `inv_d = ieee_rcp_f32(d_scaled)` and
@@ -60,31 +72,58 @@
 //! Each lane `lane in 0..32` initializes `acc[lane] = +0.0_f32`, strides across the row's blocks,
 //! and reduces `acc` via [`butterfly_reduce_add_32`]:
 //! - **`Q8_0`** (`32` elements/block, 4 lanes/block, 8 blocks/wave step):
-//!   `sub = lane % 4`, `kbx = (lane / 4) + 8 * step`. `sumi = sum_{k=0..8} i32(w[8*sub+k]) * i32(y.qs[8*sub+k])`.
-//!   `scale = ieee_mul(f16_to_f32(w.d), f16_to_f32(y.d))`.
+//!   `sub = lane % 4`, `kbx = (lane / 4) + 8 * step`. `sumi = sum_{k=0..8} w[8*sub+k] * y.qs[8*sub+k]`,
+//!   `scale = ieee_mul(f16_to_f32(w.d), f16_to_f32(y.d))`,
 //!   `acc[lane] = ieee_fma(scale, sumi as f32, acc[lane])`.
+//! - **`Q2_K`** (`256` elements/super-block, 8 lanes/super-block, 4 super-blocks/wave step):
+//!   `t = lane % 8`, `kbx = (lane / 8) + 4 * step`, `half_128 = t / 4`, `sub8 = 8 * (t % 4)`,
+//!   `sub16 = (t % 4) / 2`. Across `j in 0..4` (`yb = y[8*kbx + 4*half_128 + j]`,
+//!   `sc_byte = block.scales[8*half_128 + 2*j + sub16]`): accumulate `sumf_d` and `sumf_m` via
+//!   `ieee_fma(f16_to_f32(yb.d), (sumi_d * (sc_byte & 0x0f)) as f32, sumf_d)` and
+//!   `ieee_fma(f16_to_f32(yb.d), (sumi_m * (sc_byte >> 4)) as f32, sumf_m)`, then
+//!   `term_min = ieee_mul(f16_to_f32(block.dmin), sumf_m)`,
+//!   `acc[lane] = ieee_add(acc[lane], ieee_fma(f16_to_f32(block.d), sumf_d, -term_min))`.
+//! - **`Q3_K`** (`256` elements/super-block, 8 lanes/super-block, 4 super-blocks/wave step):
+//!   `t = lane % 8`, `kbx = (lane / 8) + 4 * step`, `half_128 = t / 4`, `sub8 = 8 * (t % 4)`,
+//!   `sub16 = (t % 4) / 2`. Unpack 16 6-bit scales (`sc - 32`). Across `j in 0..4`
+//!   (`yb = y[8*kbx + 4*half_128 + j]`, high-mask bit `4*half_128 + j` in `block.hmask[sub8+k]`):
+//!   `sumf = ieee_fma(f16_to_f32(yb.d), (sumi * sc) as f32, sumf)`, then
+//!   `acc[lane] = ieee_fma(f16_to_f32(block.d), sumf, acc[lane])`.
 //! - **`Q4_K` & `Q5_K`** (`256` elements/super-block, 16 lanes/super-block, 2 super-blocks/wave step):
 //!   `t = lane % 16`, `kbx = (lane / 16) + 2 * step`, `q_group = t / 4`, `sub = 4 * (t % 4)`.
 //!   For `i in 0..2` (`s = 2 * q_group + i`, 6-bit `(sc_i, m_i)`, `yb = y[8 * kbx + s]`):
-//!   `dot1_i` and `dot2_i` sum `w * yb.qs` and `yb.qs` over `{sub..sub+4, 16+sub..20+sub}`;
-//!   `d8_i = f16_to_f32(yb.d)`, `xd_i = (dot1_i * i32(sc_i)) as f32`, `xm_i = (dot2_i * i32(m_i)) as f32`.
-//!   `sumf_d = ieee_fma(d8_1, xd_1, ieee_fma(d8_0, xd_0, 0.0))`,
-//!   `sumf_m = ieee_fma(d8_1, xm_1, ieee_fma(d8_0, xm_0, 0.0))`,
-//!   `term_min = ieee_mul(f16_to_f32(block.dmin), sumf_m)`,
-//!   `block_val = ieee_fma(f16_to_f32(block.d), sumf_d, -term_min)`,
-//!   `acc[lane] = ieee_add(acc[lane], block_val)`.
+//!   `sumf_d` and `sumf_m` fold via `ieee_fma`, `term_min = ieee_mul(f16_to_f32(block.dmin), sumf_m)`,
+//!   `acc[lane] = ieee_add(acc[lane], ieee_fma(f16_to_f32(block.d), sumf_d, -term_min))`.
 //! - **`Q6_K`** (`256` elements/super-block, 16 lanes/super-block, 2 super-blocks/wave step):
 //!   `t = lane % 16`, `kbx = (lane / 16) + 2 * step`, `half_128 = t / 8`, `q_pair = (t % 8) / 4`,
 //!   `sub8 = 8 * (t % 4)`, `bq8_offset = 4 * half_128 + q_pair`,
-//!   `scale_offset = 8 * half_128 + 2 * q_pair + (sub8 / 16)`.
-//!   For `i in 0..2`, `sumi_i` sums `(q6 - 32) * y[8*kbx + bq8_offset + 2*i].qs` over `sub8..sub8+8`,
-//!   `sc_i = i32(block.scales[scale_offset + 4*i] as i8)`,
-//!   `d8_i = f16_to_f32(y[8*kbx + bq8_offset + 2*i].d)`.
-//!   `sumf = ieee_fma(d8_1, (sumi_1 * sc_1) as f32, ieee_fma(d8_0, (sumi_0 * sc_0) as f32, 0.0))`,
+//!   `scale_offset = 8 * half_128 + 2 * q_pair + (sub8 / 16)`. Across `i in 0..2`:
+//!   `sumf = ieee_fma(f16_to_f32(yb.d), (sumi * sc) as f32, sumf)`,
 //!   `acc[lane] = ieee_fma(f16_to_f32(block.d), sumf, acc[lane])`.
+//! - **`IQ2_XS`** (`256` elements/super-block, 8 lanes/super-block, 4 super-blocks/wave step):
+//!   `t = lane % 8`, `kbx = (lane / 8) + 4 * step`, `yb = y[8*kbx + t]`, `sc_byte = block.scales[t]`.
+//!   Decode 4 `u16` lattice/sign codes via [`crate::ggml_quant::IQ2XS_GRID`] and even-parity 8th
+//!   sign bit into 16-element integer sums `sumi0` and `sumi1`, form exact integer
+//!   `isum = (2 * (sc_byte & 0x0f) + 1) * sumi0 + (2 * (sc_byte >> 4) + 1) * sumi1`,
+//!   `scale = ieee_mul(ieee_mul(f16_to_f32(block.d), f16_to_f32(yb.d)), 0.125)`,
+//!   `acc[lane] = ieee_fma(scale, isum as f32, acc[lane])`.
+//! - **`IQ3_XXS`** (`256` elements/super-block, 8 lanes/super-block, 4 super-blocks/wave step):
+//!   `t = lane % 8`, `kbx = (lane / 8) + 4 * step`, `yb = y[8*kbx + t]`, `aux32` packed signs/scale.
+//!   Decode 8 [`crate::ggml_quant::IQ3XXS_GRID`] codewords into 32-element integer sum `sumi`, form
+//!   exact integer `isum = (2 * (aux32 >> 28) + 1) * sumi`,
+//!   `scale = ieee_mul(ieee_mul(f16_to_f32(block.d), f16_to_f32(yb.d)), 0.25)`,
+//!   `acc[lane] = ieee_fma(scale, isum as f32, acc[lane])`.
+//! - **`IQ4_XS`** (`256` elements/super-block, 8 lanes/super-block, 4 super-blocks/wave step):
+//!   `t = lane % 8`, `kbx = (lane / 8) + 4 * step`, `yb = y[8*kbx + t]`. Decode 32 non-linear
+//!   [`crate::quant::KVALUES_IQ4NL`] weights via [`crate::quant::Iq4XsBlock`] into `sumi`,
+//!   `isum = block.sub_block_scale(t) * sumi`,
+//!   `scale = ieee_mul(block.d(), f16_to_f32(yb.d))`,
+//!   `acc[lane] = ieee_fma(scale, isum as f32, acc[lane])`.
 
-use crate::ggml_quant::{QuantType, get_scale_min_k4};
-use crate::quant::{Q8_0_BLOCK_BYTES, QuantError, f16_to_f32, f32_to_f16};
+use crate::ggml_quant::{IQ2XS_GRID, IQ3XXS_GRID, QuantType, get_scale_min_k4, iq_signs_parity};
+use crate::quant::{
+    IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8_0_BLOCK_BYTES, QuantError, f16_to_f32, f32_to_f16,
+};
 use crate::reference_order::ReferenceOrder;
 use crate::tensor::MAX_DECODE_COLUMNS;
 
@@ -115,6 +154,33 @@ const RCP_SEED_C1: f32 = f32::from_bits(0xbef0_f0f1);
 /// Canonical positive quiet NaN returned when both operands of [`ieee_max`] are NaN.
 const CANONICAL_QNAN_BITS: u32 = 0x7fc0_0000;
 
+/// First `f32` input (`88.72283935546875`) whose IEEE binary32 exponential overflows to `+Inf`.
+const EXP_OVERFLOW_THRESHOLD: f32 = f32::from_bits(0x42b1_7218);
+
+/// First `f32` input (`-103.97208404541016`) whose IEEE binary32 exponential underflows to `+0.0`.
+const EXP_UNDERFLOW_THRESHOLD: f32 = f32::from_bits(0xc2cf_f1b5);
+
+/// `1 / ln(2)` rounded to IEEE-754 binary32 (`0x3fb8_aa3b`).
+const EXP_INV_LN2: f32 = f32::from_bits(0x3fb8_aa3b);
+
+/// Round-to-nearest-integer shifter `1.5 * 2^23` (`12_582_912.0`, `0x4b40_0000`).
+const EXP_RINT_MAGIC: f32 = f32::from_bits(0x4b40_0000);
+
+/// High Cody-Waite `ln(2)` constant (`0x3f31_7200`, low 8 mantissa bits zero so `kf * LN2_HI` is
+/// exact for every `|k| <= 256`).
+const EXP_LN2_HI: f32 = f32::from_bits(0x3f31_7200);
+
+/// Low Cody-Waite `ln(2)` constant (`ln(2) - EXP_LN2_HI`, `0x35bf_be8e`).
+const EXP_LN2_LO: f32 = f32::from_bits(0x35bf_be8e);
+
+/// Degree-7 Horner polynomial coefficients for `exp(r)` on `[-ln(2)/2, ln(2)/2]`.
+const EXP_POLY_C7: f32 = f32::from_bits(0x3950_0d01);
+const EXP_POLY_C6: f32 = f32::from_bits(0x3ab6_0b61);
+const EXP_POLY_C5: f32 = f32::from_bits(0x3c08_8889);
+const EXP_POLY_C4: f32 = f32::from_bits(0x3d2a_aaab);
+const EXP_POLY_C3: f32 = f32::from_bits(0x3e2a_aaab);
+const EXP_POLY_C2: f32 = f32::from_bits(0x3f00_0000);
+
 /// Unfused IEEE-754 binary32 round-to-nearest-even addition (subnormals preserved).
 #[inline(always)]
 #[must_use]
@@ -143,8 +209,9 @@ pub fn ieee_fma(a: f32, b: f32, c: f32) -> f32 {
     a.mul_add(b, c)
 }
 
-/// Commutative, associative IEEE-754 `maxNum` primitive: non-NaN beats NaN, `(NaN, NaN)` yields
-/// canonical quiet NaN `0x7fc0_0000`, and `+0.0` beats `-0.0`.
+/// Commutative, associative IEEE-754 `maxNum` primitive matching `fwe_ieee_max_f32` in the device
+/// kernel preludes bit-for-bit: non-NaN beats NaN, `(NaN, NaN)` yields canonical quiet NaN
+/// `0x7fc0_0000`, and `+0.0` beats `-0.0`.
 #[inline(always)]
 #[must_use]
 pub fn ieee_max(a: f32, b: f32) -> f32 {
@@ -174,11 +241,12 @@ const fn normal_exp2_i32(exp: i32) -> f32 {
     f32::from_bits(((exp + 127) as u32) << 23)
 }
 
-/// Source-defined division-free IEEE-754 binary32 Newton-Raphson reciprocal (`1.0 / x`) using only
-/// bit normalization, [`ieee_fma`], and [`ieee_mul`].
+/// Source-defined division-free IEEE-754 binary32 Newton-Raphson reciprocal (`1.0 / x`) matching
+/// `fwe_ieee_rcp_f32` in the device kernel preludes bit-for-bit.
 ///
-/// Preserves signed zero, `±Inf`, quiet NaNs, exact powers of two (normal and subnormal), and
-/// normal/subnormal reciprocals across the full binary32 range (`<= 1` ULP everywhere).
+/// Uses only bit normalization, [`ieee_fma`], and [`ieee_mul`]; preserves signed zero, `±Inf`,
+/// quiet NaNs, exact powers of two (normal and subnormal), and normal/subnormal reciprocals across
+/// the entire binary32 domain (`<= 1` ULP everywhere).
 #[must_use]
 pub fn ieee_rcp_f32(x: f32) -> f32 {
     let u = x.to_bits();
@@ -214,8 +282,6 @@ pub fn ieee_rcp_f32(x: f32) -> f32 {
         return f32::from_bits(sign | (((out_exp + 127) as u32) << 23));
     }
 
-    // `m` is strictly in `(1.0, 2.0)`, so `1 / m` is strictly in `(0.5, 1.0)` with zero risk of
-    // intermediate overflow or subnormal underflow.
     let m = f32::from_bits(0x3f80_0000 | frac);
     let y0 = ieee_fma(RCP_SEED_C1, m, RCP_SEED_C0);
     let e1 = ieee_fma(-m, y0, 1.0_f32);
@@ -225,14 +291,48 @@ pub fn ieee_rcp_f32(x: f32) -> f32 {
     let e3 = ieee_fma(-m, y2, 1.0_f32);
     let y3 = ieee_fma(y2, e3, y2);
 
-    // Split `-exp in [-127, 149]` into `s1 in [-63, 74]` and `s2 in [-64, 75]`. `signed_y3 * 2^s1`
-    // is always normal and exact; the second multiply performs the single IEEE RNE rounding into
-    // subnormals or `±Inf` when needed.
     let signed_y3 = f32::from_bits(sign | y3.to_bits());
     let neg_exp = -exp;
     let s1 = neg_exp / 2;
     let s2 = neg_exp - s1;
     let scaled_half = ieee_mul(signed_y3, normal_exp2_i32(s1));
+    ieee_mul(scaled_half, normal_exp2_i32(s2))
+}
+
+/// Source-defined Cody-Waite degree-7 Horner `fma` exponential (`e^x`) matching `fwe_ieee_exp_f32`
+/// in the device kernel preludes bit-for-bit (`<= 1` ULP across the entire binary32 domain,
+/// including subnormal outputs).
+#[must_use]
+pub fn ieee_exp_f32(x: f32) -> f32 {
+    let u = x.to_bits();
+    let abs_u = u & 0x7fff_ffff;
+    if abs_u > 0x7f80_0000 {
+        return f32::from_bits(u | 0x0040_0000);
+    }
+    if x >= EXP_OVERFLOW_THRESHOLD {
+        return f32::INFINITY;
+    }
+    if x <= EXP_UNDERFLOW_THRESHOLD {
+        return 0.0_f32;
+    }
+
+    let kf = ieee_sub(ieee_fma(x, EXP_INV_LN2, EXP_RINT_MAGIC), EXP_RINT_MAGIC);
+    let k = kf as i32;
+    let r_hi = ieee_fma(-kf, EXP_LN2_HI, x);
+    let r = ieee_fma(-kf, EXP_LN2_LO, r_hi);
+
+    let mut p = EXP_POLY_C7;
+    p = ieee_fma(p, r, EXP_POLY_C6);
+    p = ieee_fma(p, r, EXP_POLY_C5);
+    p = ieee_fma(p, r, EXP_POLY_C4);
+    p = ieee_fma(p, r, EXP_POLY_C3);
+    p = ieee_fma(p, r, EXP_POLY_C2);
+    p = ieee_fma(p, r, 1.0_f32);
+    let poly = ieee_fma(p, r, 1.0_f32);
+
+    let s1 = k / 2;
+    let s2 = k - s1;
+    let scaled_half = ieee_mul(poly, normal_exp2_i32(s1));
     ieee_mul(scaled_half, normal_exp2_i32(s2))
 }
 
@@ -482,23 +582,43 @@ pub fn quantize_q8_1_row(src: &[f32], dst: &mut [u8]) -> Result<(), QuantError> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IeeeDotWeight {
     Q8_0,
+    Q2K,
+    Q3K,
     Q4K,
     Q5K,
     Q6K,
+    Iq2Xs,
+    Iq3Xxs,
+    Iq4Xs,
 }
 
 impl IeeeDotWeight {
-    /// All weight formats covered by [`IeeeDotWeight`].
-    pub const ALL: [Self; 4] = [Self::Q8_0, Self::Q4K, Self::Q5K, Self::Q6K];
+    /// All quantized weight formats covered by [`IeeeDotWeight`].
+    pub const ALL: [Self; 9] = [
+        Self::Q8_0,
+        Self::Q2K,
+        Self::Q3K,
+        Self::Q4K,
+        Self::Q5K,
+        Self::Q6K,
+        Self::Iq2Xs,
+        Self::Iq3Xxs,
+        Self::Iq4Xs,
+    ];
 
     /// Underlying [`QuantType`].
     #[must_use]
     pub const fn quant_type(self) -> QuantType {
         match self {
             Self::Q8_0 => QuantType::Q8_0,
+            Self::Q2K => QuantType::Q2K,
+            Self::Q3K => QuantType::Q3K,
             Self::Q4K => QuantType::Q4K,
             Self::Q5K => QuantType::Q5K,
             Self::Q6K => QuantType::Q6K,
+            Self::Iq2Xs => QuantType::Iq2Xs,
+            Self::Iq3Xxs => QuantType::Iq3Xxs,
+            Self::Iq4Xs => QuantType::Iq4Xs,
         }
     }
 }
@@ -509,30 +629,30 @@ impl TryFrom<QuantType> for IeeeDotWeight {
     fn try_from(qtype: QuantType) -> Result<Self, Self::Error> {
         match qtype {
             QuantType::Q8_0 => Ok(Self::Q8_0),
+            QuantType::Q2K => Ok(Self::Q2K),
+            QuantType::Q3K => Ok(Self::Q3K),
             QuantType::Q4K => Ok(Self::Q4K),
             QuantType::Q5K => Ok(Self::Q5K),
             QuantType::Q6K => Ok(Self::Q6K),
+            QuantType::Iq2Xs => Ok(Self::Iq2Xs),
+            QuantType::Iq3Xxs => Ok(Self::Iq3Xxs),
+            QuantType::Iq4Xs => Ok(Self::Iq4Xs),
             QuantType::F32
             | QuantType::F16
             | QuantType::Bf16
-            | QuantType::Q2K
-            | QuantType::Q3K
-            | QuantType::Iq2Xs
-            | QuantType::Iq3Xxs
             | QuantType::Iq3S
-            | QuantType::Iq4Nl
-            | QuantType::Iq4Xs => Err(QuantError::NoReferenceDot(qtype)),
+            | QuantType::Iq4Nl => Err(QuantError::NoReferenceDot(qtype)),
         }
     }
 }
 
-/// Computes the 32-lane lane-accumulator array (before the final 32-lane xor butterfly) for one
-/// weight `row` and `q8_1` activation row.
-fn lane_accumulators_ieee_lane32(
+/// Computes `WAVE_LANES`-wide lane accumulators before horizontal xor butterfly reduction.
+/// Production code instantiates only `WAVE_LANES = 32` ([`IEEE_LANE32_LANES`]).
+fn lane_accumulators_for_wave<const WAVE_LANES: usize>(
     weight: IeeeDotWeight,
     row: &[u8],
     q8_1_activation: &[u8],
-) -> Result<[f32; IEEE_LANE32_LANES], QuantError> {
+) -> Result<[f32; WAVE_LANES], QuantError> {
     if q8_1_activation.is_empty() || !q8_1_activation.len().is_multiple_of(Q8_1_BLOCK_BYTES) {
         return Err(QuantError::InvalidActivationLength {
             expected: q8_1_activation
@@ -557,10 +677,15 @@ fn lane_accumulators_ieee_lane32(
         Q81Block::from_array(yb)?;
     }
     Ok(match weight {
-        IeeeDotWeight::Q8_0 => lanes_q8_0(row, y_blocks),
-        IeeeDotWeight::Q4K => lanes_q4_k(row, y_blocks),
-        IeeeDotWeight::Q5K => lanes_q5_k(row, y_blocks),
-        IeeeDotWeight::Q6K => lanes_q6_k(row, y_blocks),
+        IeeeDotWeight::Q8_0 => lanes_q8_0::<WAVE_LANES>(row, y_blocks),
+        IeeeDotWeight::Q2K => lanes_q2_k::<WAVE_LANES>(row, y_blocks),
+        IeeeDotWeight::Q3K => lanes_q3_k::<WAVE_LANES>(row, y_blocks),
+        IeeeDotWeight::Q4K => lanes_q4_k::<WAVE_LANES>(row, y_blocks),
+        IeeeDotWeight::Q5K => lanes_q5_k::<WAVE_LANES>(row, y_blocks),
+        IeeeDotWeight::Q6K => lanes_q6_k::<WAVE_LANES>(row, y_blocks),
+        IeeeDotWeight::Iq2Xs => lanes_iq2_xs::<WAVE_LANES>(row, y_blocks),
+        IeeeDotWeight::Iq3Xxs => lanes_iq3_xxs::<WAVE_LANES>(row, y_blocks),
+        IeeeDotWeight::Iq4Xs => lanes_iq4_xs::<WAVE_LANES>(row, y_blocks),
     })
 }
 
@@ -571,7 +696,7 @@ pub fn vec_dot_ieee_lane32(
     row: &[u8],
     q8_1_activation: &[u8],
 ) -> Result<f32, QuantError> {
-    let lanes = lane_accumulators_ieee_lane32(weight, row, q8_1_activation)?;
+    let lanes = lane_accumulators_for_wave::<IEEE_LANE32_LANES>(weight, row, q8_1_activation)?;
     Ok(butterfly_reduce_add_32(lanes))
 }
 
@@ -652,19 +777,22 @@ fn f16_le(bytes: &[u8], offset: usize) -> f32 {
     f16_to_f32(u16::from_le_bytes([bytes[offset], bytes[offset + 1]]))
 }
 
-/// `Q8_0` 32-lane accumulators: 4 lanes per 32-element block (`sub = lane % 4`, 8 elements/lane),
-/// 8 blocks per 32-lane wave iteration.
-fn lanes_q8_0(row: &[u8], y_blocks: &[[u8; Q8_1_BLOCK_BYTES]]) -> [f32; IEEE_LANE32_LANES] {
+/// `Q8_0` lane accumulators: 4 lanes per 32-element block (`sub = lane % 4`, 8 elements/lane).
+fn lanes_q8_0<const WAVE_LANES: usize>(
+    row: &[u8],
+    y_blocks: &[[u8; Q8_1_BLOCK_BYTES]],
+) -> [f32; WAVE_LANES] {
     let w_blocks = row.as_chunks::<Q8_0_BLOCK_BYTES>().0;
     let nb = w_blocks.len();
-    let mut acc = [0.0_f32; IEEE_LANE32_LANES];
+    let step = WAVE_LANES / 4;
+    let mut acc = [0.0_f32; WAVE_LANES];
 
     for (lane, lane_acc) in acc.iter_mut().enumerate() {
         let kbx0 = lane / 4;
         let sub = lane % 4;
         let elem_off = 8 * sub;
         let mut sum = 0.0_f32;
-        for kbx in (kbx0..nb).step_by(8) {
+        for kbx in (kbx0..nb).step_by(step) {
             let wb = &w_blocks[kbx];
             let yb = &y_blocks[kbx];
             let mut sumi = 0i32;
@@ -681,13 +809,148 @@ fn lanes_q8_0(row: &[u8], y_blocks: &[[u8; Q8_1_BLOCK_BYTES]]) -> [f32; IEEE_LAN
     acc
 }
 
-/// `Q4_K` 32-lane accumulators: 16 lanes per 256-element super-block (`t = lane % 16`), 2
-/// super-blocks per 32-lane wave iteration.
-fn lanes_q4_k(row: &[u8], y_blocks: &[[u8; Q8_1_BLOCK_BYTES]]) -> [f32; IEEE_LANE32_LANES] {
+/// `Q2_K` lane accumulators: 8 lanes per 256-element super-block (`t = lane % 8`).
+fn lanes_q2_k<const WAVE_LANES: usize>(
+    row: &[u8],
+    y_blocks: &[[u8; Q8_1_BLOCK_BYTES]],
+) -> [f32; WAVE_LANES] {
+    const Q2_K_BYTES: usize = 84;
+    let w_blocks = row.as_chunks::<Q2_K_BYTES>().0;
+    let nb = w_blocks.len();
+    let step = WAVE_LANES / 8;
+    let mut acc = [0.0_f32; WAVE_LANES];
+
+    for (lane, lane_acc) in acc.iter_mut().enumerate() {
+        let kbx0 = lane / 8;
+        let t = lane % 8;
+        let half_128 = t / 4;
+        let sub8 = 8 * (t % 4);
+        let sub16 = (t % 4) / 2;
+        let mut sum = 0.0_f32;
+
+        for kbx in (kbx0..nb).step_by(step) {
+            let wb = &w_blocks[kbx];
+            let scales = &wb[0..16];
+            let qs_half = &wb[16 + 32 * half_128..16 + 32 * (half_128 + 1)];
+            let d = f16_le(wb, 80);
+            let dmin = f16_le(wb, 82);
+
+            let mut sumf_d = 0.0_f32;
+            let mut sumf_m = 0.0_f32;
+            for j in 0..4 {
+                let yb = &y_blocks[8 * kbx + 4 * half_128 + j];
+                let d8 = f16_le(yb, 0);
+                let sc_byte = scales[8 * half_128 + 2 * j + sub16];
+                let sc = i32::from(sc_byte & 0x0f);
+                let m = i32::from(sc_byte >> 4);
+                let shift = 2 * j;
+
+                let mut sumi_d = 0i32;
+                let mut sumi_m = 0i32;
+                for k in 0..8 {
+                    let wq = i32::from((qs_half[sub8 + k] >> shift) & 0x03);
+                    let yq = i32::from(yb[4 + sub8 + k] as i8);
+                    sumi_d += wq * yq;
+                    sumi_m += yq;
+                }
+                sumf_d = ieee_fma(d8, (sumi_d * sc) as f32, sumf_d);
+                sumf_m = ieee_fma(d8, (sumi_m * m) as f32, sumf_m);
+            }
+            let term_min = ieee_mul(dmin, sumf_m);
+            let block_val = ieee_fma(d, sumf_d, -term_min);
+            sum = ieee_add(sum, block_val);
+        }
+        *lane_acc = sum;
+    }
+    acc
+}
+
+/// Unpacks the 12-byte `Q3_K` packed scale field into 16 6-bit unsigned scale bytes (`0..64`).
+#[inline]
+fn unpack_q3_k_scales(sc_raw: &[u8]) -> [u8; 16] {
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+    let a0 = u32::from_le_bytes([sc_raw[0], sc_raw[1], sc_raw[2], sc_raw[3]]);
+    let a1 = u32::from_le_bytes([sc_raw[4], sc_raw[5], sc_raw[6], sc_raw[7]]);
+    let tmp = u32::from_le_bytes([sc_raw[8], sc_raw[9], sc_raw[10], sc_raw[11]]);
+
+    let u0 = (a0 & KMASK2) | ((tmp & KMASK1) << 4);
+    let u1 = (a1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+    let u2 = ((a0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+    let u3 = ((a1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+
+    let mut scales = [0u8; 16];
+    scales[0..4].copy_from_slice(&u0.to_le_bytes());
+    scales[4..8].copy_from_slice(&u1.to_le_bytes());
+    scales[8..12].copy_from_slice(&u2.to_le_bytes());
+    scales[12..16].copy_from_slice(&u3.to_le_bytes());
+    scales
+}
+
+/// `Q3_K` lane accumulators: 8 lanes per 256-element super-block (`t = lane % 8`).
+fn lanes_q3_k<const WAVE_LANES: usize>(
+    row: &[u8],
+    y_blocks: &[[u8; Q8_1_BLOCK_BYTES]],
+) -> [f32; WAVE_LANES] {
+    const Q3_K_BYTES: usize = 110;
+    let w_blocks = row.as_chunks::<Q3_K_BYTES>().0;
+    let nb = w_blocks.len();
+    let step = WAVE_LANES / 8;
+    let mut acc = [0.0_f32; WAVE_LANES];
+
+    for (lane, lane_acc) in acc.iter_mut().enumerate() {
+        let kbx0 = lane / 8;
+        let t = lane % 8;
+        let half_128 = t / 4;
+        let sub8 = 8 * (t % 4);
+        let sub16 = (t % 4) / 2;
+        let mut sum = 0.0_f32;
+
+        for kbx in (kbx0..nb).step_by(step) {
+            let wb = &w_blocks[kbx];
+            let hm = &wb[0..32];
+            let qs_half = &wb[32 + 32 * half_128..32 + 32 * (half_128 + 1)];
+            let scales = unpack_q3_k_scales(&wb[96..108]);
+            let d = f16_le(wb, 108);
+
+            let mut sumf = 0.0_f32;
+            for j in 0..4 {
+                let yb = &y_blocks[8 * kbx + 4 * half_128 + j];
+                let d8 = f16_le(yb, 0);
+                let sc = i32::from(scales[8 * half_128 + 2 * j + sub16]) - 32;
+                let shift = 2 * j;
+                let hbit = 4 * half_128 + j;
+
+                let mut sumi = 0i32;
+                for k in 0..8 {
+                    let low = i32::from((qs_half[sub8 + k] >> shift) & 0x03);
+                    let hsub = if ((hm[sub8 + k] >> hbit) & 0x01) != 0 {
+                        0
+                    } else {
+                        4
+                    };
+                    let yq = i32::from(yb[4 + sub8 + k] as i8);
+                    sumi += (low - hsub) * yq;
+                }
+                sumf = ieee_fma(d8, (sumi * sc) as f32, sumf);
+            }
+            sum = ieee_fma(d, sumf, sum);
+        }
+        *lane_acc = sum;
+    }
+    acc
+}
+
+/// `Q4_K` lane accumulators: 16 lanes per 256-element super-block (`t = lane % 16`).
+fn lanes_q4_k<const WAVE_LANES: usize>(
+    row: &[u8],
+    y_blocks: &[[u8; Q8_1_BLOCK_BYTES]],
+) -> [f32; WAVE_LANES] {
     const Q4_K_BYTES: usize = 144;
     let w_blocks = row.as_chunks::<Q4_K_BYTES>().0;
     let nb = w_blocks.len();
-    let mut acc = [0.0_f32; IEEE_LANE32_LANES];
+    let step = WAVE_LANES / 16;
+    let mut acc = [0.0_f32; WAVE_LANES];
 
     for (lane, lane_acc) in acc.iter_mut().enumerate() {
         let kbx0 = lane / 16;
@@ -696,7 +959,7 @@ fn lanes_q4_k(row: &[u8], y_blocks: &[[u8; Q8_1_BLOCK_BYTES]]) -> [f32; IEEE_LAN
         let sub = 4 * (t % 4);
         let mut sum = 0.0_f32;
 
-        for kbx in (kbx0..nb).step_by(2) {
+        for kbx in (kbx0..nb).step_by(step) {
             let wb = &w_blocks[kbx];
             let d = f16_le(wb, 0);
             let dmin = f16_le(wb, 2);
@@ -737,13 +1000,16 @@ fn lanes_q4_k(row: &[u8], y_blocks: &[[u8; Q8_1_BLOCK_BYTES]]) -> [f32; IEEE_LAN
     acc
 }
 
-/// `Q5_K` 32-lane accumulators: 16 lanes per 256-element super-block (`t = lane % 16`), 2
-/// super-blocks per 32-lane wave iteration.
-fn lanes_q5_k(row: &[u8], y_blocks: &[[u8; Q8_1_BLOCK_BYTES]]) -> [f32; IEEE_LANE32_LANES] {
+/// `Q5_K` lane accumulators: 16 lanes per 256-element super-block (`t = lane % 16`).
+fn lanes_q5_k<const WAVE_LANES: usize>(
+    row: &[u8],
+    y_blocks: &[[u8; Q8_1_BLOCK_BYTES]],
+) -> [f32; WAVE_LANES] {
     const Q5_K_BYTES: usize = 176;
     let w_blocks = row.as_chunks::<Q5_K_BYTES>().0;
     let nb = w_blocks.len();
-    let mut acc = [0.0_f32; IEEE_LANE32_LANES];
+    let step = WAVE_LANES / 16;
+    let mut acc = [0.0_f32; WAVE_LANES];
 
     for (lane, lane_acc) in acc.iter_mut().enumerate() {
         let kbx0 = lane / 16;
@@ -752,7 +1018,7 @@ fn lanes_q5_k(row: &[u8], y_blocks: &[[u8; Q8_1_BLOCK_BYTES]]) -> [f32; IEEE_LAN
         let sub = 4 * (t % 4);
         let mut sum = 0.0_f32;
 
-        for kbx in (kbx0..nb).step_by(2) {
+        for kbx in (kbx0..nb).step_by(step) {
             let wb = &w_blocks[kbx];
             let d = f16_le(wb, 0);
             let dmin = f16_le(wb, 2);
@@ -795,13 +1061,16 @@ fn lanes_q5_k(row: &[u8], y_blocks: &[[u8; Q8_1_BLOCK_BYTES]]) -> [f32; IEEE_LAN
     acc
 }
 
-/// `Q6_K` 32-lane accumulators: 16 lanes per 256-element super-block (`t = lane % 16`), 2
-/// super-blocks per 32-lane wave iteration.
-fn lanes_q6_k(row: &[u8], y_blocks: &[[u8; Q8_1_BLOCK_BYTES]]) -> [f32; IEEE_LANE32_LANES] {
+/// `Q6_K` lane accumulators: 16 lanes per 256-element super-block (`t = lane % 16`).
+fn lanes_q6_k<const WAVE_LANES: usize>(
+    row: &[u8],
+    y_blocks: &[[u8; Q8_1_BLOCK_BYTES]],
+) -> [f32; WAVE_LANES] {
     const Q6_K_BYTES: usize = 210;
     let w_blocks = row.as_chunks::<Q6_K_BYTES>().0;
     let nb = w_blocks.len();
-    let mut acc = [0.0_f32; IEEE_LANE32_LANES];
+    let step = WAVE_LANES / 16;
+    let mut acc = [0.0_f32; WAVE_LANES];
 
     for (lane, lane_acc) in acc.iter_mut().enumerate() {
         let kbx0 = lane / 16;
@@ -813,7 +1082,7 @@ fn lanes_q6_k(row: &[u8], y_blocks: &[[u8; Q8_1_BLOCK_BYTES]]) -> [f32; IEEE_LAN
         let scale_offset = 8 * half_128 + 2 * q_pair + (sub8 / 16);
         let mut sum = 0.0_f32;
 
-        for kbx in (kbx0..nb).step_by(2) {
+        for kbx in (kbx0..nb).step_by(step) {
             let wb = &w_blocks[kbx];
             let ql = &wb[0..128];
             let qh = &wb[128..192];
@@ -846,6 +1115,152 @@ fn lanes_q6_k(row: &[u8], y_blocks: &[[u8; Q8_1_BLOCK_BYTES]]) -> [f32; IEEE_LAN
     acc
 }
 
+/// `IQ2_XS` lane accumulators: 8 lanes per 256-element super-block (`t = lane % 8`).
+fn lanes_iq2_xs<const WAVE_LANES: usize>(
+    row: &[u8],
+    y_blocks: &[[u8; Q8_1_BLOCK_BYTES]],
+) -> [f32; WAVE_LANES] {
+    const IQ2_XS_BYTES: usize = 74;
+    let w_blocks = row.as_chunks::<IQ2_XS_BYTES>().0;
+    let nb = w_blocks.len();
+    let step = WAVE_LANES / 8;
+    let mut acc = [0.0_f32; WAVE_LANES];
+
+    for (lane, lane_acc) in acc.iter_mut().enumerate() {
+        let kbx0 = lane / 8;
+        let t = lane % 8;
+        let mut sum = 0.0_f32;
+
+        for kbx in (kbx0..nb).step_by(step) {
+            let wb = &w_blocks[kbx];
+            let d = f16_le(wb, 0);
+            let codes = &wb[2 + 8 * t..2 + 8 * (t + 1)];
+            let sc_byte = wb[66 + t];
+            let yb = &y_blocks[8 * kbx + t];
+            let d8 = f16_le(yb, 0);
+
+            let mut sumi0 = 0i32;
+            let mut sumi1 = 0i32;
+            for l in 0..4 {
+                let code = u16::from_le_bytes([codes[2 * l], codes[2 * l + 1]]);
+                let grid = IQ2XS_GRID[usize::from(code & 511)].to_le_bytes();
+                let signs = iq_signs_parity((code >> 9) as u8);
+                let mut group_sum = 0i32;
+                for j in 0..8 {
+                    let g = i32::from(grid[j]);
+                    let wq = if (signs & (1u8 << j)) != 0 { -g } else { g };
+                    let yq = i32::from(yb[4 + 8 * l + j] as i8);
+                    group_sum += wq * yq;
+                }
+                if l < 2 {
+                    sumi0 += group_sum;
+                } else {
+                    sumi1 += group_sum;
+                }
+            }
+
+            let ls0 = 2 * i32::from(sc_byte & 0x0f) + 1;
+            let ls1 = 2 * i32::from(sc_byte >> 4) + 1;
+            let isum = ls0 * sumi0 + ls1 * sumi1;
+            let scale = ieee_mul(ieee_mul(d, d8), 0.125_f32);
+            sum = ieee_fma(scale, isum as f32, sum);
+        }
+        *lane_acc = sum;
+    }
+    acc
+}
+
+/// `IQ3_XXS` lane accumulators: 8 lanes per 256-element super-block (`t = lane % 8`).
+fn lanes_iq3_xxs<const WAVE_LANES: usize>(
+    row: &[u8],
+    y_blocks: &[[u8; Q8_1_BLOCK_BYTES]],
+) -> [f32; WAVE_LANES] {
+    const IQ3_XXS_BYTES: usize = 98;
+    let w_blocks = row.as_chunks::<IQ3_XXS_BYTES>().0;
+    let nb = w_blocks.len();
+    let step = WAVE_LANES / 8;
+    let mut acc = [0.0_f32; WAVE_LANES];
+
+    for (lane, lane_acc) in acc.iter_mut().enumerate() {
+        let kbx0 = lane / 8;
+        let t = lane % 8;
+        let mut sum = 0.0_f32;
+
+        for kbx in (kbx0..nb).step_by(step) {
+            let wb = &w_blocks[kbx];
+            let d = f16_le(wb, 0);
+            let qs = &wb[2 + 8 * t..2 + 8 * (t + 1)];
+            let ss_off = 66 + 4 * t;
+            let aux32 =
+                u32::from_le_bytes([wb[ss_off], wb[ss_off + 1], wb[ss_off + 2], wb[ss_off + 3]]);
+            let yb = &y_blocks[8 * kbx + t];
+            let d8 = f16_le(yb, 0);
+
+            let mut sumi = 0i32;
+            for l in 0..4 {
+                let signs = iq_signs_parity(((aux32 >> (7 * l)) & 127) as u8);
+                let grid1 = IQ3XXS_GRID[usize::from(qs[2 * l])].to_le_bytes();
+                let grid2 = IQ3XXS_GRID[usize::from(qs[2 * l + 1])].to_le_bytes();
+                for j in 0..4 {
+                    let g1 = i32::from(grid1[j]);
+                    let w1 = if (signs & (1u8 << j)) != 0 { -g1 } else { g1 };
+                    let g2 = i32::from(grid2[j]);
+                    let w2 = if (signs & (1u8 << (j + 4))) != 0 {
+                        -g2
+                    } else {
+                        g2
+                    };
+                    let y1 = i32::from(yb[4 + 8 * l + j] as i8);
+                    let y2 = i32::from(yb[4 + 8 * l + 4 + j] as i8);
+                    sumi += w1 * y1 + w2 * y2;
+                }
+            }
+
+            let ls = 2 * ((aux32 >> 28) as i32) + 1;
+            let isum = ls * sumi;
+            let scale = ieee_mul(ieee_mul(d, d8), 0.25_f32);
+            sum = ieee_fma(scale, isum as f32, sum);
+        }
+        *lane_acc = sum;
+    }
+    acc
+}
+
+/// `IQ4_XS` lane accumulators: 8 lanes per 256-element super-block (`t = lane % 8`).
+fn lanes_iq4_xs<const WAVE_LANES: usize>(
+    row: &[u8],
+    y_blocks: &[[u8; Q8_1_BLOCK_BYTES]],
+) -> [f32; WAVE_LANES] {
+    let w_blocks = row.as_chunks::<IQ4_XS_BLOCK_BYTES>().0;
+    let nb = w_blocks.len();
+    let step = WAVE_LANES / 8;
+    let mut acc = [0.0_f32; WAVE_LANES];
+
+    for (lane, lane_acc) in acc.iter_mut().enumerate() {
+        let kbx0 = lane / 8;
+        let t = lane % 8;
+        let mut sum = 0.0_f32;
+
+        for kbx in (kbx0..nb).step_by(step) {
+            let block = Iq4XsBlock::from_array(&w_blocks[kbx]);
+            let yb = &y_blocks[8 * kbx + t];
+            let d8 = f16_le(yb, 0);
+
+            let mut sumi = 0i32;
+            for pos in 0..32 {
+                let wq = i32::from(block.weight_q4(t, pos));
+                let yq = i32::from(yb[4 + pos] as i8);
+                sumi += wq * yq;
+            }
+            let isum = block.sub_block_scale(t) * sumi;
+            let scale = ieee_mul(block.d(), d8);
+            sum = ieee_fma(scale, isum as f32, sum);
+        }
+        *lane_acc = sum;
+    }
+    acc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -853,7 +1268,6 @@ mod tests {
     use crate::ggml_quant::dequantize_row;
     use crate::quant::QK_K;
 
-    /// Negative-control helper: flushes binary32 subnormals to signed zero.
     fn ftz_f32(x: f32) -> f32 {
         let u = x.to_bits();
         if (u & 0x7f80_0000) == 0 {
@@ -863,7 +1277,6 @@ mod tests {
         }
     }
 
-    /// Negative-control helper: flushes binary16 subnormals (`exponent == 0`) to signed zero.
     fn ftz_f16(bits16: u16) -> u16 {
         if (bits16 & 0x7c00) == 0 {
             bits16 & 0x8000
@@ -872,122 +1285,88 @@ mod tests {
         }
     }
 
-    /// Negative-control helper: reduces the same row using a 16-lane sub-group wraparound
-    /// partition (`lane in 0..16`, striding across blocks at half width and reducing with a
-    /// 16-lane xor tree `8, 4, 2, 1` while preserving identical per-block FMA contraction).
-    fn wrong_16lane_vec_dot(weight: IeeeDotWeight, row: &[u8], q8_1_activation: &[u8]) -> f32 {
-        let y_blocks = q8_1_activation.as_chunks::<Q8_1_BLOCK_BYTES>().0;
-        let mut lanes16 = [0.0_f32; 16];
-        match weight {
-            IeeeDotWeight::Q8_0 => {
-                let w_blocks = row.as_chunks::<Q8_0_BLOCK_BYTES>().0;
-                for (lane, dst) in lanes16.iter_mut().enumerate() {
-                    let kbx0 = lane / 4;
-                    let elem_off = 8 * (lane % 4);
-                    let mut sum = 0.0_f32;
-                    for kbx in (kbx0..w_blocks.len()).step_by(4) {
-                        let wb = &w_blocks[kbx];
-                        let yb = &y_blocks[kbx];
-                        let mut sumi = 0i32;
-                        for k in 0..8 {
-                            sumi += i32::from(wb[2 + elem_off + k] as i8)
-                                * i32::from(yb[4 + elem_off + k] as i8);
-                        }
-                        sum = ieee_fma(ieee_mul(f16_le(wb, 0), f16_le(yb, 0)), sumi as f32, sum);
-                    }
-                    *dst = sum;
-                }
-            }
-            IeeeDotWeight::Q4K | IeeeDotWeight::Q5K => {
-                let is_q5 = matches!(weight, IeeeDotWeight::Q5K);
-                let sb_bytes = weight.quant_type().block_bytes();
-                for (kbx, wb) in row.chunks_exact(sb_bytes).enumerate() {
-                    let d = f16_le(wb, 0);
-                    let dmin = f16_le(wb, 2);
-                    let scales = &wb[4..16];
-                    let qs_base = if is_q5 { 48 } else { 16 };
-                    for (t, dst) in lanes16.iter_mut().enumerate() {
-                        let q_group = t / 4;
-                        let sub = 4 * (t % 4);
-                        let qs_group = &wb[qs_base + 32 * q_group..qs_base + 32 * (q_group + 1)];
-                        let mut sumf_d = 0.0_f32;
-                        let mut sumf_m = 0.0_f32;
-                        for i in 0..2 {
-                            let s = 2 * q_group + i;
-                            let (sc, m) = get_scale_min_k4(s, scales);
-                            let yb = &y_blocks[8 * kbx + s];
-                            let d8 = f16_le(yb, 0);
-                            let shift = 4 * i;
-                            let mut dot1 = 0i32;
-                            let mut dot2 = 0i32;
-                            for half_16 in [0usize, 16] {
-                                for k in 0..4 {
-                                    let pos = half_16 + sub + k;
-                                    let low = i32::from((qs_group[pos] >> shift) & 0x0f);
-                                    let high = if is_q5 {
-                                        i32::from(((wb[16 + pos] >> s) & 0x01) << 4)
-                                    } else {
-                                        0
-                                    };
-                                    let yq = i32::from(yb[4 + pos] as i8);
-                                    dot1 += (low | high) * yq;
-                                    dot2 += yq;
-                                }
-                            }
-                            sumf_d = ieee_fma(d8, (dot1 * i32::from(sc)) as f32, sumf_d);
-                            sumf_m = ieee_fma(d8, (dot2 * i32::from(m)) as f32, sumf_m);
-                        }
-                        let term_min = ieee_mul(dmin, sumf_m);
-                        *dst = ieee_add(*dst, ieee_fma(d, sumf_d, -term_min));
-                    }
-                }
-            }
-            IeeeDotWeight::Q6K => {
-                for (kbx, wb) in row.as_chunks::<210>().0.iter().enumerate() {
-                    let ql = &wb[0..128];
-                    let qh = &wb[128..192];
-                    let scales = &wb[192..208];
-                    let d = f16_le(wb, 208);
-                    for (t, dst) in lanes16.iter_mut().enumerate() {
-                        let half_128 = t / 8;
-                        let q_pair = (t % 8) / 4;
-                        let sub8 = 8 * (t % 4);
-                        let bq8_offset = 4 * half_128 + q_pair;
-                        let scale_offset = 8 * half_128 + 2 * q_pair + (sub8 / 16);
-                        let mut sumf = 0.0_f32;
-                        for i in 0..2 {
-                            let sc = i32::from(scales[scale_offset + 4 * i] as i8);
-                            let yb = &y_blocks[8 * kbx + bq8_offset + 2 * i];
-                            let d8 = f16_le(yb, 0);
-                            let ql_shift = 4 * i;
-                            let qh_shift = 2 * (2 * i + q_pair);
-                            let mut sumi = 0i32;
-                            for k in 0..8 {
-                                let pos = sub8 + k;
-                                let low =
-                                    (ql[64 * half_128 + 32 * q_pair + pos] >> ql_shift) & 0x0f;
-                                let high = (qh[32 * half_128 + pos] >> qh_shift) & 0x03;
-                                sumi += (i32::from(low | (high << 4)) - 32)
-                                    * i32::from(yb[4 + pos] as i8);
-                            }
-                            sumf = ieee_fma(d8, (sumi * sc) as f32, sumf);
-                        }
-                        *dst = ieee_fma(d, sumf, *dst);
-                    }
-                }
-            }
-        }
+    /// Negative-control helper: evaluates the exact same per-block FMA sequence on a 16-lane
+    /// sub-group (`WAVE_LANES = 16`, 4-stage `8, 4, 2, 1` xor tree) instead of 32 lanes.
+    fn wrong_16lane_vec_dot(
+        weight: IeeeDotWeight,
+        row: &[u8],
+        q8_1_activation: &[u8],
+    ) -> Result<f32, QuantError> {
+        let mut lanes16 = lane_accumulators_for_wave::<16>(weight, row, q8_1_activation)?;
         for off in [8usize, 4, 2, 1] {
             let prev = lanes16;
             for i in 0..16 {
                 lanes16[i] = ieee_add(prev[i], prev[i ^ off]);
             }
         }
-        lanes16[0]
+        Ok(lanes16[0])
     }
 
-    /// Negative-control helper: flushes binary32 and binary16 subnormals during `Q8_1`
-    /// quantization and row dot evaluation.
+    fn write_block_scale_headers(
+        weight: IeeeDotWeight,
+        blk: &mut [u8],
+        scale_bits: u16,
+        min_bits: u16,
+    ) {
+        match weight {
+            IeeeDotWeight::Q8_0
+            | IeeeDotWeight::Iq2Xs
+            | IeeeDotWeight::Iq3Xxs
+            | IeeeDotWeight::Iq4Xs => {
+                blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
+            }
+            IeeeDotWeight::Q2K => {
+                blk[80..82].copy_from_slice(&scale_bits.to_le_bytes());
+                blk[82..84].copy_from_slice(&min_bits.to_le_bytes());
+            }
+            IeeeDotWeight::Q3K => {
+                blk[108..110].copy_from_slice(&scale_bits.to_le_bytes());
+            }
+            IeeeDotWeight::Q4K | IeeeDotWeight::Q5K => {
+                blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
+                blk[2..4].copy_from_slice(&min_bits.to_le_bytes());
+            }
+            IeeeDotWeight::Q6K => {
+                blk[208..210].copy_from_slice(&scale_bits.to_le_bytes());
+            }
+        }
+    }
+
+    fn flush_weight_subnormal_headers(weight: IeeeDotWeight, row: &mut [u8]) {
+        let bb = weight.quant_type().block_bytes();
+        for blk in row.chunks_exact_mut(bb) {
+            match weight {
+                IeeeDotWeight::Q8_0
+                | IeeeDotWeight::Iq2Xs
+                | IeeeDotWeight::Iq3Xxs
+                | IeeeDotWeight::Iq4Xs => {
+                    let d16 = ftz_f16(u16::from_le_bytes([blk[0], blk[1]]));
+                    blk[0..2].copy_from_slice(&d16.to_le_bytes());
+                }
+                IeeeDotWeight::Q2K => {
+                    let d16 = ftz_f16(u16::from_le_bytes([blk[80], blk[81]]));
+                    let m16 = ftz_f16(u16::from_le_bytes([blk[82], blk[83]]));
+                    blk[80..82].copy_from_slice(&d16.to_le_bytes());
+                    blk[82..84].copy_from_slice(&m16.to_le_bytes());
+                }
+                IeeeDotWeight::Q3K => {
+                    let d16 = ftz_f16(u16::from_le_bytes([blk[108], blk[109]]));
+                    blk[108..110].copy_from_slice(&d16.to_le_bytes());
+                }
+                IeeeDotWeight::Q4K | IeeeDotWeight::Q5K => {
+                    let d16 = ftz_f16(u16::from_le_bytes([blk[0], blk[1]]));
+                    let m16 = ftz_f16(u16::from_le_bytes([blk[2], blk[3]]));
+                    blk[0..2].copy_from_slice(&d16.to_le_bytes());
+                    blk[2..4].copy_from_slice(&m16.to_le_bytes());
+                }
+                IeeeDotWeight::Q6K => {
+                    let d16 = ftz_f16(u16::from_le_bytes([blk[208], blk[209]]));
+                    blk[208..210].copy_from_slice(&d16.to_le_bytes());
+                }
+            }
+        }
+    }
+
     fn wrong_ftz_quantize_and_dot(
         weight: IeeeDotWeight,
         row: &[u8],
@@ -1024,26 +1403,8 @@ mod tests {
             *dst = blk.to_le_bytes();
         }
         let mut flushed_row = row.to_vec();
-        let bb = weight.quant_type().block_bytes();
-        for blk in flushed_row.chunks_exact_mut(bb) {
-            match weight {
-                IeeeDotWeight::Q8_0 => {
-                    let d16 = ftz_f16(u16::from_le_bytes([blk[0], blk[1]]));
-                    blk[0..2].copy_from_slice(&d16.to_le_bytes());
-                }
-                IeeeDotWeight::Q4K | IeeeDotWeight::Q5K => {
-                    let d16 = ftz_f16(u16::from_le_bytes([blk[0], blk[1]]));
-                    let m16 = ftz_f16(u16::from_le_bytes([blk[2], blk[3]]));
-                    blk[0..2].copy_from_slice(&d16.to_le_bytes());
-                    blk[2..4].copy_from_slice(&m16.to_le_bytes());
-                }
-                IeeeDotWeight::Q6K => {
-                    let d16 = ftz_f16(u16::from_le_bytes([blk[208], blk[209]]));
-                    blk[208..210].copy_from_slice(&d16.to_le_bytes());
-                }
-            }
-        }
-        let mut lanes = lane_accumulators_ieee_lane32(weight, &flushed_row, &xq)?;
+        flush_weight_subnormal_headers(weight, &mut flushed_row);
+        let mut lanes = lane_accumulators_for_wave::<IEEE_LANE32_LANES>(weight, &flushed_row, &xq)?;
         for v in &mut lanes {
             *v = ftz_f32(*v);
         }
@@ -1078,24 +1439,13 @@ mod tests {
             }
             let scale_bits = f32_to_f16(0.03125_f32 + ((b_idx % 19) as f32) * 0.0078125_f32);
             let min_bits = f32_to_f16(0.015625_f32 + ((b_idx % 11) as f32) * 0.00390625_f32);
-            match weight {
-                IeeeDotWeight::Q8_0 => {
-                    blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
-                }
-                IeeeDotWeight::Q4K | IeeeDotWeight::Q5K => {
-                    blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
-                    blk[2..4].copy_from_slice(&min_bits.to_le_bytes());
-                }
-                IeeeDotWeight::Q6K => {
-                    blk[208..210].copy_from_slice(&scale_bits.to_le_bytes());
-                }
-            }
+            write_block_scale_headers(weight, blk, scale_bits, min_bits);
         }
         out
     }
 
     #[test]
-    fn div_127_rcp_max_and_q8_1_validation_match_ieee_contract() -> Result<(), QuantError> {
+    fn div_127_rcp_exp_max_and_q8_1_validation_match_ieee_contract() -> Result<(), QuantError> {
         for exp in 0u32..250 {
             for mant in [1u32, 2, 127, 128, 4095, 0x3f_ffff, 0x7f_ffff] {
                 let u = (exp << 23) | mant;
@@ -1129,8 +1479,6 @@ mod tests {
         assert_eq!(ieee_rcp_f32(f32::NEG_INFINITY).to_bits(), 0x8000_0000);
         assert!(ieee_rcp_f32(f32::NAN).is_nan());
 
-        // `ieee_rcp_f32` stays within `<= 1` ULP across `[1.0, 2.0)` (both `[1.0, 1.5)` and
-        // `[1.5, 2.0)`), subnormals, and extreme exponents.
         for exp in 0u32..255 {
             for mant in [
                 1u32, 2, 255, 4096, 0x20_0000, 0x3f_ffff, 0x40_0000, 0x40_0001, 0x60_0000,
@@ -1149,7 +1497,50 @@ mod tests {
             }
         }
 
-        // `ieee_max` and `butterfly_reduce_max_32` are commutative on `(+0.0, -0.0)` and `(x, NaN)`.
+        // Exact `ieee_exp_f32` identity, overflow, and underflow boundaries.
+        assert_eq!(ieee_exp_f32(0.0_f32).to_bits(), 1.0_f32.to_bits());
+        assert_eq!(ieee_exp_f32(-0.0_f32).to_bits(), 1.0_f32.to_bits());
+        assert_eq!(ieee_exp_f32(f32::INFINITY).to_bits(), 0x7f80_0000);
+        assert_eq!(ieee_exp_f32(f32::NEG_INFINITY).to_bits(), 0x0000_0000);
+        assert!(ieee_exp_f32(f32::NAN).is_nan());
+        assert_eq!(
+            ieee_exp_f32(f32::from_bits(0x42b1_7217)).to_bits(),
+            0x7f7f_ff84
+        );
+        assert_eq!(
+            ieee_exp_f32(f32::from_bits(0x42b1_7218)).to_bits(),
+            0x7f80_0000
+        );
+        assert_eq!(
+            ieee_exp_f32(f32::from_bits(0xc2cf_f1b4)).to_bits(),
+            0x0000_0001
+        );
+        assert_eq!(
+            ieee_exp_f32(f32::from_bits(0xc2cf_f1b5)).to_bits(),
+            0x0000_0000
+        );
+
+        let ln2 = core::f64::consts::LN_2;
+        for k in -150..=128 {
+            for center in [(k as f64) * ln2, ((k as f64) + 0.5) * ln2] {
+                let base_bits = (center as f32).to_bits();
+                for delta in -2i32..=2 {
+                    let bits = base_bits.wrapping_add_signed(delta);
+                    let x = f32::from_bits(bits);
+                    if !x.is_finite() {
+                        continue;
+                    }
+                    let got = ieee_exp_f32(x).to_bits();
+                    let want = ((f64::from(x)).exp() as f32).to_bits();
+                    assert!(
+                        got.abs_diff(want) <= 1,
+                        "exp ULP > 1 at k={k} bits=0x{bits:08x}: got 0x{got:08x}, want 0x{want:08x}"
+                    );
+                }
+            }
+        }
+
+        // Commutative `ieee_max` and `butterfly_reduce_max_32`.
         assert_eq!(ieee_max(0.0, -0.0).to_bits(), 0x0000_0000);
         assert_eq!(ieee_max(-0.0, 0.0).to_bits(), 0x0000_0000);
         assert_eq!(ieee_max(-0.0, -0.0).to_bits(), 0x8000_0000);
@@ -1163,7 +1554,7 @@ mod tests {
         zero_lanes[17] = 0.0_f32;
         assert_eq!(butterfly_reduce_max_32(zero_lanes).to_bits(), 0x0000_0000);
 
-        // `Q81Block` enforces finite `d_f16` and forbids `-128` quants at construction.
+        // `Q81Block` invariants.
         let mut bad_nan = [0u8; Q8_1_BLOCK_BYTES];
         bad_nan[0..2].copy_from_slice(&0x7e00u16.to_le_bytes());
         assert_eq!(
@@ -1177,7 +1568,6 @@ mod tests {
             Err(QuantError::ForbiddenMinActivation)
         );
 
-        // Subnormal `d` (`amax = 2^-126`) preserves proportions instead of overflowing `1/d` to Inf.
         let mut sub_x = [0.0_f32; QK8_1];
         let min_norm = f32::from_bits(0x0080_0000);
         sub_x[0] = min_norm;
@@ -1190,9 +1580,8 @@ mod tests {
         assert_eq!(sub_blk.qs()[2], 32);
         assert_eq!(sub_blk.qs()[3], 0);
 
-        // Direct `Q8_1` reconstruction check across mantissas spanning `[1.0, 2.0)`.
         for step in 0..32u32 {
-            let amax = 0.5_f32 + (step as f32) * (0.5_f32 / 32.0_f32); // spans [0.5, 1.0), d mantissa across [1.0, 2.0)
+            let amax = 0.5_f32 + (step as f32) * (0.5_f32 / 32.0_f32);
             let mut block_in = [0.0_f32; QK8_1];
             for (k, slot) in block_in.iter_mut().enumerate() {
                 let frac = ((k as f32) - 15.5_f32) / 15.5_f32;
@@ -1201,10 +1590,7 @@ mod tests {
             let qblk = quantize_q8_1_block(&block_in)?;
             for (k, &orig) in block_in.iter().enumerate() {
                 let recon = qblk.d() * f32::from(qblk.qs()[k]);
-                assert!(
-                    (recon - orig).abs() <= amax / 127.0_f32,
-                    "Q8_1 reconstruction drifted at step={step} k={k}: orig={orig}, recon={recon}"
-                );
+                assert!((recon - orig).abs() <= amax / 127.0_f32);
             }
         }
 
@@ -1317,7 +1703,7 @@ mod tests {
     }
 
     #[test]
-    fn negative_controls_fail_under_16_lane_tree_and_under_ftz_for_all_four_types()
+    fn negative_controls_fail_under_16_lane_tree_and_under_ftz_for_all_nine_types()
     -> Result<(), QuantError> {
         let long_cols = 4096usize;
         let rows = 8usize;
@@ -1332,7 +1718,7 @@ mod tests {
             let mut wrong16_bytes = Vec::with_capacity(rows * 4);
             for w_row in matrix.chunks_exact(row_bytes) {
                 let good = vec_dot_ieee_lane32(weight, w_row, &xq_long)?;
-                let bad16 = wrong_16lane_vec_dot(weight, w_row, &xq_long);
+                let bad16 = wrong_16lane_vec_dot(weight, w_row, &xq_long)?;
                 ieee_bytes.extend_from_slice(&good.to_le_bytes());
                 wrong16_bytes.extend_from_slice(&bad16.to_le_bytes());
             }
@@ -1343,7 +1729,6 @@ mod tests {
             );
         }
 
-        // Binary32 subnormal reduction probe: FTZ flushes subnormal lanes to +0.0 while IEEE keeps them.
         let mut sub_lanes = [0.0_f32; 32];
         for (i, v) in sub_lanes.iter_mut().enumerate() {
             *v = f32::from_bits(0x0001_0000 + (i as u32) * 0x0100);
@@ -1359,8 +1744,6 @@ mod tests {
         }
         assert_eq!(ftz_s[0].to_bits(), 0);
 
-        // Subnormal-scale row dot probe across all four weight types: IEEE produces finite nonzero
-        // outputs while `wrong_ftz_quantize_and_dot` flushes binary16 subnormal scales to 0.0.
         let sub_cols = QK_K;
         let mut x_f16_sub = vec![0.0_f32; sub_cols];
         for (i, v) in x_f16_sub.iter_mut().enumerate() {
@@ -1371,14 +1754,7 @@ mod tests {
             let mut row = synth_weight_bytes(weight, 1, sub_cols);
             let bb = weight.quant_type().block_bytes();
             for blk in row.chunks_exact_mut(bb) {
-                match weight {
-                    IeeeDotWeight::Q8_0 => blk[0..2].copy_from_slice(&0x0001u16.to_le_bytes()),
-                    IeeeDotWeight::Q4K | IeeeDotWeight::Q5K => {
-                        blk[0..2].copy_from_slice(&0x0001u16.to_le_bytes());
-                        blk[2..4].copy_from_slice(&0x0000u16.to_le_bytes());
-                    }
-                    IeeeDotWeight::Q6K => blk[208..210].copy_from_slice(&0x0001u16.to_le_bytes()),
-                }
+                write_block_scale_headers(weight, blk, 0x0001, 0x0000);
             }
             let mut good_out = [0.0_f32; 1];
             mat_vec_ieee_lane32(weight, &row, &x_f16_sub, &mut good_out)?;
