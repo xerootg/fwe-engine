@@ -33,7 +33,8 @@ fn parse_args(args: &[String]) -> Result<Vec<ComputeArch>, Box<dyn std::error::E
     Ok(archs)
 }
 
-/// Compiles every kernel unit for every requested architecture, IEEE-exact and with fast math.
+/// Compiles every kernel unit for every requested architecture, with the engine's settings and
+/// with fast math.
 pub fn cmd_verify_nvrtc(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let archs = parse_args(args)?;
     let (major, minor) = nvrtc_version()?;
@@ -45,11 +46,15 @@ pub fn cmd_verify_nvrtc(args: &[String]) -> Result<(), Box<dyn std::error::Error
     println!("NVRTC {major}.{minor}, supported architectures: {supported}");
 
     for arch in archs {
-        for fast_math in [false, true] {
-            let options = NvrtcOptions { arch, fast_math };
+        let engine = NvrtcOptions::engine(arch);
+        for options in [engine, engine.with_fast_math()] {
             for unit in KERNEL_UNITS {
                 let ptx = compile_to_ptx(&unit, &options)?;
-                let mode = if fast_math { "fast-math" } else { "exact" };
+                let mode = if options.fast_math() {
+                    "fast-math"
+                } else {
+                    "engine"
+                };
                 let target = if ptx.arch() == arch {
                     arch.to_string()
                 } else {

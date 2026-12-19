@@ -555,14 +555,14 @@ unsafe impl Send for CudaModule {}
 unsafe impl Sync for CudaModule {}
 
 impl CudaModule {
-    /// Compiles `unit` with NVRTC for the context's device (IEEE-exact, see
-    /// [`NvrtcOptions::exact`]) and loads the PTX.
+    /// Compiles `unit` with NVRTC for the context's device using [`NvrtcOptions::engine`] and
+    /// loads the PTX.
     pub fn compile_and_load(
         ctx: Arc<CudaContext>,
         unit: &KernelUnit,
     ) -> Result<Self, BackendError> {
         let (major, minor) = ctx.compute_capability();
-        let options = NvrtcOptions::exact(ComputeArch::new(major, minor)?);
+        let options = NvrtcOptions::engine(ComputeArch::new(major, minor)?);
         let ptx = compile_to_ptx(unit, &options)?;
         ctx.make_current()?;
         let mut raw: CuModule = core::ptr::null_mut();

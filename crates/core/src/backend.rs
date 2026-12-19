@@ -212,10 +212,11 @@ pub enum BackendError {
         log: String,
     },
     /// The device-code compiler supports no virtual architecture at or below the requested one
-    /// (numbers are `major * 10 + minor`, the form compilers list them in).
+    /// (numbers are `major * 10 + minor`, the form compilers list them in). `oldest_supported` is
+    /// `None` when the compiler listed no architecture at all.
     UnsupportedComputeArch {
         requested: u32,
-        oldest_supported: u32,
+        oldest_supported: Option<u32>,
     },
     Quant(QuantError),
 }
@@ -271,11 +272,18 @@ impl fmt::Display for BackendError {
             }
             Self::UnsupportedComputeArch {
                 requested,
-                oldest_supported,
+                oldest_supported: Some(oldest),
             } => write!(
                 f,
                 "compute capability {requested} is older than the oldest architecture the \
-                 device-code compiler supports ({oldest_supported})"
+                 device-code compiler supports ({oldest})"
+            ),
+            Self::UnsupportedComputeArch {
+                requested,
+                oldest_supported: None,
+            } => write!(
+                f,
+                "the device-code compiler lists no supported architecture (requested {requested})"
             ),
             Self::Quant(err) => write!(f, "quantization error: {err}"),
         }
@@ -283,3 +291,49 @@ impl fmt::Display for BackendError {
 }
 
 impl std::error::Error for BackendError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile_error(log: &str) -> BackendError {
+        BackendError::DeviceCodeCompile {
+            unit: "k.cu".to_owned(),
+            target: "compute_90".to_owned(),
+            status: "NVRTC_ERROR_COMPILATION".to_owned(),
+            log: log.to_owned(),
+        }
+    }
+
+    #[test]
+    fn device_code_compile_shows_the_compiler_log() {
+        assert_eq!(
+            compile_error("k.cu(3): error: x is undefined\n\n").to_string(),
+            "compiling `k.cu` for compute_90 failed (NVRTC_ERROR_COMPILATION):\n\
+             k.cu(3): error: x is undefined"
+        );
+    }
+
+    #[test]
+    fn device_code_compile_says_when_the_log_is_empty() {
+        assert_eq!(
+            compile_error(" \n").to_string(),
+            "compiling `k.cu` for compute_90 failed (NVRTC_ERROR_COMPILATION) with an empty \
+             compiler log"
+        );
+    }
+
+    #[test]
+    fn unsupported_arch_names_the_oldest_supported_one() {
+        let older = BackendError::UnsupportedComputeArch {
+            requested: 70,
+            oldest_supported: Some(75),
+        };
+        assert!(older.to_string().contains("(75)"));
+        let none = BackendError::UnsupportedComputeArch {
+            requested: 90,
+            oldest_supported: None,
+        };
+        assert!(none.to_string().contains("lists no supported architecture"));
+    }
+}

@@ -63,24 +63,43 @@ impl fmt::Display for ComputeArch {
 
 /// How one kernel unit is compiled.
 ///
-/// `fast_math` maps to `--use_fast_math` (flush-to-zero, approximate division, square root and
-/// transcendentals). The engine's own modules never set it: kernels must reproduce `fwe-core`'s
-/// reference arithmetic bit for bit, so [`NvrtcOptions::exact`] is the only constructor the
-/// backend uses. The flag exists so `fwe verify-nvrtc` can prove every unit also compiles the way
-/// llama.cpp builds its CUDA kernels.
+/// [`NvrtcOptions::engine`] is what the backend loads its modules with: no fast math, and NVRTC's
+/// default floating-point contraction (`--fmad=true`), the settings `fwe verify-cuda` checks the
+/// kernels against `fwe-core` under. [`NvrtcOptions::with_fast_math`] adds `--use_fast_math`
+/// (flush-to-zero, approximate division, square root and transcendentals); the engine never uses
+/// it, and it exists so `fwe verify-nvrtc` can prove every unit also compiles the way llama.cpp
+/// builds its CUDA kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NvrtcOptions {
-    pub arch: ComputeArch,
-    pub fast_math: bool,
+    arch: ComputeArch,
+    fast_math: bool,
 }
 
 impl NvrtcOptions {
-    /// IEEE-exact compilation for `arch`.
-    pub const fn exact(arch: ComputeArch) -> Self {
+    /// The engine's compile settings for `arch`.
+    pub const fn engine(arch: ComputeArch) -> Self {
         Self {
             arch,
             fast_math: false,
         }
+    }
+
+    /// The same settings plus `--use_fast_math`.
+    pub const fn with_fast_math(self) -> Self {
+        Self {
+            fast_math: true,
+            ..self
+        }
+    }
+
+    /// Requested architecture (before clamping).
+    pub const fn arch(&self) -> ComputeArch {
+        self.arch
+    }
+
+    /// Whether `--use_fast_math` is passed.
+    pub const fn fast_math(&self) -> bool {
+        self.fast_math
     }
 }
 
@@ -140,7 +159,7 @@ impl CompiledPtx {
 /// Picks the newest architecture in `supported` that is not above `requested`.
 ///
 /// Every entry of `supported` that does not name a valid architecture is ignored; an empty or
-/// all-invalid list reports `oldest_supported: 0`.
+/// all-invalid list reports `oldest_supported: None`.
 pub fn clamp_arch(requested: ComputeArch, supported: &[u32]) -> Result<ComputeArch, BackendError> {
     let valid = || {
         supported
@@ -152,7 +171,7 @@ pub fn clamp_arch(requested: ComputeArch, supported: &[u32]) -> Result<ComputeAr
         .max()
         .ok_or_else(|| BackendError::UnsupportedComputeArch {
             requested: requested.number(),
-            oldest_supported: valid().min().map_or(0, ComputeArch::number),
+            oldest_supported: valid().min().map(ComputeArch::number),
         })
 }
 
@@ -287,7 +306,7 @@ mod imp {
         options: &NvrtcOptions,
     ) -> Result<CompiledPtx, BackendError> {
         let nvrtc = NvrtcApi::load()?;
-        let arch = clamp_arch(options.arch, &supported_numbers(&nvrtc)?)?;
+        let arch = clamp_arch(options.arch(), &supported_numbers(&nvrtc)?)?;
         let src_c = CString::new(unit.source())
             .map_err(|_| BackendError::InvalidCapability("CUDA kernel source contains NUL byte"))?;
         let name_c = CString::new(unit.name())
@@ -321,7 +340,7 @@ mod imp {
         };
 
         let mut opts = vec![arch_opt.as_ptr()];
-        if options.fast_math {
+        if options.fast_math() {
             opts.push(c"--use_fast_math".as_ptr());
         }
         let opt_count = c_int::try_from(opts.len())
@@ -337,15 +356,28 @@ mod imp {
             });
         }
 
+        let fetch_failed = |call: &str, rc: NvrtcResult| BackendError::DeviceCodeCompile {
+            unit: unit.name().to_owned(),
+            target: arch.to_string(),
+            status: format!("{call}: {}", status_text(&nvrtc, rc)),
+            log: String::new(),
+        };
         let mut ptx_size: usize = 0;
         // SAFETY: valid out pointer on a compiled program.
-        if unsafe { (nvrtc.get_ptx_size)(prog, &mut ptx_size) } != NVRTC_SUCCESS || ptx_size == 0 {
-            return Err(BackendError::HardwareUnavailable("nvrtcGetPTXSize failed"));
+        let rc = unsafe { (nvrtc.get_ptx_size)(prog, &mut ptx_size) };
+        if rc != NVRTC_SUCCESS {
+            return Err(fetch_failed("nvrtcGetPTXSize", rc));
+        }
+        if ptx_size == 0 {
+            return Err(BackendError::HardwareUnavailable(
+                "NVRTC produced empty PTX",
+            ));
         }
         let mut ptx = vec![0u8; ptx_size];
         // SAFETY: `ptx` has `ptx_size` writable bytes.
-        if unsafe { (nvrtc.get_ptx)(prog, ptx.as_mut_ptr().cast::<c_char>()) } != NVRTC_SUCCESS {
-            return Err(BackendError::HardwareUnavailable("nvrtcGetPTX failed"));
+        let rc = unsafe { (nvrtc.get_ptx)(prog, ptx.as_mut_ptr().cast::<c_char>()) };
+        if rc != NVRTC_SUCCESS {
+            return Err(fetch_failed("nvrtcGetPTX", rc));
         }
         if ptx.last().copied() != Some(0) {
             ptx.push(0);
@@ -431,22 +463,26 @@ mod tests {
             clamp_arch(ComputeArch::parse("70")?, &[75, 80]),
             Err(BackendError::UnsupportedComputeArch {
                 requested: 70,
-                oldest_supported: 75,
+                oldest_supported: Some(75),
             })
         );
         assert_eq!(
             clamp_arch(ComputeArch::parse("90")?, &[]),
             Err(BackendError::UnsupportedComputeArch {
                 requested: 90,
-                oldest_supported: 0,
+                oldest_supported: None,
             })
         );
         Ok(())
     }
 
     #[test]
-    fn exact_options_never_use_fast_math() -> TestResult {
-        assert!(!NvrtcOptions::exact(ComputeArch::parse("90")?).fast_math);
+    fn engine_options_never_use_fast_math() -> TestResult {
+        let arch = ComputeArch::parse("90")?;
+        let engine = NvrtcOptions::engine(arch);
+        assert!(!engine.fast_math());
+        assert!(engine.with_fast_math().fast_math());
+        assert_eq!(engine.with_fast_math().arch(), arch);
         Ok(())
     }
 }
