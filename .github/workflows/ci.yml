@@ -63,3 +63,29 @@ jobs:
           key: nvrtc
       - name: Compile every kernel unit
         run: cargo run -p fwe-cli --features cuda -- verify-nvrtc --arch 86,90,121
+
+  hiprtc:
+    # AMD's ROCm 10.2.0 Ubuntu 24.04 repository (`stable.repo.amd.com`) publishes `amd64` only.
+    name: verify-hip-rtc (x86_64, ROCm 10.2.0)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install ROCm 10.2.0 hipRTC userspace
+        run: |
+          sudo mkdir -p -m 0755 /etc/apt/keyrings
+          curl -fsSL https://stable.repo.amd.com/rocm/gpg/packages.gpg \
+            | gpg --dearmor \
+            | sudo tee /etc/apt/keyrings/amdrocm.gpg > /dev/null
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/amdrocm.gpg] https://stable.repo.amd.com/rocm/core/packages/ubuntu2404 stable main" \
+            | sudo tee /etc/apt/sources.list.d/amdrocm.list > /dev/null
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            "amdrocm-runtime10.2=10.2.0-2"
+          printf "/opt/rocm/lib\n/opt/rocm/core-10.2/lib\n" | sudo tee /etc/ld.so.conf.d/rocm.conf > /dev/null
+          sudo ldconfig
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: hiprtc
+      - name: Compile every kernel unit for gfx1151
+        run: cargo run -p fwe-cli --features hip -- verify-hip-rtc --arch gfx1151

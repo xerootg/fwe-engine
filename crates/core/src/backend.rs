@@ -121,7 +121,7 @@ impl DeviceCapabilities {
         }
         if supported_formats
             .iter()
-            .any(|fmt| fmt.native_device() != device)
+            .any(|fmt| !fmt.matches_device(device))
         {
             return Err(BackendError::InvalidCapability(
                 "every supported format must match the device kind",
