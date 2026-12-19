@@ -27,7 +27,11 @@ use fwe_core::backend::{
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use fwe_core::digest::{FORK_FNV_BASIS, fork_fnv1a64_bytes};
 use fwe_core::ggml_quant::QuantType;
+use fwe_core::reference_order::ReferenceOrder;
 use fwe_core::tensor::{DeviceKind, WeightFormat};
+
+/// Compile-time floating-point reference order implemented by `fwe-backend-hip`.
+pub const REFERENCE_ORDER: ReferenceOrder = ReferenceOrder::IeeeLane32;
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use crate::code_object::{HipParamSpec, pack_hip_kernel_args, parse_code_object_kernels};
@@ -719,6 +723,8 @@ mod tests {
         assert!(profile.capabilities().supports_quant(QuantType::Q4K));
         assert!(profile.capabilities().supports_quant(QuantType::Q5K));
         assert!(profile.capabilities().supports_quant(QuantType::Iq4Xs));
+        assert_eq!(REFERENCE_ORDER, ReferenceOrder::IeeeLane32);
+        assert_eq!(REFERENCE_ORDER.order_id(), "ieee-lane32@v1");
 
         // Registered read-only mappings must refuse writable re-wrapped `DevicePtr` handles.
         let reg_ro = DevicePtr::new_read_only(0x4000, 128)?;

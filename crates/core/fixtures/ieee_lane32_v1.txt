@@ -1,0 +1,6 @@
+# order_id: ieee-lane32@v1
+# columns: ggml_type q8_1_act_fnv q8_1_tie_fnv q8_1_subnormal_fnv dots_k1_to_8_fnv long_row_bits tie_dots_fnv subnormal_dots_fnv tiny_gguf_dots_fnv
+q8_0 984f766ce6eba9e8 4dc2a07ea800f881 78e9d946facdbe7d 7a7d875e59d82515 473cb0c8 a8210ee982dfdc6e 832f070ff447a42a a58493ae62d8fd96
+q4_K 984f766ce6eba9e8 4dc2a07ea800f881 78e9d946facdbe7d c766789658a9db3d c2229300 b1167d2a73c85d03 1aa966c88aaaa3f4 076684b2b85dfac3
+q5_K 984f766ce6eba9e8 4dc2a07ea800f881 78e9d946facdbe7d 39b2850adfa05315 c3d78ae0 dd2d598c264a682b 6223cc08dc4b7827 cf5e30759146e145
+q6_K 984f766ce6eba9e8 4dc2a07ea800f881 78e9d946facdbe7d 1afae2dbde945069 c434bd80 38ac5a7ad38efa71 a402f90692a627b9 0abef1ed6263158c
