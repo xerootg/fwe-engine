@@ -29,9 +29,10 @@ CORPUS_FILES = [
     "crates/runtime/src/cache.rs",
 ]
 # `fwe generate --prompt` takes the prompt as one argv string; Linux caps a single
-# argument at 128 KiB (MAX_ARG_STRLEN), so the corpus stays well under that. The size is
-# also set so the prompt plus 128 generated tokens stays under --max-seq-len 32768: both
-# the Qwen3.8 and Qwen4 tokenizers give 30,497 prompt tokens for it.
+# argument at 128 KiB (MAX_ARG_STRLEN), so the corpus stays well under that. The sizes
+# give 3,424 (`medium`) and 30,497 (`long`) prompt tokens with the Qwen4 tokenizer, both
+# staying under --max-seq-len 32768 with 128 generated tokens.
+MEDIUM_CORPUS_BYTES = 12_300
 LONG_CORPUS_BYTES = 95_000
 
 SYSTEM = "You are a careful senior Rust engineer. Answer precisely and concisely."
@@ -83,14 +84,14 @@ def git_show(repo: Path, path: str) -> str:
     ).stdout
 
 
-def long_corpus(repo: Path) -> str:
+def source_corpus(repo: Path, max_bytes: int) -> str:
     parts = []
     used = 0
     for path in CORPUS_FILES:
         header = f"// ===== file: {path} =====\n"
         for line in [header] + git_show(repo, path).splitlines(keepends=True):
             n = len(line.encode("utf-8"))
-            if used + n > LONG_CORPUS_BYTES:
+            if used + n > max_bytes:
                 return "".join(parts)
             parts.append(line)
             used += n
@@ -102,7 +103,8 @@ def long_corpus(repo: Path) -> str:
 def build(repo: Path) -> dict[str, str]:
     return {
         "chat.txt": chatml(CHAT_USER),
-        "long.txt": chatml(long_corpus(repo) + "\n" + LONG_QUESTION),
+        "medium.txt": chatml(source_corpus(repo, MEDIUM_CORPUS_BYTES) + "\n" + LONG_QUESTION),
+        "long.txt": chatml(source_corpus(repo, LONG_CORPUS_BYTES) + "\n" + LONG_QUESTION),
     }
 
 

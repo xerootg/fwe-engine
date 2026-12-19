@@ -36,6 +36,10 @@
 //                                     of the view)
 //              mla_mask-IL            the mask flash attention reads (the selection, F16)
 //              mla_fattn-IL           flash attention's output, before attn_v_b
+//              kpool_pool_mask-IL     the pool visibility mask the lightning indexer adds (F16)
+//              kpool_top_k-IL         the top-k pool ids the selection mask keeps (I32, unordered)
+//              kpool_pool_idxs-IL     each listed pool's member cells (I32, n_kv for padding)
+//              kpool_tail-IL          each token's tail cells (I32, n_kv where there is none)
 //            With --seqs, every file is named after prompt 0.
 // The golds must not depend on --observe; run_fork.sh checks that.
 //
@@ -159,6 +163,13 @@ static std::vector<std::pair<std::string, const ggml_tensor *>> op_inputs(const 
     if (t->op == GGML_OP_FLASH_ATTN_EXT && t->src[3] && sscanf(t->src[3]->name, "kq_mask_dsa-%d", &il) == 1) {
         const std::string l = "-" + std::to_string(il);
         return {{"mla_cache" + l, t->src[1]}, {"mla_mask" + l, t->src[3]}, {"mla_fattn" + l, t}};
+    }
+    if (t->op == GGML_OP_LIGHTNING_INDEXER && sscanf(t->name, "indexer_score-%d", &il) == 1) {
+        return {{"kpool_pool_mask-" + std::to_string(il), t->src[3]}};
+    }
+    if (t->op == GGML_OP_TOP_K_MASK && sscanf(t->name, "indexer_sel-%d", &il) == 1) {
+        const std::string l = "-" + std::to_string(il);
+        return {{"kpool_top_k" + l, t->src[1]}, {"kpool_pool_idxs" + l, t->src[3]}, {"kpool_tail" + l, t->src[4]}};
     }
     return {};
 }

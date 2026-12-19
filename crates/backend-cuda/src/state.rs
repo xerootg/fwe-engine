@@ -6,30 +6,62 @@
 use core::ffi::c_void;
 use std::sync::Arc;
 
-use fwe_core::attention::KvPrecision;
+use fwe_core::attention::{AttentionColumn, KvPrecision};
 use fwe_core::backend::BackendError;
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
 use fwe_core::ops::GdnOutputGateAct;
 use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0};
-use fwe_core::tensor::{ColumnBatch, MAX_DECODE_COLUMNS};
+use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
 use crate::nvrtc::STATE_UNIT;
 use crate::raii::{CudaBuffer, CudaContext, CudaModule, CudaPinnedBuffer, CudaStream};
 use crate::sys::{CuDevicePtr, CuFunction};
 
-/// Maximum per-head dimension supported by the single-block online Flash-Decoding & GDN kernels.
+/// Maximum per-head dimension supported by the attention and GDN kernels.
 const MAX_CUDA_HEAD_DIM: usize = 256;
 const WARP_SIZE: usize = 32;
 
-/// Resolved CUDA kernel handles for KV cache append, online GQA decode, and GDN state updates.
+/// Entries per column in the attention column table (`n_pos`, `sel_off`, `score_off`).
+const COL_TAB_STRIDE: usize = 3;
+/// `sel_off` marking a column that attends its whole causal prefix.
+const COL_DENSE: u32 = u32::MAX;
+/// Positions per shared-memory tile and threads per block of `fwe_qsa_recur`.
+const RECUR_TILE: usize = 128;
+const RECUR_THREADS: u32 = 160;
+
+/// Element format tag the attention kernels switch on (`kv_kind`).
+const fn kv_kind(precision: KvPrecision) -> u32 {
+    match precision {
+        KvPrecision::F32 => 0,
+        KvPrecision::F16 => 1,
+        KvPrecision::Q8_0 => 2,
+    }
+}
+
+/// Bytes of one 32-element block of one head in a KV cache of `precision`.
+const fn kv_block_bytes(precision: KvPrecision) -> usize {
+    match precision {
+        KvPrecision::F32 => QK8_0 * 4,
+        KvPrecision::F16 => QK8_0 * 2,
+        KvPrecision::Q8_0 => Q8_0_BLOCK_BYTES,
+    }
+}
+
+/// Dynamic shared memory of one `fwe_qsa_recur` block: double-buffered `alpha` and `p` tiles plus
+/// the raw value blocks of both tiles.
+const fn recur_shared_bytes(precision: KvPrecision) -> u32 {
+    (2 * RECUR_TILE * 4 * 2 + 2 * RECUR_TILE * kv_block_bytes(precision)) as u32
+}
+
+/// Resolved CUDA kernel handles for KV cache append, decode attention, and GDN state updates.
 pub(crate) struct StateKernels {
     kv_append_f32: CuFunction,
     kv_append_f16: CuFunction,
     kv_append_q8_0: CuFunction,
-    gqa_decode_f32: CuFunction,
-    gqa_decode_f16: CuFunction,
-    gqa_decode_q8_0: CuFunction,
+    qsa_score: CuFunction,
+    qsa_prep: CuFunction,
+    qsa_recur: CuFunction,
     qsa_indexer_score: CuFunction,
     gdn_conv1d_silu: CuFunction,
     gdn_recurrent_step: CuFunction,
@@ -47,9 +79,9 @@ impl StateKernels {
             kv_append_f32: module.get_function(c"fwe_kv_append_f32")?,
             kv_append_f16: module.get_function(c"fwe_kv_append_f16")?,
             kv_append_q8_0: module.get_function(c"fwe_kv_append_q8_0")?,
-            gqa_decode_f32: module.get_function(c"fwe_gqa_decode_f32")?,
-            gqa_decode_f16: module.get_function(c"fwe_gqa_decode_f16")?,
-            gqa_decode_q8_0: module.get_function(c"fwe_gqa_decode_q8_0")?,
+            qsa_score: module.get_function(c"fwe_qsa_score")?,
+            qsa_prep: module.get_function(c"fwe_qsa_prep")?,
+            qsa_recur: module.get_function(c"fwe_qsa_recur")?,
             qsa_indexer_score: module.get_function(c"fwe_qsa_indexer_score")?,
             gdn_conv1d_silu: module.get_function(c"fwe_gdn_conv1d_silu")?,
             gdn_recurrent_step: module.get_function(c"fwe_gdn_recurrent_step")?,
@@ -105,6 +137,8 @@ pub(crate) struct StateStaging {
     dev_in: Option<CudaBuffer>,
     dev_conv_out: Option<CudaBuffer>,
     dev_out: Option<CudaBuffer>,
+    /// Attention scores, `alpha` and `p` (three equal thirds) for one column group.
+    dev_attn: Option<CudaBuffer>,
 }
 
 /// Owns all GPU-resident KV layers, QSA Indexer layers, GDN layers, and their compiled NVRTC state module.
@@ -116,6 +150,24 @@ pub(crate) struct CudaStateArena {
     kv_layers: Vec<CudaKvLayer>,
     qsa_indexer_layers: Vec<CudaQsaIndexerLayer>,
     gdn_layers: Vec<CudaGdnLayer>,
+}
+
+/// f32 capacities a new layer needs from the shared staging buffers.
+#[derive(Debug, Clone, Copy)]
+struct StagingNeed {
+    in_f32: usize,
+    conv_f32: usize,
+    out_f32: usize,
+    attn_f32: usize,
+}
+
+/// Device byte sizes the shared staging buffers must reach for a new layer.
+#[derive(Debug, Clone, Copy)]
+struct StagingBytes {
+    in_bytes: usize,
+    conv_bytes: usize,
+    out_bytes: usize,
+    attn_bytes: usize,
 }
 
 impl CudaStateArena {
@@ -145,25 +197,32 @@ impl CudaStateArena {
         staging: &StateStaging,
         vram_budget: u64,
         vram_allocated: u64,
-        need_in_f32: usize,
-        need_conv_f32: usize,
-        need_out_f32: usize,
+        need: StagingNeed,
         extra_vram: u64,
-    ) -> Result<(usize, usize, usize), BackendError> {
-        let in_bytes = need_in_f32
+    ) -> Result<StagingBytes, BackendError> {
+        let in_bytes = need
+            .in_f32
             .checked_mul(4)
             .ok_or(BackendError::InvalidCapability(
                 "CUDA state staging input overflow",
             ))?;
-        let conv_bytes = need_conv_f32
+        let conv_bytes = need
+            .conv_f32
             .checked_mul(4)
             .ok_or(BackendError::InvalidCapability(
                 "CUDA state staging conv overflow",
             ))?;
-        let out_bytes = need_out_f32
+        let out_bytes = need
+            .out_f32
             .checked_mul(4)
             .ok_or(BackendError::InvalidCapability(
                 "CUDA state staging output overflow",
+            ))?;
+        let attn_bytes = need
+            .attn_f32
+            .checked_mul(4)
+            .ok_or(BackendError::InvalidCapability(
+                "CUDA state staging attention overflow",
             ))?;
 
         let cur_in = staging.dev_in.as_ref().map_or(0, CudaBuffer::byte_len);
@@ -172,10 +231,12 @@ impl CudaStateArena {
             .as_ref()
             .map_or(0, CudaBuffer::byte_len);
         let cur_out = staging.dev_out.as_ref().map_or(0, CudaBuffer::byte_len);
+        let cur_attn = staging.dev_attn.as_ref().map_or(0, CudaBuffer::byte_len);
 
         let delta_vram = (in_bytes.saturating_sub(cur_in) as u64)
             .checked_add(conv_bytes.saturating_sub(cur_conv) as u64)
             .and_then(|v| v.checked_add(out_bytes.saturating_sub(cur_out) as u64))
+            .and_then(|v| v.checked_add(attn_bytes.saturating_sub(cur_attn) as u64))
             .ok_or(BackendError::InvalidCapability(
                 "CUDA state staging VRAM overflow",
             ))?;
@@ -190,26 +251,35 @@ impl CudaStateArena {
                 "CUDA state layer exceeds remaining VRAM budget",
             ));
         }
-        Ok((in_bytes, conv_bytes, out_bytes))
+        Ok(StagingBytes {
+            in_bytes,
+            conv_bytes,
+            out_bytes,
+            attn_bytes,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn grow_staging_f32(
         ctx: &Arc<CudaContext>,
         vram_allocated: &mut u64,
         staging: &mut StateStaging,
         need_in_f32: usize,
-        in_bytes: usize,
-        conv_bytes: usize,
         need_out_f32: usize,
-        out_bytes: usize,
+        bytes: StagingBytes,
     ) -> Result<(), BackendError> {
+        let StagingBytes {
+            in_bytes,
+            conv_bytes,
+            out_bytes,
+            attn_bytes,
+        } = bytes;
         let cur_in = staging.dev_in.as_ref().map_or(0, CudaBuffer::byte_len);
         let cur_conv = staging
             .dev_conv_out
             .as_ref()
             .map_or(0, CudaBuffer::byte_len);
         let cur_out = staging.dev_out.as_ref().map_or(0, CudaBuffer::byte_len);
+        let cur_attn = staging.dev_attn.as_ref().map_or(0, CudaBuffer::byte_len);
 
         // Allocate all required device and pinned host buffers independently before committing
         // mutations so partial allocation failures leave `staging` and `*vram_allocated` intact.
@@ -234,6 +304,11 @@ impl CudaStateArena {
         };
         let new_dev_out = if out_bytes > cur_out {
             Some(CudaBuffer::alloc(Arc::clone(ctx), out_bytes)?)
+        } else {
+            None
+        };
+        let new_dev_attn = if attn_bytes > cur_attn {
+            Some(CudaBuffer::alloc(Arc::clone(ctx), attn_bytes)?)
         } else {
             None
         };
@@ -270,6 +345,12 @@ impl CudaStateArena {
         }
         if let Some(pin) = new_pin_out {
             staging.pinned_out = Some(pin);
+        }
+        if let Some(dev) = new_dev_attn {
+            *vram_allocated = vram_allocated
+                .saturating_sub(cur_attn as u64)
+                .saturating_add(attn_bytes as u64);
+            staging.dev_attn = Some(dev);
         }
         Ok(())
     }
@@ -342,23 +423,48 @@ impl CudaStateArena {
             .checked_mul(2)
             .ok_or(BackendError::InvalidCapability("KV total VRAM overflow"))?;
 
-        // Input layout in `dev_in`:
-        //   [q (q_dim), gate (q_dim if gated), k (kv_dim), v (kv_dim), sel_pos (max_selected_positions)].
+        // Input layout in `dev_in` for a step of up to `MAX_BATCH_COLUMNS` columns:
+        //   [q (K*q_dim), gate (K*q_dim if gated), k (K*kv_dim), v (K*kv_dim),
+        //    col_tab (COL_TAB_STRIDE*K), sel_pos (K*max_selected_positions)].
+        // Output: K*q_dim. Attention scratch: scores, alpha and p over one column's worst case
+        // (`q_heads * max_seq_len` positions); wider steps are split into column groups.
         let gate_dim = if spec.output_gate() { q_dim } else { 0 };
-        let need_in_f32 = q_dim
+        let per_col_in_f32 = q_dim
             .checked_add(gate_dim)
             .and_then(|v| v.checked_add(kv_dim))
             .and_then(|v| v.checked_add(kv_dim))
             .and_then(|v| v.checked_add(max_selected_positions))
+            .and_then(|v| v.checked_add(COL_TAB_STRIDE))
             .ok_or(BackendError::InvalidCapability("KV staging size overflow"))?;
+        let need_in_f32 = per_col_in_f32
+            .checked_mul(MAX_BATCH_COLUMNS)
+            .ok_or(BackendError::InvalidCapability("KV staging size overflow"))?;
+        let need_out_f32 = q_dim
+            .checked_mul(MAX_BATCH_COLUMNS)
+            .ok_or(BackendError::InvalidCapability("KV staging size overflow"))?;
+        let need_attn_f32 = q_heads
+            .checked_mul(max_seq_len)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or(BackendError::InvalidCapability("KV staging size overflow"))?;
+        if u32::try_from(need_in_f32).is_err()
+            || u32::try_from(need_out_f32).is_err()
+            || u32::try_from(need_attn_f32).is_err()
+        {
+            return Err(BackendError::InvalidCapability(
+                "KV staging geometry exceeds u32 kernel table bounds",
+            ));
+        }
 
-        let (in_bytes, conv_bytes, out_bytes) = Self::check_staging_and_layer_budget(
+        let bytes = Self::check_staging_and_layer_budget(
             &self.staging,
             vram_budget,
             *vram_allocated,
-            need_in_f32,
-            0,
-            q_dim,
+            StagingNeed {
+                in_f32: need_in_f32,
+                conv_f32: 0,
+                out_f32: need_out_f32,
+                attn_f32: need_attn_f32,
+            },
             total_kv_vram,
         )?;
         self.ensure_module(ctx)?;
@@ -367,10 +473,8 @@ impl CudaStateArena {
             vram_allocated,
             &mut self.staging,
             need_in_f32,
-            in_bytes,
-            conv_bytes,
-            q_dim,
-            out_bytes,
+            need_out_f32,
+            bytes,
         )?;
 
         let mut keys = CudaBuffer::alloc(Arc::clone(ctx), buf_bytes)?;
@@ -399,6 +503,17 @@ impl CudaStateArena {
             values,
         });
         Ok(idx)
+    }
+
+    /// The device key and value caches of KV layer `idx` (read by the `bench-qsa` reference kernel).
+    pub(crate) fn kv_layer_buffers(
+        &self,
+        idx: usize,
+    ) -> Result<(&CudaBuffer, &CudaBuffer), BackendError> {
+        self.kv_layers
+            .get(idx)
+            .map(|l| (&l.keys, &l.values))
+            .ok_or(BackendError::InvalidCapability("invalid CudaKvLayerHandle"))
     }
 
     pub(crate) fn kv_seq_len(&self, idx: usize) -> Result<usize, BackendError> {
@@ -508,64 +623,24 @@ impl CudaStateArena {
         }
         let in_bytes = pinned_in.as_bytes(total_in_f32)?;
         let base_in_ptr = dev_in.device_ptr();
-        let mut k_in_ptr = base_in_ptr;
-        let mut v_in_ptr = base_in_ptr + (kv_dim as u64) * 4;
-        let mut keys_ptr = layer.keys.device_ptr();
-        let mut values_ptr = layer.values.device_ptr();
-        let mut pos_u32 = layer.seq_len as u32;
+        let k_in_ptr = base_in_ptr;
+        let v_in_ptr = base_in_ptr + (kv_dim as u64) * 4;
 
         let run_res = (|| -> Result<(), BackendError> {
             // SAFETY: `pinned_in` remains alive and unmodified until `stream.synchronize()` below.
             unsafe {
                 dev_in.copy_from_host_async(in_bytes, stream)?;
             }
-            match layer.precision {
-                KvPrecision::F32 | KvPrecision::F16 => {
-                    let mut stride_u32 = kv_dim as u32;
-                    let func = if layer.precision == KvPrecision::F32 {
-                        kernels.kv_append_f32
-                    } else {
-                        kernels.kv_append_f16
-                    };
-                    let mut params: [*mut c_void; 6] = [
-                        core::ptr::from_mut(&mut keys_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut values_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut k_in_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut v_in_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut pos_u32).cast::<c_void>(),
-                        core::ptr::from_mut(&mut stride_u32).cast::<c_void>(),
-                    ];
-                    let threads = 256u32;
-                    let grid_x = stride_u32.div_ceil(threads);
-                    // SAFETY: `params` matches `fwe_kv_append_{f32,f16}` signature.
-                    unsafe {
-                        module.launch_2d(func, grid_x, threads, 1, stream, &mut params)?;
-                    }
-                }
-                KvPrecision::Q8_0 => {
-                    let mut blocks_u32 = (kv_dim / QK8_0) as u32;
-                    let mut params: [*mut c_void; 6] = [
-                        core::ptr::from_mut(&mut keys_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut values_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut k_in_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut v_in_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut pos_u32).cast::<c_void>(),
-                        core::ptr::from_mut(&mut blocks_u32).cast::<c_void>(),
-                    ];
-                    // SAFETY: `params` matches `fwe_kv_append_q8_0` signature.
-                    unsafe {
-                        module.launch_2d(
-                            kernels.kv_append_q8_0,
-                            blocks_u32,
-                            32,
-                            1,
-                            stream,
-                            &mut params,
-                        )?;
-                    }
-                }
-            }
-            Ok(())
+            Self::launch_kv_append(
+                module,
+                kernels,
+                layer,
+                stream,
+                k_in_ptr,
+                v_in_ptr,
+                layer.seq_len as u32,
+                1,
+            )
         })();
         let sync_res = stream.synchronize();
         run_res?;
@@ -574,23 +649,97 @@ impl CudaStateArena {
         Ok(())
     }
 
+    /// Enqueues the KV append of `n_tokens` consecutive tokens at `pos` from `k_in_ptr` /
+    /// `v_in_ptr` (`[n_tokens][kv_dim]` f32 on the device) into `layer`'s cache.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn kv_append_and_gqa_step_with_selected(
+    fn launch_kv_append(
+        module: &CudaModule,
+        kernels: &StateKernels,
+        layer: &mut CudaKvLayer,
+        stream: &CudaStream,
+        k_in_ptr: CuDevicePtr,
+        v_in_ptr: CuDevicePtr,
+        pos: u32,
+        n_tokens: u32,
+    ) -> Result<(), BackendError> {
+        let kv_dim = layer.spec.num_key_value_heads() * layer.spec.head_dim();
+        let mut keys_ptr = layer.keys.device_ptr();
+        let mut values_ptr = layer.values.device_ptr();
+        let mut k_in_ptr = k_in_ptr;
+        let mut v_in_ptr = v_in_ptr;
+        let mut pos_u32 = pos;
+        let mut n_tokens_u32 = n_tokens;
+        match layer.precision {
+            KvPrecision::F32 | KvPrecision::F16 => {
+                let mut stride_u32 = kv_dim as u32;
+                let func = if layer.precision == KvPrecision::F32 {
+                    kernels.kv_append_f32
+                } else {
+                    kernels.kv_append_f16
+                };
+                let mut params = param_ptrs!(
+                    keys_ptr,
+                    values_ptr,
+                    k_in_ptr,
+                    v_in_ptr,
+                    pos_u32,
+                    stride_u32,
+                    n_tokens_u32
+                );
+                let threads = 256u32;
+                let grid_x = (stride_u32 * n_tokens_u32).div_ceil(threads);
+                // SAFETY: `params` matches `fwe_kv_append_{f32,f16}` signature.
+                unsafe { module.launch_2d(func, grid_x, threads, 1, stream, &mut params) }
+            }
+            KvPrecision::Q8_0 => {
+                let mut blocks_u32 = (kv_dim / QK8_0) as u32;
+                let mut params = param_ptrs!(
+                    keys_ptr,
+                    values_ptr,
+                    k_in_ptr,
+                    v_in_ptr,
+                    pos_u32,
+                    blocks_u32,
+                    n_tokens_u32
+                );
+                // SAFETY: `params` matches `fwe_kv_append_q8_0` signature (1 warp per 32-elem block).
+                unsafe {
+                    module.launch_2d(
+                        kernels.kv_append_q8_0,
+                        blocks_u32 * n_tokens_u32,
+                        32,
+                        1,
+                        stream,
+                        &mut params,
+                    )
+                }
+            }
+        }
+    }
+
+    /// Appends every column's `(k_normed, v)` at `seq_len..seq_len + K` and attends each column
+    /// over its own positions (the causal prefix through its own token, or its sparse selection)
+    /// in one stream pass: one H2D copy, one append launch, the score / prep / recurrence
+    /// launches per column group, one D2H copy and one synchronization. `out` receives
+    /// `[K][q_heads * head_dim]`.
+    pub(crate) fn kv_append_and_gqa_columns(
         &mut self,
         stream: &CudaStream,
         idx: usize,
-        q_normed: &[f32],
-        gate: Option<&[f32]>,
-        k_normed: &[f32],
-        v: &[f32],
-        selected_positions: Option<&[u32]>,
+        columns: &[AttentionColumn<'_>],
         out: &mut [f32],
     ) -> Result<(), BackendError> {
         let layer = self
             .kv_layers
             .get_mut(idx)
             .ok_or(BackendError::InvalidCapability("invalid CudaKvLayerHandle"))?;
-        if layer.seq_len >= layer.max_seq_len {
+        let n_cols = columns.len();
+        if n_cols == 0 || n_cols > MAX_BATCH_COLUMNS {
+            return Err(BackendError::InvalidCapability(
+                "CUDA GQA step needs 1..=MAX_BATCH_COLUMNS columns",
+            ));
+        }
+        if layer.seq_len + n_cols > layer.max_seq_len {
             return Err(BackendError::InvalidCapability("CUDA KV cache is full"));
         }
         let q_heads = layer.spec.num_attention_heads();
@@ -598,59 +747,92 @@ impl CudaStateArena {
         let head_dim = layer.spec.head_dim();
         let q_dim = q_heads * head_dim;
         let kv_dim = kv_heads * head_dim;
-
-        if q_normed.len() != q_dim {
-            return Err(BackendError::ActivationSliceLengthMismatch {
-                expected: q_dim,
-                actual: q_normed.len(),
-            });
-        }
-        if k_normed.len() != kv_dim {
-            return Err(BackendError::ActivationSliceLengthMismatch {
-                expected: kv_dim,
-                actual: k_normed.len(),
-            });
-        }
-        if v.len() != kv_dim {
-            return Err(BackendError::ActivationSliceLengthMismatch {
-                expected: kv_dim,
-                actual: v.len(),
-            });
-        }
-        if out.len() != q_dim {
+        let gated = layer.spec.output_gate();
+        if out.len() != n_cols * q_dim {
             return Err(BackendError::OutputSliceLengthMismatch {
-                expected: q_dim,
+                expected: n_cols * q_dim,
                 actual: out.len(),
             });
         }
-        let has_gate = match (layer.spec.output_gate(), gate) {
-            (true, Some(g)) if g.len() == q_dim => true,
-            (true, Some(g)) => {
+
+        let mut n_pos = [0usize; MAX_BATCH_COLUMNS];
+        let mut sel_total = 0usize;
+        for (c, col) in columns.iter().enumerate() {
+            if col.q_normed.len() != q_dim {
                 return Err(BackendError::ActivationSliceLengthMismatch {
                     expected: q_dim,
-                    actual: g.len(),
+                    actual: col.q_normed.len(),
                 });
             }
-            (true, None) => {
+            if col.k_normed.len() != kv_dim {
+                return Err(BackendError::ActivationSliceLengthMismatch {
+                    expected: kv_dim,
+                    actual: col.k_normed.len(),
+                });
+            }
+            if col.v.len() != kv_dim {
+                return Err(BackendError::ActivationSliceLengthMismatch {
+                    expected: kv_dim,
+                    actual: col.v.len(),
+                });
+            }
+            match (gated, col.gate) {
+                (true, Some(g)) if g.len() == q_dim => {}
+                (true, Some(g)) => {
+                    return Err(BackendError::ActivationSliceLengthMismatch {
+                        expected: q_dim,
+                        actual: g.len(),
+                    });
+                }
+                (true, None) => {
+                    return Err(BackendError::InvalidCapability(
+                        "gated attention layer requires gate tensor",
+                    ));
+                }
+                (false, Some(_)) => {
+                    return Err(BackendError::InvalidCapability(
+                        "ungated attention layer received unexpected gate tensor",
+                    ));
+                }
+                (false, None) => {}
+            }
+            if !col.q_normed.iter().all(|x| x.is_finite())
+                || !col.k_normed.iter().all(|x| x.is_finite())
+                || !col.v.iter().all(|x| x.is_finite())
+                || col.gate.is_some_and(|g| !g.iter().all(|x| x.is_finite()))
+            {
                 return Err(BackendError::InvalidCapability(
-                    "gated attention layer requires gate tensor",
+                    "non-finite value passed to CUDA KV/GQA step",
                 ));
             }
-            (false, Some(_)) => {
-                return Err(BackendError::InvalidCapability(
-                    "ungated attention layer received unexpected gate tensor",
-                ));
-            }
-            (false, None) => false,
-        };
-        if !q_normed.iter().all(|x| x.is_finite())
-            || !k_normed.iter().all(|x| x.is_finite())
-            || !v.iter().all(|x| x.is_finite())
-            || gate.is_some_and(|g| !g.iter().all(|x| x.is_finite()))
-        {
-            return Err(BackendError::InvalidCapability(
-                "non-finite value passed to CUDA KV/GQA step",
-            ));
+            n_pos[c] = match col.selected_positions {
+                Some(sel) => {
+                    if sel.is_empty() {
+                        return Err(BackendError::InvalidCapability(
+                            "sparse CUDA GQA requires at least one selected position",
+                        ));
+                    }
+                    if sel.len() > layer.max_selected_positions {
+                        return Err(BackendError::InvalidCapability(
+                            "sparse CUDA GQA selected_positions exceeds layer capacity",
+                        ));
+                    }
+                    let max_valid_pos = (layer.seq_len + c) as u32;
+                    if !sel.windows(2).all(|w| w[0] < w[1]) {
+                        return Err(BackendError::InvalidCapability(
+                            "sparse CUDA GQA selected_positions must be strictly increasing",
+                        ));
+                    }
+                    if sel[sel.len() - 1] > max_valid_pos {
+                        return Err(BackendError::InvalidCapability(
+                            "sparse CUDA GQA selected position exceeds appended sequence length",
+                        ));
+                    }
+                    sel_total += sel.len();
+                    sel.len()
+                }
+                None => layer.seq_len + c + 1,
+            };
         }
 
         let module = self
@@ -693,170 +875,218 @@ impl CudaStateArena {
             .ok_or(BackendError::HardwareUnavailable(
                 "CUDA state dev_out missing",
             ))?;
+        let dev_attn = self
+            .staging
+            .dev_attn
+            .as_ref()
+            .ok_or(BackendError::HardwareUnavailable(
+                "CUDA state dev_attn missing",
+            ))?;
 
-        if let Some(sel) = selected_positions {
-            if sel.is_empty() {
-                return Err(BackendError::InvalidCapability(
-                    "sparse CUDA GQA requires at least one selected position",
-                ));
-            }
-            if sel.len() > layer.max_selected_positions {
-                return Err(BackendError::InvalidCapability(
-                    "sparse CUDA GQA selected_positions exceeds layer capacity",
-                ));
-            }
-            let max_valid_pos = layer.seq_len as u32;
-            if sel.iter().any(|&p| p > max_valid_pos) {
-                return Err(BackendError::InvalidCapability(
-                    "sparse CUDA GQA selected position exceeds appended sequence length",
-                ));
-            }
-        }
-        // Pack [q, (gate), k, v, (selected_positions as raw u32 bits)] into one contiguous pinned
-        // host buffer for a single H2D DMA.
-        let gate_off = q_dim;
-        let k_off = gate_off + if has_gate { q_dim } else { 0 };
-        let v_off = k_off + kv_dim;
-        let sel_off = v_off + kv_dim;
-        let sel_len = selected_positions.map_or(0, <[u32]>::len);
-        let total_in_f32 = sel_off + sel_len;
-        if pinned_in.as_slice().len() < total_in_f32 {
+        // Pinned input layout (f32 slots; u32 tables are stored as raw bits):
+        //   [q: K*q_dim][gate: K*q_dim if gated][k: K*kv_dim][v: K*kv_dim]
+        //   [col_tab: COL_TAB_STRIDE*K][sel: every sparse column's positions back to back]
+        let gate_dim = if gated { q_dim } else { 0 };
+        let gate_off = n_cols * q_dim;
+        let k_off = gate_off + n_cols * gate_dim;
+        let v_off = k_off + n_cols * kv_dim;
+        let tab_off = v_off + n_cols * kv_dim;
+        let sel_off = tab_off + COL_TAB_STRIDE * n_cols;
+        let total_in_f32 = sel_off + sel_total;
+        if pinned_in.as_slice().len() < total_in_f32
+            || pinned_out.as_slice().len() < n_cols * q_dim
+            || dev_out.byte_len() < n_cols * q_dim * 4
+        {
             return Err(BackendError::HardwareUnavailable(
-                "CUDA state pinned_in under-allocated for KV step",
+                "CUDA state staging under-allocated for KV step",
             ));
         }
+        // Scores, alpha and p each get one third of `dev_attn`; columns are grouped so that a
+        // group's `sum(q_heads * n_pos)` fits one third.
+        let attn_cap_f32 = dev_attn.byte_len() / (4 * 3);
+        if attn_cap_f32 < q_heads * n_pos.iter().take(n_cols).copied().max().unwrap_or(0) {
+            return Err(BackendError::HardwareUnavailable(
+                "CUDA state dev_attn under-allocated for KV step",
+            ));
+        }
+
+        // Column groups: (first column, column count, largest n_pos in the group).
+        let mut groups = [(0usize, 0usize, 0usize); MAX_BATCH_COLUMNS];
+        let mut n_groups = 0usize;
         {
             let pin = pinned_in.as_mut_slice();
-            pin[0..q_dim].copy_from_slice(q_normed);
-            if let Some(g) = gate {
-                pin[gate_off..gate_off + q_dim].copy_from_slice(g);
-            }
-            pin[k_off..k_off + kv_dim].copy_from_slice(k_normed);
-            pin[v_off..v_off + kv_dim].copy_from_slice(v);
-            if let Some(sel) = selected_positions {
-                for (dst, &pos) in pin[sel_off..sel_off + sel_len].iter_mut().zip(sel.iter()) {
-                    *dst = f32::from_bits(pos);
+            let mut sel_cursor = 0usize;
+            let mut group_used = 0usize;
+            for (c, col) in columns.iter().enumerate() {
+                pin[c * q_dim..(c + 1) * q_dim].copy_from_slice(col.q_normed);
+                if let Some(g) = col.gate {
+                    pin[gate_off + c * q_dim..gate_off + (c + 1) * q_dim].copy_from_slice(g);
                 }
+                pin[k_off + c * kv_dim..k_off + (c + 1) * kv_dim].copy_from_slice(col.k_normed);
+                pin[v_off + c * kv_dim..v_off + (c + 1) * kv_dim].copy_from_slice(col.v);
+
+                let need = q_heads * n_pos[c];
+                if n_groups == 0 || group_used + need > attn_cap_f32 {
+                    groups[n_groups] = (c, 0, 0);
+                    n_groups += 1;
+                    group_used = 0;
+                }
+                let group = &mut groups[n_groups - 1];
+                group.1 += 1;
+                group.2 = group.2.max(n_pos[c]);
+
+                let sel_slot = match col.selected_positions {
+                    Some(sel) => {
+                        for (dst, &pos) in pin
+                            [sel_off + sel_cursor..sel_off + sel_cursor + sel.len()]
+                            .iter_mut()
+                            .zip(sel.iter())
+                        {
+                            *dst = f32::from_bits(pos);
+                        }
+                        let slot = sel_cursor as u32;
+                        sel_cursor += sel.len();
+                        slot
+                    }
+                    None => COL_DENSE,
+                };
+                let tab =
+                    &mut pin[tab_off + COL_TAB_STRIDE * c..tab_off + COL_TAB_STRIDE * (c + 1)];
+                tab[0] = f32::from_bits(n_pos[c] as u32);
+                tab[1] = f32::from_bits(sel_slot);
+                tab[2] = f32::from_bits(group_used as u32);
+                group_used += need;
             }
         }
         let in_bytes = pinned_in.as_bytes(total_in_f32)?;
 
         let base_in_ptr = dev_in.device_ptr();
-        let mut q_ptr = base_in_ptr;
-        let mut gate_ptr = if has_gate {
-            base_in_ptr + (gate_off as u64) * 4
-        } else {
-            base_in_ptr
-        };
-        let mut k_in_ptr = base_in_ptr + (k_off as u64) * 4;
-        let mut v_in_ptr = base_in_ptr + (v_off as u64) * 4;
-        let mut sel_ptr: CuDevicePtr = if selected_positions.is_some() {
-            base_in_ptr + (sel_off as u64) * 4
-        } else {
-            0
-        };
+        let k_in_ptr = base_in_ptr + (k_off as u64) * 4;
+        let v_in_ptr = base_in_ptr + (v_off as u64) * 4;
+        let mut sel_ptr: CuDevicePtr = base_in_ptr + (sel_off as u64) * 4;
         let mut keys_ptr = layer.keys.device_ptr();
         let mut values_ptr = layer.values.device_ptr();
-        let mut out_ptr = dev_out.device_ptr();
-
-        let mut pos_u32 = layer.seq_len as u32;
-        let mut n_pos_u32 = if let Some(sel) = selected_positions {
-            sel.len() as u32
-        } else {
-            (layer.seq_len + 1) as u32
-        };
+        let attn_base = dev_attn.device_ptr();
+        let mut scores_ptr = attn_base;
+        let mut alpha_ptr = attn_base + (attn_cap_f32 as u64) * 4;
+        let mut p_ptr = attn_base + (attn_cap_f32 as u64) * 8;
         let mut q_heads_u32 = q_heads as u32;
         let mut kv_heads_u32 = kv_heads as u32;
         let mut head_dim_u32 = head_dim as u32;
-        let mut has_gate_u32 = u32::from(has_gate);
+        let mut has_gate_u32 = u32::from(gated);
+        let mut kv_kind_u32 = kv_kind(layer.precision);
+        let recur_smem = recur_shared_bytes(layer.precision);
 
         let run_res = (|| -> Result<(), BackendError> {
             // SAFETY: `pinned_in` remains alive and unmodified until `stream.synchronize()` below.
             unsafe {
                 dev_in.copy_from_host_async(in_bytes, stream)?;
             }
+            Self::launch_kv_append(
+                module,
+                kernels,
+                layer,
+                stream,
+                k_in_ptr,
+                v_in_ptr,
+                layer.seq_len as u32,
+                n_cols as u32,
+            )?;
 
-            // 1. Append K and V directly into GPU VRAM KV cache at `pos_u32`.
-            match layer.precision {
-                KvPrecision::F32 | KvPrecision::F16 => {
-                    let mut stride_u32 = kv_dim as u32;
-                    let func = if layer.precision == KvPrecision::F32 {
-                        kernels.kv_append_f32
-                    } else {
-                        kernels.kv_append_f16
-                    };
-                    let mut params: [*mut c_void; 6] = [
-                        core::ptr::from_mut(&mut keys_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut values_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut k_in_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut v_in_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut pos_u32).cast::<c_void>(),
-                        core::ptr::from_mut(&mut stride_u32).cast::<c_void>(),
-                    ];
-                    let threads = 256u32;
-                    let grid_x = stride_u32.div_ceil(threads);
-                    // SAFETY: `params` matches `fwe_kv_append_{f32,f16}` signature.
-                    unsafe {
-                        module.launch_2d(func, grid_x, threads, 1, stream, &mut params)?;
-                    }
-                }
-                KvPrecision::Q8_0 => {
-                    let mut blocks_u32 = (kv_dim / QK8_0) as u32;
-                    let mut params: [*mut c_void; 6] = [
-                        core::ptr::from_mut(&mut keys_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut values_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut k_in_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut v_in_ptr).cast::<c_void>(),
-                        core::ptr::from_mut(&mut pos_u32).cast::<c_void>(),
-                        core::ptr::from_mut(&mut blocks_u32).cast::<c_void>(),
-                    ];
-                    // SAFETY: `params` matches `fwe_kv_append_q8_0` signature (1 warp per 32-elem block).
-                    unsafe {
-                        module.launch_2d(
-                            kernels.kv_append_q8_0,
-                            blocks_u32,
-                            32,
-                            1,
-                            stream,
-                            &mut params,
-                        )?;
-                    }
-                }
-            }
+            for &(first, count, max_n_pos) in &groups[..n_groups] {
+                let mut q_ptr = base_in_ptr + ((first * q_dim) as u64) * 4;
+                let mut gate_ptr = base_in_ptr + ((gate_off + first * gate_dim) as u64) * 4;
+                let mut tab_ptr = base_in_ptr + ((tab_off + COL_TAB_STRIDE * first) as u64) * 4;
+                let mut out_ptr = dev_out.device_ptr() + ((first * q_dim) as u64) * 4;
+                let mut n_cols_u32 = count as u32;
+                let mut max_n_pos_u32 = max_n_pos as u32;
 
-            // 2. Run online Flash-Decoding gated GQA over `[0..n_pos)` (dense or sparse) on the same stream.
-            let gqa_func = match layer.precision {
-                KvPrecision::F32 => kernels.gqa_decode_f32,
-                KvPrecision::F16 => kernels.gqa_decode_f16,
-                KvPrecision::Q8_0 => kernels.gqa_decode_q8_0,
-            };
-            let mut gqa_params: [*mut c_void; 11] = [
-                core::ptr::from_mut(&mut q_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut gate_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut keys_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut values_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut n_pos_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut q_heads_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut kv_heads_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut head_dim_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut has_gate_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut sel_ptr).cast::<c_void>(),
-            ];
-            // SAFETY: `gqa_params` matches `fwe_gqa_decode_{f32,f16,q8_0}` signature;
-            // `head_dim_u32` validated in `32..=256` and multiple of 32.
-            unsafe {
-                module.launch_2d(
-                    gqa_func,
+                let mut score_params = param_ptrs!(
+                    q_ptr,
+                    keys_ptr,
+                    sel_ptr,
+                    tab_ptr,
+                    scores_ptr,
+                    n_cols_u32,
+                    max_n_pos_u32,
                     q_heads_u32,
+                    kv_heads_u32,
                     head_dim_u32,
-                    1,
-                    stream,
-                    &mut gqa_params,
-                )?;
+                    kv_kind_u32
+                );
+                let score_grid = count
+                    .checked_mul(q_heads)
+                    .and_then(|v| v.checked_mul(max_n_pos))
+                    .map(|v| v.div_ceil(8))
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&g| g <= i32::MAX as u32)
+                    .ok_or(BackendError::InvalidCapability(
+                        "CUDA GQA score grid exceeds 1D launch bounds",
+                    ))?;
+                // SAFETY: `score_params` matches `fwe_qsa_score` (8 warps per 256-thread block).
+                unsafe {
+                    module.launch_2d(
+                        kernels.qsa_score,
+                        score_grid,
+                        256,
+                        1,
+                        stream,
+                        &mut score_params,
+                    )?;
+                }
+
+                let mut prep_params = param_ptrs!(
+                    scores_ptr,
+                    alpha_ptr,
+                    p_ptr,
+                    tab_ptr,
+                    n_cols_u32,
+                    q_heads_u32
+                );
+                // SAFETY: `prep_params` matches `fwe_qsa_prep` (one 256-thread block per column head).
+                unsafe {
+                    module.launch_2d(
+                        kernels.qsa_prep,
+                        n_cols_u32 * q_heads_u32,
+                        256,
+                        1,
+                        stream,
+                        &mut prep_params,
+                    )?;
+                }
+
+                let mut recur_params = param_ptrs!(
+                    gate_ptr,
+                    values_ptr,
+                    alpha_ptr,
+                    p_ptr,
+                    sel_ptr,
+                    tab_ptr,
+                    out_ptr,
+                    n_cols_u32,
+                    q_heads_u32,
+                    kv_heads_u32,
+                    head_dim_u32,
+                    has_gate_u32,
+                    kv_kind_u32
+                );
+                let recur_grid = n_cols_u32 * q_heads_u32 * (head_dim_u32 / WARP_SIZE as u32);
+                // SAFETY: `recur_params` matches `fwe_qsa_recur` (RECUR_THREADS per block, dynamic
+                // shared memory sized for this precision's value blocks).
+                unsafe {
+                    module.launch_2d_shared(
+                        kernels.qsa_recur,
+                        recur_grid,
+                        RECUR_THREADS,
+                        1,
+                        recur_smem,
+                        stream,
+                        &mut recur_params,
+                    )?;
+                }
             }
 
-            let out_bytes = pinned_out.as_mut_bytes(q_dim)?;
+            let out_bytes = pinned_out.as_mut_bytes(n_cols * q_dim)?;
             // SAFETY: `pinned_out` remains alive and unread until `stream.synchronize()` below.
             unsafe {
                 dev_out.copy_to_host_async(out_bytes, stream)?;
@@ -867,14 +1097,14 @@ impl CudaStateArena {
         run_res?;
         sync_res?;
 
-        let host_out = &pinned_out.as_slice()[..q_dim];
+        let host_out = &pinned_out.as_slice()[..n_cols * q_dim];
         if !host_out.iter().all(|x| x.is_finite()) {
             return Err(BackendError::InvalidCapability(
                 "CUDA GQA kernel produced non-finite output",
             ));
         }
         out.copy_from_slice(host_out);
-        layer.seq_len += 1;
+        layer.seq_len += n_cols;
         Ok(())
     }
 
@@ -1016,13 +1246,16 @@ impl CudaStateArena {
                     "GDN K-column staging output overflow",
                 ))?;
 
-        let (in_bytes, conv_out_bytes, out_bytes) = Self::check_staging_and_layer_budget(
+        let bytes = Self::check_staging_and_layer_budget(
             &self.staging,
             vram_budget,
             *vram_allocated,
-            need_dev_in_f32,
-            conv_dim,
-            need_dev_out_f32,
+            StagingNeed {
+                in_f32: need_dev_in_f32,
+                conv_f32: conv_dim,
+                out_f32: need_dev_out_f32,
+                attn_f32: 0,
+            },
             layer_vram,
         )?;
         self.ensure_module(ctx)?;
@@ -1031,10 +1264,8 @@ impl CudaStateArena {
             vram_allocated,
             &mut self.staging,
             per_col_in_f32,
-            in_bytes,
-            conv_out_bytes,
             val_dim,
-            out_bytes,
+            bytes,
         )?;
 
         let mut conv_window = CudaBuffer::alloc(Arc::clone(ctx), conv_bytes)?;
@@ -1967,13 +2198,29 @@ impl CudaStateArena {
                 "QSA indexer VRAM byte overflow",
             ))?;
         let extra_vram = pooled_bytes as u64;
-        let (in_bytes, conv_bytes, out_bytes) = Self::check_staging_and_layer_budget(
+        // One step scores up to `MAX_BATCH_COLUMNS` indexer queries against every pooled block.
+        let need_in_f32 =
+            q_elems
+                .checked_mul(MAX_BATCH_COLUMNS)
+                .ok_or(BackendError::InvalidCapability(
+                    "QSA indexer staging overflow",
+                ))?;
+        let need_out_f32 =
+            max_blocks
+                .checked_mul(MAX_BATCH_COLUMNS)
+                .ok_or(BackendError::InvalidCapability(
+                    "QSA indexer staging overflow",
+                ))?;
+        let bytes = Self::check_staging_and_layer_budget(
             &self.staging,
             vram_budget,
             *vram_allocated,
-            q_elems,
-            0,
-            max_blocks,
+            StagingNeed {
+                in_f32: need_in_f32,
+                conv_f32: 0,
+                out_f32: need_out_f32,
+                attn_f32: 0,
+            },
             extra_vram,
         )?;
         self.ensure_module(ctx)?;
@@ -1981,11 +2228,9 @@ impl CudaStateArena {
             ctx,
             vram_allocated,
             &mut self.staging,
-            q_elems,
-            in_bytes,
-            conv_bytes,
-            max_blocks,
-            out_bytes,
+            need_in_f32,
+            need_out_f32,
+            bytes,
         )?;
         let pooled_k = CudaBuffer::alloc(Arc::clone(ctx), pooled_bytes)?;
         *vram_allocated = vram_allocated.saturating_add(extra_vram);
@@ -2034,12 +2279,17 @@ impl CudaStateArena {
     /// Lazily uploads any unsynced `pooled_k` blocks `[gpu_synced_blocks..g_vis]` and computes
     /// all `g_vis` QSA indexer block scores on GPU into `scores_out[..g_vis]`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn qsa_indexer_score_blocks(
+    /// Uploads the pooled keys the device has not seen yet, then scores every pooled block
+    /// `0..g_vis` against each of the `n_cols` indexer queries in `q_idx` (`[n_cols][n_heads *
+    /// head_dim]`) into `scores_out` (`[n_cols][g_vis]`) with one launch and one synchronization.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_indexer_score_columns(
         &mut self,
         stream: &CudaStream,
         idx: usize,
         pooled_k_all: &[f32],
         g_vis: usize,
+        n_cols: usize,
         q_idx: &[f32],
         scores_out: &mut [f32],
     ) -> Result<(), BackendError> {
@@ -2054,10 +2304,15 @@ impl CudaStateArena {
                 "QSA indexer g_vis out of range",
             ));
         }
+        if n_cols == 0 || n_cols > MAX_BATCH_COLUMNS {
+            return Err(BackendError::InvalidCapability(
+                "QSA indexer needs 1..=MAX_BATCH_COLUMNS columns",
+            ));
+        }
         let q_elems = layer.n_heads * layer.head_dim;
-        if q_idx.len() != q_elems {
+        if q_idx.len() != n_cols * q_elems {
             return Err(BackendError::ActivationSliceLengthMismatch {
-                expected: q_elems,
+                expected: n_cols * q_elems,
                 actual: q_idx.len(),
             });
         }
@@ -2073,9 +2328,10 @@ impl CudaStateArena {
                 actual: pooled_k_all.len(),
             });
         }
-        if scores_out.len() < g_vis {
+        let n_scores = n_cols * g_vis;
+        if scores_out.len() < n_scores {
             return Err(BackendError::OutputSliceLengthMismatch {
-                expected: g_vis,
+                expected: n_scores,
                 actual: scores_out.len(),
             });
         }
@@ -2125,9 +2381,10 @@ impl CudaStateArena {
             .ok_or(BackendError::HardwareUnavailable(
                 "CUDA state dev_out missing",
             ))?;
-        if pinned_in.as_slice().len() < q_elems
-            || pinned_out.as_slice().len() < g_vis
-            || dev_out.byte_len() < g_vis * 4
+        if pinned_in.as_slice().len() < q_idx.len()
+            || dev_in.byte_len() < q_idx.len() * 4
+            || pinned_out.as_slice().len() < n_scores
+            || dev_out.byte_len() < n_scores * 4
         {
             return Err(BackendError::HardwareUnavailable(
                 "CUDA state staging under-allocated for QSA indexer",
@@ -2147,8 +2404,8 @@ impl CudaStateArena {
             ));
         }
 
-        pinned_in.as_mut_slice()[..q_elems].copy_from_slice(q_idx);
-        let q_bytes = pinned_in.as_bytes(q_elems)?;
+        pinned_in.as_mut_slice()[..q_idx.len()].copy_from_slice(q_idx);
+        let q_bytes = pinned_in.as_bytes(q_idx.len())?;
 
         let mut q_ptr = dev_in.device_ptr();
         let mut pooled_ptr = layer.pooled_k.device_ptr();
@@ -2156,6 +2413,7 @@ impl CudaStateArena {
         let mut g_vis_u32 = g_vis as u32;
         let mut n_heads_u32 = layer.n_heads as u32;
         let mut head_dim_u32 = layer.head_dim as u32;
+        let mut n_cols_u32 = n_cols as u32;
 
         let run_res = (|| -> Result<(), BackendError> {
             // SAFETY: `q_bytes` and `upload_slice` remain alive and unmodified until `stream.synchronize()`.
@@ -2174,15 +2432,23 @@ impl CudaStateArena {
                     )?;
                 }
             }
-            let mut params: [*mut c_void; 6] = [
-                core::ptr::from_mut(&mut q_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut pooled_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut scores_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut g_vis_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut n_heads_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut head_dim_u32).cast::<c_void>(),
-            ];
-            let grid_x = g_vis_u32.div_ceil(8);
+            let mut params = param_ptrs!(
+                q_ptr,
+                pooled_ptr,
+                scores_ptr,
+                g_vis_u32,
+                n_heads_u32,
+                head_dim_u32,
+                n_cols_u32
+            );
+            let grid_x = n_scores
+                .div_ceil(8)
+                .try_into()
+                .ok()
+                .filter(|&g: &u32| g <= i32::MAX as u32)
+                .ok_or(BackendError::InvalidCapability(
+                    "CUDA QSA indexer score grid exceeds 1D launch bounds",
+                ))?;
             // SAFETY: `params` matches `fwe_qsa_indexer_score` signature (8 warps per 256-thread block).
             unsafe {
                 module.launch_2d(
@@ -2194,7 +2460,7 @@ impl CudaStateArena {
                     &mut params,
                 )?;
             }
-            let out_bytes = pinned_out.as_mut_bytes(g_vis)?;
+            let out_bytes = pinned_out.as_mut_bytes(n_scores)?;
             // SAFETY: `pinned_out` stays alive and unread until `stream.synchronize()` below.
             unsafe {
                 dev_out.copy_to_host_async(out_bytes, stream)?;
@@ -2206,13 +2472,13 @@ impl CudaStateArena {
         sync_res?;
 
         layer.gpu_synced_blocks = g_vis;
-        let host_scores = &pinned_out.as_slice()[..g_vis];
+        let host_scores = &pinned_out.as_slice()[..n_scores];
         if !host_scores.iter().all(|v| v.is_finite()) {
             return Err(BackendError::InvalidCapability(
                 "CUDA QSA indexer produced non-finite score",
             ));
         }
-        scores_out[..g_vis].copy_from_slice(host_scores);
+        scores_out[..n_scores].copy_from_slice(host_scores);
         Ok(())
     }
 }

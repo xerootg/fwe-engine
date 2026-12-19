@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Small reproducible benchmark suite for `fwe generate`.
 
-Two workloads (prompts in bench/prompts/, rebuilt by make_prompts.py):
-  chat  ~300-token ChatML prompt, greedy, 256 generated tokens
-  long  ~30k-token ChatML prompt (fixed source corpus), greedy, 128 generated tokens
+Three workloads (prompts in bench/prompts/, rebuilt by make_prompts.py):
+  chat    ~300-token ChatML prompt, greedy, 256 generated tokens
+  medium  ~3.4k-token ChatML prompt (fixed source corpus), greedy, 128 generated tokens
+  long    ~30k-token ChatML prompt (fixed source corpus), greedy, 128 generated tokens
 
 Each run is one `fwe generate --print-ids --profile` process pinned like production
 (`taskset -c 0-15`, `--threads 16`; the FPGA worker moves itself to --fpga-cpu). The
@@ -42,6 +43,7 @@ HERE = Path(__file__).resolve().parent
 
 WORKLOADS = {
     "chat": {"prompt": "chat.txt", "max_tokens": 256},
+    "medium": {"prompt": "medium.txt", "max_tokens": 128},
     "long": {"prompt": "long.txt", "max_tokens": 128},
 }
 

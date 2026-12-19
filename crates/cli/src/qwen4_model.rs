@@ -27,6 +27,7 @@ use fwe_backend_cuda::{
     CudaGdnQkvHandles, CudaGeneralLinearMixerHandles, CudaHcDownInjectHandles, CudaKvLayerHandle,
     CudaMatrixHandle, CudaQsaIndexerHandle, CudaSharedExpertHandles,
 };
+use fwe_core::attention::AttentionColumn;
 use fwe_core::backend::BackendError;
 use fwe_core::config::LayerKind;
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
@@ -3764,6 +3765,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         is_mtp: bool,
         pooled_k_all: &[f32],
         g_vis: usize,
+        n_cols: usize,
         q_idx: &[f32],
         scores_out: &mut [f32],
     ) -> Result<bool, Qwen4RunnerError> {
@@ -3778,22 +3780,18 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         let Some(gpu) = self.cuda.as_mut() else {
             return Ok(false);
         };
-        gpu.qsa_indexer_score_blocks(idx_h, pooled_k_all, g_vis, q_idx, scores_out)
+        gpu.qsa_indexer_score_columns(idx_h, pooled_k_all, g_vis, n_cols, q_idx, scores_out)
             .map_err(|err| {
                 Qwen4RunnerError::Backend(format!("CUDA Qwen4 QSA indexer score: {err}"))
             })?;
         Ok(true)
     }
 
-    fn try_accel_qsa_kv_step(
+    fn try_accel_qsa_kv_columns(
         &mut self,
         layer: usize,
         is_mtp: bool,
-        q_normed: &[f32],
-        gate: &[f32],
-        k_normed: &[f32],
-        v: &[f32],
-        selected_positions: Option<&[u32]>,
+        columns: &[AttentionColumn<'_>],
         out: &mut [f32],
     ) -> Result<bool, Qwen4RunnerError> {
         let handle = if is_mtp {
@@ -3807,16 +3805,8 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         let Some(gpu) = self.cuda.as_mut() else {
             return Ok(false);
         };
-        gpu.kv_append_and_sparse_gqa_step(
-            kv_h,
-            q_normed,
-            Some(gate),
-            k_normed,
-            v,
-            selected_positions,
-            out,
-        )
-        .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA Qwen4 QSA KV step: {err}")))?;
+        gpu.kv_append_and_gqa_columns(kv_h, columns, out)
+            .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA Qwen4 QSA KV step: {err}")))?;
         Ok(true)
     }
 
