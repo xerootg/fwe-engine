@@ -27,7 +27,7 @@ use fwe_core::backend::{
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use fwe_core::digest::{FORK_FNV_BASIS, fork_fnv1a64_bytes};
 use fwe_core::ggml_quant::QuantType;
-use fwe_core::tensor::DeviceKind;
+use fwe_core::tensor::{DeviceKind, WeightFormat};
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use crate::code_object::{HipParamSpec, pack_hip_kernel_args, parse_code_object_kernels};
@@ -79,7 +79,7 @@ impl HipDeviceProfile {
             192 * 1024 * 1024 * 1024,
             256.0,
             32 * 1024 * 1024,
-            Vec::new(),
+            vec![WeightFormat::GpuWarpIq4Xs],
             HIP_SUPPORTED_QUANTS.to_vec(),
         )?;
         Ok(Self {
@@ -139,27 +139,49 @@ pub struct HipBackend {
 }
 
 impl HipBackend {
-    /// Initializes HIP device 0 under `profile`'s memory budget.
-    pub fn initialize(profile: HipDeviceProfile) -> Result<Self, BackendError> {
-        let budget = profile.capabilities().memory_bytes();
-        Self::initialize_with_budget(0, budget)
+    /// Initializes HIP device 0 using the device's currently available pool capacity.
+    pub fn initialize() -> Result<Self, BackendError> {
+        Self::initialize_device(0, None)
     }
 
-    /// Initializes HIP `device_ordinal` with an explicit device memory budget, refusing wave64
-    /// devices at initialization.
+    /// Initializes HIP `device_ordinal` with an explicit device memory budget (`0 < budget <= free_bytes`),
+    /// refusing wave64 devices at initialization.
     pub fn initialize_with_budget(
         device_ordinal: usize,
         memory_budget_bytes: u64,
     ) -> Result<Self, BackendError> {
+        if memory_budget_bytes == 0 {
+            return Err(BackendError::InvalidCapability(
+                "HIP memory_budget_bytes must be > 0",
+            ));
+        }
+        Self::initialize_device(device_ordinal, Some(memory_budget_bytes))
+    }
+
+    fn initialize_device(
+        device_ordinal: usize,
+        explicit_budget_bytes: Option<u64>,
+    ) -> Result<Self, BackendError> {
         #[cfg(all(feature = "hip", target_os = "linux"))]
         {
-            if memory_budget_bytes == 0 {
-                return Err(BackendError::InvalidCapability(
-                    "HIP memory_budget_bytes must be > 0",
+            let ctx = HipContext::retain(device_ordinal)?;
+            let (free_bytes, total_bytes) = ctx.mem_info()?;
+            if total_bytes == 0 || free_bytes == 0 {
+                return Err(BackendError::HardwareUnavailable(
+                    "HIP runtime reported zero device memory",
                 ));
             }
-            let ctx = HipContext::retain(device_ordinal)?;
-            let (_, total_bytes) = ctx.mem_info()?;
+            let memory_budget_bytes = match explicit_budget_bytes {
+                Some(budget) => {
+                    if budget > free_bytes {
+                        return Err(BackendError::HardwareUnavailable(
+                            "requested HIP memory_budget_bytes exceeds available free memory",
+                        ));
+                    }
+                    budget
+                }
+                None => free_bytes,
+            };
             let stream = HipStream::new(Arc::clone(&ctx))?;
             let target = HipTarget::new(
                 ctx.arch().clone(),
@@ -176,10 +198,10 @@ impl HipBackend {
                 DeviceKind::Hip,
                 format!("{} ({})", ctx.device_name(), ctx.arch()),
                 topology,
-                total_bytes.max(memory_budget_bytes),
+                total_bytes,
                 DEFAULT_HIP_BANDWIDTH_GBPS,
                 DEFAULT_HIP_SRAM_BYTES,
-                Vec::new(),
+                vec![WeightFormat::GpuWarpIq4Xs],
                 HIP_SUPPORTED_QUANTS.to_vec(),
             )?;
             let profile = HipDeviceProfile {
@@ -204,7 +226,7 @@ impl HipBackend {
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
-            let _ = (device_ordinal, memory_budget_bytes);
+            let _ = (device_ordinal, explicit_budget_bytes);
             Err(BackendError::HardwareUnavailable(
                 "compiled without `hip` feature (or non-Linux target)",
             ))
@@ -226,29 +248,26 @@ impl HipBackend {
             .ok_or(BackendError::InvalidCapability(
                 "HIP device pointer range overflow",
             ))?;
-        let contains = |base: u64, cap_bytes: usize| -> bool {
-            u64::try_from(cap_bytes)
-                .ok()
-                .and_then(|c| base.checked_add(c))
-                .is_some_and(|limit| start >= base && end <= limit)
-        };
-        if self
+        let in_device = self
             .live
             .device_buffers
             .iter()
-            .any(|b| contains(b.device_ptr(), b.byte_len()))
-            || self
-                .live
-                .host_buffers
-                .iter()
-                .filter_map(|(_, h)| h.mapped_device_ptr())
-                .any(|dp| contains(dp.raw(), dp.byte_len()))
-            || self
+            .any(|b| range_contains(b.device_ptr(), b.byte_len(), start, end));
+        let in_mapped_host = self
+            .live
+            .host_buffers
+            .iter()
+            .filter_map(|(_, h)| h.mapped_device_ptr())
+            .any(|dp| range_contains(dp.raw(), dp.byte_len(), start, end));
+        // Read-only registered host regions can only match read-only `DevicePtr` handles; a writable
+        // `DevicePtr::new(raw, len)` forged over a registered address is rejected.
+        let in_registered = ptr.is_read_only()
+            && self
                 .live
                 .registered_regions
                 .iter()
-                .any(|r| contains(r.device_ptr().raw(), r.byte_len()))
-        {
+                .any(|r| range_contains(r.device_ptr().raw(), r.byte_len(), start, end));
+        if in_device || in_mapped_host || in_registered {
             Ok(())
         } else {
             Err(BackendError::InvalidCapability(
@@ -256,6 +275,25 @@ impl HipBackend {
             ))
         }
     }
+}
+
+fn range_contains(base: u64, cap_bytes: usize, start: u64, end: u64) -> bool {
+    u64::try_from(cap_bytes)
+        .ok()
+        .and_then(|c| base.checked_add(c))
+        .is_some_and(|limit| start >= base && end <= limit)
+}
+
+#[cfg(test)]
+fn registered_range_matches(reg_ptr: DevicePtr, query_ptr: DevicePtr) -> bool {
+    let Ok(len_u64) = u64::try_from(query_ptr.byte_len()) else {
+        return false;
+    };
+    let Some(end) = query_ptr.raw().checked_add(len_u64) else {
+        return false;
+    };
+    query_ptr.is_read_only()
+        && range_contains(reg_ptr.raw(), reg_ptr.byte_len(), query_ptr.raw(), end)
 }
 
 impl DeviceAllocator for HipBackend {
@@ -670,7 +708,10 @@ mod tests {
         assert_eq!(profile.target().id(), "gfx1151");
         assert_eq!(profile.target().lane_width(), 32);
         assert!(profile.target().unified_memory());
-        assert!(profile.capabilities().supported_formats().is_empty());
+        assert_eq!(
+            profile.capabilities().supported_formats(),
+            &[WeightFormat::GpuWarpIq4Xs]
+        );
         assert_eq!(
             profile.capabilities().supported_quants(),
             &HIP_SUPPORTED_QUANTS
@@ -678,17 +719,23 @@ mod tests {
         assert!(profile.capabilities().supports_quant(QuantType::Q4K));
         assert!(profile.capabilities().supports_quant(QuantType::Q5K));
         assert!(profile.capabilities().supports_quant(QuantType::Iq4Xs));
+
+        // Registered read-only mappings must refuse writable re-wrapped `DevicePtr` handles.
+        let reg_ro = DevicePtr::new_read_only(0x4000, 128)?;
+        let forged_rw = DevicePtr::new(0x4000, 64)?;
+        let sub_ro = DevicePtr::new_read_only(0x4020, 64)?;
+        assert!(registered_range_matches(reg_ro, sub_ro));
+        assert!(!registered_range_matches(reg_ro, forged_rw));
+        assert!(HipBackend::initialize_with_budget(0, 0).is_err());
         Ok(())
     }
 
     #[cfg(not(feature = "hip"))]
     #[test]
-    fn initialize_reports_unavailable_without_hip_feature() -> Result<(), BackendError> {
-        let profile = HipDeviceProfile::unified_rdna35_192gb()?;
+    fn initialize_reports_unavailable_without_hip_feature() {
         assert!(matches!(
-            HipBackend::initialize(profile),
+            HipBackend::initialize(),
             Err(BackendError::HardwareUnavailable(_))
         ));
-        Ok(())
     }
 }

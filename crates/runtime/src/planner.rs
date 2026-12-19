@@ -39,10 +39,7 @@ impl DeviceInventory {
         if let Some(ref g) = gpu
             && !g.device().is_gpu()
         {
-            return Err(PlanError::WrongDeviceKind {
-                expected: DeviceKind::Cuda,
-                actual: g.device(),
-            });
+            return Err(PlanError::ExpectedGpuDevice { actual: g.device() });
         }
         if let Some(ref f) = fpga
             && f.device() != DeviceKind::Fpga
@@ -300,6 +297,9 @@ pub enum PlanError {
         expected: DeviceKind,
         actual: DeviceKind,
     },
+    ExpectedGpuDevice {
+        actual: DeviceKind,
+    },
     UnsupportedWeightFormat {
         device: DeviceKind,
         format: WeightFormat,
@@ -319,6 +319,9 @@ impl fmt::Display for PlanError {
         match self {
             Self::WrongDeviceKind { expected, actual } => {
                 write!(f, "device slot expects {expected:?}, got {actual:?}")
+            }
+            Self::ExpectedGpuDevice { actual } => {
+                write!(f, "GPU device slot expects Cuda or Hip, got {actual:?}")
             }
             Self::UnsupportedWeightFormat { device, format } => {
                 write!(

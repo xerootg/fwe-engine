@@ -2,7 +2,7 @@
 //!
 //! Fixes the exact floating-point and wavefront compile profile required by `IeeeLane32`:
 //! `--gpu-architecture=<gfx>`, `-DHIP_ENABLE_WARP_SYNC_BUILTINS=1`, `-ffp-contract=off`,
-//! `-fno-gpu-flush-denormals-to-zero`, `-mno-daz-ftz`, and explicit WGP/CU scheduling mode
+//! `-fno-gpu-flush-denormals-to-zero`, and explicit WGP/CU scheduling mode
 //! (`-mno-cumode` by default). Needs only `libhiprtc.so.7` and zero live GPU, which `fwe
 //! verify-hip-rtc` runs in CI.
 
@@ -92,28 +92,25 @@ impl CuSchedulingMode {
     }
 }
 
-/// Recorded `hipRTC` compile profile enforcing `IeeeLane32` arithmetic rules.
+/// Recorded `hipRTC` compile profile enforcing `IeeeLane32` arithmetic rules by construction.
 ///
-/// Fixes `--gpu-architecture=<gfx>`, `-DHIP_ENABLE_WARP_SYNC_BUILTINS=1`, `-ffp-contract=off`
-/// (preventing clang's default `fast` contraction), explicit IEEE denormal preservation
-/// (`-fno-gpu-flush-denormals-to-zero`, `-mno-daz-ftz`), and explicit [`CuSchedulingMode`].
+/// Unconditionally fixes `--gpu-architecture=<gfx>`, `-DHIP_ENABLE_WARP_SYNC_BUILTINS=1`,
+/// `-ffp-contract=off` (preventing clang's default `fast` contraction),
+/// `-fno-gpu-flush-denormals-to-zero` (preserving IEEE binary32 subnormals on AMDGPU without
+/// emitting unused-flag warnings), and explicit [`CuSchedulingMode`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HipOptions {
     arch: GfxArch,
-    fp_contract_off: bool,
-    flush_denormals_to_zero: bool,
     scheduling_mode: CuSchedulingMode,
 }
 
 impl HipOptions {
-    /// Authoritative `IeeeLane32` compile profile for `arch` (`-ffp-contract=off`, IEEE denormals
-    /// preserved, native RDNA WGP scheduling `-mno-cumode`).
+    /// Authoritative `IeeeLane32` compile profile for `arch` (`-ffp-contract=off`,
+    /// `-fno-gpu-flush-denormals-to-zero`, native RDNA WGP scheduling `-mno-cumode`).
     #[must_use]
     pub const fn engine(arch: GfxArch) -> Self {
         Self {
             arch,
-            fp_contract_off: true,
-            flush_denormals_to_zero: false,
             scheduling_mode: CuSchedulingMode::Wgp,
         }
     }
@@ -131,16 +128,6 @@ impl HipOptions {
     }
 
     #[must_use]
-    pub const fn fp_contract_off(&self) -> bool {
-        self.fp_contract_off
-    }
-
-    #[must_use]
-    pub const fn flush_denormals_to_zero(&self) -> bool {
-        self.flush_denormals_to_zero
-    }
-
-    #[must_use]
     pub const fn scheduling_mode(&self) -> CuSchedulingMode {
         self.scheduling_mode
     }
@@ -148,40 +135,13 @@ impl HipOptions {
     /// Exact ordered flag vector passed to `hiprtcCompileProgram`.
     #[must_use]
     pub fn compiler_flags(&self) -> Vec<String> {
-        let contract = if self.fp_contract_off {
-            "-ffp-contract=off"
-        } else {
-            "-ffp-contract=on"
-        };
-        let (gpu_ftz, daz_ftz) = if self.flush_denormals_to_zero {
-            ("-fgpu-flush-denormals-to-zero", "-mdaz-ftz")
-        } else {
-            ("-fno-gpu-flush-denormals-to-zero", "-mno-daz-ftz")
-        };
         vec![
             format!("--gpu-architecture={}", self.arch),
             "-DHIP_ENABLE_WARP_SYNC_BUILTINS=1".to_owned(),
-            contract.to_owned(),
-            gpu_ftz.to_owned(),
-            daz_ftz.to_owned(),
+            "-ffp-contract=off".to_owned(),
+            "-fno-gpu-flush-denormals-to-zero".to_owned(),
             self.scheduling_mode.compiler_flag().to_owned(),
         ]
-    }
-
-    /// Verifies that `self` matches the `IeeeLane32` exactness build profile, refusing contraction
-    /// or denormal flushing.
-    pub fn validate_ieee_lane32_profile(&self) -> Result<(), BackendError> {
-        if !self.fp_contract_off {
-            return Err(BackendError::InvalidCapability(
-                "HIP build profile mismatch: -ffp-contract=off is mandatory",
-            ));
-        }
-        if self.flush_denormals_to_zero {
-            return Err(BackendError::InvalidCapability(
-                "HIP build profile mismatch: denormal flushing must be disabled",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -338,7 +298,6 @@ impl DeviceCodeCompiler for HiprtcCompiler {
         }
         let arch = GfxArch::parse(target)?;
         let hip_opts = self.options_for(arch);
-        hip_opts.validate_ieee_lane32_profile()?;
         let code =
             compile_source_to_code_object(unit.name(), unit.source(), opts.prelude(), &hip_opts)?;
         CompiledModule::new(unit.name(), hip_opts.arch().to_string(), code)
@@ -356,7 +315,6 @@ fn compile_source_to_code_object(
     prelude: &str,
     options: &HipOptions,
 ) -> Result<Vec<u8>, BackendError> {
-    options.validate_ieee_lane32_profile()?;
     if prelude.is_empty() {
         imp::compile_to_code(unit_name, unit_source, options)
     } else {
@@ -580,11 +538,8 @@ mod tests {
     #[test]
     fn hip_options_pin_contraction_denormals_and_scheduling_mode() -> Result<(), BackendError> {
         let arch = GfxArch::parse("gfx1151")?;
-        let opts = HipOptions::engine(arch.clone());
-        assert!(opts.fp_contract_off());
-        assert!(!opts.flush_denormals_to_zero());
+        let opts = HipOptions::engine(arch);
         assert_eq!(opts.scheduling_mode(), CuSchedulingMode::Wgp);
-        opts.validate_ieee_lane32_profile()?;
         assert_eq!(
             opts.compiler_flags(),
             vec![
@@ -592,28 +547,12 @@ mod tests {
                 "-DHIP_ENABLE_WARP_SYNC_BUILTINS=1",
                 "-ffp-contract=off",
                 "-fno-gpu-flush-denormals-to-zero",
-                "-mno-daz-ftz",
                 "-mno-cumode",
             ]
         );
         let cu_opts = opts.with_scheduling_mode(CuSchedulingMode::Cu);
+        assert_eq!(cu_opts.scheduling_mode(), CuSchedulingMode::Cu);
         assert!(cu_opts.to_string().ends_with("-mcumode"));
-
-        let bad_contract = HipOptions {
-            arch: arch.clone(),
-            fp_contract_off: false,
-            flush_denormals_to_zero: false,
-            scheduling_mode: CuSchedulingMode::Wgp,
-        };
-        assert!(bad_contract.validate_ieee_lane32_profile().is_err());
-
-        let bad_ftz = HipOptions {
-            arch,
-            fp_contract_off: true,
-            flush_denormals_to_zero: true,
-            scheduling_mode: CuSchedulingMode::Wgp,
-        };
-        assert!(bad_ftz.validate_ieee_lane32_profile().is_err());
         Ok(())
     }
 

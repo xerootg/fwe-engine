@@ -83,7 +83,6 @@ pub fn cmd_verify_hip_rtc(args: &[String]) -> Result<(), Box<dyn std::error::Err
     let mut failures = 0usize;
     for arch in archs {
         let hip_opts = compiler.options_for(arch.clone());
-        hip_opts.validate_ieee_lane32_profile()?;
         println!("profile {}: {}", arch, hip_opts);
 
         let target = HipTarget::from_arch(arch);
@@ -192,5 +191,41 @@ mod tests {
         assert!(parse_args(&args(&["--arch", "gfx90a"])).is_err());
         assert!(parse_args(&args(&["--arch", "sm_90"])).is_err());
         assert!(parse_args(&args(&["--fast"])).is_err());
+    }
+
+    #[test]
+    fn hip_profile_composes_with_device_inventory_and_placement_planner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use fwe_backend_hip::HipDeviceProfile;
+        use fwe_core::backend::{DeviceCapabilities, MemoryTopology};
+        use fwe_core::config::ModelConfig;
+        use fwe_core::ggml_quant::QuantType;
+        use fwe_core::tensor::{DeviceKind, WeightFormat};
+        use fwe_runtime::planner::{DeviceInventory, PlacementPlanner, PlacementPolicy, PlanError};
+
+        let model = ModelConfig::qwen3_8_27b()?;
+        let cpu = DeviceCapabilities::new(
+            DeviceKind::Cpu,
+            "Host DDR5 CPU",
+            MemoryTopology::UnifiedFlat,
+            64 * 1024 * 1024 * 1024,
+            70.0,
+            25 * 1024 * 1024,
+            vec![WeightFormat::CpuTiledIq4Xs],
+            QuantType::ALL.to_vec(),
+        )?;
+        assert_eq!(
+            DeviceInventory::new(cpu.clone(), Some(cpu.clone()), None).err(),
+            Some(PlanError::ExpectedGpuDevice {
+                actual: DeviceKind::Cpu
+            })
+        );
+        let hip_caps = HipDeviceProfile::unified_rdna35_192gb()?
+            .capabilities()
+            .clone();
+        let inventory = DeviceInventory::new(cpu, Some(hip_caps), None)?;
+        let plan = PlacementPlanner::plan(&model, &inventory, PlacementPolicy::RoleSplit)?;
+        assert_eq!(plan.output_head_device(), DeviceKind::Hip);
+        Ok(())
     }
 }

@@ -51,10 +51,16 @@ impl WeightFormat {
     /// packed format.
     #[must_use]
     pub const fn matches_device(self, device: DeviceKind) -> bool {
-        match self {
-            Self::CpuTiledIq4Xs => matches!(device, DeviceKind::Cpu),
-            Self::GpuWarpIq4Xs => device.is_gpu(),
-            Self::FpgaBurstIq4Xs | Self::FpgaCptcTrellis => matches!(device, DeviceKind::Fpga),
+        match (self, device) {
+            (Self::CpuTiledIq4Xs, DeviceKind::Cpu) => true,
+            (Self::CpuTiledIq4Xs, DeviceKind::Cuda | DeviceKind::Hip | DeviceKind::Fpga) => false,
+            (Self::GpuWarpIq4Xs, DeviceKind::Cuda | DeviceKind::Hip) => true,
+            (Self::GpuWarpIq4Xs, DeviceKind::Cpu | DeviceKind::Fpga) => false,
+            (Self::FpgaBurstIq4Xs | Self::FpgaCptcTrellis, DeviceKind::Fpga) => true,
+            (
+                Self::FpgaBurstIq4Xs | Self::FpgaCptcTrellis,
+                DeviceKind::Cpu | DeviceKind::Cuda | DeviceKind::Hip,
+            ) => false,
         }
     }
 

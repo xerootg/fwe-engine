@@ -15,6 +15,10 @@ const ELFDATA2LSB: u8 = 1;
 const PT_NOTE: u32 = 4;
 const NT_AMDGPU_METADATA: u32 = 32;
 const MAX_MSGPACK_DEPTH: usize = 32;
+const REQUIRED_WAVEFRONT_SIZE: usize = 32;
+
+/// Upper bound on total AMDHSA kernarg buffer bytes accepted for a single kernel launch.
+pub const MAX_KERNARG_BYTES: usize = 4096;
 
 /// Expected ABI category of one explicit kernel parameter in an AMDHSA code object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,9 +35,62 @@ pub enum HipParamKind {
 /// Validated layout of one explicit C parameter in an AMDHSA kernel's kernarg segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HipParamSpec {
-    pub offset: usize,
-    pub size: usize,
-    pub kind: HipParamKind,
+    offset: usize,
+    size: usize,
+    kind: HipParamKind,
+}
+
+impl HipParamSpec {
+    /// Constructs a validated AMDHSA kernel parameter layout specification.
+    pub fn new(offset: usize, size: usize, kind: HipParamKind) -> Result<Self, BackendError> {
+        match kind {
+            HipParamKind::GlobalBuffer { .. } => {
+                if size != 8 {
+                    return Err(BackendError::InvalidCapability(
+                        "HIP global_buffer parameter width must be 8 bytes",
+                    ));
+                }
+            }
+            HipParamKind::ByValue => {
+                if size != 4 && size != 8 {
+                    return Err(BackendError::InvalidCapability(
+                        "HIP by_value parameter width must be 4 or 8 bytes",
+                    ));
+                }
+            }
+        }
+        let end = offset
+            .checked_add(size)
+            .ok_or(BackendError::InvalidCapability(
+                "HIP kernel parameter offset overflow",
+            ))?;
+        if end > MAX_KERNARG_BYTES {
+            return Err(BackendError::InvalidCapability(
+                "HIP kernel parameter exceeds MAX_KERNARG_BYTES",
+            ));
+        }
+        Ok(Self { offset, size, kind })
+    }
+
+    #[must_use]
+    pub const fn offset(self) -> usize {
+        self.offset
+    }
+
+    #[must_use]
+    pub const fn size(self) -> usize {
+        self.size
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> HipParamKind {
+        self.kind
+    }
+
+    #[must_use]
+    const fn end(self) -> usize {
+        self.offset + self.size
+    }
 }
 
 /// Parses an AMDGPU ELF64 code object and returns a map from kernel entry-point name to its
@@ -70,7 +127,25 @@ pub fn parse_code_object_kernels(
                 "kernel entry in `amdhsa.kernels` missing `.name`",
             ));
         };
-        let mut params = Vec::new();
+        if out.contains_key(name) {
+            return Err(BackendError::InvalidCapability(
+                "duplicate kernel `.name` entry in `amdhsa.kernels`",
+            ));
+        }
+        let wf_size = map_get_usize(k_map, ".wavefront_size")?;
+        if wf_size != REQUIRED_WAVEFRONT_SIZE {
+            return Err(BackendError::InvalidCapability(
+                "compiled HIP kernel `.wavefront_size` is not 32; wave64 code objects are refused",
+            ));
+        }
+        let kernarg_seg_size = map_get_usize(k_map, ".kernarg_segment_size")?;
+        if kernarg_seg_size > MAX_KERNARG_BYTES {
+            return Err(BackendError::InvalidCapability(
+                "compiled HIP kernel `.kernarg_segment_size` exceeds MAX_KERNARG_BYTES",
+            ));
+        }
+
+        let mut params: Vec<HipParamSpec> = Vec::new();
         if let Some(args_val) = map_get(k_map, ".args") {
             let MsgVal::Array(args_list) = args_val else {
                 return Err(BackendError::InvalidCapability(
@@ -94,10 +169,23 @@ pub fn parse_code_object_kernels(
                 let offset = map_get_usize(arg_map, ".offset")?;
                 let size = map_get_usize(arg_map, ".size")?;
                 let kind = match vkind.as_str() {
-                    "global_buffer" | "dynamic_shared_pointer" => {
+                    "global_buffer" => {
                         let writable = match map_get(arg_map, ".actual_access") {
                             Some(MsgVal::Str(acc)) => acc != "read_only",
-                            _ => true,
+                            None => true,
+                            Some(
+                                MsgVal::Nil
+                                | MsgVal::Bool
+                                | MsgVal::Uint(_)
+                                | MsgVal::Int(_)
+                                | MsgVal::Bytes
+                                | MsgVal::Array(_)
+                                | MsgVal::Map(_),
+                            ) => {
+                                return Err(BackendError::InvalidCapability(
+                                    "AMDGPU `.actual_access` metadata field is not a string",
+                                ));
+                            }
                         };
                         HipParamKind::GlobalBuffer { writable }
                     }
@@ -108,7 +196,21 @@ pub fn parse_code_object_kernels(
                         ));
                     }
                 };
-                params.push(HipParamSpec { offset, size, kind });
+                let spec = HipParamSpec::new(offset, size, kind)?;
+                if spec.end() > kernarg_seg_size {
+                    return Err(BackendError::InvalidCapability(
+                        "HIP kernel parameter exceeds `.kernarg_segment_size`",
+                    ));
+                }
+                if params
+                    .iter()
+                    .any(|prev| spec.offset() < prev.end() && prev.offset() < spec.end())
+                {
+                    return Err(BackendError::InvalidCapability(
+                        "HIP kernel parameter byte ranges overlap in `.args`",
+                    ));
+                }
+                params.push(spec);
             }
         }
         out.insert(name.clone(), params);
@@ -128,19 +230,26 @@ pub fn pack_hip_kernel_args(
         ));
     }
     let mut total_bytes = 0usize;
-    for (&arg, spec) in args.iter().zip(expected.iter()) {
-        validate_arg_against_spec(arg, *spec)?;
-        let end = spec
-            .offset
-            .checked_add(spec.size)
-            .ok_or(BackendError::InvalidCapability(
-                "HIP kernel parameter offset overflow",
-            ))?;
-        total_bytes = total_bytes.max(end);
+    for (idx, (&arg, &spec)) in args.iter().zip(expected.iter()).enumerate() {
+        validate_arg_against_spec(arg, spec)?;
+        if spec.end() > MAX_KERNARG_BYTES {
+            return Err(BackendError::InvalidCapability(
+                "HIP kernel parameter exceeds MAX_KERNARG_BYTES",
+            ));
+        }
+        if expected[..idx]
+            .iter()
+            .any(|prev| spec.offset() < prev.end() && prev.offset() < spec.end())
+        {
+            return Err(BackendError::InvalidCapability(
+                "HIP kernel parameter byte ranges overlap",
+            ));
+        }
+        total_bytes = total_bytes.max(spec.end());
     }
     let mut buf = vec![0u8; total_bytes];
-    for (&arg, spec) in args.iter().zip(expected.iter()) {
-        let dst = &mut buf[spec.offset..spec.offset + spec.size];
+    for (&arg, &spec) in args.iter().zip(expected.iter()) {
+        let dst = &mut buf[spec.offset()..spec.end()];
         match arg {
             KernelArg::DevPtr(p) => dst.copy_from_slice(&p.raw().to_ne_bytes()),
             KernelArg::NullDevPtr => dst.copy_from_slice(&0u64.to_ne_bytes()),
@@ -155,9 +264,9 @@ pub fn pack_hip_kernel_args(
 }
 
 fn validate_arg_against_spec(arg: KernelArg, spec: HipParamSpec) -> Result<(), BackendError> {
-    match (arg, spec.kind) {
+    match (arg, spec.kind()) {
         (KernelArg::DevPtr(ptr), HipParamKind::GlobalBuffer { writable }) => {
-            if spec.size != 8 {
+            if spec.size() != 8 {
                 return Err(BackendError::InvalidCapability(
                     "HIP global_buffer parameter width must be 8 bytes",
                 ));
@@ -170,21 +279,41 @@ fn validate_arg_against_spec(arg: KernelArg, spec: HipParamSpec) -> Result<(), B
             Ok(())
         }
         (KernelArg::NullDevPtr, HipParamKind::GlobalBuffer { .. }) => {
-            if spec.size != 8 {
+            if spec.size() != 8 {
                 return Err(BackendError::InvalidCapability(
                     "HIP global_buffer parameter width must be 8 bytes",
                 ));
             }
             Ok(())
         }
-        (KernelArg::U32(_) | KernelArg::I32(_) | KernelArg::F32(_), HipParamKind::ByValue)
-            if spec.size == 4 =>
-        {
-            Ok(())
+        (KernelArg::U32(_) | KernelArg::I32(_) | KernelArg::F32(_), HipParamKind::ByValue) => {
+            if spec.size() == 4 {
+                Ok(())
+            } else {
+                Err(BackendError::InvalidCapability(
+                    "HIP 32-bit scalar argument passed to non-4-byte parameter",
+                ))
+            }
         }
-        (KernelArg::U64(_) | KernelArg::I64(_), HipParamKind::ByValue) if spec.size == 8 => Ok(()),
-        _ => Err(BackendError::InvalidCapability(
-            "HIP kernel launch argument kind or byte width does not match compiled function parameter",
+        (KernelArg::U64(_) | KernelArg::I64(_), HipParamKind::ByValue) => {
+            if spec.size() == 8 {
+                Ok(())
+            } else {
+                Err(BackendError::InvalidCapability(
+                    "HIP 64-bit scalar argument passed to non-8-byte parameter",
+                ))
+            }
+        }
+        (KernelArg::DevPtr(_) | KernelArg::NullDevPtr, HipParamKind::ByValue)
+        | (
+            KernelArg::U32(_)
+            | KernelArg::I32(_)
+            | KernelArg::U64(_)
+            | KernelArg::I64(_)
+            | KernelArg::F32(_),
+            HipParamKind::GlobalBuffer { .. },
+        ) => Err(BackendError::InvalidCapability(
+            "HIP kernel launch argument kind does not match compiled function parameter",
         )),
     }
 }
@@ -341,7 +470,15 @@ fn map_get_usize(entries: &[(String, MsgVal)], key: &str) -> Result<usize, Backe
         Some(MsgVal::Int(v)) => usize::try_from(*v).map_err(|_| {
             BackendError::InvalidCapability("AMDGPU metadata negative or overflowing integer")
         }),
-        _ => Err(BackendError::InvalidCapability(
+        None
+        | Some(
+            MsgVal::Nil
+            | MsgVal::Bool
+            | MsgVal::Str(_)
+            | MsgVal::Bytes
+            | MsgVal::Array(_)
+            | MsgVal::Map(_),
+        ) => Err(BackendError::InvalidCapability(
             "AMDGPU metadata missing required integer field",
         )),
     }
@@ -585,19 +722,17 @@ mod tests {
     #[test]
     fn parses_amdgpu_metadata_skips_hidden_args_and_enforces_pack_abi() -> Result<(), BackendError>
     {
-        // { "amdhsa.kernels": [ { ".name": "fwe_test", ".args": [
-        //   { ".offset": 0, ".size": 8, ".value_kind": "global_buffer", ".actual_access": "read_only" },
-        //   { ".offset": 8, ".size": 8, ".value_kind": "global_buffer", ".actual_access": "write_only" },
-        //   { ".offset": 16, ".size": 4, ".value_kind": "by_value" },
-        //   { ".offset": 24, ".size": 4, ".value_kind": "hidden_block_count_x" }
-        // ] } ] }
         let mut mp = Vec::new();
         mp.push(0x81); // map(1)
         mp_str(&mut mp, "amdhsa.kernels");
         mp.push(0x91); // array(1)
-        mp.push(0x82); // map(2)
+        mp.push(0x84); // map(4)
         mp_str(&mut mp, ".name");
         mp_str(&mut mp, "fwe_test");
+        mp_str(&mut mp, ".wavefront_size");
+        mp.push(32);
+        mp_str(&mut mp, ".kernarg_segment_size");
+        mp.push(32);
         mp_str(&mut mp, ".args");
         mp.push(0x94); // array(4)
 
@@ -685,6 +820,36 @@ mod tests {
             .is_err()
         );
         assert!(pack_hip_kernel_args(&[KernelArg::DevPtr(ro_ptr)], specs).is_err());
+
+        // Reject wave64 `.wavefront_size`, oversized `.kernarg_segment_size`, overlapping parameter
+        // offsets, out-of-bounds parameter offsets, and `dynamic_shared_pointer`.
+        assert!(HipParamSpec::new(MAX_KERNARG_BYTES, 4, HipParamKind::ByValue).is_err());
+        assert!(HipParamSpec::new(0, 2, HipParamKind::ByValue).is_err());
+
+        let mut wave64_mp = Vec::new();
+        wave64_mp.push(0x81);
+        mp_str(&mut wave64_mp, "amdhsa.kernels");
+        wave64_mp.push(0x91);
+        wave64_mp.push(0x83);
+        mp_str(&mut wave64_mp, ".name");
+        mp_str(&mut wave64_mp, "bad_wave64");
+        mp_str(&mut wave64_mp, ".wavefront_size");
+        wave64_mp.push(64);
+        mp_str(&mut wave64_mp, ".kernarg_segment_size");
+        wave64_mp.push(8);
+        assert!(parse_code_object_kernels(&build_synthetic_amdgpu_elf(&wave64_mp)).is_err());
+
+        let overlap_specs = [
+            HipParamSpec::new(0, 8, HipParamKind::GlobalBuffer { writable: true })?,
+            HipParamSpec::new(4, 4, HipParamKind::ByValue)?,
+        ];
+        assert!(
+            pack_hip_kernel_args(
+                &[KernelArg::DevPtr(rw_ptr), KernelArg::U32(1)],
+                &overlap_specs
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

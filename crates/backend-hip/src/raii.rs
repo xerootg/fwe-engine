@@ -95,17 +95,22 @@ impl HipContext {
             .trim()
             .to_owned();
 
-        // Query `hipDeviceProp_tR0600` (1472 bytes, with generous tail slack for future ROCm fields)
+        // Query `hipDeviceProp_tR0600` (1472 bytes, align 8, with tail slack for future ROCm fields)
         // to read `gcnArchName` at its verified offset 1160.
-        let mut prop_buf = [0u8; HIP_DEVICE_PROP_R0600_BYTES + 512];
-        // SAFETY: `prop_buf` is zeroed and at least `sizeof(hipDeviceProp_tR0600)` bytes.
+        #[repr(C, align(8))]
+        struct AlignedDevicePropBuf([u8; HIP_DEVICE_PROP_R0600_BYTES + 512]);
+        let mut prop_buf = AlignedDevicePropBuf([0u8; HIP_DEVICE_PROP_R0600_BYTES + 512]);
+        // SAFETY: `prop_buf` is 8-byte aligned, zeroed, and >= `sizeof(hipDeviceProp_tR0600)` bytes.
         check_hip(
             unsafe {
-                (api.hip_get_device_properties)(prop_buf.as_mut_ptr().cast::<c_void>(), ordinal_i32)
+                (api.hip_get_device_properties)(
+                    prop_buf.0.as_mut_ptr().cast::<c_void>(),
+                    ordinal_i32,
+                )
             },
             "hipGetDevicePropertiesR0600 failed",
         )?;
-        let arch_slice = &prop_buf[HIP_DEVICE_PROP_GCN_ARCH_NAME_OFFSET
+        let arch_slice = &prop_buf.0[HIP_DEVICE_PROP_GCN_ARCH_NAME_OFFSET
             ..HIP_DEVICE_PROP_GCN_ARCH_NAME_OFFSET + HIP_DEVICE_PROP_GCN_ARCH_NAME_LEN];
         let arch_end = arch_slice
             .iter()
