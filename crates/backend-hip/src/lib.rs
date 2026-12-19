@@ -261,12 +261,11 @@ impl HipBackend {
             .any(|dp| range_contains(dp.raw(), dp.byte_len(), start, end));
         // Read-only registered host regions can only match read-only `DevicePtr` handles; a writable
         // `DevicePtr::new(raw, len)` forged over a registered address is rejected.
-        let in_registered = ptr.is_read_only()
-            && self
-                .live
-                .registered_regions
-                .iter()
-                .any(|r| range_contains(r.device_ptr().raw(), r.byte_len(), start, end));
+        let in_registered = self
+            .live
+            .registered_regions
+            .iter()
+            .any(|r| registered_range_matches(r.device_ptr(), ptr));
         if in_device || in_mapped_host || in_registered {
             Ok(())
         } else {
@@ -277,6 +276,7 @@ impl HipBackend {
     }
 }
 
+#[cfg(any(test, all(feature = "hip", target_os = "linux")))]
 fn range_contains(base: u64, cap_bytes: usize, start: u64, end: u64) -> bool {
     u64::try_from(cap_bytes)
         .ok()
@@ -284,7 +284,7 @@ fn range_contains(base: u64, cap_bytes: usize, start: u64, end: u64) -> bool {
         .is_some_and(|limit| start >= base && end <= limit)
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "hip", target_os = "linux")))]
 fn registered_range_matches(reg_ptr: DevicePtr, query_ptr: DevicePtr) -> bool {
     let Ok(len_u64) = u64::try_from(query_ptr.byte_len()) else {
         return false;
