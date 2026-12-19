@@ -14,11 +14,9 @@ use fwe_core::ops::GdnOutputGateAct;
 use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0};
 use fwe_core::tensor::{ColumnBatch, MAX_DECODE_COLUMNS};
 
+use crate::nvrtc::STATE_UNIT;
 use crate::raii::{CudaBuffer, CudaContext, CudaModule, CudaPinnedBuffer, CudaStream};
 use crate::sys::{CuDevicePtr, CuFunction};
-
-/// Embedded minimal `.cu` state kernels compiled at runtime via NVRTC for the host GPU arch.
-pub(crate) const STATE_KERNEL_SOURCE: &str = include_str!("../kernels/qwen35_state.cu");
 
 /// Maximum per-head dimension supported by the single-block online Flash-Decoding & GDN kernels.
 const MAX_CUDA_HEAD_DIM: usize = 256;
@@ -136,8 +134,7 @@ impl CudaStateArena {
         if self.module.is_some() {
             return Ok(());
         }
-        let module =
-            CudaModule::compile_and_load(Arc::clone(ctx), STATE_KERNEL_SOURCE, "qwen35_state.cu")?;
+        let module = CudaModule::compile_and_load(Arc::clone(ctx), &STATE_UNIT)?;
         let kernels = StateKernels::load(&module)?;
         self.module = Some(module);
         self.kernels = Some(kernels);

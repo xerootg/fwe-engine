@@ -2,16 +2,16 @@
 //! streams, and NVRTC-compiled PTX kernel modules.
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::sync::Arc;
 
 use fwe_core::backend::BackendError;
 
+use crate::nvrtc::{ComputeArch, KernelUnit, NvrtcOptions, compile_to_ptx};
 use crate::sys::{
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_NON_BLOCKING, CUDA_SUCCESS, CuContext, CuDevice,
-    CuDevicePtr, CuFunction, CuModule, CuResult, CuStream, CudaDriverApi, NVRTC_SUCCESS, NvrtcApi,
-    NvrtcProgram,
+    CuDevicePtr, CuFunction, CuModule, CuResult, CuStream, CudaDriverApi,
 };
 
 fn check_cu(res: CuResult, msg: &'static str) -> Result<(), BackendError> {
@@ -555,18 +555,22 @@ unsafe impl Send for CudaModule {}
 unsafe impl Sync for CudaModule {}
 
 impl CudaModule {
-    /// Compiles CUDA C source with `libnvrtc.so` for the device's compute capability and loads PTX.
+    /// Compiles `unit` with NVRTC for the context's device using [`NvrtcOptions::engine`] and
+    /// loads the PTX.
     pub fn compile_and_load(
         ctx: Arc<CudaContext>,
-        source: &str,
-        unit_name: &str,
+        unit: &KernelUnit,
     ) -> Result<Self, BackendError> {
-        let ptx = compile_cu_to_ptx(source, unit_name, ctx.compute_capability())?;
+        let (major, minor) = ctx.compute_capability();
+        let options = NvrtcOptions::engine(ComputeArch::new(major, minor)?);
+        let ptx = compile_to_ptx(unit, &options)?;
         ctx.make_current()?;
         let mut raw: CuModule = core::ptr::null_mut();
         // SAFETY: `ptx` is NUL-terminated PTX text valid for the duration of `cuModuleLoadData`.
         check_cu(
-            unsafe { (ctx.api().cu_module_load_data)(&mut raw, ptx.as_ptr().cast::<c_void>()) },
+            unsafe {
+                (ctx.api().cu_module_load_data)(&mut raw, ptx.as_bytes().as_ptr().cast::<c_void>())
+            },
             "cuModuleLoadData failed",
         )?;
         Ok(Self { ctx, raw })
@@ -630,82 +634,4 @@ impl Drop for CudaModule {
             let _ = (self.ctx.api().cu_module_unload)(self.raw);
         }
     }
-}
-
-fn compile_cu_to_ptx(
-    source: &str,
-    unit_name: &str,
-    compute_cap: (u32, u32),
-) -> Result<Vec<u8>, BackendError> {
-    let nvrtc = NvrtcApi::load()?;
-    let src_c = CString::new(source)
-        .map_err(|_| BackendError::InvalidCapability("CUDA kernel source contains NUL byte"))?;
-    let name_c = CString::new(unit_name)
-        .map_err(|_| BackendError::InvalidCapability("CUDA unit name contains NUL byte"))?;
-    let arch_opt = CString::new(format!(
-        "--gpu-architecture=compute_{}{}",
-        compute_cap.0, compute_cap.1
-    ))
-    .map_err(|_| BackendError::InvalidCapability("invalid compute arch string"))?;
-
-    let mut prog: NvrtcProgram = core::ptr::null_mut();
-    // SAFETY: valid CStrings and out pointer.
-    let rc = unsafe {
-        (nvrtc.create_program)(
-            &mut prog,
-            src_c.as_ptr(),
-            name_c.as_ptr(),
-            0,
-            core::ptr::null(),
-            core::ptr::null(),
-        )
-    };
-    if rc != NVRTC_SUCCESS {
-        return Err(BackendError::HardwareUnavailable(
-            "nvrtcCreateProgram failed",
-        ));
-    }
-
-    struct ProgGuard<'a> {
-        nvrtc: &'a NvrtcApi,
-        prog: NvrtcProgram,
-    }
-    impl Drop for ProgGuard<'_> {
-        fn drop(&mut self) {
-            if !self.prog.is_null() {
-                // SAFETY: destroys live `nvrtcProgram` once on scope exit.
-                unsafe {
-                    let _ = (self.nvrtc.destroy_program)(&mut self.prog);
-                }
-            }
-        }
-    }
-    let _guard = ProgGuard {
-        nvrtc: &nvrtc,
-        prog,
-    };
-
-    let opts = [arch_opt.as_ptr()];
-    // SAFETY: `opts` contains valid NUL-terminated option strings.
-    let rc_compile = unsafe { (nvrtc.compile_program)(prog, opts.len() as c_int, opts.as_ptr()) };
-    if rc_compile != NVRTC_SUCCESS {
-        return Err(BackendError::HardwareUnavailable(
-            "NVRTC failed to compile CUDA kernel source",
-        ));
-    }
-
-    let mut ptx_size: usize = 0;
-    // SAFETY: valid out pointer on compiled `prog`.
-    if unsafe { (nvrtc.get_ptx_size)(prog, &mut ptx_size) } != NVRTC_SUCCESS || ptx_size == 0 {
-        return Err(BackendError::HardwareUnavailable("nvrtcGetPTXSize failed"));
-    }
-    let mut ptx = vec![0u8; ptx_size];
-    // SAFETY: `ptx` has `ptx_size` writable bytes.
-    if unsafe { (nvrtc.get_ptx)(prog, ptx.as_mut_ptr().cast::<c_char>()) } != NVRTC_SUCCESS {
-        return Err(BackendError::HardwareUnavailable("nvrtcGetPTX failed"));
-    }
-    if ptx.last().copied() != Some(0) {
-        ptx.push(0);
-    }
-    Ok(ptx)
 }

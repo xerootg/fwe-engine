@@ -11,6 +11,7 @@ mod q8k_bench;
 mod qwen4_fpga;
 mod qwen4_model;
 mod server;
+mod verify_nvrtc;
 
 use std::env;
 use std::io::{self, Write};
@@ -97,6 +98,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             cmd_verify_cuda_state()
         }
+        "verify-nvrtc" => verify_nvrtc::cmd_verify_nvrtc(&args[1..]),
         "verify-fpga" => cmd_verify_fpga(&args[1..]),
         "bench-fpga-calls" => fpga_call_bench::cmd_bench_fpga_calls(&args[1..]),
         "bench-fpga-queue" => fpga_queue_bench::cmd_bench_fpga_queue(&args[1..]),
@@ -151,6 +153,9 @@ fn print_usage() {
     );
     println!(
         "  verify-cuda-state                  Verify GPU-resident KV (F32/F16/Q8_0) + GDN state & rollback"
+    );
+    println!(
+        "  verify-nvrtc --arch 86,90,121      Compile every CUDA kernel unit with NVRTC (no GPU needed)"
     );
     println!(
         "  verify-fpga [--dev /dev/xdma0] [--rows N] [--cols N]  Verify bit-exact FPGA XDMA hardware"
