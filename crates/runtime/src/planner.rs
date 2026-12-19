@@ -138,6 +138,21 @@ impl PlacementPlanner {
         inventory: &DeviceInventory,
         policy: PlacementPolicy,
     ) -> Result<ExecutionPlan, PlanError> {
+        if !inventory.cpu().supports_format(WeightFormat::CpuTiledIq4Xs) {
+            return Err(PlanError::UnsupportedWeightFormat {
+                device: DeviceKind::Cpu,
+                format: WeightFormat::CpuTiledIq4Xs,
+            });
+        }
+        if let Some(gpu) = inventory.gpu()
+            && !gpu.supports_format(WeightFormat::GpuWarpIq4Xs)
+        {
+            return Err(PlanError::UnsupportedWeightFormat {
+                device: DeviceKind::Cuda,
+                format: WeightFormat::GpuWarpIq4Xs,
+            });
+        }
+
         let gpu_present = inventory.gpu().is_some();
         let output_head_device = if gpu_present {
             DeviceKind::Cuda
@@ -147,13 +162,15 @@ impl PlacementPlanner {
 
         let (fpga_format, fpga_bw_share, fpga_budget_bytes) = match inventory.fpga() {
             Some(fpga) => {
-                let fmt = if fpga
-                    .supported_formats()
-                    .contains(&WeightFormat::FpgaCptcTrellis)
-                {
+                let fmt = if fpga.supports_format(WeightFormat::FpgaCptcTrellis) {
                     WeightFormat::FpgaCptcTrellis
-                } else {
+                } else if fpga.supports_format(WeightFormat::FpgaBurstIq4Xs) {
                     WeightFormat::FpgaBurstIq4Xs
+                } else {
+                    return Err(PlanError::UnsupportedWeightFormat {
+                        device: DeviceKind::Fpga,
+                        format: WeightFormat::FpgaBurstIq4Xs,
+                    });
                 };
                 // Dense 2-bit trellis roughly doubles effective weight bandwidth per GB/s of DDR4.
                 let effective_fpga_bw = match fmt {
@@ -289,6 +306,10 @@ pub enum PlanError {
         expected: DeviceKind,
         actual: DeviceKind,
     },
+    UnsupportedWeightFormat {
+        device: DeviceKind,
+        format: WeightFormat,
+    },
     Tensor(TensorError),
     Internal,
 }
@@ -305,6 +326,12 @@ impl fmt::Display for PlanError {
             Self::WrongDeviceKind { expected, actual } => {
                 write!(f, "device slot expects {expected:?}, got {actual:?}")
             }
+            Self::UnsupportedWeightFormat { device, format } => {
+                write!(
+                    f,
+                    "device {device:?} does not advertise required packed format {format:?}"
+                )
+            }
             Self::Tensor(err) => write!(f, "tensor geometry error: {err}"),
             Self::Internal => write!(f, "internal planner invariant violation"),
         }
@@ -315,6 +342,8 @@ impl std::error::Error for PlanError {}
 
 #[cfg(test)]
 mod tests {
+    use fwe_core::ggml_quant::QuantType;
+
     use super::*;
 
     #[test]
@@ -328,6 +357,7 @@ mod tests {
             70.0,
             25 * 1024 * 1024,
             vec![WeightFormat::CpuTiledIq4Xs],
+            QuantType::ALL.to_vec(),
         )?;
         let gpu = DeviceCapabilities::new(
             DeviceKind::Cuda,
@@ -336,6 +366,7 @@ mod tests {
             168.0,
             2 * 1024 * 1024,
             vec![WeightFormat::GpuWarpIq4Xs],
+            vec![QuantType::Q4K, QuantType::Iq4Xs],
         )?;
         let fpga = DeviceCapabilities::new(
             DeviceKind::Fpga,
@@ -344,6 +375,7 @@ mod tests {
             7.66,
             2_304 * 1024,
             vec![WeightFormat::FpgaBurstIq4Xs],
+            vec![QuantType::Iq4Xs],
         )?;
         let inv = DeviceInventory::new(cpu, Some(gpu), Some(fpga))?;
         let plan = PlacementPlanner::plan(&model, &inv, PlacementPolicy::RoleSplit)?;
@@ -365,6 +397,50 @@ mod tests {
             assert_eq!(split.cpu_rows.start(), fpga_rows.end());
             assert_eq!(split.cpu_rows.end(), model.intermediate_size());
         }
+
+        let cpu_ok = DeviceCapabilities::new(
+            DeviceKind::Cpu,
+            "Host DDR5 CPU",
+            32 * 1024 * 1024 * 1024,
+            70.0,
+            25 * 1024 * 1024,
+            vec![WeightFormat::CpuTiledIq4Xs],
+            QuantType::ALL.to_vec(),
+        )?;
+        let gguf_only_fpga = DeviceCapabilities::new(
+            DeviceKind::Fpga,
+            "GGUF-only FPGA",
+            2 * 1024 * 1024 * 1024,
+            7.66,
+            2_304 * 1024,
+            Vec::new(),
+            vec![QuantType::Iq4Xs],
+        )?;
+        let inv_bad_fpga = DeviceInventory::new(cpu_ok.clone(), None, Some(gguf_only_fpga))?;
+        assert_eq!(
+            PlacementPlanner::plan(&model, &inv_bad_fpga, PlacementPolicy::RoleSplit),
+            Err(PlanError::UnsupportedWeightFormat {
+                device: DeviceKind::Fpga,
+                format: WeightFormat::FpgaBurstIq4Xs,
+            })
+        );
+        let gguf_only_gpu = DeviceCapabilities::new(
+            DeviceKind::Cuda,
+            "GGUF-only GPU",
+            6 * 1024 * 1024 * 1024,
+            168.0,
+            2 * 1024 * 1024,
+            Vec::new(),
+            vec![QuantType::Q4K],
+        )?;
+        let inv_bad_gpu = DeviceInventory::new(cpu_ok, Some(gguf_only_gpu), None)?;
+        assert_eq!(
+            PlacementPlanner::plan(&model, &inv_bad_gpu, PlacementPolicy::RoleSplit),
+            Err(PlanError::UnsupportedWeightFormat {
+                device: DeviceKind::Cuda,
+                format: WeightFormat::GpuWarpIq4Xs,
+            })
+        );
         Ok(())
     }
 }

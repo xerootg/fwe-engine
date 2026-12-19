@@ -31,6 +31,24 @@ pub enum QuantType {
 }
 
 impl QuantType {
+    /// Complete ordered list of GGML quantization formats supported by `fwe-core`.
+    pub const ALL: [Self; 14] = [
+        Self::F32,
+        Self::F16,
+        Self::Bf16,
+        Self::Q8_0,
+        Self::Q2K,
+        Self::Q3K,
+        Self::Q4K,
+        Self::Q5K,
+        Self::Q6K,
+        Self::Iq2Xs,
+        Self::Iq3Xxs,
+        Self::Iq4Nl,
+        Self::Iq3S,
+        Self::Iq4Xs,
+    ];
+
     /// Number of scalar elements encoded per quantization block.
     #[must_use]
     pub const fn block_elements(self) -> usize {

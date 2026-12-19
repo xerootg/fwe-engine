@@ -1,9 +1,63 @@
 //! Cohesive execution backend traits and capability descriptors.
 
+use core::ffi::CStr;
 use core::fmt;
+use std::sync::Arc;
 
+use crate::ggml_quant::QuantType;
 use crate::quant::{Iq4XsBlock, Q8KBlock, QuantError, vec_dot_iq4_xs_q8_k};
 use crate::tensor::{ColumnBatch, DeviceKind, MatrixShape, RowRange, WeightFormat};
+
+/// Validated non-empty, reference-counted host byte region (`mmap` or owned buffer) kept alive
+/// while registered in a device's address space via [`DeviceAllocator::register_host`].
+#[derive(Clone)]
+pub struct SharedHostRegion(Arc<dyn AsRef<[u8]> + Send + Sync>);
+
+impl fmt::Debug for SharedHostRegion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedHostRegion")
+            .field("byte_len", &self.byte_len())
+            .finish()
+    }
+}
+
+impl SharedHostRegion {
+    /// Wraps a non-empty host byte owner (`Vec<u8>`, `Box<[u8]>`, `mmap` wrapper) for safe
+    /// registration into a device's address space.
+    pub fn new<T>(owner: T) -> Result<Self, BackendError>
+    where
+        T: AsRef<[u8]> + Send + Sync + 'static,
+    {
+        if owner.as_ref().is_empty() {
+            return Err(BackendError::InvalidCapability(
+                "registered host region cannot be empty",
+            ));
+        }
+        Ok(Self(Arc::new(owner)))
+    }
+
+    /// Wraps an already reference-counted non-empty host byte owner.
+    pub fn from_arc(owner: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Result<Self, BackendError> {
+        if AsRef::<[u8]>::as_ref(&*owner).is_empty() {
+            return Err(BackendError::InvalidCapability(
+                "registered host region cannot be empty",
+            ));
+        }
+        Ok(Self(owner))
+    }
+
+    /// Underlying non-empty host byte slice.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        AsRef::<[u8]>::as_ref(&*self.0)
+    }
+
+    /// Length in bytes (guaranteed `> 0`).
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.as_bytes().len()
+    }
+}
 
 /// Static hardware capability profile used by the placement planner.
 #[derive(Debug, Clone, PartialEq)]
@@ -14,10 +68,12 @@ pub struct DeviceCapabilities {
     sustained_bandwidth_gbps: f64,
     on_chip_sram_bytes: usize,
     supported_formats: Vec<WeightFormat>,
+    supported_quants: Vec<QuantType>,
 }
 
 impl DeviceCapabilities {
-    /// Constructs a validated device capability descriptor.
+    /// Constructs a validated device capability descriptor advertising packed [`WeightFormat`]s
+    /// and native GGML [`QuantType`] execution support.
     pub fn new(
         device: DeviceKind,
         name: impl Into<String>,
@@ -25,6 +81,7 @@ impl DeviceCapabilities {
         sustained_bandwidth_gbps: f64,
         on_chip_sram_bytes: usize,
         supported_formats: Vec<WeightFormat>,
+        supported_quants: Vec<QuantType>,
     ) -> Result<Self, BackendError> {
         let name = name.into();
         if name.trim().is_empty() {
@@ -38,9 +95,9 @@ impl DeviceCapabilities {
                 "sustained_bandwidth_gbps must be finite and positive",
             ));
         }
-        if supported_formats.is_empty() {
+        if supported_formats.is_empty() && supported_quants.is_empty() {
             return Err(BackendError::InvalidCapability(
-                "supported_formats cannot be empty",
+                "device must advertise at least one WeightFormat or QuantType",
             ));
         }
         if supported_formats
@@ -51,6 +108,20 @@ impl DeviceCapabilities {
                 "every supported format must match the device kind",
             ));
         }
+        for (i, fmt) in supported_formats.iter().enumerate() {
+            if supported_formats[..i].contains(fmt) {
+                return Err(BackendError::InvalidCapability(
+                    "supported_formats contains duplicate entries",
+                ));
+            }
+        }
+        for (i, qt) in supported_quants.iter().enumerate() {
+            if supported_quants[..i].contains(qt) {
+                return Err(BackendError::InvalidCapability(
+                    "supported_quants contains duplicate entries",
+                ));
+            }
+        }
         Ok(Self {
             device,
             name,
@@ -58,6 +129,7 @@ impl DeviceCapabilities {
             sustained_bandwidth_gbps,
             on_chip_sram_bytes,
             supported_formats,
+            supported_quants,
         })
     }
 
@@ -90,6 +162,536 @@ impl DeviceCapabilities {
     pub fn supported_formats(&self) -> &[WeightFormat] {
         &self.supported_formats
     }
+
+    #[must_use]
+    pub fn supported_quants(&self) -> &[QuantType] {
+        &self.supported_quants
+    }
+
+    #[must_use]
+    pub fn supports_format(&self, format: WeightFormat) -> bool {
+        self.supported_formats.contains(&format)
+    }
+
+    #[must_use]
+    pub fn supports_quant(&self, qtype: QuantType) -> bool {
+        self.supported_quants.contains(&qtype)
+    }
+}
+
+/// Concrete compute target descriptor (for example `"compute_121"` or `"gfx1151"`).
+pub trait DeviceTarget: fmt::Debug + Send + Sync {
+    /// Compiler / ISA target identifier.
+    fn id(&self) -> &str;
+
+    /// Hardware warp / wavefront / sub-group lane width.
+    fn lane_width(&self) -> u32;
+
+    /// Per-block / per-workgroup addressable shared memory capacity in bytes.
+    fn shared_bytes(&self) -> usize;
+
+    /// Whether host CPU and device share unified physical memory without PCIe staging.
+    fn unified_memory(&self) -> bool;
+}
+
+const fn is_blank_ascii(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_whitespace() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validation failure when constructing a [`KernelUnit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelUnitError(&'static str);
+
+impl KernelUnitError {
+    /// Human-readable invariant message.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        self.0
+    }
+}
+
+impl fmt::Display for KernelUnitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for KernelUnitError {}
+
+impl From<KernelUnitError> for BackendError {
+    fn from(err: KernelUnitError) -> Self {
+        Self::InvalidCapability(err.0)
+    }
+}
+
+/// One embedded device-kernel translation unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelUnit {
+    name: &'static str,
+    source: &'static str,
+}
+
+impl KernelUnit {
+    /// Constructs a validated embedded translation unit, rejecting empty or whitespace-only
+    /// `name` or `source` without panicking.
+    pub const fn new(name: &'static str, source: &'static str) -> Result<Self, KernelUnitError> {
+        if is_blank_ascii(name) {
+            return Err(KernelUnitError("kernel unit name must be non-empty"));
+        }
+        if is_blank_ascii(source) {
+            return Err(KernelUnitError("kernel unit source must be non-empty"));
+        }
+        Ok(Self { name, source })
+    }
+
+    /// File name of the unit under `kernels/`, used as the runtime compiler program name.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Full device C/C++ source text.
+    #[must_use]
+    pub const fn source(&self) -> &'static str {
+        self.source
+    }
+}
+
+/// Shipped kernel translation units, exported entry points, and target prelude for a backend.
+pub trait KernelBundle: fmt::Debug + Send + Sync {
+    /// Embedded device translation units owned by this bundle.
+    fn units(&self) -> &[KernelUnit];
+
+    /// Extern `"C"` kernel entry points exported across [`Self::units`].
+    fn entry_points(&self) -> &[&'static CStr];
+
+    /// Per-target vendor prelude prepended before shared kernel source.
+    fn prelude(&self, target: &dyn DeviceTarget) -> &str;
+}
+
+/// Vendor-neutral options passed to [`DeviceCodeCompiler::compile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileOptions {
+    fast_math: bool,
+    prelude: String,
+}
+
+impl CompileOptions {
+    /// Engine compile profile: exact floating-point rules (`fast_math = false`), empty prelude.
+    #[must_use]
+    pub const fn engine() -> Self {
+        Self {
+            fast_math: false,
+            prelude: String::new(),
+        }
+    }
+
+    /// Enables approximate fast-math flags for compile-compatibility verification only.
+    #[must_use]
+    pub fn with_fast_math(mut self) -> Self {
+        self.fast_math = true;
+        self
+    }
+
+    /// Prepends `prelude` ahead of the translation unit's source text.
+    #[must_use]
+    pub fn with_prelude(mut self, prelude: impl Into<String>) -> Self {
+        self.prelude = prelude.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn fast_math(&self) -> bool {
+        self.fast_math
+    }
+
+    #[must_use]
+    pub fn prelude(&self) -> &str {
+        &self.prelude
+    }
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self::engine()
+    }
+}
+
+/// Compiled device module payload (for example PTX or per-gfx code object) ready for [`Launch::load_module`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledModule {
+    unit_name: String,
+    target: String,
+    code: Vec<u8>,
+}
+
+impl CompiledModule {
+    /// Constructs a validated non-empty compiled module artifact.
+    pub fn new(
+        unit_name: impl Into<String>,
+        target: impl Into<String>,
+        code: Vec<u8>,
+    ) -> Result<Self, BackendError> {
+        let unit_name = unit_name.into();
+        if unit_name.trim().is_empty() {
+            return Err(BackendError::InvalidCapability(
+                "compiled module unit_name must be non-empty",
+            ));
+        }
+        let target = target.into();
+        if target.trim().is_empty() {
+            return Err(BackendError::InvalidCapability(
+                "compiled module target must be non-empty",
+            ));
+        }
+        if code.is_empty() {
+            return Err(BackendError::InvalidCapability(
+                "compiled module code payload cannot be empty",
+            ));
+        }
+        Ok(Self {
+            unit_name,
+            target,
+            code,
+        })
+    }
+
+    #[must_use]
+    pub fn unit_name(&self) -> &str {
+        &self.unit_name
+    }
+
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.code
+    }
+
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.code
+    }
+}
+
+/// Runtime device-code compiler contract (NVRTC, hipRTC, SPIR-V toolchain) needing no live GPU.
+pub trait DeviceCodeCompiler: fmt::Debug + Send + Sync {
+    /// Target architecture identifiers supported by the loaded runtime compiler.
+    fn targets(&self) -> Result<Vec<String>, BackendError>;
+
+    /// Compiles `unit` for `target` under `opts`, returning [`BackendError::DeviceCodeCompile`]
+    /// with the full compiler diagnostic log on failure.
+    fn compile(
+        &self,
+        unit: &KernelUnit,
+        target: &str,
+        opts: &CompileOptions,
+    ) -> Result<CompiledModule, BackendError>;
+}
+
+/// Explicit host-memory coherence and mapping policy for [`DeviceAllocator::alloc_host`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostKind {
+    /// Page-locked host staging memory for explicit asynchronous DMA transfers.
+    Pinned,
+    /// Fine-grained coherent host memory accessible without explicit cache flushes.
+    Coherent,
+    /// Page-locked host memory mapped directly into the device's virtual address space.
+    Mapped,
+}
+
+/// Validated non-null, non-empty device virtual address range `[raw, raw + byte_len)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DevicePtr {
+    raw: u64,
+    byte_len: usize,
+    read_only: bool,
+}
+
+impl DevicePtr {
+    /// Constructs a validated read-write device address descriptor (`raw != 0` and `byte_len > 0`).
+    pub fn new(raw: u64, byte_len: usize) -> Result<Self, BackendError> {
+        Self::with_access(raw, byte_len, false)
+    }
+
+    /// Constructs a validated read-only device address descriptor (`raw != 0` and `byte_len > 0`),
+    /// used for immutable host mappings registered via [`DeviceAllocator::register_host`].
+    pub fn new_read_only(raw: u64, byte_len: usize) -> Result<Self, BackendError> {
+        Self::with_access(raw, byte_len, true)
+    }
+
+    fn with_access(raw: u64, byte_len: usize, read_only: bool) -> Result<Self, BackendError> {
+        if raw == 0 {
+            return Err(BackendError::InvalidCapability(
+                "device pointer address must be non-zero",
+            ));
+        }
+        if byte_len == 0 {
+            return Err(BackendError::InvalidCapability(
+                "device pointer byte_len must be > 0",
+            ));
+        }
+        let len_u64 = u64::try_from(byte_len)
+            .map_err(|_| BackendError::InvalidCapability("device pointer byte_len overflow"))?;
+        raw.checked_add(len_u64)
+            .ok_or(BackendError::InvalidCapability(
+                "device pointer address range overflow",
+            ))?;
+        Ok(Self {
+            raw,
+            byte_len,
+            read_only,
+        })
+    }
+
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.raw
+    }
+
+    #[must_use]
+    pub const fn byte_len(self) -> usize {
+        self.byte_len
+    }
+
+    /// Whether this device address range is mapped read-only in the device page tables.
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        self.read_only
+    }
+
+    /// Derives a validated non-empty sub-range `[offset, offset + len)` within `self`, preserving
+    /// its read-only protection bit.
+    pub fn slice(self, offset: usize, len: usize) -> Result<Self, BackendError> {
+        if len == 0 {
+            return Err(BackendError::InvalidCapability(
+                "device pointer slice length must be > 0",
+            ));
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or(BackendError::InvalidCapability(
+                "device pointer slice offset overflow",
+            ))?;
+        if end > self.byte_len {
+            return Err(BackendError::BufferBoundsExceeded {
+                buffer_len: self.byte_len,
+                offset,
+                len,
+            });
+        }
+        let off_u64 = u64::try_from(offset)
+            .map_err(|_| BackendError::InvalidCapability("device pointer offset overflow"))?;
+        Self::with_access(self.raw + off_u64, len, self.read_only)
+    }
+}
+
+/// Validated handle to a host allocation owned by a [`DeviceAllocator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HostBuffer {
+    id: u64,
+    kind: HostKind,
+    byte_len: usize,
+    mapped_device_ptr: Option<DevicePtr>,
+}
+
+impl HostBuffer {
+    /// Constructs a validated host buffer handle, requiring a matching [`DevicePtr`] when
+    /// `kind == HostKind::Mapped`.
+    pub fn new(
+        id: u64,
+        kind: HostKind,
+        byte_len: usize,
+        mapped_device_ptr: Option<DevicePtr>,
+    ) -> Result<Self, BackendError> {
+        if byte_len == 0 {
+            return Err(BackendError::InvalidCapability(
+                "host buffer byte_len must be > 0",
+            ));
+        }
+        match (kind, mapped_device_ptr) {
+            (HostKind::Pinned, Some(_)) => {
+                return Err(BackendError::InvalidCapability(
+                    "HostKind::Pinned buffer cannot carry a mapped DevicePtr",
+                ));
+            }
+            (HostKind::Pinned, None) | (HostKind::Coherent, None) => {}
+            (HostKind::Mapped, None) => {
+                return Err(BackendError::InvalidCapability(
+                    "HostKind::Mapped buffer requires a mapped DevicePtr",
+                ));
+            }
+            (HostKind::Mapped, Some(ptr)) | (HostKind::Coherent, Some(ptr)) => {
+                if ptr.byte_len() != byte_len {
+                    return Err(BackendError::InvalidCapability(
+                        "mapped DevicePtr byte_len must equal HostBuffer byte_len",
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            id,
+            kind,
+            byte_len,
+            mapped_device_ptr,
+        })
+    }
+
+    #[must_use]
+    pub const fn id(self) -> u64 {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> HostKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn byte_len(self) -> usize {
+        self.byte_len
+    }
+
+    #[must_use]
+    pub const fn mapped_device_ptr(self) -> Option<DevicePtr> {
+        self.mapped_device_ptr
+    }
+}
+
+/// Device, pinned/coherent/mapped host, and zero-copy registered host memory allocator contract.
+pub trait DeviceAllocator {
+    /// Allocates `bytes` of device-resident memory.
+    fn alloc_device(&mut self, bytes: usize) -> Result<DevicePtr, BackendError>;
+
+    /// Allocates `bytes` of host memory with explicit [`HostKind`] coherence/mapping semantics.
+    fn alloc_host(&mut self, bytes: usize, kind: HostKind) -> Result<HostBuffer, BackendError>;
+
+    /// Pins and maps an existing immutable shared host byte region (`mmap`'d checkpoint or expert
+    /// bank) read-only into the device address space, retaining `region` until
+    /// [`Self::unregister_host`].
+    fn register_host(&mut self, region: SharedHostRegion) -> Result<DevicePtr, BackendError>;
+
+    /// Borrows the host byte slice of `buf` allocated by [`Self::alloc_host`].
+    fn host_slice(&self, buf: HostBuffer) -> Result<&[u8], BackendError>;
+
+    /// Mutably borrows the host byte slice of `buf` allocated by [`Self::alloc_host`].
+    fn host_slice_mut(&mut self, buf: HostBuffer) -> Result<&mut [u8], BackendError>;
+
+    /// Releases a device allocation previously returned by [`Self::alloc_device`].
+    fn free_device(&mut self, ptr: DevicePtr) -> Result<(), BackendError>;
+
+    /// Releases a host allocation previously returned by [`Self::alloc_host`].
+    fn free_host(&mut self, buf: HostBuffer) -> Result<(), BackendError>;
+
+    /// Unpins and unmaps a host region previously registered via [`Self::register_host`].
+    fn unregister_host(&mut self, ptr: DevicePtr) -> Result<(), BackendError>;
+}
+
+/// Opaque handle to a loaded device module inside a [`Launch`] backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ModuleHandle(usize);
+
+impl ModuleHandle {
+    #[must_use]
+    pub const fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Opaque handle to a resolved device kernel function inside a [`Launch`] backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FnHandle(usize);
+
+impl FnHandle {
+    #[must_use]
+    pub const fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Opaque handle to an execution stream / queue inside a [`Launch`] backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamHandle(usize);
+
+impl StreamHandle {
+    /// Primary execution stream created at backend initialization.
+    pub const DEFAULT: Self = Self(0);
+
+    #[must_use]
+    pub const fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Safe typed argument value marshaled by [`Launch::launch`] into a device kernel invocation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KernelArg {
+    /// Non-null device buffer pointer validated against the backend's live allocations.
+    DevPtr(DevicePtr),
+    /// Null device pointer for optional pointer kernel parameters.
+    NullDevPtr,
+    U32(u32),
+    I32(i32),
+    U64(u64),
+    I64(i64),
+    F32(f32),
+}
+
+/// Module loading, function resolution, kernel dispatch, and stream synchronization contract.
+pub trait Launch {
+    /// Loads a compiled device module into the backend's active context.
+    fn load_module(&mut self, module: &CompiledModule) -> Result<ModuleHandle, BackendError>;
+
+    /// Resolves an `extern "C"` kernel function symbol within `module`.
+    fn function(&mut self, module: ModuleHandle, name: &CStr) -> Result<FnHandle, BackendError>;
+
+    /// Launches `func` on `stream` with 3D `grid` and `block` dimensions, `shared_bytes` of
+    /// dynamic shared memory, and typed `args`.
+    fn launch(
+        &mut self,
+        func: FnHandle,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+        args: &[KernelArg],
+        stream: StreamHandle,
+    ) -> Result<(), BackendError>;
+
+    /// Blocks until all work enqueued on `stream` completes.
+    fn synchronize(&self, stream: StreamHandle) -> Result<(), BackendError>;
+}
+
+/// Device-to-host readback digest contract using [`crate::digest::FORK_FNV_BASIS`].
+pub trait DigestHook {
+    /// Reads `bytes` from `ptr` back to host memory and returns its 64-bit FNV-1a digest with
+    /// [`crate::digest::FORK_FNV_BASIS`].
+    fn readback_digest(&self, ptr: DevicePtr, bytes: usize) -> Result<u64, BackendError>;
 }
 
 /// Borrowed multi-column IQ4_XS x Q8_K row-slice matmul job.
@@ -294,6 +896,10 @@ impl std::error::Error for BackendError {}
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use crate::digest::{FORK_FNV_BASIS, fork_fnv1a64_bytes};
+
     use super::*;
 
     fn compile_error(log: &str) -> BackendError {
@@ -335,5 +941,382 @@ mod tests {
             oldest_supported: None,
         };
         assert!(none.to_string().contains("lists no supported architecture"));
+    }
+
+    #[test]
+    fn capabilities_advertise_quants_and_reject_empty_or_duplicate_lists()
+    -> Result<(), BackendError> {
+        let gguf_only = DeviceCapabilities::new(
+            DeviceKind::Cuda,
+            "Unified GGUF Device",
+            16 * 1024 * 1024 * 1024,
+            200.0,
+            64 * 1024,
+            Vec::new(),
+            vec![QuantType::Q4K, QuantType::Iq2Xs],
+        )?;
+        assert!(gguf_only.supported_formats().is_empty());
+        assert!(gguf_only.supports_quant(QuantType::Q4K));
+        assert!(gguf_only.supports_quant(QuantType::Iq2Xs));
+        assert!(!gguf_only.supports_quant(QuantType::Q8_0));
+
+        // Empty formats AND empty quants rejected.
+        assert!(
+            DeviceCapabilities::new(
+                DeviceKind::Cpu,
+                "bad",
+                1024,
+                10.0,
+                0,
+                Vec::new(),
+                Vec::new()
+            )
+            .is_err()
+        );
+        // Duplicate format or quant rejected.
+        assert!(
+            DeviceCapabilities::new(
+                DeviceKind::Cpu,
+                "dup-fmt",
+                1024,
+                10.0,
+                0,
+                vec![WeightFormat::CpuTiledIq4Xs, WeightFormat::CpuTiledIq4Xs],
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            DeviceCapabilities::new(
+                DeviceKind::Cpu,
+                "dup-qt",
+                1024,
+                10.0,
+                0,
+                Vec::new(),
+                vec![QuantType::Q4K, QuantType::Q4K],
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn device_traits_compose_end_to_end_without_unsafe() -> Result<(), BackendError> {
+        #[derive(Debug)]
+        struct SyntheticTarget;
+        impl DeviceTarget for SyntheticTarget {
+            fn id(&self) -> &str {
+                "synthetic_32"
+            }
+            fn lane_width(&self) -> u32 {
+                32
+            }
+            fn shared_bytes(&self) -> usize {
+                65_536
+            }
+            fn unified_memory(&self) -> bool {
+                true
+            }
+        }
+
+        const UNIT: KernelUnit = match KernelUnit::new("fill.cu", "extern \"C\" void fill_seq() {}")
+        {
+            Ok(unit) => unit,
+            Err(_) => panic!("valid synthetic kernel unit"),
+        };
+        const ENTRIES: [&CStr; 1] = [c"fill_seq"];
+
+        #[derive(Debug)]
+        struct SyntheticBundle;
+        impl KernelBundle for SyntheticBundle {
+            fn units(&self) -> &[KernelUnit] {
+                core::slice::from_ref(&UNIT)
+            }
+            fn entry_points(&self) -> &[&'static CStr] {
+                &ENTRIES
+            }
+            fn prelude(&self, target: &dyn DeviceTarget) -> &str {
+                if target.lane_width() == 32 {
+                    "#define FWE_WARP 32\n"
+                } else {
+                    ""
+                }
+            }
+        }
+
+        #[derive(Debug)]
+        struct SyntheticCompiler;
+        impl DeviceCodeCompiler for SyntheticCompiler {
+            fn targets(&self) -> Result<Vec<String>, BackendError> {
+                Ok(vec!["synthetic_32".to_owned()])
+            }
+            fn compile(
+                &self,
+                unit: &KernelUnit,
+                target: &str,
+                opts: &CompileOptions,
+            ) -> Result<CompiledModule, BackendError> {
+                if target != "synthetic_32" {
+                    return Err(BackendError::DeviceCodeCompile {
+                        unit: unit.name().to_owned(),
+                        target: target.to_owned(),
+                        status: "UNSUPPORTED_TARGET".to_owned(),
+                        log: "unknown target".to_owned(),
+                    });
+                }
+                let mut text = String::from(opts.prelude());
+                text.push_str(unit.source());
+                CompiledModule::new(unit.name(), target, text.into_bytes())
+            }
+        }
+
+        #[derive(Default)]
+        struct SyntheticDevice {
+            next_addr: u64,
+            dev_mem: HashMap<u64, Vec<u8>>,
+            host_mem: HashMap<u64, (HostBuffer, Vec<u8>)>,
+            reg_mem: HashMap<u64, SharedHostRegion>,
+            modules: Vec<String>,
+            fns: Vec<(usize, String)>,
+        }
+
+        impl DeviceAllocator for SyntheticDevice {
+            fn alloc_device(&mut self, bytes: usize) -> Result<DevicePtr, BackendError> {
+                self.next_addr += 0x10000;
+                let ptr = DevicePtr::new(self.next_addr, bytes)?;
+                self.dev_mem.insert(ptr.raw(), vec![0u8; bytes]);
+                Ok(ptr)
+            }
+
+            fn alloc_host(
+                &mut self,
+                bytes: usize,
+                kind: HostKind,
+            ) -> Result<HostBuffer, BackendError> {
+                self.next_addr += 0x10000;
+                let id = self.next_addr;
+                let mapped = (kind == HostKind::Mapped)
+                    .then(|| DevicePtr::new(id, bytes))
+                    .transpose()?;
+                let buf = HostBuffer::new(id, kind, bytes, mapped)?;
+                self.host_mem.insert(id, (buf, vec![0u8; bytes]));
+                Ok(buf)
+            }
+
+            fn register_host(
+                &mut self,
+                region: SharedHostRegion,
+            ) -> Result<DevicePtr, BackendError> {
+                let len = region.byte_len();
+                self.next_addr += 0x10000;
+                let ptr = DevicePtr::new_read_only(self.next_addr, len)?;
+                self.reg_mem.insert(ptr.raw(), region);
+                Ok(ptr)
+            }
+
+            fn host_slice(&self, buf: HostBuffer) -> Result<&[u8], BackendError> {
+                let (recorded, bytes) = self
+                    .host_mem
+                    .get(&buf.id())
+                    .ok_or(BackendError::InvalidCapability("unknown host buffer"))?;
+                if *recorded != buf {
+                    return Err(BackendError::InvalidCapability("mismatched host buffer"));
+                }
+                Ok(bytes.as_slice())
+            }
+
+            fn host_slice_mut(&mut self, buf: HostBuffer) -> Result<&mut [u8], BackendError> {
+                let (recorded, bytes) = self
+                    .host_mem
+                    .get_mut(&buf.id())
+                    .ok_or(BackendError::InvalidCapability("unknown host buffer"))?;
+                if *recorded != buf {
+                    return Err(BackendError::InvalidCapability("mismatched host buffer"));
+                }
+                Ok(bytes.as_mut_slice())
+            }
+
+            fn free_device(&mut self, ptr: DevicePtr) -> Result<(), BackendError> {
+                self.dev_mem
+                    .remove(&ptr.raw())
+                    .map(|_| ())
+                    .ok_or(BackendError::InvalidCapability("unknown device pointer"))
+            }
+
+            fn free_host(&mut self, buf: HostBuffer) -> Result<(), BackendError> {
+                self.host_mem
+                    .remove(&buf.id())
+                    .map(|_| ())
+                    .ok_or(BackendError::InvalidCapability("unknown host buffer"))
+            }
+
+            fn unregister_host(&mut self, ptr: DevicePtr) -> Result<(), BackendError> {
+                self.reg_mem
+                    .remove(&ptr.raw())
+                    .map(|_| ())
+                    .ok_or(BackendError::InvalidCapability("unknown registered region"))
+            }
+        }
+
+        impl Launch for SyntheticDevice {
+            fn load_module(
+                &mut self,
+                module: &CompiledModule,
+            ) -> Result<ModuleHandle, BackendError> {
+                let idx = self.modules.len();
+                self.modules
+                    .push(String::from_utf8_lossy(module.as_bytes()).into_owned());
+                Ok(ModuleHandle::new(idx))
+            }
+
+            fn function(
+                &mut self,
+                module: ModuleHandle,
+                name: &CStr,
+            ) -> Result<FnHandle, BackendError> {
+                let src = self
+                    .modules
+                    .get(module.index())
+                    .ok_or(BackendError::InvalidCapability("invalid module handle"))?;
+                let sym = name.to_string_lossy().into_owned();
+                if !src.contains(&sym) {
+                    return Err(BackendError::HardwareUnavailable("symbol not found"));
+                }
+                let idx = self.fns.len();
+                self.fns.push((module.index(), sym));
+                Ok(FnHandle::new(idx))
+            }
+
+            fn launch(
+                &mut self,
+                func: FnHandle,
+                grid: [u32; 3],
+                block: [u32; 3],
+                _shared_bytes: u32,
+                args: &[KernelArg],
+                stream: StreamHandle,
+            ) -> Result<(), BackendError> {
+                if func.index() >= self.fns.len()
+                    || stream != StreamHandle::DEFAULT
+                    || grid.contains(&0)
+                    || block.contains(&0)
+                {
+                    return Err(BackendError::InvalidCapability("invalid launch parameters"));
+                }
+                if let [KernelArg::DevPtr(dst), KernelArg::U32(seed)] = args {
+                    let mem = self
+                        .dev_mem
+                        .get_mut(&dst.raw())
+                        .ok_or(BackendError::InvalidCapability("untracked dst pointer"))?;
+                    for (i, b) in mem.iter_mut().enumerate() {
+                        *b = (seed.wrapping_add(i as u32) & 0xff) as u8;
+                    }
+                }
+                Ok(())
+            }
+
+            fn synchronize(&self, stream: StreamHandle) -> Result<(), BackendError> {
+                if stream != StreamHandle::DEFAULT {
+                    return Err(BackendError::InvalidCapability("unknown stream"));
+                }
+                Ok(())
+            }
+        }
+
+        impl DigestHook for SyntheticDevice {
+            fn readback_digest(&self, ptr: DevicePtr, bytes: usize) -> Result<u64, BackendError> {
+                if bytes > ptr.byte_len() {
+                    return Err(BackendError::BufferBoundsExceeded {
+                        buffer_len: ptr.byte_len(),
+                        offset: 0,
+                        len: bytes,
+                    });
+                }
+                if let Some(mem) = self.dev_mem.get(&ptr.raw()) {
+                    return Ok(fork_fnv1a64_bytes(&mem[..bytes]));
+                }
+                if let Some(reg) = self.reg_mem.get(&ptr.raw()) {
+                    return Ok(fork_fnv1a64_bytes(&reg.as_bytes()[..bytes]));
+                }
+                Err(BackendError::InvalidCapability(
+                    "unknown pointer for readback",
+                ))
+            }
+        }
+
+        assert!(KernelUnit::new("", "void f() {}").is_err());
+        assert!(KernelUnit::new("   ", "void f() {}").is_err());
+        assert!(KernelUnit::new("k.cu", "  \n\t ").is_err());
+        assert!(DevicePtr::new(0, 16).is_err());
+        assert!(DevicePtr::new(0x1000, 0).is_err());
+        let sample_ptr = DevicePtr::new(0x1000, 16)?;
+        assert!(!sample_ptr.is_read_only());
+        assert!(HostBuffer::new(1, HostKind::Mapped, 16, None).is_err());
+        assert!(HostBuffer::new(1, HostKind::Pinned, 16, Some(sample_ptr)).is_err());
+
+        let target = SyntheticTarget;
+        let bundle = SyntheticBundle;
+        let compiler = SyntheticCompiler;
+        assert_eq!(compiler.targets()?, vec!["synthetic_32"]);
+        let opts = CompileOptions::engine().with_prelude(bundle.prelude(&target));
+        assert!(!opts.fast_math());
+        assert!(opts.clone().with_fast_math().fast_math());
+        let compiled = compiler.compile(&bundle.units()[0], target.id(), &opts)?;
+
+        let mut dev = SyntheticDevice::default();
+        let m = dev.load_module(&compiled)?;
+        let f = dev.function(m, bundle.entry_points()[0])?;
+        let dptr = dev.alloc_device(32)?;
+        let sub = dptr.slice(8, 16)?;
+        assert_eq!(sub.raw(), dptr.raw() + 8);
+        assert_eq!(sub.byte_len(), 16);
+
+        dev.launch(
+            f,
+            [1, 1, 1],
+            [32, 1, 1],
+            0,
+            &[KernelArg::DevPtr(dptr), KernelArg::U32(7)],
+            StreamHandle::DEFAULT,
+        )?;
+        dev.synchronize(StreamHandle::DEFAULT)?;
+        let expected: Vec<u8> = (0..32u32).map(|i| ((7 + i) & 0xff) as u8).collect();
+        assert_eq!(dev.readback_digest(dptr, 0)?, FORK_FNV_BASIS);
+        assert_eq!(
+            dev.readback_digest(dptr, 32)?,
+            fork_fnv1a64_bytes(&expected)
+        );
+        assert!(dev.readback_digest(dptr, 33).is_err());
+
+        let h_pinned = dev.alloc_host(64, HostKind::Pinned)?;
+        dev.host_slice_mut(h_pinned)?[..4].copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(&dev.host_slice(h_pinned)?[..4], &[1, 2, 3, 4]);
+        let h_mapped = dev.alloc_host(64, HostKind::Mapped)?;
+        assert!(h_mapped.mapped_device_ptr().is_some());
+        dev.free_host(h_pinned)?;
+        assert!(dev.free_host(h_pinned).is_err());
+        assert!(dev.host_slice(h_pinned).is_err());
+        dev.free_host(h_mapped)?;
+
+        assert!(SharedHostRegion::new(Vec::<u8>::new()).is_err());
+        let raw_arc: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(vec![0x5au8; 48]);
+        let backing = SharedHostRegion::from_arc(Arc::clone(&raw_arc))?;
+        assert_eq!(Arc::strong_count(&raw_arc), 2);
+        let reg_ptr = dev.register_host(backing)?;
+        assert!(reg_ptr.is_read_only());
+        assert!(reg_ptr.slice(8, 16)?.is_read_only());
+        assert_eq!(Arc::strong_count(&raw_arc), 2);
+        assert_eq!(
+            dev.readback_digest(reg_ptr, 48)?,
+            fork_fnv1a64_bytes(&[0x5au8; 48])
+        );
+        dev.unregister_host(reg_ptr)?;
+        assert_eq!(Arc::strong_count(&raw_arc), 1);
+        assert!(dev.unregister_host(reg_ptr).is_err());
+
+        dev.free_device(dptr)?;
+        assert!(dev.free_device(dptr).is_err());
+        Ok(())
     }
 }

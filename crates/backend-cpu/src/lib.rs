@@ -80,6 +80,7 @@ impl CpuBackend {
             sustained_bandwidth_gbps,
             l3_cache_bytes,
             vec![WeightFormat::CpuTiledIq4Xs],
+            QuantType::ALL.to_vec(),
         )?;
         Self::from_capabilities(capabilities, max_rows, num_threads)
     }
@@ -93,6 +94,7 @@ impl CpuBackend {
             70.0,
             25 * 1024 * 1024,
             vec![WeightFormat::CpuTiledIq4Xs],
+            QuantType::ALL.to_vec(),
         )
     }
 

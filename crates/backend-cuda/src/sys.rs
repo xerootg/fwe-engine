@@ -19,17 +19,33 @@ pub type NvrtcResult = c_int;
 pub type NvrtcProgram = *mut c_void;
 
 pub const CUDA_SUCCESS: CuResult = 0;
+pub const CUDA_ERROR_INVALID_VALUE: CuResult = 1;
 pub const NVRTC_SUCCESS: NvrtcResult = 0;
 
-/// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR` / `MINOR`.
+/// `CU_DEVICE_ATTRIBUTE_*` selectors queried during `CudaContext::retain`.
+pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: c_int = 8;
+pub const CU_DEVICE_ATTRIBUTE_WARP_SIZE: c_int = 10;
+pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
 /// `CU_STREAM_NON_BLOCKING`.
 pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
 
-/// `CU_MEMHOSTALLOC_PORTABLE`.
-pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
+/// `CU_MEMHOSTALLOC_*` and `CU_MEMHOSTREGISTER_*` flags.
+pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x01;
+pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
+pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x01;
+pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x02;
+pub const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 0x08;
+
+/// `CU_LAUNCH_PARAM_*` sentinel pointers for bounded packed-buffer `cuLaunchKernel` `extra`.
+pub const CU_LAUNCH_PARAM_END: *mut c_void = core::ptr::null_mut();
+pub const CU_LAUNCH_PARAM_BUFFER_POINTER: *mut c_void = core::ptr::without_provenance_mut(1);
+pub const CU_LAUNCH_PARAM_BUFFER_SIZE: *mut c_void = core::ptr::without_provenance_mut(2);
+
+pub type CuFuncGetParamInfoFn =
+    unsafe extern "C" fn(CuFunction, usize, *mut usize, *mut usize) -> CuResult;
 
 const RTLD_NOW: c_int = 0x0002;
 const RTLD_LOCAL: c_int = 0x0000;
@@ -56,6 +72,10 @@ pub struct CudaDriverApi {
     pub cu_mem_free: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
     pub cu_mem_host_alloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CuResult,
     pub cu_mem_free_host: unsafe extern "C" fn(*mut c_void) -> CuResult,
+    pub cu_mem_host_get_device_pointer:
+        unsafe extern "C" fn(*mut CuDevicePtr, *mut c_void, c_uint) -> CuResult,
+    pub cu_mem_host_register: unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CuResult,
+    pub cu_mem_host_unregister: unsafe extern "C" fn(*mut c_void) -> CuResult,
     pub cu_memcpy_h_to_d_async:
         unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult,
     pub cu_memcpy_d_to_h_async:
@@ -70,6 +90,7 @@ pub struct CudaDriverApi {
     pub cu_module_unload: unsafe extern "C" fn(CuModule) -> CuResult,
     pub cu_module_get_function:
         unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
+    pub cu_func_get_param_info: CuFuncGetParamInfoFn,
     pub cu_launch_kernel: unsafe extern "C" fn(
         CuFunction,
         c_uint,
@@ -218,6 +239,12 @@ impl CudaDriverApi {
                 cu_mem_free: load_sym(raw_handle, c"cuMemFree_v2")?,
                 cu_mem_host_alloc: load_sym(raw_handle, c"cuMemHostAlloc")?,
                 cu_mem_free_host: load_sym(raw_handle, c"cuMemFreeHost")?,
+                cu_mem_host_get_device_pointer: load_sym(
+                    raw_handle,
+                    c"cuMemHostGetDevicePointer_v2",
+                )?,
+                cu_mem_host_register: load_sym(raw_handle, c"cuMemHostRegister_v2")?,
+                cu_mem_host_unregister: load_sym(raw_handle, c"cuMemHostUnregister")?,
                 cu_memcpy_h_to_d_async: load_sym(raw_handle, c"cuMemcpyHtoDAsync_v2")?,
                 cu_memcpy_d_to_h_async: load_sym(raw_handle, c"cuMemcpyDtoHAsync_v2")?,
                 cu_memcpy_d_to_d_async: load_sym(raw_handle, c"cuMemcpyDtoDAsync_v2")?,
@@ -228,6 +255,7 @@ impl CudaDriverApi {
                 cu_module_load_data: load_sym(raw_handle, c"cuModuleLoadData")?,
                 cu_module_unload: load_sym(raw_handle, c"cuModuleUnload")?,
                 cu_module_get_function: load_sym(raw_handle, c"cuModuleGetFunction")?,
+                cu_func_get_param_info: load_sym(raw_handle, c"cuFuncGetParamInfo")?,
                 cu_launch_kernel: load_sym(raw_handle, c"cuLaunchKernel")?,
             }
         };
