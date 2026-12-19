@@ -19,6 +19,7 @@ pub type NvrtcResult = c_int;
 pub type NvrtcProgram = *mut c_void;
 
 pub const CUDA_SUCCESS: CuResult = 0;
+pub const CUDA_ERROR_INVALID_VALUE: CuResult = 1;
 pub const NVRTC_SUCCESS: NvrtcResult = 0;
 
 /// `CU_DEVICE_ATTRIBUTE_*` selectors queried during `CudaContext::retain`.
@@ -36,6 +37,15 @@ pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x01;
 pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
 pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x01;
 pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x02;
+pub const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 0x08;
+
+/// `CU_LAUNCH_PARAM_*` sentinel pointers for bounded packed-buffer `cuLaunchKernel` `extra`.
+pub const CU_LAUNCH_PARAM_END: *mut c_void = core::ptr::null_mut();
+pub const CU_LAUNCH_PARAM_BUFFER_POINTER: *mut c_void = core::ptr::without_provenance_mut(1);
+pub const CU_LAUNCH_PARAM_BUFFER_SIZE: *mut c_void = core::ptr::without_provenance_mut(2);
+
+pub type CuFuncGetParamInfoFn =
+    unsafe extern "C" fn(CuFunction, usize, *mut usize, *mut usize) -> CuResult;
 
 const RTLD_NOW: c_int = 0x0002;
 const RTLD_LOCAL: c_int = 0x0000;
@@ -43,6 +53,7 @@ const RTLD_LOCAL: c_int = 0x0000;
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlerror() -> *mut c_char;
     fn dlclose(handle: *mut c_void) -> c_int;
 }
 
@@ -80,6 +91,7 @@ pub struct CudaDriverApi {
     pub cu_module_unload: unsafe extern "C" fn(CuModule) -> CuResult,
     pub cu_module_get_function:
         unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
+    pub cu_func_get_param_info: Option<CuFuncGetParamInfoFn>,
     pub cu_launch_kernel: unsafe extern "C" fn(
         CuFunction,
         c_uint,
@@ -177,6 +189,23 @@ unsafe fn load_sym<T: Copy>(handle: *mut c_void, sym: &'static CStr) -> Result<T
     Ok(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&ptr) })
 }
 
+/// Loads an optional symbol from a `dlopen` handle, clearing `dlerror()` if absent.
+///
+/// # Safety
+/// `T` must match the exact C ABI function pointer signature of `sym`.
+unsafe fn load_optional_sym<T: Copy>(handle: *mut c_void, sym: &'static CStr) -> Option<T> {
+    // SAFETY: clears any prior dlerror, probes `sym`, and clears any missing-symbol dlerror.
+    let _ = unsafe { dlerror() };
+    let ptr = unsafe { dlsym(handle, sym.as_ptr()) };
+    let _ = unsafe { dlerror() };
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: Caller guarantees `T` is a C function pointer matching `sym`.
+        Some(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&ptr) })
+    }
+}
+
 struct DlGuard(*mut c_void);
 impl Drop for DlGuard {
     fn drop(&mut self) {
@@ -244,6 +273,7 @@ impl CudaDriverApi {
                 cu_module_load_data: load_sym(raw_handle, c"cuModuleLoadData")?,
                 cu_module_unload: load_sym(raw_handle, c"cuModuleUnload")?,
                 cu_module_get_function: load_sym(raw_handle, c"cuModuleGetFunction")?,
+                cu_func_get_param_info: load_optional_sym(raw_handle, c"cuFuncGetParamInfo"),
                 cu_launch_kernel: load_sym(raw_handle, c"cuLaunchKernel")?,
             }
         };

@@ -49,12 +49,6 @@ impl QuantType {
         Self::Iq4Xs,
     ];
 
-    /// Compile-time equality helper for `const fn` capability checks.
-    #[must_use]
-    pub const fn const_eq(self, other: Self) -> bool {
-        self as u8 == other as u8
-    }
-
     /// Number of scalar elements encoded per quantization block.
     #[must_use]
     pub const fn block_elements(self) -> usize {

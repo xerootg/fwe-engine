@@ -73,48 +73,6 @@ impl fmt::Display for ComputeArch {
     }
 }
 
-/// How one kernel unit is compiled.
-///
-/// [`NvrtcOptions::engine`] is what the backend loads its modules with: no fast math, and NVRTC's
-/// default floating-point contraction (`--fmad=true`), the settings `fwe verify-cuda` checks the
-/// kernels against `fwe-core` under. [`NvrtcOptions::with_fast_math`] adds `--use_fast_math`
-/// (flush-to-zero, approximate division, square root and transcendentals); the engine never uses
-/// it, and it exists so `fwe verify-nvrtc` can prove every unit also compiles the way llama.cpp
-/// builds its CUDA kernels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NvrtcOptions {
-    arch: ComputeArch,
-    fast_math: bool,
-}
-
-impl NvrtcOptions {
-    /// The engine's compile settings for `arch`.
-    pub const fn engine(arch: ComputeArch) -> Self {
-        Self {
-            arch,
-            fast_math: false,
-        }
-    }
-
-    /// The same settings plus `--use_fast_math`.
-    pub const fn with_fast_math(self) -> Self {
-        Self {
-            fast_math: true,
-            ..self
-        }
-    }
-
-    /// Requested architecture (before clamping).
-    pub const fn arch(&self) -> ComputeArch {
-        self.arch
-    }
-
-    /// Whether `--use_fast_math` is passed.
-    pub const fn fast_math(&self) -> bool {
-        self.fast_math
-    }
-}
-
 /// Default guaranteed static per-block shared memory floor across CUDA `sm_80+` targets (48 KiB).
 pub const DEFAULT_CUDA_SHARED_BYTES: usize = 48 * 1024;
 /// Hardware warp lane width on all supported CUDA devices.
@@ -194,18 +152,30 @@ impl DeviceTarget for CudaTarget {
 }
 
 /// Warp-striped GEMV K-column kernels for every quantized weight format.
+#[allow(clippy::panic)]
 pub(crate) const GEMV_UNIT: KernelUnit =
-    KernelUnit::new("qwen35_gemv.cu", include_str!("../kernels/qwen35_gemv.cu"));
+    match KernelUnit::new("qwen35_gemv.cu", include_str!("../kernels/qwen35_gemv.cu")) {
+        Ok(unit) => unit,
+        Err(_) => panic!("embedded qwen35_gemv.cu unit must be non-empty"),
+    };
 
 /// Attention, KV-cache and GDN state kernels.
-pub(crate) const STATE_UNIT: KernelUnit = KernelUnit::new(
+#[allow(clippy::panic)]
+pub(crate) const STATE_UNIT: KernelUnit = match KernelUnit::new(
     "qwen35_state.cu",
     include_str!("../kernels/qwen35_state.cu"),
-);
+) {
+    Ok(unit) => unit,
+    Err(_) => panic!("embedded qwen35_state.cu unit must be non-empty"),
+};
 
 /// Micro-bench kernels for the QSA decode attention step (`fwe bench-qsa`).
+#[allow(clippy::panic)]
 pub(crate) const QSA_BENCH_UNIT: KernelUnit =
-    KernelUnit::new("qsa_bench.cu", include_str!("../kernels/qsa_bench.cu"));
+    match KernelUnit::new("qsa_bench.cu", include_str!("../kernels/qsa_bench.cu")) {
+        Ok(unit) => unit,
+        Err(_) => panic!("embedded qsa_bench.cu unit must be non-empty"),
+    };
 
 /// Every kernel unit the backend can load at runtime.
 pub const KERNEL_UNITS: [KernelUnit; 3] = [GEMV_UNIT, STATE_UNIT, QSA_BENCH_UNIT];
@@ -275,37 +245,14 @@ impl DeviceCodeCompiler for NvrtcCompiler {
         opts: &CompileOptions,
     ) -> Result<CompiledModule, BackendError> {
         let arch = ComputeArch::parse_target(target)?;
-        let nvrtc_opts = if opts.fast_math() {
-            NvrtcOptions::engine(arch).with_fast_math()
-        } else {
-            NvrtcOptions::engine(arch)
-        };
-        let ptx = compile_source_to_ptx(unit.name(), unit.source(), opts.prelude(), &nvrtc_opts)?;
-        CompiledModule::new(unit.name(), ptx.arch().to_string(), ptx.into_bytes())
-    }
-}
-
-/// PTX text from one successful compile, NUL-terminated for `cuModuleLoadData`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompiledPtx {
-    arch: ComputeArch,
-    ptx: Vec<u8>,
-}
-
-impl CompiledPtx {
-    /// Architecture the PTX was generated for (the requested one, or the clamp below it).
-    pub const fn arch(&self) -> ComputeArch {
-        self.arch
-    }
-
-    /// PTX bytes including the trailing NUL.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.ptx
-    }
-
-    /// Consumes `self` and returns the NUL-terminated PTX byte buffer.
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.ptx
+        let (compiled_arch, ptx) = compile_source_to_ptx(
+            unit.name(),
+            unit.source(),
+            opts.prelude(),
+            arch,
+            opts.fast_math(),
+        )?;
+        CompiledModule::new(unit.name(), compiled_arch.to_string(), ptx)
     }
 }
 
@@ -338,27 +285,15 @@ pub fn supported_archs() -> Result<Vec<ComputeArch>, BackendError> {
     imp::supported_archs()
 }
 
-/// Compiles `unit` to PTX with the loaded `libnvrtc`. Needs no GPU.
-///
-/// The requested architecture is clamped with [`clamp_arch`] against what NVRTC supports. A
-/// rejected source returns [`BackendError::DeviceCodeCompile`] carrying NVRTC's full program log.
-pub fn compile_to_ptx(
-    unit: &KernelUnit,
-    options: &NvrtcOptions,
-) -> Result<CompiledPtx, BackendError> {
-    let target = CudaTarget::from_arch(options.arch());
-    let prelude = CudaKernelBundle.prelude(&target);
-    compile_source_to_ptx(unit.name(), unit.source(), prelude, options)
-}
-
 fn compile_source_to_ptx(
     unit_name: &str,
     unit_source: &str,
     prelude: &str,
-    options: &NvrtcOptions,
-) -> Result<CompiledPtx, BackendError> {
+    arch: ComputeArch,
+    fast_math: bool,
+) -> Result<(ComputeArch, Vec<u8>), BackendError> {
     if prelude.is_empty() {
-        imp::compile_to_ptx(unit_name, unit_source, options)
+        imp::compile_to_ptx(unit_name, unit_source, arch, fast_math)
     } else {
         let mut combined = String::with_capacity(prelude.len() + 1 + unit_source.len());
         combined.push_str(prelude);
@@ -366,7 +301,7 @@ fn compile_source_to_ptx(
             combined.push('\n');
         }
         combined.push_str(unit_source);
-        imp::compile_to_ptx(unit_name, &combined, options)
+        imp::compile_to_ptx(unit_name, &combined, arch, fast_math)
     }
 }
 
@@ -377,7 +312,7 @@ mod imp {
 
     use fwe_core::backend::BackendError;
 
-    use super::{CompiledPtx, ComputeArch, NvrtcOptions, clamp_arch};
+    use super::{ComputeArch, clamp_arch};
     use crate::sys::{NVRTC_SUCCESS, NvrtcApi, NvrtcProgram, NvrtcResult};
 
     pub(super) fn nvrtc_version() -> Result<(u32, u32), BackendError> {
@@ -478,10 +413,11 @@ mod imp {
     pub(super) fn compile_to_ptx(
         unit_name: &str,
         unit_source: &str,
-        options: &NvrtcOptions,
-    ) -> Result<CompiledPtx, BackendError> {
+        requested_arch: ComputeArch,
+        fast_math: bool,
+    ) -> Result<(ComputeArch, Vec<u8>), BackendError> {
         let nvrtc = NvrtcApi::load()?;
-        let arch = clamp_arch(options.arch(), &supported_numbers(&nvrtc)?)?;
+        let arch = clamp_arch(requested_arch, &supported_numbers(&nvrtc)?)?;
         let src_c = CString::new(unit_source)
             .map_err(|_| BackendError::InvalidCapability("CUDA kernel source contains NUL byte"))?;
         let name_c = CString::new(unit_name)
@@ -515,7 +451,7 @@ mod imp {
         };
 
         let mut opts = vec![arch_opt.as_ptr()];
-        if options.fast_math() {
+        if fast_math {
             opts.push(c"--use_fast_math".as_ptr());
         }
         let opt_count = c_int::try_from(opts.len())
@@ -557,7 +493,7 @@ mod imp {
         if ptx.last().copied() != Some(0) {
             ptx.push(0);
         }
-        Ok(CompiledPtx { arch, ptx })
+        Ok((arch, ptx))
     }
 }
 
@@ -565,7 +501,7 @@ mod imp {
 mod imp {
     use fwe_core::backend::BackendError;
 
-    use super::{CompiledPtx, ComputeArch, NvrtcOptions};
+    use super::ComputeArch;
 
     const NOT_BUILT: BackendError =
         BackendError::HardwareUnavailable("fwe-backend-cuda built without the `cuda` feature");
@@ -581,8 +517,9 @@ mod imp {
     pub(super) fn compile_to_ptx(
         _unit_name: &str,
         _unit_source: &str,
-        _options: &NvrtcOptions,
-    ) -> Result<CompiledPtx, BackendError> {
+        _requested_arch: ComputeArch,
+        _fast_math: bool,
+    ) -> Result<(ComputeArch, Vec<u8>), BackendError> {
         Err(NOT_BUILT)
     }
 }
@@ -654,13 +591,11 @@ mod tests {
     }
 
     #[test]
-    fn engine_options_never_use_fast_math() -> TestResult {
-        let arch = ComputeArch::parse("90")?;
-        let engine = NvrtcOptions::engine(arch);
+    fn engine_compile_options_default_to_exact_math() {
+        let engine = CompileOptions::engine();
         assert!(!engine.fast_math());
+        assert!(engine.prelude().is_empty());
         assert!(engine.with_fast_math().fast_math());
-        assert_eq!(engine.with_fast_math().arch(), arch);
-        Ok(())
     }
 
     #[test]

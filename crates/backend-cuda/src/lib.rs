@@ -295,6 +295,14 @@ impl std::fmt::Debug for GemvKernels {
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 #[derive(Debug)]
+struct ResolvedCudaFunction {
+    module_index: usize,
+    raw: CuFunction,
+    param_layout: Option<Vec<(usize, usize)>>,
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[derive(Debug)]
 struct LiveCudaState {
     // Declared before buffers/modules so `CudaStream::drop` drains all in-flight DMA/kernels first.
     stream: CudaStream,
@@ -318,7 +326,7 @@ struct LiveCudaState {
     user_host_buffers: Vec<(HostBuffer, CudaHostAllocation)>,
     registered_regions: Vec<CudaRegisteredRegion>,
     user_modules: Vec<CudaModule>,
-    user_functions: Vec<(usize, CuFunction)>,
+    user_functions: Vec<ResolvedCudaFunction>,
 }
 
 /// Safe handle for an initialized CUDA device context and RAII VRAM weight arena.
@@ -335,19 +343,6 @@ pub struct CudaBackend {
 }
 
 impl CudaBackend {
-    /// Returns whether `qtype` has a compiled warp-parallel CUDA K-column kernel.
-    #[must_use]
-    pub const fn supports_quant(qtype: QuantType) -> bool {
-        let mut i = 0usize;
-        while i < CUDA_SUPPORTED_QUANTS.len() {
-            if CUDA_SUPPORTED_QUANTS[i].const_eq(qtype) {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
-
     /// Binds CUDA device 0 using the VRAM budget from `profile` and canonical Qwen3.8 staging dims.
     pub fn initialize(profile: CudaDeviceProfile) -> Result<Self, BackendError> {
         let budget = profile.capabilities().memory_bytes();
@@ -586,7 +581,7 @@ impl CudaBackend {
         in_dim: usize,
         out_dim: usize,
     ) -> Result<CudaMatrixHandle, BackendError> {
-        if !Self::supports_quant(qtype) {
+        if !self.profile.capabilities().supports_quant(qtype) {
             return Err(BackendError::InvalidCapability(
                 "GGML quantization format has no CUDA kernel",
             ));
@@ -2603,10 +2598,19 @@ impl DeviceAllocator for CudaBackend {
     fn register_host(&mut self, region: SharedHostRegion) -> Result<DevicePtr, BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
+            // Query `as_bytes()` once and validate/register that single `(addr, len)` pair so an
+            // interior-mutable `AsRef<[u8]>` implementation cannot switch slices between validation
+            // and registration.
             let slice = region.as_bytes();
+            let byte_len = slice.len();
+            if byte_len == 0 {
+                return Err(BackendError::InvalidCapability(
+                    "registered host region cannot be empty",
+                ));
+            }
             let addr = slice.as_ptr() as usize;
             let end = addr
-                .checked_add(slice.len())
+                .checked_add(byte_len)
                 .ok_or(BackendError::InvalidCapability(
                     "registered host address range overflow",
                 ))?;
@@ -2620,7 +2624,12 @@ impl DeviceAllocator for CudaBackend {
                     "host region overlaps an already registered CUDA host mapping",
                 ));
             }
-            let reg = CudaRegisteredRegion::register(Arc::clone(&self.live.ctx), region)?;
+            let reg = CudaRegisteredRegion::register_range(
+                Arc::clone(&self.live.ctx),
+                addr,
+                byte_len,
+                region,
+            )?;
             let ptr = reg.device_ptr();
             self.live.registered_regions.push(reg);
             Ok(ptr)
@@ -2788,8 +2797,13 @@ impl Launch for CudaBackend {
                 .get(module.index())
                 .ok_or(BackendError::InvalidCapability("invalid CUDA ModuleHandle"))?;
             let raw_fn = cuda_mod.get_function(name)?;
+            let param_layout = cuda_mod.query_function_params(raw_fn)?;
             let idx = self.live.user_functions.len();
-            self.live.user_functions.push((module.index(), raw_fn));
+            self.live.user_functions.push(ResolvedCudaFunction {
+                module_index: module.index(),
+                raw: raw_fn,
+                param_layout,
+            });
             Ok(FnHandle::new(idx))
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
@@ -2815,44 +2829,19 @@ impl Launch for CudaBackend {
             if stream != StreamHandle::DEFAULT {
                 return Err(BackendError::InvalidCapability("unknown CUDA StreamHandle"));
             }
-            let &(mod_idx, raw_fn) = self
-                .live
-                .user_functions
-                .get(func.index())
-                .ok_or(BackendError::InvalidCapability("invalid CUDA FnHandle"))?;
             for &arg in args {
                 if let KernelArg::DevPtr(p) = arg {
                     self.validate_live_device_range(p)?;
                 }
             }
-
-            #[repr(C)]
-            #[derive(Clone, Copy)]
-            union ArgSlot {
-                u64_val: u64,
-                i64_val: i64,
-                u32_val: u32,
-                i32_val: i32,
-                f32_val: f32,
-            }
-
-            let mut slots: Vec<ArgSlot> = Vec::with_capacity(args.len());
-            for &arg in args {
-                let slot = match arg {
-                    KernelArg::DevPtr(p) => ArgSlot { u64_val: p.raw() },
-                    KernelArg::NullDevPtr => ArgSlot { u64_val: 0 },
-                    KernelArg::U32(v) => ArgSlot { u32_val: v },
-                    KernelArg::I32(v) => ArgSlot { i32_val: v },
-                    KernelArg::U64(v) => ArgSlot { u64_val: v },
-                    KernelArg::I64(v) => ArgSlot { i64_val: v },
-                    KernelArg::F32(v) => ArgSlot { f32_val: v },
-                };
-                slots.push(slot);
-            }
-            let mut ptrs: Vec<*mut c_void> = slots
-                .iter_mut()
-                .map(|slot| core::ptr::from_mut(slot).cast::<c_void>())
-                .collect();
+            let resolved = self
+                .live
+                .user_functions
+                .get(func.index())
+                .ok_or(BackendError::InvalidCapability("invalid CUDA FnHandle"))?;
+            let mod_idx = resolved.module_index;
+            let raw_fn = resolved.raw;
+            let mut packed = pack_kernel_args(args, resolved.param_layout.as_deref())?;
             let cuda_mod =
                 self.live
                     .user_modules
@@ -2860,19 +2849,14 @@ impl Launch for CudaBackend {
                     .ok_or(BackendError::InvalidCapability(
                         "CUDA module handle out of bounds",
                     ))?;
-            // SAFETY: Every `ptrs[i]` points into `slots[i]`, which remains alive through the
-            // synchronous `cuLaunchKernel` call, and every `DevPtr` was validated against live
-            // allocations in `self`.
-            unsafe {
-                cuda_mod.launch_3d(
-                    raw_fn,
-                    grid,
-                    block,
-                    shared_bytes,
-                    &self.live.stream,
-                    &mut ptrs,
-                )
-            }
+            cuda_mod.launch_3d_packed(
+                raw_fn,
+                grid,
+                block,
+                shared_bytes,
+                &self.live.stream,
+                &mut packed,
+            )
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
@@ -2936,6 +2920,86 @@ impl DigestHook for CudaBackend {
     }
 }
 
+/// Packs typed [`KernelArg`] values into a zero-initialized, naturally aligned parameter bank for
+/// `CU_LAUNCH_PARAM_BUFFER_POINTER` + `CU_LAUNCH_PARAM_BUFFER_SIZE`, validating count and
+/// per-parameter byte widths whenever `expected_layout` is available from `cuFuncGetParamInfo`.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+fn pack_kernel_args(
+    args: &[KernelArg],
+    expected_layout: Option<&[(usize, usize)]>,
+) -> Result<Vec<u8>, BackendError> {
+    let write_arg = |dst: &mut [u8], arg: KernelArg| match arg {
+        KernelArg::DevPtr(p) => dst.copy_from_slice(&p.raw().to_ne_bytes()),
+        KernelArg::NullDevPtr => dst.copy_from_slice(&0u64.to_ne_bytes()),
+        KernelArg::U32(v) => dst.copy_from_slice(&v.to_ne_bytes()),
+        KernelArg::I32(v) => dst.copy_from_slice(&v.to_ne_bytes()),
+        KernelArg::U64(v) => dst.copy_from_slice(&v.to_ne_bytes()),
+        KernelArg::I64(v) => dst.copy_from_slice(&v.to_ne_bytes()),
+        KernelArg::F32(v) => dst.copy_from_slice(&v.to_ne_bytes()),
+    };
+    let arg_size = |arg: KernelArg| -> usize {
+        match arg {
+            KernelArg::DevPtr(_)
+            | KernelArg::NullDevPtr
+            | KernelArg::U64(_)
+            | KernelArg::I64(_) => 8,
+            KernelArg::U32(_) | KernelArg::I32(_) | KernelArg::F32(_) => 4,
+        }
+    };
+
+    if let Some(expected) = expected_layout {
+        if args.len() != expected.len() {
+            return Err(BackendError::InvalidCapability(
+                "kernel launch argument count does not match compiled function signature",
+            ));
+        }
+        let mut total_bytes = 0usize;
+        for (&arg, &(offset, size)) in args.iter().zip(expected.iter()) {
+            if arg_size(arg) != size {
+                return Err(BackendError::InvalidCapability(
+                    "kernel launch argument byte width does not match compiled function parameter",
+                ));
+            }
+            let end = offset
+                .checked_add(size)
+                .ok_or(BackendError::InvalidCapability(
+                    "kernel parameter layout offset overflow",
+                ))?;
+            total_bytes = total_bytes.max(end);
+        }
+        let mut buf = vec![0u8; total_bytes];
+        for (&arg, &(offset, size)) in args.iter().zip(expected.iter()) {
+            write_arg(&mut buf[offset..offset + size], arg);
+        }
+        Ok(buf)
+    } else {
+        let mut offsets = Vec::with_capacity(args.len());
+        let mut cursor = 0usize;
+        for &arg in args {
+            let size = arg_size(arg);
+            let rem = cursor % size;
+            if rem != 0 {
+                cursor = cursor
+                    .checked_add(size - rem)
+                    .ok_or(BackendError::InvalidCapability(
+                        "kernel parameter alignment overflow",
+                    ))?;
+            }
+            offsets.push((cursor, size));
+            cursor = cursor
+                .checked_add(size)
+                .ok_or(BackendError::InvalidCapability(
+                    "kernel parameter buffer overflow",
+                ))?;
+        }
+        let mut buf = vec![0u8; cursor];
+        for (&arg, (offset, size)) in args.iter().zip(offsets) {
+            write_arg(&mut buf[offset..offset + size], arg);
+        }
+        Ok(buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2958,13 +3022,6 @@ mod tests {
             profile.capabilities().supported_quants(),
             &CUDA_SUPPORTED_QUANTS
         );
-        for qtype in QuantType::ALL {
-            assert_eq!(
-                profile.capabilities().supports_quant(qtype),
-                CudaBackend::supports_quant(qtype),
-                "CudaDeviceProfile and CudaBackend::supports_quant disagree on {qtype:?}"
-            );
-        }
         assert!(profile.capabilities().supports_quant(QuantType::Q5K));
         assert!(profile.capabilities().supports_quant(QuantType::Iq4Xs));
         assert!(profile.capabilities().supports_quant(QuantType::Iq3S));
@@ -2972,6 +3029,30 @@ mod tests {
         assert!(profile.capabilities().supports_quant(QuantType::Q2K));
         assert!(!profile.capabilities().supports_quant(QuantType::Q3K));
         assert!(!profile.capabilities().supports_quant(QuantType::Iq2Xs));
+        Ok(())
+    }
+
+    #[test]
+    fn pack_kernel_args_enforces_abi_layout_and_zeroes_alignment_padding()
+    -> Result<(), BackendError> {
+        let ptr = DevicePtr::new(0x1234_5678_9abc_def0, 64)?;
+        let args = [KernelArg::U32(0x1122_3344), KernelArg::DevPtr(ptr)];
+
+        // Without driver param layout: U32 at 0..4, zero padding at 4..8, DevPtr at 8..16.
+        let packed = pack_kernel_args(&args, None)?;
+        assert_eq!(packed.len(), 16);
+        assert_eq!(&packed[0..4], &0x1122_3344u32.to_ne_bytes());
+        assert_eq!(&packed[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&packed[8..16], &0x1234_5678_9abc_def0u64.to_ne_bytes());
+
+        // With matching driver param layout: succeeds identically.
+        let layout = [(0usize, 4usize), (8usize, 8usize)];
+        assert_eq!(pack_kernel_args(&args, Some(&layout))?, packed);
+
+        // Wrong count, wrong scalar width, or >8-byte struct parameter must all be rejected.
+        assert!(pack_kernel_args(&args[..1], Some(&layout)).is_err());
+        assert!(pack_kernel_args(&args, Some(&[(0, 8), (8, 8)])).is_err());
+        assert!(pack_kernel_args(&[KernelArg::U64(1)], Some(&[(0, 16)])).is_err());
         Ok(())
     }
 

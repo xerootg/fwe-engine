@@ -179,7 +179,7 @@ impl Q4Matrix {
         // standard ULP-level warp vs AVX2 reduction-order differences across devices).
         if let Some(gpu) = cuda
             && qtype != QuantType::Iq4Xs
-            && CudaBackend::supports_quant(qtype)
+            && gpu.profile().capabilities().supports_quant(qtype)
             && (raw.len() as u64) <= gpu.vram_budget_remaining()
         {
             let handle = gpu

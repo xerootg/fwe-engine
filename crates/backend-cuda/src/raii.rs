@@ -14,10 +14,11 @@ use crate::nvrtc::{ComputeArch, CudaKernelBundle, CudaTarget, KernelUnit, NvrtcC
 use crate::sys::{
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
-    CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE,
-    CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE, CU_STREAM_NON_BLOCKING,
-    CUDA_SUCCESS, CuContext, CuDevice, CuDevicePtr, CuFunction, CuModule, CuResult, CuStream,
-    CudaDriverApi,
+    CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_LAUNCH_PARAM_BUFFER_POINTER, CU_LAUNCH_PARAM_BUFFER_SIZE,
+    CU_LAUNCH_PARAM_END, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE,
+    CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_READ_ONLY,
+    CU_STREAM_NON_BLOCKING, CUDA_ERROR_INVALID_VALUE, CUDA_SUCCESS, CuContext, CuDevice,
+    CuDevicePtr, CuFunction, CuModule, CuResult, CuStream, CudaDriverApi,
 };
 
 fn check_cu(res: CuResult, msg: &'static str) -> Result<(), BackendError> {
@@ -790,20 +791,32 @@ unsafe impl Send for CudaRegisteredRegion {}
 unsafe impl Sync for CudaRegisteredRegion {}
 
 impl CudaRegisteredRegion {
-    pub fn register(ctx: Arc<CudaContext>, region: SharedHostRegion) -> Result<Self, BackendError> {
-        let slice = region.as_bytes();
-        let byte_len = slice.len();
-        let raw_ptr = slice.as_ptr().cast_mut().cast::<c_void>();
-        let host_addr = slice.as_ptr() as usize;
+    /// Pins and maps the validated immutable host range `[host_addr, host_addr + byte_len)` owned
+    /// by `region` read-only into the device address space without re-querying `region.as_bytes()`.
+    pub fn register_range(
+        ctx: Arc<CudaContext>,
+        host_addr: usize,
+        byte_len: usize,
+        region: SharedHostRegion,
+    ) -> Result<Self, BackendError> {
+        if host_addr == 0 || byte_len == 0 {
+            return Err(BackendError::InvalidCapability(
+                "registered host region cannot be null or empty",
+            ));
+        }
+        let raw_ptr = host_addr as *mut c_void;
         ctx.make_current()?;
-        // SAFETY: `slice` is backed by `region` (`SharedHostRegion`), which stays alive inside
+        // SAFETY: `[host_addr, host_addr + byte_len)` is backed by `region` (`SharedHostRegion`),
+        // mapped read-only in the GPU MMU (`CU_MEMHOSTREGISTER_READ_ONLY`), and kept alive inside
         // `Self` until `cuMemHostUnregister` runs on `Drop`.
         check_cu(
             unsafe {
                 (ctx.api().cu_mem_host_register)(
                     raw_ptr,
                     byte_len,
-                    CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP,
+                    CU_MEMHOSTREGISTER_PORTABLE
+                        | CU_MEMHOSTREGISTER_DEVICEMAP
+                        | CU_MEMHOSTREGISTER_READ_ONLY,
                 )
             },
             "cuMemHostRegister failed",
@@ -820,7 +833,7 @@ impl CudaRegisteredRegion {
                 "cuMemHostGetDevicePointer on registered region failed",
             ));
         }
-        let dev_ptr = match DevicePtr::new(dptr, byte_len) {
+        let dev_ptr = match DevicePtr::new_read_only(dptr, byte_len) {
             Ok(dp) => dp,
             Err(err) => {
                 // SAFETY: unregister `raw_ptr` before propagating error.
@@ -938,6 +951,91 @@ impl CudaModule {
             "cuModuleGetFunction failed",
         )?;
         Ok(func)
+    }
+
+    /// Queries `(offset, size)` parameter layout metadata for `func` when the loaded driver
+    /// exports `cuFuncGetParamInfo` (CUDA 11.4+).
+    pub fn query_function_params(
+        &self,
+        func: CuFunction,
+    ) -> Result<Option<Vec<(usize, usize)>>, BackendError> {
+        const MAX_KERNEL_PARAMS: usize = 256;
+        let Some(get_param_info) = self.ctx.api().cu_func_get_param_info else {
+            return Ok(None);
+        };
+        self.ctx.make_current()?;
+        let mut layout = Vec::new();
+        for idx in 0..MAX_KERNEL_PARAMS {
+            let mut offset: usize = 0;
+            let mut size: usize = 0;
+            // SAFETY: `func` is a live `CUfunction` and both out pointers are valid.
+            let rc = unsafe { get_param_info(func, idx, &mut offset, &mut size) };
+            if rc == CUDA_SUCCESS {
+                layout.push((offset, size));
+            } else if rc == CUDA_ERROR_INVALID_VALUE {
+                return Ok(Some(layout));
+            } else {
+                return Err(BackendError::HardwareUnavailable(
+                    "cuFuncGetParamInfo failed",
+                ));
+            }
+        }
+        Err(BackendError::InvalidCapability(
+            "CUDA kernel parameter count exceeds limit",
+        ))
+    }
+
+    /// Launches `func` using a flat, length-bounded packed argument byte buffer via
+    /// `CU_LAUNCH_PARAM_BUFFER_POINTER` + `CU_LAUNCH_PARAM_BUFFER_SIZE`, so the driver never
+    /// dereferences an unbounded `void**` array on the host CPU.
+    pub fn launch_3d_packed(
+        &self,
+        func: CuFunction,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+        stream: &CudaStream,
+        arg_bytes: &mut [u8],
+    ) -> Result<(), BackendError> {
+        if grid.contains(&0) || block.contains(&0) {
+            return Err(BackendError::InvalidCapability(
+                "CUDA kernel launch grid and block dimensions must be non-zero",
+            ));
+        }
+        self.ctx.make_current()?;
+        let mut arg_size: usize = arg_bytes.len();
+        let buf_ptr: *mut c_void = if arg_size == 0 {
+            core::ptr::null_mut()
+        } else {
+            arg_bytes.as_mut_ptr().cast::<c_void>()
+        };
+        let mut extra: [*mut c_void; 5] = [
+            CU_LAUNCH_PARAM_BUFFER_POINTER,
+            buf_ptr,
+            CU_LAUNCH_PARAM_BUFFER_SIZE,
+            core::ptr::from_mut(&mut arg_size).cast::<c_void>(),
+            CU_LAUNCH_PARAM_END,
+        ];
+        // SAFETY: `extra` passes the exact initialized byte slice `[buf_ptr, buf_ptr + arg_size)`
+        // synchronously to `cuLaunchKernel`, bounded by `CU_LAUNCH_PARAM_BUFFER_SIZE`.
+        check_cu(
+            unsafe {
+                (self.ctx.api().cu_launch_kernel)(
+                    func,
+                    grid[0] as c_uint,
+                    grid[1] as c_uint,
+                    grid[2] as c_uint,
+                    block[0] as c_uint,
+                    block[1] as c_uint,
+                    block[2] as c_uint,
+                    shared_bytes as c_uint,
+                    stream.raw(),
+                    core::ptr::null_mut(),
+                    extra.as_mut_ptr(),
+                )
+            },
+            "cuLaunchKernel failed",
+        )
     }
 
     /// Launches a 1D grid of `(block_x, block_y, 1)` thread blocks on `stream` with no dynamic

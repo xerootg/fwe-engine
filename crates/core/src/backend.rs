@@ -194,6 +194,44 @@ pub trait DeviceTarget: fmt::Debug + Send + Sync {
     fn unified_memory(&self) -> bool;
 }
 
+const fn is_blank_ascii(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_whitespace() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validation failure when constructing a [`KernelUnit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelUnitError(&'static str);
+
+impl KernelUnitError {
+    /// Human-readable invariant message.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        self.0
+    }
+}
+
+impl fmt::Display for KernelUnitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for KernelUnitError {}
+
+impl From<KernelUnitError> for BackendError {
+    fn from(err: KernelUnitError) -> Self {
+        Self::InvalidCapability(err.0)
+    }
+}
+
 /// One embedded device-kernel translation unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelUnit {
@@ -202,13 +240,16 @@ pub struct KernelUnit {
 }
 
 impl KernelUnit {
-    /// Constructs an embedded translation unit; panics at compile time if `name` or `source` is
-    /// empty.
-    #[must_use]
-    pub const fn new(name: &'static str, source: &'static str) -> Self {
-        assert!(!name.is_empty(), "KernelUnit name cannot be empty");
-        assert!(!source.is_empty(), "KernelUnit source cannot be empty");
-        Self { name, source }
+    /// Constructs a validated embedded translation unit, rejecting empty or whitespace-only
+    /// `name` or `source` without panicking.
+    pub const fn new(name: &'static str, source: &'static str) -> Result<Self, KernelUnitError> {
+        if is_blank_ascii(name) {
+            return Err(KernelUnitError("kernel unit name must be non-empty"));
+        }
+        if is_blank_ascii(source) {
+            return Err(KernelUnitError("kernel unit source must be non-empty"));
+        }
+        Ok(Self { name, source })
     }
 
     /// File name of the unit under `kernels/`, used as the runtime compiler program name.
@@ -375,11 +416,22 @@ pub enum HostKind {
 pub struct DevicePtr {
     raw: u64,
     byte_len: usize,
+    read_only: bool,
 }
 
 impl DevicePtr {
-    /// Constructs a validated device address descriptor (`raw != 0` and `byte_len > 0`).
+    /// Constructs a validated read-write device address descriptor (`raw != 0` and `byte_len > 0`).
     pub fn new(raw: u64, byte_len: usize) -> Result<Self, BackendError> {
+        Self::with_access(raw, byte_len, false)
+    }
+
+    /// Constructs a validated read-only device address descriptor (`raw != 0` and `byte_len > 0`),
+    /// used for immutable host mappings registered via [`DeviceAllocator::register_host`].
+    pub fn new_read_only(raw: u64, byte_len: usize) -> Result<Self, BackendError> {
+        Self::with_access(raw, byte_len, true)
+    }
+
+    fn with_access(raw: u64, byte_len: usize, read_only: bool) -> Result<Self, BackendError> {
         if raw == 0 {
             return Err(BackendError::InvalidCapability(
                 "device pointer address must be non-zero",
@@ -396,7 +448,11 @@ impl DevicePtr {
             .ok_or(BackendError::InvalidCapability(
                 "device pointer address range overflow",
             ))?;
-        Ok(Self { raw, byte_len })
+        Ok(Self {
+            raw,
+            byte_len,
+            read_only,
+        })
     }
 
     #[must_use]
@@ -409,7 +465,14 @@ impl DevicePtr {
         self.byte_len
     }
 
-    /// Derives a validated non-empty sub-range `[offset, offset + len)` within `self`.
+    /// Whether this device address range is mapped read-only in the device page tables.
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        self.read_only
+    }
+
+    /// Derives a validated non-empty sub-range `[offset, offset + len)` within `self`, preserving
+    /// its read-only protection bit.
     pub fn slice(self, offset: usize, len: usize) -> Result<Self, BackendError> {
         if len == 0 {
             return Err(BackendError::InvalidCapability(
@@ -430,7 +493,7 @@ impl DevicePtr {
         }
         let off_u64 = u64::try_from(offset)
             .map_err(|_| BackendError::InvalidCapability("device pointer offset overflow"))?;
-        Self::new(self.raw + off_u64, len)
+        Self::with_access(self.raw + off_u64, len, self.read_only)
     }
 }
 
@@ -458,17 +521,24 @@ impl HostBuffer {
             ));
         }
         match (kind, mapped_device_ptr) {
+            (HostKind::Pinned, Some(_)) => {
+                return Err(BackendError::InvalidCapability(
+                    "HostKind::Pinned buffer cannot carry a mapped DevicePtr",
+                ));
+            }
+            (HostKind::Pinned, None) | (HostKind::Coherent, None) => {}
             (HostKind::Mapped, None) => {
                 return Err(BackendError::InvalidCapability(
                     "HostKind::Mapped buffer requires a mapped DevicePtr",
                 ));
             }
-            (_, Some(ptr)) if ptr.byte_len() != byte_len => {
-                return Err(BackendError::InvalidCapability(
-                    "mapped DevicePtr byte_len must equal HostBuffer byte_len",
-                ));
+            (HostKind::Mapped, Some(ptr)) | (HostKind::Coherent, Some(ptr)) => {
+                if ptr.byte_len() != byte_len {
+                    return Err(BackendError::InvalidCapability(
+                        "mapped DevicePtr byte_len must equal HostBuffer byte_len",
+                    ));
+                }
             }
-            _ => {}
         }
         Ok(Self {
             id,
@@ -507,8 +577,9 @@ pub trait DeviceAllocator {
     /// Allocates `bytes` of host memory with explicit [`HostKind`] coherence/mapping semantics.
     fn alloc_host(&mut self, bytes: usize, kind: HostKind) -> Result<HostBuffer, BackendError>;
 
-    /// Pins and maps an existing shared host byte region (`mmap`'d checkpoint or expert bank)
-    /// into the device address space, retaining `region` until [`Self::unregister_host`].
+    /// Pins and maps an existing immutable shared host byte region (`mmap`'d checkpoint or expert
+    /// bank) read-only into the device address space, retaining `region` until
+    /// [`Self::unregister_host`].
     fn register_host(&mut self, region: SharedHostRegion) -> Result<DevicePtr, BackendError>;
 
     /// Borrows the host byte slice of `buf` allocated by [`Self::alloc_host`].
@@ -949,7 +1020,11 @@ mod tests {
             }
         }
 
-        const UNIT: KernelUnit = KernelUnit::new("fill.cu", "extern \"C\" void fill_seq() {}");
+        const UNIT: KernelUnit = match KernelUnit::new("fill.cu", "extern \"C\" void fill_seq() {}")
+        {
+            Ok(unit) => unit,
+            Err(_) => panic!("valid synthetic kernel unit"),
+        };
         const ENTRIES: [&CStr; 1] = [c"fill_seq"];
 
         #[derive(Debug)]
@@ -1035,7 +1110,7 @@ mod tests {
             ) -> Result<DevicePtr, BackendError> {
                 let len = region.byte_len();
                 self.next_addr += 0x10000;
-                let ptr = DevicePtr::new(self.next_addr, len)?;
+                let ptr = DevicePtr::new_read_only(self.next_addr, len)?;
                 self.reg_mem.insert(ptr.raw(), region);
                 Ok(ptr)
             }
@@ -1170,9 +1245,15 @@ mod tests {
             }
         }
 
+        assert!(KernelUnit::new("", "void f() {}").is_err());
+        assert!(KernelUnit::new("   ", "void f() {}").is_err());
+        assert!(KernelUnit::new("k.cu", "  \n\t ").is_err());
         assert!(DevicePtr::new(0, 16).is_err());
         assert!(DevicePtr::new(0x1000, 0).is_err());
+        let sample_ptr = DevicePtr::new(0x1000, 16)?;
+        assert!(!sample_ptr.is_read_only());
         assert!(HostBuffer::new(1, HostKind::Mapped, 16, None).is_err());
+        assert!(HostBuffer::new(1, HostKind::Pinned, 16, Some(sample_ptr)).is_err());
 
         let target = SyntheticTarget;
         let bundle = SyntheticBundle;
@@ -1223,6 +1304,8 @@ mod tests {
         let backing = SharedHostRegion::from_arc(Arc::clone(&raw_arc))?;
         assert_eq!(Arc::strong_count(&raw_arc), 2);
         let reg_ptr = dev.register_host(backing)?;
+        assert!(reg_ptr.is_read_only());
+        assert!(reg_ptr.slice(8, 16)?.is_read_only());
         assert_eq!(Arc::strong_count(&raw_arc), 2);
         assert_eq!(
             dev.readback_digest(reg_ptr, 48)?,
