@@ -297,6 +297,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn norm_centres_and_scales_by_the_variance() {
+        let x = [1.0, 2.0, 3.0, 4.0, 10.0];
+        let mut y = [0.0; 5];
+        norm(&x, 1e-6, &mut y).expect("norm");
+        // Mean 4, variance (9 + 4 + 1 + 0 + 36) / 5 = 10.
+        let scale = 1.0 / (10.0_f32 + 1e-6).sqrt();
+        assert_eq!(y, [-3.0, -2.0, -1.0, 0.0, 6.0].map(|d: f32| d * scale));
+        assert_eq!(norm(&[], 1e-6, &mut []), Err(OpError::Empty));
+        assert!(matches!(
+            norm(&x, 1e-6, &mut y[..4]),
+            Err(OpError::Length { .. })
+        ));
+    }
+
+    #[test]
     fn vec_dot_f16_f32_takes_whole_chunks_and_sums_them_in_f64() {
         let one = crate::quant::f32_to_f16(1.0);
         let x = [one; 2 * F16_DOT_CHUNK];

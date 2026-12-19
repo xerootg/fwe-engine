@@ -104,3 +104,16 @@ mkdir -p /tmp/fattn && /tmp/fattndump /tmp/fattn
 grep _out /tmp/fattn/manifest.tsv > crates/glm5-fixture/data/mla/wide/manifest.tsv
 cp /tmp/fattn/p0-s0-*_out.bin crates/glm5-fixture/data/mla/wide/
 ```
+
+`indexer/tokens-N/` for N in 1, 3, 4, 5, 31, 32, 33, 34, 128, 129, 130 and 131 (same build): layer
+3's k-pool indexer, with the first N tokens of a gold prompt as one batch; the `kpool_*` names are
+the fused ops' inputs (`opdump.cpp` header):
+
+```sh
+names=attn_norm-3,q_resid-3,indexer_q-3,indexer_k-3,indexer_gate-3,indexer_pool_k_new-3,indexer_pool_k-3,indexer_weights-3,indexer_score-3,kpool_pool_mask-3,kpool_top_k-3,kpool_pool_idxs-3,kpool_tail-3,indexer_sel-3
+for n in 1 3 4 5 31 32 33 34 128 129 130 131; do
+  tools/glm5-ref/dump_ops.sh /path/to/llama-fork /tmp/idx$n "$names" 1 $n
+  d=crates/glm5-fixture/data/indexer/tokens-$n; mkdir -p $d
+  cp /tmp/idx$n/manifest.tsv /tmp/idx$n/*.bin $d/
+done
+```

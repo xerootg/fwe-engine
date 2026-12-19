@@ -469,3 +469,124 @@ impl KpoolIndexerCache {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> IndexerSpec {
+        // Two heads of 16, pools of 4, a budget of two pools.
+        IndexerSpec::new(2, 16, 4, 8, 1e-6).expect("valid spec")
+    }
+
+    /// A cache holding `tokens` tokens with zero keys and gates.
+    fn cache(spec: &IndexerSpec, tokens: usize) -> KpoolIndexerCache {
+        let mut c = KpoolIndexerCache::new(spec);
+        let zero = vec![0.0; spec.head_dim()];
+        let ape = vec![0.0; spec.pool() * spec.head_dim()];
+        let mut pooled = vec![0.0; spec.head_dim()];
+        for t in 0..tokens {
+            let closed = c
+                .push(spec, &ape, &zero, &zero, &mut pooled)
+                .expect("push");
+            assert_eq!(closed, (t + 1) % spec.pool() == 0);
+        }
+        c
+    }
+
+    #[test]
+    fn spec_refuses_shapes_the_ops_cannot_run() {
+        assert!(IndexerSpec::new(0, 16, 4, 8, 1e-6).is_err());
+        assert!(IndexerSpec::new(2, 24, 4, 8, 1e-6).is_err());
+        assert!(IndexerSpec::new(2, 16, 4, 6, 1e-6).is_err());
+        assert!(IndexerSpec::new(2, 16, 0, 8, 1e-6).is_err());
+        assert!(IndexerSpec::new(2, 16, 4, 8, 0.0).is_err());
+        assert!(IndexerSpec::new(2, 16, 4, 8, f32::NAN).is_err());
+        assert_eq!(spec().pool_budget(), 2);
+    }
+
+    #[test]
+    fn every_visible_pool_is_picked_while_they_fit_the_budget() {
+        let s = spec();
+        let c = cache(&s, 10);
+        assert_eq!((c.pools(), c.open_len(), c.tokens()), (2, 2, 10));
+        let sel = s.select(&c, &[-3.0, 5.0]).expect("select");
+        assert_eq!(sel.pools(), &[0, 1]);
+        assert_eq!(sel.tail(), 8..10);
+        assert_eq!(sel.positions().collect::<Vec<_>>(), (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn past_the_budget_the_highest_scores_win_and_ties_go_to_the_earlier_pool() {
+        let s = spec();
+        let c = cache(&s, 17);
+        let sel = s.select(&c, &[1.0, 3.0, 2.0, 3.0]).expect("select");
+        assert_eq!(sel.pools(), &[1, 3]);
+        let sel = s.select(&c, &[2.0, 3.0, 2.0, 1.0]).expect("select");
+        assert_eq!(sel.pools(), &[0, 1]);
+        assert_eq!(
+            sel.positions().collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 16]
+        );
+    }
+
+    #[test]
+    fn a_query_that_closes_a_pool_sees_itself_only_through_that_pool() {
+        let s = spec();
+        let c = cache(&s, 16);
+        assert_eq!(c.open_len(), 0);
+        let sel = s.select(&c, &[4.0, 3.0, 2.0, 1.0]).expect("select");
+        assert_eq!(sel.tail(), 16..16);
+        let mut attends = [true; 20];
+        sel.mark(&mut attends).expect("mark");
+        assert!(!attends[15], "the query's own pool was not picked");
+        assert_eq!(attends.iter().filter(|&&a| a).count(), 8);
+        assert!(sel.mark(&mut [false; 15]).is_err());
+    }
+
+    #[test]
+    fn minus_infinity_is_never_picked_and_nan_is_refused() {
+        let s = spec();
+        let c = cache(&s, 12);
+        let sel = s
+            .select(&c, &[f32::NEG_INFINITY, f32::NEG_INFINITY, 1.0])
+            .expect("select");
+        assert_eq!(sel.pools(), &[2]);
+        assert_eq!(
+            s.select(&c, &[0.0, f32::NAN, 1.0]),
+            Err(IndexerError::NanScore { pool: 1 })
+        );
+        assert!(s.select(&c, &[0.0, 1.0]).is_err());
+    }
+
+    #[test]
+    fn scores_sum_the_heads_rectified_dots_as_fused_multiply_adds() {
+        let s = spec();
+        let mut c = KpoolIndexerCache::new(&s);
+        let ape = vec![0.0; 4 * 16];
+        let gate = vec![0.0; 16];
+        let mut pooled = vec![0.0; 16];
+        for _ in 0..4 {
+            c.push(&s, &ape, &[1.0; 16], &gate, &mut pooled)
+                .expect("push");
+        }
+        // Equal gates weight the four equal keys by 1/4 each: the pooled key is 1 everywhere.
+        assert_eq!(pooled, vec![1.0; 16]);
+        // Head 0: dot 16 * 0.25 = 4, weight 1 + 2^-23; head 1: a negative dot, rectified to 0.
+        let mut q = vec![0.25; 16];
+        q.extend([-1.0; 16]);
+        let w0 = 1.0 + f32::EPSILON;
+        let mut out = [0.0];
+        s.scores(&c, &q, &[w0, 7.0], &mut out).expect("scores");
+        assert_eq!(out[0], 4.0 * w0);
+        assert!(s.scores(&c, &q[..16], &[w0, 7.0], &mut out).is_err());
+    }
+
+    #[test]
+    fn a_cache_of_another_shape_is_refused() {
+        let s = spec();
+        let other = IndexerSpec::new(2, 32, 4, 8, 1e-6).expect("valid spec");
+        let c = KpoolIndexerCache::new(&other);
+        assert!(s.select(&c, &[]).is_err());
+    }
+}
