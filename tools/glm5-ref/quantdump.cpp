@@ -12,9 +12,10 @@
 //            last block (so the per-block f32 accumulation runs long and Q8_0 ends on an odd
 //            block), against the activation below extended to that length, and
 //   tie_fnv  digests the vec_dot_type's quantization of the tie activation of `cols` elements:
-//            in each block of 256, element 0 is 0.3 and element c is (c % 200 - 99.5) / s with
-//            s = -127 / 0.3, so the scaled elements land on or next to half-integers and the
-//            rounding of the scaling product decides them.
+//            in each block of 256, element 0 is 0.3, element 255 is -0.3 (the first of two equal
+//            magnitudes sets the scale) and element c is (c % 200 - 99.5) / s with s = -127 / 0.3,
+//            so the scaled elements land on or next to half-integers and the rounding of the
+//            scaling product decides them.
 // The activations are libm-free so any implementation can rebuild them exactly:
 //   h = c * 0x9E3779B1 (mod 2^32); h ^= h >> 15; h *= 0x2C1B3C6D; h ^= h >> 12;
 //   x[c] = ((int32_t) (h >> 8) - 0x800000) / 8388608.0f      (exact, in [-1, 1))
@@ -47,6 +48,7 @@ static float tie_activation(uint32_t c) {
     const float max = 0.3f;
     const float s = -127.0f / max;
     if (c % 256 == 0) return max;
+    if (c % 256 == 255) return -max;
     return ((float) (c % 200) - 99.5f) / s;
 }
 

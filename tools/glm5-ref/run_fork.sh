@@ -26,6 +26,8 @@ cargo run -q --release -p fwe-glm5-fixture --bin fwe-glm5-tiny "$out/tiny.gguf"
 g++ -O2 -std=c++17 -Wno-deprecated-declarations -I "$fork/include" -I "$fork/ggml/include" \
     "$here/opdump.cpp" -o "$out/opdump" -L "$fork/build-cpu/bin" -Wl,-rpath,"$fork/build-cpu/bin" \
     -lllama -lggml -lggml-base
+# fwe's reference dot is the NEON order, so these golds only mean something from an aarch64 build
+[ "$(uname -m)" = aarch64 ] || echo "warning: ggml_dots.txt from $(uname -m) will not match fwe-core (aarch64 order)" >&2
 g++ -O2 -std=c++17 -I "$fork/ggml/include" "$here/quantdump.cpp" -o "$out/quantdump" \
     -L "$fork/build-cpu/bin" -Wl,-rpath,"$fork/build-cpu/bin" -lggml -lggml-base -lggml-cpu
 {

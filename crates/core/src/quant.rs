@@ -2,6 +2,8 @@
 //!
 //! The 8-lane reduction order here matches both the x86 AVX2 kernel and the FPGA
 //! hardware pipeline bit-for-bit, so all backends validate against one shared contract.
+//! It is the Qwen3.8 contract; models checked against the llama.cpp fork's CPU build use
+//! [`crate::ggml_dot`] instead.
 
 use core::fmt;
 

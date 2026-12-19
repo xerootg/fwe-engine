@@ -502,7 +502,7 @@ mod tests {
     use fwe_core::ggml_quant::dequantize_row;
     use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
-    const ALL_QUANTS: [QuantType; 13] = [
+    const ALL_QUANTS: [QuantType; 14] = [
         QuantType::F32,
         QuantType::F16,
         QuantType::Bf16,
@@ -512,6 +512,7 @@ mod tests {
         QuantType::Q4K,
         QuantType::Q5K,
         QuantType::Q6K,
+        QuantType::Iq2Xs,
         QuantType::Iq3Xxs,
         QuantType::Iq4Nl,
         QuantType::Iq3S,

@@ -7,7 +7,7 @@
 
 use std::error::Error;
 
-use fwe_core::ggml_dot::{DotWeight, quantize_activation_row, vec_dot};
+use fwe_core::ggml_dot::{ActivationFormat, DotWeight, quantize_activation_row, vec_dot};
 use fwe_core::ggml_quant::dequantize_row;
 use fwe_formats::gguf::{GgmlType, GgufFile};
 use fwe_glm5_fixture::{fnv1a64, tiny_glm5_gguf};
@@ -29,6 +29,8 @@ fn tie_activation(c: u32) -> f32 {
     let s = -127.0_f32 / max;
     if c.is_multiple_of(256) {
         max
+    } else if c % 256 == 255 {
+        -max
     } else {
         ((c % 200) as f32 - 99.5) / s
     }
@@ -41,6 +43,7 @@ struct Gold<'a> {
     cols: usize,
     dequant: &'a str,
     dot: &'a str,
+    vec_dot_type: &'a str,
     activation: &'a str,
     flat_dot: u32,
     ties: &'a str,
@@ -59,7 +62,7 @@ fn golds() -> Result<Vec<Gold<'static>>, Box<dyn Error>> {
                 cols,
                 dequant,
                 dot,
-                _,
+                vec_dot_type,
                 activation,
                 flat_dot,
                 ties,
@@ -74,6 +77,7 @@ fn golds() -> Result<Vec<Gold<'static>>, Box<dyn Error>> {
                 cols: cols.parse()?,
                 dequant,
                 dot,
+                vec_dot_type,
                 activation,
                 flat_dot: u32::from_str_radix(flat_dot, 16)?,
                 ties,
@@ -114,6 +118,12 @@ fn every_quantized_tensor_matches_the_fork_cpu_build() -> Result<(), Box<dyn Err
             gold.ggml_type.replace('_', "").to_lowercase()
         );
         let weight = DotWeight::try_from(qtype)?;
+        let expected_format = match gold.vec_dot_type {
+            "q8_0" => ActivationFormat::Q8_0,
+            "q8_K" => ActivationFormat::Q8K,
+            other => return Err(format!("unknown vec_dot_type {other}").into()),
+        };
+        assert_eq!(weight.activation_format(), expected_format, "{}", gold.name);
         let bytes = gguf.read_tensor_bytes(gold.name, 1 << 26)?;
         let row_bytes = qtype.row_bytes(gold.cols)?;
         assert_eq!(bytes.len(), row_bytes * gold.rows, "{}", gold.name);

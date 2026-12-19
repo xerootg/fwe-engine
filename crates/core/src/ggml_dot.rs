@@ -14,7 +14,12 @@
 //! a multiply feeding an add into one fused instruction. Every `mul_add` below stands for such a
 //! fused instruction in that build; every plain `*` then `+` is a separate rounding there too.
 //! The integer parts are order-free and written in the plainest form. The activation quantizers
-//! are ggml's `quantize_row_q8_0` (NEON) and `quantize_row_q8_K_ref`, byte for byte.
+//! are ggml's `quantize_row_q8_0` (NEON) and `quantize_row_q8_K_ref`, byte for byte, except that an
+//! all-zero Q8_K block gets zero sums of 16 where ggml leaves them as they were (its scale is 0, so
+//! no dot sees them).
+//!
+//! The Qwen3.8 path has its own contract in [`crate::quant`] (`Q8KBlock`, the 8-lane IQ4_XS dot
+//! shared with the x86 and FPGA kernels); the two serve different models and are not interchangeable.
 
 use crate::ggml_quant::{IQ2XS_GRID, IQ3XXS_GRID, QuantType, get_scale_min_k4, iq_signs_parity};
 use crate::quant::{
@@ -170,8 +175,9 @@ fn quantize_q8_0(x: &[f32], y: &mut [u8]) {
     let id = if d == 0.0 { 0.0 } else { 1.0 / d };
     y[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
     for (q, &v) in y[2..].iter_mut().zip(x) {
-        // |v * id| <= 127 by construction of `id`.
-        *q = ((v * id).round_ties_even() as i8).to_le_bytes()[0];
+        // `fcvtns` saturates to i32 (NaN to 0) and the byte store keeps the low eight bits; that
+        // only matters when `1 / d` overflows for a block of tiny values.
+        *q = ((v * id).round_ties_even() as i32 as i8).to_le_bytes()[0];
     }
 }
 
@@ -557,6 +563,19 @@ mod tests {
             ),
             Err(QuantError::NonFiniteInput)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn q8_0_with_an_overflowing_inverse_scale_stores_the_low_byte_of_the_saturated_i32()
+    -> Result<(), QuantError> {
+        // d = 1e-38 / 127 is subnormal, 1 / d is +inf: fcvtns gives i32::MAX, i32::MIN and 0 (NaN).
+        let mut x = [0.0_f32; QK8_0];
+        x[0] = 1e-38;
+        x[1] = -1e-38;
+        let mut y = [0_u8; Q8_0_BLOCK_BYTES];
+        quantize_activation_row(ActivationFormat::Q8_0, &x, &mut y)?;
+        assert_eq!(&y[2..5], &[0xff, 0x00, 0x00]);
         Ok(())
     }
 

@@ -21,7 +21,7 @@ To regenerate the golds:
 tools/glm5-ref/build_fork.sh /path/to/llama-fork
 tools/glm5-ref/run_fork.sh /path/to/llama-fork /tmp/glm5-golds 16
 cp /tmp/glm5-golds/golden.json crates/glm5-fixture/data/golden.json
-cp /tmp/glm5-golds/ggml_dots.txt crates/glm5-fixture/data/ggml_dots.txt
+cp /tmp/glm5-golds/ggml_dots.txt crates/glm5-fixture/data/ggml_dots.txt   # from an aarch64 build only
 ```
 
 ## Tie detector
