@@ -5,6 +5,7 @@
 //! contains strictly minimal `extern "C" __global__` compute loops with zero C++ host glue.
 
 pub mod nvrtc;
+pub mod qsa_bench;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod raii;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
