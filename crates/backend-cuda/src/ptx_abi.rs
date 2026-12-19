@@ -26,8 +26,8 @@ pub enum CudaParamKind {
     /// Device pointer dereferenced in global/generic memory (or explicitly declared `.ptr`).
     ///
     /// When `writable` is `true`, the kernel may store, atomically update, or reduce through this
-    /// pointer (or passes it to a non-inlined `.func` call, or declares a bodyless `.ptr` without
-    /// `.const`), so read-only registered [`fwe_core::backend::DevicePtr`] handles are rejected.
+    /// pointer (or passes it to a non-inlined `.func` call, or comes from a bodyless `.entry`
+    /// prototype), so read-only registered [`fwe_core::backend::DevicePtr`] handles are rejected.
     Pointer { writable: bool },
     /// By-value scalar integer or floating-point parameter (`4` or `8` bytes).
     Scalar,
@@ -274,13 +274,17 @@ struct ParsedParamDecl {
     size_bytes: usize,
     is_aggregate: bool,
     has_explicit_ptr: bool,
-    has_const: bool,
 }
 
 /// Strips `//` line comments, `/* ... */` block comments, and the interior contents of `"..."`
 /// string literals (replacing string contents with `""` while preserving embedded newlines) so
 /// paths like `.file 1 "/tmp//a/*b*/{}.cu"` cannot spoof comments, braces, or `.entry` headers.
 pub fn strip_ptx_comments(ptx: &str) -> Result<String, BackendError> {
+    if ptx.as_bytes().contains(&0) {
+        return Err(BackendError::InvalidCapability(
+            "PTX text contains an interior NUL byte",
+        ));
+    }
     let bytes = ptx.as_bytes();
     let mut out = String::with_capacity(ptx.len());
     let mut i = 0usize;
@@ -357,8 +361,111 @@ pub fn strip_ptx_comments(ptx: &str) -> Result<String, BackendError> {
 }
 
 /// Checks whether byte `b` can appear in a PTX identifier.
+#[must_use]
 pub const fn is_ptx_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'.' || b == b'%'
+}
+
+/// Skips whitespace and any kernel performance-tuning directives (including `;`-terminated
+/// `.pragma "...";` clauses, `.maxntid`, `.reqntid`, `.minnctapersm`, `.maxnreg`, `.noreturn`)
+/// between an `.entry` parameter list and its `{` body or `;` prototype terminator.
+#[must_use]
+pub fn skip_ptx_entry_tuning_directives(s: &str, mut idx: usize) -> usize {
+    let b = s.as_bytes();
+    loop {
+        idx = skip_ws(s, idx);
+        if idx >= b.len() || b[idx] == b'{' || b[idx] == b';' {
+            return idx;
+        }
+        if b[idx..].starts_with(b".pragma") {
+            let after_kw = idx + b".pragma".len();
+            if after_kw < b.len() && (b[after_kw].is_ascii_whitespace() || b[after_kw] == b'"') {
+                idx = after_kw;
+                while idx < b.len() && b[idx] != b';' && b[idx] != b'{' {
+                    idx += 1;
+                }
+                if idx < b.len() && b[idx] == b';' {
+                    idx += 1;
+                    continue;
+                }
+                return idx;
+            }
+        }
+        while idx < b.len() && b[idx] != b'{' && b[idx] != b';' && !b[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+    }
+}
+
+/// Strips leading block braces `{`/`}`, labels (`$L1:` or `$L1 :`), and predicate guards
+/// (`@%p1`, `@!%p1`, `@ %p1`, `@! %p1`) from a `;`-delimited PTX statement and returns
+/// `(opcode, operands_slice)`, or `None` for empty statements and `.`-prefixed directives.
+#[must_use]
+pub fn split_ptx_statement(raw_stmt: &str) -> Option<(&str, &str)> {
+    let mut s = raw_stmt;
+    loop {
+        s = s.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '{' || c == '}');
+        if s.is_empty() {
+            return None;
+        }
+        if s.starts_with('@') {
+            s = s[1..].trim_start();
+            if let Some(after_bang) = s.strip_prefix('!') {
+                s = after_bang.trim_start();
+            }
+            let sb = s.as_bytes();
+            let mut k = 0usize;
+            while k < sb.len()
+                && (sb[k].is_ascii_alphanumeric()
+                    || sb[k] == b'_'
+                    || sb[k] == b'$'
+                    || sb[k] == b'%')
+            {
+                k += 1;
+            }
+            if k == 0 {
+                return None;
+            }
+            s = &s[k..];
+            continue;
+        }
+
+        // Check for a statement label `<ident>:` (single `:`, never `::` scoped state space).
+        let sb = s.as_bytes();
+        let mut k = 0usize;
+        while k < sb.len()
+            && (sb[k].is_ascii_alphanumeric() || sb[k] == b'_' || sb[k] == b'$' || sb[k] == b'%')
+        {
+            k += 1;
+        }
+        if k > 0 {
+            let after_ident = s[k..].trim_start();
+            if after_ident.starts_with(':') && !after_ident.starts_with("::") {
+                s = &after_ident[1..];
+                continue;
+            }
+        }
+        break;
+    }
+
+    if s.is_empty() || s.starts_with('.') {
+        return None;
+    }
+
+    let sb = s.as_bytes();
+    let mut op_len = 0usize;
+    while op_len < sb.len()
+        && (sb[op_len].is_ascii_alphanumeric()
+            || sb[op_len] == b'_'
+            || sb[op_len] == b'.'
+            || sb[op_len] == b':')
+    {
+        op_len += 1;
+    }
+    if op_len == 0 {
+        return None;
+    }
+    Some((&s[..op_len], s[op_len..].trim()))
 }
 
 /// Parses every `.entry` kernel in `ptx_bytes` and returns a map from entry symbol name to ordered
@@ -368,6 +475,11 @@ pub fn parse_ptx_kernels(
 ) -> Result<HashMap<String, Vec<CudaParamKind>>, BackendError> {
     while ptx_bytes.last() == Some(&0) {
         ptx_bytes = &ptx_bytes[..ptx_bytes.len() - 1];
+    }
+    if ptx_bytes.contains(&0) {
+        return Err(BackendError::InvalidCapability(
+            "compiled CUDA PTX module contains an interior NUL byte",
+        ));
     }
     let raw_text = core::str::from_utf8(ptx_bytes).map_err(|_| {
         BackendError::InvalidCapability("compiled CUDA module is not valid UTF-8 PTX")
@@ -412,8 +524,34 @@ pub fn parse_ptx_kernels(
                         .collect::<Result<Vec<_>, _>>()?,
                 };
                 match kernels.get(&parsed.name) {
-                    Some((true, _)) if !has_body => {}
-                    _ => {
+                    Some((true, _)) if has_body => {
+                        return Err(BackendError::InvalidCapability(
+                            "duplicate PTX `.entry` kernel definition in CUDA module",
+                        ));
+                    }
+                    Some((true, existing)) if !has_body => {
+                        if existing.len() != kinds.len() {
+                            return Err(BackendError::InvalidCapability(
+                                "PTX `.entry` prototype parameter count disagrees with definition",
+                            ));
+                        }
+                    }
+                    Some((false, existing)) if has_body => {
+                        if existing.len() != kinds.len() {
+                            return Err(BackendError::InvalidCapability(
+                                "PTX `.entry` definition parameter count disagrees with prototype",
+                            ));
+                        }
+                        kernels.insert(parsed.name, (true, kinds));
+                    }
+                    Some((false, existing)) => {
+                        if existing.len() != kinds.len() {
+                            return Err(BackendError::InvalidCapability(
+                                "conflicting PTX `.entry` prototypes in CUDA module",
+                            ));
+                        }
+                    }
+                    None => {
                         kernels.insert(parsed.name, (has_body, kinds));
                     }
                 }
@@ -439,11 +577,10 @@ fn classify_bodyless_param(decl: &ParsedParamDecl) -> Result<CudaParamKind, Back
                 "non-64-bit PTX `.ptr` parameter in `.entry` declaration",
             ));
         }
-        Ok(CudaParamKind::Pointer {
-            writable: !decl.has_const,
-        })
+        // Fail-closed (`writable: true`) for bodyless prototypes regardless of `.const` state-space
+        // tokens so an unanalyzed external prototype can never accept a read-only `DevicePtr`.
+        Ok(CudaParamKind::Pointer { writable: true })
     } else if decl.size_bytes == 8 {
-        // Fail-closed when only an `.extern .entry` prototype without a body exists.
         Ok(CudaParamKind::Pointer { writable: true })
     } else {
         Ok(CudaParamKind::Scalar)
@@ -509,14 +646,9 @@ fn parse_entry_at(s: &str, after_entry_kw: usize) -> Result<ParsedEntry<'_>, Bac
                 }
             }
         }
-        i = skip_ws(s, i);
     }
 
-    // Skip optional kernel performance-tuning directives (`.maxntid`, `.reqntid`, `.minnctapersm`, ...)
-    // between the parameter list and `;` or `{`.
-    while i < b.len() && b[i] != b'{' && b[i] != b';' {
-        i += 1;
-    }
+    i = skip_ptx_entry_tuning_directives(s, i);
     if i >= b.len() {
         return Err(BackendError::InvalidCapability(
             "unterminated PTX `.entry` declaration",
@@ -558,8 +690,6 @@ fn parse_entry_at(s: &str, after_entry_kw: usize) -> Result<ParsedEntry<'_>, Bac
 
 fn parse_param_clause(raw_clause: &str) -> Result<ParsedParamDecl, BackendError> {
     let trimmed = raw_clause.trim();
-    // Extract any trailing `[ N ]` array suffix before whitespace-splitting qualifiers so
-    // `.b8 pair[8]`, `.b8 pair[ 8 ]`, and `.b8 pair [ 8 ]` all parse identically.
     let (without_array, array_len, is_array) = if let Some(before_close) = trimmed.strip_suffix(']')
     {
         let open_idx = before_close
@@ -609,26 +739,18 @@ fn parse_param_clause(raw_clause: &str) -> Result<ParsedParamDecl, BackendError>
     let mut elem_bytes: Option<usize> = None;
     let mut vec_lanes: usize = 1;
     let mut has_explicit_ptr = false;
-    let mut has_const = false;
     let mut idx = 1usize;
     let qual_end = tokens.len() - 1;
     while idx < qual_end {
         let tok = tokens[idx];
         match tok {
             ".align" => {
-                let align_tok =
-                    tokens
-                        .get(idx + 1)
-                        .copied()
-                        .ok_or(BackendError::InvalidCapability(
-                            "missing alignment value after `.align` in PTX `.param`",
-                        ))?;
                 if idx + 1 >= qual_end {
                     return Err(BackendError::InvalidCapability(
                         "missing alignment value after `.align` in PTX `.param`",
                     ));
                 }
-                let align_val: usize = align_tok.parse().map_err(|_| {
+                let align_val: usize = tokens[idx + 1].parse().map_err(|_| {
                     BackendError::InvalidCapability(
                         "invalid `.align` integer in PTX `.param` declaration",
                     )
@@ -642,8 +764,7 @@ fn parse_param_clause(raw_clause: &str) -> Result<ParsedParamDecl, BackendError>
                 continue;
             }
             ".ptr" => has_explicit_ptr = true,
-            ".const" => has_const = true,
-            ".global" | ".shared" | ".local" | ".generic" | ".param" => {}
+            ".const" | ".global" | ".shared" | ".local" | ".generic" | ".param" => {}
             ".v2" => vec_lanes = 2,
             ".v4" => vec_lanes = 4,
             ".v8" => vec_lanes = 8,
@@ -705,7 +826,6 @@ fn parse_param_clause(raw_clause: &str) -> Result<ParsedParamDecl, BackendError>
         size_bytes,
         is_aggregate: is_array || vec_lanes > 1,
         has_explicit_ptr,
-        has_const,
     })
 }
 
@@ -803,6 +923,155 @@ fn split_top_level_operands(text: &str) -> Vec<&str> {
     ops
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtxSpace {
+    Generic,
+    Global,
+    Param,
+    Shared,
+    Local,
+    Const,
+}
+
+/// Splits a PTX opcode into its root mnemonic and memory state space, handling PTX 7.8+/8.x
+/// sub-spaces (`param::entry`, `shared::cta`, `shared::cluster`) and preceding consistency
+/// modifiers (`.weak`, `.volatile`, `.relaxed.*`, `.acquire.*`, `.release.*`, `.mmio`).
+fn classify_ptx_opcode(opcode: &str) -> (&str, PtxSpace) {
+    let mut segs = opcode.split('.');
+    let base = segs.next().unwrap_or("");
+    let mut space = PtxSpace::Generic;
+    for seg in segs {
+        let root = seg.split("::").next().unwrap_or(seg);
+        match root {
+            "global" => space = PtxSpace::Global,
+            "param" => space = PtxSpace::Param,
+            "shared" => space = PtxSpace::Shared,
+            "local" => space = PtxSpace::Local,
+            "const" => space = PtxSpace::Const,
+            _ => {}
+        }
+    }
+    (base, space)
+}
+
+fn parse_u64_imm(tok: &str) -> Option<u64> {
+    let t = tok.trim().trim_end_matches(['u', 'U', 'l', 'L']);
+    if let Some(neg) = t.strip_prefix('-') {
+        let mag = if let Some(h) = neg.strip_prefix("0x").or_else(|| neg.strip_prefix("0X")) {
+            u64::from_str_radix(h, 16).ok()?
+        } else {
+            neg.parse::<u64>().ok()?
+        };
+        Some(mag.wrapping_neg())
+    } else if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok()
+    } else {
+        t.parse::<u64>().ok()
+    }
+}
+
+fn is_small_disjoint_or_offset(op: &str) -> bool {
+    extract_registers(op).is_empty() && parse_u64_imm(op).is_some_and(|v| v < 4096)
+}
+
+fn is_high_alignment_and_mask(op: &str) -> bool {
+    extract_registers(op).is_empty()
+        && parse_u64_imm(op).is_some_and(|v| v >= 0xffff_ffff_ffff_f000)
+}
+
+fn propagate_pointer_like_alu(
+    base: &str,
+    ops: &[&str],
+    map: &HashMap<&str, ParamMask>,
+    arith_map: &HashMap<&str, ParamMask>,
+) -> ParamMask {
+    let union_regs = |m: &HashMap<&str, ParamMask>, text: &str| -> ParamMask {
+        let mut acc = ParamMask::EMPTY;
+        for r in extract_registers(text) {
+            if let Some(&v) = m.get(r) {
+                acc = acc.bitor(v);
+            }
+        }
+        acc
+    };
+
+    match base {
+        "mov" | "selp" | "shfl" | "prmt" => {
+            let mut acc = ParamMask::EMPTY;
+            for &src_op in &ops[1..] {
+                acc = acc.bitor(union_regs(map, src_op));
+            }
+            acc
+        }
+        "add" | "addc" if ops.len() >= 3 => {
+            let m1 = union_regs(map, ops[1]);
+            let m2 = union_regs(map, ops[2]);
+            if m1.is_empty() {
+                m2
+            } else if m2.is_empty() {
+                m1
+            } else {
+                // `ptr + ptr` is never a valid single-base offset; clear so memory resolution
+                // falls back to `arith_taint` and marks both pointer parameters.
+                ParamMask::EMPTY
+            }
+        }
+        "sub" | "subc" if ops.len() >= 3 => {
+            let m1 = union_regs(map, ops[1]);
+            let m2 = union_regs(map, ops[2]);
+            if m2.is_empty() { m1 } else { ParamMask::EMPTY }
+        }
+        "mad" if ops.len() >= 4 => {
+            let m1 = union_regs(map, ops[1]);
+            let m2 = union_regs(map, ops[2]);
+            if m1.is_empty() && m2.is_empty() {
+                union_regs(map, ops[3])
+            } else {
+                ParamMask::EMPTY
+            }
+        }
+        "or" if ops.len() >= 3 => {
+            let m1 = union_regs(map, ops[1]);
+            let m2 = union_regs(map, ops[2]);
+            if !m1.is_empty()
+                && m2.is_empty()
+                && union_regs(arith_map, ops[2]).is_empty()
+                && is_small_disjoint_or_offset(ops[2])
+            {
+                m1
+            } else if !m2.is_empty()
+                && m1.is_empty()
+                && union_regs(arith_map, ops[1]).is_empty()
+                && is_small_disjoint_or_offset(ops[1])
+            {
+                m2
+            } else {
+                ParamMask::EMPTY
+            }
+        }
+        "and" if ops.len() >= 3 => {
+            let m1 = union_regs(map, ops[1]);
+            let m2 = union_regs(map, ops[2]);
+            if !m1.is_empty()
+                && m2.is_empty()
+                && union_regs(arith_map, ops[2]).is_empty()
+                && is_high_alignment_and_mask(ops[2])
+            {
+                m1
+            } else if !m2.is_empty()
+                && m1.is_empty()
+                && union_regs(arith_map, ops[1]).is_empty()
+                && is_high_alignment_and_mask(ops[1])
+            {
+                m2
+            } else {
+                ParamMask::EMPTY
+            }
+        }
+        _ => ParamMask::EMPTY,
+    }
+}
+
 fn analyze_entry_body(
     params: &[ParsedParamDecl],
     body: &str,
@@ -819,25 +1088,9 @@ fn analyze_entry_body(
 
     let mut insts: Vec<(&str, &str)> = Vec::new();
     for raw_stmt in body.split(';') {
-        let mut s = raw_stmt.trim();
-        loop {
-            s = s.trim_start_matches(['{', '}']).trim_start();
-            if s.is_empty() {
-                break;
-            }
-            let first_tok = s.split_whitespace().next().unwrap_or("");
-            if first_tok.ends_with(':') || first_tok.starts_with('@') {
-                s = s[first_tok.len()..].trim_start();
-                continue;
-            }
-            break;
+        if let Some(pair) = split_ptx_statement(raw_stmt) {
+            insts.push(pair);
         }
-        if s.is_empty() || s.starts_with('.') {
-            continue;
-        }
-        let opcode = s.split_whitespace().next().unwrap_or("");
-        let rest = s[opcode.len()..].trim();
-        insts.push((opcode, rest));
     }
 
     let mut param_loaded = vec![false; n];
@@ -848,15 +1101,11 @@ fn analyze_entry_body(
     let mut param_writable = vec![false; n];
 
     let mut raw_taint: HashMap<&str, ParamMask> = HashMap::new();
-    // Unscaled 64-bit parameter base provenance (generic pointer candidates before `cvta.to.global`).
     let mut base64_taint: HashMap<&str, ParamMask> = HashMap::new();
     let mut ptr_taint: HashMap<&str, ParamMask> = HashMap::new();
     let mut arith_taint: HashMap<&str, ParamMask> = HashMap::new();
-    // Registers holding `.param`-space addresses (e.g. `mov.u64 %rd1, param_0` or `cvta.param`).
     let mut param_addr_taint: HashMap<&str, ParamMask> = HashMap::new();
-    // Registers holding `.local` or `.shared` addresses (`%SP`, `%SPL`, `cvta.local`, `cvta.shared`).
     let mut local_shared_addr_regs: HashSet<&str> = HashSet::from(["%SP", "%SPL", "%sp", "%spl"]);
-    // Conservative whole-`.local`/`.shared` memory taint `(raw, base64, ptr, arith)`.
     let mut local_shared_mem: (ParamMask, ParamMask, ParamMask, ParamMask) = (
         ParamMask::EMPTY,
         ParamMask::EMPTY,
@@ -870,7 +1119,7 @@ fn analyze_entry_body(
         }
     }
 
-    let max_iters = insts.len().saturating_add(4);
+    let max_iters = insts.len().saturating_add(n).saturating_add(4);
     for _ in 0..max_iters {
         let mut changed = false;
 
@@ -884,24 +1133,48 @@ fn analyze_entry_body(
             acc
         };
 
+        let resolve_mem_addr_mask = |addr_expr: &str,
+                                     ptr_map: &HashMap<&str, ParamMask>,
+                                     base64_map: &HashMap<&str, ParamMask>,
+                                     arith_map: &HashMap<&str, ParamMask>|
+         -> ParamMask {
+            let pm = union_regs(ptr_map, addr_expr);
+            if !pm.is_empty() {
+                return pm;
+            }
+            let bm = union_regs(base64_map, addr_expr);
+            let am = union_regs(arith_map, addr_expr);
+            if !bm.is_empty() {
+                let am_8 = ParamMask([
+                    am.0[0] & mask_8byte_params.0[0],
+                    am.0[1] & mask_8byte_params.0[1],
+                    am.0[2] & mask_8byte_params.0[2],
+                    am.0[3] & mask_8byte_params.0[3],
+                ]);
+                bm.bitor(am_8)
+            } else {
+                am
+            }
+        };
+
         for &(opcode, rest) in &insts {
-            if opcode.starts_with("ld.param.") {
+            let (base, space) = classify_ptx_opcode(opcode);
+
+            if matches!(base, "ld" | "ldu") && space == PtxSpace::Param {
                 let ops = split_top_level_operands(rest);
                 if ops.len() >= 2
                     && let Some(inner) = first_bracket_inner(ops[1])
                 {
                     let sym_mask = extract_bare_param_symbols(inner, &param_index_by_name)
                         .bitor(union_regs(&param_addr_taint, inner));
+                    let mut ptr_seed = ParamMask::EMPTY;
+                    let mut base64_seed = ParamMask::EMPTY;
                     for pidx in sym_mask.indices() {
                         if !param_loaded[pidx] {
                             param_loaded[pidx] = true;
                             changed = true;
                         }
-                    }
-                    let mut ptr_seed = ParamMask::EMPTY;
-                    let mut base64_seed = ParamMask::EMPTY;
-                    for pidx in sym_mask.indices() {
-                        if params[pidx].has_explicit_ptr {
+                        if params[pidx].has_explicit_ptr || param_is_ptr[pidx] {
                             ptr_seed = ptr_seed.bitor(ParamMask::singleton(pidx));
                         }
                         if !params[pidx].is_aggregate && params[pidx].size_bytes == 8 {
@@ -925,7 +1198,7 @@ fn analyze_entry_body(
                 continue;
             }
 
-            if opcode.starts_with("st.local.") || opcode.starts_with("st.shared.") {
+            if base == "st" && matches!(space, PtxSpace::Local | PtxSpace::Shared) {
                 let ops = split_top_level_operands(rest);
                 if ops.len() >= 2 {
                     changed |= local_shared_mem
@@ -944,7 +1217,7 @@ fn analyze_entry_body(
                 continue;
             }
 
-            if opcode.starts_with("ld.local.") || opcode.starts_with("ld.shared.") {
+            if matches!(base, "ld" | "ldu") && matches!(space, PtxSpace::Local | PtxSpace::Shared) {
                 let ops = split_top_level_operands(rest);
                 if !ops.is_empty() {
                     let (rm, bm, pm, am) = local_shared_mem;
@@ -966,68 +1239,70 @@ fn analyze_entry_body(
                 continue;
             }
 
-            if opcode.starts_with("cvta.") {
+            if base == "cvta" {
                 let ops = split_top_level_operands(rest);
                 if ops.len() >= 2 {
-                    if opcode.starts_with("cvta.param") || opcode.starts_with("cvta.to.param") {
-                        let pam = extract_bare_param_symbols(ops[1], &param_index_by_name)
-                            .bitor(union_regs(&param_addr_taint, ops[1]));
-                        for pidx in pam.indices() {
-                            if !param_loaded[pidx] {
-                                param_loaded[pidx] = true;
-                                changed = true;
+                    match space {
+                        PtxSpace::Param => {
+                            let pam = extract_bare_param_symbols(ops[1], &param_index_by_name)
+                                .bitor(union_regs(&param_addr_taint, ops[1]));
+                            for pidx in pam.indices() {
+                                if !param_loaded[pidx] {
+                                    param_loaded[pidx] = true;
+                                    changed = true;
+                                }
+                            }
+                            for dst_r in extract_registers(ops[0]) {
+                                if !pam.is_empty() {
+                                    changed |= param_addr_taint
+                                        .entry(dst_r)
+                                        .or_default()
+                                        .bitor_assign(pam);
+                                }
                             }
                         }
-                        for dst_r in extract_registers(ops[0]) {
-                            if !pam.is_empty() {
+                        PtxSpace::Local | PtxSpace::Shared => {
+                            for dst_r in extract_registers(ops[0]) {
+                                changed |= local_shared_addr_regs.insert(dst_r);
+                            }
+                        }
+                        PtxSpace::Const => {}
+                        PtxSpace::Global | PtxSpace::Generic => {
+                            let pm = union_regs(&ptr_taint, ops[1]);
+                            let bm = union_regs(&base64_taint, ops[1]);
+                            let rm = union_regs(&raw_taint, ops[1]);
+                            let am = union_regs(&arith_taint, ops[1]);
+                            let src_m = if !pm.is_empty() {
+                                pm
+                            } else if !bm.is_empty() {
+                                bm
+                            } else if !rm.is_empty() {
+                                rm
+                            } else {
+                                am
+                            };
+                            for pidx in src_m.indices() {
+                                if !param_is_ptr[pidx] {
+                                    param_is_ptr[pidx] = true;
+                                    changed = true;
+                                }
+                            }
+                            for dst_r in extract_registers(ops[0]) {
+                                changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(src_m);
                                 changed |=
-                                    param_addr_taint.entry(dst_r).or_default().bitor_assign(pam);
+                                    base64_taint.entry(dst_r).or_default().bitor_assign(src_m);
+                                changed |=
+                                    arith_taint.entry(dst_r).or_default().bitor_assign(src_m);
                             }
-                        }
-                    } else if opcode.starts_with("cvta.local")
-                        || opcode.starts_with("cvta.to.local")
-                        || opcode.starts_with("cvta.shared")
-                        || opcode.starts_with("cvta.to.shared")
-                    {
-                        for dst_r in extract_registers(ops[0]) {
-                            changed |= local_shared_addr_regs.insert(dst_r);
-                        }
-                    } else if !opcode.starts_with("cvta.const")
-                        && !opcode.starts_with("cvta.to.const")
-                    {
-                        let pm = union_regs(&ptr_taint, ops[1]);
-                        let bm = union_regs(&base64_taint, ops[1]);
-                        let rm = union_regs(&raw_taint, ops[1]);
-                        let am = union_regs(&arith_taint, ops[1]);
-                        let src_m = if !pm.is_empty() {
-                            pm
-                        } else if !bm.is_empty() {
-                            bm
-                        } else if !rm.is_empty() {
-                            rm
-                        } else {
-                            am
-                        };
-                        for pidx in src_m.indices() {
-                            if !param_is_ptr[pidx] {
-                                param_is_ptr[pidx] = true;
-                                changed = true;
-                            }
-                        }
-                        for dst_r in extract_registers(ops[0]) {
-                            changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(src_m);
-                            changed |= base64_taint.entry(dst_r).or_default().bitor_assign(src_m);
-                            changed |= arith_taint.entry(dst_r).or_default().bitor_assign(src_m);
                         }
                     }
                 }
                 continue;
             }
 
-            // Subroutine call: fail-closed, marking any tainted parameter reaching `call` as a
-            // writable pointer.
-            if opcode == "call" || opcode.starts_with("call.") {
+            if base == "call" {
                 let m = union_regs(&ptr_taint, rest)
+                    .bitor(union_regs(&base64_taint, rest))
                     .bitor(union_regs(&raw_taint, rest))
                     .bitor(union_regs(&arith_taint, rest))
                     .bitor(union_regs(&param_addr_taint, rest))
@@ -1042,31 +1317,6 @@ fn analyze_entry_body(
                 continue;
             }
 
-            let resolve_mem_addr_mask = |addr_expr: &str,
-                                         ptr_map: &HashMap<&str, ParamMask>,
-                                         base64_map: &HashMap<&str, ParamMask>,
-                                         arith_map: &HashMap<&str, ParamMask>|
-             -> ParamMask {
-                let pm = union_regs(ptr_map, addr_expr);
-                if !pm.is_empty() {
-                    return pm;
-                }
-                let bm = union_regs(base64_map, addr_expr);
-                let am = union_regs(arith_map, addr_expr);
-                if !bm.is_empty() {
-                    let am_8 = ParamMask([
-                        am.0[0] & mask_8byte_params.0[0],
-                        am.0[1] & mask_8byte_params.0[1],
-                        am.0[2] & mask_8byte_params.0[2],
-                        am.0[3] & mask_8byte_params.0[3],
-                    ]);
-                    bm.bitor(am_8)
-                } else {
-                    am
-                }
-            };
-
-            // Async copy (`cp.async.*` and `cp.reduce.async.bulk.*`).
             if opcode.starts_with("cp.reduce.async.") {
                 if let Some(dst_addr) = first_bracket_inner(rest) {
                     let eff =
@@ -1116,29 +1366,16 @@ fn analyze_entry_body(
                 continue;
             }
 
-            // Global/generic memory writes: `st.*`, `atom.*`, `red.*`, `sust.*`, `sured.*`,
-            // `multimem.st.*`, `multimem.red.*`.
-            let is_write = (opcode.starts_with("st.")
-                && !opcode.starts_with("st.shared")
-                && !opcode.starts_with("st.local")
-                && !opcode.starts_with("st.param"))
-                || (opcode.starts_with("atom.")
-                    && !opcode.starts_with("atom.shared")
-                    && !opcode.starts_with("atom.local"))
-                || (opcode.starts_with("red.")
-                    && !opcode.starts_with("red.shared")
-                    && !opcode.starts_with("red.local"))
-                || opcode.starts_with("sust.")
-                || opcode.starts_with("sured.")
-                || opcode.starts_with("multimem.st.")
-                || opcode.starts_with("multimem.red.");
+            let is_write = (matches!(base, "st" | "atom" | "red")
+                && matches!(space, PtxSpace::Global | PtxSpace::Generic))
+                || matches!(base, "sust" | "sured")
+                || (base == "multimem" && (opcode.contains(".st.") || opcode.contains(".red.")));
             if is_write {
                 let ops = split_top_level_operands(rest);
                 if let Some(addr_expr) = first_bracket_inner(rest) {
-                    let is_generic_st =
-                        opcode.starts_with("st.") && !opcode.starts_with("st.global");
                     let addr_regs = extract_registers(addr_expr);
-                    if is_generic_st
+                    if base == "st"
+                        && space == PtxSpace::Generic
                         && !addr_regs.is_empty()
                         && addr_regs.iter().all(|r| local_shared_addr_regs.contains(r))
                         && let Some(&val_op) = ops.get(1)
@@ -1169,26 +1406,19 @@ fn analyze_entry_body(
                 continue;
             }
 
-            // Global/generic memory reads (`ld.*`, `ldu.*`, `multimem.ld_reduce.*`, `prefetch*`,
-            // `isspacep.*`), including generic `ld.*` through a `cvta.param` or `cvta.local` address.
-            let is_read = (opcode.starts_with("ld.")
-                && !opcode.starts_with("ld.param")
-                && !opcode.starts_with("ld.local")
-                && !opcode.starts_with("ld.shared")
-                && !opcode.starts_with("ld.const"))
-                || (opcode.starts_with("ldu.") && !opcode.starts_with("ldu.const"))
-                || opcode.starts_with("multimem.ld_reduce.")
-                || (opcode.starts_with("prefetch")
-                    && !opcode.contains(".shared")
-                    && !opcode.contains(".local"))
-                || opcode.starts_with("isspacep.");
+            let is_read = (matches!(base, "ld" | "ldu" | "prefetch" | "prefetchu")
+                && matches!(space, PtxSpace::Global | PtxSpace::Generic))
+                || base == "isspacep"
+                || (base == "multimem" && opcode.contains(".ld_reduce."));
             if is_read {
                 let ops = split_top_level_operands(rest);
                 if let Some(addr_expr) = first_bracket_inner(rest) {
-                    let is_generic_ld =
-                        opcode.starts_with("ld.") && !opcode.starts_with("ld.global");
                     let pam = union_regs(&param_addr_taint, addr_expr);
-                    if is_generic_ld && !pam.is_empty() && !ops.is_empty() {
+                    if matches!(base, "ld" | "ldu")
+                        && space == PtxSpace::Generic
+                        && !pam.is_empty()
+                        && !ops.is_empty()
+                    {
                         let mut ptr_seed = ParamMask::EMPTY;
                         let mut base64_seed = ParamMask::EMPTY;
                         for pidx in pam.indices() {
@@ -1196,7 +1426,7 @@ fn analyze_entry_body(
                                 param_loaded[pidx] = true;
                                 changed = true;
                             }
-                            if params[pidx].has_explicit_ptr {
+                            if params[pidx].has_explicit_ptr || param_is_ptr[pidx] {
                                 ptr_seed = ptr_seed.bitor(ParamMask::singleton(pidx));
                             }
                             if !params[pidx].is_aggregate && params[pidx].size_bytes == 8 {
@@ -1221,7 +1451,8 @@ fn analyze_entry_body(
                     }
 
                     let addr_regs = extract_registers(addr_expr);
-                    if is_generic_ld
+                    if matches!(base, "ld" | "ldu")
+                        && space == PtxSpace::Generic
                         && !ops.is_empty()
                         && addr_regs.iter().any(|r| local_shared_addr_regs.contains(r))
                     {
@@ -1254,28 +1485,27 @@ fn analyze_entry_body(
                 continue;
             }
 
-            // Non-value / predicate / constant-load instructions do not produce pointer addresses.
-            if opcode == "ret"
-                || opcode == "exit"
-                || opcode.starts_with("bra")
-                || opcode.starts_with("bar")
-                || opcode.starts_with("membar")
-                || opcode.starts_with("fence")
-                || opcode == "trap"
-                || opcode == "brkpt"
-                || opcode.starts_with("setp.")
-                || opcode.starts_with("atom.shared")
-                || opcode.starts_with("red.shared")
-                || opcode.starts_with("atom.local")
-                || opcode.starts_with("red.local")
-                || opcode.starts_with("ld.const")
-                || opcode.starts_with("ldu.const")
-                || opcode.starts_with("st.param")
+            if matches!(
+                base,
+                "ret"
+                    | "exit"
+                    | "bra"
+                    | "bar"
+                    | "barrier"
+                    | "membar"
+                    | "fence"
+                    | "trap"
+                    | "brkpt"
+                    | "setp"
+            ) || (matches!(base, "atom" | "red")
+                && matches!(space, PtxSpace::Shared | PtxSpace::Local))
+                || (matches!(base, "ld" | "ldu" | "prefetch" | "prefetchu")
+                    && space == PtxSpace::Const)
+                || (base == "st" && space == PtxSpace::Param)
             {
                 continue;
             }
 
-            // Register-to-register ALU / move / bitcast / pack / unpack / shuffle propagation.
             let ops = split_top_level_operands(rest);
             if ops.len() >= 2 {
                 let mut src_arith = ParamMask::EMPTY;
@@ -1303,56 +1533,11 @@ fn analyze_entry_body(
                     }
                 }
 
-                // Propagate `ptr_taint` across all value-producing ops (including `or.b64`,
-                // `and.b64`, `addc`, 32-bit split/shuffle/repack `{ %r1, %r2 }`), EXCEPT `sub*`
-                // when the subtracted RHS carries `ptr_taint` (`ptr - ptr` is a scalar difference,
-                // never a base pointer, preventing `(p_ro - p_ro) + p_rw_no_cvta` from masking
-                // `p_rw_no_cvta`'s `arith_taint`).
-                let src_ptr = if (opcode.starts_with("sub.") || opcode.starts_with("subc."))
-                    && ops.len() >= 3
-                {
-                    let rhs_ptr = union_regs(&ptr_taint, ops[2]);
-                    if rhs_ptr.is_empty() {
-                        union_regs(&ptr_taint, ops[1])
-                    } else {
-                        ParamMask::EMPTY
-                    }
-                } else {
-                    let mut acc = ParamMask::EMPTY;
-                    for &src_op in &ops[1..] {
-                        acc = acc.bitor(union_regs(&ptr_taint, src_op));
-                    }
-                    acc
-                };
+                let src_ptr = propagate_pointer_like_alu(base, &ops, &ptr_taint, &arith_taint);
+                let src_base64 =
+                    propagate_pointer_like_alu(base, &ops, &base64_taint, &arith_taint);
 
-                let is_scaling_op = opcode.starts_with("mul.")
-                    || opcode.starts_with("shl.")
-                    || opcode.starts_with("shr.")
-                    || opcode.starts_with("div.")
-                    || opcode.starts_with("rem.")
-                    || opcode.starts_with("cvt.");
-                let src_base64 = if is_scaling_op {
-                    ParamMask::EMPTY
-                } else if (opcode.starts_with("sub.") || opcode.starts_with("subc."))
-                    && ops.len() >= 3
-                {
-                    let rhs_base = union_regs(&base64_taint, ops[2]);
-                    if rhs_base.is_empty() {
-                        union_regs(&base64_taint, ops[1])
-                    } else {
-                        ParamMask::EMPTY
-                    }
-                } else if opcode.starts_with("mad.") && ops.len() >= 4 {
-                    union_regs(&base64_taint, ops[3])
-                } else {
-                    let mut acc = ParamMask::EMPTY;
-                    for &src_op in &ops[1..] {
-                        acc = acc.bitor(union_regs(&base64_taint, src_op));
-                    }
-                    acc
-                };
-
-                let is_copy_op = opcode.starts_with("mov.") || opcode.starts_with("selp.");
+                let is_copy_op = matches!(base, "mov" | "selp");
                 for dst_r in extract_registers(ops[0]) {
                     if !src_arith.is_empty() {
                         changed |= arith_taint
@@ -1457,8 +1642,6 @@ mod tests {
 \tcvta.to.global.u64 %rd6, %rd2;
 \tshl.b64 %rd7, %rd3, 2;
 \tadd.s64 %rd8, %rd5, %rd7;
-\t// Pointer offset via `or.b64` (`InstCombine` `or disjoint`) and 32-bit split/repack must
-\t// preserve `ptr_taint` without tainting `u64` scalar `fwe_probe_param_2`.
 \tor.b64 %rd10, %rd8, 4;
 \tld.global.nc.f32 %f1, [%rd10];
 \tcvt.rn.f32.u64 %f2, %rd4;
@@ -1515,7 +1698,6 @@ mod tests {
         assert_eq!(&packed[8..16], &rw_ptr.raw().to_ne_bytes());
         assert_eq!(&packed[36..40], &[0, 0, 0, 0]);
 
-        // Passing read-only `DevicePtr` to writable `param_1` or `KernelArg::U64` to pointers fails.
         assert!(
             pack_cuda_kernel_args(
                 &[
@@ -1565,14 +1747,12 @@ mod tests {
     #[test]
     fn handles_utf8_outside_strings_spaced_aggregates_v8_and_param_bank_bounds()
     -> Result<(), BackendError> {
-        // Multi-byte UTF-8 outside comments/strings + whitespace-spaced `[ 8 ]` / `name [8]`
-        // arrays + `.v8` vector parameters must never panic and must classify as `Aggregate`.
         let ptx_with_utf8 = "\
 .version 8.5
 .target sm_90
 // UTF-8 marker: \u{03bb}
 .section .debug_str { .b8 0xce, 0xbb }
-// Non-ASCII byte outside string at top level before `.entry`: \u{00a0}
+// Non-ASCII byte outside string: \u{00a0}
 .entry agg_kernel(
 \t.param .align 8 .b8 pair_spaced[ 8 ],
 \t.param .align 8 .b8 pair_gap [8],
@@ -1582,7 +1762,6 @@ mod tests {
 \tret;
 }
 ";
-        // Trim the synthetic `\u{00a0}` whitespace check directly through `parse_ptx_kernels`.
         let kernels = parse_ptx_kernels(ptx_with_utf8.as_bytes())?;
         assert_eq!(
             kernels.get("agg_kernel").map(Vec::as_slice),
@@ -1596,12 +1775,10 @@ mod tests {
             )
         );
 
-        // Unknown `.param` qualifier is rejected rather than silently ignored.
         let bad_qual =
             b".version 8.5\n.target sm_90\n.entry bad(.param .unknown_qual .u64 p) { ret; }\n";
         assert!(parse_ptx_kernels(bad_qual).is_err());
 
-        // Constant-bank byte ceiling (`MAX_CUDA_PARAM_BANK_BYTES = 32_764`) prevents overflow/OOM.
         assert!(CudaParamSpec::new(usize::MAX - 8, 8, CudaParamKind::Scalar).is_err());
         assert!(
             CudaParamSpec::new(MAX_CUDA_PARAM_BANK_BYTES - 4, 8, CudaParamKind::Scalar).is_err()
@@ -1614,9 +1791,6 @@ mod tests {
     #[test]
     fn closes_indirect_param_shared_local_ptr_sub_multimem_and_32bit_forge_bypasses()
     -> Result<(), BackendError> {
-        // 1. Indirect `.param` address (`mov.u64 %rd1, p_ind; cvta.param.u64`), `.shared` staging,
-        //    `.local` vector spill + scalar reload, `(p_ro - p_ro) + p_no_cvta` subtraction trap,
-        //    `multimem.st`, `cp.reduce.async.bulk`, and `ldu.global`.
         let ptx = b"\
 .version 9.0
 .target sm_90
@@ -1694,8 +1868,6 @@ mod tests {
             ]
         );
 
-        // 2. Non-64-bit parameters packed to forge a 64-bit global address (`(u32 lo, u32 hi)`)
-        //    must be rejected at `parse_ptx_kernels` time.
         let forge_32_ptx = b"\
 .version 8.5
 .target sm_90
@@ -1712,6 +1884,98 @@ mod tests {
 }
 ";
         assert!(parse_ptx_kernels(forge_32_ptx).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_interior_nul_duplicate_entries_and_closes_scoped_space_xor_and_lexer_bypasses()
+    -> Result<(), BackendError> {
+        // 1. Interior NUL byte spoofing (`<writable>\0<empty>\0`) must be rejected.
+        let nul_spoof = b".version 8.5\n.target sm_90\n.entry k(.param .u64 p) { .reg .b64 %rd1; ld.param.u64 %rd1, [p]; st.global.u32 [%rd1], 1; ret; }\n\0.entry k(.param .u64 p) { ret; }\n\0";
+        assert!(parse_ptx_kernels(nul_spoof).is_err());
+
+        // 2. Duplicate `.entry` body definitions must be rejected.
+        let dup_entry = b".version 8.5\n.target sm_90\n.entry k(.param .u64 p) { ret; }\n.entry k(.param .u64 p) { ret; }\n";
+        assert!(parse_ptx_kernels(dup_entry).is_err());
+
+        // 3. Scoped state spaces (`ld.param::entry`, `st.shared::cta`, `ld.weak.param`),
+        //    `NullDevPtr + p_ro_victim` pre-`cvta` addition, `xor.b64` zeroed-pointer carrier,
+        //    `.pragma "nounroll";` before `{`, tight `$L1:st.global.u32[%rd1],1`, and spaced
+        //    `@! %p1 { st.global.u32[%rd2], 1; }` must all mark every written pointer writable.
+        let ptx = b"\
+.version 8.5
+.target sm_90
+.address_size 64
+
+.extern .entry bodyless_proto(.param .u64 .ptr .const p_ext);
+
+.entry hardened(
+\t.param .u64 p_param_entry_rw,
+\t.param .u64 p_weak_shared_cta_rw,
+\t.param .u64 p_null_carrier,
+\t.param .u64 p_ro_added_before_cvta,
+\t.param .u64 p_xor_anchor,
+\t.param .u64 p_xor_laundered_rw,
+\t.param .u64 p_tight_syntax_rw
+)
+.pragma \"nounroll\";
+.maxntid 128, 1, 1
+{
+\t.reg .pred %p<2>;
+\t.reg .b64 %rd<20>;
+\t.reg .u32 %r<4>;
+\t.shared .align 8 .b8 sh[16];
+
+\tld.param::entry.u64 %rd1, [p_param_entry_rw];
+\tst.global.u32 [%rd1], 1;
+
+\tld.weak.param.u64 %rd2, [p_weak_shared_cta_rw];
+\tst.volatile.shared::cta.u64 [sh], %rd2;
+\tld.relaxed.cta.shared::cta.u64 %rd3, [sh];
+\tst.global.u32 [%rd3], 2;
+
+\tld.param.u64 %rd4, [p_null_carrier];
+\tcvta.to.global.u64 %rd5, %rd4;
+\tld.param.u64 %rd6, [p_ro_added_before_cvta];
+\tcvta.to.global.u64 %rd7, %rd6;
+\tld.global.u32 %r1, [%rd7];
+\tadd.u64 %rd8, %rd5, %rd6;
+\tst.global.u32 [%rd8], %r1;
+
+\tld.param.u64 %rd9, [p_xor_anchor];
+\tcvta.to.global.u64 %rd10, %rd9;
+\tld.global.u32 %r2, [%rd10];
+\txor.b64 %rd11, %rd10, %rd10;
+\tld.param.u64 %rd12, [p_xor_laundered_rw];
+\tadd.u64 %rd13, %rd12, %rd11;
+\tst.global.u32 [%rd13], %r2;
+
+\tld.param.u64 %rd14, [p_tight_syntax_rw];
+\t$L_tight:st.global.u32[%rd14], 7;
+\t$L_spaced : @! %p1 {st.global.u32[%rd14], 9;}
+\tret;
+}
+";
+        let kernels = parse_ptx_kernels(ptx)?;
+        assert_eq!(
+            kernels.get("bodyless_proto").map(Vec::as_slice),
+            Some([CudaParamKind::Pointer { writable: true }].as_slice())
+        );
+        let kinds = kernels
+            .get("hardened")
+            .ok_or(BackendError::InvalidCapability("missing hardened"))?;
+        assert_eq!(
+            kinds.as_slice(),
+            &[
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Pointer { writable: true },
+            ]
+        );
         Ok(())
     }
 }

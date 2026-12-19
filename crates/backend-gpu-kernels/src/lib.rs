@@ -165,7 +165,11 @@ mod tests {
 #define __device__
 #define __shared__
 #define __constant__
+#if defined(__clang__)
+#define __forceinline__ inline __attribute__((always_inline))
+#else
 #define __forceinline__ inline
+#endif
 #define __restrict__
 
 struct dim3 { unsigned int x, y, z; };
@@ -648,7 +652,11 @@ inline float __fmaf_rn(float a, float b, float c) { return fmaf(a, b, c); }
 #define __device__
 #define __shared__
 #define __constant__
+#if defined(__clang__)
+#define __forceinline__ inline __attribute__((always_inline))
+#else
 #define __forceinline__ inline
+#endif
 #define __restrict__
 
 static std::barrier<> g_warp_barrier(32);
@@ -865,7 +873,11 @@ int main(int argc, char** argv) {
 #define __device__
 #define __shared__
 #define __constant__
+#if defined(__clang__)
+#define __forceinline__ inline __attribute__((always_inline))
+#else
 #define __forceinline__ inline
+#endif
 #define __restrict__
 
 static float g_peers[33] = {};
@@ -1010,7 +1022,21 @@ int main() {
             Ok(())
         };
 
-        // 1. Both CUDA and HIP preludes run unconditionally under contracting `c++ -ffp-contract=fast`:
+        let cxx_ver = Command::new("c++")
+            .arg("--version")
+            .output()
+            .map_err(|e| format!("failed invoking `c++ --version`: {e}"))?;
+        let cxx_is_clang = String::from_utf8_lossy(&cxx_ver.stdout)
+            .to_ascii_lowercase()
+            .contains("clang");
+        let hip_cxx_contract_flag = if cxx_is_clang {
+            "-ffp-contract=fast-honor-pragmas"
+        } else {
+            "-ffp-contract=fast"
+        };
+
+        // 1. Both CUDA and HIP preludes run unconditionally under `c++` in fast-contraction mode
+        //    (`-ffp-contract=fast-honor-pragmas` when `c++` is Clang, `-ffp-contract=fast` on GCC):
         //    CUDA's `__fadd_rn` and HIP's per-function contraction barrier must block FMA fusion
         //    while `raw_unprotected_warp_reduce` contracts to `0x2880_0000`.
         run_case(
@@ -1023,32 +1049,34 @@ int main() {
         )?;
         run_case(
             "c++",
-            "-ffp-contract=fast",
+            hip_cxx_contract_flag,
             "hip",
             "",
             "prelude_hip.cuh",
             HIP_PRELUDE,
         )?;
 
-        // 2. Also exercise Clang `-ffp-contract=fast-honor-pragmas` (`hipRTC`'s front-end) when
-        //    `clang++` is installed on the host.
-        let clang_available = Command::new("clang++")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if clang_available {
-            run_case(
-                "clang++",
-                "-ffp-contract=fast-honor-pragmas",
-                "hip_clang",
-                "",
-                "prelude_hip.cuh",
-                HIP_PRELUDE,
-            )?;
-        } else {
-            eprintln!(
-                "note: `clang++` not on PATH; HIP contraction already verified under `c++ -ffp-contract=fast`"
-            );
+        // 2. When `c++` is GCC and `clang++` is also installed, exercise `clang++`
+        //    `-ffp-contract=fast-honor-pragmas` (`hipRTC`'s front-end) with `always_inline`.
+        if !cxx_is_clang {
+            let clang_available = Command::new("clang++")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if clang_available {
+                run_case(
+                    "clang++",
+                    "-ffp-contract=fast-honor-pragmas",
+                    "hip_clang",
+                    "",
+                    "prelude_hip.cuh",
+                    HIP_PRELUDE,
+                )?;
+            } else {
+                eprintln!(
+                    "note: `clang++` not on PATH; HIP contraction already verified under `c++ -ffp-contract=fast`"
+                );
+            }
         }
 
         Ok(())

@@ -9,7 +9,8 @@ use fwe_backend_cuda::nvrtc::{
     ComputeArch, CudaKernelBundle, CudaTarget, NvrtcCompiler, nvrtc_version,
 };
 use fwe_backend_cuda::ptx_abi::{
-    CudaParamKind, is_ptx_ident_char, parse_ptx_kernels, strip_ptx_comments,
+    CudaParamKind, is_ptx_ident_char, parse_ptx_kernels, skip_ptx_entry_tuning_directives,
+    split_ptx_statement, strip_ptx_comments,
 };
 use fwe_core::backend::{
     CompileOptions, CompiledModule, DeviceCodeCompiler, DeviceTarget, KernelBundle, KernelUnit,
@@ -160,9 +161,7 @@ fn extract_ptx_entry_body<'a>(clean_ptx: &'a str, entry_name: &str) -> Result<&'
                             idx += 1;
                         }
                     }
-                    while idx < bytes.len() && bytes[idx] != b'{' && bytes[idx] != b';' {
-                        idx += 1;
-                    }
+                    idx = skip_ptx_entry_tuning_directives(clean_ptx, idx);
                     if idx < bytes.len() && bytes[idx] == b'{' {
                         let body_start = idx + 1;
                         let mut bdepth = 1usize;
@@ -261,24 +260,10 @@ fn verify_uncontracted_warp_reduce_ptx(ptx: &str, fast_math: bool) -> Result<(),
     let mut events: Vec<WarpReduceStageEvent> = Vec::with_capacity(10);
 
     for raw_stmt in body.split(';') {
-        let mut s = raw_stmt.trim();
-        loop {
-            s = s.trim_start_matches(['{', '}']).trim_start();
-            if s.is_empty() {
-                break;
-            }
-            let first = s.split_whitespace().next().unwrap_or("");
-            if first.ends_with(':') || first.starts_with('@') {
-                s = s[first.len()..].trim_start();
-                continue;
-            }
-            break;
-        }
-        if s.is_empty() || s.starts_with('.') {
+        let Some((opcode, rest)) = split_ptx_statement(raw_stmt) else {
             continue;
-        }
-        let opcode = s.split_whitespace().next().unwrap_or("");
-        let rest = s[opcode.len()..].trim();
+        };
+        let stmt_display = raw_stmt.trim();
 
         if matches!(opcode, "mov.u32" | "mov.b32" | "mov.s32") {
             let dst_op = first_top_level_operand(rest);
@@ -306,13 +291,13 @@ fn verify_uncontracted_warp_reduce_ptx(ptx: &str, fast_math: bool) -> Result<(),
 
         if opcode.starts_with("fma.") {
             return Err(format!(
-                "warp butterfly reduce contracted into `{opcode}` in `{s}`"
+                "warp butterfly reduce contracted into `{opcode}` in `{stmt_display}`"
             ));
         }
         if opcode.starts_with("add.") && opcode.ends_with(".f32") {
             if opcode != expected_add {
                 return Err(format!(
-                    "warp butterfly reduce emitted `{opcode}` (expected `{expected_add}`) in `{s}`"
+                    "warp butterfly reduce emitted `{opcode}` (expected `{expected_add}`) in `{stmt_display}`"
                 ));
             }
             events.push(WarpReduceStageEvent::AddRn);
@@ -321,12 +306,14 @@ fn verify_uncontracted_warp_reduce_ptx(ptx: &str, fast_math: bool) -> Result<(),
         if opcode.starts_with("shfl.sync.bfly.") {
             let operands: Vec<&str> = rest.split(',').map(str::trim).collect();
             let Some(&mask_op) = operands.get(2) else {
-                return Err(format!("malformed `{opcode}` operands in `{s}`"));
+                return Err(format!("malformed `{opcode}` operands in `{stmt_display}`"));
             };
             let mask = parse_u32_literal(mask_op)
                 .or_else(|| const_u32.get(mask_op).copied())
                 .ok_or_else(|| {
-                    format!("unable to resolve constant butterfly lane mask `{mask_op}` in `{s}`")
+                    format!(
+                        "unable to resolve constant butterfly lane mask `{mask_op}` in `{stmt_display}`"
+                    )
                 })?;
             // Destination register(s) of `shfl` no longer hold a prior `mov` constant.
             if let Some(&dst_op) = operands.first() {
@@ -663,5 +650,21 @@ mod tests {
             1,
         );
         assert!(verify_uncontracted_warp_reduce_ptx(&vec_clobber_ptx, false).is_err());
+
+        // Entry-level `.pragma "nounroll";` tuning clauses before `{` and tight statement labels or
+        // predicates (`$L1:add.rn.f32`, `$L2 : @! %p0 fma.rn.f32`) must be parsed cleanly.
+        let pragma_and_tight_label_ptx = valid_ptx
+            .replacen(")\n{", ")\n.maxntid 32, 1, 1\n.pragma \"nounroll\";\n{", 1)
+            .replacen("add.rn.f32 \t%f4", "$L_s0:add.rn.f32 \t%f4", 1);
+        assert_eq!(
+            verify_uncontracted_warp_reduce_ptx(&pragma_and_tight_label_ptx, false),
+            Ok(())
+        );
+        let tight_fma_ptx = pragma_and_tight_label_ptx.replacen(
+            "$L_s0:add.rn.f32 \t%f4, %f3, %f10;",
+            "$L_s0 : @! %p0 {fma.rn.f32 \t%f4, %f1, %f2, %f10;}",
+            1,
+        );
+        assert!(verify_uncontracted_warp_reduce_ptx(&tight_fma_ptx, false).is_err());
     }
 }
