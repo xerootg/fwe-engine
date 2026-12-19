@@ -80,7 +80,7 @@ fn replay_matches_the_fork_planner() -> TestResult {
                 r.digest
             );
             assert_eq!(got, f[2..].join(" "), "{line}");
-            assert_eq!(r.records, [1304, 188, 12, 7]);
+            assert_eq!(r.records, [1304, 188, 12, 8]);
             // The cut header is skipped; the cut payload's count happens to swallow the next
             // record's header as two plausible ids and is read as one record, the ambiguity the
             // reader documents (the fork's harness reads the same).
@@ -123,6 +123,7 @@ fn a_whole_trace_reads_back_record_for_record() {
     data.extend(record(5, 1, &[0; 8]));
     data.extend(record(0, 2, &[15, 15]));
     data.extend(record(1, 3, &[7]));
+    data.extend(record(2, 3, &[]));
     let (records, damage) = read_all(&data);
     assert_eq!(
         records,
@@ -131,6 +132,7 @@ fn a_whole_trace_reads_back_record_for_record() {
             (5, RoutingKind::DecodeColumns, vec![0; 8]),
             (0, RoutingKind::PromptBank, vec![15, 15]),
             (1, RoutingKind::PromptStaged, vec![7]),
+            (2, RoutingKind::PromptStaged, vec![]),
         ]
     );
     assert_eq!(

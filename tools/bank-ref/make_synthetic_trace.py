@@ -7,8 +7,10 @@ Six layers of 16 experts, 4 used per token. Tokens walk the layers in order, as 
 selections are skewed (a few hot experts per layer, drifting over time) so that a small bank
 both hits and evicts. Mixed in: decode columns on layers 0 to 3 (kind 1, 8 to 16 ids), prompt batches through
 the bank (kind 2) and staged (kind 3), large decode batches on layers 0 to 3 that take the
-scan-resistant path (more than 32 tokens of 4 ids) and batches of exactly 128 and 129 ids, two torn records (a cut payload and a cut
-header, as a restart leaves them) and a cut header at the end of the file.
+scan-resistant path (more than 32 tokens of 4 ids) and batches of exactly 128 and 129 ids, an
+empty staged batch, two records a restart cut (a cut payload, whose count swallows the next
+header as plausible ids and so reads as one record, and a cut header) and a cut header at the
+end of the file.
 """
 import struct, sys
 
@@ -40,6 +42,7 @@ for step in range(240):
     if step == 120:
         for layer in range(NL):
             rec(layer, 3, sorted(set(rnd(NE) for _ in range(12))))
+        rec(0, 3, [])
     if step % 50 == 25:
         for layer in range(4):
             rec(layer, 1, [rnd(NE) for _ in range(33 * NUSED)])

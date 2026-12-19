@@ -35,7 +35,8 @@ static int32_t i32_at(size_t o) { int32_t v; memcpy(&v, &data[o], 4); return v; 
 static bool header_ok(size_t o, int32_t & l, int32_t & k, int32_t & kind) {
     if (data.size() - o < 12) return false;
     l = i32_at(o); k = i32_at(o + 4); kind = i32_at(o + 8);
-    return l >= 0 && l < n_layer_lim && k > 0 && k <= max_ids_lim && kind >= 0 && kind <= 3;
+    // only a staged batch (kind 3) can select nothing
+    return l >= 0 && l < n_layer_lim && k >= 0 && k <= max_ids_lim && kind >= 0 && kind <= 3 && (k > 0 || kind == 3);
 }
 
 static bool record_ok(size_t o, size_t & end) {

@@ -35,8 +35,10 @@
 //! Not part of the bank here, because the fork drives them from outside the planner and the
 //! store's I/O and memory work owns them: slots a speculative read holds busy (and the
 //! prediction plans and reclaims that make them), the prefill lookahead's plans with a skipped
-//! layer, experts a remote tier takes out of a plan, the accelerator-memory tier's exchanges and
-//! slots the memory valve parks. A group too small for one token is an error here; the fork
+//! layer, experts a remote tier takes out of a plan, the accelerator-memory tier's exchanges,
+//! slots the memory valve parks, the self-prefetch's untraced early plan of a layer's own
+//! experts, the switch that makes every prefill fill promote, and the protection-window moves of
+//! prediction lookups. A group too small for one token is an error here; the fork
 //! leaves such a group uncached. Slots always use byte stride; the fork's block-padded stride
 //! (byte stride off) is not offered.
 
@@ -549,7 +551,7 @@ pub struct ExpertBank {
     n_used: u32,
     policy: EvictionPolicy,
     groups: Vec<GroupBank>,
-    /// `[max layer + 1]` (group, local layer) of each layer, or NIL.
+    /// `[n_layer]` (group, local layer) of each layer, or NIL.
     layer_of: Vec<(u32, u32)>,
     window: ProtectedWindow,
     seen: Vec<u32>,

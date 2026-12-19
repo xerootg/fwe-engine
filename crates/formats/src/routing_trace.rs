@@ -8,7 +8,7 @@
 //! record and counts the bytes it skipped.
 //!
 //! A position holds a whole record when its header is plausible (layer and kind in range, a
-//! positive count within `max_ids`, the payload inside the file), every id is below
+//! count within `max_ids` that is positive unless the kind is a staged batch, the payload inside the file), every id is below
 //! `n_expert`, and what follows is the end of the file, a cut header (fewer than twelve bytes)
 //! or another plausible header. The successor check keeps a torn payload from swallowing the
 //! next record's header as ids. After a torn record the reader resumes four bytes on and
@@ -114,7 +114,7 @@ impl<'a> TraceReader<'a> {
             .filter(|&l| l < self.limits.n_layer)?;
         let n_ids = u32::try_from(self.i32_at(o + 4))
             .ok()
-            .filter(|&k| k > 0 && k <= self.limits.max_ids)?;
+            .filter(|&k| k <= self.limits.max_ids)?;
         let kind = match self.i32_at(o + 8) {
             0 => RoutingKind::Decode,
             1 => RoutingKind::DecodeColumns,
@@ -122,6 +122,10 @@ impl<'a> TraceReader<'a> {
             3 => RoutingKind::PromptStaged,
             _ => return None,
         };
+        // Only a staged batch can select nothing (its set of used experts was empty).
+        if n_ids == 0 && kind != RoutingKind::PromptStaged {
+            return None;
+        }
         Some((layer, n_ids as usize, kind))
     }
 
