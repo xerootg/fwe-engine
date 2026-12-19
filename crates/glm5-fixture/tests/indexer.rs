@@ -190,7 +190,7 @@ fn check(prompt: usize) -> Result<usize, Box<dyn Error>> {
             );
 
             let mut pooled = vec![0.0; d];
-            if cache.push(&spec, w.ape, &proj.key, &proj.gate, &mut pooled)? {
+            if cache.push(&spec, &w, &proj.key, &proj.gate, &mut pooled)? {
                 closed.push(pooled);
             }
             assert_eq!(cache.tokens(), p + 1, "{what}");

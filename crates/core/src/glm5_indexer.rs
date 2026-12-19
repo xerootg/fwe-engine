@@ -8,8 +8,8 @@
 //!    `q_resid`), the key `LayerNorm(k x)` (ggml's `norm`, then `mul` by the weight and `add` of
 //!    the bias, three roundings), the pool gate `gate x`, and the head weights `proj x` scaled by
 //!    `1 / sqrtf(head_dim * heads)`.
-//! 2. [`KpoolIndexerCache::push`]: the key and gate join the cache as F16 (the fork keeps them in
-//!    its F16 indexer cache). Every [`IndexerSpec::pool`] tokens close a pool: per channel, a
+//! 2. [`KpoolIndexerCache::push`]: the key and gate join the cache as F16 (the fork's indexer
+//!    cache has the attention cache's type, F16 by default, and fwe follows that default). Every [`IndexerSpec::pool`] tokens close a pool: per channel, a
 //!    softmax over the members of `gate + ape` weights the members' keys, and their sum is the
 //!    pool's key, kept as F16 too. The members of the open pool are carried to the next step.
 //! 3. [`IndexerSpec::scores`]: per pool visible to the query at position `p` (the first
@@ -289,11 +289,9 @@ impl IndexerSpec {
         let proj_len = self
             .heads
             .checked_mul(x.len())
-            .ok_or(IndexerError::Length {
-                name: "indexer proj",
-                expected: usize::MAX,
-                actual: w.proj.len(),
-            })?;
+            .ok_or(IndexerError::InvalidSpec(
+                "indexer projection size overflows",
+            ))?;
         check_len("indexer proj", w.proj, proj_len)?;
 
         let mut q = vec![0.0; self.heads * d];
@@ -327,7 +325,8 @@ impl IndexerSpec {
     /// Pools visible to a query at `position`: those whose last member is at or before it.
     #[must_use]
     pub const fn visible_pools(&self, position: usize) -> usize {
-        (position + 1) / self.pool
+        // (position + 1) / pool, without overflow at usize::MAX.
+        position / self.pool + (position % self.pool == self.pool - 1) as usize
     }
 
     /// Checks that `cache` has this shape and holds the query at `position`, and returns the
@@ -414,8 +413,8 @@ impl IndexerSpec {
 }
 
 /// One sequence's indexer cache for one layer: the pooled key of every closed pool and the key
-/// and gate rows of the open pool's members, all F16 as in the fork's indexer cache. Cloning it
-/// is a snapshot.
+/// and gate rows of the open pool's members, all F16 as in the fork's indexer cache at its
+/// default type. Cloning it is a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KpoolIndexerCache {
     head_dim: usize,
@@ -466,16 +465,16 @@ impl KpoolIndexerCache {
         self.pools() * self.pool + self.open_len()
     }
 
-    /// Pool `g`'s key, F16.
+    /// Pool `g`'s key, F16, if pool `g` is closed.
     #[must_use]
     pub fn pooled_key(&self, g: usize) -> Option<&[u16]> {
-        self.pooled.get(g * self.head_dim..(g + 1) * self.head_dim)
+        (g < self.pools()).then(|| &self.pooled[g * self.head_dim..(g + 1) * self.head_dim])
     }
 
     /// Appends one token's `key` and `gate` (each `[head_dim]`, rounded to F16 here). When the
     /// token closes a pool, its pooled key is written to `pooled` (`[head_dim]`, before the F16
-    /// rounding the cache applies) and `true` is returned. `ape` is the layer's
-    /// `[pool][head_dim]` table.
+    /// rounding the cache applies) and `true` is returned. `w` is the weights of the layer the
+    /// cache belongs to; pooling reads its `ape` table.
     ///
     /// Per channel `c`: `l_m = gate_m[c] + ape[m][c]` over the members `m`, then ggml's
     /// `soft_max` of the `l` (maximum, [`soft_max_f32`], times `1 / sum` rounded to `f32`), each
@@ -484,7 +483,7 @@ impl KpoolIndexerCache {
     pub fn push(
         &mut self,
         spec: &IndexerSpec,
-        ape: &[f32],
+        w: &IndexerWeights<'_>,
         key: &[f32],
         gate: &[f32],
         pooled: &mut [f32],
@@ -493,6 +492,7 @@ impl KpoolIndexerCache {
         let d = self.head_dim;
         check_len("key", key, d)?;
         check_len("gate", gate, d)?;
+        let ape = w.ape;
         check_len("ape", ape, self.pool * d)?;
         check_len("pooled", pooled, d)?;
         self.open
@@ -534,14 +534,29 @@ mod tests {
         IndexerSpec::new(2, 16, 4, 8, 1e-6)
     }
 
+    /// Pooling weights only: the given `ape` table; the matrices are never read.
+    fn weights(ape: &[f32]) -> IndexerWeights<'_> {
+        let none = DotMatrix::new(crate::ggml_dot::DotWeight::Q8_0, &[]);
+        IndexerWeights {
+            q_b: none,
+            k: none,
+            k_norm: &[],
+            k_norm_bias: &[],
+            gate: none,
+            proj: &[],
+            ape,
+        }
+    }
+
     /// A cache holding `tokens` tokens with zero keys and gates.
     fn cache(spec: &IndexerSpec, tokens: usize) -> Result<KpoolIndexerCache, IndexerError> {
         let mut c = KpoolIndexerCache::new(spec);
         let zero = vec![0.0; spec.head_dim()];
         let ape = vec![0.0; spec.pool() * spec.head_dim()];
+        let w = weights(&ape);
         let mut pooled = vec![0.0; spec.head_dim()];
         for t in 0..tokens {
-            let closed = c.push(spec, &ape, &zero, &zero, &mut pooled)?;
+            let closed = c.push(spec, &w, &zero, &zero, &mut pooled)?;
             assert_eq!(closed, (t + 1) % spec.pool() == 0);
         }
         Ok(c)
@@ -564,6 +579,11 @@ mod tests {
         let s = spec()?;
         let c = cache(&s, 10)?;
         assert_eq!((c.pools(), c.open_len(), c.tokens()), (2, 2, 10));
+        assert!(c.pooled_key(1).is_some() && c.pooled_key(2).is_none());
+        assert!(c.pooled_key(usize::MAX / 2).is_none());
+        assert_eq!(s.visible_pools(usize::MAX), usize::MAX / 4 + 1);
+        assert_eq!(s.visible_pools(6), 1);
+        assert_eq!(s.visible_pools(7), 2);
         let sel = s.select(&c, 9, &[-3.0, 5.0])?;
         assert_eq!(sel.pools(), &[0, 1]);
         assert_eq!(sel.tail(), 8..10);
@@ -653,21 +673,29 @@ mod tests {
         let s = spec()?;
         let mut c = KpoolIndexerCache::new(&s);
         let ape = vec![0.0; 4 * 16];
+        let w = weights(&ape);
         let gate = vec![0.0; 16];
         let mut pooled = vec![0.0; 16];
         for _ in 0..4 {
-            c.push(&s, &ape, &[1.0; 16], &gate, &mut pooled)?;
+            c.push(&s, &w, &[1.0; 16], &gate, &mut pooled)?;
         }
         // Equal gates weight the four equal keys by 1/4 each: the pooled key is 1 everywhere.
         assert_eq!(pooled, vec![1.0; 16]);
-        // Head 0: dot 16 * 0.25 = 4, weight 1 + 2^-23; head 1: a negative dot, rectified to 0.
+        // Head 0: dot 16 * 0.25 = 4; head 1: dot 16 * 0.1875 = 3. With these weights the second
+        // head's product added to the first head's score rounds differently fused and unfused.
+        let (w0, w1) = (f32::from_bits(0xbfbb_349c), f32::from_bits(0x3fb1_e2d6));
         let mut q = vec![0.25; 16];
-        q.extend([-1.0; 16]);
-        let w0 = 1.0 + f32::EPSILON;
+        q.extend([0.1875; 16]);
         let mut out = [0.0];
-        s.scores(&c, 3, &q, &[w0, 7.0], &mut out)?;
+        s.scores(&c, 3, &q, &[w0, w1], &mut out)?;
+        let fused = 3.0_f32.mul_add(w1, 4.0 * w0);
+        assert_ne!(fused, 3.0 * w1 + 4.0 * w0);
+        assert_eq!(out[0], fused);
+        // A negative dot is rectified to 0.
+        q[16..].fill(-1.0);
+        s.scores(&c, 3, &q, &[w0, w1], &mut out)?;
         assert_eq!(out[0], 4.0 * w0);
-        assert!(s.scores(&c, 3, &q[..16], &[w0, 7.0], &mut out).is_err());
+        assert!(s.scores(&c, 3, &q[..16], &[w0, w1], &mut out).is_err());
         Ok(())
     }
 
