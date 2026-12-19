@@ -8,14 +8,17 @@
 //! the tests assert exact equality.
 
 use fwe_core::ggml_quant::{QuantType, dot_row_k_columns};
+#[cfg(target_arch = "x86_64")]
 use fwe_core::ops::MathError;
 use fwe_core::quant::QuantError;
 #[cfg(target_arch = "x86_64")]
 use fwe_core::quant::{bf16_to_f32, f16_to_f32};
-use fwe_core::qwen4::{
-    Qwen4Error, hc_combine_check, hc_combine_in_place as hc_combine_in_place_reference,
-};
-use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
+#[cfg(target_arch = "x86_64")]
+use fwe_core::qwen4::hc_combine_check;
+use fwe_core::qwen4::{Qwen4Error, hc_combine_in_place as hc_combine_in_place_reference};
+use fwe_core::tensor::MAX_BATCH_COLUMNS;
+#[cfg(target_arch = "x86_64")]
+use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
 #[cfg(target_arch = "x86_64")]
 use crate::simd_x86::has_avx2_fma;
