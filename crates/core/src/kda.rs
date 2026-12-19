@@ -130,8 +130,9 @@ pub struct KdaSpec {
 }
 
 impl KdaSpec {
-    /// Checks that the ops can run at this shape: at least one head, and a head width that is a
-    /// positive multiple of [`crate::ggml_ops::F32_DOT_STEP`].
+    /// Checks that the ops can run at this shape: at least one head, a head width that is a
+    /// positive multiple of [`crate::ggml_ops::F32_DOT_STEP`], a finite negative gate bound (so
+    /// every decay lies in `(0, 1]`) and a finite positive RMS epsilon.
     pub fn new(
         heads: usize,
         head_dim: usize,
@@ -144,6 +145,17 @@ impl KdaSpec {
         if head_dim == 0 || !head_dim.is_multiple_of(crate::ggml_ops::F32_DOT_STEP) {
             return Err(KdaError::InvalidSpec(
                 "head width is not a positive multiple of the f32 dot step",
+            ));
+        }
+        let GateForm::LowerBoundSigmoid { bound } = gate;
+        if !(bound.is_finite() && bound < 0.0) {
+            return Err(KdaError::InvalidSpec(
+                "gate bound is not finite and negative",
+            ));
+        }
+        if !(rms_eps.is_finite() && rms_eps > 0.0) {
+            return Err(KdaError::InvalidSpec(
+                "RMS epsilon is not finite and positive",
             ));
         }
         let fits = heads
@@ -578,6 +590,19 @@ mod tests {
             KdaSpec::new(usize::MAX, 16, gate, 1e-5),
             Err(KdaError::InvalidSpec(_))
         ));
+        for bound in [0.0, 1.0, f32::NAN, f32::NEG_INFINITY] {
+            let gate = GateForm::LowerBoundSigmoid { bound };
+            assert!(matches!(
+                KdaSpec::new(2, 16, gate, 1e-5),
+                Err(KdaError::InvalidSpec(_))
+            ));
+        }
+        for eps in [0.0, -1e-5, f32::NAN] {
+            assert!(matches!(
+                KdaSpec::new(2, 16, gate, eps),
+                Err(KdaError::InvalidSpec(_))
+            ));
+        }
     }
 
     #[test]
@@ -656,6 +681,59 @@ mod tests {
         assert_eq!(
             state.conv_window(KdaProjection::V),
             before.conv_window(KdaProjection::V)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_projection_error_leaves_the_state_unchanged() -> Result<(), KdaError> {
+        // Head width 32 and hidden 32, so every Q8_0 matrix has whole blocks; all weights are
+        // zero blocks except `g_b`, which is empty and fails after six projections have run.
+        let spec = KdaSpec::new(2, 32, GateForm::LowerBoundSigmoid { bound: -5.0 }, 1e-5)?;
+        let (inner, d, hidden) = (spec.inner(), spec.head_dim(), 32);
+        let mut state = KdaState::new_boxed(spec);
+        let conv = vec![0.5; inner * KDA_CONV_KERNEL];
+        let mut out = vec![0.0; inner];
+        state.conv_silu(KdaProjection::Q, &vec![1.0; inner], &conv, &mut out)?;
+        let before = state.clone();
+
+        let blocks = |rows: usize, cols: usize| vec![0_u8; rows * cols / 32 * 34];
+        let (wide, low, beta) = (blocks(inner, hidden), blocks(d, hidden), blocks(2, hidden));
+        let (up, down) = (blocks(inner, d), blocks(hidden, inner));
+        let m = |data| DotMatrix::new(DotWeight::Q8_0, data);
+        let (dt, ssm_a, norm) = (vec![0.0; inner], vec![-1.0; 2], vec![1.0; d]);
+        let w = KdaWeights {
+            q: m(&wide),
+            k: m(&wide),
+            v: m(&wide),
+            q_conv: &conv,
+            k_conv: &conv,
+            v_conv: &conv,
+            f_a: m(&low),
+            f_b: m(&up),
+            dt_bias: &dt,
+            ssm_a: &ssm_a,
+            beta: m(&beta),
+            g_a: m(&low),
+            g_b: m(&[]),
+            norm: &norm,
+            out: m(&down),
+        };
+        let mut y = vec![0.0; hidden];
+        assert!(matches!(
+            state.forward(&w, &vec![1.0; hidden], &mut y),
+            Err(KdaError::Quant(_))
+        ));
+        assert_eq!(state.recurrent_state(), before.recurrent_state());
+        assert_eq!(
+            state.conv_window(KdaProjection::Q),
+            before.conv_window(KdaProjection::Q)
+        );
+        let w = KdaWeights { g_b: m(&up), ..w };
+        state.forward(&w, &vec![1.0; hidden], &mut y)?;
+        assert_ne!(
+            state.conv_window(KdaProjection::Q),
+            before.conv_window(KdaProjection::Q)
         );
         Ok(())
     }

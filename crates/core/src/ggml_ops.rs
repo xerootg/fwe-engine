@@ -233,7 +233,20 @@ mod tests {
         assert_eq!(neon_expf(0.0), 1.0);
         assert_eq!(neon_expf(100.0), f32::INFINITY);
         assert_eq!(neon_expf(-110.0), 0.0);
-        let near = neon_expf(-90.0);
-        assert!(near > 0.0 && (near / (-90.0_f32).exp() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn neon_expf_matches_ggml_v_expf_bits() {
+        // ggml_v_expf from the fork's vec.h, built for aarch64 with GCC: input, output bits.
+        // 6.237537 rounds differently if the range reduction is not fused; -90 and 88.5 take
+        // the second scaling (|n| > 126) on each side.
+        for (x, want) in [
+            (0xc2b4_0000_u32, 0x0008_ec28_u32),
+            (0x42b1_0000, 0x7f4c_dcc3),
+            (0x40c7_99e7, 0x43ff_cc66),
+            (0xc080_0000, 0x3c96_0aad),
+        ] {
+            assert_eq!(neon_expf(f32::from_bits(x)).to_bits(), want, "{x:#x}");
+        }
     }
 }

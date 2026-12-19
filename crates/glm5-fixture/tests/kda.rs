@@ -148,8 +148,20 @@ fn check(component: &str, seqs: usize) -> TestResult {
     let mut states: Vec<Box<KdaState>> = (0..seqs).map(|_| KdaState::new_boxed(spec)).collect();
 
     for (step, tokens) in [(0, 3), (1, 1), (2, 1)] {
+        // Every dump holds exactly the rows the step ran: tokens of all sequences, the conv
+        // input's channels of all sequences, or one state per sequence.
         let get = |n: &str| -> Result<Vec<f32>, Box<dyn Error>> {
-            Ok(dumps.get(step, &format!("{n}-{LAYER}"), 0)?.0)
+            let (v, _) = dumps.get(step, &format!("{n}-{LAYER}"), 0)?;
+            let d = spec.head_dim();
+            let want = match n {
+                "attn_norm" | "kda_out" => seqs * tokens * hidden,
+                "kda_beta" => seqs * tokens * spec.heads(),
+                "new_state" => seqs * spec.heads() * d * d,
+                n if n.ends_with("_conv_x") => seqs * inner * (tokens + KDA_CONV_KERNEL - 1),
+                _ => seqs * tokens * inner,
+            };
+            assert_eq!(v.len(), want, "{n} at step {step}");
+            Ok(v)
         };
         let input = get("attn_norm")?;
         let conv_x: Vec<Vec<f32>> = ["q", "k", "v"]
