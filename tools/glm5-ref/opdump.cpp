@@ -31,6 +31,11 @@
 //              kda_{q,k,v}_conv_x-IL  ssm_conv's input window: the conv state, then the new columns
 //              kda_{q,k}_l2-IL        gated_delta_net's L2-normalised q and k
 //              kda_gated-IL           the input of the output projection kda_out-IL
+//              mla_q-IL               the per-head queries that attn_k_b absorbs (q_absorbed-IL)
+//              mla_cache-IL           the latent cache rows flash attention reads (F16, every cell
+//                                     of the view)
+//              mla_mask-IL            the mask flash attention reads (the selection, F16)
+//              mla_fattn-IL           flash attention's output, before attn_v_b
 //            With --seqs, every file is named after prompt 0.
 // The golds must not depend on --observe; run_fork.sh checks that.
 //
@@ -146,6 +151,14 @@ static std::vector<std::pair<std::string, const ggml_tensor *>> op_inputs(const 
     }
     if (t->op == GGML_OP_MUL_MAT && sscanf(t->name, "kda_out-%d", &il) == 1) {
         return {{"kda_gated-" + std::to_string(il), t->src[1]}};
+    }
+    if (t->op == GGML_OP_MUL_MAT && sscanf(t->src[0]->name, "blk.%d.", &il) == 1 &&
+            std::string(t->src[0]->name) == "blk." + std::to_string(il) + ".attn_k_b.weight") {
+        return {{"mla_q-" + std::to_string(il), t->src[1]}};
+    }
+    if (t->op == GGML_OP_FLASH_ATTN_EXT && t->src[3] && sscanf(t->src[3]->name, "kq_mask_dsa-%d", &il) == 1) {
+        const std::string l = "-" + std::to_string(il);
+        return {{"mla_cache" + l, t->src[1]}, {"mla_mask" + l, t->src[3]}, {"mla_fattn" + l, t}};
     }
     return {};
 }

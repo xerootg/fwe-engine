@@ -309,6 +309,27 @@ impl<'a> DotMatrix<'a> {
         check_matrix(self.weight, self.data, rows, cols)
     }
 
+    /// Rows `first..first + rows` of this matrix of `cols`-value rows, as a matrix of their own
+    /// (one head of a per-head weight stack).
+    pub fn rows(&self, first: usize, rows: usize, cols: usize) -> Result<Self, QuantError> {
+        let row_bytes = self.weight.quant_type().row_bytes(cols)?;
+        let start = first.checked_mul(row_bytes);
+        let end = first
+            .checked_add(rows)
+            .and_then(|last| last.checked_mul(row_bytes));
+        match (start, end) {
+            (Some(start), Some(end)) if end <= self.data.len() => Ok(Self {
+                weight: self.weight,
+                data: &self.data[start..end],
+            }),
+            // The bytes the matrix would need to hold the requested rows.
+            _ => Err(QuantError::InvalidBlockLength {
+                expected: first.saturating_add(rows).saturating_mul(row_bytes),
+                actual: self.data.len(),
+            }),
+        }
+    }
+
     /// [`mat_vec`] of this matrix.
     pub fn mat_vec(&self, x: &[f32], out: &mut [f32]) -> Result<(), QuantError> {
         mat_vec(self.weight, self.data, x, out)
