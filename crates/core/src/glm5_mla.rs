@@ -228,11 +228,17 @@ impl MlaSpec {
                 "RMS epsilon is not finite and positive",
             ));
         }
-        let fits = [latent, key_dim, value_dim].iter().all(|&w| {
-            heads
-                .checked_mul(w)
-                .is_some_and(|n| n.checked_mul(FA_TILE).is_some())
-        });
+        let q_fits = q_rank
+            .checked_mul(core::mem::size_of::<f32>())
+            .is_some_and(|b| isize::try_from(b).is_ok());
+        let fits = q_fits
+            && [latent, key_dim, value_dim].iter().all(|&w| {
+                heads
+                    .checked_mul(w)
+                    .and_then(|n| n.checked_mul(FA_TILE))
+                    .and_then(|n| n.checked_mul(core::mem::size_of::<f32>()))
+                    .is_some_and(|b| isize::try_from(b).is_ok())
+            });
         if !fits {
             return Err(MlaError::InvalidSpec("head sizes overflow"));
         }

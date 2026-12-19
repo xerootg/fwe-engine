@@ -27,7 +27,7 @@ use fwe_core::glm5::{
 use fwe_core::glm5_ffn::{FfnError, Glm5FfnScratch, Glm5Moe, SwiGlu};
 use fwe_core::glm5_indexer::{IndexerError, IndexerSpec, IndexerWeights, KpoolIndexerCache};
 use fwe_core::glm5_mla::{
-    MlaAttendScratch, MlaError, MlaProjectScratch, MlaWeights, latent_to_cache,
+    FA_TILE, MlaAttendScratch, MlaError, MlaProjectScratch, MlaWeights, latent_to_cache,
 };
 use fwe_core::kda::{KDA_CONV_KERNEL, KdaError, KdaState, KdaWeights};
 use fwe_core::quant::QuantError;
@@ -566,11 +566,24 @@ impl Glm5PrefixSnapshot {
             .checked_mul(kda_spec.head_dim())
             .and_then(|n| n.checked_mul(kda_spec.head_dim()))
             .ok_or(CacheError::CapacityOverflow)?;
+        let w_len = KDA_CONV_KERNEL - 1;
+        let unwritten_taps = w_len.saturating_sub(self.seq_len);
         for saved in &self.kda_layers {
             if saved.conv_windows.len() != expected_conv_len
                 || saved.recurrent_state.len() != expected_rec_len
                 || !saved.conv_windows.iter().all(|v| v.is_finite())
                 || !saved.recurrent_state.iter().all(|v| v.is_finite())
+            {
+                return Err(Glm5RunnerError::InvalidSnapshot);
+            }
+            if self.seq_len == 0 && saved.recurrent_state.iter().any(|v| v.to_bits() != 0) {
+                return Err(Glm5RunnerError::InvalidSnapshot);
+            }
+            if unwritten_taps > 0
+                && saved
+                    .conv_windows
+                    .chunks_exact(w_len)
+                    .any(|win| win[..unwritten_taps].iter().any(|v| v.to_bits() != 0))
             {
                 return Err(Glm5RunnerError::InvalidSnapshot);
             }
@@ -593,11 +606,15 @@ impl Glm5PrefixSnapshot {
             .checked_mul(d_idx)
             .ok_or(CacheError::CapacityOverflow)?;
 
+        let f16_finite = |s: &[u16]| s.iter().all(|&h| (h & 0x7c00) != 0x7c00);
         for dsa in &self.dsa_layers {
             if dsa.tail_count != expected_tail
                 || dsa.latent_rows.len() != expected_latent_len
                 || dsa.open_rows.len() != expected_open_len
                 || dsa.pooled_keys.len() != expected_pooled_len
+                || !f16_finite(&dsa.latent_rows)
+                || !f16_finite(&dsa.open_rows)
+                || !f16_finite(&dsa.pooled_keys)
             {
                 return Err(Glm5RunnerError::InvalidSnapshot);
             }
@@ -674,7 +691,9 @@ impl Glm5Cache {
             return Err(CacheError::UnsupportedMtpDepth { count: nextn }.into());
         }
 
-        let mut layers = Vec::with_capacity(config.spec().layers());
+        let num_layers = checked_alloc_elems::<Glm5LayerSlot>(Some(config.spec().layers()))?;
+        let hidden_len = checked_alloc_elems::<f32>(Some(config.hidden()))?;
+        let mut layers = Vec::with_capacity(num_layers);
         let idx_spec = config.indexer();
         let mla_spec = config.mla();
         let kda_spec = config.kda();
@@ -710,7 +729,7 @@ impl Glm5Cache {
             (None, None, None)
         };
 
-        let last_hc_mean = vec![0.0_f32; config.hidden()].into_boxed_slice();
+        let last_hc_mean = vec![0.0_f32; hidden_len].into_boxed_slice();
         Ok(Box::new(Self {
             cache_id: NEXT_GLM5_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             generation: 0,
@@ -1282,11 +1301,20 @@ impl Glm5Scratch {
             checked_alloc_elems::<bool>(max_batch_cols.checked_mul(padded_cells_cap))?;
         let _ = checked_alloc_elems::<HcCoefficients>(Some(max_batch_cols))?;
         let vocab_len = checked_alloc_elems::<f32>(Some(config.vocab_size()))?;
+        let q_rank_len = checked_alloc_elems::<f32>(Some(mla.q_rank()))?;
+        let latent_len = checked_alloc_elems::<f32>(Some(mla.latent()))?;
+        let _ = checked_alloc_elems::<f32>(mla.heads().checked_mul(mla.key_dim()))?;
+        let num_experts = checked_alloc_elems::<usize>(Some(config.num_experts()))?;
+        let _ = checked_alloc_elems::<f32>(Some(num_experts))?;
+        let top_k = checked_alloc_elems::<usize>(Some(config.experts_per_tok()))?;
+        let _ = checked_alloc_elems::<f32>(Some(top_k))?;
 
-        let max_inter = config
-            .dense_ffn()
-            .max(config.expert_ffn())
-            .max(config.shared_ffn());
+        let max_inter = checked_alloc_elems::<f32>(Some(
+            config
+                .dense_ffn()
+                .max(config.expert_ffn())
+                .max(config.shared_ffn()),
+        ))?;
         let max_proj_cols = hc_dim
             .max(max_inter)
             .max(config.kda().inner())
@@ -1309,8 +1337,8 @@ impl Glm5Scratch {
             normed_cols: vec![0.0; cols_hidden].into_boxed_slice(),
             sublayer_cols: vec![0.0; cols_hidden].into_boxed_slice(),
             trunk_out_cols: vec![0.0; cols_hidden].into_boxed_slice(),
-            q_resid: vec![0.0; mla.q_rank()].into_boxed_slice(),
-            mla_latent: vec![0.0; mla.latent()].into_boxed_slice(),
+            q_resid: vec![0.0; q_rank_len].into_boxed_slice(),
+            mla_latent: vec![0.0; latent_len].into_boxed_slice(),
             mla_queries: vec![0.0; mla_batch_len].into_boxed_slice(),
             mla_attn: vec![0.0; mla_batch_len].into_boxed_slice(),
             mla_values: vec![0.0; mla_val_len].into_boxed_slice(),
@@ -1318,12 +1346,7 @@ impl Glm5Scratch {
             mla_proj: MlaProjectScratch::new(&mla),
             mla_attend: MlaAttendScratch::new(&mla),
             idx: IndexerRunnerScratch::new(&config.indexer(), max_seq_len)?,
-            ffn: Glm5FfnScratch::new(
-                hidden,
-                max_inter,
-                config.num_experts(),
-                config.experts_per_tok(),
-            ),
+            ffn: Glm5FfnScratch::new(hidden, max_inter, num_experts, top_k),
             logits: vec![0.0; vocab_len].into_boxed_slice(),
         })
     }
@@ -1392,16 +1415,17 @@ impl Glm5Runner {
     ) -> Result<Box<Self>, Glm5RunnerError> {
         let cache = Glm5Cache::new_boxed(config.clone(), max_seq_len, kv_precision)?;
         let max_batch_cols = max_seq_len.clamp(MAX_BATCH_COLUMNS, GLM5_MAX_UBATCH_COLUMNS);
+        let scratch = Box::new(Glm5Scratch::new(&config, max_seq_len, max_batch_cols)?);
+        let stage_cap = checked_alloc_elems::<(StageId, u64)>(
+            config
+                .spec()
+                .layers()
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(3)),
+        )?;
         let family = SeqFamily::unique();
         let hidden = config.hidden();
         let seq = SeqState::new(family, cache, hidden, max_batch_cols, hidden)
-            .ok_or(CacheError::CapacityOverflow)?;
-        let scratch = Box::new(Glm5Scratch::new(&config, max_seq_len, max_batch_cols)?);
-        let stage_cap = config
-            .spec()
-            .layers()
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(3))
             .ok_or(CacheError::CapacityOverflow)?;
         Ok(Box::new(Self {
             config,
@@ -1496,6 +1520,9 @@ impl Glm5Runner {
             return Err(Glm5RunnerError::AccelRollbackUnsupported);
         }
         self.seq.cache().validate_prefix_snapshot(snapshot)?;
+        if weights.has_accel_state() {
+            self.accel_state_latched = true;
+        }
         if let Err(err) = weights.reset_accel_state() {
             self.seq.cache_mut().poisoned = true;
             self.seq.cache_mut().has_last_hc_mean = false;
@@ -1669,86 +1696,177 @@ impl Glm5Runner {
                             indexer: idx_w,
                         },
                     ) => {
-                        let end_pos = start_pos + k;
-                        let n_kv = end_pos.max(1).next_multiple_of(GLM5_KV_PAD);
-                        for col in 0..k {
-                            let pos = start_pos + col;
-                            let x = &scratch.normed_cols[col * hidden..(col + 1) * hidden];
-                            mla_spec.project_into_with_ops(
-                                &mla_w,
-                                x,
-                                &mut scratch.xq,
-                                &mut scratch.mla_proj,
-                                &mut scratch.q_resid,
-                                &mut scratch.mla_queries[col * q_row..(col + 1) * q_row],
-                                &mut scratch.mla_latent,
-                                |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
-                            )?;
-                            mla.push_latent(&scratch.mla_latent)?;
+                        if k < FA_TILE {
+                            // For `< 64` columns (`MAX_BATCH_COLUMNS = 32`, partial speculative
+                            // replay, and single-token decode), step each query column at `n == 1`
+                            // over its exact causal `padded_view()` so `K`-column prefill and
+                            // partial verify replay are bit-identical to 1-token decode across
+                            // the `>= 512`-cell split-KV threshold at every thread count.
+                            for col in 0..k {
+                                let pos = start_pos + col;
+                                let x = &scratch.normed_cols[col * hidden..(col + 1) * hidden];
+                                let q_col =
+                                    &mut scratch.mla_queries[col * q_row..(col + 1) * q_row];
+                                mla_spec.project_into_with_ops(
+                                    &mla_w,
+                                    x,
+                                    &mut scratch.xq,
+                                    &mut scratch.mla_proj,
+                                    &mut scratch.q_resid,
+                                    q_col,
+                                    &mut scratch.mla_latent,
+                                    |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                )?;
+                                mla.push_latent(&scratch.mla_latent)?;
 
-                            idx_spec.project_into_with_ops(
-                                &idx_w,
-                                x,
-                                &scratch.q_resid,
-                                &mut scratch.xq,
-                                &mut scratch.idx.raw_key,
-                                &mut scratch.idx.q,
-                                &mut scratch.idx.key,
-                                &mut scratch.idx.gate,
-                                &mut scratch.idx.weights,
-                                |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
-                            )?;
-                            indexer.push_with_scratch(
-                                &idx_spec,
-                                &idx_w,
-                                &scratch.idx.key,
-                                &scratch.idx.gate,
-                                &mut scratch.idx.pool_logits_probs,
-                                &mut scratch.idx.pooled_tmp,
-                            )?;
+                                idx_spec.project_into_with_ops(
+                                    &idx_w,
+                                    x,
+                                    &scratch.q_resid,
+                                    &mut scratch.xq,
+                                    &mut scratch.idx.raw_key,
+                                    &mut scratch.idx.q,
+                                    &mut scratch.idx.key,
+                                    &mut scratch.idx.gate,
+                                    &mut scratch.idx.weights,
+                                    |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                )?;
+                                indexer.push_with_scratch(
+                                    &idx_spec,
+                                    &idx_w,
+                                    &scratch.idx.key,
+                                    &scratch.idx.gate,
+                                    &mut scratch.idx.pool_logits_probs,
+                                    &mut scratch.idx.pooled_tmp,
+                                )?;
 
-                            let visible = idx_spec.visible_pools(pos);
-                            idx_spec.scores_with_scratch(
-                                indexer,
-                                pos,
-                                &scratch.idx.q,
-                                &scratch.idx.weights,
-                                &mut scratch.idx.score_key,
-                                &mut scratch.idx.scores[..visible],
-                            )?;
-                            let attends_row = &mut scratch.attends[col * n_kv..(col + 1) * n_kv];
-                            let cut_tied = idx_spec.select_and_mark(
-                                indexer,
-                                pos,
-                                &scratch.idx.scores[..visible],
-                                &mut scratch.idx.pool_indices,
-                                attends_row,
-                            )?;
-                            if cut_tied {
-                                *indexer_cut_ties = indexer_cut_ties.saturating_add(1);
+                                let visible = idx_spec.visible_pools(pos);
+                                idx_spec.scores_with_scratch(
+                                    indexer,
+                                    pos,
+                                    &scratch.idx.q,
+                                    &scratch.idx.weights,
+                                    &mut scratch.idx.score_key,
+                                    &mut scratch.idx.scores[..visible],
+                                )?;
+                                let col_n_kv = mla.padded_cells();
+                                let attends_row = &mut scratch.attends[..col_n_kv];
+                                let cut_tied = idx_spec.select_and_mark(
+                                    indexer,
+                                    pos,
+                                    &scratch.idx.scores[..visible],
+                                    &mut scratch.idx.pool_indices,
+                                    attends_row,
+                                )?;
+                                if cut_tied {
+                                    *indexer_cut_ties = indexer_cut_ties.saturating_add(1);
+                                }
+
+                                let attn_col =
+                                    &mut scratch.mla_attn[col * q_row..(col + 1) * q_row];
+                                mla_spec.attend_with_scratch(
+                                    q_col,
+                                    mla.padded_view(),
+                                    attends_row,
+                                    weights.threads(),
+                                    &mut scratch.mla_attend,
+                                    attn_col,
+                                )?;
+                                let y =
+                                    &mut scratch.sublayer_cols[col * hidden..(col + 1) * hidden];
+                                mla_spec.output_with_ops(
+                                    &mla_w,
+                                    attn_col,
+                                    &mut scratch.xq,
+                                    &mut scratch.mla_values,
+                                    y,
+                                    |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                )?;
                             }
-                        }
+                        } else {
+                            let end_pos = start_pos + k;
+                            let n_kv = end_pos.max(1).next_multiple_of(GLM5_KV_PAD);
+                            for col in 0..k {
+                                let pos = start_pos + col;
+                                let x = &scratch.normed_cols[col * hidden..(col + 1) * hidden];
+                                mla_spec.project_into_with_ops(
+                                    &mla_w,
+                                    x,
+                                    &mut scratch.xq,
+                                    &mut scratch.mla_proj,
+                                    &mut scratch.q_resid,
+                                    &mut scratch.mla_queries[col * q_row..(col + 1) * q_row],
+                                    &mut scratch.mla_latent,
+                                    |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                )?;
+                                mla.push_latent(&scratch.mla_latent)?;
 
-                        mla_spec.attend_with_scratch(
-                            &scratch.mla_queries[..k * q_row],
-                            mla.padded_view(),
-                            &scratch.attends[..k * n_kv],
-                            weights.threads(),
-                            &mut scratch.mla_attend,
-                            &mut scratch.mla_attn[..k * q_row],
-                        )?;
+                                idx_spec.project_into_with_ops(
+                                    &idx_w,
+                                    x,
+                                    &scratch.q_resid,
+                                    &mut scratch.xq,
+                                    &mut scratch.idx.raw_key,
+                                    &mut scratch.idx.q,
+                                    &mut scratch.idx.key,
+                                    &mut scratch.idx.gate,
+                                    &mut scratch.idx.weights,
+                                    |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                )?;
+                                indexer.push_with_scratch(
+                                    &idx_spec,
+                                    &idx_w,
+                                    &scratch.idx.key,
+                                    &scratch.idx.gate,
+                                    &mut scratch.idx.pool_logits_probs,
+                                    &mut scratch.idx.pooled_tmp,
+                                )?;
 
-                        for col in 0..k {
-                            let attn_col = &scratch.mla_attn[col * q_row..(col + 1) * q_row];
-                            let y = &mut scratch.sublayer_cols[col * hidden..(col + 1) * hidden];
-                            mla_spec.output_with_ops(
-                                &mla_w,
-                                attn_col,
-                                &mut scratch.xq,
-                                &mut scratch.mla_values,
-                                y,
-                                |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                let visible = idx_spec.visible_pools(pos);
+                                idx_spec.scores_with_scratch(
+                                    indexer,
+                                    pos,
+                                    &scratch.idx.q,
+                                    &scratch.idx.weights,
+                                    &mut scratch.idx.score_key,
+                                    &mut scratch.idx.scores[..visible],
+                                )?;
+                                let attends_row =
+                                    &mut scratch.attends[col * n_kv..(col + 1) * n_kv];
+                                let cut_tied = idx_spec.select_and_mark(
+                                    indexer,
+                                    pos,
+                                    &scratch.idx.scores[..visible],
+                                    &mut scratch.idx.pool_indices,
+                                    attends_row,
+                                )?;
+                                if cut_tied {
+                                    *indexer_cut_ties = indexer_cut_ties.saturating_add(1);
+                                }
+                            }
+
+                            mla_spec.attend_with_scratch(
+                                &scratch.mla_queries[..k * q_row],
+                                mla.padded_view(),
+                                &scratch.attends[..k * n_kv],
+                                weights.threads(),
+                                &mut scratch.mla_attend,
+                                &mut scratch.mla_attn[..k * q_row],
                             )?;
+
+                            for col in 0..k {
+                                let attn_col = &scratch.mla_attn[col * q_row..(col + 1) * q_row];
+                                let y =
+                                    &mut scratch.sublayer_cols[col * hidden..(col + 1) * hidden];
+                                mla_spec.output_with_ops(
+                                    &mla_w,
+                                    attn_col,
+                                    &mut scratch.xq,
+                                    &mut scratch.mla_values,
+                                    y,
+                                    |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                )?;
+                            }
                         }
                     }
                     _ => return Err(Glm5RunnerError::LayerKindMismatch { layer: il }),
@@ -2002,8 +2120,12 @@ impl ModelRunner for Glm5Runner {
         if weights.config() != &self.config {
             return Err(Glm5RunnerError::ConfigMismatch);
         }
+        if weights.has_accel_state() {
+            self.accel_state_latched = true;
+        }
         if let Err(err) = weights.reset_accel_state() {
             self.seq.cache_mut().poisoned = true;
+            self.seq.cache_mut().has_last_hc_mean = false;
             self.seq.trunk_mut().clear();
             self.seq.draft_mut().clear();
             return Err(err);
@@ -2144,11 +2266,11 @@ impl ModelRunner for Glm5Runner {
             });
         }
         self.validate_pass_inputs(weights, tokens, max_verify)?;
+        if self.accel_state_latched || weights.has_accel_state() {
+            return Err(Glm5RunnerError::AccelRollbackUnsupported);
+        }
         if !self.seq.cache().snapshot_matches_geometry(snap_col0) {
             return Err(Glm5RunnerError::InvalidSnapshot);
-        }
-        if weights.has_accel_state() {
-            self.accel_state_latched = true;
         }
 
         let k = tokens.len();
@@ -2346,7 +2468,9 @@ mod tests {
 
     struct SyntheticGlm5Weights {
         config: Glm5Config,
+        threads: NonZeroUsize,
         accel_state: bool,
+        fail_on_reset_accel: bool,
         reset_accel_calls: usize,
         fail_on_embed_token: Option<u32>,
         fail_on_lm_head: bool,
@@ -2480,7 +2604,9 @@ mod tests {
                 sh_up: make_q8_matrix(config.shared_ffn(), h, 76)?,
                 sh_down: make_q8_matrix(h, config.shared_ffn(), 77)?,
                 config,
+                threads: NonZeroUsize::MIN,
                 accel_state: false,
+                fail_on_reset_accel: false,
                 reset_accel_calls: 0,
                 fail_on_embed_token: None,
                 fail_on_lm_head: false,
@@ -2497,6 +2623,10 @@ mod tests {
     impl Glm5WeightProvider for SyntheticGlm5Weights {
         fn config(&self) -> &Glm5Config {
             &self.config
+        }
+
+        fn threads(&self) -> NonZeroUsize {
+            self.threads
         }
 
         fn embed_token(&self, token_id: u32, dst: &mut [f32]) -> Result<(), Glm5RunnerError> {
@@ -2661,6 +2791,9 @@ mod tests {
 
         fn reset_accel_state(&mut self) -> Result<(), Glm5RunnerError> {
             self.reset_accel_calls += 1;
+            if self.fail_on_reset_accel {
+                return Err(Glm5RunnerError::ConfigMismatch);
+            }
             Ok(())
         }
     }
@@ -2672,14 +2805,22 @@ mod tests {
             .stack_size(2 * 1024 * 1024)
             .spawn(|| -> Result<(), String> {
                 // Full 45+1-layer production shapes (`[64, 128, 128]` KDA recurrent matrices x 34
-                // + 11 DSA caches + NextN) must allocate purely on the heap without touching stack.
+                // + 11 DSA caches + NextN + `hidden = 4096, vocab = 154_880` runner scratch) must
+                // allocate purely on the heap without touching stack.
                 let prod_cfg = Glm5Config::glm5_3_flash().map_err(|e| e.to_string())?;
-                let prod_cache = Glm5Cache::new_boxed(prod_cfg, 64, KvPrecision::F16)
-                    .map_err(|e| e.to_string())?;
-                let _prod_snap = prod_cache
-                    .allocate_trunk_snapshot()
-                    .map_err(|e| e.to_string())?;
-                assert!(prod_cache.allocated_bytes() > 130 * 1024 * 1024);
+                {
+                    let prod_cache = Glm5Cache::new_boxed(prod_cfg.clone(), 64, KvPrecision::F16)
+                        .map_err(|e| e.to_string())?;
+                    let _prod_snap = prod_cache
+                        .allocate_trunk_snapshot()
+                        .map_err(|e| e.to_string())?;
+                    assert!(prod_cache.allocated_bytes() > 130 * 1024 * 1024);
+                }
+                {
+                    let prod_runner = Glm5Runner::new_boxed(prod_cfg, 64, KvPrecision::F16)
+                        .map_err(|e| e.to_string())?;
+                    assert!(prod_runner.allocated_bytes() > 140 * 1024 * 1024);
+                }
 
                 // Also execute a full 45-layer `Glm5Runner` forward, verify batch, and rollback
                 // on the same 2 MiB thread stack.
@@ -3142,8 +3283,46 @@ mod tests {
         );
         assert_eq!(weights.reset_accel_calls, resets_before);
 
+        // Non-zero KDA state at `seq_len == 0` (or unwritten leading conv taps at `seq_len < 3`)
+        // and non-finite F16 values in DSA snapshot buffers are rejected before reset.
+        runner.reset(&mut weights)?;
+        let zero_prefix = runner.capture_prefix_snapshot()?;
+        let mut dirty_zero = zero_prefix.clone();
+        dirty_zero.kda_layers[0].recurrent_state[0] = 0.25;
+        assert_eq!(
+            Glm5PrefixSnapshot::new(&cfg, 0, dirty_zero.kda_layers, dirty_zero.dsa_layers,),
+            Err(Glm5RunnerError::InvalidSnapshot)
+        );
+        let _ = runner.forward_columns(&mut weights, &[1])?;
+        let one_prefix = runner.capture_prefix_snapshot()?;
+        let mut dirty_conv = one_prefix.clone();
+        // At `seq_len == 1`, taps 0 and 1 of each 3-tap window are unwritten and must be +0.0.
+        dirty_conv.kda_layers[0].conv_windows[1] = 0.5;
+        assert_eq!(
+            Glm5PrefixSnapshot::new(&cfg, 1, dirty_conv.kda_layers, dirty_conv.dsa_layers,),
+            Err(Glm5RunnerError::InvalidSnapshot)
+        );
+        let mut nan_f16_dsa = valid_prefix.clone();
+        nan_f16_dsa.dsa_layers[0].latent_rows[0] = 0x7e00;
+        assert_eq!(
+            Glm5PrefixSnapshot::new(
+                &cfg,
+                valid_prefix.seq_len(),
+                nan_f16_dsa.kda_layers,
+                nan_f16_dsa.dsa_layers,
+            ),
+            Err(Glm5RunnerError::InvalidSnapshot)
+        );
+
+        // `forward_verify_batch`, `restore_trunk`, and non-empty `restore_prefix_snapshot` all
+        // refuse accelerator-resident state before mutating host caches; failed `reset_accel_state`
+        // latches `accel_state_latched` so `swap_sequence` cannot bypass unreset device state.
+        runner.cache().capture_trunk_snapshot(&mut snap)?;
         weights.accel_state = true;
-        runner.forward_verify_batch(&mut weights, &[5, 6], &mut snap)?;
+        assert_eq!(
+            runner.forward_verify_batch(&mut weights, &[5, 6], &mut snap),
+            Err(Glm5RunnerError::AccelRollbackUnsupported)
+        );
         assert_eq!(
             runner.restore_trunk(&mut weights, &snap),
             Err(Glm5RunnerError::AccelRollbackUnsupported)
@@ -3152,6 +3331,95 @@ mod tests {
             runner.restore_prefix_snapshot(&mut weights, &valid_prefix),
             Err(Glm5RunnerError::AccelRollbackUnsupported)
         );
+
+        let mut fresh_runner = Glm5Runner::new_boxed(cfg, 64, KvPrecision::F16)?;
+        let mut other_seq = fresh_runner.new_sequence()?;
+        weights.fail_on_reset_accel = true;
+        assert!(fresh_runner.reset(&mut weights).is_err());
+        assert!(fresh_runner.cache().is_poisoned());
+        assert_eq!(
+            fresh_runner.swap_sequence(&mut other_seq),
+            Err(Glm5RunnerError::SequenceSwapUnsupportedWithAccelState)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_k_column_prefill_and_partial_verify_replay_match_single_token_past_split_kv_512()
+    -> TestResult {
+        // Cross `seq_len = 256 -> 257` (`n_kv = 256 -> 512`, activating multi-threaded `split_kv`
+        // at 4 threads) and verify both `K = 7` chunked prefill and partial speculative verify
+        // replay (`forward_verify_batch` -> `restore_trunk` -> `forward_prefill_chunk(replay)`)
+        // remain bit-for-bit identical to 1-token-at-a-time decode.
+        let cfg = tiny_test_config(4, 1, 1)?;
+        let mut weights = SyntheticGlm5Weights::new(cfg.clone())?;
+        weights.threads = NonZeroUsize::new(4).ok_or("nonzero")?;
+
+        let prefix_250: Vec<u32> = (0..250_u32)
+            .map(|i| (i * 7 + 3) % (cfg.vocab_size() as u32))
+            .collect();
+        let crossing_21: Vec<u32> = (250..271_u32)
+            .map(|i| (i * 11 + 5) % (cfg.vocab_size() as u32))
+            .collect();
+
+        let mut base = Glm5Runner::new_boxed(cfg.clone(), 300, KvPrecision::F16)?;
+        // Fast-forward first 250 tokens in one tiled batch (`250 >= 64`), then capture a common
+        // starting checkpoint right below the 256->512 KV padding/split boundary.
+        let _ = base.forward_prefill_chunk(&mut weights, &prefix_250, false)?;
+        let start_snap = base.capture_prefix_snapshot()?;
+
+        // 1. Reference: 1-token-at-a-time across positions `250..271` (`seq_len = 251..=271`).
+        let mut single = Glm5Runner::new_boxed(cfg.clone(), 300, KvPrecision::F16)?;
+        single.restore_prefix_snapshot(&mut weights, &start_snap)?;
+        let mut single_logits = Vec::new();
+        for (i, &tok) in crossing_21.iter().enumerate() {
+            let out =
+                single.forward_prefill_chunk(&mut weights, &[tok], i + 1 == crossing_21.len())?;
+            if let Some(l) = out {
+                single_logits = l.iter().map(|v| v.to_bits()).collect();
+            }
+        }
+        let single_end_snap = single.capture_prefix_snapshot()?;
+
+        // 2. `K = 7` multi-column prefill across `250..271` (`250..257` crosses `n_kv = 256 -> 512`
+        //    mid-chunk!).
+        let mut chunked = Glm5Runner::new_boxed(cfg.clone(), 300, KvPrecision::F16)?;
+        chunked.restore_prefix_snapshot(&mut weights, &start_snap)?;
+        let chunks: Vec<&[u32]> = crossing_21.chunks(7).collect();
+        let mut chunked_logits = Vec::new();
+        for (ci, chunk) in chunks.iter().enumerate() {
+            let out = chunked.forward_prefill_chunk(&mut weights, chunk, ci + 1 == chunks.len())?;
+            if let Some(l) = out {
+                chunked_logits = l.iter().map(|v| v.to_bits()).collect();
+            }
+        }
+        assert_eq!(chunked_logits, single_logits);
+        assert_eq!(chunked.capture_prefix_snapshot()?, single_end_snap);
+
+        // 3. Partial speculative verify replay at `seq_len > 256` (`n_kv = 512`, `threads = 4`):
+        //    advance to `267` (`crossing_21[..17]`), run `forward_verify_batch` on
+        //    `[tok_17, tok_18, tok_19, bad_draft]`, reject `bad_draft`, `restore_trunk` to post-`tok_17`,
+        //    replay `[tok_18, tok_19]` via `forward_prefill_chunk(..., false)`, and decode `tok_20`.
+        let mut spec_runner = Glm5Runner::new_boxed(cfg, 300, KvPrecision::F16)?;
+        spec_runner.restore_prefix_snapshot(&mut weights, &start_snap)?;
+        let _ = spec_runner.forward_prefill_chunk(&mut weights, &crossing_21[..17], false)?;
+        let mut verify_snap = spec_runner.allocate_trunk_snapshot()?;
+        let verify_batch = [
+            crossing_21[17],
+            crossing_21[18],
+            crossing_21[19],
+            (crossing_21[20] + 1) % (weights.config().vocab_size() as u32),
+        ];
+        spec_runner.forward_verify_batch(&mut weights, &verify_batch, &mut verify_snap)?;
+        spec_runner.restore_trunk(&mut weights, &verify_snap)?;
+        let _ = spec_runner.forward_prefill_chunk(&mut weights, &crossing_21[18..20], false)?;
+        let spec_logits: Vec<u32> = spec_runner
+            .forward_columns(&mut weights, &[crossing_21[20]])?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(spec_logits, single_logits);
+        assert_eq!(spec_runner.capture_prefix_snapshot()?, single_end_snap);
         Ok(())
     }
 }
