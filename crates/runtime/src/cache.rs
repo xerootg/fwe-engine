@@ -910,7 +910,7 @@ mod tests {
             Some(LayerStateSlot::LinearAttention(g)) => g.conv_dim(),
             _ => return Err("missing linear layer".into()),
         };
-        let conv_w = vec![0.5_f32; conv_dim * 4];
+        let conv_w = vec![0.5_f32; conv_dim * lin.conv_kernel_dim()];
         let mut conv_out = vec![0.0_f32; conv_dim];
         if let Some(LayerStateSlot::LinearAttention(g)) = cache_f32.layer_mut(l0) {
             g.causal_conv1d_step_silu(&vec![1.25_f32; conv_dim], &conv_w, &mut conv_out)?;
