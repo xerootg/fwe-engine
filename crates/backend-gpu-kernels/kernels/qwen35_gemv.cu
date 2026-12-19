@@ -1,12 +1,7 @@
-// Minimal NVRTC-clean warp-parallel K-column (1..=8) GEMV kernels for Qwen3.8.
-// Zero C++ host glue and zero external header dependencies: all host lifecycle,
-// memory arenas, pinned staging, streams, and PTX loading live in safe Rust.
-
-typedef unsigned char u8;
-typedef signed char i8;
-typedef unsigned short u16;
-typedef unsigned int u32;
-typedef unsigned long long u64;
+// Minimal portable warp-parallel K-column (1..=8) GEMV kernels for Qwen3.8.
+// Zero C++ host glue, zero external headers, and zero inline vendor ISA assembly:
+// vendor prelude (`FWE_WARP`, 64-bit `fwe_lane_mask_t`, shuffles, `fwe_f16_to_f32`, `fwe_ldg`)
+// is prepended at runtime compile time.
 
 __device__ __constant__ i8 KVALUES_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
@@ -15,12 +10,12 @@ __device__ __constant__ i8 KVALUES_IQ4NL[16] = {
 
 __device__ __forceinline__ float iq4nl_lut_lane_init(u32 lane) {
     // Load the 16-entry IQ4_NL table into lanes 0..15 once before the loop so lookups use
-    // `__shfl_sync` (1 cycle, zero constant-memory serialization across divergent nibbles).
+    // `fwe_shfl_sync` (1 cycle, zero constant-memory serialization across divergent nibbles).
     return (lane < 16u) ? (float)KVALUES_IQ4NL[lane] : 0.0f;
 }
 
 __device__ __forceinline__ float iq4nl_lookup(float lut_lane, u32 nib) {
-    return __shfl_sync(0xffffffffu, lut_lane, (int)nib);
+    return fwe_shfl_sync(FWE_FULL_MASK, lut_lane, (int)nib);
 }
 
 __device__ __forceinline__ u16 load_u16_le(const u8* p) {
@@ -29,12 +24,6 @@ __device__ __forceinline__ u16 load_u16_le(const u8* p) {
 
 __device__ __forceinline__ u32 load_u32_le(const u8* p) {
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
-}
-
-__device__ __forceinline__ float f16_to_f32(u16 bits) {
-    float res;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(res) : "h"(bits));
-    return res;
 }
 
 __device__ __forceinline__ void get_scale_min_k4(int j, const u8* q, u8* d, u8* m) {
@@ -58,11 +47,11 @@ __device__ __forceinline__ void warp_reduce_store(
     #pragma unroll
     for (int c = 0; c < K; ++c) {
         float s = acc[c];
-        s += __shfl_down_sync(0xffffffffu, s, 16);
-        s += __shfl_down_sync(0xffffffffu, s, 8);
-        s += __shfl_down_sync(0xffffffffu, s, 4);
-        s += __shfl_down_sync(0xffffffffu, s, 2);
-        s += __shfl_down_sync(0xffffffffu, s, 1);
+        s += fwe_shfl_down_sync(FWE_FULL_MASK, s, 16);
+        s += fwe_shfl_down_sync(FWE_FULL_MASK, s, 8);
+        s += fwe_shfl_down_sync(FWE_FULL_MASK, s, 4);
+        s += fwe_shfl_down_sync(FWE_FULL_MASK, s, 2);
+        s += fwe_shfl_down_sync(FWE_FULL_MASK, s, 1);
         if (lane == 0u) {
             output[(u64)c * (u64)out_dim + (u64)row] = s;
         }
@@ -99,11 +88,11 @@ __device__ __forceinline__ void gemv_f32_impl(
     #pragma unroll
     for (int c = 0; c < K; ++c) acc[c] = 0.0f;
 
-    for (u32 idx = lane; idx < in_dim; idx += 32u) {
-        float w = __ldg(row_w + idx);
+    for (u32 idx = lane; idx < in_dim; idx += FWE_WARP) {
+        float w = fwe_ldg(row_w + idx);
         #pragma unroll
         for (int c = 0; c < K; ++c) {
-            acc[c] = fmaf(w, __ldg(activations + (u64)c * (u64)in_dim + (u64)idx), acc[c]);
+            acc[c] = fwe_fma_f32(w, fwe_ldg(activations + (u64)c * (u64)in_dim + (u64)idx), acc[c]);
         }
     }
     warp_reduce_store<K>(acc, lane, row, out_dim, output);
@@ -143,12 +132,12 @@ __device__ __forceinline__ void gemv_q8_0_impl(
 
     for (u32 b = 0; b < nb; ++b) {
         const u8* blk = row_ptr + (u64)b * 34ull;
-        const float d = f16_to_f32(load_u16_le(blk));
-        const float w = d * (float)((i8)__ldg(blk + 2u + lane));
+        const float d = fwe_f16_to_f32(load_u16_le(blk));
+        const float w = d * (float)((i8)fwe_ldg(blk + 2u + lane));
         const u32 idx = b * 32u + lane;
         #pragma unroll
         for (int c = 0; c < K; ++c) {
-            acc[c] = fmaf(w, __ldg(activations + (u64)c * (u64)in_dim + (u64)idx), acc[c]);
+            acc[c] = fwe_fma_f32(w, fwe_ldg(activations + (u64)c * (u64)in_dim + (u64)idx), acc[c]);
         }
     }
     warp_reduce_store<K>(acc, lane, row, out_dim, output);
@@ -189,14 +178,14 @@ __device__ __forceinline__ void gemv_iq4_nl_impl(
 
     for (u32 b = 0; b < nb; ++b) {
         const u8* blk = row_ptr + (u64)b * 18ull;
-        const float d = f16_to_f32(load_u16_le(blk));
-        const u8 qbyte = __ldg(blk + 2u + (lane & 15u));
+        const float d = fwe_f16_to_f32(load_u16_le(blk));
+        const u8 qbyte = fwe_ldg(blk + 2u + (lane & 15u));
         const u32 nib = (lane < 16u) ? (u32)(qbyte & 0x0fu) : (u32)(qbyte >> 4);
         const float w = d * iq4nl_lookup(lut_lane, nib);
         const u32 idx = b * 32u + lane;
         #pragma unroll
         for (int c = 0; c < K; ++c) {
-            acc[c] = fmaf(w, __ldg(activations + (u64)c * (u64)in_dim + (u64)idx), acc[c]);
+            acc[c] = fwe_fma_f32(w, fwe_ldg(activations + (u64)c * (u64)in_dim + (u64)idx), acc[c]);
         }
     }
     warp_reduce_store<K>(acc, lane, row, out_dim, output);
@@ -240,16 +229,16 @@ __device__ __forceinline__ void gemv_iq4_xs_impl(
 
     for (u32 b = 0; b < nb; ++b) {
         const u8* sb = row_ptr + (u64)b * 136ull;
-        const u32 hdr0 = __ldg((const u32*)sb);
-        const u32 hdr1 = __ldg((const u32*)(sb + 4u));
-        const float d = f16_to_f32((u16)(hdr0 & 0xffffu));
+        const u32 hdr0 = fwe_ldg((const u32*)sb);
+        const u32 hdr1 = fwe_ldg((const u32*)(sb + 4u));
+        const float d = fwe_f16_to_f32((u16)(hdr0 & 0xffffu));
         const u16 scales_h = (u16)(hdr0 >> 16);
         const u8 sc_byte = (u8)((hdr1 >> ((ib >> 1) * 8u)) & 0xffu);
         const u8 low = ((ib & 1u) == 0u) ? (sc_byte & 0x0fu) : (sc_byte >> 4);
         const u8 high = (u8)((scales_h >> (2u * ib)) & 0x03u);
         const float dl = d * (float)((int)(low | (high << 4)) - 32);
 
-        const u32 q4 = __ldg(((const u32*)(sb + 8u)) + lane);
+        const u32 q4 = fwe_ldg(((const u32*)(sb + 8u)) + lane);
         const float w_lo0 = dl * iq4nl_lookup(lut_lane, q4 & 0x0fu);
         const float w_hi0 = dl * iq4nl_lookup(lut_lane, (q4 >> 4) & 0x0fu);
         const float w_lo1 = dl * iq4nl_lookup(lut_lane, (q4 >> 8) & 0x0fu);
@@ -264,17 +253,17 @@ __device__ __forceinline__ void gemv_iq4_xs_impl(
         #pragma unroll
         for (int c = 0; c < K; ++c) {
             const float* a_col = activations + (u64)c * (u64)in_dim;
-            const float4 alo = __ldg((const float4*)(a_col + a_off_lo));
-            const float4 ahi = __ldg((const float4*)(a_col + a_off_hi));
+            const float4 alo = fwe_ldg((const float4*)(a_col + a_off_lo));
+            const float4 ahi = fwe_ldg((const float4*)(a_col + a_off_hi));
             float s = acc[c];
-            s = fmaf(w_lo0, alo.x, s);
-            s = fmaf(w_lo1, alo.y, s);
-            s = fmaf(w_lo2, alo.z, s);
-            s = fmaf(w_lo3, alo.w, s);
-            s = fmaf(w_hi0, ahi.x, s);
-            s = fmaf(w_hi1, ahi.y, s);
-            s = fmaf(w_hi2, ahi.z, s);
-            s = fmaf(w_hi3, ahi.w, s);
+            s = fwe_fma_f32(w_lo0, alo.x, s);
+            s = fwe_fma_f32(w_lo1, alo.y, s);
+            s = fwe_fma_f32(w_lo2, alo.z, s);
+            s = fwe_fma_f32(w_lo3, alo.w, s);
+            s = fwe_fma_f32(w_hi0, ahi.x, s);
+            s = fwe_fma_f32(w_hi1, ahi.y, s);
+            s = fwe_fma_f32(w_hi2, ahi.z, s);
+            s = fwe_fma_f32(w_hi3, ahi.w, s);
             acc[c] = s;
         }
     }
@@ -324,16 +313,16 @@ __device__ __forceinline__ void gemv_q2_k_impl(
 
     for (u32 b = 0; b < nb; ++b) {
         const u8* sb = row_ptr + (u64)b * 84ull;
-        const u32 dd = __ldg((const u32*)(sb + 80u));
-        const float d = f16_to_f32((u16)(dd & 0xffffu));
-        const float dmin = f16_to_f32((u16)(dd >> 16));
-        const u8 sc = __ldg(sb + is);
+        const u32 dd = fwe_ldg((const u32*)(sb + 80u));
+        const float d = fwe_f16_to_f32((u16)(dd & 0xffffu));
+        const float dmin = fwe_f16_to_f32((u16)(dd >> 16));
+        const u8 sc = fwe_ldg(sb + is);
         const float dl = d * (float)(sc & 0x0fu);
         const float ml = dmin * (float)(sc >> 4);
 
         const u32* qs32 = (const u32*)(sb + 16u);
-        const u32 q0 = __ldg(qs32 + q_u32_idx);
-        const u32 q1 = __ldg(qs32 + q_u32_idx + 1u);
+        const u32 q0 = fwe_ldg(qs32 + q_u32_idx);
+        const u32 q1 = fwe_ldg(qs32 + q_u32_idx + 1u);
 
         const float w0 = dl * (float)(((q0) >> shift) & 3u) - ml;
         const float w1 = dl * (float)(((q0 >> 8) >> shift) & 3u) - ml;
@@ -348,17 +337,17 @@ __device__ __forceinline__ void gemv_q2_k_impl(
         #pragma unroll
         for (int c = 0; c < K; ++c) {
             const float* a_col = activations + (u64)c * (u64)in_dim;
-            const float4 a0 = __ldg((const float4*)(a_col + a_off));
-            const float4 a1 = __ldg((const float4*)(a_col + a_off + 4u));
+            const float4 a0 = fwe_ldg((const float4*)(a_col + a_off));
+            const float4 a1 = fwe_ldg((const float4*)(a_col + a_off + 4u));
             float s = acc[c];
-            s = fmaf(w0, a0.x, s);
-            s = fmaf(w1, a0.y, s);
-            s = fmaf(w2, a0.z, s);
-            s = fmaf(w3, a0.w, s);
-            s = fmaf(w4, a1.x, s);
-            s = fmaf(w5, a1.y, s);
-            s = fmaf(w6, a1.z, s);
-            s = fmaf(w7, a1.w, s);
+            s = fwe_fma_f32(w0, a0.x, s);
+            s = fwe_fma_f32(w1, a0.y, s);
+            s = fwe_fma_f32(w2, a0.z, s);
+            s = fwe_fma_f32(w3, a0.w, s);
+            s = fwe_fma_f32(w4, a1.x, s);
+            s = fwe_fma_f32(w5, a1.y, s);
+            s = fwe_fma_f32(w6, a1.z, s);
+            s = fwe_fma_f32(w7, a1.w, s);
             acc[c] = s;
         }
     }
@@ -402,9 +391,9 @@ __device__ __forceinline__ void gemv_q4_k_impl(
 
     for (u32 b = 0; b < nb; ++b) {
         const u8* sb = row_ptr + (u64)b * 144ull;
-        const u32 dd = __ldg((const u32*)sb);
-        const float d = f16_to_f32((u16)(dd & 0xffffu));
-        const float dmin = f16_to_f32((u16)(dd >> 16));
+        const u32 dd = fwe_ldg((const u32*)sb);
+        const float d = fwe_f16_to_f32((u16)(dd & 0xffffu));
+        const float dmin = fwe_f16_to_f32((u16)(dd >> 16));
         const u8* scales = sb + 4u;
 
         u8 sc1, m1_q, sc2, m2_q;
@@ -415,7 +404,7 @@ __device__ __forceinline__ void gemv_q4_k_impl(
         const float d2 = d * (float)sc2;
         const float m2 = dmin * (float)m2_q;
 
-        const u32 q4 = __ldg(((const u32*)(sb + 16u)) + lane);
+        const u32 q4 = fwe_ldg(((const u32*)(sb + 16u)) + lane);
         const float w_lo0 = d1 * (float)(q4 & 0x0fu) - m1;
         const float w_hi0 = d2 * (float)((q4 >> 4) & 0x0fu) - m2;
         const float w_lo1 = d1 * (float)((q4 >> 8) & 0x0fu) - m1;
@@ -430,17 +419,17 @@ __device__ __forceinline__ void gemv_q4_k_impl(
         #pragma unroll
         for (int c = 0; c < K; ++c) {
             const float* a_col = activations + (u64)c * (u64)in_dim;
-            const float4 alo = __ldg((const float4*)(a_col + a_off_lo));
-            const float4 ahi = __ldg((const float4*)(a_col + a_off_hi));
+            const float4 alo = fwe_ldg((const float4*)(a_col + a_off_lo));
+            const float4 ahi = fwe_ldg((const float4*)(a_col + a_off_hi));
             float s = acc[c];
-            s = fmaf(w_lo0, alo.x, s);
-            s = fmaf(w_lo1, alo.y, s);
-            s = fmaf(w_lo2, alo.z, s);
-            s = fmaf(w_lo3, alo.w, s);
-            s = fmaf(w_hi0, ahi.x, s);
-            s = fmaf(w_hi1, ahi.y, s);
-            s = fmaf(w_hi2, ahi.z, s);
-            s = fmaf(w_hi3, ahi.w, s);
+            s = fwe_fma_f32(w_lo0, alo.x, s);
+            s = fwe_fma_f32(w_lo1, alo.y, s);
+            s = fwe_fma_f32(w_lo2, alo.z, s);
+            s = fwe_fma_f32(w_lo3, alo.w, s);
+            s = fwe_fma_f32(w_hi0, ahi.x, s);
+            s = fwe_fma_f32(w_hi1, ahi.y, s);
+            s = fwe_fma_f32(w_hi2, ahi.z, s);
+            s = fwe_fma_f32(w_hi3, ahi.w, s);
             acc[c] = s;
         }
     }
@@ -487,9 +476,9 @@ __device__ __forceinline__ void gemv_q5_k_impl(
 
     for (u32 b = 0; b < nb; ++b) {
         const u8* sb = row_ptr + (u64)b * 176ull;
-        const u32 dd = __ldg((const u32*)sb);
-        const float d = f16_to_f32((u16)(dd & 0xffffu));
-        const float dmin = f16_to_f32((u16)(dd >> 16));
+        const u32 dd = fwe_ldg((const u32*)sb);
+        const float d = fwe_f16_to_f32((u16)(dd & 0xffffu));
+        const float dmin = fwe_f16_to_f32((u16)(dd >> 16));
         const u8* scales = sb + 4u;
 
         u8 sc1, m1_q, sc2, m2_q;
@@ -500,8 +489,8 @@ __device__ __forceinline__ void gemv_q5_k_impl(
         const float d2 = d * (float)sc2;
         const float m2 = dmin * (float)m2_q;
 
-        const u32 qh4 = __ldg(((const u32*)(sb + 16u)) + lane_in_chunk);
-        const u32 q4 = __ldg(((const u32*)(sb + 48u)) + lane);
+        const u32 qh4 = fwe_ldg(((const u32*)(sb + 16u)) + lane_in_chunk);
+        const u32 q4 = fwe_ldg(((const u32*)(sb + 48u)) + lane);
 
         const float w_lo0 = d1 * (float)((q4 & 0x0fu) + ((((qh4) >> sh1) & 1u) << 4)) - m1;
         const float w_hi0 = d2 * (float)(((q4 >> 4) & 0x0fu) + ((((qh4) >> sh2) & 1u) << 4)) - m2;
@@ -517,17 +506,17 @@ __device__ __forceinline__ void gemv_q5_k_impl(
         #pragma unroll
         for (int c = 0; c < K; ++c) {
             const float* a_col = activations + (u64)c * (u64)in_dim;
-            const float4 alo = __ldg((const float4*)(a_col + a_off_lo));
-            const float4 ahi = __ldg((const float4*)(a_col + a_off_hi));
+            const float4 alo = fwe_ldg((const float4*)(a_col + a_off_lo));
+            const float4 ahi = fwe_ldg((const float4*)(a_col + a_off_hi));
             float s = acc[c];
-            s = fmaf(w_lo0, alo.x, s);
-            s = fmaf(w_lo1, alo.y, s);
-            s = fmaf(w_lo2, alo.z, s);
-            s = fmaf(w_lo3, alo.w, s);
-            s = fmaf(w_hi0, ahi.x, s);
-            s = fmaf(w_hi1, ahi.y, s);
-            s = fmaf(w_hi2, ahi.z, s);
-            s = fmaf(w_hi3, ahi.w, s);
+            s = fwe_fma_f32(w_lo0, alo.x, s);
+            s = fwe_fma_f32(w_lo1, alo.y, s);
+            s = fwe_fma_f32(w_lo2, alo.z, s);
+            s = fwe_fma_f32(w_lo3, alo.w, s);
+            s = fwe_fma_f32(w_hi0, ahi.x, s);
+            s = fwe_fma_f32(w_hi1, ahi.y, s);
+            s = fwe_fma_f32(w_hi2, ahi.z, s);
+            s = fwe_fma_f32(w_hi3, ahi.w, s);
             acc[c] = s;
         }
     }
@@ -570,7 +559,7 @@ __device__ __forceinline__ void gemv_q6_k_impl(
 
     for (u32 b = 0; b < nb; ++b) {
         const u8* sb = row_ptr + (u64)b * 210ull;
-        const float d = f16_to_f32(load_u16_le(sb + 208u));
+        const float d = fwe_f16_to_f32(load_u16_le(sb + 208u));
         const u32 base = b * 256u;
 
         #pragma unroll
@@ -579,9 +568,9 @@ __device__ __forceinline__ void gemv_q6_k_impl(
             const u8* qh = sb + 128u + half * 32u;
             const i8* sc = (const i8*)(sb + 192u + half * 8u);
 
-            const u8 ql0 = __ldg(ql + lane);
-            const u8 ql1 = __ldg(ql + lane + 32u);
-            const u8 qh0 = __ldg(qh + lane);
+            const u8 ql0 = fwe_ldg(ql + lane);
+            const u8 ql1 = fwe_ldg(ql + lane + 32u);
+            const u8 qh0 = fwe_ldg(qh + lane);
 
             const int q1 = (int)((ql0 & 0x0fu) | ((qh0 & 3u) << 4)) - 32;
             const int q2 = (int)((ql1 & 0x0fu) | (((qh0 >> 2) & 3u) << 4)) - 32;
@@ -598,10 +587,10 @@ __device__ __forceinline__ void gemv_q6_k_impl(
             for (int c = 0; c < K; ++c) {
                 const float* a_col = activations + (u64)c * (u64)in_dim;
                 float s = acc[c];
-                s = fmaf(w1, __ldg(a_col + ybase), s);
-                s = fmaf(w2, __ldg(a_col + ybase + 32u), s);
-                s = fmaf(w3, __ldg(a_col + ybase + 64u), s);
-                s = fmaf(w4, __ldg(a_col + ybase + 96u), s);
+                s = fwe_fma_f32(w1, fwe_ldg(a_col + ybase), s);
+                s = fwe_fma_f32(w2, fwe_ldg(a_col + ybase + 32u), s);
+                s = fwe_fma_f32(w3, fwe_ldg(a_col + ybase + 64u), s);
+                s = fwe_fma_f32(w4, fwe_ldg(a_col + ybase + 96u), s);
                 acc[c] = s;
             }
         }
@@ -648,15 +637,15 @@ __device__ __forceinline__ void gemv_iq3_xxs_impl(
 
     for (u32 b = 0; b < nb; ++b) {
         const u8* sb = row_ptr + (u64)b * 98ull;
-        const float d = f16_to_f32(load_u16_le(sb));
+        const float d = fwe_f16_to_f32(load_u16_le(sb));
         const u32 aux32 = load_u32_le(sb + 66u + ib32 * 4u);
         const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
 
         const u32 idx7 = (aux32 >> (7u * ll)) & 127u;
-        const u32 signs = idx7 | (((u32)__popc(idx7) & 1u) << 7);
+        const u32 signs = idx7 | (((u32)fwe_popc32(idx7) & 1u) << 7);
 
-        const u32 g1 = __ldg(iq3xxs_grid + __ldg(sb + 2u + ib32 * 8u + 2u * ll));
-        const u32 g2 = __ldg(iq3xxs_grid + __ldg(sb + 2u + ib32 * 8u + 2u * ll + 1u));
+        const u32 g1 = fwe_ldg(iq3xxs_grid + fwe_ldg(sb + 2u + ib32 * 8u + 2u * ll));
+        const u32 g2 = fwe_ldg(iq3xxs_grid + fwe_ldg(sb + 2u + ib32 * 8u + 2u * ll + 1u));
 
         const float w0 = db * (float)(g1 & 0xffu) * ((signs & 1u) ? -1.0f : 1.0f);
         const float w1 = db * (float)((g1 >> 8) & 0xffu) * ((signs & 2u) ? -1.0f : 1.0f);
@@ -671,17 +660,17 @@ __device__ __forceinline__ void gemv_iq3_xxs_impl(
         #pragma unroll
         for (int c = 0; c < K; ++c) {
             const float* a_col = activations + (u64)c * (u64)in_dim;
-            const float4 a0 = __ldg((const float4*)(a_col + a_off));
-            const float4 a1 = __ldg((const float4*)(a_col + a_off + 4u));
+            const float4 a0 = fwe_ldg((const float4*)(a_col + a_off));
+            const float4 a1 = fwe_ldg((const float4*)(a_col + a_off + 4u));
             float s = acc[c];
-            s = fmaf(w0, a0.x, s);
-            s = fmaf(w1, a0.y, s);
-            s = fmaf(w2, a0.z, s);
-            s = fmaf(w3, a0.w, s);
-            s = fmaf(w4, a1.x, s);
-            s = fmaf(w5, a1.y, s);
-            s = fmaf(w6, a1.z, s);
-            s = fmaf(w7, a1.w, s);
+            s = fwe_fma_f32(w0, a0.x, s);
+            s = fwe_fma_f32(w1, a0.y, s);
+            s = fwe_fma_f32(w2, a0.z, s);
+            s = fwe_fma_f32(w3, a0.w, s);
+            s = fwe_fma_f32(w4, a1.x, s);
+            s = fwe_fma_f32(w5, a1.y, s);
+            s = fwe_fma_f32(w6, a1.z, s);
+            s = fwe_fma_f32(w7, a1.w, s);
             acc[c] = s;
         }
     }
@@ -732,17 +721,17 @@ __device__ __forceinline__ void gemv_iq3_s_impl(
 
     for (u32 b = 0; b < nb; ++b) {
         const u8* sb = row_ptr + (u64)b * 110ull;
-        const float d = f16_to_f32(load_u16_le(sb));
-        const u8 sc_byte = __ldg(sb + 106u + pair);
+        const float d = fwe_f16_to_f32(load_u16_le(sb));
+        const u8 sc_byte = fwe_ldg(sb + 106u + pair);
         const u32 sc_nib = is_hi ? (u32)(sc_byte >> 4) : (u32)(sc_byte & 0x0fu);
         const float db = d * (float)(1u + 2u * sc_nib);
 
-        const u32 qh_b = (u32)__ldg(sb + 66u + ib32);
-        const u32 idx1 = (u32)__ldg(sb + 2u + ib32 * 8u + 2u * ll) | ((qh_b << (8u - 2u * ll)) & 256u);
-        const u32 idx2 = (u32)__ldg(sb + 2u + ib32 * 8u + 2u * ll + 1u) | ((qh_b << (7u - 2u * ll)) & 256u);
-        const u32 g1 = __ldg(iq3s_grid + idx1);
-        const u32 g2 = __ldg(iq3s_grid + idx2);
-        const u32 signs = (u32)__ldg(sb + 74u + ib32 * 4u + ll);
+        const u32 qh_b = (u32)fwe_ldg(sb + 66u + ib32);
+        const u32 idx1 = (u32)fwe_ldg(sb + 2u + ib32 * 8u + 2u * ll) | ((qh_b << (8u - 2u * ll)) & 256u);
+        const u32 idx2 = (u32)fwe_ldg(sb + 2u + ib32 * 8u + 2u * ll + 1u) | ((qh_b << (7u - 2u * ll)) & 256u);
+        const u32 g1 = fwe_ldg(iq3s_grid + idx1);
+        const u32 g2 = fwe_ldg(iq3s_grid + idx2);
+        const u32 signs = (u32)fwe_ldg(sb + 74u + ib32 * 4u + ll);
 
         const float w0 = db * (float)(g1 & 0xffu) * ((signs & 1u) ? -1.0f : 1.0f);
         const float w1 = db * (float)((g1 >> 8) & 0xffu) * ((signs & 2u) ? -1.0f : 1.0f);
@@ -757,17 +746,17 @@ __device__ __forceinline__ void gemv_iq3_s_impl(
         #pragma unroll
         for (int c = 0; c < K; ++c) {
             const float* a_col = activations + (u64)c * (u64)in_dim;
-            const float4 a0 = __ldg((const float4*)(a_col + a_off));
-            const float4 a1 = __ldg((const float4*)(a_col + a_off + 4u));
+            const float4 a0 = fwe_ldg((const float4*)(a_col + a_off));
+            const float4 a1 = fwe_ldg((const float4*)(a_col + a_off + 4u));
             float s = acc[c];
-            s = fmaf(w0, a0.x, s);
-            s = fmaf(w1, a0.y, s);
-            s = fmaf(w2, a0.z, s);
-            s = fmaf(w3, a0.w, s);
-            s = fmaf(w4, a1.x, s);
-            s = fmaf(w5, a1.y, s);
-            s = fmaf(w6, a1.z, s);
-            s = fmaf(w7, a1.w, s);
+            s = fwe_fma_f32(w0, a0.x, s);
+            s = fwe_fma_f32(w1, a0.y, s);
+            s = fwe_fma_f32(w2, a0.z, s);
+            s = fwe_fma_f32(w3, a0.w, s);
+            s = fwe_fma_f32(w4, a1.x, s);
+            s = fwe_fma_f32(w5, a1.y, s);
+            s = fwe_fma_f32(w6, a1.z, s);
+            s = fwe_fma_f32(w7, a1.w, s);
             acc[c] = s;
         }
     }
@@ -819,8 +808,8 @@ extern "C" __global__ void fwe_sigmoid_scale_cols_in_place(
     if (idx >= total) return;
     const u32 col = idx / dim;
     const float c = col_scalars[col];
-    if (!isfinite(c)) {
-        y_io[idx] = __int_as_float(0x7fc00000);
+    if (!fwe_isfinite_f32(c)) {
+        y_io[idx] = fwe_int_as_float(0x7fc00000);
         return;
     }
     const float scale = 1.0f / (1.0f + expf(-c));
@@ -882,19 +871,19 @@ extern "C" __global__ void fwe_hc_gates_mean_and_alpha(
             const u64 off = col_base + (u64)s * (u64)h + (u64)d;
             const float r = normed_streams[off];
             const float u = up_out[off];
-            if (!isfinite(r) || !isfinite(u)) {
+            if (!fwe_isfinite_f32(r) || !fwe_isfinite_f32(u)) {
                 bad = true;
             } else {
                 const float sig = 1.0f / (1.0f + expf(-u));
                 acc += (double)sig * (double)r;
             }
         }
-        mixed_out[idx] = bad ? __int_as_float(0x7fc00000) : (float)(acc / (double)hc);
+        mixed_out[idx] = bad ? fwe_int_as_float(0x7fc00000) : (float)(acc / (double)hc);
     }
     if (idx < k * hc) {
         const float x = inject_out[idx];
-        if (!isfinite(x)) {
-            alpha_out[idx] = __int_as_float(0x7fc00000);
+        if (!fwe_isfinite_f32(x)) {
+            alpha_out[idx] = fwe_int_as_float(0x7fc00000);
         } else {
             const float scaled = x * (1.0f / (float)hc);
             alpha_out[idx] = 2.0f / (1.0f + expf(-scaled));

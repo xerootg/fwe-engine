@@ -41,11 +41,19 @@ dependencies = [
 name = "fwe-backend-cuda"
 version = "0.1.0"
 dependencies = [
+ "fwe-backend-gpu-kernels",
  "fwe-core",
 ]
 
 [[package]]
 name = "fwe-backend-fpga"
+version = "0.1.0"
+dependencies = [
+ "fwe-core",
+]
+
+[[package]]
+name = "fwe-backend-gpu-kernels"
 version = "0.1.0"
 dependencies = [
  "fwe-core",
@@ -60,6 +68,7 @@ dependencies = [
  "fwe-backend-fpga",
  "fwe-core",
  "fwe-formats",
+ "fwe-glm5-fixture",
  "fwe-runtime",
  "serde",
  "serde_json",

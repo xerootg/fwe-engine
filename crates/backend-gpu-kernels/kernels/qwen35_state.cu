@@ -1,13 +1,6 @@
-// Minimal NVRTC-clean CUDA kernels for Qwen3.8 full-attention KV cache (F32/F16/Q8_0),
+// Minimal portable GPU kernels for Qwen3.8 full-attention KV cache (F32/F16/Q8_0),
 // online Flash-Decoding gated GQA, and Gated DeltaNet (Conv1d + recurrent state + gated RMSNorm).
-// Zero C++ host glue and zero external headers: all RAII VRAM management and stream
-// synchronization live in safe Rust (`crates/backend-cuda`).
-
-typedef unsigned char u8;
-typedef signed char i8;
-typedef unsigned short u16;
-typedef unsigned int u32;
-typedef unsigned long long u64;
+// Zero C++ host glue and zero external headers: vendor prelude is prepended at runtime compile.
 
 __device__ __constant__ float F16_MAX_FINITE = 65504.0f;
 __device__ __constant__ float Q8_0_MAX_FINITE = 65504.0f * 127.0f;
@@ -17,41 +10,9 @@ __device__ __forceinline__ float clamp_f32(float x, float lo, float hi) {
     return fminf(fmaxf(x, lo), hi);
 }
 
-__device__ __forceinline__ float f16_to_f32(u16 bits) {
-    u32 sign = ((u32)(bits >> 15)) << 31;
-    u32 exp  = (u32)((bits >> 10) & 0x1fu);
-    u32 frac = (u32)(bits & 0x03ffu);
-    u32 f32_bits;
-    if (exp == 0u) {
-        if (frac == 0u) {
-            f32_bits = sign;
-        } else {
-            u32 m = frac;
-            int e = -14;
-            while ((m & 0x0400u) == 0u) {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03ffu;
-            u32 exp32 = (u32)(e + 127);
-            f32_bits = sign | (exp32 << 23) | (m << 13);
-        }
-    } else if (exp == 31u) {
-        if (frac == 0u) {
-            f32_bits = sign | (0xffu << 23);
-        } else {
-            f32_bits = sign | (0xffu << 23) | (frac << 13) | 0x00400000u;
-        }
-    } else {
-        u32 exp32 = exp + (127u - 15u);
-        f32_bits = sign | (exp32 << 23) | (frac << 13);
-    }
-    return __uint_as_float(f32_bits);
-}
-
 // Exact IEEE-754 binary32 -> binary16 round-to-nearest-even matching `fwe_core::quant::f32_to_f16`.
 __device__ __forceinline__ u16 f32_to_f16(float x) {
-    u32 bits = __float_as_uint(x);
+    u32 bits = fwe_float_as_uint(x);
     u16 sign = (u16)((bits >> 16) & 0x8000u);
     int exp  = (int)((bits >> 23) & 0xffu);
     u32 frac = bits & 0x007fffffu;
@@ -106,15 +67,15 @@ __device__ __forceinline__ double block_reduce_sum_f64(
     u32 n_threads,
     double* warp_sums
 ) {
-    val += __shfl_down_sync(0xffffffffu, val, 16);
-    val += __shfl_down_sync(0xffffffffu, val, 8);
-    val += __shfl_down_sync(0xffffffffu, val, 4);
-    val += __shfl_down_sync(0xffffffffu, val, 2);
-    val += __shfl_down_sync(0xffffffffu, val, 1);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 16);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 8);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 4);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 2);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 1);
 
-    u32 lane = tid & 31u;
-    u32 warp_id = tid >> 5;
-    u32 n_warps = n_threads >> 5;
+    u32 lane = tid & (FWE_WARP - 1u);
+    u32 warp_id = tid / FWE_WARP;
+    u32 n_warps = n_threads / FWE_WARP;
     if (lane == 0u) {
         warp_sums[warp_id] = val;
     }
@@ -123,11 +84,11 @@ __device__ __forceinline__ double block_reduce_sum_f64(
     double total = 0.0;
     if (warp_id == 0u) {
         total = (lane < n_warps) ? warp_sums[lane] : 0.0;
-        total += __shfl_down_sync(0xffffffffu, total, 16);
-        total += __shfl_down_sync(0xffffffffu, total, 8);
-        total += __shfl_down_sync(0xffffffffu, total, 4);
-        total += __shfl_down_sync(0xffffffffu, total, 2);
-        total += __shfl_down_sync(0xffffffffu, total, 1);
+        total += fwe_shfl_down_sync(FWE_FULL_MASK, total, 16);
+        total += fwe_shfl_down_sync(FWE_FULL_MASK, total, 8);
+        total += fwe_shfl_down_sync(FWE_FULL_MASK, total, 4);
+        total += fwe_shfl_down_sync(FWE_FULL_MASK, total, 2);
+        total += fwe_shfl_down_sync(FWE_FULL_MASK, total, 1);
         if (lane == 0u) {
             warp_sums[0] = total;
         }
@@ -185,11 +146,11 @@ __device__ __forceinline__ void quantize_q8_0_warp(
 ) {
     float x = clamp_f32(src_block[lane], -Q8_0_MAX_FINITE, Q8_0_MAX_FINITE);
     float amax = fabsf(x);
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, fwe_shfl_xor_sync(FWE_FULL_MASK, amax, 16));
+    amax = fmaxf(amax, fwe_shfl_xor_sync(FWE_FULL_MASK, amax, 8));
+    amax = fmaxf(amax, fwe_shfl_xor_sync(FWE_FULL_MASK, amax, 4));
+    amax = fmaxf(amax, fwe_shfl_xor_sync(FWE_FULL_MASK, amax, 2));
+    amax = fmaxf(amax, fwe_shfl_xor_sync(FWE_FULL_MASK, amax, 1));
 
     if (amax == 0.0f) {
         if (lane == 0u) {
@@ -201,8 +162,8 @@ __device__ __forceinline__ void quantize_q8_0_warp(
     }
 
     u16 d_f16 = f32_to_f16(amax / 127.0f);
-    float d_eff = f16_to_f32(d_f16);
-    if (d_eff == 0.0f || !isfinite(d_eff)) {
+    float d_eff = fwe_f16_to_f32(d_f16);
+    if (d_eff == 0.0f || !fwe_isfinite_f32(d_eff)) {
         if (lane == 0u) {
             dst_block[0] = 0u;
             dst_block[1] = 0u;
@@ -233,7 +194,7 @@ extern "C" __global__ void fwe_kv_append_q8_0(
 ) {
     u32 b = blockIdx.x;
     u32 lane = threadIdx.x;
-    if (b >= blocks_per_token * n_tokens || lane >= 32u) return;
+    if (b >= blocks_per_token * n_tokens || lane >= FWE_WARP) return;
     u32 tok = b / blocks_per_token;
     u32 bb = b - tok * blocks_per_token;
     u64 token_bytes = (u64)blocks_per_token * 34ull;
@@ -276,22 +237,22 @@ __device__ __forceinline__ u32 kv_block_bytes(u32 kv_kind) {
 // Element `lane` of the 32-element block whose raw bytes start at `blk`.
 __device__ __forceinline__ float kv_block_elem(u32 kv_kind, const u8* blk, u32 lane) {
     if (kv_kind == KV_KIND_Q8_0) {
-        float d = f16_to_f32((u16)blk[0] | ((u16)blk[1] << 8));
+        float d = fwe_f16_to_f32((u16)blk[0] | ((u16)blk[1] << 8));
         return d * (float)((i8)blk[2u + lane]);
     }
     if (kv_kind == KV_KIND_F16) {
-        return f16_to_f32(((const u16*)blk)[lane]);
+        return fwe_f16_to_f32(((const u16*)blk)[lane]);
     }
     return ((const float*)blk)[lane];
 }
 
 // 32-lane shuffle tree; lane 0 holds the sum.
 __device__ __forceinline__ float warp_tree_sum(float val) {
-    val += __shfl_down_sync(0xffffffffu, val, 16);
-    val += __shfl_down_sync(0xffffffffu, val, 8);
-    val += __shfl_down_sync(0xffffffffu, val, 4);
-    val += __shfl_down_sync(0xffffffffu, val, 2);
-    val += __shfl_down_sync(0xffffffffu, val, 1);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 16);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 8);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 4);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 2);
+    val += fwe_shfl_down_sync(FWE_FULL_MASK, val, 1);
     return val;
 }
 
@@ -415,16 +376,16 @@ extern "C" __global__ void fwe_qsa_prep(
     bool bad = false;
     if (have) {
         local = s[start];
-        bad = !isfinite(local);
+        bad = !fwe_isfinite_f32(local);
         for (u32 i = start + 1u; i < end; ++i) {
             float v = s[i];
-            bad = bad || !isfinite(v);
+            bad = bad || !fwe_isfinite_f32(v);
             local = fmaxf(local, v);
         }
     }
     if (bad) any_bad = 1;
     // -inf is the identity of fmaxf over finite scores (non-finite ones take the NaN path).
-    chunk_max[tid] = have ? local : -__int_as_float(0x7f800000);
+    chunk_max[tid] = have ? local : -fwe_int_as_float(0x7f800000);
     __syncthreads();
 
     // Inclusive Hillis-Steele scan over the chunk maxima.
@@ -437,7 +398,7 @@ extern "C" __global__ void fwe_qsa_prep(
     }
 
     if (any_bad != 0) {
-        float nan_val = __int_as_float(0x7fc00000);
+        float nan_val = fwe_int_as_float(0x7fc00000);
         for (u32 i = start; i < end; ++i) {
             al[i] = nan_val;
             pp[i] = nan_val;
@@ -627,12 +588,12 @@ extern "C" __global__ void fwe_qsa_indexer_score(
     for (u32 h = 0u; h < n_heads; ++h) {
         const float* qv = qc + (u64)h * (u64)head_dim;
         float part = 0.0f;
-        for (u32 d = lane; d < head_dim; d += 32u) {
-            part = fmaf(qv[d], kv[d], part);
+        for (u32 d = lane; d < head_dim; d += FWE_WARP) {
+            part = fwe_fma_f32(qv[d], kv[d], part);
         }
         part = warp_tree_sum(part);
         if (lane == 0u) {
-            if (!isfinite(part)) {
+            if (!fwe_isfinite_f32(part)) {
                 non_finite = true;
             } else if (part > 0.0f) {
                 sum += part;
@@ -642,7 +603,7 @@ extern "C" __global__ void fwe_qsa_indexer_score(
 
     if (lane == 0u) {
         if (non_finite) {
-            scores_out[idx] = __int_as_float(0x7fc00000);
+            scores_out[idx] = fwe_int_as_float(0x7fc00000);
         } else {
             scores_out[idx] = sum * (1.0f / sqrtf((float)head_dim));
         }
@@ -669,9 +630,9 @@ extern "C" __global__ void fwe_gdn_conv1d_silu(
 
     float acc = 0.0f;
     for (u32 tap = 0u; tap + 1u < conv_k; ++tap) {
-        acc = fmaf(w[tap], win[tap + 1u], acc);
+        acc = fwe_fma_f32(w[tap], win[tap + 1u], acc);
     }
-    acc = fmaf(w[conv_k - 1u], x, acc);
+    acc = fwe_fma_f32(w[conv_k - 1u], x, acc);
     mixed_out[ch] = acc / (1.0f + expf(-acc));
 
     for (u32 tap = 0u; tap + 1u < conv_k; ++tap) {
@@ -723,8 +684,8 @@ extern "C" __global__ void fwe_gdn_recurrent_step(
     for (u32 i = j; i < dk; i += dv) {
         double qv = (double)q_raw[i];
         double kv = (double)k_raw[i];
-        q_sq_local = fma(qv, qv, q_sq_local);
-        k_sq_local = fma(kv, kv, k_sq_local);
+        q_sq_local = fwe_fma_f64(qv, qv, q_sq_local);
+        k_sq_local = fwe_fma_f64(kv, kv, k_sq_local);
     }
     float q_inv = (float)(1.0 / sqrt(block_reduce_sum_f64(q_sq_local, j, dv, warp_sums) + (double)QK_L2_NORM_EPS));
     float k_inv = (float)(1.0 / sqrt(block_reduce_sum_f64(k_sq_local, j, dv, warp_sums) + (double)QK_L2_NORM_EPS));
@@ -750,15 +711,15 @@ extern "C" __global__ void fwe_gdn_recurrent_step(
     for (u32 i = 0u; i < dk; ++i) {
         float s = S[(u64)i * (u64)dv + (u64)j] * decay;
         S[(u64)i * (u64)dv + (u64)j] = s;
-        kv_mem = fmaf(s, k_s[i], kv_mem);
+        kv_mem = fwe_fma_f32(s, k_s[i], kv_mem);
     }
 
     float delta = (v_vec[j] - kv_mem) * beta;
     float out_j = 0.0f;
     for (u32 i = 0u; i < dk; ++i) {
-        float s = fmaf(k_s[i], delta, S[(u64)i * (u64)dv + (u64)j]);
+        float s = fwe_fma_f32(k_s[i], delta, S[(u64)i * (u64)dv + (u64)j]);
         S[(u64)i * (u64)dv + (u64)j] = s;
-        out_j = fmaf(s, q_s[i], out_j);
+        out_j = fwe_fma_f32(s, q_s[i], out_j);
     }
 
     // Fused gated RMSNorm matching `fwe_core::ops::rms_norm_gated` (SiLU or Sigmoid output gate).

@@ -17,6 +17,10 @@ use fwe_core::config::{
     AttentionSpec, ConfigError, LayerKind, LinearAttentionSpec, ModelConfig, MtpSpec, RopeSpec,
 };
 use fwe_core::ggml_quant::{QuantType, dequantize_row};
+use fwe_core::glm5::{Glm5Config, Glm5Error, Glm5FfnSpec, Glm5Mixer, Glm5Spec, HC_STREAMS};
+use fwe_core::glm5_indexer::IndexerSpec;
+use fwe_core::glm5_mla::MlaSpec;
+use fwe_core::kda::{GateForm, KDA_CONV_KERNEL, KdaSpec};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, QK_K};
 use fwe_core::qwen4::{
     HyperConnectionSpec, MoeSpec, PleSpec, QsaIndexerSpec, Qwen4Config, Qwen4Error,
@@ -290,6 +294,14 @@ impl GgufValue {
     }
 
     #[must_use]
+    pub const fn as_bool(&self) -> Option<bool> {
+        match *self {
+            Self::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
@@ -541,12 +553,9 @@ impl GgufFile {
         })
     }
 
-    /// Returns the GGUF `general.architecture` metadata string if present.
-    #[must_use]
-    pub fn architecture(&self) -> Option<&str> {
-        self.metadata
-            .get("general.architecture")
-            .and_then(GgufValue::as_str)
+    /// Returns the validated GGUF `general.architecture` metadata string.
+    pub fn architecture(&self) -> Result<&str, GgufError> {
+        read_architecture_meta(&self.metadata)
     }
 
     #[must_use]
@@ -956,6 +965,11 @@ impl GgufFile {
         extract_qwen4_config_from(&self.metadata, |name| self.tensor(name))
     }
 
+    /// Extracts a validated GLM-5.3-Flash (`glm5-next`) `Glm5Config` from this single-file GGUF.
+    pub fn extract_glm5_config(&self) -> Result<Glm5Config, GgufError> {
+        extract_glm5_config_from(&self.metadata, |name| self.tensor(name))
+    }
+
     fn opt_present_u64(&self, key: &'static str) -> Result<Option<u64>, GgufError> {
         meta_opt_u64(&self.metadata, key)
     }
@@ -1085,6 +1099,16 @@ impl ShardedGgufFile {
         self.shards.len()
     }
 
+    /// Unwraps a single-file `ShardedGgufFile` into its underlying `GgufFile` without re-opening
+    /// or re-parsing disk headers, returning `Err(self)` when the checkpoint spans multiple shards.
+    pub fn into_single_shard(mut self) -> Result<GgufFile, Self> {
+        if self.shards.len() == 1 {
+            Ok(self.shards.remove(0))
+        } else {
+            Err(self)
+        }
+    }
+
     /// Reads a metadata string array from shard 0 under explicit entry and byte caps.
     pub fn read_string_array(
         &mut self,
@@ -1109,8 +1133,8 @@ impl ShardedGgufFile {
         self.shards[0].metadata()
     }
 
-    #[must_use]
-    pub fn architecture(&self) -> Option<&str> {
+    /// Returns the validated GGUF `general.architecture` metadata string from shard 0.
+    pub fn architecture(&self) -> Result<&str, GgufError> {
         self.shards[0].architecture()
     }
 
@@ -1206,6 +1230,11 @@ impl ShardedGgufFile {
     /// Extracts a validated Qwen4 MoE (`qwen4exp`) `Qwen4Config` across all shards.
     pub fn extract_qwen4_config(&self) -> Result<Qwen4Config, GgufError> {
         extract_qwen4_config_from(self.metadata(), |name| self.tensor(name))
+    }
+
+    /// Extracts a validated GLM-5.3-Flash (`glm5-next`) `Glm5Config` across all shards.
+    pub fn extract_glm5_config(&self) -> Result<Glm5Config, GgufError> {
+        extract_glm5_config_from(self.metadata(), |name| self.tensor(name))
     }
 }
 
@@ -1346,6 +1375,33 @@ fn meta_req_uniform_usize(
     }
 }
 
+fn meta_req_uniform_usize_or_arr(
+    metadata: &HashMap<String, GgufValue>,
+    key: &'static str,
+    expected_len: usize,
+) -> Result<usize, GgufError> {
+    match metadata.get(key).ok_or(GgufError::MissingMetadata(key))? {
+        GgufValue::Array(items) => {
+            if items.is_empty() || items.len() != expected_len {
+                return Err(GgufError::InvalidMetadataValue(key));
+            }
+            let first = items[0]
+                .as_u64()
+                .ok_or(GgufError::InvalidMetadataValue(key))?;
+            for item in &items[1..] {
+                if item.as_u64() != Some(first) {
+                    return Err(GgufError::InvalidMetadataValue(key));
+                }
+            }
+            usize::try_from(first).map_err(|_| GgufError::InvalidMetadataValue(key))
+        }
+        other => {
+            let v = other.as_u64().ok_or(GgufError::InvalidMetadataValue(key))?;
+            usize::try_from(v).map_err(|_| GgufError::InvalidMetadataValue(key))
+        }
+    }
+}
+
 fn meta_req_u64_array(
     metadata: &HashMap<String, GgufValue>,
     key: &'static str,
@@ -1403,14 +1459,21 @@ fn meta_req_f64(
         .ok_or(GgufError::InvalidMetadataValue(key))
 }
 
+fn read_architecture_meta(metadata: &HashMap<String, GgufValue>) -> Result<&str, GgufError> {
+    match metadata.get("general.architecture") {
+        None => Err(GgufError::MissingMetadata("general.architecture")),
+        Some(val) => val
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(GgufError::InvalidMetadataValue("general.architecture")),
+    }
+}
+
 fn extract_qwen35_config_from<'a>(
     metadata: &HashMap<String, GgufValue>,
     lookup_tensor: impl Fn(&str) -> Option<&'a GgufTensorInfo>,
 ) -> Result<ModelConfig, GgufError> {
-    let arch = metadata
-        .get("general.architecture")
-        .and_then(GgufValue::as_str)
-        .ok_or(GgufError::MissingMetadata("general.architecture"))?;
+    let arch = read_architecture_meta(metadata)?;
     if arch != "qwen35" {
         return Err(GgufError::UnsupportedArchitecture(arch.to_owned()));
     }
@@ -1536,10 +1599,7 @@ fn extract_qwen4_config_from<'a>(
     metadata: &HashMap<String, GgufValue>,
     lookup_tensor: impl Fn(&str) -> Option<&'a GgufTensorInfo>,
 ) -> Result<Qwen4Config, GgufError> {
-    let arch = metadata
-        .get("general.architecture")
-        .and_then(GgufValue::as_str)
-        .ok_or(GgufError::MissingMetadata("general.architecture"))?;
+    let arch = read_architecture_meta(metadata)?;
     if arch != "qwen4exp" {
         return Err(GgufError::UnsupportedArchitecture(arch.to_owned()));
     }
@@ -1813,6 +1873,339 @@ fn extract_qwen4_config_from<'a>(
     )?)
 }
 
+fn meta_opt_bool(
+    metadata: &HashMap<String, GgufValue>,
+    key: &'static str,
+) -> Result<Option<bool>, GgufError> {
+    match metadata.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or(GgufError::InvalidMetadataValue(key)),
+    }
+}
+
+fn meta_opt_f32_or_array(
+    metadata: &HashMap<String, GgufValue>,
+    key: &'static str,
+    expected_len: usize,
+) -> Result<Option<Vec<f32>>, GgufError> {
+    let Some(entry) = metadata.get(key) else {
+        return Ok(None);
+    };
+    match entry {
+        GgufValue::Array(items) => {
+            if items.len() != expected_len {
+                return Err(GgufError::InvalidMetadataValue(key));
+            }
+            let mut out = Vec::with_capacity(expected_len);
+            for item in items {
+                let v = item.as_f64().ok_or(GgufError::InvalidMetadataValue(key))? as f32;
+                out.push(v);
+            }
+            Ok(Some(out))
+        }
+        scalar => {
+            let v = scalar
+                .as_f64()
+                .ok_or(GgufError::InvalidMetadataValue(key))? as f32;
+            Ok(Some(vec![v; expected_len]))
+        }
+    }
+}
+
+fn extract_glm5_config_from<'a>(
+    metadata: &HashMap<String, GgufValue>,
+    lookup_tensor: impl Fn(&str) -> Option<&'a GgufTensorInfo>,
+) -> Result<Glm5Config, GgufError> {
+    let arch = read_architecture_meta(metadata)?;
+    if arch != "glm5-next" {
+        return Err(GgufError::UnsupportedArchitecture(arch.to_owned()));
+    }
+
+    let block_count = meta_req_usize(metadata, "glm5-next.block_count")?;
+    if block_count == 0 {
+        return Err(GgufError::InvalidMetadataValue("glm5-next.block_count"));
+    }
+    if block_count > MAX_MODEL_LAYERS {
+        return Err(GgufError::LimitExceeded {
+            field: "glm5-next.block_count",
+            actual: block_count as u64,
+            limit: MAX_MODEL_LAYERS as u64,
+        });
+    }
+    let nextn_layers = meta_opt_usize(metadata, "glm5-next.nextn_predict_layers")?.unwrap_or(0);
+    if nextn_layers >= block_count || nextn_layers > 1 {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.nextn_predict_layers",
+        ));
+    }
+    let trunk_layers = block_count - nextn_layers;
+
+    let hidden = meta_req_usize(metadata, "glm5-next.embedding_length")?;
+    let context_length = meta_req_usize(metadata, "glm5-next.context_length")?;
+    let dense_ffn =
+        meta_req_uniform_usize_or_arr(metadata, "glm5-next.feed_forward_length", block_count)?;
+    let heads =
+        meta_req_uniform_usize_or_arr(metadata, "glm5-next.attention.head_count", block_count)?;
+    let rms_eps = meta_req_f64(metadata, "glm5-next.attention.layer_norm_rms_epsilon")? as f32;
+    let norm_eps = meta_req_f64(metadata, "glm5-next.attention.layer_norm_epsilon")? as f32;
+
+    let head_count_kv = meta_req_u64_array(metadata, "glm5-next.attention.head_count_kv")?;
+    let valid_kv_len = head_count_kv.len() == block_count
+        || (nextn_layers == 0 && head_count_kv.len() == trunk_layers);
+    if !valid_kv_len {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.attention.head_count_kv",
+        ));
+    }
+    let mut mixers = Vec::with_capacity(trunk_layers);
+    for &kv in &head_count_kv[..trunk_layers] {
+        match kv {
+            0 => mixers.push(Glm5Mixer::Kda),
+            1 => mixers.push(Glm5Mixer::Dsa),
+            _ => {
+                return Err(GgufError::InvalidMetadataValue(
+                    "glm5-next.attention.head_count_kv",
+                ));
+            }
+        }
+    }
+    if nextn_layers == 1 && head_count_kv[trunk_layers] != 1 {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.attention.head_count_kv",
+        ));
+    }
+
+    if meta_req_usize(metadata, "glm5-next.rope.dimension_count")? != 0 {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.rope.dimension_count",
+        ));
+    }
+
+    let q_rank = meta_req_usize(metadata, "glm5-next.attention.q_lora_rank")?;
+    let latent = meta_req_usize(metadata, "glm5-next.attention.kv_lora_rank")?;
+    if let Some(k_len) = meta_opt_usize(metadata, "glm5-next.attention.key_length")?
+        && k_len != latent
+    {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.attention.key_length",
+        ));
+    }
+    if let Some(v_len) = meta_opt_usize(metadata, "glm5-next.attention.value_length")?
+        && v_len != latent
+    {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.attention.value_length",
+        ));
+    }
+    let key_dim_mla = meta_req_usize(metadata, "glm5-next.attention.key_length_mla")?;
+    let val_dim_mla = meta_req_usize(metadata, "glm5-next.attention.value_length_mla")?;
+
+    let conv_kernel = meta_req_usize(metadata, "glm5-next.ssm.conv_kernel")?;
+    if conv_kernel != KDA_CONV_KERNEL {
+        return Err(GgufError::InvalidMetadataValue("glm5-next.ssm.conv_kernel"));
+    }
+    let kda_head_dim = meta_req_usize(metadata, "glm5-next.kda.head_dim")?;
+    let kda_gate_bound = meta_req_f64(metadata, "glm5-next.kda.gate_lower_bound")? as f32;
+
+    let idx_heads = meta_req_usize(metadata, "glm5-next.attention.indexer.head_count")?;
+    let idx_head_dim = meta_req_usize(metadata, "glm5-next.attention.indexer.key_length")?;
+    let idx_top_k = meta_req_usize(metadata, "glm5-next.attention.indexer.top_k")?;
+    let idx_kpool = meta_req_usize(metadata, "glm5-next.attention.indexer.kpool")?;
+    if meta_opt_bool(metadata, "glm5-next.attention.indexer.kpool_select_tail")? == Some(false) {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.attention.indexer.kpool_select_tail",
+        ));
+    }
+    if let Some(entry) = metadata.get("glm5-next.attention.indexer.types") {
+        let is_full_val = |v: &GgufValue| v.as_bool() == Some(true) || v.as_u64() == Some(1);
+        match entry {
+            GgufValue::Array(items) => {
+                if items.len() != trunk_layers || !items.iter().all(is_full_val) {
+                    return Err(GgufError::InvalidMetadataValue(
+                        "glm5-next.attention.indexer.types",
+                    ));
+                }
+            }
+            scalar => {
+                if !is_full_val(scalar) {
+                    return Err(GgufError::InvalidMetadataValue(
+                        "glm5-next.attention.indexer.types",
+                    ));
+                }
+            }
+        }
+    }
+
+    let hc_count = meta_req_usize(metadata, "glm5-next.hyper_connection.count")?;
+    if hc_count != HC_STREAMS {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.hyper_connection.count",
+        ));
+    }
+    let sinkhorn_iters_usize =
+        meta_req_usize(metadata, "glm5-next.hyper_connection.sinkhorn_iterations")?;
+    let sinkhorn_iterations = u32::try_from(sinkhorn_iters_usize).map_err(|_| {
+        GgufError::InvalidMetadataValue("glm5-next.hyper_connection.sinkhorn_iterations")
+    })?;
+    let hc_eps = meta_req_f64(metadata, "glm5-next.hyper_connection.epsilon")? as f32;
+
+    let dense_lead = meta_opt_usize(metadata, "glm5-next.leading_dense_block_count")?.unwrap_or(0);
+    let num_experts = meta_req_usize(metadata, "glm5-next.expert_count")?;
+    let experts_per_tok =
+        meta_req_uniform_usize_or_arr(metadata, "glm5-next.expert_used_count", block_count)?;
+    let group_count = meta_opt_usize(metadata, "glm5-next.expert_group_count")?.unwrap_or(1);
+    if group_count > 1 {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.expert_group_count",
+        ));
+    }
+    let group_used = meta_opt_usize(metadata, "glm5-next.expert_group_used_count")?.unwrap_or(1);
+    if group_used > 1 || (group_count == 1 && group_used == 0) {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.expert_group_used_count",
+        ));
+    }
+    let gating_func = meta_opt_u64(metadata, "glm5-next.expert_gating_func")?.unwrap_or(2);
+    if gating_func != 0 && gating_func != 2 {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.expert_gating_func",
+        ));
+    }
+    if meta_opt_bool(metadata, "glm5-next.expert_weights_norm")? != Some(true) {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.expert_weights_norm",
+        ));
+    }
+    let routed_scale = meta_req_f64(metadata, "glm5-next.expert_weights_scale")? as f32;
+    let expert_ffn = meta_req_uniform_usize_or_arr(
+        metadata,
+        "glm5-next.expert_feed_forward_length",
+        block_count,
+    )?;
+    let shared_count = meta_req_usize(metadata, "glm5-next.expert_shared_count")?;
+    if shared_count != 1 {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.expert_shared_count",
+        ));
+    }
+    let expected_shared_ffn = expert_ffn
+        .checked_mul(shared_count)
+        .ok_or(GgufError::SizeOverflow)?;
+    if let Some(shared_ffn_meta) =
+        meta_opt_usize(metadata, "glm5-next.expert_shared_feed_forward_length")?
+        && shared_ffn_meta != expected_shared_ffn
+    {
+        return Err(GgufError::InvalidMetadataValue(
+            "glm5-next.expert_shared_feed_forward_length",
+        ));
+    }
+
+    let swiglu_clamp_exp =
+        meta_opt_f32_or_array(metadata, "glm5-next.swiglu_clamp_exp", block_count)?
+            .ok_or(GgufError::MissingMetadata("glm5-next.swiglu_clamp_exp"))?;
+    let swiglu_clamp_shexp =
+        match meta_opt_f32_or_array(metadata, "glm5-next.swiglu_clamp_shexp", block_count)? {
+            Some(v) => v,
+            None => swiglu_clamp_exp.clone(),
+        };
+
+    let vocab_u64 = match meta_opt_u64(metadata, "glm5-next.vocab_size")? {
+        Some(v) if v > 0 => v,
+        Some(_) => return Err(GgufError::InvalidMetadataValue("glm5-next.vocab_size")),
+        None => lookup_tensor("output.weight")
+            .and_then(|t| t.dims().get(1).copied())
+            .or_else(|| lookup_tensor("token_embd.weight").and_then(|t| t.dims().get(1).copied()))
+            .or_else(|| {
+                metadata
+                    .get("tokenizer.ggml.tokens")
+                    .and_then(GgufValue::array_len)
+                    .filter(|&n| n > 0)
+            })
+            .ok_or(GgufError::MissingMetadata("vocab_size"))?,
+    };
+    let vocab_size =
+        usize::try_from(vocab_u64).map_err(|_| GgufError::InvalidMetadataValue("vocab_size"))?;
+
+    for tensor_name in ["token_embd.weight", "output.weight"] {
+        if let Some(info) = lookup_tensor(tensor_name)
+            && info.dims() != [hidden as u64, vocab_size as u64]
+        {
+            return Err(GgufError::TensorShapeMismatch {
+                tensor: tensor_name.to_owned(),
+                expected: vec![hidden as u64, vocab_size as u64],
+                actual: info.dims().to_vec(),
+            });
+        }
+    }
+
+    let tie_word_embeddings = lookup_tensor("output.weight").is_none();
+
+    let mut eos_token_ids = Vec::with_capacity(3);
+    for key in [
+        "tokenizer.ggml.eos_token_id",
+        "tokenizer.ggml.eot_token_id",
+        "tokenizer.ggml.eom_token_id",
+    ] {
+        if let Some(raw) = meta_opt_u64(metadata, key)? {
+            let id = u32::try_from(raw).map_err(|_| GgufError::InvalidMetadataValue(key))?;
+            if !eos_token_ids.contains(&id) {
+                eos_token_ids.push(id);
+            }
+        }
+    }
+    if eos_token_ids.is_empty() {
+        return Err(GgufError::MissingMetadata("tokenizer.ggml.eos_token_id"));
+    }
+
+    let spec = Glm5Spec::new(
+        hidden,
+        mixers,
+        dense_lead,
+        nextn_layers,
+        rms_eps,
+        hc_eps,
+        sinkhorn_iterations,
+    )?;
+    let kda = KdaSpec::new(
+        heads,
+        kda_head_dim,
+        GateForm::LowerBoundSigmoid {
+            bound: kda_gate_bound,
+        },
+        rms_eps,
+    )
+    .map_err(Glm5Error::from)?;
+    let mla = MlaSpec::new(heads, q_rank, latent, key_dim_mla, val_dim_mla, rms_eps)
+        .map_err(Glm5Error::from)?;
+    let indexer = IndexerSpec::new(idx_heads, idx_head_dim, idx_kpool, idx_top_k, norm_eps)
+        .map_err(Glm5Error::from)?;
+    let ffn = Glm5FfnSpec::new(
+        dense_ffn,
+        num_experts,
+        experts_per_tok,
+        expert_ffn,
+        expected_shared_ffn,
+        routed_scale,
+        swiglu_clamp_exp,
+        swiglu_clamp_shexp,
+    )?;
+
+    Ok(Glm5Config::new(
+        spec,
+        vocab_size,
+        context_length,
+        tie_word_embeddings,
+        eos_token_ids,
+        kda,
+        mla,
+        indexer,
+        ffn,
+    )?)
+}
+
 fn align_up(offset: u64, alignment: u64) -> Option<u64> {
     let rem = offset % alignment;
     if rem == 0 {
@@ -2074,6 +2467,7 @@ pub enum GgufError {
     },
     Config(ConfigError),
     Qwen4(Qwen4Error),
+    Glm5(Glm5Error),
 }
 
 impl From<ConfigError> for GgufError {
@@ -2085,6 +2479,12 @@ impl From<ConfigError> for GgufError {
 impl From<Qwen4Error> for GgufError {
     fn from(value: Qwen4Error) -> Self {
         Self::Qwen4(value)
+    }
+}
+
+impl From<Glm5Error> for GgufError {
+    fn from(value: Glm5Error) -> Self {
+        Self::Glm5(value)
     }
 }
 
@@ -2165,6 +2565,7 @@ impl fmt::Display for GgufError {
             }
             Self::Config(err) => write!(f, "model config error: {err}"),
             Self::Qwen4(err) => write!(f, "Qwen4 config error: {err}"),
+            Self::Glm5(err) => write!(f, "GLM-5.3-Flash config error: {err}"),
         }
     }
 }
@@ -2536,6 +2937,330 @@ mod tests {
         assert!(matches!(
             sharded.advise_tensor_slice_willneed("missing.weight", 0, 16),
             Err(GgufError::MissingTensor(_))
+        ));
+        Ok(())
+    }
+
+    fn write_test_glm5_gguf(
+        path: &Path,
+        overrides: &[(&'static str, GgufValue)],
+        omitted: &[&'static str],
+        out_dims: &[u64],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut meta: Vec<(&'static str, GgufValue)> = vec![
+            (
+                "general.architecture",
+                GgufValue::String("glm5-next".into()),
+            ),
+            ("glm5-next.block_count", GgufValue::U32(5)),
+            ("glm5-next.nextn_predict_layers", GgufValue::U32(1)),
+            ("glm5-next.context_length", GgufValue::U32(1_048_576)),
+            ("glm5-next.embedding_length", GgufValue::U32(64)),
+            ("glm5-next.feed_forward_length", GgufValue::U32(128)),
+            ("glm5-next.attention.head_count", GgufValue::U32(2)),
+            (
+                "glm5-next.attention.layer_norm_rms_epsilon",
+                GgufValue::F32(1e-5),
+            ),
+            (
+                "glm5-next.attention.layer_norm_epsilon",
+                GgufValue::F32(1e-6),
+            ),
+            (
+                "glm5-next.attention.head_count_kv",
+                GgufValue::Array(vec![
+                    GgufValue::U32(0),
+                    GgufValue::U32(0),
+                    GgufValue::U32(0),
+                    GgufValue::U32(1),
+                    GgufValue::U32(1),
+                ]),
+            ),
+            ("glm5-next.rope.dimension_count", GgufValue::U32(0)),
+            ("glm5-next.attention.q_lora_rank", GgufValue::U32(32)),
+            ("glm5-next.attention.kv_lora_rank", GgufValue::U32(64)),
+            ("glm5-next.attention.key_length", GgufValue::U32(64)),
+            ("glm5-next.attention.value_length", GgufValue::U32(64)),
+            ("glm5-next.attention.key_length_mla", GgufValue::U32(32)),
+            ("glm5-next.attention.value_length_mla", GgufValue::U32(32)),
+            ("glm5-next.ssm.conv_kernel", GgufValue::U32(4)),
+            ("glm5-next.kda.head_dim", GgufValue::U32(32)),
+            ("glm5-next.kda.gate_lower_bound", GgufValue::F32(-5.0)),
+            ("glm5-next.attention.indexer.head_count", GgufValue::U32(4)),
+            ("glm5-next.attention.indexer.key_length", GgufValue::U32(16)),
+            ("glm5-next.attention.indexer.top_k", GgufValue::U32(16)),
+            ("glm5-next.attention.indexer.kpool", GgufValue::U32(4)),
+            ("glm5-next.hyper_connection.count", GgufValue::U32(4)),
+            (
+                "glm5-next.hyper_connection.sinkhorn_iterations",
+                GgufValue::U32(20),
+            ),
+            ("glm5-next.hyper_connection.epsilon", GgufValue::F32(1e-6)),
+            ("glm5-next.leading_dense_block_count", GgufValue::U32(3)),
+            ("glm5-next.expert_count", GgufValue::U32(8)),
+            ("glm5-next.expert_used_count", GgufValue::U32(2)),
+            ("glm5-next.expert_group_count", GgufValue::U32(1)),
+            ("glm5-next.expert_group_used_count", GgufValue::U32(1)),
+            ("glm5-next.expert_gating_func", GgufValue::U32(2)),
+            ("glm5-next.expert_weights_norm", GgufValue::Bool(true)),
+            ("glm5-next.expert_weights_scale", GgufValue::F32(2.5)),
+            ("glm5-next.expert_feed_forward_length", GgufValue::U32(64)),
+            ("glm5-next.expert_shared_count", GgufValue::U32(1)),
+            (
+                "glm5-next.expert_shared_feed_forward_length",
+                GgufValue::U32(64),
+            ),
+            ("glm5-next.swiglu_clamp_exp", GgufValue::F32(10.0)),
+            ("glm5-next.vocab_size", GgufValue::U32(300)),
+            ("tokenizer.ggml.eos_token_id", GgufValue::U32(280)),
+            ("tokenizer.ggml.eot_token_id", GgufValue::U32(287)),
+            ("tokenizer.ggml.eom_token_id", GgufValue::U32(289)),
+        ];
+        meta.retain(|(ek, _)| !omitted.contains(ek));
+        for (k, v) in overrides {
+            if let Some(slot) = meta.iter_mut().find(|(ek, _)| ek == k) {
+                slot.1 = v.clone();
+            } else {
+                meta.push((k, v.clone()));
+            }
+        }
+
+        let mut u32_arrays: Vec<Vec<u32>> = Vec::new();
+        for (_, v) in &meta {
+            if let GgufValue::Array(items) = v {
+                u32_arrays.push(
+                    items
+                        .iter()
+                        .filter_map(GgufValue::as_u64)
+                        .map(|x| x as u32)
+                        .collect(),
+                );
+            }
+        }
+        let mut u32_idx = 0usize;
+        let mut kvs: Vec<GgufKv<'_>> = Vec::with_capacity(meta.len());
+        for (k, v) in &meta {
+            let kv = match v {
+                GgufValue::String(s) => GgufKv::Str(k, s.as_str()),
+                GgufValue::U32(x) => GgufKv::U32(k, *x),
+                GgufValue::F32(x) => GgufKv::F32(k, *x),
+                GgufValue::Bool(b) => GgufKv::Bool(k, *b),
+                GgufValue::Array(_) => {
+                    let slice = &u32_arrays[u32_idx];
+                    u32_idx += 1;
+                    GgufKv::U32Array(k, slice)
+                }
+                other => return Err(format!("unsupported test kv {other:?}").into()),
+            };
+            kvs.push(kv);
+        }
+
+        let embd_bytes = vec![0u8; (64 * 300 * 4) as usize];
+        let out_elems: u64 = out_dims.iter().product();
+        let out_bytes = vec![0u8; (out_elems * 4) as usize];
+        let tensors = [
+            GgufTensorData {
+                name: "token_embd.weight",
+                dims: &[64, 300],
+                ggml_type: GgmlType::F32,
+                payload: &embd_bytes,
+            },
+            GgufTensorData {
+                name: "output.weight",
+                dims: out_dims,
+                ggml_type: GgmlType::F32,
+                payload: &out_bytes,
+            },
+        ];
+        write_gguf_file(path, &kvs, &tensors)?;
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_glm5_config_and_rejects_invalid_metadata() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let ok_path = dir.path().join("glm5_ok.gguf");
+        write_test_glm5_gguf(&ok_path, &[], &[], &[64, 300])?;
+
+        let cfg = GgufFile::open(&ok_path)?.extract_glm5_config()?;
+        let sharded_cfg = ShardedGgufFile::open(&ok_path)?.extract_glm5_config()?;
+        assert_eq!(cfg, sharded_cfg);
+
+        // Scalar `Bool(true)` and exact `trunk_layers` array for `indexer.types` are both valid.
+        for (suffix, val) in [
+            ("scalar", GgufValue::Bool(true)),
+            (
+                "arr",
+                GgufValue::Array(vec![
+                    GgufValue::U32(1),
+                    GgufValue::U32(1),
+                    GgufValue::U32(1),
+                    GgufValue::U32(1),
+                ]),
+            ),
+        ] {
+            let p = dir.path().join(format!("glm5_idx_{suffix}.gguf"));
+            write_test_glm5_gguf(
+                &p,
+                &[("glm5-next.attention.indexer.types", val)],
+                &[],
+                &[64, 300],
+            )?;
+            assert_eq!(GgufFile::open(&p)?.extract_glm5_config()?, cfg);
+        }
+        assert_eq!(cfg.hidden(), 64);
+        assert_eq!(cfg.vocab_size(), 300);
+        assert_eq!(cfg.context_length(), 1_048_576);
+        assert!(!cfg.tie_word_embeddings());
+        assert_eq!(cfg.bos_token_id(), None);
+        assert_eq!(cfg.eos_token_ids(), &[280, 287, 289]);
+        assert_eq!(cfg.cache_precision(), fwe_core::attention::KvPrecision::F16);
+        assert_eq!(cfg.spec().layers(), 4);
+        assert_eq!(cfg.spec().nextn_layers(), 1);
+        assert_eq!(cfg.kda_layer_count(), 3);
+        assert_eq!(cfg.dsa_layer_count(), 1);
+        assert_eq!(cfg.swiglu_clamp_exp(4), Some(10.0));
+        // Missing `swiglu_clamp_shexp` falls back to `swiglu_clamp_exp`.
+        assert_eq!(cfg.swiglu_clamp_shexp(0), Some(10.0));
+
+        let bad_cases: &[(&str, GgufValue)] = &[
+            (
+                "glm5-next.attention.indexer.kpool_select_tail",
+                GgufValue::Bool(false),
+            ),
+            ("glm5-next.rope.dimension_count", GgufValue::U32(64)),
+            ("glm5-next.hyper_connection.count", GgufValue::U32(2)),
+            ("glm5-next.ssm.conv_kernel", GgufValue::U32(3)),
+            (
+                "glm5-next.attention.indexer.types",
+                GgufValue::Array(vec![
+                    GgufValue::U32(1),
+                    GgufValue::U32(1),
+                    GgufValue::U32(1),
+                    GgufValue::U32(0),
+                ]),
+            ),
+            ("glm5-next.attention.indexer.types", GgufValue::Bool(false)),
+            (
+                "glm5-next.attention.indexer.types",
+                GgufValue::Array(vec![
+                    GgufValue::U32(1),
+                    GgufValue::U32(1),
+                    GgufValue::U32(1),
+                    GgufValue::U32(1),
+                    GgufValue::U32(1),
+                ]),
+            ),
+            (
+                "glm5-next.feed_forward_length",
+                GgufValue::Array(vec![GgufValue::U32(128), GgufValue::U32(128)]),
+            ),
+            (
+                "glm5-next.attention.head_count",
+                GgufValue::Array(vec![GgufValue::U32(2), GgufValue::U32(2)]),
+            ),
+            (
+                "glm5-next.expert_used_count",
+                GgufValue::Array(vec![GgufValue::U32(2), GgufValue::U32(2)]),
+            ),
+            (
+                "glm5-next.expert_feed_forward_length",
+                GgufValue::Array(vec![GgufValue::U32(64), GgufValue::U32(64)]),
+            ),
+            ("glm5-next.expert_gating_func", GgufValue::U32(1)),
+            ("glm5-next.expert_weights_norm", GgufValue::Bool(false)),
+            ("glm5-next.expert_group_count", GgufValue::U32(2)),
+            ("glm5-next.expert_shared_count", GgufValue::U32(2)),
+            ("glm5-next.nextn_predict_layers", GgufValue::U32(2)),
+            (
+                "glm5-next.attention.head_count_kv",
+                GgufValue::Array(vec![
+                    GgufValue::U32(0),
+                    GgufValue::U32(0),
+                    GgufValue::U32(0),
+                    GgufValue::U32(1),
+                    GgufValue::U32(0),
+                ]),
+            ),
+            ("tokenizer.ggml.eot_token_id", GgufValue::U32(300)),
+        ];
+
+        for (idx, (key, val)) in bad_cases.iter().enumerate() {
+            let p = dir.path().join(format!("glm5_bad_{idx}.gguf"));
+            write_test_glm5_gguf(&p, &[(key, val.clone())], &[], &[64, 300])?;
+            assert!(
+                GgufFile::open(&p)?.extract_glm5_config().is_err(),
+                "expected rejection for `{key}` = {val:?}"
+            );
+        }
+
+        for (idx, missing_key) in [
+            "glm5-next.rope.dimension_count",
+            "glm5-next.attention.layer_norm_epsilon",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let p = dir.path().join(format!("glm5_missing_{idx}.gguf"));
+            write_test_glm5_gguf(&p, &[], &[missing_key], &[64, 300])?;
+            assert!(
+                GgufFile::open(&p)?.extract_glm5_config().is_err(),
+                "expected rejection when `{missing_key}` is omitted"
+            );
+        }
+
+        let zero_blocks = dir.path().join("glm5_zero_blocks.gguf");
+        write_test_glm5_gguf(
+            &zero_blocks,
+            &[("glm5-next.block_count", GgufValue::U32(0))],
+            &[],
+            &[64, 300],
+        )?;
+        assert!(matches!(
+            GgufFile::open(&zero_blocks)?.extract_glm5_config(),
+            Err(GgufError::InvalidMetadataValue("glm5-next.block_count"))
+        ));
+
+        let over_blocks = dir.path().join("glm5_over_blocks.gguf");
+        write_test_glm5_gguf(
+            &over_blocks,
+            &[(
+                "glm5-next.block_count",
+                GgufValue::U32((MAX_MODEL_LAYERS + 1) as u32),
+            )],
+            &[],
+            &[64, 300],
+        )?;
+        assert!(matches!(
+            GgufFile::open(&over_blocks)?.extract_glm5_config(),
+            Err(GgufError::LimitExceeded {
+                field: "glm5-next.block_count",
+                ..
+            })
+        ));
+
+        let no_eos_path = dir.path().join("glm5_no_eos.gguf");
+        write_test_glm5_gguf(
+            &no_eos_path,
+            &[],
+            &[
+                "tokenizer.ggml.eos_token_id",
+                "tokenizer.ggml.eot_token_id",
+                "tokenizer.ggml.eom_token_id",
+            ],
+            &[64, 300],
+        )?;
+        assert!(matches!(
+            GgufFile::open(&no_eos_path)?.extract_glm5_config(),
+            Err(GgufError::MissingMetadata("tokenizer.ggml.eos_token_id"))
+        ));
+
+        let shape_bad = dir.path().join("glm5_bad_shape.gguf");
+        write_test_glm5_gguf(&shape_bad, &[], &[], &[64, 299])?;
+        assert!(matches!(
+            GgufFile::open(&shape_bad)?.extract_glm5_config(),
+            Err(GgufError::TensorShapeMismatch { .. })
         ));
         Ok(())
     }

@@ -14,7 +14,10 @@ pub mod xdma;
 
 use core::fmt;
 
-use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSliceJob};
+use fwe_core::backend::{
+    BackendError, DeviceCapabilities, MemoryTopology, RowSliceBackend, RowSliceJob,
+};
+use fwe_core::ggml_quant::QuantType;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
 use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_BATCH_COLUMNS, WeightFormat};
 
@@ -234,10 +237,12 @@ impl FpgaBoardProfile {
         let capabilities = DeviceCapabilities::new(
             DeviceKind::Fpga,
             "Kintex UltraScale+ XCKU5P (2 GiB DDR4, 64 URAM)",
+            MemoryTopology::Discrete,
             2 * 1024 * 1024 * 1024,
             7.66,
             64 * 36 * 1024,
             formats,
+            vec![QuantType::Iq4Xs],
         )?;
         Ok(Self {
             capabilities,
@@ -259,10 +264,12 @@ impl FpgaBoardProfile {
         let capabilities = DeviceCapabilities::new(
             DeviceKind::Fpga,
             "Alveo U200 (4x DDR4 64 GiB, 960 URAM, 2x QSFP28)",
+            MemoryTopology::Discrete,
             mem_bytes,
             77.0,
             960 * 36 * 1024,
             formats,
+            vec![QuantType::Iq4Xs],
         )?;
         Ok(Self {
             capabilities,
@@ -1061,6 +1068,7 @@ mod tests {
             ku5p.capabilities().supported_formats(),
             &[WeightFormat::FpgaBurstIq4Xs]
         );
+        assert_eq!(ku5p.capabilities().supported_quants(), &[QuantType::Iq4Xs]);
 
         let u200 = FpgaBoardProfile::alveo_u200(true)?;
         assert_eq!(u200.uram_blocks(), 960);

@@ -21,9 +21,18 @@ mod state;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod sys;
 
+use core::ffi::CStr;
+
 use fwe_core::attention::{AttentionColumn, KvPrecision};
-use fwe_core::backend::{BackendError, DeviceCapabilities};
+use fwe_core::backend::DevicePtr;
+use fwe_core::backend::{
+    BackendError, CompiledModule, DeviceAllocator, DeviceCapabilities, DigestHook, FnHandle,
+    HostBuffer, HostKind, KernelArg, Launch, MemoryTopology, ModuleHandle, SharedHostRegion,
+    StreamHandle,
+};
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec};
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use fwe_core::digest::{FORK_FNV_BASIS, fork_fnv1a64_bytes};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
 use fwe_core::ggml_quant::QuantType;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -38,8 +47,12 @@ use fwe_core::tensor::MAX_DECODE_COLUMNS;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use std::sync::Arc;
 
+use crate::nvrtc::{ComputeArch, CudaTarget};
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-use crate::raii::{CudaBuffer, CudaContext, CudaModule, CudaPinnedBuffer, CudaStream};
+use crate::raii::{
+    CudaBuffer, CudaContext, CudaHostAllocation, CudaModule, CudaPinnedBuffer,
+    CudaRegisteredRegion, CudaStream,
+};
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use crate::state::CudaStateArena;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -181,10 +194,47 @@ impl CudaGdnLayerHandle {
     }
 }
 
-/// Hardware descriptor for a discrete CUDA device participating in role-split execution.
+/// GGML quantization types with compiled warp-parallel CUDA K-column GEMV kernels.
+pub const CUDA_SUPPORTED_QUANTS: [QuantType; 10] = [
+    QuantType::F32,
+    QuantType::Q8_0,
+    QuantType::Q2K,
+    QuantType::Q4K,
+    QuantType::Q5K,
+    QuantType::Q6K,
+    QuantType::Iq3Xxs,
+    QuantType::Iq3S,
+    QuantType::Iq4Nl,
+    QuantType::Iq4Xs,
+];
+
+/// Classifies a CUDA device's [`MemoryTopology`] from driver device attributes:
+/// - `integrated` (`CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`): [`MemoryTopology::UnifiedFlat`]
+/// - non-integrated with `pageable_access` (`CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS != 0`) and
+///   `uses_host_page_tables` (`CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES != 0`):
+///   coherent chip-to-chip HBM + host RAM sharing host page tables ([`MemoryTopology::TwoTierNuma`])
+/// - otherwise (including PCIe discrete GPUs with OS HMM where `uses_host_page_tables == false`):
+///   [`MemoryTopology::Discrete`].
+#[must_use]
+pub const fn classify_cuda_memory_topology(
+    integrated: bool,
+    pageable_access: bool,
+    uses_host_page_tables: bool,
+) -> MemoryTopology {
+    if integrated {
+        MemoryTopology::UnifiedFlat
+    } else if pageable_access && uses_host_page_tables {
+        MemoryTopology::TwoTierNuma
+    } else {
+        MemoryTopology::Discrete
+    }
+}
+
+/// Hardware descriptor for a CUDA device participating in role-split execution.
 #[derive(Debug, Clone)]
 pub struct CudaDeviceProfile {
     capabilities: DeviceCapabilities,
+    target: CudaTarget,
     compute_capability: (u32, u32),
     pinned_staging_bytes: usize,
 }
@@ -192,16 +242,21 @@ pub struct CudaDeviceProfile {
 impl CudaDeviceProfile {
     /// Profile for a 6 GB Ampere (`sm_86`, ~168 GB/s GDDR6) discrete GPU.
     pub fn discrete_ampere_6gb() -> Result<Self, BackendError> {
+        let arch = ComputeArch::new(8, 6)?;
+        let target = CudaTarget::from_arch(arch);
         let capabilities = DeviceCapabilities::new(
             DeviceKind::Cuda,
             "Discrete Ampere 6 GB GPU (sm_86)",
+            MemoryTopology::Discrete,
             6 * 1024 * 1024 * 1024,
             168.0,
             2 * 1024 * 1024,
             vec![WeightFormat::GpuWarpIq4Xs],
+            CUDA_SUPPORTED_QUANTS.to_vec(),
         )?;
         Ok(Self {
             capabilities,
+            target,
             compute_capability: (8, 6),
             pinned_staging_bytes: 64 * 1024 * 1024,
         })
@@ -210,6 +265,11 @@ impl CudaDeviceProfile {
     #[must_use]
     pub const fn capabilities(&self) -> &DeviceCapabilities {
         &self.capabilities
+    }
+
+    #[must_use]
+    pub const fn target(&self) -> &CudaTarget {
+        &self.target
     }
 
     #[must_use]
@@ -259,6 +319,14 @@ impl std::fmt::Debug for GemvKernels {
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 #[derive(Debug)]
+struct ResolvedCudaFunction {
+    module_index: usize,
+    raw: CuFunction,
+    param_layout: Vec<(usize, usize)>,
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[derive(Debug)]
 struct LiveCudaState {
     // Declared before buffers/modules so `CudaStream::drop` drains all in-flight DMA/kernels first.
     stream: CudaStream,
@@ -277,6 +345,12 @@ struct LiveCudaState {
     dev_iq3s_grid: CudaBuffer,
     matrices: Vec<UploadedMatrix>,
     state: CudaStateArena,
+    next_host_id: u64,
+    user_device_buffers: Vec<CudaBuffer>,
+    user_host_buffers: Vec<(HostBuffer, CudaHostAllocation)>,
+    registered_regions: Vec<CudaRegisteredRegion>,
+    user_modules: Vec<CudaModule>,
+    user_functions: Vec<ResolvedCudaFunction>,
 }
 
 /// Safe handle for an initialized CUDA device context and RAII VRAM weight arena.
@@ -293,24 +367,6 @@ pub struct CudaBackend {
 }
 
 impl CudaBackend {
-    /// Returns whether `qtype` has a compiled warp-parallel CUDA K-column kernel.
-    #[must_use]
-    pub const fn supports_quant(qtype: QuantType) -> bool {
-        matches!(
-            qtype,
-            QuantType::F32
-                | QuantType::Q8_0
-                | QuantType::Q2K
-                | QuantType::Q4K
-                | QuantType::Q5K
-                | QuantType::Q6K
-                | QuantType::Iq3Xxs
-                | QuantType::Iq3S
-                | QuantType::Iq4Nl
-                | QuantType::Iq4Xs
-        )
-    }
-
     /// Binds CUDA device 0 using the VRAM budget from `profile` and canonical Qwen3.8 staging dims.
     pub fn initialize(profile: CudaDeviceProfile) -> Result<Self, BackendError> {
         let budget = profile.capabilities().memory_bytes();
@@ -418,16 +474,26 @@ impl CudaBackend {
             grid_res?;
             grid_sync?;
 
+            let target = CudaTarget::new(
+                ComputeArch::new(cc.0, cc.1)?,
+                ctx.warp_size(),
+                ctx.shared_bytes_per_block(),
+                ctx.unified_memory(),
+            )?;
+            let topology = ctx.memory_topology();
             let capabilities = DeviceCapabilities::new(
                 DeviceKind::Cuda,
                 format!("{} (sm_{}{})", ctx.device_name(), cc.0, cc.1),
+                topology,
                 total_bytes,
                 DEFAULT_DEVICE_BANDWIDTH_GBPS,
                 DEFAULT_DEVICE_L2_BYTES,
                 vec![WeightFormat::GpuWarpIq4Xs],
+                CUDA_SUPPORTED_QUANTS.to_vec(),
             )?;
             let profile = CudaDeviceProfile {
                 capabilities,
+                target,
                 compute_capability: cc,
                 pinned_staging_bytes: in_bytes.saturating_add(out_bytes),
             };
@@ -450,6 +516,12 @@ impl CudaBackend {
                     dev_iq3s_grid,
                     matrices: Vec::new(),
                     state: CudaStateArena::new(),
+                    next_host_id: 1,
+                    user_device_buffers: Vec::new(),
+                    user_host_buffers: Vec::new(),
+                    registered_regions: Vec::new(),
+                    user_modules: Vec::new(),
+                    user_functions: Vec::new(),
                 },
             })
         }
@@ -465,6 +537,11 @@ impl CudaBackend {
     #[must_use]
     pub const fn profile(&self) -> &CudaDeviceProfile {
         &self.profile
+    }
+
+    #[must_use]
+    pub const fn target(&self) -> &CudaTarget {
+        self.profile.target()
     }
 
     #[must_use]
@@ -530,7 +607,7 @@ impl CudaBackend {
         in_dim: usize,
         out_dim: usize,
     ) -> Result<CudaMatrixHandle, BackendError> {
-        if !Self::supports_quant(qtype) {
+        if !self.profile.capabilities().supports_quant(qtype) {
             return Err(BackendError::InvalidCapability(
                 "GGML quantization format has no CUDA kernel",
             ));
@@ -711,8 +788,33 @@ impl CudaBackend {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<(), BackendError> {
+        self.execute_matrix_k_columns_impl(handle, columns, input, output, None::<fn()>)
+    }
+
+    /// Same as [`Self::execute_matrix_k_columns`], invoking `on_submit` immediately after flushing
+    /// the first tile's device work to the GPU and before blocking on stream completion.
+    pub fn execute_matrix_k_columns_with_on_submit<F: FnOnce()>(
+        &mut self,
+        handle: CudaMatrixHandle,
+        columns: ColumnBatch,
+        input: &[f32],
+        output: &mut [f32],
+        on_submit: F,
+    ) -> Result<(), BackendError> {
+        self.execute_matrix_k_columns_impl(handle, columns, input, output, Some(on_submit))
+    }
+
+    fn execute_matrix_k_columns_impl<F: FnOnce()>(
+        &mut self,
+        handle: CudaMatrixHandle,
+        columns: ColumnBatch,
+        input: &[f32],
+        output: &mut [f32],
+        on_submit: Option<F>,
+    ) -> Result<(), BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
+            let mut on_submit = on_submit;
             let Some(mat) = self.live.matrices.get(handle.0) else {
                 return Err(BackendError::InvalidCapability("invalid CudaMatrixHandle"));
             };
@@ -775,7 +877,10 @@ impl CudaBackend {
                     }
                     Ok(())
                 })();
-                let sync_result = self.live.stream.synchronize();
+                let sync_result = match (run_result.is_ok(), on_submit.take()) {
+                    (true, Some(cb)) => self.live.stream.flush_run_and_synchronize(cb),
+                    _ => self.live.stream.synchronize(),
+                };
                 run_result?;
                 sync_result?;
 
@@ -792,7 +897,7 @@ impl CudaBackend {
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
-            let _ = (handle, columns, input, output);
+            let _ = (handle, columns, input, output, on_submit);
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
             ))
@@ -1881,8 +1986,59 @@ impl CudaBackend {
         mixed_out: &mut [f32],
         alpha_out: &mut [f32],
     ) -> Result<(), BackendError> {
+        self.execute_qwen4_hc_mix_fused_impl(
+            down_inject,
+            up,
+            hc_count,
+            columns,
+            normed_streams,
+            mixed_out,
+            alpha_out,
+            None::<fn()>,
+        )
+    }
+
+    /// Same as [`Self::execute_qwen4_hc_mix_fused`], invoking `on_submit` immediately after
+    /// flushing the final tile's device work to the GPU and before blocking on stream completion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_qwen4_hc_mix_fused_with_on_submit<F: FnOnce()>(
+        &mut self,
+        down_inject: CudaHcDownInjectHandles,
+        up: CudaMatrixHandle,
+        hc_count: usize,
+        columns: ColumnBatch,
+        normed_streams: &[f32],
+        mixed_out: &mut [f32],
+        alpha_out: &mut [f32],
+        on_submit: F,
+    ) -> Result<(), BackendError> {
+        self.execute_qwen4_hc_mix_fused_impl(
+            down_inject,
+            up,
+            hc_count,
+            columns,
+            normed_streams,
+            mixed_out,
+            alpha_out,
+            Some(on_submit),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_qwen4_hc_mix_fused_impl<F: FnOnce()>(
+        &mut self,
+        down_inject: CudaHcDownInjectHandles,
+        up: CudaMatrixHandle,
+        hc_count: usize,
+        columns: ColumnBatch,
+        normed_streams: &[f32],
+        mixed_out: &mut [f32],
+        alpha_out: &mut [f32],
+        on_submit: Option<F>,
+    ) -> Result<(), BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
+            let mut on_submit = on_submit;
             if hc_count < 2 {
                 return Err(BackendError::InvalidCapability(
                     "HC count must be >= 2 for fused HC mix",
@@ -2128,7 +2284,16 @@ impl CudaBackend {
                     }
                     Ok(())
                 })();
-                let sync_res = self.live.stream.synchronize();
+                let is_last_tile = c0 + tile_k >= k;
+                let cb = if run_res.is_ok() && is_last_tile {
+                    on_submit.take()
+                } else {
+                    None
+                };
+                let sync_res = match cb {
+                    Some(cb) => self.live.stream.flush_run_and_synchronize(cb),
+                    None => self.live.stream.synchronize(),
+                };
                 run_res?;
                 sync_res?;
 
@@ -2155,6 +2320,7 @@ impl CudaBackend {
                 normed_streams,
                 mixed_out,
                 alpha_out,
+                on_submit,
             );
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
@@ -2438,6 +2604,493 @@ impl CudaBackend {
             ))
         }
     }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn validate_live_device_range(&self, ptr: DevicePtr) -> Result<(), BackendError> {
+        let start = ptr.raw();
+        let len_u64 = u64::try_from(ptr.byte_len())
+            .map_err(|_| BackendError::InvalidCapability("device pointer length overflow"))?;
+        let end = start
+            .checked_add(len_u64)
+            .ok_or(BackendError::InvalidCapability(
+                "device pointer range overflow",
+            ))?;
+        let contains = |base: u64, cap_bytes: usize| -> bool {
+            u64::try_from(cap_bytes)
+                .ok()
+                .and_then(|c| base.checked_add(c))
+                .is_some_and(|limit| start >= base && end <= limit)
+        };
+        if self
+            .live
+            .user_device_buffers
+            .iter()
+            .any(|b| contains(b.device_ptr(), b.byte_len()))
+            || self
+                .live
+                .user_host_buffers
+                .iter()
+                .filter_map(|(_, h)| h.mapped_device_ptr())
+                .any(|dp| contains(dp.raw(), dp.byte_len()))
+            || self
+                .live
+                .registered_regions
+                .iter()
+                .any(|r| contains(r.device_ptr().raw(), r.byte_len()))
+            || self
+                .live
+                .matrices
+                .iter()
+                .any(|m| contains(m.buffer.device_ptr(), m.buffer.byte_len()))
+        {
+            Ok(())
+        } else {
+            Err(BackendError::InvalidCapability(
+                "device pointer does not belong to a live CUDA allocation",
+            ))
+        }
+    }
+}
+
+impl DeviceAllocator for CudaBackend {
+    fn alloc_device(&mut self, bytes: usize) -> Result<DevicePtr, BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let bytes_u64 = u64::try_from(bytes)
+                .map_err(|_| BackendError::InvalidCapability("CUDA alloc_device size overflow"))?;
+            let next_vram = self
+                .live
+                .vram_allocated_bytes
+                .checked_add(bytes_u64)
+                .ok_or(BackendError::InvalidCapability(
+                    "CUDA VRAM accounting overflow",
+                ))?;
+            if next_vram > self.live.vram_budget_bytes {
+                return Err(BackendError::HardwareUnavailable(
+                    "CUDA alloc_device exceeds configured VRAM budget",
+                ));
+            }
+            let buf = CudaBuffer::alloc(Arc::clone(&self.live.ctx), bytes)?;
+            let ptr = DevicePtr::new(buf.device_ptr(), buf.byte_len())?;
+            self.live.vram_allocated_bytes = next_vram;
+            self.live.user_device_buffers.push(buf);
+            Ok(ptr)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = bytes;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    fn alloc_host(&mut self, bytes: usize, kind: HostKind) -> Result<HostBuffer, BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let alloc = CudaHostAllocation::alloc(Arc::clone(&self.live.ctx), bytes, kind)?;
+            let id = self.live.next_host_id;
+            self.live.next_host_id =
+                self.live
+                    .next_host_id
+                    .checked_add(1)
+                    .ok_or(BackendError::InvalidCapability(
+                        "CUDA host buffer id overflow",
+                    ))?;
+            let handle = HostBuffer::new(id, kind, alloc.byte_len(), alloc.mapped_device_ptr())?;
+            self.live.user_host_buffers.push((handle, alloc));
+            Ok(handle)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (bytes, kind);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    fn register_host(&mut self, region: SharedHostRegion) -> Result<DevicePtr, BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            // Query `as_bytes()` once and validate/register that single `(addr, len)` pair so an
+            // interior-mutable `AsRef<[u8]>` implementation cannot switch slices between validation
+            // and registration.
+            let slice = region.as_bytes();
+            let byte_len = slice.len();
+            if byte_len == 0 {
+                return Err(BackendError::InvalidCapability(
+                    "registered host region cannot be empty",
+                ));
+            }
+            let addr = slice.as_ptr() as usize;
+            let end = addr
+                .checked_add(byte_len)
+                .ok_or(BackendError::InvalidCapability(
+                    "registered host address range overflow",
+                ))?;
+            let overlaps = self.live.registered_regions.iter().any(|existing| {
+                let ex_start = existing.host_addr();
+                let ex_end = ex_start.saturating_add(existing.byte_len());
+                addr < ex_end && ex_start < end
+            });
+            if overlaps {
+                return Err(BackendError::InvalidCapability(
+                    "host region overlaps an already registered CUDA host mapping",
+                ));
+            }
+            let reg = CudaRegisteredRegion::register_range(
+                Arc::clone(&self.live.ctx),
+                addr,
+                byte_len,
+                region,
+            )?;
+            let ptr = reg.device_ptr();
+            self.live.registered_regions.push(reg);
+            Ok(ptr)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = region;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    fn host_slice(&self, buf: HostBuffer) -> Result<&[u8], BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let (_, alloc) = self
+                .live
+                .user_host_buffers
+                .iter()
+                .find(|(h, _)| *h == buf)
+                .ok_or(BackendError::InvalidCapability(
+                    "host_slice called with unknown CUDA HostBuffer",
+                ))?;
+            self.live.stream.synchronize()?;
+            // SAFETY: `self.live.stream.synchronize()` completed any in-flight device accesses,
+            // and `&self` prevents concurrent launches or frees while `&[u8]` is borrowed.
+            Ok(unsafe { alloc.as_slice() })
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = buf;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    fn host_slice_mut(&mut self, buf: HostBuffer) -> Result<&mut [u8], BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live.stream.synchronize()?;
+            let (_, alloc) = self
+                .live
+                .user_host_buffers
+                .iter_mut()
+                .find(|(h, _)| *h == buf)
+                .ok_or(BackendError::InvalidCapability(
+                    "host_slice_mut called with unknown CUDA HostBuffer",
+                ))?;
+            // SAFETY: `self.live.stream.synchronize()` completed any in-flight device accesses,
+            // and `&mut self` grants exclusive access while `&mut [u8]` is borrowed.
+            Ok(unsafe { alloc.as_mut_slice() })
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = buf;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    fn free_device(&mut self, ptr: DevicePtr) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let pos = self
+                .live
+                .user_device_buffers
+                .iter()
+                .position(|b| b.device_ptr() == ptr.raw() && b.byte_len() == ptr.byte_len())
+                .ok_or(BackendError::InvalidCapability(
+                    "free_device called with unknown or sub-sliced CUDA DevicePtr",
+                ))?;
+            self.live.stream.synchronize()?;
+            let removed = self.live.user_device_buffers.swap_remove(pos);
+            self.live.vram_allocated_bytes = self
+                .live
+                .vram_allocated_bytes
+                .saturating_sub(removed.byte_len() as u64);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = ptr;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    fn free_host(&mut self, buf: HostBuffer) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let pos = self
+                .live
+                .user_host_buffers
+                .iter()
+                .position(|(h, _)| *h == buf)
+                .ok_or(BackendError::InvalidCapability(
+                    "free_host called with unknown CUDA HostBuffer",
+                ))?;
+            self.live.stream.synchronize()?;
+            let _ = self.live.user_host_buffers.swap_remove(pos);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = buf;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    fn unregister_host(&mut self, ptr: DevicePtr) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let pos = self
+                .live
+                .registered_regions
+                .iter()
+                .position(|r| r.device_ptr() == ptr)
+                .ok_or(BackendError::InvalidCapability(
+                    "unregister_host called with unknown CUDA registered DevicePtr",
+                ))?;
+            self.live.stream.synchronize()?;
+            let _ = self.live.registered_regions.swap_remove(pos);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = ptr;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+}
+
+impl Launch for CudaBackend {
+    fn load_module(&mut self, module: &CompiledModule) -> Result<ModuleHandle, BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let loaded = CudaModule::from_compiled(Arc::clone(&self.live.ctx), module)?;
+            let idx = self.live.user_modules.len();
+            self.live.user_modules.push(loaded);
+            Ok(ModuleHandle::new(idx))
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = module;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    fn function(&mut self, module: ModuleHandle, name: &CStr) -> Result<FnHandle, BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let cuda_mod = self
+                .live
+                .user_modules
+                .get(module.index())
+                .ok_or(BackendError::InvalidCapability("invalid CUDA ModuleHandle"))?;
+            let raw_fn = cuda_mod.get_function(name)?;
+            // SAFETY: `raw_fn` was just resolved from `cuda_mod` and remains live for `self`.
+            let param_layout = unsafe { cuda_mod.query_function_params(raw_fn)? };
+            let idx = self.live.user_functions.len();
+            self.live.user_functions.push(ResolvedCudaFunction {
+                module_index: module.index(),
+                raw: raw_fn,
+                param_layout,
+            });
+            Ok(FnHandle::new(idx))
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (module, name);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    fn launch(
+        &mut self,
+        func: FnHandle,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+        args: &[KernelArg],
+        stream: StreamHandle,
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            if stream != StreamHandle::DEFAULT {
+                return Err(BackendError::InvalidCapability("unknown CUDA StreamHandle"));
+            }
+            for &arg in args {
+                if let KernelArg::DevPtr(p) = arg {
+                    self.validate_live_device_range(p)?;
+                }
+            }
+            let resolved = self
+                .live
+                .user_functions
+                .get(func.index())
+                .ok_or(BackendError::InvalidCapability("invalid CUDA FnHandle"))?;
+            let mod_idx = resolved.module_index;
+            let raw_fn = resolved.raw;
+            let mut packed = pack_kernel_args(args, &resolved.param_layout)?;
+            let cuda_mod =
+                self.live
+                    .user_modules
+                    .get(mod_idx)
+                    .ok_or(BackendError::InvalidCapability(
+                        "CUDA module handle out of bounds",
+                    ))?;
+            // SAFETY: `raw_fn` belongs to live `cuda_mod`, `packed` matches its `cuFuncGetParamInfo`
+            // layout, and every `DevPtr` in `args` was validated against live allocations in `self`.
+            unsafe {
+                cuda_mod.launch_3d_packed(
+                    raw_fn,
+                    grid,
+                    block,
+                    shared_bytes,
+                    &self.live.stream,
+                    &mut packed,
+                )
+            }
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (func, grid, block, shared_bytes, args, stream);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    fn synchronize(&self, stream: StreamHandle) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            if stream != StreamHandle::DEFAULT {
+                return Err(BackendError::InvalidCapability("unknown CUDA StreamHandle"));
+            }
+            self.live.stream.synchronize()
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = stream;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+}
+
+impl DigestHook for CudaBackend {
+    fn readback_digest(&self, ptr: DevicePtr, bytes: usize) -> Result<u64, BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            if bytes > ptr.byte_len() {
+                return Err(BackendError::BufferBoundsExceeded {
+                    buffer_len: ptr.byte_len(),
+                    offset: 0,
+                    len: bytes,
+                });
+            }
+            self.validate_live_device_range(ptr)?;
+            if bytes == 0 {
+                self.live.stream.synchronize()?;
+                return Ok(FORK_FNV_BASIS);
+            }
+            let mut host_buf = vec![0u8; bytes];
+            // SAFETY: `ptr` was validated against live allocations in `self`, and `bytes <= ptr.byte_len()`.
+            unsafe {
+                self.live
+                    .ctx
+                    .readback_bytes(ptr.raw(), &mut host_buf, &self.live.stream)?;
+            }
+            Ok(fork_fnv1a64_bytes(&host_buf))
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (ptr, bytes);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+}
+
+/// Packs typed [`KernelArg`] values into a zero-initialized parameter bank matching `expected`
+/// `(offset, size)` metadata queried from `cuFuncGetParamInfo` for
+/// `CU_LAUNCH_PARAM_BUFFER_POINTER` + `CU_LAUNCH_PARAM_BUFFER_SIZE`.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+fn pack_kernel_args(
+    args: &[KernelArg],
+    expected: &[(usize, usize)],
+) -> Result<Vec<u8>, BackendError> {
+    if args.len() != expected.len() {
+        return Err(BackendError::InvalidCapability(
+            "kernel launch argument count does not match compiled function signature",
+        ));
+    }
+    let write_arg = |dst: &mut [u8], arg: KernelArg| match arg {
+        KernelArg::DevPtr(p) => dst.copy_from_slice(&p.raw().to_ne_bytes()),
+        KernelArg::NullDevPtr => dst.copy_from_slice(&0u64.to_ne_bytes()),
+        KernelArg::U32(v) => dst.copy_from_slice(&v.to_ne_bytes()),
+        KernelArg::I32(v) => dst.copy_from_slice(&v.to_ne_bytes()),
+        KernelArg::U64(v) => dst.copy_from_slice(&v.to_ne_bytes()),
+        KernelArg::I64(v) => dst.copy_from_slice(&v.to_ne_bytes()),
+        KernelArg::F32(v) => dst.copy_from_slice(&v.to_ne_bytes()),
+    };
+    let arg_size = |arg: KernelArg| -> usize {
+        match arg {
+            KernelArg::DevPtr(_)
+            | KernelArg::NullDevPtr
+            | KernelArg::U64(_)
+            | KernelArg::I64(_) => 8,
+            KernelArg::U32(_) | KernelArg::I32(_) | KernelArg::F32(_) => 4,
+        }
+    };
+
+    let mut total_bytes = 0usize;
+    for (&arg, &(offset, size)) in args.iter().zip(expected.iter()) {
+        if arg_size(arg) != size {
+            return Err(BackendError::InvalidCapability(
+                "kernel launch argument byte width does not match compiled function parameter",
+            ));
+        }
+        let end = offset
+            .checked_add(size)
+            .ok_or(BackendError::InvalidCapability(
+                "kernel parameter layout offset overflow",
+            ))?;
+        total_bytes = total_bytes.max(end);
+    }
+    let mut buf = vec![0u8; total_bytes];
+    for (&arg, &(offset, size)) in args.iter().zip(expected.iter()) {
+        write_arg(&mut buf[offset..offset + size], arg);
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -2446,20 +3099,80 @@ mod tests {
 
     #[test]
     fn ampere_profile_exposes_warp_format() -> Result<(), BackendError> {
+        use fwe_core::backend::DeviceTarget;
+
         let profile = CudaDeviceProfile::discrete_ampere_6gb()?;
         assert_eq!(profile.capabilities().device(), DeviceKind::Cuda);
+        assert_eq!(
+            profile.capabilities().memory_topology(),
+            MemoryTopology::Discrete
+        );
         assert_eq!(profile.compute_capability(), (8, 6));
+        assert_eq!(profile.target().id(), "compute_86");
+        assert_eq!(profile.target().lane_width(), 32);
+        assert!(!profile.target().unified_memory());
         assert_eq!(
             profile.capabilities().supported_formats(),
             &[WeightFormat::GpuWarpIq4Xs]
         );
-        assert!(CudaBackend::supports_quant(QuantType::Q5K));
-        assert!(CudaBackend::supports_quant(QuantType::Iq4Xs));
-        assert!(CudaBackend::supports_quant(QuantType::Iq3S));
-        assert!(CudaBackend::supports_quant(QuantType::Iq3Xxs));
-        assert!(CudaBackend::supports_quant(QuantType::Q2K));
-        assert!(!CudaBackend::supports_quant(QuantType::Q3K));
+        assert_eq!(
+            profile.capabilities().supported_quants(),
+            &CUDA_SUPPORTED_QUANTS
+        );
+        assert!(profile.capabilities().supports_quant(QuantType::Q5K));
+        assert!(profile.capabilities().supports_quant(QuantType::Iq4Xs));
+        assert!(profile.capabilities().supports_quant(QuantType::Iq3S));
+        assert!(profile.capabilities().supports_quant(QuantType::Iq3Xxs));
+        assert!(profile.capabilities().supports_quant(QuantType::Q2K));
+        assert!(!profile.capabilities().supports_quant(QuantType::Q3K));
+        assert!(!profile.capabilities().supports_quant(QuantType::Iq2Xs));
         Ok(())
+    }
+
+    #[test]
+    fn pack_kernel_args_enforces_abi_layout_and_zeroes_alignment_padding()
+    -> Result<(), BackendError> {
+        let ptr = DevicePtr::new(0x1234_5678_9abc_def0, 64)?;
+        let args = [KernelArg::U32(0x1122_3344), KernelArg::DevPtr(ptr)];
+        let layout = [(0usize, 4usize), (8usize, 8usize)];
+
+        let packed = pack_kernel_args(&args, &layout)?;
+        assert_eq!(packed.len(), 16);
+        assert_eq!(&packed[0..4], &0x1122_3344u32.to_ne_bytes());
+        assert_eq!(&packed[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&packed[8..16], &0x1234_5678_9abc_def0u64.to_ne_bytes());
+
+        // Wrong count, wrong scalar width, or >8-byte struct parameter must all be rejected.
+        assert!(pack_kernel_args(&args[..1], &layout).is_err());
+        assert!(pack_kernel_args(&args, &[(0, 8), (8, 8)]).is_err());
+        assert!(pack_kernel_args(&[KernelArg::U64(1)], &[(0, 16)]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn classify_cuda_memory_topology_distinguishes_integrated_two_tier_numa_and_discrete() {
+        assert_eq!(
+            classify_cuda_memory_topology(true, false, false),
+            MemoryTopology::UnifiedFlat
+        );
+        assert_eq!(
+            classify_cuda_memory_topology(true, true, true),
+            MemoryTopology::UnifiedFlat
+        );
+        assert_eq!(
+            classify_cuda_memory_topology(false, true, true),
+            MemoryTopology::TwoTierNuma
+        );
+        // PCIe discrete GPU with HMM (`pageable_access` without hardware host page-table sharing)
+        // remains `Discrete`.
+        assert_eq!(
+            classify_cuda_memory_topology(false, true, false),
+            MemoryTopology::Discrete
+        );
+        assert_eq!(
+            classify_cuda_memory_topology(false, false, false),
+            MemoryTopology::Discrete
+        );
     }
 
     #[cfg(not(feature = "cuda"))]

@@ -5,12 +5,13 @@
 //! capability queries (`--call-trace`, telemetry), and speculative verification without
 //! per-architecture enum ladders or downcasts.
 
+use std::fmt;
 use std::marker::PhantomData;
 use std::path::Path;
 
 use fwe_core::attention::KvPrecision;
 use fwe_core::tensor::MAX_DECODE_COLUMNS;
-use fwe_formats::gguf::{GgufFile, ShardedGgufFile};
+use fwe_formats::gguf::ShardedGgufFile;
 use fwe_formats::model_bundle::{DEFAULT_BUNDLE_MANIFEST, ModelBundleReader};
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::cache::LayerCache;
@@ -1150,7 +1151,286 @@ fn format_qwen4_moe_profile(model: &Qwen4GgufModel, steps: usize) -> String {
     line
 }
 
-/// Loads a tokenizer and [`EngineHandle`] from a single/sharded `.gguf` or `.fwe` model bundle.
+/// Validated checkpoint options forwarded through [`ModelLoaderRegistry`] to [`ModelLoader::load`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ModelLoadArgs<'a> {
+    pub(crate) threads: usize,
+    pub(crate) max_seq_len: usize,
+    pub(crate) kv_precision: KvPrecision,
+    pub(crate) gpu_vram_bytes: u64,
+    pub(crate) cuda_state: Option<CudaStateConfig>,
+    pub(crate) fpga_cfg: Option<&'a FpgaSplitConfig>,
+    pub(crate) use_speculative: bool,
+}
+
+/// Opened checkpoint payload resolved once before dispatching to a registered [`ModelLoader`].
+pub(crate) enum ModelCheckpoint {
+    /// Hardware-native `.fwe` model bundle directory (`model_bundle.json`).
+    Bundle(Box<ModelBundleReader>),
+    /// Single-file or sharded `.gguf` checkpoint whose `general.architecture` was validated.
+    Gguf(ShardedGgufFile),
+}
+
+impl ModelCheckpoint {
+    fn open(model_path: &Path) -> Result<(String, Self), Box<dyn std::error::Error>> {
+        let is_bundle = model_path.is_dir() || model_path.join(DEFAULT_BUNDLE_MANIFEST).is_file();
+        if is_bundle {
+            let reader = ModelBundleReader::open(model_path)?;
+            return Ok(("qwen35".to_owned(), Self::Bundle(Box::new(reader))));
+        }
+        let sharded = ShardedGgufFile::open(model_path)?;
+        let arch = sharded.architecture()?.to_owned();
+        Ok((arch, Self::Gguf(sharded)))
+    }
+}
+
+/// Errors produced by [`ModelLoaderRegistry`] registration and architecture lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ModelRegistryError {
+    InvalidKey(&'static str),
+    DuplicateKey(&'static str),
+    UnknownArchitecture {
+        found: String,
+        known: Vec<&'static str>,
+    },
+}
+
+impl fmt::Display for ModelRegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidKey(arch) => {
+                write!(
+                    f,
+                    "model loader architecture key `{arch}` must be non-empty without whitespace"
+                )
+            }
+            Self::DuplicateKey(arch) => {
+                write!(
+                    f,
+                    "duplicate model loader registered for architecture `{arch}`"
+                )
+            }
+            Self::UnknownArchitecture { found, known } => write!(
+                f,
+                "unsupported GGUF architecture `{found}` (known architectures: {})",
+                known.join(", ")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ModelRegistryError {}
+
+/// Per-architecture checkpoint loader and metadata inspector registered in [`ModelLoaderRegistry`].
+pub(crate) trait ModelLoader: fmt::Debug + Send + Sync {
+    /// Canonical GGUF `general.architecture` identifier owned by this loader.
+    fn architecture(&self) -> &'static str;
+
+    /// Loads the tokenizer and initialized [`EngineHandle`] from `checkpoint`.
+    fn load(
+        &self,
+        checkpoint: ModelCheckpoint,
+        args: &ModelLoadArgs<'_>,
+    ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>>;
+
+    /// Extracts and prints GGUF configuration summary for `fwe inspect-gguf`.
+    fn inspect_gguf(
+        &self,
+        model_name: &str,
+        gguf: &ShardedGgufFile,
+    ) -> Result<(), Box<dyn std::error::Error>>;
+}
+
+/// Loader for Qwen3.8 (`general.architecture == "qwen35"`) single-file GGUFs and `.fwe` bundles.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Qwen35Loader;
+
+impl ModelLoader for Qwen35Loader {
+    fn architecture(&self) -> &'static str {
+        "qwen35"
+    }
+
+    fn load(
+        &self,
+        checkpoint: ModelCheckpoint,
+        args: &ModelLoadArgs<'_>,
+    ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+        match checkpoint {
+            ModelCheckpoint::Bundle(reader) => {
+                let tokenizer = reader.load_tokenizer()?;
+                let model = GgufCpuModel::from_model_bundle(
+                    &reader,
+                    args.threads,
+                    args.gpu_vram_bytes,
+                    args.cuda_state,
+                    args.fpga_cfg,
+                )?;
+                let runner = Qwen35Runner::new_boxed(
+                    model.config().clone(),
+                    args.max_seq_len,
+                    args.kv_precision,
+                )?;
+                let engine = Engine::new(model, runner, args.use_speculative)?;
+                Ok((tokenizer, Box::new(engine)))
+            }
+            ModelCheckpoint::Gguf(sharded) => {
+                let mut gguf = sharded.into_single_shard().map_err(|multi| {
+                    format!(
+                        "sharded GGUF is not supported for architecture `qwen35` (got {} shards)",
+                        multi.shard_count()
+                    )
+                })?;
+                let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
+                let model = GgufCpuModel::from_gguf(
+                    &mut gguf,
+                    args.threads,
+                    args.gpu_vram_bytes,
+                    args.cuda_state,
+                    args.fpga_cfg,
+                )?;
+                let runner = Qwen35Runner::new_boxed(
+                    model.config().clone(),
+                    args.max_seq_len,
+                    args.kv_precision,
+                )?;
+                let engine = Engine::new(model, runner, args.use_speculative)?;
+                Ok((tokenizer, Box::new(engine)))
+            }
+        }
+    }
+
+    fn inspect_gguf(
+        &self,
+        model_name: &str,
+        gguf: &ShardedGgufFile,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = gguf.extract_qwen35_config()?;
+        crate::print_model_config(model_name, &cfg);
+        Ok(())
+    }
+}
+
+/// Loader for Qwen4 (`general.architecture == "qwen4exp"`) single-file or sharded GGUFs.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Qwen4Loader;
+
+impl ModelLoader for Qwen4Loader {
+    fn architecture(&self) -> &'static str {
+        "qwen4exp"
+    }
+
+    fn load(
+        &self,
+        checkpoint: ModelCheckpoint,
+        args: &ModelLoadArgs<'_>,
+    ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+        match checkpoint {
+            ModelCheckpoint::Gguf(mut sharded) => {
+                let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
+                let model = Qwen4GgufModel::from_sharded_gguf_with_state(
+                    sharded,
+                    args.threads,
+                    args.gpu_vram_bytes,
+                    args.cuda_state,
+                    args.fpga_cfg,
+                )?;
+                let runner = Qwen4Runner::new_boxed(
+                    model.config().clone(),
+                    args.max_seq_len,
+                    args.kv_precision,
+                )?;
+                let engine = Engine::new(model, runner, args.use_speculative)?;
+                Ok((tokenizer, Box::new(engine)))
+            }
+            ModelCheckpoint::Bundle(_) => {
+                Err("model bundle loading is not supported for architecture `qwen4exp`".into())
+            }
+        }
+    }
+
+    fn inspect_gguf(
+        &self,
+        model_name: &str,
+        gguf: &ShardedGgufFile,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = gguf.extract_qwen4_config()?;
+        crate::print_qwen4_config(model_name, &cfg);
+        Ok(())
+    }
+}
+
+/// Ordered registry of [`ModelLoader`] implementations keyed by `general.architecture`.
+#[derive(Debug, Default)]
+pub(crate) struct ModelLoaderRegistry {
+    loaders: Vec<Box<dyn ModelLoader>>,
+}
+
+impl ModelLoaderRegistry {
+    pub(crate) fn new() -> Self {
+        Self {
+            loaders: Vec::new(),
+        }
+    }
+
+    pub(crate) fn builtin() -> Result<Self, ModelRegistryError> {
+        let mut registry = Self::new();
+        registry.register(Box::new(Qwen35Loader))?;
+        registry.register(Box::new(Qwen4Loader))?;
+        Ok(registry)
+    }
+
+    pub(crate) fn register(
+        &mut self,
+        loader: Box<dyn ModelLoader>,
+    ) -> Result<(), ModelRegistryError> {
+        let arch = loader.architecture();
+        if arch.is_empty() || arch.chars().any(char::is_whitespace) {
+            return Err(ModelRegistryError::InvalidKey(arch));
+        }
+        if self
+            .loaders
+            .iter()
+            .any(|existing| existing.architecture() == arch)
+        {
+            return Err(ModelRegistryError::DuplicateKey(arch));
+        }
+        self.loaders.push(loader);
+        Ok(())
+    }
+
+    pub(crate) fn resolve(&self, arch: &str) -> Result<&dyn ModelLoader, ModelRegistryError> {
+        if let Some(loader) = self.loaders.iter().find(|l| l.architecture() == arch) {
+            return Ok(loader.as_ref());
+        }
+        Err(ModelRegistryError::UnknownArchitecture {
+            found: arch.to_owned(),
+            known: self.loaders.iter().map(|l| l.architecture()).collect(),
+        })
+    }
+
+    pub(crate) fn load_path(
+        &self,
+        model_path: &Path,
+        args: &ModelLoadArgs<'_>,
+    ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+        let (arch, checkpoint) = ModelCheckpoint::open(model_path)?;
+        let loader = self.resolve(&arch)?;
+        loader.load(checkpoint, args)
+    }
+
+    pub(crate) fn inspect_gguf(
+        &self,
+        model_name: &str,
+        gguf: &ShardedGgufFile,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let arch = gguf.architecture()?;
+        let loader = self.resolve(arch)?;
+        loader.inspect_gguf(model_name, gguf)
+    }
+}
+
+/// Loads a tokenizer and [`EngineHandle`] from a single/sharded `.gguf` or `.fwe` model bundle
+/// via [`ModelLoaderRegistry::builtin`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_engine(
     model_path: &Path,
@@ -1168,48 +1448,23 @@ pub(crate) fn load_engine(
         enable_snapshots: use_speculative,
         accel_qsa,
     });
-    let is_bundle = model_path.is_dir() || model_path.join(DEFAULT_BUNDLE_MANIFEST).is_file();
-    if is_bundle {
-        let reader = ModelBundleReader::open(model_path)?;
-        let tokenizer = reader.load_tokenizer()?;
-        let model = GgufCpuModel::from_model_bundle(
-            &reader,
-            threads,
-            gpu_vram_bytes,
-            cuda_state,
-            fpga_cfg,
-        )?;
-        let runner = Qwen35Runner::new_boxed(model.config().clone(), max_seq_len, kv_precision)?;
-        let engine = Engine::new(model, runner, use_speculative)?;
-        return Ok((tokenizer, Box::new(engine)));
-    }
-
-    let mut sharded = ShardedGgufFile::open(model_path)?;
-    if sharded.architecture() == Some("qwen4exp") {
-        let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
-        let model = Qwen4GgufModel::from_sharded_gguf_with_state(
-            sharded,
-            threads,
-            gpu_vram_bytes,
-            cuda_state,
-            fpga_cfg,
-        )?;
-        let runner = Qwen4Runner::new_boxed(model.config().clone(), max_seq_len, kv_precision)?;
-        let engine = Engine::new(model, runner, use_speculative)?;
-        return Ok((tokenizer, Box::new(engine)));
-    }
-    drop(sharded);
-
-    let mut gguf = GgufFile::open(model_path)?;
-    let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
-    let model = GgufCpuModel::from_gguf(&mut gguf, threads, gpu_vram_bytes, cuda_state, fpga_cfg)?;
-    let runner = Qwen35Runner::new_boxed(model.config().clone(), max_seq_len, kv_precision)?;
-    let engine = Engine::new(model, runner, use_speculative)?;
-    Ok((tokenizer, Box::new(engine)))
+    let args = ModelLoadArgs {
+        threads,
+        max_seq_len,
+        kv_precision,
+        gpu_vram_bytes,
+        cuda_state,
+        fpga_cfg,
+        use_speculative,
+    };
+    ModelLoaderRegistry::builtin()?.load_path(model_path, &args)
 }
 
 #[cfg(test)]
 mod tests {
+    use fwe_formats::gguf::{GgufError, GgufFile};
+    use fwe_formats::gguf_writer::{GgufKv, write_gguf};
+    use fwe_formats::model_bundle::pack_qwen35_model_bundle;
     use fwe_runtime::cache::{HybridLayerCache, TrunkSnapshot};
     use fwe_runtime::model::ModelError;
 
@@ -1819,6 +2074,246 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn model_loader_registry_autodetects_known_architectures_and_lists_them_on_unknown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+
+        // 1. Auto-detect `qwen35` single-file GGUF, packed `.fwe` bundle, and `qwen4exp` sharded GGUF.
+        let q35_path = dir.path().join("auto_qwen35.gguf");
+        crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
+        let (_, q35_eng) = load_engine(&q35_path, 2, 32, KvPrecision::F32, 0, None, false, true)?;
+        assert_eq!(q35_eng.arch_label(), "qwen35");
+
+        let bundle_dir = dir.path().join("auto_qwen35.fwe");
+        {
+            let mut src_gguf = GgufFile::open(&q35_path)?;
+            let src_tok = BpeTokenizer::from_gguf(&mut src_gguf)?;
+            pack_qwen35_model_bundle(
+                &mut src_gguf,
+                &src_tok,
+                "tiny-qwen35".to_owned(),
+                &bundle_dir,
+                false,
+                2,
+            )?;
+        }
+        let (_, bundle_eng) =
+            load_engine(&bundle_dir, 2, 32, KvPrecision::F32, 0, None, false, true)?;
+        assert_eq!(bundle_eng.arch_label(), "qwen35");
+
+        let q4_dir = dir.path().join("auto_qwen4");
+        let q4_shard1 = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4_with_geometry(
+            &q4_dir, false, 16, 8, 16, 64,
+        )?;
+        let (_, q4_eng) = load_engine(&q4_shard1, 2, 32, KvPrecision::F32, 0, None, false, true)?;
+        assert_eq!(q4_eng.arch_label(), "qwen4exp");
+
+        let registry = ModelLoaderRegistry::builtin()?;
+        let q35_sharded = ShardedGgufFile::open(&q35_path)?;
+        registry.inspect_gguf("tiny-q35", &q35_sharded)?;
+        let q4_sharded = ShardedGgufFile::open(&q4_shard1)?;
+        registry.inspect_gguf("tiny-q4", &q4_sharded)?;
+
+        // 2. Unknown `general.architecture` (including whitespace-padded names) produces one error
+        // naming every registered architecture on both `load_engine` and `inspect_gguf`.
+        for bad_arch in ["unregistered_model", " qwen35 "] {
+            let unknown_path = dir.path().join(format!("unknown_{}.gguf", bad_arch.trim()));
+            {
+                let mut f = std::fs::File::create(&unknown_path)?;
+                write_gguf(
+                    &mut f,
+                    &[GgufKv::Str("general.architecture", bad_arch)],
+                    &[],
+                )?;
+            }
+            let load_err =
+                match load_engine(&unknown_path, 2, 32, KvPrecision::F32, 0, None, false, true) {
+                    Ok(_) => return Err("unknown architecture unexpectedly loaded".into()),
+                    Err(err) => err.to_string(),
+                };
+            assert_eq!(
+                load_err,
+                format!(
+                    "unsupported GGUF architecture `{bad_arch}` (known architectures: qwen35, qwen4exp)"
+                )
+            );
+
+            let unknown_sharded = ShardedGgufFile::open(&unknown_path)?;
+            let inspect_err = match registry.inspect_gguf("unknown", &unknown_sharded) {
+                Ok(()) => {
+                    return Err("inspect_gguf unexpectedly accepted unknown architecture".into());
+                }
+                Err(err) => err.to_string(),
+            };
+            assert_eq!(inspect_err, load_err);
+        }
+
+        // 3. Missing, empty, or non-string `general.architecture` fails loudly with exact
+        // `GgufError` metadata diagnostics before loader dispatch.
+        let missing_arch_path = dir.path().join("missing_arch.gguf");
+        {
+            let mut f = std::fs::File::create(&missing_arch_path)?;
+            write_gguf(&mut f, &[GgufKv::Str("general.name", "no-arch")], &[])?;
+        }
+        let missing_err = match load_engine(
+            &missing_arch_path,
+            2,
+            32,
+            KvPrecision::F32,
+            0,
+            None,
+            false,
+            true,
+        ) {
+            Ok(_) => return Err("missing architecture unexpectedly loaded".into()),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            missing_err.downcast_ref::<GgufError>(),
+            Some(GgufError::MissingMetadata("general.architecture"))
+        ));
+        let missing_sharded = ShardedGgufFile::open(&missing_arch_path)?;
+        let missing_inspect_err = match registry.inspect_gguf("missing", &missing_sharded) {
+            Ok(()) => return Err("inspect_gguf accepted missing architecture".into()),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            missing_inspect_err.downcast_ref::<GgufError>(),
+            Some(GgufError::MissingMetadata("general.architecture"))
+        ));
+
+        for (file, kv) in [
+            ("bad_type_arch.gguf", GgufKv::U32("general.architecture", 9)),
+            ("empty_arch.gguf", GgufKv::Str("general.architecture", "")),
+        ] {
+            let bad_path = dir.path().join(file);
+            {
+                let mut f = std::fs::File::create(&bad_path)?;
+                write_gguf(&mut f, &[kv], &[])?;
+            }
+            let bad_err =
+                match load_engine(&bad_path, 2, 32, KvPrecision::F32, 0, None, false, true) {
+                    Ok(_) => return Err("invalid architecture metadata unexpectedly loaded".into()),
+                    Err(err) => err,
+                };
+            assert!(matches!(
+                bad_err.downcast_ref::<GgufError>(),
+                Some(GgufError::InvalidMetadataValue("general.architecture"))
+            ));
+            let bad_sharded = ShardedGgufFile::open(&bad_path)?;
+            let bad_inspect_err = match registry.inspect_gguf("bad", &bad_sharded) {
+                Ok(()) => return Err("inspect_gguf accepted invalid architecture".into()),
+                Err(err) => err,
+            };
+            assert!(matches!(
+                bad_inspect_err.downcast_ref::<GgufError>(),
+                Some(GgufError::InvalidMetadataValue("general.architecture"))
+            ));
+        }
+
+        // 4. Multi-shard `into_single_shard` returns `Err(self)`, `Qwen35Loader` rejects
+        // multi-shard GGUFs, and `Qwen4Loader` rejects `.fwe` model bundles.
+        let two_shard = ShardedGgufFile::open(&q4_shard1)?;
+        let multi = match two_shard.into_single_shard() {
+            Ok(_) => return Err("2-shard checkpoint unexpectedly unwrapped as 1 shard".into()),
+            Err(multi) => multi,
+        };
+        assert_eq!(multi.shard_count(), 2);
+
+        let default_args = ModelLoadArgs {
+            threads: 1,
+            max_seq_len: 16,
+            kv_precision: KvPrecision::F32,
+            gpu_vram_bytes: 0,
+            cuda_state: None,
+            fpga_cfg: None,
+            use_speculative: false,
+        };
+        let q35_multi_err = match Qwen35Loader.load(ModelCheckpoint::Gguf(multi), &default_args) {
+            Ok(_) => return Err("Qwen35Loader unexpectedly accepted multi-shard GGUF".into()),
+            Err(err) => err.to_string(),
+        };
+        assert!(q35_multi_err.contains("got 2 shards"), "{q35_multi_err}");
+
+        let bundle_reader = ModelBundleReader::open(&bundle_dir)?;
+        let q4_bundle_err = match Qwen4Loader.load(
+            ModelCheckpoint::Bundle(Box::new(bundle_reader)),
+            &default_args,
+        ) {
+            Ok(_) => return Err("Qwen4Loader unexpectedly accepted model bundle".into()),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            q4_bundle_err.contains("not supported for architecture `qwen4exp`"),
+            "{q4_bundle_err}"
+        );
+
+        // 5. Registry enforces non-empty, whitespace-free, unique architecture keys and includes
+        // newly registered loaders in unknown-architecture diagnostics and dispatch.
+        #[derive(Debug)]
+        struct SyntheticLoader(&'static str);
+        impl ModelLoader for SyntheticLoader {
+            fn architecture(&self) -> &'static str {
+                self.0
+            }
+            fn load(
+                &self,
+                _checkpoint: ModelCheckpoint,
+                _args: &ModelLoadArgs<'_>,
+            ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>>
+            {
+                Err("synthetic loader invoked".into())
+            }
+            fn inspect_gguf(
+                &self,
+                _model_name: &str,
+                _gguf: &ShardedGgufFile,
+            ) -> Result<(), Box<dyn std::error::Error>> {
+                Ok(())
+            }
+        }
+
+        let mut custom_reg = ModelLoaderRegistry::builtin()?;
+        assert_eq!(
+            custom_reg.register(Box::new(SyntheticLoader(""))),
+            Err(ModelRegistryError::InvalidKey(""))
+        );
+        assert_eq!(
+            custom_reg.register(Box::new(SyntheticLoader(" qwen35 "))),
+            Err(ModelRegistryError::InvalidKey(" qwen35 "))
+        );
+        assert_eq!(
+            custom_reg.register(Box::new(SyntheticLoader("qwen35"))),
+            Err(ModelRegistryError::DuplicateKey("qwen35"))
+        );
+        custom_reg.register(Box::new(SyntheticLoader("custom_arch")))?;
+        let nope_err = match custom_reg.resolve("nope") {
+            Ok(_) => return Err("resolve unexpectedly accepted unknown architecture".into()),
+            Err(err) => err.to_string(),
+        };
+        assert_eq!(
+            nope_err,
+            "unsupported GGUF architecture `nope` (known architectures: qwen35, qwen4exp, custom_arch)"
+        );
+
+        let custom_path = dir.path().join("custom_arch.gguf");
+        {
+            let mut f = std::fs::File::create(&custom_path)?;
+            write_gguf(
+                &mut f,
+                &[GgufKv::Str("general.architecture", "custom_arch")],
+                &[],
+            )?;
+        }
+        let dispatched_err = match custom_reg.load_path(&custom_path, &default_args) {
+            Ok(_) => return Err("synthetic loader unexpectedly returned Ok".into()),
+            Err(err) => err.to_string(),
+        };
+        assert_eq!(dispatched_err, "synthetic loader invoked");
         Ok(())
     }
 }

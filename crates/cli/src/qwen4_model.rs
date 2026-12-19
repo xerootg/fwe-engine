@@ -35,7 +35,7 @@ use fwe_core::ggml_quant::{QuantType, dequantize_row};
 use fwe_core::ops::{GdnOutputGateAct, RmsNormConvention, sigmoid, silu};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
 use fwe_core::qwen4::Qwen4Config;
-use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS};
+use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 use fwe_formats::gguf::{GgufError, ShardedGgufFile};
 use fwe_runtime::qwen4_model::{QsaColumnScratch, Qwen4RunnerError, Qwen4WeightProvider};
 
@@ -179,7 +179,7 @@ impl Q4Matrix {
         // standard ULP-level warp vs AVX2 reduction-order differences across devices).
         if let Some(gpu) = cuda
             && qtype != QuantType::Iq4Xs
-            && CudaBackend::supports_quant(qtype)
+            && gpu.profile().capabilities().supports_quant(qtype)
             && (raw.len() as u64) <= gpu.vram_budget_remaining()
         {
             let handle = gpu
@@ -2508,6 +2508,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
     fn project_output_hc_down(
         &mut self,
         normed_streams: &[f32],
+        k: usize,
         down_out: &mut [f32],
     ) -> Result<(), Qwen4RunnerError> {
         execute_q4_matrix(
@@ -2516,7 +2517,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             self.cuda.as_mut(),
             &mut self.q8k_scratch,
             normed_streams,
-            1,
+            k,
             down_out,
         )
     }
@@ -2524,6 +2525,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
     fn project_output_hc_up(
         &mut self,
         low_rank: &[f32],
+        k: usize,
         up_out: &mut [f32],
     ) -> Result<(), Qwen4RunnerError> {
         execute_q4_matrix(
@@ -2532,7 +2534,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             self.cuda.as_mut(),
             &mut self.q8k_scratch,
             low_rank,
-            1,
+            k,
             up_out,
         )
     }
@@ -3004,6 +3006,42 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         } else {
             return Err(Qwen4RunnerError::LayerKindMismatch { layer });
         };
+        if let (
+            Some(gpu),
+            Q4Matrix::Cuda {
+                handle,
+                in_dim,
+                out_dim,
+                ..
+            },
+        ) = (self.cuda.as_mut(), &blk.moe.router)
+        {
+            let cols = ColumnBatch::new(k).map_err(|_| Qwen4RunnerError::InvalidBatchColumns {
+                actual: k,
+                max: MAX_BATCH_COLUMNS,
+            })?;
+            let expected_in = k
+                .checked_mul(*in_dim)
+                .ok_or_else(|| Qwen4RunnerError::Backend("CUDA input size overflow".to_owned()))?;
+            let expected_out = k
+                .checked_mul(*out_dim)
+                .ok_or_else(|| Qwen4RunnerError::Backend("CUDA output size overflow".to_owned()))?;
+            if x.len() != expected_in || router_logits_out.len() != expected_out {
+                return Err(Qwen4RunnerError::Backend(
+                    "CUDA matrix input/output dimension mismatch".to_owned(),
+                ));
+            }
+            let cpu = &mut self.cpu;
+            return gpu
+                .execute_matrix_k_columns_with_on_submit(
+                    *handle,
+                    cols,
+                    x,
+                    router_logits_out,
+                    || cpu.prewake_all(),
+                )
+                .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA matmul: {err}")));
+        }
         execute_q4_matrix(
             &blk.moe.router,
             &mut self.cpu,
@@ -3418,6 +3456,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
     fn project_lm_head(
         &mut self,
         hidden: &[f32],
+        k: usize,
         logits_out: &mut [f32],
     ) -> Result<(), Qwen4RunnerError> {
         let mat = self.output_head.as_ref().unwrap_or(&self.token_embd);
@@ -3427,7 +3466,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             self.cuda.as_mut(),
             &mut self.q8k_scratch,
             hidden,
-            1,
+            k,
             logits_out,
         )
     }
@@ -3715,16 +3754,30 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             actual: k,
             max: MAX_BATCH_COLUMNS,
         })?;
-        gpu.execute_qwen4_hc_mix_fused(
-            di_handles,
-            *h_up,
-            hc,
-            cols,
-            normed_streams,
-            mixed_out,
-            alpha_out,
-        )
-        .map_err(|err| Qwen4RunnerError::Backend(format!("CUDA fused Qwen4 HC mix: {err}")))?;
+        let res = if is_ffn && k <= MAX_DECODE_COLUMNS {
+            let cpu = &mut self.cpu;
+            gpu.execute_qwen4_hc_mix_fused_with_on_submit(
+                di_handles,
+                *h_up,
+                hc,
+                cols,
+                normed_streams,
+                mixed_out,
+                alpha_out,
+                || cpu.prewake_all(),
+            )
+        } else {
+            gpu.execute_qwen4_hc_mix_fused(
+                di_handles,
+                *h_up,
+                hc,
+                cols,
+                normed_streams,
+                mixed_out,
+                alpha_out,
+            )
+        };
+        res.map_err(|err| Qwen4RunnerError::Backend(format!("CUDA fused Qwen4 HC mix: {err}")))?;
         Ok(true)
     }
 
@@ -4652,9 +4705,11 @@ pub(crate) mod tests {
                     .ok_or("missing logits")?,
             )?;
             let mut plain_gen = vec![plain_first];
+            let mut plain_step_logits = Vec::with_capacity(6);
             let mut cur = plain_first;
             for _ in 0..6 {
                 let logits = plain_eng.forward_single_token(cur)?;
+                plain_step_logits.push(logits.to_vec());
                 cur = argmax_token(logits)?;
                 plain_gen.push(cur);
             }
@@ -4678,9 +4733,21 @@ pub(crate) mod tests {
             )?;
             let bad_draft = (plain_gen[1] + 1) % 256;
             let verify0 = [plain_gen[0], bad_draft, 0];
-            let (acc0, tok0) = spec_eng.run_verify_batch(&verify0, None)?;
+            let mut saved_logits = vec![0.0_f32; 259];
+            let (acc0, tok0) = spec_eng.run_verify_batch(&verify0, Some(&mut saved_logits))?;
             assert_eq!(acc0, 0);
             assert_eq!(tok0, plain_gen[1]);
+            for (i, (&got, &want)) in saved_logits
+                .iter()
+                .zip(plain_step_logits[0].iter())
+                .enumerate()
+            {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "accepted=0 verify logits mismatch at {i}"
+                );
+            }
             let (col0, pos0) =
                 spec_eng.commit_verify_outcome(&verify0, 0, prompt.len() as u32, true, 48)?;
             assert_eq!((col0, pos0), (0, prompt.len() as u32));
@@ -4689,11 +4756,21 @@ pub(crate) mod tests {
             // run_verify_batch captures mismatch logits directly (no redundant lm_head on replay).
             let _ = spec_eng.forward_mtp_from_trunk(plain_gen[1], col0, pos0)?;
             let verify1 = [plain_gen[1], plain_gen[2], (plain_gen[3] + 1) % 256];
-            let mut saved_logits = vec![0.0_f32; 259];
             let (acc1, tok1) = spec_eng.run_verify_batch(&verify1, Some(&mut saved_logits))?;
             assert_eq!(acc1, 1);
             assert_eq!(tok1, plain_gen[3]);
             assert_eq!(argmax_token(&saved_logits)?, plain_gen[3]);
+            for (i, (&got, &want)) in saved_logits
+                .iter()
+                .zip(plain_step_logits[2].iter())
+                .enumerate()
+            {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "accepted=1 verify logits mismatch at {i}"
+                );
+            }
             let (col1, pos1) =
                 spec_eng.commit_verify_outcome(&verify1, 1, (prompt.len() + 1) as u32, true, 48)?;
             assert_eq!(argmax_token(&saved_logits)?, plain_gen[3]);
@@ -4709,6 +4786,17 @@ pub(crate) mod tests {
             assert_eq!(acc2, 2);
             assert_eq!(tok2, plain_gen[6]);
             assert_eq!(argmax_token(&saved_logits)?, plain_gen[6]);
+            for (i, (&got, &want)) in saved_logits
+                .iter()
+                .zip(plain_step_logits[5].iter())
+                .enumerate()
+            {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "accepted=2 verify logits mismatch at {i}"
+                );
+            }
             let (col2, pos2) =
                 spec_eng.commit_verify_outcome(&verify2, 2, (prompt.len() + 3) as u32, true, 48)?;
             assert_eq!(col2, 2);

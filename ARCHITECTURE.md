@@ -9,14 +9,19 @@
                 │   fwe-core    │  Pure domain types, topology, exact math, backend traits
                 │ (zero deps)   │  Zero serde, zero I/O, zero unsafe
                 └───────┬───────┘
-         ┌──────────────┼──────────────┬────────────────┬────────────────┐
-         ▼              ▼              ▼                ▼                ▼
-  ┌─────────────┐ ┌───────────┐ ┌─────────────┐ ┌──────────────┐ ┌──────────────┐
-  │ fwe-formats │ │fwe-runtime│ │ backend-cpu │ │ backend-cuda │ │ backend-fpga │
-  │ serde + I/O │ │  planner  │ │ SIMD tiled  │ │ libcuda RAII │ │ XDMA + rings │
-  │   packer    │ │  arenas   │ │  K-column   │ │ minimal .cu  │ │ KU5P -> U200 │
-  └──────┬──────┘ └─────┬─────┘ └──────┬──────┘ └──────┬───────┘ └──────┬───────┘
-         └──────────────┴──────────────┴───────────────┴────────────────┘
+         ┌──────────────┼──────────────┬───────────────────────────┬────────────────┐
+         ▼              ▼              ▼                           ▼                ▼
+  ┌─────────────┐ ┌───────────┐ ┌─────────────┐           ┌────────────────┐ ┌──────────────┐
+  │ fwe-formats │ │fwe-runtime│ │ backend-cpu │           │backend-gpu-    │ │ backend-fpga │
+  │ serde + I/O │ │  planner  │ │ SIMD tiled  │           │kernels (.cu +  │ │ XDMA + rings │
+  │   packer    │ │  arenas   │ │  K-column   │           │vendor preludes)│ │ KU5P -> U200 │
+  └──────┬──────┘ └─────┬─────┘ └──────┬──────┘           └────────┬───────┘ └──────┬───────┘
+         │              │              │                           ▼                │
+         │              │              │                    ┌──────────────┐        │
+         │              │              │                    │ backend-cuda │        │
+         │              │              │                    │ libcuda RAII │        │
+         │              │              │                    └──────┬───────┘        │
+         └──────────────┴──────────────┴───────────────────────────┴────────────────┘
                                        ▼
                                 ┌─────────────┐
                                 │   fwe-cli   │  Binary `fwe`: CLI, pack, bench, HTTP
@@ -34,7 +39,8 @@ golds for it. Engine crates use it only as a dev-dependency.
 3. **`fwe-runtime` never depends on concrete hardware drivers.** It plans placement against `DeviceCapabilities`, allocates heap-boxed `DecodeArena` buffers once at startup, and dispatches work purely through `MatMulBackend` traits with zero allocations, locks, or panics on the hot loop.
 4. **Each backend owns its native weight layout and hardware boundary:**
    - `fwe-backend-cpu`: cache-line-aligned SIMD-tiled 4-bit layouts and pinned thread-pool K-column execution.
-   - `fwe-backend-cuda`: safe Rust RAII wrappers over the CUDA driver API (`libcuda`) loading minimal `extern "C"` `.cu` device kernels for warp-striped 4-bit matmuls, GQA attention, KV cache, GDN recurrence, and `lm_head`.
+   - `fwe-backend-gpu-kernels`: `#![forbid(unsafe_code)]` crate (depending only on `fwe-core`) embedding the shared `extern "C" __global__` device `.cu` units, entry-point table, and per-vendor CUDA/HIP preludes with zero host C++ or external headers.
+   - `fwe-backend-cuda`: safe Rust RAII wrappers over the CUDA driver API (`libcuda`) and `libnvrtc` compiling the shared GPU kernel bundle with the CUDA prelude for warp-striped 4-bit matmuls, GQA attention, KV cache, GDN recurrence, and `lm_head`.
    - `fwe-backend-fpga`: pure Rust XDMA/BAR control, lock-free host-RAM descriptor/completion rings, and board-agnostic DDR4 memory management supporting burst-aligned IQ4_XS and dense CPTC trellis formats, using on-chip UltraRAM (URAM) for multi-column activation tiles and accumulators.
 
 ## Execution Model (Role-Split Default)

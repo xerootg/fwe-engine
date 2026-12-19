@@ -534,7 +534,7 @@ impl LoadedMatrix {
         }
 
         if let Some(gpu) = cuda
-            && CudaBackend::supports_quant(qtype)
+            && gpu.profile().capabilities().supports_quant(qtype)
             && (raw.len() as u64) <= gpu.vram_budget_remaining()
         {
             let handle = gpu
@@ -3070,6 +3070,7 @@ pub(crate) mod tests {
             "qwen35.full_attention_interval",
             4
         ));
+        kv!(push_kv_str(&mut kv_buf, "tokenizer.ggml.pre", "qwen35"));
         kv!(push_kv_str_arr(
             &mut kv_buf,
             "tokenizer.ggml.tokens",

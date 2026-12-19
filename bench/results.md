@@ -227,6 +227,60 @@ Notes:
 - Peak GPU memory rises by 10 MiB (3512 to 3522 MiB) for the shared `dev_attn` score,
   `alpha` and `p` scratch buffer (`16 * 32768 * 3 * 4` bytes = 6 MiB, plus alignment).
 
+## 2026-12-19 Qwen4 worker-pool prewake and K=2 verify lm_head, main against PR 3 (engines 15c475c, 59d0ccd; post-rebase c8c4432, 11d74f0)
+
+Same machine and pinning, GPU config, no FPGA. `15c475c` is main (includes PR 1 and PR 2);
+`59d0ccd` is the `perf/qwen4-pool-prewake` head (bounded CPU worker-pool prewake overlapped
+with CUDA FFN `hc_ffn` and router launches, active-only worker wake/join, and a single K=2
+`output_hc_*` + `lm_head` launch per speculative verify batch) measured across `chat`,
+`medium`, and `long`, followed by five interleaved post-rebase `chat` reps comparing main
+`c8c4432` (includes #53 `ed641a7` and #54) against rebased head `11d74f0`. Serving was
+stopped for each pass.
+
+| date | engine | model | config | workload | prompt tok | prefill tok/s | decode tok/s | ms/step | MTP | n-gram | peak RSS GiB | peak GPU MiB | ids sha256 | notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-19 | 15c475c | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 39.19 ±1.0% | 21.95 ±0.9% | 45.6 | 73/88 | 44/50 | 16.97 | 3522 | `7f01275c3c17` | n=5, main |
+| 2026-12-19 | 59d0ccd | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 39.89 ±0.7% | 24.09 ±0.9% | 41.5 | 73/88 | 44/50 | 16.97 | 3522 | `7f01275c3c17` | n=5, PR 3 |
+| 2026-12-19 | 15c475c | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | medium | 3424 | 35.19 ±0.1% | 19.38 ±0.7% | 51.6 | 56/63 | 2/5 | 16.99 | 3522 | `dc6ad1279896` | n=3, main |
+| 2026-12-19 | 59d0ccd | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | medium | 3424 | 35.53 ±0.5% | 20.93 ±0.3% | 47.8 | 56/63 | 2/5 | 16.99 | 3522 | `dc6ad1279896` | n=3, PR 3 |
+| 2026-12-19 | 15c475c | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 33.24 | 18.12 | 55.2 | 51/66 | 4/5 | 17.16 | 3522 | `f27c6c7e02f2` | n=1, main |
+| 2026-12-19 | 59d0ccd | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 33.52 | 19.52 | 51.2 | 51/66 | 4/5 | 17.17 | 3522 | `f27c6c7e02f2` | n=1, PR 3 |
+| 2026-12-19 | c8c4432 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 39.51 ±0.5% | 22.15 ±0.2% | 45.1 | 73/88 | 44/50 | 16.97 | 3522 | `7f01275c3c17` | n=5, main post-#53/#54 |
+| 2026-12-19 | 11d74f0 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 39.98 ±0.3% | 24.14 ±1.1% | 41.4 | 73/88 | 44/50 | 16.97 | 3522 | `7f01275c3c17` | n=5, PR 3 rebased |
+
+Per-rep decode ms/step:
+- `chat` (`15c475c` vs `59d0ccd`): main 45.92, 45.48, 46.21, 45.56, 45.39; head 41.42, 41.52, 41.59, 41.30, 42.07.
+- `chat` post-rebase (`c8c4432` vs `11d74f0`): main 45.19, 45.14, 45.14, 45.00, 45.08; head 41.42, 41.41, 42.35, 41.39, 41.51 (`moe_routed` 12.49 -> 10.22, `lm_head` 3.79 -> 2.78).
+- `medium`: main 52.29, 51.61, 51.60; head 48.00, 47.69, 47.78.
+
+Every head rep is faster than every main rep.
+
+Decode profile (chat, median of 5; medium, median of 3; long, single rep):
+
+| metric | chat main | chat head | medium main | medium head | long main | long head |
+|---|---|---|---|---|---|---|
+| decode `moe_routed` (ms/step) | 12.72 | 10.12 | 12.89 | 10.22 | 13.58 | 11.05 |
+| decode `lm_head` (ms/step) | 3.82 | 2.80 | 3.86 | 2.85 | 3.87 | 2.97 |
+| decode `ple` (ms/step) | 0.71 | 0.41 | 0.56 | 0.41 | 0.80 | 0.47 |
+| prefill `moe_routed` (ms/token) | 10.33 | 10.03 | 10.37 | 10.26 | 10.32 | 10.22 |
+| gdn, qsa, hc, mtp, moe_shared, moe_router | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged |
+
+Notes:
+- Ids are identical between main and head on every run of every workload (`7f01275c3c17`
+  chat, `dc6ad1279896` medium, `f27c6c7e02f2` long).
+- `fwe bench-cuda 200` on the Qwen4 `Q6_K` `lm_head` (`248320x2048`, 417.2 MB) measured
+  K=1 at 4.19 ms (99.6 GB/s) and K=2 at 5.61 ms (74.3 GB/s), a 1.34x K=2/K=1 ratio,
+  matching the 1.0 ms/step `lm_head` reduction across speculative verify steps.
+- `chat` decode: 45.6 to 41.5 ms/step (-4.1 ms/step), 21.95 to 24.09 tok/s (+9.7%).
+- `medium` (3,424 tokens) decode: 51.6 to 47.8 ms/step (-3.8 ms/step), 19.38 to 20.93
+  tok/s (+8.0%).
+- `long` (30,497 tokens) decode: 55.2 to 51.2 ms/step (-4.0 ms/step), 18.12 to 19.52
+  tok/s (+7.7%).
+- Idle CPU check (`fwe serve` after a 24-token completion and a 2 s settle, sampled over
+  5.0 s via `/proc/<pid>/stat` and `/proc/<pid>/task/*/stat`): main 0.20% process CPU (1
+  tick), head 0.00% process CPU (0 ticks), with all 20 threads parked in sleep state `S`
+  at both endpoints.
+
 ## 2026-12-19 Qwen3.8 FPGA tiled prefill and share sweep (engines 6b2c0f9, e85cf28)
 
 Same machine and pinning (16-thread desktop with RTX 3050 6 GB and Kintex XCKU5P FPGA,
