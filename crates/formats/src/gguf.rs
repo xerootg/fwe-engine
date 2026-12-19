@@ -1085,6 +1085,16 @@ impl ShardedGgufFile {
         self.shards.len()
     }
 
+    /// Unwraps a single-file `ShardedGgufFile` into its underlying `GgufFile` without re-opening
+    /// or re-parsing disk headers, returning `Err(self)` when the checkpoint spans multiple shards.
+    pub fn into_single_shard(mut self) -> Result<GgufFile, Self> {
+        if self.shards.len() == 1 {
+            Ok(self.shards.remove(0))
+        } else {
+            Err(self)
+        }
+    }
+
     /// Reads a metadata string array from shard 0 under explicit entry and byte caps.
     pub fn read_string_array(
         &mut self,
