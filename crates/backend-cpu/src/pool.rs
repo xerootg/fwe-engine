@@ -21,6 +21,7 @@ use fwe_core::tensor::MAX_BATCH_COLUMNS;
 
 use crate::MoeExpertMatrix;
 use crate::gqa_x86::eval_gqa_kv_chunk;
+use crate::scalar_fma_x86::{HalfType, dot_half_rows_k_columns};
 use crate::simd_mixed_x86::dot_mixed_row_k_columns;
 use crate::simd_x86::eval_rows_k_col;
 
@@ -435,6 +436,22 @@ impl RowWorkerPool {
             .max(1);
 
         if active_threads <= 1 || self.threads.is_empty() {
+            if let Some(half) = HalfType::from_quant(qtype) {
+                return dot_half_rows_k_columns(
+                    half,
+                    &raw_weights[..req_weights],
+                    in_dim,
+                    total_rows,
+                    k,
+                    use_avx2,
+                    activations,
+                    output,
+                    total_rows,
+                )
+                .map_err(|_| {
+                    BackendError::InvalidCapability("mixed-quant row dequantization failed")
+                });
+            }
             let mut row_cols = [0.0_f32; MAX_BATCH_COLUMNS];
             for row in 0..total_rows {
                 let row_slice = &raw_weights[row * row_bytes..(row + 1) * row_bytes];
@@ -1622,28 +1639,48 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
             let mut row_cols = [0.0_f32; MAX_BATCH_COLUMNS];
             let mut all_ok = true;
 
+            let half = HalfType::from_quant(qtype);
             let mut r = row_start;
             while r < row_end {
                 let tile_rows = (row_end - r).min(STACK_TILE_ROWS);
-                for local_r in 0..tile_rows {
-                    let row = r + local_r;
-                    let row_slice = &weights[row * row_bytes..(row + 1) * row_bytes];
-                    if dot_mixed_row_k_columns(
-                        qtype,
-                        row_slice,
+                if let Some(half) = half {
+                    if dot_half_rows_k_columns(
+                        half,
+                        &weights[r * row_bytes..(r + tile_rows) * row_bytes],
                         in_dim,
+                        tile_rows,
                         k,
                         use_avx2,
                         activations,
-                        &mut row_cols,
+                        &mut tile_buf,
+                        tile_rows,
                     )
                     .is_err()
                     {
                         all_ok = false;
-                        row_cols[..k].fill(f32::NAN);
+                        tile_buf[..k * tile_rows].fill(f32::NAN);
                     }
-                    for col in 0..k {
-                        tile_buf[col * tile_rows + local_r] = row_cols[col];
+                } else {
+                    for local_r in 0..tile_rows {
+                        let row = r + local_r;
+                        let row_slice = &weights[row * row_bytes..(row + 1) * row_bytes];
+                        if dot_mixed_row_k_columns(
+                            qtype,
+                            row_slice,
+                            in_dim,
+                            k,
+                            use_avx2,
+                            activations,
+                            &mut row_cols,
+                        )
+                        .is_err()
+                        {
+                            all_ok = false;
+                            row_cols[..k].fill(f32::NAN);
+                        }
+                        for col in 0..k {
+                            tile_buf[col * tile_rows + local_r] = row_cols[col];
+                        }
                     }
                 }
                 for col in 0..k {

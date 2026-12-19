@@ -77,12 +77,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "pack" => cmd_pack(&args[1..]),
         "pack-model" => cmd_pack_model(&args[1..]),
         "bench-cpu" => cmd_bench_cpu(&args[1..]),
-        "bench-cuda" => {
-            if args.len() > 1 {
-                return Err("usage: fwe bench-cuda".into());
-            }
-            cmd_bench_cuda()
-        }
+        "bench-cuda" => cmd_bench_cuda(&args[1..]),
         "generate" => cmd_generate(&args[1..]),
         "serve" => server::cmd_serve(&args[1..]),
         "verify-cuda" => {
@@ -1648,9 +1643,25 @@ fn cmd_verify_cuda() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn cmd_bench_cuda() -> Result<(), Box<dyn std::error::Error>> {
-    let mut gpu = CudaBackend::initialize_with_limits(0, 512 * 1024 * 1024, 17408, 17408)?;
-    println!("bench-cuda on {}", gpu.profile().capabilities().name());
+/// Column counts timed per matrix: single-token decode, the common verify batch, and the
+/// decode-column maximum.
+const BENCH_CUDA_COLUMNS: [usize; 3] = [1, 2, MAX_DECODE_COLUMNS];
+
+fn cmd_bench_cuda(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let iters = match args {
+        [] => 40usize,
+        [n] => n.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| {
+            format!("usage: fwe bench-cuda [iterations]  (got {n:?}, want a positive integer)")
+        })?,
+        _ => return Err("usage: fwe bench-cuda [iterations]".into()),
+    };
+    let mut gpu = CudaBackend::initialize_with_limits(0, 1024 * 1024 * 1024, 17408, 262_144)?;
+    println!(
+        "bench-cuda on {} ({iters} iterations per K)",
+        gpu.profile().capabilities().name()
+    );
+    // Qwen3.8-27B shapes, then the two Qwen4-35B-A3B matrices that decide the Q8_0 GEMV
+    // question: a GDN `attn_qkv_gate` (Q8_0) against `output.weight` (Q6_K).
     let cases = [
         (
             "dense    F32     4096x4096",
@@ -1668,10 +1679,9 @@ fn cmd_bench_cuda() -> Result<(), Box<dyn std::error::Error>> {
         ("attn_out Q6_K    5120x6144", QuantType::Q6K, 6144, 5120),
         ("ssm_ab   Q8_0      48x5120", QuantType::Q8_0, 5120, 48),
         ("ffn_gate IQ4_XS 17408x5120", QuantType::Iq4Xs, 5120, 17408),
+        ("q4 qkvgate Q8_0 12288x2048", QuantType::Q8_0, 2048, 12288),
+        ("q4 output Q6_K 248320x2048", QuantType::Q6K, 2048, 248_320),
     ];
-    let k1 = ColumnBatch::new(1)?;
-    let k2 = ColumnBatch::new(2)?;
-    let iters = 40usize;
     for (label, qtype, in_dim, out_dim) in cases {
         let row_bytes = qtype.row_bytes(in_dim)?;
         let mut raw = vec![0x34u8; out_dim * row_bytes];
@@ -1711,39 +1721,33 @@ fn cmd_bench_cuda() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let handle = gpu.upload_matrix(qtype, &raw, in_dim, out_dim)?;
-        let acts = vec![0.01_f32; 2 * in_dim];
-        let mut out = vec![0.0_f32; 2 * out_dim];
-        // Warmup
-        gpu.execute_matrix_k_columns(handle, k1, &acts[..in_dim], &mut out[..out_dim])?;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            gpu.execute_matrix_k_columns(handle, k1, &acts[..in_dim], &mut out[..out_dim])?;
-        }
-        let s1 = t0.elapsed().as_secs_f64();
-        let t1 = Instant::now();
-        for _ in 0..iters {
-            gpu.execute_matrix_k_columns(handle, k2, &acts, &mut out)?;
-        }
-        let s2 = t1.elapsed().as_secs_f64();
+        let acts = vec![0.01_f32; MAX_DECODE_COLUMNS * in_dim];
+        let mut out = vec![0.0_f32; MAX_DECODE_COLUMNS * out_dim];
         let bytes = (out_dim * row_bytes) as f64;
-        let gbps1 = if s1 > 0.0 {
-            bytes * iters as f64 / (s1 * 1e9)
-        } else {
-            0.0
-        };
-        let gbps2 = if s2 > 0.0 {
-            bytes * iters as f64 / (s2 * 1e9)
-        } else {
-            0.0
-        };
-        println!(
-            "  {label:28} ({:5.1} MB): K=1 {:6.3} ms ({:5.1} GB/s) | K=2 {:6.3} ms ({:5.1} GB/s)",
-            bytes / 1e6,
-            s1 * 1e3 / iters as f64,
-            gbps1,
-            s2 * 1e3 / iters as f64,
-            gbps2,
-        );
+        let mut line = format!("  {label:28} ({:6.1} MB):", bytes / 1e6);
+        for k in BENCH_CUDA_COLUMNS {
+            let cols = ColumnBatch::new(k)?;
+            let acts = &acts[..k * in_dim];
+            let out = &mut out[..k * out_dim];
+            // Warmup
+            gpu.execute_matrix_k_columns(handle, cols, acts, out)?;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                gpu.execute_matrix_k_columns(handle, cols, acts, out)?;
+            }
+            let secs = t0.elapsed().as_secs_f64();
+            let gbps = if secs > 0.0 {
+                bytes * iters as f64 / (secs * 1e9)
+            } else {
+                0.0
+            };
+            line.push_str(&format!(
+                " | K={k} {:7.3} ms ({:5.1} GB/s)",
+                secs * 1e3 / iters as f64,
+                gbps
+            ));
+        }
+        println!("{line}");
     }
     Ok(())
 }

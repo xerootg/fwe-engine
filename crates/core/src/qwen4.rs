@@ -835,14 +835,16 @@ pub fn hc_compute_inject_alpha(
     Ok(())
 }
 
-/// Adds scaled sublayer output `alpha[s] * sublayer_out` into each Hyper-Connection stream `s`.
+/// Checks the `hc_combine_in_place` operands (`alpha.len() >= 2` streams of `sublayer_out.len()`
+/// elements, all finite) and returns the hidden size `h`.
 ///
-/// Validates finiteness of all inputs and outputs before mutating `streams`.
-pub fn hc_combine_in_place(
-    streams: &mut [f32],
+/// Shared by the reference kernel below and by backend builds of the same loop, so the operand
+/// contract has one owner.
+pub fn hc_combine_check(
+    streams: &[f32],
     alpha: &[f32],
     sublayer_out: &[f32],
-) -> Result<(), Qwen4Error> {
+) -> Result<usize, Qwen4Error> {
     let hc_count = alpha.len();
     let h = sublayer_out.len();
     if hc_count < 2 {
@@ -867,6 +869,18 @@ pub fn hc_combine_in_place(
     {
         return Err(Qwen4Error::Math(MathError::NonFiniteValue));
     }
+    Ok(h)
+}
+
+/// Adds scaled sublayer output `alpha[s] * sublayer_out` into each Hyper-Connection stream `s`.
+///
+/// Validates finiteness of all inputs and outputs before mutating `streams`.
+pub fn hc_combine_in_place(
+    streams: &mut [f32],
+    alpha: &[f32],
+    sublayer_out: &[f32],
+) -> Result<(), Qwen4Error> {
+    let h = hc_combine_check(streams, alpha, sublayer_out)?;
     // Validate no overflow before mutating streams.
     for (s, &a) in alpha.iter().enumerate() {
         let base = s * h;

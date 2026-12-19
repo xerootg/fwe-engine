@@ -2,7 +2,8 @@
 //!
 //! Key memory and hardware properties:
 //! - Keeps the 11.52 GiB `per_layer_token_embd.weight` Engram table lazy on NVMe via positional
-//!   `pread` (`ShardedGgufFile::read_tensor_slice_at`, zero host RAM allocation).
+//!   `pread` (`ShardedGgufFile::read_tensor_slice_at`, zero host RAM allocation), with every row
+//!   of a gather announced through `posix_fadvise(WILLNEED)` before the first read.
 //! - Keeps 3D MoE expert tensors (`[in_dim, out_dim, num_experts]`) in compact raw GGML quantized
 //!   bytes (zero F32 expansion) and dispatches only the active top-k experts through the AVX2+FMA
 //!   `CpuBackend` worker pool.
@@ -1450,7 +1451,7 @@ impl Qwen4GgufModel {
 
         // Validate lazy PLE table on disk without reading its 11.52 GiB payload into RAM.
         let (ple_table, lazy_engram_bytes, ple_row_bytes) = if let Some(ple_spec) = config.ple() {
-            let name = "per_layer_token_embd.weight";
+            let name = PLE_TABLE_TENSOR;
             let info = gguf
                 .tensor(name)
                 .ok_or_else(|| Qwen4GgufError::MissingTensor(name.to_owned()))?;
@@ -2008,6 +2009,20 @@ fn quantize_q8k_into<'a>(
         .map_err(|err| Qwen4RunnerError::Backend(format!("Q8_K quantize: {err}")))
 }
 
+/// GGUF name of the lazily read Engram table.
+const PLE_TABLE_TENSOR: &str = "per_layer_token_embd.weight";
+
+/// Byte offset of Engram row `row` inside the table, rejecting rows at or past `n_rows`.
+fn ple_row_byte_offset(row: u64, n_rows: u64, row_bytes: usize) -> Result<u64, Qwen4RunnerError> {
+    if row >= n_rows {
+        return Err(Qwen4RunnerError::Backend(format!(
+            "PLE row index {row} out of range ({n_rows})"
+        )));
+    }
+    row.checked_mul(row_bytes as u64)
+        .ok_or_else(|| Qwen4RunnerError::Backend("PLE byte offset overflow".to_owned()))
+}
+
 fn execute_q4_matrix(
     mat: &Q4Matrix,
     cpu: &mut CpuBackend,
@@ -2254,6 +2269,16 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         RmsNormConvention::Effective
     }
 
+    fn hc_combine(
+        &self,
+        streams: &mut [f32],
+        alpha: &[f32],
+        sublayer_out: &[f32],
+    ) -> Result<(), Qwen4RunnerError> {
+        self.cpu.hc_combine_in_place(streams, alpha, sublayer_out)?;
+        Ok(())
+    }
+
     fn gdn_decay_convention(&self) -> GdnDecayConvention {
         GdnDecayConvention::NegExpA
     }
@@ -2303,22 +2328,22 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 "PLE gather output length mismatch".to_owned(),
             ));
         }
-        for (idx, &row) in row_indices.iter().enumerate() {
-            if row >= tbl.n_rows {
-                return Err(Qwen4RunnerError::Backend(format!(
-                    "PLE row index {row} out of range ({})",
-                    tbl.n_rows
-                )));
-            }
-            let byte_off = row
-                .checked_mul(tbl.row_bytes as u64)
-                .ok_or_else(|| Qwen4RunnerError::Backend("PLE byte offset overflow".to_owned()))?;
+        // Ask the kernel for every row of this gather first so the reads below overlap in the
+        // NVMe queue instead of paying one full device round trip each.
+        for &row in row_indices {
+            let byte_off = ple_row_byte_offset(row, tbl.n_rows, tbl.row_bytes)?;
             self.gguf
-                .read_tensor_slice_at(
-                    "per_layer_token_embd.weight",
+                .advise_tensor_slice_willneed(
+                    PLE_TABLE_TENSOR,
                     byte_off,
-                    &mut self.ple_row_buf,
+                    self.ple_row_buf.len() as u64,
                 )
+                .map_err(|err| Qwen4RunnerError::Backend(format!("PLE fadvise: {err}")))?;
+        }
+        for (idx, &row) in row_indices.iter().enumerate() {
+            let byte_off = ple_row_byte_offset(row, tbl.n_rows, tbl.row_bytes)?;
+            self.gguf
+                .read_tensor_slice_at(PLE_TABLE_TENSOR, byte_off, &mut self.ple_row_buf)
                 .map_err(|err| Qwen4RunnerError::Backend(format!("PLE pread: {err}")))?;
             let dst = &mut out[idx * hd..(idx + 1) * hd];
             dequantize_row(tbl.qtype, &self.ple_row_buf, dst)
@@ -3886,6 +3911,15 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ple_row_byte_offset_scales_rows_and_rejects_out_of_range() {
+        assert_eq!(ple_row_byte_offset(0, 40, 72).ok(), Some(0));
+        assert_eq!(ple_row_byte_offset(17, 40, 72).ok(), Some(17 * 72));
+        assert_eq!(ple_row_byte_offset(39, 40, 72).ok(), Some(39 * 72));
+        assert!(ple_row_byte_offset(40, 40, 72).is_err());
+        assert!(ple_row_byte_offset(u64::MAX - 1, u64::MAX, 72).is_err());
+    }
     use crate::qwen4_fpga::InjectedFault;
 
     use std::path::{Path, PathBuf};

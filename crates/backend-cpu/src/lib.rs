@@ -9,6 +9,7 @@ pub(crate) mod pool;
 /// Largest `k * top_k` slot count the grouped MoE batch dispatch accepts in one call.
 pub use crate::pool::MAX_MOE_BATCH_SLOTS;
 pub use crate::pool::moe_swiglu_merge_rows;
+pub(crate) mod scalar_fma_x86;
 pub(crate) mod simd_mixed_x86;
 pub(crate) mod simd_x86;
 
@@ -17,6 +18,7 @@ use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSl
 use fwe_core::config::AttentionSpec;
 use fwe_core::ggml_quant::QuantType;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
+use fwe_core::qwen4::Qwen4Error;
 use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_BATCH_COLUMNS, WeightFormat};
 
 use crate::gqa_x86::{
@@ -148,19 +150,33 @@ impl CpuBackend {
         self.use_avx2
     }
 
-    /// Returns `true` if `fwe-backend-cpu` has a dedicated register-level AVX2+FMA mixed-quant
-    /// kernel for `qtype` (rather than falling back to scalar dequantize + tiled dot).
+    /// Returns `true` if `fwe-backend-cpu` has a dedicated AVX2+FMA mixed-quant kernel for
+    /// `qtype` (rather than falling back to scalar dequantize + tiled dot).
     #[must_use]
     pub const fn has_avx2_mixed_kernel(qtype: QuantType) -> bool {
         matches!(
             qtype,
             QuantType::F32
+                | QuantType::F16
+                | QuantType::Bf16
                 | QuantType::Q8_0
                 | QuantType::Iq4Nl
                 | QuantType::Q4K
                 | QuantType::Q5K
                 | QuantType::Q6K
         )
+    }
+
+    /// Adds `alpha[s] * sublayer_out` into every Hyper-Connection stream, bit-identical to
+    /// `fwe_core::qwen4::hc_combine_in_place`, using FMA instructions when this backend runs
+    /// its AVX2 kernels.
+    pub fn hc_combine_in_place(
+        &self,
+        streams: &mut [f32],
+        alpha: &[f32],
+        sublayer_out: &[f32],
+    ) -> Result<(), Qwen4Error> {
+        scalar_fma_x86::hc_combine_in_place(streams, alpha, sublayer_out, self.use_avx2)
     }
 
     /// Returns `true` if this backend instance executes `qtype` via a dedicated AVX2+FMA kernel.

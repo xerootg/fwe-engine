@@ -589,18 +589,17 @@ impl GgufFile {
         self.read_tensor_slice_at(tensor_name, rel_byte_offset, dst)
     }
 
-    /// Thread-safe, zero-seek positional read of `[rel_byte_offset .. rel_byte_offset + dst.len())`
-    /// directly from disk via `pread` on Unix (ideal for parallel loading and lazy Engram lookups).
-    pub fn read_tensor_slice_at(
+    /// Absolute file offset of `[rel_byte_offset .. rel_byte_offset + slice_len)` inside
+    /// `tensor_name`, rejecting ranges past the tensor's end.
+    fn tensor_slice_abs_offset(
         &self,
         tensor_name: &str,
         rel_byte_offset: u64,
-        dst: &mut [u8],
-    ) -> Result<(), GgufError> {
+        slice_len: u64,
+    ) -> Result<u64, GgufError> {
         let info = self
             .tensor(tensor_name)
             .ok_or_else(|| GgufError::MissingTensor(tensor_name.to_owned()))?;
-        let slice_len = dst.len() as u64;
         let rel_end = rel_byte_offset
             .checked_add(slice_len)
             .ok_or(GgufError::SizeOverflow)?;
@@ -611,11 +610,59 @@ impl GgufFile {
                 tensor_bytes: info.byte_len,
             });
         }
-        let abs_offset = self
-            .data_offset
+        self.data_offset
             .checked_add(info.data_rel_offset)
             .and_then(|v| v.checked_add(rel_byte_offset))
-            .ok_or(GgufError::SizeOverflow)?;
+            .ok_or(GgufError::SizeOverflow)
+    }
+
+    /// Tells the kernel that `[rel_byte_offset .. rel_byte_offset + len)` of `tensor_name` will
+    /// be read soon (`posix_fadvise(POSIX_FADV_WILLNEED)`), so several upcoming `pread`s of a
+    /// cold file queue on the device together instead of one at a time. Validates the range on
+    /// every platform; the hint itself is issued on Linux.
+    pub fn advise_tensor_slice_willneed(
+        &self,
+        tensor_name: &str,
+        rel_byte_offset: u64,
+        len: u64,
+    ) -> Result<(), GgufError> {
+        let abs_offset = self.tensor_slice_abs_offset(tensor_name, rel_byte_offset, len)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let offset = libc::off_t::try_from(abs_offset).map_err(|_| GgufError::SizeOverflow)?;
+            let len = libc::off_t::try_from(len).map_err(|_| GgufError::SizeOverflow)?;
+            // SAFETY: `posix_fadvise` only reads its scalar arguments; the descriptor belongs to
+            // the open `File` borrowed through `self` for the duration of the call.
+            let rc = unsafe {
+                libc::posix_fadvise(
+                    self.file.as_raw_fd(),
+                    offset,
+                    len,
+                    libc::POSIX_FADV_WILLNEED,
+                )
+            };
+            if rc != 0 {
+                return Err(GgufError::Io(std::io::Error::from_raw_os_error(rc)));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = abs_offset;
+        }
+        Ok(())
+    }
+
+    /// Thread-safe, zero-seek positional read of `[rel_byte_offset .. rel_byte_offset + dst.len())`
+    /// directly from disk via `pread` on Unix (ideal for parallel loading and lazy Engram lookups).
+    pub fn read_tensor_slice_at(
+        &self,
+        tensor_name: &str,
+        rel_byte_offset: u64,
+        dst: &mut [u8],
+    ) -> Result<(), GgufError> {
+        let abs_offset =
+            self.tensor_slice_abs_offset(tensor_name, rel_byte_offset, dst.len() as u64)?;
         #[cfg(unix)]
         {
             self.file
@@ -1087,11 +1134,28 @@ impl ShardedGgufFile {
         rel_byte_offset: u64,
         dst: &mut [u8],
     ) -> Result<(), GgufError> {
+        self.owning_shard(tensor_name)?
+            .read_tensor_slice_at(tensor_name, rel_byte_offset, dst)
+    }
+
+    /// Read-ahead hint for a tensor byte range, routed to the shard owning `tensor_name`
+    /// (`GgufFile::advise_tensor_slice_willneed`).
+    pub fn advise_tensor_slice_willneed(
+        &self,
+        tensor_name: &str,
+        rel_byte_offset: u64,
+        len: u64,
+    ) -> Result<(), GgufError> {
+        self.owning_shard(tensor_name)?
+            .advise_tensor_slice_willneed(tensor_name, rel_byte_offset, len)
+    }
+
+    fn owning_shard(&self, tensor_name: &str) -> Result<&GgufFile, GgufError> {
         let &(shard_idx, _) = self
             .tensor_map
             .get(tensor_name)
             .ok_or_else(|| GgufError::MissingTensor(tensor_name.to_owned()))?;
-        self.shards[shard_idx].read_tensor_slice_at(tensor_name, rel_byte_offset, dst)
+        Ok(&self.shards[shard_idx])
     }
 
     /// Reads an exact tensor byte range into `dst`.
@@ -2451,6 +2515,18 @@ mod tests {
             .map(|c| f32::from_le_bytes(*c))
             .collect();
         assert_eq!(vals, vec![170.0, 171.0, 172.0, 173.0]);
+
+        // Read-ahead hints validate the range like a read does.
+        sharded.advise_tensor_slice_willneed("per_layer_token_embd.weight", 17 * 16, 16)?;
+        sharded.advise_tensor_slice_willneed("per_layer_token_embd.weight", 39 * 16, 16)?;
+        assert!(matches!(
+            sharded.advise_tensor_slice_willneed("per_layer_token_embd.weight", 40 * 16, 16),
+            Err(GgufError::SliceOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            sharded.advise_tensor_slice_willneed("missing.weight", 0, 16),
+            Err(GgufError::MissingTensor(_))
+        ));
         Ok(())
     }
 }
