@@ -241,11 +241,15 @@ impl IndexerSpec {
                 "LayerNorm epsilon is not finite and positive",
             ));
         }
-        let fits = heads.checked_mul(head_dim).is_some()
+        let fits = heads
+            .checked_mul(head_dim)
+            .and_then(|n| n.checked_mul(core::mem::size_of::<f32>()))
+            .is_some_and(|b| isize::try_from(b).is_ok())
             && head_dim
                 .checked_mul(2)
                 .and_then(|row| row.checked_mul(pool))
-                .is_some();
+                .and_then(|n| n.checked_mul(core::mem::size_of::<f32>()))
+                .is_some_and(|b| isize::try_from(b).is_ok());
         if !fits {
             return Err(IndexerError::InvalidSpec("head sizes overflow"));
         }
@@ -1062,8 +1066,9 @@ mod tests {
         let four_rows = vec![0_u16; 4 * 32];
         assert!(c.rewind_to(&s, 0, &four_rows).is_err());
 
-        // `with_capacity` and `restore_raw` reject `isize::MAX` byte / `usize` token overflows
-        // instead of panicking.
+        // `IndexerSpec::new`, `with_capacity`, and `restore_raw` reject `isize::MAX` byte /
+        // `usize` token overflows instead of panicking.
+        assert!(IndexerSpec::new(1usize << 58, 16, 4, 4, 1e-6).is_err());
         assert!(KpoolIndexerCache::with_capacity(&s, usize::MAX).is_err());
         let huge_pool_spec =
             IndexerSpec::new(1, 16, 100_000_000_000_000, 100_000_000_000_000, 1e-6)?;

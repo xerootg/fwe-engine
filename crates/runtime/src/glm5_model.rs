@@ -153,6 +153,7 @@ pub enum Glm5RunnerError {
     SequenceFamilyMismatch,
     SequenceSwapUnsupportedWithAccelState,
     AccelRollbackUnsupported,
+    AccelStateMismatch,
     ConfigMismatch,
     CachePoisoned,
     InvalidSnapshot,
@@ -213,6 +214,9 @@ impl fmt::Display for Glm5RunnerError {
             Self::AccelRollbackUnsupported => f.write_str(
                 "cannot roll back or restore non-empty snapshot while accelerator holds layer state",
             ),
+            Self::AccelStateMismatch => {
+                f.write_str("cannot switch between host and accelerator layer state mid-sequence")
+            }
             Self::ConfigMismatch => {
                 f.write_str("weight provider Glm5Config does not match Glm5Runner config")
             }
@@ -810,12 +814,14 @@ impl Glm5Cache {
             }
         }
 
-        Ok(Glm5PrefixSnapshot {
+        let snap = Glm5PrefixSnapshot {
             seq_len: self.seq_len,
             mixers: self.config.spec().mixers().to_vec().into_boxed_slice(),
             kda_layers,
             dsa_layers,
-        })
+        };
+        snap.validate_against_config(&self.config, self.max_seq_len)?;
+        Ok(snap)
     }
 
     fn validate_prefix_snapshot(
@@ -1175,6 +1181,14 @@ impl LayerCache for Glm5Cache {
         if let Some(target_mtp) = snapshot.mtp_seq_len {
             let _ = self.rewind_mtp_in_place(target_mtp)?;
         }
+        if snapshot.saved_col0_pos.is_some() {
+            self.last_hc_mean
+                .copy_from_slice(&snapshot.saved_col0_hc_mean);
+            self.has_last_hc_mean = true;
+        } else {
+            self.last_hc_mean.fill(0.0);
+            self.has_last_hc_mean = false;
+        }
         self.seq_len = snapshot.seq_len;
         self.generation = self.generation.wrapping_add(1);
         Ok(())
@@ -1503,6 +1517,9 @@ impl Glm5Runner {
     /// Captures a self-contained [`Glm5PrefixSnapshot`] of the currently bound conversation at
     /// `self.trunk_position()`.
     pub fn capture_prefix_snapshot(&self) -> Result<Glm5PrefixSnapshot, Glm5RunnerError> {
+        if self.accel_state_latched && self.trunk_position() > 0 {
+            return Err(Glm5RunnerError::AccelRollbackUnsupported);
+        }
         self.seq.cache().capture_prefix_snapshot()
     }
 
@@ -1530,7 +1547,7 @@ impl Glm5Runner {
             self.seq.draft_mut().clear();
             return Err(err);
         }
-        self.accel_state_latched = weights.has_accel_state();
+        self.accel_state_latched = false;
         self.seq.cache_mut().restore_prefix_snapshot(snapshot)?;
         self.seq.trunk_mut().clear();
         self.seq.draft_mut().clear();
@@ -2130,7 +2147,7 @@ impl ModelRunner for Glm5Runner {
             self.seq.draft_mut().clear();
             return Err(err);
         }
-        self.accel_state_latched = weights.has_accel_state();
+        self.accel_state_latched = false;
         self.seq.cache_mut().reset();
         self.seq.trunk_mut().clear();
         self.seq.draft_mut().clear();
@@ -2167,12 +2184,18 @@ impl ModelRunner for Glm5Runner {
     ) -> Result<Option<&[f32]>, Self::Error> {
         self.stage_digests.clear();
         self.validate_pass_inputs(weights, tokens, self.max_batch_cols)?;
-        if weights.has_accel_state() {
+        let start_pos = self.seq.cache().seq_len();
+        let use_accel = weights.has_accel_state();
+        if (use_accel && start_pos > 0 && !self.accel_state_latched)
+            || (!use_accel && self.accel_state_latched)
+        {
+            return Err(Glm5RunnerError::AccelStateMismatch);
+        }
+        if use_accel {
             self.accel_state_latched = true;
         }
         let k = tokens.len();
         let hidden = self.config.hidden();
-        let start_pos = self.seq.cache().seq_len();
         self.seq.trunk_mut().clear();
         self.seq.draft_mut().clear();
 
@@ -2355,16 +2378,8 @@ impl ModelRunner for Glm5Runner {
             self.seq.trunk_mut().buffer_mut()[..hidden]
                 .copy_from_slice(&snapshot.saved_col0_hidden);
             self.seq.trunk_mut().set_valid(pos0, 1);
-            let cache = self.seq.cache_mut();
-            cache
-                .last_hc_mean
-                .copy_from_slice(&snapshot.saved_col0_hc_mean);
-            cache.has_last_hc_mean = true;
         } else {
             self.seq.trunk_mut().clear();
-            let cache = self.seq.cache_mut();
-            cache.last_hc_mean.fill(0.0);
-            cache.has_last_hc_mean = false;
         }
         self.seq.draft_mut().clear();
         Ok(())
@@ -2953,16 +2968,40 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(got_bd2, b_d2);
 
-        // Accelerator-latched runner refuses `swap_sequence` until `reset()`.
+        // Accelerator-latched runner refuses mid-sequence host->accel transition (`start_pos > 0`),
+        // latches on `start_pos == 0`, blocks `capture_prefix_snapshot` and `swap_sequence` while
+        // latched, blocks mid-sequence accel->host transition, and unlatches cleanly on `reset()`
+        // even while `weights.accel_state` remains `true`.
         weights.accel_state = true;
+        assert_eq!(
+            shared.forward_columns(&mut weights, &[14]),
+            Err(Glm5RunnerError::AccelStateMismatch)
+        );
+        shared.reset(&mut weights)?;
+        let mut empty_seq = shared.new_sequence()?;
+        shared.swap_sequence(&mut empty_seq)?;
         let _ = shared.forward_columns(&mut weights, &[14])?;
+        assert_eq!(
+            shared.capture_prefix_snapshot(),
+            Err(Glm5RunnerError::AccelRollbackUnsupported)
+        );
         assert_eq!(
             shared.swap_sequence(&mut parked_b),
             Err(Glm5RunnerError::SequenceSwapUnsupportedWithAccelState)
         );
         weights.accel_state = false;
+        assert_eq!(
+            shared.forward_columns(&mut weights, &[15]),
+            Err(Glm5RunnerError::AccelStateMismatch)
+        );
+        weights.accel_state = true;
         shared.reset(&mut weights)?;
         shared.swap_sequence(&mut parked_b)?;
+        // `parked_b` has `seq_len > 0` on host only, so running with `accel_state == true` fails.
+        assert_eq!(
+            shared.forward_columns(&mut weights, &[15]),
+            Err(Glm5RunnerError::AccelStateMismatch)
+        );
         Ok(())
     }
 
