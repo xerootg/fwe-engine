@@ -263,13 +263,8 @@ pub fn mat_vec(
     x: &[f32],
     out: &mut [f32],
 ) -> Result<(), QuantError> {
+    check_matrix(weight, matrix, out.len(), x.len())?;
     let row_bytes = weight.quant_type().row_bytes(x.len())?;
-    if row_bytes.checked_mul(out.len()) != Some(matrix.len()) {
-        return Err(QuantError::InvalidBlockLength {
-            expected: row_bytes.saturating_mul(out.len()),
-            actual: matrix.len(),
-        });
-    }
     let format = weight.activation_format();
     let mut xq = vec![0_u8; format.row_bytes(x.len())?];
     quantize_activation_row(format, x, &mut xq)?;
@@ -277,6 +272,47 @@ pub fn mat_vec(
         *o = vec_dot(weight, row, &xq)?;
     }
     Ok(())
+}
+
+fn check_matrix(
+    weight: DotWeight,
+    matrix: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<(), QuantError> {
+    let row_bytes = weight.quant_type().row_bytes(cols)?;
+    if row_bytes.checked_mul(rows) != Some(matrix.len()) {
+        return Err(QuantError::InvalidBlockLength {
+            expected: row_bytes.saturating_mul(rows),
+            actual: matrix.len(),
+        });
+    }
+    Ok(())
+}
+
+/// A quantized weight matrix as ggml stores it: rows of `weight` blocks, one after another.
+#[derive(Debug, Clone, Copy)]
+pub struct DotMatrix<'a> {
+    weight: DotWeight,
+    data: &'a [u8],
+}
+
+impl<'a> DotMatrix<'a> {
+    /// The matrix whose rows are `data`; [`Self::mat_vec`] checks the size against its shape.
+    #[must_use]
+    pub const fn new(weight: DotWeight, data: &'a [u8]) -> Self {
+        Self { weight, data }
+    }
+
+    /// Checks that the matrix holds exactly `rows` rows of `cols` values.
+    pub fn check_shape(&self, rows: usize, cols: usize) -> Result<(), QuantError> {
+        check_matrix(self.weight, self.data, rows, cols)
+    }
+
+    /// [`mat_vec`] of this matrix.
+    pub fn mat_vec(&self, x: &[f32], out: &mut [f32]) -> Result<(), QuantError> {
+        mat_vec(self.weight, self.data, x, out)
+    }
 }
 
 /// One Q8_K activation block, decoded.

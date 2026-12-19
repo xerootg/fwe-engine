@@ -7,9 +7,11 @@
 //! mixer or FFN output, and checks every value bit for bit; then the trunk exit (stream mean and
 //! final norm) from the last layer's streams.
 
-use std::collections::HashMap;
+mod common;
+
 use std::error::Error;
-use std::path::{Path, PathBuf};
+
+use common::{Dumps, bits};
 
 use fwe_core::ggml_dot::{DotWeight, mat_vec};
 use fwe_core::ggml_ops::rms_norm;
@@ -18,58 +20,6 @@ use fwe_formats::gguf::GgufFile;
 use fwe_glm5_fixture::{is_kda_layer, shape, tiny_glm5_gguf};
 
 type TestResult = Result<(), Box<dyn Error>>;
-
-/// The fork's dumps: file name to (dims, values).
-struct Dumps {
-    dir: PathBuf,
-    dims: HashMap<String, [usize; 4]>,
-}
-
-impl Dumps {
-    fn open() -> Result<Self, Box<dyn Error>> {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mhc");
-        let manifest = std::fs::read_to_string(dir.join("manifest.tsv"))?;
-        let mut dims = HashMap::new();
-        for line in manifest.lines() {
-            let f: Vec<&str> = line.split('\t').collect();
-            let [file, _, "f32", a, b, c, d] = f[..] else {
-                return Err(format!("bad manifest line {line}").into());
-            };
-            dims.insert(
-                file.to_owned(),
-                [a.parse()?, b.parse()?, c.parse()?, d.parse()?],
-            );
-        }
-        Ok(Self { dir, dims })
-    }
-
-    /// Tensor `name` (occurrence `k` within the evaluation) of decode step `step`.
-    fn get(
-        &self,
-        step: usize,
-        name: &str,
-        k: usize,
-    ) -> Result<(Vec<f32>, [usize; 4]), Box<dyn Error>> {
-        let file = if k == 0 {
-            format!("p0-s{step}-{name}.bin")
-        } else {
-            format!("p0-s{step}-{name}.{k}.bin")
-        };
-        let dims = *self
-            .dims
-            .get(&file)
-            .ok_or_else(|| format!("no dump {file}"))?;
-        let bytes = std::fs::read(self.dir.join(&file))?;
-        let values: Vec<f32> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect();
-        assert_eq!(values.len(), dims.iter().product::<usize>(), "{file}");
-        Ok((values, dims))
-    }
-}
 
 struct Model {
     gguf: GgufFile,
@@ -119,10 +69,6 @@ fn model() -> Result<Model, Box<dyn Error>> {
         spec,
         _dir: dir,
     })
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// The fork's tensors around one hyper-connection site for one token.
@@ -198,7 +144,7 @@ fn check_site(m: &mut Model, layer: usize, site: &str, want: &Site, what: &str) 
 
 #[test]
 fn hyper_connections_match_the_fork_cpu_build() -> TestResult {
-    let dumps = Dumps::open()?;
+    let dumps = Dumps::open("mhc")?;
     let mut m = model()?;
     let hidden = m.spec.hidden();
     let mut sites = 0;
@@ -277,7 +223,7 @@ fn hyper_connections_match_the_fork_cpu_build() -> TestResult {
 
 #[test]
 fn the_trunk_exit_matches_the_fork_cpu_build() -> TestResult {
-    let dumps = Dumps::open()?;
+    let dumps = Dumps::open("mhc")?;
     let mut m = model()?;
     let hidden = m.spec.hidden();
     let norm = m
@@ -308,7 +254,7 @@ fn the_trunk_exit_matches_the_fork_cpu_build() -> TestResult {
 
 #[test]
 fn the_trunk_entry_matches_the_fork_cpu_build() -> TestResult {
-    let dumps = Dumps::open()?;
+    let dumps = Dumps::open("mhc")?;
     let mut m = model()?;
     let hidden = m.spec.hidden();
     let embd = m
