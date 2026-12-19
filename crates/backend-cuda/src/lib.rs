@@ -2259,9 +2259,14 @@ impl CudaBackend {
                     Ok(())
                 })();
                 let is_last_tile = c0 + tile_k >= k;
-                let sync_res = match (run_res.is_ok() && is_last_tile, on_submit.take()) {
-                    (true, Some(cb)) => self.live.stream.flush_run_and_synchronize(cb),
-                    _ => self.live.stream.synchronize(),
+                let cb = if run_res.is_ok() && is_last_tile {
+                    on_submit.take()
+                } else {
+                    None
+                };
+                let sync_res = match cb {
+                    Some(cb) => self.live.stream.flush_run_and_synchronize(cb),
+                    None => self.live.stream.synchronize(),
                 };
                 run_res?;
                 sync_res?;
