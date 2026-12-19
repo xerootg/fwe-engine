@@ -688,13 +688,17 @@ mod tests {
     #[test]
     fn a_late_projection_error_leaves_the_state_unchanged() -> Result<(), KdaError> {
         // Head width 32 and hidden 32, so every Q8_0 matrix has whole blocks; all weights are
-        // zero blocks except `g_b`, which is empty and fails after six projections have run.
+        // zero blocks except `g_b`, which is empty and fails after seven projections have run.
         let spec = KdaSpec::new(2, 32, GateForm::LowerBoundSigmoid { bound: -5.0 }, 1e-5)?;
         let (inner, d, hidden) = (spec.inner(), spec.head_dim(), 32);
         let mut state = KdaState::new_boxed(spec);
         let conv = vec![0.5; inner * KDA_CONV_KERNEL];
         let mut out = vec![0.0; inner];
         state.conv_silu(KdaProjection::Q, &vec![1.0; inner], &conv, &mut out)?;
+        let ones = vec![1.0; inner];
+        let mut o = vec![0.0; inner];
+        state.delta_rule(&ones, &ones, &ones, &vec![0.0; inner], &[1.0, 1.0], &mut o)?;
+        assert!(state.recurrent_state().iter().any(|&x| x != 0.0));
         let before = state.clone();
 
         let blocks = |rows: usize, cols: usize| vec![0_u8; rows * cols / 32 * 34];
@@ -730,11 +734,13 @@ mod tests {
             before.conv_window(KdaProjection::Q)
         );
         let w = KdaWeights { g_b: m(&up), ..w };
+        // With every weight in place the token goes through: the windows shift and S decays.
         state.forward(&w, &vec![1.0; hidden], &mut y)?;
         assert_ne!(
             state.conv_window(KdaProjection::Q),
             before.conv_window(KdaProjection::Q)
         );
+        assert_ne!(state.recurrent_state(), before.recurrent_state());
         Ok(())
     }
 
