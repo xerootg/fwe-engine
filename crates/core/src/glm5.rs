@@ -24,6 +24,15 @@ pub enum Glm5Mixer {
     Dsa,
 }
 
+/// The FFN of one trunk layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Glm5Ffn {
+    /// Dense SwiGLU (the leading layers).
+    Dense,
+    /// Routed experts plus a shared expert.
+    Moe,
+}
+
 /// Shape and schedule of a GLM-5.3-Flash text model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Glm5Spec {
@@ -37,7 +46,7 @@ pub struct Glm5Spec {
 }
 
 /// Why a `Glm5Spec` or a hyper-connection could not be built.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Glm5Error {
     /// A size that must be positive is zero.
     ZeroSize(&'static str),
@@ -160,10 +169,14 @@ impl Glm5Spec {
         self.mixers.get(layer).copied()
     }
 
-    /// Whether trunk layer `layer` has a dense FFN (else MoE).
+    /// The FFN of trunk layer `layer`, or `None` past the trunk.
     #[must_use]
-    pub const fn is_dense_ffn(&self, layer: usize) -> bool {
-        layer < self.dense_lead
+    pub fn ffn(&self, layer: usize) -> Option<Glm5Ffn> {
+        match layer {
+            l if l >= self.mixers.len() => None,
+            l if l < self.dense_lead => Some(Glm5Ffn::Dense),
+            _ => Some(Glm5Ffn::Moe),
+        }
     }
 
     /// Draft (NextN) blocks after the trunk.
@@ -195,6 +208,7 @@ impl Glm5Spec {
     /// `hc_*_fn` matrix (`HC_MIX` rows) to get the `mixes` for [`McHyperConnection::coefficients`].
     pub fn hc_normalize(&self, streams: &[f32], out: &mut [f32]) -> Result<(), Glm5Error> {
         check_len("streams", HC_STREAMS * self.hidden, streams.len())?;
+        check_len("normalised streams", HC_STREAMS * self.hidden, out.len())?;
         rms_norm(streams, self.rms_eps, out)?;
         Ok(())
     }
@@ -401,6 +415,10 @@ mod tests {
         assert!(Glm5Spec::new(8, kda(), 0, 0, f32::NAN, 1e-6, 20).is_err());
         assert!(Glm5Spec::new(8, kda(), 0, 0, 1e-5, 0.0, 20).is_err());
         assert!(Glm5Spec::new(8, kda(), 0, 0, 1e-5, 1e-6, 0).is_err());
+        let s = Glm5Spec::new(8, kda(), 3, 0, 1e-5, 1e-6, 20);
+        let ffns = s.map(|s| (0..5).map(|l| s.ffn(l)).collect::<Vec<_>>());
+        let (d, m) = (Some(Glm5Ffn::Dense), Some(Glm5Ffn::Moe));
+        assert_eq!(ffns, Ok(vec![d, d, d, m, None]));
     }
 
     #[test]

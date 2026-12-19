@@ -604,6 +604,23 @@ mod tests {
     }
 
     #[test]
+    fn mat_vec_checks_the_matrix_against_rows_and_width() -> Result<(), QuantError> {
+        let x = vec![0.5_f32; QK8_0];
+        let row = QuantType::Q8_0.row_bytes(QK8_0)?;
+        let mut out = [0.0_f32; 2];
+        assert_eq!(
+            mat_vec(DotWeight::Q8_0, &vec![0_u8; row], &x, &mut out),
+            Err(QuantError::InvalidBlockLength {
+                expected: 2 * row,
+                actual: row
+            })
+        );
+        mat_vec(DotWeight::Q8_0, &vec![0_u8; 2 * row], &x, &mut out)?;
+        assert_eq!(out, [0.0, 0.0]);
+        Ok(())
+    }
+
+    #[test]
     fn q8_k_keeps_the_sums_of_sixteen_and_the_signed_max_maps_to_minus_127()
     -> Result<(), QuantError> {
         let x: Vec<f32> = (0..QK_K).map(|i| (i as f32 - 100.0) / 64.0).collect();
