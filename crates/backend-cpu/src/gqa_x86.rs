@@ -652,6 +652,26 @@ mod tests {
                 "AVX2 split-GQA {:?} max_err={max_err}",
                 view.precision()
             );
+
+            let expected_bits: Vec<u32> = got_out.iter().map(|v| v.to_bits()).collect();
+            for threads in [1usize, 2, 8] {
+                let mut other_backend = CpuBackend::host_ddr5_profile_with_threads(64, threads)?;
+                let mut other_out = vec![0.0_f32; q_dim];
+                other_backend.execute_gqa_decode_step(
+                    spec,
+                    &q,
+                    Some(&gate),
+                    view,
+                    &mut other_out,
+                )?;
+                let other_bits: Vec<u32> = other_out.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(
+                    other_bits,
+                    expected_bits,
+                    "host GQA {:?} must be bit-identical across thread counts (4 vs {threads})",
+                    view.precision()
+                );
+            }
         }
 
         // Verify ungated (`output_gate = false`, `gate = None`) path over multi-threaded pool.
