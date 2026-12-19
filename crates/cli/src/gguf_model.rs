@@ -2579,7 +2579,7 @@ impl fmt::Display for GgufModelError {
 impl std::error::Error for GgufModelError {}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::Write;
     use std::path::Path;
 
@@ -2588,6 +2588,7 @@ mod tests {
     use fwe_formats::gguf::{GGUF_MAGIC, GGUF_VERSION};
     use fwe_formats::tokenizer::BpeTokenizer;
     use fwe_runtime::model::{Qwen35Runner, argmax_token};
+    use fwe_runtime::runner::{DraftHead, ModelRunner};
 
     use super::*;
 
@@ -2696,7 +2697,7 @@ mod tests {
         out
     }
 
-    fn write_tiny_qwen35_gguf(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) fn write_tiny_qwen35_gguf(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         // Tiny valid Qwen3.8 geometry: 4 trunk layers (3 GDN + 1 FullAttn) + 1 MTP layer.
         let h = 256usize;
         let inter = 256usize;
@@ -3139,7 +3140,9 @@ mod tests {
             seq_logits.extend_from_slice(r_seq.forward_columns(&mut model, &[tok])?);
         }
         let mut r_batch = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
-        let batch_logits = r_batch.forward_columns(&mut model, &prompt_ids)?.to_vec();
+        let batch_logits = r_batch
+            .forward_all_column_logits(&mut model, &prompt_ids)?
+            .to_vec();
         for (i, (&a, &b)) in seq_logits.iter().zip(batch_logits.iter()).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "K=3 vs K=1 logit mismatch at {i}");
         }
@@ -3156,7 +3159,7 @@ mod tests {
         for prec in [KvPrecision::F16, KvPrecision::Q8_0] {
             let mut r = Qwen35Runner::new_boxed(cfg.clone(), 32, prec)?;
             let logits = r.forward_columns(&mut model, &prompt_ids)?;
-            let tok = argmax_token(&logits[2 * vocab..3 * vocab])?;
+            let tok = argmax_token(logits)?;
             assert!((tok as usize) < vocab);
         }
 
@@ -3168,7 +3171,7 @@ mod tests {
         assert!(fpga_model.fpga_ddr4_used_bytes() > 0);
         let mut r_fpga = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
         let fpga_logits = r_fpga
-            .forward_columns(&mut fpga_model, &prompt_ids)?
+            .forward_all_column_logits(&mut fpga_model, &prompt_ids)?
             .to_vec();
         assert!(fpga_model.fpga_jobs() > 0);
         for (i, (&a, &b)) in batch_logits.iter().zip(fpga_logits.iter()).enumerate() {
@@ -3201,7 +3204,7 @@ mod tests {
             GgufCpuModel::from_gguf(&mut gguf_bypass, 4, 0, None, Some(&bypass_cfg))?;
         let mut r_bypass = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
         let bypass_logits = r_bypass
-            .forward_columns(&mut bypass_model, &prompt_ids)?
+            .forward_all_column_logits(&mut bypass_model, &prompt_ids)?
             .to_vec();
         assert_eq!(
             bypass_model.fpga_jobs(),
@@ -3268,7 +3271,7 @@ mod tests {
         let mut r_bundle =
             Qwen35Runner::new_boxed(bundle_model.config().clone(), 32, KvPrecision::F32)?;
         let bundle_logits = r_bundle
-            .forward_columns(&mut bundle_model, &prompt_ids)?
+            .forward_all_column_logits(&mut bundle_model, &prompt_ids)?
             .to_vec();
         for (i, (&a, &b)) in batch_logits.iter().zip(bundle_logits.iter()).enumerate() {
             assert_eq!(
@@ -3305,7 +3308,7 @@ mod tests {
         let mut r_cptc_k3 =
             Qwen35Runner::new_boxed(cptc_model.config().clone(), 32, KvPrecision::F32)?;
         let cptc_batch = r_cptc_k3
-            .forward_columns(&mut cptc_model, &prompt_ids)?
+            .forward_all_column_logits(&mut cptc_model, &prompt_ids)?
             .to_vec();
         for (i, (&a, &b)) in cptc_seq.iter().zip(cptc_batch.iter()).enumerate() {
             assert_eq!(
