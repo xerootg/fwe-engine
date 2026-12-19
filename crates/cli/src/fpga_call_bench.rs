@@ -18,7 +18,7 @@ use fwe_core::tensor::ColumnBatch;
 use fwe_runtime::model::ProjectionOp;
 
 use crate::call_trace::{self, CallPath, CallRecord, CallSpans, CallTrace};
-use crate::gguf_model::{DEFAULT_FPGA_MAX_K, FpgaRowSplit, Iq4XsProjection};
+use crate::gguf_model::{DEFAULT_FPGA_MAX_K, FpgaCounters, FpgaRowSplit, Iq4XsProjection};
 
 const USAGE: &str = "usage: fwe bench-fpga-calls [--dev /dev/xdma0] [--threads N] [--fpga-cpu N] \
                      [--shares 0.05,0.11] [--k 1,2] [--iters N] [--warmup N] [--probe on|off] [--out-dir DIR]";
@@ -260,6 +260,8 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
         }
         fpga.set_call_probe(a.probe)?;
         let mut trace = CallTrace::with_capacity(calls_per_share);
+        let mut host_counters = FpgaCounters::default();
+        let mut split_counters = FpgaCounters::default();
 
         for iter in 0..a.warmup + a.iters {
             let keep = iter >= a.warmup;
@@ -282,6 +284,7 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
                                 host[idx].execute(
                                     &mut cpu,
                                     None,
+                                    &mut host_counters,
                                     probe,
                                     &mut q8k,
                                     &mut split_scratch,
@@ -291,19 +294,19 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
                                 )?;
                                 0
                             }
-                            CallPath::Split => {
-                                split[idx].execute(
-                                    &mut cpu,
-                                    Some(&mut fpga),
-                                    probe,
-                                    &mut q8k,
-                                    &mut split_scratch,
-                                    cols,
-                                    input,
-                                    &mut out[..k * s.out_dim],
-                                )?;
-                                split[idx].fpga_rows()
-                            }
+                            CallPath::Split => execute_bench_split_call(
+                                &split[idx],
+                                &mut cpu,
+                                &mut fpga,
+                                &mut split_counters,
+                                probe,
+                                &mut q8k,
+                                &mut split_scratch,
+                                cols,
+                                input,
+                                &mut out[..k * s.out_dim],
+                                share,
+                            )?,
                             CallPath::FpgaOnly => {
                                 let rows = split[idx].fpga_rows();
                                 split[idx].execute_fpga_only(
@@ -343,9 +346,11 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
 
         println!();
         println!(
-            "== share {share}: FPGA rows gate/up {} of {inter}, down {} of {h}",
+            "== share {share}: FPGA rows gate/up {} of {inter}, down {} of {h} ({} split FPGA jobs, {} faults)",
             split[0].fpga_rows(),
-            split[2].fpga_rows()
+            split[2].fpga_rows(),
+            split_counters.stats.jobs,
+            split_counters.faults,
         );
         print!("{}", call_trace::summarize(trace.records(), None));
         if let Some(dir) = &a.out_dir {
@@ -357,4 +362,126 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
         }
     }
     Ok(())
+}
+
+/// Runs one `CallPath::Split` projection for `bench-fpga-calls` and rejects any card fault so
+/// CPU fallback rows can never be timed and reported as a split FPGA call.
+#[allow(clippy::too_many_arguments)]
+fn execute_bench_split_call(
+    proj: &Iq4XsProjection,
+    cpu: &mut CpuBackend,
+    fpga: &mut FpgaBackend,
+    counters: &mut FpgaCounters,
+    probe: Option<&mut CallSpans>,
+    q8k: &mut [Q8KBlock],
+    split_scratch: &mut [f32],
+    cols: ColumnBatch,
+    input: &[f32],
+    output: &mut [f32],
+    share: f64,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    proj.execute(
+        cpu,
+        Some(fpga),
+        counters,
+        probe,
+        q8k,
+        split_scratch,
+        cols,
+        input,
+        output,
+    )?;
+    if counters.faults > 0 || counters.faulted {
+        return Err(format!(
+            "FPGA fault during bench-fpga-calls at share {share}, K={} (faults={}): refusing to record CPU fallback as Split",
+            cols.get(),
+            counters.faults,
+        )
+        .into());
+    }
+    Ok(proj.fpga_rows())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_bench_call_fails_immediately_on_fpga_fault() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (in_dim, out_dim, k) = (QK_K, 64usize, 2usize);
+        let sb = in_dim / QK_K;
+        let mut rng = Rng(0x1234_5678_9ABC_DEF0);
+        let blocks = rng.iq4_xs_blocks(out_dim * sb);
+        let mut cpu = CpuBackend::host_ddr5_profile_with_threads(1, 2)?;
+        let profile = FpgaBoardProfile::kintex_ku5p(false)?;
+        let mut placed_on = FpgaBackend::new_simulated_async(profile.clone(), out_dim, 4, None)?;
+        let split = Iq4XsProjection::place(
+            blocks,
+            in_dim,
+            out_dim,
+            Some((
+                &mut placed_on,
+                FpgaRowSplit {
+                    share: 0.25,
+                    max_k: DEFAULT_FPGA_MAX_K,
+                    prefill_tiles: true,
+                },
+            )),
+        )?;
+        assert!(split.fpga_rows() > 0);
+
+        let mut input = vec![0.0_f32; k * in_dim];
+        rng.fill(&mut input);
+        let mut q8k = vec![Q8KBlock::zero(); k * sb];
+        let mut scratch = vec![0.0_f32; k * out_dim];
+        let mut out = vec![0.0_f32; k * out_dim];
+        let cols = ColumnBatch::new(k)?;
+
+        // Healthy card succeeds with zero faults.
+        let mut ok_counters = FpgaCounters::default();
+        let rows = execute_bench_split_call(
+            &split,
+            &mut cpu,
+            &mut placed_on,
+            &mut ok_counters,
+            None,
+            &mut q8k,
+            &mut scratch,
+            cols,
+            &input,
+            &mut out,
+            0.25,
+        )?;
+        assert_eq!(rows, split.fpga_rows());
+        assert_eq!(ok_counters.faults, 0);
+        assert_eq!(ok_counters.stats.jobs, 1);
+
+        // Unuploaded / faulted card causes `LoadedMatrix::execute` to fall back to CPU, which
+        // `execute_bench_split_call` must surface as a benchmark failure instead of timing it.
+        let mut faulty = FpgaBackend::new_simulated_async(profile, out_dim, 4, None)?;
+        let mut bad_counters = FpgaCounters::default();
+        let Err(err) = execute_bench_split_call(
+            &split,
+            &mut cpu,
+            &mut faulty,
+            &mut bad_counters,
+            None,
+            &mut q8k,
+            &mut scratch,
+            cols,
+            &input,
+            &mut out,
+            0.25,
+        ) else {
+            return Err("faulted Split call must fail the benchmark".into());
+        };
+        assert!(
+            err.to_string()
+                .contains("FPGA fault during bench-fpga-calls")
+        );
+        assert_eq!(bad_counters.faults, 1);
+        assert!(bad_counters.faulted);
+        Ok(())
+    }
 }

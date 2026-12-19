@@ -397,6 +397,8 @@ enum FpgaTransport {
         slices: Vec<(UploadedWeightSlice, Vec<Iq4XsBlock>)>,
         /// Columns per simulated engine job (the `K_MAX` a bitstream would report).
         job_columns: usize,
+        /// Whether the simulated bitstream exposes a descriptor queue (`Q_PARAMS != 0`).
+        has_queue: bool,
     },
     AsyncWorker(Box<AsyncFpgaWorker>),
 }
@@ -436,6 +438,7 @@ impl FpgaBackend {
             transport: FpgaTransport::Simulated {
                 slices: Vec::new(),
                 job_columns,
+                has_queue: true,
             },
             bound_slice: None,
             last_stats: None,
@@ -451,12 +454,34 @@ impl FpgaBackend {
         job_columns: usize,
         pin_cpu: Option<usize>,
     ) -> Result<Self, FpgaError> {
+        Self::new_simulated_async_with_queue(profile, max_rows, job_columns, pin_cpu, true)
+    }
+
+    /// Creates a simulated async FPGA backend modelling an older single-job bitstream without
+    /// a descriptor queue (`queue_depth() == None`, `Q_PARAMS == 0`).
+    pub fn new_simulated_async_without_queue(
+        profile: FpgaBoardProfile,
+        max_rows: usize,
+        job_columns: usize,
+        pin_cpu: Option<usize>,
+    ) -> Result<Self, FpgaError> {
+        Self::new_simulated_async_with_queue(profile, max_rows, job_columns, pin_cpu, false)
+    }
+
+    fn new_simulated_async_with_queue(
+        profile: FpgaBoardProfile,
+        max_rows: usize,
+        job_columns: usize,
+        pin_cpu: Option<usize>,
+        has_queue: bool,
+    ) -> Result<Self, FpgaError> {
         let job_columns = validate_job_columns(job_columns)?;
         let cap = profile.weight_region_bytes();
         let worker = AsyncFpgaWorker::spawn(
             WorkerExecutor::Simulated {
                 slices: Vec::new(),
                 job_columns,
+                has_queue,
             },
             max_rows,
             pin_cpu,
@@ -703,6 +728,7 @@ impl FpgaBackend {
             FpgaTransport::Simulated {
                 slices,
                 job_columns,
+                ..
             } => {
                 let job_columns = *job_columns;
                 let layout = BatchLayout::new(job_columns, slice.rows, k)?;
@@ -854,7 +880,9 @@ impl FpgaBackend {
     #[must_use]
     pub fn queue_depth(&self) -> Option<usize> {
         match &self.transport {
-            FpgaTransport::Simulated { .. } => Some(queue::SIMULATED_QUEUE_DEPTH),
+            FpgaTransport::Simulated { has_queue, .. } => {
+                has_queue.then_some(queue::SIMULATED_QUEUE_DEPTH)
+            }
             FpgaTransport::AsyncWorker(worker) => worker.queue_depth(),
         }
     }
@@ -873,7 +901,11 @@ impl FpgaBackend {
             FpgaTransport::Simulated {
                 slices,
                 job_columns,
+                has_queue,
             } => {
+                if !*has_queue {
+                    return Err(FpgaError::Xdma(XdmaError::QueueUnsupported { q_params: 0 }));
+                }
                 let mut stage = vec![0u8; DDR4_QUEUE_STAGE_BYTES];
                 let plan = queue::QueuePlan::build(
                     acts,

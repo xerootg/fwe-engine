@@ -16,7 +16,7 @@ use fwe_backend_cuda::{
 use fwe_backend_fpga::{
     BatchActivation, BatchJob, ColumnMajorOut, DDR4_RES_SLOT_BYTES, FPGA_AXI_BEAT_BYTES,
     FPGA_MAX_SUPER_BLOCKS, FPGA_ROWS_PER_GROUP, FpgaBackend, FpgaBatchPending, FpgaBoardProfile,
-    FpgaError, FpgaPending, QueuePlanError, UploadedWeightSlice, XdmaJobStats,
+    FpgaError, FpgaPending, QueuePlanError, UploadedWeightSlice, XdmaError, XdmaJobStats,
     burst_weight_byte_len, chunk_columns,
 };
 use fwe_core::attention::{KvCacheView, KvPrecision};
@@ -43,7 +43,9 @@ enum FpgaSplitTransport {
         dev_prefix: String,
     },
     #[cfg(test)]
-    Simulated,
+    Simulated {
+        has_queue: bool,
+    },
 }
 
 /// Default share of each dense Qwen3.8 FFN matrix's rows offloaded to the FPGA when
@@ -128,12 +130,22 @@ impl FpgaSplitConfig {
     pub fn simulated(row_share: f64) -> Result<Self, GgufModelError> {
         Self::validate_share(row_share)?;
         Ok(Self {
-            transport: FpgaSplitTransport::Simulated,
+            transport: FpgaSplitTransport::Simulated { has_queue: true },
             row_share: Some(row_share),
             pin_cpu: None,
             max_k: DEFAULT_FPGA_MAX_K,
             prefill_tiles: true,
         })
+    }
+
+    /// Simulates an older single-job bitstream without a descriptor queue (`queue_depth() == None`).
+    #[cfg(test)]
+    #[must_use]
+    pub fn without_simulated_queue(mut self) -> Self {
+        if let FpgaSplitTransport::Simulated { has_queue } = &mut self.transport {
+            *has_queue = false;
+        }
+        self
     }
 
     /// Sets an optional Linux CPU index to pin the dedicated async FPGA worker thread onto
@@ -182,12 +194,21 @@ impl FpgaSplitConfig {
         let profile = FpgaBoardProfile::kintex_ku5p(false).map_err(FpgaError::Backend)?;
         match &self.transport {
             #[cfg(test)]
-            FpgaSplitTransport::Simulated => FpgaBackend::new_simulated_async(
+            FpgaSplitTransport::Simulated { has_queue: true } => FpgaBackend::new_simulated_async(
                 profile,
                 max_rows,
                 fwe_backend_fpga::KCOLUMN_ENGINE_K_MAX,
                 self.pin_cpu,
             ),
+            #[cfg(test)]
+            FpgaSplitTransport::Simulated { has_queue: false } => {
+                FpgaBackend::new_simulated_async_without_queue(
+                    profile,
+                    max_rows,
+                    fwe_backend_fpga::KCOLUMN_ENGINE_K_MAX,
+                    self.pin_cpu,
+                )
+            }
             FpgaSplitTransport::Xdma { dev_prefix } => {
                 FpgaBackend::open_xdma_with_cpu(dev_prefix, profile, max_rows, self.pin_cpu)
             }
@@ -199,6 +220,7 @@ impl FpgaSplitConfig {
         self.max_k
     }
 
+    #[cfg(test)]
     #[must_use]
     pub const fn prefill_tiles(&self) -> bool {
         self.prefill_tiles
@@ -595,7 +617,7 @@ impl LoadedMatrix {
                         out_dim,
                         fpga_rows,
                         fpga_max_k: split.max_k,
-                        prefill_tiles: split.prefill_tiles,
+                        prefill_tiles: split.prefill_tiles && fpga_dev.queue_depth().is_some(),
                         sb_per_row,
                     });
                 }
@@ -755,8 +777,9 @@ impl LoadedMatrix {
                     quantize_activations_q8k(backend, input, in_dim, k, *sb_per_row, q8k_scratch)?;
                 let quant_ns = lap.next();
                 let tiled = k > *fpga_max_k;
-                if tiled && !*prefill_tiles {
-                    // Prefill tiling switched off: the card idles and the host takes every row.
+                if fpga_counters.faulted || (tiled && !*prefill_tiles) {
+                    // Card bypassed after an earlier fault, or prefill tiling switched off:
+                    // the card stays untouched and the host takes every row.
                     backend
                         .execute_iq4_xs_direct(
                             all_cpu_blocks,
@@ -766,7 +789,7 @@ impl LoadedMatrix {
                             columns,
                             output,
                         )
-                        .map_err(|_| ModelError::WeightProvider("CPU prefill execution failed"))?;
+                        .map_err(|_| ModelError::WeightProvider("CPU IQ4_XS execution failed"))?;
                     if let Some(s) = spans {
                         *s = CallSpans {
                             quant_ns,
@@ -865,11 +888,23 @@ impl LoadedMatrix {
                 cpu_res.map_err(|_| ModelError::WeightProvider("CPU split execution failed"))?;
                 // 4. A card fault (submit, finish or a job the engine flagged) never fails the
                 //    call: the host computes the card's rows with the same kernel, so the output
-                //    stays bit-exact, and the fault is counted for the profile line.
+                //    stays bit-exact, and latches `fpga_counters.faulted` so later calls bypass
+                //    the wedged card immediately instead of paying a 2 s timeout on every matmul.
                 match fpga_res {
-                    Ok(st) => fpga_counters.stats.saturating_add_assign(st),
-                    Err(_) => {
+                    Ok(st) => {
+                        fpga_counters.stats.saturating_add_assign(st);
+                        if tiled {
+                            fpga_counters.tiled_calls = fpga_counters.tiled_calls.saturating_add(1);
+                        }
+                    }
+                    Err(err) => {
                         fpga_counters.faults = fpga_counters.faults.saturating_add(1);
+                        if !fpga_counters.faulted {
+                            fpga_counters.faulted = true;
+                            eprintln!(
+                                "warning: FPGA split call failed ({err}); bypassing the FPGA card and running all rows on the CPU for the rest of this model's lifetime"
+                            );
+                        }
                         if k == 1 {
                             backend.execute_iq4_xs_direct(
                                 fpga_blocks,
@@ -903,9 +938,6 @@ impl LoadedMatrix {
                             ModelError::WeightProvider("CPU fallback for FPGA rows failed")
                         })?;
                     }
-                }
-                if tiled {
-                    fpga_counters.tiled_calls = fpga_counters.tiled_calls.saturating_add(1);
                 }
                 // 5. K columns: place each column's CPU rows `[fpga_rows..out_dim)`.
                 if k > 1 {
@@ -957,6 +989,9 @@ pub struct FpgaCounters {
     pub faults: u64,
     /// Calls wider than `fpga_max_k` that ran as one descriptor-queue batch of column tiles.
     pub tiled_calls: u64,
+    /// Set on the first card fault so every later call skips FPGA submission and runs all rows
+    /// on the host instead of blocking on repeated hardware timeouts.
+    pub faulted: bool,
 }
 
 /// FPGA work in flight for one split call.
@@ -996,7 +1031,9 @@ fn submit_column_tiles(
 ) -> Result<FpgaBatchPending, FpgaError> {
     let tile = tile_columns(fpga_dev, slice.rows(), max_k)?;
     let n_tiles = k.div_ceil(tile);
-    let depth = fpga_dev.queue_depth().unwrap_or(0);
+    let Some(depth) = fpga_dev.queue_depth() else {
+        return Err(FpgaError::Xdma(XdmaError::QueueUnsupported { q_params: 0 }));
+    };
     if n_tiles > depth {
         return Err(FpgaError::Queue(QueuePlanError::TooManyJobs {
             jobs: n_tiles,
@@ -1101,34 +1138,33 @@ impl Iq4XsProjection {
         self.0.out_dim()
     }
 
-    /// The model's projection call (`LoadedMatrix::execute`), recording `spans` when given;
-    /// returns the call's FPGA counters (all zero on a host-only call).
+    /// The model's projection call (`LoadedMatrix::execute`), recording `spans` when given and
+    /// accumulating FPGA telemetry and fault-latch state into `fpga_counters`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute(
         &self,
         backend: &mut CpuBackend,
         fpga: Option<&mut FpgaBackend>,
+        fpga_counters: &mut FpgaCounters,
         spans: Option<&mut CallSpans>,
         q8k_scratch: &mut [Q8KBlock],
         split_cpu_scratch: &mut [f32],
         columns: ColumnBatch,
         input: &[f32],
         output: &mut [f32],
-    ) -> Result<FpgaCounters, ModelError> {
-        let mut counters = FpgaCounters::default();
+    ) -> Result<(), ModelError> {
         self.0.execute(
             backend,
             None,
             fpga,
-            &mut counters,
+            fpga_counters,
             spans,
             q8k_scratch,
             split_cpu_scratch,
             columns,
             input,
             output,
-        )?;
-        Ok(counters)
+        )
     }
 
     /// Only the FPGA rows of a split projection with the CPU matmul idle: quantize on the `cpu`
@@ -1430,7 +1466,14 @@ impl GgufCpuModel {
         let mut fpga = if let Some(fcfg) = fpga_cfg {
             let max_fpga_rows = inter.max(h).min(DDR4_RES_SLOT_BYTES / 4);
             let dev = fcfg.open(max_fpga_rows).map_err(GgufModelError::Fpga)?;
-            Some((dev, fcfg.row_split(DEFAULT_FPGA_SHARE)))
+            let mut split = fcfg.row_split(DEFAULT_FPGA_SHARE);
+            if split.prefill_tiles && dev.queue_depth().is_none() {
+                eprintln!(
+                    "warning: the FPGA bitstream has no descriptor queue (Q_PARAMS reads 0); prefill tiling is disabled"
+                );
+                split.prefill_tiles = false;
+            }
+            Some((dev, split))
         } else {
             None
         };
@@ -1857,7 +1900,10 @@ impl GgufCpuModel {
             .checked_mul(max_sb)
             .ok_or(GgufModelError::DimensionOverflow)?;
         let q8k_scratch = vec![Q8KBlock::zero(); q8k_len];
-        let fpga_backend = fpga.map(|(dev, _)| dev);
+        let (fpga_backend, fpga_prefill_tiles) = match fpga {
+            Some((dev, split)) => (Some(dev), split.prefill_tiles),
+            None => (None, false),
+        };
         let split_cpu_scratch = if fpga_backend.is_some() {
             let split_cap = MAX_BATCH_COLUMNS
                 .checked_mul(inter.max(h))
@@ -1882,7 +1928,7 @@ impl GgufCpuModel {
             cuda,
             fpga: fpga_backend,
             fpga_counters: FpgaCounters::default(),
-            fpga_prefill_tiles: fpga_cfg.is_some_and(FpgaSplitConfig::prefill_tiles),
+            fpga_prefill_tiles,
             profile_enabled: false,
             profile: ModelProfile::default(),
             q8k_scratch,
@@ -1998,6 +2044,13 @@ impl GgufCpuModel {
     #[must_use]
     pub const fn fpga_faults(&self) -> u64 {
         self.fpga_counters.faults
+    }
+
+    /// Whether a card fault has latched the FPGA split into permanent CPU bypass for this model.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn fpga_faulted(&self) -> bool {
+        self.fpga_counters.faulted
     }
 
     /// Split calls wider than `fpga_max_k` that ran as one tiled descriptor-queue batch.
@@ -3633,9 +3686,11 @@ pub(crate) mod tests {
         let mut scratch = vec![0.0_f32; k * out_dim];
         let mut want = vec![0.0_f32; k * out_dim];
         let mut spans = CallSpans::default();
-        let counters = host.execute(
+        let mut counters = FpgaCounters::default();
+        host.execute(
             cpu,
             None,
+            &mut counters,
             Some(&mut spans),
             &mut q8k,
             &mut scratch,
@@ -3718,9 +3773,11 @@ pub(crate) mod tests {
             let mut scratch = vec![0.0_f32; k * out_dim];
             let mut got = vec![0.0_f32; k * out_dim];
             let mut spans = CallSpans::default();
-            let counters = split.execute(
+            let mut counters = FpgaCounters::default();
+            split.execute(
                 &mut cpu,
                 Some(&mut fpga),
+                &mut counters,
                 Some(&mut spans),
                 &mut q8k,
                 &mut scratch,
@@ -3771,9 +3828,11 @@ pub(crate) mod tests {
         let mut scratch = vec![0.0_f32; k * out_dim];
         // Poison the output so an unwritten result would show.
         let mut got = vec![f32::NAN; k * out_dim];
-        let counters = split.execute(
+        let mut counters = FpgaCounters::default();
+        split.execute(
             &mut cpu,
             Some(&mut fpga),
+            &mut counters,
             None,
             &mut q8k,
             &mut scratch,
@@ -3797,8 +3856,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn card_fault_falls_back_to_the_host_rows_bit_for_bit() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn card_fault_falls_back_to_the_host_rows_and_latches_bypass_for_later_calls()
+    -> Result<(), Box<dyn std::error::Error>> {
         let (in_dim, out_dim) = (2 * QK_K, 64usize);
         let sb = in_dim / QK_K;
         let blocks = synthetic_iq4xs_blocks(in_dim, out_dim);
@@ -3813,17 +3872,19 @@ pub(crate) mod tests {
         )?;
         // A card that never saw the upload: every job it is given faults, in both the
         // single-job (k = 1 in place, k = 2 through scratch) and the tiled (k = 5) path.
-        let mut faulty = FpgaBackend::new_simulated_async(profile, out_dim, 4, None)?;
-        for (k, tiled) in [(1usize, 0u64), (2, 0), (5, 1)] {
+        let mut faulty = FpgaBackend::new_simulated_async(profile.clone(), out_dim, 4, None)?;
+        for k in [1usize, 2, 5] {
             let want = host_reference(&mut cpu, &blocks, in_dim, out_dim, k)?;
             let input = synthetic_columns(k, in_dim);
             let mut q8k = vec![Q8KBlock::zero(); k * sb];
             let mut scratch = vec![0.0_f32; k * out_dim];
             let mut got = vec![f32::NAN; k * out_dim];
             let mut spans = CallSpans::default();
-            let counters = split.execute(
+            let mut counters = FpgaCounters::default();
+            split.execute(
                 &mut cpu,
                 Some(&mut faulty),
+                &mut counters,
                 Some(&mut spans),
                 &mut q8k,
                 &mut scratch,
@@ -3831,22 +3892,80 @@ pub(crate) mod tests {
                 &input,
                 &mut got,
             )?;
-            assert!(spans.fpga, "k={k}: the card was attempted");
+            assert!(
+                spans.fpga,
+                "k={k}: the card was attempted on the first call"
+            );
+            assert!(counters.faulted, "k={k}: first fault latches bypass");
             assert_eq!(counters.faults, 1, "k={k}: one fault counted");
             assert_eq!(counters.stats.jobs, 0, "k={k}: no job completed");
-            assert_eq!(counters.tiled_calls, tiled, "k={k}");
+            assert_eq!(
+                counters.tiled_calls, 0,
+                "k={k}: faulted batch did not complete"
+            );
             assert_bit_exact(&want, &got, &format!("k={k} fault fallback vs host"));
+
+            // Calling again with the same `FpgaCounters` never reaches the card — neither on
+            // the faulty backend (would increment `faults`) nor on `placed_on` (would run jobs).
+            let mut got_second = vec![f32::NAN; k * out_dim];
+            let mut spans_second = CallSpans::default();
+            split.execute(
+                &mut cpu,
+                Some(&mut faulty),
+                &mut counters,
+                Some(&mut spans_second),
+                &mut q8k,
+                &mut scratch,
+                ColumnBatch::new(k)?,
+                &input,
+                &mut got_second,
+            )?;
+            assert!(
+                !spans_second.fpga,
+                "k={k}: second call bypassed the faulty card"
+            );
+            assert_eq!(counters.faults, 1, "k={k}: no second fault");
+            assert_eq!(counters.stats.jobs, 0, "k={k}: no jobs issued");
+            assert_bit_exact(&want, &got_second, &format!("k={k} second call on faulty"));
+
+            let mut got_healthy_bypassed = vec![f32::NAN; k * out_dim];
+            let mut spans_third = CallSpans::default();
+            split.execute(
+                &mut cpu,
+                Some(&mut placed_on),
+                &mut counters,
+                Some(&mut spans_third),
+                &mut q8k,
+                &mut scratch,
+                ColumnBatch::new(k)?,
+                &input,
+                &mut got_healthy_bypassed,
+            )?;
+            assert!(
+                !spans_third.fpga,
+                "k={k}: latched bypass never submits even to a live uploaded card"
+            );
+            assert_eq!(counters.stats.jobs, 0, "k={k}: placed_on stayed untouched");
+            assert_eq!(counters.faults, 1);
+            assert_bit_exact(
+                &want,
+                &got_healthy_bypassed,
+                &format!("k={k} latched bypass vs host"),
+            );
         }
-        // The healthy card still works afterwards (the fallback touched nothing shared).
+
+        // With fresh counters, the healthy card still works afterwards.
         let k = 5;
         let want = host_reference(&mut cpu, &blocks, in_dim, out_dim, k)?;
         let input = synthetic_columns(k, in_dim);
         let mut q8k = vec![Q8KBlock::zero(); k * sb];
         let mut scratch = vec![0.0_f32; k * out_dim];
         let mut got = vec![0.0_f32; k * out_dim];
-        let counters = split.execute(
+        let mut counters = FpgaCounters::default();
+        split.execute(
             &mut cpu,
             Some(&mut placed_on),
+            &mut counters,
             None,
             &mut q8k,
             &mut scratch,
@@ -3854,8 +3973,68 @@ pub(crate) mod tests {
             &input,
             &mut got,
         )?;
+        assert!(!counters.faulted);
         assert_eq!((counters.faults, counters.stats.jobs), (0, 2));
-        assert_bit_exact(&want, &got, "healthy card after faults");
+        assert_bit_exact(&want, &got, "healthy card with fresh counters");
+
+        // End-to-end model check: across 12 split FFN matrices and two forward calls (prefill +
+        // decode), a wedged card faults once on matrix 0 and every later matrix/token bypasses it.
+        let dir = tempfile::tempdir()?;
+        let gguf_path = dir.path().join("tiny_fault_latch.gguf");
+        write_tiny_qwen35_gguf(&gguf_path)?;
+        let mut gguf_cpu = GgufFile::open(&gguf_path)?;
+        let tok = BpeTokenizer::from_gguf(&mut gguf_cpu)?;
+        let prompt_ids = tok.encode("Hi!", true);
+        let mut cpu_model = GgufCpuModel::from_gguf(&mut gguf_cpu, 2, 0, None, None)?;
+        let cfg = cpu_model.config().clone();
+        let mut r_cpu = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let want_prefill = r_cpu
+            .forward_all_column_logits(&mut cpu_model, &prompt_ids)?
+            .to_vec();
+        let want_decode = r_cpu
+            .forward_columns(&mut cpu_model, &[prompt_ids[0]])?
+            .to_vec();
+
+        let fpga_cfg = FpgaSplitConfig::simulated(0.25)?.with_max_k(2)?;
+        let mut gguf_fpga = GgufFile::open(&gguf_path)?;
+        let mut fpga_model = GgufCpuModel::from_gguf(&mut gguf_fpga, 2, 0, None, Some(&fpga_cfg))?;
+        let n_split = fpga_model.fpga_split_matrices();
+        assert!(n_split >= 4);
+        // Swap in a fresh device that lacks the uploaded slices so any submission faults.
+        fpga_model.fpga = Some(FpgaBackend::new_simulated_async(profile, 512, 4, None)?);
+        fpga_model.set_profile_enabled(true);
+        let mut r_fpga = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        let got_prefill = r_fpga
+            .forward_all_column_logits(&mut fpga_model, &prompt_ids)?
+            .to_vec();
+        assert!(fpga_model.fpga_faulted());
+        assert_eq!(
+            fpga_model.fpga_faults(),
+            1,
+            "only the first matrix reached the card"
+        );
+        assert_eq!(fpga_model.fpga_jobs(), 0);
+        assert_eq!(fpga_model.profile().fpga_split_calls, 1);
+        assert_bit_exact(
+            &want_prefill,
+            &got_prefill,
+            "model prefill after first fault",
+        );
+
+        let got_decode = r_fpga
+            .forward_columns(&mut fpga_model, &[prompt_ids[0]])?
+            .to_vec();
+        assert_eq!(
+            fpga_model.fpga_faults(),
+            1,
+            "second forward call never reached the faulted card"
+        );
+        assert_eq!(fpga_model.profile().fpga_split_calls, 1);
+        assert_bit_exact(
+            &want_decode,
+            &got_decode,
+            "model decode bypassed after fault",
+        );
         Ok(())
     }
 
@@ -3887,9 +4066,11 @@ pub(crate) mod tests {
             let mut scratch = vec![0.0_f32; k * out_dim];
             let mut got = vec![0.0_f32; k * out_dim];
             let mut spans = CallSpans::default();
-            let counters = split.execute(
+            let mut counters = FpgaCounters::default();
+            split.execute(
                 &mut cpu,
                 Some(&mut fpga),
+                &mut counters,
                 Some(&mut spans),
                 &mut q8k,
                 &mut scratch,
@@ -3962,9 +4143,11 @@ pub(crate) mod tests {
         assert!(rows > 0 && rows < out_dim);
 
         let mut got = vec![0.0_f32; k * out_dim];
+        let mut counters = FpgaCounters::default();
         split.execute(
             &mut cpu,
             Some(&mut fpga),
+            &mut counters,
             Some(&mut spans),
             &mut q8k,
             &mut scratch,
@@ -4048,9 +4231,11 @@ pub(crate) mod tests {
             let mut q8k = vec![Q8KBlock::zero(); k * sb];
             let mut scratch = vec![0.0_f32; k * out_dim];
             let mut got = vec![f32::NAN; k * out_dim];
-            let counters = split.execute(
+            let mut counters = FpgaCounters::default();
+            split.execute(
                 &mut cpu,
                 Some(&mut fpga),
+                &mut counters,
                 None,
                 &mut q8k,
                 &mut scratch,
@@ -4063,6 +4248,109 @@ pub(crate) mod tests {
             assert_eq!(counters.tiled_calls, tiled, "k={k}: tiled calls");
             assert_bit_exact(&want, &got, &format!("k={k} large-row split vs host"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bitstream_without_queue_disables_prefill_tiles_at_load_and_reports_off()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Direct projection placement against a queue-less bitstream forces `prefill_tiles`
+        //    off even when requested, so wide calls run on the CPU with zero faults while narrow
+        //    calls still use the single-job CSR path.
+        let (in_dim, out_dim) = (QK_K, 32usize);
+        let sb = in_dim / QK_K;
+        let blocks = synthetic_iq4xs_blocks(in_dim, out_dim);
+        let mut cpu = CpuBackend::host_ddr5_profile_with_threads(1, 2)?;
+        let profile = FpgaBoardProfile::kintex_ku5p(false)?;
+        let mut fpga = FpgaBackend::new_simulated_async_without_queue(profile, out_dim, 4, None)?;
+        assert_eq!(fpga.queue_depth(), None);
+        let split = Iq4XsProjection::place(
+            blocks.clone(),
+            in_dim,
+            out_dim,
+            Some((
+                &mut fpga,
+                FpgaRowSplit {
+                    max_k: 2,
+                    prefill_tiles: true,
+                    ..SPLIT_QUARTER
+                },
+            )),
+        )?;
+        for (k, on_card) in [(5usize, false), (2, true)] {
+            let want = host_reference(&mut cpu, &blocks, in_dim, out_dim, k)?;
+            let input = synthetic_columns(k, in_dim);
+            let mut q8k = vec![Q8KBlock::zero(); k * sb];
+            let mut scratch = vec![0.0_f32; k * out_dim];
+            let mut got = vec![f32::NAN; k * out_dim];
+            let mut spans = CallSpans::default();
+            let mut counters = FpgaCounters::default();
+            split.execute(
+                &mut cpu,
+                Some(&mut fpga),
+                &mut counters,
+                Some(&mut spans),
+                &mut q8k,
+                &mut scratch,
+                ColumnBatch::new(k)?,
+                &input,
+                &mut got,
+            )?;
+            assert_eq!(spans.fpga, on_card, "k={k}");
+            assert!(!counters.faulted, "k={k}");
+            assert_eq!(counters.faults, 0, "k={k}: zero faults");
+            assert_eq!(counters.tiled_calls, 0, "k={k}: zero tiled calls");
+            assert_eq!(counters.stats.jobs, u64::from(on_card), "k={k}");
+            assert_bit_exact(&want, &got, &format!("k={k} queue-less projection"));
+        }
+
+        // 2. Full `GgufCpuModel` load with `prefill_tiles = true` on a queue-less bitstream
+        //    switches prefill tiling off at load (`fpga_prefill_tiles() == Some(false)`), runs
+        //    K=3 > max_k=2 prefill on the CPU with zero faults, and still offloads K=1 decode.
+        let dir = tempfile::tempdir()?;
+        let gguf_path = dir.path().join("tiny_queueless.gguf");
+        write_tiny_qwen35_gguf(&gguf_path)?;
+        let mut gguf_cpu = GgufFile::open(&gguf_path)?;
+        let tok = BpeTokenizer::from_gguf(&mut gguf_cpu)?;
+        let prompt_ids = tok.encode("Hi!", true);
+        assert_eq!(prompt_ids.len(), 3);
+        let mut cpu_model = GgufCpuModel::from_gguf(&mut gguf_cpu, 2, 0, None, None)?;
+        let cfg = cpu_model.config().clone();
+        let mut r_cpu = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let want_prefill = r_cpu
+            .forward_all_column_logits(&mut cpu_model, &prompt_ids)?
+            .to_vec();
+        let want_decode = r_cpu
+            .forward_columns(&mut cpu_model, &[prompt_ids[0]])?
+            .to_vec();
+
+        let queueless_cfg = FpgaSplitConfig::simulated(0.25)?
+            .with_max_k(2)?
+            .without_simulated_queue();
+        assert!(queueless_cfg.prefill_tiles());
+        let mut gguf_fpga = GgufFile::open(&gguf_path)?;
+        let mut model = GgufCpuModel::from_gguf(&mut gguf_fpga, 2, 0, None, Some(&queueless_cfg))?;
+        assert_eq!(model.fpga_prefill_tiles(), Some(false));
+
+        let mut r_fpga = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        let got_prefill = r_fpga
+            .forward_all_column_logits(&mut model, &prompt_ids)?
+            .to_vec();
+        assert_eq!(model.fpga_faults(), 0);
+        assert!(!model.fpga_faulted());
+        assert_eq!(model.fpga_tiled_calls(), 0);
+        assert_eq!(model.fpga_jobs(), 0);
+        assert_bit_exact(&want_prefill, &got_prefill, "queue-less K=3 prefill");
+
+        let got_decode = r_fpga
+            .forward_columns(&mut model, &[prompt_ids[0]])?
+            .to_vec();
+        assert_eq!(model.fpga_faults(), 0);
+        assert!(
+            model.fpga_jobs() > 0,
+            "K=1 decode still runs on the single-job engine"
+        );
+        assert_bit_exact(&want_decode, &got_decode, "queue-less K=1 decode");
         Ok(())
     }
 }
