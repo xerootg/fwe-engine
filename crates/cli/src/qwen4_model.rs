@@ -3929,8 +3929,9 @@ pub(crate) mod tests {
     use fwe_formats::tokenizer::BpeTokenizer;
     use fwe_runtime::model::argmax_token;
     use fwe_runtime::qwen4_model::Qwen4Runner;
+    use fwe_runtime::runner::{DraftHead, ModelRunner};
 
-    use crate::engine::ActiveEngine;
+    use crate::engine::load_engine;
     use crate::gguf_model::FpgaSplitConfig;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -4616,11 +4617,16 @@ pub(crate) mod tests {
                 for col in 0..chunk.len() {
                     let abs_pos = ci * 3 + col;
                     if abs_pos + 1 < prompt.len() {
-                        r_batch.sync_mtp_kv_from_trunk_col(&mut model, col, prompt[abs_pos + 1])?;
+                        r_batch.sync_mtp_kv_from_trunk_col(
+                            &mut model,
+                            prompt[abs_pos + 1],
+                            col,
+                            abs_pos as u32,
+                        )?;
                     }
                 }
             }
-            let batch_logits = r_batch.project_trunk_col_logits(&mut model, 2)?.to_vec();
+            let batch_logits = r_batch.project_logits(&mut model, 2)?.to_vec();
             for (i, (&a, &b)) in seq_logits.iter().zip(batch_logits.iter()).enumerate() {
                 assert_eq!(
                     a.to_bits(),
@@ -4629,15 +4635,15 @@ pub(crate) mod tests {
                 );
             }
 
-            let mtp_logits = r_batch.forward_mtp_draft_from_trunk_col(&mut model, 2, 9)?;
+            let mtp_logits = r_batch.forward_mtp_draft_from_trunk_col(&mut model, 9, 2, 11)?;
             assert_eq!(mtp_logits.len(), 259);
             assert!(mtp_logits.iter().all(|v| v.is_finite()));
 
-            // Verify ActiveEngine auto-detection and speculative verify/commit exactness vs K=1!
+            // Verify EngineHandle auto-detection and speculative verify/commit exactness vs K=1!
             let (_, mut plain_eng) =
-                ActiveEngine::load(&shard1, 2, 48, KvPrecision::F32, 0, None, false, true)?;
+                load_engine(&shard1, 2, 48, KvPrecision::F32, 0, None, false, true)?;
             let (_, mut spec_eng) =
-                ActiveEngine::load(&shard1, 2, 48, KvPrecision::F32, 0, None, true, true)?;
+                load_engine(&shard1, 2, 48, KvPrecision::F32, 0, None, true, true)?;
             assert_eq!(plain_eng.arch_label(), "qwen4exp");
 
             let plain_first = argmax_token(
@@ -4676,7 +4682,7 @@ pub(crate) mod tests {
             assert_eq!(acc0, 0);
             assert_eq!(tok0, plain_gen[1]);
             let (col0, pos0) =
-                spec_eng.commit_verify_outcome(&verify0, 0, prompt.len() as u32, true, 48, None)?;
+                spec_eng.commit_verify_outcome(&verify0, 0, prompt.len() as u32, true, 48)?;
             assert_eq!((col0, pos0), (0, prompt.len() as u32));
 
             // Step 2: force partial acceptance (accepted == 1 out of 2), verifying that
@@ -4688,14 +4694,8 @@ pub(crate) mod tests {
             assert_eq!(acc1, 1);
             assert_eq!(tok1, plain_gen[3]);
             assert_eq!(argmax_token(&saved_logits)?, plain_gen[3]);
-            let (col1, pos1) = spec_eng.commit_verify_outcome(
-                &verify1,
-                1,
-                (prompt.len() + 1) as u32,
-                true,
-                48,
-                Some(&mut saved_logits),
-            )?;
+            let (col1, pos1) =
+                spec_eng.commit_verify_outcome(&verify1, 1, (prompt.len() + 1) as u32, true, 48)?;
             assert_eq!(argmax_token(&saved_logits)?, plain_gen[3]);
             // Partial commit replays only the accepted drafts, so the last committed token
             // (`plain_gen[2]`) sits at replay column `accepted - 1` with position `pos_t0 + accepted`.
@@ -4709,14 +4709,8 @@ pub(crate) mod tests {
             assert_eq!(acc2, 2);
             assert_eq!(tok2, plain_gen[6]);
             assert_eq!(argmax_token(&saved_logits)?, plain_gen[6]);
-            let (col2, pos2) = spec_eng.commit_verify_outcome(
-                &verify2,
-                2,
-                (prompt.len() + 3) as u32,
-                true,
-                48,
-                Some(&mut saved_logits),
-            )?;
+            let (col2, pos2) =
+                spec_eng.commit_verify_outcome(&verify2, 2, (prompt.len() + 3) as u32, true, 48)?;
             assert_eq!(col2, 2);
             assert_eq!(pos2, (prompt.len() + 5) as u32);
             assert_eq!(spec_eng.mtp_position(), Some(spec_eng.trunk_position() - 1));
@@ -5421,7 +5415,7 @@ pub(crate) mod tests {
             }
 
             // The engine loads a Qwen4 model with an FPGA config and reports the placement.
-            let (_, eng) = ActiveEngine::load(
+            let (_, eng) = load_engine(
                 &fx.gpath,
                 2,
                 16,

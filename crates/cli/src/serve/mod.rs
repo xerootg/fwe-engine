@@ -21,7 +21,7 @@ use fwe_core::tensor::MAX_DECODE_COLUMNS;
 use fwe_formats::tokenizer::BpeTokenizer;
 use serde_json::json;
 
-use crate::engine::ActiveEngine;
+use crate::engine::load_engine;
 use crate::gguf_model::FpgaSplitConfig;
 
 #[cfg(test)]
@@ -302,7 +302,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .ok_or("--gpu-vram-mib overflow")?;
 
     let t_load = Instant::now();
-    let (tokenizer, engine) = ActiveEngine::load(
+    let (tokenizer, engine) = load_engine(
         gguf_path,
         threads,
         max_seq_len,
