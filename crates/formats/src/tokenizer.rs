@@ -428,12 +428,6 @@ impl BpeTokenizer {
             .collect();
         merges.sort_unstable_by_key(|m| m[2]);
 
-        let extra_eos_token_ids: &[u32] = if self.eos_token_ids.len() > 1 {
-            &self.eos_token_ids[1..]
-        } else {
-            &[]
-        };
-
         let dto = TokenizerBundleDto {
             vocab: &self.vocab,
             special_ids,
@@ -441,8 +435,7 @@ impl BpeTokenizer {
             unused_ids,
             merges,
             bos_token_id: self.bos_token_id,
-            eos_token_id: self.eos_token_id(),
-            extra_eos_token_ids,
+            eos_token_ids: &self.eos_token_ids,
             pad_token_id: self.pad_token_id,
             pre_tokenizer: pre_id,
             ignore_merges: self.ignore_merges,
@@ -464,6 +457,7 @@ impl BpeTokenizer {
             || dto.special_ids.len() > MAX_VOCAB_SIZE
             || dto.user_defined_ids.len() > MAX_VOCAB_SIZE
             || dto.unused_ids.len() > MAX_VOCAB_SIZE
+            || dto.eos_token_ids.len() > MAX_VOCAB_SIZE
         {
             return Err(TokenizerError::VocabOverflow);
         }
@@ -501,9 +495,13 @@ impl BpeTokenizer {
                         vocab_size: vocab_len,
                     });
                 }
+                if token_kinds[idx] != TokenKind::Normal {
+                    return Err(TokenizerError::DuplicateTokenAttribute { token_id: id });
+                }
                 token_kinds[idx] = kind;
             }
         }
+        apply_fork_token_attr_overrides(&dto.vocab, &mut token_kinds);
         let (added_tokens, added_first_bytes_all, added_first_bytes_user) =
             build_added_tokens(&dto.vocab, &token_kinds);
 
@@ -536,10 +534,10 @@ impl BpeTokenizer {
             merges.entry((l, r)).or_insert((rank, merged));
         }
 
-        for opt_id in [dto.bos_token_id, dto.eos_token_id, dto.pad_token_id]
+        for opt_id in [dto.bos_token_id, dto.pad_token_id]
             .into_iter()
             .flatten()
-            .chain(dto.extra_eos_token_ids.iter().copied())
+            .chain(dto.eos_token_ids.iter().copied())
         {
             if (opt_id as usize) >= vocab_len {
                 return Err(TokenizerError::InvalidTokenId {
@@ -548,12 +546,12 @@ impl BpeTokenizer {
                 });
             }
         }
-        let mut eos_token_ids = Vec::with_capacity(1 + dto.extra_eos_token_ids.len());
-        if let Some(primary) = dto.eos_token_id {
-            eos_token_ids.push(primary);
-        }
-        for id in dto.extra_eos_token_ids {
-            if !eos_token_ids.contains(&id) {
+        let mut seen_eos = vec![false; vocab_len];
+        let mut eos_token_ids = Vec::with_capacity(dto.eos_token_ids.len());
+        for id in dto.eos_token_ids {
+            let slot = &mut seen_eos[id as usize];
+            if !*slot {
+                *slot = true;
                 eos_token_ids.push(id);
             }
         }
@@ -685,7 +683,10 @@ impl BpeTokenizer {
             return Err(TokenizerError::EmptyVocabulary);
         }
         let vocab_len = vocab.len();
-        if vocab_len > MAX_VOCAB_SIZE || merges_raw.len() > MAX_MERGES_COUNT {
+        if vocab_len > MAX_VOCAB_SIZE
+            || merges_raw.len() > MAX_MERGES_COUNT
+            || eos_token_ids.len() > MAX_VOCAB_SIZE
+        {
             return Err(TokenizerError::VocabOverflow);
         }
         if let Some(tt) = token_types
@@ -708,9 +709,12 @@ impl BpeTokenizer {
                 });
             }
         }
+        let mut seen_eos = vec![false; vocab_len];
         let mut unique_eos = Vec::with_capacity(eos_token_ids.len());
         for id in eos_token_ids {
-            if !unique_eos.contains(&id) {
+            let slot = &mut seen_eos[id as usize];
+            if !*slot {
+                *slot = true;
                 unique_eos.push(id);
             }
         }
@@ -1637,9 +1641,7 @@ struct TokenizerBundleDto<'a> {
     unused_ids: Vec<u32>,
     merges: Vec<[u32; 4]>,
     bos_token_id: Option<u32>,
-    eos_token_id: Option<u32>,
-    #[serde(skip_serializing_if = "<[u32]>::is_empty")]
-    extra_eos_token_ids: &'a [u32],
+    eos_token_ids: &'a [u32],
     pad_token_id: Option<u32>,
     pre_tokenizer: &'static str,
     ignore_merges: bool,
@@ -1656,9 +1658,8 @@ struct TokenizerBundleOwnedDto {
     unused_ids: Vec<u32>,
     merges: Vec<[u32; 4]>,
     bos_token_id: Option<u32>,
-    eos_token_id: Option<u32>,
     #[serde(default)]
-    extra_eos_token_ids: Vec<u32>,
+    eos_token_ids: Vec<u32>,
     pad_token_id: Option<u32>,
     pre_tokenizer: String,
     ignore_merges: bool,
@@ -1701,6 +1702,10 @@ pub enum TokenizerError {
     InvalidTokenId {
         token_id: u32,
         vocab_size: usize,
+    },
+    /// A token ID appears more than once across `special_ids`, `user_defined_ids`, or `unused_ids`.
+    DuplicateTokenAttribute {
+        token_id: u32,
     },
     InvalidMergeRule {
         left: u32,
@@ -1775,6 +1780,10 @@ impl fmt::Display for TokenizerError {
             } => write!(
                 f,
                 "token ID {token_id} out of range for vocabulary size {vocab_size}"
+            ),
+            Self::DuplicateTokenAttribute { token_id } => write!(
+                f,
+                "token ID {token_id} appears multiple times across bundle token-attribute lists"
             ),
             Self::InvalidMergeRule {
                 left,
@@ -2345,6 +2354,20 @@ mod tests {
             assert_eq!(reloaded.decode(&[id], false)?, tok_str);
         }
         assert_eq!(reloaded.decode(&[154_856], false)?, "");
+
+        // Duplicate/overlapping token IDs in bundle JSON must be rejected.
+        let mut dup_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&bundle_path)?)?;
+        dup_json["user_defined_ids"]
+            .as_array_mut()
+            .ok_or("missing user_defined_ids")?
+            .push(serde_json::Value::from(154_820_u32));
+        let dup_bundle = dir.path().join("dup_attr.json");
+        std::fs::write(&dup_bundle, serde_json::to_vec(&dup_json)?)?;
+        assert!(matches!(
+            BpeTokenizer::from_bundle_json(&dup_bundle),
+            Err(TokenizerError::DuplicateTokenAttribute { token_id: 154_820 })
+        ));
 
         // Omitting `token_type` (`None`) still promotes fork-recognized EOG/FIM tokens to `Control`.
         let untyped = BpeTokenizer::from_parts_with_pre_tokenizer(

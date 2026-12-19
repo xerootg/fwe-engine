@@ -2157,7 +2157,7 @@ fn extract_glm5_config_from<'a>(
         }
     }
     if eos_token_ids.is_empty() {
-        eos_token_ids.push(0);
+        return Err(GgufError::MissingMetadata("tokenizer.ggml.eos_token_id"));
     }
 
     let spec = Glm5Spec::new(
@@ -3238,6 +3238,22 @@ mod tests {
                 field: "glm5-next.block_count",
                 ..
             })
+        ));
+
+        let no_eos_path = dir.path().join("glm5_no_eos.gguf");
+        write_test_glm5_gguf(
+            &no_eos_path,
+            &[],
+            &[
+                "tokenizer.ggml.eos_token_id",
+                "tokenizer.ggml.eot_token_id",
+                "tokenizer.ggml.eom_token_id",
+            ],
+            &[64, 300],
+        )?;
+        assert!(matches!(
+            GgufFile::open(&no_eos_path)?.extract_glm5_config(),
+            Err(GgufError::MissingMetadata("tokenizer.ggml.eos_token_id"))
         ));
 
         let shape_bad = dir.path().join("glm5_bad_shape.gguf");
