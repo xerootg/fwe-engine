@@ -255,6 +255,36 @@ pub fn vec_dot(weight: DotWeight, row: &[u8], activation: &[u8]) -> Result<f32, 
     })
 }
 
+/// ggml's CPU `mul_mat` of an `out.len()`-row quantized `matrix` with one activation column `x`:
+/// `x` is quantized once to the weight's activation format, then each row is a [`vec_dot`].
+pub fn mat_vec(
+    weight: DotWeight,
+    matrix: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), QuantError> {
+    let row_bytes = weight.quant_type().row_bytes(x.len())?;
+    let expected = row_bytes
+        .checked_mul(out.len())
+        .ok_or(QuantError::InvalidBlockLength {
+            expected: usize::MAX,
+            actual: matrix.len(),
+        })?;
+    if matrix.len() != expected {
+        return Err(QuantError::InvalidBlockLength {
+            expected,
+            actual: matrix.len(),
+        });
+    }
+    let format = weight.activation_format();
+    let mut xq = vec![0_u8; format.row_bytes(x.len())?];
+    quantize_activation_row(format, x, &mut xq)?;
+    for (o, row) in out.iter_mut().zip(matrix.chunks_exact(row_bytes)) {
+        *o = vec_dot(weight, row, &xq)?;
+    }
+    Ok(())
+}
+
 /// One Q8_K activation block, decoded.
 struct Q8K {
     d: f32,
