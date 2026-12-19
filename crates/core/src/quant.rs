@@ -5,6 +5,8 @@
 
 use core::fmt;
 
+use crate::ggml_quant::QuantType;
+
 /// Weights per Q8_0 quantization block.
 pub const QK8_0: usize = 32;
 
@@ -48,23 +50,26 @@ impl Iq4XsBlock {
 
     /// Parses one IQ4_XS super-block from a 136-byte little-endian slice.
     pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, QuantError> {
-        if bytes.len() != IQ4_XS_BLOCK_BYTES {
-            return Err(QuantError::InvalidBlockLength {
+        let array = <&[u8; IQ4_XS_BLOCK_BYTES]>::try_from(bytes).map_err(|_| {
+            QuantError::InvalidBlockLength {
                 expected: IQ4_XS_BLOCK_BYTES,
                 actual: bytes.len(),
-            });
-        }
-        let d_f16 = u16::from_le_bytes([bytes[0], bytes[1]]);
-        let scales_h = u16::from_le_bytes([bytes[2], bytes[3]]);
-        let scales_l = [bytes[4], bytes[5], bytes[6], bytes[7]];
+            }
+        })?;
+        Ok(Self::from_array(array))
+    }
+
+    /// Parses one canonical 136-byte little-endian super-block.
+    #[must_use]
+    pub fn from_array(bytes: &[u8; IQ4_XS_BLOCK_BYTES]) -> Self {
         let mut qs = [0u8; 128];
         qs.copy_from_slice(&bytes[8..136]);
-        Ok(Self {
-            d_f16,
-            scales_h,
-            scales_l,
+        Self {
+            d_f16: u16::from_le_bytes([bytes[0], bytes[1]]),
+            scales_h: u16::from_le_bytes([bytes[2], bytes[3]]),
+            scales_l: [bytes[4], bytes[5], bytes[6], bytes[7]],
             qs,
-        })
+        }
     }
 
     /// Serializes this super-block into its canonical 136-byte little-endian layout.
@@ -540,6 +545,7 @@ pub enum QuantError {
     BlockCountMismatch { weights: usize, activations: usize },
     NonFiniteInput,
     ForbiddenMinActivation,
+    NoReferenceDot(QuantType),
 }
 
 impl fmt::Display for QuantError {
@@ -561,6 +567,9 @@ impl fmt::Display for QuantError {
             Self::NonFiniteInput => write!(f, "non-finite float input"),
             Self::ForbiddenMinActivation => {
                 write!(f, "Q8_K activation cannot contain -128")
+            }
+            Self::NoReferenceDot(qtype) => {
+                write!(f, "{qtype:?} has no ggml reference dot product")
             }
         }
     }

@@ -459,6 +459,7 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
         }
         QuantType::Q2K
         | QuantType::Q3K
+        | QuantType::Iq2Xs
         | QuantType::Iq3Xxs
         | QuantType::Iq3S
         | QuantType::Iq4Xs => {
@@ -547,6 +548,7 @@ mod tests {
             }
             QuantType::Q8_0
             | QuantType::Iq4Nl
+            | QuantType::Iq2Xs
             | QuantType::Iq3Xxs
             | QuantType::Iq3S
             | QuantType::Iq4Xs => {

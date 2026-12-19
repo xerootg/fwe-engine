@@ -231,6 +231,7 @@ impl GgmlType {
             Self::Q4K => Ok(QuantType::Q4K),
             Self::Q5K => Ok(QuantType::Q5K),
             Self::Q6K => Ok(QuantType::Q6K),
+            Self::Iq2Xs => Ok(QuantType::Iq2Xs),
             Self::Iq3Xxs => Ok(QuantType::Iq3Xxs),
             Self::Iq4Nl => Ok(QuantType::Iq4Nl),
             Self::Iq3S => Ok(QuantType::Iq3S),
