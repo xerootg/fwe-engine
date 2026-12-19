@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::slot::{GenerationOutcome, GenerationRequest, SlotEngine, TimingsOut};
+use super::slot::{
+    GenerationOutcome, GenerationRequest, SeqId, SlotEngine, StepStatus, TimingsOut,
+};
+use crate::chat::ToolCallOut;
 
 /// What a [`FakeEngine`] observed, shared with the test that owns it.
 #[derive(Debug, Default)]
@@ -16,6 +19,8 @@ pub(super) struct FakeLog {
     prompts: Mutex<Vec<Vec<u32>>>,
     emitted: AtomicUsize,
     stopped_by_client: AtomicBool,
+    admitted: AtomicUsize,
+    peak_admitted: AtomicUsize,
 }
 
 impl FakeLog {
@@ -29,28 +34,48 @@ impl FakeLog {
         self.emitted.load(Ordering::Acquire)
     }
 
+    /// Most requests the engine held admitted at once.
+    pub(super) fn peak_admitted(&self) -> usize {
+        self.peak_admitted.load(Ordering::Acquire)
+    }
+
     /// Whether a request ended because the client went away or the job was cancelled.
     pub(super) fn stopped_by_client(&self) -> bool {
         self.stopped_by_client.load(Ordering::Acquire)
     }
 }
 
-#[derive(Debug)]
 pub(super) struct FakeEngine {
     script: Vec<&'static str>,
     step: Duration,
     log: Arc<FakeLog>,
+    conversations: Vec<Option<FakeConversation>>,
+}
+
+/// One admitted request: where it is in the script and how it is going.
+struct FakeConversation {
+    request: GenerationRequest,
+    next_piece: usize,
+    hit_stop: bool,
+    stopped: bool,
+    finished: bool,
+    tool_calls: Vec<ToolCallOut>,
 }
 
 impl FakeEngine {
-    /// Replays `script`, waiting `step` after each piece.
-    pub(super) fn new(script: Vec<&'static str>, step: Duration) -> (Self, Arc<FakeLog>) {
+    /// Replays `script` to up to `capacity` requests at once, waiting `step` after each piece.
+    pub(super) fn new(
+        script: Vec<&'static str>,
+        step: Duration,
+        capacity: usize,
+    ) -> (Self, Arc<FakeLog>) {
         let log = Arc::new(FakeLog::default());
         (
             Self {
                 script,
                 step,
                 log: Arc::clone(&log),
+                conversations: (0..capacity).map(|_| None).collect(),
             },
             log,
         )
@@ -58,57 +83,106 @@ impl FakeEngine {
 }
 
 impl SlotEngine for FakeEngine {
-    fn generate(
-        &mut self,
-        request: GenerationRequest,
-        cancel: &AtomicBool,
-        on_delta: &mut dyn FnMut(String, String) -> bool,
-    ) -> Result<GenerationOutcome, String> {
+    fn capacity(&self) -> usize {
+        self.conversations.len()
+    }
+
+    fn admit(&mut self, request: GenerationRequest) -> Result<SeqId, String> {
+        let seq = self
+            .conversations
+            .iter()
+            .position(Option::is_none)
+            .ok_or("every conversation is busy")?;
         if let Ok(mut prompts) = self.log.prompts.lock() {
             prompts.push(request.prompt_tokens.clone());
         }
-        let mut splitter = request.splitter;
-        let mut generated = 0usize;
-        let mut hit_stop = false;
-        let mut stopped = false;
-        for piece in self.script.iter().take(request.max_tokens) {
-            if cancel.load(Ordering::Acquire) {
-                stopped = true;
-                break;
+        let now = self.log.admitted.fetch_add(1, Ordering::AcqRel) + 1;
+        self.log.peak_admitted.fetch_max(now, Ordering::AcqRel);
+        self.conversations[seq] = Some(FakeConversation {
+            request,
+            next_piece: 0,
+            hit_stop: false,
+            stopped: false,
+            finished: false,
+            tool_calls: Vec::new(),
+        });
+        Ok(seq)
+    }
+
+    fn step(
+        &mut self,
+        seq: SeqId,
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(String, String) -> bool,
+    ) -> Result<StepStatus, String> {
+        let conv = self
+            .conversations
+            .get_mut(seq)
+            .and_then(Option::as_mut)
+            .ok_or("no such conversation")?;
+        let piece = self
+            .script
+            .get(conv.next_piece)
+            .filter(|_| conv.next_piece < conv.request.max_tokens);
+        let done = match piece {
+            _ if cancel.load(Ordering::Acquire) => {
+                conv.stopped = true;
+                true
             }
-            generated += 1;
-            self.log.emitted.fetch_add(1, Ordering::AcqRel);
-            let delta = splitter.push_text(piece);
-            if (!delta.reasoning.is_empty() || !delta.content.is_empty())
-                && !on_delta(delta.reasoning, delta.content)
-            {
-                stopped = true;
-                break;
+            None => true,
+            Some(piece) => {
+                conv.next_piece += 1;
+                self.log.emitted.fetch_add(1, Ordering::AcqRel);
+                let delta = conv.request.splitter.push_text(piece);
+                if (!delta.reasoning.is_empty() || !delta.content.is_empty())
+                    && !on_delta(delta.reasoning, delta.content)
+                {
+                    conv.stopped = true;
+                    true
+                } else if delta.hit_stop {
+                    conv.hit_stop = true;
+                    true
+                } else {
+                    std::thread::sleep(self.step);
+                    false
+                }
             }
-            if delta.hit_stop {
-                hit_stop = true;
-                break;
-            }
-            std::thread::sleep(self.step);
+        };
+        if !done {
+            return Ok(StepStatus::Running);
         }
-        let tool_calls = if stopped {
+        if conv.stopped {
             self.log.stopped_by_client.store(true, Ordering::Release);
-            Vec::new()
         } else {
-            let (tail, calls) = splitter.finish();
+            let (tail, calls) = conv.request.splitter.finish();
             if !tail.reasoning.is_empty() || !tail.content.is_empty() {
                 let _ = on_delta(tail.reasoning, tail.content);
             }
-            hit_stop |= tail.hit_stop;
-            calls
-        };
+            conv.hit_stop |= tail.hit_stop;
+            conv.tool_calls = calls;
+        }
+        conv.finished = true;
+        Ok(StepStatus::Finished)
+    }
+
+    fn retire(&mut self, seq: SeqId) -> Result<GenerationOutcome, String> {
+        let conv = self
+            .conversations
+            .get_mut(seq)
+            .and_then(Option::take)
+            .ok_or("no such conversation")?;
+        self.log.admitted.fetch_sub(1, Ordering::AcqRel);
+        if !conv.finished {
+            return Err("request did not finish".to_owned());
+        }
+        let generated = conv.next_piece;
         Ok(GenerationOutcome {
             generated_tokens: generated,
-            hit_stop_or_eos: hit_stop,
-            tool_calls,
+            hit_stop_or_eos: conv.hit_stop,
+            tool_calls: conv.tool_calls,
             timings: TimingsOut {
                 cache_n: 0,
-                prompt_n: request.prompt_tokens.len(),
+                prompt_n: conv.request.prompt_tokens.len(),
                 prompt_ms: 0.0,
                 prompt_per_second: 0.0,
                 predicted_n: generated,

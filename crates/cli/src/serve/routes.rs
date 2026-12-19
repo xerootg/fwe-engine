@@ -125,7 +125,7 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
                     "n_predict": state.cfg.default_max_tokens,
                     "model": state.cfg.model_alias
                 },
-                "total_slots": 1,
+                "total_slots": state.cfg.parallel,
                 "model_alias": state.cfg.model_alias,
                 "model_path": state.cfg.model_path_label,
                 "modalities": { "vision": false, "audio": false },
@@ -134,12 +134,19 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
             let _ = write_json_response(&mut stream, 200, "OK", &body);
         }
         ("GET", "/slots") => {
-            let busy = state.slot_busy.load(Ordering::Acquire);
-            let body = json!([{
-                "id": 0,
-                "is_processing": busy,
-                "n_ctx": state.cfg.slot.max_seq_len
-            }]);
+            let slots: Vec<Value> = state
+                .slot_busy
+                .iter()
+                .enumerate()
+                .map(|(id, busy)| {
+                    json!({
+                        "id": id,
+                        "is_processing": busy.load(Ordering::Acquire),
+                        "n_ctx": state.cfg.slot.max_seq_len
+                    })
+                })
+                .collect();
+            let body = Value::Array(slots);
             let _ = write_json_response(&mut stream, 200, "OK", &body);
         }
         ("POST", "/v1/chat/completions") => {

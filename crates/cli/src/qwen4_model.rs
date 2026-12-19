@@ -3884,7 +3884,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::qwen4_fpga::InjectedFault;
 
@@ -4053,7 +4053,9 @@ mod tests {
         Ok((vocab, types))
     }
 
-    fn make_synthetic_two_shard_qwen4(
+    /// Writes a tiny two-shard Qwen4 GGUF (byte-level vocabulary, MTP head) to a fresh temp
+    /// directory and returns the first shard's path.
+    pub(crate) fn make_synthetic_two_shard_qwen4(
         merged_layout: bool,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
