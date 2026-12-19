@@ -6,9 +6,9 @@
 //! Shapes: hidden 2048 (`NB = 8`), 256 experts, top-8, expert intermediate 512, separate gate
 //! and up tensors (synthetic IQ4_XS, fixed seed). Column `c` of a `k`-column call routes to
 //! eight consecutive experts of a pool of `U` (the pool moves through all 256 experts across
-//! iterations, so weights stream from DRAM as in decode). Reported per (share, k): CPU-only
-//! time, split time, the calling thread's wait in finish, the FPGA batch alone (CPU idle), and
-//! the CPU rows alone.
+//! iterations, and each timed pass uses its own pool, so weights stream from DRAM as in
+//! decode). Reported per (share, k): CPU-only time, split time, the calling thread's wait in
+//! finish, the FPGA batch alone (CPU idle), and the CPU rows alone.
 
 use std::time::Instant;
 
@@ -228,7 +228,10 @@ pub fn cmd_bench_fpga_moe(args: &[String]) -> Result<(), Box<dyn std::error::Err
             let mut s = Samples::default();
             let mut exact = true;
             for iter in 0..a.warmup + a.iters {
-                let r = Routing::new(k, u, (iter * u) % EXPERTS);
+                // Four disjoint expert pools per iteration (split, CPU-only, FPGA alone, CPU
+                // rows alone), so no timed pass reads weights an earlier pass left in cache.
+                let pool = |p: usize| Routing::new(k, u, ((4 * iter + p) * u) % EXPERTS);
+                let (r_split, r_cpu, r_fpga, r_rows) = (pool(0), pool(1), pool(2), pool(3));
                 rng.fill(&mut x[..k * HIDDEN]);
                 let x_q8k = x[..k * HIDDEN]
                     .as_chunks::<{ QK_K }>()
@@ -237,6 +240,7 @@ pub fn cmd_bench_fpga_moe(args: &[String]) -> Result<(), Box<dyn std::error::Err
                     .map(|c| Q8KBlock::quantize(c))
                     .collect::<Result<Vec<_>, _>>()?;
                 let run_cpu = |cpu: &mut CpuBackend,
+                               r: &Routing,
                                first_row: usize,
                                out: &mut [f32]|
                  -> Result<(), Box<dyn std::error::Error>> {
@@ -264,30 +268,48 @@ pub fn cmd_bench_fpga_moe(args: &[String]) -> Result<(), Box<dyn std::error::Err
                 };
 
                 let t0 = Instant::now();
-                run_cpu(&mut cpu, 0, &mut want)?;
+                let pending = split.submit(0, &x_q8k, k, &r_split.unique)?;
+                run_cpu(&mut cpu, &r_split, rows, &mut got)?;
                 let t1 = Instant::now();
-                let pending = split.submit(0, &x_q8k, k, &r.unique)?;
-                run_cpu(&mut cpu, rows, &mut got)?;
+                split.finish(
+                    pending,
+                    k,
+                    &r_split.offsets,
+                    &r_split.slots,
+                    TOP_K,
+                    FF,
+                    &mut got,
+                )?;
                 let t2 = Instant::now();
-                split.finish(pending, k, &r.offsets, &r.slots, TOP_K, FF, &mut got)?;
-                let t3 = Instant::now();
-                let pending = split.submit(0, &x_q8k, k, &r.unique)?;
-                split.finish(pending, k, &r.offsets, &r.slots, TOP_K, FF, &mut got)?;
-                let t4 = Instant::now();
-                run_cpu(&mut cpu, rows, &mut got)?;
-                let t5 = Instant::now();
-
+                run_cpu(&mut cpu, &r_split, 0, &mut want)?;
                 exact &= want
                     .iter()
                     .zip(&got)
                     .all(|(w, g)| w.to_bits() == g.to_bits());
+
+                let t3 = Instant::now();
+                run_cpu(&mut cpu, &r_cpu, 0, &mut want)?;
+                let t4 = Instant::now();
+                let pending = split.submit(0, &x_q8k, k, &r_fpga.unique)?;
+                split.finish(
+                    pending,
+                    k,
+                    &r_fpga.offsets,
+                    &r_fpga.slots,
+                    TOP_K,
+                    FF,
+                    &mut got,
+                )?;
+                let t5 = Instant::now();
+                run_cpu(&mut cpu, &r_rows, rows, &mut got)?;
+                let t6 = Instant::now();
                 if iter >= a.warmup {
                     let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
-                    s.cpu.push(us(t1 - t0));
-                    s.split.push(us(t3 - t1));
-                    s.wait.push(us(t3 - t2));
-                    s.fpga.push(us(t4 - t3));
-                    s.cpu_rows.push(us(t5 - t4));
+                    s.split.push(us(t2 - t0));
+                    s.wait.push(us(t2 - t1));
+                    s.cpu.push(us(t4 - t3));
+                    s.fpga.push(us(t5 - t4));
+                    s.cpu_rows.push(us(t6 - t5));
                 }
             }
             let (cpu_us, split_us) = (median(&mut s.cpu), median(&mut s.split));

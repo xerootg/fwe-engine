@@ -144,7 +144,7 @@ fn print_usage() {
         "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
     );
     println!(
-        "  --fpga-share: Qwen3.8, share of each dense FFN matrix's rows (default 0.08); Qwen4, share of each routed expert's gate and up rows (default 0.11)"
+        "  --fpga-share: Qwen3.8, share of each dense FFN matrix's rows (default 0.08); Qwen4, share of each routed expert's gate and up rows (default 0.06)"
     );
     println!(
         "  verify-cuda                        Verify all 10 CUDA warp kernels against fwe-core"

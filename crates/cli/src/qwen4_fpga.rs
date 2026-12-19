@@ -25,7 +25,7 @@ use fwe_core::tensor::ColumnBatch;
 
 /// Default share of each expert's gate/up rows placed on the FPGA when `--fpga-dev` is given
 /// without `--fpga-share`.
-pub const DEFAULT_MOE_FPGA_SHARE: f64 = 0.11;
+pub const DEFAULT_MOE_FPGA_SHARE: f64 = 0.06;
 
 /// Gate/up rows per expert slice for `share` of `ff` intermediate rows (whole row groups).
 #[must_use]

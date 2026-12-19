@@ -80,7 +80,7 @@ CONFIGS = {
                       lambda: COMMON + ["--gpu-vram-mib", "5000", "--no-cuda-qsa"]),
     # Share = each routed expert's gate/up rows on the FPGA.
     "q4-hw-fpga": ("FWE_MODEL_Q4_HW", "Qwen4-35B-A3B FWE-IQ4XS-HW",
-                   lambda: COMMON + ["--gpu-vram-mib", "5000"] + fpga_flags("0.11")),
+                   lambda: COMMON + ["--gpu-vram-mib", "5000"] + fpga_flags("0.06")),
 }
 
 RE_LOADED = re.compile(r"prompt_tokens=(\d+)")

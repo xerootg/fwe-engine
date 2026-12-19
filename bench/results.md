@@ -57,3 +57,32 @@ config (`b5d380bbe7e9` Qwen3.8 GPU and GPU+FPGA, `7f01275c3c17` Qwen4 HW).
 | 2026-12-17 | 9998565 | q4-hw | chat | 1 | 17.78 ±0.6% | 219/264 (83%) | 132/150 (88%) | 2.00 | 56.26 | - | - | - | `7f01275c3c17` | n=3 |
 | 2026-12-17 | 9998565 | q4-hw | chat | 2 | 16.98 ±0.5% | 288/390 (74%) | 177/210 (84%) | 2.74 | 58.91 | - | - | - | `7f01275c3c17` | n=3 |
 | 2026-12-17 | 9998565 | q4-hw | chat | 3 | 15.11 ±0.4% | 327/525 (62%) | 183/234 (78%) | 3.48 | 66.20 | - | - | - | `7f01275c3c17` | n=3 |
+
+## 2026-12-18 Qwen4 routed experts on the FPGA (engine 0bf34c2, quick check)
+
+Same machine and pinning. `q4-hw-fpga` puts the leading gate and up rows of every routed
+expert of all 40 trunk layers on the FPGA (one descriptor-queue batch per layer and decode
+call, `--fpga-max-k 4`). One rep per row, so these are a quick check, not a baseline: the
+`q4-hw` reps of that day ranged from 17.65 to 17.77 tok/s.
+
+| date | engine | config | share (rows of 512) | workload | decode tok/s | ms/step | moe_routed ms/step | fpga_moe ms (wait) | U | ids sha256 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-18 | 0bf34c2 | q4-hw | - | chat | 17.65 | 56.67 | 13.47 | - | 13.1 | `7f01275c3c17` |
+| 2026-12-18 | 0bf34c2 | q4-hw-fpga | 0.11 (56) | chat | 17.64 | 56.68 | 13.72 | 1.25 (1.06) | 13.1 | `7f01275c3c17` |
+| 2026-12-18 | 0bf34c2 | q4-hw | - | chat | 17.77 | 56.28 | 13.16 | - | 13.1 | `7f01275c3c17` |
+| 2026-12-18 | 0bf34c2 | q4-hw-fpga | 0.06 (28) | chat | 17.94 | 55.73 | 12.93 | 0.37 (0.24) | 13.1 | `7f01275c3c17` |
+
+CPU-only (no `--gpu-vram-mib`), same chat prompt: ids identical with the FPGA off, at 0.09
+and at 0.11; `moe_routed` 9.81 ms/step off, 11.29 at 0.09 (wait 1.30), 12.36 at 0.11
+(wait 2.16).
+
+Notes:
+- `U` is the mean number of unique routed experts per grouped call (decode is almost all
+  K=2 verify passes).
+- From 0.09 up the FPGA finishes after the CPU rows, and the calling thread waits for it.
+  The FPGA batch costs a fixed amount plus a cost for each job and column on top of the
+  weight stream. `fwe bench-fpga-moe` (one layer, U=13, K=2, idle machine) measured it
+  alone at 205 µs for 28 rows, 266 µs for 44 rows and 311 µs for 56 rows, against 278 µs
+  for all gate/up rows on the CPU.
+- At 0.06 the FPGA finishes in time, and decode was 1% faster in this single pair of runs.
+  That is the same size as the spread between `q4-hw` runs.

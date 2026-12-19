@@ -30,7 +30,7 @@ run under `taskset -c 0-15`.
 | `q38-gpu-fpga` | `FWE_MODEL_Q38` | `--gpu-vram-mib 5250 --fpga-dev $FWE_FPGA_DEV --fpga-cpu 16 --fpga-max-k 4 --fpga-share 0.10` |
 | `q4-ud`, `q4-hw` | `FWE_MODEL_Q4_UD`, `FWE_MODEL_Q4_HW` | `--gpu-vram-mib 5000` (CUDA QSA) |
 | `q4-ud-hostqsa`, `q4-hw-hostqsa` | same | `--gpu-vram-mib 5000 --no-cuda-qsa` |
-| `q4-hw-fpga` | `FWE_MODEL_Q4_HW` | `--gpu-vram-mib 5000 --fpga-dev $FWE_FPGA_DEV --fpga-cpu 16 --fpga-max-k 4 --fpga-share 0.11` (share of each routed expert's gate and up rows) |
+| `q4-hw-fpga` | `FWE_MODEL_Q4_HW` | `--gpu-vram-mib 5000 --fpga-dev $FWE_FPGA_DEV --fpga-cpu 16 --fpga-max-k 4 --fpga-share 0.06` (share of each routed expert's gate and up rows) |
 
 ## Running
 
