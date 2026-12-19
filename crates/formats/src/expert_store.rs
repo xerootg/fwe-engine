@@ -1,0 +1,861 @@
+//! K3XS v1 expert store: every routed expert's gate, up and down rows in one 4 KiB-aligned
+//! record, so an engine streaming experts from disk reads one contiguous record per selected
+//! expert instead of three slices of three tensors far apart.
+//!
+//! Layout (little-endian, every offset absolute in the store file), byte-compatible with the
+//! stores the reference repacker writes and the llama.cpp fork reads:
+//!
+//! - header, 64 bytes at 0: magic `K3XS`, `u32` version 1, `u32` layer count, `u32` experts per
+//!   layer, `u32` alignment 4096, `u32` index entry size 64, `u64` index offset 4096, `u64`
+//!   records offset, 24 reserved zero bytes;
+//! - index at 4096: one 64-byte entry per MoE layer in ascending layer order: `u32` layer,
+//!   `u32` gate, up and down ggml type ids, `u64` gate, up and down bytes per expert, `u64`
+//!   record size (the three parts rounded up to 4096), `u64` offset of expert 0's record,
+//!   8 reserved zero bytes;
+//! - records from the records offset (the index end rounded up to 4096): expert `e` of a layer
+//!   at `base + e * record_size`, gate bytes then up then down exactly as the GGUF stores them,
+//!   then zeros. Layers follow each other without gaps. A gateless layer stores gate type 0 and
+//!   size 0.
+//!
+//! Limit: the reference tools also accept ggml types 34, 35 and 39 (TQ1_0, TQ2_0, MXFP4).
+//! [`GgmlType`] does not know them, so a GGUF or store using them is refused here with
+//! "unknown ggml type" rather than packed.
+//!
+//! [`StoreLayout::plan`] derives the layout from a GGUF; [`write_store`] packs it;
+//! [`ExpertStore::open`] parses and validates a store; [`verify_store`] proves a store equals
+//! the GGUF it claims to hold.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::File;
+use std::io::Write;
+use std::num::NonZeroU32;
+use std::path::Path;
+
+use crate::gguf::{GgmlType, GgufError, ShardedGgufFile};
+
+/// Store file magic.
+pub const STORE_MAGIC: [u8; 4] = *b"K3XS";
+/// The one store version this crate reads and writes.
+pub const STORE_VERSION: u32 = 1;
+/// Record and section alignment.
+pub const STORE_ALIGN: u64 = 4096;
+/// Header size in bytes.
+pub const STORE_HEADER_BYTES: usize = 64;
+/// Index entry size in bytes.
+pub const STORE_ENTRY_BYTES: usize = 64;
+/// Offset of the index.
+const INDEX_OFFSET: u64 = STORE_ALIGN;
+/// Most MoE layers a store may index (bounds the index read of an untrusted file).
+const MAX_STORE_LAYERS: u32 = 4096;
+
+/// One of the three matrices in an expert record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorePart {
+    ggml_type: GgmlType,
+    bytes: u64,
+}
+
+impl StorePart {
+    #[must_use]
+    pub const fn ggml_type(&self) -> GgmlType {
+        self.ggml_type
+    }
+
+    /// Encoded bytes of this matrix for one expert.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+/// Which matrix of an expert record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertMatrix {
+    Gate,
+    Up,
+    Down,
+}
+
+impl ExpertMatrix {
+    const ALL: [Self; 3] = [Self::Gate, Self::Up, Self::Down];
+
+    const fn tensor_suffix(self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+}
+
+impl fmt::Display for ExpertMatrix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.tensor_suffix())
+    }
+}
+
+/// Record layout of one MoE layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreLayer {
+    layer: u32,
+    gate: Option<StorePart>,
+    up: StorePart,
+    down: StorePart,
+    record_size: u64,
+    base_offset: u64,
+}
+
+impl StoreLayer {
+    /// Model layer index (`blk.N`).
+    #[must_use]
+    pub const fn layer(&self) -> u32 {
+        self.layer
+    }
+
+    /// The part for `matrix`, or `None` for the gate of a gateless layer.
+    #[must_use]
+    pub const fn part(&self, matrix: ExpertMatrix) -> Option<StorePart> {
+        match matrix {
+            ExpertMatrix::Gate => self.gate,
+            ExpertMatrix::Up => Some(self.up),
+            ExpertMatrix::Down => Some(self.down),
+        }
+    }
+
+    /// Bytes of one record: the three parts rounded up to [`STORE_ALIGN`].
+    #[must_use]
+    pub const fn record_size(&self) -> u64 {
+        self.record_size
+    }
+
+    /// Offset of expert 0's record.
+    #[must_use]
+    pub const fn base_offset(&self) -> u64 {
+        self.base_offset
+    }
+
+    /// Bytes of the three parts without padding.
+    #[must_use]
+    pub fn payload_bytes(&self) -> u64 {
+        self.gate.map_or(0, |g| g.bytes) + self.up.bytes + self.down.bytes
+    }
+
+    /// Byte range of `matrix` inside a record, or `None` for an absent gate.
+    #[must_use]
+    pub fn part_range(&self, matrix: ExpertMatrix) -> Option<std::ops::Range<u64>> {
+        let gate = self.gate.map_or(0, |g| g.bytes);
+        match matrix {
+            ExpertMatrix::Gate => self.gate.map(|g| 0..g.bytes),
+            ExpertMatrix::Up => Some(gate..gate + self.up.bytes),
+            ExpertMatrix::Down => {
+                Some(gate + self.up.bytes..gate + self.up.bytes + self.down.bytes)
+            }
+        }
+    }
+
+    fn tensor_name(&self, matrix: ExpertMatrix) -> String {
+        format!(
+            "blk.{}.ffn_{}_exps.weight",
+            self.layer,
+            matrix.tensor_suffix()
+        )
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        let gate = self.gate.map_or((0, 0), |g| (g.ggml_type.raw(), g.bytes));
+        out[0..4].copy_from_slice(&self.layer.to_le_bytes());
+        out[4..8].copy_from_slice(&gate.0.to_le_bytes());
+        out[8..12].copy_from_slice(&self.up.ggml_type.raw().to_le_bytes());
+        out[12..16].copy_from_slice(&self.down.ggml_type.raw().to_le_bytes());
+        out[16..24].copy_from_slice(&gate.1.to_le_bytes());
+        out[24..32].copy_from_slice(&self.up.bytes.to_le_bytes());
+        out[32..40].copy_from_slice(&self.down.bytes.to_le_bytes());
+        out[40..48].copy_from_slice(&self.record_size.to_le_bytes());
+        out[48..56].copy_from_slice(&self.base_offset.to_le_bytes());
+        out[56..64].fill(0);
+    }
+
+    fn decode(entry: &[u8]) -> Result<Self, StoreError> {
+        let u32_at = |at: usize| {
+            u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]])
+        };
+        let u64_at = |at: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&entry[at..at + 8]);
+            u64::from_le_bytes(b)
+        };
+        let layer = u32_at(0);
+        let part = |ty: u32, bytes: u64| -> Result<StorePart, StoreError> {
+            let ggml_type = GgmlType::from_u32(ty).map_err(|_| StoreError::BadEntry {
+                layer,
+                reason: "unknown ggml type",
+            })?;
+            Ok(StorePart { ggml_type, bytes })
+        };
+        let (gate_ty, gate_bytes) = (u32_at(4), u64_at(16));
+        let gate = match (gate_ty, gate_bytes) {
+            (0, 0) => None,
+            (_, 0) => {
+                return Err(StoreError::BadEntry {
+                    layer,
+                    reason: "gate type set with zero gate bytes",
+                });
+            }
+            (ty, bytes) => Some(part(ty, bytes)?),
+        };
+        if entry[56..64].iter().any(|&b| b != 0) {
+            return Err(StoreError::BadEntry {
+                layer,
+                reason: "reserved bytes are not zero",
+            });
+        }
+        let up = part(u32_at(8), u64_at(24))?;
+        let down = part(u32_at(12), u64_at(32))?;
+        // `payload_bytes` and `part_range` add the part sizes unchecked; every layer is built
+        // either by `plan` (checked there) or here, so this is the one place a file can make
+        // the sum overflow.
+        if gate
+            .map_or(0, |g| g.bytes)
+            .checked_add(up.bytes)
+            .and_then(|b| b.checked_add(down.bytes))
+            .is_none()
+        {
+            return Err(StoreError::BadEntry {
+                layer,
+                reason: "part sizes overflow",
+            });
+        }
+        Ok(Self {
+            layer,
+            gate,
+            up,
+            down,
+            record_size: u64_at(40),
+            base_offset: u64_at(48),
+        })
+    }
+}
+
+/// An expert tensor found in a GGUF: type, expert count (`ne2`) and total bytes.
+type FoundTensor = (GgmlType, u64, u64);
+
+/// The whole store layout: experts per layer, every layer's records, and where they sit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreLayout {
+    n_expert: u32,
+    layers: Vec<StoreLayer>,
+    records_offset: u64,
+    total_bytes: u64,
+}
+
+impl StoreLayout {
+    /// Derives the layout of the store holding every `blk.N.ffn_{gate,up,down}_exps.weight`
+    /// of `gguf`.
+    pub fn plan(gguf: &ShardedGgufFile) -> Result<Self, StoreError> {
+        let mut found: BTreeMap<u32, [Option<FoundTensor>; 3]> = BTreeMap::new();
+        for info in gguf.tensors() {
+            let Some((layer, matrix)) = parse_expert_tensor_name(info.name())? else {
+                continue;
+            };
+            let dims = info.dims();
+            if dims.len() != 3 {
+                return Err(StoreError::BadExpertTensor {
+                    tensor: info.name().to_owned(),
+                    reason: "expert tensors have three dimensions",
+                });
+            }
+            let slot = &mut found.entry(layer).or_default()[matrix as usize];
+            *slot = Some((info.ggml_type(), dims[2], info.byte_len()));
+        }
+        if found.is_empty() {
+            return Err(StoreError::NoExperts);
+        }
+        let mut n_expert_all: Option<u64> = None;
+        let mut planned = Vec::with_capacity(found.len());
+        for (layer, parts) in found {
+            let [gate, up, down] = parts;
+            let (Some(up), Some(down)) = (up, down) else {
+                return Err(StoreError::IncompleteLayer { layer });
+            };
+            let n_expert = up.1;
+            for p in [gate, Some(up), Some(down)].into_iter().flatten() {
+                if p.1 != n_expert {
+                    return Err(StoreError::ExpertCountMismatch { layer });
+                }
+            }
+            if *n_expert_all.get_or_insert(n_expert) != n_expert {
+                return Err(StoreError::ExpertCountMismatch { layer });
+            }
+            let per_expert = |(ggml_type, _, total): (GgmlType, u64, u64)| {
+                if total % n_expert != 0 {
+                    return Err(StoreError::ExpertCountMismatch { layer });
+                }
+                Ok(StorePart {
+                    ggml_type,
+                    bytes: total / n_expert,
+                })
+            };
+            planned.push((
+                layer,
+                gate.map(per_expert).transpose()?,
+                per_expert(up)?,
+                per_expert(down)?,
+            ));
+        }
+        let n_expert = n_expert_all.ok_or(StoreError::NoExperts)?;
+        let n_expert = u32::try_from(n_expert).map_err(|_| StoreError::SizeOverflow)?;
+        if n_expert == 0 {
+            return Err(StoreError::NoExperts);
+        }
+        let n_layers = u64::try_from(planned.len()).map_err(|_| StoreError::SizeOverflow)?;
+        let index_end = n_layers
+            .checked_mul(STORE_ENTRY_BYTES as u64)
+            .and_then(|b| b.checked_add(INDEX_OFFSET))
+            .ok_or(StoreError::SizeOverflow)?;
+        let records_offset = round_up(index_end)?;
+        let mut cursor = records_offset;
+        let mut layers = Vec::with_capacity(planned.len());
+        for (layer, gate, up, down) in planned {
+            let payload = gate
+                .map_or(0, |g| g.bytes)
+                .checked_add(up.bytes)
+                .and_then(|b| b.checked_add(down.bytes))
+                .ok_or(StoreError::SizeOverflow)?;
+            let record_size = round_up(payload)?;
+            layers.push(StoreLayer {
+                layer,
+                gate,
+                up,
+                down,
+                record_size,
+                base_offset: cursor,
+            });
+            cursor = record_size
+                .checked_mul(u64::from(n_expert))
+                .and_then(|b| b.checked_add(cursor))
+                .ok_or(StoreError::SizeOverflow)?;
+        }
+        Ok(Self {
+            n_expert,
+            layers,
+            records_offset,
+            total_bytes: cursor,
+        })
+    }
+
+    /// Experts per layer.
+    #[must_use]
+    pub const fn n_expert(&self) -> u32 {
+        self.n_expert
+    }
+
+    /// MoE layers in ascending layer order.
+    #[must_use]
+    pub fn layers(&self) -> &[StoreLayer] {
+        &self.layers
+    }
+
+    /// The layout of model layer `layer`, if it has experts.
+    #[must_use]
+    pub fn layer(&self, layer: u32) -> Option<&StoreLayer> {
+        self.layers
+            .binary_search_by_key(&layer, StoreLayer::layer)
+            .ok()
+            .map(|i| &self.layers[i])
+    }
+
+    /// Offset of the first record.
+    #[must_use]
+    pub const fn records_offset(&self) -> u64 {
+        self.records_offset
+    }
+
+    /// Size of the whole store file.
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Header and index, zero-padded to the records offset.
+    fn encode_head(&self) -> Result<Vec<u8>, StoreError> {
+        let len = usize::try_from(self.records_offset).map_err(|_| StoreError::SizeOverflow)?;
+        let mut head = vec![0u8; len];
+        let n_layers = u32::try_from(self.layers.len()).map_err(|_| StoreError::SizeOverflow)?;
+        head[0..4].copy_from_slice(&STORE_MAGIC);
+        head[4..8].copy_from_slice(&STORE_VERSION.to_le_bytes());
+        head[8..12].copy_from_slice(&n_layers.to_le_bytes());
+        head[12..16].copy_from_slice(&self.n_expert.to_le_bytes());
+        head[16..20].copy_from_slice(&(STORE_ALIGN as u32).to_le_bytes());
+        head[20..24].copy_from_slice(&(STORE_ENTRY_BYTES as u32).to_le_bytes());
+        head[24..32].copy_from_slice(&INDEX_OFFSET.to_le_bytes());
+        head[32..40].copy_from_slice(&self.records_offset.to_le_bytes());
+        for (i, layer) in self.layers.iter().enumerate() {
+            let at = INDEX_OFFSET as usize + i * STORE_ENTRY_BYTES;
+            layer.encode(&mut head[at..at + STORE_ENTRY_BYTES]);
+        }
+        Ok(head)
+    }
+
+    /// Parses and validates a header plus index read from a store of `file_len` bytes.
+    fn decode(header: &[u8], index: &[u8], file_len: u64) -> Result<Self, StoreError> {
+        let h = parse_header(header)?;
+        let mut layers = Vec::with_capacity(h.n_layers as usize);
+        for entry in index.as_chunks::<STORE_ENTRY_BYTES>().0 {
+            layers.push(StoreLayer::decode(entry)?);
+        }
+        if layers.len() != h.n_layers as usize {
+            return Err(StoreError::BadHeader("index shorter than the layer count"));
+        }
+        let index_end = INDEX_OFFSET + u64::from(h.n_layers) * STORE_ENTRY_BYTES as u64;
+        if h.records_offset != round_up(index_end)? {
+            return Err(StoreError::BadHeader(
+                "records do not start after the index",
+            ));
+        }
+        let mut cursor = h.records_offset;
+        let mut previous: Option<u32> = None;
+        for layer in &layers {
+            let bad = |reason| StoreError::BadEntry {
+                layer: layer.layer,
+                reason,
+            };
+            if previous.is_some_and(|p| p >= layer.layer) {
+                return Err(bad("layers are not in ascending order"));
+            }
+            previous = Some(layer.layer);
+            if layer.up.bytes == 0 || layer.down.bytes == 0 {
+                return Err(bad("empty up or down part"));
+            }
+            if layer.record_size != round_up(layer.payload_bytes())? {
+                return Err(bad("record size is not the parts rounded up to 4096"));
+            }
+            if layer.base_offset != cursor {
+                return Err(bad("record block does not follow the previous layer"));
+            }
+            cursor = layer
+                .record_size
+                .checked_mul(u64::from(h.n_expert))
+                .and_then(|b| b.checked_add(cursor))
+                .ok_or(StoreError::SizeOverflow)?;
+        }
+        if cursor != file_len {
+            return Err(StoreError::BadHeader(
+                "file length does not match the index",
+            ));
+        }
+        Ok(Self {
+            n_expert: h.n_expert,
+            layers,
+            records_offset: h.records_offset,
+            total_bytes: cursor,
+        })
+    }
+}
+
+struct Header {
+    n_layers: u32,
+    n_expert: u32,
+    records_offset: u64,
+}
+
+fn parse_header(header: &[u8]) -> Result<Header, StoreError> {
+    if header.len() != STORE_HEADER_BYTES || header[0..4] != STORE_MAGIC {
+        return Err(StoreError::BadHeader("not a K3XS expert store"));
+    }
+    let u32_at = |at: usize| {
+        u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+    };
+    let u64_at = |at: usize| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&header[at..at + 8]);
+        u64::from_le_bytes(b)
+    };
+    if u32_at(4) != STORE_VERSION {
+        return Err(StoreError::BadHeader("unsupported store version"));
+    }
+    if u64::from(u32_at(16)) != STORE_ALIGN {
+        return Err(StoreError::BadHeader("alignment is not 4096"));
+    }
+    if u32_at(20) as usize != STORE_ENTRY_BYTES {
+        return Err(StoreError::BadHeader("index entry size is not 64"));
+    }
+    if u64_at(24) != INDEX_OFFSET {
+        return Err(StoreError::BadHeader("index does not start at 4096"));
+    }
+    if header[40..64].iter().any(|&b| b != 0) {
+        return Err(StoreError::BadHeader("reserved bytes are not zero"));
+    }
+    let n_layers = u32_at(8);
+    let n_expert = u32_at(12);
+    if n_layers == 0 || n_layers > MAX_STORE_LAYERS || n_expert == 0 {
+        return Err(StoreError::BadHeader("layer or expert count out of range"));
+    }
+    Ok(Header {
+        n_layers,
+        n_expert,
+        records_offset: u64_at(32),
+    })
+}
+
+/// Packs every expert of `gguf` into `out` following `layout` (from [`StoreLayout::plan`] on
+/// the same file). Writes the store sequentially, one record at a time.
+pub fn write_store(
+    gguf: &ShardedGgufFile,
+    layout: &StoreLayout,
+    out: &mut impl Write,
+) -> Result<(), StoreError> {
+    out.write_all(&layout.encode_head()?)
+        .map_err(StoreError::Io)?;
+    let mut record = Vec::new();
+    for layer in &layout.layers {
+        let size = usize::try_from(layer.record_size).map_err(|_| StoreError::SizeOverflow)?;
+        record.clear();
+        record.resize(size, 0);
+        for expert in 0..u64::from(layout.n_expert) {
+            read_gguf_record(gguf, layer, expert, &mut record)?;
+            out.write_all(&record).map_err(StoreError::Io)?;
+        }
+    }
+    out.flush().map_err(StoreError::Io)
+}
+
+/// Packs the experts of `gguf` into a new store file at `path` and syncs it to disk. Refuses
+/// to replace an existing file, and removes the partial file when packing fails.
+pub fn write_store_file(
+    gguf: &ShardedGgufFile,
+    layout: &StoreLayout,
+    path: &Path,
+) -> Result<(), StoreError> {
+    let file = File::create_new(path).map_err(StoreError::Io)?;
+    let packed = (|| {
+        let mut out = std::io::BufWriter::new(file);
+        write_store(gguf, layout, &mut out)?;
+        let file = out
+            .into_inner()
+            .map_err(|e| StoreError::Io(e.into_error()))?;
+        file.sync_all().map_err(StoreError::Io)
+    })();
+    if packed.is_err() {
+        // Best effort: the packing error is the one worth reporting.
+        let _ = std::fs::remove_file(path);
+    }
+    packed
+}
+
+/// Fills the payload of expert `expert`'s record from the GGUF; the padding is left untouched.
+fn read_gguf_record(
+    gguf: &ShardedGgufFile,
+    layer: &StoreLayer,
+    expert: u64,
+    record: &mut [u8],
+) -> Result<(), StoreError> {
+    for matrix in ExpertMatrix::ALL {
+        let (Some(part), Some(range)) = (layer.part(matrix), layer.part_range(matrix)) else {
+            continue;
+        };
+        let start = usize::try_from(range.start).map_err(|_| StoreError::SizeOverflow)?;
+        let end = usize::try_from(range.end).map_err(|_| StoreError::SizeOverflow)?;
+        let src_offset = part
+            .bytes
+            .checked_mul(expert)
+            .ok_or(StoreError::SizeOverflow)?;
+        gguf.read_tensor_slice_at(
+            &layer.tensor_name(matrix),
+            src_offset,
+            &mut record[start..end],
+        )
+        .map_err(StoreError::Gguf)?;
+    }
+    Ok(())
+}
+
+/// An open, validated K3XS v1 store.
+#[derive(Debug)]
+pub struct ExpertStore {
+    file: File,
+    layout: StoreLayout,
+}
+
+impl ExpertStore {
+    /// Opens `path` and validates its header and index against the file length.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let file = File::open(path).map_err(StoreError::Io)?;
+        let file_len = file.metadata().map_err(StoreError::Io)?.len();
+        let mut header = [0u8; STORE_HEADER_BYTES];
+        read_exact_at(&file, &mut header, 0)?;
+        let h = parse_header(&header)?;
+        let mut index = vec![0u8; h.n_layers as usize * STORE_ENTRY_BYTES];
+        read_exact_at(&file, &mut index, INDEX_OFFSET)?;
+        let layout = StoreLayout::decode(&header, &index, file_len)?;
+        // Header and index parsed; what is left of the head (the gap before the index and the
+        // gap before the records) must be the zeros the packer writes, so a store that opens
+        // is byte-identical to a fresh pack of its layout.
+        let canonical = layout.encode_head()?;
+        let mut head = vec![0u8; canonical.len()];
+        read_exact_at(&file, &mut head, 0)?;
+        if head != canonical {
+            return Err(StoreError::BadHeader(
+                "padding before the index or the records is not zero",
+            ));
+        }
+        Ok(Self { file, layout })
+    }
+
+    #[must_use]
+    pub const fn layout(&self) -> &StoreLayout {
+        &self.layout
+    }
+
+    /// Reads expert `expert`'s whole record (payload and padding) of MoE layer `layer` into
+    /// `dst`, which must be exactly the layer's record size.
+    pub fn read_record(&self, layer: u32, expert: u32, dst: &mut [u8]) -> Result<(), StoreError> {
+        let bad = StoreError::BadRequest { layer, expert };
+        let Some(layer) = self.layout.layer(layer) else {
+            return Err(bad);
+        };
+        if expert >= self.layout.n_expert || dst.len() as u64 != layer.record_size {
+            return Err(bad);
+        }
+        let offset = layer
+            .record_size
+            .checked_mul(u64::from(expert))
+            .and_then(|b| b.checked_add(layer.base_offset))
+            .ok_or(StoreError::SizeOverflow)?;
+        read_exact_at(&self.file, dst, offset)
+    }
+}
+
+fn read_exact_at(file: &File, dst: &mut [u8], offset: u64) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(dst, offset).map_err(StoreError::Io)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = file;
+        f.seek(SeekFrom::Start(offset)).map_err(StoreError::Io)?;
+        f.read_exact(dst).map_err(StoreError::Io)
+    }
+}
+
+/// Which experts [`verify_store`] compares byte for byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertSample {
+    /// Every expert of every layer.
+    All,
+    /// `n` experts per layer spread evenly from expert 0 to the last expert.
+    PerLayer(NonZeroU32),
+}
+
+impl ExpertSample {
+    fn experts(self, n_expert: u32) -> Vec<u32> {
+        match self {
+            Self::All => (0..n_expert).collect(),
+            Self::PerLayer(n) if n.get() >= n_expert => (0..n_expert).collect(),
+            Self::PerLayer(n) if n.get() == 1 => vec![0],
+            Self::PerLayer(n) => {
+                let n = n.get();
+                let last = u64::from(n_expert - 1);
+                let steps = u64::from(n - 1);
+                (0..u64::from(n))
+                    .filter_map(|i| u32::try_from(i * last / steps).ok())
+                    .collect()
+            }
+        }
+    }
+}
+
+/// What [`verify_store`] checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub layers: usize,
+    pub records: u64,
+    pub bytes: u64,
+}
+
+/// Proves `store` holds the experts of `gguf`: its layout must equal the plan for `gguf`
+/// exactly, and every sampled record must equal the GGUF's bytes with zero padding.
+pub fn verify_store(
+    store: &ExpertStore,
+    gguf: &ShardedGgufFile,
+    sample: ExpertSample,
+) -> Result<VerifyReport, StoreError> {
+    let expected = StoreLayout::plan(gguf)?;
+    first_layout_difference(&expected, store.layout())?;
+    let mut report = VerifyReport {
+        layers: expected.layers.len(),
+        records: 0,
+        bytes: 0,
+    };
+    let mut want = Vec::new();
+    let mut got = Vec::new();
+    for layer in &expected.layers {
+        let size = usize::try_from(layer.record_size).map_err(|_| StoreError::SizeOverflow)?;
+        for expert in sample.experts(expected.n_expert) {
+            want.clear();
+            want.resize(size, 0);
+            got.resize(size, 0);
+            read_gguf_record(gguf, layer, u64::from(expert), &mut want)?;
+            store.read_record(layer.layer, expert, &mut got)?;
+            if let Some(at) = want.iter().zip(&got).position(|(a, b)| a != b) {
+                let at = at as u64;
+                let place = ExpertMatrix::ALL
+                    .into_iter()
+                    .find(|&m| layer.part_range(m).is_some_and(|r| r.contains(&at)))
+                    .map_or_else(|| "padding".to_owned(), |m| m.to_string());
+                return Err(StoreError::RecordMismatch {
+                    layer: layer.layer,
+                    expert,
+                    place,
+                    byte: at,
+                });
+            }
+            report.records += 1;
+            report.bytes += layer.record_size;
+        }
+    }
+    Ok(report)
+}
+
+fn first_layout_difference(expected: &StoreLayout, actual: &StoreLayout) -> Result<(), StoreError> {
+    let differ = |what: String| Err(StoreError::LayoutMismatch(what));
+    if expected.n_expert != actual.n_expert {
+        return differ(format!(
+            "experts per layer: GGUF {}, store {}",
+            expected.n_expert, actual.n_expert
+        ));
+    }
+    if expected.layers.len() != actual.layers.len() {
+        return differ(format!(
+            "MoE layers: GGUF {}, store {}",
+            expected.layers.len(),
+            actual.layers.len()
+        ));
+    }
+    for (e, a) in expected.layers.iter().zip(&actual.layers) {
+        if e != a {
+            return differ(format!("layer {}: GGUF {e:?}, store {a:?}", e.layer));
+        }
+    }
+    if expected != actual {
+        return differ("records offset or total size".to_owned());
+    }
+    Ok(())
+}
+
+/// Parses `blk.N.ffn_{gate,up,down}_exps.weight`. Other names are `Ok(None)`; an expert tensor
+/// whose layer number is not a canonical `u32` is an error, because the packer rebuilds the
+/// tensor name from the number and would otherwise miss the tensor or skip a layer.
+fn parse_expert_tensor_name(name: &str) -> Result<Option<(u32, ExpertMatrix)>, StoreError> {
+    let Some((layer, rest)) = name
+        .strip_prefix("blk.")
+        .and_then(|rest| rest.split_once('.'))
+    else {
+        return Ok(None);
+    };
+    let Some(matrix) = rest
+        .strip_prefix("ffn_")
+        .and_then(|m| m.strip_suffix("_exps.weight"))
+        .and_then(|m| {
+            ExpertMatrix::ALL
+                .into_iter()
+                .find(|x| x.tensor_suffix() == m)
+        })
+    else {
+        return Ok(None);
+    };
+    match layer.parse::<u32>() {
+        Ok(number) if number.to_string() == layer => Ok(Some((number, matrix))),
+        _ => Err(StoreError::BadExpertTensor {
+            tensor: name.to_owned(),
+            reason: "layer number is not a canonical u32",
+        }),
+    }
+}
+
+fn round_up(value: u64) -> Result<u64, StoreError> {
+    value
+        .checked_next_multiple_of(STORE_ALIGN)
+        .ok_or(StoreError::SizeOverflow)
+}
+
+/// Expert store failures.
+#[derive(Debug)]
+pub enum StoreError {
+    Io(std::io::Error),
+    Gguf(GgufError),
+    NoExperts,
+    BadExpertTensor {
+        tensor: String,
+        reason: &'static str,
+    },
+    IncompleteLayer {
+        layer: u32,
+    },
+    ExpertCountMismatch {
+        layer: u32,
+    },
+    BadHeader(&'static str),
+    BadEntry {
+        layer: u32,
+        reason: &'static str,
+    },
+    BadRequest {
+        layer: u32,
+        expert: u32,
+    },
+    LayoutMismatch(String),
+    RecordMismatch {
+        layer: u32,
+        expert: u32,
+        place: String,
+        byte: u64,
+    },
+    SizeOverflow,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "expert store I/O: {err}"),
+            Self::Gguf(err) => write!(f, "GGUF: {err}"),
+            Self::NoExperts => f.write_str("no ffn_{gate,up,down}_exps tensors found"),
+            Self::BadExpertTensor { tensor, reason } => write!(f, "{tensor}: {reason}"),
+            Self::IncompleteLayer { layer } => {
+                write!(f, "layer {layer}: expert up or down tensor missing")
+            }
+            Self::ExpertCountMismatch { layer } => {
+                write!(f, "layer {layer}: expert counts or sizes do not agree")
+            }
+            Self::BadHeader(reason) => write!(f, "bad expert store header: {reason}"),
+            Self::BadEntry { layer, reason } => {
+                write!(
+                    f,
+                    "bad expert store index entry for layer {layer}: {reason}"
+                )
+            }
+            Self::BadRequest { layer, expert } => {
+                write!(
+                    f,
+                    "no record for layer {layer} expert {expert} of that size"
+                )
+            }
+            Self::LayoutMismatch(what) => write!(f, "store layout differs from the GGUF: {what}"),
+            Self::RecordMismatch {
+                layer,
+                expert,
+                place,
+                byte,
+            } => write!(
+                f,
+                "layer {layer} expert {expert}: first difference at record byte {byte} ({place})"
+            ),
+            Self::SizeOverflow => f.write_str("expert store size overflow"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
