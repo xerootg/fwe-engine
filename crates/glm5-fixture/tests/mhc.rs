@@ -13,10 +13,7 @@ use std::path::{Path, PathBuf};
 
 use fwe_core::ggml_dot::{DotWeight, mat_vec};
 use fwe_core::ggml_ops::rms_norm;
-use fwe_core::glm5::{
-    Glm5Mixer, Glm5Spec, HC_MIX, HC_STREAMS, HcCoefficients, McHyperConnection, hc_collapse,
-    hc_combine, hc_embed, hc_mean,
-};
+use fwe_core::glm5::{Glm5Mixer, Glm5Spec, HC_MIX, HC_STREAMS, McHyperConnection};
 use fwe_formats::gguf::GgufFile;
 use fwe_glm5_fixture::{is_kda_layer, shape, tiny_glm5_gguf};
 
@@ -137,6 +134,7 @@ struct Site {
     post: Vec<f32>,
     comb: Vec<f32>,
     collapsed: Vec<f32>,
+    normed: Vec<f32>,
     combined: Vec<f32>,
 }
 
@@ -161,26 +159,39 @@ fn check_site(m: &mut Model, layer: usize, site: &str, want: &Site, what: &str) 
     let hc = McHyperConnection::new(&m.spec, &scale, &base)?;
 
     let mut normed = vec![0.0; HC_STREAMS * hidden];
-    McHyperConnection::normalize(&m.spec, residual, &mut normed)?;
+    m.spec.hc_normalize(residual, &mut normed)?;
     let mut mixes = [0.0_f32; HC_MIX];
     mat_vec(DotWeight::try_from(qtype)?, &matrix, &normed, &mut mixes)?;
     assert_eq!(bits(&mixes), bits(&want.mixes), "{what}: projection");
 
-    let c: HcCoefficients = hc.coefficients(&mixes);
-    assert_eq!(bits(&c.pre), bits(&want.pre), "{what}: pre");
-    assert_eq!(bits(&c.post), bits(&want.post), "{what}: post");
+    let c = hc.coefficients(&mixes);
+    assert_eq!(bits(c.pre()), bits(&want.pre), "{what}: pre");
+    assert_eq!(bits(c.post()), bits(&want.post), "{what}: post");
     // The dump is [dst, src]: dst varies fastest.
     let comb: Vec<f32> = (0..HC_STREAMS)
         .flat_map(|s| (0..HC_STREAMS).map(move |d| (s, d)))
-        .map(|(s, d)| c.comb[s][d])
+        .map(|(s, d)| c.comb()[s][d])
         .collect();
     assert_eq!(bits(&comb), bits(&want.comb), "{what}: comb");
 
     let mut collapsed = vec![0.0; hidden];
-    hc_collapse(residual, &c, &mut collapsed)?;
+    c.collapse(residual, &mut collapsed)?;
     assert_eq!(bits(&collapsed), bits(&want.collapsed), "{what}: collapse");
+    // The mixer's or FFN's input norm, straight from the collapse: pins ggml's RMS sum.
+    let norm_name = if site == "hc_attn" {
+        "attn_norm"
+    } else {
+        "ffn_norm"
+    };
+    let weight = m
+        .gguf
+        .read_tensor_f32(&format!("blk.{layer}.{norm_name}.weight"), &[hidden as u64])?;
+    let mut normed_in = vec![0.0; hidden];
+    rms_norm(&collapsed, m.spec.rms_eps(), &mut normed_in)?;
+    let normed_in: Vec<f32> = normed_in.iter().zip(&weight).map(|(x, w)| x * w).collect();
+    assert_eq!(bits(&normed_in), bits(&want.normed), "{what}: input norm");
     let mut combined = vec![0.0; HC_STREAMS * hidden];
-    hc_combine(y, residual, &c, &mut combined)?;
+    c.combine(y, residual, &mut combined)?;
     assert_eq!(bits(&combined), bits(&want.combined), "{what}: combine");
     Ok(())
 }
@@ -207,6 +218,7 @@ fn hyper_connections_match_the_fork_cpu_build() -> TestResult {
             );
             let (collapsed, y) = (get("hc_attn_pre", 0)?, dumps.get(step, mixer_out, 0)?.0);
             let mid = get("hc_attn_post", 0)?;
+            let (attn_norm, ffn_norm) = (get("attn_norm", 0)?, get("ffn_norm", 0)?);
             let (mixes2, pre2, post2, comb2) = (
                 get("hc_mixes", 1)?,
                 get("hc_pre", 1)?,
@@ -227,6 +239,7 @@ fn hyper_connections_match_the_fork_cpu_build() -> TestResult {
                     post: tok(&post, HC_STREAMS),
                     comb: tok(&comb, HC_STREAMS * HC_STREAMS),
                     collapsed: tok(&collapsed, hidden),
+                    normed: tok(&attn_norm, hidden),
                     combined: tok(&mid, w),
                 };
                 check_site(
@@ -244,6 +257,7 @@ fn hyper_connections_match_the_fork_cpu_build() -> TestResult {
                     post: tok(&post2, HC_STREAMS),
                     comb: tok(&comb2, HC_STREAMS * HC_STREAMS),
                     collapsed: tok(&collapsed2, hidden),
+                    normed: tok(&ffn_norm, hidden),
                     combined: tok(&out, w),
                 };
                 check_site(
@@ -274,14 +288,14 @@ fn the_trunk_exit_matches_the_fork_cpu_build() -> TestResult {
         // Only the last token reaches the head.
         let last = &streams[(dims[2] - 1) * HC_STREAMS * hidden..];
         let mut mean = vec![0.0; hidden];
-        hc_mean(last, &mut mean)?;
+        m.spec.hc_mean(last, &mut mean)?;
         assert_eq!(
             bits(&mean),
             bits(&dumps.get(step, "hc_head", 0)?.0),
             "step {step}: stream mean"
         );
         let mut normed = vec![0.0; hidden];
-        rms_norm(&mean, m.spec.rms_eps(), &mut normed);
+        rms_norm(&mean, m.spec.rms_eps(), &mut normed)?;
         let out: Vec<f32> = normed.iter().zip(&norm).map(|(x, w)| x * w).collect();
         assert_eq!(
             bits(&out),
@@ -305,7 +319,8 @@ fn the_trunk_entry_matches_the_fork_cpu_build() -> TestResult {
         let want = dumps.get(step, "hc_init", 0)?.0;
         let mut got = vec![0.0; tokens.len() * HC_STREAMS * hidden];
         for (&tok, out) in tokens.iter().zip(got.chunks_exact_mut(HC_STREAMS * hidden)) {
-            hc_embed(&embd[tok * hidden..(tok + 1) * hidden], out)?;
+            m.spec
+                .hc_embed(&embd[tok * hidden..(tok + 1) * hidden], out)?;
         }
         assert_eq!(bits(&got), bits(&want), "step {step}");
     }

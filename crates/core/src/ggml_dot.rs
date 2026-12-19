@@ -264,15 +264,9 @@ pub fn mat_vec(
     out: &mut [f32],
 ) -> Result<(), QuantError> {
     let row_bytes = weight.quant_type().row_bytes(x.len())?;
-    let expected = row_bytes
-        .checked_mul(out.len())
-        .ok_or(QuantError::InvalidBlockLength {
-            expected: usize::MAX,
-            actual: matrix.len(),
-        })?;
-    if matrix.len() != expected {
+    if row_bytes.checked_mul(out.len()) != Some(matrix.len()) {
         return Err(QuantError::InvalidBlockLength {
-            expected,
+            expected: row_bytes.saturating_mul(out.len()),
             actual: matrix.len(),
         });
     }

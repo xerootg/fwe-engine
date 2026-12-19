@@ -216,6 +216,8 @@ Paper: `[mhc §4.2 eq.7-9]` writes `H_pre = sigma(.)`, `H_post = 2 sigma(.)`, `H
 
 Same algebra, in f32 throughout: `build_hc_pre` reshapes to [16384, T], `ggml_rms_norm(eps=1e-5)`, matmul with `hc_fn`, `sigmoid(pre*scale+base)+eps`, `2*sigmoid(post*scale+base)`, `build_hc_sinkhorn` = `soft_max` over the destination axis, `+eps`, column normalization, then `(iters-1) x (row, column)` `[fork:461-496]`. `build_hc_post` forms `x*post[dst] + sum_src residual[src]*comb[dst,src]` `[fork:555-590]`. The fused CUDA path (`dsv4-hc.cu`, `GGML_CUDA_FUSE_HC`) is written to reproduce the unfused kernels' rounding (`__fmul_rn`/`__fadd_rn`, no contraction). The fork asserts `hc_mult == 4` `[fork:53, 510]`. Disagreement with the model code: the fork never rounds `post`, `comb` or `collapsed` to bf16.
 
+The graph above is the fork's unfused form. With its default context (`fused_dsv4_hc_pre/comb/post` on) the CPU build runs the fused `dsv4_hc_pre`, `dsv4_hc_comb` and `dsv4_hc_post` ops instead (`ops.cpp:11931-12250`), compiled with GCC's contraction on: `m*s+b` for `comb` and `e*(1/Σe)+eps` are fused, every Sinkhorn sum starts at eps and divides by multiplying with its reciprocal, the collapse fuses each `x*pre` term into a sum from zero, and the rebuild starts from `y*post` and fuses each residual term. The `pre` and `post` affine stays two ggml ops (two roundings). `fwe_core::glm5` follows this CPU rounding; the CUDA path rounds differently and is a separate target (plan, M2).
+
 ## 6. KDA layer (Kimi Delta Attention)
 
 ### 6.1 Paper `[kimi §3 eq.1, §3 "Neural Parameterization", Fig. 3]`

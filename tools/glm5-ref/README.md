@@ -40,10 +40,10 @@ visible pools than the pool budget (`indexer_score`: is the budget-th largest eq
 `manifest.tsv`) for one component test each. A name the graph evaluates twice in one step gets a
 `.1` suffix the second time (each layer's `hc_*` tensors: before the mixer, then before the FFN).
 
-`mhc/`:
+`mhc/` (fork 028082ef8, aarch64 CPU build, flags as in `golden.json`):
 
 ```sh
 tools/glm5-ref/dump_ops.sh /path/to/llama-fork /tmp/mhc \
-  hc_init,hc_mixes-0,hc_pre-0,hc_post-0,hc_comb-0,hc_attn_pre-0,kda_out-0,hc_attn_post-0,hc_ffn_pre-0,ffn_out-0,l_out-0,l_out-2,hc_mixes-3,hc_pre-3,hc_post-3,hc_comb-3,hc_attn_pre-3,attn_out-3,hc_attn_post-3,hc_ffn_pre-3,ffn_out-3,l_out-3,l_out-44,hc_head,result_norm
+  hc_init,hc_mixes-0,hc_pre-0,hc_post-0,hc_comb-0,hc_attn_pre-0,attn_norm-0,kda_out-0,hc_attn_post-0,hc_ffn_pre-0,ffn_norm-0,ffn_out-0,l_out-0,l_out-2,hc_mixes-3,hc_pre-3,hc_post-3,hc_comb-3,hc_attn_pre-3,attn_norm-3,attn_out-3,hc_attn_post-3,hc_ffn_pre-3,ffn_norm-3,ffn_out-3,l_out-3,l_out-44,hc_head,result_norm
 cp /tmp/mhc/*.bin /tmp/mhc/manifest.tsv crates/glm5-fixture/data/mhc/
 ```

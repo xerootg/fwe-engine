@@ -7,7 +7,7 @@
 //! RMS-normalised, flattened streams (`docs/spec/glm-5.3-flash/SPEC.md` §5). The fork keeps all of
 //! it in `f32` (the model code rounds `post`, `comb` and the collapse to bf16); fwe follows the fork.
 
-use crate::ggml_ops::{rms_norm, sigmoid};
+use crate::ggml_ops::{OpError, rms_norm, sigmoid};
 
 /// Residual streams per token. The fork supports no other count.
 pub const HC_STREAMS: usize = 4;
@@ -45,6 +45,10 @@ pub enum Glm5Error {
     DenseLeadTooLong { dense_lead: usize, layers: usize },
     /// An epsilon that must be positive and finite is not.
     BadEpsilon(&'static str),
+    /// A parameter tensor holds a NaN or an infinity.
+    NonFinite(&'static str),
+    /// A reference op refused its slices.
+    Op(OpError),
     /// A tensor or buffer has the wrong length.
     Length {
         what: &'static str,
@@ -61,6 +65,8 @@ impl core::fmt::Display for Glm5Error {
                 write!(f, "{dense_lead} dense FFN layers in a {layers}-layer trunk")
             }
             Self::BadEpsilon(what) => write!(f, "{what} must be positive and finite"),
+            Self::NonFinite(what) => write!(f, "{what} holds a non-finite value"),
+            Self::Op(e) => write!(f, "{e}"),
             Self::Length {
                 what,
                 expected,
@@ -71,6 +77,12 @@ impl core::fmt::Display for Glm5Error {
 }
 
 impl std::error::Error for Glm5Error {}
+
+impl From<OpError> for Glm5Error {
+    fn from(e: OpError) -> Self {
+        Self::Op(e)
+    }
+}
 
 fn check_eps(eps: f32, what: &'static str) -> Result<f32, Glm5Error> {
     if eps.is_finite() && eps > 0.0 {
@@ -177,18 +189,45 @@ impl Glm5Spec {
     pub const fn sinkhorn_iterations(&self) -> u32 {
         self.sinkhorn_iterations
     }
+
+    /// The hyper-connection projection input: the token's `HC_STREAMS * hidden` stream values,
+    /// stream-major, RMS normalised as one vector (`ggml_rms_norm`, no weight). Project it with the
+    /// `hc_*_fn` matrix (`HC_MIX` rows) to get the `mixes` for [`McHyperConnection::coefficients`].
+    pub fn hc_normalize(&self, streams: &[f32], out: &mut [f32]) -> Result<(), Glm5Error> {
+        check_len("streams", HC_STREAMS * self.hidden, streams.len())?;
+        rms_norm(streams, self.rms_eps, out)?;
+        Ok(())
+    }
+
+    /// The trunk entry: the token embedding copied into every stream.
+    pub fn hc_embed(&self, embedding: &[f32], out: &mut [f32]) -> Result<(), Glm5Error> {
+        check_len("embedding", self.hidden, embedding.len())?;
+        check_len("streams", HC_STREAMS * self.hidden, out.len())?;
+        for stream in out.chunks_exact_mut(self.hidden) {
+            stream.copy_from_slice(embedding);
+        }
+        Ok(())
+    }
+
+    /// The trunk exit (`build_hc_mean`): `((s0 + s1) + s2) + s3`, then `* 0.25`.
+    pub fn hc_mean(&self, streams: &[f32], out: &mut [f32]) -> Result<(), Glm5Error> {
+        check_len("streams", HC_STREAMS * self.hidden, streams.len())?;
+        check_len("stream mean", self.hidden, out.len())?;
+        for (i, o) in out.iter_mut().enumerate() {
+            let sum = (1..HC_STREAMS).fold(streams[i], |acc, s| acc + streams[s * self.hidden + i]);
+            *o = sum * (1.0 / HC_STREAMS as f32);
+        }
+        Ok(())
+    }
 }
 
-/// One token's mixing coefficients.
+/// One token's mixing coefficients; only [`McHyperConnection::coefficients`] makes them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HcCoefficients {
-    /// Weight of each stream in the collapse.
-    pub pre: [f32; HC_STREAMS],
-    /// Weight of the mixer or FFN output in each rebuilt stream.
-    pub post: [f32; HC_STREAMS],
-    /// `comb[s][d]`: weight of residual stream `s` in rebuilt stream `d` (doubly stochastic up to
-    /// the floors).
-    pub comb: [[f32; HC_STREAMS]; HC_STREAMS],
+    pre: [f32; HC_STREAMS],
+    post: [f32; HC_STREAMS],
+    comb: [[f32; HC_STREAMS]; HC_STREAMS],
+    hidden: usize,
 }
 
 /// The per-layer, per-site (before the mixer, before the FFN) hyper-connection parameters other
@@ -199,6 +238,7 @@ pub struct McHyperConnection {
     base: [f32; HC_MIX],
     eps: f32,
     sinkhorn_iterations: u32,
+    hidden: usize,
 }
 
 impl McHyperConnection {
@@ -206,6 +246,9 @@ impl McHyperConnection {
     pub fn new(spec: &Glm5Spec, scale: &[f32], base: &[f32]) -> Result<Self, Glm5Error> {
         check_len("hyper-connection scale", 3, scale.len())?;
         check_len("hyper-connection base", HC_MIX, base.len())?;
+        if scale.iter().chain(base).any(|v| !v.is_finite()) {
+            return Err(Glm5Error::NonFinite("hyper-connection scale or base"));
+        }
         let mut s = [0.0; 3];
         s.copy_from_slice(scale);
         let mut b = [0.0; HC_MIX];
@@ -215,17 +258,8 @@ impl McHyperConnection {
             base: b,
             eps: spec.hc_eps,
             sinkhorn_iterations: spec.sinkhorn_iterations,
+            hidden: spec.hidden,
         })
-    }
-
-    /// The projection input: the token's `HC_STREAMS * hidden` stream values, stream-major, RMS
-    /// normalised as one vector (`ggml_rms_norm`, no weight). Project it with the `hc_*_fn`
-    /// matrix (`HC_MIX` rows) to get the `mixes` for [`Self::coefficients`].
-    pub fn normalize(spec: &Glm5Spec, streams: &[f32], out: &mut [f32]) -> Result<(), Glm5Error> {
-        check_len("streams", HC_STREAMS * spec.hidden, streams.len())?;
-        check_len("normalised streams", streams.len(), out.len())?;
-        rms_norm(streams, spec.rms_eps, out);
-        Ok(())
     }
 
     /// `pre`, `post` and `comb` from the projection output, as the fork computes them:
@@ -266,7 +300,12 @@ impl McHyperConnection {
             self.normalize_rows(&mut comb);
             self.normalize_columns(&mut comb);
         }
-        HcCoefficients { pre, post, comb }
+        HcCoefficients {
+            pre,
+            post,
+            comb,
+            hidden: self.hidden,
+        }
     }
 
     /// Each destination's weights over the sources sum to one (up to the floor).
@@ -290,62 +329,56 @@ impl McHyperConnection {
     }
 }
 
-/// The collapse before a mixer or FFN (`dsv4_hc_pre`): `out[i] = Σ_s pre[s] * streams[s][i]`,
-/// each term fused into the running sum, streams in order.
-pub fn hc_collapse(
-    streams: &[f32],
-    coefficients: &HcCoefficients,
-    out: &mut [f32],
-) -> Result<(), Glm5Error> {
-    check_len("streams", HC_STREAMS * out.len(), streams.len())?;
-    let hidden = out.len();
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = (0..HC_STREAMS).fold(0.0_f32, |sum, s| {
-            streams[s * hidden + i].mul_add(coefficients.pre[s], sum)
-        });
+impl HcCoefficients {
+    /// Weight of each stream in the collapse.
+    #[must_use]
+    pub const fn pre(&self) -> &[f32; HC_STREAMS] {
+        &self.pre
     }
-    Ok(())
-}
 
-/// The rebuild after a mixer or FFN (`dsv4_hc_post`): stream `d` element `i` is
-/// `y[i] * post[d]`, then `+ residual[s][i] * comb[s][d]` fused, sources in order.
-pub fn hc_combine(
-    y: &[f32],
-    residual: &[f32],
-    coefficients: &HcCoefficients,
-    out: &mut [f32],
-) -> Result<(), Glm5Error> {
-    let hidden = y.len();
-    check_len("residual streams", HC_STREAMS * hidden, residual.len())?;
-    check_len("rebuilt streams", HC_STREAMS * hidden, out.len())?;
-    for (d, stream) in out.chunks_exact_mut(hidden).enumerate() {
-        for (i, o) in stream.iter_mut().enumerate() {
-            *o = (0..HC_STREAMS).fold(y[i] * coefficients.post[d], |sum, s| {
-                residual[s * hidden + i].mul_add(coefficients.comb[s][d], sum)
+    /// Weight of the mixer or FFN output in each rebuilt stream.
+    #[must_use]
+    pub const fn post(&self) -> &[f32; HC_STREAMS] {
+        &self.post
+    }
+
+    /// `comb()[s][d]`: weight of residual stream `s` in rebuilt stream `d` (doubly stochastic up
+    /// to the floors).
+    #[must_use]
+    pub const fn comb(&self) -> &[[f32; HC_STREAMS]; HC_STREAMS] {
+        &self.comb
+    }
+
+    /// The collapse before a mixer or FFN (`dsv4_hc_pre`): `out[i] = Σ_s pre[s] * streams[s][i]`,
+    /// each term fused into the running sum, streams in order.
+    pub fn collapse(&self, streams: &[f32], out: &mut [f32]) -> Result<(), Glm5Error> {
+        let hidden = self.hidden;
+        check_len("streams", HC_STREAMS * hidden, streams.len())?;
+        check_len("collapsed stream", hidden, out.len())?;
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = (0..HC_STREAMS).fold(0.0_f32, |sum, s| {
+                streams[s * hidden + i].mul_add(self.pre[s], sum)
             });
         }
+        Ok(())
     }
-    Ok(())
-}
 
-/// The trunk exit (`build_hc_mean`): `((s0 + s1) + s2) + s3`, then `* 0.25`.
-pub fn hc_mean(streams: &[f32], out: &mut [f32]) -> Result<(), Glm5Error> {
-    check_len("streams", HC_STREAMS * out.len(), streams.len())?;
-    let hidden = out.len();
-    for (i, o) in out.iter_mut().enumerate() {
-        let sum = (1..HC_STREAMS).fold(streams[i], |acc, s| acc + streams[s * hidden + i]);
-        *o = sum * (1.0 / HC_STREAMS as f32);
+    /// The rebuild after a mixer or FFN (`dsv4_hc_post`): stream `d` element `i` is
+    /// `y[i] * post[d]`, then `+ residual[s][i] * comb[s][d]` fused, sources in order.
+    pub fn combine(&self, y: &[f32], residual: &[f32], out: &mut [f32]) -> Result<(), Glm5Error> {
+        let hidden = self.hidden;
+        check_len("mixer or FFN output", hidden, y.len())?;
+        check_len("residual streams", HC_STREAMS * hidden, residual.len())?;
+        check_len("rebuilt streams", HC_STREAMS * hidden, out.len())?;
+        for (d, stream) in out.chunks_exact_mut(hidden).enumerate() {
+            for (i, o) in stream.iter_mut().enumerate() {
+                *o = (0..HC_STREAMS).fold(y[i] * self.post[d], |sum, s| {
+                    residual[s * hidden + i].mul_add(self.comb[s][d], sum)
+                });
+            }
+        }
+        Ok(())
     }
-    Ok(())
-}
-
-/// The trunk entry: the token embedding copied into every stream.
-pub fn hc_embed(embedding: &[f32], out: &mut [f32]) -> Result<(), Glm5Error> {
-    check_len("streams", HC_STREAMS * embedding.len(), out.len())?;
-    for stream in out.chunks_exact_mut(embedding.len()) {
-        stream.copy_from_slice(embedding);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -381,30 +414,34 @@ mod tests {
         }
         let c = hc.coefficients(&mixes);
         for d in 0..HC_STREAMS {
-            let col: f32 = c.comb.iter().map(|row| row[d]).sum();
+            let col: f32 = c.comb().iter().map(|row| row[d]).sum();
             assert!((col - 1.0).abs() < 1e-5, "column {d} sums to {col}");
         }
-        for (s, row) in c.comb.iter().enumerate() {
+        for (s, row) in c.comb().iter().enumerate() {
             let sum: f32 = row.iter().sum();
             assert!((sum - 1.0).abs() < 1e-5, "row {s} sums to {sum}");
         }
-        assert!(c.pre.iter().all(|&p| p > 0.0 && p <= 1.0 + 1e-6));
-        assert!(c.post.iter().all(|&p| p > 0.0 && p < 2.0));
+        assert!(c.pre().iter().all(|&p| p > 0.0 && p <= 1.0 + 1e-6));
+        assert!(c.post().iter().all(|&p| p > 0.0 && p < 2.0));
         Ok(())
     }
 
     #[test]
-    fn stream_helpers_check_their_lengths() {
-        let c = HcCoefficients {
-            pre: [0.25; HC_STREAMS],
-            post: [1.0; HC_STREAMS],
-            comb: [[0.25; HC_STREAMS]; HC_STREAMS],
-        };
+    fn stream_helpers_check_their_lengths() -> Result<(), Glm5Error> {
+        let spec = spec()?;
+        let hc = McHyperConnection::new(&spec, &[1.0; 3], &[0.0; HC_MIX])?;
+        let c = hc.coefficients(&[0.0; HC_MIX]);
         let mut out = [0.0_f32; 3];
-        assert!(hc_collapse(&[0.0; 8], &c, &mut out).is_err());
-        assert!(hc_mean(&[0.0; 8], &mut out).is_err());
-        assert!(hc_embed(&[0.0; 3], &mut out).is_err());
         let mut streams = [0.0_f32; 12];
-        assert!(hc_combine(&[0.0; 3], &[0.0; 8], &c, &mut streams).is_err());
+        assert!(c.collapse(&[0.0; 32], &mut out).is_err());
+        assert!(c.combine(&[0.0; 8], &[0.0; 32], &mut streams).is_err());
+        assert!(spec.hc_mean(&[0.0; 32], &mut out).is_err());
+        assert!(spec.hc_embed(&[0.0; 3], &mut streams).is_err());
+        assert!(spec.hc_normalize(&[0.0; 31], &mut [0.0; 31]).is_err());
+        assert_eq!(
+            McHyperConnection::new(&spec, &[1.0, f32::NAN, 1.0], &[0.0; HC_MIX]),
+            Err(Glm5Error::NonFinite("hyper-connection scale or base"))
+        );
+        Ok(())
     }
 }
