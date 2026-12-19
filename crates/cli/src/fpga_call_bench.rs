@@ -18,7 +18,7 @@ use fwe_core::tensor::ColumnBatch;
 use fwe_runtime::model::ProjectionOp;
 
 use crate::call_trace::{self, CallPath, CallRecord, CallSpans, CallTrace};
-use crate::gguf_model::{DEFAULT_FPGA_MAX_K, Iq4XsProjection};
+use crate::gguf_model::{DEFAULT_FPGA_MAX_K, FpgaRowSplit, Iq4XsProjection};
 
 const USAGE: &str = "usage: fwe bench-fpga-calls [--dev /dev/xdma0] [--threads N] [--fpga-cpu N] \
                      [--shares 0.05,0.11] [--k 1,2] [--iters N] [--warmup N] [--probe on|off] [--out-dir DIR]";
@@ -245,7 +245,14 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
                 w.clone(),
                 s.in_dim,
                 s.out_dim,
-                Some((&mut fpga, share, DEFAULT_FPGA_MAX_K)),
+                Some((
+                    &mut fpga,
+                    FpgaRowSplit {
+                        share,
+                        max_k: DEFAULT_FPGA_MAX_K,
+                        prefill_tiles: true,
+                    },
+                )),
             )?);
         }
         if split.iter().any(|p| p.fpga_rows() == 0) {

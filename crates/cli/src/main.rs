@@ -149,10 +149,10 @@ fn print_usage() {
         "  bench-cuda                         Benchmark all CUDA GEMV kernels and launch overhead"
     );
     println!(
-        "  generate <path.gguf|bundle-dir> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile] [--call-trace calls.csv]"
+        "  generate <path.gguf|bundle-dir> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile] [--call-trace calls.csv]"
     );
     println!(
-        "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
+        "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
     );
     println!(
         "  --fpga-share: Qwen3.8, share of each dense FFN matrix's rows (default 0.08); Qwen4, share of each routed expert's gate and up rows (default 0.06)"
@@ -798,7 +798,7 @@ const CALL_TRACE_CAPACITY: usize = 1 << 18;
 
 fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile] [--call-trace calls.csv]".into());
+        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--profile] [--call-trace calls.csv]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -811,6 +811,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut fpga_share: Option<f64> = None;
     let mut fpga_cpu: Option<usize> = None;
     let mut fpga_max_k: Option<usize> = None;
+    let mut fpga_prefill = true;
     let mut use_mtp = false;
     let mut no_cuda_qsa = false;
     let mut spec_draft_max: Option<usize> = None;
@@ -888,6 +889,9 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         .parse()?,
                 );
             }
+            "--no-fpga-prefill" => {
+                fpga_prefill = false;
+            }
             "--use-mtp" => {
                 use_mtp = true;
             }
@@ -946,7 +950,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    let fpga_cfg = FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k)?;
+    let fpga_cfg =
+        FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k, fpga_prefill)?;
     let prompt_text = prompt.ok_or("missing required `--prompt <text>`")?;
     let gpu_vram_bytes = gpu_vram_mib
         .checked_mul(1024 * 1024)
@@ -1056,6 +1061,50 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    if profile
+        && let Some(model) = engine.qwen35_model()
+        && !prompt_tokens.is_empty()
+    {
+        let p = model.profile();
+        let d = prompt_tokens.len() as f64;
+        let ms = |ns: u64| (ns as f64) / 1e6 / d;
+        eprintln!(
+            "Prefill profile (ms/token over {} tokens, total {:.2} s = {:.2} ms/token): \
+             cuda_fused_gdn={:.2} ({}) | cuda_fused_qkv={:.2} ({}) | cuda_mixer={:.2} ({}) | \
+             cuda_lm_head={:.2} ({}) | cuda_kv_gqa={:.2} ({}) | cuda_gdn={:.2} ({}) | \
+             fpga_split={:.2} (wait={:.2}, {}, tiled={}, faults={}) | cpu_iq4xs={:.2} ({}) | \
+             cpu_mixed_avx2={:.2} ({}) | cpu_mixed_scalar={:.2} ({}) | cpu_cptc={:.2} ({})",
+            prompt_tokens.len(),
+            prefill_secs,
+            prefill_secs * 1000.0 / d,
+            ms(p.cuda_fused_gdn_ns),
+            p.cuda_fused_gdn_calls,
+            ms(p.cuda_fused_qkv_ns),
+            p.cuda_fused_qkv_calls,
+            ms(p.cuda_mixer_ns),
+            p.cuda_mixer_calls,
+            ms(p.cuda_lm_head_ns),
+            p.cuda_lm_head_calls,
+            ms(p.cuda_kv_gqa_ns),
+            p.cuda_kv_gqa_calls,
+            ms(p.cuda_gdn_ns),
+            p.cuda_gdn_calls,
+            ms(p.fpga_split_ns),
+            ms(p.fpga_split_wait_ns),
+            p.fpga_split_calls,
+            model.fpga_tiled_calls(),
+            model.fpga_faults(),
+            ms(p.cpu_iq4xs_ns),
+            p.cpu_iq4xs_calls,
+            ms(p.cpu_mixed_ns),
+            p.cpu_mixed_calls,
+            ms(p.cpu_mixed_scalar_ns),
+            p.cpu_mixed_scalar_calls,
+            ms(p.cpu_cptc_ns),
+            p.cpu_cptc_calls,
+        );
+    }
+
     let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
     let mut pending_utf8: Vec<u8> = Vec::new();
     engine.set_profile_enabled(profile);
@@ -1066,6 +1115,8 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut mtp_accepted: usize = 0;
     let mut ngram_drafted: usize = 0;
     let mut ngram_accepted: usize = 0;
+    // Verify passes by accepted draft length (`accept_hist[a]` passes accepted `a` drafts).
+    let mut accept_hist = [0usize; MAX_DECODE_COLUMNS];
     let mut history: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_tokens);
     history.extend_from_slice(&prompt_tokens);
 
@@ -1194,6 +1245,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 verify_buf[1..=m].copy_from_slice(&drafts[..m]);
                 let pos_t0 = u32::try_from(trunk_pos)?;
                 let (accepted, next_tok) = engine.run_verify_batch(&verify_buf[..=m], None)?;
+                accept_hist[accepted.min(MAX_DECODE_COLUMNS - 1)] += 1;
                 if drafted_via_ngram {
                     ngram_accepted += accepted;
                 } else {
@@ -1271,8 +1323,25 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             (ngram_accepted as f64 / ngram_drafted as f64) * 100.0
         };
+        let passes: usize = accept_hist.iter().sum();
+        let mean_accepted = if passes == 0 {
+            0.0
+        } else {
+            accept_hist
+                .iter()
+                .enumerate()
+                .map(|(a, &n)| (a * n) as f64)
+                .sum::<f64>()
+                / passes as f64
+        };
+        let last_used = accept_hist.iter().rposition(|&n| n > 0).unwrap_or(0);
+        let hist: Vec<String> = accept_hist[..=last_used]
+            .iter()
+            .enumerate()
+            .map(|(a, n)| format!("{a}:{n}"))
+            .collect();
         eprintln!(
-            "Prefill: {} tokens in {:.2}s ({:.2} tok/s) | Decode: {} steps ({} generated) in {:.2}s ({:.2} tok/s) | MTP: {}/{} ({:.1}%) | N-gram: {}/{} ({:.1}%)",
+            "Prefill: {} tokens in {:.2}s ({:.2} tok/s) | Decode: {} steps ({} generated) in {:.2}s ({:.2} tok/s) | MTP: {}/{} ({:.1}%) | N-gram: {}/{} ({:.1}%) | Accepted/pass: mean {:.2} over {} passes, hist [{}]",
             prompt_tokens.len(),
             prefill_secs,
             prompt_tokens.len() as f64 / prefill_secs.max(1e-9),
@@ -1290,6 +1359,9 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             ngram_accepted,
             ngram_drafted,
             ng_rate,
+            mean_accepted,
+            passes,
+            hist.join(" "),
         );
     } else {
         eprintln!(
@@ -1322,14 +1394,16 @@ fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let cache_hits = model.fpga_jobs().saturating_sub(st.act_loads);
         let hit_pct = (cache_hits as f64 / model.fpga_jobs() as f64) * 100.0;
         eprintln!(
-            "FPGA: {} jobs (K_MAX {}), {} results, {:.2} GB/s avg DDR4, activation cache hits {}/{} ({:.1}%)",
+            "FPGA: {} jobs (K_MAX {}), {} results, {:.2} GB/s avg DDR4, activation cache hits {}/{} ({:.1}%), tiled calls {}, faults {}",
             model.fpga_jobs(),
             model.fpga_job_columns().unwrap_or(1),
             st.rows_written,
             eff_gbps,
             cache_hits,
             model.fpga_jobs(),
-            hit_pct
+            hit_pct,
+            model.fpga_tiled_calls(),
+            model.fpga_faults(),
         );
     }
     if profile && decode_steps > 0 {

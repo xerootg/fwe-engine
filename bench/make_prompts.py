@@ -10,6 +10,11 @@ Both prompts are rendered with the Qwen ChatML template that `fwe serve` produce
 request with `enable_thinking: false` (empty think block), because `fwe generate` takes
 raw text and parses the special tokens itself.
 
+The medium prompt is the first MEDIUM_PROMPT_BYTES bytes of the long prompt: an unfinished
+user turn of Rust source (no closing tag, no assistant turn), 1,768 Qwen3.8 tokens. It is
+the prefill workload between chat and long, and it is kept byte-identical to the file the
+2026-12-18 find-the-win runs used so those numbers stay comparable.
+
 Usage: python3 bench/make_prompts.py [--check]
   --check  rebuild in memory and exit 1 if the checked-in files differ.
 """
@@ -33,6 +38,7 @@ CORPUS_FILES = [
 # also set so the prompt plus 128 generated tokens stays under --max-seq-len 32768: both
 # the Qwen3.8 and Qwen4 tokenizers give 30,497 prompt tokens for it.
 LONG_CORPUS_BYTES = 95_000
+MEDIUM_PROMPT_BYTES = 6_400
 
 SYSTEM = "You are a careful senior Rust engineer. Answer precisely and concisely."
 
@@ -100,9 +106,12 @@ def long_corpus(repo: Path) -> str:
 
 
 def build(repo: Path) -> dict[str, str]:
+    long_prompt = chatml(long_corpus(repo) + "\n" + LONG_QUESTION)
+    medium = long_prompt.encode("utf-8")[:MEDIUM_PROMPT_BYTES].decode("utf-8")
     return {
         "chat.txt": chatml(CHAT_USER),
-        "long.txt": chatml(long_corpus(repo) + "\n" + LONG_QUESTION),
+        "medium.txt": medium,
+        "long.txt": long_prompt,
     }
 
 
