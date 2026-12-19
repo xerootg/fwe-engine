@@ -1,0 +1,32 @@
+# GLM-5.3-Flash reference rig
+
+Makes the golds that fwe's GLM-5.3-Flash implementation is checked against, from the llama.cpp
+fork's CPU build at the commit and flags pinned in `docs/spec/glm-5.3-flash/README.md`.
+
+| File | What it does |
+|---|---|
+| `build_fork.sh FORK_DIR` | CPU-only build of the fork with the pinned flags into `FORK_DIR/build-cpu`. |
+| `run_fork.sh FORK_DIR OUT [THREADS]` | Generates the tiny GGUF (`cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny`), builds `opdump`, and makes `OUT/golden.json`. Fails unless the golds are identical at 1 and THREADS threads and with the eval callback observing the graph, and unless the tie detector finds no tie. |
+| `opdump.cpp` | Greedy decode of every prompt in `prompts.txt` with a logit digest per step; the tie detector; raw f32 dumps of named graph tensors (`--dump NAMES --out DIR`). Usage in its header. |
+| `prompts.txt` | The three prompts of the golds, as token ids (5, 37 and 131 tokens). |
+| `inventory.py OUT SHARD...` | Metadata, per-role tensor types and the embedded chat template of a GGUF, from its headers only. Needs the fork's `gguf-py`. |
+
+The tiny GGUF and its description live in `crates/glm5-fixture`; its golds are
+`crates/glm5-fixture/data/golden.json`, and a test there pins the generator's bytes to the golds.
+
+To regenerate the golds:
+
+```sh
+tools/glm5-ref/build_fork.sh /path/to/llama-fork
+tools/glm5-ref/run_fork.sh /path/to/llama-fork /tmp/glm5-golds 16
+cp /tmp/glm5-golds/golden.json crates/glm5-fixture/data/golden.json
+```
+
+## Tie detector
+
+The order between equal scores is unspecified in the fork's CPU top-k and different in its CUDA
+top-k; fwe orders by descending score, then ascending index. A gold is only a valid reference where
+no top-k decision falls between equal scores, so `opdump --observe` checks every router column
+(`ffn_moe_probs_biased`: is the 8th largest equal to the 9th?) and every indexer column with more
+visible pools than the pool budget (`indexer_score`: is the budget-th largest equal to the next?).
+`golden.json` records the counts checked and every tie found; the tiny GGUF's golds have none.
