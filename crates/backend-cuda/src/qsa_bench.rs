@@ -30,13 +30,19 @@ pub struct QsaBenchCase {
     pub prep_ms: f64,
     /// Split design: recurrence kernel, ms per call.
     pub recur_ms: f64,
-    /// Split design: all three kernels back to back, ms per call.
+    /// Split design: recurrence kernel with tiled loads, ms per call.
+    pub recur_tiled_ms: f64,
+    /// Split design: score, prep and recurrence back to back, ms per call.
     pub split_ms: f64,
+    /// Split design: score, prep and the tiled recurrence back to back, ms per call.
+    pub split_tiled_ms: f64,
     /// Whether the split design's output equals the serial kernel's bit for bit.
     pub bit_exact: bool,
-    /// Largest absolute difference between the two outputs.
+    /// Whether the tiled variant's output equals the serial kernel's bit for bit.
+    pub tiled_bit_exact: bool,
+    /// Largest absolute difference between the serial and split outputs.
     pub max_abs_diff: f32,
-    /// Number of output elements that differ.
+    /// Number of output elements that differ between the serial and split outputs.
     pub mismatches: usize,
 }
 
@@ -143,6 +149,7 @@ mod live {
         score: CuFunction,
         prep: CuFunction,
         recur: CuFunction,
+        recur_tiled: CuFunction,
     }
 
     macro_rules! param_ptrs {
@@ -195,7 +202,12 @@ mod live {
         }
     }
 
-    fn launch_recur(k: &Kernels<'_>, pr: &Params, stream: &CudaStream) -> Result<(), BackendError> {
+    fn launch_recur(
+        k: &Kernels<'_>,
+        func: CuFunction,
+        pr: &Params,
+        stream: &CudaStream,
+    ) -> Result<(), BackendError> {
         let (mut gate, mut values, mut alpha, mut p, mut out, mut sel) =
             (pr.gate, pr.values, pr.alpha, pr.p, pr.out, pr.sel);
         let (mut n, mut qh, mut kvh, mut hd, mut hg) = (
@@ -207,8 +219,8 @@ mod live {
         );
         let mut params = param_ptrs!(gate, values, alpha, p, out, n, qh, kvh, hd, hg, sel);
         let grid = pr.q_heads * (pr.head_dim / 32);
-        // SAFETY: `params` matches the `fwe_qsa_bench_recur` signature (one warp per block).
-        unsafe { k.bench.launch_2d(k.recur, grid, 32, 1, stream, &mut params) }
+        // SAFETY: `params` matches the `fwe_qsa_bench_recur{,_tiled}` signature (one warp per block).
+        unsafe { k.bench.launch_2d(func, grid, 32, 1, stream, &mut params) }
     }
 
     /// Runs `f` `WARMUP` times untimed, then `iters` times between two stream syncs; ms per call.
@@ -306,6 +318,7 @@ mod live {
                 score: bench.get_function(c"fwe_qsa_bench_score")?,
                 prep: bench.get_function(c"fwe_qsa_bench_prep")?,
                 recur: bench.get_function(c"fwe_qsa_bench_recur")?,
+                recur_tiled: bench.get_function(c"fwe_qsa_bench_recur_tiled")?,
             };
 
             let q_heads = Q4_QSA_Q_HEADS;
@@ -396,13 +409,22 @@ mod live {
 
                 let score_ms = time_ms(stream, iters, || launch_score(k, &pr, stream))?;
                 let prep_ms = time_ms(stream, iters, || launch_prep(k, &pr, stream))?;
-                let recur_ms = time_ms(stream, iters, || launch_recur(k, &pr, stream))?;
+                let recur_ms = time_ms(stream, iters, || launch_recur(k, k.recur, &pr, stream))?;
                 let split_ms = time_ms(stream, iters, || {
                     launch_score(k, &pr, stream)?;
                     launch_prep(k, &pr, stream)?;
-                    launch_recur(k, &pr, stream)
+                    launch_recur(k, k.recur, &pr, stream)
                 })?;
                 let split_out = download_f32(&d_out, q_dim, stream)?;
+                let recur_tiled_ms = time_ms(stream, iters, || {
+                    launch_recur(k, k.recur_tiled, &pr, stream)
+                })?;
+                let split_tiled_ms = time_ms(stream, iters, || {
+                    launch_score(k, &pr, stream)?;
+                    launch_prep(k, &pr, stream)?;
+                    launch_recur(k, k.recur_tiled, &pr, stream)
+                })?;
+                let tiled_out = download_f32(&d_out, q_dim, stream)?;
 
                 let mut mismatches = 0usize;
                 let mut max_abs_diff = 0.0f32;
@@ -412,6 +434,10 @@ mod live {
                         max_abs_diff = max_abs_diff.max((a - b).abs());
                     }
                 }
+                let tiled_bit_exact = serial_out
+                    .iter()
+                    .zip(tiled_out.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
                 cases.push(QsaBenchCase {
                     label,
                     n_attend,
@@ -420,8 +446,11 @@ mod live {
                     score_ms,
                     prep_ms,
                     recur_ms,
+                    recur_tiled_ms,
                     split_ms,
+                    split_tiled_ms,
                     bit_exact: mismatches == 0,
+                    tiled_bit_exact,
                     max_abs_diff,
                     mismatches,
                 });

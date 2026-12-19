@@ -1808,7 +1808,7 @@ fn cmd_bench_qsa(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     );
     for c in &report.cases {
         println!(
-            "  {:6} ({:4} positions): serial {:.3} ms | stub (no barriers) {:.3} ms | split {:.3} ms = score {:.3} + prep {:.3} + recur {:.3} | {}",
+            "  {:6} ({:4} positions): serial {:.3} ms | stub (no barriers) {:.3} ms | split {:.3} ms = score {:.3} + prep {:.3} + recur {:.3} | split with tiled recurrence {:.3} ms (recur {:.3})",
             c.label,
             c.n_attend,
             c.serial_ms,
@@ -1817,16 +1817,25 @@ fn cmd_bench_qsa(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             c.score_ms,
             c.prep_ms,
             c.recur_ms,
-            if c.bit_exact {
-                "split output bit-exact".to_owned()
+            c.split_tiled_ms,
+            c.recur_tiled_ms,
+        );
+        let total = fwe_backend_cuda::qsa_bench::Q4_QSA_Q_HEADS
+            * fwe_backend_cuda::qsa_bench::Q4_QSA_HEAD_DIM;
+        if c.bit_exact {
+            println!("          split output bit-exact against the serial kernel");
+        } else {
+            println!(
+                "          split output differs: {} of {total} elements, max abs diff {:.3e}",
+                c.mismatches, c.max_abs_diff
+            );
+        }
+        println!(
+            "          tiled recurrence output {}",
+            if c.tiled_bit_exact {
+                "bit-exact against the serial kernel"
             } else {
-                format!(
-                    "split output differs: {} of {} elements, max abs diff {:.3e}",
-                    c.mismatches,
-                    fwe_backend_cuda::qsa_bench::Q4_QSA_Q_HEADS
-                        * fwe_backend_cuda::qsa_bench::Q4_QSA_HEAD_DIM,
-                    c.max_abs_diff
-                )
+                "DIFFERS from the serial kernel"
             }
         );
     }
