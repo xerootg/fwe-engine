@@ -274,6 +274,9 @@ impl BpeTokenizer {
             .collect();
         let mut types = vec![TOKEN_TYPE_NORMAL; vocab.len()];
         for control in controls {
+            if control.is_empty() || vocab.iter().any(|t| t == control) {
+                return Err(TokenizerError::InvalidControlToken((*control).to_owned()));
+            }
             vocab.push((*control).to_owned());
             types.push(TOKEN_TYPE_CONTROL);
         }
@@ -895,6 +898,8 @@ pub enum TokenizerError {
     EmptyVocabulary,
     /// The requested end-of-sequence token is not among the control tokens.
     UnknownEosToken(String),
+    /// A control token is empty or repeats an existing token.
+    InvalidControlToken(String),
     VocabOverflow,
     MissingByteToken(u8),
     TokenTypeLengthMismatch {
@@ -920,6 +925,12 @@ impl fmt::Display for TokenizerError {
             Self::Io(err) => write!(f, "tokenizer I/O error: {err}"),
             Self::Json(err) => write!(f, "tokenizer JSON error: {err}"),
             Self::EmptyVocabulary => write!(f, "tokenizer vocabulary is empty"),
+            Self::InvalidControlToken(name) => {
+                write!(
+                    f,
+                    "control token `{name}` is empty or repeats an existing token"
+                )
+            }
             Self::UnknownEosToken(name) => {
                 write!(f, "end-of-sequence token `{name}` is not a control token")
             }
@@ -996,6 +1007,9 @@ mod tests {
     fn byte_level_round_trips_text_and_controls() -> Result<(), TokenizerError> {
         let tok = BpeTokenizer::byte_level(&["<|im_start|>", "<|im_end|>"], Some("<|im_end|>"))?;
         assert!(BpeTokenizer::byte_level(&["<|im_end|>"], Some("<|eos|>")).is_err());
+        assert!(BpeTokenizer::byte_level(&[""], None).is_err());
+        assert!(BpeTokenizer::byte_level(&["<|x|>", "<|x|>"], None).is_err());
+        assert!(BpeTokenizer::byte_level(&["a"], None).is_err());
         assert_eq!(tok.vocab_size(), 258);
         assert_eq!(tok.eos_token_id(), Some(257));
         let text = "<|im_start|>user\nhé llo<|im_end|>";
