@@ -3455,12 +3455,13 @@ pub(crate) mod tests {
         assert_eq!(tiles_model.fpga_prefill_tiles(), Some(true));
         let mut r_tiles = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
         let tiles_logits = r_tiles
-            .forward_columns(&mut tiles_model, &prompt_ids)?
+            .forward_all_column_logits(&mut tiles_model, &prompt_ids)?
             .to_vec();
         let split_matrices = tiles_model.fpga_split_matrices() as u64;
         assert_eq!(tiles_model.fpga_tiled_calls(), split_matrices);
         assert_eq!(tiles_model.fpga_jobs(), 2 * split_matrices);
         assert_eq!(tiles_model.fpga_faults(), 0);
+        assert_eq!(tiles_logits.len(), batch_logits.len());
         for (i, (&a, &b)) in batch_logits.iter().zip(tiles_logits.iter()).enumerate() {
             assert_eq!(
                 a.to_bits(),

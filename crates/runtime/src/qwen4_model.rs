@@ -34,6 +34,7 @@ use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 use crate::cache::{CacheError, LayerCache, LayerKvBuffer};
 use crate::runner::{DraftHead, ModelRunner};
 use crate::seq_state::{SeqFamily, SeqState};
+use crate::stage_digest::{StageDigest, StageId, fork_fnv1a64_f32};
 
 static NEXT_QWEN4_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1347,6 +1348,8 @@ pub struct Qwen4Runner {
     accel_gdn_snap_seq: Option<u64>,
     profile_enabled: bool,
     profile: Qwen4ForwardProfile,
+    stage_digests_enabled: bool,
+    stage_digests: Vec<(StageId, u64)>,
 }
 
 impl Qwen4Runner {
@@ -1359,6 +1362,10 @@ impl Qwen4Runner {
         let dims = Qwen4ScratchDims::from_config(&config, max_seq_len)?;
         let rope = RopeTable::from_spec(config.rope());
         let num_layers = config.num_layers();
+        let stage_cap = num_layers
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(4))
+            .ok_or(Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
         let family = SeqFamily::unique();
         let seq = Self::allocate_sequence(&config, dims, max_seq_len, kv_precision, family)?;
         let scratch = Qwen4Scratch::new_boxed(dims, config.vocab_size());
@@ -1380,6 +1387,8 @@ impl Qwen4Runner {
             accel_gdn_snap_seq: None,
             profile_enabled: false,
             profile: Qwen4ForwardProfile::default(),
+            stage_digests_enabled: false,
+            stage_digests: Vec::with_capacity(stage_cap),
         }))
     }
 
@@ -1443,6 +1452,7 @@ impl Qwen4Runner {
     }
 
     fn reset_host_state(&mut self) {
+        self.stage_digests.clear();
         self.seq.cache_mut().reset();
         self.accel_gdn_layers.fill(false);
         self.accel_qsa_layers.fill(false);
@@ -1497,6 +1507,7 @@ impl Qwen4Runner {
         weights: &mut W,
         snapshot: &Qwen4TrunkSnapshot,
     ) -> Result<(), Qwen4RunnerError> {
+        self.stage_digests.clear();
         if snapshot.cache_id != self.seq.cache().cache_id {
             return Err(Qwen4RunnerError::SnapshotCacheMismatch);
         }
@@ -1573,6 +1584,7 @@ impl Qwen4Runner {
         weights: &mut W,
         new_seq_len: usize,
     ) -> Result<(), Qwen4RunnerError> {
+        self.stage_digests.clear();
         let mtp_kv_accel = self.accel_mtp_qsa;
         let mtp_any_accel = self.accel_mtp_qsa || self.accel_mtp_qsa_idx;
         self.seq
@@ -1600,6 +1612,7 @@ impl Qwen4Runner {
         token_ids: &[u32],
         compute_last_logits: bool,
     ) -> Result<Option<&[f32]>, Qwen4RunnerError> {
+        self.stage_digests.clear();
         let k = token_ids.len();
         if k == 0 || k > MAX_BATCH_COLUMNS {
             return Err(Qwen4RunnerError::InvalidBatchColumns {
@@ -1639,6 +1652,8 @@ impl Qwen4Runner {
             self.seq.cache_mut().seq_len = end_pos;
             self.seq.cache_mut().poisoned = false;
             self.seq.trunk_mut().set_valid(start_pos, k);
+        } else {
+            self.stage_digests.clear();
         }
         res?;
         if compute_last_logits {
@@ -1657,6 +1672,7 @@ impl Qwen4Runner {
         token_ids: &[u32],
         snap_col0: &mut Qwen4TrunkSnapshot,
     ) -> Result<(), Qwen4RunnerError> {
+        self.stage_digests.clear();
         let k = token_ids.len();
         if !(2..=MAX_DECODE_COLUMNS).contains(&k) {
             return Err(Qwen4RunnerError::InvalidBatchColumns {
@@ -1741,6 +1757,8 @@ impl Qwen4Runner {
             let seq = self.accel_gdn_snap_counter;
             self.accel_gdn_snap_seq = Some(seq);
             snap_col0.accel_gdn_snap_seq = Some(seq);
+        } else {
+            self.stage_digests.clear();
         }
         res
     }
@@ -1750,6 +1768,7 @@ impl Qwen4Runner {
         weights: &mut W,
         trunk_col: usize,
     ) -> Result<&[f32], Qwen4RunnerError> {
+        self.stage_digests.clear();
         if self.seq.cache().is_poisoned() {
             return Err(Qwen4RunnerError::CachePoisoned);
         }
@@ -1775,6 +1794,14 @@ impl Qwen4Runner {
                 .lm_head_ns
                 .saturating_add(t.elapsed().as_nanos() as u64);
         }
+        if self.stage_digests_enabled {
+            self.stage_digests.push((
+                StageId::FinalNorm,
+                fork_fnv1a64_f32(&self.scratch.final_hidden),
+            ));
+            self.stage_digests
+                .push((StageId::Logits, fork_fnv1a64_f32(&self.scratch.logits)));
+        }
         Ok(&self.scratch.logits)
     }
 
@@ -1799,6 +1826,12 @@ impl Qwen4Runner {
                 hc,
                 &mut self.scratch.streams[col * hc_dim..(col + 1) * hc_dim],
             )?;
+        }
+        if self.stage_digests_enabled {
+            self.stage_digests.push((
+                StageId::Embed,
+                fork_fnv1a64_f32(&self.scratch.streams[..k * hc_dim]),
+            ));
         }
 
         // 2. Trunk layers `0..num_layers`.
@@ -1866,6 +1899,14 @@ impl Qwen4Runner {
                     &self.scratch.sublayer_out[col * h..(col + 1) * h],
                 )?;
             }
+            let layer_u16 = u16::try_from(layer)
+                .map_err(|_| Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
+            if self.stage_digests_enabled {
+                self.stage_digests.push((
+                    StageId::LayerAttn { layer: layer_u16 },
+                    fork_fnv1a64_f32(&self.scratch.streams[..k * hc_dim]),
+                ));
+            }
 
             let t_hc2 = prof.then(Instant::now);
             self.run_hc_mix(weights, layer, HcSublayer::Ffn, k)?;
@@ -1883,6 +1924,12 @@ impl Qwen4Runner {
                     &self.scratch.sublayer_out[col * h..(col + 1) * h],
                 )?;
             }
+            if self.stage_digests_enabled {
+                self.stage_digests.push((
+                    StageId::LayerFfn { layer: layer_u16 },
+                    fork_fnv1a64_f32(&self.scratch.streams[..k * hc_dim]),
+                ));
+            }
         }
 
         // Preserve pre-collapse HC-wide streams for MTP drafting before final collapse.
@@ -1899,6 +1946,12 @@ impl Qwen4Runner {
                     .hc_ns
                     .saturating_add(t.elapsed().as_nanos() as u64);
             }
+            if self.stage_digests_enabled {
+                self.stage_digests.push((
+                    StageId::FinalNorm,
+                    fork_fnv1a64_f32(&self.scratch.final_hidden),
+                ));
+            }
             let t_lm = prof.then(Instant::now);
             weights.project_lm_head(&self.scratch.final_hidden, &mut self.scratch.logits)?;
             if let Some(t) = t_lm {
@@ -1906,6 +1959,10 @@ impl Qwen4Runner {
                     .profile
                     .lm_head_ns
                     .saturating_add(t.elapsed().as_nanos() as u64);
+            }
+            if self.stage_digests_enabled {
+                self.stage_digests
+                    .push((StageId::Logits, fork_fnv1a64_f32(&self.scratch.logits)));
             }
         }
         Ok(())
@@ -3203,6 +3260,7 @@ impl Qwen4Runner {
         draft_token_id: u32,
         pos: u32,
     ) -> Result<&[f32], Qwen4RunnerError> {
+        self.stage_digests.clear();
         let mtp_pos = self.validate_mtp_preconditions(source, draft_token_id, pos)?;
         let t_mtp = self.profile_enabled.then(Instant::now);
         let res = self.forward_mtp_draft_inner(weights, source, draft_token_id, mtp_pos);
@@ -3217,6 +3275,10 @@ impl Qwen4Runner {
             self.seq.draft_mut().clear();
         }
         res?;
+        if self.stage_digests_enabled {
+            self.stage_digests
+                .push((StageId::MtpLogits, fork_fnv1a64_f32(&self.scratch.logits)));
+        }
         Ok(&self.scratch.logits)
     }
 
@@ -3289,6 +3351,7 @@ impl ModelRunner for Qwen4Runner {
         }
         std::mem::swap(&mut self.seq, seq);
         self.accel_gdn_snap_seq = None;
+        self.stage_digests.clear();
         Ok(())
     }
 
@@ -3297,6 +3360,7 @@ impl ModelRunner for Qwen4Runner {
     }
 
     fn reset(&mut self, weights: &mut Self::Weights) -> Result<(), Self::Error> {
+        self.stage_digests.clear();
         if let Err(err) = weights
             .reset_accel_gdn_layers()
             .and_then(|()| weights.reset_accel_qsa_layers())
@@ -3403,6 +3467,7 @@ impl DraftHead for Qwen4Runner {
         trunk_col: usize,
         pos: u32,
     ) -> Result<(), Self::Error> {
+        self.stage_digests.clear();
         self.sync_mtp_kv_checked(weights, trunk_col, next_token, pos)
     }
 
@@ -3412,6 +3477,31 @@ impl DraftHead for Qwen4Runner {
         new_seq_len: usize,
     ) -> Result<(), Self::Error> {
         self.rollback_mtp_with_weights_inner(weights, new_seq_len)
+    }
+}
+
+impl StageDigest for Qwen4Runner {
+    fn set_stage_digests_enabled(&mut self, enabled: bool) {
+        self.stage_digests_enabled = enabled;
+        if !enabled {
+            self.stage_digests.clear();
+        }
+    }
+
+    fn stage_digests_enabled(&self) -> bool {
+        self.stage_digests_enabled
+    }
+
+    fn clear_stage_digests(&mut self) {
+        self.stage_digests.clear();
+    }
+
+    fn stage_digests(&self) -> &[(StageId, u64)] {
+        if self.stage_digests_enabled {
+            &self.stage_digests
+        } else {
+            &[]
+        }
     }
 }
 
@@ -6128,6 +6218,110 @@ mod tests {
         assert!(!runner.cache().is_poisoned());
         assert_eq!(runner.cache().seq_len(), 0);
         assert_eq!(runner.cache().mtp_seq_len(), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_stage_digests_use_fork_basis_without_allocation_and_clear_on_transitions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_qwen4_config()?;
+        let num_layers = cfg.num_layers();
+        let mut weights = SyntheticQwen4Weights::new(cfg.clone());
+        let mut runner = Qwen4Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        let preallocated_cap = runner.stage_digests.capacity();
+        assert!(!runner.stage_digests_enabled());
+
+        let _ = runner.forward_columns(&mut weights, &[3])?;
+        assert!(runner.stage_digests().is_empty());
+
+        runner.reset(&mut weights)?;
+        runner.set_stage_digests_enabled(true);
+        let logits = runner.forward_columns(&mut weights, &[3])?.to_vec();
+        let stages = runner.stage_digests().to_vec();
+        assert_eq!(stages.len(), 2 * num_layers + 3);
+        assert_eq!(stages[0].0, StageId::Embed);
+        for l in 0..num_layers {
+            assert_eq!(
+                stages[1 + 2 * l].0,
+                StageId::LayerAttn {
+                    layer: u16::try_from(l)?
+                }
+            );
+            assert_eq!(
+                stages[2 + 2 * l].0,
+                StageId::LayerFfn {
+                    layer: u16::try_from(l)?
+                }
+            );
+        }
+        assert_eq!(stages[2 * num_layers + 1].0, StageId::FinalNorm);
+        assert_eq!(
+            stages[2 * num_layers + 2],
+            (StageId::Logits, fork_fnv1a64_f32(&logits))
+        );
+        assert_eq!(runner.stage_digests.capacity(), preallocated_cap);
+
+        // Sync MTP transition (token 5 from col 0 at pos 0) before advancing trunk to [5, 7].
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 5, 0, 0)?;
+        assert!(runner.stage_digests().is_empty());
+
+        // Prefill without logits omits FinalNorm + Logits, then project_logits records both.
+        assert!(
+            runner
+                .forward_prefill_chunk(&mut weights, &[5, 7], false)?
+                .is_none()
+        );
+        assert_eq!(runner.stage_digests().len(), 2 * num_layers + 1);
+        let col1_logits = runner.project_logits(&mut weights, 1)?.to_vec();
+        let proj_stages = runner.stage_digests();
+        assert_eq!(proj_stages.len(), 2);
+        assert_eq!(proj_stages[0].0, StageId::FinalNorm);
+        assert_eq!(
+            proj_stages[1],
+            (StageId::Logits, fork_fnv1a64_f32(&col1_logits))
+        );
+
+        // MTP sync + draft records `MtpLogits`; rollback, mid-pass failure, reset, swap, restore,
+        // and disable all clear non-empty digests.
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 7, 0, 1)?;
+        let mtp_logits = runner
+            .forward_mtp_draft_from_trunk_col(&mut weights, 9, 1, 2)?
+            .to_vec();
+        assert_eq!(
+            runner.stage_digests(),
+            &[(StageId::MtpLogits, fork_fnv1a64_f32(&mtp_logits))]
+        );
+        assert_eq!(runner.stage_digests.capacity(), preallocated_cap);
+        runner.rollback_mtp_to(&mut weights, 0)?;
+        assert!(runner.stage_digests().is_empty());
+
+        weights.fail_on_lm_head = true;
+        assert!(runner.forward_columns(&mut weights, &[11]).is_err());
+        assert!(runner.stage_digests().is_empty());
+        weights.fail_on_lm_head = false;
+        runner.reset(&mut weights)?;
+
+        let _ = runner.forward_columns(&mut weights, &[5])?;
+        assert!(!runner.stage_digests().is_empty());
+        runner.reset(&mut weights)?;
+        assert!(runner.stage_digests().is_empty());
+
+        let mut snap = runner.allocate_trunk_snapshot()?;
+        runner.forward_verify_batch(&mut weights, &[9, 11], &mut snap)?;
+        assert!(!runner.stage_digests().is_empty());
+        runner.restore_trunk(&mut weights, &snap)?;
+        assert!(runner.stage_digests().is_empty());
+
+        let _ = runner.forward_columns(&mut weights, &[12])?;
+        assert!(!runner.stage_digests().is_empty());
+        let mut seq_b = runner.new_sequence()?;
+        runner.swap_sequence(&mut seq_b)?;
+        assert!(runner.stage_digests().is_empty());
+
+        let _ = runner.forward_columns(&mut weights, &[4])?;
+        assert!(!runner.stage_digests().is_empty());
+        runner.set_stage_digests_enabled(false);
+        assert!(runner.stage_digests().is_empty());
         Ok(())
     }
 }

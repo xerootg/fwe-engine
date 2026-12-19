@@ -18,6 +18,7 @@ use fwe_runtime::model::{Qwen35Runner, Qwen35Weights, argmax_token};
 use fwe_runtime::qwen4_model::{Qwen4Runner, Qwen4WeightProvider};
 use fwe_runtime::runner::{DraftHead, ModelRunner};
 use fwe_runtime::seq_state::SeqState;
+use fwe_runtime::stage_digest::{StageDigest, StageId};
 
 use crate::call_trace::CallTrace;
 use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
@@ -220,7 +221,7 @@ pub(crate) struct Engine<R: ModelRunner, M, D = WithDraftHead> {
 
 impl<R, M> Engine<R, M, WithDraftHead>
 where
-    R: DraftHead + RunnerTelemetry<M>,
+    R: DraftHead + StageDigest + RunnerTelemetry<M>,
     M: LoadedModel<R::Weights>,
 {
     pub(crate) fn new(model: M, runner: Box<R>, use_speculative: bool) -> Result<Self, R::Error> {
@@ -243,7 +244,7 @@ where
 
 impl<R, M> Engine<R, M, NoDraftHead>
 where
-    R: ModelRunner + RunnerTelemetry<M>,
+    R: ModelRunner + StageDigest + RunnerTelemetry<M>,
     M: LoadedModel<R::Weights>,
 {
     #[cfg_attr(not(test), allow(dead_code))]
@@ -289,6 +290,12 @@ pub(crate) trait EngineHandle {
     fn reset(&mut self) -> Result<(), String>;
     fn set_profile_enabled(&mut self, enabled: bool);
     fn reset_profile(&mut self);
+
+    /// Enables or disables per-stage FNV-1a 64 digest collection on the bound runner.
+    fn set_stage_digests_enabled(&mut self, enabled: bool);
+
+    /// Per-stage `(StageId, u64)` digests recorded by the most recent committed pass while enabled.
+    fn stage_digests(&self) -> &[(StageId, u64)];
 
     /// Enables opt-in per-call projection tracing when supported by the loaded model.
     fn enable_call_trace(&mut self, capacity: usize) -> Result<(), String>;
@@ -350,7 +357,7 @@ pub(crate) trait EngineHandle {
 
 impl<R, M, D> EngineHandle for Engine<R, M, D>
 where
-    R: ModelRunner + RunnerTelemetry<M>,
+    R: ModelRunner + StageDigest + RunnerTelemetry<M>,
     M: LoadedModel<R::Weights>,
     D: DraftPolicy<R>,
 {
@@ -455,6 +462,14 @@ where
     fn reset_profile(&mut self) {
         self.model.reset_model_profile();
         self.runner.reset_runner_profile();
+    }
+
+    fn set_stage_digests_enabled(&mut self, enabled: bool) {
+        self.runner.set_stage_digests_enabled(enabled);
+    }
+
+    fn stage_digests(&self) -> &[(StageId, u64)] {
+        self.runner.stage_digests()
     }
 
     fn enable_call_trace(&mut self, capacity: usize) -> Result<(), String> {
@@ -1285,6 +1300,24 @@ mod tests {
         }
     }
 
+    impl StageDigest for TrunkOnlyRunner {
+        fn set_stage_digests_enabled(&mut self, enabled: bool) {
+            self.0.set_stage_digests_enabled(enabled);
+        }
+
+        fn stage_digests_enabled(&self) -> bool {
+            self.0.stage_digests_enabled()
+        }
+
+        fn clear_stage_digests(&mut self) {
+            self.0.clear_stage_digests();
+        }
+
+        fn stage_digests(&self) -> &[(StageId, u64)] {
+            self.0.stage_digests()
+        }
+    }
+
     impl ModelRunner for TrunkOnlyRunner {
         type Cache = HybridLayerCache;
         type Weights = dyn Qwen35Weights;
@@ -1607,9 +1640,9 @@ mod tests {
             "--spec-draft-max",
             "2",
         ]))?;
-        assert_eq!(q35_gen_plain, q35_ref_ids);
-        assert_eq!(q35_gen_mtp, q35_ref_ids);
-        assert_eq!(q35_gen_ngram, q35_ref_ids);
+        assert_eq!(q35_gen_plain.generated_ids, q35_ref_ids);
+        assert_eq!(q35_gen_mtp.generated_ids, q35_ref_ids);
+        assert_eq!(q35_gen_ngram.generated_ids, q35_ref_ids);
         assert!(trace_csv.is_file());
 
         let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
@@ -1674,12 +1707,118 @@ mod tests {
             "--spec-draft-max",
             "2",
         ]))?;
-        assert_eq!(q4_gen_plain, q4_ref_ids);
-        assert_eq!(q4_gen_mtp, q4_ref_ids);
-        assert_eq!(q4_gen_ngram, q4_ref_ids);
+        assert_eq!(q4_gen_plain.generated_ids, q4_ref_ids);
+        assert_eq!(q4_gen_mtp.generated_ids, q4_ref_ids);
+        assert_eq!(q4_gen_ngram.generated_ids, q4_ref_ids);
         if let Some(parent) = shard.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stage_digests_are_stable_across_runs_and_thread_counts_for_both_models()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let q35_path = dir.path().join("tiny_qwen35.gguf");
+        crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
+        // Widen all Qwen4 projection dimensions to >= 32 (`4 * MIN_ROWS_PER_WORKER`) and
+        // `context_length` to 128 so every linear/MoE/shared-expert projection fans out across
+        // worker threads and multi-chunk prefill + decode crosses `seq_len >= 64`.
+        let q4_dir = dir.path().join("qwen4");
+        let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4_with_geometry(
+            &q4_dir, false, 32, 32, 32, 128,
+        )?;
+        // 68-byte prompt spans three prefill chunks (`32 + 32 + 4`) and reaches `seq_len >= 68`,
+        // crossing the `seq_len >= 64` split-GQA boundary on Qwen3.8 during both prefill and decode.
+        let long_prompt = "Stage digest stability check across multiple prefill chunks & splits";
+        assert_eq!(long_prompt.len(), 68);
+
+        for (model_path, arch) in [
+            (q35_path.as_path(), "qwen35"),
+            (shard.as_path(), "qwen4exp"),
+        ] {
+            let run_with = |prompt: &str, threads: &str, extra: &[&str]| {
+                let mut args = vec![
+                    model_path.display().to_string(),
+                    "--prompt".to_owned(),
+                    prompt.to_owned(),
+                    "--max-tokens".to_owned(),
+                    "6".to_owned(),
+                    "--threads".to_owned(),
+                    threads.to_owned(),
+                    "--max-seq-len".to_owned(),
+                    "96".to_owned(),
+                    "--kv".to_owned(),
+                    "f32".to_owned(),
+                    "--stage-digests".to_owned(),
+                ];
+                args.extend(extra.iter().map(|s| (*s).to_owned()));
+                crate::run_generate(&args)
+            };
+
+            // Speculative flags are rejected cleanly when `--stage-digests` is active.
+            assert!(run_with("Hello world!", "2", &["--use-mtp"]).is_err());
+            assert!(run_with("Hello world!", "2", &["--spec-ngram", "1"]).is_err());
+
+            let rep_t1_a = run_with(long_prompt, "1", &[])?;
+            let rep_t1_b = run_with(long_prompt, "1", &[])?;
+            let rep_t2 = run_with(long_prompt, "2", &[])?;
+            let rep_t4 = run_with(long_prompt, "4", &[])?;
+            let rep_t8 = run_with(long_prompt, "8", &[])?;
+            let rep_other = run_with(
+                "Alternate 68-byte prompt checking stage digest sensitivity on chunks",
+                "1",
+                &[],
+            )?;
+
+            assert!(!rep_t1_a.stage_digest_lines.is_empty());
+            assert!(
+                rep_t1_a
+                    .stage_digest_lines
+                    .iter()
+                    .any(|l| l.contains(&format!("arch={arch} pass=prefill.0 stage=embed")))
+            );
+            assert!(
+                !rep_t1_a
+                    .stage_digest_lines
+                    .iter()
+                    .any(|l| l.contains(&format!("arch={arch} pass=prefill.0 stage=logits"))),
+                "{arch}: non-final prefill chunk must not emit stage=logits"
+            );
+            assert!(
+                rep_t1_a
+                    .stage_digest_lines
+                    .iter()
+                    .any(|l| l.contains(&format!("arch={arch} pass=prefill.1 stage=embed")))
+            );
+            assert!(
+                rep_t1_a
+                    .stage_digest_lines
+                    .iter()
+                    .any(|l| l.contains(&format!("arch={arch} pass=prefill.2 stage=logits")))
+            );
+            assert!(
+                rep_t1_a
+                    .stage_digest_lines
+                    .last()
+                    .is_some_and(|l| l.contains(&format!("arch={arch} pass=chain stage=logits")))
+            );
+            assert!(rep_t1_a.logits_chain.is_some());
+            assert_eq!(rep_t1_a, rep_t1_b, "{arch}: repeated 1-thread run");
+            assert_eq!(rep_t1_a, rep_t2, "{arch}: 1-thread vs 2-thread run");
+            assert_eq!(rep_t1_a, rep_t4, "{arch}: 1-thread vs 4-thread run");
+            assert_eq!(rep_t1_a, rep_t8, "{arch}: 1-thread vs 8-thread run");
+            assert_ne!(
+                rep_t1_a.logits_chain, rep_other.logits_chain,
+                "{arch}: distinct prompts must produce distinct digest chains"
+            );
+            assert_ne!(
+                rep_t1_a.stage_digest_lines, rep_other.stage_digest_lines,
+                "{arch}: distinct prompts must produce distinct stage lines"
+            );
+        }
+
         Ok(())
     }
 }

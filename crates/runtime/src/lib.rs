@@ -12,3 +12,4 @@ pub mod sampling;
 pub mod scheduler;
 pub mod seq_state;
 pub mod speculate;
+pub mod stage_digest;
