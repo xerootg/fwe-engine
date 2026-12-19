@@ -788,8 +788,33 @@ impl CudaBackend {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<(), BackendError> {
+        self.execute_matrix_k_columns_impl(handle, columns, input, output, None::<fn()>)
+    }
+
+    /// Same as [`Self::execute_matrix_k_columns`], invoking `on_submit` immediately after flushing
+    /// the first tile's device work to the GPU and before blocking on stream completion.
+    pub fn execute_matrix_k_columns_with_on_submit<F: FnOnce()>(
+        &mut self,
+        handle: CudaMatrixHandle,
+        columns: ColumnBatch,
+        input: &[f32],
+        output: &mut [f32],
+        on_submit: F,
+    ) -> Result<(), BackendError> {
+        self.execute_matrix_k_columns_impl(handle, columns, input, output, Some(on_submit))
+    }
+
+    fn execute_matrix_k_columns_impl<F: FnOnce()>(
+        &mut self,
+        handle: CudaMatrixHandle,
+        columns: ColumnBatch,
+        input: &[f32],
+        output: &mut [f32],
+        on_submit: Option<F>,
+    ) -> Result<(), BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
+            let mut on_submit = on_submit;
             let Some(mat) = self.live.matrices.get(handle.0) else {
                 return Err(BackendError::InvalidCapability("invalid CudaMatrixHandle"));
             };
@@ -852,7 +877,10 @@ impl CudaBackend {
                     }
                     Ok(())
                 })();
-                let sync_result = self.live.stream.synchronize();
+                let sync_result = match (run_result.is_ok(), on_submit.take()) {
+                    (true, Some(cb)) => self.live.stream.flush_run_and_synchronize(cb),
+                    _ => self.live.stream.synchronize(),
+                };
                 run_result?;
                 sync_result?;
 
@@ -869,7 +897,7 @@ impl CudaBackend {
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
-            let _ = (handle, columns, input, output);
+            let _ = (handle, columns, input, output, on_submit);
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
             ))
@@ -1958,8 +1986,59 @@ impl CudaBackend {
         mixed_out: &mut [f32],
         alpha_out: &mut [f32],
     ) -> Result<(), BackendError> {
+        self.execute_qwen4_hc_mix_fused_impl(
+            down_inject,
+            up,
+            hc_count,
+            columns,
+            normed_streams,
+            mixed_out,
+            alpha_out,
+            None::<fn()>,
+        )
+    }
+
+    /// Same as [`Self::execute_qwen4_hc_mix_fused`], invoking `on_submit` immediately after
+    /// flushing the final tile's device work to the GPU and before blocking on stream completion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_qwen4_hc_mix_fused_with_on_submit<F: FnOnce()>(
+        &mut self,
+        down_inject: CudaHcDownInjectHandles,
+        up: CudaMatrixHandle,
+        hc_count: usize,
+        columns: ColumnBatch,
+        normed_streams: &[f32],
+        mixed_out: &mut [f32],
+        alpha_out: &mut [f32],
+        on_submit: F,
+    ) -> Result<(), BackendError> {
+        self.execute_qwen4_hc_mix_fused_impl(
+            down_inject,
+            up,
+            hc_count,
+            columns,
+            normed_streams,
+            mixed_out,
+            alpha_out,
+            Some(on_submit),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_qwen4_hc_mix_fused_impl<F: FnOnce()>(
+        &mut self,
+        down_inject: CudaHcDownInjectHandles,
+        up: CudaMatrixHandle,
+        hc_count: usize,
+        columns: ColumnBatch,
+        normed_streams: &[f32],
+        mixed_out: &mut [f32],
+        alpha_out: &mut [f32],
+        on_submit: Option<F>,
+    ) -> Result<(), BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
+            let mut on_submit = on_submit;
             if hc_count < 2 {
                 return Err(BackendError::InvalidCapability(
                     "HC count must be >= 2 for fused HC mix",
@@ -2205,7 +2284,16 @@ impl CudaBackend {
                     }
                     Ok(())
                 })();
-                let sync_res = self.live.stream.synchronize();
+                let is_last_tile = c0 + tile_k >= k;
+                let cb = if run_res.is_ok() && is_last_tile {
+                    on_submit.take()
+                } else {
+                    None
+                };
+                let sync_res = match cb {
+                    Some(cb) => self.live.stream.flush_run_and_synchronize(cb),
+                    None => self.live.stream.synchronize(),
+                };
                 run_res?;
                 sync_res?;
 
@@ -2232,6 +2320,7 @@ impl CudaBackend {
                 normed_streams,
                 mixed_out,
                 alpha_out,
+                on_submit,
             );
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",

@@ -20,8 +20,8 @@ use crate::sys::{
     CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_LAUNCH_PARAM_BUFFER_POINTER, CU_LAUNCH_PARAM_BUFFER_SIZE,
     CU_LAUNCH_PARAM_END, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE,
     CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_READ_ONLY,
-    CU_STREAM_NON_BLOCKING, CUDA_ERROR_INVALID_VALUE, CUDA_SUCCESS, CuContext, CuDevice,
-    CuDevicePtr, CuFunction, CuModule, CuResult, CuStream, CudaDriverApi,
+    CU_STREAM_NON_BLOCKING, CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NOT_READY, CUDA_SUCCESS,
+    CuContext, CuDevice, CuDevicePtr, CuFunction, CuModule, CuResult, CuStream, CudaDriverApi,
 };
 
 fn check_cu(res: CuResult, msg: &'static str) -> Result<(), BackendError> {
@@ -359,6 +359,38 @@ impl CudaStream {
             unsafe { (self.ctx.api().cu_stream_synchronize)(self.raw) },
             "cuStreamSynchronize failed",
         )
+    }
+
+    /// Flushes queued asynchronous work on this stream to the device without blocking.
+    pub fn flush(&self) -> Result<(), BackendError> {
+        self.ctx.make_current()?;
+        // SAFETY: `self.raw` is a live CUDA stream owned by `self`.
+        let res = unsafe { (self.ctx.api().cu_stream_query)(self.raw) };
+        if res == CUDA_SUCCESS || res == CUDA_ERROR_NOT_READY {
+            Ok(())
+        } else {
+            Err(BackendError::HardwareUnavailable("cuStreamQuery failed"))
+        }
+    }
+
+    /// Flushes queued asynchronous work to the device, invokes `on_submit` while the GPU runs,
+    /// and synchronizes the stream before returning (or unwinding).
+    pub fn flush_run_and_synchronize<F: FnOnce()>(&self, on_submit: F) -> Result<(), BackendError> {
+        struct UnwindSync<'a>(Option<&'a CudaStream>);
+        impl Drop for UnwindSync<'_> {
+            fn drop(&mut self) {
+                if let Some(s) = self.0 {
+                    let _ = s.synchronize();
+                }
+            }
+        }
+        let mut guard = UnwindSync(Some(self));
+        let flush_res = self.flush();
+        on_submit();
+        guard.0 = None;
+        let sync_res = self.synchronize();
+        flush_res?;
+        sync_res
     }
 }
 

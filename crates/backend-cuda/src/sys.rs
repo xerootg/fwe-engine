@@ -20,6 +20,7 @@ pub type NvrtcProgram = *mut c_void;
 
 pub const CUDA_SUCCESS: CuResult = 0;
 pub const CUDA_ERROR_INVALID_VALUE: CuResult = 1;
+pub const CUDA_ERROR_NOT_READY: CuResult = 600;
 pub const NVRTC_SUCCESS: NvrtcResult = 0;
 
 /// `CU_DEVICE_ATTRIBUTE_*` selectors queried during `CudaContext::retain`.
@@ -87,6 +88,7 @@ pub struct CudaDriverApi {
     pub cu_memset_d8_async: unsafe extern "C" fn(CuDevicePtr, u8, usize, CuStream) -> CuResult,
     pub cu_stream_create: unsafe extern "C" fn(*mut CuStream, c_uint) -> CuResult,
     pub cu_stream_destroy: unsafe extern "C" fn(CuStream) -> CuResult,
+    pub cu_stream_query: unsafe extern "C" fn(CuStream) -> CuResult,
     pub cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> CuResult,
     pub cu_module_load_data: unsafe extern "C" fn(*mut CuModule, *const c_void) -> CuResult,
     pub cu_module_unload: unsafe extern "C" fn(CuModule) -> CuResult,
@@ -253,6 +255,7 @@ impl CudaDriverApi {
                 cu_memset_d8_async: load_sym(raw_handle, c"cuMemsetD8Async")?,
                 cu_stream_create: load_sym(raw_handle, c"cuStreamCreate")?,
                 cu_stream_destroy: load_sym(raw_handle, c"cuStreamDestroy_v2")?,
+                cu_stream_query: load_sym(raw_handle, c"cuStreamQuery")?,
                 cu_stream_synchronize: load_sym(raw_handle, c"cuStreamSynchronize")?,
                 cu_module_load_data: load_sym(raw_handle, c"cuModuleLoadData")?,
                 cu_module_unload: load_sym(raw_handle, c"cuModuleUnload")?,
