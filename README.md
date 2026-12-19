@@ -23,6 +23,18 @@ cargo test -p fwe-runtime --lib
 cargo test --workspace
 ```
 
+## Container Image
+
+CI builds `ghcr.io/xerootg/fwe-engine` for `linux/amd64` and `linux/arm64` from
+[`docker/fwe.Dockerfile`](docker/fwe.Dockerfile): the `fwe` binary with the CUDA backend on the
+CUDA runtime image. Each image must pass `fwe verify-nvrtc --arch 86,90,121` before it is pushed.
+Every push to `main` publishes `:g<commit>` (multi-arch), `:g<commit>-amd64`, `:g<commit>-arm64`
+and `:latest`.
+
+```bash
+docker run --rm ghcr.io/xerootg/fwe-engine:latest verify-nvrtc --arch 90
+```
+
 ## License
 
 GNU General Public License v3.0 ([`LICENSE`](LICENSE)). Upstream specification files in [`docs/spec/qwen3.8-27b/`](docs/spec/qwen3.8-27b/README.md) retain their upstream Apache-2.0 notices.
