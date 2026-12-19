@@ -17,6 +17,10 @@
 //!   then zeros. Layers follow each other without gaps. A gateless layer stores gate type 0 and
 //!   size 0.
 //!
+//! Limit: the reference tools also accept ggml types 34, 35 and 39 (TQ1_0, TQ2_0, MXFP4).
+//! [`GgmlType`] does not know them, so a GGUF or store using them is refused here with
+//! "unknown ggml type" rather than packed.
+//!
 //! [`StoreLayout::plan`] derives the layout from a GGUF; [`write_store`] packs it;
 //! [`ExpertStore::open`] parses and validates a store; [`verify_store`] proves a store equals
 //! the GGUF it claims to hold.
@@ -205,11 +209,27 @@ impl StoreLayer {
                 reason: "reserved bytes are not zero",
             });
         }
+        let up = part(u32_at(8), u64_at(24))?;
+        let down = part(u32_at(12), u64_at(32))?;
+        // `payload_bytes` and `part_range` add the part sizes unchecked; every layer is built
+        // either by `plan` (checked there) or here, so this is the one place a file can make
+        // the sum overflow.
+        if gate
+            .map_or(0, |g| g.bytes)
+            .checked_add(up.bytes)
+            .and_then(|b| b.checked_add(down.bytes))
+            .is_none()
+        {
+            return Err(StoreError::BadEntry {
+                layer,
+                reason: "part sizes overflow",
+            });
+        }
         Ok(Self {
             layer,
             gate,
-            up: part(u32_at(8), u64_at(24))?,
-            down: part(u32_at(12), u64_at(32))?,
+            up,
+            down,
             record_size: u64_at(40),
             base_offset: u64_at(48),
         })
@@ -234,7 +254,7 @@ impl StoreLayout {
     pub fn plan(gguf: &ShardedGgufFile) -> Result<Self, StoreError> {
         let mut found: BTreeMap<u32, [Option<FoundTensor>; 3]> = BTreeMap::new();
         for info in gguf.tensors() {
-            let Some((layer, matrix)) = parse_expert_tensor_name(info.name()) else {
+            let Some((layer, matrix)) = parse_expert_tensor_name(info.name())? else {
                 continue;
             };
             let dims = info.dims();
@@ -499,18 +519,27 @@ pub fn write_store(
     out.flush().map_err(StoreError::Io)
 }
 
-/// Packs the experts of `gguf` into a new store file at `path` and syncs it to disk.
+/// Packs the experts of `gguf` into a new store file at `path` and syncs it to disk. Refuses
+/// to replace an existing file, and removes the partial file when packing fails.
 pub fn write_store_file(
     gguf: &ShardedGgufFile,
     layout: &StoreLayout,
     path: &Path,
 ) -> Result<(), StoreError> {
-    let mut out = std::io::BufWriter::new(File::create(path).map_err(StoreError::Io)?);
-    write_store(gguf, layout, &mut out)?;
-    let file = out
-        .into_inner()
-        .map_err(|e| StoreError::Io(e.into_error()))?;
-    file.sync_all().map_err(StoreError::Io)
+    let file = File::create_new(path).map_err(StoreError::Io)?;
+    let packed = (|| {
+        let mut out = std::io::BufWriter::new(file);
+        write_store(gguf, layout, &mut out)?;
+        let file = out
+            .into_inner()
+            .map_err(|e| StoreError::Io(e.into_error()))?;
+        file.sync_all().map_err(StoreError::Io)
+    })();
+    if packed.is_err() {
+        // Best effort: the packing error is the one worth reporting.
+        let _ = std::fs::remove_file(path);
+    }
+    packed
 }
 
 /// Fills the payload of expert `expert`'s record from the GGUF; the padding is left untouched.
@@ -558,6 +587,17 @@ impl ExpertStore {
         let mut index = vec![0u8; h.n_layers as usize * STORE_ENTRY_BYTES];
         read_exact_at(&file, &mut index, INDEX_OFFSET)?;
         let layout = StoreLayout::decode(&header, &index, file_len)?;
+        // Header and index parsed; what is left of the head (the gap before the index and the
+        // gap before the records) must be the zeros the packer writes, so a store that opens
+        // is byte-identical to a fresh pack of its layout.
+        let canonical = layout.encode_head()?;
+        let mut head = vec![0u8; canonical.len()];
+        read_exact_at(&file, &mut head, 0)?;
+        if head != canonical {
+            return Err(StoreError::BadHeader(
+                "padding before the index or the records is not zero",
+            ));
+        }
         Ok(Self { file, layout })
     }
 
@@ -566,19 +606,15 @@ impl ExpertStore {
         &self.layout
     }
 
-    /// Reads expert `expert`'s whole record (payload and padding) of `layer` into `dst`, which
-    /// must be exactly the layer's record size.
-    pub fn read_record(
-        &self,
-        layer: &StoreLayer,
-        expert: u32,
-        dst: &mut [u8],
-    ) -> Result<(), StoreError> {
+    /// Reads expert `expert`'s whole record (payload and padding) of MoE layer `layer` into
+    /// `dst`, which must be exactly the layer's record size.
+    pub fn read_record(&self, layer: u32, expert: u32, dst: &mut [u8]) -> Result<(), StoreError> {
+        let bad = StoreError::BadRequest { layer, expert };
+        let Some(layer) = self.layout.layer(layer) else {
+            return Err(bad);
+        };
         if expert >= self.layout.n_expert || dst.len() as u64 != layer.record_size {
-            return Err(StoreError::BadRequest {
-                layer: layer.layer,
-                expert,
-            });
+            return Err(bad);
         }
         let offset = layer
             .record_size
@@ -662,7 +698,7 @@ pub fn verify_store(
             want.resize(size, 0);
             got.resize(size, 0);
             read_gguf_record(gguf, layer, u64::from(expert), &mut want)?;
-            store.read_record(layer, expert, &mut got)?;
+            store.read_record(layer.layer, expert, &mut got)?;
             if let Some(at) = want.iter().zip(&got).position(|(a, b)| a != b) {
                 let at = at as u64;
                 let place = ExpertMatrix::ALL
@@ -709,21 +745,34 @@ fn first_layout_difference(expected: &StoreLayout, actual: &StoreLayout) -> Resu
     Ok(())
 }
 
-fn parse_expert_tensor_name(name: &str) -> Option<(u32, ExpertMatrix)> {
-    let rest = name.strip_prefix("blk.")?;
-    let (layer, rest) = rest.split_once('.')?;
-    if layer.is_empty() || !layer.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let matrix = rest
-        .strip_prefix("ffn_")?
-        .strip_suffix("_exps.weight")
+/// Parses `blk.N.ffn_{gate,up,down}_exps.weight`. Other names are `Ok(None)`; an expert tensor
+/// whose layer number is not a canonical `u32` is an error, because the packer rebuilds the
+/// tensor name from the number and would otherwise miss the tensor or skip a layer.
+fn parse_expert_tensor_name(name: &str) -> Result<Option<(u32, ExpertMatrix)>, StoreError> {
+    let Some((layer, rest)) = name
+        .strip_prefix("blk.")
+        .and_then(|rest| rest.split_once('.'))
+    else {
+        return Ok(None);
+    };
+    let Some(matrix) = rest
+        .strip_prefix("ffn_")
+        .and_then(|m| m.strip_suffix("_exps.weight"))
         .and_then(|m| {
             ExpertMatrix::ALL
                 .into_iter()
                 .find(|x| x.tensor_suffix() == m)
-        })?;
-    Some((layer.parse().ok()?, matrix))
+        })
+    else {
+        return Ok(None);
+    };
+    match layer.parse::<u32>() {
+        Ok(number) if number.to_string() == layer => Ok(Some((number, matrix))),
+        _ => Err(StoreError::BadExpertTensor {
+            tensor: name.to_owned(),
+            reason: "layer number is not a canonical u32",
+        }),
+    }
 }
 
 fn round_up(value: u64) -> Result<u64, StoreError> {

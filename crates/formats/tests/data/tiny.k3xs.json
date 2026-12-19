@@ -1,0 +1,123 @@
+{
+ "n_expert": 3,
+ "records_offset": 8192,
+ "total_bytes": 57344,
+ "layers": [
+  {
+   "layer": 1,
+   "n_expert": 3,
+   "gate": {
+    "shard": "tiny-00001-of-00002.gguf",
+    "dims": [
+     256,
+     3,
+     3
+    ],
+    "type": 12,
+    "offset": 1664,
+    "n_bytes": 1296
+   },
+   "up": {
+    "shard": "tiny-00001-of-00002.gguf",
+    "dims": [
+     256,
+     3,
+     3
+    ],
+    "type": 12,
+    "offset": 2976,
+    "n_bytes": 1296
+   },
+   "down": {
+    "shard": "tiny-00002-of-00002.gguf",
+    "dims": [
+     256,
+     2,
+     3
+    ],
+    "type": 14,
+    "offset": 2112,
+    "n_bytes": 1260
+   },
+   "gate_size": 432,
+   "up_size": 432,
+   "down_size": 420,
+   "record_size": 4096,
+   "base_offset": 8192
+  },
+  {
+   "layer": 3,
+   "n_expert": 3,
+   "gate": {
+    "shard": "tiny-00002-of-00002.gguf",
+    "dims": [
+     64,
+     5,
+     3
+    ],
+    "type": 8,
+    "offset": 3392,
+    "n_bytes": 1020
+   },
+   "up": {
+    "shard": "tiny-00002-of-00002.gguf",
+    "dims": [
+     1024,
+     4,
+     3
+    ],
+    "type": 8,
+    "offset": 4416,
+    "n_bytes": 13056
+   },
+   "down": {
+    "shard": "tiny-00002-of-00002.gguf",
+    "dims": [
+     32,
+     7,
+     3
+    ],
+    "type": 30,
+    "offset": 17472,
+    "n_bytes": 1344
+   },
+   "gate_size": 340,
+   "up_size": 4352,
+   "down_size": 448,
+   "record_size": 8192,
+   "base_offset": 20480
+  },
+  {
+   "layer": 12,
+   "n_expert": 3,
+   "gate": null,
+   "up": {
+    "shard": "tiny-00002-of-00002.gguf",
+    "dims": [
+     256,
+     2,
+     3
+    ],
+    "type": 23,
+    "offset": 640,
+    "n_bytes": 816
+   },
+   "down": {
+    "shard": "tiny-00002-of-00002.gguf",
+    "dims": [
+     64,
+     3,
+     3
+    ],
+    "type": 8,
+    "offset": 1472,
+    "n_bytes": 612
+   },
+   "gate_size": 0,
+   "up_size": 272,
+   "down_size": 204,
+   "record_size": 4096,
+   "base_offset": 45056
+  }
+ ]
+}

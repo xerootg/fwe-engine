@@ -13,6 +13,7 @@ pub(crate) fn cmd_pack_experts(args: &[String]) -> Result<(), Box<dyn std::error
         return Err("usage: fwe pack-experts <first-shard.gguf> <out.k3xs>".into());
     };
     let out = Path::new(out);
+    // Fails fast before planning; `write_store_file` creates the file exclusively regardless.
     if out.exists() {
         return Err(format!("{} already exists; refusing to overwrite", out.display()).into());
     }
@@ -39,9 +40,10 @@ pub(crate) fn cmd_verify_store(args: &[String]) -> Result<(), Box<dyn std::error
     let usage = "usage: fwe verify-store <store.k3xs> <first-shard.gguf> [--per-layer N]";
     let (store, gguf, sample) = match args {
         [store, gguf] => (store, gguf, ExpertSample::All),
-        [store, gguf, flag, n] if flag == "--per-layer" => {
-            (store, gguf, ExpertSample::PerLayer(n.parse()?))
-        }
+        [store, gguf, flag, n] if flag == "--per-layer" => match n.parse::<u32>() {
+            Ok(n) if n > 0 => (store, gguf, ExpertSample::PerLayer(n)),
+            _ => return Err(format!("--per-layer takes a count of at least 1\n{usage}").into()),
+        },
         _ => return Err(usage.into()),
     };
     let store = ExpertStore::open(Path::new(store))?;

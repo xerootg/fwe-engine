@@ -32,9 +32,10 @@ struct Tensor {
     ggml_type: GgmlType,
 }
 
-/// Writes a two-shard GGUF to `dir` and returns the first shard. Three MoE layers (1, 3, 5)
+/// Writes a two-shard GGUF to `dir` and returns the first shard. Three MoE layers (1, 3, 12)
 /// with three experts each, mixed quant types, a record larger than one page, a gateless layer
-/// (5), a layer split across shards (1), and dense tensors the store must skip.
+/// (12, written before layer 3 so the index must sort numerically), a layer split across shards
+/// (1), and dense tensors the store must skip.
 fn write_fixture(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let shards: [&[Tensor]; 2] = [
         &[
@@ -61,6 +62,16 @@ fn write_fixture(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
         ],
         &[
             Tensor {
+                name: "blk.12.ffn_up_exps.weight",
+                dims: &[256, 2, 3],
+                ggml_type: GgmlType::Iq4Xs,
+            },
+            Tensor {
+                name: "blk.12.ffn_down_exps.weight",
+                dims: &[64, 3, 3],
+                ggml_type: GgmlType::Q8_0,
+            },
+            Tensor {
                 name: "blk.1.ffn_down_exps.weight",
                 dims: &[256, 2, 3],
                 ggml_type: GgmlType::Q6K,
@@ -79,16 +90,6 @@ fn write_fixture(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 name: "blk.3.ffn_down_exps.weight",
                 dims: &[32, 7, 3],
                 ggml_type: GgmlType::Bf16,
-            },
-            Tensor {
-                name: "blk.5.ffn_up_exps.weight",
-                dims: &[256, 2, 3],
-                ggml_type: GgmlType::Iq4Xs,
-            },
-            Tensor {
-                name: "blk.5.ffn_down_exps.weight",
-                dims: &[64, 3, 3],
-                ggml_type: GgmlType::Q8_0,
             },
             Tensor {
                 name: "output_norm.weight",
@@ -155,12 +156,19 @@ fn a_packed_store_reads_back_and_verifies() -> TestResult {
     let layout = StoreLayout::plan(&gguf)?;
     let store_path = dir.path().join("tiny.k3xs");
     write_store_file(&gguf, &layout, &store_path)?;
+    assert!(
+        matches!(
+            write_store_file(&gguf, &layout, &store_path),
+            Err(StoreError::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+        ),
+        "packing never replaces an existing file"
+    );
     let store = ExpertStore::open(&store_path)?;
     assert_eq!(store.layout(), &layout);
     assert_eq!(layout.n_expert(), 3);
     let layers: Vec<u32> = layout.layers().iter().map(|l| l.layer()).collect();
-    assert_eq!(layers, [1, 3, 5]);
-    let gateless = layout.layer(5).ok_or("layer 5")?;
+    assert_eq!(layers, [1, 3, 12]);
+    let gateless = layout.layer(12).ok_or("layer 12")?;
     assert_eq!(gateless.part(ExpertMatrix::Gate), None);
     let big = layout.layer(3).ok_or("layer 3")?;
     assert_eq!(
@@ -176,7 +184,11 @@ fn a_packed_store_reads_back_and_verifies() -> TestResult {
     // Expert 2's up rows of layer 3 sit at its record offset plus the gate bytes.
     let up = big.part_range(ExpertMatrix::Up).ok_or("up range")?;
     let mut record = vec![0u8; usize::try_from(big.record_size())?];
-    store.read_record(big, 2, &mut record)?;
+    store.read_record(3, 2, &mut record)?;
+    assert!(matches!(
+        store.read_record(2, 0, &mut record),
+        Err(StoreError::BadRequest { layer: 2, .. })
+    ));
     let mut want = vec![0u8; usize::try_from(up.end - up.start)?];
     gguf.read_tensor_slice_at(
         "blk.3.ffn_up_exps.weight",
@@ -263,6 +275,29 @@ fn open_rejects_a_damaged_header_or_index() -> TestResult {
         StoreError::BadEntry { layer: 3, .. }
     ));
 
+    let patch = |at: usize, value: &[u8]| -> Result<StoreError, Box<dyn std::error::Error>> {
+        let mut bytes = REFERENCE_STORE.to_vec();
+        bytes[at..at + value.len()].copy_from_slice(value);
+        std::fs::write(&path, &bytes)?;
+        ExpertStore::open(&path)
+            .err()
+            .ok_or_else(|| format!("bytes at {at} = {value:?} were accepted").into())
+    };
+    // Layer 12's up size (entry 2, byte 24) at u64::MAX: the part sizes no longer add up.
+    assert!(matches!(
+        patch(4096 + 128 + 24, &u64::MAX.to_le_bytes())?,
+        StoreError::BadEntry {
+            layer: 12,
+            reason: "part sizes overflow"
+        }
+    ));
+    // Junk between the header and the index, or between the index and the records.
+    assert!(matches!(patch(100, &[1])?, StoreError::BadHeader(_)));
+    assert!(matches!(
+        patch(4096 + 3 * 64 + 5, &[1])?,
+        StoreError::BadHeader(_)
+    ));
+
     let mut short = REFERENCE_STORE.to_vec();
     short.truncate(short.len() - 4096);
     std::fs::write(&path, &short)?;
@@ -270,6 +305,99 @@ fn open_rejects_a_damaged_header_or_index() -> TestResult {
         ExpertStore::open(&path),
         Err(StoreError::BadHeader(_))
     ));
+    Ok(())
+}
+
+/// Plans the store of a single-file GGUF holding `tensors`.
+fn plan_of(
+    tensors: &[Tensor],
+) -> Result<Result<StoreLayout, StoreError>, Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let payloads = tensors
+        .iter()
+        .map(|t| Ok(payload(7, t.ggml_type.tensor_byte_len(t.dims)?)))
+        .collect::<Result<Vec<_>, fwe_formats::gguf::GgufError>>()?;
+    let data: Vec<GgufTensorData<'_>> = tensors
+        .iter()
+        .zip(&payloads)
+        .map(|(t, p)| GgufTensorData {
+            name: t.name,
+            dims: t.dims,
+            ggml_type: t.ggml_type,
+            payload: p,
+        })
+        .collect();
+    let path = dir.path().join("one.gguf");
+    write_gguf_file(&path, &[GgufKv::Str("general.architecture", "tiny")], &data)?;
+    Ok(StoreLayout::plan(&ShardedGgufFile::open(&path)?))
+}
+
+const fn q8(name: &'static str, dims: &'static [u64]) -> Tensor {
+    Tensor {
+        name,
+        dims,
+        ggml_type: GgmlType::Q8_0,
+    }
+}
+
+#[test]
+fn plan_rejects_what_it_cannot_pack() -> TestResult {
+    let expect = |tensors: &[Tensor], what: &str, ok: fn(&StoreError) -> bool| -> TestResult {
+        match plan_of(tensors)? {
+            Err(err) if ok(&err) => Ok(()),
+            other => Err(format!("{what}: got {other:?}").into()),
+        }
+    };
+    expect(
+        &[
+            q8("blk.2.ffn_gate_exps.weight", &[32, 2, 3]),
+            q8("blk.2.ffn_up_exps.weight", &[32, 2, 3]),
+        ],
+        "no down",
+        |e| matches!(e, StoreError::IncompleteLayer { layer: 2 }),
+    )?;
+    expect(
+        &[q8("blk.2.ffn_gate_exps.weight", &[32, 2, 3])],
+        "gate only",
+        |e| matches!(e, StoreError::IncompleteLayer { layer: 2 }),
+    )?;
+    expect(
+        &[
+            q8("blk.2.ffn_up_exps.weight", &[32, 2, 3]),
+            q8("blk.2.ffn_down_exps.weight", &[32, 2, 4]),
+        ],
+        "expert counts inside a layer",
+        |e| matches!(e, StoreError::ExpertCountMismatch { layer: 2 }),
+    )?;
+    expect(
+        &[
+            q8("blk.2.ffn_up_exps.weight", &[32, 2, 3]),
+            q8("blk.2.ffn_down_exps.weight", &[32, 2, 3]),
+            q8("blk.4.ffn_up_exps.weight", &[32, 2, 4]),
+            q8("blk.4.ffn_down_exps.weight", &[32, 2, 4]),
+        ],
+        "expert counts across layers",
+        |e| matches!(e, StoreError::ExpertCountMismatch { layer: 4 }),
+    )?;
+    expect(
+        &[q8("blk.2.ffn_up_exps.weight", &[32, 6])],
+        "two-dimensional expert tensor",
+        |e| matches!(e, StoreError::BadExpertTensor { .. }),
+    )?;
+    for name in [
+        "blk.07.ffn_up_exps.weight",
+        "blk.4294967296.ffn_up_exps.weight",
+        "blk.x.ffn_up_exps.weight",
+    ] {
+        let tensors = [q8(name, &[32, 2, 3])];
+        match plan_of(&tensors)? {
+            Err(StoreError::BadExpertTensor { tensor, .. }) => assert_eq!(tensor, name),
+            other => return Err(format!("{name}: got {other:?}").into()),
+        }
+    }
+    expect(&[q8("blk.2.ffn_up.weight", &[32, 2])], "no experts", |e| {
+        matches!(e, StoreError::NoExperts)
+    })?;
     Ok(())
 }
 
