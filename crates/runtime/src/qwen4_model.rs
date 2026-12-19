@@ -1658,7 +1658,7 @@ impl Qwen4Runner {
         snap_col0: &mut Qwen4TrunkSnapshot,
     ) -> Result<(), Qwen4RunnerError> {
         let k = token_ids.len();
-        if k < 2 || k > MAX_DECODE_COLUMNS {
+        if !(2..=MAX_DECODE_COLUMNS).contains(&k) {
             return Err(Qwen4RunnerError::InvalidBatchColumns {
                 actual: k,
                 max: MAX_DECODE_COLUMNS,
@@ -2395,7 +2395,7 @@ impl Qwen4Runner {
     /// blocks from the cache state that existed when that column was the newest token, and one
     /// accelerator call appends all `k` tokens and attends every column. The MTP head runs here
     /// with `k == 1`. When the accelerator declines, the columns run on the host one by one.
-    fn run_qsa_accel_columns<W: Qwen4WeightProvider>(
+    fn run_qsa_accel_columns<W: Qwen4WeightProvider + ?Sized>(
         &mut self,
         weights: &mut W,
         layer: usize,
@@ -5857,8 +5857,15 @@ mod tests {
                 Err(Qwen4RunnerError::InvalidBatchColumns { actual: 1, .. })
             ));
             assert!(matches!(
-                r_col0.forward_verify_batch(&mut w_col0, &[27, 31, 35, 39, 43], &mut snap),
-                Err(Qwen4RunnerError::InvalidBatchColumns { actual: 5, .. })
+                r_col0.forward_verify_batch(
+                    &mut w_col0,
+                    &[1u32; MAX_DECODE_COLUMNS + 1],
+                    &mut snap,
+                ),
+                Err(Qwen4RunnerError::InvalidBatchColumns {
+                    actual,
+                    max: MAX_DECODE_COLUMNS,
+                }) if actual == MAX_DECODE_COLUMNS + 1
             ));
 
             // Col-0 snapshot verify batch of K=4, capture col0 snapshot, restore to col-0 snapshot!

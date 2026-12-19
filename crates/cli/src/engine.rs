@@ -533,7 +533,7 @@ where
         verify_tokens: &[u32],
         mut last_logits_out: Option<&mut [f32]>,
     ) -> Result<(usize, u32), String> {
-        if verify_tokens.len() < 2 || verify_tokens.len() > MAX_DECODE_COLUMNS {
+        if !(2..=MAX_DECODE_COLUMNS).contains(&verify_tokens.len()) {
             return Err(format!(
                 "verify batch length {} out of range 2..={MAX_DECODE_COLUMNS}",
                 verify_tokens.len()
@@ -599,7 +599,7 @@ where
         use_mtp: bool,
         max_seq_len: usize,
     ) -> Result<(usize, u32), String> {
-        if verify_tokens.len() < 2 || verify_tokens.len() > MAX_DECODE_COLUMNS {
+        if !(2..=MAX_DECODE_COLUMNS).contains(&verify_tokens.len()) {
             return Err(format!(
                 "verify batch length {} out of range 2..={MAX_DECODE_COLUMNS}",
                 verify_tokens.len()
@@ -1296,7 +1296,11 @@ mod tests {
         let _ = handle.forward_prefill_chunk(&[2, 4], true)?;
         let verify = [first, step1, (step2 + 1) % (vocab as u32)];
         assert!(handle.run_verify_batch(&[first], None).is_err());
-        assert!(handle.run_verify_batch(&[first, 1, 2, 3, 4], None).is_err());
+        assert!(
+            handle
+                .run_verify_batch(&[1u32; MAX_DECODE_COLUMNS + 1], None)
+                .is_err()
+        );
         let mut saved = vec![0.0_f32; vocab];
         let (acc, next_tok) = handle.run_verify_batch(&verify, Some(&mut saved))?;
         assert_eq!(acc, 1);

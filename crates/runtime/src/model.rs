@@ -1235,7 +1235,7 @@ impl ModelRunner for Qwen35Runner {
         tokens: &[u32],
         snap_col0: &mut TrunkSnapshot,
     ) -> Result<(), Self::Error> {
-        if tokens.len() < 2 || tokens.len() > MAX_DECODE_COLUMNS {
+        if !(2..=MAX_DECODE_COLUMNS).contains(&tokens.len()) {
             return Err(ModelError::InvalidColumnCount {
                 actual: tokens.len(),
                 max: MAX_DECODE_COLUMNS,
@@ -1939,8 +1939,15 @@ mod tests {
             Err(ModelError::InvalidColumnCount { actual: 1, .. })
         ));
         assert!(matches!(
-            runner_a.forward_verify_batch(&mut weights, &[1, 2, 3, 4, 5], &mut snap_a2),
-            Err(ModelError::InvalidColumnCount { actual: 5, .. })
+            runner_a.forward_verify_batch(
+                &mut weights,
+                &[1u32; MAX_DECODE_COLUMNS + 1],
+                &mut snap_a2,
+            ),
+            Err(ModelError::InvalidColumnCount {
+                actual,
+                max: MAX_DECODE_COLUMNS,
+            }) if actual == MAX_DECODE_COLUMNS + 1
         ));
 
         // 1. Cross-cache rejection (both on capture and on restore).
