@@ -45,6 +45,7 @@ impl HalfType {
             | QuantType::Q4K
             | QuantType::Q5K
             | QuantType::Q6K
+            | QuantType::Iq2Xs
             | QuantType::Iq3Xxs
             | QuantType::Iq4Nl
             | QuantType::Iq3S

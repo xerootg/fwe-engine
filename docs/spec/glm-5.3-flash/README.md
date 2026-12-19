@@ -64,6 +64,30 @@ The fork's `LLAMA_LOGITS_FNV` digest is FNV-1a 64 with offset basis `14695981039
 decimal digit short of the standard basis `14695981039346656037`. fwe's logit digests use the
 fork's value so the two compare directly.
 
+## Reference order of the quantized dot products
+
+ggml's CPU matmul quantizes the activation to the weight type's `vec_dot_type` (Q8_0 for Q8_0, Q8_K
+for every K and IQ type) and calls the type's `vec_dot`. `tools/glm5-ref/quantdump.cpp` digests,
+for every quantized tensor of the tiny GGUF, the dequantized rows, the quantized activation bytes
+and the `vec_dot` results. Built from the pinned fork on an x86_64 box (AVX2) and on an aarch64 box
+(NEON, the flags above) it gave:
+
+- dequantized rows: identical on both, for every type;
+- Q8_0 and Q8_K activation bytes: identical on both;
+- `vec_dot` results: different for every K and IQ type, and for 643 of the 645 Q8_0 tensors. The
+  integer block sums agree; the `f32` folding of the block scales does not (different partial
+  sums, and GCC fuses different multiplies into adds).
+
+So the two builds do not give the same logits, and fwe can match one of them. The parity box is
+aarch64, so fwe-core's reference dot for GLM (`fwe_core::ggml_dot`) is the **NEON order** of
+`ggml/src/ggml-cpu/arch/arm/quants.c` at the pinned commit, read from the source and from the
+fused instructions in the built library. `crates/glm5-fixture/data/ggml_dots.txt` holds the aarch64
+digests and a test there checks fwe-core against them, including one long accumulation per tensor
+and an activation built to land on rounding ties.
+
+BF16 is not part of that check: neither production GGUF carries a BF16 tensor (next section), so
+the tiny GGUF has none either.
+
 ## Quantisation types in the production GGUFs
 
 Read from the GGUF headers (`tools/glm5-ref/inventory.py`).

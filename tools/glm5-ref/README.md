@@ -8,6 +8,7 @@ fork's CPU build at the commit and flags pinned in `docs/spec/glm-5.3-flash/READ
 | `build_fork.sh FORK_DIR` | CPU-only build of the fork with the pinned flags into `FORK_DIR/build-cpu`. |
 | `run_fork.sh FORK_DIR OUT [THREADS]` | Generates the tiny GGUF (`cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny`), builds `opdump`, and makes `OUT/golden.json`. Fails unless the golds are identical at 1 and THREADS threads and with the eval callback observing the graph, and unless the tie detector finds no tie. |
 | `opdump.cpp` | Greedy decode of every prompt in `prompts.txt` with a logit digest per step; the tie detector; raw f32 dumps of named graph tensors (`--dump NAMES --out DIR`). Usage in its header. |
+| `quantdump.cpp` | For every quantized tensor: digests of the dequantized rows, of the `vec_dot` results against a fixed activation and of that activation's quantized bytes, one long `vec_dot` over the whole tensor, and the quantization of an activation built to hit rounding ties. Line format in its header. `run_fork.sh` writes its output as `ggml_dots.txt`. |
 | `prompts.txt` | The three prompts of the golds, as token ids (5, 37 and 131 tokens). |
 | `inventory.py OUT SHARD...` | Metadata, per-role tensor types and the embedded chat template of a GGUF, from its headers only. Needs the fork's `gguf-py`. |
 
@@ -20,6 +21,7 @@ To regenerate the golds:
 tools/glm5-ref/build_fork.sh /path/to/llama-fork
 tools/glm5-ref/run_fork.sh /path/to/llama-fork /tmp/glm5-golds 16
 cp /tmp/glm5-golds/golden.json crates/glm5-fixture/data/golden.json
+cp /tmp/glm5-golds/ggml_dots.txt crates/glm5-fixture/data/ggml_dots.txt   # from an aarch64 build only
 ```
 
 ## Tie detector

@@ -459,6 +459,7 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
         }
         QuantType::Q2K
         | QuantType::Q3K
+        | QuantType::Iq2Xs
         | QuantType::Iq3Xxs
         | QuantType::Iq3S
         | QuantType::Iq4Xs => {
@@ -501,7 +502,7 @@ mod tests {
     use fwe_core::ggml_quant::dequantize_row;
     use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
-    const ALL_QUANTS: [QuantType; 13] = [
+    const ALL_QUANTS: [QuantType; 14] = [
         QuantType::F32,
         QuantType::F16,
         QuantType::Bf16,
@@ -511,6 +512,7 @@ mod tests {
         QuantType::Q4K,
         QuantType::Q5K,
         QuantType::Q6K,
+        QuantType::Iq2Xs,
         QuantType::Iq3Xxs,
         QuantType::Iq4Nl,
         QuantType::Iq3S,
@@ -547,6 +549,7 @@ mod tests {
             }
             QuantType::Q8_0
             | QuantType::Iq4Nl
+            | QuantType::Iq2Xs
             | QuantType::Iq3Xxs
             | QuantType::Iq3S
             | QuantType::Iq4Xs => {
