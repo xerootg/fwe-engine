@@ -1,0 +1,19 @@
+[package]
+name = "fwe-backend-hip"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Enables live HIP runtime (`libamdhip64.so`) and hipRTC (`libhiprtc.so`) dynamic loading.
+hip = []
+
+[dependencies]
+fwe-backend-gpu-kernels.workspace = true
+fwe-core.workspace = true
