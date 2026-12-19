@@ -8,9 +8,10 @@ time and across hardware paths (GPU only, GPU + FPGA, later Qwen4 + FPGA).
 | name | prompt | generated | what it shows |
 |---|---|---|---|
 | `chat` | `prompts/chat.txt`, ~300 tokens, ChatML, no thinking | 256 | interactive decode speed |
+| `medium` | `prompts/medium.txt`, ~3.4k tokens (fixed Rust source corpus), ChatML | 128 | prefill and decode past the sparse QSA threshold |
 | `long` | `prompts/long.txt`, ~30k tokens (fixed Rust source corpus), ChatML | 128 | prefill speed and decode at long context |
 
-Both are greedy (`fwe generate` takes the argmax), so the generated ids are deterministic
+All three are greedy (`fwe generate` takes the argmax), so the generated ids are deterministic
 for a given engine, model and config. The ids are hashed (sha256 over one decimal id per
 line) to catch correctness changes: a different hash after a "pure speed" change is a bug
 until explained.
