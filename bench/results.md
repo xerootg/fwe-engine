@@ -144,3 +144,43 @@ Notes:
 - Conclusion: on this card the routed-expert split does not speed up Qwen4 decode. The CPU
   kernels read expert weights several times faster than the card streams them, and each
   batch has a fixed cost of about 120 µs at K=2. Serving stays GPU-only for Qwen4.
+
+## 2026-12-18 Qwen4 FMA scalar loops and Engram prefetch, main against PR 1 (engines 2b80681, ec0c307)
+
+Same machine and pinning, GPU config, no FPGA. `2b80681` is main; `ec0c307` is the
+`perf/qwen4-quick-wins` head rebased onto it. Five interleaved chat rounds (main, head,
+main, head, ...), then one `long` rep each because the chat gain cleared 3%. Serving was
+stopped for the whole pass.
+
+| date | engine | model | config | workload | prompt tok | prefill tok/s | decode tok/s | ms/step | MTP | n-gram | peak RSS GiB | peak GPU MiB | ids sha256 | notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-18 | 2b80681 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 31.15 ±0.9% | 17.84 ±0.4% | 56.0 | 73/88 | 44/50 | 17.03 | 3512 | `7f01275c3c17` | n=5, main |
+| 2026-12-18 | ec0c307 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 37.86 ±1.0% | 19.93 ±0.2% | 50.2 | 73/88 | 44/50 | 17.02 | 3512 | `7f01275c3c17` | n=5, PR 1 |
+| 2026-12-18 | 2b80681 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 16.82 | 11.08 | 90.3 | 51/66 | 4/5 | 17.22 | 3512 | `f27c6c7e02f2` | n=1, main |
+| 2026-12-18 | ec0c307 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 18.34 | 11.87 | 84.2 | 51/66 | 4/5 | 17.22 | 3512 | `f27c6c7e02f2` | n=1, PR 1 |
+
+Per-rep chat ms/step: main 56.05, 56.04, 56.25, 55.85, 55.73; head 50.21, 50.02, 50.18,
+50.19, 50.04. Every head rep is faster than every main rep.
+
+Decode profile, ms/step (chat, median of 5; long, the single rep):
+
+| stage | chat main | chat head | long main | long head |
+|---|---|---|---|---|
+| qsa | 11.61 | 9.02 | 41.62 | 39.13 |
+| ple | 1.39 | 0.64 | 1.45 | 0.58 |
+| hc | 6.43 | 6.33 | 6.71 | 6.67 |
+| mtp | 2.82 | 2.56 | 5.10 | 4.86 |
+| other | 3.29 | 0.94 | 3.51 | 1.09 |
+| moe_routed, gdn, lm_head | unchanged | unchanged | unchanged | unchanged |
+
+Notes:
+- Ids are identical between main and head on both workloads (`7f01275c3c17` chat,
+  `f27c6c7e02f2` long, the same hashes as the 2026-12-17 baseline).
+- Chat decode: 56.0 to 50.2 ms/step, 17.84 to 19.93 tok/s (+11.7%). Prefill 31.2 to
+  37.9 tok/s (+21.5%). qsa gives 2.6 ms (Indexer FMA), `other` 2.35 ms
+  (`hc_combine_in_place` ran outside the stage timers), ple 0.75 ms (the read-ahead
+  hint), mtp 0.26 ms.
+- Long decode: 90.3 to 84.2 ms/step, 11.08 to 11.87 tok/s (+7.1%). Prefill 16.82 to 18.34
+  tok/s (+9.0%): 1813 s to 1663 s over the 30,497-token prompt. qsa at long context is
+  dominated by the sparse attention itself, so the Indexer FMA is a smaller share there
+  (2.5 of 41.6 ms).
