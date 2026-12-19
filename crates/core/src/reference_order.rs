@@ -108,13 +108,12 @@ impl ReferenceOrder {
 
     /// Parses a canonical order identifier string into its validated [`ReferenceOrder`].
     pub fn parse_id(id: &str) -> Result<Self, OrderMismatchError> {
-        let trimmed = id.trim();
         for candidate in Self::ALL {
-            if candidate.order_id() == trimmed {
+            if candidate.order_id() == id {
                 return Ok(candidate);
             }
         }
-        Err(OrderMismatchError::UnknownOrderId(trimmed.to_owned()))
+        Err(OrderMismatchError::UnknownOrderId(id.to_owned()))
     }
 
     /// Enforces that `recorded_order_id` matches `self`, refusing cross-order digest or checkpoint
@@ -183,6 +182,20 @@ mod tests {
             Err(OrderMismatchError::UnknownOrderId(
                 "ieee-lane32@v0".to_owned()
             ))
+        );
+        assert_eq!(
+            ReferenceOrder::parse_id(" ieee-lane32@v1 "),
+            Err(OrderMismatchError::UnknownOrderId(
+                " ieee-lane32@v1 ".to_owned()
+            ))
+        );
+        assert!(GGML_CPU_NEON_ORDER_ID.ends_with(&format!("@{PINNED_GGML_FORK_REV}")));
+        assert!(CUDA_MMVQ_FOURWARP_ORDER_ID.ends_with(&format!("@{PINNED_GGML_FORK_REV}")));
+        assert!(CUDA_MMVQ_ONEWARPMOE_ORDER_ID.ends_with(&format!("@{PINNED_GGML_FORK_REV}")));
+        assert!(CUDA_MMVQ_MMQ_ORDER_ID.ends_with(&format!("@{PINNED_GGML_FORK_REV}")));
+        assert_eq!(
+            IEEE_LANE32_ORDER_ID,
+            format!("ieee-lane32@{IEEE_LANE32_SPEC_REV}")
         );
         assert_eq!(
             ReferenceOrder::IeeeLane32.require_same_order(GGML_CPU_NEON_ORDER_ID),

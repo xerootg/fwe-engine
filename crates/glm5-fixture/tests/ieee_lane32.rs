@@ -6,10 +6,12 @@
 //!    for every `Q8_0`, `Q4_K`, `Q5_K`, and `Q6_K` tensor of `tiny_glm5_gguf()`, and dumped `ffn_norm`
 //!    activations read through [`common::Dumps`] execute deterministically under `IeeeLane32`.
 //! 3. Committed `ieee-lane32@v1` digests for `Q8_1` activation bytes (normal, half-integer + `f16`
-//!    `ds` ties, and subnormal probes), row dots across `K = 1..=8`, one `4096`-column long row per
-//!    type, tie row dots, subnormal row dots, and all matching tensors in `tiny_glm5_gguf()`.
-//! 4. Failing negative controls: the same row dots under a 16-lane wraparound tree and the same
-//!    subnormal probes under flush-to-zero (FTZ) must fail for every covered weight type.
+//!    `ds.x`/`ds.y` ties across `[1.0, 2.0)`, and binary32/binary16 subnormal probes), row dots
+//!    across `K = 1..=8`, one `4096`-column long row per type, tie row dots, subnormal row dots, and
+//!    all matching tensors in `tiny_glm5_gguf()`.
+//! 4. Failing negative controls: the same row dots under a 16-lane wraparound tree, tie rounding
+//!    under round-half-away, and subnormal probes under flush-to-zero (FTZ) must all fail for every
+//!    covered weight type.
 
 mod common;
 
@@ -23,7 +25,7 @@ use fwe_core::ggml_quant::{QuantType, dequantize_row, get_scale_min_k4};
 use fwe_core::ieee_lane32::{
     IEEE_LANE32_LANES, IeeeDotWeight, Q8_1_BLOCK_BYTES, Q81Block, QK8_1, REFERENCE_ORDER,
     butterfly_reduce_add_32, butterfly_reduce_max_32, div_127_ieee_seq, ieee_add, ieee_fma,
-    ieee_mul, ieee_round_ties_even_i8, mat_vec_cols_ieee_lane32, mat_vec_ieee_lane32,
+    ieee_mul, ieee_rcp_f32, ieee_round_ties_even_i8, mat_vec_cols_ieee_lane32, mat_vec_ieee_lane32,
     q8_1_row_bytes, quantize_q8_1_block, quantize_q8_1_row, vec_dot_ieee_lane32,
 };
 use fwe_core::quant::{Q8_0_BLOCK_BYTES, f16_to_f32, f32_to_f16};
@@ -65,39 +67,86 @@ fn shared_ggml_tie_activation(c: u32) -> f32 {
     }
 }
 
-/// `Q8_1` tie activation landing directly on `round_ties_even` half-integers (`±0.5, ±1.5, ±2.5,
-/// ..., ±126.5`) and on binary16 halfway rounding boundaries for both `ds.x` (`d`) and `ds.y` (`s`).
+/// `Q8_1` tie activation exercising:
+/// - `b_idx % 3 == 0`: exact power-of-two `d` so `x[l] * inv_d` lands on exact half-integers
+///   `±(k + 0.5)` (`k in 0..=126`, both even and odd integers);
+/// - `b_idx % 3 == 1`: exact binary16 halfway ties (`bits & 0x1fff == 0x1000`, even and odd `f16`
+///   ULPs) on both `ds.x` (`d` mantissa in `[1.0, 1.5)`) and `ds.y` (`s = sum(x)`);
+/// - `b_idx % 3 == 2`: exact binary16 halfway ties on both `ds.x` (`d` mantissa in `[1.5, 2.0)`)
+///   and `ds.y` (`s = sum(x)`).
 fn ieee_q8_1_tie_activation(cols: usize) -> Vec<f32> {
     let mut out = vec![0.0_f32; cols];
     for (b_idx, chunk) in out.as_chunks_mut::<QK8_1>().0.iter_mut().enumerate() {
-        // Choose `d` right on a binary16 tie boundary: `(1024 + 0.5) * 2^-18` (`0x3900_1000`
-        // midpoint between f16 `0x2000` and `0x2001`), so `amax = 127 * d` exercises both `f32_to_f16`
-        // RNE tie rounding on `ds.x` and exact half-integer `x_i / d = k + 0.5` RNE ties on `qs`.
-        let d_tie = (1024.5_f32 + (b_idx as f32)) * 2.0_f32.powi(-18);
-        let amax = 127.0_f32 * d_tie;
-        chunk[0] = amax;
-        chunk[1] = -amax + 0.5_f32 * d_tie;
-        for (l, dst) in chunk.iter_mut().enumerate().skip(2) {
-            let k = ((l * 7 + b_idx * 3) % 126) as f32 + 0.5_f32;
-            let signed_k = if (l + b_idx).is_multiple_of(2) { k } else { -k };
-            *dst = signed_k * d_tie;
+        let group = b_idx / 3;
+        match b_idx % 3 {
+            0 => {
+                let d = 2.0_f32.powi(-8 + (group % 5) as i32);
+                let amax = 127.0_f32 * d;
+                chunk[0] = amax;
+                for (l, dst) in chunk.iter_mut().enumerate().skip(1) {
+                    let k = ((l * 7 + group * 3) % 127) as f32 + 0.5_f32;
+                    let signed_k = if (l + group).is_multiple_of(2) { k } else { -k };
+                    *dst = signed_k * d;
+                }
+            }
+            rem => {
+                let parity = group & 1;
+                let base_m = ((group * 29) & 0x1fe) | parity;
+                let m10_d = if rem == 1 { base_m } else { 0x200 | base_m };
+                let d_tie = f32::from_bits((120u32 << 23) | ((m10_d as u32) << 13) | 0x1000);
+                let amax = 127.0_f32 * d_tie;
+
+                // Pair `(l, l + 16)` for `l in 0..15` as `(v, -v)` so stage 1 (`off = 16`) of
+                // `butterfly_reduce_add_32` cancels them to `+0.0`, leaving `chunk[15]` (`|v| < amax`)
+                // as the exact `butterfly_reduce_add_32` sum on a binary16 tie boundary.
+                chunk[0] = amax;
+                chunk[16] = -amax;
+                for l in 1..15 {
+                    let q = (((l * 9 + b_idx * 5) % 125) + 1) as f32;
+                    let v = q * d_tie;
+                    chunk[l] = v;
+                    chunk[l + 16] = -v;
+                }
+                let m10_s = (((b_idx * 37) & 0x3fe) | ((group + 1) & 1)) as u32;
+                let sign_s = if b_idx.is_multiple_of(2) {
+                    0u32
+                } else {
+                    0x8000_0000
+                };
+                chunk[15] = f32::from_bits(sign_s | (124u32 << 23) | (m10_s << 13) | 0x1000);
+                chunk[31] = 0.0_f32;
+            }
         }
     }
     out
 }
 
-/// Binary32 subnormal activation block (`x[0] = 2^-126`, `x[1..32]` in `(0, 2^-126)`) where
-/// `d = amax / 127` is a binary32 subnormal (`< 2^-126`) that FTZ flushes to zero, paired with a
-/// `cols`-wide binary16 subnormal-scale activation (`d_f16 = 0x0001`, `2^-24`).
-fn ieee_subnormal_probe_activations(cols: usize) -> ([f32; QK8_1], Vec<f32>) {
-    let mut f32_sub_block = [0.0_f32; QK8_1];
-    f32_sub_block[0] = f32::from_bits(0x0080_0000); // smallest positive normal f32: 2^-126
-    for (i, dst) in f32_sub_block.iter_mut().enumerate().skip(1) {
-        let sub_bits = 0x0004_0000u32 + (i as u32) * 0x0002_1000;
+/// Subnormal probe activations:
+/// 1. `sub_finite_rcp`: `amax = 127 * 2^-127` (`d = 2^-127` binary32 subnormal with finite `1/d = 2^127`)
+///    and binary32 subnormal lanes producing non-saturated `qs` strictly inside `-126..=126`.
+/// 2. `sub_prescaled`: `amax = 2^-126` (`d = 2^-126 / 127` deep binary32 subnormal exercising the
+///    `2^24` pre-scale without overflowing `1/d`) and binary32 subnormal lanes producing
+///    proportional non-saturated `qs` strictly inside `-126..=126`.
+/// 3. `f16_sub_row`: `cols`-wide binary16 subnormal-scale activation (`d_f16 = 0x0001`, `2^-24`).
+fn ieee_subnormal_probe_activations(cols: usize) -> ([f32; QK8_1], [f32; QK8_1], Vec<f32>) {
+    let mut sub_finite_rcp = [0.0_f32; QK8_1];
+    let d_sub = f32::from_bits(0x0040_0000); // 2^-127 (largest power-of-two binary32 subnormal)
+    sub_finite_rcp[0] = 127.0_f32 * d_sub;
+    for (i, dst) in sub_finite_rcp.iter_mut().enumerate().skip(1) {
+        let mag = (((i * 11) % 63) + 1) as f32 * 0.5_f32 * d_sub; // strictly binary32 subnormal (< 2^-126)
+        *dst = if i.is_multiple_of(2) { mag } else { -mag };
+    }
+
+    let mut sub_prescaled = [0.0_f32; QK8_1];
+    let min_norm = f32::from_bits(0x0080_0000); // 2^-126 -> d = 2^-126 / 127 < 2^-132
+    sub_prescaled[0] = min_norm;
+    for (i, dst) in sub_prescaled.iter_mut().enumerate().skip(1) {
+        let step = ((i * 7) % 120 + 1) as u32; // 1..=120 out of 127 -> non-saturated binary32 subnormals
+        let sub_val = (step as f32 / 127.0_f32) * min_norm;
         *dst = if i.is_multiple_of(2) {
-            f32::from_bits(sub_bits)
+            sub_val
         } else {
-            f32::from_bits(0x8000_0000 | sub_bits)
+            -sub_val
         };
     }
 
@@ -111,7 +160,7 @@ fn ieee_subnormal_probe_activations(cols: usize) -> ([f32; QK8_1], Vec<f32>) {
             frac * base
         };
     }
-    (f32_sub_block, f16_sub_row)
+    (sub_finite_rcp, sub_prescaled, f16_sub_row)
 }
 
 fn deterministic_matrix(
@@ -131,10 +180,8 @@ fn deterministic_matrix(
             *byte = (h & 0xff) as u8;
         }
         let scale_bits = if subnormal_scale {
-            0x0001u16 + ((b_idx % 7) as u16) // binary16 subnormal scales (exponent 0, mantissa 1..=7)
+            0x0001u16 + ((b_idx % 7) as u16)
         } else {
-            // Span 9 binary octaves across blocks (`2^-8` .. `1.0`) to exercise multi-block carry
-            // and cancellation on every single long row.
             let octave = (1u32 << (b_idx % 9)) as f32;
             f32_to_f16(0.00390625_f32 * octave * (1.0_f32 + ((b_idx % 5) as f32) * 0.125_f32))
         };
@@ -181,7 +228,9 @@ fn parse_ieee_fixture(raw: &str) -> Result<(String, BTreeMap<String, FixtureRow>
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("# order_id:") {
-            header_order_id = Some(rest.trim().to_owned());
+            if header_order_id.replace(rest.trim().to_owned()).is_some() {
+                return Err("duplicate `# order_id:` header in ieee_lane32 fixture".into());
+            }
             continue;
         }
         if trimmed.starts_with('#') {
@@ -202,7 +251,7 @@ fn parse_ieee_fixture(raw: &str) -> Result<(String, BTreeMap<String, FixtureRow>
         else {
             return Err(format!("malformed ieee_lane32 fixture row: {trimmed}").into());
         };
-        rows.insert(
+        let prev = rows.insert(
             ggml_type.to_owned(),
             FixtureRow {
                 ggml_type: ggml_type.to_owned(),
@@ -216,6 +265,9 @@ fn parse_ieee_fixture(raw: &str) -> Result<(String, BTreeMap<String, FixtureRow>
                 tiny_gguf_dots_fnv: tiny_gguf_dots_fnv.to_owned(),
             },
         );
+        if prev.is_some() {
+            return Err(format!("duplicate `{ggml_type}` row in ieee_lane32 fixture").into());
+        }
     }
     let order_id = header_order_id.ok_or("missing `# order_id:` header in ieee_lane32 fixture")?;
     Ok((order_id, rows))
@@ -230,10 +282,6 @@ fn deterministic_long_cancellation_row(weight: IeeeDotWeight, cols: usize) -> Ve
     let neg_big = f32_to_f16(-256.0_f32);
     let small_base = 0.0078125_f32;
 
-    // Copy block 0's payload into block `nb - 1` so `block_0` (`+256.0`) and `block_{nb-1}`
-    // (`-256.0`) cancel identically when paired with periodic activations, exposing the exact
-    // rounding of blocks `1..nb - 1` between 32-lane even/odd accumulation and 16-lane sequential
-    // accumulation.
     let first_blk = row[0..bb].to_vec();
     row[(nb - 1) * bb..nb * bb].copy_from_slice(&first_blk);
 
@@ -259,6 +307,7 @@ fn deterministic_long_cancellation_row(weight: IeeeDotWeight, cols: usize) -> Ve
     }
     row
 }
+
 fn ggml_type_label(weight: IeeeDotWeight) -> &'static str {
     match weight {
         IeeeDotWeight::Q8_0 => "q8_0",
@@ -268,7 +317,8 @@ fn ggml_type_label(weight: IeeeDotWeight) -> &'static str {
     }
 }
 
-/// Negative control 1: evaluates the same row under a 16-lane wraparound reduction tree (`8, 4, 2, 1`).
+/// Negative control 1: evaluates the same row under a 16-lane wraparound reduction tree (`8, 4, 2, 1`),
+/// preserving identical per-block FMA contraction so the reduction tree is the sole variable.
 fn negative_control_16lane_dot(weight: IeeeDotWeight, row: &[u8], q8_1: &[u8]) -> f32 {
     let y_blocks = q8_1.as_chunks::<Q8_1_BLOCK_BYTES>().0;
     let mut lanes16 = [0.0_f32; 16];
@@ -294,84 +344,80 @@ fn negative_control_16lane_dot(weight: IeeeDotWeight, row: &[u8], q8_1: &[u8]) -
                 *dst = sum;
             }
         }
-        IeeeDotWeight::Q4K | IeeeDotWeight::Q5K | IeeeDotWeight::Q6K => {
+        IeeeDotWeight::Q4K | IeeeDotWeight::Q5K => {
+            let is_q5 = matches!(weight, IeeeDotWeight::Q5K);
             let sb_bytes = weight.quant_type().block_bytes();
+            let qs_base = if is_q5 { 48 } else { 16 };
             for (kbx, wb) in row.chunks_exact(sb_bytes).enumerate() {
+                let d = f16_le(wb, 0);
+                let dmin = f16_le(wb, 2);
+                let scales = &wb[4..16];
                 for (t, dst) in lanes16.iter_mut().enumerate() {
-                    let block_val = match weight {
-                        IeeeDotWeight::Q4K | IeeeDotWeight::Q5K => {
-                            let is_q5 = matches!(weight, IeeeDotWeight::Q5K);
-                            let d = f16_le(wb, 0);
-                            let dmin = f16_le(wb, 2);
-                            let scales = &wb[4..16];
-                            let q_group = t / 4;
-                            let sub = 4 * (t % 4);
-                            let qs_base = if is_q5 { 48 } else { 16 };
-                            let qs_group =
-                                &wb[qs_base + 32 * q_group..qs_base + 32 * (q_group + 1)];
-                            let mut sumf_d = 0.0_f32;
-                            let mut sumf_m = 0.0_f32;
-                            for i in 0..2 {
-                                let s = 2 * q_group + i;
-                                let (sc, m) = get_scale_min_k4(s, scales);
-                                let yb = &y_blocks[8 * kbx + s];
-                                let d8 = f16_le(yb, 0);
-                                let shift = 4 * i;
-                                let mut dot1 = 0i32;
-                                let mut dot2 = 0i32;
-                                for half_16 in [0usize, 16] {
-                                    for k in 0..4 {
-                                        let pos = half_16 + sub + k;
-                                        let low = i32::from((qs_group[pos] >> shift) & 0x0f);
-                                        let high = if is_q5 {
-                                            i32::from(((wb[16 + pos] >> s) & 0x01) << 4)
-                                        } else {
-                                            0
-                                        };
-                                        let yq = i32::from(yb[4 + pos] as i8);
-                                        dot1 += (low | high) * yq;
-                                        dot2 += yq;
-                                    }
-                                }
-                                sumf_d = ieee_fma(d8, (dot1 * i32::from(sc)) as f32, sumf_d);
-                                sumf_m = ieee_fma(d8, (dot2 * i32::from(m)) as f32, sumf_m);
+                    let q_group = t / 4;
+                    let sub = 4 * (t % 4);
+                    let qs_group = &wb[qs_base + 32 * q_group..qs_base + 32 * (q_group + 1)];
+                    let mut sumf_d = 0.0_f32;
+                    let mut sumf_m = 0.0_f32;
+                    for i in 0..2 {
+                        let s = 2 * q_group + i;
+                        let (sc, m) = get_scale_min_k4(s, scales);
+                        let yb = &y_blocks[8 * kbx + s];
+                        let d8 = f16_le(yb, 0);
+                        let shift = 4 * i;
+                        let mut dot1 = 0i32;
+                        let mut dot2 = 0i32;
+                        for half_16 in [0usize, 16] {
+                            for k in 0..4 {
+                                let pos = half_16 + sub + k;
+                                let low = i32::from((qs_group[pos] >> shift) & 0x0f);
+                                let high = if is_q5 {
+                                    i32::from(((wb[16 + pos] >> s) & 0x01) << 4)
+                                } else {
+                                    0
+                                };
+                                let yq = i32::from(yb[4 + pos] as i8);
+                                dot1 += (low | high) * yq;
+                                dot2 += yq;
                             }
-                            let term_min = ieee_mul(dmin, sumf_m);
-                            ieee_fma(d, sumf_d, -term_min)
                         }
-                        IeeeDotWeight::Q6K => {
-                            let ql = &wb[0..128];
-                            let qh = &wb[128..192];
-                            let scales = &wb[192..208];
-                            let d = f16_le(wb, 208);
-                            let half_128 = t / 8;
-                            let q_pair = (t % 8) / 4;
-                            let sub8 = 8 * (t % 4);
-                            let bq8_offset = 4 * half_128 + q_pair;
-                            let scale_offset = 8 * half_128 + 2 * q_pair + (sub8 / 16);
-                            let mut sumf = 0.0_f32;
-                            for i in 0..2 {
-                                let sc = i32::from(scales[scale_offset + 4 * i] as i8);
-                                let yb = &y_blocks[8 * kbx + bq8_offset + 2 * i];
-                                let d8 = f16_le(yb, 0);
-                                let ql_shift = 4 * i;
-                                let qh_shift = 2 * (2 * i + q_pair);
-                                let mut sumi = 0i32;
-                                for k in 0..8 {
-                                    let pos = sub8 + k;
-                                    let low =
-                                        (ql[64 * half_128 + 32 * q_pair + pos] >> ql_shift) & 0x0f;
-                                    let high = (qh[32 * half_128 + pos] >> qh_shift) & 0x03;
-                                    sumi += (i32::from(low | (high << 4)) - 32)
-                                        * i32::from(yb[4 + pos] as i8);
-                                }
-                                sumf = ieee_fma(d8, (sumi * sc) as f32, sumf);
-                            }
-                            ieee_mul(d, sumf)
+                        sumf_d = ieee_fma(d8, (dot1 * i32::from(sc)) as f32, sumf_d);
+                        sumf_m = ieee_fma(d8, (dot2 * i32::from(m)) as f32, sumf_m);
+                    }
+                    let term_min = ieee_mul(dmin, sumf_m);
+                    *dst = ieee_add(*dst, ieee_fma(d, sumf_d, -term_min));
+                }
+            }
+        }
+        IeeeDotWeight::Q6K => {
+            for (kbx, wb) in row.as_chunks::<210>().0.iter().enumerate() {
+                let ql = &wb[0..128];
+                let qh = &wb[128..192];
+                let scales = &wb[192..208];
+                let d = f16_le(wb, 208);
+                for (t, dst) in lanes16.iter_mut().enumerate() {
+                    let half_128 = t / 8;
+                    let q_pair = (t % 8) / 4;
+                    let sub8 = 8 * (t % 4);
+                    let bq8_offset = 4 * half_128 + q_pair;
+                    let scale_offset = 8 * half_128 + 2 * q_pair + (sub8 / 16);
+                    let mut sumf = 0.0_f32;
+                    for i in 0..2 {
+                        let sc = i32::from(scales[scale_offset + 4 * i] as i8);
+                        let yb = &y_blocks[8 * kbx + bq8_offset + 2 * i];
+                        let d8 = f16_le(yb, 0);
+                        let ql_shift = 4 * i;
+                        let qh_shift = 2 * (2 * i + q_pair);
+                        let mut sumi = 0i32;
+                        for k in 0..8 {
+                            let pos = sub8 + k;
+                            let low = (ql[64 * half_128 + 32 * q_pair + pos] >> ql_shift) & 0x0f;
+                            let high = (qh[32 * half_128 + pos] >> qh_shift) & 0x03;
+                            sumi +=
+                                (i32::from(low | (high << 4)) - 32) * i32::from(yb[4 + pos] as i8);
                         }
-                        IeeeDotWeight::Q8_0 => 0.0,
-                    };
-                    *dst = ieee_add(*dst, block_val);
+                        sumf = ieee_fma(d8, (sumi * sc) as f32, sumf);
+                    }
+                    *dst = ieee_fma(d, sumf, *dst);
                 }
             }
         }
@@ -385,10 +431,60 @@ fn negative_control_16lane_dot(weight: IeeeDotWeight, row: &[u8], q8_1: &[u8]) -
     lanes16[0]
 }
 
-/// Negative control 2: flushes binary32 and binary16 subnormals to signed zero (`FTZ`).
+/// Negative control 2: quantizes tie activations with round-half-away-from-zero (`roundf`) on both
+/// `qs` and binary16 `(d, s)` instead of IEEE round-ties-to-even.
+fn negative_control_round_half_away_q8_1(src: &[f32]) -> Vec<u8> {
+    let f32_to_f16_ties_away = |x: f32| -> u16 {
+        let u = x.to_bits();
+        let sign = ((u >> 16) & 0x8000) as u16;
+        let abs_u = u & 0x7fff_ffff;
+        if abs_u == 0 {
+            return sign;
+        }
+        let exp32 = ((abs_u >> 23) as i32) - 127;
+        let exp16 = exp32 + 15;
+        if exp16 <= 0 {
+            return f32_to_f16(x);
+        }
+        if exp16 >= 31 {
+            return sign | 0x7c00;
+        }
+        let mant = abs_u & 0x007f_ffff;
+        let rem = mant & 0x1fff;
+        let round_up = u32::from(rem >= 0x1000);
+        let mut h = ((exp16 as u32) << 10) | (mant >> 13);
+        h += round_up;
+        sign | (h as u16)
+    };
+    let mut out = vec![0u8; (src.len() / QK8_1) * Q8_1_BLOCK_BYTES];
+    for (chunk, dst) in src
+        .as_chunks::<QK8_1>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<Q8_1_BLOCK_BYTES>().0.iter_mut())
+    {
+        let abs_l = chunk.map(|v| f32::from_bits(v.to_bits() & 0x7fff_ffff));
+        let amax = butterfly_reduce_max_32(abs_l);
+        let sum = butterfly_reduce_add_32(*chunk);
+        let d = div_127_ieee_seq(amax);
+        dst[0..2].copy_from_slice(&f32_to_f16_ties_away(d).to_le_bytes());
+        dst[2..4].copy_from_slice(&f32_to_f16_ties_away(sum).to_le_bytes());
+        if d != 0.0 {
+            let inv_d = ieee_rcp_f32(d);
+            for (i, &v) in chunk.iter().enumerate() {
+                let q = (v * inv_d).round().clamp(-127.0, 127.0) as i8;
+                dst[4 + i] = q as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Negative control 3: flushes binary32 and binary16 subnormals to signed zero (`FTZ`).
 fn negative_control_ftz_subnormal_digests(
     weight: IeeeDotWeight,
-    f32_sub_block: &[f32; QK8_1],
+    sub_finite_rcp: &[f32; QK8_1],
+    sub_prescaled: &[f32; QK8_1],
     f16_sub_row: &[f32],
     sub_matrix: &[u8],
 ) -> Result<(u64, u64), Box<dyn Error>> {
@@ -407,31 +503,34 @@ fn negative_control_ftz_subnormal_digests(
             bits16
         }
     };
-
-    // Quantize `f32_sub_block` with binary32 FTZ on inputs and intermediate `d`.
-    let mut abs_l = [0.0_f32; IEEE_LANE32_LANES];
-    let mut sum_l = [0.0_f32; IEEE_LANE32_LANES];
-    for i in 0..QK8_1 {
-        let x_flushed = ftz_f32(f32_sub_block[i]);
-        abs_l[i] = ftz_f32(f32::from_bits(x_flushed.to_bits() & 0x7fff_ffff));
-        sum_l[i] = x_flushed;
-    }
-    let amax = ftz_f32(butterfly_reduce_max_32(abs_l));
-    let d = ftz_f32(div_127_ieee_seq(amax));
-    let mut ftz_blk_bytes = [0u8; Q8_1_BLOCK_BYTES];
-    ftz_blk_bytes[0..2].copy_from_slice(&ftz_f16(f32_to_f16(d)).to_le_bytes());
-    ftz_blk_bytes[2..4].copy_from_slice(
-        &ftz_f16(f32_to_f16(ftz_f32(butterfly_reduce_add_32(sum_l)))).to_le_bytes(),
-    );
-    if d != 0.0 {
-        let inv_d = ftz_f32(1.0_f32 / d);
+    let ftz_quantize_block = |blk_in: &[f32; QK8_1]| -> [u8; Q8_1_BLOCK_BYTES] {
+        let mut abs_l = [0.0_f32; IEEE_LANE32_LANES];
+        let mut sum_l = [0.0_f32; IEEE_LANE32_LANES];
         for i in 0..QK8_1 {
-            let q = ieee_round_ties_even_i8(ftz_f32(ftz_f32(f32_sub_block[i]) * inv_d));
-            ftz_blk_bytes[4 + i] = q as u8;
+            let x_flushed = ftz_f32(blk_in[i]);
+            abs_l[i] = ftz_f32(f32::from_bits(x_flushed.to_bits() & 0x7fff_ffff));
+            sum_l[i] = x_flushed;
         }
-    }
+        let amax = ftz_f32(butterfly_reduce_max_32(abs_l));
+        let d = ftz_f32(div_127_ieee_seq(amax));
+        let mut ftz_blk_bytes = [0u8; Q8_1_BLOCK_BYTES];
+        ftz_blk_bytes[0..2].copy_from_slice(&ftz_f16(f32_to_f16(d)).to_le_bytes());
+        ftz_blk_bytes[2..4].copy_from_slice(
+            &ftz_f16(f32_to_f16(ftz_f32(butterfly_reduce_add_32(sum_l)))).to_le_bytes(),
+        );
+        if d != 0.0 {
+            let inv_d = ftz_f32(ieee_rcp_f32(d));
+            for i in 0..QK8_1 {
+                let q = ieee_round_ties_even_i8(ftz_f32(ftz_f32(blk_in[i]) * inv_d));
+                ftz_blk_bytes[4 + i] = q as u8;
+            }
+        }
+        ftz_blk_bytes
+    };
 
-    // Quantize `f16_sub_row` and flush binary16 subnormal scales in both activation and weights.
+    let ftz_blk_a = ftz_quantize_block(sub_finite_rcp);
+    let ftz_blk_b = ftz_quantize_block(sub_prescaled);
+
     let mut xq_sub = vec![0u8; q8_1_row_bytes(f16_sub_row.len())?];
     quantize_q8_1_row(f16_sub_row, &mut xq_sub)?;
     for blk in xq_sub.as_chunks_mut::<Q8_1_BLOCK_BYTES>().0 {
@@ -441,8 +540,9 @@ fn negative_control_ftz_subnormal_digests(
         blk[2..4].copy_from_slice(&s16.to_le_bytes());
     }
 
-    let mut ftz_q8_buf = Vec::with_capacity(ftz_blk_bytes.len() + xq_sub.len());
-    ftz_q8_buf.extend_from_slice(&ftz_blk_bytes);
+    let mut ftz_q8_buf = Vec::with_capacity(2 * Q8_1_BLOCK_BYTES + xq_sub.len());
+    ftz_q8_buf.extend_from_slice(&ftz_blk_a);
+    ftz_q8_buf.extend_from_slice(&ftz_blk_b);
     ftz_q8_buf.extend_from_slice(&xq_sub);
     let wrong_q8_fnv = fork_fnv1a64_bytes(&ftz_q8_buf);
 
@@ -480,6 +580,11 @@ fn negative_control_ftz_subnormal_digests(
 fn ieee_lane32_shared_dequant_golds_row_dots_and_negative_controls() -> TestResult {
     assert_eq!(REFERENCE_ORDER, ReferenceOrder::IeeeLane32);
     let (fixture_order_id, committed_rows) = parse_ieee_fixture(IEEE_LANE32_FIXTURE)?;
+    assert_eq!(
+        committed_rows.len(),
+        IeeeDotWeight::ALL.len(),
+        "committed fixture row count must match IeeeDotWeight::ALL"
+    );
     REFERENCE_ORDER.require_same_order(&fixture_order_id)?;
     assert!(matches!(
         REFERENCE_ORDER.require_same_order(GGML_CPU_NEON_ORDER_ID),
@@ -490,15 +595,11 @@ fn ieee_lane32_shared_dequant_golds_row_dots_and_negative_controls() -> TestResu
         Err(OrderMismatchError::CrossOrderComparisonRefused { .. })
     ));
 
-    // Read dumped `ffn_norm` activation from `data/ffn/layers` through `common::Dumps` (read-only).
     let ffn_dumps = Dumps::open("ffn/layers")?;
     let (dumped_ffn_norm, ffn_dims) = ffn_dumps.get::<f32>(0, "ffn_norm-0", 0)?;
     let dumped_hidden = ffn_dims[0];
     assert!(!bits(&dumped_ffn_norm[..dumped_hidden]).is_empty());
 
-    // Verify shared dequantized rows and shared ggml activation bytes equal `data/ggml_dots.txt`
-    // bit-for-bit on `tiny_glm5_gguf()`, while accumulating `IeeeLane32` row dots on every covered
-    // quantized tensor in `tiny_glm5_gguf()`.
     let dir = tempfile::tempdir()?;
     let gguf_path = dir.path().join("tiny.gguf");
     std::fs::write(&gguf_path, tiny_glm5_gguf()?)?;
@@ -562,7 +663,6 @@ fn ieee_lane32_shared_dequant_golds_row_dots_and_negative_controls() -> TestResu
         let row_bytes = qtype.row_bytes(cols)?;
         assert_eq!(tensor_bytes.len(), row_bytes * rows);
 
-        // Shared activation bytes check against `ggml_dots.txt`.
         let x: Vec<f32> = (0..cols as u32).map(shared_activation).collect();
         let mut shared_xq = vec![0u8; expected_act_fmt.row_bytes(cols)?];
         quantize_activation_row(expected_act_fmt, &x, &mut shared_xq)?;
@@ -581,7 +681,6 @@ fn ieee_lane32_shared_dequant_golds_row_dots_and_negative_controls() -> TestResu
             "shared tie activation digest drifted on {name}"
         );
 
-        // Shared dequantized rows check against `ggml_dots.txt`.
         let mut dequant_bytes = Vec::with_capacity(rows * cols * 4);
         let mut row_f32 = vec![0.0_f32; cols];
         for r in tensor_bytes.chunks_exact(row_bytes) {
@@ -596,8 +695,6 @@ fn ieee_lane32_shared_dequant_golds_row_dots_and_negative_controls() -> TestResu
             "shared dequant digest drifted on {name}"
         );
 
-        // `IeeeLane32` dot accumulation on `tiny_glm5_gguf()` tensor (using dumped `ffn_norm`
-        // activation when `cols == dumped_hidden`, and `shared_activation` otherwise).
         let stream = tiny_dot_streams.entry(ggml_type.to_owned()).or_default();
         let act_slice: &[f32] = if cols == dumped_hidden {
             &dumped_ffn_norm[..cols]
@@ -615,7 +712,6 @@ fn ieee_lane32_shared_dequant_golds_row_dots_and_negative_controls() -> TestResu
         "expected Q8_0/Q4_K/Q5_K/Q6_K tensors in tiny_glm5_gguf"
     );
 
-    // Precompute shared `Q8_1` activation vectors across `K = 1..=8`, ties, long rows, and subnormals.
     let multi_col_act: Vec<f32> = (0..(MATRIX_COLS * MAX_DECODE_COLUMNS) as u32)
         .map(shared_activation)
         .collect();
@@ -623,25 +719,92 @@ fn ieee_lane32_shared_dequant_golds_row_dots_and_negative_controls() -> TestResu
     quantize_q8_1_row(&multi_col_act[..MATRIX_COLS], &mut q8_1_col0)?;
 
     let tie_act = ieee_q8_1_tie_activation(MATRIX_COLS);
+    // Verify that `tie_act` genuinely hits exact half-integer `qs` ties AND exact binary16 ties
+    // (`bits & 0x1fff == 0x1000`, both even and odd `f16` ULPs) on both `ds.x` (`[1.0, 1.5)` and
+    // `[1.5, 2.0)`) and `ds.y`.
+    let mut half_int_qs_ties = 0usize;
+    let mut ds_x_ties_lo = 0usize;
+    let mut ds_x_ties_hi = 0usize;
+    let mut ds_y_ties_even = 0usize;
+    let mut ds_y_ties_odd = 0usize;
+    for chunk in tie_act.as_chunks::<QK8_1>().0 {
+        let abs_l = chunk.map(|v| f32::from_bits(v.to_bits() & 0x7fff_ffff));
+        let amax = butterfly_reduce_max_32(abs_l);
+        let sum = butterfly_reduce_add_32(*chunk);
+        let d = div_127_ieee_seq(amax);
+        let inv_d = ieee_rcp_f32(d);
+        for &v in chunk {
+            let scaled = (ieee_mul(v, inv_d)).abs();
+            if scaled > 0.0 && scaled < 127.0 && (scaled - scaled.floor() - 0.5_f32).abs() == 0.0 {
+                half_int_qs_ties += 1;
+            }
+        }
+        if (d.to_bits() & 0x1fff) == 0x1000 {
+            if (d.to_bits() & 0x0040_0000) == 0 {
+                ds_x_ties_lo += 1;
+            } else {
+                ds_x_ties_hi += 1;
+            }
+        }
+        if (sum.to_bits() & 0x1fff) == 0x1000 {
+            if ((sum.to_bits() >> 13) & 1) == 0 {
+                ds_y_ties_even += 1;
+            } else {
+                ds_y_ties_odd += 1;
+            }
+        }
+    }
+    assert!(
+        half_int_qs_ties >= 256,
+        "insufficient qs ties: {half_int_qs_ties}"
+    );
+    assert!(
+        ds_x_ties_lo >= 16,
+        "insufficient [1.0,1.5) d ties: {ds_x_ties_lo}"
+    );
+    assert!(
+        ds_x_ties_hi >= 16,
+        "insufficient [1.5,2.0) d ties: {ds_x_ties_hi}"
+    );
+    assert!(
+        ds_y_ties_even >= 16,
+        "insufficient even s ties: {ds_y_ties_even}"
+    );
+    assert!(
+        ds_y_ties_odd >= 16,
+        "insufficient odd s ties: {ds_y_ties_odd}"
+    );
+
     let mut q8_1_tie = vec![0u8; q8_1_row_bytes(MATRIX_COLS)?];
     quantize_q8_1_row(&tie_act, &mut q8_1_tie)?;
+    let wrong_tie_q8_1 = negative_control_round_half_away_q8_1(&tie_act);
+    assert_ne!(
+        fork_fnv1a64_bytes(&q8_1_tie),
+        fork_fnv1a64_bytes(&wrong_tie_q8_1),
+        "round-half-away negative control must diverge from IEEE ties-to-even Q8_1"
+    );
 
-    let (f32_sub_block, f16_sub_row) = ieee_subnormal_probe_activations(MATRIX_COLS);
-    let sub_blk: Q81Block = quantize_q8_1_block(&f32_sub_block)?;
+    let (sub_finite_rcp, sub_prescaled, f16_sub_row) =
+        ieee_subnormal_probe_activations(MATRIX_COLS);
+    let sub_blk_a: Q81Block = quantize_q8_1_block(&sub_finite_rcp)?;
+    let sub_blk_b: Q81Block = quantize_q8_1_block(&sub_prescaled)?;
     assert!(
-        sub_blk.qs().iter().any(|&q| q != 0),
-        "binary32 subnormal block must produce nonzero Q8_1 quants"
+        sub_blk_a.qs()[1..].iter().any(|&q| q != 0 && q.abs() < 127),
+        "finite-rcp binary32 subnormal block must produce non-saturated nonzero Q8_1 quants"
+    );
+    assert!(
+        sub_blk_b.qs()[1..].iter().any(|&q| q != 0 && q.abs() < 127),
+        "prescaled binary32 subnormal block must produce non-saturated nonzero Q8_1 quants"
     );
     let mut q8_1_f16_sub = vec![0u8; q8_1_row_bytes(MATRIX_COLS)?];
     quantize_q8_1_row(&f16_sub_row, &mut q8_1_f16_sub)?;
-    let mut subnormal_q8_stream = Vec::with_capacity(Q8_1_BLOCK_BYTES + q8_1_f16_sub.len());
-    subnormal_q8_stream.extend_from_slice(&sub_blk.to_le_bytes());
+    let mut subnormal_q8_stream = Vec::with_capacity(2 * Q8_1_BLOCK_BYTES + q8_1_f16_sub.len());
+    subnormal_q8_stream.extend_from_slice(&sub_blk_a.to_le_bytes());
+    subnormal_q8_stream.extend_from_slice(&sub_blk_b.to_le_bytes());
     subnormal_q8_stream.extend_from_slice(&q8_1_f16_sub);
 
-    // Periodic 32-element blocks ensure block 0 and block `nb - 1` see identical `Q8_1` activations
-    // for both 32-wide (`Q8_0`) and 256-wide (`K` / `IQ`) blocks during cancellation tests.
     let long_act: Vec<f32> = (0..LONG_ROW_COLS as u32)
-        .map(|c| shared_activation(c % 256))
+        .map(|c| shared_activation(c % 32))
         .collect();
     let mut q8_1_long = vec![0u8; q8_1_row_bytes(LONG_ROW_COLS)?];
     quantize_q8_1_row(&long_act, &mut q8_1_long)?;
@@ -654,7 +817,6 @@ fn ieee_lane32_shared_dequant_golds_row_dots_and_negative_controls() -> TestResu
         let matrix = deterministic_matrix(weight, MATRIX_ROWS, MATRIX_COLS, false);
         let row_bytes = weight.quant_type().row_bytes(MATRIX_COLS)?;
 
-        // Row dots across K = 1..=8 + batch-invariance verification (zero differing bits).
         let mut solo_cols = Vec::with_capacity(MAX_DECODE_COLUMNS);
         for c in 0..MAX_DECODE_COLUMNS {
             let mut solo = vec![0.0_f32; MATRIX_ROWS];
@@ -691,18 +853,30 @@ fn ieee_lane32_shared_dequant_golds_row_dots_and_negative_controls() -> TestResu
             }
         }
 
-        // Long row (`cols = 4096`) exercising multi-block carry and cancellation.
         let long_row = deterministic_long_cancellation_row(weight, LONG_ROW_COLS);
         let long_dot = vec_dot_ieee_lane32(weight, &long_row, &q8_1_long)?;
 
-        // Tie row dots.
         let mut tie_dots = [0.0_f32; MATRIX_ROWS];
-        for (dst, w_row) in tie_dots.iter_mut().zip(matrix.chunks_exact(row_bytes)) {
+        let mut wrong_tie_dots = [0.0_f32; MATRIX_ROWS];
+        for ((dst, wrong_dst), w_row) in tie_dots
+            .iter_mut()
+            .zip(wrong_tie_dots.iter_mut())
+            .zip(matrix.chunks_exact(row_bytes))
+        {
             *dst = vec_dot_ieee_lane32(weight, w_row, &q8_1_tie)?;
+            *wrong_dst = vec_dot_ieee_lane32(weight, w_row, &wrong_tie_q8_1)?;
         }
         let tie_dot_bytes: Vec<u8> = tie_dots.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let wrong_tie_dot_bytes: Vec<u8> = wrong_tie_dots
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_ne!(
+            fork_fnv1a64_bytes(&tie_dot_bytes),
+            fork_fnv1a64_bytes(&wrong_tie_dot_bytes),
+            "{label}: round-half-away tie negative control failed to diverge on row dots"
+        );
 
-        // Subnormal-scale row dots.
         let sub_matrix = deterministic_matrix(weight, MATRIX_ROWS, MATRIX_COLS, true);
         let mut sub_dots = [0.0_f32; MATRIX_ROWS];
         for (dst, w_row) in sub_dots.iter_mut().zip(sub_matrix.chunks_exact(row_bytes)) {
@@ -730,7 +904,6 @@ fn ieee_lane32_shared_dequant_golds_row_dots_and_negative_controls() -> TestResu
             tiny_gguf_dots_fnv: format!("{:016x}", fork_fnv1a64_bytes(tiny_stream)),
         };
 
-        // Mandatory Negative Control 1: 16-lane wraparound tree must fail on both `K=1..=8` and `long_row`.
         let wrong16_long = negative_control_16lane_dot(weight, &long_row, &q8_1_long);
         assert_ne!(
             wrong16_long.to_bits(),
@@ -761,11 +934,10 @@ fn ieee_lane32_shared_dequant_golds_row_dots_and_negative_controls() -> TestResu
             "{label}: 16-lane negative control failed to diverge on K=1..=8 matrix dots"
         );
 
-        // Mandatory Negative Control 2: FTZ subnormal flush must fail on both `q8_1_subnormal_fnv`
-        // and `subnormal_dots_fnv`.
         let (wrong_ftz_q8, wrong_ftz_dots) = negative_control_ftz_subnormal_digests(
             weight,
-            &f32_sub_block,
+            &sub_finite_rcp,
+            &sub_prescaled,
             &f16_sub_row,
             &sub_matrix,
         )?;
