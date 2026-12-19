@@ -22,7 +22,7 @@ use fwe_formats::tokenizer::BpeTokenizer;
 use serde_json::json;
 
 use crate::chat::{ChatDialect, select_chat_dialect};
-use crate::engine::load_engine;
+use crate::engine::load_engine_with_optional_kv;
 use crate::gguf_model::FpgaSplitConfig;
 
 #[cfg(test)]
@@ -108,7 +108,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut alias: Option<String> = None;
     let mut threads: usize = crate::DEFAULT_CPU_THREADS;
     let mut max_seq_len: usize = 32768;
-    let mut kv_precision = KvPrecision::Q8_0;
+    let mut kv_precision: Option<KvPrecision> = None;
     let mut gpu_vram_mib: u64 = 0;
     let mut fpga_dev: Option<String> = None;
     let mut fpga_share: Option<f64> = None;
@@ -152,7 +152,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             }
             "--kv" => {
                 i += 1;
-                kv_precision = match args.get(i).ok_or("--kv requires a value")?.as_str() {
+                kv_precision = Some(match args.get(i).ok_or("--kv requires a value")?.as_str() {
                     "f32" => KvPrecision::F32,
                     "f16" => KvPrecision::F16,
                     "q8_0" => KvPrecision::Q8_0,
@@ -161,7 +161,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                             format!("unknown --kv `{other}` (use f32, f16, or q8_0)").into()
                         );
                     }
-                };
+                });
             }
             "--gpu-vram-mib" => {
                 i += 1;
@@ -309,7 +309,11 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .ok_or("--gpu-vram-mib overflow")?;
 
     let t_load = Instant::now();
-    let (tokenizer, engine) = load_engine(
+    let crate::engine::LoadedEngine {
+        tokenizer,
+        engine,
+        kv_precision: resolved_kv,
+    } = load_engine_with_optional_kv(
         gguf_path,
         threads,
         max_seq_len,
@@ -349,7 +353,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         "{}",
         engine.format_load_summary(
             load_secs,
-            kv_precision,
+            resolved_kv,
             &format!(
                 "alias={model_alias}, dialect={} (tool_tag={}), ctx={max_seq_len}, parallel={parallel}, mtp={use_mtp}, ngram={spec_ngram}, auth={}",
                 dialect.id(),

@@ -331,6 +331,7 @@ pub struct Routing {
     experts: Vec<usize>,
     weights: Vec<f32>,
     divisor: f32,
+    tied: bool,
 }
 
 impl Routing {
@@ -350,6 +351,13 @@ impl Routing {
     #[must_use]
     pub const fn divisor(&self) -> f32 {
         self.divisor
+    }
+
+    /// Whether any two of the `top_k` chosen experts shared an equal biased selection score, or
+    /// the `top_k`-th chosen score tied a rejected expert at the selection cut.
+    #[must_use]
+    pub const fn tied(&self) -> bool {
+        self.tied
     }
 }
 
@@ -433,7 +441,7 @@ impl<'a> Glm5Router<'a> {
 
     /// Zero-allocation expert selection from `logits` (`[experts]`) writing chosen expert IDs into
     /// `picked_experts` (`[top_k]`) and normalized scaled weights into `picked_weights` (`[top_k]`),
-    /// returning the normalization `divisor`.
+    /// returning `(divisor, router_tied)`.
     pub fn select_into(
         &self,
         logits: &[f32],
@@ -442,7 +450,7 @@ impl<'a> Glm5Router<'a> {
         order_scratch: &mut [usize],
         picked_experts: &mut [usize],
         picked_weights: &mut [f32],
-    ) -> Result<f32, FfnError> {
+    ) -> Result<(f32, bool), FfnError> {
         let n = self.experts();
         check_len("router logits", n, logits.len())?;
         check_len("router probs scratch", n, probs_scratch.len())?;
@@ -484,6 +492,15 @@ impl<'a> Glm5Router<'a> {
             order_scratch.sort_unstable_by(cmp);
         }
         picked_experts.copy_from_slice(&order_scratch[..self.top_k]);
+        let inner_tie = picked_experts
+            .windows(2)
+            .any(|pair| scores_scratch[pair[0]] == scores_scratch[pair[1]]);
+        let cut_score = scores_scratch[picked_experts[self.top_k - 1]];
+        let cut_tie = self.top_k < n
+            && order_scratch[self.top_k..]
+                .iter()
+                .any(|&e| scores_scratch[e] == cut_score);
+        let router_tied = inner_tie || cut_tie;
         for (w, &e) in picked_weights.iter_mut().zip(picked_experts.iter()) {
             *w = probs_scratch[e];
         }
@@ -498,7 +515,7 @@ impl<'a> Glm5Router<'a> {
         for w in picked_weights.iter_mut() {
             *w = *w / divisor * self.scale;
         }
-        Ok(divisor)
+        Ok((divisor, router_tied))
     }
 
     /// Chooses the experts for one token from its logits.
@@ -509,7 +526,7 @@ impl<'a> Glm5Router<'a> {
         let mut order = vec![0_usize; n];
         let mut experts = vec![0_usize; self.top_k];
         let mut weights = vec![0.0_f32; self.top_k];
-        let divisor = self.select_into(
+        let (divisor, tied) = self.select_into(
             logits,
             &mut probs,
             &mut scores,
@@ -521,6 +538,7 @@ impl<'a> Glm5Router<'a> {
             experts,
             weights,
             divisor,
+            tied,
         })
     }
 
@@ -723,7 +741,7 @@ impl<'a> Glm5Moe<'a> {
     }
 
     /// Zero-allocation variant of [`Self::forward`] using [`Glm5FfnScratch`], `xq_scratch`, and
-    /// customizable `mat_vec_fn` dispatch.
+    /// customizable `mat_vec_fn` dispatch, returning `router_tied`.
     pub fn forward_with_ops<F>(
         &self,
         x: &[f32],
@@ -731,7 +749,7 @@ impl<'a> Glm5Moe<'a> {
         scratch: &mut Glm5FfnScratch,
         out: &mut [f32],
         mut mat_vec_fn: F,
-    ) -> Result<(), FfnError>
+    ) -> Result<bool, FfnError>
     where
         F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
     {
@@ -809,8 +827,14 @@ impl<'a> Glm5Moe<'a> {
         }
 
         self.router.logits(x, logits)?;
-        self.router
-            .select_into(logits, probs, scores, order, picked_experts, picked_weights)?;
+        let (_divisor, router_tied) = self.router.select_into(
+            logits,
+            probs,
+            scores,
+            order,
+            picked_experts,
+            picked_weights,
+        )?;
 
         for (i, (&id, &w)) in picked_experts.iter().zip(picked_weights.iter()).enumerate() {
             let exp = self.experts.expert(id)?;
@@ -840,7 +864,7 @@ impl<'a> Glm5Moe<'a> {
         for (o, &s) in out.iter_mut().zip(&scratch.expert_out) {
             *o += s;
         }
-        Ok(())
+        Ok(router_tied)
     }
 
     /// The layer's output for one token (`ffn_out`): routed part plus shared expert.
@@ -858,6 +882,7 @@ impl<'a> Glm5Moe<'a> {
         self.forward_with_ops(x, &mut xq_scratch, &mut scratch, out, |m, xin, xq, dst| {
             m.mat_vec_with_scratch(xin, xq, dst)
         })
+        .map(|_| ())
     }
 }
 
@@ -876,6 +901,7 @@ mod tests {
         let r = router(&weight, &bias)?;
         let routing = r.select(&[0.0; 4])?;
         assert_eq!(routing.experts(), [1, 3]);
+        assert!(routing.tied());
         Ok(())
     }
 
@@ -887,6 +913,7 @@ mod tests {
         let logits = [3.0, -1.0, 0.0, -3.0];
         let routing = r.select(&logits)?;
         assert_eq!(routing.experts(), [3, 0]);
+        assert!(!routing.tied());
         let (p3, p0) = (sigmoid(-3.0), sigmoid(3.0));
         let sum = (f64::from(p3) + f64::from(p0)) as f32;
         assert_eq!(routing.divisor(), sum);

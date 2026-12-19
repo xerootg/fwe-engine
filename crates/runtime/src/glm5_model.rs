@@ -44,10 +44,42 @@ static NEXT_GLM5_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 /// `llama_kv_cache::get_n_kv_stream` `pad = 256`).
 pub const GLM5_KV_PAD: usize = 256;
 
-/// Maximum prompt `ubatch` columns processed in a single trunk pass (`llama.cpp` default
-/// `n_ubatch = 512`), enabling tiled CPU flash attention (`n >= 64`) on long prompts while keeping
-/// `< 64`-column chunks bit-identical to single-token decode.
-pub const GLM5_MAX_UBATCH_COLUMNS: usize = 512;
+/// Maximum prompt `ubatch` columns processed in a single trunk pass (`opdump` single-batch prompt
+/// width up to `2048`), enabling tiled CPU flash attention (`n >= 64`) on long prompts while
+/// keeping `< 64`-column chunks bit-identical to single-token decode.
+pub const GLM5_MAX_UBATCH_COLUMNS: usize = 2048;
+
+/// Mutable matrix-vector dispatch hook separated from immutable layer-weight borrows so zero-lock
+/// worker pools (`&mut CpuBackend`) can parallelize output rows without interior locks.
+pub trait Glm5MatrixOps {
+    /// Executes `matrix * x -> out` using `xq_scratch` for activation quantization.
+    ///
+    /// Multi-threaded CPU providers parallelize across independent output rows without altering
+    /// per-row NEON reduction order.
+    fn dot_mat_vec(
+        &mut self,
+        matrix: DotMatrix<'_>,
+        x: &[f32],
+        xq_scratch: &mut [u8],
+        out: &mut [f32],
+    ) -> Result<(), QuantError>;
+}
+
+/// Single-threaded reference [`Glm5MatrixOps`] executing [`DotMatrix::mat_vec_with_scratch`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SequentialMatrixOps;
+
+impl Glm5MatrixOps for SequentialMatrixOps {
+    fn dot_mat_vec(
+        &mut self,
+        matrix: DotMatrix<'_>,
+        x: &[f32],
+        xq_scratch: &mut [u8],
+        out: &mut [f32],
+    ) -> Result<(), QuantError> {
+        matrix.mat_vec_with_scratch(x, xq_scratch, out)
+    }
+}
 
 /// Borrowed mixer weights for one trunk layer (`KDA` or `DSA` = `MLA` + `Indexer`).
 #[derive(Debug, Clone, Copy)]
@@ -92,33 +124,23 @@ pub trait Glm5WeightProvider {
     /// Writes the dequantized `[hidden]` token embedding row for `token_id` into `dst`.
     fn embed_token(&self, token_id: u32, dst: &mut [f32]) -> Result<(), Glm5RunnerError>;
 
-    /// Returns borrowed weights for trunk layer `layer` (`0..config.spec().layers()`).
-    fn trunk_layer(&self, layer: usize) -> Result<Glm5TrunkLayerWeights<'_>, Glm5RunnerError>;
+    /// Splits `self` into borrowed weights for trunk layer `layer` (`0..config.spec().layers()`)
+    /// and a mutable [`Glm5MatrixOps`] handle for zero-lock row-parallel projections.
+    fn trunk_layer_and_ops(
+        &mut self,
+        layer: usize,
+    ) -> Result<(Glm5TrunkLayerWeights<'_>, &mut dyn Glm5MatrixOps), Glm5RunnerError>;
 
     /// Trunk final RMSNorm weight (`output_norm.weight`, `[hidden]`).
     fn output_norm(&self) -> &[f32];
 
     /// Projects `[hidden]` post-`output_norm` hidden state into `[vocab_size]` `logits_out`.
     fn project_lm_head(
-        &self,
+        &mut self,
         hidden: &[f32],
         xq_scratch: &mut [u8],
         logits_out: &mut [f32],
     ) -> Result<(), Glm5RunnerError>;
-
-    /// Executes `matrix * x -> out` using `xq_scratch` for activation quantization.
-    ///
-    /// Multi-threaded CPU providers may parallelize across independent output rows without
-    /// altering per-row NEON reduction order.
-    fn dot_mat_vec(
-        &self,
-        matrix: DotMatrix<'_>,
-        x: &[f32],
-        xq_scratch: &mut [u8],
-        out: &mut [f32],
-    ) -> Result<(), QuantError> {
-        matrix.mat_vec_with_scratch(x, xq_scratch, out)
-    }
 
     /// True when device-resident state prevents pointer-swapping [`SeqState`] across conversations.
     fn has_accel_state(&self) -> bool {
@@ -1400,6 +1422,7 @@ pub struct Glm5Runner {
     seq: Box<SeqState<Glm5Cache>>,
     scratch: Box<Glm5Scratch>,
     accel_state_latched: bool,
+    router_ties: u64,
     indexer_cut_ties: u64,
     stage_digests_enabled: bool,
     stage_digests: Vec<(StageId, u64)>,
@@ -1449,6 +1472,7 @@ impl Glm5Runner {
             seq,
             scratch,
             accel_state_latched: false,
+            router_ties: 0,
             indexer_cut_ties: 0,
             stage_digests_enabled: false,
             stage_digests: Vec::with_capacity(stage_cap),
@@ -1466,7 +1490,7 @@ impl Glm5Runner {
     }
 
     /// Maximum tokens accepted in one [`ModelRunner::forward_prefill_chunk`] /
-    /// [`ModelRunner::forward_columns`] call (`32..=512`).
+    /// [`ModelRunner::forward_columns`] call (`32..=2048`).
     #[must_use]
     pub const fn max_batch_columns(&self) -> usize {
         self.max_batch_cols
@@ -1477,13 +1501,21 @@ impl Glm5Runner {
         self.seq.cache()
     }
 
+    /// Count of MoE router columns where two chosen experts tied or the `top_k`-th chosen expert
+    /// tied a rejected expert at the cut.
+    #[must_use]
+    pub const fn router_ties(&self) -> u64 {
+        self.router_ties
+    }
+
     /// Count of over-budget DSA indexer queries whose budget cut fell on equal pool scores.
     #[must_use]
     pub const fn indexer_cut_ties(&self) -> u64 {
         self.indexer_cut_ties
     }
 
-    pub fn reset_indexer_cut_ties(&mut self) {
+    pub fn reset_tie_counts(&mut self) {
+        self.router_ties = 0;
         self.indexer_cut_ties = 0;
     }
 
@@ -1616,9 +1648,10 @@ impl Glm5Runner {
         config: &Glm5Config,
         cache: &mut Glm5Cache,
         scratch: &mut Glm5Scratch,
-        weights: &W,
+        weights: &mut W,
         tokens: &[u32],
         dst_col_offset: usize,
+        router_ties: &mut u64,
         indexer_cut_ties: &mut u64,
         mut stage_out: Option<&mut Vec<(StageId, u64)>>,
     ) -> Result<(), Glm5RunnerError> {
@@ -1632,6 +1665,7 @@ impl Glm5Runner {
         let mla_spec = config.mla();
         let idx_spec = config.indexer();
         let q_row = mla_spec.heads() * mla_spec.latent();
+        let num_threads = weights.threads();
 
         // Any error during embedding or trunk block execution poisons `cache` so multi-column or
         // multi-step verify callers never observe partially advanced layer state as healthy.
@@ -1655,7 +1689,7 @@ impl Glm5Runner {
 
             // 2. Trunk blocks `0..spec.layers()`.
             for (il, layer_slot) in cache.layers.iter_mut().enumerate().take(num_layers) {
-                let lw = weights.trunk_layer(il)?;
+                let (lw, ops) = weights.trunk_layer_and_ops(il)?;
                 if lw.attn_norm.len() != hidden || lw.ffn_norm.len() != hidden {
                     return Err(Glm5Error::Length {
                         what: "layer norm weight",
@@ -1674,7 +1708,7 @@ impl Glm5Runner {
                 for col in 0..k {
                     let res_col = &scratch.streams[col * hc_dim..(col + 1) * hc_dim];
                     spec.hc_normalize(res_col, &mut scratch.hc_normed)?;
-                    weights.dot_mat_vec(
+                    ops.dot_mat_vec(
                         lw.hc_attn_fn,
                         &scratch.hc_normed,
                         &mut scratch.xq,
@@ -1702,7 +1736,7 @@ impl Glm5Runner {
                                 x,
                                 &mut scratch.xq,
                                 y,
-                                |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
                             )?;
                         }
                     }
@@ -1732,7 +1766,7 @@ impl Glm5Runner {
                                     &mut scratch.q_resid,
                                     q_col,
                                     &mut scratch.mla_latent,
-                                    |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                    |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
                                 )?;
                                 mla.push_latent(&scratch.mla_latent)?;
 
@@ -1746,7 +1780,7 @@ impl Glm5Runner {
                                     &mut scratch.idx.key,
                                     &mut scratch.idx.gate,
                                     &mut scratch.idx.weights,
-                                    |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                    |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
                                 )?;
                                 indexer.push_with_scratch(
                                     &idx_spec,
@@ -1785,7 +1819,7 @@ impl Glm5Runner {
                                     q_col,
                                     mla.padded_view(),
                                     attends_row,
-                                    weights.threads(),
+                                    num_threads,
                                     &mut scratch.mla_attend,
                                     attn_col,
                                 )?;
@@ -1797,7 +1831,7 @@ impl Glm5Runner {
                                     &mut scratch.xq,
                                     &mut scratch.mla_values,
                                     y,
-                                    |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                    |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
                                 )?;
                             }
                         } else {
@@ -1814,7 +1848,7 @@ impl Glm5Runner {
                                     &mut scratch.q_resid,
                                     &mut scratch.mla_queries[col * q_row..(col + 1) * q_row],
                                     &mut scratch.mla_latent,
-                                    |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                    |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
                                 )?;
                                 mla.push_latent(&scratch.mla_latent)?;
 
@@ -1828,7 +1862,7 @@ impl Glm5Runner {
                                     &mut scratch.idx.key,
                                     &mut scratch.idx.gate,
                                     &mut scratch.idx.weights,
-                                    |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                    |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
                                 )?;
                                 indexer.push_with_scratch(
                                     &idx_spec,
@@ -1866,7 +1900,7 @@ impl Glm5Runner {
                                 &scratch.mla_queries[..k * q_row],
                                 mla.padded_view(),
                                 &scratch.attends[..k * n_kv],
-                                weights.threads(),
+                                num_threads,
                                 &mut scratch.mla_attend,
                                 &mut scratch.mla_attn[..k * q_row],
                             )?;
@@ -1881,7 +1915,7 @@ impl Glm5Runner {
                                     &mut scratch.xq,
                                     &mut scratch.mla_values,
                                     y,
-                                    |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                    |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
                                 )?;
                             }
                         }
@@ -1915,7 +1949,7 @@ impl Glm5Runner {
                 for col in 0..k {
                     let res_col = &scratch.streams[col * hc_dim..(col + 1) * hc_dim];
                     spec.hc_normalize(res_col, &mut scratch.hc_normed)?;
-                    weights.dot_mat_vec(
+                    ops.dot_mat_vec(
                         lw.hc_ffn_fn,
                         &scratch.hc_normed,
                         &mut scratch.xq,
@@ -1959,7 +1993,7 @@ impl Glm5Runner {
                                 &mut scratch.xq,
                                 &mut scratch.ffn,
                                 y,
-                                |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
                             )?;
                         }
                     }
@@ -2007,13 +2041,16 @@ impl Glm5Runner {
                         for col in 0..k {
                             let x = &scratch.normed_cols[col * hidden..(col + 1) * hidden];
                             let y = &mut scratch.sublayer_cols[col * hidden..(col + 1) * hidden];
-                            moe.forward_with_ops(
+                            let tied = moe.forward_with_ops(
                                 x,
                                 &mut scratch.xq,
                                 &mut scratch.ffn,
                                 y,
-                                |m, xin, xq, dst| weights.dot_mat_vec(m, xin, xq, dst),
+                                |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
                             )?;
+                            if tied {
+                                *router_ties = router_ties.saturating_add(1);
+                            }
                         }
                     }
                     _ => return Err(Glm5RunnerError::LayerKindMismatch { layer: il }),
@@ -2158,6 +2195,14 @@ impl ModelRunner for Glm5Runner {
         self.seq.cache().seq_len()
     }
 
+    fn max_prefill_columns(&self) -> usize {
+        self.max_batch_cols
+    }
+
+    fn selection_ties(&self) -> (u64, u64) {
+        (self.router_ties, self.indexer_cut_ties)
+    }
+
     fn trunk_hidden_col(&self, col: usize) -> Option<&[f32]> {
         if self.seq.cache().is_poisoned() {
             return None;
@@ -2213,6 +2258,7 @@ impl ModelRunner for Glm5Runner {
                 weights,
                 tokens,
                 0,
+                &mut self.router_ties,
                 &mut self.indexer_cut_ties,
                 stage_opt,
             )?;
@@ -2320,6 +2366,7 @@ impl ModelRunner for Glm5Runner {
                 weights,
                 core::slice::from_ref(&tok),
                 col,
+                &mut self.router_ties,
                 &mut self.indexer_cut_ties,
                 stage_opt,
             );
@@ -2484,6 +2531,7 @@ mod tests {
     struct SyntheticGlm5Weights {
         config: Glm5Config,
         threads: NonZeroUsize,
+        ops: SequentialMatrixOps,
         accel_state: bool,
         fail_on_reset_accel: bool,
         reset_accel_calls: usize,
@@ -2620,6 +2668,7 @@ mod tests {
                 sh_down: make_q8_matrix(h, config.shared_ffn(), 77)?,
                 config,
                 threads: NonZeroUsize::MIN,
+                ops: SequentialMatrixOps,
                 accel_state: false,
                 fail_on_reset_accel: false,
                 reset_accel_calls: 0,
@@ -2661,7 +2710,10 @@ mod tests {
             Ok(())
         }
 
-        fn trunk_layer(&self, layer: usize) -> Result<Glm5TrunkLayerWeights<'_>, Glm5RunnerError> {
+        fn trunk_layer_and_ops(
+            &mut self,
+            layer: usize,
+        ) -> Result<(Glm5TrunkLayerWeights<'_>, &mut dyn Glm5MatrixOps), Glm5RunnerError> {
             let num_layers = self.config.spec().layers();
             if layer >= num_layers {
                 return Err(Glm5RunnerError::LayerOutOfRange { layer, num_layers });
@@ -2771,16 +2823,19 @@ mod tests {
                 None => return Err(Glm5RunnerError::LayerOutOfRange { layer, num_layers }),
             };
 
-            Ok(Glm5TrunkLayerWeights {
-                hc_attn_fn: q8(&self.hc_attn_fn),
-                hc_attn: self.hc_attn,
-                attn_norm: &self.attn_norm,
-                mixer,
-                hc_ffn_fn: q8(&self.hc_ffn_fn),
-                hc_ffn: self.hc_ffn,
-                ffn_norm: &self.ffn_norm,
-                ffn,
-            })
+            Ok((
+                Glm5TrunkLayerWeights {
+                    hc_attn_fn: q8(&self.hc_attn_fn),
+                    hc_attn: self.hc_attn,
+                    attn_norm: &self.attn_norm,
+                    mixer,
+                    hc_ffn_fn: q8(&self.hc_ffn_fn),
+                    hc_ffn: self.hc_ffn,
+                    ffn_norm: &self.ffn_norm,
+                    ffn,
+                },
+                &mut self.ops,
+            ))
         }
 
         fn output_norm(&self) -> &[f32] {
@@ -2788,7 +2843,7 @@ mod tests {
         }
 
         fn project_lm_head(
-            &self,
+            &mut self,
             hidden: &[f32],
             xq_scratch: &mut [u8],
             logits_out: &mut [f32],
