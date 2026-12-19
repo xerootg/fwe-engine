@@ -122,6 +122,12 @@ pub struct NvrtcApi {
         unsafe extern "C" fn(NvrtcProgram, c_int, *const *const c_char) -> NvrtcResult,
     pub get_ptx_size: unsafe extern "C" fn(NvrtcProgram, *mut usize) -> NvrtcResult,
     pub get_ptx: unsafe extern "C" fn(NvrtcProgram, *mut c_char) -> NvrtcResult,
+    pub get_program_log_size: unsafe extern "C" fn(NvrtcProgram, *mut usize) -> NvrtcResult,
+    pub get_program_log: unsafe extern "C" fn(NvrtcProgram, *mut c_char) -> NvrtcResult,
+    pub get_error_string: unsafe extern "C" fn(NvrtcResult) -> *const c_char,
+    pub version: unsafe extern "C" fn(*mut c_int, *mut c_int) -> NvrtcResult,
+    pub get_num_supported_archs: unsafe extern "C" fn(*mut c_int) -> NvrtcResult,
+    pub get_supported_archs: unsafe extern "C" fn(*mut c_int) -> NvrtcResult,
 }
 
 // SAFETY: `NvrtcApi` holds only immutable resolved function pointers and an opaque dlopen handle.
@@ -263,6 +269,12 @@ impl NvrtcApi {
                 compile_program: load_sym(raw_handle, c"nvrtcCompileProgram")?,
                 get_ptx_size: load_sym(raw_handle, c"nvrtcGetPTXSize")?,
                 get_ptx: load_sym(raw_handle, c"nvrtcGetPTX")?,
+                get_program_log_size: load_sym(raw_handle, c"nvrtcGetProgramLogSize")?,
+                get_program_log: load_sym(raw_handle, c"nvrtcGetProgramLog")?,
+                get_error_string: load_sym(raw_handle, c"nvrtcGetErrorString")?,
+                version: load_sym(raw_handle, c"nvrtcVersion")?,
+                get_num_supported_archs: load_sym(raw_handle, c"nvrtcGetNumSupportedArchs")?,
+                get_supported_archs: load_sym(raw_handle, c"nvrtcGetSupportedArchs")?,
             }
         };
         guard.0 = core::ptr::null_mut();

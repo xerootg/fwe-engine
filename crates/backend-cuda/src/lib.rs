@@ -4,6 +4,7 @@
 //! and NVRTC PTX module loading live in safe Rust. Device-side CUDA C under `kernels/`
 //! contains strictly minimal `extern "C" __global__` compute loops with zero C++ host glue.
 
+pub mod nvrtc;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod raii;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -34,10 +35,6 @@ use crate::raii::{CudaBuffer, CudaContext, CudaModule, CudaPinnedBuffer, CudaStr
 use crate::state::CudaStateArena;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use crate::sys::{CuDevicePtr, CuFunction};
-
-/// Embedded minimal `.cu` compute loops compiled at runtime via NVRTC for the host GPU arch.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
-const GEMV_KERNEL_SOURCE: &str = include_str!("../kernels/qwen35_gemv.cu");
 
 /// Compile-time guards coupling `fwe_core::tensor::MAX_DECODE_COLUMNS` to `DISPATCH_K_COL` (`1..=8`)
 /// in `.cu` and asserting little-endian host layout for raw `u32`/`f32` DMA byte views.
@@ -334,11 +331,7 @@ impl CudaBackend {
             }
             let cc = ctx.compute_capability();
             let stream = CudaStream::new(Arc::clone(&ctx))?;
-            let module = CudaModule::compile_and_load(
-                Arc::clone(&ctx),
-                GEMV_KERNEL_SOURCE,
-                "qwen35_gemv.cu",
-            )?;
+            let module = CudaModule::compile_and_load(Arc::clone(&ctx), &nvrtc::GEMV_UNIT)?;
             let kernels = GemvKernels {
                 f32_fn: module.get_function(c"fwe_gemv_f32_k_col")?,
                 q8_0_fn: module.get_function(c"fwe_gemv_q8_0_k_col")?,

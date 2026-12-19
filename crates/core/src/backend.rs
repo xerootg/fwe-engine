@@ -203,6 +203,20 @@ pub enum BackendError {
         len: usize,
     },
     HardwareUnavailable(&'static str),
+    /// A backend's device-code compiler rejected a kernel unit. `log` is the compiler's own
+    /// diagnostic text, kept whole so the failing line and message reach the operator.
+    DeviceCodeCompile {
+        unit: String,
+        target: String,
+        status: String,
+        log: String,
+    },
+    /// The device-code compiler supports no virtual architecture at or below the requested one
+    /// (numbers are `major * 10 + minor`, the form compilers list them in).
+    UnsupportedComputeArch {
+        requested: u32,
+        oldest_supported: u32,
+    },
     Quant(QuantError),
 }
 
@@ -242,6 +256,27 @@ impl fmt::Display for BackendError {
                 offset.saturating_add(*len),
             ),
             Self::HardwareUnavailable(msg) => write!(f, "hardware backend unavailable: {msg}"),
+            Self::DeviceCodeCompile {
+                unit,
+                target,
+                status,
+                log,
+            } => {
+                write!(f, "compiling `{unit}` for {target} failed ({status})")?;
+                if log.trim().is_empty() {
+                    write!(f, " with an empty compiler log")
+                } else {
+                    write!(f, ":\n{}", log.trim_end())
+                }
+            }
+            Self::UnsupportedComputeArch {
+                requested,
+                oldest_supported,
+            } => write!(
+                f,
+                "compute capability {requested} is older than the oldest architecture the \
+                 device-code compiler supports ({oldest_supported})"
+            ),
             Self::Quant(err) => write!(f, "quantization error: {err}"),
         }
     }
