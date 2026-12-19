@@ -288,6 +288,15 @@ pub struct MlaLatentBuffer {
     data: Box<[u16]>,
 }
 
+fn checked_alloc_elems<T>(elems: Option<usize>) -> Result<usize, CacheError> {
+    elems
+        .filter(|&n| {
+            n.checked_mul(core::mem::size_of::<T>())
+                .is_some_and(|b| isize::try_from(b).is_ok())
+        })
+        .ok_or(CacheError::CapacityOverflow)
+}
+
 impl MlaLatentBuffer {
     /// Allocates a zeroed F16 latent buffer for `max_seq_len` tokens (padded up to [`GLM5_KV_PAD`]).
     pub fn new(latent: usize, max_seq_len: usize) -> Result<Self, Glm5RunnerError> {
@@ -300,9 +309,7 @@ impl MlaLatentBuffer {
         let padded_cap = max_seq_len
             .checked_next_multiple_of(GLM5_KV_PAD)
             .ok_or(CacheError::CapacityOverflow)?;
-        let elems = padded_cap
-            .checked_mul(latent)
-            .ok_or(CacheError::CapacityOverflow)?;
+        let elems = checked_alloc_elems::<u16>(padded_cap.checked_mul(latent))?;
         Ok(Self {
             latent,
             max_seq_len,
@@ -686,10 +693,11 @@ impl Glm5Cache {
         }
 
         let (mtp_mla, mtp_indexer, mtp_indexer_history) = if nextn == 1 {
-            let hist_len = max_seq_len
-                .checked_mul(2)
-                .and_then(|n| n.checked_mul(idx_spec.head_dim()))
-                .ok_or(CacheError::CapacityOverflow)?;
+            let hist_len = checked_alloc_elems::<u16>(
+                max_seq_len
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_mul(idx_spec.head_dim())),
+            )?;
             (
                 Some(MlaLatentBuffer::new(mla_spec.latent(), max_seq_len)?),
                 Some(Box::new(KpoolIndexerCache::with_capacity(
@@ -974,12 +982,9 @@ impl LayerCache for Glm5Cache {
         let mut dsa_layers = Vec::with_capacity(self.config.dsa_layer_count());
         let d_idx = self.config.indexer().head_dim();
         let pool = self.config.indexer().pool();
-        let open_cap = pool
-            .checked_mul(2 * d_idx)
-            .ok_or(CacheError::CapacityOverflow)?;
-        let pooled_cap = (self.max_seq_len / pool)
-            .checked_mul(d_idx)
-            .ok_or(CacheError::CapacityOverflow)?;
+        let open_cap =
+            checked_alloc_elems::<u16>(pool.checked_mul(2).and_then(|n| n.checked_mul(d_idx)))?;
+        let pooled_cap = checked_alloc_elems::<u16>((self.max_seq_len / pool).checked_mul(d_idx))?;
 
         for slot in &self.layers {
             match slot {
@@ -1196,20 +1201,20 @@ struct IndexerRunnerScratch {
 
 impl IndexerRunnerScratch {
     fn new(spec: &IndexerSpec, max_seq_len: usize) -> Result<Self, Glm5RunnerError> {
-        let d = spec.head_dim();
-        let q_len = spec
-            .heads()
-            .checked_mul(d)
-            .ok_or(CacheError::CapacityOverflow)?;
-        let max_pools = max_seq_len / spec.pool() + 1;
+        let d = checked_alloc_elems::<f32>(Some(spec.head_dim()))?;
+        let heads = checked_alloc_elems::<f32>(Some(spec.heads()))?;
+        let q_len = checked_alloc_elems::<f32>(heads.checked_mul(d))?;
+        let max_pools = checked_alloc_elems::<usize>((max_seq_len / spec.pool()).checked_add(1))?;
+        let _ = checked_alloc_elems::<f32>(Some(max_pools))?;
+        let probs_len = checked_alloc_elems::<f32>(spec.pool().checked_mul(2))?;
         Ok(Self {
             raw_key: vec![0.0; d].into_boxed_slice(),
             q: vec![0.0; q_len].into_boxed_slice(),
             key: vec![0.0; d].into_boxed_slice(),
             gate: vec![0.0; d].into_boxed_slice(),
-            weights: vec![0.0; spec.heads()].into_boxed_slice(),
+            weights: vec![0.0; heads].into_boxed_slice(),
             pooled_tmp: vec![0.0; d].into_boxed_slice(),
-            pool_logits_probs: vec![0.0; 2 * spec.pool()].into_boxed_slice(),
+            pool_logits_probs: vec![0.0; probs_len].into_boxed_slice(),
             score_key: vec![0.0; d].into_boxed_slice(),
             scores: vec![0.0; max_pools].into_boxed_slice(),
             pool_indices: vec![0; max_pools].into_boxed_slice(),
@@ -1262,34 +1267,21 @@ impl Glm5Scratch {
         max_seq_len: usize,
         max_batch_cols: usize,
     ) -> Result<Self, Glm5RunnerError> {
-        let hidden = config.hidden();
-        let hc_dim = hidden
-            .checked_mul(HC_STREAMS)
-            .ok_or(CacheError::CapacityOverflow)?;
-        let streams_len = max_batch_cols
-            .checked_mul(hc_dim)
-            .ok_or(CacheError::CapacityOverflow)?;
-        let cols_hidden = max_batch_cols
-            .checked_mul(hidden)
-            .ok_or(CacheError::CapacityOverflow)?;
+        let hidden = checked_alloc_elems::<f32>(Some(config.hidden()))?;
+        let hc_dim = checked_alloc_elems::<f32>(hidden.checked_mul(HC_STREAMS))?;
+        let streams_len = checked_alloc_elems::<f32>(max_batch_cols.checked_mul(hc_dim))?;
+        let cols_hidden = checked_alloc_elems::<f32>(max_batch_cols.checked_mul(hidden))?;
         let mla = config.mla();
-        let q_row = mla
-            .heads()
-            .checked_mul(mla.latent())
-            .ok_or(CacheError::CapacityOverflow)?;
-        let mla_batch_len = max_batch_cols
-            .checked_mul(q_row)
-            .ok_or(CacheError::CapacityOverflow)?;
-        let mla_val_len = mla
-            .heads()
-            .checked_mul(mla.value_dim())
-            .ok_or(CacheError::CapacityOverflow)?;
+        let q_row = checked_alloc_elems::<f32>(mla.heads().checked_mul(mla.latent()))?;
+        let mla_batch_len = checked_alloc_elems::<f32>(max_batch_cols.checked_mul(q_row))?;
+        let mla_val_len = checked_alloc_elems::<f32>(mla.heads().checked_mul(mla.value_dim()))?;
         let padded_cells_cap = max_seq_len
             .checked_next_multiple_of(GLM5_KV_PAD)
             .ok_or(CacheError::CapacityOverflow)?;
-        let attends_len = max_batch_cols
-            .checked_mul(padded_cells_cap)
-            .ok_or(CacheError::CapacityOverflow)?;
+        let attends_len =
+            checked_alloc_elems::<bool>(max_batch_cols.checked_mul(padded_cells_cap))?;
+        let _ = checked_alloc_elems::<HcCoefficients>(Some(max_batch_cols))?;
+        let vocab_len = checked_alloc_elems::<f32>(Some(config.vocab_size()))?;
 
         let max_inter = config
             .dense_ffn()
@@ -1303,8 +1295,7 @@ impl Glm5Scratch {
             .max(mla.q_rank())
             .max(mla.key_dim())
             .max(hidden.saturating_mul(2));
-        let xq_bytes =
-            max_activation_scratch_bytes(max_proj_cols).ok_or(CacheError::CapacityOverflow)?;
+        let xq_bytes = checked_alloc_elems::<u8>(max_activation_scratch_bytes(max_proj_cols))?;
 
         Ok(Self {
             xq: vec![0_u8; xq_bytes].into_boxed_slice(),
@@ -1333,7 +1324,7 @@ impl Glm5Scratch {
                 config.num_experts(),
                 config.experts_per_tok(),
             ),
-            logits: vec![0.0; config.vocab_size()].into_boxed_slice(),
+            logits: vec![0.0; vocab_len].into_boxed_slice(),
         })
     }
 
@@ -2966,6 +2957,10 @@ mod tests {
         assert_eq!(
             Glm5Cache::new_boxed(cfg.clone(), 0, KvPrecision::F16).err(),
             Some(Glm5RunnerError::Cache(CacheError::ZeroMaxSeqLen))
+        );
+        assert_eq!(
+            MlaLatentBuffer::new(512, usize::MAX / 1024).err(),
+            Some(Glm5RunnerError::Cache(CacheError::CapacityOverflow))
         );
         assert_eq!(
             Glm5Cache::new_boxed(cfg.clone(), cfg.context_length() + 1, KvPrecision::F16).err(),

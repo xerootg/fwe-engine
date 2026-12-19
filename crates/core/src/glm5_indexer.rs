@@ -604,10 +604,18 @@ impl KpoolIndexerCache {
             .pool
             .checked_mul(2)
             .and_then(|n| n.checked_mul(spec.head_dim))
+            .filter(|&n| {
+                n.checked_mul(core::mem::size_of::<u16>())
+                    .is_some_and(|b| isize::try_from(b).is_ok())
+            })
             .ok_or(IndexerError::InvalidSpec("indexer open capacity overflows"))?;
         let max_pools = max_tokens / spec.pool;
         let pooled_cap = max_pools
             .checked_mul(spec.head_dim)
+            .filter(|&n| {
+                n.checked_mul(core::mem::size_of::<u16>())
+                    .is_some_and(|b| isize::try_from(b).is_ok())
+            })
             .ok_or(IndexerError::InvalidSpec(
                 "indexer pooled capacity overflows",
             ))?;
@@ -665,6 +673,14 @@ impl KpoolIndexerCache {
                 "invalid pooled-key slice in indexer snapshot",
             ));
         }
+        let new_pools = pooled.len() / self.head_dim;
+        let new_open = open.len() / open_row;
+        let _ = new_pools
+            .checked_mul(self.pool)
+            .and_then(|n| n.checked_add(new_open))
+            .ok_or(IndexerError::InvalidSpec(
+                "indexer snapshot token count overflows",
+            ))?;
         self.open.clear();
         self.open.extend_from_slice(open);
         self.pooled.clear();
@@ -723,7 +739,9 @@ impl KpoolIndexerCache {
     /// Tokens the cache has taken.
     #[must_use]
     pub fn tokens(&self) -> usize {
-        self.pools() * self.pool + self.open_len()
+        self.pools()
+            .saturating_mul(self.pool)
+            .saturating_add(self.open_len())
     }
 
     /// Pool `g`'s key, F16, if pool `g` is closed.
@@ -751,6 +769,10 @@ impl KpoolIndexerCache {
         check_len("ape", ape, self.pool * d)?;
         check_len("logits_probs_scratch", logits_probs_scratch, 2 * self.pool)?;
         check_len("pooled", pooled, d)?;
+        let _ = self
+            .tokens()
+            .checked_add(1)
+            .ok_or(IndexerError::InvalidSpec("indexer token count overflows"))?;
         for &v in key {
             self.open.push(f32_to_f16(v));
         }
@@ -1039,6 +1061,19 @@ mod tests {
         assert!(c.rewind_to(&s, 1, &[]).is_err());
         let four_rows = vec![0_u16; 4 * 32];
         assert!(c.rewind_to(&s, 0, &four_rows).is_err());
+
+        // `with_capacity` and `restore_raw` reject `isize::MAX` byte / `usize` token overflows
+        // instead of panicking.
+        assert!(KpoolIndexerCache::with_capacity(&s, usize::MAX).is_err());
+        let huge_pool_spec =
+            IndexerSpec::new(1, 16, 100_000_000_000_000, 100_000_000_000_000, 1e-6)?;
+        let mut huge_c = KpoolIndexerCache::new(&huge_pool_spec);
+        let overflow_pooled = vec![0_u16; 200_000 * 16];
+        assert!(
+            huge_c
+                .restore_raw(&huge_pool_spec, &[], &overflow_pooled)
+                .is_err()
+        );
         Ok(())
     }
 }
