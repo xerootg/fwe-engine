@@ -304,6 +304,30 @@ mod tests {
         // Mean 4, variance (9 + 4 + 1 + 0 + 36) / 5 = 10.
         let scale = 1.0 / (10.0_f32 + 1e-6).sqrt();
         assert_eq!(y, [-3.0, -2.0, -1.0, 0.0, 6.0].map(|d: f32| d * scale));
+        // Deviations whose squares round differently summed in lane pairs than in order, plus a
+        // tail of two; the expected bits follow ggml's C code step by step.
+        let x = [
+            0x3966_4b1a,
+            0x3a6d_8dc6,
+            0xc458_c809,
+            0xbf2c_38b8,
+            0xc027_7747,
+            0xc038_e812,
+        ]
+        .map(f32::from_bits);
+        let mut y = [0.0; 6];
+        norm(&x, 1e-6, &mut y)?;
+        assert_eq!(
+            y.map(f32::to_bits),
+            [
+                0x3ee6_eeb7,
+                0x3ee6_eefe,
+                0xc00f_1b82,
+                0x3ee5_dd60,
+                0x3ee2_c7d0,
+                0x3ee2_5921
+            ]
+        );
         assert_eq!(norm(&[], 1e-6, &mut []), Err(OpError::Empty));
         assert!(matches!(
             norm(&x, 1e-6, &mut y[..4]),

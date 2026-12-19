@@ -6,7 +6,7 @@
 //! of four. N runs over 1, 3, 4 and 5 (every phase of the pools, and a pool that closes in the
 //! middle of a batch), 31, 32, 33 and 34 (around the budget; the last decode step of 34 is the
 //! first query with more visible pools than the budget), and 128 to 131 (four times the budget
-//! plus every phase, so most queries pick eight of up to 32 pools). Starting from the dumped layer
+//! plus every phase, so most queries pick eight of up to 33 pools). Starting from the dumped layer
 //! input and `q_resid`, every token runs through the projections and joins the cache, then is
 //! scored and selected; every stage is compared bit for bit: the query heads, key, gate and head
 //! weights, every pooled key when its pool closes and every pooled key the step reads back from
@@ -162,6 +162,7 @@ fn check(prompt: usize) -> Result<usize, Box<dyn Error>> {
         assert_eq!(sel_dims[1], tokens);
 
         let mut closed = Vec::new();
+        let mut queries = Vec::new();
         for t in 0..tokens {
             let p = pos + t;
             let what = format!("{component} step {step} token {t} (position {p})");
@@ -193,8 +194,8 @@ fn check(prompt: usize) -> Result<usize, Box<dyn Error>> {
                 closed.push(pooled);
             }
             assert_eq!(cache.tokens(), p + 1, "{what}");
-            let visible = cache.pools();
-            assert_eq!(visible, (p + 1) / pool, "{what}");
+            let visible = spec.visible_pools(p);
+            assert_eq!(visible, cache.pools(), "{what}");
 
             // The fork's pool mask lets through exactly the closed pools.
             let mask_row = &pool_mask[t * n_pool..(t + 1) * n_pool];
@@ -204,7 +205,7 @@ fn check(prompt: usize) -> Result<usize, Box<dyn Error>> {
             }
 
             let mut scores = vec![0.0; visible];
-            spec.scores(&cache, &proj.q, &proj.weights, &mut scores)?;
+            spec.scores(&cache, p, &proj.q, &proj.weights, &mut scores)?;
             let score_row = &score[t * n_pool..(t + 1) * n_pool];
             assert_eq!(bits(&scores), bits(&score_row[..visible]), "scores, {what}");
             assert!(
@@ -212,7 +213,7 @@ fn check(prompt: usize) -> Result<usize, Box<dyn Error>> {
                 "scores past the visible pools, {what}"
             );
 
-            let selection = spec.select(&cache, &scores)?;
+            let selection = spec.select(&cache, p, &scores)?;
             if visible > spec.pool_budget() {
                 sparse += 1;
                 // No tie at the cut: the picked set does not depend on the tie policy.
@@ -262,6 +263,21 @@ fn check(prompt: usize) -> Result<usize, Box<dyn Error>> {
                 })
                 .collect();
             assert_eq!(attends, fork, "selection mask, {what}");
+            queries.push((proj, scores, selection));
+        }
+
+        // As the fork does it: the whole batch in the cache first, then each query at its
+        // position. Pools closed by later tokens of the batch stay out of an earlier query's view.
+        for (t, (proj, scores, selection)) in queries.iter().enumerate() {
+            let p = pos + t;
+            let mut batch = vec![0.0; spec.visible_pools(p)];
+            spec.scores(&cache, p, &proj.q, &proj.weights, &mut batch)?;
+            assert_eq!(bits(&batch), bits(scores), "{component} batch scores {p}");
+            assert_eq!(
+                &spec.select(&cache, p, &batch)?,
+                selection,
+                "{component} batch selection {p}"
+            );
         }
         pos += tokens;
 

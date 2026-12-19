@@ -12,17 +12,26 @@
 //!    its F16 indexer cache). Every [`IndexerSpec::pool`] tokens close a pool: per channel, a
 //!    softmax over the members of `gate + ape` weights the members' keys, and their sum is the
 //!    pool's key, kept as F16 too. The members of the open pool are carried to the next step.
-//! 3. [`IndexerSpec::scores`]: per pool visible to the query (every closed pool: a pool closes
-//!    with its last member, so it never holds a later token), `sum_h w_h * max(q_h . K, 0)` as a
-//!    chain of fused multiply-adds over the heads in order.
+//! 3. [`IndexerSpec::scores`]: per pool visible to the query at position `p` (the first
+//!    `(p + 1) / pool` pools: a pool is visible once its last member is at or before the query),
+//!    `sum_h w_h * max(q_h . K, 0)` over the heads in order, each step a fused multiply-add (GCC
+//!    contracts the fork's `score += MAX(qk, 0) * w` into `fmadd`).
 //! 4. [`IndexerSpec::select`]: every visible pool while they fit the pool budget, else the budget's
-//!    worth of highest scores (descending score, then ascending pool), each pool expanded to its
-//!    members, plus the open pool's members (the tail, which holds the query itself unless the
-//!    query closed a pool). A query whose own pool is not picked does not see itself.
+//!    worth of highest scores, each pool expanded to its members, plus the tail: the members of
+//!    the query's own open pool up to the query (none when the query closes its pool). The tail is
+//!    always selected, as GLM-5.3-Flash's config says. A query whose own pool is not picked does
+//!    not see itself.
 //!
 //! The fork pools and scores a whole batch at once, but a pool's key depends only on its members
-//! and a score only on the query and the pool, so one token at a time gives the same bits. The
-//! order of the picked pools does not matter: the selection is a mask over the cache.
+//! and a score only on the query and the pool, so pushing a batch and then scoring each query at
+//! its position gives the same bits as one token at a time. The order of the picked pools does
+//! not matter: the selection is a mask over the cache.
+//!
+//! Ties: when the budget cuts between equal scores, fwe picks the earlier pool. The fork's CPU
+//! top-k (`std::partial_sort` on `score[a] > score[b]`) and its CUDA top-k leave that choice to
+//! their implementations, so a reference is only valid where no cut falls on a tie; the rig's tie
+//! detector checks that. The fork's pools hold four tokens; other pool sizes run, but only four is
+//! checked against it.
 
 use core::fmt;
 
@@ -44,6 +53,8 @@ pub enum IndexerError {
     /// A visible pool's score is NaN, which no ordering can rank (the fork's top-k is undefined
     /// on it).
     NanScore { pool: usize },
+    /// The query position is not in the cache.
+    Position { position: usize, tokens: usize },
     /// A weight matrix's size does not fit its shape, or an activation could not be quantized.
     Quant(QuantError),
     /// A ggml op refused its input.
@@ -72,6 +83,10 @@ impl fmt::Display for IndexerError {
                 actual,
             } => write!(f, "{name}: expected {expected} values, got {actual}"),
             Self::NanScore { pool } => write!(f, "indexer score of pool {pool} is NaN"),
+            Self::Position { position, tokens } => write!(
+                f,
+                "query position {position} is not among the cache's {tokens} tokens"
+            ),
             Self::Quant(e) => write!(f, "indexer weight: {e}"),
             Self::Op(e) => write!(f, "indexer op: {e}"),
         }
@@ -212,7 +227,12 @@ impl IndexerSpec {
                 "LayerNorm epsilon is not finite and positive",
             ));
         }
-        if heads.checked_mul(head_dim).is_none() || pool.checked_mul(2 * head_dim).is_none() {
+        let fits = heads.checked_mul(head_dim).is_some()
+            && head_dim
+                .checked_mul(2)
+                .and_then(|row| row.checked_mul(pool))
+                .is_some();
+        if !fits {
             return Err(IndexerError::InvalidSpec("head sizes overflow"));
         }
         Ok(Self {
@@ -266,7 +286,15 @@ impl IndexerSpec {
         }
         check_len("k_norm", w.k_norm, d)?;
         check_len("k_norm_bias", w.k_norm_bias, d)?;
-        check_len("indexer proj", w.proj, self.heads * x.len())?;
+        let proj_len = self
+            .heads
+            .checked_mul(x.len())
+            .ok_or(IndexerError::Length {
+                name: "indexer proj",
+                expected: usize::MAX,
+                actual: w.proj.len(),
+            })?;
+        check_len("indexer proj", w.proj, proj_len)?;
 
         let mut q = vec![0.0; self.heads * d];
         w.q_b.mat_vec(q_resid, &mut q)?;
@@ -296,13 +324,33 @@ impl IndexerSpec {
         })
     }
 
-    /// The scores of every pool in `cache` for one query (`q`: `[heads][head_dim]`, `weights`:
-    /// `[heads]`), into `out` (`[cache.pools()]`): ggml's CPU `lightning_indexer`, per pool
-    /// `score = fma(max(q_h . K, 0), w_h, score)` over the heads in order from 0, then the mask's
-    /// `+ 0`.
+    /// Pools visible to a query at `position`: those whose last member is at or before it.
+    #[must_use]
+    pub const fn visible_pools(&self, position: usize) -> usize {
+        (position + 1) / self.pool
+    }
+
+    /// Checks that `cache` has this shape and holds the query at `position`, and returns the
+    /// query's visible pools.
+    fn visible(&self, cache: &KpoolIndexerCache, position: usize) -> Result<usize, IndexerError> {
+        cache.check(self)?;
+        if position >= cache.tokens() {
+            return Err(IndexerError::Position {
+                position,
+                tokens: cache.tokens(),
+            });
+        }
+        Ok(self.visible_pools(position))
+    }
+
+    /// The scores of the pools visible to the query at `position` (already in `cache`; `q`:
+    /// `[heads][head_dim]`, `weights`: `[heads]`), into `out` (`[visible_pools(position)]`):
+    /// ggml's CPU `lightning_indexer`, per pool `score = max(q_h . K, 0) * w_h + score` fused,
+    /// over the heads in order from 0, then the mask's `+ 0`.
     pub fn scores(
         &self,
         cache: &KpoolIndexerCache,
+        position: usize,
         q: &[f32],
         weights: &[f32],
         out: &mut [f32],
@@ -310,8 +358,7 @@ impl IndexerSpec {
         let d = self.head_dim;
         check_len("indexer q", q, self.heads * d)?;
         check_len("indexer weights", weights, self.heads)?;
-        check_len("scores", out, cache.pools())?;
-        cache.check(self)?;
+        check_len("scores", out, self.visible(cache, position)?)?;
         let mut key = vec![0.0; d];
         for (o, pooled) in out.iter_mut().zip(cache.pooled.chunks_exact(d)) {
             for (k, &h) in key.iter_mut().zip(pooled) {
@@ -329,16 +376,18 @@ impl IndexerSpec {
         Ok(())
     }
 
-    /// The selection of a query that has just joined `cache`, from its pool `scores`
+    /// The selection of the query at `position` (already in `cache`) from its pool `scores`
     /// ([`Self::scores`]). A pool whose score is `-inf` is never picked (the fork's mask drops
-    /// it); a NaN score is refused.
+    /// it); a NaN score is refused. Past the budget the highest scores win, the earlier pool on
+    /// equal scores.
     pub fn select(
         &self,
         cache: &KpoolIndexerCache,
+        position: usize,
         scores: &[f32],
     ) -> Result<Selection, IndexerError> {
-        check_len("scores", scores, cache.pools())?;
-        cache.check(self)?;
+        let visible = self.visible(cache, position)?;
+        check_len("scores", scores, visible)?;
         if let Some(pool) = scores.iter().position(|s| s.is_nan()) {
             return Err(IndexerError::NanScore { pool });
         }
@@ -347,7 +396,11 @@ impl IndexerSpec {
             .collect();
         if pools.len() > self.pool_budget {
             pools.select_nth_unstable_by(self.pool_budget - 1, |&a, &b| {
-                scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b))
+                // No NaN is left, so `partial_cmp` is total here; -0 and +0 are equal.
+                scores[b]
+                    .partial_cmp(&scores[a])
+                    .unwrap_or(core::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
             });
             pools.truncate(self.pool_budget);
             pools.sort_unstable();
@@ -355,7 +408,7 @@ impl IndexerSpec {
         Ok(Selection {
             pool: self.pool,
             pools,
-            tail: cache.pools() * self.pool..cache.tokens(),
+            tail: visible * self.pool..position + 1,
         })
     }
 }
@@ -511,7 +564,7 @@ mod tests {
         let s = spec()?;
         let c = cache(&s, 10)?;
         assert_eq!((c.pools(), c.open_len(), c.tokens()), (2, 2, 10));
-        let sel = s.select(&c, &[-3.0, 5.0])?;
+        let sel = s.select(&c, 9, &[-3.0, 5.0])?;
         assert_eq!(sel.pools(), &[0, 1]);
         assert_eq!(sel.tail(), 8..10);
         assert_eq!(
@@ -525,9 +578,9 @@ mod tests {
     fn past_the_budget_the_highest_scores_win_and_ties_go_to_the_earlier_pool() -> R {
         let s = spec()?;
         let c = cache(&s, 17)?;
-        let sel = s.select(&c, &[1.0, 3.0, 2.0, 3.0])?;
+        let sel = s.select(&c, 16, &[1.0, 3.0, 2.0, 3.0])?;
         assert_eq!(sel.pools(), &[1, 3]);
-        let sel = s.select(&c, &[2.0, 3.0, 2.0, 1.0])?;
+        let sel = s.select(&c, 16, &[2.0, 3.0, 2.0, 1.0])?;
         assert_eq!(sel.pools(), &[0, 1]);
         assert_eq!(
             sel.positions().collect::<Vec<_>>(),
@@ -541,7 +594,7 @@ mod tests {
         let s = spec()?;
         let c = cache(&s, 16)?;
         assert_eq!(c.open_len(), 0);
-        let sel = s.select(&c, &[4.0, 3.0, 2.0, 1.0])?;
+        let sel = s.select(&c, 15, &[4.0, 3.0, 2.0, 1.0])?;
         assert_eq!(sel.tail(), 16..16);
         let mut attends = [true; 20];
         sel.mark(&mut attends)?;
@@ -552,16 +605,46 @@ mod tests {
     }
 
     #[test]
+    fn an_earlier_query_sees_only_the_pools_and_tail_up_to_its_position() -> R {
+        let s = spec()?;
+        let c = cache(&s, 17)?;
+        let sel = s.select(&c, 9, &[1.0, 2.0])?;
+        assert_eq!((sel.pools(), sel.tail()), (&[0, 1][..], 8..10));
+        let sel = s.select(&c, 7, &[1.0, 2.0])?;
+        assert_eq!((sel.pools(), sel.tail()), (&[0, 1][..], 8..8));
+        let sel = s.select(&c, 2, &[])?;
+        assert_eq!((sel.pools(), sel.tail()), (&[][..], 0..3));
+        assert!(s.select(&c, 9, &[1.0, 2.0, 3.0]).is_err());
+        assert_eq!(
+            s.select(&c, 17, &[0.0; 4]),
+            Err(IndexerError::Position {
+                position: 17,
+                tokens: 17
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn equal_zeros_of_either_sign_go_to_the_earlier_pool() -> R {
+        let s = spec()?;
+        let c = cache(&s, 12)?;
+        let sel = s.select(&c, 11, &[-0.0, 0.0, 1.0])?;
+        assert_eq!(sel.pools(), &[0, 2]);
+        Ok(())
+    }
+
+    #[test]
     fn minus_infinity_is_never_picked_and_nan_is_refused() -> R {
         let s = spec()?;
         let c = cache(&s, 12)?;
-        let sel = s.select(&c, &[f32::NEG_INFINITY, f32::NEG_INFINITY, 1.0])?;
+        let sel = s.select(&c, 11, &[f32::NEG_INFINITY, f32::NEG_INFINITY, 1.0])?;
         assert_eq!(sel.pools(), &[2]);
         assert_eq!(
-            s.select(&c, &[0.0, f32::NAN, 1.0]),
+            s.select(&c, 11, &[0.0, f32::NAN, 1.0]),
             Err(IndexerError::NanScore { pool: 1 })
         );
-        assert!(s.select(&c, &[0.0, 1.0]).is_err());
+        assert!(s.select(&c, 11, &[0.0, 1.0]).is_err());
         Ok(())
     }
 
@@ -582,9 +665,9 @@ mod tests {
         q.extend([-1.0; 16]);
         let w0 = 1.0 + f32::EPSILON;
         let mut out = [0.0];
-        s.scores(&c, &q, &[w0, 7.0], &mut out)?;
+        s.scores(&c, 3, &q, &[w0, 7.0], &mut out)?;
         assert_eq!(out[0], 4.0 * w0);
-        assert!(s.scores(&c, &q[..16], &[w0, 7.0], &mut out).is_err());
+        assert!(s.scores(&c, 3, &q[..16], &[w0, 7.0], &mut out).is_err());
         Ok(())
     }
 
@@ -593,7 +676,7 @@ mod tests {
         let s = spec()?;
         let other = IndexerSpec::new(2, 32, 4, 8, 1e-6)?;
         let c = KpoolIndexerCache::new(&other);
-        assert!(s.select(&c, &[]).is_err());
+        assert!(s.select(&c, 0, &[]).is_err());
         Ok(())
     }
 }
