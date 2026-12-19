@@ -361,8 +361,39 @@ Notes:
   vs 10.76 tok/s), and beating `q38-gpu` by +8.4% on `chat` and +7.2% on `prefill` (every
   `q38-gpu-fpga12` `prefill` rep at 11.21-11.35 tok/s beat every `q38-gpu`, `noprefill`, and
   `main` rep at 10.54-10.84 tok/s).
-- **Default share stays 0.10:** at the current 7.75 GB/s FPGA stream rate, share 0.10 finishes
-  with negligible prefill wait (0.20 ms/tok, 11.78 tok/s, +8.4%) and wins decode (6.06 tok/s,
-  +2.4%; share 0.08 reaches 6.09 tok/s, +2.9%), whereas share 0.12 crosses the `K=2` decode
-  balance point (15.1 ms/step wait, 5.78-5.80 tok/s). Raising the MIG DDR4 stream rate toward
-  9.6 GB/s moves the zero-wait balance point up to 0.12.
+- **Default share stays 0.10 on the 7.75 GB/s bitstream:** at the 7.75 GB/s FPGA stream rate,
+  share 0.10 finishes with negligible prefill wait (0.20 ms/tok, 11.78 tok/s, +8.4%) and wins
+  decode (6.06 tok/s, +2.4%; share 0.08 reaches 6.09 tok/s, +2.9%), whereas share 0.12 crosses
+  the `K=2` decode balance point (15.1 ms/step wait, 5.78-5.80 tok/s). Raising the MIG DDR4
+  stream rate toward 9.6 GB/s moves the zero-wait balance point up to 0.12 (verified below on
+  the 9.86 GB/s M4 bitstream).
+
+### Post-review rerun on the 9.86 GB/s M4 bitstream (engine 1f8f4bf)
+
+Same machine, pinning, and 64 KiB-aligned model bundle, after programming the **9.86 GB/s M4
+bitstream** (333.25 MHz `axi_smc` switchboard, `MIG_STATUS = 0x0000a501`) and landing the
+first-fault CPU bypass latch, load-time `queue_depth()` check, and `bench-fpga-calls` fault
+check (`1f8f4bf`). Three interleaved `chat` rounds across `q38-gpu`, `q38-gpu-fpga10`, and
+`q38-gpu-fpga12`, plus one `prefill` (1,768-token) A/B pass.
+
+| date | engine | model | config | workload | prompt tok | prefill tok/s | decode tok/s | ms/step | MTP | n-gram | peak RSS GiB | peak GPU MiB | ids sha256 | notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-19 | 1f8f4bf | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu | chat | 293 | 11.14 ±8.2% | 5.90 ±3.0% | 169.5 | 107/132 | 8/8 | 9.72 | 5578 | `b5d380bbe7e9` | n=3 (9.86 GB/s M4 bitstream baseline, card off); prefill cpu_iq4xs 44.01 ms/tok (36.58-44.07); decode cpu_iq4xs 83.58 ms/step |
+| 2026-12-19 | 1f8f4bf | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga10 | chat | 293 | 11.85 ±0.2% | 6.17 ±1.1% | 162.0 | 107/132 | 8/8 | 9.52 | 5578 | `b5d380bbe7e9` | n=3 (9.86 GB/s M4 bitstream); FPGA 9.73 GB/s; prefill fpga_split 39.74 ms/tok (wait 0.16, 0.15-0.16); decode wait 0.87 ms/step (0.76-1.24) |
+| 2026-12-19 | 1f8f4bf | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga12 | chat | 293 | 11.93 ±0.3% | 6.23 ±0.2% | 160.6 | 107/132 | 8/8 | 9.52 | 5578 | `b5d380bbe7e9` | n=3 (9.86 GB/s M4 bitstream); FPGA 9.74 GB/s; prefill fpga_split 38.91 ms/tok (wait 0.22, 0.19-0.23); decode wait 1.62 ms/step (1.62-1.97) |
+| 2026-12-19 | 1f8f4bf | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu | prefill | 1768 | 10.76 | - | - | - | - | 9.79 | 5578 | `d7d7dbda84b6` | n=1 (9.86 GB/s M4 bitstream baseline, card off); prefill cpu_iq4xs 44.51 ms/tok |
+| 2026-12-19 | 1f8f4bf | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga12-noprefill | prefill | 1768 | 10.84 | - | - | - | - | 9.54 | 5578 | `d7d7dbda84b6` | n=1 (9.86 GB/s M4 bitstream); prefill cpu_iq4xs 44.29 ms/tok, tiled=0 |
+| 2026-12-19 | 1f8f4bf | Qwen3.8-27B cpuffn-IQ4_XS | q38-gpu-fpga12 | prefill | 1768 | 11.44 | - | - | - | - | 9.56 | 5578 | `d7d7dbda84b6` | n=1 (9.86 GB/s M4 bitstream); FPGA 9.67 GB/s; prefill fpga_split 39.93 ms/tok (wait 0.19), tiled=9856 |
+
+Notes (9.86 GB/s M4 bitstream):
+- **Ids unchanged, zero faults:** every run matched `b5d380bbe7e9` (`chat`, 37,664 jobs, 1,760
+  tiled calls) and `d7d7dbda84b6` (`prefill`, 77,792 jobs, 9,856 tiled calls) with 0 faults.
+- **In-model DDR4 stream reaches 9.67-9.74 GB/s** (up from 7.74-7.77 GB/s on M3).
+- **Share 0.12 crosses into a full prefill + decode win:** on `chat`, share 0.12 decode wait
+  drops from **15.05 ms/step to 1.62 ms/step** (decode **5.78 -> 6.23 tok/s**, **+5.6%** over
+  `q38-gpu` 5.90 tok/s; 160.6 vs 169.5 ms/step) and prefill wait drops from **1.13 to 0.22
+  ms/tok** (**11.93 tok/s**, **+7.1%** over `q38-gpu` 11.14 tok/s). Share 0.10 reaches **11.85
+  tok/s** prefill (+6.4%, wait 0.16 ms/tok) and **6.17 tok/s** decode (+4.6%, wait 0.87
+  ms/step). On the 1,768-token `prefill` prompt, `q38-gpu-fpga12` reaches **11.44 tok/s**
+  (`fpga_split` 39.93 ms/tok, wait 0.19 ms/tok), **+5.5%** over `--no-fpga-prefill` (10.84
+  tok/s) and **+6.3%** over `q38-gpu` (10.76 tok/s).
