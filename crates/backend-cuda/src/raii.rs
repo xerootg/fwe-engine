@@ -7,13 +7,16 @@ use std::sync::Arc;
 
 use fwe_core::backend::{
     BackendError, CompileOptions, CompiledModule, DeviceCodeCompiler, DevicePtr, DeviceTarget,
-    HostKind, KernelBundle, SharedHostRegion,
+    HostKind, KernelBundle, MemoryTopology, SharedHostRegion,
 };
 
+use crate::classify_cuda_memory_topology;
 use crate::nvrtc::{ComputeArch, CudaKernelBundle, CudaTarget, KernelUnit, NvrtcCompiler};
 use crate::sys::{
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+    CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS,
+    CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
     CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_LAUNCH_PARAM_BUFFER_POINTER, CU_LAUNCH_PARAM_BUFFER_SIZE,
     CU_LAUNCH_PARAM_END, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE,
     CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_READ_ONLY,
@@ -39,6 +42,7 @@ pub struct CudaContext {
     compute_capability: (u32, u32),
     warp_size: u32,
     shared_bytes_per_block: usize,
+    memory_topology: MemoryTopology,
     unified_memory: bool,
 }
 
@@ -125,6 +129,8 @@ impl CudaContext {
         let mut warp_size_raw: c_int = 0;
         let mut shared_bytes_raw: c_int = 0;
         let mut integrated_raw: c_int = 0;
+        let mut pageable_access_raw: c_int = 0;
+        let mut uses_host_page_tables_raw: c_int = 0;
         // SAFETY: valid out pointers for device attribute queries.
         check_cu(
             unsafe {
@@ -156,11 +162,49 @@ impl CudaContext {
             },
             "cuDeviceGetAttribute(integrated) failed",
         )?;
+        let pageable_rc = unsafe {
+            (api.cu_device_get_attribute)(
+                &mut pageable_access_raw,
+                CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS,
+                device,
+            )
+        };
+        if pageable_rc != CUDA_ERROR_INVALID_VALUE {
+            check_cu(
+                pageable_rc,
+                "cuDeviceGetAttribute(pageable_memory_access) failed",
+            )?;
+        }
+        let host_pt_rc = unsafe {
+            (api.cu_device_get_attribute)(
+                &mut uses_host_page_tables_raw,
+                CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
+                device,
+            )
+        };
+        if host_pt_rc != CUDA_ERROR_INVALID_VALUE {
+            check_cu(
+                host_pt_rc,
+                "cuDeviceGetAttribute(pageable_memory_access_uses_host_page_tables) failed",
+            )?;
+        }
         if warp_size_raw <= 0 || shared_bytes_raw <= 0 {
             return Err(BackendError::HardwareUnavailable(
                 "invalid CUDA warp size or shared memory attribute reported",
             ));
         }
+
+        let memory_topology = classify_cuda_memory_topology(
+            integrated_raw != 0,
+            pageable_access_raw != 0,
+            uses_host_page_tables_raw != 0,
+        );
+        let unified_memory = matches!(
+            memory_topology,
+            MemoryTopology::UnifiedFlat
+                | MemoryTopology::UnifiedWithCarveOut
+                | MemoryTopology::TwoTierNuma
+        );
 
         let mut ctx: CuContext = core::ptr::null_mut();
         // SAFETY: retains the device's primary context; matched by `cuDevicePrimaryCtxRelease` on Drop.
@@ -176,7 +220,8 @@ impl CudaContext {
             compute_capability: (major as u32, minor as u32),
             warp_size: warp_size_raw as u32,
             shared_bytes_per_block: shared_bytes_raw as usize,
-            unified_memory: integrated_raw != 0,
+            memory_topology,
+            unified_memory,
         });
         handle.make_current()?;
         Ok(handle)
@@ -213,6 +258,11 @@ impl CudaContext {
     #[must_use]
     pub const fn shared_bytes_per_block(&self) -> usize {
         self.shared_bytes_per_block
+    }
+
+    #[must_use]
+    pub const fn memory_topology(&self) -> MemoryTopology {
+        self.memory_topology
     }
 
     #[must_use]

@@ -1,11 +1,11 @@
-//! Device-code compilation: the kernel units this backend ships and how NVRTC turns them into PTX.
+//! Device-code compilation: how NVRTC compiles the shared GPU kernel bundle into PTX.
 //!
-//! Every `.cu` file under `kernels/` is embedded here as a [`KernelUnit`] and compiled at runtime
-//! for a virtual architecture (`compute_XY`). The PTX is forward compatible, so when the loaded
-//! NVRTC does not know the device's own architecture (an older toolkit on a newer GPU) the compile
-//! targets the newest architecture NVRTC supports that is not above the device's, and the driver
-//! JIT-compiles that PTX for the device. Compiling needs only `libnvrtc`, never a GPU, which is what
-//! `fwe verify-nvrtc` relies on.
+//! Shared device `.cu` units and [`fwe_backend_gpu_kernels::CUDA_PRELUDE`] live in
+//! `fwe-backend-gpu-kernels` and are compiled at runtime for a virtual architecture (`compute_XY`).
+//! The PTX is forward compatible, so when the loaded NVRTC does not know the device's own
+//! architecture (an older toolkit on a newer GPU) the compile targets the newest architecture
+//! NVRTC supports that is not above the device's, and the driver JIT-compiles that PTX for the
+//! device. Compiling needs only `libnvrtc`, never a GPU, which is what `fwe verify-nvrtc` relies on.
 
 use core::ffi::CStr;
 use core::fmt;
@@ -151,10 +151,9 @@ impl DeviceTarget for CudaTarget {
     }
 }
 
-pub use fwe_backend_gpu_kernels::{
-    CUDA_PRELUDE, GEMV_UNIT, QSA_BENCH_UNIT, SHARED_ENTRY_POINTS as CUDA_ENTRY_POINTS,
-    SHARED_KERNEL_UNITS as KERNEL_UNITS, STATE_UNIT, SharedGpuKernelBundle,
-};
+use fwe_backend_gpu_kernels::SharedGpuKernelBundle;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) use fwe_backend_gpu_kernels::{GEMV_UNIT, QSA_BENCH_UNIT, STATE_UNIT};
 
 /// Shipped CUDA [`KernelBundle`] delegating to [`SharedGpuKernelBundle::cuda`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -551,6 +550,7 @@ mod tests {
 
     #[test]
     fn cuda_target_and_kernel_bundle_implement_core_contracts() -> TestResult {
+        use fwe_backend_gpu_kernels::CUDA_PRELUDE;
         assert_eq!(
             ComputeArch::parse_target("compute_90")?,
             ComputeArch::new(9, 0)?

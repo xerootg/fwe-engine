@@ -34,8 +34,8 @@
 #define FWE_AMD_RDNA4 1
 #endif
 
-#if defined(FWE_AMD_CDNA)
-#error "CDNA wave64 targets are unsupported; fwe requires 32-lane wave32 execution"
+#if defined(__GFX8__) || defined(__GFX9__) || defined(FWE_AMD_CDNA)
+#error "GCN and CDNA wave64 targets are unsupported; fwe requires 32-lane wave32 execution"
 #endif
 
 typedef unsigned char u8;

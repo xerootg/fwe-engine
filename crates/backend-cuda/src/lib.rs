@@ -208,7 +208,29 @@ pub const CUDA_SUPPORTED_QUANTS: [QuantType; 10] = [
     QuantType::Iq4Xs,
 ];
 
-/// Hardware descriptor for a discrete CUDA device participating in role-split execution.
+/// Classifies a CUDA device's [`MemoryTopology`] from driver device attributes:
+/// - `integrated` (`CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`): [`MemoryTopology::UnifiedFlat`]
+/// - non-integrated with `pageable_access` (`CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS != 0`) and
+///   `uses_host_page_tables` (`CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES != 0`):
+///   coherent chip-to-chip HBM + host RAM sharing host page tables ([`MemoryTopology::TwoTierNuma`])
+/// - otherwise (including PCIe discrete GPUs with OS HMM where `uses_host_page_tables == false`):
+///   [`MemoryTopology::Discrete`].
+#[must_use]
+pub const fn classify_cuda_memory_topology(
+    integrated: bool,
+    pageable_access: bool,
+    uses_host_page_tables: bool,
+) -> MemoryTopology {
+    if integrated {
+        MemoryTopology::UnifiedFlat
+    } else if pageable_access && uses_host_page_tables {
+        MemoryTopology::TwoTierNuma
+    } else {
+        MemoryTopology::Discrete
+    }
+}
+
+/// Hardware descriptor for a CUDA device participating in role-split execution.
 #[derive(Debug, Clone)]
 pub struct CudaDeviceProfile {
     capabilities: DeviceCapabilities,
@@ -458,11 +480,7 @@ impl CudaBackend {
                 ctx.shared_bytes_per_block(),
                 ctx.unified_memory(),
             )?;
-            let topology = if ctx.unified_memory() {
-                MemoryTopology::UnifiedFlat
-            } else {
-                MemoryTopology::Discrete
-            };
+            let topology = ctx.memory_topology();
             let capabilities = DeviceCapabilities::new(
                 DeviceKind::Cuda,
                 format!("{} (sm_{}{})", ctx.device_name(), cc.0, cc.1),
@@ -3040,6 +3058,32 @@ mod tests {
         assert!(pack_kernel_args(&args, &[(0, 8), (8, 8)]).is_err());
         assert!(pack_kernel_args(&[KernelArg::U64(1)], &[(0, 16)]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn classify_cuda_memory_topology_distinguishes_integrated_two_tier_numa_and_discrete() {
+        assert_eq!(
+            classify_cuda_memory_topology(true, false, false),
+            MemoryTopology::UnifiedFlat
+        );
+        assert_eq!(
+            classify_cuda_memory_topology(true, true, true),
+            MemoryTopology::UnifiedFlat
+        );
+        assert_eq!(
+            classify_cuda_memory_topology(false, true, true),
+            MemoryTopology::TwoTierNuma
+        );
+        // PCIe discrete GPU with HMM (`pageable_access` without hardware host page-table sharing)
+        // remains `Discrete`.
+        assert_eq!(
+            classify_cuda_memory_topology(false, true, false),
+            MemoryTopology::Discrete
+        );
+        assert_eq!(
+            classify_cuda_memory_topology(false, false, false),
+            MemoryTopology::Discrete
+        );
     }
 
     #[cfg(not(feature = "cuda"))]

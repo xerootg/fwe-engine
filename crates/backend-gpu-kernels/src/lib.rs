@@ -153,13 +153,12 @@ mod tests {
 
     use super::*;
 
-    /// Minimal C++17 host syntax-check prelude supplying CUDA/HIP execution-space qualifiers,
-    /// built-in thread coordinates, math builtins, and the `FWE_*` / `fwe_*` prelude surface so
-    /// the system C++ compiler (`c++ -fsyntax-only`) parses every shared `.cu` translation unit
-    /// without a GPU SDK.
-    const HOST_PARSE_SHIM: &str = r#"
-#include <cmath>
-#include <cstdint>
+    /// Minimal host C++ stub supplying only `<math.h>`, CUDA/HIP execution-space qualifiers,
+    /// built-in thread coordinates, `__syncthreads`, and the four 64-bit-mask HIP warp-sync
+    /// builtins so `c++ -fsyntax-only` parses `HIP_PRELUDE` (`prelude_hip.cuh`) together with
+    /// every shared `.cu` translation unit without a GPU SDK.
+    const HOST_HIP_RUNTIME_STUB: &str = r#"
+#include <math.h>
 
 #define __global__
 #define __device__
@@ -167,7 +166,6 @@ mod tests {
 #define __constant__
 #define __forceinline__ inline
 #define __restrict__
-#define __align__(n) __attribute__((aligned(n)))
 
 struct dim3 { unsigned int x, y, z; };
 extern const dim3 blockIdx;
@@ -176,95 +174,45 @@ extern const dim3 threadIdx;
 
 struct alignas(16) float4 { float x, y, z, w; };
 
-static inline void __syncthreads() {}
+inline void __syncthreads() {}
 
-typedef unsigned char u8;
-typedef signed char i8;
-typedef unsigned short u16;
-typedef unsigned int u32;
-typedef unsigned long long u64;
-
-#define FWE_WARP 32u
-
-typedef unsigned long long fwe_lane_mask_t;
-constexpr fwe_lane_mask_t FWE_FULL_MASK = 0xffffffffffffffffull;
-
-template <typename T>
-inline T fwe_ldg(const T* p) { return *p; }
-
-template <typename T>
-inline T fwe_shfl_sync(fwe_lane_mask_t, T val, int, int = (int)FWE_WARP) { return val; }
-
-template <typename T>
-inline T fwe_shfl_down_sync(fwe_lane_mask_t, T val, unsigned int, int = (int)FWE_WARP) { return val; }
-
-template <typename T>
-inline T fwe_shfl_xor_sync(fwe_lane_mask_t, T val, int, int = (int)FWE_WARP) { return val; }
-
-inline fwe_lane_mask_t fwe_ballot_sync(fwe_lane_mask_t, int pred) { return pred ? 1ull : 0ull; }
-
-inline u32 fwe_popc32(u32 x) { return (u32)__builtin_popcount(x); }
-
-inline float fwe_uint_as_float(u32 bits) { return __builtin_bit_cast(float, bits); }
-inline u32 fwe_float_as_uint(float x) { return __builtin_bit_cast(u32, x); }
-inline float fwe_int_as_float(int bits) { return __builtin_bit_cast(float, bits); }
-
-inline float fwe_f16_to_f32(u16 bits) {
-    u32 sign = ((u32)(bits >> 15)) << 31;
-    u32 exp  = (u32)((bits >> 10) & 0x1fu);
-    u32 frac = (u32)(bits & 0x03ffu);
-    u32 f32_bits = (exp == 0u) ? sign : ((exp == 31u)
-        ? (sign | (0xffu << 23) | (frac << 13))
-        : (sign | ((exp + (127u - 15u)) << 23) | (frac << 13)));
-    return fwe_uint_as_float(f32_bits);
-}
-
-inline int fwe_dp4a(int a, int b, int c) {
-    const i8* a8 = (const i8*)&a;
-    const i8* b8 = (const i8*)&b;
-    return c + (int)a8[0] * (int)b8[0] + (int)a8[1] * (int)b8[1]
-             + (int)a8[2] * (int)b8[2] + (int)a8[3] * (int)b8[3];
-}
-
-inline bool fwe_isfinite_f32(float x) {
-    return (fwe_float_as_uint(x) & 0x7f800000u) != 0x7f800000u;
-}
-
-inline float fwe_fma_f32(float a, float b, float c) { return std::fma(a, b, c); }
-inline double fwe_fma_f64(double a, double b, double c) { return std::fma(a, b, c); }
-
-inline float fwe_warp_reduce_sum_xor_f32(float val) {
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 16);
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 8);
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 4);
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 2);
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 1);
+template <typename MaskT, typename T>
+inline T __shfl_sync(MaskT, T val, int, int = 32) {
+    static_assert(sizeof(MaskT) == 8, "HIP warp-sync mask must be 64-bit");
     return val;
 }
 
-using std::exp;
-using std::expf;
-using std::fabsf;
-using std::fmaxf;
-using std::fminf;
-using std::log1p;
-using std::rintf;
-using std::sqrt;
-using std::sqrtf;
+template <typename MaskT, typename T>
+inline T __shfl_down_sync(MaskT, T val, unsigned int, int = 32) {
+    static_assert(sizeof(MaskT) == 8, "HIP warp-sync mask must be 64-bit");
+    return val;
+}
+
+template <typename MaskT, typename T>
+inline T __shfl_xor_sync(MaskT, T val, int, int = 32) {
+    static_assert(sizeof(MaskT) == 8, "HIP warp-sync mask must be 64-bit");
+    return val;
+}
+
+template <typename MaskT>
+inline unsigned long long __ballot_sync(MaskT, int pred) {
+    static_assert(sizeof(MaskT) == 8, "HIP warp-sync mask must be 64-bit");
+    return pred ? 1ull : 0ull;
+}
 "#;
 
-    fn syntax_check_unit(unit: &KernelUnit) -> Result<(), String> {
-        let mut child = Command::new("c++")
-            .args([
-                "-fsyntax-only",
-                "-std=c++20",
-                "-Wall",
-                "-Wextra",
-                "-Wno-unknown-pragmas",
-                "-x",
-                "c++",
-                "-",
-            ])
+    fn syntax_check_unit_with_args(unit: &KernelUnit, extra_args: &[&str]) -> Result<(), String> {
+        let mut cmd = Command::new("c++");
+        cmd.args([
+            "-fsyntax-only",
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Wno-unknown-pragmas",
+        ]);
+        cmd.args(extra_args);
+        cmd.args(["-x", "c++", "-"]);
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -273,7 +221,9 @@ using std::sqrtf;
 
         if let Some(mut stdin) = child.stdin.take() {
             stdin
-                .write_all(HOST_PARSE_SHIM.as_bytes())
+                .write_all(HOST_HIP_RUNTIME_STUB.as_bytes())
+                .and_then(|()| stdin.write_all(b"\n#line 1 \"prelude_hip.cuh\"\n"))
+                .and_then(|()| stdin.write_all(HIP_PRELUDE.as_bytes()))
                 .and_then(|()| stdin.write_all(b"\n#line 1 \""))
                 .and_then(|()| stdin.write_all(unit.name().as_bytes()))
                 .and_then(|()| stdin.write_all(b"\"\n"))
@@ -296,6 +246,10 @@ using std::sqrtf;
         }
     }
 
+    fn syntax_check_unit(unit: &KernelUnit) -> Result<(), String> {
+        syntax_check_unit_with_args(unit, &[])
+    }
+
     #[test]
     fn parse_only_gemv_unit() -> Result<(), String> {
         syntax_check_unit(&GEMV_UNIT)
@@ -312,13 +266,15 @@ using std::sqrtf;
     }
 
     #[test]
-    fn parse_only_rejects_broken_unit_and_undeclared_vendor_intrinsics()
+    fn parse_only_rejects_broken_unit_and_wave64_targets()
     -> Result<(), fwe_core::backend::KernelUnitError> {
         let broken = KernelUnit::new(
             "broken.cu",
             "extern \"C\" __global__ void bad(float* out) { out[0] = undeclared_symbol(1.0f); }",
         )?;
         assert!(syntax_check_unit(&broken).is_err());
+        assert!(syntax_check_unit_with_args(&QSA_BENCH_UNIT, &["-D__GFX8__=1"]).is_err());
+        assert!(syntax_check_unit_with_args(&QSA_BENCH_UNIT, &["-D__GFX9__=1"]).is_err());
         Ok(())
     }
 
