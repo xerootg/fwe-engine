@@ -1,0 +1,2458 @@
+//! `fwe probe-node`: single-line JSON node capability and memory bandwidth probe.
+//!
+//! Discovers host CPU architecture, `/proc/meminfo` system memory, virtual memory page size, and
+//! accelerator topology across Linux `amdgpu`, Intel `xe`, and NVIDIA drivers (from sysfs, NVML /
+//! `nvidia-smi`, and live CUDA or HIP runtimes when compiled in), validates capabilities through
+//! [`fwe_core::backend::DeviceCapabilities`], and emits one structured JSON line on stdout.
+
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use fwe_backend_cpu::{CpuBackend, DEFAULT_CPU_THREADS};
+use fwe_backend_cuda::{CUDA_SUPPORTED_QUANTS, REFERENCE_ORDER as CUDA_REFERENCE_ORDER};
+use fwe_backend_hip::{HIP_SUPPORTED_QUANTS, REFERENCE_ORDER as HIP_REFERENCE_ORDER};
+use fwe_core::backend::{
+    BackendError, DeviceCapabilities, MemoryTopology, RowSliceBackend, RowSliceJob,
+};
+#[cfg(any(test, all(target_os = "linux", any(feature = "cuda", feature = "hip"))))]
+use fwe_core::backend::{
+    CompileOptions, DeviceAllocator, DeviceCodeCompiler, DeviceTarget, KernelArg, KernelUnit,
+    Launch, StreamHandle,
+};
+use fwe_core::ggml_quant::QuantType;
+use fwe_core::quant::{Iq4XsBlock, Q8KBlock, QK_K};
+use fwe_core::reference_order::ReferenceOrder;
+use fwe_core::tensor::{ColumnBatch, DeviceKind, MatrixShape, RowRange, WeightFormat};
+use fwe_formats::io::read_bounded;
+use serde::{Deserialize, Serialize};
+
+const USAGE: &str = "usage: fwe probe-node [--sysfs-root <dir>] [--proc-meminfo <path>] [--bench-mib <1..4096>] [--no-bench]";
+
+const DEFAULT_SYSFS_ROOT: &str = "/sys";
+const DEFAULT_PROC_MEMINFO: &str = "/proc/meminfo";
+const DEFAULT_PROC_SMAPS: &str = "/proc/self/smaps";
+const ENV_SYSFS_ROOT: &str = "FWE_PROBE_SYSFS_ROOT";
+
+const DEFAULT_BENCH_MIB: u64 = 1024;
+const MAX_BENCH_MIB: u64 = 4096;
+const MIB: u64 = 1024 * 1024;
+
+const MAX_SYSFS_TEXT_BYTES: u64 = 64 * 1024;
+const MAX_MEMINFO_BYTES: u64 = 256 * 1024;
+const MAX_SMAPS_PREFIX_BYTES: u64 = 8 * 1024;
+
+const DEFAULT_AMD_LDS_BYTES: u64 = 64 * 1024;
+const DEFAULT_INTEL_SLM_BYTES: u64 = 128 * 1024;
+const DEFAULT_NVIDIA_SMEM_BYTES: u64 = 48 * 1024;
+const DEFAULT_CPU_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(any(test, all(target_os = "linux", any(feature = "cuda", feature = "hip"))))]
+const STREAM_READ_KERNEL_SOURCE: &str = r#"
+extern "C" __global__ void fwe_probe_stream_read(
+    const uint4* __restrict__ src,
+    unsigned int n_vec,
+    unsigned int* __restrict__ sink
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int stride = gridDim.x * blockDim.x;
+    unsigned int acc = 0u;
+    for (unsigned int i = idx; i < n_vec; i += stride) {
+        uint4 v = src[i];
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (threadIdx.x == 0u) {
+        sink[blockIdx.x] = acc;
+    }
+}
+"#;
+
+/// Probed host CPU architecture identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProbeArch {
+    Amd64,
+    Arm64,
+}
+
+impl ProbeArch {
+    /// Detects the compiled host CPU architecture.
+    pub fn detect_host() -> Result<Self, ProbeError> {
+        match env::consts::ARCH {
+            "x86_64" => Ok(Self::Amd64),
+            "aarch64" => Ok(Self::Arm64),
+            other => Err(ProbeError::UnsupportedArch(other.to_owned())),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Amd64 => "amd64",
+            Self::Arm64 => "arm64",
+        }
+    }
+}
+
+/// Accelerator hardware vendor identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProbeVendor {
+    Amd,
+    Intel,
+    Nvidia,
+}
+
+impl ProbeVendor {
+    #[must_use]
+    pub const fn expected_pci_vendor(self) -> &'static str {
+        match self {
+            Self::Amd => "1002",
+            Self::Intel => "8086",
+            Self::Nvidia => "10de",
+        }
+    }
+}
+
+/// Kernel GPU driver identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProbeDriver {
+    Amdgpu,
+    Xe,
+    Nvidia,
+}
+
+/// Wire representation of [`MemoryTopology`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryTopologyWire {
+    Discrete,
+    UnifiedFlat,
+    UnifiedWithCarveOut,
+    TwoTierNuma,
+}
+
+impl From<MemoryTopology> for MemoryTopologyWire {
+    fn from(value: MemoryTopology) -> Self {
+        match value {
+            MemoryTopology::Discrete => Self::Discrete,
+            MemoryTopology::UnifiedFlat => Self::UnifiedFlat,
+            MemoryTopology::UnifiedWithCarveOut => Self::UnifiedWithCarveOut,
+            MemoryTopology::TwoTierNuma => Self::TwoTierNuma,
+        }
+    }
+}
+
+impl From<MemoryTopologyWire> for MemoryTopology {
+    fn from(value: MemoryTopologyWire) -> Self {
+        match value {
+            MemoryTopologyWire::Discrete => Self::Discrete,
+            MemoryTopologyWire::UnifiedFlat => Self::UnifiedFlat,
+            MemoryTopologyWire::UnifiedWithCarveOut => Self::UnifiedWithCarveOut,
+            MemoryTopologyWire::TwoTierNuma => Self::TwoTierNuma,
+        }
+    }
+}
+
+/// Wire representation of [`WeightFormat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightFormatWire {
+    CpuTiledIq4Xs,
+    GpuWarpIq4Xs,
+    FpgaBurstIq4Xs,
+    FpgaCptcTrellis,
+}
+
+impl From<WeightFormat> for WeightFormatWire {
+    fn from(value: WeightFormat) -> Self {
+        match value {
+            WeightFormat::CpuTiledIq4Xs => Self::CpuTiledIq4Xs,
+            WeightFormat::GpuWarpIq4Xs => Self::GpuWarpIq4Xs,
+            WeightFormat::FpgaBurstIq4Xs => Self::FpgaBurstIq4Xs,
+            WeightFormat::FpgaCptcTrellis => Self::FpgaCptcTrellis,
+        }
+    }
+}
+
+impl From<WeightFormatWire> for WeightFormat {
+    fn from(value: WeightFormatWire) -> Self {
+        match value {
+            WeightFormatWire::CpuTiledIq4Xs => Self::CpuTiledIq4Xs,
+            WeightFormatWire::GpuWarpIq4Xs => Self::GpuWarpIq4Xs,
+            WeightFormatWire::FpgaBurstIq4Xs => Self::FpgaBurstIq4Xs,
+            WeightFormatWire::FpgaCptcTrellis => Self::FpgaCptcTrellis,
+        }
+    }
+}
+
+/// Wire representation of [`QuantType`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuantTypeWire {
+    F32,
+    F16,
+    Bf16,
+    Q8_0,
+    Q2K,
+    Q3K,
+    Q4K,
+    Q5K,
+    Q6K,
+    Iq2Xs,
+    Iq3Xxs,
+    Iq3S,
+    Iq4Nl,
+    Iq4Xs,
+}
+
+impl From<QuantType> for QuantTypeWire {
+    fn from(value: QuantType) -> Self {
+        match value {
+            QuantType::F32 => Self::F32,
+            QuantType::F16 => Self::F16,
+            QuantType::Bf16 => Self::Bf16,
+            QuantType::Q8_0 => Self::Q8_0,
+            QuantType::Q2K => Self::Q2K,
+            QuantType::Q3K => Self::Q3K,
+            QuantType::Q4K => Self::Q4K,
+            QuantType::Q5K => Self::Q5K,
+            QuantType::Q6K => Self::Q6K,
+            QuantType::Iq2Xs => Self::Iq2Xs,
+            QuantType::Iq3Xxs => Self::Iq3Xxs,
+            QuantType::Iq3S => Self::Iq3S,
+            QuantType::Iq4Nl => Self::Iq4Nl,
+            QuantType::Iq4Xs => Self::Iq4Xs,
+        }
+    }
+}
+
+impl From<QuantTypeWire> for QuantType {
+    fn from(value: QuantTypeWire) -> Self {
+        match value {
+            QuantTypeWire::F32 => Self::F32,
+            QuantTypeWire::F16 => Self::F16,
+            QuantTypeWire::Bf16 => Self::Bf16,
+            QuantTypeWire::Q8_0 => Self::Q8_0,
+            QuantTypeWire::Q2K => Self::Q2K,
+            QuantTypeWire::Q3K => Self::Q3K,
+            QuantTypeWire::Q4K => Self::Q4K,
+            QuantTypeWire::Q5K => Self::Q5K,
+            QuantTypeWire::Q6K => Self::Q6K,
+            QuantTypeWire::Iq2Xs => Self::Iq2Xs,
+            QuantTypeWire::Iq3Xxs => Self::Iq3Xxs,
+            QuantTypeWire::Iq3S => Self::Iq3S,
+            QuantTypeWire::Iq4Nl => Self::Iq4Nl,
+            QuantTypeWire::Iq4Xs => Self::Iq4Xs,
+        }
+    }
+}
+
+/// Errors returned while discovering, validating, or serializing node probe capabilities.
+#[derive(Debug)]
+pub enum ProbeError {
+    CliUsage(String),
+    UnsupportedArch(String),
+    Io { path: PathBuf, detail: String },
+    InvalidPageSize(u64),
+    InvalidMeminfo(String),
+    InvalidPciId(String),
+    InvalidSysfs(String),
+    NoSupportedAccelerator { sysfs_root: PathBuf },
+    InvalidReport(String),
+    Backend(BackendError),
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CliUsage(msg) => write!(f, "{msg}"),
+            Self::UnsupportedArch(arch) => {
+                write!(
+                    f,
+                    "unsupported CPU architecture `{arch}` (expected x86_64 or aarch64)"
+                )
+            }
+            Self::Io { path, detail } => write!(f, "failed reading `{}`: {detail}", path.display()),
+            Self::InvalidPageSize(bytes) => {
+                write!(
+                    f,
+                    "invalid page_size_bytes {bytes} (expected power of two >= 4096)"
+                )
+            }
+            Self::InvalidMeminfo(msg) => write!(f, "invalid /proc/meminfo: {msg}"),
+            Self::InvalidPciId(raw) => write!(f, "invalid PCI identifier `{raw}`"),
+            Self::InvalidSysfs(msg) => write!(f, "invalid accelerator sysfs layout: {msg}"),
+            Self::NoSupportedAccelerator { sysfs_root } => write!(
+                f,
+                "no `amdgpu`, `xe`, or `nvidia` accelerator discovered under `{}`",
+                sysfs_root.display()
+            ),
+            Self::InvalidReport(msg) => write!(f, "invalid node probe report: {msg}"),
+            Self::Backend(err) => write!(f, "backend error: {err}"),
+            Self::Json(err) => write!(f, "JSON error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for ProbeError {}
+
+impl From<BackendError> for ProbeError {
+    fn from(value: BackendError) -> Self {
+        Self::Backend(value)
+    }
+}
+
+impl From<serde_json::Error> for ProbeError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Json(value)
+    }
+}
+
+/// Structured one-line JSON report emitted by `fwe probe-node`.
+///
+/// Mirrors [`DeviceCapabilities`] (`device_name`, `memory_topology`, `memory_bytes`,
+/// `gpu_bandwidth_gbps`, `on_chip_sram_bytes`, `supported_formats`, `supported_quants`) alongside
+/// host architecture, PCI identity, driver memory pools, OS page size, and canonical
+/// [`ReferenceOrder`] identifier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeProbeReport {
+    pub arch: ProbeArch,
+    pub vendor: ProbeVendor,
+    pub driver: ProbeDriver,
+    pub pci_id: String,
+    pub device_name: String,
+    pub order_id: String,
+    pub memory_topology: MemoryTopologyWire,
+    pub memory_bytes: u64,
+    pub system_memory_bytes: u64,
+    #[serde(default)]
+    pub vram_bytes: Option<u64>,
+    #[serde(default)]
+    pub gtt_bytes: Option<u64>,
+    pub page_size_bytes: u64,
+    #[serde(default)]
+    pub gpu_bandwidth_gbps: Option<f64>,
+    #[serde(default)]
+    pub cpu_bandwidth_gbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_chip_sram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_formats: Vec<WeightFormatWire>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_quants: Vec<QuantTypeWire>,
+    #[serde(default)]
+    pub measured_at: Option<String>,
+}
+
+/// Host topology facts paired with a [`DeviceCapabilities`] when constructing a [`NodeProbeReport`].
+#[derive(Debug, Clone)]
+pub struct HostProbeContext {
+    pub arch: ProbeArch,
+    pub driver: ProbeDriver,
+    pub pci_id: String,
+    pub order: ReferenceOrder,
+    pub system_memory_bytes: u64,
+    pub vram_bytes: Option<u64>,
+    pub gtt_bytes: Option<u64>,
+    pub page_size_bytes: u64,
+    pub cpu_capabilities: Option<DeviceCapabilities>,
+    pub measured_at: Option<String>,
+}
+
+impl NodeProbeReport {
+    /// Builds a validated [`NodeProbeReport`] directly from an accelerator [`DeviceCapabilities`]
+    /// and [`HostProbeContext`].
+    pub fn from_device_capabilities(
+        caps: &DeviceCapabilities,
+        host: HostProbeContext,
+    ) -> Result<Self, ProbeError> {
+        let vendor = match (caps.device(), host.driver) {
+            (DeviceKind::Cuda, ProbeDriver::Nvidia) => ProbeVendor::Nvidia,
+            (DeviceKind::Hip, ProbeDriver::Amdgpu) => ProbeVendor::Amd,
+            (other, drv) => {
+                return Err(ProbeError::InvalidReport(format!(
+                    "DeviceKind {other:?} is incompatible with probe driver {drv:?}"
+                )));
+            }
+        };
+        let cpu_bandwidth_gbps = match host.cpu_capabilities.as_ref() {
+            Some(cpu_caps) => {
+                if cpu_caps.device() != DeviceKind::Cpu {
+                    return Err(ProbeError::InvalidReport(
+                        "host cpu_capabilities must have DeviceKind::Cpu".to_owned(),
+                    ));
+                }
+                Some(cpu_caps.sustained_bandwidth_gbps())
+            }
+            None => None,
+        };
+        let sram_u64 = u64::try_from(caps.on_chip_sram_bytes())
+            .map_err(|_| ProbeError::InvalidReport("on_chip_sram_bytes overflow".to_owned()))?;
+        let report = Self {
+            arch: host.arch,
+            vendor,
+            driver: host.driver,
+            pci_id: host.pci_id,
+            device_name: caps.name().to_owned(),
+            order_id: host.order.order_id().to_owned(),
+            memory_topology: caps.memory_topology().into(),
+            memory_bytes: caps.memory_bytes(),
+            system_memory_bytes: host.system_memory_bytes,
+            vram_bytes: host.vram_bytes,
+            gtt_bytes: host.gtt_bytes,
+            page_size_bytes: host.page_size_bytes,
+            gpu_bandwidth_gbps: Some(caps.sustained_bandwidth_gbps()),
+            cpu_bandwidth_gbps,
+            on_chip_sram_bytes: Some(sram_u64),
+            supported_formats: caps
+                .supported_formats()
+                .iter()
+                .copied()
+                .map(WeightFormatWire::from)
+                .collect(),
+            supported_quants: caps
+                .supported_quants()
+                .iter()
+                .copied()
+                .map(QuantTypeWire::from)
+                .collect(),
+            measured_at: host.measured_at,
+        };
+        report.validated()
+    }
+
+    /// Parses and validates a JSON report emitted by `fwe probe-node`.
+    pub fn parse_json(json_text: &str) -> Result<Self, ProbeError> {
+        let parsed: Self = serde_json::from_str(json_text.trim())?;
+        parsed.validated()
+    }
+
+    /// Serializes this validated report as a single compact JSON line (without trailing newline).
+    pub fn to_json_line(&self) -> Result<String, ProbeError> {
+        Ok(serde_json::to_string(self)?)
+    }
+
+    /// Reconstructs the validated accelerator [`DeviceCapabilities`] when a positive GPU bandwidth
+    /// measurement is present on a [`DeviceKind::Cuda`] or [`DeviceKind::Hip`] report.
+    pub fn to_device_capabilities(&self) -> Result<Option<DeviceCapabilities>, ProbeError> {
+        let Some(gpu_bw) = self.gpu_bandwidth_gbps else {
+            return Ok(None);
+        };
+        if gpu_bw <= 0.0 || !gpu_bw.is_finite() {
+            return Err(ProbeError::InvalidReport(format!(
+                "gpu_bandwidth_gbps must be finite and positive, got {gpu_bw}"
+            )));
+        }
+        let device_kind = match self.vendor {
+            ProbeVendor::Nvidia => DeviceKind::Cuda,
+            ProbeVendor::Amd => DeviceKind::Hip,
+            ProbeVendor::Intel => return Ok(None),
+        };
+        let sram_usize = usize::try_from(self.on_chip_sram_bytes.unwrap_or(0))
+            .map_err(|_| ProbeError::InvalidReport("on_chip_sram_bytes overflow".to_owned()))?;
+        let formats: Vec<WeightFormat> = self
+            .supported_formats
+            .iter()
+            .copied()
+            .map(WeightFormat::from)
+            .collect();
+        let quants: Vec<QuantType> = self
+            .supported_quants
+            .iter()
+            .copied()
+            .map(QuantType::from)
+            .collect();
+        let caps = DeviceCapabilities::new(
+            device_kind,
+            self.device_name.clone(),
+            MemoryTopology::from(self.memory_topology),
+            self.memory_bytes,
+            gpu_bw,
+            sram_usize,
+            formats,
+            quants,
+        )?;
+        Ok(Some(caps))
+    }
+
+    /// Reconstructs the validated host CPU [`DeviceCapabilities`] when a positive CPU bandwidth
+    /// measurement is present.
+    pub fn to_host_cpu_capabilities(&self) -> Result<Option<DeviceCapabilities>, ProbeError> {
+        let Some(cpu_bw) = self.cpu_bandwidth_gbps else {
+            return Ok(None);
+        };
+        if cpu_bw <= 0.0 || !cpu_bw.is_finite() {
+            return Err(ProbeError::InvalidReport(format!(
+                "cpu_bandwidth_gbps must be finite and positive, got {cpu_bw}"
+            )));
+        }
+        let caps = DeviceCapabilities::new(
+            DeviceKind::Cpu,
+            format!("Host {} CPU", self.arch.as_str()),
+            MemoryTopology::UnifiedFlat,
+            self.system_memory_bytes,
+            cpu_bw,
+            DEFAULT_CPU_CACHE_BYTES,
+            vec![WeightFormat::CpuTiledIq4Xs],
+            QuantType::ALL.to_vec(),
+        )?;
+        Ok(Some(caps))
+    }
+
+    /// Validates and normalizes all cross-field invariants on this report.
+    pub fn validated(mut self) -> Result<Self, ProbeError> {
+        validate_page_size(self.page_size_bytes)?;
+        if self.system_memory_bytes == 0 {
+            return Err(ProbeError::InvalidMeminfo(
+                "system_memory_bytes must be > 0".to_owned(),
+            ));
+        }
+        if self.memory_bytes == 0 {
+            return Err(ProbeError::InvalidReport(
+                "memory_bytes must be > 0".to_owned(),
+            ));
+        }
+
+        let (v_prefix, normalized_pci) = normalize_pci_id(&self.pci_id, self.vendor)?;
+        if v_prefix != self.vendor.expected_pci_vendor() {
+            return Err(ProbeError::InvalidPciId(format!(
+                "`{}` does not match vendor {:?}",
+                self.pci_id, self.vendor
+            )));
+        }
+        self.pci_id = normalized_pci;
+
+        let trimmed_name = self.device_name.trim().to_owned();
+        if trimmed_name.is_empty() {
+            return Err(ProbeError::InvalidReport(
+                "device_name must be non-empty".to_owned(),
+            ));
+        }
+        self.device_name = trimmed_name;
+
+        let parsed_order = ReferenceOrder::parse_id(&self.order_id)
+            .map_err(|err| ProbeError::InvalidReport(err.to_string()))?;
+        let expected_order = match self.vendor {
+            ProbeVendor::Nvidia => CUDA_REFERENCE_ORDER,
+            ProbeVendor::Amd => HIP_REFERENCE_ORDER,
+            ProbeVendor::Intel => ReferenceOrder::IeeeLane32,
+        };
+        if parsed_order != expected_order {
+            return Err(ProbeError::InvalidReport(format!(
+                "vendor {:?} requires reference order `{}`, got `{}`",
+                self.vendor,
+                expected_order.order_id(),
+                parsed_order.order_id()
+            )));
+        }
+
+        match (self.vendor, self.driver) {
+            (ProbeVendor::Amd, ProbeDriver::Amdgpu) => {
+                if self.vram_bytes.is_none() || self.gtt_bytes.is_none() {
+                    return Err(ProbeError::InvalidReport(
+                        "amdgpu probe requires both vram_bytes and gtt_bytes".to_owned(),
+                    ));
+                }
+            }
+            (ProbeVendor::Intel, ProbeDriver::Xe) => {
+                if self.vram_bytes.is_some() || self.gtt_bytes.is_some() {
+                    return Err(ProbeError::InvalidReport(
+                        "Intel xe iGPU probe cannot report local vram_bytes or gtt_bytes"
+                            .to_owned(),
+                    ));
+                }
+                if self.memory_topology != MemoryTopologyWire::UnifiedFlat {
+                    return Err(ProbeError::InvalidReport(
+                        "Intel xe iGPU probe requires `unified_flat` memory_topology".to_owned(),
+                    ));
+                }
+            }
+            (ProbeVendor::Nvidia, ProbeDriver::Nvidia) => {
+                if self.vram_bytes == Some(0) || self.gtt_bytes.is_some() {
+                    return Err(ProbeError::InvalidReport(
+                        "NVIDIA probe requires positive vram_bytes (or null on unified-memory UMA) and null gtt_bytes"
+                            .to_owned(),
+                    ));
+                }
+                if self.vram_bytes.is_none()
+                    && self.memory_topology != MemoryTopologyWire::UnifiedFlat
+                {
+                    return Err(ProbeError::InvalidReport(
+                        "NVIDIA probe without dedicated vram_bytes requires `unified_flat` memory_topology"
+                            .to_owned(),
+                    ));
+                }
+            }
+            (v, d) => {
+                return Err(ProbeError::InvalidReport(format!(
+                    "driver {d:?} does not belong to vendor {v:?}"
+                )));
+            }
+        }
+
+        if let Some(bw) = self.gpu_bandwidth_gbps
+            && (!bw.is_finite() || bw <= 0.0)
+        {
+            return Err(ProbeError::InvalidReport(format!(
+                "gpu_bandwidth_gbps must be finite and positive when present, got {bw}"
+            )));
+        }
+        if let Some(bw) = self.cpu_bandwidth_gbps
+            && (!bw.is_finite() || bw <= 0.0)
+        {
+            return Err(ProbeError::InvalidReport(format!(
+                "cpu_bandwidth_gbps must be finite and positive when present, got {bw}"
+            )));
+        }
+        if let Some(ts) = self.measured_at.as_deref() {
+            validate_rfc3339_utc(ts)?;
+        }
+
+        let _ = self.to_device_capabilities()?;
+        let _ = self.to_host_cpu_capabilities()?;
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeCliConfig {
+    sysfs_root: PathBuf,
+    proc_meminfo: PathBuf,
+    bench_mib: Option<u64>,
+}
+
+fn parse_cli_args(
+    args: &[String],
+    env_sysfs: Option<PathBuf>,
+) -> Result<ProbeCliConfig, ProbeError> {
+    let mut sysfs_root = env_sysfs
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SYSFS_ROOT));
+    let mut proc_meminfo = PathBuf::from(DEFAULT_PROC_MEMINFO);
+    let mut bench_mib: Option<u64> = Some(DEFAULT_BENCH_MIB);
+    let mut explicit_bench_mib = false;
+    let mut no_bench = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sysfs-root" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    ProbeError::CliUsage(format!("--sysfs-root requires a path\n{USAGE}"))
+                })?;
+                if val.trim().is_empty() {
+                    return Err(ProbeError::CliUsage(
+                        "--sysfs-root path must be non-empty".to_owned(),
+                    ));
+                }
+                sysfs_root = PathBuf::from(val);
+                i += 1;
+            }
+            "--proc-meminfo" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    ProbeError::CliUsage(format!("--proc-meminfo requires a path\n{USAGE}"))
+                })?;
+                if val.trim().is_empty() {
+                    return Err(ProbeError::CliUsage(
+                        "--proc-meminfo path must be non-empty".to_owned(),
+                    ));
+                }
+                proc_meminfo = PathBuf::from(val);
+                i += 1;
+            }
+            "--bench-mib" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| {
+                    ProbeError::CliUsage(format!("--bench-mib requires an integer\n{USAGE}"))
+                })?;
+                let parsed: u64 = raw.parse().map_err(|_| {
+                    ProbeError::CliUsage(format!("invalid --bench-mib `{raw}`\n{USAGE}"))
+                })?;
+                if !(1..=MAX_BENCH_MIB).contains(&parsed) {
+                    return Err(ProbeError::CliUsage(format!(
+                        "--bench-mib must be in 1..={MAX_BENCH_MIB}, got {parsed}"
+                    )));
+                }
+                explicit_bench_mib = true;
+                bench_mib = Some(parsed);
+                i += 1;
+            }
+            "--no-bench" => {
+                no_bench = true;
+                i += 1;
+            }
+            other => {
+                return Err(ProbeError::CliUsage(format!(
+                    "unknown argument `{other}`\n{USAGE}"
+                )));
+            }
+        }
+    }
+
+    if no_bench && explicit_bench_mib {
+        return Err(ProbeError::CliUsage(
+            "--no-bench and --bench-mib are mutually exclusive".to_owned(),
+        ));
+    }
+    if no_bench {
+        bench_mib = None;
+    }
+
+    Ok(ProbeCliConfig {
+        sysfs_root,
+        proc_meminfo,
+        bench_mib,
+    })
+}
+
+fn validate_page_size(page_size: u64) -> Result<(), ProbeError> {
+    if page_size < 4096 || !page_size.is_power_of_two() {
+        return Err(ProbeError::InvalidPageSize(page_size));
+    }
+    Ok(())
+}
+
+fn parse_smaps_kernel_page_size(smaps_prefix: &str) -> Option<u64> {
+    for line in smaps_prefix.lines() {
+        if let Some(rest) = line.strip_prefix("KernelPageSize:") {
+            let mut parts = rest.split_whitespace();
+            let kb: u64 = parts.next()?.parse().ok()?;
+            let unit = parts.next()?;
+            if unit.eq_ignore_ascii_case("kb") && parts.next().is_none() {
+                let bytes = kb.checked_mul(1024)?;
+                validate_page_size(bytes).ok()?;
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+fn detect_host_page_size_bytes(smaps_path: &Path) -> Result<u64, ProbeError> {
+    if let Ok(file) = File::open(smaps_path) {
+        let mut buf = Vec::with_capacity(MAX_SMAPS_PREFIX_BYTES as usize);
+        if file
+            .take(MAX_SMAPS_PREFIX_BYTES)
+            .read_to_end(&mut buf)
+            .is_ok()
+        {
+            let text = String::from_utf8_lossy(&buf);
+            if let Some(bytes) = parse_smaps_kernel_page_size(&text) {
+                return Ok(bytes);
+            }
+        }
+    }
+
+    let out = Command::new("getconf")
+        .arg("PAGESIZE")
+        .output()
+        .map_err(|err| ProbeError::Io {
+            path: smaps_path.to_path_buf(),
+            detail: format!("could not determine OS page size from smaps or getconf: {err}"),
+        })?;
+    if !out.status.success() {
+        return Err(ProbeError::Io {
+            path: smaps_path.to_path_buf(),
+            detail: format!("getconf PAGESIZE exited with {}", out.status),
+        });
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let parsed: u64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| ProbeError::InvalidPageSize(0))?;
+    validate_page_size(parsed)?;
+    Ok(parsed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedMeminfo {
+    mem_total_bytes: u64,
+    mem_available_bytes: Option<u64>,
+}
+
+fn parse_meminfo_kb_line(line: &str, prefix: &str) -> Result<Option<u64>, ProbeError> {
+    let Some(rest) = line.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    let mut parts = rest.split_whitespace();
+    let Some(num_str) = parts.next() else {
+        return Err(ProbeError::InvalidMeminfo(format!(
+            "`{prefix}` missing numeric value"
+        )));
+    };
+    let kb: u64 = num_str.parse().map_err(|_| {
+        ProbeError::InvalidMeminfo(format!("`{prefix}` value `{num_str}` is not a valid u64"))
+    })?;
+    match parts.next() {
+        Some(unit) if unit.eq_ignore_ascii_case("kb") && parts.next().is_none() => {
+            let bytes = kb.checked_mul(1024).ok_or_else(|| {
+                ProbeError::InvalidMeminfo(format!("`{prefix}` byte multiplication overflow"))
+            })?;
+            Ok(Some(bytes))
+        }
+        other => Err(ProbeError::InvalidMeminfo(format!(
+            "`{prefix}` expected `kB` unit, got {other:?}"
+        ))),
+    }
+}
+
+fn parse_proc_meminfo(text: &str) -> Result<ParsedMeminfo, ProbeError> {
+    let mut mem_total: Option<u64> = None;
+    let mut mem_avail: Option<u64> = None;
+    for line in text.lines() {
+        if mem_total.is_none() {
+            mem_total = parse_meminfo_kb_line(line, "MemTotal:")?;
+        }
+        if mem_avail.is_none() {
+            mem_avail = parse_meminfo_kb_line(line, "MemAvailable:")?;
+        }
+    }
+    let total = mem_total.ok_or_else(|| {
+        ProbeError::InvalidMeminfo("missing `MemTotal:` entry in /proc/meminfo".to_owned())
+    })?;
+    if total == 0 {
+        return Err(ProbeError::InvalidMeminfo(
+            "`MemTotal` must be greater than zero".to_owned(),
+        ));
+    }
+    Ok(ParsedMeminfo {
+        mem_total_bytes: total,
+        mem_available_bytes: mem_avail,
+    })
+}
+
+fn parse_hex4(raw: &str) -> Option<String> {
+    let stripped = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or_else(|| raw.trim());
+    if stripped.len() == 4 && stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(stripped.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn normalize_pci_id(raw: &str, vendor: ProbeVendor) -> Result<(String, String), ProbeError> {
+    let trimmed = raw.trim();
+    if let Some((v_part, d_part)) = trimmed.split_once(':') {
+        let v = parse_hex4(v_part).ok_or_else(|| ProbeError::InvalidPciId(raw.to_owned()))?;
+        let d = parse_hex4(d_part).ok_or_else(|| ProbeError::InvalidPciId(raw.to_owned()))?;
+        return Ok((v.clone(), format!("{v}:{d}")));
+    }
+    if vendor == ProbeVendor::Nvidia
+        && let Some(hex8) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        && hex8.len() == 8
+        && hex8.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        // NVML `pciDeviceId` packs `(device_id << 16) | vendor_id` as `0x<device4><vendor4>`.
+        let d = hex8[..4].to_ascii_lowercase();
+        let v = hex8[4..].to_ascii_lowercase();
+        return Ok((v.clone(), format!("{v}:{d}")));
+    }
+    Err(ProbeError::InvalidPciId(raw.to_owned()))
+}
+
+fn read_sysfs_string(path: &Path) -> Result<String, ProbeError> {
+    let bytes = read_bounded(path, MAX_SYSFS_TEXT_BYTES).map_err(|err| ProbeError::Io {
+        path: path.to_path_buf(),
+        detail: err.to_string(),
+    })?;
+    String::from_utf8(bytes).map_err(|err| ProbeError::Io {
+        path: path.to_path_buf(),
+        detail: format!("invalid UTF-8: {err}"),
+    })
+}
+
+fn format_unix_secs_rfc3339(epoch_secs: u64) -> String {
+    let days = (epoch_secs / 86_400) as i64;
+    let rem = epoch_secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+const fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+fn validate_rfc3339_utc(ts: &str) -> Result<(), ProbeError> {
+    let Some(body) = ts.strip_suffix('Z').or_else(|| ts.strip_suffix('z')) else {
+        return Err(ProbeError::InvalidReport(format!(
+            "measured_at `{ts}` must be an RFC 3339 UTC timestamp ending in `Z`"
+        )));
+    };
+    let Some((date_part, time_part)) = body.split_once(['T', 't']) else {
+        return Err(ProbeError::InvalidReport(format!(
+            "measured_at `{ts}` missing `T` separator"
+        )));
+    };
+    if date_part.len() != 10 {
+        return Err(ProbeError::InvalidReport(format!(
+            "measured_at `{ts}` has invalid date `{date_part}`"
+        )));
+    }
+    let db = date_part.as_bytes();
+    if db[4] != b'-' || db[7] != b'-' {
+        return Err(ProbeError::InvalidReport(format!(
+            "measured_at `{ts}` has malformed date separators"
+        )));
+    }
+    let year: u32 = date_part[0..4]
+        .parse()
+        .map_err(|_| ProbeError::InvalidReport(format!("invalid year in `{ts}`")))?;
+    let month: u32 = date_part[5..7]
+        .parse()
+        .map_err(|_| ProbeError::InvalidReport(format!("invalid month in `{ts}`")))?;
+    let day: u32 = date_part[8..10]
+        .parse()
+        .map_err(|_| ProbeError::InvalidReport(format!("invalid day in `{ts}`")))?;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => {
+            return Err(ProbeError::InvalidReport(format!(
+                "invalid month `{month}` in `{ts}`"
+            )));
+        }
+    };
+    if day == 0 || day > max_day {
+        return Err(ProbeError::InvalidReport(format!(
+            "invalid day `{day}` for month `{month}` in `{ts}`"
+        )));
+    }
+
+    let (hms_part, frac_opt) = match time_part.split_once('.') {
+        Some((hms, frac)) => (hms, Some(frac)),
+        None => (time_part, None),
+    };
+    if hms_part.len() != 8 {
+        return Err(ProbeError::InvalidReport(format!(
+            "measured_at `{ts}` has invalid time `{time_part}`"
+        )));
+    }
+    let tb = hms_part.as_bytes();
+    if tb[2] != b':' || tb[5] != b':' {
+        return Err(ProbeError::InvalidReport(format!(
+            "measured_at `{ts}` has malformed time separators"
+        )));
+    }
+    let hour: u32 = hms_part[0..2]
+        .parse()
+        .map_err(|_| ProbeError::InvalidReport(format!("invalid hour in `{ts}`")))?;
+    let minute: u32 = hms_part[3..5]
+        .parse()
+        .map_err(|_| ProbeError::InvalidReport(format!("invalid minute in `{ts}`")))?;
+    let second: u32 = hms_part[6..8]
+        .parse()
+        .map_err(|_| ProbeError::InvalidReport(format!("invalid second in `{ts}`")))?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return Err(ProbeError::InvalidReport(format!(
+            "time out of bounds in `{ts}`"
+        )));
+    }
+    if let Some(frac) = frac_opt
+        && (frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(ProbeError::InvalidReport(format!(
+            "invalid fractional seconds in `{ts}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Optional NVIDIA query snapshot (from `nvidia-smi` / NVML).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NvidiaDeviceQuery {
+    pci_id: String,
+    name: String,
+    memory_total_bytes: Option<u64>,
+}
+
+/// Runtime hardware probe hook allowing live GPU runtimes (CUDA/HIP/`nvidia-smi`) in production
+/// and deterministic synthetic hardware snapshots in self-contained unit tests.
+trait RuntimeAcceleratorProbe {
+    fn query_nvidia_smi(&self) -> Option<NvidiaDeviceQuery>;
+
+    fn probe_live_cuda(
+        &self,
+        bench_bytes: Option<u64>,
+    ) -> Result<Option<(DeviceCapabilities, Option<f64>)>, ProbeError>;
+
+    fn probe_live_hip(
+        &self,
+        bench_bytes: Option<u64>,
+    ) -> Result<Option<(DeviceCapabilities, Option<f64>)>, ProbeError>;
+
+    fn now_rfc3339(&self) -> Result<String, ProbeError>;
+}
+
+#[derive(Debug, Default)]
+struct LiveRuntimeProbe;
+
+fn parse_nvidia_smi_csv_line(line: &str) -> Result<NvidiaDeviceQuery, ProbeError> {
+    // Format: `<pci.device_id>, <name>, <memory.total MiB or [N/A]>`
+    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(ProbeError::InvalidSysfs(format!(
+            "unexpected nvidia-smi CSV output `{line}`"
+        )));
+    }
+    let (_, pci_id) = normalize_pci_id(parts[0], ProbeVendor::Nvidia)?;
+    let name = parts[1];
+    if name.is_empty() {
+        return Err(ProbeError::InvalidSysfs(
+            "nvidia-smi reported empty GPU name".to_owned(),
+        ));
+    }
+    let mem_raw = parts[2];
+    let memory_total_bytes = if mem_raw.eq_ignore_ascii_case("[N/A]")
+        || mem_raw.eq_ignore_ascii_case("N/A")
+        || mem_raw.eq_ignore_ascii_case("Not Supported")
+    {
+        None
+    } else {
+        let mib_str = mem_raw.strip_suffix("MiB").unwrap_or(mem_raw).trim();
+        let mib: u64 = mib_str.parse().map_err(|_| {
+            ProbeError::InvalidSysfs(format!(
+                "invalid nvidia-smi memory.total `{mem_raw}` (expected MiB integer or [N/A])"
+            ))
+        })?;
+        if mib == 0 {
+            return Err(ProbeError::InvalidSysfs(
+                "nvidia-smi reported 0 MiB total VRAM".to_owned(),
+            ));
+        }
+        Some(mib.checked_mul(MIB).ok_or_else(|| {
+            ProbeError::InvalidSysfs("nvidia-smi memory.total byte overflow".to_owned())
+        })?)
+    };
+
+    Ok(NvidiaDeviceQuery {
+        pci_id,
+        name: name.to_owned(),
+        memory_total_bytes,
+    })
+}
+
+/// Runs a timed device-resident `uint4` streaming-read kernel over [`DeviceAllocator`] + [`Launch`]
+/// and [`DeviceCodeCompiler`], returning sustained read bandwidth in GB/s (`10^9` bytes/s).
+#[cfg(any(test, all(target_os = "linux", any(feature = "cuda", feature = "hip"))))]
+fn measure_gpu_streaming_read_gbps<B, C>(
+    backend: &mut B,
+    compiler: &C,
+    target: &dyn DeviceTarget,
+    bench_bytes: usize,
+) -> Result<f64, ProbeError>
+where
+    B: DeviceAllocator + Launch,
+    C: DeviceCodeCompiler,
+{
+    let aligned_bytes = (bench_bytes & !4095).max(4096);
+    let n_vec = u32::try_from(aligned_bytes / 16).map_err(|_| {
+        ProbeError::InvalidReport("streaming read vector count overflows u32".to_owned())
+    })?;
+    let grid_x: u32 = 256;
+    let block_x: u32 = 256;
+    let sink_bytes = (grid_x as usize) * 4;
+
+    let unit = KernelUnit::new("fwe_probe_stream_read.cu", STREAM_READ_KERNEL_SOURCE)
+        .map_err(BackendError::from)?;
+    let compiled = compiler.compile(&unit, target.id(), &CompileOptions::engine())?;
+    let module = backend.load_module(&compiled)?;
+    let func = backend.function(module, c"fwe_probe_stream_read")?;
+
+    let src_ptr = backend.alloc_device(aligned_bytes)?;
+    let sink_ptr = match backend.alloc_device(sink_bytes) {
+        Ok(ptr) => ptr,
+        Err(err) => {
+            let _ = backend.free_device(src_ptr);
+            return Err(ProbeError::Backend(err));
+        }
+    };
+
+    let run_bench = (|| -> Result<f64, ProbeError> {
+        let args = [
+            KernelArg::DevPtr(src_ptr),
+            KernelArg::U32(n_vec),
+            KernelArg::DevPtr(sink_ptr),
+        ];
+        // Warmup pass.
+        backend.launch(
+            func,
+            [grid_x, 1, 1],
+            [block_x, 1, 1],
+            0,
+            &args,
+            StreamHandle::DEFAULT,
+        )?;
+        backend.synchronize(StreamHandle::DEFAULT)?;
+
+        let passes: u32 = 4;
+        let t0 = Instant::now();
+        for _ in 0..passes {
+            backend.launch(
+                func,
+                [grid_x, 1, 1],
+                [block_x, 1, 1],
+                0,
+                &args,
+                StreamHandle::DEFAULT,
+            )?;
+        }
+        backend.synchronize(StreamHandle::DEFAULT)?;
+        let secs = t0.elapsed().as_secs_f64();
+        if secs <= 0.0 || !secs.is_finite() {
+            return Err(ProbeError::InvalidReport(
+                "non-positive elapsed duration during GPU streaming-read probe".to_owned(),
+            ));
+        }
+        let gbps = (aligned_bytes as f64) * f64::from(passes) / (secs * 1e9);
+        if !gbps.is_finite() || gbps <= 0.0 {
+            return Err(ProbeError::InvalidReport(format!(
+                "invalid measured GPU streaming bandwidth {gbps}"
+            )));
+        }
+        Ok(gbps)
+    })();
+
+    let _ = backend.free_device(sink_ptr);
+    let _ = backend.free_device(src_ptr);
+    run_bench
+}
+
+impl RuntimeAcceleratorProbe for LiveRuntimeProbe {
+    fn query_nvidia_smi(&self) -> Option<NvidiaDeviceQuery> {
+        let out = Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=pci.device_id,name,memory.total",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let first_line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+        parse_nvidia_smi_csv_line(first_line).ok()
+    }
+
+    fn probe_live_cuda(
+        &self,
+        bench_bytes: Option<u64>,
+    ) -> Result<Option<(DeviceCapabilities, Option<f64>)>, ProbeError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            use fwe_backend_cuda::CudaBackend;
+            use fwe_backend_cuda::nvrtc::NvrtcCompiler;
+
+            let min_staging = 64 * MIB;
+            let gpu = match CudaBackend::initialize_with_limits(0, min_staging, 256, 256) {
+                Ok(b) => b,
+                Err(BackendError::HardwareUnavailable(_)) => return Ok(None),
+                Err(other) => return Err(ProbeError::Backend(other)),
+            };
+            let base_caps = gpu.profile().capabilities().clone();
+            let sram_bytes = gpu.target().shared_bytes();
+
+            let Some(want_bench) = bench_bytes else {
+                let caps = DeviceCapabilities::new(
+                    DeviceKind::Cuda,
+                    base_caps.name(),
+                    base_caps.memory_topology(),
+                    base_caps.memory_bytes(),
+                    base_caps.sustained_bandwidth_gbps(),
+                    sram_bytes,
+                    base_caps.supported_formats().to_vec(),
+                    base_caps.supported_quants().to_vec(),
+                )?;
+                return Ok(Some((caps, None)));
+            };
+
+            let (free_vram, _) = gpu.vram_mem_info()?;
+            drop(gpu);
+            let safe_bench = want_bench.min(free_vram / 2).max(4 * MIB);
+            let budget = safe_bench.saturating_add(32 * MIB);
+            let mut bench_gpu = match CudaBackend::initialize_with_limits(0, budget, 256, 256) {
+                Ok(b) => b,
+                Err(BackendError::HardwareUnavailable(_)) => {
+                    let caps = DeviceCapabilities::new(
+                        DeviceKind::Cuda,
+                        base_caps.name(),
+                        base_caps.memory_topology(),
+                        base_caps.memory_bytes(),
+                        base_caps.sustained_bandwidth_gbps(),
+                        sram_bytes,
+                        base_caps.supported_formats().to_vec(),
+                        base_caps.supported_quants().to_vec(),
+                    )?;
+                    return Ok(Some((caps, None)));
+                }
+                Err(other) => return Err(ProbeError::Backend(other)),
+            };
+            let target = bench_gpu.target().clone();
+            let bench_usize = usize::try_from(safe_bench)
+                .map_err(|_| ProbeError::InvalidReport("CUDA bench size overflow".to_owned()))?;
+            let gbps = measure_gpu_streaming_read_gbps(
+                &mut bench_gpu,
+                &NvrtcCompiler,
+                &target,
+                bench_usize,
+            )?;
+            let caps = DeviceCapabilities::new(
+                DeviceKind::Cuda,
+                base_caps.name(),
+                base_caps.memory_topology(),
+                base_caps.memory_bytes(),
+                gbps,
+                sram_bytes,
+                base_caps.supported_formats().to_vec(),
+                base_caps.supported_quants().to_vec(),
+            )?;
+            Ok(Some((caps, Some(gbps))))
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = bench_bytes;
+            Ok(None)
+        }
+    }
+
+    fn probe_live_hip(
+        &self,
+        bench_bytes: Option<u64>,
+    ) -> Result<Option<(DeviceCapabilities, Option<f64>)>, ProbeError> {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            use fwe_backend_hip::HipBackend;
+            use fwe_backend_hip::hiprtc::HiprtcCompiler;
+
+            let mut hip = match HipBackend::initialize() {
+                Ok(b) => b,
+                Err(BackendError::HardwareUnavailable(_)) => return Ok(None),
+                Err(other) => return Err(ProbeError::Backend(other)),
+            };
+            let base_caps = hip.profile().capabilities().clone();
+            let target = hip.profile().target().clone();
+            let sram_bytes = target.shared_bytes();
+
+            let Some(want_bench) = bench_bytes else {
+                let caps = DeviceCapabilities::new(
+                    DeviceKind::Hip,
+                    base_caps.name(),
+                    base_caps.memory_topology(),
+                    base_caps.memory_bytes(),
+                    base_caps.sustained_bandwidth_gbps(),
+                    sram_bytes,
+                    base_caps.supported_formats().to_vec(),
+                    base_caps.supported_quants().to_vec(),
+                )?;
+                return Ok(Some((caps, None)));
+            };
+
+            let safe_bench = want_bench.min(base_caps.memory_bytes() / 4).max(4 * MIB);
+            let bench_usize = usize::try_from(safe_bench)
+                .map_err(|_| ProbeError::InvalidReport("HIP bench size overflow".to_owned()))?;
+            let compiler = HiprtcCompiler::new();
+            let gbps = measure_gpu_streaming_read_gbps(&mut hip, &compiler, &target, bench_usize)?;
+            let caps = DeviceCapabilities::new(
+                DeviceKind::Hip,
+                base_caps.name(),
+                base_caps.memory_topology(),
+                base_caps.memory_bytes(),
+                gbps,
+                sram_bytes,
+                base_caps.supported_formats().to_vec(),
+                base_caps.supported_quants().to_vec(),
+            )?;
+            Ok(Some((caps, Some(gbps))))
+        }
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            let _ = bench_bytes;
+            Ok(None)
+        }
+    }
+
+    fn now_rfc3339(&self) -> Result<String, ProbeError> {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|err| ProbeError::InvalidReport(format!("system clock before epoch: {err}")))?
+            .as_secs();
+        Ok(format_unix_secs_rfc3339(secs))
+    }
+}
+
+/// Measures sustained host CPU streaming weight-read bandwidth in GB/s (`10^9` bytes/s) through
+/// [`CpuBackend`] over a cold `bench_bytes` IQ4_XS buffer tiled in 4,096-column slices.
+fn measure_cpu_streaming_read_gbps(
+    arch: ProbeArch,
+    system_memory_bytes: u64,
+    mem_available_bytes: Option<u64>,
+    requested_bench_bytes: u64,
+) -> Result<DeviceCapabilities, ProbeError> {
+    let available = mem_available_bytes.unwrap_or(system_memory_bytes);
+    let min_bytes = 4 * MIB;
+    if available < min_bytes * 2 {
+        return Err(ProbeError::InvalidMeminfo(format!(
+            "insufficient available memory ({available} bytes) for CPU bandwidth probe"
+        )));
+    }
+    let effective_bytes = requested_bench_bytes.min(available / 4).max(min_bytes);
+
+    let cols = 4096usize;
+    let shape_tile = MatrixShape::new(1024, cols)
+        .map_err(|err| ProbeError::InvalidReport(format!("invalid probe matrix shape: {err}")))?;
+    let sb_per_row = shape_tile.super_blocks_per_row();
+    let row_bytes = sb_per_row * core::mem::size_of::<Iq4XsBlock>();
+    let target_usize = usize::try_from(effective_bytes)
+        .map_err(|_| ProbeError::InvalidReport("CPU bench buffer size overflow".to_owned()))?;
+    let total_rows = (target_usize / row_bytes).max(64);
+    let tile_rows = total_rows.min(1024);
+
+    let block = Iq4XsBlock::from_parts(0x3800, 0x5a5a, [0x12, 0x34, 0x56, 0x78], [0x5a; 128]);
+    let cold_weights = vec![block; total_rows * sb_per_row];
+    let mut raw_act = [0.0_f32; QK_K];
+    for (idx, val) in raw_act.iter_mut().enumerate() {
+        *val = ((idx as f32) - 128.0) * 0.01;
+    }
+    let act_block = Q8KBlock::quantize(&raw_act)
+        .map_err(|err| ProbeError::InvalidReport(format!("Q8_K quantize failed: {err}")))?;
+    let acts = vec![act_block; sb_per_row];
+
+    let threads = std::thread::available_parallelism()
+        .map(core::num::NonZeroUsize::get)
+        .unwrap_or(DEFAULT_CPU_THREADS)
+        .clamp(1, 32);
+    let mut cpu = CpuBackend::new(
+        format!("Host {} CPU", arch.as_str()),
+        system_memory_bytes,
+        1.0,
+        DEFAULT_CPU_CACHE_BYTES,
+        tile_rows,
+        threads,
+    )?;
+    let mut out = vec![0.0_f32; tile_rows];
+    let col_batch = ColumnBatch::new(1)
+        .map_err(|err| ProbeError::InvalidReport(format!("invalid column batch: {err}")))?;
+
+    let sweep_once = |backend: &mut CpuBackend, sink: &mut [f32]| -> Result<usize, ProbeError> {
+        let mut row_cursor = 0usize;
+        let mut bytes_read = 0usize;
+        while row_cursor < total_rows {
+            let chunk_rows = (total_rows - row_cursor).min(tile_rows);
+            let shape = MatrixShape::new(chunk_rows, cols).map_err(|err| {
+                ProbeError::InvalidReport(format!("invalid tile matrix shape: {err}"))
+            })?;
+            let rows = RowRange::new(0, chunk_rows, chunk_rows)
+                .map_err(|err| ProbeError::InvalidReport(format!("invalid row range: {err}")))?;
+            let w_start = row_cursor * sb_per_row;
+            let w_end = w_start + chunk_rows * sb_per_row;
+            let job = RowSliceJob {
+                shape,
+                rows,
+                columns: col_batch,
+                weight_blocks: &cold_weights[w_start..w_end],
+                activation_blocks: &acts,
+            };
+            let pending = backend.submit_row_slice(&job)?;
+            backend.finish_row_slice(pending, &mut sink[..chunk_rows])?;
+            bytes_read += chunk_rows * row_bytes;
+            row_cursor += chunk_rows;
+        }
+        Ok(bytes_read)
+    };
+
+    // Warmup sweep.
+    let _ = sweep_once(&mut cpu, &mut out)?;
+
+    let passes: u32 = if effective_bytes >= 512 * MIB { 2 } else { 4 };
+    let t0 = Instant::now();
+    let mut total_bytes_read = 0usize;
+    for _ in 0..passes {
+        total_bytes_read = total_bytes_read.saturating_add(sweep_once(&mut cpu, &mut out)?);
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    if secs <= 0.0 || !secs.is_finite() {
+        return Err(ProbeError::InvalidReport(
+            "non-positive elapsed duration during CPU streaming-read probe".to_owned(),
+        ));
+    }
+    let gbps = (total_bytes_read as f64) / (secs * 1e9);
+    let caps = DeviceCapabilities::new(
+        DeviceKind::Cpu,
+        format!("Host {} CPU", arch.as_str()),
+        MemoryTopology::UnifiedFlat,
+        system_memory_bytes,
+        gbps,
+        DEFAULT_CPU_CACHE_BYTES,
+        vec![WeightFormat::CpuTiledIq4Xs],
+        QuantType::ALL.to_vec(),
+    )?;
+    Ok(caps)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KfdTopologySummary {
+    gfx_name: Option<String>,
+    lds_bytes: Option<u64>,
+    is_apu: bool,
+}
+
+fn parse_kfd_gfx_target_version(ver: u64) -> Option<String> {
+    if ver < 90_000 {
+        return None;
+    }
+    let major = ver / 10_000;
+    let minor = (ver / 100) % 100;
+    let stepping = ver % 100;
+    if minor > 0xf || stepping > 0xf {
+        return None;
+    }
+    Some(format!("gfx{major}{minor:x}{stepping:x}"))
+}
+
+fn read_kfd_topology_summary(sysfs_root: &Path) -> Option<KfdTopologySummary> {
+    let nodes_dir = sysfs_root
+        .join("class")
+        .join("kfd")
+        .join("kfd")
+        .join("topology")
+        .join("nodes");
+    let entries = fs::read_dir(&nodes_dir).ok()?;
+    let mut node_dirs: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if let Ok(idx) = s.parse::<u32>() {
+            node_dirs.push((idx, entry.path()));
+        }
+    }
+    node_dirs.sort_by_key(|(idx, _)| *idx);
+
+    for (_idx, dir) in node_dirs {
+        let props = read_sysfs_string(&dir.join("properties")).ok()?;
+        let mut simd_count: u64 = 0;
+        let mut cpu_cores_count: u64 = 0;
+        let mut gfx_ver: u64 = 0;
+        let mut lds_kb: u64 = 0;
+        for line in props.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(k), Some(v_raw)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let Ok(v) = v_raw.parse::<u64>() else {
+                continue;
+            };
+            match k {
+                "simd_count" => simd_count = v,
+                "cpu_cores_count" => cpu_cores_count = v,
+                "gfx_target_version" => gfx_ver = v,
+                "lds_size_in_kb" => lds_kb = v,
+                _ => {}
+            }
+        }
+        if simd_count == 0 {
+            continue;
+        }
+        return Some(KfdTopologySummary {
+            gfx_name: parse_kfd_gfx_target_version(gfx_ver),
+            lds_bytes: (lds_kb > 0).then(|| lds_kb.saturating_mul(1024)),
+            is_apu: cpu_cores_count > 0,
+        });
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SysfsAccelerator {
+    vendor: ProbeVendor,
+    driver: ProbeDriver,
+    pci_id: String,
+    dev_dir: PathBuf,
+}
+
+fn parse_uevent_driver_and_pci(
+    uevent: &str,
+    dev_dir: &Path,
+) -> Option<(ProbeVendor, ProbeDriver, String)> {
+    let mut driver_raw: Option<&str> = None;
+    let mut pci_raw: Option<&str> = None;
+    for line in uevent.lines() {
+        if let Some(d) = line.strip_prefix("DRIVER=") {
+            driver_raw = Some(d.trim());
+        } else if let Some(p) = line.strip_prefix("PCI_ID=") {
+            pci_raw = Some(p.trim());
+        }
+    }
+    let (vendor, driver) = match driver_raw? {
+        "amdgpu" => (ProbeVendor::Amd, ProbeDriver::Amdgpu),
+        "xe" => (ProbeVendor::Intel, ProbeDriver::Xe),
+        "nvidia" => (ProbeVendor::Nvidia, ProbeDriver::Nvidia),
+        _ => return None,
+    };
+
+    let pci_source = match pci_raw {
+        Some(p) => p.to_owned(),
+        None => {
+            let v = read_sysfs_string(&dev_dir.join("vendor")).ok()?;
+            let d = read_sysfs_string(&dev_dir.join("device")).ok()?;
+            format!("{}:{}", v.trim(), d.trim())
+        }
+    };
+    Some((vendor, driver, pci_source))
+}
+
+fn discover_sysfs_accelerator(sysfs_root: &Path) -> Result<Option<SysfsAccelerator>, ProbeError> {
+    let drm_dir = sysfs_root.join("class").join("drm");
+    if let Ok(read_dir) = fs::read_dir(&drm_dir) {
+        let mut cards: Vec<(u32, PathBuf)> = Vec::new();
+        for entry in read_dir {
+            let entry = entry.map_err(|err| ProbeError::Io {
+                path: drm_dir.clone(),
+                detail: err.to_string(),
+            })?;
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if let Some(digits) = name.strip_prefix("card")
+                && !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(idx) = digits.parse::<u32>()
+            {
+                cards.push((idx, entry.path().join("device")));
+            }
+        }
+        cards.sort_by_key(|(idx, _)| *idx);
+
+        for (_idx, dev_dir) in cards {
+            let Ok(uevent) = read_sysfs_string(&dev_dir.join("uevent")) else {
+                continue;
+            };
+            let Some((vendor, driver, pci_source)) = parse_uevent_driver_and_pci(&uevent, &dev_dir)
+            else {
+                continue;
+            };
+            let (v_prefix, pci_id) = normalize_pci_id(&pci_source, vendor)?;
+            if v_prefix != vendor.expected_pci_vendor() {
+                return Err(ProbeError::InvalidPciId(format!(
+                    "`{pci_source}` does not match driver {driver:?}"
+                )));
+            }
+            return Ok(Some(SysfsAccelerator {
+                vendor,
+                driver,
+                pci_id,
+                dev_dir,
+            }));
+        }
+    }
+
+    // Headless NVIDIA nodes without `nvidia-drm` still expose `DRIVER=nvidia` under `bus/pci/devices`.
+    let pci_devices_dir = sysfs_root.join("bus").join("pci").join("devices");
+    if let Ok(read_dir) = fs::read_dir(&pci_devices_dir) {
+        let mut slots: Vec<(String, PathBuf)> = Vec::new();
+        for entry in read_dir.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                slots.push((name.to_owned(), entry.path()));
+            }
+        }
+        slots.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (_slot, dev_dir) in slots {
+            let Ok(uevent) = read_sysfs_string(&dev_dir.join("uevent")) else {
+                continue;
+            };
+            let Some((vendor, driver, pci_source)) = parse_uevent_driver_and_pci(&uevent, &dev_dir)
+            else {
+                continue;
+            };
+            if driver != ProbeDriver::Nvidia {
+                continue;
+            }
+            let (v_prefix, pci_id) = normalize_pci_id(&pci_source, vendor)?;
+            if v_prefix != vendor.expected_pci_vendor() {
+                return Err(ProbeError::InvalidPciId(format!(
+                    "`{pci_source}` does not match driver {driver:?}"
+                )));
+            }
+            return Ok(Some(SysfsAccelerator {
+                vendor,
+                driver,
+                pci_id,
+                dev_dir,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
+fn parse_required_sysfs_u64(dev_dir: &Path, file_name: &str) -> Result<u64, ProbeError> {
+    let path = dev_dir.join(file_name);
+    let raw = read_sysfs_string(&path).map_err(|_| {
+        ProbeError::InvalidSysfs(format!(
+            "missing required sysfs attribute `{}`",
+            path.display()
+        ))
+    })?;
+    let trimmed = raw.trim();
+    trimmed.parse::<u64>().map_err(|err| {
+        ProbeError::InvalidSysfs(format!(
+            "invalid integer `{trimmed}` in `{}`: {err}",
+            path.display()
+        ))
+    })
+}
+
+fn probe_node_with(
+    cfg: &ProbeCliConfig,
+    arch: ProbeArch,
+    page_size_bytes: u64,
+    runtime: &dyn RuntimeAcceleratorProbe,
+) -> Result<NodeProbeReport, ProbeError> {
+    validate_page_size(page_size_bytes)?;
+    let meminfo_bytes =
+        read_bounded(&cfg.proc_meminfo, MAX_MEMINFO_BYTES).map_err(|err| ProbeError::Io {
+            path: cfg.proc_meminfo.clone(),
+            detail: err.to_string(),
+        })?;
+    let meminfo_text = String::from_utf8(meminfo_bytes).map_err(|err| ProbeError::Io {
+        path: cfg.proc_meminfo.clone(),
+        detail: format!("invalid UTF-8: {err}"),
+    })?;
+    let meminfo = parse_proc_meminfo(&meminfo_text)?;
+
+    let bench_bytes = match cfg.bench_mib {
+        Some(mib) => Some(
+            mib.checked_mul(MIB)
+                .ok_or_else(|| ProbeError::CliUsage("--bench-mib byte overflow".to_owned()))?,
+        ),
+        None => None,
+    };
+
+    let cpu_caps = match bench_bytes {
+        Some(bytes) => Some(measure_cpu_streaming_read_gbps(
+            arch,
+            meminfo.mem_total_bytes,
+            meminfo.mem_available_bytes,
+            bytes,
+        )?),
+        None => None,
+    };
+    let cpu_bandwidth_gbps = cpu_caps
+        .as_ref()
+        .map(DeviceCapabilities::sustained_bandwidth_gbps);
+
+    let sysfs_accel = discover_sysfs_accelerator(&cfg.sysfs_root)?;
+    let nv_smi = runtime.query_nvidia_smi();
+
+    match sysfs_accel {
+        Some(accel) if accel.driver == ProbeDriver::Amdgpu => {
+            let vram = parse_required_sysfs_u64(&accel.dev_dir, "mem_info_vram_total")?;
+            let gtt = parse_required_sysfs_u64(&accel.dev_dir, "mem_info_gtt_total")?;
+            if vram == 0 && gtt == 0 {
+                return Err(ProbeError::InvalidSysfs(
+                    "amdgpu reported zero bytes for both mem_info_vram_total and mem_info_gtt_total"
+                        .to_owned(),
+                ));
+            }
+            let kfd = read_kfd_topology_summary(&cfg.sysfs_root);
+
+            if let Some((live_caps, measured_gpu_bw)) = runtime.probe_live_hip(bench_bytes)? {
+                let ts = if measured_gpu_bw.is_some() || cpu_bandwidth_gbps.is_some() {
+                    Some(runtime.now_rfc3339()?)
+                } else {
+                    None
+                };
+                if measured_gpu_bw.is_some() {
+                    return NodeProbeReport::from_device_capabilities(
+                        &live_caps,
+                        HostProbeContext {
+                            arch,
+                            driver: ProbeDriver::Amdgpu,
+                            pci_id: accel.pci_id,
+                            order: HIP_REFERENCE_ORDER,
+                            system_memory_bytes: meminfo.mem_total_bytes,
+                            vram_bytes: Some(vram),
+                            gtt_bytes: Some(gtt),
+                            page_size_bytes,
+                            cpu_capabilities: cpu_caps,
+                            measured_at: ts,
+                        },
+                    );
+                }
+                let sram_u64 = u64::try_from(live_caps.on_chip_sram_bytes()).map_err(|_| {
+                    ProbeError::InvalidReport("on_chip_sram_bytes overflow".to_owned())
+                })?;
+                return NodeProbeReport {
+                    arch,
+                    vendor: ProbeVendor::Amd,
+                    driver: ProbeDriver::Amdgpu,
+                    pci_id: accel.pci_id,
+                    device_name: live_caps.name().to_owned(),
+                    order_id: HIP_REFERENCE_ORDER.order_id().to_owned(),
+                    memory_topology: live_caps.memory_topology().into(),
+                    memory_bytes: live_caps.memory_bytes(),
+                    system_memory_bytes: meminfo.mem_total_bytes,
+                    vram_bytes: Some(vram),
+                    gtt_bytes: Some(gtt),
+                    page_size_bytes,
+                    gpu_bandwidth_gbps: None,
+                    cpu_bandwidth_gbps,
+                    on_chip_sram_bytes: Some(sram_u64),
+                    supported_formats: vec![WeightFormatWire::GpuWarpIq4Xs],
+                    supported_quants: HIP_SUPPORTED_QUANTS
+                        .iter()
+                        .copied()
+                        .map(QuantTypeWire::from)
+                        .collect(),
+                    measured_at: ts,
+                }
+                .validated();
+            }
+
+            let is_apu = kfd.as_ref().is_some_and(|k| k.is_apu);
+            let topology = if is_apu {
+                MemoryTopology::UnifiedWithCarveOut
+            } else {
+                MemoryTopology::Discrete
+            };
+            let memory_bytes = if is_apu {
+                vram.saturating_add(gtt).max(1)
+            } else {
+                vram.max(gtt)
+            };
+            let device_name = kfd
+                .as_ref()
+                .and_then(|k| k.gfx_name.clone())
+                .unwrap_or_else(|| format!("AMD GPU ({})", accel.pci_id));
+            let sram_bytes = kfd
+                .as_ref()
+                .and_then(|k| k.lds_bytes)
+                .unwrap_or(DEFAULT_AMD_LDS_BYTES);
+            let measured_at = if cpu_bandwidth_gbps.is_some() {
+                Some(runtime.now_rfc3339()?)
+            } else {
+                None
+            };
+            NodeProbeReport {
+                arch,
+                vendor: ProbeVendor::Amd,
+                driver: ProbeDriver::Amdgpu,
+                pci_id: accel.pci_id,
+                device_name,
+                order_id: HIP_REFERENCE_ORDER.order_id().to_owned(),
+                memory_topology: topology.into(),
+                memory_bytes,
+                system_memory_bytes: meminfo.mem_total_bytes,
+                vram_bytes: Some(vram),
+                gtt_bytes: Some(gtt),
+                page_size_bytes,
+                gpu_bandwidth_gbps: None,
+                cpu_bandwidth_gbps,
+                on_chip_sram_bytes: Some(sram_bytes),
+                supported_formats: vec![WeightFormatWire::GpuWarpIq4Xs],
+                supported_quants: HIP_SUPPORTED_QUANTS
+                    .iter()
+                    .copied()
+                    .map(QuantTypeWire::from)
+                    .collect(),
+                measured_at,
+            }
+            .validated()
+        }
+        Some(accel) if accel.driver == ProbeDriver::Xe => {
+            if let Ok(entries) = fs::read_dir(&accel.dev_dir) {
+                for item in entries.flatten() {
+                    if item
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("mem_info_"))
+                    {
+                        return Err(ProbeError::InvalidSysfs(
+                            "unexpected mem_info_* sysfs pool on Intel xe iGPU".to_owned(),
+                        ));
+                    }
+                }
+            }
+            let label = read_sysfs_string(&accel.dev_dir.join("label"))
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Intel Xe Graphics ({})", accel.pci_id));
+            let measured_at = if cpu_bandwidth_gbps.is_some() {
+                Some(runtime.now_rfc3339()?)
+            } else {
+                None
+            };
+            NodeProbeReport {
+                arch,
+                vendor: ProbeVendor::Intel,
+                driver: ProbeDriver::Xe,
+                pci_id: accel.pci_id,
+                device_name: label,
+                order_id: ReferenceOrder::IeeeLane32.order_id().to_owned(),
+                memory_topology: MemoryTopologyWire::UnifiedFlat,
+                memory_bytes: meminfo.mem_total_bytes,
+                system_memory_bytes: meminfo.mem_total_bytes,
+                vram_bytes: None,
+                gtt_bytes: None,
+                page_size_bytes,
+                gpu_bandwidth_gbps: None,
+                cpu_bandwidth_gbps,
+                on_chip_sram_bytes: Some(DEFAULT_INTEL_SLM_BYTES),
+                supported_formats: Vec::new(),
+                supported_quants: Vec::new(),
+                measured_at,
+            }
+            .validated()
+        }
+        Some(accel) => {
+            let pci_id = nv_smi
+                .as_ref()
+                .map(|q| q.pci_id.clone())
+                .unwrap_or(accel.pci_id);
+            build_nvidia_probe_report(
+                arch,
+                pci_id,
+                page_size_bytes,
+                meminfo.mem_total_bytes,
+                cpu_caps,
+                nv_smi.as_ref(),
+                bench_bytes,
+                runtime,
+            )
+        }
+        None => {
+            let Some(nv) = nv_smi else {
+                return Err(ProbeError::NoSupportedAccelerator {
+                    sysfs_root: cfg.sysfs_root.clone(),
+                });
+            };
+            build_nvidia_probe_report(
+                arch,
+                nv.pci_id.clone(),
+                page_size_bytes,
+                meminfo.mem_total_bytes,
+                cpu_caps,
+                Some(&nv),
+                bench_bytes,
+                runtime,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_nvidia_probe_report(
+    arch: ProbeArch,
+    pci_id: String,
+    page_size_bytes: u64,
+    system_memory_bytes: u64,
+    cpu_caps: Option<DeviceCapabilities>,
+    nv_smi: Option<&NvidiaDeviceQuery>,
+    bench_bytes: Option<u64>,
+    runtime: &dyn RuntimeAcceleratorProbe,
+) -> Result<NodeProbeReport, ProbeError> {
+    let cpu_bandwidth_gbps = cpu_caps
+        .as_ref()
+        .map(DeviceCapabilities::sustained_bandwidth_gbps);
+
+    if let Some((live_caps, measured_gpu_bw)) = runtime.probe_live_cuda(bench_bytes)? {
+        let vram_bytes = match live_caps.memory_topology() {
+            MemoryTopology::UnifiedFlat => None,
+            MemoryTopology::Discrete
+            | MemoryTopology::UnifiedWithCarveOut
+            | MemoryTopology::TwoTierNuma => Some(live_caps.memory_bytes()),
+        };
+        let ts = if measured_gpu_bw.is_some() || cpu_bandwidth_gbps.is_some() {
+            Some(runtime.now_rfc3339()?)
+        } else {
+            None
+        };
+        if measured_gpu_bw.is_some() {
+            return NodeProbeReport::from_device_capabilities(
+                &live_caps,
+                HostProbeContext {
+                    arch,
+                    driver: ProbeDriver::Nvidia,
+                    pci_id,
+                    order: CUDA_REFERENCE_ORDER,
+                    system_memory_bytes,
+                    vram_bytes,
+                    gtt_bytes: None,
+                    page_size_bytes,
+                    cpu_capabilities: cpu_caps,
+                    measured_at: ts,
+                },
+            );
+        }
+        let sram_u64 = u64::try_from(live_caps.on_chip_sram_bytes())
+            .map_err(|_| ProbeError::InvalidReport("on_chip_sram_bytes overflow".to_owned()))?;
+        return NodeProbeReport {
+            arch,
+            vendor: ProbeVendor::Nvidia,
+            driver: ProbeDriver::Nvidia,
+            pci_id,
+            device_name: live_caps.name().to_owned(),
+            order_id: CUDA_REFERENCE_ORDER.order_id().to_owned(),
+            memory_topology: live_caps.memory_topology().into(),
+            memory_bytes: live_caps.memory_bytes(),
+            system_memory_bytes,
+            vram_bytes,
+            gtt_bytes: None,
+            page_size_bytes,
+            gpu_bandwidth_gbps: None,
+            cpu_bandwidth_gbps,
+            on_chip_sram_bytes: Some(sram_u64),
+            supported_formats: vec![WeightFormatWire::GpuWarpIq4Xs],
+            supported_quants: CUDA_SUPPORTED_QUANTS
+                .iter()
+                .copied()
+                .map(QuantTypeWire::from)
+                .collect(),
+            measured_at: ts,
+        }
+        .validated();
+    }
+
+    let (device_name, vram_bytes) = match nv_smi {
+        Some(q) => (q.name.clone(), q.memory_total_bytes),
+        None => (format!("NVIDIA GPU ({pci_id})"), None),
+    };
+    let (topology, memory_bytes) = match vram_bytes {
+        Some(vram) => (MemoryTopologyWire::Discrete, vram),
+        None => (MemoryTopologyWire::UnifiedFlat, system_memory_bytes),
+    };
+    let measured_at = if cpu_bandwidth_gbps.is_some() {
+        Some(runtime.now_rfc3339()?)
+    } else {
+        None
+    };
+
+    NodeProbeReport {
+        arch,
+        vendor: ProbeVendor::Nvidia,
+        driver: ProbeDriver::Nvidia,
+        pci_id,
+        device_name,
+        order_id: CUDA_REFERENCE_ORDER.order_id().to_owned(),
+        memory_topology: topology,
+        memory_bytes,
+        system_memory_bytes,
+        vram_bytes,
+        gtt_bytes: None,
+        page_size_bytes,
+        gpu_bandwidth_gbps: None,
+        cpu_bandwidth_gbps,
+        on_chip_sram_bytes: Some(DEFAULT_NVIDIA_SMEM_BYTES),
+        supported_formats: vec![WeightFormatWire::GpuWarpIq4Xs],
+        supported_quants: CUDA_SUPPORTED_QUANTS
+            .iter()
+            .copied()
+            .map(QuantTypeWire::from)
+            .collect(),
+        measured_at,
+    }
+    .validated()
+}
+
+/// Entry point for `fwe probe-node`.
+pub fn cmd_probe_node(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let env_sysfs = env::var_os(ENV_SYSFS_ROOT).map(PathBuf::from);
+    let cfg = parse_cli_args(args, env_sysfs)?;
+    let arch = ProbeArch::detect_host()?;
+    let page_size_bytes = detect_host_page_size_bytes(Path::new(DEFAULT_PROC_SMAPS))?;
+    let report = probe_node_with(&cfg, arch, page_size_bytes, &LiveRuntimeProbe)?;
+    let json_line = report.to_json_line()?;
+    let _ = NodeProbeReport::parse_json(&json_line)?;
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{json_line}")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::ffi::CStr;
+    use fwe_core::backend::{
+        CompiledModule, DevicePtr, FnHandle, HostBuffer, HostKind, ModuleHandle, SharedHostRegion,
+    };
+
+    fn s_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[derive(Debug, Default)]
+    struct StubRuntimeProbe {
+        nv_smi: Option<NvidiaDeviceQuery>,
+        live_cuda: Option<(DeviceCapabilities, Option<f64>)>,
+        live_hip: Option<(DeviceCapabilities, Option<f64>)>,
+    }
+
+    impl RuntimeAcceleratorProbe for StubRuntimeProbe {
+        fn query_nvidia_smi(&self) -> Option<NvidiaDeviceQuery> {
+            self.nv_smi.clone()
+        }
+
+        fn probe_live_cuda(
+            &self,
+            _bench_bytes: Option<u64>,
+        ) -> Result<Option<(DeviceCapabilities, Option<f64>)>, ProbeError> {
+            Ok(self.live_cuda.clone())
+        }
+
+        fn probe_live_hip(
+            &self,
+            _bench_bytes: Option<u64>,
+        ) -> Result<Option<(DeviceCapabilities, Option<f64>)>, ProbeError> {
+            Ok(self.live_hip.clone())
+        }
+
+        fn now_rfc3339(&self) -> Result<String, ProbeError> {
+            Ok("2026-12-19T00:00:00Z".to_owned())
+        }
+    }
+
+    #[test]
+    fn amdgpu_sysfs_and_kfd_probe_skips_bmc_and_roundtrips_device_capabilities()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let sysfs = dir.path().join("sys");
+        let meminfo_path = dir.path().join("meminfo");
+        fs::write(
+            &meminfo_path,
+            "MemTotal:       64172032 kB\nMemFree:        59820144 kB\nMemAvailable:   61240320 kB\n",
+        )?;
+
+        // card0 is a BMC display adapter (`DRIVER=ast`) and `card1-DP-1` is a connector entry; both are skipped.
+        let card0_dev = sysfs.join("class/drm/card0/device");
+        fs::create_dir_all(&card0_dev)?;
+        fs::write(card0_dev.join("uevent"), "DRIVER=ast\nPCI_ID=1A03:2000\n")?;
+        fs::create_dir_all(sysfs.join("class/drm/card1-DP-1"))?;
+
+        let card1_dev = sysfs.join("class/drm/card1/device");
+        fs::create_dir_all(&card1_dev)?;
+        fs::write(
+            card1_dev.join("uevent"),
+            "DRIVER=amdgpu\nPCI_CLASS=38000\nPCI_ID=1002:1586\n",
+        )?;
+        fs::write(card1_dev.join("mem_info_vram_total"), "137438953472\n")?;
+        fs::write(card1_dev.join("mem_info_gtt_total"), "33285996544\n")?;
+
+        // KFD node 0 has `gfx_target_version 110501` (`gfx1151`), `lds_size_in_kb 64`, and APU `cpu_cores_count > 0`.
+        let kfd_node0 = sysfs.join("class/kfd/kfd/topology/nodes/0");
+        fs::create_dir_all(&kfd_node0)?;
+        fs::write(
+            kfd_node0.join("properties"),
+            "cpu_cores_count 32\nsimd_count 80\ngfx_target_version 110501\nlds_size_in_kb 64\n",
+        )?;
+
+        let cfg = ProbeCliConfig {
+            sysfs_root: sysfs,
+            proc_meminfo: meminfo_path,
+            bench_mib: Some(4),
+        };
+        let hip_caps = DeviceCapabilities::new(
+            DeviceKind::Hip,
+            "gfx1151",
+            MemoryTopology::UnifiedWithCarveOut,
+            137_438_953_472,
+            241.5,
+            65_536,
+            vec![WeightFormat::GpuWarpIq4Xs],
+            HIP_SUPPORTED_QUANTS.to_vec(),
+        )?;
+        let stub = StubRuntimeProbe {
+            live_hip: Some((hip_caps.clone(), Some(241.5))),
+            ..Default::default()
+        };
+        let report = probe_node_with(&cfg, ProbeArch::Amd64, 4096, &stub)?;
+        assert_eq!(report.vendor, ProbeVendor::Amd);
+        assert_eq!(report.driver, ProbeDriver::Amdgpu);
+        assert_eq!(report.pci_id, "1002:1586");
+        assert_eq!(report.device_name, "gfx1151");
+        assert_eq!(report.order_id, "ieee-lane32@v1");
+        assert_eq!(
+            report.memory_topology,
+            MemoryTopologyWire::UnifiedWithCarveOut
+        );
+        assert_eq!(report.vram_bytes, Some(137_438_953_472));
+        assert_eq!(report.gtt_bytes, Some(33_285_996_544));
+        assert_eq!(report.page_size_bytes, 4096);
+        assert!(report.cpu_bandwidth_gbps.is_some_and(|bw| bw > 0.0));
+
+        let json_line = report.to_json_line()?;
+        assert!(!json_line.contains('\n'));
+        let reparsed = NodeProbeReport::parse_json(&json_line)?;
+        assert_eq!(reparsed, report);
+        assert_eq!(reparsed.to_device_capabilities()?, Some(hip_caps));
+        assert!(reparsed.to_host_cpu_capabilities()?.is_some());
+
+        // Sysfs-only fallback (when live HIP runtime is absent) still resolves `gfx1151` and `UnifiedWithCarveOut` from KFD.
+        let sysfs_only_cfg = ProbeCliConfig {
+            bench_mib: None,
+            ..cfg
+        };
+        let sysfs_report = probe_node_with(
+            &sysfs_only_cfg,
+            ProbeArch::Amd64,
+            4096,
+            &StubRuntimeProbe::default(),
+        )?;
+        assert_eq!(sysfs_report.device_name, "gfx1151");
+        assert_eq!(
+            sysfs_report.memory_topology,
+            MemoryTopologyWire::UnifiedWithCarveOut
+        );
+        assert_eq!(sysfs_report.gpu_bandwidth_gbps, None);
+        assert_eq!(sysfs_report.cpu_bandwidth_gbps, None);
+        assert_eq!(sysfs_report.measured_at, None);
+        Ok(())
+    }
+
+    #[test]
+    fn xe_sysfs_probe_enforces_shared_memory_and_rejects_local_mem_info()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let sysfs = dir.path().join("sys");
+        let meminfo_path = dir.path().join("meminfo");
+        fs::write(
+            &meminfo_path,
+            "MemTotal:       65536000 kB\nMemAvailable:   60400000 kB\n",
+        )?;
+
+        let card0_dev = sysfs.join("class/drm/card0/device");
+        fs::create_dir_all(card0_dev.join("tile0/gt0"))?;
+        fs::write(
+            card0_dev.join("uevent"),
+            "DRIVER=xe\nPCI_CLASS=30000\nPCI_ID=8086:7D51\n",
+        )?;
+        fs::write(card0_dev.join("label"), "Intel Arc Graphics\n")?;
+
+        let cfg = ProbeCliConfig {
+            sysfs_root: sysfs,
+            proc_meminfo: meminfo_path,
+            bench_mib: None,
+        };
+        let report = probe_node_with(&cfg, ProbeArch::Amd64, 4096, &StubRuntimeProbe::default())?;
+        assert_eq!(report.vendor, ProbeVendor::Intel);
+        assert_eq!(report.driver, ProbeDriver::Xe);
+        assert_eq!(report.pci_id, "8086:7d51");
+        assert_eq!(report.device_name, "Intel Arc Graphics");
+        assert_eq!(report.order_id, "ieee-lane32@v1");
+        assert_eq!(report.memory_topology, MemoryTopologyWire::UnifiedFlat);
+        assert_eq!(report.vram_bytes, None);
+        assert_eq!(report.gtt_bytes, None);
+        assert_eq!(report.system_memory_bytes, 65_536_000 * 1024);
+
+        let json_line = report.to_json_line()?;
+        assert_eq!(NodeProbeReport::parse_json(&json_line)?, report);
+
+        // Stray `mem_info_vram_total` on an Intel `xe` iGPU is rejected.
+        fs::write(card0_dev.join("mem_info_vram_total"), "1048576\n")?;
+        assert!(
+            probe_node_with(&cfg, ProbeArch::Amd64, 4096, &StubRuntimeProbe::default()).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nvidia_probe_handles_64k_pages_nvml_pci_packing_two_tier_numa_and_uma()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let sysfs = dir.path().join("sys");
+        fs::create_dir_all(&sysfs)?;
+        let meminfo_path = dir.path().join("meminfo");
+        fs::write(
+            &meminfo_path,
+            "MemTotal:       462422016 kB\nMemAvailable:   448200000 kB\n",
+        )?;
+        let smaps_path = dir.path().join("smaps");
+        fs::write(
+            &smaps_path,
+            "ffffa0000000-ffffa0010000 r-xp 00000000 00:00 0\nSize:                 64 kB\nKernelPageSize:       64 kB\nMMUPageSize:          64 kB\n",
+        )?;
+        let page_size = detect_host_page_size_bytes(&smaps_path)?;
+        assert_eq!(page_size, 65_536);
+
+        let nv_query = parse_nvidia_smi_csv_line("0x234210DE, NVIDIA Hopper HBM3, 98304")?;
+        assert_eq!(nv_query.pci_id, "10de:2342");
+        assert_eq!(nv_query.memory_total_bytes, Some(98_304 * MIB));
+
+        let hopper_caps = DeviceCapabilities::new(
+            DeviceKind::Cuda,
+            "NVIDIA Hopper HBM3 (sm_90)",
+            MemoryTopology::TwoTierNuma,
+            103_079_215_104,
+            3620.0,
+            233_472,
+            vec![WeightFormat::GpuWarpIq4Xs],
+            CUDA_SUPPORTED_QUANTS.to_vec(),
+        )?;
+        let cfg = ProbeCliConfig {
+            sysfs_root: sysfs.clone(),
+            proc_meminfo: meminfo_path,
+            bench_mib: None,
+        };
+        let stub = StubRuntimeProbe {
+            nv_smi: Some(nv_query),
+            live_cuda: Some((hopper_caps.clone(), Some(3620.0))),
+            ..Default::default()
+        };
+        let report = probe_node_with(&cfg, ProbeArch::Arm64, page_size, &stub)?;
+        assert_eq!(report.arch, ProbeArch::Arm64);
+        assert_eq!(report.vendor, ProbeVendor::Nvidia);
+        assert_eq!(report.driver, ProbeDriver::Nvidia);
+        assert_eq!(report.pci_id, "10de:2342");
+        assert_eq!(report.order_id, "cuda-mmvq-fourwarp-fastmath@028082ef8");
+        assert_eq!(report.memory_topology, MemoryTopologyWire::TwoTierNuma);
+        assert_eq!(report.vram_bytes, Some(103_079_215_104));
+        assert_eq!(report.gtt_bytes, None);
+        assert_eq!(report.page_size_bytes, 65_536);
+
+        let json_line = report.to_json_line()?;
+        let reparsed = NodeProbeReport::parse_json(&json_line)?;
+        assert_eq!(reparsed.to_device_capabilities()?, Some(hopper_caps));
+
+        // Unified-memory NVIDIA SoC (`[N/A]` in `nvidia-smi` + PCI sysfs discovery without `nvidia-drm`).
+        let pci_slot = sysfs.join("bus/pci/devices/0000:01:00.0");
+        fs::create_dir_all(&pci_slot)?;
+        fs::write(pci_slot.join("uevent"), "DRIVER=nvidia\nPCI_ID=10DE:2E12\n")?;
+        let uma_smi = parse_nvidia_smi_csv_line("0x2E1210DE, NVIDIA Blackwell Integrated, [N/A]")?;
+        assert_eq!(uma_smi.memory_total_bytes, None);
+        let uma_report = probe_node_with(
+            &cfg,
+            ProbeArch::Arm64,
+            4096,
+            &StubRuntimeProbe {
+                nv_smi: Some(uma_smi),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(uma_report.pci_id, "10de:2e12");
+        assert_eq!(uma_report.vram_bytes, None);
+        assert_eq!(uma_report.memory_topology, MemoryTopologyWire::UnifiedFlat);
+        Ok(())
+    }
+
+    #[derive(Debug, Default)]
+    struct MockGpuBackend {
+        next_addr: u64,
+        launches: u32,
+    }
+
+    #[derive(Debug)]
+    struct MockTarget;
+
+    impl DeviceTarget for MockTarget {
+        fn id(&self) -> &str {
+            "mock_32"
+        }
+
+        fn lane_width(&self) -> u32 {
+            32
+        }
+
+        fn shared_bytes(&self) -> usize {
+            49_152
+        }
+
+        fn unified_memory(&self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockCompiler;
+
+    impl DeviceCodeCompiler for MockCompiler {
+        fn targets(&self) -> Result<Vec<String>, BackendError> {
+            Ok(vec!["mock_32".to_owned()])
+        }
+
+        fn compile(
+            &self,
+            unit: &KernelUnit,
+            target: &str,
+            _opts: &CompileOptions,
+        ) -> Result<CompiledModule, BackendError> {
+            CompiledModule::new(unit.name(), target, vec![0x7f, b'E', b'L', b'F'])
+        }
+    }
+
+    impl DeviceAllocator for MockGpuBackend {
+        fn alloc_device(&mut self, bytes: usize) -> Result<DevicePtr, BackendError> {
+            self.next_addr = self.next_addr.saturating_add(0x10_0000);
+            DevicePtr::new(self.next_addr, bytes)
+        }
+
+        fn alloc_host(&mut self, bytes: usize, kind: HostKind) -> Result<HostBuffer, BackendError> {
+            HostBuffer::new(1, kind, bytes, None)
+        }
+
+        fn register_host(&mut self, region: SharedHostRegion) -> Result<DevicePtr, BackendError> {
+            DevicePtr::new_read_only(0x20_0000, region.byte_len())
+        }
+
+        fn host_slice(&self, _buf: HostBuffer) -> Result<&[u8], BackendError> {
+            Err(BackendError::HardwareUnavailable("unused"))
+        }
+
+        fn host_slice_mut(&mut self, _buf: HostBuffer) -> Result<&mut [u8], BackendError> {
+            Err(BackendError::HardwareUnavailable("unused"))
+        }
+
+        fn free_device(&mut self, _ptr: DevicePtr) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        fn free_host(&mut self, _buf: HostBuffer) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        fn unregister_host(&mut self, _ptr: DevicePtr) -> Result<(), BackendError> {
+            Ok(())
+        }
+    }
+
+    impl Launch for MockGpuBackend {
+        fn load_module(&mut self, _module: &CompiledModule) -> Result<ModuleHandle, BackendError> {
+            Ok(ModuleHandle::new(0))
+        }
+
+        fn function(
+            &mut self,
+            _module: ModuleHandle,
+            name: &CStr,
+        ) -> Result<FnHandle, BackendError> {
+            if name == c"fwe_probe_stream_read" {
+                Ok(FnHandle::new(0))
+            } else {
+                Err(BackendError::InvalidCapability("unexpected kernel symbol"))
+            }
+        }
+
+        fn launch(
+            &mut self,
+            _func: FnHandle,
+            _grid: [u32; 3],
+            _block: [u32; 3],
+            _shared_bytes: u32,
+            args: &[KernelArg],
+            _stream: StreamHandle,
+        ) -> Result<(), BackendError> {
+            if args.len() != 3 {
+                return Err(BackendError::InvalidCapability("expected 3 kernel args"));
+            }
+            self.launches += 1;
+            std::thread::sleep(std::time::Duration::from_micros(50));
+            Ok(())
+        }
+
+        fn synchronize(&self, _stream: StreamHandle) -> Result<(), BackendError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gpu_streaming_benchmark_and_invariant_guards_reject_malformed_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut mock_gpu = MockGpuBackend::default();
+        let gbps = measure_gpu_streaming_read_gbps(
+            &mut mock_gpu,
+            &MockCompiler,
+            &MockTarget,
+            4 * 1024 * 1024,
+        )?;
+        assert!(gbps.is_finite() && gbps > 0.0);
+        // 1 warmup + 4 timed passes.
+        assert_eq!(mock_gpu.launches, 5);
+
+        assert_eq!(format_unix_secs_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_unix_secs_rfc3339(1_797_638_400),
+            "2026-12-19T00:00:00Z"
+        );
+        assert!(validate_rfc3339_utc("2026-12-19T00:00:00Z").is_ok());
+        assert!(validate_rfc3339_utc("2024-02-29T23:59:59.125Z").is_ok());
+        assert!(validate_rfc3339_utc("2026-02-29T00:00:00Z").is_err());
+        assert!(validate_rfc3339_utc("2026-12-19T00:00:00+00:00").is_err());
+
+        // CLI flag validation.
+        assert!(parse_cli_args(&s_args(&["--no-bench", "--bench-mib", "64"]), None).is_err());
+        assert!(parse_cli_args(&s_args(&["--bench-mib", "0"]), None).is_err());
+        assert!(parse_cli_args(&s_args(&["--bench-mib", "8192"]), None).is_err());
+        assert!(parse_cli_args(&s_args(&["--unknown"]), None).is_err());
+        let env_cfg = parse_cli_args(&s_args(&["--no-bench"]), Some(PathBuf::from("/host-sys")))?;
+        assert_eq!(env_cfg.sysfs_root, PathBuf::from("/host-sys"));
+        assert_eq!(env_cfg.bench_mib, None);
+
+        // Non-power-of-two page sizes, cross-vendor PCI IDs, and mismatched order IDs fail validation.
+        let bad_page = NodeProbeReport {
+            arch: ProbeArch::Amd64,
+            vendor: ProbeVendor::Amd,
+            driver: ProbeDriver::Amdgpu,
+            pci_id: "1002:1586".to_owned(),
+            device_name: "gfx1151".to_owned(),
+            order_id: "ieee-lane32@v1".to_owned(),
+            memory_topology: MemoryTopologyWire::Discrete,
+            memory_bytes: 1024,
+            system_memory_bytes: 1024,
+            vram_bytes: Some(1024),
+            gtt_bytes: Some(1024),
+            page_size_bytes: 6000,
+            gpu_bandwidth_gbps: None,
+            cpu_bandwidth_gbps: None,
+            on_chip_sram_bytes: None,
+            supported_formats: Vec::new(),
+            supported_quants: Vec::new(),
+            measured_at: None,
+        };
+        assert!(bad_page.clone().validated().is_err());
+
+        let mut wrong_order = bad_page;
+        wrong_order.page_size_bytes = 4096;
+        wrong_order.order_id = "cuda-mmvq-fourwarp-fastmath@028082ef8".to_owned();
+        assert!(wrong_order.validated().is_err());
+        Ok(())
+    }
+}
