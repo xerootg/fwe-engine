@@ -49,7 +49,7 @@ use fwe_runtime::scheduler::SplitMatMulScheduler;
 use fwe_runtime::speculate::draft_ngram_from_history;
 use fwe_runtime::stage_digest::{FORK_FNV_BASIS, fork_fnv1a64_update_f32};
 
-use crate::engine::load_engine;
+use crate::engine::{ModelLoaderRegistry, load_engine};
 use crate::gguf_model::FpgaSplitConfig;
 
 fn main() -> ExitCode {
@@ -203,7 +203,7 @@ fn cmd_inspect_spec() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn print_qwen4_config(title: &str, cfg: &Qwen4Config) {
+pub(crate) fn print_qwen4_config(title: &str, cfg: &Qwen4Config) {
     println!("=== {title} ===");
     println!(
         "layers: {} ({} GDN linear, {} QSA sparse), hidden={}, hc={}x (dim={}, lowrank={}), vocab={}, max_ctx={}",
@@ -261,16 +261,7 @@ fn cmd_inspect_gguf(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("GGUF Checkpoint");
-    match gguf.architecture() {
-        Some("qwen4exp") => {
-            let cfg = gguf.extract_qwen4_config()?;
-            print_qwen4_config(model_name, &cfg);
-        }
-        _ => {
-            let cfg = gguf.extract_qwen35_config()?;
-            print_model_config(model_name, &cfg);
-        }
-    }
+    ModelLoaderRegistry::builtin()?.inspect_gguf(model_name, &gguf)?;
 
     let total_tensors = gguf.tensors().len();
     let iq4xs_tensors = gguf
@@ -510,7 +501,7 @@ fn push_ffn_directives(
     Ok(())
 }
 
-fn print_model_config(label: &str, cfg: &ModelConfig) {
+pub(crate) fn print_model_config(label: &str, cfg: &ModelConfig) {
     println!("Model: {label}");
     println!(
         "Layers: {} total ({} linear attention / GDN, {} full attention / GQA)",

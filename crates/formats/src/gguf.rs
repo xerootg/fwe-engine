@@ -541,12 +541,9 @@ impl GgufFile {
         })
     }
 
-    /// Returns the GGUF `general.architecture` metadata string if present.
-    #[must_use]
-    pub fn architecture(&self) -> Option<&str> {
-        self.metadata
-            .get("general.architecture")
-            .and_then(GgufValue::as_str)
+    /// Returns the validated GGUF `general.architecture` metadata string.
+    pub fn architecture(&self) -> Result<&str, GgufError> {
+        read_architecture_meta(&self.metadata)
     }
 
     #[must_use]
@@ -1085,6 +1082,16 @@ impl ShardedGgufFile {
         self.shards.len()
     }
 
+    /// Unwraps a single-file `ShardedGgufFile` into its underlying `GgufFile` without re-opening
+    /// or re-parsing disk headers, returning `Err(self)` when the checkpoint spans multiple shards.
+    pub fn into_single_shard(mut self) -> Result<GgufFile, Self> {
+        if self.shards.len() == 1 {
+            Ok(self.shards.remove(0))
+        } else {
+            Err(self)
+        }
+    }
+
     /// Reads a metadata string array from shard 0 under explicit entry and byte caps.
     pub fn read_string_array(
         &mut self,
@@ -1109,8 +1116,8 @@ impl ShardedGgufFile {
         self.shards[0].metadata()
     }
 
-    #[must_use]
-    pub fn architecture(&self) -> Option<&str> {
+    /// Returns the validated GGUF `general.architecture` metadata string from shard 0.
+    pub fn architecture(&self) -> Result<&str, GgufError> {
         self.shards[0].architecture()
     }
 
@@ -1403,14 +1410,21 @@ fn meta_req_f64(
         .ok_or(GgufError::InvalidMetadataValue(key))
 }
 
+fn read_architecture_meta(metadata: &HashMap<String, GgufValue>) -> Result<&str, GgufError> {
+    match metadata.get("general.architecture") {
+        None => Err(GgufError::MissingMetadata("general.architecture")),
+        Some(val) => val
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(GgufError::InvalidMetadataValue("general.architecture")),
+    }
+}
+
 fn extract_qwen35_config_from<'a>(
     metadata: &HashMap<String, GgufValue>,
     lookup_tensor: impl Fn(&str) -> Option<&'a GgufTensorInfo>,
 ) -> Result<ModelConfig, GgufError> {
-    let arch = metadata
-        .get("general.architecture")
-        .and_then(GgufValue::as_str)
-        .ok_or(GgufError::MissingMetadata("general.architecture"))?;
+    let arch = read_architecture_meta(metadata)?;
     if arch != "qwen35" {
         return Err(GgufError::UnsupportedArchitecture(arch.to_owned()));
     }
@@ -1536,10 +1550,7 @@ fn extract_qwen4_config_from<'a>(
     metadata: &HashMap<String, GgufValue>,
     lookup_tensor: impl Fn(&str) -> Option<&'a GgufTensorInfo>,
 ) -> Result<Qwen4Config, GgufError> {
-    let arch = metadata
-        .get("general.architecture")
-        .and_then(GgufValue::as_str)
-        .ok_or(GgufError::MissingMetadata("general.architecture"))?;
+    let arch = read_architecture_meta(metadata)?;
     if arch != "qwen4exp" {
         return Err(GgufError::UnsupportedArchitecture(arch.to_owned()));
     }
