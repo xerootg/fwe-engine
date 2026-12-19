@@ -32,6 +32,7 @@ use fwe_core::rope::{MropePosition, RopeError, RopeTable};
 use fwe_core::tensor::MAX_BATCH_COLUMNS;
 
 use crate::cache::{CacheError, LayerKvBuffer};
+use crate::seq_state::{SeqFamily, SeqState};
 
 static NEXT_QWEN4_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1218,8 +1219,6 @@ struct Qwen4Scratch {
     expert_indices: Box<[usize]>,
     expert_weights: Box<[f32]>,
     // Final + MTP scratch
-    last_trunk_streams: Box<[f32]>,
-    last_mtp_streams: Box<[f32]>,
     final_hidden: Box<[f32]>,
     mtp_e_norm: Box<[f32]>,
     mtp_h_norm: Box<[f32]>,
@@ -1276,8 +1275,6 @@ impl Qwen4Scratch {
             router_logits: vec![0.0; k * dims.n_exp].into_boxed_slice(),
             expert_indices: vec![0usize; k * dims.top_k].into_boxed_slice(),
             expert_weights: vec![0.0; k * dims.top_k].into_boxed_slice(),
-            last_trunk_streams: vec![0.0; k * dims.hc_dim].into_boxed_slice(),
-            last_mtp_streams: vec![0.0; dims.hc_dim].into_boxed_slice(),
             final_hidden: vec![0.0; dims.h].into_boxed_slice(),
             mtp_e_norm: vec![0.0; dims.h].into_boxed_slice(),
             mtp_h_norm: vec![0.0; dims.hc_dim].into_boxed_slice(),
@@ -1311,7 +1308,11 @@ pub struct Qwen4Runner {
     config: Qwen4Config,
     dims: Qwen4ScratchDims,
     rope: RopeTable,
-    cache: Box<Qwen4Cache>,
+    max_seq_len: usize,
+    kv_precision: KvPrecision,
+    family: SeqFamily,
+    /// The bound conversation: layer caches plus the hidden columns the next step reads.
+    seq: Box<SeqState<Qwen4Cache>>,
     scratch: Box<Qwen4Scratch>,
     accel_gdn_layers: Vec<bool>,
     accel_qsa_layers: Vec<bool>,
@@ -1320,9 +1321,6 @@ pub struct Qwen4Runner {
     accel_mtp_qsa_idx: bool,
     accel_gdn_snap_counter: u64,
     accel_gdn_snap_seq: Option<u64>,
-    last_trunk_start_pos: usize,
-    last_trunk_k: usize,
-    last_mtp_pos: Option<usize>,
     profile_enabled: bool,
     profile: Qwen4ForwardProfile,
 }
@@ -1337,13 +1335,17 @@ impl Qwen4Runner {
         let dims = Qwen4ScratchDims::from_config(&config, max_seq_len)?;
         let rope = RopeTable::from_spec(config.rope());
         let num_layers = config.num_layers();
-        let cache = Qwen4Cache::new_boxed(config.clone(), max_seq_len, kv_precision)?;
+        let family = SeqFamily::unique();
+        let seq = Self::allocate_sequence(&config, dims, max_seq_len, kv_precision, family)?;
         let scratch = Qwen4Scratch::new_boxed(dims, config.vocab_size());
         Ok(Box::new(Self {
             config,
             dims,
             rope,
-            cache,
+            max_seq_len,
+            kv_precision,
+            family,
+            seq,
             scratch,
             accel_gdn_layers: vec![false; num_layers],
             accel_qsa_layers: vec![false; num_layers],
@@ -1352,12 +1354,57 @@ impl Qwen4Runner {
             accel_mtp_qsa_idx: false,
             accel_gdn_snap_counter: 0,
             accel_gdn_snap_seq: None,
-            last_trunk_start_pos: 0,
-            last_trunk_k: 0,
-            last_mtp_pos: None,
             profile_enabled: false,
             profile: Qwen4ForwardProfile::default(),
         }))
+    }
+
+    fn allocate_sequence(
+        config: &Qwen4Config,
+        dims: Qwen4ScratchDims,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+        family: SeqFamily,
+    ) -> Result<Box<SeqState<Qwen4Cache>>, Qwen4RunnerError> {
+        let cache = Qwen4Cache::new_boxed(config.clone(), max_seq_len, kv_precision)?;
+        SeqState::new(family, cache, dims.hc_dim, MAX_BATCH_COLUMNS, dims.hc_dim)
+            .ok_or(Qwen4RunnerError::Cache(CacheError::CapacityOverflow))
+    }
+
+    /// Allocates an empty conversation this runner can bind with [`Self::swap_sequence`].
+    pub fn new_sequence(&self) -> Result<Box<SeqState<Qwen4Cache>>, Qwen4RunnerError> {
+        Self::allocate_sequence(
+            &self.config,
+            self.dims,
+            self.max_seq_len,
+            self.kv_precision,
+            self.family,
+        )
+    }
+
+    /// Binds `seq` and hands back the conversation that was bound, in place.
+    ///
+    /// A pointer swap: no state is copied, so each conversation continues bit-identically.
+    /// Refused (nothing moves) while any layer holds accelerator-resident state, which a
+    /// [`SeqState`] cannot carry, or when `seq` was allocated by a runner of another shape.
+    pub fn swap_sequence(
+        &mut self,
+        seq: &mut Box<SeqState<Qwen4Cache>>,
+    ) -> Result<(), Qwen4RunnerError> {
+        if self.has_accel_state() {
+            return Err(Qwen4RunnerError::Backend(
+                "accelerator-resident layers hold one conversation and cannot be swapped"
+                    .to_owned(),
+            ));
+        }
+        if seq.family() != self.family {
+            return Err(Qwen4RunnerError::Backend(
+                "conversation state was allocated for a runner of another shape".to_owned(),
+            ));
+        }
+        std::mem::swap(&mut self.seq, seq);
+        self.accel_gdn_snap_seq = None;
+        Ok(())
     }
 
     pub fn set_profile_enabled(&mut self, enabled: bool) {
@@ -1404,12 +1451,12 @@ impl Qwen4Runner {
 
     #[must_use]
     pub fn cache(&self) -> &Qwen4Cache {
-        &self.cache
+        &self.seq.cache()
     }
 
     #[must_use]
     pub fn mtp_seq_len(&self) -> usize {
-        self.cache.mtp_seq_len()
+        self.seq.cache().mtp_seq_len()
     }
 
     /// Resets all host recurrent, KV, Indexer, PLE, and MTP caches for a new sequence.
@@ -1428,16 +1475,15 @@ impl Qwen4Runner {
     }
 
     fn reset_host_state(&mut self) {
-        self.cache.reset();
+        self.seq.cache_mut().reset();
         self.accel_gdn_layers.fill(false);
         self.accel_qsa_layers.fill(false);
         self.accel_qsa_idx_layers.fill(false);
         self.accel_mtp_qsa = false;
         self.accel_mtp_qsa_idx = false;
         self.accel_gdn_snap_seq = None;
-        self.last_trunk_start_pos = 0;
-        self.last_trunk_k = 0;
-        self.last_mtp_pos = None;
+        self.seq.trunk_mut().clear();
+        self.seq.draft_mut().clear();
     }
 
     /// Resets both host caches and accelerator-resident GDN/QSA layers for a fresh sequence.
@@ -1449,11 +1495,10 @@ impl Qwen4Runner {
             .reset_accel_gdn_layers()
             .and_then(|()| weights.reset_accel_qsa_layers())
         {
-            self.cache.poisoned = true;
+            self.seq.cache_mut().poisoned = true;
             self.accel_gdn_snap_seq = None;
-            self.last_trunk_start_pos = 0;
-            self.last_trunk_k = 0;
-            self.last_mtp_pos = None;
+            self.seq.trunk_mut().clear();
+            self.seq.draft_mut().clear();
             return Err(err);
         }
         self.reset_host_state();
@@ -1464,9 +1509,10 @@ impl Qwen4Runner {
     /// trunk + MTP + last-column HC-wide hidden state when the cache is not poisoned).
     pub fn allocate_trunk_snapshot(&self) -> Result<Box<Qwen4TrunkSnapshot>, Qwen4RunnerError> {
         let mut snap = self
-            .cache
+            .seq
+            .cache()
             .allocate_trunk_snapshot_filtered(Some(&self.accel_gdn_layers), self.accel_mtp_qsa)?;
-        if !self.cache.is_poisoned() {
+        if !self.seq.cache().is_poisoned() {
             self.capture_trunk_hidden_into(&mut snap);
         }
         Ok(snap)
@@ -1484,7 +1530,7 @@ impl Qwen4Runner {
                     .to_owned(),
             ));
         }
-        self.cache.capture_trunk_snapshot(snapshot)?;
+        self.seq.cache().capture_trunk_snapshot(snapshot)?;
         self.capture_trunk_hidden_into(snapshot);
         Ok(())
     }
@@ -1496,7 +1542,7 @@ impl Qwen4Runner {
         weights: &mut W,
         snapshot: &mut Qwen4TrunkSnapshot,
     ) -> Result<(), Qwen4RunnerError> {
-        self.cache.capture_trunk_snapshot_filtered(
+        self.seq.cache_mut().capture_trunk_snapshot_filtered(
             snapshot,
             Some(&self.accel_gdn_layers),
             self.accel_mtp_qsa,
@@ -1522,19 +1568,19 @@ impl Qwen4Runner {
                     .to_owned(),
             ));
         }
-        let mut snap = self.cache.snapshot_trunk()?;
+        let mut snap = self.seq.cache().snapshot_trunk()?;
         self.capture_trunk_hidden_into(&mut snap);
         Ok(snap)
     }
 
     fn capture_trunk_hidden_into(&self, snapshot: &mut Qwen4TrunkSnapshot) {
-        if self.last_trunk_k > 0 {
+        if self.seq.trunk().cols() > 0 {
             let hc_dim = self.dims.hc_dim;
-            let last_col = self.last_trunk_k - 1;
+            let last_col = self.seq.trunk().cols() - 1;
             snapshot.last_trunk_hidden.copy_from_slice(
-                &self.scratch.last_trunk_streams[last_col * hc_dim..(last_col + 1) * hc_dim],
+                &self.seq.trunk().buffer()[last_col * hc_dim..(last_col + 1) * hc_dim],
             );
-            snapshot.last_trunk_col_pos = self.last_trunk_start_pos.checked_add(last_col);
+            snapshot.last_trunk_col_pos = self.seq.trunk().start_pos().checked_add(last_col);
         } else {
             snapshot.last_trunk_col_pos = None;
         }
@@ -1549,11 +1595,10 @@ impl Qwen4Runner {
                     .to_owned(),
             ));
         }
-        if let Err(err) = self.cache.restore_trunk(snapshot) {
-            if self.cache.is_poisoned() {
-                self.last_trunk_start_pos = 0;
-                self.last_trunk_k = 0;
-                self.last_mtp_pos = None;
+        if let Err(err) = self.seq.cache_mut().restore_trunk(snapshot) {
+            if self.seq.cache_mut().is_poisoned() {
+                self.seq.trunk_mut().clear();
+                self.seq.draft_mut().clear();
             }
             return Err(err);
         }
@@ -1567,7 +1612,7 @@ impl Qwen4Runner {
         weights: &mut W,
         snapshot: &Qwen4TrunkSnapshot,
     ) -> Result<(), Qwen4RunnerError> {
-        if snapshot.cache_id != self.cache.cache_id {
+        if snapshot.cache_id != self.seq.cache_mut().cache_id {
             return Err(Qwen4RunnerError::SnapshotCacheMismatch);
         }
         let gdn_active = self.has_accel_gdn_layers();
@@ -1580,16 +1625,15 @@ impl Qwen4Runner {
         {
             return Err(Qwen4RunnerError::StaleSnapshot);
         }
-        if let Err(err) = self.cache.restore_trunk_filtered(
+        if let Err(err) = self.seq.cache_mut().restore_trunk_filtered(
             snapshot,
             Some(&self.accel_gdn_layers),
             Some(&self.accel_qsa_layers),
             mtp_qsa_active,
         ) {
-            if self.cache.is_poisoned() {
-                self.last_trunk_start_pos = 0;
-                self.last_trunk_k = 0;
-                self.last_mtp_pos = None;
+            if self.seq.cache_mut().is_poisoned() {
+                self.seq.trunk_mut().clear();
+                self.seq.draft_mut().clear();
             }
             return Err(err);
         }
@@ -1607,11 +1651,10 @@ impl Qwen4Runner {
             Ok(())
         })();
         if let Err(err) = device_res {
-            self.cache.poisoned = true;
+            self.seq.cache_mut().poisoned = true;
             self.accel_gdn_snap_seq = None;
-            self.last_trunk_start_pos = 0;
-            self.last_trunk_k = 0;
-            self.last_mtp_pos = None;
+            self.seq.trunk_mut().clear();
+            self.seq.draft_mut().clear();
             return Err(err);
         }
         self.accel_gdn_snap_seq = None;
@@ -1631,14 +1674,13 @@ impl Qwen4Runner {
     fn restore_trunk_hidden_from(&mut self, snapshot: &Qwen4TrunkSnapshot) {
         if let Some(col_pos) = snapshot.last_trunk_col_pos {
             let hc_dim = self.dims.hc_dim;
-            self.scratch.last_trunk_streams[..hc_dim].copy_from_slice(&snapshot.last_trunk_hidden);
-            self.last_trunk_start_pos = col_pos;
-            self.last_trunk_k = 1;
+            self.seq.trunk_mut().buffer_mut()[..hc_dim]
+                .copy_from_slice(&snapshot.last_trunk_hidden);
+            self.seq.trunk_mut().set_valid(col_pos, 1);
         } else {
-            self.last_trunk_start_pos = 0;
-            self.last_trunk_k = 0;
+            self.seq.trunk_mut().clear();
         }
-        self.last_mtp_pos = None;
+        self.seq.draft_mut().clear();
     }
 
     /// Rolls back only the host MTP KV + Indexer caches to `new_seq_len`.
@@ -1649,8 +1691,8 @@ impl Qwen4Runner {
                     .to_owned(),
             ));
         }
-        self.cache.rollback_mtp_to(new_seq_len)?;
-        self.last_mtp_pos = None;
+        self.seq.cache_mut().rollback_mtp_to(new_seq_len)?;
+        self.seq.draft_mut().clear();
         Ok(())
     }
 
@@ -1662,13 +1704,14 @@ impl Qwen4Runner {
     ) -> Result<(), Qwen4RunnerError> {
         let mtp_kv_accel = self.accel_mtp_qsa;
         let mtp_any_accel = self.accel_mtp_qsa || self.accel_mtp_qsa_idx;
-        self.cache
+        self.seq
+            .cache_mut()
             .rollback_mtp_to_filtered(new_seq_len, mtp_kv_accel)?;
         if mtp_any_accel {
             let compress = self.config.indexer().compress_ratio();
             if let Err(err) = weights.truncate_accel_qsa_mtp(new_seq_len, new_seq_len / compress) {
-                self.cache.poisoned = true;
-                self.last_mtp_pos = None;
+                self.seq.cache_mut().poisoned = true;
+                self.seq.draft_mut().clear();
                 return Err(err);
             }
             if new_seq_len == 0 {
@@ -1676,28 +1719,28 @@ impl Qwen4Runner {
                 self.accel_mtp_qsa_idx = false;
             }
         }
-        self.last_mtp_pos = None;
+        self.seq.draft_mut().clear();
         Ok(())
     }
 
     #[must_use]
     pub fn trunk_position(&self) -> usize {
-        self.cache.seq_len()
+        self.seq.cache().seq_len()
     }
 
     #[must_use]
     pub fn has_last_trunk_col(&self, col: usize) -> bool {
-        !self.cache.is_poisoned() && col < self.last_trunk_k
+        !self.seq.cache().is_poisoned() && col < self.seq.trunk().cols()
     }
 
     /// Returns the trunk HC-wide hidden state for column `col` of the most recent
-    /// forward pass (valid while the cache is clean and `col < last_trunk_k`).
+    /// forward pass (valid while the cache is clean and `col` is a valid trunk column).
     pub fn trunk_hidden_col(&self, col: usize) -> Result<&[f32], Qwen4RunnerError> {
-        if self.cache.is_poisoned() || col >= self.last_trunk_k {
+        if self.seq.cache().is_poisoned() || col >= self.seq.trunk().cols() {
             return Err(Qwen4RunnerError::CachePoisoned);
         }
         let hc_dim = self.dims.hc_dim;
-        Ok(&self.scratch.last_trunk_streams[col * hc_dim..(col + 1) * hc_dim])
+        Ok(&self.seq.trunk().buffer()[col * hc_dim..(col + 1) * hc_dim])
     }
 
     /// Runs `k` tokens (`1..=MAX_BATCH_COLUMNS`) through the Qwen4 trunk and returns logits
@@ -1728,16 +1771,16 @@ impl Qwen4Runner {
                 max: MAX_BATCH_COLUMNS,
             });
         }
-        if self.cache.is_poisoned() {
+        if self.seq.cache_mut().is_poisoned() {
             return Err(Qwen4RunnerError::CachePoisoned);
         }
-        let start_pos = self.cache.seq_len();
+        let start_pos = self.seq.cache_mut().seq_len();
         let end_pos = start_pos
             .checked_add(k)
             .ok_or(Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
-        if end_pos > self.cache.max_seq_len() {
+        if end_pos > self.seq.cache_mut().max_seq_len() {
             return Err(Qwen4RunnerError::Cache(CacheError::SequenceFull {
-                max_seq_len: self.cache.max_seq_len(),
+                max_seq_len: self.seq.cache_mut().max_seq_len(),
             }));
         }
         for &tid in token_ids {
@@ -1750,18 +1793,16 @@ impl Qwen4Runner {
         }
 
         // Mark cache poisoned until the full forward step commits cleanly.
-        self.cache.poisoned = true;
-        self.last_trunk_start_pos = 0;
-        self.last_trunk_k = 0;
-        self.last_mtp_pos = None;
+        self.seq.cache_mut().poisoned = true;
+        self.seq.trunk_mut().clear();
+        self.seq.draft_mut().clear();
 
         let res =
             self.forward_columns_inner(weights, token_ids, start_pos, compute_last_logits, None);
         if res.is_ok() {
-            self.cache.seq_len = end_pos;
-            self.cache.poisoned = false;
-            self.last_trunk_start_pos = start_pos;
-            self.last_trunk_k = k;
+            self.seq.cache_mut().seq_len = end_pos;
+            self.seq.cache_mut().poisoned = false;
+            self.seq.trunk_mut().set_valid(start_pos, k);
         }
         res?;
         if compute_last_logits {
@@ -1791,18 +1832,18 @@ impl Qwen4Runner {
                 max: MAX_BATCH_COLUMNS,
             });
         }
-        if self.cache.is_poisoned() {
+        if self.seq.cache_mut().is_poisoned() {
             return Err(Qwen4RunnerError::CachePoisoned);
         }
-        if snap_col0.cache_id != self.cache.cache_id
-            || snap_col0.ple_state.is_some() != self.cache.ple_state.is_some()
+        if snap_col0.cache_id != self.seq.cache_mut().cache_id
+            || snap_col0.ple_state.is_some() != self.seq.cache_mut().ple_state.is_some()
             || snap_col0.last_trunk_hidden.len() != self.dims.hc_dim
-            || snap_col0.mtp_seq_len.is_some() != self.cache.mtp_indexer.is_some()
+            || snap_col0.mtp_seq_len.is_some() != self.seq.cache_mut().mtp_indexer.is_some()
         {
             return Err(Qwen4RunnerError::SnapshotCacheMismatch);
         }
         let mut lin_idx = 0usize;
-        for slot in &self.cache.layers {
+        for slot in &self.seq.cache_mut().layers {
             if let Qwen4LayerSlot::Linear(gdn) = slot {
                 let Some(dst) = snap_col0.linear_states.get(lin_idx) else {
                     return Err(Qwen4RunnerError::SnapshotCacheMismatch);
@@ -1819,13 +1860,13 @@ impl Qwen4Runner {
             return Err(Qwen4RunnerError::SnapshotCacheMismatch);
         }
 
-        let start_pos = self.cache.seq_len();
+        let start_pos = self.seq.cache_mut().seq_len();
         let end_pos = start_pos
             .checked_add(k)
             .ok_or(Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
-        if end_pos > self.cache.max_seq_len() {
+        if end_pos > self.seq.cache_mut().max_seq_len() {
             return Err(Qwen4RunnerError::Cache(CacheError::SequenceFull {
-                max_seq_len: self.cache.max_seq_len(),
+                max_seq_len: self.seq.cache_mut().max_seq_len(),
             }));
         }
         for &tid in token_ids {
@@ -1841,10 +1882,9 @@ impl Qwen4Runner {
         snap_col0.generation = None;
         snap_col0.accel_gdn_snap_seq = None;
         self.accel_gdn_snap_seq = None;
-        self.cache.poisoned = true;
-        self.last_trunk_start_pos = 0;
-        self.last_trunk_k = 0;
-        self.last_mtp_pos = None;
+        self.seq.cache_mut().poisoned = true;
+        self.seq.trunk_mut().clear();
+        self.seq.draft_mut().clear();
 
         let res = self.forward_columns_inner(
             weights,
@@ -1854,23 +1894,23 @@ impl Qwen4Runner {
             Some(snap_col0),
         );
         if res.is_ok() {
-            self.cache.seq_len = end_pos;
-            self.cache.poisoned = false;
-            self.last_trunk_start_pos = start_pos;
-            self.last_trunk_k = k;
+            self.seq.cache_mut().seq_len = end_pos;
+            self.seq.cache_mut().poisoned = false;
+            self.seq.trunk_mut().set_valid(start_pos, k);
 
             let hc_dim = self.dims.hc_dim;
             snap_col0.seq_len = start_pos + 1;
             snap_col0.mtp_seq_len = self
-                .cache
+                .seq
+                .cache_mut()
                 .mtp_indexer
                 .as_deref()
                 .map(QsaIndexerCache::seq_len);
             snap_col0
                 .last_trunk_hidden
-                .copy_from_slice(&self.scratch.last_trunk_streams[..hc_dim]);
+                .copy_from_slice(&self.seq.trunk().buffer()[..hc_dim]);
             snap_col0.last_trunk_col_pos = Some(start_pos);
-            snap_col0.generation = Some(self.cache.generation);
+            snap_col0.generation = Some(self.seq.cache_mut().generation);
             self.accel_gdn_snap_counter = self.accel_gdn_snap_counter.wrapping_add(1);
             let seq = self.accel_gdn_snap_counter;
             self.accel_gdn_snap_seq = Some(seq);
@@ -1884,20 +1924,20 @@ impl Qwen4Runner {
         }
     }
 
-    /// Projects logits for a single saved trunk column `trunk_col` (`0..last_trunk_k`) using
-    /// `last_trunk_streams`, `output_hc_*` collapse, and `lm_head` without mutating any cache.
+    /// Projects logits for a single saved trunk column `trunk_col` using the sequence's trunk
+    /// columns, `output_hc_*` collapse, and `lm_head` without mutating any cache.
     pub fn project_trunk_col_logits<W: Qwen4WeightProvider>(
         &mut self,
         weights: &mut W,
         trunk_col: usize,
     ) -> Result<&[f32], Qwen4RunnerError> {
-        if self.cache.is_poisoned() {
+        if self.seq.cache_mut().is_poisoned() {
             return Err(Qwen4RunnerError::CachePoisoned);
         }
-        if trunk_col >= self.last_trunk_k {
+        if trunk_col >= self.seq.trunk().cols() {
             return Err(Qwen4RunnerError::InvalidBatchColumns {
                 actual: trunk_col.saturating_add(1),
-                max: self.last_trunk_k,
+                max: self.seq.trunk().cols(),
             });
         }
         let t0 = self.profile_enabled.then(Instant::now);
@@ -2027,7 +2067,7 @@ impl Qwen4Runner {
         }
 
         // Preserve pre-collapse HC-wide streams for MTP drafting before final collapse.
-        self.scratch.last_trunk_streams[..k * hc_dim]
+        self.seq.trunk_mut().buffer_mut()[..k * hc_dim]
             .copy_from_slice(&self.scratch.streams[..k * hc_dim]);
 
         // 3. Final output Hyper-Connection collapse (last column `k - 1` only) -> `lm_head`.
@@ -2164,8 +2204,7 @@ impl Qwen4Runner {
             let (norm_w, src_streams) = match target {
                 HcCollapseTarget::TrunkOutput => (
                     weights.output_hc_norm_weight()?,
-                    &self.scratch.last_trunk_streams
-                        [stream_col * hc_dim..(stream_col + 1) * hc_dim],
+                    &self.seq.trunk().buffer()[stream_col * hc_dim..(stream_col + 1) * hc_dim],
                 ),
                 HcCollapseTarget::MtpHead => (
                     weights.mtp_hc_head_norm_weight()?,
@@ -2235,7 +2274,8 @@ impl Qwen4Runner {
         let norm_conv = weights.rms_norm_convention();
 
         let ple_state = self
-            .cache
+            .seq
+            .cache_mut()
             .ple_state
             .as_mut()
             .ok_or(Qwen4RunnerError::MissingPleState)?;
@@ -2279,7 +2319,8 @@ impl Qwen4Runner {
         let norm_conv_w = weights.ple_norm_conv_weight(layer)?;
         let conv_w = weights.ple_conv1d_weight(layer)?;
         let ple_state = self
-            .cache
+            .seq
+            .cache_mut()
             .ple_state
             .as_mut()
             .ok_or(Qwen4RunnerError::MissingPleState)?;
@@ -2426,7 +2467,8 @@ impl Qwen4Runner {
                     let a_param = weights.linear_a_param(layer)?;
                     let dt_bias = weights.linear_dt_bias(layer)?;
                     let norm_w = weights.linear_norm_weight(layer)?;
-                    let Qwen4LayerSlot::Linear(ref mut gdn) = self.cache.layers[layer] else {
+                    let Qwen4LayerSlot::Linear(ref mut gdn) = self.seq.cache_mut().layers[layer]
+                    else {
                         return Err(Qwen4RunnerError::LayerKindMismatch { layer });
                     };
                     gdn.causal_conv1d_step_silu(qkv_c, conv_w, &mut self.scratch.gdn_conv_out)?;
@@ -2549,14 +2591,15 @@ impl Qwen4Runner {
                 {
                     let idx_k_norm_w = weights.indexer_k_norm_weight(layer)?;
                     let idx_cache = if is_mtp {
-                        self.cache
+                        self.seq
+                            .cache_mut()
                             .mtp_indexer
                             .as_mut()
                             .ok_or(Qwen4RunnerError::MtpNotSupported)?
                     } else {
                         let Qwen4LayerSlot::Full {
                             ref mut indexer, ..
-                        } = self.cache.layers[layer]
+                        } = self.seq.cache_mut().layers[layer]
                         else {
                             return Err(Qwen4RunnerError::LayerKindMismatch { layer });
                         };
@@ -2594,12 +2637,14 @@ impl Qwen4Runner {
                 // try GPU indexer block scoring first and fall back to host scoring).
                 let (is_dense, g_vis) = {
                     let idx_cache = if is_mtp {
-                        self.cache
+                        self.seq
+                            .cache_mut()
                             .mtp_indexer
                             .as_ref()
                             .ok_or(Qwen4RunnerError::MtpNotSupported)?
                     } else {
-                        let Qwen4LayerSlot::Full { ref indexer, .. } = self.cache.layers[layer]
+                        let Qwen4LayerSlot::Full { ref indexer, .. } =
+                            self.seq.cache_mut().layers[layer]
                         else {
                             return Err(Qwen4RunnerError::LayerKindMismatch { layer });
                         };
@@ -2611,12 +2656,14 @@ impl Qwen4Runner {
 
                 let n_sel = if is_dense {
                     let idx_cache = if is_mtp {
-                        self.cache
+                        self.seq
+                            .cache_mut()
                             .mtp_indexer
                             .as_ref()
                             .ok_or(Qwen4RunnerError::MtpNotSupported)?
                     } else {
-                        let Qwen4LayerSlot::Full { ref indexer, .. } = self.cache.layers[layer]
+                        let Qwen4LayerSlot::Full { ref indexer, .. } =
+                            self.seq.cache_mut().layers[layer]
                         else {
                             return Err(Qwen4RunnerError::LayerKindMismatch { layer });
                         };
@@ -2631,12 +2678,14 @@ impl Qwen4Runner {
                 } else {
                     let scored_on_accel = {
                         let idx_cache = if is_mtp {
-                            self.cache
+                            self.seq
+                                .cache_mut()
                                 .mtp_indexer
                                 .as_ref()
                                 .ok_or(Qwen4RunnerError::MtpNotSupported)?
                         } else {
-                            let Qwen4LayerSlot::Full { ref indexer, .. } = self.cache.layers[layer]
+                            let Qwen4LayerSlot::Full { ref indexer, .. } =
+                                self.seq.cache_mut().layers[layer]
                             else {
                                 return Err(Qwen4RunnerError::LayerKindMismatch { layer });
                             };
@@ -2670,12 +2719,14 @@ impl Qwen4Runner {
                         }
                     };
                     let idx_cache = if is_mtp {
-                        self.cache
+                        self.seq
+                            .cache_mut()
                             .mtp_indexer
                             .as_ref()
                             .ok_or(Qwen4RunnerError::MtpNotSupported)?
                     } else {
-                        let Qwen4LayerSlot::Full { ref indexer, .. } = self.cache.layers[layer]
+                        let Qwen4LayerSlot::Full { ref indexer, .. } =
+                            self.seq.cache_mut().layers[layer]
                         else {
                             return Err(Qwen4RunnerError::LayerKindMismatch { layer });
                         };
@@ -2741,7 +2792,7 @@ impl Qwen4Runner {
                             } else {
                                 self.accel_qsa_layers[layer] = true;
                             }
-                            self.cache.poisoned = true;
+                            self.seq.cache_mut().poisoned = true;
                             return Err(Qwen4RunnerError::Backend(
                                 "QSA KV layer switched from host to accelerator mid-sequence"
                                     .to_owned(),
@@ -2750,19 +2801,21 @@ impl Qwen4Runner {
                     }
                     Ok(false) => {
                         if accel_flag {
-                            self.cache.poisoned = true;
+                            self.seq.cache_mut().poisoned = true;
                             return Err(Qwen4RunnerError::Backend(
                                 "QSA KV layer fell back from accelerator to host mid-sequence"
                                     .to_owned(),
                             ));
                         }
                         let kv_buf = if is_mtp {
-                            self.cache
+                            self.seq
+                                .cache_mut()
                                 .mtp_kv
                                 .as_mut()
                                 .ok_or(Qwen4RunnerError::MtpNotSupported)?
                         } else {
-                            let Qwen4LayerSlot::Full { ref mut kv, .. } = self.cache.layers[layer]
+                            let Qwen4LayerSlot::Full { ref mut kv, .. } =
+                                self.seq.cache_mut().layers[layer]
                             else {
                                 return Err(Qwen4RunnerError::LayerKindMismatch { layer });
                             };
@@ -2786,7 +2839,7 @@ impl Qwen4Runner {
                     Err(err) => {
                         if is_mtp {
                             if pos_usize > 0 && !accel_flag {
-                                self.cache.poisoned = true;
+                                self.seq.cache_mut().poisoned = true;
                             }
                             self.accel_mtp_qsa = true;
                         } else {
@@ -2877,7 +2930,7 @@ impl Qwen4Runner {
             let Qwen4LayerSlot::Full {
                 ref mut indexer,
                 kv: ref mut kv_buf,
-            } = self.cache.layers[layer]
+            } = self.seq.cache_mut().layers[layer]
             else {
                 return Err(Qwen4RunnerError::LayerKindMismatch { layer });
             };
@@ -2901,7 +2954,7 @@ impl Qwen4Runner {
             let Qwen4LayerSlot::Full {
                 ref indexer,
                 ref kv,
-            } = self.cache.layers[layer]
+            } = self.seq.cache_mut().layers[layer]
             else {
                 return Err(Qwen4RunnerError::LayerKindMismatch { layer });
             };
@@ -3000,7 +3053,7 @@ impl Qwen4Runner {
     /// Populates one token of MTP KV + Indexer cache from saved trunk column `trunk_col` and
     /// `next_token_id` without computing MoE/logits (for fast prompt sync).
     ///
-    /// Requires the absolute trunk position (`last_trunk_start_pos + trunk_col`) to match the
+    /// Requires the absolute trunk position (trunk start position + `trunk_col`) to match the
     /// current `mtp_seq_len()` so MTP RoPE positions and KV history remain strictly aligned.
     pub fn sync_mtp_kv_from_trunk_col<W: Qwen4WeightProvider>(
         &mut self,
@@ -3010,7 +3063,7 @@ impl Qwen4Runner {
     ) -> Result<(), Qwen4RunnerError> {
         let mtp_pos =
             self.validate_mtp_preconditions(MtpHiddenSource::TrunkCol(trunk_col), next_token_id)?;
-        self.last_mtp_pos = None;
+        self.seq.draft_mut().clear();
         let t_mtp = self.profile_enabled.then(Instant::now);
         let res = self.sync_mtp_kv_inner(weights, trunk_col, next_token_id, mtp_pos);
         if let Some(t) = t_mtp {
@@ -3084,7 +3137,8 @@ impl Qwen4Runner {
         {
             let idx_k_norm_w = weights.indexer_k_norm_weight(mtp_layer)?;
             let idx = self
-                .cache
+                .seq
+                .cache_mut()
                 .mtp_indexer
                 .as_mut()
                 .ok_or(Qwen4RunnerError::MtpNotSupported)?;
@@ -3105,7 +3159,7 @@ impl Qwen4Runner {
                     self.accel_mtp_qsa = true;
                 } else if !self.accel_mtp_qsa {
                     self.accel_mtp_qsa = true;
-                    self.cache.poisoned = true;
+                    self.seq.cache_mut().poisoned = true;
                     return Err(Qwen4RunnerError::Backend(
                         "MTP QSA KV switched from host to accelerator mid-sequence".to_owned(),
                     ));
@@ -3113,13 +3167,14 @@ impl Qwen4Runner {
             }
             Ok(false) => {
                 if self.accel_mtp_qsa {
-                    self.cache.poisoned = true;
+                    self.seq.cache_mut().poisoned = true;
                     return Err(Qwen4RunnerError::Backend(
                         "MTP QSA KV fell back from accelerator to host mid-sequence".to_owned(),
                     ));
                 }
                 let kv = self
-                    .cache
+                    .seq
+                    .cache_mut()
                     .mtp_kv
                     .as_mut()
                     .ok_or(Qwen4RunnerError::MtpNotSupported)?;
@@ -3127,7 +3182,7 @@ impl Qwen4Runner {
             }
             Err(err) => {
                 if mtp_pos > 0 && !self.accel_mtp_qsa {
-                    self.cache.poisoned = true;
+                    self.seq.cache_mut().poisoned = true;
                 }
                 self.accel_mtp_qsa = true;
                 return Err(err);
@@ -3137,7 +3192,7 @@ impl Qwen4Runner {
     }
 
     /// Runs the Qwen4 MTP draft layer (`blk.{num_layers}`) using the saved pre-collapse HC-wide
-    /// trunk streams from column `trunk_col` (`0..last_trunk_k`) and `draft_token_id`.
+    /// trunk streams from valid trunk column `trunk_col` and `draft_token_id`.
     pub fn forward_mtp_draft_from_trunk_col<W: Qwen4WeightProvider>(
         &mut self,
         weights: &mut W,
@@ -3169,7 +3224,7 @@ impl Qwen4Runner {
         if self.config.mtp().num_hidden_layers() == 0 {
             return Err(Qwen4RunnerError::MtpNotSupported);
         }
-        if self.cache.is_poisoned() {
+        if self.seq.cache().is_poisoned() {
             return Err(Qwen4RunnerError::CachePoisoned);
         }
         if (token_id as usize) >= self.config.vocab_size() {
@@ -3179,14 +3234,16 @@ impl Qwen4Runner {
             });
         }
         let idx_len = self
-            .cache
+            .seq
+            .cache()
             .mtp_indexer
             .as_ref()
             .ok_or(Qwen4RunnerError::MtpNotSupported)?
             .seq_len();
         if !self.accel_mtp_qsa {
             let kv_len = self
-                .cache
+                .seq
+                .cache()
                 .mtp_kv
                 .as_ref()
                 .ok_or(Qwen4RunnerError::MtpNotSupported)?
@@ -3196,21 +3253,23 @@ impl Qwen4Runner {
             }
         }
         let kv_len = idx_len;
-        if kv_len >= self.cache.max_seq_len() {
+        if kv_len >= self.seq.cache().max_seq_len() {
             return Err(Qwen4RunnerError::Cache(CacheError::SequenceFull {
-                max_seq_len: self.cache.max_seq_len(),
+                max_seq_len: self.seq.cache().max_seq_len(),
             }));
         }
         match source {
             MtpHiddenSource::TrunkCol(trunk_col) => {
-                if trunk_col >= self.last_trunk_k {
+                if trunk_col >= self.seq.trunk().cols() {
                     return Err(Qwen4RunnerError::InvalidBatchColumns {
                         actual: trunk_col.saturating_add(1),
-                        max: self.last_trunk_k,
+                        max: self.seq.trunk().cols(),
                     });
                 }
                 let abs_pos = self
-                    .last_trunk_start_pos
+                    .seq
+                    .trunk()
+                    .start_pos()
                     .checked_add(trunk_col)
                     .ok_or(Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
                 if abs_pos != kv_len {
@@ -3222,7 +3281,9 @@ impl Qwen4Runner {
             }
             MtpHiddenSource::LastMtpStreams => {
                 let prev_pos = self
-                    .last_mtp_pos
+                    .seq
+                    .draft()
+                    .pos()
                     .ok_or(Qwen4RunnerError::MtpHiddenUnavailable)?;
                 let next_pos = prev_pos
                     .checked_add(1)
@@ -3244,12 +3305,12 @@ impl Qwen4Runner {
         mtp_pos: usize,
     ) {
         if !self.accel_mtp_qsa
-            && let Some(ref mut kv) = self.cache.mtp_kv
+            && let Some(ref mut kv) = self.seq.cache_mut().mtp_kv
             && kv.seq_len() > mtp_pos
         {
             let _ = kv.rollback_to(mtp_pos);
         }
-        if let Some(ref mut idx) = self.cache.mtp_indexer
+        if let Some(ref mut idx) = self.seq.cache_mut().mtp_indexer
             && idx.seq_len() > mtp_pos
         {
             let _ = idx.truncate_to(mtp_pos);
@@ -3260,8 +3321,8 @@ impl Qwen4Runner {
                 .truncate_accel_qsa_mtp(mtp_pos, mtp_pos / compress)
                 .is_err()
             {
-                self.cache.poisoned = true;
-            } else if mtp_pos == 0 && !self.cache.poisoned {
+                self.seq.cache_mut().poisoned = true;
+            } else if mtp_pos == 0 && !self.seq.cache_mut().poisoned {
                 self.accel_mtp_qsa = false;
                 self.accel_mtp_qsa_idx = false;
             }
@@ -3286,9 +3347,9 @@ impl Qwen4Runner {
             let hnorm_w = weights.mtp_hnorm_weight()?;
             let src_streams = match source {
                 MtpHiddenSource::TrunkCol(col) => {
-                    &self.scratch.last_trunk_streams[col * hc_dim..(col + 1) * hc_dim]
+                    &self.seq.trunk().buffer()[col * hc_dim..(col + 1) * hc_dim]
                 }
-                MtpHiddenSource::LastMtpStreams => &self.scratch.last_mtp_streams[..hc_dim],
+                MtpHiddenSource::LastMtpStreams => &self.seq.draft().values()[..hc_dim],
             };
             rms_norm_with_convention(
                 &self.scratch.embed[..h],
@@ -3334,7 +3395,7 @@ impl Qwen4Runner {
         }
         if res.is_err() {
             self.rollback_mtp_best_effort(weights, mtp_pos);
-            self.last_mtp_pos = None;
+            self.seq.draft_mut().clear();
         }
         res?;
         Ok(&self.scratch.logits)
@@ -3369,10 +3430,11 @@ impl Qwen4Runner {
             &self.scratch.hc_alpha[..hc],
             &self.scratch.sublayer_out[..h],
         )?;
-        self.scratch
-            .last_mtp_streams
+        let draft = self.seq.draft_mut();
+        draft
+            .values_mut()
             .copy_from_slice(&self.scratch.streams[..hc_dim]);
-        self.last_mtp_pos = Some(mtp_pos);
+        draft.set_valid(mtp_pos);
 
         self.run_hc_collapse(weights, 0, HcCollapseTarget::MtpHead)?;
         weights.project_lm_head(&self.scratch.final_hidden, &mut self.scratch.logits)?;
@@ -4223,6 +4285,141 @@ mod tests {
         Ok(())
     }
 
+    /// One conversation driven a step at a time: prompt tokens one by one, then greedy decode
+    /// with an MTP draft from the trunk and a chained draft from the draft hidden state.
+    struct Conversation {
+        prompt: Vec<u32>,
+        fed: usize,
+        next: u32,
+        decoded: usize,
+        /// A draft from the trunk ran and its chained draft has not.
+        chain_pending: bool,
+        /// Bits of every trunk and draft logit the conversation produced, in order.
+        bits: Vec<u32>,
+    }
+
+    impl Conversation {
+        fn new(prompt: &[u32]) -> Self {
+            Self {
+                prompt: prompt.to_vec(),
+                fed: 0,
+                next: prompt[0],
+                decoded: 0,
+                chain_pending: false,
+                bits: Vec::new(),
+            }
+        }
+
+        const DECODE_STEPS: usize = 6;
+
+        fn done(&self) -> bool {
+            self.decoded == Self::DECODE_STEPS && !self.chain_pending
+        }
+
+        /// Runs one trunk token. In decode, also drafts from the trunk column; the chained draft
+        /// waits for [`Self::chain_draft`] so another conversation can run in between.
+        fn step(
+            &mut self,
+            runner: &mut Qwen4Runner,
+            weights: &mut SyntheticQwen4Weights,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let logits = runner.forward_columns(weights, &[self.next])?;
+            self.bits.extend(logits.iter().map(|v| v.to_bits()));
+            let greedy = crate::model::argmax_token(logits)?;
+            self.fed += 1;
+            if self.fed < self.prompt.len() {
+                self.next = self.prompt[self.fed];
+                runner.sync_mtp_kv_from_trunk_col(weights, 0, self.next)?;
+                return Ok(());
+            }
+            self.next = greedy;
+            self.decoded += 1;
+            let draft = runner.forward_mtp_draft_from_trunk_col(weights, 0, self.next)?;
+            self.bits.extend(draft.iter().map(|v| v.to_bits()));
+            self.chain_pending = true;
+            Ok(())
+        }
+
+        fn chain_draft(
+            &mut self,
+            runner: &mut Qwen4Runner,
+            weights: &mut SyntheticQwen4Weights,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            if !self.chain_pending {
+                return Ok(());
+            }
+            self.chain_pending = false;
+            let verified = runner.mtp_seq_len();
+            let chained = runner.forward_mtp_draft_from_mtp_hidden(weights, 23)?;
+            self.bits.extend(chained.iter().map(|v| v.to_bits()));
+            runner.rollback_mtp_to_with_weights(weights, verified)?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn interleaved_conversations_match_their_solo_runs() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_qwen4_config()?;
+        let mut weights = SyntheticQwen4Weights::new(cfg.clone());
+        let prompts: [&[u32]; 2] = [&[5, 9, 2, 11, 14, 7, 3, 19, 21], &[8, 13, 4, 6]];
+
+        let mut solo = Vec::new();
+        for prompt in prompts {
+            let mut runner = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+            let mut conv = Conversation::new(prompt);
+            while !conv.done() {
+                conv.step(&mut runner, &mut weights)?;
+                conv.chain_draft(&mut runner, &mut weights)?;
+            }
+            solo.push(conv.bits);
+        }
+
+        // Conversation 0 starts bound; conversation 1 waits parked. Every half step swaps, so
+        // each conversation's trunk columns and draft hidden state must survive the other's run.
+        let mut runner = Qwen4Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        let mut parked = runner.new_sequence()?;
+        let mut convs = [Conversation::new(prompts[0]), Conversation::new(prompts[1])];
+        let mut bound = 0usize;
+        while !convs.iter().all(Conversation::done) {
+            for half in 0..2 {
+                for (i, conv) in convs.iter_mut().enumerate() {
+                    if conv.done() {
+                        continue;
+                    }
+                    if bound != i {
+                        runner.swap_sequence(&mut parked)?;
+                        bound = i;
+                    }
+                    if half == 0 {
+                        conv.step(&mut runner, &mut weights)?;
+                    } else {
+                        conv.chain_draft(&mut runner, &mut weights)?;
+                    }
+                }
+            }
+        }
+        for (i, (conv, solo_bits)) in convs.iter().zip(solo.iter()).enumerate() {
+            assert_eq!(conv.bits.len(), solo_bits.len(), "conversation {i} length");
+            assert!(
+                conv.bits == *solo_bits,
+                "conversation {i}: interleaved logits differ from the solo run"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn swap_refuses_a_conversation_of_another_runner() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_qwen4_config()?;
+        let mut a = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let b = Qwen4Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        let mut foreign = b.new_sequence()?;
+        assert!(a.swap_sequence(&mut foreign).is_err());
+        let mut own = a.new_sequence()?;
+        a.swap_sequence(&mut own)?;
+        Ok(())
+    }
+
     #[test]
     fn qwen4_batched_k3_matches_sequential_k1_rollback_sparse_topk_and_mtp()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -4310,7 +4507,7 @@ mod tests {
             r_batch.restore_trunk(&mtp_branch_snap),
             Err(Qwen4RunnerError::StaleSnapshot)
         ));
-        // Re-capture pre-draft snapshot on the new generation, overwrite last_trunk_streams
+        // Re-capture pre-draft snapshot on the new generation, overwrite the trunk columns
         // with speculative trunk tokens, then restore_trunk(&snap) and verify MTP resumes
         // immediately from the restored column 13 hidden state bit-identically!
         r_batch.capture_trunk_snapshot(&mut snap)?;
@@ -4966,7 +5163,7 @@ mod tests {
             r.capture_trunk_snapshot_with_weights(&mut accel_w, &mut snap0)?;
             let _ = r.forward_columns(&mut accel_w, &[5, 11])?;
             r.restore_trunk_with_weights(&mut accel_w, &snap0)?;
-            assert_eq!(r.cache.seq_len(), 0);
+            assert_eq!(r.cache().seq_len(), 0);
             accel_w.enabled = false;
             let _ = r.forward_columns(&mut accel_w, &[5])?;
             // Host -> accel mid-sequence switch must be rejected.
@@ -4985,14 +5182,14 @@ mod tests {
             // Restoring with weights still invokes restore_accel_gdn_snapshots and fails if dirty.
             accel_w.fail_restore = true;
             assert!(r_err.restore_trunk_with_weights(&mut accel_w, &s0).is_err());
-            assert!(r_err.cache.is_poisoned());
+            assert!(r_err.cache().is_poisoned());
             accel_w.fail_restore = false;
             accel_w.fail_gdn = false;
 
             // 3. Failure in reset_accel_gdn_layers poisons the cache until a clean reset succeeds.
             accel_w.fail_reset = true;
             assert!(r_err.reset_with_weights(&mut accel_w).is_err());
-            assert!(r_err.cache.is_poisoned());
+            assert!(r_err.cache().is_poisoned());
             assert!(matches!(
                 r_err.forward_columns(&mut accel_w, &[5]),
                 Err(Qwen4RunnerError::CachePoisoned)
@@ -5579,7 +5776,7 @@ mod tests {
                 .restore_trunk_with_weights(&mut accel_w, &snap)
                 .is_err()
         );
-        assert!(r_accel.cache.is_poisoned());
+        assert!(r_accel.cache().is_poisoned());
         accel_w.fail_truncate = false;
         r_accel.reset_with_weights(&mut accel_w)?;
         let a_fresh = r_accel.forward_columns(&mut accel_w, &prompt)?.to_vec();
@@ -5630,7 +5827,7 @@ mod tests {
             }
             assert_eq!(snap.seq_len(), prefix.len() + 1);
             r_col0.restore_trunk_with_weights(&mut w_col0, &snap)?;
-            assert_eq!(r_col0.cache.seq_len(), prefix.len() + 1);
+            assert_eq!(r_col0.cache().seq_len(), prefix.len() + 1);
             // Restore bumped the cache generation, so re-capture the col-0 state now —
             // a snapshot is single-shot once the cache moves past it.
             r_col0.capture_trunk_snapshot(&mut snap)?;
