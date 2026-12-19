@@ -353,6 +353,7 @@ mod tests {
         let cpu = DeviceCapabilities::new(
             DeviceKind::Cpu,
             "Host DDR5 CPU",
+            fwe_core::backend::MemoryTopology::UnifiedFlat,
             32 * 1024 * 1024 * 1024,
             70.0,
             25 * 1024 * 1024,
@@ -362,6 +363,7 @@ mod tests {
         let gpu = DeviceCapabilities::new(
             DeviceKind::Cuda,
             "Discrete 6 GB GPU",
+            fwe_core::backend::MemoryTopology::Discrete,
             6 * 1024 * 1024 * 1024,
             168.0,
             2 * 1024 * 1024,
@@ -371,6 +373,7 @@ mod tests {
         let fpga = DeviceCapabilities::new(
             DeviceKind::Fpga,
             "Kintex UltraScale+ KU5P",
+            fwe_core::backend::MemoryTopology::Discrete,
             2 * 1024 * 1024 * 1024,
             7.66,
             2_304 * 1024,
@@ -401,6 +404,7 @@ mod tests {
         let cpu_ok = DeviceCapabilities::new(
             DeviceKind::Cpu,
             "Host DDR5 CPU",
+            fwe_core::backend::MemoryTopology::UnifiedFlat,
             32 * 1024 * 1024 * 1024,
             70.0,
             25 * 1024 * 1024,
@@ -410,6 +414,7 @@ mod tests {
         let gguf_only_fpga = DeviceCapabilities::new(
             DeviceKind::Fpga,
             "GGUF-only FPGA",
+            fwe_core::backend::MemoryTopology::Discrete,
             2 * 1024 * 1024 * 1024,
             7.66,
             2_304 * 1024,
@@ -427,6 +432,7 @@ mod tests {
         let gguf_only_gpu = DeviceCapabilities::new(
             DeviceKind::Cuda,
             "GGUF-only GPU",
+            fwe_core::backend::MemoryTopology::Discrete,
             6 * 1024 * 1024 * 1024,
             168.0,
             2 * 1024 * 1024,

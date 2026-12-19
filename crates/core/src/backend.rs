@@ -59,11 +59,28 @@ impl SharedHostRegion {
     }
 }
 
+/// Host/device physical memory topology governing weight residency, staging, and mapping policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemoryTopology {
+    /// Separate device memory across an interconnect requiring explicit DMA or mapped host staging.
+    Discrete,
+    /// Single physical memory pool shared coherently by host CPU and accelerator with no fixed
+    /// firmware carve-out.
+    UnifiedFlat,
+    /// Shared physical memory pool partitioned into a fixed firmware device carve-out plus
+    /// host-visible pages mappable through the kernel memory manager.
+    UnifiedWithCarveOut,
+    /// Coherent two-tier NUMA topology pairing host memory and high-bandwidth device memory over a
+    /// cache-coherent chip-to-chip link.
+    TwoTierNuma,
+}
+
 /// Static hardware capability profile used by the placement planner.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceCapabilities {
     device: DeviceKind,
     name: String,
+    memory_topology: MemoryTopology,
     memory_bytes: u64,
     sustained_bandwidth_gbps: f64,
     on_chip_sram_bytes: usize,
@@ -72,11 +89,13 @@ pub struct DeviceCapabilities {
 }
 
 impl DeviceCapabilities {
-    /// Constructs a validated device capability descriptor advertising packed [`WeightFormat`]s
-    /// and native GGML [`QuantType`] execution support.
+    /// Constructs a validated device capability descriptor advertising memory topology, packed
+    /// [`WeightFormat`]s, and native GGML [`QuantType`] execution support.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: DeviceKind,
         name: impl Into<String>,
+        memory_topology: MemoryTopology,
         memory_bytes: u64,
         sustained_bandwidth_gbps: f64,
         on_chip_sram_bytes: usize,
@@ -125,6 +144,7 @@ impl DeviceCapabilities {
         Ok(Self {
             device,
             name,
+            memory_topology,
             memory_bytes,
             sustained_bandwidth_gbps,
             on_chip_sram_bytes,
@@ -141,6 +161,11 @@ impl DeviceCapabilities {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    #[must_use]
+    pub const fn memory_topology(&self) -> MemoryTopology {
+        self.memory_topology
     }
 
     #[must_use]
@@ -946,25 +971,35 @@ mod tests {
     #[test]
     fn capabilities_advertise_quants_and_reject_empty_or_duplicate_lists()
     -> Result<(), BackendError> {
-        let gguf_only = DeviceCapabilities::new(
-            DeviceKind::Cuda,
-            "Unified GGUF Device",
-            16 * 1024 * 1024 * 1024,
-            200.0,
-            64 * 1024,
-            Vec::new(),
-            vec![QuantType::Q4K, QuantType::Iq2Xs],
-        )?;
-        assert!(gguf_only.supported_formats().is_empty());
-        assert!(gguf_only.supports_quant(QuantType::Q4K));
-        assert!(gguf_only.supports_quant(QuantType::Iq2Xs));
-        assert!(!gguf_only.supports_quant(QuantType::Q8_0));
+        for topology in [
+            MemoryTopology::Discrete,
+            MemoryTopology::UnifiedFlat,
+            MemoryTopology::UnifiedWithCarveOut,
+            MemoryTopology::TwoTierNuma,
+        ] {
+            let caps = DeviceCapabilities::new(
+                DeviceKind::Cuda,
+                "Unified GGUF Device",
+                topology,
+                16 * 1024 * 1024 * 1024,
+                200.0,
+                64 * 1024,
+                Vec::new(),
+                vec![QuantType::Q4K, QuantType::Iq2Xs],
+            )?;
+            assert_eq!(caps.memory_topology(), topology);
+            assert!(caps.supported_formats().is_empty());
+            assert!(caps.supports_quant(QuantType::Q4K));
+            assert!(caps.supports_quant(QuantType::Iq2Xs));
+            assert!(!caps.supports_quant(QuantType::Q8_0));
+        }
 
         // Empty formats AND empty quants rejected.
         assert!(
             DeviceCapabilities::new(
                 DeviceKind::Cpu,
                 "bad",
+                MemoryTopology::UnifiedFlat,
                 1024,
                 10.0,
                 0,
@@ -978,6 +1013,7 @@ mod tests {
             DeviceCapabilities::new(
                 DeviceKind::Cpu,
                 "dup-fmt",
+                MemoryTopology::UnifiedFlat,
                 1024,
                 10.0,
                 0,
@@ -990,6 +1026,7 @@ mod tests {
             DeviceCapabilities::new(
                 DeviceKind::Cpu,
                 "dup-qt",
+                MemoryTopology::UnifiedFlat,
                 1024,
                 10.0,
                 0,

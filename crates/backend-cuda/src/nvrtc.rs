@@ -151,78 +151,29 @@ impl DeviceTarget for CudaTarget {
     }
 }
 
-/// Warp-striped GEMV K-column kernels for every quantized weight format.
-#[allow(clippy::panic)]
-pub(crate) const GEMV_UNIT: KernelUnit =
-    match KernelUnit::new("qwen35_gemv.cu", include_str!("../kernels/qwen35_gemv.cu")) {
-        Ok(unit) => unit,
-        Err(_) => panic!("embedded qwen35_gemv.cu unit must be non-empty"),
-    };
-
-/// Attention, KV-cache and GDN state kernels.
-#[allow(clippy::panic)]
-pub(crate) const STATE_UNIT: KernelUnit = match KernelUnit::new(
-    "qwen35_state.cu",
-    include_str!("../kernels/qwen35_state.cu"),
-) {
-    Ok(unit) => unit,
-    Err(_) => panic!("embedded qwen35_state.cu unit must be non-empty"),
+pub use fwe_backend_gpu_kernels::{
+    CUDA_PRELUDE, GEMV_UNIT, QSA_BENCH_UNIT, SHARED_ENTRY_POINTS as CUDA_ENTRY_POINTS,
+    SHARED_KERNEL_UNITS as KERNEL_UNITS, STATE_UNIT, SharedGpuKernelBundle,
 };
 
-/// Micro-bench kernels for the QSA decode attention step (`fwe bench-qsa`).
-#[allow(clippy::panic)]
-pub(crate) const QSA_BENCH_UNIT: KernelUnit =
-    match KernelUnit::new("qsa_bench.cu", include_str!("../kernels/qsa_bench.cu")) {
-        Ok(unit) => unit,
-        Err(_) => panic!("embedded qsa_bench.cu unit must be non-empty"),
-    };
-
-/// Every kernel unit the backend can load at runtime.
-pub const KERNEL_UNITS: [KernelUnit; 3] = [GEMV_UNIT, STATE_UNIT, QSA_BENCH_UNIT];
-
-/// Every `extern "C" __global__` entry point exported across [`KERNEL_UNITS`].
-pub const CUDA_ENTRY_POINTS: [&CStr; 24] = [
-    c"fwe_gemv_f32_k_col",
-    c"fwe_gemv_q8_0_k_col",
-    c"fwe_gemv_iq4_nl_k_col",
-    c"fwe_gemv_iq4_xs_k_col",
-    c"fwe_gemv_q2_k_k_col",
-    c"fwe_gemv_q4_k_k_col",
-    c"fwe_gemv_q5_k_k_col",
-    c"fwe_gemv_q6_k_k_col",
-    c"fwe_gemv_iq3_xxs_k_col",
-    c"fwe_gemv_iq3_s_k_col",
-    c"fwe_swiglu_mul_in_place",
-    c"fwe_sigmoid_scale_cols_in_place",
-    c"fwe_hc_extract_and_scale_silu",
-    c"fwe_hc_gates_mean_and_alpha",
-    c"fwe_kv_append_f32",
-    c"fwe_kv_append_f16",
-    c"fwe_kv_append_q8_0",
-    c"fwe_qsa_score",
-    c"fwe_qsa_prep",
-    c"fwe_qsa_recur",
-    c"fwe_qsa_indexer_score",
-    c"fwe_gdn_conv1d_silu",
-    c"fwe_gdn_recurrent_step",
-    c"fwe_qsa_reference_decode_q8_0",
-];
-
-/// Shipped CUDA [`KernelBundle`] covering GEMV, KV/GDN state, and QSA verification kernels.
+/// Shipped CUDA [`KernelBundle`] delegating to [`SharedGpuKernelBundle::cuda`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CudaKernelBundle;
 
 impl KernelBundle for CudaKernelBundle {
     fn units(&self) -> &[KernelUnit] {
-        &KERNEL_UNITS
+        const BUNDLE: SharedGpuKernelBundle = SharedGpuKernelBundle::cuda();
+        BUNDLE.units()
     }
 
     fn entry_points(&self) -> &[&'static CStr] {
-        &CUDA_ENTRY_POINTS
+        const BUNDLE: SharedGpuKernelBundle = SharedGpuKernelBundle::cuda();
+        BUNDLE.entry_points()
     }
 
-    fn prelude(&self, _target: &dyn DeviceTarget) -> &str {
-        ""
+    fn prelude(&self, target: &dyn DeviceTarget) -> &str {
+        const BUNDLE: SharedGpuKernelBundle = SharedGpuKernelBundle::cuda();
+        BUNDLE.prelude(target)
     }
 }
 
@@ -626,7 +577,7 @@ mod tests {
                 "duplicate entry point {sym:?}"
             );
         }
-        assert!(bundle.prelude(&target).is_empty());
+        assert_eq!(bundle.prelude(&target), CUDA_PRELUDE);
         Ok(())
     }
 }

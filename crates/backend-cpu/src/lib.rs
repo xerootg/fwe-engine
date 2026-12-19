@@ -14,7 +14,9 @@ pub(crate) mod simd_mixed_x86;
 pub(crate) mod simd_x86;
 
 use fwe_core::attention::{KvCacheView, KvPrecision};
-use fwe_core::backend::{BackendError, DeviceCapabilities, RowSliceBackend, RowSliceJob};
+use fwe_core::backend::{
+    BackendError, DeviceCapabilities, MemoryTopology, RowSliceBackend, RowSliceJob,
+};
 use fwe_core::config::AttentionSpec;
 use fwe_core::ggml_quant::QuantType;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
@@ -76,6 +78,7 @@ impl CpuBackend {
         let capabilities = DeviceCapabilities::new(
             DeviceKind::Cpu,
             name,
+            MemoryTopology::UnifiedFlat,
             memory_bytes,
             sustained_bandwidth_gbps,
             l3_cache_bytes,
@@ -90,6 +93,7 @@ impl CpuBackend {
         DeviceCapabilities::new(
             DeviceKind::Cpu,
             "Host CPU (AVX2/AVX-VNNI DDR5)",
+            MemoryTopology::UnifiedFlat,
             32 * 1024 * 1024 * 1024,
             70.0,
             25 * 1024 * 1024,

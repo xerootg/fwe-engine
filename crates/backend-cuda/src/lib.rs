@@ -27,7 +27,8 @@ use fwe_core::attention::{AttentionColumn, KvPrecision};
 use fwe_core::backend::DevicePtr;
 use fwe_core::backend::{
     BackendError, CompiledModule, DeviceAllocator, DeviceCapabilities, DigestHook, FnHandle,
-    HostBuffer, HostKind, KernelArg, Launch, ModuleHandle, SharedHostRegion, StreamHandle,
+    HostBuffer, HostKind, KernelArg, Launch, MemoryTopology, ModuleHandle, SharedHostRegion,
+    StreamHandle,
 };
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec};
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -224,6 +225,7 @@ impl CudaDeviceProfile {
         let capabilities = DeviceCapabilities::new(
             DeviceKind::Cuda,
             "Discrete Ampere 6 GB GPU (sm_86)",
+            MemoryTopology::Discrete,
             6 * 1024 * 1024 * 1024,
             168.0,
             2 * 1024 * 1024,
@@ -456,9 +458,15 @@ impl CudaBackend {
                 ctx.shared_bytes_per_block(),
                 ctx.unified_memory(),
             )?;
+            let topology = if ctx.unified_memory() {
+                MemoryTopology::UnifiedFlat
+            } else {
+                MemoryTopology::Discrete
+            };
             let capabilities = DeviceCapabilities::new(
                 DeviceKind::Cuda,
                 format!("{} (sm_{}{})", ctx.device_name(), cc.0, cc.1),
+                topology,
                 total_bytes,
                 DEFAULT_DEVICE_BANDWIDTH_GBPS,
                 DEFAULT_DEVICE_L2_BYTES,
@@ -2988,6 +2996,10 @@ mod tests {
 
         let profile = CudaDeviceProfile::discrete_ampere_6gb()?;
         assert_eq!(profile.capabilities().device(), DeviceKind::Cuda);
+        assert_eq!(
+            profile.capabilities().memory_topology(),
+            MemoryTopology::Discrete
+        );
         assert_eq!(profile.compute_capability(), (8, 6));
         assert_eq!(profile.target().id(), "compute_86");
         assert_eq!(profile.target().lane_width(), 32);

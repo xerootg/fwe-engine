@@ -41,11 +41,19 @@ dependencies = [
 name = "fwe-backend-cuda"
 version = "0.1.0"
 dependencies = [
+ "fwe-backend-gpu-kernels",
  "fwe-core",
 ]
 
 [[package]]
 name = "fwe-backend-fpga"
+version = "0.1.0"
+dependencies = [
+ "fwe-core",
+]
+
+[[package]]
+name = "fwe-backend-gpu-kernels"
 version = "0.1.0"
 dependencies = [
  "fwe-core",
