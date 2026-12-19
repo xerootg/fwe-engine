@@ -241,11 +241,15 @@ impl IndexerSpec {
                 "LayerNorm epsilon is not finite and positive",
             ));
         }
-        let fits = heads.checked_mul(head_dim).is_some()
+        let fits = heads
+            .checked_mul(head_dim)
+            .and_then(|n| n.checked_mul(core::mem::size_of::<f32>()))
+            .is_some_and(|b| isize::try_from(b).is_ok())
             && head_dim
                 .checked_mul(2)
                 .and_then(|row| row.checked_mul(pool))
-                .is_some();
+                .and_then(|n| n.checked_mul(core::mem::size_of::<f32>()))
+                .is_some_and(|b| isize::try_from(b).is_ok());
         if !fits {
             return Err(IndexerError::InvalidSpec("head sizes overflow"));
         }
@@ -298,6 +302,60 @@ impl IndexerSpec {
         1.0 / ((self.head_dim * self.heads) as f32).sqrt()
     }
 
+    /// Zero-allocation variant of [`Self::project`] writing into caller-owned slices with custom
+    /// `mat_vec_fn` dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_into_with_ops<F>(
+        &self,
+        w: &IndexerWeights<'_>,
+        x: &[f32],
+        q_resid: &[f32],
+        xq_scratch: &mut [u8],
+        raw_key_scratch: &mut [f32],
+        q_out: &mut [f32],
+        key_out: &mut [f32],
+        gate_out: &mut [f32],
+        weights_out: &mut [f32],
+        mut mat_vec_fn: F,
+    ) -> Result<(), IndexerError>
+    where
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+    {
+        let d = self.head_dim;
+        if x.is_empty() {
+            return Err(OpError::Empty.into());
+        }
+        check_len("k_norm", w.k_norm, d)?;
+        check_len("k_norm_bias", w.k_norm_bias, d)?;
+        check_len("raw_key_scratch", raw_key_scratch, d)?;
+        check_len("indexer q_out", q_out, self.heads * d)?;
+        check_len("indexer key_out", key_out, d)?;
+        check_len("indexer gate_out", gate_out, d)?;
+        check_len("indexer weights_out", weights_out, self.heads)?;
+        let proj_len = self
+            .heads
+            .checked_mul(x.len())
+            .ok_or(IndexerError::InvalidSpec(
+                "indexer projection size overflows",
+            ))?;
+        check_len("indexer proj", w.proj, proj_len)?;
+
+        mat_vec_fn(w.q_b, q_resid, xq_scratch, q_out)?;
+        mat_vec_fn(w.k, x, xq_scratch, raw_key_scratch)?;
+        norm(raw_key_scratch, self.norm_eps, key_out)?;
+        for ((k, &nw), &nb) in key_out.iter_mut().zip(w.k_norm).zip(w.k_norm_bias) {
+            *k = *k * nw + nb;
+        }
+        mat_vec_fn(w.gate, x, xq_scratch, gate_out)?;
+
+        // ggml_mul_mat of f32 rows, then ggml_scale (a plain multiply).
+        let scale = self.weight_scale();
+        for (o, row) in weights_out.iter_mut().zip(w.proj.chunks_exact(x.len())) {
+            *o = vec_dot_f32(row, x)? * scale;
+        }
+        Ok(())
+    }
+
     /// One token's projections from the layer's normed input `x` (`[hidden]`) and the
     /// attention's `q_resid`.
     pub fn project(
@@ -307,39 +365,26 @@ impl IndexerSpec {
         q_resid: &[f32],
     ) -> Result<IndexerProjection, IndexerError> {
         let d = self.head_dim;
-        if x.is_empty() {
-            return Err(OpError::Empty.into());
-        }
-        check_len("k_norm", w.k_norm, d)?;
-        check_len("k_norm_bias", w.k_norm_bias, d)?;
-        let proj_len = self
-            .heads
-            .checked_mul(x.len())
-            .ok_or(IndexerError::InvalidSpec(
-                "indexer projection size overflows",
-            ))?;
-        check_len("indexer proj", w.proj, proj_len)?;
-
-        let mut q = vec![0.0; self.heads * d];
-        w.q_b.mat_vec(q_resid, &mut q)?;
-
+        let max_cols = x.len().max(q_resid.len());
+        let xq_len = crate::ggml_dot::max_activation_scratch_bytes(max_cols).unwrap_or(0);
+        let mut xq_scratch = vec![0_u8; xq_len];
         let mut raw = vec![0.0; d];
-        w.k.mat_vec(x, &mut raw)?;
+        let mut q = vec![0.0; self.heads * d];
         let mut key = vec![0.0; d];
-        norm(&raw, self.norm_eps, &mut key)?;
-        for ((k, &nw), &nb) in key.iter_mut().zip(w.k_norm).zip(w.k_norm_bias) {
-            *k = *k * nw + nb;
-        }
-
         let mut gate = vec![0.0; d];
-        w.gate.mat_vec(x, &mut gate)?;
-
-        // ggml_mul_mat of f32 rows, then ggml_scale (a plain multiply).
-        let scale = self.weight_scale();
         let mut weights = vec![0.0; self.heads];
-        for (o, row) in weights.iter_mut().zip(w.proj.chunks_exact(x.len())) {
-            *o = vec_dot_f32(row, x)? * scale;
-        }
+        self.project_into_with_ops(
+            w,
+            x,
+            q_resid,
+            &mut xq_scratch,
+            &mut raw,
+            &mut q,
+            &mut key,
+            &mut gate,
+            &mut weights,
+            |m, xin, xq, dst| m.mat_vec_with_scratch(xin, xq, dst),
+        )?;
         Ok(IndexerProjection {
             q,
             key,
@@ -368,6 +413,41 @@ impl IndexerSpec {
         Ok(self.visible_pools(position))
     }
 
+    /// Zero-allocation variant of [`Self::scores`] using caller-owned `key_scratch` (`[head_dim]`).
+    pub fn scores_with_scratch(
+        &self,
+        cache: &KpoolIndexerCache,
+        position: usize,
+        q: &[f32],
+        weights: &[f32],
+        key_scratch: &mut [f32],
+        out: &mut [f32],
+    ) -> Result<(), IndexerError> {
+        let d = self.head_dim;
+        check_len("indexer q", q, self.heads * d)?;
+        check_len("indexer weights", weights, self.heads)?;
+        check_len("indexer key_scratch", key_scratch, d)?;
+        let visible = self.visible(cache, position)?;
+        check_len("scores", out, visible)?;
+        for (o, pooled) in out
+            .iter_mut()
+            .zip(cache.pooled.chunks_exact(d).take(visible))
+        {
+            for (k, &h) in key_scratch.iter_mut().zip(pooled) {
+                *k = f16_to_f32(h);
+            }
+            let mut score = 0.0_f32;
+            for (qh, &wh) in q.chunks_exact(d).zip(weights) {
+                let qk = vec_dot_f32(qh, key_scratch)?;
+                // MAX(qk, 0.0f): `fcsel` on qk > 0, so -0 and NaN become +0.
+                let relu = if qk > 0.0 { qk } else { 0.0 };
+                score = relu.mul_add(wh, score);
+            }
+            *o = score + 0.0;
+        }
+        Ok(())
+    }
+
     /// The scores of the pools visible to the query at `position` (already in `cache`; `q`:
     /// `[heads][head_dim]`, `weights`: `[heads]`), into `out` (`[visible_pools(position)]`):
     /// ggml's CPU `lightning_indexer`, per pool `score = max(q_h . K, 0) * w_h + score` fused,
@@ -380,25 +460,78 @@ impl IndexerSpec {
         weights: &[f32],
         out: &mut [f32],
     ) -> Result<(), IndexerError> {
-        let d = self.head_dim;
-        check_len("indexer q", q, self.heads * d)?;
-        check_len("indexer weights", weights, self.heads)?;
-        check_len("scores", out, self.visible(cache, position)?)?;
-        let mut key = vec![0.0; d];
-        for (o, pooled) in out.iter_mut().zip(cache.pooled.chunks_exact(d)) {
-            for (k, &h) in key.iter_mut().zip(pooled) {
-                *k = f16_to_f32(h);
-            }
-            let mut score = 0.0_f32;
-            for (qh, &wh) in q.chunks_exact(d).zip(weights) {
-                let qk = vec_dot_f32(qh, &key)?;
-                // MAX(qk, 0.0f): `fcsel` on qk > 0, so -0 and NaN become +0.
-                let relu = if qk > 0.0 { qk } else { 0.0 };
-                score = relu.mul_add(wh, score);
-            }
-            *o = score + 0.0;
+        let mut key = vec![0.0; self.head_dim];
+        self.scores_with_scratch(cache, position, q, weights, &mut key, out)
+    }
+
+    /// Zero-allocation selection + mask fill for the query at `position`: selects up to
+    /// [`Self::pool_budget`] finite pools into `pool_scratch` (`len >= visible_pools(position)`),
+    /// writes `attends` (`len >= position + 1`) with `true` at every selected pool cell and tail
+    /// cell and `false` elsewhere, and returns `cut_tied`.
+    pub fn select_and_mark(
+        &self,
+        cache: &KpoolIndexerCache,
+        position: usize,
+        scores: &[f32],
+        pool_scratch: &mut [usize],
+        attends: &mut [bool],
+    ) -> Result<bool, IndexerError> {
+        let visible = self.visible(cache, position)?;
+        check_len("scores", scores, visible)?;
+        if pool_scratch.len() < visible {
+            return Err(IndexerError::Length {
+                name: "pool_scratch",
+                expected: visible,
+                actual: pool_scratch.len(),
+            });
         }
-        Ok(())
+        let tail = visible * self.pool..position + 1;
+        if attends.len() < tail.end {
+            return Err(IndexerError::Length {
+                name: "attends",
+                expected: tail.end,
+                actual: attends.len(),
+            });
+        }
+        if let Some(pool) = scores.iter().position(|s| s.is_nan()) {
+            return Err(IndexerError::NanScore { pool });
+        }
+        let mut count = 0usize;
+        for (g, &s) in scores.iter().enumerate() {
+            if s > f32::NEG_INFINITY {
+                pool_scratch[count] = g;
+                count += 1;
+            }
+        }
+        let mut cut_tied = false;
+        let active = &mut pool_scratch[..count];
+        let picked = if active.len() > self.pool_budget {
+            active.select_nth_unstable_by(self.pool_budget - 1, |&a, &b| {
+                scores[b]
+                    .partial_cmp(&scores[a])
+                    .unwrap_or(core::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            });
+            let last = scores[active[self.pool_budget - 1]];
+            cut_tied = active[self.pool_budget..]
+                .iter()
+                .any(|&g| scores[g] == last);
+            &active[..self.pool_budget]
+        } else {
+            &active[..]
+        };
+
+        attends.fill(false);
+        for &g in picked {
+            let start = g * self.pool;
+            for cell in &mut attends[start..start + self.pool] {
+                *cell = true;
+            }
+        }
+        for cell in &mut attends[tail] {
+            *cell = true;
+        }
+        Ok(cut_tied)
     }
 
     /// The selection of the query at `position` (already in `cache`) from its pool `scores`
@@ -468,6 +601,123 @@ impl KpoolIndexerCache {
         }
     }
 
+    /// Pre-allocates `open` and `pooled` buffers for up to `max_tokens` tokens so [`Self::push_with_scratch`]
+    /// and [`Self::restore_raw`] never reallocate on the hot path.
+    pub fn with_capacity(spec: &IndexerSpec, max_tokens: usize) -> Result<Self, IndexerError> {
+        let open_cap = spec
+            .pool
+            .checked_mul(2)
+            .and_then(|n| n.checked_mul(spec.head_dim))
+            .filter(|&n| {
+                n.checked_mul(core::mem::size_of::<u16>())
+                    .is_some_and(|b| isize::try_from(b).is_ok())
+            })
+            .ok_or(IndexerError::InvalidSpec("indexer open capacity overflows"))?;
+        let max_pools = max_tokens / spec.pool;
+        let pooled_cap = max_pools
+            .checked_mul(spec.head_dim)
+            .filter(|&n| {
+                n.checked_mul(core::mem::size_of::<u16>())
+                    .is_some_and(|b| isize::try_from(b).is_ok())
+            })
+            .ok_or(IndexerError::InvalidSpec(
+                "indexer pooled capacity overflows",
+            ))?;
+        Ok(Self {
+            head_dim: spec.head_dim,
+            pool: spec.pool,
+            open: Vec::with_capacity(open_cap),
+            pooled: Vec::with_capacity(pooled_cap),
+        })
+    }
+
+    /// Clears all open and pooled entries while preserving pre-allocated buffer capacity.
+    pub fn reset(&mut self) {
+        self.open.clear();
+        self.pooled.clear();
+    }
+
+    /// Total heap bytes reserved by `open` and `pooled`.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        self.open
+            .capacity()
+            .saturating_add(self.pooled.capacity())
+            .saturating_mul(core::mem::size_of::<u16>())
+    }
+
+    /// Raw F16 `[open_len][key | gate]` slice of the currently open pool (`< pool` rows).
+    #[must_use]
+    pub fn open_raw(&self) -> &[u16] {
+        &self.open
+    }
+
+    /// Raw F16 `[pools][head_dim]` slice of closed pool keys.
+    #[must_use]
+    pub fn pooled_raw(&self) -> &[u16] {
+        &self.pooled
+    }
+
+    /// Restores `open` and `pooled` from snapshot slices, validating exact row geometry.
+    pub fn restore_raw(
+        &mut self,
+        spec: &IndexerSpec,
+        open: &[u16],
+        pooled: &[u16],
+    ) -> Result<(), IndexerError> {
+        self.check(spec)?;
+        let open_row = 2 * self.head_dim;
+        if !open.len().is_multiple_of(open_row) || open.len() / open_row >= self.pool {
+            return Err(IndexerError::InvalidSpec(
+                "invalid open-pool row slice in indexer snapshot",
+            ));
+        }
+        if !pooled.len().is_multiple_of(self.head_dim) {
+            return Err(IndexerError::InvalidSpec(
+                "invalid pooled-key slice in indexer snapshot",
+            ));
+        }
+        let new_pools = pooled.len() / self.head_dim;
+        let new_open = open.len() / open_row;
+        let _ = new_pools
+            .checked_mul(self.pool)
+            .and_then(|n| n.checked_add(new_open))
+            .ok_or(IndexerError::InvalidSpec(
+                "indexer snapshot token count overflows",
+            ))?;
+        self.open.clear();
+        self.open.extend_from_slice(open);
+        self.pooled.clear();
+        self.pooled.extend_from_slice(pooled);
+        Ok(())
+    }
+
+    /// Truncates closed pools to `keep_pools <= self.pools()` and replaces the open-pool rows
+    /// with `open` (`< pool` rows of `[key | gate]`) in place without reallocating.
+    pub fn rewind_to(
+        &mut self,
+        spec: &IndexerSpec,
+        keep_pools: usize,
+        open: &[u16],
+    ) -> Result<(), IndexerError> {
+        self.check(spec)?;
+        if keep_pools > self.pools() {
+            return Err(IndexerError::InvalidSpec(
+                "cannot rewind indexer cache past current pool count",
+            ));
+        }
+        let open_row = 2 * self.head_dim;
+        if !open.len().is_multiple_of(open_row) || open.len() / open_row >= self.pool {
+            return Err(IndexerError::InvalidSpec(
+                "invalid open-pool row slice in indexer rewind",
+            ));
+        }
+        self.pooled.truncate(keep_pools * self.head_dim);
+        self.open.clear();
+        self.open.extend_from_slice(open);
+        Ok(())
+    }
+
     fn check(&self, spec: &IndexerSpec) -> Result<(), IndexerError> {
         if self.head_dim == spec.head_dim && self.pool == spec.pool {
             Ok(())
@@ -493,13 +743,70 @@ impl KpoolIndexerCache {
     /// Tokens the cache has taken.
     #[must_use]
     pub fn tokens(&self) -> usize {
-        self.pools() * self.pool + self.open_len()
+        self.pools()
+            .saturating_mul(self.pool)
+            .saturating_add(self.open_len())
     }
 
     /// Pool `g`'s key, F16, if pool `g` is closed.
     #[must_use]
     pub fn pooled_key(&self, g: usize) -> Option<&[u16]> {
         (g < self.pools()).then(|| &self.pooled[g * self.head_dim..(g + 1) * self.head_dim])
+    }
+
+    /// Zero-allocation variant of [`Self::push`] using caller-owned `logits_probs_scratch`
+    /// (`[2 * pool]`).
+    pub fn push_with_scratch(
+        &mut self,
+        spec: &IndexerSpec,
+        w: &IndexerWeights<'_>,
+        key: &[f32],
+        gate: &[f32],
+        logits_probs_scratch: &mut [f32],
+        pooled: &mut [f32],
+    ) -> Result<bool, IndexerError> {
+        self.check(spec)?;
+        let d = self.head_dim;
+        check_len("key", key, d)?;
+        check_len("gate", gate, d)?;
+        let ape = w.ape;
+        check_len("ape", ape, self.pool * d)?;
+        check_len("logits_probs_scratch", logits_probs_scratch, 2 * self.pool)?;
+        check_len("pooled", pooled, d)?;
+        let _ = self
+            .tokens()
+            .checked_add(1)
+            .ok_or(IndexerError::InvalidSpec("indexer token count overflows"))?;
+        for &v in key {
+            self.open.push(f32_to_f16(v));
+        }
+        for &v in gate {
+            self.open.push(f32_to_f16(v));
+        }
+        if self.open_len() < self.pool {
+            return Ok(false);
+        }
+        let (logits, probs) = logits_probs_scratch.split_at_mut(self.pool);
+        for (c, out) in pooled.iter_mut().enumerate() {
+            for (m, l) in logits.iter_mut().enumerate() {
+                *l = f16_to_f32(self.open[m * 2 * d + d + c]) + ape[m * d + c];
+            }
+            let max = logits
+                .iter()
+                .fold(f32::NEG_INFINITY, |a, &b| if a > b { a } else { b });
+            let sum = soft_max_f32(logits, max, probs)?;
+            let inv = (1.0 / sum) as f32;
+            let mut acc = 0.0_f64;
+            for (m, &p) in probs.iter().enumerate() {
+                acc += f64::from(p * inv * f16_to_f32(self.open[m * 2 * d + c]));
+            }
+            *out = acc as f32;
+        }
+        for &v in pooled.iter() {
+            self.pooled.push(f32_to_f16(v));
+        }
+        self.open.clear();
+        Ok(true)
     }
 
     /// Appends one token's `key` and `gate` (each `[head_dim]`, rounded to F16 here). When the
@@ -519,38 +826,8 @@ impl KpoolIndexerCache {
         gate: &[f32],
         pooled: &mut [f32],
     ) -> Result<bool, IndexerError> {
-        self.check(spec)?;
-        let d = self.head_dim;
-        check_len("key", key, d)?;
-        check_len("gate", gate, d)?;
-        let ape = w.ape;
-        check_len("ape", ape, self.pool * d)?;
-        check_len("pooled", pooled, d)?;
-        self.open
-            .extend(key.iter().chain(gate).map(|&v| f32_to_f16(v)));
-        if self.open_len() < self.pool {
-            return Ok(false);
-        }
-        let mut logits = vec![0.0; self.pool];
-        let mut probs = vec![0.0; self.pool];
-        for (c, out) in pooled.iter_mut().enumerate() {
-            for (m, l) in logits.iter_mut().enumerate() {
-                *l = f16_to_f32(self.open[m * 2 * d + d + c]) + ape[m * d + c];
-            }
-            let max = logits
-                .iter()
-                .fold(f32::NEG_INFINITY, |a, &b| if a > b { a } else { b });
-            let sum = soft_max_f32(&logits, max, &mut probs)?;
-            let inv = (1.0 / sum) as f32;
-            let mut acc = 0.0_f64;
-            for (m, &p) in probs.iter().enumerate() {
-                acc += f64::from(p * inv * f16_to_f32(self.open[m * 2 * d + c]));
-            }
-            *out = acc as f32;
-        }
-        self.pooled.extend(pooled.iter().map(|&v| f32_to_f16(v)));
-        self.open.clear();
-        Ok(true)
+        let mut lp = vec![0.0; 2 * self.pool];
+        self.push_with_scratch(spec, w, key, gate, &mut lp, pooled)
     }
 }
 
@@ -739,6 +1016,69 @@ mod tests {
         let other = IndexerSpec::new(2, 32, 4, 8, 1e-6)?;
         let c = KpoolIndexerCache::new(&other);
         assert!(s.select(&c, 0, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rewind_to_and_restore_raw_preserve_capacity_and_pool_boundaries() -> R {
+        let s = spec()?;
+        let mut c = KpoolIndexerCache::with_capacity(&s, 16)?;
+        let cap_bytes = c.allocated_bytes();
+        let ape = vec![0.0; 4 * 16];
+        let w = weights(&ape);
+        let mut pooled = vec![0.0; 16];
+        let mut history = Vec::new();
+        for t in 0..7_u16 {
+            let key = vec![f32::from(t + 1); 16];
+            let gate = vec![0.1 * f32::from(t); 16];
+            c.push(&s, &w, &key, &gate, &mut pooled)?;
+            if c.open_len() > 0 {
+                let raw = c.open_raw();
+                history.push(raw[raw.len() - 32..].to_vec());
+            } else {
+                // Reconstruct 4th row via a 1-row scratch cache for history test.
+                let mut one = KpoolIndexerCache::new(&s);
+                one.push(&s, &w, &key, &gate, &mut pooled)?;
+                history.push(one.open_raw().to_vec());
+            }
+        }
+        assert_eq!(c.tokens(), 7);
+        assert_eq!(c.pools(), 1);
+        assert_eq!(c.open_len(), 3);
+
+        // Rewind from 7 tokens (1 closed pool + 3 open) back to 5 tokens (1 closed pool + 1 open),
+        // then to 2 tokens (0 closed pools + 2 open).
+        c.rewind_to(&s, 1, &history[4])?;
+        assert_eq!(c.tokens(), 5);
+        assert_eq!(c.open_len(), 1);
+        assert_eq!(c.allocated_bytes(), cap_bytes);
+
+        let mut two_rows = history[0].clone();
+        two_rows.extend_from_slice(&history[1]);
+        c.rewind_to(&s, 0, &two_rows)?;
+        assert_eq!(c.tokens(), 2);
+        assert_eq!(c.pools(), 0);
+        assert_eq!(c.open_len(), 2);
+        assert_eq!(c.allocated_bytes(), cap_bytes);
+
+        // Out-of-bounds pool count or >= pool open rows are rejected.
+        assert!(c.rewind_to(&s, 1, &[]).is_err());
+        let four_rows = vec![0_u16; 4 * 32];
+        assert!(c.rewind_to(&s, 0, &four_rows).is_err());
+
+        // `IndexerSpec::new`, `with_capacity`, and `restore_raw` reject `isize::MAX` byte /
+        // `usize` token overflows instead of panicking.
+        assert!(IndexerSpec::new(1usize << 58, 16, 4, 4, 1e-6).is_err());
+        assert!(KpoolIndexerCache::with_capacity(&s, usize::MAX).is_err());
+        let huge_pool_spec =
+            IndexerSpec::new(1, 16, 100_000_000_000_000, 100_000_000_000_000, 1e-6)?;
+        let mut huge_c = KpoolIndexerCache::new(&huge_pool_spec);
+        let overflow_pooled = vec![0_u16; 200_000 * 16];
+        assert!(
+            huge_c
+                .restore_raw(&huge_pool_spec, &[], &overflow_pooled)
+                .is_err()
+        );
         Ok(())
     }
 }

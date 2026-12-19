@@ -401,6 +401,68 @@ impl KdaState {
         &self.conv[p.index()]
     }
 
+    /// Flat `f32` element count across all three (`q, k, v`) convolution windows.
+    #[must_use]
+    pub fn total_conv_len(&self) -> usize {
+        self.conv[0].len() * 3
+    }
+
+    /// Heap bytes owned by this state (convolution windows, recurrent `S`, and internal scratch).
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        let sc = &self.scratch;
+        let f32_elems = self.conv.iter().map(Vec::len).sum::<usize>()
+            + self.state.len()
+            + sc.proj.iter().map(Vec::len).sum::<usize>()
+            + sc.conv.iter().map(Vec::len).sum::<usize>()
+            + sc.q.len()
+            + sc.k.len()
+            + sc.low.len()
+            + sc.f.len()
+            + sc.g.len()
+            + sc.beta.len()
+            + sc.out_gate.len()
+            + sc.o.len()
+            + sc.gated.len()
+            + sc.decay.len()
+            + sc.delta.len();
+        f32_elems.saturating_mul(core::mem::size_of::<f32>())
+    }
+
+    /// Copies all three convolution windows (`q, k, v`) into `conv_dst` and recurrent `S` into
+    /// `state_dst` with zero heap allocations.
+    pub fn write_snapshot(
+        &self,
+        conv_dst: &mut [f32],
+        state_dst: &mut [f32],
+    ) -> Result<(), KdaError> {
+        let per_proj = self.conv[0].len();
+        check_len("kda snapshot conv", conv_dst, per_proj * 3)?;
+        check_len("kda snapshot state", state_dst, self.state.len())?;
+        for (i, w) in self.conv.iter().enumerate() {
+            conv_dst[i * per_proj..(i + 1) * per_proj].copy_from_slice(w);
+        }
+        state_dst.copy_from_slice(&self.state);
+        Ok(())
+    }
+
+    /// Restores all three convolution windows (`q, k, v`) from `conv_src` and recurrent `S` from
+    /// `state_src` with zero heap allocations.
+    pub fn restore_snapshot(
+        &mut self,
+        conv_src: &[f32],
+        state_src: &[f32],
+    ) -> Result<(), KdaError> {
+        let per_proj = self.conv[0].len();
+        check_len("kda snapshot conv", conv_src, per_proj * 3)?;
+        check_len("kda snapshot state", state_src, self.state.len())?;
+        for (i, w) in self.conv.iter_mut().enumerate() {
+            w.copy_from_slice(&conv_src[i * per_proj..(i + 1) * per_proj]);
+        }
+        self.state.copy_from_slice(state_src);
+        Ok(())
+    }
+
     /// One token of projection `p`'s short conv, then SiLU: channel `c` of `out` is
     /// `silu(Σ_t window_t * weight[c][t])` over the window followed by `x[c]`, each product rounded
     /// and summed from the oldest tap (`ggml_ssm_conv`, which GCC vectorised without fusing); then
@@ -453,18 +515,19 @@ impl KdaState {
         )
     }
 
-    /// One token through the whole layer: `x` is the layer's normed input (`[hidden]`), `out` the
-    /// mixer output (`[hidden]`). Every projection runs, and every slice and weight size is
-    /// checked, before the conv windows or `S` change, so a size error leaves the state as it was.
-    /// Non-finite values flow through the ops as they do in the fork, except into the output
-    /// projection: quantizing a non-finite row fails with [`QuantError::NonFiniteInput`], and by
-    /// then the state has taken the token.
-    pub fn forward(
+    /// Zero-allocation variant of [`Self::forward`] using caller-supplied activation quantization
+    /// scratch `xq_scratch` and customizable `mat_vec_fn` dispatch.
+    pub fn forward_with_ops<F>(
         &mut self,
         w: &KdaWeights<'_>,
         x: &[f32],
+        xq_scratch: &mut [u8],
         out: &mut [f32],
-    ) -> Result<(), KdaError> {
+        mut mat_vec_fn: F,
+    ) -> Result<(), KdaError>
+    where
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+    {
         let Self {
             spec,
             conv,
@@ -478,23 +541,43 @@ impl KdaState {
         }
         check_len("norm weight", w.norm, spec.head_dim)?;
         w.out.check_shape(out.len(), inner)?;
+        for (mat, cols) in [
+            (w.q, x.len()),
+            (w.k, x.len()),
+            (w.v, x.len()),
+            (w.f_a, x.len()),
+            (w.f_b, spec.head_dim),
+            (w.beta, x.len()),
+            (w.g_a, x.len()),
+            (w.g_b, spec.head_dim),
+            (w.out, inner),
+        ] {
+            let req = mat.weight().activation_format().row_bytes(cols)?;
+            if xq_scratch.len() < req {
+                return Err(QuantError::InvalidBlockLength {
+                    expected: req,
+                    actual: xq_scratch.len(),
+                }
+                .into());
+            }
+        }
         for p in projections {
             let m = match p {
                 KdaProjection::Q => w.q,
                 KdaProjection::K => w.k,
                 KdaProjection::V => w.v,
             };
-            m.mat_vec(x, &mut sc.proj[p.index()])?;
+            mat_vec_fn(m, x, xq_scratch, &mut sc.proj[p.index()])?;
         }
-        w.f_a.mat_vec(x, &mut sc.low)?;
-        w.f_b.mat_vec(&sc.low, &mut sc.f)?;
+        mat_vec_fn(w.f_a, x, xq_scratch, &mut sc.low)?;
+        mat_vec_fn(w.f_b, &sc.low, xq_scratch, &mut sc.f)?;
         spec.gate(&sc.f, w.dt_bias, w.ssm_a, &mut sc.g)?;
-        w.beta.mat_vec(x, &mut sc.beta)?;
+        mat_vec_fn(w.beta, x, xq_scratch, &mut sc.beta)?;
         for b in &mut sc.beta {
             *b = sigmoid(*b);
         }
-        w.g_a.mat_vec(x, &mut sc.low)?;
-        w.g_b.mat_vec(&sc.low, &mut sc.out_gate)?;
+        mat_vec_fn(w.g_a, x, xq_scratch, &mut sc.low)?;
+        mat_vec_fn(w.g_b, &sc.low, xq_scratch, &mut sc.out_gate)?;
 
         for p in projections {
             let i = p.index();
@@ -513,8 +596,28 @@ impl KdaState {
         )?;
         spec.output_norm(&sc.o, w.norm, &mut sc.gated)?;
         spec.output_gate(&mut sc.gated, &sc.out_gate)?;
-        w.out.mat_vec(&sc.gated, out)?;
+        mat_vec_fn(w.out, &sc.gated, xq_scratch, out)?;
         Ok(())
+    }
+
+    /// One token through the whole layer: `x` is the layer's normed input (`[hidden]`), `out` the
+    /// mixer output (`[hidden]`). Every projection runs, and every slice and weight size is
+    /// checked, before the conv windows or `S` change, so a size error leaves the state as it was.
+    /// Non-finite values flow through the ops as they do in the fork, except into the output
+    /// projection: quantizing a non-finite row fails with [`QuantError::NonFiniteInput`], and by
+    /// then the state has taken the token.
+    pub fn forward(
+        &mut self,
+        w: &KdaWeights<'_>,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), KdaError> {
+        let max_cols = x.len().max(self.spec.inner()).max(self.spec.head_dim);
+        let scratch_len = crate::ggml_dot::max_activation_scratch_bytes(max_cols).unwrap_or(0);
+        let mut xq_scratch = vec![0_u8; scratch_len];
+        self.forward_with_ops(w, x, &mut xq_scratch, out, |m, xin, xq, dst| {
+            m.mat_vec_with_scratch(xin, xq, dst)
+        })
     }
 }
 
@@ -744,6 +847,24 @@ mod tests {
             before.conv_window(KdaProjection::Q)
         );
         let w = KdaWeights { g_b: m(&up), ..w };
+        // Undersized `xq_scratch` (sized for `hidden = 32` instead of `inner = 64`) must fail
+        // before mutating `conv` or `S`.
+        let mut short_xq = vec![0_u8; 34];
+        assert!(matches!(
+            state.forward_with_ops(
+                &w,
+                &vec![1.0; hidden],
+                &mut short_xq,
+                &mut y,
+                |mat, xin, xq, dst| { mat.mat_vec_with_scratch(xin, xq, dst) }
+            ),
+            Err(KdaError::Quant(QuantError::InvalidBlockLength { .. }))
+        ));
+        assert_eq!(state.recurrent_state(), before.recurrent_state());
+        assert_eq!(
+            state.conv_window(KdaProjection::Q),
+            before.conv_window(KdaProjection::Q)
+        );
         // With every weight in place the token goes through: the windows shift and S decays.
         state.forward(&w, &vec![1.0; hidden], &mut y)?;
         assert_ne!(
