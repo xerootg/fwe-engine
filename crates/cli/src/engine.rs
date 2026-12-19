@@ -10,7 +10,7 @@ use fwe_core::attention::KvPrecision;
 use fwe_formats::gguf::{GgufFile, ShardedGgufFile};
 use fwe_formats::model_bundle::{DEFAULT_BUNDLE_MANIFEST, ModelBundleReader};
 use fwe_formats::tokenizer::BpeTokenizer;
-use fwe_runtime::cache::{HybridLayerCache, TrunkSnapshot};
+use fwe_runtime::cache::{HybridLayerCache, LayerCache, TrunkSnapshot};
 use fwe_runtime::model::{Qwen35Runner, argmax_token};
 use fwe_runtime::qwen4_model::{Qwen4Cache, Qwen4ForwardProfile, Qwen4Runner, Qwen4TrunkSnapshot};
 use fwe_runtime::seq_state::SeqState;
@@ -55,9 +55,14 @@ impl ActiveEngine {
         match self {
             Self::Qwen35 { runner, snap, .. } => {
                 let seq = runner.new_sequence().map_err(|err| err.to_string())?;
-                let snap = snap
-                    .is_some()
-                    .then(|| seq.cache().allocate_trunk_snapshot());
+                let snap = match snap {
+                    Some(_) => Some(
+                        seq.cache()
+                            .allocate_trunk_snapshot()
+                            .map_err(|err| err.to_string())?,
+                    ),
+                    None => None,
+                };
                 Ok(EngineSeq::Qwen35 { seq, snap })
             }
             Self::Qwen4 { runner, snap, .. } => {
@@ -137,7 +142,11 @@ impl ActiveEngine {
             )?;
             let runner =
                 Qwen35Runner::new_boxed(model.config().clone(), max_seq_len, kv_precision)?;
-            let snap = use_speculative.then(|| runner.allocate_trunk_snapshot());
+            let snap = if use_speculative {
+                Some(runner.allocate_trunk_snapshot()?)
+            } else {
+                None
+            };
             return Ok((
                 tokenizer,
                 Self::Qwen35 {
@@ -192,7 +201,11 @@ impl ActiveEngine {
         let model =
             GgufCpuModel::from_gguf(&mut gguf, threads, gpu_vram_bytes, cuda_state, fpga_cfg)?;
         let runner = Qwen35Runner::new_boxed(model.config().clone(), max_seq_len, kv_precision)?;
-        let snap = use_speculative.then(|| runner.allocate_trunk_snapshot());
+        let snap = if use_speculative {
+            Some(runner.allocate_trunk_snapshot()?)
+        } else {
+            None
+        };
         Ok((
             tokenizer,
             Self::Qwen35 {
