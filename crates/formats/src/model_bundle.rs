@@ -1,9 +1,9 @@
 //! Full runnable hardware-native model bundle packer and thread-safe aligned loader.
 //!
 //! Packs a complete Qwen3.8 GGUF checkpoint + tokenizer into a single directory containing:
-//! - `model_bundle.json`: strict validated manifest (`ModelConfig` + 4 KiB-aligned tensor index)
+//! - `model_bundle.json`: strict validated manifest (`ModelConfig` + tensor index aligned to `MODEL_BUNDLE_ALIGNMENT`)
 //! - `tokenizer.json`: compact pre-parsed BPE vocabulary and integer merge rules
-//! - `weights.bin`: contiguous 4 KiB-page-aligned tensor payloads (native `F32`, `IQ4_XS`,
+//! - `weights.bin`: contiguous tensor payloads aligned to `MODEL_BUNDLE_ALIGNMENT` (native `F32`, `IQ4_XS`,
 //!   mixed GGML quant, or 2-bit CPTC 8-state trellis weights) for fast parallel loading.
 
 use std::collections::{HashMap, HashSet};
@@ -34,8 +34,10 @@ use crate::tokenizer::{BpeTokenizer, TokenizerError};
 pub const MODEL_BUNDLE_MAGIC: &str = "fwe.model-bundle";
 
 /// Alignment of every tensor inside `weights.bin`: 64 KiB, the largest base page size of the
-/// supported Linux targets (aarch64 kernels built with 64 KiB pages), so a tensor's file offset is
-/// a valid `mmap` offset on every host. It is a property of the file, not of the running kernel.
+/// supported Linux targets (aarch64 kernels built with 64 KiB pages). The reader uses positional
+/// reads today; the alignment keeps every tensor offset a valid `mmap` and `O_DIRECT` offset on
+/// every host, so a mapping loader needs no new file layout. It is a property of the file, not of
+/// the running kernel. Padding costs at most 64 KiB per tensor.
 pub const MODEL_BUNDLE_ALIGNMENT: u64 = 64 * 1024;
 
 /// Default binary weight blob filename.
@@ -333,7 +335,7 @@ impl ModelBundleManifest {
     }
 }
 
-/// Thread-safe handle for reading 4 KiB-aligned tensors from a runnable model bundle directory.
+/// Thread-safe handle for reading aligned tensors from a runnable model bundle directory.
 #[derive(Debug)]
 pub struct ModelBundleReader {
     bundle_dir: PathBuf,
@@ -553,7 +555,8 @@ fn align_writer(writer: &mut BufWriter<File>, cursor: &mut u64) -> Result<u64, M
     Ok(*cursor)
 }
 
-/// Packs an entire Qwen3.8 GGUF checkpoint + tokenizer into a 4 KiB-aligned runnable model bundle.
+/// Packs an entire Qwen3.8 GGUF checkpoint + tokenizer into a runnable model bundle aligned to
+/// [`MODEL_BUNDLE_ALIGNMENT`].
 ///
 /// When `cptc_ffn` is `true`, all trunk `ffn_{gate,up,down}.weight` matrices are encoded into the
 /// 2-bit CPTC 8-state Ungerboeck trellis format in parallel across `num_threads` threads (2.07x
@@ -1097,3 +1100,32 @@ impl fmt::Display for ModelBundleError {
 }
 
 impl std::error::Error for ModelBundleError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tensor_offsets_must_be_bundle_aligned() -> Result<(), ModelBundleError> {
+        let tensor = |offset| {
+            ModelBundleTensor::new(
+                "t",
+                ModelTensorStorage::F32,
+                vec![4],
+                DEFAULT_WEIGHTS_BLOB,
+                offset,
+                16,
+            )
+        };
+        tensor(0)?;
+        tensor(MODEL_BUNDLE_ALIGNMENT)?;
+        assert!(matches!(
+            tensor(4096),
+            Err(ModelBundleError::Bundle(BundleError::MisalignedOffset {
+                offset: 4096,
+                ..
+            }))
+        ));
+        Ok(())
+    }
+}
