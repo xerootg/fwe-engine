@@ -125,11 +125,11 @@ impl SlotEngine for FakeEngine {
             .get(conv.next_piece)
             .filter(|_| conv.next_piece < conv.request.max_tokens);
         let done = match piece {
-            _ if cancel.load(Ordering::Acquire) => {
+            None => true,
+            Some(_) if cancel.load(Ordering::Acquire) => {
                 conv.stopped = true;
                 true
             }
-            None => true,
             Some(piece) => {
                 conv.next_piece += 1;
                 self.log.emitted.fetch_add(1, Ordering::AcqRel);

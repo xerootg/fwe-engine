@@ -16,6 +16,9 @@ use crate::chat::{StreamContentSplitter, ToolCallOut};
 use crate::engine::{ActiveEngine, EngineSeq};
 use crate::flush_utf8_to_string;
 
+/// Request timings. Times are wall clock from the request's first step: with several
+/// conversations interleaved they include the other conversations' steps, so the rates are the
+/// rates this request saw, not the engine's throughput.
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct TimingsOut {
     pub(super) cache_n: usize,
@@ -130,6 +133,9 @@ struct Conversation {
     verify_buf: [u32; MAX_DECODE_COLUMNS],
     last_admitted: u64,
     generation: Option<Box<Generation>>,
+    /// Speculative batches whose every draft was accepted.
+    #[cfg(test)]
+    full_accepts: usize,
 }
 
 /// One request in flight on a conversation.
@@ -167,6 +173,8 @@ enum Phase {
         tok: u32,
     },
     Finished,
+    /// A step failed; the conversation only waits to be retired.
+    Failed,
 }
 
 impl ModelSlot {
@@ -201,6 +209,8 @@ impl ModelSlot {
                 verify_buf: [0u32; MAX_DECODE_COLUMNS],
                 last_admitted: 0,
                 generation: None,
+                #[cfg(test)]
+                full_accepts: 0,
             });
         }
         Ok(Self {
@@ -220,6 +230,12 @@ impl ModelSlot {
         self.conversations
             .get(seq)
             .map(|c| c.committed_tokens.as_slice())
+    }
+
+    /// Speculative batches whose every draft was accepted, over all conversations.
+    #[cfg(test)]
+    pub(super) fn full_accepts(&self) -> usize {
+        self.conversations.iter().map(|c| c.full_accepts).sum()
     }
 
     /// Swaps conversation `seq`'s state into the engine.
@@ -325,7 +341,7 @@ impl SlotEngine for ModelSlot {
             let conv = &mut self.conversations[seq];
             conv.committed_tokens.clear();
             if let Some(generation) = conv.generation.as_mut() {
-                generation.phase = Phase::Admitted;
+                generation.phase = Phase::Failed;
             }
         }
         res
@@ -374,6 +390,7 @@ impl StepContext<'_> {
             Phase::Prefill => self.prefill_chunk(engine, conv, on_delta),
             Phase::Decode { tok } => self.decode(engine, conv, tok, on_delta),
             Phase::Finished => Ok(StepStatus::Finished),
+            Phase::Failed => Err("the conversation failed and must be retired".to_owned()),
         }
     }
 
@@ -662,6 +679,10 @@ impl StepContext<'_> {
             engine.run_verify_batch(&conv.verify_buf[..=m], Some(&mut conv.last_logits))?;
 
         if accepted == m {
+            #[cfg(test)]
+            {
+                conv.full_accepts += 1;
+            }
             conv.committed_tokens
                 .extend_from_slice(&conv.verify_buf[..=m]);
             let accepted_drafts = conv.drafts;

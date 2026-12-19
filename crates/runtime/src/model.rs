@@ -409,13 +409,13 @@ impl Qwen35Runner {
         seq: &mut Box<SeqState<HybridLayerCache>>,
     ) -> Result<(), ModelError> {
         if self.accel_kv_layers.iter().any(|&a| a) || self.accel_gdn_layers.iter().any(|&a| a) {
-            return Err(ModelError::WeightProvider(
-                "accelerator-resident layers hold one conversation and cannot be swapped",
+            return Err(ModelError::SequenceNotSwappable(
+                "accelerator-resident layers hold one conversation",
             ));
         }
         if seq.family() != self.family {
-            return Err(ModelError::WeightProvider(
-                "conversation state was allocated for a runner of another shape",
+            return Err(ModelError::SequenceNotSwappable(
+                "the state was allocated for a runner of another shape",
             ));
         }
         std::mem::swap(&mut self.seq, seq);
@@ -1521,10 +1521,22 @@ fn add_in_place(dst: &mut [f32], src: &[f32]) -> Result<(), ModelError> {
 /// Errors produced by `Qwen35Runner` and weight providers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelError {
-    InvalidColumnCount { actual: usize, max: usize },
-    InvalidTrunkColumn { col: usize, available: usize },
-    TokenOutOfRange { token_id: u32, vocab_size: usize },
-    DimensionMismatch { expected: usize, actual: usize },
+    InvalidColumnCount {
+        actual: usize,
+        max: usize,
+    },
+    InvalidTrunkColumn {
+        col: usize,
+        available: usize,
+    },
+    TokenOutOfRange {
+        token_id: u32,
+        vocab_size: usize,
+    },
+    DimensionMismatch {
+        expected: usize,
+        actual: usize,
+    },
     EmptyLogits,
     MtpNotConfigured,
     MtpHiddenUnavailable,
@@ -1532,6 +1544,8 @@ pub enum ModelError {
     CapacityOverflow,
     InternalInvariant,
     WeightProvider(&'static str),
+    /// A conversation cannot be swapped in: the reason says why.
+    SequenceNotSwappable(&'static str),
     Cache(CacheError),
     Attention(AttentionError),
     Gdn(GdnError),
@@ -1597,6 +1611,7 @@ impl fmt::Display for ModelError {
             Self::CapacityOverflow => write!(f, "model buffer capacity overflow"),
             Self::InternalInvariant => write!(f, "internal runner state invariant violated"),
             Self::WeightProvider(msg) => write!(f, "weight provider error: {msg}"),
+            Self::SequenceNotSwappable(msg) => write!(f, "cannot swap conversation: {msg}"),
             Self::Cache(err) => write!(f, "cache error: {err}"),
             Self::Attention(err) => write!(f, "attention error: {err}"),
             Self::Gdn(err) => write!(f, "GDN error: {err}"),

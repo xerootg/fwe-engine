@@ -1392,14 +1392,13 @@ impl Qwen4Runner {
         seq: &mut Box<SeqState<Qwen4Cache>>,
     ) -> Result<(), Qwen4RunnerError> {
         if self.has_accel_state() {
-            return Err(Qwen4RunnerError::Backend(
-                "accelerator-resident layers hold one conversation and cannot be swapped"
-                    .to_owned(),
+            return Err(Qwen4RunnerError::SequenceNotSwappable(
+                "accelerator-resident layers hold one conversation",
             ));
         }
         if seq.family() != self.family {
-            return Err(Qwen4RunnerError::Backend(
-                "conversation state was allocated for a runner of another shape".to_owned(),
+            return Err(Qwen4RunnerError::SequenceNotSwappable(
+                "the state was allocated for a runner of another shape",
             ));
         }
         std::mem::swap(&mut self.seq, seq);
@@ -3445,17 +3444,31 @@ impl Qwen4Runner {
 /// Errors returned by `Qwen4Runner` and `Qwen4Cache`.
 #[derive(Debug)]
 pub enum Qwen4RunnerError {
-    InvalidBatchColumns { actual: usize, max: usize },
-    InvalidTokenId { token_id: u32, vocab_size: usize },
-    LayerKindMismatch { layer: usize },
+    InvalidBatchColumns {
+        actual: usize,
+        max: usize,
+    },
+    InvalidTokenId {
+        token_id: u32,
+        vocab_size: usize,
+    },
+    LayerKindMismatch {
+        layer: usize,
+    },
     MissingPleState,
     MtpNotSupported,
     MtpHiddenUnavailable,
-    MtpPositionMismatch { expected: usize, actual: usize },
+    MtpPositionMismatch {
+        expected: usize,
+        actual: usize,
+    },
     CachePoisoned,
     SnapshotCacheMismatch,
     StaleSnapshot,
-    InvalidRollback { target: usize, current: usize },
+    InvalidRollback {
+        target: usize,
+        current: usize,
+    },
     Backend(String),
     Cache(CacheError),
     Qwen4(Qwen4Error),
@@ -3463,6 +3476,8 @@ pub enum Qwen4RunnerError {
     Attention(AttentionError),
     Math(MathError),
     Rope(RopeError),
+    /// A conversation cannot be swapped in: the reason says why.
+    SequenceNotSwappable(&'static str),
 }
 
 impl From<CacheError> for Qwen4RunnerError {
@@ -3546,6 +3561,7 @@ impl fmt::Display for Qwen4RunnerError {
                 write!(f, "cannot roll back Qwen4Cache from {current} to {target}")
             }
             Self::Backend(msg) => write!(f, "Qwen4 weight backend error: {msg}"),
+            Self::SequenceNotSwappable(msg) => write!(f, "cannot swap conversation: {msg}"),
             Self::Cache(err) => write!(f, "cache error: {err}"),
             Self::Qwen4(err) => write!(f, "Qwen4 math error: {err}"),
             Self::Gdn(err) => write!(f, "GDN error: {err}"),

@@ -341,6 +341,7 @@ fn drive(
 fn qwen4_slot(
     shard: &std::path::Path,
     settings: SlotSettings,
+    stop_token_ids: &[u32],
     capacity: usize,
 ) -> Result<ModelSlot, Box<dyn std::error::Error>> {
     let speculative = settings.use_mtp || settings.spec_ngram > 0;
@@ -360,7 +361,7 @@ fn qwen4_slot(
         settings,
         Arc::new(tokenizer),
         vocab,
-        Vec::new(),
+        stop_token_ids.to_vec(),
         capacity,
     )?)
 }
@@ -374,53 +375,105 @@ fn greedy_request(prompt: &[u32], max_tokens: usize) -> GenerationRequest {
     }
 }
 
+/// One configuration of the interleaving gate.
+struct InterleaveCase {
+    use_mtp: bool,
+    spec_ngram: usize,
+    spec_draft_max: Option<usize>,
+    stop_token_ids: &'static [u32],
+    /// Whether a speculative batch has every draft accepted.
+    expect_full_accept: bool,
+    /// Whether a stop token lands inside an accepted batch, dropping the prefix cache.
+    expect_dirty: bool,
+}
+
 /// Two conversations interleaved step by step on one engine each produce exactly the tokens of
-/// their solo run, on the tiny synthetic Qwen4 model, for plain greedy decode, MTP speculation
-/// and n-gram speculation. The first conversation's follow-up turn reuses its prefix after the
-/// other conversation ran in between.
+/// their solo run, on the tiny synthetic Qwen4 model, for plain greedy decode, MTP speculation,
+/// n-gram speculation, and a stop token inside an accepted speculative batch. The first
+/// conversation's follow-up turn reuses its prefix after the other conversation ran in between.
 #[test]
 fn interleaved_conversations_equal_their_solo_runs() -> TestResult {
     let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
-    // 40 prompt tokens: two prefill chunks.
+    // 40 prompt tokens: two prefill chunks. The model's positions end at 64.
     let long: Vec<u32> = (0..40u32).map(|i| 97 + (i * 7) % 26).collect();
     let short: Vec<u32> = vec![72, 101, 108, 108, 111];
-    let max_tokens = 10;
-    for (use_mtp, spec_ngram) in [(false, 0), (true, 0), (false, 2)] {
+    let cases = [
+        InterleaveCase {
+            use_mtp: false,
+            spec_ngram: 0,
+            spec_draft_max: None,
+            stop_token_ids: &[],
+            expect_full_accept: false,
+            expect_dirty: false,
+        },
+        InterleaveCase {
+            use_mtp: true,
+            spec_ngram: 0,
+            spec_draft_max: Some(1),
+            stop_token_ids: &[],
+            expect_full_accept: true,
+            expect_dirty: false,
+        },
+        InterleaveCase {
+            use_mtp: false,
+            spec_ngram: 1,
+            spec_draft_max: Some(1),
+            stop_token_ids: &[],
+            expect_full_accept: true,
+            expect_dirty: false,
+        },
+        InterleaveCase {
+            use_mtp: true,
+            spec_ngram: 1,
+            spec_draft_max: Some(2),
+            stop_token_ids: &[20],
+            expect_full_accept: false,
+            expect_dirty: true,
+        },
+    ];
+    for case in cases {
         let settings = SlotSettings {
             max_seq_len: 64,
-            use_mtp,
-            spec_ngram,
-            spec_draft_max: (use_mtp || spec_ngram > 0).then_some(3),
+            use_mtp: case.use_mtp,
+            spec_ngram: case.spec_ngram,
+            spec_draft_max: case.spec_draft_max,
         };
-        let mut solo_a = qwen4_slot(&shard, settings, 1)?;
-        let first = drive(&mut solo_a, vec![greedy_request(&long, max_tokens)])?;
-        let mut follow_up = first[0].committed.clone();
-        follow_up.extend_from_slice(&[32, 98]);
-        let second = drive(&mut solo_a, vec![greedy_request(&follow_up, max_tokens)])?;
-        let mut solo_b = qwen4_slot(&shard, settings, 1)?;
-        let other = drive(&mut solo_b, vec![greedy_request(&short, max_tokens)])?;
-        assert!(
-            second[0].cache_n > 0,
-            "the follow-up turn reused its prefix"
+        let label = format!(
+            "mtp={} ngram={} draft_max={:?} stops={:?}",
+            case.use_mtp, case.spec_ngram, case.spec_draft_max, case.stop_token_ids
         );
+        let stops = case.stop_token_ids;
+        let mut solo_a = qwen4_slot(&shard, settings, stops, 1)?;
+        let first = drive(&mut solo_a, vec![greedy_request(&long, 10)])?;
+        let mut solo_b = qwen4_slot(&shard, settings, stops, 1)?;
+        let other = drive(&mut solo_b, vec![greedy_request(&short, 40)])?;
 
-        let mut shared = qwen4_slot(&shard, settings, 2)?;
+        let mut shared = qwen4_slot(&shard, settings, stops, 2)?;
         let both = drive(
             &mut shared,
-            vec![
-                greedy_request(&long, max_tokens),
-                greedy_request(&short, max_tokens),
-            ],
+            vec![greedy_request(&long, 10), greedy_request(&short, 40)],
         )?;
-        let again = drive(&mut shared, vec![greedy_request(&follow_up, max_tokens)])?;
-        let label = format!("mtp={use_mtp} ngram={spec_ngram}");
         assert_eq!(both[0], first[0], "{label}: first conversation");
         assert_eq!(both[1], other[0], "{label}: second conversation");
-        assert_eq!(again[0], second[0], "{label}: follow-up turn");
         assert_eq!(
-            first[0].generated, max_tokens,
-            "{label}: generated every token"
+            shared.full_accepts() > 0,
+            case.expect_full_accept,
+            "{label}: full acceptance"
         );
+        let dirty = both.iter().any(|run| run.committed.is_empty());
+        assert_eq!(dirty, case.expect_dirty, "{label}: prefix cache dropped");
+
+        if !first[0].committed.is_empty() {
+            let mut follow_up = first[0].committed.clone();
+            follow_up.extend_from_slice(&[32, 98]);
+            let second = drive(&mut solo_a, vec![greedy_request(&follow_up, 10)])?;
+            let again = drive(&mut shared, vec![greedy_request(&follow_up, 10)])?;
+            assert!(
+                second[0].cache_n > 0,
+                "{label}: the follow-up reused its prefix"
+            );
+            assert_eq!(again[0], second[0], "{label}: follow-up turn");
+        }
     }
     Ok(())
 }

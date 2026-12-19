@@ -7,6 +7,7 @@
 //! KV+GDN cache reuse, Qwen3.8 ChatML + `<think>` + tool calling, SSE streaming, and lossless
 //! MTP + n-gram speculative decoding.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::net::TcpListener;
@@ -454,16 +455,47 @@ fn start_http(
 
 /// A request admitted into a conversation of the engine.
 struct ActiveJob {
-    seq: SeqId,
+    /// The conversation serving the request; `None` once it is retired and only events are
+    /// left to deliver.
+    seq: Option<SeqId>,
     cancel: Arc<AtomicBool>,
     event_tx: mpsc::SyncSender<StreamEvent>,
+    /// Events the client's channel had no room for yet, oldest first.
+    backlog: VecDeque<StreamEvent>,
 }
+
+impl ActiveJob {
+    /// Hands queued events to the client's channel until it is full. Returns `false` while some
+    /// remain. A client that is gone cancels the request and drops its events.
+    fn flush(&mut self) -> bool {
+        while let Some(event) = self.backlog.pop_front() {
+            match self.event_tx.try_send(event) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(event)) => {
+                    self.backlog.push_front(event);
+                    return false;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.cancel.store(true, Ordering::Release);
+                    self.backlog.clear();
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Pause between rounds in which no conversation could move because every client's channel
+/// was full.
+const STALLED_ROUND_PAUSE: Duration = Duration::from_millis(1);
 
 /// Runs queued jobs on `engine` until every job sender is gone.
 ///
 /// Admits jobs while the engine has a free conversation, then gives every admitted
 /// conversation one step per round, so up to `capacity()` requests decode interleaved. Waits
-/// for a job only when nothing is admitted.
+/// for a job only when nothing is admitted. A client that reads slowly holds back only its own
+/// conversation: its events queue in the job, and the conversation is not stepped until they
+/// are delivered.
 fn run_slot_worker(
     engine: &mut dyn SlotEngine,
     shared: &SharedState,
@@ -472,7 +504,9 @@ fn run_slot_worker(
     let mut active: Vec<ActiveJob> = Vec::with_capacity(engine.capacity());
     let mut open = true;
     loop {
-        while open && active.len() < engine.capacity() {
+        let admitted = active.iter().filter(|job| job.seq.is_some()).count();
+        let mut free = engine.capacity().saturating_sub(admitted);
+        while open && free > 0 {
             let next = if active.is_empty() {
                 jobs.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
             } else {
@@ -492,10 +526,12 @@ fn run_slot_worker(
             match engine.admit(job.request) {
                 Ok(seq) => {
                     set_busy(shared, seq, true);
+                    free -= 1;
                     active.push(ActiveJob {
-                        seq,
+                        seq: Some(seq),
                         cancel: job.cancel,
                         event_tx: job.event_tx,
+                        backlog: VecDeque::new(),
                     });
                 }
                 Err(err) => {
@@ -509,28 +545,39 @@ fn run_slot_worker(
             }
             return;
         }
-        active.retain(|job| {
-            let tx = &job.event_tx;
-            let cancel = &job.cancel;
-            let status = engine.step(job.seq, cancel, &mut |reasoning, content| {
-                if tx.send(StreamEvent::Delta { reasoning, content }).is_err() {
-                    cancel.store(true, Ordering::Release);
-                    return false;
-                }
+        let mut moved = false;
+        active.retain_mut(|job| {
+            if !job.flush() {
+                return true;
+            }
+            let Some(seq) = job.seq else {
+                return false;
+            };
+            moved = true;
+            let backlog = &mut job.backlog;
+            let status = engine.step(seq, &job.cancel, &mut |reasoning, content| {
+                backlog.push_back(StreamEvent::Delta { reasoning, content });
                 true
             });
             let outcome = match status {
-                Ok(StepStatus::Running) => return true,
-                Ok(StepStatus::Finished) => engine.retire(job.seq),
+                Ok(StepStatus::Running) => {
+                    job.flush();
+                    return true;
+                }
+                Ok(StepStatus::Finished) => engine.retire(seq),
                 Err(err) => {
-                    let _ = engine.retire(job.seq);
+                    let _ = engine.retire(seq);
                     Err(err)
                 }
             };
-            set_busy(shared, job.seq, false);
-            let _ = tx.send(StreamEvent::Finished(outcome));
-            false
+            set_busy(shared, seq, false);
+            job.seq = None;
+            job.backlog.push_back(StreamEvent::Finished(outcome));
+            !job.flush()
         });
+        if !moved {
+            std::thread::sleep(STALLED_ROUND_PAUSE);
+        }
     }
 }
 

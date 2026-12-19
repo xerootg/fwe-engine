@@ -26,7 +26,7 @@ pub struct SeqFamily(u64);
 impl SeqFamily {
     /// A family no existing runner shares.
     #[must_use]
-    pub fn unique() -> Self {
+    pub(crate) fn unique() -> Self {
         Self(NEXT_FAMILY.fetch_add(1, Ordering::Relaxed))
     }
 }
@@ -65,12 +65,6 @@ impl TrunkHidden {
         self.start_pos
     }
 
-    /// Width of one column in `f32` values.
-    #[must_use]
-    pub const fn width(&self) -> usize {
-        self.width
-    }
-
     /// Hidden column `col`, or `None` when `col` is not valid.
     #[must_use]
     pub fn col(&self, col: usize) -> Option<&[f32]> {
@@ -88,26 +82,26 @@ impl TrunkHidden {
     }
 
     /// The whole column buffer for a pass to write into before [`Self::set_valid`].
-    pub fn buffer_mut(&mut self) -> &mut [f32] {
+    pub(crate) fn buffer_mut(&mut self) -> &mut [f32] {
         &mut self.values
     }
 
     /// Marks columns `0..cols` valid at absolute positions starting at `start_pos`.
     ///
     /// `cols` is clamped to the buffer's capacity.
-    pub fn set_valid(&mut self, start_pos: usize, cols: usize) {
+    pub(crate) fn set_valid(&mut self, start_pos: usize, cols: usize) {
         let capacity = self.values.len().checked_div(self.width).unwrap_or(0);
         self.start_pos = start_pos;
         self.cols = cols.min(capacity);
     }
 
     /// Keeps at most the first `cols` columns valid.
-    pub fn truncate(&mut self, cols: usize) {
+    pub(crate) fn truncate(&mut self, cols: usize) {
         self.cols = self.cols.min(cols);
     }
 
     /// Invalidates every column.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.start_pos = 0;
         self.cols = 0;
     }
@@ -141,17 +135,17 @@ impl DraftHidden {
     }
 
     /// The hidden state for a draft step to write into before [`Self::set_valid`].
-    pub fn values_mut(&mut self) -> &mut [f32] {
+    pub(crate) fn values_mut(&mut self) -> &mut [f32] {
         &mut self.values
     }
 
     /// Marks the hidden state valid for a draft step at `pos`.
-    pub fn set_valid(&mut self, pos: usize) {
+    pub(crate) fn set_valid(&mut self, pos: usize) {
         self.pos = Some(pos);
     }
 
     /// Invalidates the hidden state.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.pos = None;
     }
 }
@@ -169,7 +163,7 @@ impl<C> SeqState<C> {
     /// Wraps `cache` with empty hidden buffers: `trunk_width * max_trunk_cols` values for the
     /// trunk columns and `draft_width` for the draft step. Returns `None` on size overflow.
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         family: SeqFamily,
         cache: Box<C>,
         trunk_width: usize,
@@ -195,7 +189,7 @@ impl<C> SeqState<C> {
         &self.cache
     }
 
-    pub fn cache_mut(&mut self) -> &mut C {
+    pub(crate) fn cache_mut(&mut self) -> &mut C {
         &mut self.cache
     }
 
@@ -204,7 +198,7 @@ impl<C> SeqState<C> {
         &self.trunk
     }
 
-    pub fn trunk_mut(&mut self) -> &mut TrunkHidden {
+    pub(crate) fn trunk_mut(&mut self) -> &mut TrunkHidden {
         &mut self.trunk
     }
 
@@ -213,19 +207,8 @@ impl<C> SeqState<C> {
         &self.draft
     }
 
-    pub fn draft_mut(&mut self) -> &mut DraftHidden {
+    pub(crate) fn draft_mut(&mut self) -> &mut DraftHidden {
         &mut self.draft
-    }
-
-    /// Borrows the cache and both hidden buffers at once.
-    pub fn parts_mut(&mut self) -> (&mut C, &mut TrunkHidden, &mut DraftHidden) {
-        (&mut self.cache, &mut self.trunk, &mut self.draft)
-    }
-
-    /// Invalidates both hidden buffers (the cache is untouched).
-    pub fn clear_hidden(&mut self) {
-        self.trunk.clear();
-        self.draft.clear();
     }
 }
 
@@ -247,7 +230,7 @@ mod tests {
         assert!(seq.trunk().col(1).is_none());
         seq.trunk_mut().set_valid(0, 99);
         assert_eq!(seq.trunk().cols(), 2, "valid columns clamp to capacity");
-        seq.clear_hidden();
+        seq.trunk_mut().clear();
         assert_eq!(seq.trunk().cols(), 0);
         Ok(())
     }
