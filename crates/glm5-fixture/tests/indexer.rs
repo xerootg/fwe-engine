@@ -216,14 +216,6 @@ fn check(prompt: usize) -> Result<usize, Box<dyn Error>> {
             let selection = spec.select(&cache, p, &scores)?;
             if visible > spec.pool_budget() {
                 sparse += 1;
-                // No tie at the cut: the picked set does not depend on the tie policy.
-                let mut sorted = scores.clone();
-                sorted.sort_by(|a, b| b.total_cmp(a));
-                assert_ne!(
-                    sorted[spec.pool_budget() - 1],
-                    sorted[spec.pool_budget()],
-                    "tie at the budget, {what}"
-                );
                 assert_eq!(selection.pools().len(), spec.pool_budget(), "{what}");
                 assert!(!selection.cut_tied(), "{what}");
             } else {

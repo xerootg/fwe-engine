@@ -329,6 +329,10 @@ mod tests {
                 0x3ee2_5921
             ]
         );
+        // An all -0 row: ggml's sum starts from +0, so the mean is +0 and every deviation -0.
+        let mut z = [0.0_f32; 4];
+        norm(&[-0.0; 4], 1e-6, &mut z)?;
+        assert_eq!(z.map(f32::to_bits), [0x8000_0000; 4]);
         assert_eq!(norm(&[], 1e-6, &mut []), Err(OpError::Empty));
         assert!(matches!(
             norm(&x, 1e-6, &mut y[..4]),

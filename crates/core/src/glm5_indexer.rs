@@ -10,17 +10,17 @@
 //!    `1 / sqrtf(head_dim * heads)`.
 //! 2. [`KpoolIndexerCache::push`]: the key and gate join the cache as F16 (the fork's indexer
 //!    cache has the attention cache's type, F16 by default, and fwe follows that default). Every
-//!    [`IndexerSpec::pool`] tokens close a pool: per channel, a softmax over the members of `gate + ape` weights the members' keys, and their sum is the
-//!    pool's key, kept as F16 too. The members of the open pool are carried to the next step.
+//!    [`IndexerSpec::pool`] tokens close a pool: per channel, a softmax over the members of
+//!    `gate + ape` weights the members' keys, and their sum is the pool's key, kept as F16 too. The members of the open pool are carried to the next step.
 //! 3. [`IndexerSpec::scores`]: per pool visible to the query at position `p` (the first
 //!    `(p + 1) / pool` pools: a pool is visible once its last member is at or before the query),
 //!    `sum_h w_h * max(q_h . K, 0)` over the heads in order, each step a fused multiply-add (GCC
 //!    contracts the fork's `score += MAX(qk, 0) * w` into `fmadd`).
 //! 4. [`IndexerSpec::select`]: every visible pool while they fit the pool budget, else the budget's
-//!    worth of highest scores, each pool expanded to its members, plus the tail: the members of
-//!    the query's own open pool up to the query (none when the query closes its pool). The tail is
-//!    always selected, as GLM-5.3-Flash's config says. A query whose own pool is not picked does
-//!    not see itself.
+//!    worth of highest scores, each pool expanded to its members, plus the tail: the query's own
+//!    pool from its first member up to the query (none when the query closes its pool). The tail
+//!    is always selected, as GLM-5.3-Flash's config says. A query that closes its pool sees
+//!    itself only if that pool is picked.
 //!
 //! The fork pools and scores a whole batch at once, but a pool's key depends only on its members
 //! and a score only on the query and the pool, so pushing a batch and then scoring each query at
@@ -29,8 +29,8 @@
 //!
 //! Ties: when the budget cuts between equal scores, fwe picks the earlier pool. The fork's CPU
 //! top-k (`std::partial_sort` on `score[a] > score[b]`) and its CUDA top-k leave that choice to
-//! their implementations, so a reference is only valid where no cut falls on a tie; the rig's tie
-//! detector checks that. The fork's pools hold four tokens; other pool sizes run, but only four is
+//! their implementations, so a reference is only valid where no cut falls on a tie;
+//! [`Selection::cut_tied`] and the rig's tie detector report one. The fork's pools hold four tokens; other pool sizes run, but only four is
 //! checked against it.
 
 use core::fmt;
@@ -388,7 +388,7 @@ impl IndexerSpec {
     /// The selection of the query at `position` (already in `cache`) from its pool `scores`
     /// ([`Self::scores`]). A pool whose score is `-inf` is never picked (the fork's mask drops
     /// it); a NaN score is refused. Past the budget the highest scores win, the earlier pool on
-    /// equal scores.
+    /// equal scores ([`Selection::cut_tied`] says when that rule decided the cut).
     pub fn select(
         &self,
         cache: &KpoolIndexerCache,
