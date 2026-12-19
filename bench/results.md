@@ -60,6 +60,9 @@ config (`b5d380bbe7e9` Qwen3.8 GPU and GPU+FPGA, `7f01275c3c17` Qwen4 HW).
 
 ## 2026-12-18 Qwen4 routed experts on the FPGA (engine 0bf34c2, quick check)
 
+The binary was 0bf34c2 with the `bench-fpga-moe` change from the next commit; the model
+code is the same.
+
 Same machine and pinning. `q4-hw-fpga` puts the leading gate and up rows of every routed
 expert of all 40 trunk layers on the FPGA (one descriptor-queue batch per layer and decode
 call, `--fpga-max-k 4`). One rep per row, so these are a quick check, not a baseline: the
