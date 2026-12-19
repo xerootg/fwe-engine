@@ -315,6 +315,8 @@ impl std::error::Error for PlanError {}
 
 #[cfg(test)]
 mod tests {
+    use fwe_core::ggml_quant::QuantType;
+
     use super::*;
 
     #[test]
@@ -328,6 +330,7 @@ mod tests {
             70.0,
             25 * 1024 * 1024,
             vec![WeightFormat::CpuTiledIq4Xs],
+            QuantType::ALL.to_vec(),
         )?;
         let gpu = DeviceCapabilities::new(
             DeviceKind::Cuda,
@@ -336,6 +339,7 @@ mod tests {
             168.0,
             2 * 1024 * 1024,
             vec![WeightFormat::GpuWarpIq4Xs],
+            vec![QuantType::Q4K, QuantType::Iq4Xs],
         )?;
         let fpga = DeviceCapabilities::new(
             DeviceKind::Fpga,
@@ -344,6 +348,7 @@ mod tests {
             7.66,
             2_304 * 1024,
             vec![WeightFormat::FpgaBurstIq4Xs],
+            vec![QuantType::Iq4Xs],
         )?;
         let inv = DeviceInventory::new(cpu, Some(gpu), Some(fpga))?;
         let plan = PlacementPlanner::plan(&model, &inv, PlacementPolicy::RoleSplit)?;

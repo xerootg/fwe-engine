@@ -3,6 +3,8 @@
 //! This crate intentionally has zero external dependencies, zero I/O, zero serialization,
 //! and zero `unsafe` code.
 
+#![forbid(unsafe_code)]
+
 pub mod attention;
 pub mod backend;
 pub mod config;

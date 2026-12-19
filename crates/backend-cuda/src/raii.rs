@@ -5,13 +5,19 @@ use core::ffi::{c_char, c_int, c_uint, c_void};
 use std::ffi::CStr;
 use std::sync::Arc;
 
-use fwe_core::backend::BackendError;
+use fwe_core::backend::{
+    BackendError, CompileOptions, CompiledModule, DeviceCodeCompiler, DevicePtr, DeviceTarget,
+    HostKind, KernelBundle, SharedHostRegion,
+};
 
-use crate::nvrtc::{ComputeArch, KernelUnit, NvrtcOptions, compile_to_ptx};
+use crate::nvrtc::{ComputeArch, CudaKernelBundle, CudaTarget, KernelUnit, NvrtcCompiler};
 use crate::sys::{
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-    CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_NON_BLOCKING, CUDA_SUCCESS, CuContext, CuDevice,
-    CuDevicePtr, CuFunction, CuModule, CuResult, CuStream, CudaDriverApi,
+    CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+    CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE,
+    CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE, CU_STREAM_NON_BLOCKING,
+    CUDA_SUCCESS, CuContext, CuDevice, CuDevicePtr, CuFunction, CuModule, CuResult, CuStream,
+    CudaDriverApi,
 };
 
 fn check_cu(res: CuResult, msg: &'static str) -> Result<(), BackendError> {
@@ -30,6 +36,9 @@ pub struct CudaContext {
     ctx: CuContext,
     device_name: String,
     compute_capability: (u32, u32),
+    warp_size: u32,
+    shared_bytes_per_block: usize,
+    unified_memory: bool,
 }
 
 // SAFETY: CUDA primary contexts are thread-safe when bound with `cuCtxSetCurrent`.
@@ -112,6 +121,45 @@ impl CudaContext {
                 "invalid CUDA compute capability reported",
             ));
         }
+        let mut warp_size_raw: c_int = 0;
+        let mut shared_bytes_raw: c_int = 0;
+        let mut integrated_raw: c_int = 0;
+        // SAFETY: valid out pointers for device attribute queries.
+        check_cu(
+            unsafe {
+                (api.cu_device_get_attribute)(
+                    &mut warp_size_raw,
+                    CU_DEVICE_ATTRIBUTE_WARP_SIZE,
+                    device,
+                )
+            },
+            "cuDeviceGetAttribute(warp_size) failed",
+        )?;
+        check_cu(
+            unsafe {
+                (api.cu_device_get_attribute)(
+                    &mut shared_bytes_raw,
+                    CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+                    device,
+                )
+            },
+            "cuDeviceGetAttribute(max_shared_memory_per_block) failed",
+        )?;
+        check_cu(
+            unsafe {
+                (api.cu_device_get_attribute)(
+                    &mut integrated_raw,
+                    CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                    device,
+                )
+            },
+            "cuDeviceGetAttribute(integrated) failed",
+        )?;
+        if warp_size_raw <= 0 || shared_bytes_raw <= 0 {
+            return Err(BackendError::HardwareUnavailable(
+                "invalid CUDA warp size or shared memory attribute reported",
+            ));
+        }
 
         let mut ctx: CuContext = core::ptr::null_mut();
         // SAFETY: retains the device's primary context; matched by `cuDevicePrimaryCtxRelease` on Drop.
@@ -125,6 +173,9 @@ impl CudaContext {
             ctx,
             device_name,
             compute_capability: (major as u32, minor as u32),
+            warp_size: warp_size_raw as u32,
+            shared_bytes_per_block: shared_bytes_raw as usize,
+            unified_memory: integrated_raw != 0,
         });
         handle.make_current()?;
         Ok(handle)
@@ -151,6 +202,53 @@ impl CudaContext {
     #[must_use]
     pub const fn compute_capability(&self) -> (u32, u32) {
         self.compute_capability
+    }
+
+    #[must_use]
+    pub const fn warp_size(&self) -> u32 {
+        self.warp_size
+    }
+
+    #[must_use]
+    pub const fn shared_bytes_per_block(&self) -> usize {
+        self.shared_bytes_per_block
+    }
+
+    #[must_use]
+    pub const fn unified_memory(&self) -> bool {
+        self.unified_memory
+    }
+
+    /// Synchronously copies `dst.len()` bytes from a validated device address `dev_addr` to `dst`
+    /// over `stream`.
+    ///
+    /// # Safety
+    /// Caller must ensure `[dev_addr, dev_addr + dst.len())` belongs to a live device, mapped
+    /// host, or registered host allocation in this context.
+    pub unsafe fn readback_bytes(
+        &self,
+        dev_addr: CuDevicePtr,
+        dst: &mut [u8],
+        stream: &CudaStream,
+    ) -> Result<(), BackendError> {
+        if dst.is_empty() {
+            return stream.synchronize();
+        }
+        self.make_current()?;
+        // SAFETY: `dst` is writable for `dst.len()` bytes until `stream.synchronize()` completes,
+        // and caller guarantees `[dev_addr, dev_addr + dst.len())` is live in this context.
+        check_cu(
+            unsafe {
+                (self.api.cu_memcpy_d_to_h_async)(
+                    dst.as_mut_ptr().cast::<c_void>(),
+                    dev_addr,
+                    dst.len(),
+                    stream.raw(),
+                )
+            },
+            "cuMemcpyDtoHAsync failed",
+        )?;
+        stream.synchronize()
     }
 
     /// Returns `(free_bytes, total_bytes)` on the bound CUDA device.
@@ -543,6 +641,230 @@ impl Drop for CudaPinnedBuffer {
     }
 }
 
+/// RAII byte-granular host allocation (`cuMemHostAlloc` / `cuMemFreeHost`) supporting
+/// [`HostKind::Pinned`], [`HostKind::Coherent`], and [`HostKind::Mapped`].
+#[derive(Debug)]
+pub struct CudaHostAllocation {
+    ctx: Arc<CudaContext>,
+    ptr: *mut u8,
+    byte_len: usize,
+    mapped_dev_ptr: Option<DevicePtr>,
+}
+
+// SAFETY: Host buffer is uniquely owned by `CudaHostAllocation`.
+unsafe impl Send for CudaHostAllocation {}
+unsafe impl Sync for CudaHostAllocation {}
+
+impl CudaHostAllocation {
+    pub fn alloc(
+        ctx: Arc<CudaContext>,
+        byte_len: usize,
+        kind: HostKind,
+    ) -> Result<Self, BackendError> {
+        if byte_len == 0 {
+            return Err(BackendError::InvalidCapability(
+                "host allocation byte_len must be > 0",
+            ));
+        }
+        let flags = match kind {
+            HostKind::Pinned | HostKind::Coherent => CU_MEMHOSTALLOC_PORTABLE,
+            HostKind::Mapped => CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP,
+        };
+        ctx.make_current()?;
+        let mut raw: *mut c_void = core::ptr::null_mut();
+        // SAFETY: valid out pointer with active CUDA context.
+        check_cu(
+            unsafe { (ctx.api().cu_mem_host_alloc)(&mut raw, byte_len, flags) },
+            "cuMemHostAlloc failed",
+        )?;
+        if raw.is_null() {
+            return Err(BackendError::HardwareUnavailable(
+                "cuMemHostAlloc returned null pointer",
+            ));
+        }
+        // SAFETY: `raw` owns `byte_len` writable bytes.
+        unsafe {
+            core::ptr::write_bytes(raw.cast::<u8>(), 0, byte_len);
+        }
+        let mapped_dev_ptr = if kind == HostKind::Mapped {
+            let mut dptr: CuDevicePtr = 0;
+            // SAFETY: `raw` was allocated with `CU_MEMHOSTALLOC_DEVICEMAP`.
+            let rc = unsafe { (ctx.api().cu_mem_host_get_device_pointer)(&mut dptr, raw, 0) };
+            if rc != CUDA_SUCCESS {
+                // SAFETY: `raw` was allocated by `cuMemHostAlloc` above and has not been wrapped.
+                unsafe {
+                    let _ = (ctx.api().cu_mem_free_host)(raw);
+                }
+                return Err(BackendError::HardwareUnavailable(
+                    "cuMemHostGetDevicePointer failed",
+                ));
+            }
+            match DevicePtr::new(dptr, byte_len) {
+                Ok(dp) => Some(dp),
+                Err(err) => {
+                    // SAFETY: free `raw` before propagating the validation error.
+                    unsafe {
+                        let _ = (ctx.api().cu_mem_free_host)(raw);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            ctx,
+            ptr: raw.cast::<u8>(),
+            byte_len,
+            mapped_dev_ptr,
+        })
+    }
+
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    #[must_use]
+    pub const fn mapped_device_ptr(&self) -> Option<DevicePtr> {
+        self.mapped_dev_ptr
+    }
+
+    /// Host byte slice of this allocation.
+    ///
+    /// # Safety
+    /// Caller must ensure no asynchronous device kernel or DMA transfer is concurrently writing to
+    /// this memory on any active stream.
+    #[must_use]
+    pub unsafe fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is initialized and valid for `self.byte_len` bytes, and caller
+        // synchronized any concurrent device accesses.
+        unsafe { core::slice::from_raw_parts(self.ptr, self.byte_len) }
+    }
+
+    /// Mutable host byte slice of this allocation.
+    ///
+    /// # Safety
+    /// Caller must ensure no asynchronous device kernel or DMA transfer is concurrently accessing
+    /// this memory on any active stream.
+    #[must_use]
+    pub unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `&mut self` grants exclusive host access to `self.byte_len` bytes, and caller
+        // synchronized any concurrent device accesses.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.byte_len) }
+    }
+}
+
+impl Drop for CudaHostAllocation {
+    fn drop(&mut self) {
+        let _ = self.ctx.make_current();
+        // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and is freed once.
+        unsafe {
+            let _ = (self.ctx.api().cu_mem_free_host)(self.ptr.cast::<c_void>());
+        }
+    }
+}
+
+/// RAII registered host byte range (`cuMemHostRegister_v2` / `cuMemHostUnregister`) keeping its
+/// backing [`SharedHostRegion`] alive until unregistered.
+pub struct CudaRegisteredRegion {
+    ctx: Arc<CudaContext>,
+    host_addr: usize,
+    byte_len: usize,
+    dev_ptr: DevicePtr,
+    _owner: SharedHostRegion,
+}
+
+impl core::fmt::Debug for CudaRegisteredRegion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CudaRegisteredRegion")
+            .field("host_addr", &self.host_addr)
+            .field("byte_len", &self.byte_len)
+            .field("dev_ptr", &self.dev_ptr)
+            .finish()
+    }
+}
+
+// SAFETY: Registered region holds an `Arc<CudaContext>` and `Send + Sync` `SharedHostRegion`.
+unsafe impl Send for CudaRegisteredRegion {}
+unsafe impl Sync for CudaRegisteredRegion {}
+
+impl CudaRegisteredRegion {
+    pub fn register(ctx: Arc<CudaContext>, region: SharedHostRegion) -> Result<Self, BackendError> {
+        let slice = region.as_bytes();
+        let byte_len = slice.len();
+        let raw_ptr = slice.as_ptr().cast_mut().cast::<c_void>();
+        let host_addr = slice.as_ptr() as usize;
+        ctx.make_current()?;
+        // SAFETY: `slice` is backed by `region` (`SharedHostRegion`), which stays alive inside
+        // `Self` until `cuMemHostUnregister` runs on `Drop`.
+        check_cu(
+            unsafe {
+                (ctx.api().cu_mem_host_register)(
+                    raw_ptr,
+                    byte_len,
+                    CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP,
+                )
+            },
+            "cuMemHostRegister failed",
+        )?;
+        let mut dptr: CuDevicePtr = 0;
+        // SAFETY: `raw_ptr` was registered with `CU_MEMHOSTREGISTER_DEVICEMAP`.
+        let rc = unsafe { (ctx.api().cu_mem_host_get_device_pointer)(&mut dptr, raw_ptr, 0) };
+        if rc != CUDA_SUCCESS {
+            // SAFETY: unregister `raw_ptr` before dropping `region`.
+            unsafe {
+                let _ = (ctx.api().cu_mem_host_unregister)(raw_ptr);
+            }
+            return Err(BackendError::HardwareUnavailable(
+                "cuMemHostGetDevicePointer on registered region failed",
+            ));
+        }
+        let dev_ptr = match DevicePtr::new(dptr, byte_len) {
+            Ok(dp) => dp,
+            Err(err) => {
+                // SAFETY: unregister `raw_ptr` before propagating error.
+                unsafe {
+                    let _ = (ctx.api().cu_mem_host_unregister)(raw_ptr);
+                }
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            ctx,
+            host_addr,
+            byte_len,
+            dev_ptr,
+            _owner: region,
+        })
+    }
+
+    #[must_use]
+    pub const fn host_addr(&self) -> usize {
+        self.host_addr
+    }
+
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    #[must_use]
+    pub const fn device_ptr(&self) -> DevicePtr {
+        self.dev_ptr
+    }
+}
+
+impl Drop for CudaRegisteredRegion {
+    fn drop(&mut self) {
+        let _ = self.ctx.make_current();
+        // SAFETY: Unregisters `host_addr` once BEFORE `self._owner` drops in struct drop order.
+        unsafe {
+            let _ = (self.ctx.api().cu_mem_host_unregister)(self.host_addr as *mut c_void);
+        }
+    }
+}
+
 /// RAII loaded CUDA PTX module compiled via NVRTC.
 #[derive(Debug)]
 pub struct CudaModule {
@@ -555,22 +877,52 @@ unsafe impl Send for CudaModule {}
 unsafe impl Sync for CudaModule {}
 
 impl CudaModule {
-    /// Compiles `unit` with NVRTC for the context's device using [`NvrtcOptions::engine`] and
-    /// loads the PTX.
+    /// Compiles `unit` with [`NvrtcCompiler`] and [`CudaKernelBundle`] for the context's device
+    /// and loads the resulting PTX module.
     pub fn compile_and_load(
         ctx: Arc<CudaContext>,
         unit: &KernelUnit,
     ) -> Result<Self, BackendError> {
         let (major, minor) = ctx.compute_capability();
-        let options = NvrtcOptions::engine(ComputeArch::new(major, minor)?);
-        let ptx = compile_to_ptx(unit, &options)?;
+        let target = CudaTarget::new(
+            ComputeArch::new(major, minor)?,
+            ctx.warp_size(),
+            ctx.shared_bytes_per_block(),
+            ctx.unified_memory(),
+        )?;
+        let bundle = CudaKernelBundle;
+        let opts = CompileOptions::engine().with_prelude(bundle.prelude(&target));
+        let compiled = NvrtcCompiler.compile(unit, target.id(), &opts)?;
+        Self::from_compiled(ctx, &compiled)
+    }
+
+    /// Loads an already-compiled PTX [`CompiledModule`] into `ctx`.
+    pub fn from_compiled(
+        ctx: Arc<CudaContext>,
+        compiled: &CompiledModule,
+    ) -> Result<Self, BackendError> {
+        let bytes = compiled.as_bytes();
+        if bytes.last().copied() == Some(0) {
+            Self::load_ptx_bytes(ctx, bytes)
+        } else {
+            let mut nul_terminated = Vec::with_capacity(bytes.len() + 1);
+            nul_terminated.extend_from_slice(bytes);
+            nul_terminated.push(0);
+            Self::load_ptx_bytes(ctx, &nul_terminated)
+        }
+    }
+
+    fn load_ptx_bytes(ctx: Arc<CudaContext>, nul_ptx: &[u8]) -> Result<Self, BackendError> {
+        if nul_ptx.last().copied() != Some(0) {
+            return Err(BackendError::InvalidCapability(
+                "PTX buffer passed to cuModuleLoadData must be NUL-terminated",
+            ));
+        }
         ctx.make_current()?;
         let mut raw: CuModule = core::ptr::null_mut();
-        // SAFETY: `ptx` is NUL-terminated PTX text valid for the duration of `cuModuleLoadData`.
+        // SAFETY: `nul_ptx` is NUL-terminated PTX text valid for the duration of `cuModuleLoadData`.
         check_cu(
-            unsafe {
-                (ctx.api().cu_module_load_data)(&mut raw, ptx.as_bytes().as_ptr().cast::<c_void>())
-            },
+            unsafe { (ctx.api().cu_module_load_data)(&mut raw, nul_ptx.as_ptr().cast::<c_void>()) },
             "cuModuleLoadData failed",
         )?;
         Ok(Self { ctx, raw })
@@ -625,18 +977,51 @@ impl CudaModule {
         stream: &CudaStream,
         params: &mut [*mut c_void],
     ) -> Result<(), BackendError> {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            self.launch_3d(
+                func,
+                [grid_x, 1, 1],
+                [block_x, block_y, 1],
+                shared_bytes,
+                stream,
+                params,
+            )
+        }
+    }
+
+    /// Launches a 3D grid of 3D thread blocks on `stream` with `shared_bytes` of dynamic shared
+    /// memory.
+    ///
+    /// # Safety
+    /// `params` must point to valid kernel argument storage matching `func`'s ABI signature
+    /// until `cuLaunchKernel` returns.
+    pub unsafe fn launch_3d(
+        &self,
+        func: CuFunction,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+        stream: &CudaStream,
+        params: &mut [*mut c_void],
+    ) -> Result<(), BackendError> {
+        if grid.contains(&0) || block.contains(&0) {
+            return Err(BackendError::InvalidCapability(
+                "CUDA kernel launch grid and block dimensions must be non-zero",
+            ));
+        }
         self.ctx.make_current()?;
         // SAFETY: caller guarantees `params` match `func`'s kernel signature.
         check_cu(
             unsafe {
                 (self.ctx.api().cu_launch_kernel)(
                     func,
-                    grid_x as c_uint,
-                    1,
-                    1,
-                    block_x as c_uint,
-                    block_y as c_uint,
-                    1,
+                    grid[0] as c_uint,
+                    grid[1] as c_uint,
+                    grid[2] as c_uint,
+                    block[0] as c_uint,
+                    block[1] as c_uint,
+                    block[2] as c_uint,
                     shared_bytes as c_uint,
                     stream.raw(),
                     params.as_mut_ptr(),

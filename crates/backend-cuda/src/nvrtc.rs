@@ -7,9 +7,13 @@
 //! JIT-compiles that PTX for the device. Compiling needs only `libnvrtc`, never a GPU, which is what
 //! `fwe verify-nvrtc` relies on.
 
+use core::ffi::CStr;
 use core::fmt;
 
-use fwe_core::backend::BackendError;
+pub use fwe_core::backend::KernelUnit;
+use fwe_core::backend::{
+    BackendError, CompileOptions, CompiledModule, DeviceCodeCompiler, DeviceTarget, KernelBundle,
+};
 
 /// A CUDA virtual architecture (`compute_XY`), parsed once from a device or an operator string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -43,6 +47,14 @@ impl ComputeArch {
             .parse()
             .map_err(|_| BackendError::InvalidCapability("compute architecture is not a number"))?;
         Self::from_number(number)
+    }
+
+    /// Parses either NVRTC's bare numeric form (`"90"`, `"121"`) or canonical target form
+    /// (`"compute_90"`, `"compute_121"`).
+    pub fn parse_target(text: &str) -> Result<Self, BackendError> {
+        let trimmed = text.trim();
+        let digits = trimmed.strip_prefix("compute_").unwrap_or(trimmed);
+        Self::parse(digits)
     }
 
     fn from_number(number: u32) -> Result<Self, BackendError> {
@@ -103,45 +115,175 @@ impl NvrtcOptions {
     }
 }
 
-/// One embedded `.cu` translation unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KernelUnit {
-    name: &'static str,
-    source: &'static str,
+/// Default guaranteed static per-block shared memory floor across CUDA `sm_80+` targets (48 KiB).
+pub const DEFAULT_CUDA_SHARED_BYTES: usize = 48 * 1024;
+/// Hardware warp lane width on all supported CUDA devices.
+pub const CUDA_WARP_LANES: u32 = 32;
+
+/// Concrete CUDA [`DeviceTarget`] descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CudaTarget {
+    arch: ComputeArch,
+    id: String,
+    lane_width: u32,
+    shared_bytes: usize,
+    unified_memory: bool,
 }
 
-impl KernelUnit {
-    /// File name of the unit under `kernels/`, used as the NVRTC program name.
-    pub const fn name(&self) -> &'static str {
-        self.name
+impl CudaTarget {
+    /// Constructs a validated CUDA target descriptor from device attributes.
+    pub fn new(
+        arch: ComputeArch,
+        lane_width: u32,
+        shared_bytes: usize,
+        unified_memory: bool,
+    ) -> Result<Self, BackendError> {
+        if lane_width == 0 {
+            return Err(BackendError::InvalidCapability(
+                "CUDA target lane_width must be > 0",
+            ));
+        }
+        if shared_bytes == 0 {
+            return Err(BackendError::InvalidCapability(
+                "CUDA target shared_bytes must be > 0",
+            ));
+        }
+        Ok(Self {
+            arch,
+            id: arch.to_string(),
+            lane_width,
+            shared_bytes,
+            unified_memory,
+        })
     }
 
-    /// Full CUDA C source text.
-    pub const fn source(&self) -> &'static str {
-        self.source
+    /// Constructs the baseline discrete CUDA target profile for `arch`.
+    #[must_use]
+    pub fn from_arch(arch: ComputeArch) -> Self {
+        Self {
+            arch,
+            id: arch.to_string(),
+            lane_width: CUDA_WARP_LANES,
+            shared_bytes: DEFAULT_CUDA_SHARED_BYTES,
+            unified_memory: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn arch(&self) -> ComputeArch {
+        self.arch
+    }
+}
+
+impl DeviceTarget for CudaTarget {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn lane_width(&self) -> u32 {
+        self.lane_width
+    }
+
+    fn shared_bytes(&self) -> usize {
+        self.shared_bytes
+    }
+
+    fn unified_memory(&self) -> bool {
+        self.unified_memory
     }
 }
 
 /// Warp-striped GEMV K-column kernels for every quantized weight format.
-pub(crate) const GEMV_UNIT: KernelUnit = KernelUnit {
-    name: "qwen35_gemv.cu",
-    source: include_str!("../kernels/qwen35_gemv.cu"),
-};
+pub(crate) const GEMV_UNIT: KernelUnit =
+    KernelUnit::new("qwen35_gemv.cu", include_str!("../kernels/qwen35_gemv.cu"));
 
 /// Attention, KV-cache and GDN state kernels.
-pub(crate) const STATE_UNIT: KernelUnit = KernelUnit {
-    name: "qwen35_state.cu",
-    source: include_str!("../kernels/qwen35_state.cu"),
-};
+pub(crate) const STATE_UNIT: KernelUnit = KernelUnit::new(
+    "qwen35_state.cu",
+    include_str!("../kernels/qwen35_state.cu"),
+);
 
 /// Micro-bench kernels for the QSA decode attention step (`fwe bench-qsa`).
-pub(crate) const QSA_BENCH_UNIT: KernelUnit = KernelUnit {
-    name: "qsa_bench.cu",
-    source: include_str!("../kernels/qsa_bench.cu"),
-};
+pub(crate) const QSA_BENCH_UNIT: KernelUnit =
+    KernelUnit::new("qsa_bench.cu", include_str!("../kernels/qsa_bench.cu"));
 
 /// Every kernel unit the backend can load at runtime.
 pub const KERNEL_UNITS: [KernelUnit; 3] = [GEMV_UNIT, STATE_UNIT, QSA_BENCH_UNIT];
+
+/// Every `extern "C" __global__` entry point exported across [`KERNEL_UNITS`].
+pub const CUDA_ENTRY_POINTS: [&CStr; 24] = [
+    c"fwe_gemv_f32_k_col",
+    c"fwe_gemv_q8_0_k_col",
+    c"fwe_gemv_iq4_nl_k_col",
+    c"fwe_gemv_iq4_xs_k_col",
+    c"fwe_gemv_q2_k_k_col",
+    c"fwe_gemv_q4_k_k_col",
+    c"fwe_gemv_q5_k_k_col",
+    c"fwe_gemv_q6_k_k_col",
+    c"fwe_gemv_iq3_xxs_k_col",
+    c"fwe_gemv_iq3_s_k_col",
+    c"fwe_swiglu_mul_in_place",
+    c"fwe_sigmoid_scale_cols_in_place",
+    c"fwe_hc_extract_and_scale_silu",
+    c"fwe_hc_gates_mean_and_alpha",
+    c"fwe_kv_append_f32",
+    c"fwe_kv_append_f16",
+    c"fwe_kv_append_q8_0",
+    c"fwe_qsa_score",
+    c"fwe_qsa_prep",
+    c"fwe_qsa_recur",
+    c"fwe_qsa_indexer_score",
+    c"fwe_gdn_conv1d_silu",
+    c"fwe_gdn_recurrent_step",
+    c"fwe_qsa_reference_decode_q8_0",
+];
+
+/// Shipped CUDA [`KernelBundle`] covering GEMV, KV/GDN state, and QSA verification kernels.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CudaKernelBundle;
+
+impl KernelBundle for CudaKernelBundle {
+    fn units(&self) -> &[KernelUnit] {
+        &KERNEL_UNITS
+    }
+
+    fn entry_points(&self) -> &[&'static CStr] {
+        &CUDA_ENTRY_POINTS
+    }
+
+    fn prelude(&self, _target: &dyn DeviceTarget) -> &str {
+        ""
+    }
+}
+
+/// NVRTC runtime [`DeviceCodeCompiler`] front-end requiring only `libnvrtc` (no live GPU).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NvrtcCompiler;
+
+impl DeviceCodeCompiler for NvrtcCompiler {
+    fn targets(&self) -> Result<Vec<String>, BackendError> {
+        Ok(supported_archs()?
+            .into_iter()
+            .map(|arch| arch.to_string())
+            .collect())
+    }
+
+    fn compile(
+        &self,
+        unit: &KernelUnit,
+        target: &str,
+        opts: &CompileOptions,
+    ) -> Result<CompiledModule, BackendError> {
+        let arch = ComputeArch::parse_target(target)?;
+        let nvrtc_opts = if opts.fast_math() {
+            NvrtcOptions::engine(arch).with_fast_math()
+        } else {
+            NvrtcOptions::engine(arch)
+        };
+        let ptx = compile_source_to_ptx(unit.name(), unit.source(), opts.prelude(), &nvrtc_opts)?;
+        CompiledModule::new(unit.name(), ptx.arch().to_string(), ptx.into_bytes())
+    }
+}
 
 /// PTX text from one successful compile, NUL-terminated for `cuModuleLoadData`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +301,11 @@ impl CompiledPtx {
     /// PTX bytes including the trailing NUL.
     pub fn as_bytes(&self) -> &[u8] {
         &self.ptx
+    }
+
+    /// Consumes `self` and returns the NUL-terminated PTX byte buffer.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.ptx
     }
 }
 
@@ -199,7 +346,28 @@ pub fn compile_to_ptx(
     unit: &KernelUnit,
     options: &NvrtcOptions,
 ) -> Result<CompiledPtx, BackendError> {
-    imp::compile_to_ptx(unit, options)
+    let target = CudaTarget::from_arch(options.arch());
+    let prelude = CudaKernelBundle.prelude(&target);
+    compile_source_to_ptx(unit.name(), unit.source(), prelude, options)
+}
+
+fn compile_source_to_ptx(
+    unit_name: &str,
+    unit_source: &str,
+    prelude: &str,
+    options: &NvrtcOptions,
+) -> Result<CompiledPtx, BackendError> {
+    if prelude.is_empty() {
+        imp::compile_to_ptx(unit_name, unit_source, options)
+    } else {
+        let mut combined = String::with_capacity(prelude.len() + 1 + unit_source.len());
+        combined.push_str(prelude);
+        if !prelude.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(unit_source);
+        imp::compile_to_ptx(unit_name, &combined, options)
+    }
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -209,7 +377,7 @@ mod imp {
 
     use fwe_core::backend::BackendError;
 
-    use super::{CompiledPtx, ComputeArch, KernelUnit, NvrtcOptions, clamp_arch};
+    use super::{CompiledPtx, ComputeArch, NvrtcOptions, clamp_arch};
     use crate::sys::{NVRTC_SUCCESS, NvrtcApi, NvrtcProgram, NvrtcResult};
 
     pub(super) fn nvrtc_version() -> Result<(u32, u32), BackendError> {
@@ -308,14 +476,15 @@ mod imp {
     }
 
     pub(super) fn compile_to_ptx(
-        unit: &KernelUnit,
+        unit_name: &str,
+        unit_source: &str,
         options: &NvrtcOptions,
     ) -> Result<CompiledPtx, BackendError> {
         let nvrtc = NvrtcApi::load()?;
         let arch = clamp_arch(options.arch(), &supported_numbers(&nvrtc)?)?;
-        let src_c = CString::new(unit.source())
+        let src_c = CString::new(unit_source)
             .map_err(|_| BackendError::InvalidCapability("CUDA kernel source contains NUL byte"))?;
-        let name_c = CString::new(unit.name())
+        let name_c = CString::new(unit_name)
             .map_err(|_| BackendError::InvalidCapability("CUDA unit name contains NUL byte"))?;
         let arch_opt = CString::new(format!("--gpu-architecture={arch}"))
             .map_err(|_| BackendError::InvalidCapability("invalid compute arch string"))?;
@@ -334,7 +503,7 @@ mod imp {
         };
         if rc != NVRTC_SUCCESS {
             return Err(BackendError::DeviceCodeCompile {
-                unit: unit.name().to_owned(),
+                unit: unit_name.to_owned(),
                 target: arch.to_string(),
                 status: status_text(&nvrtc, rc),
                 log: String::new(),
@@ -355,7 +524,7 @@ mod imp {
         let rc = unsafe { (nvrtc.compile_program)(prog, opt_count, opts.as_ptr()) };
         if rc != NVRTC_SUCCESS {
             return Err(BackendError::DeviceCodeCompile {
-                unit: unit.name().to_owned(),
+                unit: unit_name.to_owned(),
                 target: arch.to_string(),
                 status: status_text(&nvrtc, rc),
                 log: program_log(&nvrtc, prog),
@@ -363,7 +532,7 @@ mod imp {
         }
 
         let fetch_failed = |call: &str, rc: NvrtcResult| BackendError::DeviceCodeCompile {
-            unit: unit.name().to_owned(),
+            unit: unit_name.to_owned(),
             target: arch.to_string(),
             status: format!("{call}: {}", status_text(&nvrtc, rc)),
             log: String::new(),
@@ -396,7 +565,7 @@ mod imp {
 mod imp {
     use fwe_core::backend::BackendError;
 
-    use super::{CompiledPtx, ComputeArch, KernelUnit, NvrtcOptions};
+    use super::{CompiledPtx, ComputeArch, NvrtcOptions};
 
     const NOT_BUILT: BackendError =
         BackendError::HardwareUnavailable("fwe-backend-cuda built without the `cuda` feature");
@@ -410,7 +579,8 @@ mod imp {
     }
 
     pub(super) fn compile_to_ptx(
-        _unit: &KernelUnit,
+        _unit_name: &str,
+        _unit_source: &str,
         _options: &NvrtcOptions,
     ) -> Result<CompiledPtx, BackendError> {
         Err(NOT_BUILT)
@@ -490,6 +660,38 @@ mod tests {
         assert!(!engine.fast_math());
         assert!(engine.with_fast_math().fast_math());
         assert_eq!(engine.with_fast_math().arch(), arch);
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_target_and_kernel_bundle_implement_core_contracts() -> TestResult {
+        assert_eq!(
+            ComputeArch::parse_target("compute_90")?,
+            ComputeArch::new(9, 0)?
+        );
+        assert_eq!(ComputeArch::parse_target("121")?, ComputeArch::new(12, 1)?);
+        assert!(ComputeArch::parse_target("compute_").is_err());
+
+        let target = CudaTarget::from_arch(ComputeArch::new(8, 6)?);
+        assert_eq!(target.id(), "compute_86");
+        assert_eq!(target.lane_width(), 32);
+        assert_eq!(target.shared_bytes(), DEFAULT_CUDA_SHARED_BYTES);
+        assert!(!target.unified_memory());
+        assert!(CudaTarget::new(ComputeArch::new(8, 6)?, 0, 4096, false).is_err());
+        assert!(CudaTarget::new(ComputeArch::new(8, 6)?, 32, 0, false).is_err());
+
+        let bundle = CudaKernelBundle;
+        assert_eq!(bundle.units().len(), 3);
+        let entries = bundle.entry_points();
+        assert_eq!(entries.len(), 24);
+        for (i, &sym) in entries.iter().enumerate() {
+            assert!(!sym.to_bytes().is_empty());
+            assert!(
+                !entries[..i].contains(&sym),
+                "duplicate entry point {sym:?}"
+            );
+        }
+        assert!(bundle.prelude(&target).is_empty());
         Ok(())
     }
 }

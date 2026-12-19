@@ -4,8 +4,9 @@
 //! shipped `.cu` sources compile for each architecture the deployment targets.
 
 use fwe_backend_cuda::nvrtc::{
-    ComputeArch, KERNEL_UNITS, NvrtcOptions, compile_to_ptx, nvrtc_version, supported_archs,
+    ComputeArch, CudaKernelBundle, CudaTarget, NvrtcCompiler, nvrtc_version, supported_archs,
 };
+use fwe_core::backend::{CompileOptions, DeviceCodeCompiler, DeviceTarget, KernelBundle};
 
 const USAGE: &str = "usage: fwe verify-nvrtc --arch <XY[,XY...]>   (for example --arch 86,90,121)";
 
@@ -33,8 +34,8 @@ fn parse_args(args: &[String]) -> Result<Vec<ComputeArch>, Box<dyn std::error::E
     Ok(archs)
 }
 
-/// Compiles every kernel unit for every requested architecture, with the engine's settings and
-/// with fast math.
+/// Compiles every kernel unit in [`CudaKernelBundle`] for every requested architecture through
+/// [`NvrtcCompiler`], with the engine's settings and with fast math.
 pub fn cmd_verify_nvrtc(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let archs = parse_args(args)?;
     let (major, minor) = nvrtc_version()?;
@@ -45,32 +46,41 @@ pub fn cmd_verify_nvrtc(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .join(",");
     println!("NVRTC {major}.{minor}, supported architectures: {supported}");
 
+    let bundle = CudaKernelBundle;
+    let compiler = NvrtcCompiler;
+    let _targets = compiler.targets()?;
+
     let mut failures = 0usize;
     for arch in archs {
-        let engine = NvrtcOptions::engine(arch);
-        for options in [engine, engine.with_fast_math()] {
+        let target = CudaTarget::from_arch(arch);
+        let engine = CompileOptions::engine().with_prelude(bundle.prelude(&target));
+        for options in [engine.clone(), engine.with_fast_math()] {
             let mode = if options.fast_math() {
                 "fast-math"
             } else {
                 "engine"
             };
-            for unit in KERNEL_UNITS {
-                match compile_to_ptx(&unit, &options) {
-                    Ok(ptx) => {
-                        let target = if ptx.arch() == arch {
-                            arch.to_string()
+            for unit in bundle.units() {
+                match compiler.compile(unit, target.id(), &options) {
+                    Ok(compiled) => {
+                        let target_label = if compiled.target() == target.id() {
+                            target.id().to_owned()
                         } else {
-                            format!("{arch} -> {} (clamped)", ptx.arch())
+                            format!("{} -> {} (clamped)", target.id(), compiled.target())
                         };
                         println!(
-                            "ok    {:<18} {target:<34} {mode:<9} {} bytes PTX",
+                            "ok    {:<18} {target_label:<34} {mode:<9} {} bytes PTX",
                             unit.name(),
-                            ptx.as_bytes().len()
+                            compiled.as_bytes().len()
                         );
                     }
                     Err(err) => {
                         failures += 1;
-                        println!("FAIL  {:<18} {arch:<34} {mode:<9} {err}", unit.name());
+                        println!(
+                            "FAIL  {:<18} {:<34} {mode:<9} {err}",
+                            unit.name(),
+                            target.id()
+                        );
                     }
                 }
             }
