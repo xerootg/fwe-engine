@@ -12,7 +12,7 @@ fn main() -> ExitCode {
     {
         Ok(Ok(bytes)) => {
             println!(
-                "{} bytes, fnv1a64 {:016x}",
+                "{} bytes, fork fnv {:016x}",
                 bytes.len(),
                 fwe_glm5_fixture::fnv1a64(&bytes)
             );

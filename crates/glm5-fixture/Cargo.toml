@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 fwe-core.workspace = true
 fwe-formats.workspace = true
+
+[dev-dependencies]
 serde_json.workspace = true
 
 [[bin]]

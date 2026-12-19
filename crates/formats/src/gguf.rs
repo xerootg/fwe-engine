@@ -1980,6 +1980,12 @@ pub enum GgufError {
         limit: u64,
     },
     DuplicateMetadataKey(String),
+    /// A tensor payload handed to the writer does not have the byte length its type and dims need.
+    TensorPayloadLen {
+        tensor: String,
+        expected: u64,
+        actual: u64,
+    },
     DuplicateTensorName(String),
     MissingTensor(String),
     MissingMetadata(&'static str),
@@ -2018,6 +2024,14 @@ impl fmt::Display for GgufError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(err) => write!(f, "GGUF I/O error: {err}"),
+            Self::TensorPayloadLen {
+                tensor,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "tensor `{tensor}` payload is {actual} bytes, its type and dims need {expected}"
+            ),
             Self::InvalidMagic(m) => write!(f, "invalid GGUF magic: {m:?}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported GGUF version: {v}"),
             Self::UnsupportedValueType(t) => write!(f, "unsupported GGUF value type: {t}"),
@@ -2092,7 +2106,7 @@ impl std::error::Error for GgufError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gguf_writer::{GgufKv, GgufTensorData, write_gguf, write_gguf_file};
+    use crate::gguf_writer::{GgufKv, GgufTensorData, write_gguf_file};
     use fwe_core::quant::IQ4_XS_BLOCK_BYTES;
 
     #[test]
@@ -2219,14 +2233,17 @@ mod tests {
 
         // 4. Duplicate KV key rejected
         let dup_path = dir.path().join("dup.gguf");
-        // The writer refuses duplicate keys, so write two distinct one-byte keys and rename the second.
         let mut dup = Vec::new();
-        write_gguf(&mut dup, &[GgufKv::U32("k", 1), GgufKv::U32("j", 2)], &[])?;
-        let j_at = dup
-            .iter()
-            .rposition(|&b| b == b'j')
-            .ok_or(GgufError::MissingMetadata("j"))?;
-        dup[j_at] = b'k';
+        dup.extend_from_slice(&GGUF_MAGIC);
+        dup.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+        dup.extend_from_slice(&0u64.to_le_bytes()); // 0 tensors
+        dup.extend_from_slice(&2u64.to_le_bytes()); // 2 kvs
+        for v in [1u32, 2] {
+            dup.extend_from_slice(&1u64.to_le_bytes());
+            dup.push(b'k');
+            dup.extend_from_slice(&4u32.to_le_bytes()); // u32
+            dup.extend_from_slice(&v.to_le_bytes());
+        }
         std::fs::write(&dup_path, &dup)?;
         assert!(matches!(
             GgufFile::open(&dup_path),

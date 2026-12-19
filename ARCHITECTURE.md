@@ -23,6 +23,10 @@
                                 └─────────────┘
 ```
 
+`fwe-glm5-fixture` sits outside this graph: a test-asset crate (depends on `fwe-core` and
+`fwe-formats` only) that generates the tiny GLM-5.3-Flash GGUF and carries the llama.cpp fork's
+golds for it. Engine crates use it only as a dev-dependency.
+
 ### Enforced Firewalls
 
 1. **`fwe-core` has zero external dependencies.** Every domain invariant (`ModelConfig`, `LayerIndex`, `ColumnBatch`, `RowRange`, `TensorShape`, `WeightFormat`) is enforced at construction time ("parse, don't validate").

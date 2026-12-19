@@ -6,14 +6,17 @@
 //   {"gguf_fnv1a64": hex, "prompts": [{"prompt": [ids], "generated": [ids],
 //     "logits_fnv": [hex per step], "chain": hex}], "ties": {...}}
 // Step 0 is the prompt's last row, step s >= 1 the row after the s-th generated token's decode.
-// logits_fnv is FNV-1a 64 (with the fork's offset basis, see FNV_INIT) over the f32 bytes of the full logits row; chain is FNV-1a 64 over the
-// concatenation of every row of the prompt in step order (the fork's LLAMA_LOGITS_FNV digests).
+// logits_fnv is FNV-1a 64 (with the fork's offset basis, see FNV_INIT) over the f32 bytes of the full
+// logits row; chain is the same digest over the concatenation of the prompt's rows in step order.
+// The fork's LLAMA_LOGITS_FNV prints the same per-row digests; its chain runs over the whole process,
+// so it equals this chain only for the first prompt.
 //
 // --observe turns on the scheduler eval callback, which is needed for the tie detector and the dumps:
 //   ties     every ffn_moe_probs_biased-* column whose n_expert_used-th and next largest values are
 //            equal, and every indexer_score-* column with more finite pools than the pool budget
 //            whose budget-th and next largest are equal (the top-k order between equals is unspecified
-//            in the fork, so a fixture must have none)
+//            in the fork, so a fixture must have none); a non-finite router value fails the run.
+//            Without --observe too: every greedy step whose largest logit is not unique.
 //   --dump NAMES   comma-separated tensor names as the graph names them (for example hc_pre-3);
 //            every evaluation of each is written to OUT/p<prompt>-s<step>-<name>.bin as raw f32 (F16
 //            is widened, I32 written as is), one line per file in OUT/manifest.tsv:
@@ -120,7 +123,12 @@ static bool observe(ggml_tensor * t, bool ask, void * ud) {
     if (ask) {
         return router || indexer || dumped;
     }
-    if (router) check_ties(o, t, o.n_expert_used, false, o.router_cols);
+    if (router) {
+        for (float x : dense(t)) {
+            if (!std::isfinite(x)) { fprintf(stderr, "non-finite router score in %s\n", t->name); exit(1); }
+        }
+        check_ties(o, t, o.n_expert_used, false, o.router_cols);
+    }
     if (indexer) check_ties(o, t, o.n_top_pool, true, o.indexer_cols);
     if (dumped) {
         const std::vector<float> v = dense(t);
@@ -195,18 +203,21 @@ int main(int argc, char ** argv) {
     const int n_vocab = llama_vocab_n_tokens(vocab);
 
     {
-        char buf[64];
-        llama_model_meta_val_str(model, "glm5-next.expert_used_count", buf, sizeof buf);
-        obs.n_expert_used = (uint32_t) atoi(buf);
-        llama_model_meta_val_str(model, "glm5-next.attention.indexer.top_k", buf, sizeof buf);
-        const uint32_t top_k = (uint32_t) atoi(buf);
-        llama_model_meta_val_str(model, "glm5-next.attention.indexer.kpool", buf, sizeof buf);
-        obs.n_top_pool = top_k / (uint32_t) atoi(buf);
+        auto meta_u32 = [&](const char * key) {
+            char buf[64];
+            if (llama_model_meta_val_str(model, key, buf, sizeof buf) < 0) { fprintf(stderr, "missing %s\n", key); exit(1); }
+            const long v = atol(buf);
+            if (v <= 0) { fprintf(stderr, "bad %s: %s\n", key, buf); exit(1); }
+            return (uint32_t) v;
+        };
+        obs.n_expert_used = meta_u32("glm5-next.expert_used_count");
+        obs.n_top_pool = meta_u32("glm5-next.attention.indexer.top_k") / meta_u32("glm5-next.attention.indexer.kpool");
     }
 
     size_t max_prompt = 0;
     for (const auto & p : prompts) max_prompt = std::max(max_prompt, p.size());
 
+    std::vector<std::string> argmax_ties;
     std::string json = "{\"gguf_fnv1a64\": \"" + hex(file_fnv(model_path)) + "\", \"prompts\": [";
     for (size_t pi = 0; pi < prompts.size(); ++pi) {
         llama_context_params cp = llama_context_default_params();
@@ -241,6 +252,12 @@ int main(int argc, char ** argv) {
             if (step == n_gen) break;
             next = 0;
             for (int i = 1; i < n_vocab; ++i) if (logits[i] > logits[next]) next = i;
+            for (int i = next + 1; i < n_vocab; ++i) {
+                if (logits[i] == logits[next]) {
+                    argmax_ties.push_back("argmax prompt " + std::to_string(pi) + " step " + std::to_string(step));
+                    break;
+                }
+            }
             generated.push_back(next);
         }
         llama_free(ctx);
@@ -254,12 +271,16 @@ int main(int argc, char ** argv) {
                 ", \"logits_fnv\": [" + fnvs + "], \"chain\": \"" + hex(chain) + "\"}";
     }
     json += "]";
+    std::vector<std::string> found = argmax_ties;
+    found.insert(found.end(), obs.ties.begin(), obs.ties.end());
+    json += ", \"ties\": {";
     if (observe_on) {
-        json += ", \"ties\": {\"router_columns_checked\": " + std::to_string(obs.router_cols) +
-                ", \"indexer_columns_checked\": " + std::to_string(obs.indexer_cols) + ", \"found\": [";
-        for (size_t i = 0; i < obs.ties.size(); ++i) json += (i ? ", \"" : "\"") + obs.ties[i] + "\"";
-        json += "]}";
+        json += "\"router_columns_checked\": " + std::to_string(obs.router_cols) +
+                ", \"indexer_columns_checked\": " + std::to_string(obs.indexer_cols) + ", ";
     }
+    json += "\"found\": [";
+    for (size_t i = 0; i < found.size(); ++i) json += (i ? ", \"" : "\"") + found[i] + "\"";
+    json += "]}";
     json += "}\n";
     fputs(json.c_str(), stdout);
     llama_model_free(model);

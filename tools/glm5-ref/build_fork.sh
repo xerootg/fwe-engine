@@ -18,4 +18,4 @@ esac
 cmake -S "$fork" -B "$fork/build-cpu" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=OFF -DGGML_NATIVE=OFF \
     "${arch_flags[@]}" -DGGML_CPU_REPACK=OFF -DGGML_LLAMAFILE=OFF -DGGML_OPENMP=ON -DLLAMA_CURL=OFF \
     -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TESTS=OFF
-cmake --build "$fork/build-cpu" -j "${JOBS:-16}" --target llama llama-tokenize llama-gguf
+cmake --build "$fork/build-cpu" -j "${JOBS:-16}" --target llama

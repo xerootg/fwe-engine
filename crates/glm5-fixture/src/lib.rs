@@ -13,7 +13,7 @@
 //! Quantised tensors are random block bytes with their scale fields set so that each matrix has a
 //! root-mean-square of about `1 / sqrt(fan_in)`; any bit pattern is a valid block for these types.
 //! F32 tensors are uniform in role-specific ranges. Generation uses only a seeded SplitMix64, so the
-//! bytes are identical on every machine; [`TINY_GGUF_FNV1A64`] pins them.
+//! bytes are identical on every machine; [`TINY_GGUF_FORK_FNV`] pins them.
 //!
 //! The indexer top-k is 32 tokens (8 pools of 4) instead of 2048, so sparse selection starts at
 //! 33 tokens; every rule that depends on the top-k (dense below it, tail at `n % 4`, a token that
@@ -70,8 +70,12 @@ pub mod shape {
     pub const N_DENSE_LEAD: u64 = 3;
 }
 
-/// FNV-1a 64 of the bytes [`tiny_glm5_gguf`] returns. The fork's golds are only valid for these bytes.
-pub const TINY_GGUF_FNV1A64: u64 = 0x29b4_341f_7d48_12db;
+/// [`fnv1a64`] (FNV-1a 64 with the fork's offset basis, so a standard FNV-1a tool gives another
+/// value) of the bytes [`tiny_glm5_gguf`] returns. The fork's golds are only valid for these bytes.
+pub const TINY_GGUF_FORK_FNV: u64 = 0x8841_dc22_4246_4e0b;
+
+/// The fork commit the golds come from (`docs/spec/glm-5.3-flash/README.md`).
+pub const FORK_COMMIT: &str = "028082ef8";
 
 /// Seed of the generator.
 pub const SEED: u64 = 0x676c_6d35_7469_6e79;
@@ -184,53 +188,53 @@ pub fn tiny_glm5_gguf() -> Result<Vec<u8>, GgufError> {
     .iter()
     .map(|s| k(s))
     .collect();
-    let u = |v: u64| v as u32;
+    let u = |v: u64| u32::try_from(v).map_err(|_| GgufError::SizeOverflow);
     let kvs = [
         GgufKv::Str("general.architecture", a),
         GgufKv::Str("general.type", "model"),
         GgufKv::Str("general.name", "tiny glm5-next fixture"),
         GgufKv::U32("general.quantization_version", 2),
         GgufKv::U32("general.file_type", 15),
-        GgufKv::U32(&keys[0], u(shape::N_LAYER + shape::N_NEXTN)),
+        GgufKv::U32(&keys[0], u(shape::N_LAYER + shape::N_NEXTN)?),
         GgufKv::U32(&keys[1], 1_048_576),
-        GgufKv::U32(&keys[2], u(shape::N_EMBD)),
-        GgufKv::U32(&keys[3], u(shape::N_FF)),
-        GgufKv::U32(&keys[4], u(shape::N_HEAD)),
+        GgufKv::U32(&keys[2], u(shape::N_EMBD)?),
+        GgufKv::U32(&keys[3], u(shape::N_FF)?),
+        GgufKv::U32(&keys[4], u(shape::N_HEAD)?),
         GgufKv::F32(&keys[5], 1e-5),
-        GgufKv::U32(&keys[6], u(shape::N_EXPERT)),
-        GgufKv::U32(&keys[7], u(shape::N_EXPERT_USED)),
+        GgufKv::U32(&keys[6], u(shape::N_EXPERT)?),
+        GgufKv::U32(&keys[7], u(shape::N_EXPERT_USED)?),
         GgufKv::U32(&keys[8], 1),
         GgufKv::U32(&keys[9], 1),
         GgufKv::U32(&keys[10], 2),
-        GgufKv::U32(&keys[11], u(shape::N_VOCAB)),
+        GgufKv::U32(&keys[11], u(shape::N_VOCAB)?),
         GgufKv::U32Array(&keys[12], &head_count_kv),
-        GgufKv::U32(&keys[13], u(shape::Q_LORA_RANK)),
-        GgufKv::U32(&keys[14], u(shape::KV_LORA_RANK)),
+        GgufKv::U32(&keys[13], u(shape::Q_LORA_RANK)?),
+        GgufKv::U32(&keys[14], u(shape::KV_LORA_RANK)?),
         GgufKv::U32(&keys[15], 0),
-        GgufKv::U32(&keys[16], u(shape::KV_LORA_RANK)),
-        GgufKv::U32(&keys[17], u(shape::KV_LORA_RANK)),
-        GgufKv::U32(&keys[18], u(shape::KEY_LENGTH_MLA)),
-        GgufKv::U32(&keys[19], u(shape::VALUE_LENGTH_MLA)),
+        GgufKv::U32(&keys[16], u(shape::KV_LORA_RANK)?),
+        GgufKv::U32(&keys[17], u(shape::KV_LORA_RANK)?),
+        GgufKv::U32(&keys[18], u(shape::KEY_LENGTH_MLA)?),
+        GgufKv::U32(&keys[19], u(shape::VALUE_LENGTH_MLA)?),
         GgufKv::F32(&keys[20], 1e-6),
-        GgufKv::U32(&keys[21], u(shape::CONV_KERNEL)),
-        GgufKv::U32(&keys[22], u(shape::KDA_HEAD_DIM)),
+        GgufKv::U32(&keys[21], u(shape::CONV_KERNEL)?),
+        GgufKv::U32(&keys[22], u(shape::KDA_HEAD_DIM)?),
         GgufKv::F32(&keys[23], -5.0),
-        GgufKv::U32(&keys[24], u(shape::INDEXER_HEADS)),
-        GgufKv::U32(&keys[25], u(shape::INDEXER_HEAD_DIM)),
-        GgufKv::U32(&keys[26], u(shape::INDEXER_TOP_K)),
-        GgufKv::U32(&keys[27], u(shape::INDEXER_KPOOL)),
-        GgufKv::U32(&keys[28], u(shape::HC_MULT)),
+        GgufKv::U32(&keys[24], u(shape::INDEXER_HEADS)?),
+        GgufKv::U32(&keys[25], u(shape::INDEXER_HEAD_DIM)?),
+        GgufKv::U32(&keys[26], u(shape::INDEXER_TOP_K)?),
+        GgufKv::U32(&keys[27], u(shape::INDEXER_KPOOL)?),
+        GgufKv::U32(&keys[28], u(shape::HC_MULT)?),
         GgufKv::U32(&keys[29], 20),
         GgufKv::F32(&keys[30], 1e-6),
-        GgufKv::U32(&keys[31], u(shape::N_FF_EXP)),
-        GgufKv::U32(&keys[32], u(shape::N_FF_EXP)),
+        GgufKv::U32(&keys[31], u(shape::N_FF_EXP)?),
+        GgufKv::U32(&keys[32], u(shape::N_FF_EXP)?),
         GgufKv::U32(&keys[33], 1),
-        GgufKv::U32(&keys[34], u(shape::N_DENSE_LEAD)),
+        GgufKv::U32(&keys[34], u(shape::N_DENSE_LEAD)?),
         GgufKv::F32(&keys[35], 2.5),
         GgufKv::Bool(&keys[36], true),
         GgufKv::F32Array(&keys[37], &clamp),
         GgufKv::F32Array(&keys[38], &clamp),
-        GgufKv::U32(&keys[39], u(shape::N_NEXTN)),
+        GgufKv::U32(&keys[39], u(shape::N_NEXTN)?),
         GgufKv::Bool(&keys[40], true),
         GgufKv::Str("tokenizer.ggml.model", "gpt2"),
         GgufKv::Str("tokenizer.ggml.pre", "glm4"),
@@ -261,8 +265,9 @@ struct OwnedTensor {
 enum F32Fill {
     /// Uniform in `[lo, hi)`.
     Uniform(f32, f32),
-    /// `-exp(u)` with `u` uniform in `[-1, 1)`: the fork's `ssm_a = -exp(A_log)`.
-    NegExp,
+    /// Uniform in `[-2.25, -0.25)`: the fork's `ssm_a = -exp(A_log)` is negative. Drawn without
+    /// `exp` so the bytes do not depend on the platform's libm.
+    NegativeDecayRate,
     /// Uniform with root-mean-square `1 / sqrt(dims[0])`.
     FanIn,
 }
@@ -347,7 +352,13 @@ fn build_tensors(rng: &mut Generator) -> Result<Vec<OwnedTensor>, GgufError> {
             t.push(rng.quant_tensor_fan_in(p("ssm_f_a.weight"), &[N_EMBD, KDA_HEAD_DIM], q8)?);
             t.push(rng.quant_tensor_fan_in(p("ssm_f_b.weight"), &[KDA_HEAD_DIM, d_inner], q8)?);
             t.push(rng.quant_tensor_fan_in(p("ssm_beta.weight"), &[N_EMBD, N_HEAD], q8)?);
-            f32t(&mut t, rng, p("ssm_a"), &[N_HEAD], F32Fill::NegExp);
+            f32t(
+                &mut t,
+                rng,
+                p("ssm_a"),
+                &[N_HEAD],
+                F32Fill::NegativeDecayRate,
+            );
             f32t(
                 &mut t,
                 rng,
@@ -574,7 +585,7 @@ impl Generator {
                 let u = self.unit();
                 let v = match fill {
                     F32Fill::Uniform(lo, hi) => lo + (hi - lo) * u,
-                    F32Fill::NegExp => -(2.0 * u - 1.0).exp(),
+                    F32Fill::NegativeDecayRate => -0.25 - 2.0 * u,
                     F32Fill::FanIn => half_width * (2.0 * u - 1.0),
                 };
                 v.to_le_bytes()
@@ -724,7 +735,7 @@ mod tests {
     #[test]
     fn generator_bytes_are_pinned() -> Result<(), GgufError> {
         let bytes = tiny_glm5_gguf()?;
-        assert_eq!(fnv1a64(&bytes), TINY_GGUF_FNV1A64, "len {}", bytes.len());
+        assert_eq!(fnv1a64(&bytes), TINY_GGUF_FORK_FNV, "len {}", bytes.len());
         Ok(())
     }
 
@@ -733,8 +744,10 @@ mod tests {
         let golden: serde_json::Value = serde_json::from_str(GOLDEN_JSON)?;
         assert_eq!(
             golden["gguf_fnv1a64"].as_str(),
-            Some(format!("{TINY_GGUF_FNV1A64:016x}").as_str())
+            Some(format!("{TINY_GGUF_FORK_FNV:016x}").as_str())
         );
+        assert_eq!(golden["fork"]["commit"].as_str(), Some(FORK_COMMIT));
+        assert_eq!(golden["fork"]["arch"].as_str(), Some("aarch64"));
         assert_eq!(golden["ties"]["found"].as_array().map(Vec::len), Some(0));
         let prompts = golden["prompts"].as_array().ok_or("no prompts")?;
         assert_eq!(prompts.len(), 3);

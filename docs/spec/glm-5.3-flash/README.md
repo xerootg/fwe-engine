@@ -20,7 +20,7 @@ lives in the transformers package. `modeling_glm5_next.py` is generated from
 `modular_glm5_next.py` in that repository; the modular file and `tokenizer.json` (20 MB),
 `model.safetensors.index.json` (8 MB) and the supporting transformers modules
 (`masking_utils.py`, `cache_utils.py`, `conversion_mapping.py`, `vision_utils.py`) are kept in
-the private notes repo under `fwe-notes/docs/refs/glm/` and are not copied here.
+outside this repository and are not copied here.
 
 The transformers implementation does not include the MTP (NextN) layer. The checkpoint does
 (`model.language_model.layers.45.*`). The only reference code for MTP is the llama.cpp fork;
@@ -57,7 +57,8 @@ The fork's CPU build is the parity target for the CPU engine (`SPEC.md` "Authori
   (no i8mm), on x86_64 AVX2, FMA, F16C, no AVX-512.
 - Runtime: flash attention enabled, K cache f16, one sequence, the prompt as one batch. The fork
   resolves its fused mHC pre, comb and post ops and the fused top-k mask to enabled on the CPU.
-- The golds of the tiny GGUF were made on a 64-core aarch64 machine with 64 KiB pages.
+- The golds of the tiny GGUF were made on aarch64; `golden.json` records the fork commit, the
+  architecture and the build flags, and `run_fork.sh` refuses any other fork commit.
 
 The fork's `LLAMA_LOGITS_FNV` digest is FNV-1a 64 with offset basis `1469598103934665603`, one
 decimal digit short of the standard basis `14695981039346656037`. fwe's logit digests use the

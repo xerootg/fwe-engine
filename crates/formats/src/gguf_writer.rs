@@ -70,6 +70,11 @@ pub fn write_gguf(
 ) -> Result<(), GgufError> {
     let mut keys = HashSet::with_capacity(kvs.len());
     for kv in kvs {
+        // The data section is always aligned to GGUF_DEFAULT_ALIGNMENT; a reader would honour a
+        // different `general.alignment` and misplace every tensor.
+        if kv.key() == "general.alignment" {
+            return Err(GgufError::InvalidMetadataValue("general.alignment"));
+        }
         if !keys.insert(kv.key()) {
             return Err(GgufError::DuplicateMetadataKey(kv.key().to_owned()));
         }
@@ -83,10 +88,10 @@ pub fn write_gguf(
         }
         let expected = t.ggml_type.tensor_byte_len(t.dims)?;
         if expected != t.payload.len() as u64 {
-            return Err(GgufError::TensorShapeMismatch {
+            return Err(GgufError::TensorPayloadLen {
                 tensor: t.name.to_owned(),
-                expected: vec![expected],
-                actual: vec![t.payload.len() as u64],
+                expected,
+                actual: t.payload.len() as u64,
             });
         }
         let aligned = align(cursor)?;
@@ -267,6 +272,36 @@ mod tests {
         assert_eq!(md.get("a.f32"), Some(&GgufValue::F32(0.5)));
         assert_eq!(md.get("a.bool"), Some(&GgufValue::Bool(true)));
         assert_eq!(
+            md.get("a.u32s"),
+            Some(&GgufValue::Array(vec![
+                GgufValue::U32(1),
+                GgufValue::U32(2),
+                GgufValue::U32(3)
+            ]))
+        );
+        assert_eq!(
+            md.get("a.i32s"),
+            Some(&GgufValue::Array(vec![
+                GgufValue::I32(-1),
+                GgufValue::I32(2)
+            ]))
+        );
+        assert_eq!(
+            md.get("a.u64s"),
+            Some(&GgufValue::Array(vec![GgufValue::U64(9)]))
+        );
+        assert_eq!(
+            md.get("a.f32s"),
+            Some(&GgufValue::Array(vec![GgufValue::F32(0.25)]))
+        );
+        assert_eq!(
+            md.get("a.bools"),
+            Some(&GgufValue::Array(vec![
+                GgufValue::Bool(true),
+                GgufValue::Bool(false)
+            ]))
+        );
+        assert_eq!(
             md.get("a.strs"),
             Some(&GgufValue::Array(vec![
                 GgufValue::String("x".into()),
@@ -279,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_payload_of_wrong_size_and_duplicate_names() {
+    fn rejects_wrong_payload_size_duplicates_and_a_foreign_alignment() {
         let short = [0u8; 33];
         let err = write_gguf(
             &mut Vec::new(),
@@ -291,12 +326,21 @@ mod tests {
                 payload: &short,
             }],
         );
-        assert!(matches!(err, Err(GgufError::TensorShapeMismatch { .. })));
+        assert!(matches!(err, Err(GgufError::TensorPayloadLen { .. })));
         let err = write_gguf(
             &mut Vec::new(),
             &[GgufKv::U32("k", 1), GgufKv::U32("k", 2)],
             &[],
         );
         assert!(matches!(err, Err(GgufError::DuplicateMetadataKey(_))));
+        let err = write_gguf(
+            &mut Vec::new(),
+            &[GgufKv::U32("general.alignment", 64)],
+            &[],
+        );
+        assert!(matches!(
+            err,
+            Err(GgufError::InvalidMetadataValue("general.alignment"))
+        ));
     }
 }
