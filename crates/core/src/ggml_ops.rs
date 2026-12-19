@@ -64,6 +64,36 @@ pub fn rms_norm(x: &[f32], eps: f32, out: &mut [f32]) -> Result<(), OpError> {
     Ok(())
 }
 
+/// `ggml_norm` (no weight, no bias) on a NEON build: the mean is the `f64` sum of the row in
+/// order, rounded to `f32`, divided by the length in `f32`; the variance (`ggml_vec_cvar_f32`)
+/// sums the squared deviations in `f64`, each whole group of four from the row's start added as
+/// `(d0 + d1) + (d2 + d3)` (`vaddvq_f32`) before widening and the last `len % 4` one by one, and
+/// is rounded to `f32` after the division; every deviation is then multiplied by
+/// `1 / sqrtf(variance + eps)`.
+pub fn norm(x: &[f32], eps: f32, out: &mut [f32]) -> Result<(), OpError> {
+    check_lengths(x, out.len())?;
+    // From +0 as ggml starts (Iterator::sum starts from -0).
+    let sum = x.iter().fold(0.0_f64, |s, &v| s + f64::from(v)) as f32;
+    let mean = sum / x.len() as f32;
+    for (o, &v) in out.iter_mut().zip(x) {
+        *o = v - mean;
+    }
+    let vector = x.len() - x.len() % 4;
+    let mut squares = 0.0_f64;
+    for d in out[..vector].as_chunks::<4>().0 {
+        squares += f64::from((d[0] * d[0] + d[1] * d[1]) + (d[2] * d[2] + d[3] * d[3]));
+    }
+    for &d in &out[vector..] {
+        squares += f64::from(d * d);
+    }
+    let variance = (squares / x.len() as f64) as f32;
+    let scale = 1.0 / (variance + eps).sqrt();
+    for o in out.iter_mut() {
+        *o *= scale;
+    }
+    Ok(())
+}
+
 /// `ggml_sigmoid`: `1 / (1 + expf(-x))`.
 #[must_use]
 pub fn sigmoid(x: f32) -> f32 {
@@ -266,6 +296,50 @@ fn neon_expf(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn norm_centres_and_scales_by_the_variance() -> Result<(), OpError> {
+        let x = [1.0, 2.0, 3.0, 4.0, 10.0];
+        let mut y = [0.0; 5];
+        norm(&x, 1e-6, &mut y)?;
+        // Mean 4, variance (9 + 4 + 1 + 0 + 36) / 5 = 10.
+        let scale = 1.0 / (10.0_f32 + 1e-6).sqrt();
+        assert_eq!(y, [-3.0, -2.0, -1.0, 0.0, 6.0].map(|d: f32| d * scale));
+        // Deviations whose squares round differently summed in lane pairs than in order, plus a
+        // tail of two; the expected bits follow ggml's C code step by step.
+        let x = [
+            0x3966_4b1a,
+            0x3a6d_8dc6,
+            0xc458_c809,
+            0xbf2c_38b8,
+            0xc027_7747,
+            0xc038_e812,
+        ]
+        .map(f32::from_bits);
+        let mut y = [0.0; 6];
+        norm(&x, 1e-6, &mut y)?;
+        assert_eq!(
+            y.map(f32::to_bits),
+            [
+                0x3ee6_eeb7,
+                0x3ee6_eefe,
+                0xc00f_1b82,
+                0x3ee5_dd60,
+                0x3ee2_c7d0,
+                0x3ee2_5921
+            ]
+        );
+        // An all -0 row: ggml's sum starts from +0, so the mean is +0 and every deviation -0.
+        let mut z = [0.0_f32; 4];
+        norm(&[-0.0; 4], 1e-6, &mut z)?;
+        assert_eq!(z.map(f32::to_bits), [0x8000_0000; 4]);
+        assert_eq!(norm(&[], 1e-6, &mut []), Err(OpError::Empty));
+        assert!(matches!(
+            norm(&x, 1e-6, &mut y[..4]),
+            Err(OpError::Length { .. })
+        ));
+        Ok(())
+    }
 
     #[test]
     fn vec_dot_f16_f32_takes_whole_chunks_and_sums_them_in_f64() {
