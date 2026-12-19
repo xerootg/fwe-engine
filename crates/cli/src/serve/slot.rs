@@ -1,4 +1,5 @@
-//! The inference slot: prompt-prefix cache reuse, prefill, sampling and speculative decode.
+//! Inference conversations: prompt-prefix cache reuse, prefill, sampling and speculative decode,
+//! advanced one step at a time so several conversations can share one engine.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,9 +13,12 @@ use fwe_runtime::speculate::draft_ngram_from_history;
 use serde::Serialize;
 
 use crate::chat::{StreamContentSplitter, ToolCallOut};
-use crate::engine::ActiveEngine;
+use crate::engine::{ActiveEngine, EngineSeq};
 use crate::flush_utf8_to_string;
 
+/// Request timings. Times are wall clock from the request's first step: with several
+/// conversations interleaved they include the other conversations' steps, so the rates are the
+/// rates this request saw, not the engine's throughput.
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct TimingsOut {
     pub(super) cache_n: usize,
@@ -33,7 +37,7 @@ pub(super) struct GenerationOutcome {
     pub(super) timings: TimingsOut,
 }
 
-/// What the HTTP layer hands a slot for one completion.
+/// What the HTTP layer hands an engine for one completion.
 pub(super) struct GenerationRequest {
     pub(super) prompt_tokens: Vec<u32>,
     pub(super) max_tokens: usize,
@@ -41,20 +45,45 @@ pub(super) struct GenerationRequest {
     pub(super) splitter: StreamContentSplitter,
 }
 
-/// One inference slot: owns model state across requests and turns a tokenized prompt into
-/// streamed text.
+/// Index of an admitted conversation, `0..capacity()`.
+pub(super) type SeqId = usize;
+
+/// Whether a conversation has more work after a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StepStatus {
+    Running,
+    Finished,
+}
+
+/// An engine that holds up to [`Self::capacity`] conversations and advances them one step at a
+/// time, so the worker can interleave them.
 ///
-/// `on_delta(reasoning, content)` receives text already split by the request's
-/// [`StreamContentSplitter`]; it returns `false` once the client is gone, and the slot then
-/// stops. `cancel` may be set by the HTTP side at any time. The worker thread owns the slot, so
-/// an implementation may hold thread-bound accelerator state.
+/// The lifecycle of a request is `admit`, then `step` until it returns
+/// [`StepStatus::Finished`] or an error, then `retire`. A step is one prefill chunk or one decode
+/// pass. `on_delta(reasoning, content)` receives text already split by the request's
+/// [`StreamContentSplitter`]. `cancel` is set by the HTTP side or the worker once the client is
+/// gone, and the conversation then finishes at its next token. The worker thread owns the
+/// engine, so an implementation may hold thread-bound accelerator state.
 pub(super) trait SlotEngine {
-    fn generate(
+    /// How many conversations can be admitted at once.
+    fn capacity(&self) -> usize;
+
+    /// Takes `request` into a free conversation. Fails when every conversation is admitted.
+    fn admit(&mut self, request: GenerationRequest) -> Result<SeqId, String>;
+
+    /// Advances conversation `seq` by one step.
+    fn step(
         &mut self,
-        request: GenerationRequest,
+        seq: SeqId,
         cancel: &AtomicBool,
-        on_delta: &mut dyn FnMut(String, String) -> bool,
-    ) -> Result<GenerationOutcome, String>;
+        on_delta: &mut dyn FnMut(String, String),
+    ) -> Result<StepStatus, String>;
+
+    /// Frees conversation `seq` for the next request and returns how its request ended.
+    ///
+    /// Retiring a conversation that did not finish (a step failed) returns an error and drops
+    /// its prompt-prefix cache.
+    fn retire(&mut self, seq: SeqId) -> Result<GenerationOutcome, String>;
 }
 
 /// Decode settings fixed at server start.
@@ -66,572 +95,779 @@ pub(super) struct SlotSettings {
     pub(super) spec_draft_max: Option<usize>,
 }
 
-/// The model-backed slot: one [`ActiveEngine`] with exact prompt-prefix cache reuse, sampling,
-/// and lossless MTP / n-gram speculative decoding.
+/// The model-backed engine: one [`ActiveEngine`] shared by `N` conversations, each with its
+/// own resident state, exact prompt-prefix cache reuse, sampler, and lossless MTP / n-gram
+/// speculative decoding.
+///
+/// One conversation is bound to the engine at a time; stepping another one swaps its state in
+/// by pointer ([`ActiveEngine::swap_sequence`]), so every conversation produces exactly the
+/// tokens it would produce alone.
 pub(super) struct ModelSlot {
     engine: ActiveEngine,
     settings: SlotSettings,
     tokenizer: Arc<BpeTokenizer>,
-    sampler: TokenSampler,
     stop_token_ids: Vec<u32>,
-    /// Exact sequence of tokens currently resident in `engine` (`len == engine.trunk_position()`).
+    conversations: Vec<Conversation>,
+    /// Index of the conversation whose state is in `engine`.
+    bound: usize,
+    /// Monotonic admission counter for least-recently-used reuse.
+    admissions: u64,
+}
+
+/// One conversation: resident state that outlives a request (the prefix cache) plus the
+/// request in flight.
+struct Conversation {
+    /// Engine state while another conversation is bound; `None` while this one is bound.
+    parked: Option<EngineSeq>,
+    sampler: TokenSampler,
+    /// Exact sequence of tokens resident in this conversation's state
+    /// (`len == trunk_position()` while it is valid).
     committed_tokens: Vec<u32>,
-    /// Trunk logits emitted for `committed_tokens.last()` (valid iff `!committed_tokens.is_empty()`).
+    /// Trunk logits emitted for `committed_tokens.last()` (valid iff non-empty).
     last_logits: Vec<f32>,
     /// Column index and position of `committed_tokens.last()` in the last trunk batch.
     last_h_col: usize,
     last_h_pos: u32,
-    /// Reusable speculative decode buffers (allocated once per slot).
+    /// Reusable speculative decode buffers (allocated once per conversation).
     drafts: [u32; MAX_DECODE_COLUMNS],
     verify_buf: [u32; MAX_DECODE_COLUMNS],
+    last_admitted: u64,
+    generation: Option<Box<Generation>>,
+    /// Speculative batches whose every draft was accepted.
+    #[cfg(test)]
+    full_accepts: usize,
+}
+
+/// One request in flight on a conversation.
+struct Generation {
+    prompt_tokens: Vec<u32>,
+    max_tokens: usize,
+    sampling: SamplingParams,
+    splitter: StreamContentSplitter,
+    phase: Phase,
+    /// Prompt tokens reused from the prefix cache (decided by the first step).
+    cache_n: usize,
+    /// Prompt tokens after `cache_n` already prefilled.
+    prefilled_n: usize,
+    t_prefill: Option<Instant>,
+    prompt_ms: f64,
+    t_decode: Option<Instant>,
+    history: Vec<u32>,
+    generated_tokens: usize,
+    hit_stop_or_eos: bool,
+    client_cancelled: bool,
+    pending_utf8: Vec<u8>,
+    piece_buf: String,
+    /// The resident state ran ahead of `committed_tokens`; drop the prefix cache at the end.
+    cache_dirty: bool,
+    tool_calls: Vec<ToolCallOut>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The first step has not run: the prefix cache is not yet checked.
+    Admitted,
+    Prefill,
+    /// Decoding; `tok` is the last emitted token, fed to the trunk next.
+    Decode {
+        tok: u32,
+    },
+    Finished,
+    /// A step failed; the conversation only waits to be retired.
+    Failed,
 }
 
 impl ModelSlot {
+    /// Builds an engine of `capacity` conversations (`>= 1`). Conversation 0 uses the state the
+    /// engine was loaded with; the others are allocated here.
     pub(super) fn new(
         engine: ActiveEngine,
         settings: SlotSettings,
         tokenizer: Arc<BpeTokenizer>,
         vocab_size: usize,
         stop_token_ids: Vec<u32>,
-    ) -> Self {
-        Self {
+        capacity: usize,
+    ) -> Result<Self, String> {
+        if capacity == 0 {
+            return Err("an engine needs at least one conversation".to_owned());
+        }
+        let mut conversations = Vec::with_capacity(capacity);
+        for i in 0..capacity {
+            let parked = if i == 0 {
+                None
+            } else {
+                Some(engine.new_sequence()?)
+            };
+            conversations.push(Conversation {
+                parked,
+                sampler: TokenSampler::new(vocab_size),
+                committed_tokens: Vec::with_capacity(settings.max_seq_len.min(4096)),
+                last_logits: vec![0.0_f32; vocab_size],
+                last_h_col: 0,
+                last_h_pos: 0,
+                drafts: [0u32; MAX_DECODE_COLUMNS],
+                verify_buf: [0u32; MAX_DECODE_COLUMNS],
+                last_admitted: 0,
+                generation: None,
+                #[cfg(test)]
+                full_accepts: 0,
+            });
+        }
+        Ok(Self {
             engine,
             settings,
             tokenizer,
-            sampler: TokenSampler::new(vocab_size),
             stop_token_ids,
-            committed_tokens: Vec::with_capacity(settings.max_seq_len.min(4096)),
-            last_logits: vec![0.0_f32; vocab_size],
-            last_h_col: 0,
-            last_h_pos: 0,
-            drafts: [0u32; MAX_DECODE_COLUMNS],
-            verify_buf: [0u32; MAX_DECODE_COLUMNS],
+            conversations,
+            bound: 0,
+            admissions: 0,
+        })
+    }
+
+    /// Exact tokens resident in conversation `seq`'s state.
+    #[cfg(test)]
+    pub(super) fn committed_tokens(&self, seq: SeqId) -> Option<&[u32]> {
+        self.conversations
+            .get(seq)
+            .map(|c| c.committed_tokens.as_slice())
+    }
+
+    /// Speculative batches whose every draft was accepted, over all conversations.
+    #[cfg(test)]
+    pub(super) fn full_accepts(&self) -> usize {
+        self.conversations.iter().map(|c| c.full_accepts).sum()
+    }
+
+    /// Swaps conversation `seq`'s state into the engine.
+    fn bind(&mut self, seq: SeqId) -> Result<(), String> {
+        if seq == self.bound {
+            return Ok(());
         }
+        let mut state = self.conversations[seq]
+            .parked
+            .take()
+            .ok_or("conversation state missing")?;
+        if let Err(err) = self.engine.swap_sequence(&mut state) {
+            self.conversations[seq].parked = Some(state);
+            return Err(err);
+        }
+        self.conversations[self.bound].parked = Some(state);
+        self.bound = seq;
+        Ok(())
     }
 }
 
 impl SlotEngine for ModelSlot {
-    fn generate(
+    fn capacity(&self) -> usize {
+        self.conversations.len()
+    }
+
+    fn admit(&mut self, request: GenerationRequest) -> Result<SeqId, String> {
+        // Prefer the free conversation holding the longest prefix of this prompt, then the one
+        // admitted longest ago.
+        let prompt = &request.prompt_tokens;
+        let seq = self
+            .conversations
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.generation.is_none())
+            .max_by_key(|(i, c)| {
+                let n = c.committed_tokens.len();
+                let reuse = if n > 0 && prompt.len() >= n && prompt[..n] == c.committed_tokens[..] {
+                    n
+                } else {
+                    0
+                };
+                (
+                    reuse,
+                    std::cmp::Reverse(c.last_admitted),
+                    std::cmp::Reverse(*i),
+                )
+            })
+            .map(|(i, _)| i)
+            .ok_or("every conversation is busy")?;
+        self.admissions += 1;
+        let conv = &mut self.conversations[seq];
+        conv.last_admitted = self.admissions;
+        conv.generation = Some(Box::new(Generation {
+            history: Vec::with_capacity(request.prompt_tokens.len() + request.max_tokens.min(512)),
+            prompt_tokens: request.prompt_tokens,
+            max_tokens: request.max_tokens,
+            sampling: request.sampling,
+            splitter: request.splitter,
+            phase: Phase::Admitted,
+            cache_n: 0,
+            prefilled_n: 0,
+            t_prefill: None,
+            prompt_ms: 0.0,
+            t_decode: None,
+            generated_tokens: 0,
+            hit_stop_or_eos: false,
+            client_cancelled: false,
+            pending_utf8: Vec::new(),
+            piece_buf: String::new(),
+            cache_dirty: false,
+            tool_calls: Vec::new(),
+        }));
+        Ok(seq)
+    }
+
+    fn step(
         &mut self,
-        request: GenerationRequest,
+        seq: SeqId,
         cancel: &AtomicBool,
-        on_delta: &mut dyn FnMut(String, String) -> bool,
-    ) -> Result<GenerationOutcome, String> {
-        let settings = self.settings;
-        let tokenizer = Arc::clone(&self.tokenizer);
-        let res = generate_on_model(
-            self,
-            &settings,
-            &tokenizer,
-            &request.prompt_tokens,
-            request.max_tokens,
-            request.sampling,
-            request.splitter,
-            cancel,
-            on_delta,
-        );
+        on_delta: &mut dyn FnMut(String, String),
+    ) -> Result<StepStatus, String> {
+        if self
+            .conversations
+            .get(seq)
+            .and_then(|c| c.generation.as_ref())
+            .is_none()
+        {
+            return Err(format!("conversation {seq} has no request"));
+        }
+        let res = self.bind(seq).and_then(|()| {
+            let ctx = StepContext {
+                settings: &self.settings,
+                tokenizer: &self.tokenizer,
+                stop_token_ids: &self.stop_token_ids,
+                cancel,
+            };
+            ctx.step(&mut self.engine, &mut self.conversations[seq], on_delta)
+        });
         if res.is_err() {
-            // Any mid-flight failure invalidates the prefix cache so the next request cleanly
-            // resets runner and accelerator states.
-            self.committed_tokens.clear();
+            // A mid-flight failure invalidates the prefix cache so the conversation's next
+            // request cleanly resets runner and accelerator state.
+            let conv = &mut self.conversations[seq];
+            conv.committed_tokens.clear();
+            if let Some(generation) = conv.generation.as_mut() {
+                generation.phase = Phase::Failed;
+            }
         }
         res
     }
+
+    fn retire(&mut self, seq: SeqId) -> Result<GenerationOutcome, String> {
+        let conv = self
+            .conversations
+            .get_mut(seq)
+            .ok_or_else(|| format!("no conversation {seq}"))?;
+        let generation = conv
+            .generation
+            .take()
+            .ok_or_else(|| format!("conversation {seq} has no request"))?;
+        if generation.phase != Phase::Finished {
+            conv.committed_tokens.clear();
+            return Err("request did not finish".to_owned());
+        }
+        Ok(generation.outcome())
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn generate_on_model(
-    slot: &mut ModelSlot,
-    cfg: &SlotSettings,
-    tokenizer: &BpeTokenizer,
-    prompt_tokens: &[u32],
-    max_tokens: usize,
-    sampling: SamplingParams,
-    mut splitter: StreamContentSplitter,
-    cancel: &AtomicBool,
-    on_delta: &mut dyn FnMut(String, String) -> bool,
-) -> Result<GenerationOutcome, String> {
-    let max_seq_len = cfg.max_seq_len;
-    let use_mtp = cfg.use_mtp;
-    let spec_ngram = cfg.spec_ngram;
-    let use_speculative = (use_mtp || spec_ngram > 0) && sampling.is_pure_greedy();
+/// Borrowed engine-wide inputs of one step.
+struct StepContext<'a> {
+    settings: &'a SlotSettings,
+    tokenizer: &'a BpeTokenizer,
+    stop_token_ids: &'a [u32],
+    cancel: &'a AtomicBool,
+}
 
-    // 1. Prompt prefix KV+GDN+MTP cache reuse (strictly checks trunk position, MTP position,
-    //    and retained hidden column validity before reusing state).
-    let t_prefill = Instant::now();
-    let cache_n = if !slot.committed_tokens.is_empty()
-        && slot.committed_tokens.len() == slot.engine.trunk_position()
-        && (!use_mtp || slot.engine.mtp_position() == Some(slot.committed_tokens.len() - 1))
-        && slot.engine.has_last_hidden(slot.last_h_col)
-        && prompt_tokens.len() >= slot.committed_tokens.len()
-        && prompt_tokens[..slot.committed_tokens.len()] == slot.committed_tokens[..]
-    {
-        slot.committed_tokens.len()
-    } else {
-        slot.engine.reset()?;
-        slot.committed_tokens.clear();
-        0
-    };
-
-    let suffix = &prompt_tokens[cache_n..];
-    let mut prefilled_n = 0usize;
-    let mut idx = 0usize;
-    while idx < suffix.len() {
-        if cancel.load(Ordering::Acquire) {
-            return Err("request cancelled during prefill".to_owned());
+impl StepContext<'_> {
+    fn step(
+        self,
+        engine: &mut ActiveEngine,
+        conv: &mut Conversation,
+        on_delta: &mut dyn FnMut(String, String),
+    ) -> Result<StepStatus, String> {
+        let Some(generation) = conv.generation.as_mut() else {
+            return Err("conversation has no request".to_owned());
+        };
+        match generation.phase {
+            Phase::Admitted => {
+                self.reuse_prefix(engine, conv)?;
+                self.prefill_chunk(engine, conv, on_delta)
+            }
+            Phase::Prefill => self.prefill_chunk(engine, conv, on_delta),
+            Phase::Decode { tok } => self.decode(engine, conv, tok, on_delta),
+            Phase::Finished => Ok(StepStatus::Finished),
+            Phase::Failed => Err("the conversation failed and must be retired".to_owned()),
         }
-        let chunk_len = (suffix.len() - idx).min(MAX_BATCH_COLUMNS);
-        let chunk = &suffix[idx..idx + chunk_len];
-        let chunk_start_pos = cache_n + idx;
-        let is_last_chunk = idx + chunk_len == suffix.len();
+    }
 
-        // Sync the inter-chunk transition `(chunk[0], h_{chunk_start_pos - 1})` right before the
-        // chunk runs so that every chunk boundary preserves `mtp_position == trunk_position - 1`.
-        if chunk_start_pos > 0
-            && use_mtp
-            && slot.engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len
+    /// Reuses the conversation's resident state when its tokens are a prefix of the prompt
+    /// (strictly checking trunk position, MTP position, and retained hidden column validity),
+    /// and resets it otherwise.
+    fn reuse_prefix(
+        &self,
+        engine: &mut ActiveEngine,
+        conv: &mut Conversation,
+    ) -> Result<(), String> {
+        let use_mtp = self.settings.use_mtp;
+        let generation = conv.generation.as_mut().ok_or("no request")?;
+        generation.t_prefill = Some(Instant::now());
+        let prompt = &generation.prompt_tokens;
+        let n = conv.committed_tokens.len();
+        generation.cache_n = if n > 0
+            && n == engine.trunk_position()
+            && (!use_mtp || engine.mtp_position() == Some(n - 1))
+            && engine.has_last_hidden(conv.last_h_col)
+            && prompt.len() >= n
+            && prompt[..n] == conv.committed_tokens[..]
         {
-            slot.engine
-                .sync_mtp_kv(chunk[0], slot.last_h_col, slot.last_h_pos)?;
+            n
+        } else {
+            engine.reset()?;
+            conv.committed_tokens.clear();
+            0
+        };
+        generation.phase = Phase::Prefill;
+        Ok(())
+    }
+
+    /// Prefills the next chunk of the prompt; after the last chunk, samples and emits the first
+    /// token.
+    fn prefill_chunk(
+        &self,
+        engine: &mut ActiveEngine,
+        conv: &mut Conversation,
+        on_delta: &mut dyn FnMut(String, String),
+    ) -> Result<StepStatus, String> {
+        let max_seq_len = self.settings.max_seq_len;
+        let use_mtp = self.settings.use_mtp;
+        let generation = conv.generation.as_mut().ok_or("no request")?;
+        let cache_n = generation.cache_n;
+        let idx = generation.prefilled_n;
+        let suffix_len = generation.prompt_tokens.len() - cache_n;
+        if idx < suffix_len {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("request cancelled during prefill".to_owned());
+            }
+            let chunk_len = (suffix_len - idx).min(MAX_BATCH_COLUMNS);
+            let chunk_start_pos = cache_n + idx;
+            let chunk = &generation.prompt_tokens[chunk_start_pos..chunk_start_pos + chunk_len];
+            let is_last_chunk = idx + chunk_len == suffix_len;
+
+            // Sync the inter-chunk transition `(chunk[0], h_{chunk_start_pos - 1})` right before
+            // the chunk runs so that every chunk boundary preserves
+            // `mtp_position == trunk_position - 1`.
+            if chunk_start_pos > 0
+                && use_mtp
+                && engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len
+            {
+                engine.sync_mtp_kv(chunk[0], conv.last_h_col, conv.last_h_pos)?;
+            }
+
+            if let Some(last_logits) = engine.forward_prefill_chunk(chunk, is_last_chunk)? {
+                conv.last_logits.copy_from_slice(last_logits);
+            }
+            let last_col = chunk_len - 1;
+            conv.committed_tokens.extend_from_slice(chunk);
+
+            if use_mtp {
+                for j in 0..last_col {
+                    if engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
+                        let pos_u32 = u32::try_from(chunk_start_pos + j)
+                            .map_err(|_| "prefill position overflow".to_owned())?;
+                        engine.sync_mtp_kv(chunk[j + 1], j, pos_u32)?;
+                    }
+                }
+            }
+            conv.last_h_col = last_col;
+            conv.last_h_pos = u32::try_from(chunk_start_pos + last_col)
+                .map_err(|_| "prefill position overflow".to_owned())?;
+            generation.prefilled_n += chunk_len;
+            if !is_last_chunk {
+                return Ok(StepStatus::Running);
+            }
         }
 
-        if let Some(last_logits) = slot.engine.forward_prefill_chunk(chunk, is_last_chunk)? {
-            slot.last_logits.copy_from_slice(last_logits);
+        generation.prompt_ms = generation
+            .t_prefill
+            .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        generation.t_decode = Some(Instant::now());
+        conv.sampler.reseed(generation.sampling.seed);
+        generation
+            .history
+            .extend_from_slice(&generation.prompt_tokens);
+        let first_tok = conv
+            .sampler
+            .sample(&conv.last_logits, &generation.history, &generation.sampling)
+            .map_err(|err| err.to_string())?;
+        if self.emit(generation, first_tok, on_delta)? {
+            return self.finish(conv, on_delta);
         }
-        let last_col = chunk_len - 1;
-        slot.committed_tokens.extend_from_slice(chunk);
+        generation.phase = Phase::Decode { tok: first_tok };
+        Ok(StepStatus::Running)
+    }
 
-        if use_mtp {
-            for j in 0..last_col {
-                if slot.engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                    let pos_u32 = u32::try_from(chunk_start_pos + j)
-                        .map_err(|_| "prefill position overflow".to_owned())?;
-                    slot.engine.sync_mtp_kv(chunk[j + 1], j, pos_u32)?;
+    /// One decode pass: a single token, or one speculative draft-and-verify batch.
+    fn decode(
+        &self,
+        engine: &mut ActiveEngine,
+        conv: &mut Conversation,
+        tok: u32,
+        on_delta: &mut dyn FnMut(String, String),
+    ) -> Result<StepStatus, String> {
+        let generation = conv.generation.as_ref().ok_or("no request")?;
+        let use_speculative = (self.settings.use_mtp || self.settings.spec_ngram > 0)
+            && generation.sampling.is_pure_greedy();
+        let next = if use_speculative {
+            self.decode_speculative(engine, conv, tok, on_delta)?
+        } else {
+            self.decode_single(engine, conv, tok, on_delta)?
+        };
+        match next {
+            Some(tok) => {
+                if let Some(generation) = conv.generation.as_mut() {
+                    generation.phase = Phase::Decode { tok };
+                }
+                Ok(StepStatus::Running)
+            }
+            None => self.finish(conv, on_delta),
+        }
+    }
+
+    /// Feeds `next_tok` and samples the next token. Returns the token to feed next, or `None`
+    /// when the request is done.
+    fn decode_single(
+        &self,
+        engine: &mut ActiveEngine,
+        conv: &mut Conversation,
+        next_tok: u32,
+        on_delta: &mut dyn FnMut(String, String),
+    ) -> Result<Option<u32>, String> {
+        let max_seq_len = self.settings.max_seq_len;
+        let use_mtp = self.settings.use_mtp;
+        let generation = conv.generation.as_mut().ok_or("no request")?;
+        if self.cancel.load(Ordering::Acquire) {
+            generation.client_cancelled = true;
+            return Ok(None);
+        }
+        let trunk_pos = engine.trunk_position();
+        if trunk_pos >= max_seq_len {
+            return Ok(None);
+        }
+        if use_mtp && engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
+            engine.sync_mtp_kv(next_tok, conv.last_h_col, conv.last_h_pos)?;
+        }
+        let logits = engine.forward_single_token(next_tok)?;
+        conv.last_logits.copy_from_slice(logits);
+        conv.committed_tokens.push(next_tok);
+        conv.last_h_col = 0;
+        conv.last_h_pos = u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
+        let sampled = conv
+            .sampler
+            .sample(&conv.last_logits, &generation.history, &generation.sampling)
+            .map_err(|err| err.to_string())?;
+        if self.emit(generation, sampled, on_delta)? {
+            return Ok(None);
+        }
+        Ok(Some(sampled))
+    }
+
+    /// One lossless speculative pass from `cur_tok`: draft with n-grams or the MTP head, verify
+    /// the drafts in one trunk batch, and emit what was accepted. Returns the token to feed
+    /// next, or `None` when the request is done.
+    #[allow(clippy::too_many_lines)]
+    fn decode_speculative(
+        &self,
+        engine: &mut ActiveEngine,
+        conv: &mut Conversation,
+        cur_tok: u32,
+        on_delta: &mut dyn FnMut(String, String),
+    ) -> Result<Option<u32>, String> {
+        let cfg = self.settings;
+        let max_seq_len = cfg.max_seq_len;
+        let use_mtp = cfg.use_mtp;
+        let spec_ngram = cfg.spec_ngram;
+        let generation = conv.generation.as_mut().ok_or("no request")?;
+        if self.cancel.load(Ordering::Acquire) {
+            generation.client_cancelled = true;
+            return Ok(None);
+        }
+        let trunk_pos = engine.trunk_position();
+        if trunk_pos >= max_seq_len {
+            return Ok(None);
+        }
+        let rem = generation
+            .max_tokens
+            .saturating_sub(generation.generated_tokens);
+        if rem == 0 {
+            return Ok(None);
+        }
+        let mtp_pos = engine.mtp_position().unwrap_or(0);
+        let trunk_room = max_seq_len.saturating_sub(trunk_pos);
+        let can_speculate = rem >= 2 && trunk_room >= 2;
+
+        let mut m = 0usize;
+        if can_speculate && spec_ngram > 0 {
+            let ng_cap = cfg
+                .spec_draft_max
+                .unwrap_or(MAX_DECODE_COLUMNS - 1)
+                .min(rem - 1)
+                .min(trunk_room - 1)
+                .min(MAX_DECODE_COLUMNS - 1);
+            m = draft_ngram_from_history(
+                &generation.history,
+                spec_ngram,
+                &mut conv.drafts[..ng_cap],
+            );
+            if m > 0 && use_mtp && mtp_pos < max_seq_len {
+                engine.sync_mtp_kv(cur_tok, conv.last_h_col, conv.last_h_pos)?;
+            }
+        }
+
+        if m == 0 && can_speculate && use_mtp && mtp_pos < max_seq_len {
+            let mtp_cap = cfg
+                .spec_draft_max
+                .unwrap_or(1)
+                .min(rem - 1)
+                .min(trunk_room - 1)
+                .min(MAX_DECODE_COLUMNS - 1);
+            let mtp_logits =
+                engine.forward_mtp_from_trunk(cur_tok, conv.last_h_col, conv.last_h_pos)?;
+            let mut prev_draft = argmax_token(mtp_logits).map_err(|err| err.to_string())?;
+            conv.drafts[0] = prev_draft;
+            m = 1;
+
+            if mtp_cap >= 2 && !self.stop_token_ids.contains(&prev_draft) {
+                let mtp_verified_pos = engine.mtp_position().unwrap_or(0);
+                for (step, d_slot) in conv.drafts.iter_mut().enumerate().take(mtp_cap).skip(1) {
+                    if engine.mtp_position().unwrap_or(max_seq_len) >= max_seq_len {
+                        break;
+                    }
+                    let step_pos = conv
+                        .last_h_pos
+                        .checked_add(u32::try_from(step).map_err(|_| "step overflow".to_owned())?)
+                        .ok_or("MTP draft position overflow")?;
+                    let next_logits = engine.forward_mtp_from_hidden(prev_draft, step_pos)?;
+                    let next_draft = argmax_token(next_logits).map_err(|err| err.to_string())?;
+                    *d_slot = next_draft;
+                    m += 1;
+                    prev_draft = next_draft;
+                    if self.stop_token_ids.contains(&prev_draft) {
+                        break;
+                    }
+                }
+                if m >= 2 {
+                    engine.rollback_mtp_to(mtp_verified_pos)?;
                 }
             }
         }
-        slot.last_h_col = last_col;
-        slot.last_h_pos = u32::try_from(chunk_start_pos + last_col)
-            .map_err(|_| "prefill position overflow".to_owned())?;
-        idx += chunk_len;
-        prefilled_n += chunk_len;
+
+        if m == 0 {
+            if use_mtp && mtp_pos < max_seq_len {
+                engine.sync_mtp_kv(cur_tok, conv.last_h_col, conv.last_h_pos)?;
+            }
+            let logits = engine.forward_single_token(cur_tok)?;
+            conv.last_logits.copy_from_slice(logits);
+            conv.committed_tokens.push(cur_tok);
+            let v1 = argmax_token(&conv.last_logits).map_err(|err| err.to_string())?;
+            conv.last_h_col = 0;
+            conv.last_h_pos =
+                u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
+            if self.emit(generation, v1, on_delta)? {
+                return Ok(None);
+            }
+            return Ok(Some(v1));
+        }
+
+        conv.verify_buf[0] = cur_tok;
+        conv.verify_buf[1..=m].copy_from_slice(&conv.drafts[..m]);
+        let pos_t0 = u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
+        let (accepted, next_tok) =
+            engine.run_verify_batch(&conv.verify_buf[..=m], Some(&mut conv.last_logits))?;
+
+        if accepted == m {
+            #[cfg(test)]
+            {
+                conv.full_accepts += 1;
+            }
+            conv.committed_tokens
+                .extend_from_slice(&conv.verify_buf[..=m]);
+            let accepted_drafts = conv.drafts;
+            for &dtok in accepted_drafts.iter().take(m) {
+                if self.emit(generation, dtok, on_delta)? {
+                    generation.cache_dirty = true;
+                    return Ok(None);
+                }
+            }
+            let (new_col, new_pos) = engine.commit_verify_outcome(
+                &conv.verify_buf[..=m],
+                m,
+                pos_t0,
+                use_mtp,
+                max_seq_len,
+                Some(&mut conv.last_logits),
+            )?;
+            conv.last_h_col = new_col;
+            conv.last_h_pos = new_pos;
+            if self.emit(generation, next_tok, on_delta)? {
+                return Ok(None);
+            }
+            Ok(Some(next_tok))
+        } else if accepted == 0 {
+            let (new_col, new_pos) = engine.commit_verify_outcome(
+                &conv.verify_buf[..=m],
+                0,
+                pos_t0,
+                use_mtp,
+                max_seq_len,
+                Some(&mut conv.last_logits),
+            )?;
+            conv.committed_tokens.push(cur_tok);
+            conv.last_h_col = new_col;
+            conv.last_h_pos = new_pos;
+            if self.emit(generation, next_tok, on_delta)? {
+                return Ok(None);
+            }
+            Ok(Some(next_tok))
+        } else {
+            let accepted_drafts = conv.drafts;
+            for &dtok in accepted_drafts.iter().take(accepted) {
+                if self.emit(generation, dtok, on_delta)? {
+                    generation.cache_dirty = true;
+                    return Ok(None);
+                }
+            }
+            if self.emit(generation, next_tok, on_delta)? {
+                generation.cache_dirty = true;
+                return Ok(None);
+            }
+            let (new_col, new_pos) = engine.commit_verify_outcome(
+                &conv.verify_buf[..=m],
+                accepted,
+                pos_t0,
+                use_mtp,
+                max_seq_len,
+                Some(&mut conv.last_logits),
+            )?;
+            conv.committed_tokens
+                .extend_from_slice(&conv.verify_buf[..=accepted]);
+            conv.last_h_col = new_col;
+            conv.last_h_pos = new_pos;
+            Ok(Some(next_tok))
+        }
     }
-    let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. Decode loop (with synchronous `StreamContentSplitter` stop detection).
-    let t_decode = Instant::now();
-    slot.sampler.reseed(sampling.seed);
-    let mut history: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_tokens.min(512));
-    history.extend_from_slice(prompt_tokens);
-
-    let mut generated_tokens = 0usize;
-    let mut hit_stop_or_eos = false;
-    let mut client_cancelled = false;
-    let mut pending_utf8: Vec<u8> = Vec::new();
-    let mut piece_buf = String::new();
-    let mut cache_dirty = false;
-
-    let first_tok = slot
-        .sampler
-        .sample(&slot.last_logits, &history, &sampling)
-        .map_err(|err| err.to_string())?;
-
-    let mut emit_one = |tok: u32,
-                        generated_tokens: &mut usize,
-                        history: &mut Vec<u32>,
-                        pending_utf8: &mut Vec<u8>,
-                        piece_buf: &mut String,
-                        splitter: &mut StreamContentSplitter,
-                        hit_stop_or_eos: &mut bool,
-                        client_cancelled: &mut bool|
-     -> Result<bool, String> {
-        if cancel.load(Ordering::Acquire) {
-            *client_cancelled = true;
+    /// Emits one sampled token as text. Returns `true` when the request is done (stop token,
+    /// stop string, client gone, cancelled, or `max_tokens` reached).
+    fn emit(
+        &self,
+        generation: &mut Generation,
+        tok: u32,
+        on_delta: &mut dyn FnMut(String, String),
+    ) -> Result<bool, String> {
+        if self.cancel.load(Ordering::Acquire) {
+            generation.client_cancelled = true;
             return Ok(true);
         }
-        if slot.stop_token_ids.contains(&tok) {
-            *hit_stop_or_eos = true;
+        if self.stop_token_ids.contains(&tok) {
+            generation.hit_stop_or_eos = true;
             return Ok(true);
         }
-        *generated_tokens += 1;
-        history.push(tok);
-        let raw = tokenizer
+        generation.generated_tokens += 1;
+        generation.history.push(tok);
+        let raw = self
+            .tokenizer
             .decode_token_bytes(tok, false)
             .map_err(|err| err.to_string())?;
         if !raw.is_empty() {
-            pending_utf8.extend_from_slice(&raw);
-            piece_buf.clear();
-            flush_utf8_to_string(pending_utf8, piece_buf, false);
-            if !piece_buf.is_empty() {
-                let d = splitter.push_text(piece_buf.as_str());
-                if (!d.reasoning.is_empty() || !d.content.is_empty())
-                    && !on_delta(d.reasoning, d.content)
-                {
-                    *client_cancelled = true;
-                    return Ok(true);
+            generation.pending_utf8.extend_from_slice(&raw);
+            generation.piece_buf.clear();
+            flush_utf8_to_string(
+                &mut generation.pending_utf8,
+                &mut generation.piece_buf,
+                false,
+            );
+            if !generation.piece_buf.is_empty() {
+                let d = generation.splitter.push_text(generation.piece_buf.as_str());
+                if !d.reasoning.is_empty() || !d.content.is_empty() {
+                    on_delta(d.reasoning, d.content);
                 }
                 if d.hit_stop {
-                    *hit_stop_or_eos = true;
+                    generation.hit_stop_or_eos = true;
                     return Ok(true);
                 }
             }
         }
-        Ok(*generated_tokens >= max_tokens)
-    };
+        Ok(generation.generated_tokens >= generation.max_tokens)
+    }
 
-    if !emit_one(
-        first_tok,
-        &mut generated_tokens,
-        &mut history,
-        &mut pending_utf8,
-        &mut piece_buf,
-        &mut splitter,
-        &mut hit_stop_or_eos,
-        &mut client_cancelled,
-    )? {
-        if use_speculative {
-            let mut cur_tok = first_tok;
-            let mut cur_h_col = slot.last_h_col;
-            let mut cur_h_pos = slot.last_h_pos;
-
-            loop {
-                if cancel.load(Ordering::Acquire) {
-                    client_cancelled = true;
-                    break;
+    /// Flushes trailing text, collects tool calls and marks the request finished.
+    fn finish(
+        &self,
+        conv: &mut Conversation,
+        on_delta: &mut dyn FnMut(String, String),
+    ) -> Result<StepStatus, String> {
+        let generation = conv.generation.as_mut().ok_or("no request")?;
+        // Flush any incomplete trailing UTF-8 sequence on normal completion or EOS (skipping
+        // only when the client explicitly disconnected/cancelled).
+        if !generation.client_cancelled && !generation.pending_utf8.is_empty() {
+            generation.piece_buf.clear();
+            flush_utf8_to_string(
+                &mut generation.pending_utf8,
+                &mut generation.piece_buf,
+                true,
+            );
+            if !generation.piece_buf.is_empty() {
+                let d = generation.splitter.push_text(generation.piece_buf.as_str());
+                if !d.reasoning.is_empty() || !d.content.is_empty() {
+                    on_delta(d.reasoning, d.content);
                 }
-                let trunk_pos = slot.engine.trunk_position();
-                if trunk_pos >= max_seq_len {
-                    break;
-                }
-                let rem = max_tokens.saturating_sub(generated_tokens);
-                if rem == 0 {
-                    break;
-                }
-                let mtp_pos = slot.engine.mtp_position().unwrap_or(0);
-                let trunk_room = max_seq_len.saturating_sub(trunk_pos);
-                let can_speculate = rem >= 2 && trunk_room >= 2;
-
-                let mut m = 0usize;
-                if can_speculate && spec_ngram > 0 {
-                    let ng_cap = cfg
-                        .spec_draft_max
-                        .unwrap_or(MAX_DECODE_COLUMNS - 1)
-                        .min(rem - 1)
-                        .min(trunk_room - 1)
-                        .min(MAX_DECODE_COLUMNS - 1);
-                    m = draft_ngram_from_history(&history, spec_ngram, &mut slot.drafts[..ng_cap]);
-                    if m > 0 && use_mtp && mtp_pos < max_seq_len {
-                        slot.engine.sync_mtp_kv(cur_tok, cur_h_col, cur_h_pos)?;
-                    }
-                }
-
-                if m == 0 && can_speculate && use_mtp && mtp_pos < max_seq_len {
-                    let mtp_cap = cfg
-                        .spec_draft_max
-                        .unwrap_or(1)
-                        .min(rem - 1)
-                        .min(trunk_room - 1)
-                        .min(MAX_DECODE_COLUMNS - 1);
-                    let mtp_logits = slot
-                        .engine
-                        .forward_mtp_from_trunk(cur_tok, cur_h_col, cur_h_pos)?;
-                    let mut prev_draft = argmax_token(mtp_logits).map_err(|err| err.to_string())?;
-                    slot.drafts[0] = prev_draft;
-                    m = 1;
-
-                    if mtp_cap >= 2 && !slot.stop_token_ids.contains(&prev_draft) {
-                        let mtp_verified_pos = slot.engine.mtp_position().unwrap_or(0);
-                        for (step, d_slot) in
-                            slot.drafts.iter_mut().enumerate().take(mtp_cap).skip(1)
-                        {
-                            if slot.engine.mtp_position().unwrap_or(max_seq_len) >= max_seq_len {
-                                break;
-                            }
-                            let step_pos = cur_h_pos
-                                .checked_add(
-                                    u32::try_from(step).map_err(|_| "step overflow".to_owned())?,
-                                )
-                                .ok_or("MTP draft position overflow")?;
-                            let next_logits =
-                                slot.engine.forward_mtp_from_hidden(prev_draft, step_pos)?;
-                            let next_draft =
-                                argmax_token(next_logits).map_err(|err| err.to_string())?;
-                            *d_slot = next_draft;
-                            m += 1;
-                            prev_draft = next_draft;
-                            if slot.stop_token_ids.contains(&prev_draft) {
-                                break;
-                            }
-                        }
-                        if m >= 2 {
-                            slot.engine.rollback_mtp_to(mtp_verified_pos)?;
-                        }
-                    }
-                }
-
-                if m == 0 {
-                    if use_mtp && mtp_pos < max_seq_len {
-                        slot.engine.sync_mtp_kv(cur_tok, cur_h_col, cur_h_pos)?;
-                    }
-                    let logits = slot.engine.forward_single_token(cur_tok)?;
-                    slot.last_logits.copy_from_slice(logits);
-                    slot.committed_tokens.push(cur_tok);
-                    let v1 = argmax_token(&slot.last_logits).map_err(|err| err.to_string())?;
-                    cur_h_col = 0;
-                    cur_h_pos =
-                        u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
-                    slot.last_h_col = cur_h_col;
-                    slot.last_h_pos = cur_h_pos;
-                    if emit_one(
-                        v1,
-                        &mut generated_tokens,
-                        &mut history,
-                        &mut pending_utf8,
-                        &mut piece_buf,
-                        &mut splitter,
-                        &mut hit_stop_or_eos,
-                        &mut client_cancelled,
-                    )? {
-                        break;
-                    }
-                    cur_tok = v1;
-                    continue;
-                }
-
-                slot.verify_buf[0] = cur_tok;
-                slot.verify_buf[1..=m].copy_from_slice(&slot.drafts[..m]);
-                let pos_t0 =
-                    u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
-                let (accepted, next_tok) = slot
-                    .engine
-                    .run_verify_batch(&slot.verify_buf[..=m], Some(&mut slot.last_logits))?;
-
-                if accepted == m {
-                    slot.committed_tokens
-                        .extend_from_slice(&slot.verify_buf[..=m]);
-                    let mut stop_mid_batch = false;
-                    let accepted_drafts = slot.drafts;
-                    for &dtok in accepted_drafts.iter().take(m) {
-                        if emit_one(
-                            dtok,
-                            &mut generated_tokens,
-                            &mut history,
-                            &mut pending_utf8,
-                            &mut piece_buf,
-                            &mut splitter,
-                            &mut hit_stop_or_eos,
-                            &mut client_cancelled,
-                        )? {
-                            stop_mid_batch = true;
-                            break;
-                        }
-                    }
-                    if stop_mid_batch {
-                        cache_dirty = true;
-                        break;
-                    }
-                    let (new_col, new_pos) = slot.engine.commit_verify_outcome(
-                        &slot.verify_buf[..=m],
-                        m,
-                        pos_t0,
-                        use_mtp,
-                        max_seq_len,
-                        Some(&mut slot.last_logits),
-                    )?;
-                    cur_h_col = new_col;
-                    cur_h_pos = new_pos;
-                    slot.last_h_col = cur_h_col;
-                    slot.last_h_pos = cur_h_pos;
-                    if emit_one(
-                        next_tok,
-                        &mut generated_tokens,
-                        &mut history,
-                        &mut pending_utf8,
-                        &mut piece_buf,
-                        &mut splitter,
-                        &mut hit_stop_or_eos,
-                        &mut client_cancelled,
-                    )? {
-                        break;
-                    }
-                    cur_tok = next_tok;
-                } else if accepted == 0 {
-                    let (new_col, new_pos) = slot.engine.commit_verify_outcome(
-                        &slot.verify_buf[..=m],
-                        0,
-                        pos_t0,
-                        use_mtp,
-                        max_seq_len,
-                        Some(&mut slot.last_logits),
-                    )?;
-                    slot.committed_tokens.push(cur_tok);
-                    cur_h_col = new_col;
-                    cur_h_pos = new_pos;
-                    slot.last_h_col = cur_h_col;
-                    slot.last_h_pos = cur_h_pos;
-                    if emit_one(
-                        next_tok,
-                        &mut generated_tokens,
-                        &mut history,
-                        &mut pending_utf8,
-                        &mut piece_buf,
-                        &mut splitter,
-                        &mut hit_stop_or_eos,
-                        &mut client_cancelled,
-                    )? {
-                        break;
-                    }
-                    cur_tok = next_tok;
-                } else {
-                    let mut stop_now = false;
-                    let accepted_drafts = slot.drafts;
-                    for &dtok in accepted_drafts.iter().take(accepted) {
-                        if emit_one(
-                            dtok,
-                            &mut generated_tokens,
-                            &mut history,
-                            &mut pending_utf8,
-                            &mut piece_buf,
-                            &mut splitter,
-                            &mut hit_stop_or_eos,
-                            &mut client_cancelled,
-                        )? {
-                            stop_now = true;
-                            break;
-                        }
-                    }
-                    if stop_now
-                        || emit_one(
-                            next_tok,
-                            &mut generated_tokens,
-                            &mut history,
-                            &mut pending_utf8,
-                            &mut piece_buf,
-                            &mut splitter,
-                            &mut hit_stop_or_eos,
-                            &mut client_cancelled,
-                        )?
-                    {
-                        cache_dirty = true;
-                        break;
-                    }
-                    let (new_col, new_pos) = slot.engine.commit_verify_outcome(
-                        &slot.verify_buf[..=m],
-                        accepted,
-                        pos_t0,
-                        use_mtp,
-                        max_seq_len,
-                        Some(&mut slot.last_logits),
-                    )?;
-                    slot.committed_tokens
-                        .extend_from_slice(&slot.verify_buf[..=accepted]);
-                    cur_tok = next_tok;
-                    cur_h_col = new_col;
-                    cur_h_pos = new_pos;
-                    slot.last_h_col = cur_h_col;
-                    slot.last_h_pos = cur_h_pos;
+                if d.hit_stop {
+                    generation.hit_stop_or_eos = true;
                 }
             }
+        }
+
+        if !generation.client_cancelled {
+            let (tail, calls) = generation.splitter.finish();
+            if !tail.reasoning.is_empty() || !tail.content.is_empty() {
+                on_delta(tail.reasoning, tail.content);
+            }
+            if tail.hit_stop {
+                generation.hit_stop_or_eos = true;
+            }
+            generation.tool_calls = calls;
+        }
+
+        if generation.cache_dirty {
+            conv.committed_tokens.clear();
+        }
+        generation.phase = Phase::Finished;
+        Ok(StepStatus::Finished)
+    }
+}
+
+impl Generation {
+    fn outcome(self) -> GenerationOutcome {
+        let predicted_ms = self
+            .t_decode
+            .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        let prompt_per_second = if self.prompt_ms > 0.0 {
+            (self.prefilled_n as f64) / (self.prompt_ms / 1000.0)
         } else {
-            let mut next_tok = first_tok;
-            loop {
-                if cancel.load(Ordering::Acquire) {
-                    client_cancelled = true;
-                    break;
-                }
-                let trunk_pos = slot.engine.trunk_position();
-                if trunk_pos >= max_seq_len {
-                    break;
-                }
-                if use_mtp && slot.engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-                    slot.engine
-                        .sync_mtp_kv(next_tok, slot.last_h_col, slot.last_h_pos)?;
-                }
-                let logits = slot.engine.forward_single_token(next_tok)?;
-                slot.last_logits.copy_from_slice(logits);
-                slot.committed_tokens.push(next_tok);
-                slot.last_h_col = 0;
-                slot.last_h_pos =
-                    u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
-                next_tok = slot
-                    .sampler
-                    .sample(&slot.last_logits, &history, &sampling)
-                    .map_err(|err| err.to_string())?;
-                if emit_one(
-                    next_tok,
-                    &mut generated_tokens,
-                    &mut history,
-                    &mut pending_utf8,
-                    &mut piece_buf,
-                    &mut splitter,
-                    &mut hit_stop_or_eos,
-                    &mut client_cancelled,
-                )? {
-                    break;
-                }
-            }
+            0.0
+        };
+        let predicted_per_second = if predicted_ms > 0.0 {
+            (self.generated_tokens as f64) / (predicted_ms / 1000.0)
+        } else {
+            0.0
+        };
+        GenerationOutcome {
+            generated_tokens: self.generated_tokens,
+            hit_stop_or_eos: self.hit_stop_or_eos,
+            tool_calls: self.tool_calls,
+            timings: TimingsOut {
+                cache_n: self.cache_n,
+                prompt_n: self.prefilled_n,
+                prompt_ms: self.prompt_ms,
+                prompt_per_second,
+                predicted_n: self.generated_tokens,
+                predicted_ms,
+                predicted_per_second,
+            },
         }
     }
-
-    // Flush any incomplete trailing UTF-8 sequence on normal completion or EOS (skipping only
-    // when the client explicitly disconnected/cancelled).
-    if !client_cancelled && !pending_utf8.is_empty() {
-        piece_buf.clear();
-        flush_utf8_to_string(&mut pending_utf8, &mut piece_buf, true);
-        if !piece_buf.is_empty() {
-            let d = splitter.push_text(piece_buf.as_str());
-            if (!d.reasoning.is_empty() || !d.content.is_empty())
-                && !on_delta(d.reasoning, d.content)
-            {
-                client_cancelled = true;
-            }
-            if d.hit_stop {
-                hit_stop_or_eos = true;
-            }
-        }
-    }
-
-    let tool_calls = if !client_cancelled {
-        let (tail, calls) = splitter.finish();
-        if !tail.reasoning.is_empty() || !tail.content.is_empty() {
-            let _ = on_delta(tail.reasoning, tail.content);
-        }
-        if tail.hit_stop {
-            hit_stop_or_eos = true;
-        }
-        calls
-    } else {
-        Vec::new()
-    };
-
-    if cache_dirty {
-        slot.committed_tokens.clear();
-    }
-
-    let predicted_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
-    let prompt_per_second = if prompt_ms > 0.0 {
-        (prefilled_n as f64) / (prompt_ms / 1000.0)
-    } else {
-        0.0
-    };
-    let predicted_per_second = if predicted_ms > 0.0 {
-        (generated_tokens as f64) / (predicted_ms / 1000.0)
-    } else {
-        0.0
-    };
-
-    Ok(GenerationOutcome {
-        generated_tokens,
-        hit_stop_or_eos,
-        tool_calls,
-        timings: TimingsOut {
-            cache_n,
-            prompt_n: prefilled_n,
-            prompt_ms,
-            prompt_per_second,
-            predicted_n: generated_tokens,
-            predicted_ms,
-            predicted_per_second,
-        },
-    })
 }

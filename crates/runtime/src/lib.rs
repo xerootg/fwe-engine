@@ -9,4 +9,5 @@ pub mod planner;
 pub mod qwen4_model;
 pub mod sampling;
 pub mod scheduler;
+pub mod seq_state;
 pub mod speculate;

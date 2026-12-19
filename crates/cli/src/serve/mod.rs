@@ -1,11 +1,13 @@
 //! Pure-Rust OpenAI-compatible HTTP/1.1 inference server (`fwe serve`).
 //!
 //! Zero extra HTTP framework dependencies: uses bounded `std::net::TcpListener` I/O,
-//! single-slot main-thread execution (pinning CUDA context ownership cleanly without `unsafe`),
+//! main-thread execution of `--parallel N` interleaved conversations (pinning CUDA context
+//! ownership cleanly without `unsafe`),
 //! concurrent non-blocking health/model/props/static routes, exact multi-turn prompt prefix
 //! KV+GDN cache reuse, Qwen3.8 ChatML + `<think>` + tool calling, SSE streaming, and lossless
 //! MTP + n-gram speculative decoding.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::net::TcpListener;
@@ -32,7 +34,9 @@ mod tests;
 
 use http::write_json_response;
 use routes::handle_connection;
-use slot::{GenerationOutcome, GenerationRequest, ModelSlot, SlotEngine, SlotSettings};
+use slot::{
+    GenerationOutcome, GenerationRequest, ModelSlot, SeqId, SlotEngine, SlotSettings, StepStatus,
+};
 
 const MAX_CONCURRENT_CONNS: usize = 64;
 const MAX_QUEUED_JOBS: usize = 16;
@@ -47,6 +51,8 @@ struct ServerConfig {
     model_path_label: String,
     /// Decode settings; the slot gets its copy from here, the HTTP side reads the context size.
     slot: SlotSettings,
+    /// Conversations decoded at once (`--parallel`).
+    parallel: usize,
     default_max_tokens: usize,
     api_key: Option<String>,
     static_dir: Option<PathBuf>,
@@ -73,7 +79,8 @@ struct SharedState {
     cfg: ServerConfig,
     tokenizer: Arc<BpeTokenizer>,
     job_tx: Mutex<mpsc::SyncSender<InferenceJob>>,
-    slot_busy: AtomicBool,
+    /// Whether each conversation (`0..parallel`) is serving a request.
+    slot_busy: Box<[AtomicBool]>,
     active_conns: AtomicUsize,
     request_counter: AtomicU64,
 }
@@ -88,20 +95,10 @@ impl Drop for ConnGuard<'_> {
     }
 }
 
-struct BusyGuard<'a> {
-    flag: &'a AtomicBool,
-}
-
-impl Drop for BusyGuard<'_> {
-    fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
-    }
-}
-
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -122,6 +119,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut api_key_env: Option<String> = None;
     let mut static_dir: Option<PathBuf> = None;
     let mut default_max_tokens: usize = 4096;
+    let mut parallel: usize = 1;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -214,6 +212,10 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                         .parse()?,
                 );
             }
+            "--parallel" => {
+                i += 1;
+                parallel = args.get(i).ok_or("--parallel requires a value")?.parse()?;
+            }
             "--api-key-env" => {
                 i += 1;
                 api_key_env = Some(args.get(i).ok_or("--api-key-env requires a value")?.clone());
@@ -244,6 +246,16 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     }
     if default_max_tokens == 0 {
         return Err("--default-max-tokens must be >= 1".into());
+    }
+    if parallel == 0 {
+        return Err("--parallel must be >= 1".into());
+    }
+    if parallel > 1 && gpu_vram_mib > 0 {
+        return Err(
+            "--parallel above 1 needs host-resident conversation state, but \
+             --gpu-vram-mib keeps KV and recurrent state on the GPU, which holds one conversation"
+                .into(),
+        );
     }
     let use_speculative = use_mtp || spec_ngram > 0;
     if let Some(dm) = spec_draft_max {
@@ -341,7 +353,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             load_secs,
             kv_precision,
             &format!(
-                "alias={model_alias}, ctx={max_seq_len}, mtp={use_mtp}, ngram={spec_ngram}, auth={}",
+                "alias={model_alias}, ctx={max_seq_len}, parallel={parallel}, mtp={use_mtp}, ngram={spec_ngram}, auth={}",
                 api_key.is_some()
             ),
         )
@@ -360,6 +372,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             spec_ngram,
             spec_draft_max,
         },
+        parallel,
         default_max_tokens,
         api_key,
         static_dir: canonical_static,
@@ -367,8 +380,15 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     };
     let settings = cfg.slot;
     let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tokenizer))?;
-    // The slot stays on this thread, the one that initialized the CUDA context.
-    let mut slot = ModelSlot::new(engine, settings, tokenizer, vocab_size, stop_token_ids);
+    // The engine stays on this thread, the one that initialized the CUDA context.
+    let mut slot = ModelSlot::new(
+        engine,
+        settings,
+        tokenizer,
+        vocab_size,
+        stop_token_ids,
+        parallel,
+    )?;
     run_slot_worker(&mut slot, &shared, &jobs);
     Ok(())
 }
@@ -381,11 +401,12 @@ fn start_http(
     tokenizer: Arc<BpeTokenizer>,
 ) -> io::Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>)> {
     let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_QUEUED_JOBS);
+    let slot_busy = (0..cfg.parallel).map(|_| AtomicBool::new(false)).collect();
     let shared = Arc::new(SharedState {
         cfg,
         tokenizer,
         job_tx: Mutex::new(job_tx),
-        slot_busy: AtomicBool::new(false),
+        slot_busy,
         active_conns: AtomicUsize::new(0),
         request_counter: AtomicU64::new(1),
     });
@@ -432,29 +453,135 @@ fn start_http(
     Ok((shared, job_rx))
 }
 
-/// Runs queued jobs on `slot` one at a time until every job sender is gone.
+/// A request admitted into a conversation of the engine.
+struct ActiveJob {
+    /// The conversation serving the request; `None` once it is retired and only events are
+    /// left to deliver.
+    seq: Option<SeqId>,
+    cancel: Arc<AtomicBool>,
+    event_tx: mpsc::SyncSender<StreamEvent>,
+    /// Events the client's channel had no room for yet, oldest first.
+    backlog: VecDeque<StreamEvent>,
+}
+
+impl ActiveJob {
+    /// Hands queued events to the client's channel until it is full. Returns `false` while some
+    /// remain. A client that is gone cancels the request and drops its events.
+    fn flush(&mut self) -> bool {
+        while let Some(event) = self.backlog.pop_front() {
+            match self.event_tx.try_send(event) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(event)) => {
+                    self.backlog.push_front(event);
+                    return false;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.cancel.store(true, Ordering::Release);
+                    self.backlog.clear();
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Pause between rounds in which no conversation could move because every client's channel
+/// was full.
+const STALLED_ROUND_PAUSE: Duration = Duration::from_millis(1);
+
+/// Runs queued jobs on `engine` until every job sender is gone.
+///
+/// Admits jobs while the engine has a free conversation, then gives every admitted
+/// conversation one step per round, so up to `capacity()` requests decode interleaved. Waits
+/// for a job only when nothing is admitted. A client that reads slowly holds back only its own
+/// conversation: its events queue in the job, and the conversation is not stepped until they
+/// are delivered.
 fn run_slot_worker(
-    slot: &mut dyn SlotEngine,
+    engine: &mut dyn SlotEngine,
     shared: &SharedState,
     jobs: &mpsc::Receiver<InferenceJob>,
 ) {
-    while let Ok(job) = jobs.recv() {
-        if job.cancel.load(Ordering::Acquire) {
-            continue;
-        }
-        shared.slot_busy.store(true, Ordering::Release);
-        let _busy = BusyGuard {
-            flag: &shared.slot_busy,
-        };
-        let tx = job.event_tx;
-        let cancel = job.cancel;
-        let outcome = slot.generate(job.request, &cancel, &mut |reasoning, content| {
-            if tx.send(StreamEvent::Delta { reasoning, content }).is_err() {
-                cancel.store(true, Ordering::Release);
-                return false;
+    let mut active: Vec<ActiveJob> = Vec::with_capacity(engine.capacity());
+    let mut open = true;
+    loop {
+        let admitted = active.iter().filter(|job| job.seq.is_some()).count();
+        let mut free = engine.capacity().saturating_sub(admitted);
+        while open && free > 0 {
+            let next = if active.is_empty() {
+                jobs.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
+            } else {
+                jobs.try_recv()
+            };
+            let job = match next {
+                Ok(job) => job,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    open = false;
+                    break;
+                }
+            };
+            if job.cancel.load(Ordering::Acquire) {
+                continue;
             }
-            true
+            match engine.admit(job.request) {
+                Ok(seq) => {
+                    set_busy(shared, seq, true);
+                    free -= 1;
+                    active.push(ActiveJob {
+                        seq: Some(seq),
+                        cancel: job.cancel,
+                        event_tx: job.event_tx,
+                        backlog: VecDeque::new(),
+                    });
+                }
+                Err(err) => {
+                    let _ = job.event_tx.send(StreamEvent::Finished(Err(err)));
+                }
+            }
+        }
+        if active.is_empty() {
+            if open {
+                continue;
+            }
+            return;
+        }
+        let mut moved = false;
+        active.retain_mut(|job| {
+            if !job.flush() {
+                return true;
+            }
+            let Some(seq) = job.seq else {
+                return false;
+            };
+            moved = true;
+            let backlog = &mut job.backlog;
+            let status = engine.step(seq, &job.cancel, &mut |reasoning, content| {
+                backlog.push_back(StreamEvent::Delta { reasoning, content });
+            });
+            let outcome = match status {
+                Ok(StepStatus::Running) => {
+                    job.flush();
+                    return true;
+                }
+                Ok(StepStatus::Finished) => engine.retire(seq),
+                Err(err) => {
+                    let _ = engine.retire(seq);
+                    Err(err)
+                }
+            };
+            set_busy(shared, seq, false);
+            job.seq = None;
+            job.backlog.push_back(StreamEvent::Finished(outcome));
+            !job.flush()
         });
-        let _ = tx.send(StreamEvent::Finished(outcome));
+        if !moved {
+            std::thread::sleep(STALLED_ROUND_PAUSE);
+        }
+    }
+}
+
+fn set_busy(shared: &SharedState, seq: SeqId, busy: bool) {
+    if let Some(flag) = shared.slot_busy.get(seq) {
+        flag.store(busy, Ordering::Release);
     }
 }

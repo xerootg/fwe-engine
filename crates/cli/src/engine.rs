@@ -10,9 +10,10 @@ use fwe_core::attention::KvPrecision;
 use fwe_formats::gguf::{GgufFile, ShardedGgufFile};
 use fwe_formats::model_bundle::{DEFAULT_BUNDLE_MANIFEST, ModelBundleReader};
 use fwe_formats::tokenizer::BpeTokenizer;
-use fwe_runtime::cache::TrunkSnapshot;
+use fwe_runtime::cache::{HybridLayerCache, TrunkSnapshot};
 use fwe_runtime::model::{Qwen35Runner, argmax_token};
-use fwe_runtime::qwen4_model::{Qwen4ForwardProfile, Qwen4Runner, Qwen4TrunkSnapshot};
+use fwe_runtime::qwen4_model::{Qwen4Cache, Qwen4ForwardProfile, Qwen4Runner, Qwen4TrunkSnapshot};
+use fwe_runtime::seq_state::SeqState;
 
 use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
 use crate::qwen4_model::Qwen4GgufModel;
@@ -32,7 +33,79 @@ pub(crate) enum ActiveEngine {
     },
 }
 
+/// One conversation's engine state while another conversation is bound to the engine.
+///
+/// Holds the runner's [`SeqState`] and the conversation's own speculative snapshot (a snapshot
+/// belongs to the cache it was allocated from).
+pub(crate) enum EngineSeq {
+    Qwen35 {
+        seq: Box<SeqState<HybridLayerCache>>,
+        snap: Option<Box<TrunkSnapshot>>,
+    },
+    Qwen4 {
+        seq: Box<SeqState<Qwen4Cache>>,
+        snap: Option<Box<Qwen4TrunkSnapshot>>,
+    },
+}
+
 impl ActiveEngine {
+    /// Allocates an empty conversation for [`Self::swap_sequence`], with a speculative snapshot
+    /// when the engine was loaded for speculative decoding.
+    pub(crate) fn new_sequence(&self) -> Result<EngineSeq, String> {
+        match self {
+            Self::Qwen35 { runner, snap, .. } => {
+                let seq = runner.new_sequence().map_err(|err| err.to_string())?;
+                let snap = snap
+                    .is_some()
+                    .then(|| seq.cache().allocate_trunk_snapshot());
+                Ok(EngineSeq::Qwen35 { seq, snap })
+            }
+            Self::Qwen4 { runner, snap, .. } => {
+                let seq = runner.new_sequence().map_err(|err| err.to_string())?;
+                let snap = match snap {
+                    Some(_) => Some(
+                        seq.cache()
+                            .allocate_trunk_snapshot()
+                            .map_err(|err| err.to_string())?,
+                    ),
+                    None => None,
+                };
+                Ok(EngineSeq::Qwen4 { seq, snap })
+            }
+        }
+    }
+
+    /// Binds `parked` and leaves the previously bound conversation in its place.
+    ///
+    /// Nothing moves on error (accelerator-resident state, or a conversation of another engine).
+    pub(crate) fn swap_sequence(&mut self, parked: &mut EngineSeq) -> Result<(), String> {
+        match (self, parked) {
+            (
+                Self::Qwen35 { runner, snap, .. },
+                EngineSeq::Qwen35 {
+                    seq,
+                    snap: parked_snap,
+                },
+            ) => {
+                runner.swap_sequence(seq).map_err(|err| err.to_string())?;
+                std::mem::swap(snap, parked_snap);
+                Ok(())
+            }
+            (
+                Self::Qwen4 { runner, snap, .. },
+                EngineSeq::Qwen4 {
+                    seq,
+                    snap: parked_snap,
+                },
+            ) => {
+                runner.swap_sequence(seq).map_err(|err| err.to_string())?;
+                std::mem::swap(snap, parked_snap);
+                Ok(())
+            }
+            _ => Err("conversation state belongs to another model family".to_owned()),
+        }
+    }
+
     /// Loads a tokenizer and active engine from a single/sharded `.gguf` or `.fwe` model bundle.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load(

@@ -18,6 +18,7 @@ use fwe_core::rope::{MropePosition, RopeTable};
 use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
 use crate::cache::{CacheError, HybridLayerCache, LayerStateSlot, TrunkSnapshot};
+use crate::seq_state::{SeqFamily, SeqState};
 
 /// Exhaustive linear projection operation identifier for Qwen3.8 trunk and MTP layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -272,8 +273,6 @@ struct ForwardScratch {
     dims: ScratchDims,
     hidden: Vec<f32>,
     normed: Vec<f32>,
-    /// Dedicated buffer holding final trunk `output_norm` activations (never overwritten by MTP).
-    trunk_normed: Vec<f32>,
     mixer_out: Vec<f32>,
     q_proj: Vec<f32>,
     k_proj: Vec<f32>,
@@ -294,8 +293,6 @@ struct ForwardScratch {
     ffn_act: Vec<f32>,
     ffn_down: Vec<f32>,
     mtp_fused: Vec<f32>,
-    /// Post-head-norm hidden state from the last successful MTP draft step for multi-step drafting.
-    mtp_last_normed: Vec<f32>,
     logits: Vec<f32>,
 }
 
@@ -310,7 +307,6 @@ impl ForwardScratch {
             dims,
             hidden: vec![0.0_f32; checked(k_batch, dims.hidden)?],
             normed: vec![0.0_f32; checked(k_batch, dims.hidden)?],
-            trunk_normed: vec![0.0_f32; checked(k_batch, dims.hidden)?],
             mixer_out: vec![0.0_f32; checked(k_batch, dims.hidden)?],
             q_proj: vec![0.0_f32; checked(k_batch, dims.q_proj_dim)?],
             k_proj: vec![0.0_f32; checked(k_batch, dims.kv_dim)?],
@@ -331,7 +327,6 @@ impl ForwardScratch {
             ffn_act: vec![0.0_f32; checked(k_batch, dims.inter)?],
             ffn_down: vec![0.0_f32; checked(k_batch, dims.hidden)?],
             mtp_fused: vec![0.0_f32; checked(2, dims.hidden)?],
-            mtp_last_normed: vec![0.0_f32; dims.hidden],
             logits: vec![0.0_f32; checked(k_decode, dims.vocab)?],
         }))
     }
@@ -342,13 +337,15 @@ impl ForwardScratch {
 pub struct Qwen35Runner {
     config: ModelConfig,
     rope: RopeTable,
-    cache: Box<HybridLayerCache>,
+    max_seq_len: usize,
+    kv_precision: KvPrecision,
+    family: SeqFamily,
+    /// The bound conversation: layer caches plus the hidden columns the next step reads.
+    seq: Box<SeqState<HybridLayerCache>>,
     scratch: Box<ForwardScratch>,
     accel_kv_layers: Vec<bool>,
     accel_gdn_layers: Vec<bool>,
     accel_gdn_snap_pass_seq: Option<u64>,
-    last_trunk_columns: usize,
-    mtp_last_valid: bool,
 }
 
 impl Qwen35Runner {
@@ -363,19 +360,67 @@ impl Qwen35Runner {
         }
         let num_layers = config.num_layers();
         let rope = RopeTable::from_spec(config.rope());
-        let cache = HybridLayerCache::new_boxed(&config, max_seq_len, kv_precision)?;
+        let family = SeqFamily::unique();
+        let seq = Self::allocate_sequence(&config, max_seq_len, kv_precision, family)?;
         let scratch = ForwardScratch::new_boxed(&config, max_seq_len)?;
         Ok(Box::new(Self {
             config,
             rope,
-            cache,
+            max_seq_len,
+            kv_precision,
+            family,
+            seq,
             scratch,
             accel_kv_layers: vec![false; num_layers],
             accel_gdn_layers: vec![false; num_layers],
             accel_gdn_snap_pass_seq: None,
-            last_trunk_columns: 0,
-            mtp_last_valid: false,
         }))
+    }
+
+    fn allocate_sequence(
+        config: &ModelConfig,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+        family: SeqFamily,
+    ) -> Result<Box<SeqState<HybridLayerCache>>, ModelError> {
+        let cache = HybridLayerCache::new_boxed(config, max_seq_len, kv_precision)?;
+        let hidden = config.hidden_size();
+        SeqState::new(family, cache, hidden, MAX_BATCH_COLUMNS, hidden)
+            .ok_or(ModelError::CapacityOverflow)
+    }
+
+    /// Allocates an empty conversation this runner can bind with [`Self::swap_sequence`].
+    pub fn new_sequence(&self) -> Result<Box<SeqState<HybridLayerCache>>, ModelError> {
+        Self::allocate_sequence(
+            &self.config,
+            self.max_seq_len,
+            self.kv_precision,
+            self.family,
+        )
+    }
+
+    /// Binds `seq` and hands back the conversation that was bound, in place.
+    ///
+    /// A pointer swap: no state is copied, so each conversation continues bit-identically.
+    /// Refused (nothing moves) while any layer holds accelerator-resident state, which a
+    /// [`SeqState`] cannot carry, or when `seq` was allocated by a runner of another shape.
+    pub fn swap_sequence(
+        &mut self,
+        seq: &mut Box<SeqState<HybridLayerCache>>,
+    ) -> Result<(), ModelError> {
+        if self.accel_kv_layers.iter().any(|&a| a) || self.accel_gdn_layers.iter().any(|&a| a) {
+            return Err(ModelError::SequenceNotSwappable(
+                "accelerator-resident layers hold one conversation",
+            ));
+        }
+        if seq.family() != self.family {
+            return Err(ModelError::SequenceNotSwappable(
+                "the state was allocated for a runner of another shape",
+            ));
+        }
+        std::mem::swap(&mut self.seq, seq);
+        self.accel_gdn_snap_pass_seq = None;
+        Ok(())
     }
 
     #[must_use]
@@ -385,26 +430,26 @@ impl Qwen35Runner {
 
     #[must_use]
     pub fn trunk_position(&self) -> usize {
-        self.cache.trunk_position()
+        self.seq.cache().trunk_position()
     }
 
     /// Current MTP draft KV sequence length, or `None` if MTP is not configured.
     #[must_use]
     pub fn mtp_position(&self) -> Option<usize> {
-        self.cache.mtp_seq_len()
+        self.seq.cache().mtp_seq_len()
     }
 
     /// Rewinds the MTP KV cache to `new_seq_len` (e.g. after rejecting speculative draft tokens).
     pub fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), ModelError> {
-        self.cache.rollback_mtp_to(new_seq_len)?;
-        self.mtp_last_valid = false;
+        self.seq.cache_mut().rollback_mtp_to(new_seq_len)?;
+        self.seq.draft_mut().clear();
         Ok(())
     }
 
     /// Pre-allocates a reusable heap-boxed trunk snapshot for lossless MTP speculative rollback.
     #[must_use]
     pub fn allocate_trunk_snapshot(&self) -> Box<TrunkSnapshot> {
-        self.cache.allocate_trunk_snapshot()
+        self.seq.cache().allocate_trunk_snapshot()
     }
 
     /// Atomically restores trunk KV cursors, GDN recurrent/conv states, and position from `snap`.
@@ -421,14 +466,14 @@ impl Qwen35Runner {
                 "accelerator-resident layers require restore_trunk_snapshot_with_weights",
             ));
         }
-        let same_pass = snap.pass_seq() == self.cache.pass_seq();
-        self.cache.restore_trunk_snapshot(snap)?;
-        self.mtp_last_valid = false;
-        self.last_trunk_columns = if same_pass {
-            self.last_trunk_columns.min(snap.preserved_columns())
+        let same_pass = snap.pass_seq() == self.seq.cache().pass_seq();
+        self.seq.cache_mut().restore_trunk_snapshot(snap)?;
+        self.seq.draft_mut().clear();
+        if same_pass {
+            self.seq.trunk_mut().truncate(snap.preserved_columns());
         } else {
-            0
-        };
+            self.seq.trunk_mut().clear();
+        }
         Ok(())
     }
 
@@ -443,26 +488,28 @@ impl Qwen35Runner {
         if has_accel_gdn && self.accel_gdn_snap_pass_seq != Some(snap.pass_seq()) {
             return Err(ModelError::Cache(CacheError::InvalidSnapshot));
         }
-        let same_pass = snap.pass_seq() == self.cache.pass_seq();
-        self.cache.restore_trunk_snapshot_with_offload_masks(
-            snap,
-            &self.accel_kv_layers,
-            &self.accel_gdn_layers,
-        )?;
+        let same_pass = snap.pass_seq() == self.seq.cache().pass_seq();
+        self.seq
+            .cache_mut()
+            .restore_trunk_snapshot_with_offload_masks(
+                snap,
+                &self.accel_kv_layers,
+                &self.accel_gdn_layers,
+            )?;
         self.accel_gdn_snap_pass_seq = None;
-        self.mtp_last_valid = false;
+        self.seq.draft_mut().clear();
         if (has_accel_kv || has_accel_gdn)
             && let Err(err) = weights.restore_accel_trunk_snapshot(snap.trunk_position())
         {
-            self.cache.mark_poisoned();
-            self.last_trunk_columns = 0;
+            self.seq.cache_mut().mark_poisoned();
+            self.seq.trunk_mut().clear();
             return Err(err);
         }
-        self.last_trunk_columns = if same_pass {
-            self.last_trunk_columns.min(snap.preserved_columns())
+        if same_pass {
+            self.seq.trunk_mut().truncate(snap.preserved_columns());
         } else {
-            0
-        };
+            self.seq.trunk_mut().clear();
+        }
         Ok(())
     }
 
@@ -476,10 +523,10 @@ impl Qwen35Runner {
                 "accelerator-resident layers require reset_with_weights",
             ));
         }
-        self.cache.reset();
+        self.seq.cache_mut().reset();
         self.accel_gdn_snap_pass_seq = None;
-        self.last_trunk_columns = 0;
-        self.mtp_last_valid = false;
+        self.seq.trunk_mut().clear();
+        self.seq.draft_mut().clear();
         Ok(())
     }
 
@@ -489,18 +536,18 @@ impl Qwen35Runner {
         weights: &mut W,
     ) -> Result<(), ModelError> {
         if let Err(err) = weights.reset_accel_state() {
-            self.cache.mark_poisoned();
+            self.seq.cache_mut().mark_poisoned();
             self.accel_gdn_snap_pass_seq = None;
-            self.last_trunk_columns = 0;
-            self.mtp_last_valid = false;
+            self.seq.trunk_mut().clear();
+            self.seq.draft_mut().clear();
             return Err(err);
         }
-        self.cache.reset();
+        self.seq.cache_mut().reset();
         self.accel_kv_layers.fill(false);
         self.accel_gdn_layers.fill(false);
         self.accel_gdn_snap_pass_seq = None;
-        self.last_trunk_columns = 0;
-        self.mtp_last_valid = false;
+        self.seq.trunk_mut().clear();
+        self.seq.draft_mut().clear();
         Ok(())
     }
 
@@ -508,13 +555,7 @@ impl Qwen35Runner {
     /// (`0..last_trunk_columns`), or `None` before a trunk pass, after `reset()`, or out of range.
     #[must_use]
     pub fn last_normed_hidden(&self, col: usize) -> Option<&[f32]> {
-        if col >= self.last_trunk_columns {
-            return None;
-        }
-        let hidden = self.scratch.dims.hidden;
-        let start = col.checked_mul(hidden)?;
-        let end = start.checked_add(hidden)?;
-        self.scratch.trunk_normed.get(start..end)
+        self.seq.trunk().col(col)
     }
 
     /// Executes one K-column (`1..=MAX_DECODE_COLUMNS`) trunk forward pass and returns
@@ -587,7 +628,7 @@ impl Qwen35Runner {
         logit_mode: LogitMode,
         max_cols: usize,
     ) -> Result<(), ModelError> {
-        self.cache.check_healthy()?;
+        self.seq.cache().check_healthy()?;
         if tokens.is_empty() || tokens.len() > max_cols {
             return Err(ModelError::InvalidColumnCount {
                 actual: tokens.len(),
@@ -606,17 +647,17 @@ impl Qwen35Runner {
                     available: k,
                 });
             }
-            if !self.cache.snapshot_matches_cache(snap) {
+            if !self.seq.cache().snapshot_matches_cache(snap) {
                 return Err(ModelError::Cache(CacheError::InvalidSnapshot));
             }
         }
-        let start_pos = self.cache.trunk_position();
+        let start_pos = self.seq.cache().trunk_position();
         let end_pos = start_pos
             .checked_add(k)
             .ok_or(ModelError::CapacityOverflow)?;
-        if end_pos > self.cache.max_seq_len() {
+        if end_pos > self.seq.cache().max_seq_len() {
             return Err(ModelError::Cache(CacheError::SequenceFull {
-                max_seq_len: self.cache.max_seq_len(),
+                max_seq_len: self.seq.cache().max_seq_len(),
             }));
         }
         // Validate every RoPE position fits in u32 before mutating any layer state.
@@ -639,8 +680,8 @@ impl Qwen35Runner {
             weights.embed_token(tok, dst)?;
         }
 
-        self.last_trunk_columns = 0;
-        self.mtp_last_valid = false;
+        self.seq.trunk_mut().clear();
+        self.seq.draft_mut().clear();
         if let Some((snap, _)) = snapshot.as_mut() {
             snap.invalidate();
             self.accel_gdn_snap_pass_seq = None;
@@ -651,22 +692,22 @@ impl Qwen35Runner {
         if let Err(err) =
             self.run_trunk_layers_and_head(weights, cols, start_pos, snap_ref, logit_mode)
         {
-            self.cache.mark_poisoned();
+            self.seq.cache_mut().mark_poisoned();
             self.accel_gdn_snap_pass_seq = None;
             return Err(err);
         }
 
-        self.cache.advance_trunk_position(k)?;
-        self.last_trunk_columns = k;
+        self.seq.cache_mut().advance_trunk_position(k)?;
+        self.seq.trunk_mut().set_valid(start_pos, k);
         if let Some((snap, snap_col)) = snapshot {
             snap.finalize(
-                self.cache.generation(),
-                self.cache.pass_seq(),
+                self.seq.cache().generation(),
+                self.seq.cache().pass_seq(),
                 start_pos + snap_col + 1,
                 snap_col + 1,
             );
             if self.accel_gdn_layers.iter().any(|&a| a) {
-                self.accel_gdn_snap_pass_seq = Some(self.cache.pass_seq());
+                self.accel_gdn_snap_pass_seq = Some(self.seq.cache().pass_seq());
             }
         }
         Ok(())
@@ -788,7 +829,7 @@ impl Qwen35Runner {
                                 let dt_bias = weights.gdn_dt_bias(layer_idx)?;
                                 let gdn_norm_w = weights.gdn_norm_weight(layer_idx)?;
                                 let Some(LayerStateSlot::LinearAttention(gdn_state)) =
-                                    self.cache.layer_mut(layer_idx)
+                                    self.seq.cache_mut().layer_mut(layer_idx)
                                 else {
                                     return Err(ModelError::InternalInvariant);
                                 };
@@ -909,7 +950,7 @@ impl Qwen35Runner {
                                 return Err(ModelError::InternalInvariant);
                             }
                             let Some(LayerStateSlot::FullAttention(kv_buf)) =
-                                self.cache.layer_mut(layer_idx)
+                                self.seq.cache_mut().layer_mut(layer_idx)
                             else {
                                 return Err(ModelError::InternalInvariant);
                             };
@@ -986,11 +1027,11 @@ impl Qwen35Runner {
             )?;
         }
 
-        // Write final output_norm into dedicated `trunk_normed` so MTP never clobbers it.
+        // Write final output_norm into the sequence's trunk columns so MTP never clobbers it.
         let out_norm_w = weights.output_norm_weight()?;
         for c in 0..k {
             let src = &self.scratch.hidden[c * d.hidden..(c + 1) * d.hidden];
-            let dst = &mut self.scratch.trunk_normed[c * d.hidden..(c + 1) * d.hidden];
+            let dst = &mut self.seq.trunk_mut().buffer_mut()[c * d.hidden..(c + 1) * d.hidden];
             rms_norm_with_convention(src, out_norm_w, norm_conv, eps, dst)?;
         }
         match logit_mode {
@@ -998,7 +1039,7 @@ impl Qwen35Runner {
                 weights.project_linear(
                     ProjectionOp::OutputHead,
                     cols,
-                    &self.scratch.trunk_normed[..k * d.hidden],
+                    &self.seq.trunk().buffer()[..k * d.hidden],
                     &mut self.scratch.logits[..k * d.vocab],
                 )?;
             }
@@ -1008,7 +1049,7 @@ impl Qwen35Runner {
                 weights.project_linear(
                     ProjectionOp::OutputHead,
                     one_col,
-                    &self.scratch.trunk_normed[last_start..last_start + d.hidden],
+                    &self.seq.trunk().buffer()[last_start..last_start + d.hidden],
                     &mut self.scratch.logits[..d.vocab],
                 )?;
             }
@@ -1026,17 +1067,17 @@ impl Qwen35Runner {
         trunk_col: usize,
         pos: u32,
     ) -> Result<&[f32], ModelError> {
-        if trunk_col >= self.last_trunk_columns {
+        if trunk_col >= self.seq.trunk().cols() {
             return Err(ModelError::InvalidTrunkColumn {
                 col: trunk_col,
-                available: self.last_trunk_columns,
+                available: self.seq.trunk().cols(),
             });
         }
         let d = self.scratch.dims;
         let start = trunk_col * d.hidden;
         let end = start + d.hidden;
 
-        // Fuse directly from `trunk_normed` without allocating or aliasing `self`.
+        // Fuse directly from the trunk columns without allocating or aliasing `self`.
         self.prepare_mtp_fused_from_trunk_slice(weights, draft_token, start, end)?;
         self.run_mtp_body_atomic(weights, pos)?;
         Ok(&self.scratch.logits[..d.vocab])
@@ -1050,7 +1091,7 @@ impl Qwen35Runner {
         draft_token: u32,
         pos: u32,
     ) -> Result<&[f32], ModelError> {
-        if !self.mtp_last_valid {
+        if self.seq.draft().pos().is_none() {
             return Err(ModelError::MtpHiddenUnavailable);
         }
         self.validate_mtp_preconditions(draft_token)?;
@@ -1062,7 +1103,7 @@ impl Qwen35Runner {
         let hnorm_w = weights.mtp_hnorm_weight()?;
         mtp_fuse_inputs(
             &self.scratch.normed[..d.hidden],
-            &self.scratch.mtp_last_normed,
+            self.seq.draft().values(),
             enorm_w,
             hnorm_w,
             norm_conv,
@@ -1085,10 +1126,10 @@ impl Qwen35Runner {
         trunk_col: usize,
         pos: u32,
     ) -> Result<(), ModelError> {
-        if trunk_col >= self.last_trunk_columns {
+        if trunk_col >= self.seq.trunk().cols() {
             return Err(ModelError::InvalidTrunkColumn {
                 col: trunk_col,
-                available: self.last_trunk_columns,
+                available: self.seq.trunk().cols(),
             });
         }
         let d = self.scratch.dims;
@@ -1141,11 +1182,12 @@ impl Qwen35Runner {
             &mut self.scratch.k_normed,
         )?;
         let mtp_kv = self
-            .cache
+            .seq
+            .cache_mut()
             .mtp_kv_mut()
             .ok_or(ModelError::MtpNotConfigured)?;
         mtp_kv.append_token(&self.scratch.k_normed, &self.scratch.v_proj[..d.kv_dim])?;
-        self.mtp_last_valid = false;
+        self.seq.draft_mut().clear();
         Ok(())
     }
 
@@ -1190,7 +1232,7 @@ impl Qwen35Runner {
     }
 
     fn validate_mtp_preconditions(&self, draft_token: u32) -> Result<(), ModelError> {
-        self.cache.check_healthy()?;
+        self.seq.cache().check_healthy()?;
         if self.config.mtp().num_hidden_layers() == 0 {
             return Err(ModelError::MtpNotConfigured);
         }
@@ -1202,12 +1244,13 @@ impl Qwen35Runner {
             });
         }
         let mtp_len = self
-            .cache
+            .seq
+            .cache()
             .mtp_seq_len()
             .ok_or(ModelError::MtpNotConfigured)?;
-        if mtp_len >= self.cache.max_seq_len() {
+        if mtp_len >= self.seq.cache().max_seq_len() {
             return Err(ModelError::Cache(CacheError::SequenceFull {
-                max_seq_len: self.cache.max_seq_len(),
+                max_seq_len: self.seq.cache().max_seq_len(),
             }));
         }
         Ok(())
@@ -1229,7 +1272,7 @@ impl Qwen35Runner {
         let hnorm_w = weights.mtp_hnorm_weight()?;
         mtp_fuse_inputs(
             &self.scratch.normed[..d.hidden],
-            &self.scratch.trunk_normed[trunk_start..trunk_end],
+            &self.seq.trunk().buffer()[trunk_start..trunk_end],
             enorm_w,
             hnorm_w,
             norm_conv,
@@ -1245,19 +1288,22 @@ impl Qwen35Runner {
         pos: u32,
     ) -> Result<(), ModelError> {
         let prev_mtp_len = self
-            .cache
+            .seq
+            .cache()
             .mtp_seq_len()
             .ok_or(ModelError::MtpNotConfigured)?;
+        let draft_pos = usize::try_from(pos).map_err(|_| ModelError::InternalInvariant)?;
         let res = self.run_mtp_body_inner(weights, pos);
         if res.is_err() {
-            let _ = self.cache.rollback_mtp_to(prev_mtp_len);
-            self.mtp_last_valid = false;
+            let _ = self.seq.cache_mut().rollback_mtp_to(prev_mtp_len);
+            self.seq.draft_mut().clear();
         } else {
             let d = self.scratch.dims;
-            self.scratch
-                .mtp_last_normed
+            let draft = self.seq.draft_mut();
+            draft
+                .values_mut()
                 .copy_from_slice(&self.scratch.normed[..d.hidden]);
-            self.mtp_last_valid = true;
+            draft.set_valid(draft_pos);
         }
         res
     }
@@ -1331,7 +1377,8 @@ impl Qwen35Runner {
         )?;
 
         let mtp_kv = self
-            .cache
+            .seq
+            .cache_mut()
             .mtp_kv_mut()
             .ok_or(ModelError::MtpNotConfigured)?;
         mtp_kv.append_token(&self.scratch.k_normed, &self.scratch.v_proj[..d.kv_dim])?;
@@ -1474,10 +1521,22 @@ fn add_in_place(dst: &mut [f32], src: &[f32]) -> Result<(), ModelError> {
 /// Errors produced by `Qwen35Runner` and weight providers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelError {
-    InvalidColumnCount { actual: usize, max: usize },
-    InvalidTrunkColumn { col: usize, available: usize },
-    TokenOutOfRange { token_id: u32, vocab_size: usize },
-    DimensionMismatch { expected: usize, actual: usize },
+    InvalidColumnCount {
+        actual: usize,
+        max: usize,
+    },
+    InvalidTrunkColumn {
+        col: usize,
+        available: usize,
+    },
+    TokenOutOfRange {
+        token_id: u32,
+        vocab_size: usize,
+    },
+    DimensionMismatch {
+        expected: usize,
+        actual: usize,
+    },
     EmptyLogits,
     MtpNotConfigured,
     MtpHiddenUnavailable,
@@ -1485,6 +1544,8 @@ pub enum ModelError {
     CapacityOverflow,
     InternalInvariant,
     WeightProvider(&'static str),
+    /// A conversation cannot be swapped in: the reason says why.
+    SequenceNotSwappable(&'static str),
     Cache(CacheError),
     Attention(AttentionError),
     Gdn(GdnError),
@@ -1550,6 +1611,7 @@ impl fmt::Display for ModelError {
             Self::CapacityOverflow => write!(f, "model buffer capacity overflow"),
             Self::InternalInvariant => write!(f, "internal runner state invariant violated"),
             Self::WeightProvider(msg) => write!(f, "weight provider error: {msg}"),
+            Self::SequenceNotSwappable(msg) => write!(f, "cannot swap conversation: {msg}"),
             Self::Cache(err) => write!(f, "cache error: {err}"),
             Self::Attention(err) => write!(f, "attention error: {err}"),
             Self::Gdn(err) => write!(f, "GDN error: {err}"),
@@ -1988,6 +2050,101 @@ mod tests {
             runner_a.restore_trunk_snapshot(&snap_a),
             Err(ModelError::Cache(CacheError::InvalidSnapshot))
         );
+        Ok(())
+    }
+
+    /// Runs one unit of a conversation: a trunk token (syncing MTP during the prompt, drafting
+    /// from the trunk column during decode) when `chain` is false, the chained draft from the
+    /// draft hidden state when `chain` is true. Returns whether the conversation finished.
+    fn conversation_unit(
+        runner: &mut Qwen35Runner,
+        weights: &mut SyntheticWeights,
+        prompt: &[u32],
+        state: &mut (usize, u32, usize, Vec<u32>),
+        chain: bool,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        const DECODE_STEPS: usize = 5;
+        let (fed, next, decoded, bits) = state;
+        let vocab = runner.config().vocab_size();
+        let pos = u32::try_from(runner.trunk_position())?;
+        if chain {
+            if *fed < prompt.len() {
+                return Ok(false);
+            }
+            let verified = runner.mtp_position().ok_or("no MTP")?;
+            let chained = runner.forward_mtp_draft_from_mtp_hidden(weights, 1, pos)?;
+            bits.extend(chained.iter().map(|v| v.to_bits()));
+            runner.rollback_mtp_to(verified)?;
+            return Ok(*decoded == DECODE_STEPS);
+        }
+        let logits = runner.forward_columns(weights, &[*next])?;
+        bits.extend(logits[..vocab].iter().map(|v| v.to_bits()));
+        let greedy = argmax_token(&logits[..vocab])?;
+        *fed += 1;
+        if *fed < prompt.len() {
+            *next = prompt[*fed];
+            runner.sync_mtp_kv_from_trunk_col(weights, *next, 0, pos)?;
+            return Ok(false);
+        }
+        *next = greedy;
+        *decoded += 1;
+        let draft = runner.forward_mtp_draft_from_trunk_col(weights, *next, 0, pos)?;
+        bits.extend(draft.iter().map(|v| v.to_bits()));
+        Ok(false)
+    }
+
+    #[test]
+    fn interleaved_conversations_match_their_solo_runs() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_hybrid_config()?;
+        let mut weights = SyntheticWeights::new(&cfg);
+        let prompts: [&[u32]; 2] = [&[2, 5, 9, 13, 17, 21, 1], &[6, 3, 7]];
+
+        let mut solo = Vec::new();
+        for prompt in prompts {
+            let mut runner = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+            let mut state = (0usize, prompt[0], 0usize, Vec::new());
+            loop {
+                conversation_unit(&mut runner, &mut weights, prompt, &mut state, false)?;
+                if conversation_unit(&mut runner, &mut weights, prompt, &mut state, true)? {
+                    break;
+                }
+            }
+            solo.push(state.3);
+        }
+
+        // Swap after every unit so the trunk columns and the draft hidden state of each
+        // conversation must survive the other conversation's run.
+        let mut runner = Qwen35Runner::new_boxed(cfg, 32, KvPrecision::F32)?;
+        let mut parked = runner.new_sequence()?;
+        let mut states = prompts.map(|p| (0usize, p[0], 0usize, Vec::new()));
+        let mut finished = [false, false];
+        let mut bound = 0usize;
+        while !finished.iter().all(|&f| f) {
+            for chain in [false, true] {
+                for i in 0..2 {
+                    if finished[i] {
+                        continue;
+                    }
+                    if bound != i {
+                        runner.swap_sequence(&mut parked)?;
+                        bound = i;
+                    }
+                    finished[i] = conversation_unit(
+                        &mut runner,
+                        &mut weights,
+                        prompts[i],
+                        &mut states[i],
+                        chain,
+                    )?;
+                }
+            }
+        }
+        for (i, (state, solo_bits)) in states.iter().zip(solo.iter()).enumerate() {
+            assert!(
+                state.3 == *solo_bits,
+                "conversation {i}: interleaved logits differ from the solo run"
+            );
+        }
         Ok(())
     }
 

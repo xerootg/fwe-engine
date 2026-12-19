@@ -1,16 +1,23 @@
-//! Loopback HTTP tests: the real acceptor, router and slot worker driven by a [`FakeEngine`].
+//! Loopback HTTP tests: the real acceptor, router and slot worker driven by a [`FakeEngine`];
+//! and the model-backed engine interleaving conversations on a tiny synthetic Qwen4 model.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use fwe_core::attention::KvPrecision;
 use fwe_formats::tokenizer::BpeTokenizer;
+use fwe_runtime::sampling::SamplingParams;
 use serde_json::{Value, json};
 
 use super::fake::FakeEngine;
-use super::slot::SlotSettings;
-use super::{ServerConfig, run_slot_worker, start_http};
+use super::slot::{GenerationRequest, ModelSlot, SeqId, SlotEngine, SlotSettings, StepStatus};
+use super::{InferenceJob, ServerConfig, SharedState, StreamEvent, run_slot_worker, start_http};
+use crate::chat::StreamContentSplitter;
+use crate::engine::ActiveEngine;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -28,6 +35,13 @@ fn tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error>> {
 /// The acceptor and worker threads live until the test binary exits: the shared state keeps the
 /// job sender alive, and a test server needs no shutdown path.
 fn start(engine: FakeEngine) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    Ok(start_shared(engine)?.0)
+}
+
+/// [`start`], also returning the shared state so a test can queue jobs directly.
+fn start_shared(
+    engine: FakeEngine,
+) -> Result<(SocketAddr, Arc<SharedState>), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let cfg = ServerConfig {
@@ -39,17 +53,19 @@ fn start(engine: FakeEngine) -> Result<SocketAddr, Box<dyn std::error::Error>> {
             spec_ngram: 0,
             spec_draft_max: None,
         },
+        parallel: engine.capacity(),
         default_max_tokens: 64,
         api_key: Some(API_KEY.to_owned()),
         static_dir: None,
         created_unix: 0,
     };
     let (shared, jobs) = start_http(listener, cfg, Arc::new(tokenizer()?))?;
+    let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
         let mut engine = engine;
-        run_slot_worker(&mut engine, &shared, &jobs);
+        run_slot_worker(&mut engine, &worker_state, &jobs);
     });
-    Ok(addr)
+    Ok((addr, shared))
 }
 
 fn post(path: &str, body: &Value, key: Option<&str>) -> String {
@@ -96,7 +112,7 @@ fn chat_body(stream: bool, max_tokens: usize) -> Value {
 
 #[test]
 fn chat_completion_returns_the_scripted_text() -> TestResult {
-    let (engine, log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO);
+    let (engine, log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO, 1);
     let addr = start(engine)?;
     let response = exchange(
         addr,
@@ -122,7 +138,7 @@ fn chat_completion_returns_the_scripted_text() -> TestResult {
 
 #[test]
 fn max_tokens_caps_the_generation() -> TestResult {
-    let (engine, _log) = FakeEngine::new(vec!["a", "b", "c", "d"], Duration::ZERO);
+    let (engine, _log) = FakeEngine::new(vec!["a", "b", "c", "d"], Duration::ZERO, 1);
     let addr = start(engine)?;
     let response = exchange(
         addr,
@@ -138,7 +154,7 @@ fn max_tokens_caps_the_generation() -> TestResult {
 
 #[test]
 fn streamed_chat_sends_each_piece_then_done() -> TestResult {
-    let (engine, _log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO);
+    let (engine, _log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO, 1);
     let addr = start(engine)?;
     let response = exchange(
         addr,
@@ -169,7 +185,7 @@ fn streamed_chat_sends_each_piece_then_done() -> TestResult {
 
 #[test]
 fn requests_without_the_api_key_are_rejected() -> TestResult {
-    let (engine, log) = FakeEngine::new(vec!["x"], Duration::ZERO);
+    let (engine, log) = FakeEngine::new(vec!["x"], Duration::ZERO, 1);
     let addr = start(engine)?;
     for key in [None, Some("wrong-key")] {
         let response = exchange(
@@ -188,7 +204,7 @@ fn requests_without_the_api_key_are_rejected() -> TestResult {
 
 #[test]
 fn health_needs_no_key() -> TestResult {
-    let (engine, _log) = FakeEngine::new(Vec::new(), Duration::ZERO);
+    let (engine, _log) = FakeEngine::new(Vec::new(), Duration::ZERO, 1);
     let addr = start(engine)?;
     let response = exchange(
         addr,
@@ -203,7 +219,7 @@ fn health_needs_no_key() -> TestResult {
 #[test]
 fn a_disconnected_stream_stops_the_slot() -> TestResult {
     let script = vec!["tick "; 2000];
-    let (engine, log) = FakeEngine::new(script, Duration::from_millis(2));
+    let (engine, log) = FakeEngine::new(script, Duration::from_millis(2), 1);
     let addr = start(engine)?;
     {
         let mut stream = TcpStream::connect(addr)?;
@@ -229,5 +245,305 @@ fn a_disconnected_stream_stops_the_slot() -> TestResult {
         "slot kept generating after the client left"
     );
     assert!(log.emitted() < 1000, "emitted {}", log.emitted());
+    Ok(())
+}
+
+#[test]
+fn concurrent_requests_share_the_engine() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["a"; 40], Duration::from_millis(5), 2);
+    let addr = start(engine)?;
+    let clients: Vec<_> = (0..2)
+        .map(|_| {
+            std::thread::spawn(move || -> Result<String, String> {
+                exchange(
+                    addr,
+                    &post("/v1/chat/completions", &chat_body(false, 40), Some(API_KEY)),
+                )
+                .map_err(|err| err.to_string())
+            })
+        })
+        .collect();
+    for client in clients {
+        let response = client.join().map_err(|_| "client thread panicked")??;
+        let (status, body) = split_response(&response)?;
+        assert_eq!(status, 200, "{body}");
+        let json: Value = serde_json::from_str(body)?;
+        assert_eq!(
+            json["choices"][0]["message"]["content"].as_str(),
+            Some("a".repeat(40).as_str())
+        );
+    }
+    assert_eq!(log.peak_admitted(), 2, "both requests were decoded at once");
+
+    let slots = exchange(
+        addr,
+        &format!(
+            "GET /slots HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {API_KEY}\r\nConnection: close\r\n\r\n"
+        ),
+    )?;
+    let (status, body) = split_response(&slots)?;
+    assert_eq!(status, 200);
+    let json: Value = serde_json::from_str(body)?;
+    assert_eq!(json.as_array().map(Vec::len), Some(2));
+    Ok(())
+}
+
+/// How one request ended on a [`ModelSlot`].
+#[derive(Debug, Clone, PartialEq)]
+struct Run {
+    text: String,
+    generated: usize,
+    cache_n: usize,
+    /// Tokens resident in the request's conversation afterwards.
+    committed: Vec<u32>,
+}
+
+/// Runs `requests` on `slot`, admitting each as soon as a conversation is free and stepping every
+/// admitted conversation once per round.
+fn drive(
+    slot: &mut ModelSlot,
+    requests: Vec<GenerationRequest>,
+) -> Result<Vec<Run>, Box<dyn std::error::Error>> {
+    let n = requests.len();
+    let mut pending: std::collections::VecDeque<_> = requests.into_iter().enumerate().collect();
+    let mut active: Vec<(usize, SeqId, String)> = Vec::new();
+    let mut results = vec![None; n];
+    let cancel = AtomicBool::new(false);
+    while !pending.is_empty() || !active.is_empty() {
+        while active.len() < slot.capacity() {
+            let Some((index, request)) = pending.pop_front() else {
+                break;
+            };
+            active.push((index, slot.admit(request)?, String::new()));
+        }
+        let mut still = Vec::new();
+        for (index, seq, mut text) in active.drain(..) {
+            let status = slot.step(seq, &cancel, &mut |reasoning, content| {
+                text.push_str(&reasoning);
+                text.push_str(&content);
+            })?;
+            if status == StepStatus::Finished {
+                let outcome = slot.retire(seq)?;
+                let committed = slot
+                    .committed_tokens(seq)
+                    .ok_or("missing conversation")?
+                    .to_vec();
+                results[index] = Some(Run {
+                    text,
+                    generated: outcome.generated_tokens,
+                    cache_n: outcome.timings.cache_n,
+                    committed,
+                });
+            } else {
+                still.push((index, seq, text));
+            }
+        }
+        active = still;
+    }
+    results
+        .into_iter()
+        .map(|r| r.ok_or_else(|| "request never finished".into()))
+        .collect()
+}
+
+fn qwen4_slot(
+    shard: &std::path::Path,
+    settings: SlotSettings,
+    stop_token_ids: &[u32],
+    capacity: usize,
+) -> Result<ModelSlot, Box<dyn std::error::Error>> {
+    let speculative = settings.use_mtp || settings.spec_ngram > 0;
+    let (tokenizer, engine) = ActiveEngine::load(
+        shard,
+        2,
+        settings.max_seq_len,
+        KvPrecision::F32,
+        0,
+        None,
+        speculative,
+        true,
+    )?;
+    let vocab = engine.vocab_size();
+    Ok(ModelSlot::new(
+        engine,
+        settings,
+        Arc::new(tokenizer),
+        vocab,
+        stop_token_ids.to_vec(),
+        capacity,
+    )?)
+}
+
+fn greedy_request(prompt: &[u32], max_tokens: usize) -> GenerationRequest {
+    GenerationRequest {
+        prompt_tokens: prompt.to_vec(),
+        max_tokens,
+        sampling: SamplingParams::default(),
+        splitter: StreamContentSplitter::new(false, false, Vec::new(), Default::default(), 0),
+    }
+}
+
+/// One configuration of the interleaving gate.
+struct InterleaveCase {
+    use_mtp: bool,
+    spec_ngram: usize,
+    spec_draft_max: Option<usize>,
+    stop_token_ids: &'static [u32],
+    /// Whether a speculative batch has every draft accepted.
+    expect_full_accept: bool,
+    /// Whether a stop token lands inside an accepted batch, dropping the prefix cache.
+    expect_dirty: bool,
+}
+
+/// Two conversations interleaved step by step on one engine each produce exactly the tokens of
+/// their solo run, on the tiny synthetic Qwen4 model, for plain greedy decode, MTP speculation,
+/// n-gram speculation, and a stop token inside an accepted speculative batch. The first
+/// conversation's follow-up turn reuses its prefix after the other conversation ran in between.
+#[test]
+fn interleaved_conversations_equal_their_solo_runs() -> TestResult {
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    // 40 prompt tokens: two prefill chunks. The model's positions end at 64.
+    let long: Vec<u32> = (0..40u32).map(|i| 97 + (i * 7) % 26).collect();
+    let short: Vec<u32> = vec![72, 101, 108, 108, 111];
+    let cases = [
+        InterleaveCase {
+            use_mtp: false,
+            spec_ngram: 0,
+            spec_draft_max: None,
+            stop_token_ids: &[],
+            expect_full_accept: false,
+            expect_dirty: false,
+        },
+        InterleaveCase {
+            use_mtp: true,
+            spec_ngram: 0,
+            spec_draft_max: Some(1),
+            stop_token_ids: &[],
+            expect_full_accept: true,
+            expect_dirty: false,
+        },
+        InterleaveCase {
+            use_mtp: false,
+            spec_ngram: 1,
+            spec_draft_max: Some(1),
+            stop_token_ids: &[],
+            expect_full_accept: true,
+            expect_dirty: false,
+        },
+        InterleaveCase {
+            use_mtp: true,
+            spec_ngram: 1,
+            spec_draft_max: Some(2),
+            stop_token_ids: &[20],
+            expect_full_accept: false,
+            expect_dirty: true,
+        },
+    ];
+    for case in cases {
+        let settings = SlotSettings {
+            max_seq_len: 64,
+            use_mtp: case.use_mtp,
+            spec_ngram: case.spec_ngram,
+            spec_draft_max: case.spec_draft_max,
+        };
+        let label = format!(
+            "mtp={} ngram={} draft_max={:?} stops={:?}",
+            case.use_mtp, case.spec_ngram, case.spec_draft_max, case.stop_token_ids
+        );
+        let stops = case.stop_token_ids;
+        let mut solo_a = qwen4_slot(&shard, settings, stops, 1)?;
+        let first = drive(&mut solo_a, vec![greedy_request(&long, 10)])?;
+        let mut solo_b = qwen4_slot(&shard, settings, stops, 1)?;
+        let other = drive(&mut solo_b, vec![greedy_request(&short, 40)])?;
+
+        let mut shared = qwen4_slot(&shard, settings, stops, 2)?;
+        let both = drive(
+            &mut shared,
+            vec![greedy_request(&long, 10), greedy_request(&short, 40)],
+        )?;
+        assert_eq!(both[0], first[0], "{label}: first conversation");
+        assert_eq!(both[1], other[0], "{label}: second conversation");
+        assert_eq!(
+            shared.full_accepts() > 0,
+            case.expect_full_accept,
+            "{label}: full acceptance"
+        );
+        let dirty = both.iter().any(|run| run.committed.is_empty());
+        assert_eq!(dirty, case.expect_dirty, "{label}: prefix cache dropped");
+
+        if !first[0].committed.is_empty() {
+            let mut follow_up = first[0].committed.clone();
+            follow_up.extend_from_slice(&[32, 98]);
+            let second = drive(&mut solo_a, vec![greedy_request(&follow_up, 10)])?;
+            let again = drive(&mut shared, vec![greedy_request(&follow_up, 10)])?;
+            assert!(
+                second[0].cache_n > 0,
+                "{label}: the follow-up reused its prefix"
+            );
+            assert_eq!(again[0], second[0], "{label}: follow-up turn");
+        }
+    }
+    Ok(())
+}
+
+/// Queues a fake-engine job whose events go to a channel of `depth`.
+fn queue_job(
+    shared: &SharedState,
+    max_tokens: usize,
+    depth: usize,
+) -> Result<(mpsc::Receiver<StreamEvent>, Arc<AtomicBool>), Box<dyn std::error::Error>> {
+    let (event_tx, events) = mpsc::sync_channel(depth);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let job = InferenceJob {
+        request: greedy_request(&[1, 2, 3], max_tokens),
+        cancel: Arc::clone(&cancel),
+        event_tx,
+    };
+    shared
+        .job_tx
+        .lock()
+        .map_err(|_| "job queue poisoned")?
+        .try_send(job)
+        .map_err(|_| "job queue full")?;
+    Ok((events, cancel))
+}
+
+/// A client that stops reading holds back only its own conversation: the other one runs to the
+/// end, and once the stalled client goes away its conversation is cancelled and freed.
+#[test]
+fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["x"; 200], Duration::ZERO, 2);
+    let (_addr, shared) = start_shared(engine)?;
+    let (stalled, _) = queue_job(&shared, 200, 1)?;
+    let (reader, _) = queue_job(&shared, 200, 4)?;
+
+    let mut deltas = 0usize;
+    let finished = loop {
+        match reader.recv_timeout(Duration::from_secs(10))? {
+            StreamEvent::Delta { .. } => deltas += 1,
+            StreamEvent::Finished(outcome) => break outcome?,
+        }
+    };
+    assert_eq!(finished.generated_tokens, 200);
+    assert_eq!(deltas, 200);
+    assert!(
+        matches!(stalled.try_recv(), Ok(StreamEvent::Delta { .. })),
+        "the stalled conversation produced its first piece"
+    );
+    assert!(log.emitted() < 400, "the stalled conversation kept running");
+
+    drop(stalled);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shared.slot_busy.iter().any(|b| b.load(Ordering::Acquire)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        log.stopped_by_client(),
+        "the abandoned conversation was cancelled"
+    );
+    assert!(
+        !shared.slot_busy.iter().any(|b| b.load(Ordering::Acquire)),
+        "both conversations were freed"
+    );
     Ok(())
 }
