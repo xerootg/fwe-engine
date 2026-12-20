@@ -618,6 +618,7 @@ pub fn fill_stream_pattern_bytes(dst: &mut [u8], seed: u64) -> Result<u64, Backe
     let bytes_per_worker = vecs_per_worker * 16;
 
     let mut total_xor = 0_u64;
+    let mut worker_panicked = false;
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for (chunk_idx, chunk) in dst.chunks_mut(bytes_per_worker).enumerate() {
@@ -635,11 +636,17 @@ pub fn fill_stream_pattern_bytes(dst: &mut [u8], seed: u64) -> Result<u64, Backe
             }));
         }
         for h in handles {
-            if let Ok(part) = h.join() {
-                total_xor ^= part;
+            match h.join() {
+                Ok(part) => total_xor ^= part,
+                Err(_) => worker_panicked = true,
             }
         }
     });
+    if worker_panicked {
+        return Err(BackendError::InvalidCapability(
+            "stream-pattern worker panicked",
+        ));
+    }
     Ok(total_xor)
 }
 

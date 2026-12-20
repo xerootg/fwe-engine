@@ -697,14 +697,7 @@ impl HipBackend {
                                 "non-positive elapsed duration during HIP arena streaming read",
                             ));
                         }
-                        // SAFETY: `d_partials` is a live `partials_bytes` device allocation.
-                        unsafe {
-                            backend.live.ctx.readback_bytes(
-                                d_partials.raw(),
-                                &mut host_partials,
-                                &backend.live.stream,
-                            )?;
-                        }
+                        backend.copy_device_to_host(d_partials, &mut host_partials)?;
                         let mut gpu_xor = 0_u64;
                         for &chunk in host_partials.as_chunks::<8>().0 {
                             gpu_xor ^= u64::from_le_bytes(chunk);
@@ -800,6 +793,30 @@ impl HipBackend {
                 "device pointer does not belong to a live HIP allocation",
             ))
         }
+    }
+
+    /// Copies exactly `dst.len()` bytes from a live device allocation into `dst`.
+    ///
+    /// The single `unsafe` readback site of the backend: the source pointer is validated against
+    /// live device allocations, mapped host mappings, the populated weight-arena prefix, and
+    /// registered host regions before the FFI call.
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    pub fn copy_device_to_host(&self, ptr: DevicePtr, dst: &mut [u8]) -> Result<(), BackendError> {
+        if dst.len() > ptr.byte_len() {
+            return Err(BackendError::BufferBoundsExceeded {
+                buffer_len: ptr.byte_len(),
+                offset: 0,
+                len: dst.len(),
+            });
+        }
+        self.validate_live_device_range(ptr)?;
+        // SAFETY: `ptr` was validated against live allocations in `self`, and `dst.len() <= ptr.byte_len()`.
+        unsafe {
+            self.live
+                .ctx
+                .readback_bytes(ptr.raw(), dst, &self.live.stream)?;
+        }
+        Ok(())
     }
 }
 
@@ -1306,6 +1323,9 @@ mod device_tests {
     const FOUR_GIB: usize = 4 * ONE_GIB;
     const MIN_SHM_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
     const EXPECTED_4GIB_XOR_DIGEST: u64 = 0xb6f0_d179_4000_0000;
+    /// Median measured 4 GiB coarse-grained weight-arena streaming-read bandwidth from the first
+    /// on-device measurement window; the gate refuses a read more than five percent below it.
+    const BASELINE_ARENA_STREAM_GBPS: f64 = 241.40;
 
     /// Process-wide lock serializing multi-GiB GPU tests on device 0 so timed streaming-read
     /// benchmarks never contend with concurrent DMA or kernel sweeps.
@@ -1370,7 +1390,7 @@ mod device_tests {
         )?;
         let module = hip.load_module(&compiled)?;
         let read_fn = hip.function(module, c"fwe_hip_arena_stream_read_u64x2")?;
-        let grid_blocks: u32 = hip.multiprocessor_count().max(40) * 16;
+        let grid_blocks: u32 = hip.multiprocessor_count().max(40).saturating_mul(16);
         let partials_bytes = (grid_blocks as usize) * 8;
         let d_partials = hip.alloc_device(partials_bytes)?;
 
@@ -1382,66 +1402,68 @@ mod device_tests {
                             peer_backend: &mut HipBackend|
          -> Result<(u64, u64), BackendError> {
             let reg = gguf_map.register_shards(backend)?;
-            // 1. Same-handle overlap check fails loudly.
-            assert!(gguf_map.register_shards(backend).is_err());
-            // 2. Peer-handle `hipHostRegister` over an already-mapped KFD range fails loudly at the
-            //    ROCm runtime without falling back to `alloc_device` and rolls back byte accounting.
-            assert!(gguf_map.register_shards(peer_backend).is_err());
-            assert_eq!(peer_backend.memory_plan().registered_host_bytes(), 0);
-            assert_eq!(peer_backend.memory_plan().device_bytes(), 0);
+            // Unregister even when a step fails, so a red run's accounting distinguishes a
+            // registration leak from a digest mismatch.
+            let measured: Result<(u64, u64), BackendError> =
+                (|backend: &mut HipBackend, peer_backend: &mut HipBackend| {
+                    // 1. Same-handle overlap check fails loudly.
+                    assert!(gguf_map.register_shards(backend).is_err());
+                    // 2. Peer-handle `hipHostRegister` over an already-mapped KFD range fails loudly
+                    //    at the ROCm runtime without falling back to `alloc_device` and rolls back
+                    //    byte accounting.
+                    assert!(gguf_map.register_shards(peer_backend).is_err());
+                    assert_eq!(peer_backend.memory_plan().registered_host_bytes(), 0);
+                    assert_eq!(peer_backend.memory_plan().device_bytes(), 0);
 
-            let tensor_ptr = gguf_map.registered_tensor_ptr(&reg, tensor_loc)?;
-            assert!(tensor_ptr.is_read_only());
+                    let tensor_ptr = gguf_map.registered_tensor_ptr(&reg, tensor_loc)?;
+                    assert!(tensor_ptr.is_read_only());
 
-            // Forging a writable `DevicePtr` over the registered GGUF address must be rejected.
-            let forged_rw = DevicePtr::new(tensor_ptr.raw(), 64)?;
-            assert!(
-                backend
-                    .launch(
+                    // Forging a writable `DevicePtr` over the registered GGUF address must be rejected.
+                    let forged_rw = DevicePtr::new(tensor_ptr.raw(), 64)?;
+                    assert!(
+                        backend
+                            .launch(
+                                read_fn,
+                                [1, 1, 1],
+                                [256, 1, 1],
+                                0,
+                                &[
+                                    KernelArg::DevPtr(forged_rw),
+                                    KernelArg::DevPtr(d_partials),
+                                    KernelArg::U64(4),
+                                ],
+                                StreamHandle::DEFAULT,
+                            )
+                            .is_err()
+                    );
+
+                    backend.launch(
                         read_fn,
-                        [1, 1, 1],
+                        [grid_blocks, 1, 1],
                         [256, 1, 1],
                         0,
                         &[
-                            KernelArg::DevPtr(forged_rw),
+                            KernelArg::DevPtr(tensor_ptr),
                             KernelArg::DevPtr(d_partials),
-                            KernelArg::U64(4),
+                            KernelArg::U64((ONE_GIB / 16) as u64),
                         ],
                         StreamHandle::DEFAULT,
-                    )
-                    .is_err()
-            );
+                    )?;
+                    backend.synchronize(StreamHandle::DEFAULT)?;
+                    let mut host_partials = vec![0_u8; partials_bytes];
+                    backend.copy_device_to_host(d_partials, &mut host_partials)?;
+                    let mut gpu_xor = 0_u64;
+                    for &chunk in host_partials.as_chunks::<8>().0 {
+                        gpu_xor ^= u64::from_le_bytes(chunk);
+                    }
 
-            backend.launch(
-                read_fn,
-                [grid_blocks, 1, 1],
-                [256, 1, 1],
-                0,
-                &[
-                    KernelArg::DevPtr(tensor_ptr),
-                    KernelArg::DevPtr(d_partials),
-                    KernelArg::U64((ONE_GIB / 16) as u64),
-                ],
-                StreamHandle::DEFAULT,
-            )?;
-            backend.synchronize(StreamHandle::DEFAULT)?;
-            let mut host_partials = vec![0_u8; partials_bytes];
-            // SAFETY: `d_partials` is a live `partials_bytes` device allocation.
-            unsafe {
-                backend.live.ctx.readback_bytes(
-                    d_partials.raw(),
-                    &mut host_partials,
-                    &backend.live.stream,
-                )?;
-            }
-            let mut gpu_xor = 0_u64;
-            for &chunk in host_partials.as_chunks::<8>().0 {
-                gpu_xor ^= u64::from_le_bytes(chunk);
-            }
-
-            let fnv_digest = backend.readback_digest(tensor_ptr, ONE_GIB)?;
-            reg.unregister(backend)?;
-            Ok((gpu_xor, fnv_digest))
+                    let fnv_digest = backend.readback_digest(tensor_ptr, ONE_GIB)?;
+                    Ok((gpu_xor, fnv_digest))
+                })(backend, peer_backend);
+            let unregistered = reg.unregister(backend);
+            let (xor, fnv) = measured?;
+            unregistered?;
+            Ok((xor, fnv))
         };
 
         let (xor1, fnv1) = verify_cycle(&mut hip, &mut second_hip)?;
@@ -1538,17 +1560,21 @@ mod device_tests {
         // Verify 4 GiB coarse-grained weight arena streaming read and exact XOR digest.
         let bench = hip.bench_weight_arena_streaming_read(FOUR_GIB, 5)?;
         assert_eq!(bench.xor_digest, EXPECTED_4GIB_XOR_DIGEST);
+        let bandwidth_floor_gbps = BASELINE_ARENA_STREAM_GBPS * 0.95;
         assert!(
-            bench.best_gbps > 10.0,
-            "unexpectedly low GPU streaming bandwidth: {:.2} GB/s",
-            bench.best_gbps
+            bench.best_gbps >= bandwidth_floor_gbps,
+            "GPU streaming bandwidth {:.2} GB/s is more than five percent below the measured {:.2} GB/s baseline",
+            bench.best_gbps,
+            BASELINE_ARENA_STREAM_GBPS
         );
         println!(
-            "HIP_WEIGHT_ARENA_STREAM bytes={} passes={} median_gbps={:.2} best_gbps={:.2} digest={:016x} order_id={}",
+            "HIP_WEIGHT_ARENA_STREAM bytes={} passes={} median_gbps={:.2} best_gbps={:.2} baseline_gbps={:.2} pct_of_baseline={:.1} digest={:016x} order_id={}",
             bench.bytes,
             bench.passes,
             bench.median_gbps,
             bench.best_gbps,
+            BASELINE_ARENA_STREAM_GBPS,
+            bench.best_gbps / BASELINE_ARENA_STREAM_GBPS * 100.0,
             bench.xor_digest,
             bench.order_id
         );

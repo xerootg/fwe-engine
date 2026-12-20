@@ -1295,15 +1295,6 @@ impl ShardedGgufMap {
         SharedHostRegion::from_arc(dyn_owner)
     }
 
-    /// Returns [`SharedHostRegion`] handles for all mapped shards in shard order.
-    pub fn shard_regions(&self) -> Result<Vec<SharedHostRegion>, BackendError> {
-        let mut out = Vec::with_capacity(self.shards.len());
-        for idx in 0..self.shards.len() {
-            out.push(self.shard_region(idx)?);
-        }
-        Ok(out)
-    }
-
     /// Registers every mapped shard read-only into `allocator` via [`DeviceAllocator::register_host`].
     ///
     /// Fails loudly without fallback if any shard registration fails or returns a writable /
