@@ -358,11 +358,13 @@ fn qwen4_slot(
     capacity: usize,
 ) -> Result<ModelSlot, Box<dyn std::error::Error>> {
     let speculative = settings.use_mtp || settings.spec_ngram > 0;
-    let (tokenizer, engine) = load_engine(
+    let crate::engine::LoadedEngine {
+        tokenizer, engine, ..
+    } = load_engine(
         shard,
         2,
         settings.max_seq_len,
-        KvPrecision::F32,
+        Some(KvPrecision::F32),
         0,
         None,
         speculative,
@@ -739,5 +741,36 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
     // Untrusted `<|im_end|>` inside user content was encoded literally (`parse_special = false`).
     let im_end_id = tok.token_id("<|im_end|>").ok_or("im_end id")?;
     assert!(!prompts[0].contains(&im_end_id));
+    Ok(())
+}
+
+#[test]
+fn cmd_serve_rejects_unsupported_chat_dialect_before_loading_weights_or_tokenizer() -> TestResult {
+    use fwe_formats::gguf_writer::{GgufKv, write_gguf};
+
+    // Write a header-only `glm5-next` GGUF with zero tensors and zero tokenizer metadata; if
+    // `cmd_serve` attempted to load tokenizer merges or map tensors before checking chat-dialect
+    // support, it would fail with a missing-metadata/tensor error instead of the dialect error.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("header_only_glm5.gguf");
+    {
+        let mut f = std::fs::File::create(&path)?;
+        write_gguf(
+            &mut f,
+            &[GgufKv::Str("general.architecture", "glm5-next")],
+            &[],
+        )?;
+    }
+    let path_str = path.to_str().ok_or("non-UTF-8 tempdir path")?.to_owned();
+    let err = match super::cmd_serve(&[path_str, "--max-seq-len".to_owned(), "32".to_owned()]) {
+        Ok(()) => {
+            return Err("cmd_serve unexpectedly accepted glm5-next without chat dialect".into());
+        }
+        Err(err) => err.to_string(),
+    };
+    assert!(
+        err.contains("unsupported chat dialect for model architecture `glm5-next`"),
+        "expected fast chat-dialect rejection, got: {err}"
+    );
     Ok(())
 }

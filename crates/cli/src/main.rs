@@ -9,6 +9,7 @@ mod fpga_call_bench;
 mod fpga_moe_bench;
 mod fpga_queue_bench;
 mod gguf_model;
+mod glm5_model;
 mod probe_node;
 mod q8k_bench;
 mod qwen4_fpga;
@@ -35,8 +36,7 @@ use fwe_core::glm5::{Glm5Config, HC_STREAMS};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
 use fwe_core::qwen4::Qwen4Config;
 use fwe_core::tensor::{
-    ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS, MatrixShape, RowRange, TensorRole,
-    WeightFormat,
+    ColumnBatch, MAX_DECODE_COLUMNS, MatrixShape, RowRange, TensorRole, WeightFormat,
 };
 use fwe_formats::gguf::{GgmlType, GgufFile, ShardedGgufFile};
 use fwe_formats::io::read_bounded;
@@ -51,7 +51,7 @@ use fwe_runtime::model::argmax_token;
 use fwe_runtime::planner::{DeviceInventory, FfnSplitPlan, PlacementPlanner, PlacementPolicy};
 use fwe_runtime::scheduler::SplitMatMulScheduler;
 use fwe_runtime::speculate::draft_ngram_from_history;
-use fwe_runtime::stage_digest::{FORK_FNV_BASIS, fork_fnv1a64_update_f32};
+use fwe_runtime::stage_digest::{FORK_FNV_BASIS, fork_fnv1a64_f32, fork_fnv1a64_update_f32};
 
 use crate::engine::{ModelLoaderRegistry, load_engine};
 use crate::gguf_model::FpgaSplitConfig;
@@ -161,7 +161,7 @@ fn print_usage() {
         "  bench-cuda                         Benchmark all CUDA GEMV kernels and launch overhead"
     );
     println!(
-        "  generate <path.gguf|bundle-dir> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--stage-digests] [--profile] [--call-trace calls.csv]"
+        "  generate <path.gguf|bundle-dir> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv]"
     );
     println!(
         "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
@@ -318,12 +318,7 @@ fn cmd_inspect_gguf(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("GGUF Checkpoint");
-    if gguf.architecture()? == "glm5-next" {
-        let cfg = gguf.extract_glm5_config()?;
-        print_glm5_config(model_name, &cfg);
-    } else {
-        ModelLoaderRegistry::builtin()?.inspect_gguf(model_name, &gguf)?;
-    }
+    ModelLoaderRegistry::builtin()?.inspect_gguf(model_name, &gguf)?;
 
     let total_tensors = gguf.tensors().len();
     let iq4xs_tensors = gguf
@@ -943,6 +938,76 @@ pub(crate) struct GenerateReport {
     pub(crate) generated_ids: Vec<u32>,
     pub(crate) stage_digest_lines: Vec<String>,
     pub(crate) logits_chain: Option<u64>,
+    pub(crate) logits_fnv: Vec<u64>,
+    pub(crate) logits_fnv_chain: Option<u64>,
+    /// Greedy tie counts recorded when `--logits-fnv` is enabled (`0` otherwise).
+    pub(crate) argmax_ties: u64,
+    pub(crate) router_ties: u64,
+    pub(crate) indexer_cut_ties: u64,
+}
+
+fn logits_have_argmax_tie(logits: &[f32], best: u32) -> bool {
+    let idx = best as usize;
+    let Some(&max_val) = logits.get(idx) else {
+        return false;
+    };
+    logits
+        .get(idx + 1..)
+        .is_some_and(|tail| tail.contains(&max_val))
+}
+
+struct LogitsFnvTracker {
+    steps: Vec<u64>,
+    chain: u64,
+    argmax_ties: u64,
+}
+
+impl LogitsFnvTracker {
+    fn new(enabled: bool, max_tokens: usize) -> Self {
+        Self {
+            steps: if enabled {
+                Vec::with_capacity(max_tokens.saturating_add(1))
+            } else {
+                Vec::new()
+            },
+            chain: FORK_FNV_BASIS,
+            argmax_ties: 0,
+        }
+    }
+
+    fn record(&mut self, logits: &[f32], best: u32, check_tie: bool) {
+        let step_fnv = fork_fnv1a64_f32(logits);
+        let next_chain = fork_fnv1a64_update_f32(self.chain, logits);
+        let tied = check_tie && logits_have_argmax_tie(logits, best);
+        self.commit_precomputed(step_fnv, next_chain, tied);
+    }
+
+    fn commit_precomputed(&mut self, step_fnv: u64, next_chain: u64, tied: bool) {
+        let step = self.steps.len();
+        self.chain = next_chain;
+        if tied {
+            self.argmax_ties = self.argmax_ties.saturating_add(1);
+        }
+        self.steps.push(step_fnv);
+        eprintln!("LOGITS_FNV {step} {step_fnv:016x} chain {next_chain:016x}");
+    }
+}
+
+fn parse_prompt_token_ids(raw: &str) -> Result<Vec<u32>, String> {
+    let mut ids = Vec::new();
+    for piece in raw
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+    {
+        let id = piece
+            .parse::<u32>()
+            .map_err(|_| format!("invalid token ID `{piece}` in `--prompt-ids`"))?;
+        ids.push(id);
+    }
+    if ids.is_empty() {
+        return Err("`--prompt-ids` must contain at least one token ID".to_owned());
+    }
+    Ok(ids)
 }
 
 pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -951,14 +1016,15 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
 
 pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> --prompt <text> [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--print-ids] [--stage-digests] [--profile] [--call-trace calls.csv]".into());
+        return Err("usage: fwe generate <path.gguf> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
+    let mut prompt_ids_raw: Option<String> = None;
     let mut max_tokens: usize = 32;
     let mut threads: usize = DEFAULT_CPU_THREADS;
     let mut max_seq_len: usize = 2048;
-    let mut kv_precision = KvPrecision::Q8_0;
+    let mut kv_precision: Option<KvPrecision> = None;
     let mut gpu_vram_mib: u64 = 0;
     let mut fpga_dev: Option<String> = None;
     let mut fpga_share: Option<f64> = None;
@@ -969,7 +1035,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut no_cuda_qsa = false;
     let mut spec_draft_max: Option<usize> = None;
     let mut spec_ngram: usize = 0;
+    let mut ignore_eos = false;
     let mut print_ids = false;
+    let mut logits_fnv = false;
     let mut stage_digests = false;
     let mut profile = false;
     let mut call_trace: Option<String> = None;
@@ -980,6 +1048,10 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             "--prompt" => {
                 i += 1;
                 prompt = Some(args.get(i).ok_or("--prompt requires a value")?.clone());
+            }
+            "--prompt-ids" => {
+                i += 1;
+                prompt_ids_raw = Some(args.get(i).ok_or("--prompt-ids requires a value")?.clone());
             }
             "--max-tokens" => {
                 i += 1;
@@ -1001,7 +1073,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             }
             "--kv" => {
                 i += 1;
-                kv_precision = match args.get(i).ok_or("--kv requires a value")?.as_str() {
+                kv_precision = Some(match args.get(i).ok_or("--kv requires a value")?.as_str() {
                     "f32" => KvPrecision::F32,
                     "f16" => KvPrecision::F16,
                     "q8_0" => KvPrecision::Q8_0,
@@ -1010,7 +1082,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                             format!("unknown --kv `{other}` (use f32, f16, or q8_0)").into()
                         );
                     }
-                };
+                });
             }
             "--gpu-vram-mib" => {
                 i += 1;
@@ -1067,8 +1139,14 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                     .ok_or("--spec-ngram requires a value")?
                     .parse()?;
             }
+            "--ignore-eos" => {
+                ignore_eos = true;
+            }
             "--print-ids" => {
                 print_ids = true;
+            }
+            "--logits-fnv" => {
+                logits_fnv = true;
             }
             "--stage-digests" => {
                 stage_digests = true;
@@ -1115,12 +1193,25 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     }
     let fpga_cfg =
         FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k, fpga_prefill)?;
-    let prompt_text = prompt.ok_or("missing required `--prompt <text>`")?;
+    if prompt.is_some() && prompt_ids_raw.is_some() {
+        return Err("specify either `--prompt <text>` or `--prompt-ids <id,...>`, not both".into());
+    }
+    if prompt.is_none() && prompt_ids_raw.is_none() {
+        return Err("missing required `--prompt <text>` or `--prompt-ids <id,...>`".into());
+    }
+    let parsed_prompt_ids = prompt_ids_raw
+        .as_deref()
+        .map(parse_prompt_token_ids)
+        .transpose()?;
     let gpu_vram_bytes = gpu_vram_mib
         .checked_mul(1024 * 1024)
         .ok_or("--gpu-vram-mib overflow")?;
     let t_load = Instant::now();
-    let (tokenizer, mut engine) = load_engine(
+    let crate::engine::LoadedEngine {
+        tokenizer,
+        mut engine,
+        kv_precision: resolved_kv,
+    } = load_engine(
         gguf_path,
         threads,
         max_seq_len,
@@ -1135,7 +1226,22 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         engine.enable_call_trace(CALL_TRACE_CAPACITY)?;
     }
 
-    let prompt_tokens = tokenizer.encode(&prompt_text, true);
+    let prompt_tokens = match (prompt, parsed_prompt_ids) {
+        (Some(prompt_text), None) => tokenizer.encode(&prompt_text, true),
+        (None, Some(ids)) => {
+            let vocab_size = engine.vocab_size();
+            for &tok in &ids {
+                if (tok as usize) >= vocab_size {
+                    return Err(format!(
+                        "prompt token ID {tok} out of vocabulary range 0..{vocab_size}"
+                    )
+                    .into());
+                }
+            }
+            ids
+        }
+        _ => return Err("missing required `--prompt <text>` or `--prompt-ids <id,...>`".into()),
+    };
     if prompt_tokens.is_empty() {
         return Err("prompt encoded to zero tokens".into());
     }
@@ -1167,7 +1273,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         "{}",
         engine.format_load_summary(
             load_secs,
-            kv_precision,
+            resolved_kv,
             &format!("mtp={use_mtp}, prompt_tokens={}", prompt_tokens.len()),
         )
     );
@@ -1175,7 +1281,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         eprintln!("Prompt token IDs: {:?}", prompt_tokens);
     }
 
-    // Batched prefill in up to MAX_BATCH_COLUMNS (32) chunks, skipping OutputHead on
+    // Batched prefill in up to `engine.max_prefill_columns()` chunks, skipping OutputHead on
     // intermediate chunks and projecting only the final prompt token on the last chunk.
     if profile {
         engine.set_profile_enabled(true);
@@ -1184,13 +1290,16 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         engine.set_stage_digests_enabled(true);
     }
     let arch = engine.arch_label();
+    let prefill_chunk_cols = engine.max_prefill_columns().max(1);
     let mut stage_digest_lines: Vec<String> = Vec::new();
     let mut logits_chain: u64 = FORK_FNV_BASIS;
+    let mut fnv_tracker = LogitsFnvTracker::new(logits_fnv, max_tokens);
+
     let t_prefill = Instant::now();
     let mut next_token: u32 = 0;
     let mut last_chunk_len: usize = 0;
     let mut chunk_start = 0usize;
-    for (chunk_idx, chunk) in prompt_tokens.chunks(MAX_BATCH_COLUMNS).enumerate() {
+    for (chunk_idx, chunk) in prompt_tokens.chunks(prefill_chunk_cols).enumerate() {
         let is_last = chunk_start + chunk.len() == prompt_tokens.len();
         if chunk_start > 0 && use_mtp && engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len
         {
@@ -1202,6 +1311,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                 logits_chain = fork_fnv1a64_update_f32(logits_chain, last_logits);
             }
             next_token = argmax_token(last_logits)?;
+            if logits_fnv {
+                fnv_tracker.record(last_logits, next_token, true);
+            }
         }
         if stage_digests {
             for &(stage, digest) in engine.stage_digests() {
@@ -1243,12 +1355,13 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut accept_hist = [0usize; MAX_DECODE_COLUMNS];
     let mut history: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_tokens);
     history.extend_from_slice(&prompt_tokens);
+    let mut stopped_on_eos = false;
 
-    let emit_token = |tok: u32,
-                      generated: &mut Vec<u32>,
-                      history: &mut Vec<u32>,
-                      pending_utf8: &mut Vec<u8>,
-                      stdout: &mut io::StdoutLock<'_>|
+    let mut emit_token = |tok: u32,
+                          generated: &mut Vec<u32>,
+                          history: &mut Vec<u32>,
+                          pending_utf8: &mut Vec<u8>,
+                          stdout: &mut io::StdoutLock<'_>|
      -> Result<bool, Box<dyn std::error::Error>> {
         let step = generated.len();
         generated.push(tok);
@@ -1256,7 +1369,8 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         if print_ids {
             eprintln!("gen[{step}] = {tok}");
         }
-        if is_eos(tok) {
+        if !ignore_eos && is_eos(tok) {
+            stopped_on_eos = true;
             return Ok(true);
         }
         let piece = tokenizer.decode_token_bytes(tok, false)?;
@@ -1265,6 +1379,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         Ok(generated.len() >= max_tokens)
     };
 
+    let mut pending_spec_stop_commit: Option<([u32; MAX_DECODE_COLUMNS], usize, usize, u32)> = None;
     if use_speculative {
         if !emit_token(
             next_token,
@@ -1317,7 +1432,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                     m = 1;
                     mtp_drafted += 1;
 
-                    if mtp_cap >= 2 && !is_eos(prev_draft) {
+                    if mtp_cap >= 2 && (ignore_eos || !is_eos(prev_draft)) {
                         let mtp_verified_pos = engine.mtp_position().unwrap_or(0);
                         for (step, slot) in drafts.iter_mut().enumerate().take(mtp_cap).skip(1) {
                             if engine.mtp_position().unwrap_or(max_seq_len) >= max_seq_len {
@@ -1333,7 +1448,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                             m += 1;
                             mtp_drafted += 1;
                             prev_draft = next_draft;
-                            if is_eos(prev_draft) {
+                            if !ignore_eos && is_eos(prev_draft) {
                                 break;
                             }
                         }
@@ -1349,6 +1464,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                     }
                     let logits = engine.forward_single_token(cur_tok)?;
                     let v1 = argmax_token(logits)?;
+                    if logits_fnv {
+                        fnv_tracker.record(logits, v1, true);
+                    }
                     if emit_token(
                         v1,
                         &mut generated,
@@ -1368,7 +1486,25 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                 verify_buf[0] = cur_tok;
                 verify_buf[1..=m].copy_from_slice(&drafts[..m]);
                 let pos_t0 = u32::try_from(trunk_pos)?;
-                let (accepted, next_tok) = engine.run_verify_batch(&verify_buf[..=m], None)?;
+                let mut batch_fnvs = [(0u64, false); MAX_DECODE_COLUMNS];
+                let mut batch_chains = [0u64; MAX_DECODE_COLUMNS];
+                let mut batch_count = 0usize;
+                let (accepted, next_tok) = if logits_fnv {
+                    let mut running = fnv_tracker.chain;
+                    let mut obs = |col_logits: &[f32], chosen: u32| {
+                        if batch_count < MAX_DECODE_COLUMNS {
+                            let h = fork_fnv1a64_f32(col_logits);
+                            running = fork_fnv1a64_update_f32(running, col_logits);
+                            let tied = logits_have_argmax_tie(col_logits, chosen);
+                            batch_fnvs[batch_count] = (h, tied);
+                            batch_chains[batch_count] = running;
+                            batch_count += 1;
+                        }
+                    };
+                    engine.run_verify_batch_observing(&verify_buf[..=m], None, Some(&mut obs))?
+                } else {
+                    engine.run_verify_batch(&verify_buf[..=m], None)?
+                };
                 accept_hist[accepted.min(MAX_DECODE_COLUMNS - 1)] += 1;
                 if drafted_via_ngram {
                     ngram_accepted += accepted;
@@ -1376,9 +1512,15 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                     mtp_accepted += accepted;
                 }
 
-                // 3. Emit verified tokens first so EOS/max_tokens exits without unnecessary replay.
+                // 3. Emit verified tokens first; defer final batch rollback/commit until decode
+                //    timing, profiling, and call-trace records are frozen.
                 let mut stop = false;
-                for &dtok in &drafts[..accepted] {
+                let mut stop_draft_idx: Option<usize> = None;
+                for (j, &dtok) in drafts[..accepted].iter().enumerate() {
+                    if logits_fnv && j < batch_count {
+                        let (step_fnv, tied) = batch_fnvs[j];
+                        fnv_tracker.commit_precomputed(step_fnv, batch_chains[j], tied);
+                    }
                     if emit_token(
                         dtok,
                         &mut generated,
@@ -1387,18 +1529,32 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                         &mut stdout,
                     )? {
                         stop = true;
+                        stop_draft_idx = Some(j);
                         break;
                     }
                 }
-                if stop
-                    || emit_token(
+                if !stop {
+                    if logits_fnv && accepted < batch_count {
+                        let (step_fnv, tied) = batch_fnvs[accepted];
+                        fnv_tracker.commit_precomputed(step_fnv, batch_chains[accepted], tied);
+                    }
+                    if emit_token(
                         next_tok,
                         &mut generated,
                         &mut history,
                         &mut pending_utf8,
                         &mut stdout,
-                    )?
-                {
+                    )? {
+                        stop = true;
+                    }
+                }
+                if stop {
+                    pending_spec_stop_commit = Some((
+                        verify_buf,
+                        m + 1,
+                        stop_draft_idx.unwrap_or(accepted),
+                        pos_t0,
+                    ));
                     break;
                 }
 
@@ -1428,6 +1584,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             }
             let logits = engine.forward_single_token(next_token)?;
             let next_sampled = argmax_token(logits)?;
+            if logits_fnv {
+                fnv_tracker.record(logits, next_sampled, true);
+            }
             if stage_digests {
                 logits_chain = fork_fnv1a64_update_f32(logits_chain, logits);
                 for &(stage, digest) in engine.stage_digests() {
@@ -1443,17 +1602,81 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         }
     }
 
+    flush_utf8_stream(&mut pending_utf8, &mut stdout, true)?;
+    writeln!(stdout)?;
+    let decode_secs = t_decode.elapsed().as_secs_f64();
+    let decode_steps = generated.len().saturating_sub(1);
+
+    // Freeze profiling, stage-digest recording, accelerator summary, decode profile summary, and
+    // call-trace records immediately after the decode loop so post-decode `--logits-fnv`
+    // speculative cleanup and step-`max_tokens` observation never skew throughput,
+    // `total_ms`/`other=`, MoE/FPGA counters, or call traces.
+    if profile {
+        engine.set_profile_enabled(false);
+    }
+    if stage_digests {
+        engine.set_stage_digests_enabled(false);
+    }
+    let accel_line = engine.format_accel_summary();
+    let decode_profile_block = if profile && decode_steps > 0 {
+        engine.format_decode_profile(decode_steps, decode_secs)
+    } else {
+        None
+    };
+    let frozen_call_trace = if profile && decode_steps > 0 {
+        if let (Some(path), Some(trace)) = (call_trace.as_deref(), engine.call_trace()) {
+            trace.write_csv(Path::new(path))?;
+            Some((
+                call_trace::summarize(trace.records(), Some(decode_steps)),
+                format!(
+                    "call trace: {} records written to {path} ({} dropped past capacity)",
+                    trace.records().len(),
+                    trace.dropped()
+                ),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Match the reference rig's `step = 0..=n_gen` digest chain and tie accounting
+    // (`opdump.cpp:328-350`) when `--logits-fnv` is enabled without paying redundant replay work
+    // on plain CLI invocations.
+    let (router_ties, indexer_cut_ties) = if logits_fnv {
+        if let Some((verify_buf, verify_len, committed_drafts, pos_t0)) = pending_spec_stop_commit {
+            let _ = engine.commit_verify_outcome(
+                &verify_buf[..verify_len],
+                committed_drafts,
+                pos_t0,
+                false,
+                max_seq_len,
+            )?;
+        }
+        if !stopped_on_eos && let Some(&last_gen) = generated.last() {
+            let final_logits = engine.forward_single_token(last_gen)?;
+            let final_best = argmax_token(final_logits)?;
+            fnv_tracker.record(final_logits, final_best, false);
+        }
+        let (rt, it) = engine.selection_ties();
+        eprintln!(
+            "LOGITS_FNV_SUMMARY steps={} chain={:016x} argmax_ties={} router_ties={rt} indexer_cut_ties={it}",
+            fnv_tracker.steps.len(),
+            fnv_tracker.chain,
+            fnv_tracker.argmax_ties,
+        );
+        (rt, it)
+    } else {
+        (0, 0)
+    };
+
     if stage_digests {
         let line =
             format!("stage_digest arch={arch} pass=chain stage=logits fnv1a64={logits_chain:016x}");
         eprintln!("{line}");
         stage_digest_lines.push(line);
     }
-
-    flush_utf8_stream(&mut pending_utf8, &mut stdout, true)?;
-    writeln!(stdout)?;
-    let decode_secs = t_decode.elapsed().as_secs_f64();
-    let decode_steps = generated.len().saturating_sub(1);
 
     if use_speculative {
         let mtp_rate = if mtp_drafted == 0 {
@@ -1522,30 +1745,25 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             },
         );
     }
-    if let Some(accel_line) = engine.format_accel_summary() {
+    if let Some(accel_line) = accel_line {
         eprintln!("{accel_line}");
     }
-    if profile && decode_steps > 0 {
-        if let Some(profile_block) = engine.format_decode_profile(decode_steps, decode_secs) {
-            eprintln!("{profile_block}");
-        }
-        if let (Some(path), Some(trace)) = (call_trace.as_deref(), engine.call_trace()) {
-            trace.write_csv(Path::new(path))?;
-            eprint!(
-                "{}",
-                call_trace::summarize(trace.records(), Some(decode_steps))
-            );
-            eprintln!(
-                "call trace: {} records written to {path} ({} dropped past capacity)",
-                trace.records().len(),
-                trace.dropped()
-            );
-        }
+    if let Some(profile_block) = decode_profile_block {
+        eprintln!("{profile_block}");
+    }
+    if let Some((summary, written_line)) = frozen_call_trace {
+        eprint!("{summary}");
+        eprintln!("{written_line}");
     }
     Ok(GenerateReport {
         generated_ids: generated,
         stage_digest_lines,
         logits_chain: stage_digests.then_some(logits_chain),
+        logits_fnv: fnv_tracker.steps,
+        logits_fnv_chain: logits_fnv.then_some(fnv_tracker.chain),
+        argmax_ties: fnv_tracker.argmax_ties,
+        router_ties,
+        indexer_cut_ties,
     })
 }
 

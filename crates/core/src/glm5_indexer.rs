@@ -305,7 +305,7 @@ impl IndexerSpec {
     /// Zero-allocation variant of [`Self::project`] writing into caller-owned slices with custom
     /// `mat_vec_fn` dispatch.
     #[allow(clippy::too_many_arguments)]
-    pub fn project_into_with_ops<F>(
+    pub fn project_into_with_ops<M, E, F>(
         &self,
         w: &IndexerWeights<'_>,
         x: &[f32],
@@ -317,13 +317,14 @@ impl IndexerSpec {
         gate_out: &mut [f32],
         weights_out: &mut [f32],
         mut mat_vec_fn: F,
-    ) -> Result<(), IndexerError>
+    ) -> Result<(), E>
     where
-        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+        E: From<IndexerError> + From<M>,
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), M>,
     {
         let d = self.head_dim;
         if x.is_empty() {
-            return Err(OpError::Empty.into());
+            return Err(IndexerError::from(OpError::Empty).into());
         }
         check_len("k_norm", w.k_norm, d)?;
         check_len("k_norm_bias", w.k_norm_bias, d)?;
@@ -342,7 +343,7 @@ impl IndexerSpec {
 
         mat_vec_fn(w.q_b, q_resid, xq_scratch, q_out)?;
         mat_vec_fn(w.k, x, xq_scratch, raw_key_scratch)?;
-        norm(raw_key_scratch, self.norm_eps, key_out)?;
+        norm(raw_key_scratch, self.norm_eps, key_out).map_err(IndexerError::from)?;
         for ((k, &nw), &nb) in key_out.iter_mut().zip(w.k_norm).zip(w.k_norm_bias) {
             *k = *k * nw + nb;
         }
@@ -351,7 +352,7 @@ impl IndexerSpec {
         // ggml_mul_mat of f32 rows, then ggml_scale (a plain multiply).
         let scale = self.weight_scale();
         for (o, row) in weights_out.iter_mut().zip(w.proj.chunks_exact(x.len())) {
-            *o = vec_dot_f32(row, x)? * scale;
+            *o = vec_dot_f32(row, x).map_err(IndexerError::from)? * scale;
         }
         Ok(())
     }
@@ -373,7 +374,7 @@ impl IndexerSpec {
         let mut key = vec![0.0; d];
         let mut gate = vec![0.0; d];
         let mut weights = vec![0.0; self.heads];
-        self.project_into_with_ops(
+        self.project_into_with_ops::<_, IndexerError, _>(
             w,
             x,
             q_resid,
