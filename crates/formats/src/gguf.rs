@@ -978,10 +978,14 @@ impl GgufFile {
     /// Maps `[0 .. self.file_len)` of this shard read-only (`PROT_READ, MAP_PRIVATE` on Unix)
     /// without copying tensor payloads into anonymous heap memory.
     ///
-    /// Backing GGUF checkpoint files must remain immutable on disk (never concurrently truncated
-    /// or overwritten) for the lifetime of the returned [`GgufShardMap`].
-    fn mmap_read_only(&self) -> Result<GgufShardMap, GgufError> {
-        GgufShardMap::from_gguf_file(self)
+    /// # Safety
+    ///
+    /// The caller must guarantee that the backing GGUF shard file on disk is not concurrently
+    /// modified or truncated by this process or any external process for the entire lifetime of
+    /// the returned [`GgufShardMap`].
+    unsafe fn mmap_read_only(&self) -> Result<GgufShardMap, GgufError> {
+        // SAFETY: Upheld by caller of `mmap_read_only`.
+        unsafe { GgufShardMap::from_gguf_file(self) }
     }
 }
 
@@ -992,9 +996,7 @@ static NEXT_GGUF_MAP_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_FALLBACK_SHARD_MAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Read-only mapping of a single GGUF shard file (`PROT_READ, MAP_PRIVATE` on Unix).
-///
-/// Backing checkpoint files must not be concurrently truncated or modified on disk while mapped.
-pub struct GgufShardMap {
+struct GgufShardMap {
     #[cfg(unix)]
     ptr: core::ptr::NonNull<u8>,
     #[cfg(unix)]
@@ -1020,7 +1022,11 @@ impl fmt::Debug for GgufShardMap {
 }
 
 impl GgufShardMap {
-    fn from_gguf_file(gguf: &GgufFile) -> Result<Self, GgufError> {
+    /// # Safety
+    ///
+    /// The backing GGUF shard file on disk must not be concurrently modified or truncated while
+    /// the returned `GgufShardMap` remains alive.
+    unsafe fn from_gguf_file(gguf: &GgufFile) -> Result<Self, GgufError> {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -1102,14 +1108,15 @@ impl GgufShardMap {
 
     /// Full read-only byte view of the mapped GGUF shard.
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
+    fn as_bytes(&self) -> &[u8] {
         #[cfg(unix)]
         {
             if self.len == 0 {
                 &[]
             } else {
                 // SAFETY: `self.ptr` points to a live `PROT_READ, MAP_PRIVATE` mapping of
-                // `self.len` bytes (`self.len <= isize::MAX as usize`) valid until `Drop`.
+                // `self.len` bytes (`self.len <= isize::MAX as usize`) valid until `Drop`, and
+                // `from_gguf_file`'s caller guaranteed the underlying file is immutable while mapped.
                 unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
             }
         }
@@ -1484,7 +1491,14 @@ impl ShardedGgufFile {
     /// Converts all shards into read-only virtual memory mappings ([`ShardedGgufMap`]), validating
     /// every tensor's byte range against its owning shard mapping and closing the raw `File`
     /// handles once mapped.
-    pub fn into_read_only_map(self) -> Result<ShardedGgufMap, GgufError> {
+    ///
+    /// # Safety
+    ///
+    /// Because Unix file-backed `mmap` (`PROT_READ | MAP_PRIVATE`) exposes clean OS page-cache
+    /// pages directly as `&[u8]` slices, the caller must guarantee that none of the backing shard
+    /// files on disk are concurrently modified or truncated by this process or any external
+    /// process while the returned [`ShardedGgufMap`] remains alive.
+    pub unsafe fn into_read_only_map(self) -> Result<ShardedGgufMap, GgufError> {
         let map_id = NEXT_GGUF_MAP_ID.fetch_add(1, Ordering::Relaxed);
         let mut mapped_shards = Vec::with_capacity(self.shards.len());
         let mut data_offsets = Vec::with_capacity(self.shards.len());
@@ -1494,7 +1508,8 @@ impl ShardedGgufFile {
                 .checked_add(shard.file_len())
                 .ok_or(GgufError::SizeOverflow)?;
             data_offsets.push(shard.data_offset());
-            mapped_shards.push(shard.mmap_read_only()?);
+            // SAFETY: Upheld by caller of `into_read_only_map`.
+            mapped_shards.push(unsafe { shard.mmap_read_only() }?);
         }
 
         let mut resolved_map = HashMap::with_capacity(self.tensor_map.len());
@@ -3633,7 +3648,9 @@ mod tests {
         )?;
 
         let sharded = ShardedGgufFile::open(&shard1)?;
-        let map = sharded.into_read_only_map()?;
+        // SAFETY: `shard1` and `shard2` live in a private `tempdir` and are never modified after
+        // creation.
+        let map = unsafe { sharded.into_read_only_map() }?;
         assert_eq!(map.shard_count(), 2);
         assert!(map.mapped_bytes() > (t1_bytes.len() + t2_bytes.len()) as u64);
 
@@ -3655,7 +3672,8 @@ mod tests {
         ));
 
         // Provenance check rejects handles obtained from a distinct `ShardedGgufMap`.
-        let other_map = ShardedGgufFile::open(&other)?.into_read_only_map()?;
+        // SAFETY: `other` lives in the private `tempdir` and is never modified after creation.
+        let other_map = unsafe { ShardedGgufFile::open(&other)?.into_read_only_map() }?;
         let foreign_loc = other_map.tensor_slice("blk.0.attn_norm.weight")?;
         assert!(matches!(
             map.bytes(foreign_loc),
@@ -3670,8 +3688,10 @@ mod tests {
             .write(true)
             .open(&trunc_path)?
             .set_len(16)?;
+        // SAFETY: Truncation completed and closed before calling `into_read_only_map`, which
+        // rejects the truncated file before mapping.
         assert!(matches!(
-            opened.into_read_only_map(),
+            unsafe { opened.into_read_only_map() },
             Err(GgufError::TensorOutOfBounds { .. })
         ));
         Ok(())

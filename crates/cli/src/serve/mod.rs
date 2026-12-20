@@ -22,7 +22,7 @@ use fwe_formats::tokenizer::BpeTokenizer;
 use serde_json::json;
 
 use crate::chat::{ChatDialect, select_chat_dialect};
-use crate::engine::load_engine;
+use crate::engine::{LoadedEngine, ModelCheckpoint, ModelLoaderRegistry};
 use crate::gguf_model::FpgaSplitConfig;
 
 #[cfg(test)]
@@ -309,12 +309,17 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .ok_or("--gpu-vram-mib overflow")?;
 
     let t_load = Instant::now();
-    let crate::engine::LoadedEngine {
+    let registry = ModelLoaderRegistry::builtin()?;
+    let (arch, checkpoint) = ModelCheckpoint::open(gguf_path)?;
+    let _ = registry.resolve(&arch)?;
+    let dialect = select_chat_dialect(&arch)?;
+    let LoadedEngine {
         tokenizer,
         engine,
         kv_precision: resolved_kv,
-    } = load_engine(
-        gguf_path,
+    } = registry.load_opened(
+        &arch,
+        checkpoint,
         threads,
         max_seq_len,
         kv_precision,
@@ -330,7 +335,6 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     }
     let vocab_size = engine.vocab_size();
     let fallback_eos = engine.eos_token_id();
-    let dialect = select_chat_dialect(engine.arch_label())?;
     let stop_token_ids = dialect.stop_token_ids(&tokenizer, fallback_eos);
 
     let model_alias = alias.unwrap_or_else(|| {

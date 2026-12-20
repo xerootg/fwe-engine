@@ -937,6 +937,7 @@ pub(crate) struct GenerateReport {
     pub(crate) logits_chain: Option<u64>,
     pub(crate) logits_fnv: Vec<u64>,
     pub(crate) logits_fnv_chain: Option<u64>,
+    /// Greedy tie counts recorded when `--logits-fnv` is enabled (`0` otherwise).
     pub(crate) argmax_ties: u64,
     pub(crate) router_ties: u64,
     pub(crate) indexer_cut_ties: u64,
@@ -1603,9 +1604,10 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let decode_secs = t_decode.elapsed().as_secs_f64();
     let decode_steps = generated.len().saturating_sub(1);
 
-    // Freeze profiling, stage-digest recording, accelerator summary, and call-trace records
-    // immediately after the decode loop so post-decode speculative cleanup and `--logits-fnv`
-    // step-`max_tokens` observation never skew throughput, `total_ms`/`other=`, or call traces.
+    // Freeze profiling, stage-digest recording, accelerator summary, decode profile summary, and
+    // call-trace records immediately after the decode loop so post-decode `--logits-fnv`
+    // speculative cleanup and step-`max_tokens` observation never skew throughput,
+    // `total_ms`/`other=`, MoE/FPGA counters, or call traces.
     if profile {
         engine.set_profile_enabled(false);
     }
@@ -1613,6 +1615,11 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         engine.set_stage_digests_enabled(false);
     }
     let accel_line = engine.format_accel_summary();
+    let decode_profile_block = if profile && decode_steps > 0 {
+        engine.format_decode_profile(decode_steps, decode_secs)
+    } else {
+        None
+    };
     let frozen_call_trace = if profile && decode_steps > 0 {
         if let (Some(path), Some(trace)) = (call_trace.as_deref(), engine.call_trace()) {
             trace.write_csv(Path::new(path))?;
@@ -1631,44 +1638,35 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         None
     };
 
-    if let Some((verify_buf, verify_len, committed_drafts, pos_t0)) = pending_spec_stop_commit {
-        let _ = engine.commit_verify_outcome(
-            &verify_buf[..verify_len],
-            committed_drafts,
-            pos_t0,
-            false,
-            max_seq_len,
-        )?;
-    }
-
-    let decode_profile_block = if profile && decode_steps > 0 {
-        engine.format_decode_profile(decode_steps, decode_secs)
-    } else {
-        None
-    };
-
-    // Match the reference rig's `step = 0..=n_gen` digest chain (`opdump.cpp:328-350`): when fixed
-    // `--max-tokens` tokens completed without an early EOS stop, evaluate the final committed
-    // token's logits (`step == generated.len()`) without perturbing `--stage-digests` lines,
-    // `--profile`, or `--call-trace`.
-    if logits_fnv
-        && !stopped_on_eos
-        && let Some(&last_gen) = generated.last()
-    {
-        let final_logits = engine.forward_single_token(last_gen)?;
-        let final_best = argmax_token(final_logits)?;
-        fnv_tracker.record(final_logits, final_best, false);
-    }
-
-    let (router_ties, indexer_cut_ties) = engine.selection_ties();
-    if logits_fnv {
+    // Match the reference rig's `step = 0..=n_gen` digest chain and tie accounting
+    // (`opdump.cpp:328-350`) when `--logits-fnv` is enabled without paying redundant replay work
+    // on plain CLI invocations.
+    let (router_ties, indexer_cut_ties) = if logits_fnv {
+        if let Some((verify_buf, verify_len, committed_drafts, pos_t0)) = pending_spec_stop_commit {
+            let _ = engine.commit_verify_outcome(
+                &verify_buf[..verify_len],
+                committed_drafts,
+                pos_t0,
+                false,
+                max_seq_len,
+            )?;
+        }
+        if !stopped_on_eos && let Some(&last_gen) = generated.last() {
+            let final_logits = engine.forward_single_token(last_gen)?;
+            let final_best = argmax_token(final_logits)?;
+            fnv_tracker.record(final_logits, final_best, false);
+        }
+        let (rt, it) = engine.selection_ties();
         eprintln!(
-            "LOGITS_FNV_SUMMARY steps={} chain={:016x} argmax_ties={} router_ties={router_ties} indexer_cut_ties={indexer_cut_ties}",
+            "LOGITS_FNV_SUMMARY steps={} chain={:016x} argmax_ties={} router_ties={rt} indexer_cut_ties={it}",
             fnv_tracker.steps.len(),
             fnv_tracker.chain,
             fnv_tracker.argmax_ties,
         );
-    }
+        (rt, it)
+    } else {
+        (0, 0)
+    };
 
     if stage_digests {
         let line =

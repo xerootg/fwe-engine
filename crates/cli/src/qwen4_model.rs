@@ -4099,8 +4099,8 @@ pub(crate) mod tests {
         out
     }
 
-    fn gpt2_byte_vocab_plus_specials() -> Result<(Vec<String>, Vec<i32>), Box<dyn std::error::Error>>
-    {
+    pub(crate) fn gpt2_byte_vocab_plus_specials()
+    -> Result<(Vec<String>, Vec<i32>), Box<dyn std::error::Error>> {
         let mut vocab = Vec::with_capacity(259);
         let mut is_direct = [false; 256];
         for b in 0x21u8..=0x7eu8 {

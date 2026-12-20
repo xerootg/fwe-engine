@@ -796,7 +796,10 @@ impl Glm5GgufModel {
         let threads =
             NonZeroUsize::new(num_threads).ok_or(Glm5GgufError::InvalidThreadCount(num_threads))?;
         let config = gguf.extract_glm5_config()?;
-        let map = gguf.into_read_only_map()?;
+        #[allow(unsafe_code)]
+        // SAFETY: Checkpoint GGUF shard files opened by the CLI are read-only model artifacts that
+        // remain immutable and untruncated on disk for the lifetime of `Glm5GgufModel`.
+        let map = unsafe { gguf.into_read_only_map() }?;
 
         let hidden = config.hidden();
         let vocab_size = config.vocab_size();
@@ -2332,6 +2335,209 @@ mod tests {
         ])?;
         assert_eq!(text_rep.generated_ids.len(), 4);
         assert_eq!(text_rep.logits_fnv.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn run_generate_logits_fnv_tracks_nonzero_ties_and_mid_batch_eos_rollback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0, quantize_q8_0_block};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("compact_ties.gguf");
+
+        let (tok_strings, tok_types) = crate::qwen4_model::tests::gpt2_byte_vocab_plus_specials()?;
+        let vocab = tok_strings.len(); // 259 (`256 == "<|endoftext|>" == EOS`)
+        let eos_id = 256u32;
+
+        // Start from the 2-layer compact GGUF (`blk.0` KDA+Dense, `blk.1` DSA+MoE with `top_k = 16`,
+        // `pool = 4`, identical router rows, and zeroed indexer projections so every token ties the
+        // MoE router and every step at `seq_len >= 20` ties the indexer pool cut).
+        let (base_kvs, mut tensors) = make_compact_glm5_parts(false, false)?;
+        let mut pos_block = [0u8; Q8_0_BLOCK_BYTES];
+        quantize_q8_0_block(&[1.0_f32; QK8_0], &mut pos_block)?;
+        let row_bytes = 2 * Q8_0_BLOCK_BYTES; // hidden = 64 = 2 Q8_0 blocks
+
+        for (name, dims, _, payload) in &mut tensors {
+            if name == "token_embd.weight" {
+                *dims = vec![64, vocab as u64];
+                *payload = vec![0u8; vocab * row_bytes];
+                // Token 4 -> `+1` on dims `0..32`; tokens 2 and 256 (EOS) -> `+1` on dims `32..64`.
+                payload[4 * row_bytes..4 * row_bytes + Q8_0_BLOCK_BYTES]
+                    .copy_from_slice(&pos_block);
+                for tok in [2usize, eos_id as usize] {
+                    payload[tok * row_bytes + Q8_0_BLOCK_BYTES..(tok + 1) * row_bytes]
+                        .copy_from_slice(&pos_block);
+                }
+            } else if name == "output.weight" {
+                *dims = vec![64, vocab as u64];
+                *payload = vec![0u8; vocab * row_bytes];
+                // Input token 4 makes output rows 2 and 5 tie for max -> chooses `2` (`argmax_tie`).
+                for row in [2usize, 5usize] {
+                    payload[row * row_bytes..row * row_bytes + Q8_0_BLOCK_BYTES]
+                        .copy_from_slice(&pos_block);
+                }
+                // Input tokens 2 or 256 make output rows 256 (EOS) and 257 tie for max -> chooses
+                // `256` (`argmax_tie`).
+                for row in [eos_id as usize, (eos_id as usize) + 1] {
+                    payload[row * row_bytes + Q8_0_BLOCK_BYTES..(row + 1) * row_bytes]
+                        .copy_from_slice(&pos_block);
+                }
+            }
+        }
+
+        let tok_refs: Vec<&str> = tok_strings.iter().map(String::as_str).collect();
+        let empty_merges: [&str; 0] = [];
+
+        let mut kvs: Vec<GgufKv<'_>> = base_kvs
+            .iter()
+            .map(|(k, kv)| match *k {
+                "glm5-next.vocab_size" => GgufKv::U32("glm5-next.vocab_size", vocab as u32),
+                "tokenizer.ggml.eos_token_id" => GgufKv::U32("tokenizer.ggml.eos_token_id", eos_id),
+                _ => *kv,
+            })
+            .collect();
+        kvs.extend_from_slice(&[
+            GgufKv::Str("tokenizer.ggml.model", "gpt2"),
+            GgufKv::Str("tokenizer.ggml.pre", "glm4"),
+            GgufKv::StrArray("tokenizer.ggml.tokens", &tok_refs),
+            GgufKv::I32Array("tokenizer.ggml.token_type", &tok_types),
+            GgufKv::StrArray("tokenizer.ggml.merges", &empty_merges),
+        ]);
+        let td: Vec<GgufTensorData<'_>> = tensors
+            .iter()
+            .map(|(n, d, ty, p)| GgufTensorData {
+                name: n,
+                dims: d,
+                ggml_type: *ty,
+                payload: p,
+            })
+            .collect();
+        write_gguf_file(&path, &kvs, &td)?;
+        let path_str = path.to_str().ok_or("non-UTF-8 tempdir path")?.to_owned();
+
+        // 1. Mid-batch speculative EOS stop (`stop_draft_idx = Some(0)`):
+        //    20-token prompt ending in `[2, 256, 256, 4]` produces `next_token = 2` at prefill
+        //    (`seq_len = 20`), then `--spec-ngram 1 --spec-draft-max 2` drafts `[256, 256]` (`m = 2`,
+        //    `accepted = 2`). `drafts[0] == 256 == EOS` stops mid-batch, dropping `argmax_ties` from
+        //    unemitted columns `1..=2` and rolling back `(router_ties, indexer_cut_ties)` from
+        //    `(23, 4)` to `(21, 2)` to match plain non-speculative decode.
+        let eos_prompt = "6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,2,256,256,4".to_owned();
+        let rep_eos_plain = crate::run_generate(&[
+            path_str.clone(),
+            "--prompt-ids".to_owned(),
+            eos_prompt.clone(),
+            "--max-tokens".to_owned(),
+            "16".to_owned(),
+            "--threads".to_owned(),
+            "2".to_owned(),
+            "--max-seq-len".to_owned(),
+            "64".to_owned(),
+            "--logits-fnv".to_owned(),
+        ])?;
+        let rep_eos_spec = crate::run_generate(&[
+            path_str.clone(),
+            "--prompt-ids".to_owned(),
+            eos_prompt.clone(),
+            "--max-tokens".to_owned(),
+            "16".to_owned(),
+            "--threads".to_owned(),
+            "2".to_owned(),
+            "--max-seq-len".to_owned(),
+            "64".to_owned(),
+            "--spec-ngram".to_owned(),
+            "1".to_owned(),
+            "--spec-draft-max".to_owned(),
+            "2".to_owned(),
+            "--logits-fnv".to_owned(),
+        ])?;
+        assert_eq!(rep_eos_plain.generated_ids, vec![2, eos_id]);
+        assert_eq!(rep_eos_plain.logits_fnv.len(), 2);
+        assert_eq!(
+            (
+                rep_eos_plain.argmax_ties,
+                rep_eos_plain.router_ties,
+                rep_eos_plain.indexer_cut_ties,
+            ),
+            (2, 21, 2)
+        );
+        assert_eq!(rep_eos_spec, rep_eos_plain);
+
+        // 2. Rejected-draft rollback + fixed `--max-tokens` (`--ignore-eos`):
+        //    20-token prompt ending in `[2, 9, 8, 4]` causes n-gram speculation after `2` to draft
+        //    `[9, 8]` (both rejected), then accept `[256]` on subsequent steps. Final `step == 4`
+        //    (`logits_fnv.len() == 5`) suppresses `argmax_ties` (`check_tie = false` -> `4`, not `5`),
+        //    and speculative report matches plain non-speculative decode identically.
+        let max_prompt = "6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,2,9,8,4".to_owned();
+        let rep_max_plain = crate::run_generate(&[
+            path_str.clone(),
+            "--prompt-ids".to_owned(),
+            max_prompt.clone(),
+            "--max-tokens".to_owned(),
+            "4".to_owned(),
+            "--threads".to_owned(),
+            "2".to_owned(),
+            "--max-seq-len".to_owned(),
+            "64".to_owned(),
+            "--ignore-eos".to_owned(),
+            "--logits-fnv".to_owned(),
+            "--profile".to_owned(),
+        ])?;
+        let rep_max_spec = crate::run_generate(&[
+            path_str.clone(),
+            "--prompt-ids".to_owned(),
+            max_prompt,
+            "--max-tokens".to_owned(),
+            "4".to_owned(),
+            "--threads".to_owned(),
+            "2".to_owned(),
+            "--max-seq-len".to_owned(),
+            "64".to_owned(),
+            "--spec-ngram".to_owned(),
+            "1".to_owned(),
+            "--spec-draft-max".to_owned(),
+            "2".to_owned(),
+            "--ignore-eos".to_owned(),
+            "--logits-fnv".to_owned(),
+            "--profile".to_owned(),
+        ])?;
+        assert_eq!(rep_max_plain.generated_ids, vec![2, eos_id, eos_id, eos_id]);
+        assert_eq!(rep_max_plain.logits_fnv.len(), 5);
+        assert_eq!(
+            (
+                rep_max_plain.argmax_ties,
+                rep_max_plain.router_ties,
+                rep_max_plain.indexer_cut_ties,
+            ),
+            (4, 24, 5)
+        );
+        assert_eq!(rep_max_spec, rep_max_plain);
+
+        // 3. Without `--logits-fnv`, tie fields stay `(0, 0, 0)` across plain and speculative runs.
+        let rep_no_fnv = crate::run_generate(&[
+            path_str,
+            "--prompt-ids".to_owned(),
+            eos_prompt,
+            "--max-tokens".to_owned(),
+            "16".to_owned(),
+            "--threads".to_owned(),
+            "2".to_owned(),
+            "--max-seq-len".to_owned(),
+            "64".to_owned(),
+            "--spec-ngram".to_owned(),
+            "1".to_owned(),
+            "--spec-draft-max".to_owned(),
+            "2".to_owned(),
+        ])?;
+        assert_eq!(rep_no_fnv.generated_ids, vec![2, eos_id]);
+        assert_eq!(
+            (
+                rep_no_fnv.argmax_ties,
+                rep_no_fnv.router_ties,
+                rep_no_fnv.indexer_cut_ties,
+            ),
+            (0, 0, 0)
+        );
         Ok(())
     }
 }

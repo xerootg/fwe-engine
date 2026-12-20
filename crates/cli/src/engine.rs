@@ -1217,7 +1217,7 @@ pub(crate) enum ModelCheckpoint {
 }
 
 impl ModelCheckpoint {
-    fn open(model_path: &Path) -> Result<(String, Self), Box<dyn std::error::Error>> {
+    pub(crate) fn open(model_path: &Path) -> Result<(String, Self), Box<dyn std::error::Error>> {
         let is_bundle = model_path.is_dir() || model_path.join(DEFAULT_BUNDLE_MANIFEST).is_file();
         if is_bundle {
             let reader = ModelBundleReader::open(model_path)?;
@@ -1528,9 +1528,8 @@ impl RunnerTelemetry<Glm5GgufModel> for Glm5Runner {
         let ms = |ns: u64| (ns as f64) / 1e6 / d;
         let total_ms = (decode_secs * 1000.0) / d;
         let accounted = ms(p.dot_ns) + ms(p.lm_head_ns);
-        let (router_ties, indexer_ties) = self.selection_ties();
         Some(format!(
-            "Profile (ms/step over {decode_steps} steps, total={total_ms:.2} ms/step): cpu_dot={:.2} ({}) | cpu_lm_head={:.2} ({}) | other={:.2} | router_ties={router_ties} indexer_cut_ties={indexer_ties}",
+            "Profile (ms/step over {decode_steps} steps, total={total_ms:.2} ms/step): cpu_dot={:.2} ({}) | cpu_lm_head={:.2} ({}) | other={:.2}",
             ms(p.dot_ns),
             p.dot_calls,
             ms(p.lm_head_ns),
@@ -1660,13 +1659,13 @@ impl ModelLoaderRegistry {
         })
     }
 
-    /// Opens `model_path` once, resolves its registered [`ModelLoader`], fills in the loader's
-    /// [`ModelLoader::default_kv_precision`] when `kv_precision` is `None`, and returns the
-    /// initialized [`LoadedEngine`].
+    /// Resolves `arch` against this registry, fills in [`ModelLoader::default_kv_precision`] when
+    /// `kv_precision` is `None`, and loads `checkpoint` into a [`LoadedEngine`].
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn load_path(
+    pub(crate) fn load_opened(
         &self,
-        model_path: &Path,
+        arch: &str,
+        checkpoint: ModelCheckpoint,
         threads: usize,
         max_seq_len: usize,
         kv_precision: Option<KvPrecision>,
@@ -1675,8 +1674,7 @@ impl ModelLoaderRegistry {
         use_speculative: bool,
         accel_qsa: bool,
     ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
-        let (arch, checkpoint) = ModelCheckpoint::open(model_path)?;
-        let loader = self.resolve(&arch)?;
+        let loader = self.resolve(arch)?;
         let resolved_kv = kv_precision.unwrap_or_else(|| loader.default_kv_precision());
         let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
             max_seq_len,
@@ -1699,6 +1697,35 @@ impl ModelLoaderRegistry {
             engine,
             kv_precision: resolved_kv,
         })
+    }
+
+    /// Opens `model_path` once, resolves its registered [`ModelLoader`], fills in the loader's
+    /// [`ModelLoader::default_kv_precision`] when `kv_precision` is `None`, and returns the
+    /// initialized [`LoadedEngine`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_path(
+        &self,
+        model_path: &Path,
+        threads: usize,
+        max_seq_len: usize,
+        kv_precision: Option<KvPrecision>,
+        gpu_vram_bytes: u64,
+        fpga_cfg: Option<&FpgaSplitConfig>,
+        use_speculative: bool,
+        accel_qsa: bool,
+    ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
+        let (arch, checkpoint) = ModelCheckpoint::open(model_path)?;
+        self.load_opened(
+            &arch,
+            checkpoint,
+            threads,
+            max_seq_len,
+            kv_precision,
+            gpu_vram_bytes,
+            fpga_cfg,
+            use_speculative,
+            accel_qsa,
+        )
     }
 
     pub(crate) fn inspect_gguf(
