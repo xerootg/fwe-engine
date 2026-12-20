@@ -595,7 +595,11 @@ impl NodeProbeReport {
                         }
                     }
                     MemoryTopologyWire::UnifiedWithCarveOut => {
-                        let expected_mem = vram.saturating_add(gtt);
+                        let expected_mem = vram.checked_add(gtt).ok_or_else(|| {
+                            ProbeError::InvalidReport(
+                                "amdgpu vram_bytes + gtt_bytes overflow".to_owned(),
+                            )
+                        })?;
                         if self.memory_bytes != expected_mem {
                             return Err(ProbeError::InvalidReport(format!(
                                 "unified_with_carve_out amdgpu memory_bytes ({}) must equal vram_bytes + gtt_bytes ({expected_mem})",
@@ -1178,7 +1182,8 @@ fn hip_device_matches_hint(
             hint.expected_vram_bytes,
             hint.expected_gtt_bytes,
             hint.expected_vram_bytes
-                .saturating_add(hint.expected_gtt_bytes),
+                .checked_add(hint.expected_gtt_bytes)
+                .unwrap_or(0),
             hint.system_memory_bytes,
         ];
         return pools
@@ -1905,9 +1910,16 @@ fn read_kfd_topology_summary(
         || gfx_arch
             .as_ref()
             .is_some_and(|g| is_known_rdna_apu_arch(g.as_str()));
+    let lds_bytes = if node.lds_kb > 0 {
+        Some(node.lds_kb.checked_mul(1024).ok_or_else(|| {
+            ProbeError::InvalidSysfs("KFD lds_size_in_kb byte overflow".to_owned())
+        })?)
+    } else {
+        None
+    };
     Ok(Some(KfdTopologySummary {
         gfx_name: gfx_arch.map(|g| g.as_str().to_owned()),
-        lds_bytes: (node.lds_kb > 0).then(|| node.lds_kb.saturating_mul(1024)),
+        lds_bytes,
         is_apu,
     }))
 }
@@ -2156,7 +2168,11 @@ fn probe_node_with(
                     MemoryTopology::Discrete
                 };
                 let memory_bytes = if is_apu {
-                    vram.saturating_add(gtt)
+                    vram.checked_add(gtt).ok_or_else(|| {
+                        ProbeError::InvalidSysfs(
+                            "amdgpu mem_info_vram_total + mem_info_gtt_total overflow".to_owned(),
+                        )
+                    })?
                 } else {
                     vram
                 };
@@ -2235,7 +2251,11 @@ fn probe_node_with(
                 MemoryTopology::Discrete
             };
             let memory_bytes = if is_apu {
-                vram.saturating_add(gtt)
+                vram.checked_add(gtt).ok_or_else(|| {
+                    ProbeError::InvalidSysfs(
+                        "amdgpu mem_info_vram_total + mem_info_gtt_total overflow".to_owned(),
+                    )
+                })?
             } else {
                 vram
             };
@@ -3513,6 +3533,46 @@ mod tests {
         assert_eq!(
             crat_live_report.memory_bytes,
             4_294_967_296 + 171_798_691_840
+        );
+
+        // Overflowing `vram_bytes + gtt_bytes` (e.g. `u64::MAX` MMIO sentinel) and overflowing
+        // KFD `lds_size_in_kb` fail instead of saturating to `u64::MAX`.
+        let mut overflow_apu_report = crat_report;
+        overflow_apu_report.vram_bytes = Some(u64::MAX);
+        overflow_apu_report.gtt_bytes = Some(4096);
+        overflow_apu_report.memory_bytes = u64::MAX;
+        assert!(overflow_apu_report.validated().is_err());
+
+        fs::write(
+            amd_card.join("mem_info_vram_total"),
+            format!("{}\n", u64::MAX),
+        )?;
+        assert!(
+            probe_node_with(
+                &kfd_cfg,
+                ProbeArch::Amd64,
+                4096,
+                &StubRuntimeProbe::default(),
+            )
+            .is_err()
+        );
+        fs::write(amd_card.join("mem_info_vram_total"), "4294967296\n")?;
+
+        fs::write(
+            kfd_gpu.join("properties"),
+            format!(
+                "cpu_cores_count 0\nsimd_count 80\nmem_banks_count 0\ngfx_target_version 110501\nlds_size_in_kb {}\n",
+                u64::MAX
+            ),
+        )?;
+        assert!(
+            probe_node_with(
+                &kfd_cfg,
+                ProbeArch::Amd64,
+                4096,
+                &StubRuntimeProbe::default(),
+            )
+            .is_err()
         );
 
         fs::write(
