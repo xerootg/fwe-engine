@@ -31,11 +31,11 @@ use fwe_core::glm5_mla::{
     FA_TILE, MlaAttendScratch, MlaError, MlaProjectScratch, MlaWeights, latent_to_cache,
 };
 use fwe_core::kda::{KDA_CONV_KERNEL, KdaError, KdaState, KdaWeights};
-use fwe_core::quant::QuantError;
+use fwe_core::quant::{QuantError, f32_to_f16};
 use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
 use crate::cache::{CacheError, LayerCache};
-use crate::runner::ModelRunner;
+use crate::runner::{DraftHead, ModelRunner};
 use crate::seq_state::{SeqFamily, SeqState};
 use crate::stage_digest::{StageDigest, StageId, fork_fnv1a64_f32, fork_fnv1a64_update_f32};
 
@@ -112,6 +112,40 @@ pub struct Glm5TrunkLayerWeights<'a> {
     pub ffn: Glm5FfnWeights<'a>,
 }
 
+/// Borrowed weights for the GLM-5.3-Flash NextN (`blk.{n_layer}`) Multi-Token Prediction block
+/// (`SPEC.md` §10 / reference fork `graph_mtp`).
+#[derive(Debug, Clone, Copy)]
+pub struct Glm5NextnWeights<'a> {
+    pub enorm: &'a [f32],
+    pub hnorm: &'a [f32],
+    pub eh_proj: DotMatrix<'a>,
+    pub attn_norm: &'a [f32],
+    pub mla: MlaWeights<'a>,
+    pub indexer: IndexerWeights<'a>,
+    pub ffn_norm: &'a [f32],
+    pub moe: Glm5Moe<'a>,
+    pub shared_head_norm: &'a [f32],
+}
+
+/// Zero-allocation inspection view of the intermediate `graph_mtp` tensors from the most recent
+/// committed [`DraftHead::forward_mtp_draft_from_trunk_col`] or
+/// [`DraftHead::forward_mtp_draft_from_mtp_hidden`] call on [`Glm5Runner`].
+#[derive(Debug, Clone, Copy)]
+pub struct Glm5MtpStageView<'a> {
+    pub tok_embd: &'a [f32],
+    pub enorm: &'a [f32],
+    pub hnorm: &'a [f32],
+    pub eh_proj: &'a [f32],
+    pub attn_norm: &'a [f32],
+    pub attn_out: &'a [f32],
+    pub ffn_inp: &'a [f32],
+    pub ffn_norm: &'a [f32],
+    pub ffn_out: &'a [f32],
+    pub post_ffn: &'a [f32],
+    pub h_nextn: &'a [f32],
+    pub logits: &'a [f32],
+}
+
 /// Weight and row-projection provider for [`Glm5Runner`].
 pub trait Glm5WeightProvider {
     /// Model configuration validated at load time.
@@ -125,12 +159,26 @@ pub trait Glm5WeightProvider {
     /// Writes the dequantized `[hidden]` token embedding row for `token_id` into `dst`.
     fn embed_token(&self, token_id: u32, dst: &mut [f32]) -> Result<(), Glm5RunnerError>;
 
+    /// Writes the dequantized `[hidden]` NextN token embedding row (`nextn.embed_tokens`, falling
+    /// back to `token_embd`) for `token_id` into `dst`.
+    fn embed_mtp_token(&self, token_id: u32, dst: &mut [f32]) -> Result<(), Glm5RunnerError> {
+        self.embed_token(token_id, dst)
+    }
+
     /// Splits `self` into borrowed weights for trunk layer `layer` (`0..config.spec().layers()`)
     /// and a mutable [`Glm5MatrixOps`] handle for zero-lock row-parallel projections.
     fn trunk_layer_and_ops(
         &mut self,
         layer: usize,
     ) -> Result<(Glm5TrunkLayerWeights<'_>, &mut dyn Glm5MatrixOps), Glm5RunnerError>;
+
+    /// Splits `self` into borrowed weights for the NextN (`blk.{n_layer}`) draft block and a
+    /// mutable [`Glm5MatrixOps`] handle for zero-lock row-parallel projections.
+    fn nextn_layer_and_ops(
+        &mut self,
+    ) -> Result<(Glm5NextnWeights<'_>, &mut dyn Glm5MatrixOps), Glm5RunnerError> {
+        Err(Glm5RunnerError::MtpNotConfigured)
+    }
 
     /// Trunk final RMSNorm weight (`output_norm.weight`, `[hidden]`).
     fn output_norm(&self) -> &[f32];
@@ -142,6 +190,17 @@ pub trait Glm5WeightProvider {
         xq_scratch: &mut [u8],
         logits_out: &mut [f32],
     ) -> Result<(), Glm5RunnerError>;
+
+    /// Projects `[hidden]` post-`shared_head_norm` NextN hidden state (`nextn.shared_head_head`,
+    /// falling back to `output`) into `[vocab_size]` `logits_out`.
+    fn project_mtp_lm_head(
+        &mut self,
+        hidden: &[f32],
+        xq_scratch: &mut [u8],
+        logits_out: &mut [f32],
+    ) -> Result<(), Glm5RunnerError> {
+        self.project_lm_head(hidden, xq_scratch, logits_out)
+    }
 
     /// True when device-resident state prevents pointer-swapping [`SeqState`] across conversations.
     fn has_accel_state(&self) -> bool {
@@ -182,6 +241,8 @@ pub enum Glm5RunnerError {
     CachePoisoned,
     InvalidSnapshot,
     MtpNotConfigured,
+    MtpPositionMismatch { expected: usize, actual: usize },
+    MtpHiddenUnavailable,
 }
 
 impl fmt::Display for Glm5RunnerError {
@@ -252,6 +313,13 @@ impl fmt::Display for Glm5RunnerError {
                 f.write_str("snapshot is uncaptured, stale, or mismatched with cache geometry")
             }
             Self::MtpNotConfigured => f.write_str("NextN draft block is not configured"),
+            Self::MtpPositionMismatch { expected, actual } => write!(
+                f,
+                "NextN draft position mismatch: expected {expected}, got {actual}"
+            ),
+            Self::MtpHiddenUnavailable => {
+                f.write_str("NextN draft hidden state is unavailable for chained step or seed")
+            }
         }
     }
 }
@@ -498,9 +566,12 @@ pub struct Glm5TrunkSnapshot {
     cache_id: u64,
     generation: Option<u64>,
     seq_len: usize,
+    first_token: Option<u32>,
     mtp_seq_len: Option<usize>,
     router_ties: u64,
     indexer_cut_ties: u64,
+    mtp_router_ties: u64,
+    mtp_indexer_cut_ties: u64,
     saved_col0_pos: Option<usize>,
     saved_col0_hidden: Box<[f32]>,
     saved_col0_hc_mean: Box<[f32]>,
@@ -694,16 +765,20 @@ pub struct Glm5Cache {
     config: Glm5Config,
     max_seq_len: usize,
     seq_len: usize,
+    first_token: Option<u32>,
     router_ties: u64,
     indexer_cut_ties: u64,
+    mtp_router_ties: u64,
+    mtp_indexer_cut_ties: u64,
     poisoned: bool,
     last_hc_mean: Box<[f32]>,
     has_last_hc_mean: bool,
     layers: Vec<Glm5LayerSlot>,
     mtp_mla: Option<MlaLatentBuffer>,
     mtp_indexer: Option<Box<KpoolIndexerCache>>,
-    /// Full `[max_seq_len][2 * idx_head_dim]` F16 key+gate history for the single NextN MTP
-    /// indexer so [`LayerCache::rollback_mtp_to`] can rewind across closed pool boundaries in O(1).
+    /// Full `[max_seq_len + 1][2 * idx_head_dim]` F16 key+gate history for the single NextN MTP
+    /// indexer (including cell `0`'s `(prompt[0], h = 0)` seed) so [`LayerCache::rollback_mtp_to`]
+    /// can rewind across closed pool boundaries in O(1).
     mtp_indexer_history: Option<Box<[u16]>>,
 }
 
@@ -754,16 +829,19 @@ impl Glm5Cache {
         }
 
         let (mtp_mla, mtp_indexer, mtp_indexer_history) = if nextn == 1 {
+            let mtp_max_cells = max_seq_len
+                .checked_add(1)
+                .ok_or(CacheError::CapacityOverflow)?;
             let hist_len = checked_alloc_elems::<u16>(
-                max_seq_len
+                mtp_max_cells
                     .checked_mul(2)
                     .and_then(|n| n.checked_mul(idx_spec.head_dim())),
             )?;
             (
-                Some(MlaLatentBuffer::new(mla_spec.latent(), max_seq_len)?),
+                Some(MlaLatentBuffer::new(mla_spec.latent(), mtp_max_cells)?),
                 Some(Box::new(KpoolIndexerCache::with_capacity(
                     &idx_spec,
-                    max_seq_len,
+                    mtp_max_cells,
                 )?)),
                 Some(vec![0_u16; hist_len].into_boxed_slice()),
             )
@@ -778,8 +856,11 @@ impl Glm5Cache {
             config,
             max_seq_len,
             seq_len: 0,
+            first_token: None,
             router_ties: 0,
             indexer_cut_ties: 0,
+            mtp_router_ties: 0,
+            mtp_indexer_cut_ties: 0,
             poisoned: false,
             last_hc_mean,
             has_last_hc_mean: false,
@@ -910,8 +991,11 @@ impl Glm5Cache {
         }
         self.last_hc_mean.fill(0.0);
         self.has_last_hc_mean = false;
+        self.first_token = None;
         self.router_ties = 0;
         self.indexer_cut_ties = 0;
+        self.mtp_router_ties = 0;
+        self.mtp_indexer_cut_ties = 0;
         self.seq_len = snapshot.seq_len;
         self.poisoned = false;
         self.generation = self.generation.wrapping_add(1);
@@ -1007,8 +1091,11 @@ impl LayerCache for Glm5Cache {
 
     fn reset(&mut self) {
         self.seq_len = 0;
+        self.first_token = None;
         self.router_ties = 0;
         self.indexer_cut_ties = 0;
+        self.mtp_router_ties = 0;
+        self.mtp_indexer_cut_ties = 0;
         self.poisoned = false;
         self.last_hc_mean.fill(0.0);
         self.has_last_hc_mean = false;
@@ -1080,9 +1167,12 @@ impl LayerCache for Glm5Cache {
             cache_id: self.cache_id,
             generation: None,
             seq_len: 0,
+            first_token: None,
             mtp_seq_len: self.mtp_mla.as_ref().map(|_| 0),
             router_ties: 0,
             indexer_cut_ties: 0,
+            mtp_router_ties: 0,
+            mtp_indexer_cut_ties: 0,
             saved_col0_pos: None,
             saved_col0_hidden: vec![0.0_f32; self.config.hidden()].into_boxed_slice(),
             saved_col0_hc_mean: vec![0.0_f32; self.config.hidden()].into_boxed_slice(),
@@ -1139,9 +1229,12 @@ impl LayerCache for Glm5Cache {
         }
 
         snapshot.seq_len = self.seq_len;
+        snapshot.first_token = self.first_token;
         snapshot.mtp_seq_len = self.mtp_seq_len();
         snapshot.router_ties = self.router_ties;
         snapshot.indexer_cut_ties = self.indexer_cut_ties;
+        snapshot.mtp_router_ties = self.mtp_router_ties;
+        snapshot.mtp_indexer_cut_ties = self.mtp_indexer_cut_ties;
         snapshot.saved_col0_pos = None;
         snapshot.generation = Some(self.generation);
         Ok(())
@@ -1238,8 +1331,15 @@ impl LayerCache for Glm5Cache {
             self.has_last_hc_mean = false;
         }
         self.seq_len = snapshot.seq_len;
+        self.first_token = if snapshot.seq_len == 0 {
+            None
+        } else {
+            snapshot.first_token
+        };
         self.router_ties = snapshot.router_ties;
         self.indexer_cut_ties = snapshot.indexer_cut_ties;
+        self.mtp_router_ties = snapshot.mtp_router_ties;
+        self.mtp_indexer_cut_ties = snapshot.mtp_indexer_cut_ties;
         self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
@@ -1331,6 +1431,12 @@ struct Glm5Scratch {
     normed_cols: Box<[f32]>,
     sublayer_cols: Box<[f32]>,
     trunk_out_cols: Box<[f32]>,
+    mtp_zero_h: Box<[f32]>,
+    mtp_eh_concat: Box<[f32]>,
+    mtp_inp_sa: Box<[f32]>,
+    mtp_ffn_inp: Box<[f32]>,
+    mtp_post_ffn: Box<[f32]>,
+    mtp_h_nextn: Box<[f32]>,
     q_resid: Box<[f32]>,
     mla_latent: Box<[f32]>,
     mla_queries: Box<[f32]>,
@@ -1351,6 +1457,7 @@ impl Glm5Scratch {
         max_batch_cols: usize,
     ) -> Result<Self, Glm5RunnerError> {
         let hidden = checked_alloc_elems::<f32>(Some(config.hidden()))?;
+        let two_hidden = checked_alloc_elems::<f32>(hidden.checked_mul(2))?;
         let hc_dim = checked_alloc_elems::<f32>(hidden.checked_mul(HC_STREAMS))?;
         let streams_len = checked_alloc_elems::<f32>(max_batch_cols.checked_mul(hc_dim))?;
         let cols_hidden = checked_alloc_elems::<f32>(max_batch_cols.checked_mul(hidden))?;
@@ -1358,11 +1465,24 @@ impl Glm5Scratch {
         let q_row = checked_alloc_elems::<f32>(mla.heads().checked_mul(mla.latent()))?;
         let mla_batch_len = checked_alloc_elems::<f32>(max_batch_cols.checked_mul(q_row))?;
         let mla_val_len = checked_alloc_elems::<f32>(mla.heads().checked_mul(mla.value_dim()))?;
+        let max_cells = if config.spec().nextn_layers() > 0 {
+            max_seq_len
+                .checked_add(1)
+                .ok_or(CacheError::CapacityOverflow)?
+        } else {
+            max_seq_len
+        };
         let padded_cells_cap = max_seq_len
             .checked_next_multiple_of(GLM5_KV_PAD)
             .ok_or(CacheError::CapacityOverflow)?;
-        let attends_len =
-            checked_alloc_elems::<bool>(max_batch_cols.checked_mul(padded_cells_cap))?;
+        let mtp_padded_cap = max_cells
+            .checked_next_multiple_of(GLM5_KV_PAD)
+            .ok_or(CacheError::CapacityOverflow)?;
+        let attends_len = checked_alloc_elems::<bool>(
+            max_batch_cols
+                .checked_mul(padded_cells_cap)
+                .map(|n| n.max(mtp_padded_cap)),
+        )?;
         let _ = checked_alloc_elems::<HcCoefficients>(Some(max_batch_cols))?;
         let vocab_len = checked_alloc_elems::<f32>(Some(config.vocab_size()))?;
         let q_rank_len = checked_alloc_elems::<f32>(Some(mla.q_rank()))?;
@@ -1386,7 +1506,7 @@ impl Glm5Scratch {
             .max(mla.latent())
             .max(mla.q_rank())
             .max(mla.key_dim())
-            .max(hidden.saturating_mul(2));
+            .max(two_hidden);
         let xq_bytes = checked_alloc_elems::<u8>(max_activation_scratch_bytes(max_proj_cols))?;
 
         Ok(Self {
@@ -1401,6 +1521,12 @@ impl Glm5Scratch {
             normed_cols: vec![0.0; cols_hidden].into_boxed_slice(),
             sublayer_cols: vec![0.0; cols_hidden].into_boxed_slice(),
             trunk_out_cols: vec![0.0; cols_hidden].into_boxed_slice(),
+            mtp_zero_h: vec![0.0; hidden].into_boxed_slice(),
+            mtp_eh_concat: vec![0.0; two_hidden].into_boxed_slice(),
+            mtp_inp_sa: vec![0.0; hidden].into_boxed_slice(),
+            mtp_ffn_inp: vec![0.0; hidden].into_boxed_slice(),
+            mtp_post_ffn: vec![0.0; hidden].into_boxed_slice(),
+            mtp_h_nextn: vec![0.0; hidden].into_boxed_slice(),
             q_resid: vec![0.0; q_rank_len].into_boxed_slice(),
             mla_latent: vec![0.0; latent_len].into_boxed_slice(),
             mla_queries: vec![0.0; mla_batch_len].into_boxed_slice(),
@@ -1409,7 +1535,7 @@ impl Glm5Scratch {
             attends: vec![false; attends_len].into_boxed_slice(),
             mla_proj: MlaProjectScratch::new(&mla),
             mla_attend: MlaAttendScratch::new(&mla),
-            idx: IndexerRunnerScratch::new(&config.indexer(), max_seq_len)?,
+            idx: IndexerRunnerScratch::new(&config.indexer(), max_cells)?,
             ffn: Glm5FfnScratch::new(hidden, max_inter, num_experts, top_k),
             logits: vec![0.0; vocab_len].into_boxed_slice(),
         })
@@ -1426,6 +1552,12 @@ impl Glm5Scratch {
             + core::mem::size_of_val(&*self.normed_cols)
             + core::mem::size_of_val(&*self.sublayer_cols)
             + core::mem::size_of_val(&*self.trunk_out_cols)
+            + core::mem::size_of_val(&*self.mtp_zero_h)
+            + core::mem::size_of_val(&*self.mtp_eh_concat)
+            + core::mem::size_of_val(&*self.mtp_inp_sa)
+            + core::mem::size_of_val(&*self.mtp_ffn_inp)
+            + core::mem::size_of_val(&*self.mtp_post_ffn)
+            + core::mem::size_of_val(&*self.mtp_h_nextn)
             + core::mem::size_of_val(&*self.q_resid)
             + core::mem::size_of_val(&*self.mla_latent)
             + core::mem::size_of_val(&*self.mla_queries)
@@ -1440,7 +1572,7 @@ impl Glm5Scratch {
     }
 }
 
-/// Stateful, zero-hot-path-allocation trunk runner for GLM-5.3-Flash (`glm5-next`).
+/// Stateful, zero-hot-path-allocation trunk and NextN MTP runner for GLM-5.3-Flash (`glm5-next`).
 #[derive(Debug)]
 pub struct Glm5Runner {
     config: Glm5Config,
@@ -1450,6 +1582,7 @@ pub struct Glm5Runner {
     seq: Box<SeqState<Glm5Cache>>,
     scratch: Box<Glm5Scratch>,
     accel_state_latched: bool,
+    has_last_mtp_stages: bool,
     stage_digests_enabled: bool,
     stage_digests: Vec<(StageId, u64)>,
 }
@@ -1498,6 +1631,7 @@ impl Glm5Runner {
             seq,
             scratch,
             accel_state_latched: false,
+            has_last_mtp_stages: false,
             stage_digests_enabled: false,
             stage_digests: Vec::with_capacity(stage_cap),
         }))
@@ -1525,24 +1659,73 @@ impl Glm5Runner {
         self.seq.cache()
     }
 
-    /// Count of committed MoE router columns on the bound sequence where two chosen experts tied
-    /// or the `top_k`-th chosen expert tied a rejected expert at the cut.
+    /// Count of committed trunk MoE router columns on the bound sequence where two chosen experts
+    /// tied or the `top_k`-th chosen expert tied a rejected expert at the cut.
     #[must_use]
     pub fn router_ties(&self) -> u64 {
         self.seq.cache().router_ties
     }
 
-    /// Count of committed over-budget DSA indexer queries on the bound sequence whose budget cut
-    /// fell on equal pool scores.
+    /// Count of committed over-budget trunk DSA indexer queries on the bound sequence whose budget
+    /// cut fell on equal pool scores.
     #[must_use]
     pub fn indexer_cut_ties(&self) -> u64 {
         self.seq.cache().indexer_cut_ties
+    }
+
+    /// Count of NextN draft-head MoE router columns on the bound sequence that observed a tie.
+    #[must_use]
+    pub fn mtp_router_ties(&self) -> u64 {
+        self.seq.cache().mtp_router_ties
+    }
+
+    /// Count of NextN draft-head over-budget DSA indexer queries on the bound sequence whose
+    /// budget cut fell on equal pool scores.
+    #[must_use]
+    pub fn mtp_indexer_cut_ties(&self) -> u64 {
+        self.seq.cache().mtp_indexer_cut_ties
+    }
+
+    /// Cumulative `(mtp_router_ties, mtp_indexer_cut_ties)` observed on the NextN draft head.
+    #[must_use]
+    pub fn mtp_selection_ties(&self) -> (u64, u64) {
+        (self.mtp_router_ties(), self.mtp_indexer_cut_ties())
+    }
+
+    /// Intermediate `graph_mtp` tensors from the most recent committed `forward_mtp_draft_*` call
+    /// on this runner, or `None` when cleared by any intervening trunk pass, KV sync, rollback,
+    /// restore, sequence swap, or reset.
+    #[must_use]
+    pub fn last_mtp_stages(&self) -> Option<Glm5MtpStageView<'_>> {
+        if !self.has_last_mtp_stages
+            || self.seq.cache().is_poisoned()
+            || self.seq.draft().pos().is_none()
+        {
+            return None;
+        }
+        let hidden = self.config.hidden();
+        Some(Glm5MtpStageView {
+            tok_embd: &self.scratch.embed_row[..hidden],
+            enorm: &self.scratch.mtp_eh_concat[..hidden],
+            hnorm: &self.scratch.mtp_eh_concat[hidden..2 * hidden],
+            eh_proj: &self.scratch.mtp_inp_sa[..hidden],
+            attn_norm: &self.scratch.normed_cols[hidden..2 * hidden],
+            attn_out: &self.scratch.sublayer_cols[..hidden],
+            ffn_inp: &self.scratch.mtp_ffn_inp[..hidden],
+            ffn_norm: &self.scratch.normed_cols[..hidden],
+            ffn_out: &self.scratch.collapsed[..hidden],
+            post_ffn: &self.scratch.mtp_post_ffn[..hidden],
+            h_nextn: self.seq.draft().values(),
+            logits: &self.scratch.logits,
+        })
     }
 
     pub fn reset_tie_counts(&mut self) {
         let cache = self.seq.cache_mut();
         cache.router_ties = 0;
         cache.indexer_cut_ties = 0;
+        cache.mtp_router_ties = 0;
+        cache.mtp_indexer_cut_ties = 0;
     }
 
     /// Total heap bytes allocated across the bound [`SeqState<Glm5Cache>`] and runner scratch.
@@ -1587,6 +1770,7 @@ impl Glm5Runner {
         weights: &mut W,
         snapshot: &Glm5PrefixSnapshot,
     ) -> Result<(), Glm5RunnerError> {
+        self.has_last_mtp_stages = false;
         self.stage_digests.clear();
         if weights.config() != &self.config {
             return Err(Glm5RunnerError::ConfigMismatch);
@@ -2121,6 +2305,9 @@ impl Glm5Runner {
                 }
             }
 
+            if start_pos == 0 {
+                cache.first_token = Some(tokens[0]);
+            }
             cache.seq_len = start_pos + k;
             Ok(())
         })();
@@ -2186,6 +2373,7 @@ impl ModelRunner for Glm5Runner {
             return Err(Glm5RunnerError::SequenceFamilyMismatch);
         }
         core::mem::swap(&mut self.seq, seq);
+        self.has_last_mtp_stages = false;
         self.stage_digests.clear();
         Ok(())
     }
@@ -2195,6 +2383,7 @@ impl ModelRunner for Glm5Runner {
     }
 
     fn reset(&mut self, weights: &mut Self::Weights) -> Result<(), Self::Error> {
+        self.has_last_mtp_stages = false;
         self.stage_digests.clear();
         if weights.config() != &self.config {
             return Err(Glm5RunnerError::ConfigMismatch);
@@ -2266,6 +2455,7 @@ impl ModelRunner for Glm5Runner {
         }
         let k = tokens.len();
         let hidden = self.config.hidden();
+        self.has_last_mtp_stages = false;
         self.seq.trunk_mut().clear();
         self.seq.draft_mut().clear();
 
@@ -2319,6 +2509,7 @@ impl ModelRunner for Glm5Runner {
         weights: &mut Self::Weights,
         trunk_col: usize,
     ) -> Result<&[f32], Self::Error> {
+        self.has_last_mtp_stages = false;
         self.stage_digests.clear();
         if weights.config() != &self.config {
             return Err(Glm5RunnerError::ConfigMismatch);
@@ -2370,6 +2561,7 @@ impl ModelRunner for Glm5Runner {
         let start_pos = self.seq.cache().seq_len();
         snap_col0.generation = None;
         snap_col0.saved_col0_pos = None;
+        self.has_last_mtp_stages = false;
         self.seq.trunk_mut().clear();
         self.seq.draft_mut().clear();
 
@@ -2433,6 +2625,7 @@ impl ModelRunner for Glm5Runner {
         weights: &mut Self::Weights,
         snapshot: &Glm5TrunkSnapshot,
     ) -> Result<(), Self::Error> {
+        self.has_last_mtp_stages = false;
         self.stage_digests.clear();
         if weights.config() != &self.config {
             return Err(Glm5RunnerError::ConfigMismatch);
@@ -2449,6 +2642,549 @@ impl ModelRunner for Glm5Runner {
         } else {
             self.seq.trunk_mut().clear();
         }
+        self.has_last_mtp_stages = false;
+        self.seq.draft_mut().clear();
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Glm5MtpHiddenSource {
+    TrunkCol(usize),
+    LastDraftHidden,
+}
+
+impl Glm5Runner {
+    fn validate_mtp_call<W: Glm5WeightProvider + ?Sized>(
+        &mut self,
+        weights: &W,
+        source: Glm5MtpHiddenSource,
+        token_id: u32,
+        pos: u32,
+    ) -> Result<(usize, usize), Glm5RunnerError> {
+        if weights.config() != &self.config {
+            return Err(Glm5RunnerError::ConfigMismatch);
+        }
+        if self.config.spec().nextn_layers() == 0 {
+            return Err(Glm5RunnerError::MtpNotConfigured);
+        }
+        if self.seq.cache().is_poisoned() {
+            return Err(Glm5RunnerError::CachePoisoned);
+        }
+        if (token_id as usize) >= self.config.vocab_size() {
+            return Err(Glm5RunnerError::TokenOutOfVocabulary {
+                token_id,
+                vocab_size: self.config.vocab_size(),
+            });
+        }
+        let (Some(mla), Some(idx)) = (
+            self.seq.cache().mtp_mla.as_ref(),
+            self.seq.cache().mtp_indexer.as_ref(),
+        ) else {
+            return Err(Glm5RunnerError::MtpNotConfigured);
+        };
+        let raw_cells = mla.seq_len();
+        if raw_cells != idx.tokens() || raw_cells == 1 {
+            self.seq.cache_mut().poisoned = true;
+            return Err(Glm5RunnerError::CachePoisoned);
+        }
+        let logical_pos = raw_cells.saturating_sub(1);
+        if logical_pos >= self.max_seq_len {
+            return Err(CacheError::SequenceFull {
+                max_seq_len: self.max_seq_len,
+            }
+            .into());
+        }
+        match source {
+            Glm5MtpHiddenSource::TrunkCol(trunk_col) => {
+                let valid_cols = self.seq.trunk().cols();
+                if trunk_col >= valid_cols {
+                    return Err(Glm5RunnerError::InvalidTrunkColumn {
+                        col: trunk_col,
+                        valid_cols,
+                    });
+                }
+                let abs_pos = self
+                    .seq
+                    .trunk()
+                    .start_pos()
+                    .checked_add(trunk_col)
+                    .ok_or(CacheError::CapacityOverflow)?;
+                if abs_pos != logical_pos {
+                    return Err(Glm5RunnerError::MtpPositionMismatch {
+                        expected: logical_pos,
+                        actual: abs_pos,
+                    });
+                }
+                if raw_cells == 0 && self.seq.cache().first_token.is_none() {
+                    return Err(Glm5RunnerError::MtpHiddenUnavailable);
+                }
+            }
+            Glm5MtpHiddenSource::LastDraftHidden => {
+                let prev_pos = self
+                    .seq
+                    .draft()
+                    .pos()
+                    .ok_or(Glm5RunnerError::MtpHiddenUnavailable)?;
+                let next_pos = prev_pos
+                    .checked_add(1)
+                    .ok_or(CacheError::CapacityOverflow)?;
+                if next_pos != logical_pos {
+                    return Err(Glm5RunnerError::MtpPositionMismatch {
+                        expected: logical_pos,
+                        actual: next_pos,
+                    });
+                }
+            }
+        }
+        let caller_pos = usize::try_from(pos).map_err(|_| CacheError::CapacityOverflow)?;
+        if caller_pos != logical_pos {
+            return Err(Glm5RunnerError::MtpPositionMismatch {
+                expected: logical_pos,
+                actual: caller_pos,
+            });
+        }
+        Ok((raw_cells, logical_pos))
+    }
+
+    fn validate_nextn_weights(
+        config: &Glm5Config,
+        nw: &Glm5NextnWeights<'_>,
+    ) -> Result<(), Glm5RunnerError> {
+        let hidden = config.hidden();
+        for (what, slice) in [
+            ("nextn.enorm.weight", nw.enorm),
+            ("nextn.hnorm.weight", nw.hnorm),
+            ("blk.nextn.attn_norm.weight", nw.attn_norm),
+            ("blk.nextn.ffn_norm.weight", nw.ffn_norm),
+            ("nextn.shared_head_norm.weight", nw.shared_head_norm),
+        ] {
+            if slice.len() != hidden {
+                return Err(Glm5Error::Length {
+                    what,
+                    expected: hidden,
+                    actual: slice.len(),
+                }
+                .into());
+            }
+        }
+        nw.eh_proj.check_shape(hidden, 2 * hidden)?;
+        Ok(())
+    }
+
+    /// Evaluates one cell (`cell = mtp_mla.seq_len()`) of the NextN (`graph_mtp`) block with
+    /// `(token_id, h_prev)`:
+    /// 1. `e_norm = rms_norm(embed_mtp(token_id)) * enorm`
+    /// 2. `h_norm = rms_norm(h_prev) * hnorm`
+    /// 3. `inp_sa = eh_proj @ concat(e_norm, h_norm)`
+    /// 4. `attn_in = rms_norm(inp_sa) * attn_norm` -> MLA latent + k-pool indexer push
+    /// 5. When `compute_output` is `true`: sparse indexer top-512 + `n == 1` MLA attend + `v_b`/out
+    ///    -> plain residual `ffn_inp = attn_out + inp_sa` -> `rms_norm(ffn_inp) * ffn_norm` ->
+    ///    MoE + shared expert -> plain residual `post_ffn = ffn_out + ffn_inp` ->
+    ///    `h_nextn = rms_norm(post_ffn) * shared_head_norm`.
+    fn step_nextn_cell<W: Glm5WeightProvider + ?Sized>(
+        config: &Glm5Config,
+        cache: &mut Glm5Cache,
+        scratch: &mut Glm5Scratch,
+        weights: &mut W,
+        token_id: u32,
+        use_staged_h: bool,
+        compute_output: bool,
+    ) -> Result<(), Glm5RunnerError> {
+        let hidden = config.hidden();
+        let spec = config.spec();
+        let mla_spec = config.mla();
+        let idx_spec = config.indexer();
+        let d_idx = idx_spec.head_dim();
+        let q_row = mla_spec.heads() * mla_spec.latent();
+        let num_threads = weights.threads();
+
+        weights.embed_mtp_token(token_id, &mut scratch.embed_row[..hidden])?;
+        let (nw, ops) = weights.nextn_layer_and_ops()?;
+        Self::validate_nextn_weights(config, &nw)?;
+
+        let (e_norm, h_norm) = scratch.mtp_eh_concat[..2 * hidden].split_at_mut(hidden);
+        rms_norm(&scratch.embed_row[..hidden], spec.rms_eps(), e_norm)?;
+        for (v, &w) in e_norm.iter_mut().zip(nw.enorm) {
+            *v *= w;
+        }
+        let h_input = if use_staged_h {
+            &scratch.mtp_h_nextn[..hidden]
+        } else {
+            &scratch.mtp_zero_h[..hidden]
+        };
+        rms_norm(h_input, spec.rms_eps(), h_norm)?;
+        for (v, &w) in h_norm.iter_mut().zip(nw.hnorm) {
+            *v *= w;
+        }
+
+        ops.dot_mat_vec(
+            nw.eh_proj,
+            &scratch.mtp_eh_concat[..2 * hidden],
+            &mut scratch.xq,
+            &mut scratch.mtp_inp_sa[..hidden],
+        )?;
+
+        // Store `mtp_attn_norm` in `normed_cols[hidden..2 * hidden]` (capacity >= 32 * hidden) so
+        // `normed_cols[0..hidden]` remains free for `mtp_ffn_norm` and both remain inspectable via
+        // `last_mtp_stages()`.
+        let attn_in = &mut scratch.normed_cols[hidden..2 * hidden];
+        rms_norm(&scratch.mtp_inp_sa[..hidden], spec.rms_eps(), attn_in)?;
+        for (v, &w) in attn_in.iter_mut().zip(nw.attn_norm) {
+            *v *= w;
+        }
+
+        let (Some(mtp_mla), Some(mtp_idx), Some(mtp_hist)) = (
+            cache.mtp_mla.as_mut(),
+            cache.mtp_indexer.as_mut(),
+            cache.mtp_indexer_history.as_mut(),
+        ) else {
+            return Err(Glm5RunnerError::MtpNotConfigured);
+        };
+        let cell = mtp_mla.seq_len();
+        let q_col = &mut scratch.mla_queries[..q_row];
+        mla_spec.project_into_with_ops::<_, Glm5RunnerError, _>(
+            &nw.mla,
+            attn_in,
+            &mut scratch.xq,
+            &mut scratch.mla_proj,
+            &mut scratch.q_resid,
+            q_col,
+            &mut scratch.mla_latent,
+            |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
+        )?;
+        mtp_mla.push_latent(&scratch.mla_latent)?;
+
+        idx_spec.project_into_with_ops::<_, Glm5RunnerError, _>(
+            &nw.indexer,
+            attn_in,
+            &scratch.q_resid,
+            &mut scratch.xq,
+            &mut scratch.idx.raw_key,
+            &mut scratch.idx.q,
+            &mut scratch.idx.key,
+            &mut scratch.idx.gate,
+            &mut scratch.idx.weights,
+            |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
+        )?;
+        let hist_row = &mut mtp_hist[cell * 2 * d_idx..(cell + 1) * 2 * d_idx];
+        for (dst, &v) in hist_row[..d_idx].iter_mut().zip(&scratch.idx.key) {
+            *dst = f32_to_f16(v);
+        }
+        for (dst, &v) in hist_row[d_idx..].iter_mut().zip(&scratch.idx.gate) {
+            *dst = f32_to_f16(v);
+        }
+        mtp_idx.push_with_scratch(
+            &idx_spec,
+            &nw.indexer,
+            &scratch.idx.key,
+            &scratch.idx.gate,
+            &mut scratch.idx.pool_logits_probs,
+            &mut scratch.idx.pooled_tmp,
+        )?;
+
+        if !compute_output {
+            return Ok(());
+        }
+
+        let visible = idx_spec.visible_pools(cell);
+        idx_spec.scores_with_scratch(
+            mtp_idx,
+            cell,
+            &scratch.idx.q,
+            &scratch.idx.weights,
+            &mut scratch.idx.score_key,
+            &mut scratch.idx.scores[..visible],
+        )?;
+        let col_n_kv = mtp_mla.padded_cells();
+        let attends_row = &mut scratch.attends[..col_n_kv];
+        let cut_tied = idx_spec.select_and_mark(
+            mtp_idx,
+            cell,
+            &scratch.idx.scores[..visible],
+            &mut scratch.idx.pool_indices,
+            attends_row,
+        )?;
+        if cut_tied {
+            cache.mtp_indexer_cut_ties = cache.mtp_indexer_cut_ties.saturating_add(1);
+        }
+
+        let attn_col = &mut scratch.mla_attn[..q_row];
+        mla_spec.attend_with_scratch(
+            q_col,
+            mtp_mla.padded_view(),
+            attends_row,
+            num_threads,
+            &mut scratch.mla_attend,
+            attn_col,
+        )?;
+        let attn_out = &mut scratch.sublayer_cols[..hidden];
+        mla_spec.output_with_ops::<_, Glm5RunnerError, _>(
+            &nw.mla,
+            attn_col,
+            &mut scratch.xq,
+            &mut scratch.mla_values,
+            attn_out,
+            |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
+        )?;
+
+        for ((dst, &a), &sa) in scratch.mtp_ffn_inp[..hidden]
+            .iter_mut()
+            .zip(attn_out.iter())
+            .zip(scratch.mtp_inp_sa[..hidden].iter())
+        {
+            *dst = a + sa;
+        }
+
+        let ffn_in = &mut scratch.normed_cols[..hidden];
+        rms_norm(&scratch.mtp_ffn_inp[..hidden], spec.rms_eps(), ffn_in)?;
+        for (v, &w) in ffn_in.iter_mut().zip(nw.ffn_norm) {
+            *v *= w;
+        }
+
+        let router_tied = nw.moe.forward_with_ops::<_, Glm5RunnerError, _>(
+            ffn_in,
+            &mut scratch.xq,
+            &mut scratch.ffn,
+            &mut scratch.collapsed[..hidden],
+            |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
+        )?;
+        if router_tied {
+            cache.mtp_router_ties = cache.mtp_router_ties.saturating_add(1);
+        }
+
+        for ((dst, &ffn_y), &ffn_x) in scratch.mtp_post_ffn[..hidden]
+            .iter_mut()
+            .zip(scratch.collapsed[..hidden].iter())
+            .zip(scratch.mtp_ffn_inp[..hidden].iter())
+        {
+            *dst = ffn_y + ffn_x;
+        }
+
+        rms_norm(
+            &scratch.mtp_post_ffn[..hidden],
+            spec.rms_eps(),
+            &mut scratch.mtp_h_nextn[..hidden],
+        )?;
+        for (v, &w) in scratch.mtp_h_nextn[..hidden]
+            .iter_mut()
+            .zip(nw.shared_head_norm)
+        {
+            *v *= w;
+        }
+        Ok(())
+    }
+
+    fn execute_mtp_step<W: Glm5WeightProvider + ?Sized>(
+        &mut self,
+        weights: &mut W,
+        source: Glm5MtpHiddenSource,
+        token_id: u32,
+        pos: u32,
+        compute_logits: bool,
+    ) -> Result<(), Glm5RunnerError> {
+        self.has_last_mtp_stages = false;
+        self.stage_digests.clear();
+        let (prev_raw_cells, logical_pos) =
+            self.validate_mtp_call(weights, source, token_id, pos)?;
+        let use_accel = weights.has_accel_state();
+        if use_accel != self.accel_state_latched {
+            return Err(Glm5RunnerError::AccelStateMismatch);
+        }
+        let prev_router_ties = self.seq.cache().mtp_router_ties;
+        let prev_idx_ties = self.seq.cache().mtp_indexer_cut_ties;
+        let hidden = self.config.hidden();
+
+        let step_res = (|| -> Result<(), Glm5RunnerError> {
+            let seq = &mut *self.seq;
+            if prev_raw_cells == 0 {
+                let first_tok = seq
+                    .cache()
+                    .first_token
+                    .ok_or(Glm5RunnerError::MtpHiddenUnavailable)?;
+                Self::step_nextn_cell(
+                    &self.config,
+                    seq.cache_mut(),
+                    &mut self.scratch,
+                    weights,
+                    first_tok,
+                    false,
+                    false,
+                )?;
+            }
+            {
+                let h_prev: &[f32] = match source {
+                    Glm5MtpHiddenSource::TrunkCol(col) => {
+                        seq.trunk()
+                            .col(col)
+                            .ok_or(Glm5RunnerError::InvalidTrunkColumn {
+                                col,
+                                valid_cols: seq.trunk().cols(),
+                            })?
+                    }
+                    Glm5MtpHiddenSource::LastDraftHidden => {
+                        if seq.draft().pos().is_none() {
+                            return Err(Glm5RunnerError::MtpHiddenUnavailable);
+                        }
+                        seq.draft().values()
+                    }
+                };
+                self.scratch.mtp_h_nextn[..hidden].copy_from_slice(&h_prev[..hidden]);
+            }
+            Self::step_nextn_cell(
+                &self.config,
+                seq.cache_mut(),
+                &mut self.scratch,
+                weights,
+                token_id,
+                true,
+                compute_logits,
+            )?;
+            if compute_logits {
+                weights.project_mtp_lm_head(
+                    &self.scratch.mtp_h_nextn[..hidden],
+                    &mut self.scratch.xq,
+                    &mut self.scratch.logits,
+                )?;
+                let draft = seq.draft_mut();
+                draft.values_mut()[..hidden].copy_from_slice(&self.scratch.mtp_h_nextn[..hidden]);
+                draft.set_valid(logical_pos);
+            } else {
+                seq.draft_mut().clear();
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = step_res {
+            let cache = self.seq.cache_mut();
+            cache.mtp_router_ties = prev_router_ties;
+            cache.mtp_indexer_cut_ties = prev_idx_ties;
+            if cache.rewind_mtp_in_place(prev_raw_cells).is_err() {
+                cache.poisoned = true;
+            }
+            self.seq.draft_mut().clear();
+            self.stage_digests.clear();
+            return Err(err);
+        }
+
+        if compute_logits {
+            self.has_last_mtp_stages = true;
+            if self.stage_digests_enabled {
+                self.stage_digests
+                    .push((StageId::MtpLogits, fork_fnv1a64_f32(&self.scratch.logits)));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DraftHead for Glm5Runner {
+    fn mtp_position(&self) -> Option<usize> {
+        self.seq
+            .cache()
+            .mtp_seq_len()
+            .map(|raw| raw.saturating_sub(1))
+    }
+
+    fn mtp_selection_ties(&self) -> (u64, u64) {
+        Glm5Runner::mtp_selection_ties(self)
+    }
+
+    fn forward_mtp_draft_from_trunk_col(
+        &mut self,
+        weights: &mut Self::Weights,
+        draft_token: u32,
+        trunk_col: usize,
+        pos: u32,
+    ) -> Result<&[f32], Self::Error> {
+        self.execute_mtp_step(
+            weights,
+            Glm5MtpHiddenSource::TrunkCol(trunk_col),
+            draft_token,
+            pos,
+            true,
+        )?;
+        Ok(&self.scratch.logits)
+    }
+
+    fn forward_mtp_draft_from_mtp_hidden(
+        &mut self,
+        weights: &mut Self::Weights,
+        draft_token: u32,
+        pos: u32,
+    ) -> Result<&[f32], Self::Error> {
+        self.execute_mtp_step(
+            weights,
+            Glm5MtpHiddenSource::LastDraftHidden,
+            draft_token,
+            pos,
+            true,
+        )?;
+        Ok(&self.scratch.logits)
+    }
+
+    fn sync_mtp_kv_from_trunk_col(
+        &mut self,
+        weights: &mut Self::Weights,
+        next_token: u32,
+        trunk_col: usize,
+        pos: u32,
+    ) -> Result<(), Self::Error> {
+        self.execute_mtp_step(
+            weights,
+            Glm5MtpHiddenSource::TrunkCol(trunk_col),
+            next_token,
+            pos,
+            false,
+        )
+    }
+
+    fn rollback_mtp_to(
+        &mut self,
+        weights: &mut Self::Weights,
+        new_seq_len: usize,
+    ) -> Result<(), Self::Error> {
+        self.has_last_mtp_stages = false;
+        self.stage_digests.clear();
+        if weights.config() != &self.config {
+            return Err(Glm5RunnerError::ConfigMismatch);
+        }
+        if self.config.spec().nextn_layers() == 0 {
+            return Err(Glm5RunnerError::MtpNotConfigured);
+        }
+        if self.accel_state_latched || weights.has_accel_state() {
+            return Err(Glm5RunnerError::AccelRollbackUnsupported);
+        }
+        if self.seq.cache().is_poisoned() {
+            return Err(Glm5RunnerError::CachePoisoned);
+        }
+        let (Some(mla), Some(idx)) = (
+            self.seq.cache().mtp_mla.as_ref(),
+            self.seq.cache().mtp_indexer.as_ref(),
+        ) else {
+            return Err(Glm5RunnerError::MtpNotConfigured);
+        };
+        let raw_cells = mla.seq_len();
+        if raw_cells != idx.tokens() || raw_cells == 1 {
+            self.seq.cache_mut().poisoned = true;
+            return Err(Glm5RunnerError::CachePoisoned);
+        }
+        let cur_logical = raw_cells.saturating_sub(1);
+        if new_seq_len > cur_logical {
+            return Err(CacheError::InvalidRollback {
+                target: new_seq_len,
+                current: cur_logical,
+            }
+            .into());
+        }
+        let target_raw = if new_seq_len == 0 {
+            0
+        } else {
+            new_seq_len
+                .checked_add(1)
+                .ok_or(CacheError::CapacityOverflow)?
+        };
+        self.seq.cache_mut().rollback_mtp_to(target_raw)?;
         self.seq.draft_mut().clear();
         Ok(())
     }
@@ -2634,6 +3370,11 @@ mod tests {
         sh_gate: Box<[u8]>,
         sh_up: Box<[u8]>,
         sh_down: Box<[u8]>,
+        // NextN template
+        nextn_enorm: Box<[f32]>,
+        nextn_hnorm: Box<[f32]>,
+        nextn_eh_proj: Box<[u8]>,
+        nextn_shared_head_norm: Box<[f32]>,
     }
 
     impl SyntheticGlm5Weights {
@@ -2707,6 +3448,10 @@ mod tests {
                 sh_gate: make_q8_matrix(config.shared_ffn(), h, 75)?,
                 sh_up: make_q8_matrix(config.shared_ffn(), h, 76)?,
                 sh_down: make_q8_matrix(h, config.shared_ffn(), 77)?,
+                nextn_enorm: make_f32_vec(h, 80, 0.8, 1.2),
+                nextn_hnorm: make_f32_vec(h, 81, 0.8, 1.2),
+                nextn_eh_proj: make_q8_matrix(h, 2 * h, 82)?,
+                nextn_shared_head_norm: make_f32_vec(h, 83, 0.8, 1.2),
                 config,
                 threads: NonZeroUsize::MIN,
                 ops: TestMatrixOps::default(),
@@ -2881,6 +3626,83 @@ mod tests {
 
         fn output_norm(&self) -> &[f32] {
             &self.output_norm
+        }
+
+        fn nextn_layer_and_ops(
+            &mut self,
+        ) -> Result<(Glm5NextnWeights<'_>, &mut dyn Glm5MatrixOps), Glm5RunnerError> {
+            if self.config.spec().nextn_layers() == 0 {
+                return Err(Glm5RunnerError::MtpNotConfigured);
+            }
+            let il = self.config.spec().layers();
+            if self.fail_on_layer == Some(il) {
+                return Err(Glm5RunnerError::LayerKindMismatch { layer: il });
+            }
+            let h = self.config.hidden();
+            let exps = self.config.num_experts();
+            let clamp_exp = self
+                .config
+                .swiglu_clamp_exp(il)
+                .ok_or(Glm5RunnerError::MtpNotConfigured)?;
+            let clamp_sh = self
+                .config
+                .swiglu_clamp_shexp(il)
+                .ok_or(Glm5RunnerError::MtpNotConfigured)?;
+            let router = Glm5Router::new(
+                &self.router_w,
+                &self.router_b,
+                h,
+                self.config.experts_per_tok(),
+                self.config.routed_scale(),
+            )?;
+            let routed = RoutedExperts::new(
+                ExpertStack::new(DotWeight::Q8_0, &self.exp_gate, exps)?,
+                ExpertStack::new(DotWeight::Q8_0, &self.exp_up, exps)?,
+                ExpertStack::new(DotWeight::Q8_0, &self.exp_down, exps)?,
+                h,
+                self.config.expert_ffn(),
+                clamp_exp,
+            )?;
+            let shared = SwiGlu::new(
+                q8(&self.sh_gate),
+                q8(&self.sh_up),
+                q8(&self.sh_down),
+                h,
+                self.config.shared_ffn(),
+                clamp_sh,
+            )?;
+            let moe = Glm5Moe::new(router, routed, shared)?;
+            Ok((
+                Glm5NextnWeights {
+                    enorm: &self.nextn_enorm,
+                    hnorm: &self.nextn_hnorm,
+                    eh_proj: q8(&self.nextn_eh_proj),
+                    attn_norm: &self.attn_norm,
+                    mla: MlaWeights {
+                        q_a: q8(&self.mla_qa),
+                        q_a_norm: &self.mla_qa_norm,
+                        q_b: q8(&self.mla_qb),
+                        kv_a: q8(&self.mla_kva),
+                        kv_a_norm: &self.mla_kva_norm,
+                        k_b: q8(&self.mla_kb),
+                        v_b: q8(&self.mla_vb),
+                        out: q8(&self.mla_out),
+                    },
+                    indexer: IndexerWeights {
+                        q_b: q8(&self.idx_qb),
+                        k: q8(&self.idx_k),
+                        k_norm: &self.idx_k_norm,
+                        k_norm_bias: &self.idx_k_bias,
+                        proj: &self.idx_proj,
+                        gate: q8(&self.idx_gate),
+                        ape: &self.idx_ape,
+                    },
+                    ffn_norm: &self.ffn_norm,
+                    moe,
+                    shared_head_norm: &self.nextn_shared_head_norm,
+                },
+                &mut self.ops,
+            ))
         }
 
         fn project_lm_head(
@@ -3631,6 +4453,204 @@ mod tests {
 
         spec_runner.reset(&mut weights)?;
         assert_eq!(spec_runner.selection_ties(), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_draft_head_seeds_pos0_chains_rewinds_and_preserves_transactional_invariants()
+    -> TestResult {
+        // 1. Trunk-only configuration (`nextn == 0`) rejects all `DraftHead` calls cleanly.
+        let cfg_no_mtp = tiny_test_config(4, 1, 0)?;
+        let mut w_no_mtp = SyntheticGlm5Weights::new(cfg_no_mtp.clone())?;
+        let mut r_no_mtp = Glm5Runner::new_boxed(cfg_no_mtp, 16, KvPrecision::F16)?;
+        assert_eq!(r_no_mtp.mtp_position(), None);
+        let _ = r_no_mtp.forward_columns(&mut w_no_mtp, &[3, 4])?;
+        assert_eq!(
+            r_no_mtp.sync_mtp_kv_from_trunk_col(&mut w_no_mtp, 4, 0, 0),
+            Err(Glm5RunnerError::MtpNotConfigured)
+        );
+        assert_eq!(
+            r_no_mtp.forward_mtp_draft_from_trunk_col(&mut w_no_mtp, 5, 1, 1),
+            Err(Glm5RunnerError::MtpNotConfigured)
+        );
+        assert_eq!(
+            r_no_mtp.forward_mtp_draft_from_mtp_hidden(&mut w_no_mtp, 6, 2),
+            Err(Glm5RunnerError::MtpNotConfigured)
+        );
+        assert_eq!(
+            r_no_mtp.rollback_mtp_to(&mut w_no_mtp, 0),
+            Err(Glm5RunnerError::MtpNotConfigured)
+        );
+
+        // 2. Single-token prompt auto-seeds cell 0 `(prompt[0], h = 0)`, chains across the 4-token
+        //    pool boundary (`raw_cells` 0 -> 2 -> 3 -> 4), and rewinds bit-identically to both `1`
+        //    and `0`.
+        let cfg = tiny_test_config(4, 1, 1)?;
+        let mut weights = SyntheticGlm5Weights::new(cfg.clone())?;
+        let mut runner = Glm5Runner::new_boxed(cfg.clone(), 8, KvPrecision::F16)?;
+        runner.set_stage_digests_enabled(true);
+        let stage_cap = runner.stage_digests.capacity();
+        assert_eq!(runner.mtp_position(), Some(0));
+        assert_eq!(
+            runner.forward_mtp_draft_from_mtp_hidden(&mut weights, 2, 0),
+            Err(Glm5RunnerError::MtpHiddenUnavailable)
+        );
+
+        let _ = runner.forward_columns(&mut weights, &[11])?;
+        assert_eq!(runner.mtp_position(), Some(0));
+        assert_eq!(runner.cache().mtp_seq_len(), Some(0));
+
+        // Mid-pass failure on `pos == 0` (after cell 0 seeded, during `project_lm_head`) rolls
+        // back raw cells from 2 back to 0 without poisoning the cache.
+        weights.fail_on_lm_head = true;
+        assert_eq!(
+            runner.forward_mtp_draft_from_trunk_col(&mut weights, 12, 0, 0),
+            Err(Glm5RunnerError::ConfigMismatch)
+        );
+        weights.fail_on_lm_head = false;
+        assert!(!runner.cache().is_poisoned());
+        assert_eq!(runner.mtp_position(), Some(0));
+        assert_eq!(runner.cache().mtp_seq_len(), Some(0));
+        assert!(runner.last_mtp_stages().is_none());
+        assert!(runner.stage_digests().is_empty());
+
+        let d0_logits: Vec<u32> = runner
+            .forward_mtp_draft_from_trunk_col(&mut weights, 12, 0, 0)?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(runner.mtp_position(), Some(1));
+        assert_eq!(runner.cache().mtp_seq_len(), Some(2));
+        assert!(runner.last_mtp_stages().is_some());
+        assert_eq!(runner.stage_digests().len(), 1);
+        assert_eq!(runner.stage_digests()[0].0, StageId::MtpLogits);
+        assert_eq!(runner.stage_digests.capacity(), stage_cap);
+
+        let d1_logits: Vec<u32> = runner
+            .forward_mtp_draft_from_mtp_hidden(&mut weights, 13, 1)?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let _d2_logits: Vec<u32> = runner
+            .forward_mtp_draft_from_mtp_hidden(&mut weights, 14, 2)?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        // `raw_cells == 4` closed pool 0 in `mtp_indexer`.
+        assert_eq!(runner.mtp_position(), Some(3));
+        assert_eq!(runner.cache().mtp_seq_len(), Some(4));
+
+        // Rewind across closed pool boundary `3 -> 1` (`raw_cells 4 -> 2`), commit `[12]` on trunk,
+        // and verify next MTP draft at `pos == 1` matches a clean runner that never chained!
+        runner.rollback_mtp_to(&mut weights, 1)?;
+        assert_eq!(runner.mtp_position(), Some(1));
+        assert_eq!(runner.cache().mtp_seq_len(), Some(2));
+        assert!(runner.last_mtp_stages().is_none());
+        assert!(runner.stage_digests().is_empty());
+        assert_eq!(
+            runner.forward_mtp_draft_from_mtp_hidden(&mut weights, 13, 1),
+            Err(Glm5RunnerError::MtpHiddenUnavailable)
+        );
+
+        // Rewind all the way to `0` (`raw_cells -> 0`) and confirm re-seeding `(11, 0)` reproduces
+        // `d0_logits` and `d1_logits` bit-for-bit.
+        runner.rollback_mtp_to(&mut weights, 0)?;
+        assert_eq!(runner.mtp_position(), Some(0));
+        assert_eq!(runner.cache().mtp_seq_len(), Some(0));
+        let d0_again: Vec<u32> = runner
+            .forward_mtp_draft_from_trunk_col(&mut weights, 12, 0, 0)?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let d1_again: Vec<u32> = runner
+            .forward_mtp_draft_from_mtp_hidden(&mut weights, 13, 1)?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(d0_again, d0_logits);
+        assert_eq!(d1_again, d1_logits);
+
+        // 3. Batched 5-token prefill + `sync_mtp_kv_from_trunk_col` equals 1-token-at-a-time trunk
+        //    + `sync_mtp_kv_from_trunk_col`, and reaches `mtp_position == max_seq_len == 8`
+        //    (`raw_cells == 9`) before rejecting `pos == 8` with `SequenceFull`.
+        let prompt8 = [5_u32, 9, 14, 19, 23, 27, 31, 35];
+        let mut batched = Glm5Runner::new_boxed(cfg.clone(), 8, KvPrecision::F16)?;
+        let _ = batched.forward_prefill_chunk(&mut weights, &prompt8[..5], true)?;
+        for c in 0..4usize {
+            batched.sync_mtp_kv_from_trunk_col(&mut weights, prompt8[c + 1], c, c as u32)?;
+        }
+        let batched_d4: Vec<u32> = batched
+            .forward_mtp_draft_from_trunk_col(&mut weights, prompt8[5], 4, 4)?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+
+        let mut single = Glm5Runner::new_boxed(cfg.clone(), 8, KvPrecision::F16)?;
+        let _ = single.forward_columns(&mut weights, &[prompt8[0]])?;
+        for pos in 0..4usize {
+            single.sync_mtp_kv_from_trunk_col(&mut weights, prompt8[pos + 1], 0, pos as u32)?;
+            let _ = single.forward_columns(&mut weights, &[prompt8[pos + 1]])?;
+        }
+        let single_d4: Vec<u32> = single
+            .forward_mtp_draft_from_trunk_col(&mut weights, prompt8[5], 0, 4)?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(batched_d4, single_d4);
+
+        // Advance `single` to full 8-token context (`pos = 5, 6, 7`), verifying `pos = 7` succeeds
+        // (`mtp_position == 8`, `raw_cells == 9`) and `pos = 8` returns `SequenceFull`.
+        let _ = single.forward_columns(&mut weights, &[prompt8[5]])?;
+        single.sync_mtp_kv_from_trunk_col(&mut weights, prompt8[6], 0, 5)?;
+        let _ = single.forward_columns(&mut weights, &[prompt8[6]])?;
+        single.sync_mtp_kv_from_trunk_col(&mut weights, prompt8[7], 0, 6)?;
+        let _ = single.forward_columns(&mut weights, &[prompt8[7]])?;
+        let _ = single.forward_mtp_draft_from_trunk_col(&mut weights, 40, 0, 7)?;
+        assert_eq!(single.mtp_position(), Some(8));
+        assert_eq!(single.cache().mtp_seq_len(), Some(9));
+        assert_eq!(
+            single.forward_mtp_draft_from_mtp_hidden(&mut weights, 41, 8),
+            Err(Glm5RunnerError::Cache(CacheError::SequenceFull {
+                max_seq_len: 8
+            }))
+        );
+
+        // 4. Two interleaved conversations swapped mid-MTP-chain via `swap_sequence` preserve
+        //    `SeqState::draft` (`h_nextn`), `mtp_mla`, and `mtp_indexer` bit-identically to solo
+        //    execution, while clearing runner-local `last_mtp_stages`.
+        let mut inter = Glm5Runner::new_boxed(cfg, 8, KvPrecision::F16)?;
+        let mut parked_b = inter.new_sequence()?;
+        let _ = inter.forward_columns(&mut weights, &[11])?;
+        let inter_a_d0: Vec<u32> = inter
+            .forward_mtp_draft_from_trunk_col(&mut weights, 12, 0, 0)?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(inter_a_d0, d0_logits);
+
+        // Swap to conversation B right in the middle of A's chained MTP draft!
+        inter.swap_sequence(&mut parked_b)?;
+        assert!(inter.last_mtp_stages().is_none());
+        let _ = inter.forward_prefill_chunk(&mut weights, &prompt8[..5], true)?;
+        for c in 0..4usize {
+            inter.sync_mtp_kv_from_trunk_col(&mut weights, prompt8[c + 1], c, c as u32)?;
+        }
+        let inter_b_d4: Vec<u32> = inter
+            .forward_mtp_draft_from_trunk_col(&mut weights, prompt8[5], 4, 4)?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(inter_b_d4, batched_d4);
+
+        // Swap back to conversation A and continue chaining `d1` from A's saved `DraftHidden`.
+        inter.swap_sequence(&mut parked_b)?;
+        assert!(inter.last_mtp_stages().is_none());
+        let inter_a_d1: Vec<u32> = inter
+            .forward_mtp_draft_from_mtp_hidden(&mut weights, 13, 1)?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(inter_a_d1, d1_logits);
         Ok(())
     }
 }

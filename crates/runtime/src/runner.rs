@@ -112,6 +112,12 @@ pub trait DraftHead: ModelRunner {
     /// Current MTP draft cache sequence length, or `None` when MTP is not configured.
     fn mtp_position(&self) -> Option<usize>;
 
+    /// Cumulative `(router_ties, indexer_cut_ties)` observed across MTP draft-head top-k selections
+    /// on this runner (`(0, 0)` for architectures without sparse MTP routing/indexing).
+    fn mtp_selection_ties(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
     /// Runs one MTP draft step from saved trunk column `trunk_col` and `draft_token` at `pos`,
     /// returning `[vocab_size]` next-draft logits.
     fn forward_mtp_draft_from_trunk_col(

@@ -79,6 +79,8 @@ pub(crate) trait RunnerTelemetry<M> {
 pub(crate) trait DraftPolicy<R: ModelRunner> {
     fn mtp_position(runner: &R, has_mtp: bool) -> Option<usize>;
 
+    fn mtp_selection_ties(runner: &R, has_mtp: bool) -> (u64, u64);
+
     fn sync_mtp_kv(
         runner: &mut R,
         weights: &mut R::Weights,
@@ -114,13 +116,23 @@ pub(crate) trait DraftPolicy<R: ModelRunner> {
 pub(crate) struct WithDraftHead;
 
 /// Draft policy for trunk-only architectures (supports n-gram speculation while rejecting MTP
-/// calls cleanly).
+/// calls cleanly; retained as the trunk-only plugin contract now that all built-in loaders
+/// implement [`DraftHead`]).
+#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct NoDraftHead;
 
 impl<R: DraftHead> DraftPolicy<R> for WithDraftHead {
     fn mtp_position(runner: &R, has_mtp: bool) -> Option<usize> {
         runner.mtp_position().filter(|_| has_mtp)
+    }
+
+    fn mtp_selection_ties(runner: &R, has_mtp: bool) -> (u64, u64) {
+        if has_mtp {
+            runner.mtp_selection_ties()
+        } else {
+            (0, 0)
+        }
     }
 
     fn sync_mtp_kv(
@@ -172,6 +184,10 @@ impl<R: DraftHead> DraftPolicy<R> for WithDraftHead {
 impl<R: ModelRunner> DraftPolicy<R> for NoDraftHead {
     fn mtp_position(_runner: &R, _has_mtp: bool) -> Option<usize> {
         None
+    }
+
+    fn mtp_selection_ties(_runner: &R, _has_mtp: bool) -> (u64, u64) {
+        (0, 0)
     }
 
     fn sync_mtp_kv(
@@ -259,6 +275,7 @@ where
     R: ModelRunner + StageDigest + RunnerTelemetry<M>,
     M: LoadedModel<R::Weights>,
 {
+    #[allow(dead_code)]
     pub(crate) fn without_draft_head(
         model: M,
         runner: Box<R>,
@@ -290,6 +307,9 @@ pub(crate) trait EngineHandle {
     fn trunk_position(&self) -> usize;
     fn max_prefill_columns(&self) -> usize;
     fn selection_ties(&self) -> (u64, u64);
+    fn mtp_selection_ties(&self) -> (u64, u64) {
+        (0, 0)
+    }
     fn mtp_position(&self) -> Option<usize>;
     fn has_last_hidden(&self, col: usize) -> bool;
 
@@ -410,6 +430,10 @@ where
 
     fn selection_ties(&self) -> (u64, u64) {
         self.runner.selection_ties()
+    }
+
+    fn mtp_selection_ties(&self) -> (u64, u64) {
+        D::mtp_selection_ties(&self.runner, self.model.has_mtp())
     }
 
     fn mtp_position(&self) -> Option<usize> {
@@ -1589,7 +1613,7 @@ impl ModelLoader for Glm5Loader {
                     args.max_seq_len,
                     args.kv_precision,
                 )?;
-                let engine = Engine::without_draft_head(model, runner, args.use_speculative)?;
+                let engine = Engine::new(model, runner, args.use_speculative)?;
                 Ok((tokenizer, Box::new(engine)))
             }
             ModelCheckpoint::Bundle(_) => {

@@ -38,8 +38,8 @@ use fwe_core::kda::{KDA_CONV_KERNEL, KdaWeights};
 use fwe_core::quant::QuantError;
 use fwe_formats::gguf::{GgmlType, GgufError, MappedTensorSlice, ShardedGgufFile, ShardedGgufMap};
 use fwe_runtime::glm5_model::{
-    Glm5FfnWeights, Glm5MatrixOps, Glm5MixerWeights, Glm5RunnerError, Glm5TrunkLayerWeights,
-    Glm5WeightProvider,
+    Glm5FfnWeights, Glm5MatrixOps, Glm5MixerWeights, Glm5NextnWeights, Glm5RunnerError,
+    Glm5TrunkLayerWeights, Glm5WeightProvider,
 };
 
 /// Minimum output row count before fanning a quantized `dot_mat_vec` across background workers.
@@ -117,6 +117,7 @@ pub enum Glm5GgufError {
         actual: usize,
     },
     NonFiniteTensor(String),
+    UnsupportedNextnLayers(usize),
     DimensionOverflow,
 }
 
@@ -165,6 +166,10 @@ impl fmt::Display for Glm5GgufError {
             Self::NonFiniteTensor(name) => {
                 write!(f, "non-finite float in GLM-5.3-Flash F32 tensor `{name}`")
             }
+            Self::UnsupportedNextnLayers(n) => write!(
+                f,
+                "GLM-5.3-Flash loader supports at most 1 NextN MTP block, got {n}"
+            ),
             Self::DimensionOverflow => f.write_str("GLM-5.3-Flash tensor dimension overflow"),
         }
     }
@@ -229,6 +234,54 @@ impl MappedDot {
 }
 
 #[derive(Debug)]
+struct MappedDsa {
+    q_a: MappedDot,
+    q_b: MappedDot,
+    kv_a: MappedDot,
+    k_b: MappedDot,
+    v_b: MappedDot,
+    output: MappedDot,
+    q_a_norm: Box<[f32]>,
+    kv_a_norm: Box<[f32]>,
+    idx_q_b: MappedDot,
+    idx_k: MappedDot,
+    idx_gate: MappedDot,
+    idx_k_norm: Box<[f32]>,
+    idx_k_norm_bias: Box<[f32]>,
+    idx_proj: Box<[f32]>,
+    idx_ape: Box<[f32]>,
+}
+
+impl MappedDsa {
+    fn weights<'a>(
+        &'a self,
+        map: &'a ShardedGgufMap,
+    ) -> Result<(MlaWeights<'a>, IndexerWeights<'a>), Glm5RunnerError> {
+        Ok((
+            MlaWeights {
+                q_a: self.q_a.matrix(map)?,
+                q_a_norm: &self.q_a_norm,
+                q_b: self.q_b.matrix(map)?,
+                kv_a: self.kv_a.matrix(map)?,
+                kv_a_norm: &self.kv_a_norm,
+                k_b: self.k_b.matrix(map)?,
+                v_b: self.v_b.matrix(map)?,
+                out: self.output.matrix(map)?,
+            },
+            IndexerWeights {
+                q_b: self.idx_q_b.matrix(map)?,
+                k: self.idx_k.matrix(map)?,
+                k_norm: &self.idx_k_norm,
+                k_norm_bias: &self.idx_k_norm_bias,
+                proj: &self.idx_proj,
+                gate: self.idx_gate.matrix(map)?,
+                ape: &self.idx_ape,
+            },
+        ))
+    }
+}
+
+#[derive(Debug)]
 enum MappedMixer {
     Kda {
         q: MappedDot,
@@ -247,23 +300,56 @@ enum MappedMixer {
         ssm_a: Box<[f32]>,
         norm: Box<[f32]>,
     },
-    Dsa {
-        q_a: MappedDot,
-        q_b: MappedDot,
-        kv_a: MappedDot,
-        k_b: MappedDot,
-        v_b: MappedDot,
-        output: MappedDot,
-        q_a_norm: Box<[f32]>,
-        kv_a_norm: Box<[f32]>,
-        idx_q_b: MappedDot,
-        idx_k: MappedDot,
-        idx_gate: MappedDot,
-        idx_k_norm: Box<[f32]>,
-        idx_k_norm_bias: Box<[f32]>,
-        idx_proj: Box<[f32]>,
-        idx_ape: Box<[f32]>,
-    },
+    Dsa(MappedDsa),
+}
+
+#[derive(Debug)]
+struct MappedMoe {
+    router_w: Box<[f32]>,
+    router_b: Box<[f32]>,
+    gate_exps: MappedDot,
+    up_exps: MappedDot,
+    down_exps: MappedDot,
+    gate_shexp: MappedDot,
+    up_shexp: MappedDot,
+    down_shexp: MappedDot,
+    clamp_exp: f32,
+    clamp_shexp: f32,
+}
+
+impl MappedMoe {
+    fn build<'a>(
+        &'a self,
+        config: &Glm5Config,
+        map: &'a ShardedGgufMap,
+    ) -> Result<Glm5Moe<'a>, Glm5RunnerError> {
+        let hidden = config.hidden();
+        let router = Glm5Router::new(
+            &self.router_w,
+            &self.router_b,
+            hidden,
+            config.experts_per_tok(),
+            config.routed_scale(),
+        )?;
+        let exps = config.num_experts();
+        let routed = RoutedExperts::new(
+            self.gate_exps.stack(map, exps)?,
+            self.up_exps.stack(map, exps)?,
+            self.down_exps.stack(map, exps)?,
+            hidden,
+            config.expert_ffn(),
+            self.clamp_exp,
+        )?;
+        let shared = SwiGlu::new(
+            self.gate_shexp.matrix(map)?,
+            self.up_shexp.matrix(map)?,
+            self.down_shexp.matrix(map)?,
+            hidden,
+            config.shared_ffn(),
+            self.clamp_shexp,
+        )?;
+        Ok(Glm5Moe::new(router, routed, shared)?)
+    }
 }
 
 #[derive(Debug)]
@@ -274,18 +360,7 @@ enum MappedFfn {
         down: MappedDot,
         limit: f32,
     },
-    Moe {
-        router_w: Box<[f32]>,
-        router_b: Box<[f32]>,
-        gate_exps: MappedDot,
-        up_exps: MappedDot,
-        down_exps: MappedDot,
-        gate_shexp: MappedDot,
-        up_shexp: MappedDot,
-        down_shexp: MappedDot,
-        clamp_exp: f32,
-        clamp_shexp: f32,
-    },
+    Moe(MappedMoe),
 }
 
 #[derive(Debug)]
@@ -301,15 +376,35 @@ struct MappedTrunkLayer {
 }
 
 #[derive(Debug)]
+struct MappedEmbed {
+    qtype: QuantType,
+    row_bytes: usize,
+    slice: MappedTensorSlice,
+}
+
+#[derive(Debug)]
+struct MappedNextnLayer {
+    embed: Option<MappedEmbed>,
+    enorm: Box<[f32]>,
+    hnorm: Box<[f32]>,
+    eh_proj: MappedDot,
+    attn_norm: Box<[f32]>,
+    dsa: MappedDsa,
+    ffn_norm: Box<[f32]>,
+    moe: MappedMoe,
+    shared_head_norm: Option<Box<[f32]>>,
+    shared_head_head: Option<MappedDot>,
+}
+
+#[derive(Debug)]
 struct Glm5WeightStore {
     config: Glm5Config,
     map: ShardedGgufMap,
-    embed_qtype: QuantType,
-    embed_row_bytes: usize,
-    embed_slice: MappedTensorSlice,
+    embed: MappedEmbed,
     output_norm: Box<[f32]>,
     lm_head: MappedDot,
     layers: Vec<MappedTrunkLayer>,
+    nextn: Option<MappedNextnLayer>,
     f32_island_bytes: usize,
     loaded_tensors: Vec<LoadedGlm5Tensor>,
 }
@@ -356,43 +451,10 @@ impl Glm5WeightStore {
                 norm,
                 out: output.matrix(&self.map)?,
             }),
-            MappedMixer::Dsa {
-                q_a,
-                q_b,
-                kv_a,
-                k_b,
-                v_b,
-                output,
-                q_a_norm,
-                kv_a_norm,
-                idx_q_b,
-                idx_k,
-                idx_gate,
-                idx_k_norm,
-                idx_k_norm_bias,
-                idx_proj,
-                idx_ape,
-            } => Glm5MixerWeights::Dsa {
-                mla: MlaWeights {
-                    q_a: q_a.matrix(&self.map)?,
-                    q_a_norm,
-                    q_b: q_b.matrix(&self.map)?,
-                    kv_a: kv_a.matrix(&self.map)?,
-                    kv_a_norm,
-                    k_b: k_b.matrix(&self.map)?,
-                    v_b: v_b.matrix(&self.map)?,
-                    out: output.matrix(&self.map)?,
-                },
-                indexer: IndexerWeights {
-                    q_b: idx_q_b.matrix(&self.map)?,
-                    k: idx_k.matrix(&self.map)?,
-                    k_norm: idx_k_norm,
-                    k_norm_bias: idx_k_norm_bias,
-                    proj: idx_proj,
-                    gate: idx_gate.matrix(&self.map)?,
-                    ape: idx_ape,
-                },
-            },
+            MappedMixer::Dsa(dsa) => {
+                let (mla, indexer) = dsa.weights(&self.map)?;
+                Glm5MixerWeights::Dsa { mla, indexer }
+            }
         };
 
         let hidden = self.config.hidden();
@@ -410,44 +472,7 @@ impl Glm5WeightStore {
                 self.config.dense_ffn(),
                 *limit,
             )?),
-            MappedFfn::Moe {
-                router_w,
-                router_b,
-                gate_exps,
-                up_exps,
-                down_exps,
-                gate_shexp,
-                up_shexp,
-                down_shexp,
-                clamp_exp,
-                clamp_shexp,
-            } => {
-                let router = Glm5Router::new(
-                    router_w,
-                    router_b,
-                    hidden,
-                    self.config.experts_per_tok(),
-                    self.config.routed_scale(),
-                )?;
-                let exps = self.config.num_experts();
-                let routed = RoutedExperts::new(
-                    gate_exps.stack(&self.map, exps)?,
-                    up_exps.stack(&self.map, exps)?,
-                    down_exps.stack(&self.map, exps)?,
-                    hidden,
-                    self.config.expert_ffn(),
-                    *clamp_exp,
-                )?;
-                let shared = SwiGlu::new(
-                    gate_shexp.matrix(&self.map)?,
-                    up_shexp.matrix(&self.map)?,
-                    down_shexp.matrix(&self.map)?,
-                    hidden,
-                    self.config.shared_ffn(),
-                    *clamp_shexp,
-                )?;
-                Glm5FfnWeights::Moe(Glm5Moe::new(router, routed, shared)?)
-            }
+            MappedFfn::Moe(moe) => Glm5FfnWeights::Moe(moe.build(&self.config, &self.map)?),
         };
 
         Ok(Glm5TrunkLayerWeights {
@@ -460,6 +485,67 @@ impl Glm5WeightStore {
             ffn_norm: &lw.ffn_norm,
             ffn,
         })
+    }
+
+    fn nextn_layer(&self) -> Result<Glm5NextnWeights<'_>, Glm5RunnerError> {
+        let nw = self
+            .nextn
+            .as_ref()
+            .ok_or(Glm5RunnerError::MtpNotConfigured)?;
+        let (mla, indexer) = nw.dsa.weights(&self.map)?;
+        let moe = nw.moe.build(&self.config, &self.map)?;
+        let shared_head_norm = nw.shared_head_norm.as_deref().unwrap_or(&self.output_norm);
+        Ok(Glm5NextnWeights {
+            enorm: &nw.enorm,
+            hnorm: &nw.hnorm,
+            eh_proj: nw.eh_proj.matrix(&self.map)?,
+            attn_norm: &nw.attn_norm,
+            mla,
+            indexer,
+            ffn_norm: &nw.ffn_norm,
+            moe,
+            shared_head_norm,
+        })
+    }
+
+    fn embed_from(
+        &self,
+        emb: &MappedEmbed,
+        token_id: u32,
+        dst: &mut [f32],
+    ) -> Result<(), Glm5RunnerError> {
+        let vocab_size = self.config.vocab_size();
+        let row = token_id as usize;
+        if row >= vocab_size {
+            return Err(Glm5RunnerError::TokenOutOfVocabulary {
+                token_id,
+                vocab_size,
+            });
+        }
+        let hidden = self.config.hidden();
+        if dst.len() != hidden {
+            return Err(Glm5Error::Length {
+                what: "embedding destination",
+                expected: hidden,
+                actual: dst.len(),
+            }
+            .into());
+        }
+        let embed_bytes = self
+            .map
+            .bytes(emb.slice)
+            .map_err(|_| Glm5RunnerError::ConfigMismatch)?;
+        let start = row
+            .checked_mul(emb.row_bytes)
+            .ok_or(Glm5RunnerError::ConfigMismatch)?;
+        let end = start
+            .checked_add(emb.row_bytes)
+            .ok_or(Glm5RunnerError::ConfigMismatch)?;
+        let row_slice = embed_bytes
+            .get(start..end)
+            .ok_or(Glm5RunnerError::ConfigMismatch)?;
+        dequantize_row(emb.qtype, row_slice, dst)?;
+        Ok(())
     }
 }
 
@@ -785,6 +871,116 @@ impl<'a> TensorLoader<'a> {
         });
         Ok(MappedDot { weight, slice })
     }
+
+    fn load_dsa(&mut self, il: usize, config: &Glm5Config) -> Result<MappedDsa, Glm5GgufError> {
+        let p = |suffix: &str| format!("blk.{il}.{suffix}");
+        let hidden = config.hidden();
+        let mla = config.mla();
+        let idx = config.indexer();
+
+        let q_rank = mla.q_rank();
+        let latent = mla.latent();
+        let mla_heads = mla.heads();
+        let k_dim = mla.key_dim();
+        let v_dim = mla.value_dim();
+        let q_total = mla_heads
+            .checked_mul(k_dim)
+            .ok_or(Glm5GgufError::DimensionOverflow)?;
+        let v_total = mla_heads
+            .checked_mul(v_dim)
+            .ok_or(Glm5GgufError::DimensionOverflow)?;
+
+        let q_a_norm = self.load_f32_island(&p("attn_q_a_norm.weight"), &[q_rank as u64])?;
+        let kv_a_norm = self.load_f32_island(&p("attn_kv_a_norm.weight"), &[latent as u64])?;
+        let q_a = self.load_dot_2d(&p("attn_q_a.weight"), hidden, q_rank)?;
+        let q_b = self.load_dot_2d(&p("attn_q_b.weight"), q_rank, q_total)?;
+        let kv_a = self.load_dot_2d(&p("attn_kv_a_mqa.weight"), hidden, latent)?;
+        let k_b = self.load_dot_3d(&p("attn_k_b.weight"), k_dim, latent, mla_heads)?;
+        let v_b = self.load_dot_3d(&p("attn_v_b.weight"), latent, v_dim, mla_heads)?;
+        let output = self.load_dot_2d(&p("attn_output.weight"), v_total, hidden)?;
+
+        let d_idx = idx.head_dim();
+        let h_idx = idx.heads();
+        let idx_q_total = h_idx
+            .checked_mul(d_idx)
+            .ok_or(Glm5GgufError::DimensionOverflow)?;
+        let idx_k_norm = self.load_f32_island(&p("indexer.k_norm.weight"), &[d_idx as u64])?;
+        let idx_k_norm_bias = self.load_f32_island(&p("indexer.k_norm.bias"), &[d_idx as u64])?;
+        let idx_proj =
+            self.load_f32_island(&p("indexer.proj.weight"), &[hidden as u64, h_idx as u64])?;
+        let idx_k = self.load_dot_2d(&p("indexer.attn_k.weight"), hidden, d_idx)?;
+        let idx_q_b = self.load_dot_2d(&p("indexer.attn_q_b.weight"), q_rank, idx_q_total)?;
+        let idx_gate = self.load_dot_2d(&p("indexer_compressor_gate.weight"), hidden, d_idx)?;
+        let idx_ape = self.load_f32_island(
+            &p("indexer_compressor_ape.weight"),
+            &[d_idx as u64, idx.pool() as u64],
+        )?;
+
+        Ok(MappedDsa {
+            q_a,
+            q_b,
+            kv_a,
+            k_b,
+            v_b,
+            output,
+            q_a_norm,
+            kv_a_norm,
+            idx_q_b,
+            idx_k,
+            idx_gate,
+            idx_k_norm,
+            idx_k_norm_bias,
+            idx_proj,
+            idx_ape,
+        })
+    }
+
+    fn load_moe(
+        &mut self,
+        il: usize,
+        config: &Glm5Config,
+        clamp_shexp: f32,
+    ) -> Result<MappedMoe, Glm5GgufError> {
+        let p = |suffix: &str| format!("blk.{il}.{suffix}");
+        let hidden = config.hidden();
+        let exps = config.num_experts();
+        let e_inter = config.expert_ffn();
+        let s_inter = config.shared_ffn();
+        let clamp_exp = config
+            .swiglu_clamp_exp(il)
+            .ok_or(Glm5GgufError::DimensionOverflow)?;
+
+        let router_w =
+            self.load_f32_island(&p("ffn_gate_inp.weight"), &[hidden as u64, exps as u64])?;
+        let router_b = self.load_f32_island(&p("exp_probs_b.bias"), &[exps as u64])?;
+        let gate_exps = self.load_experts_3d(&p("ffn_gate_exps.weight"), hidden, e_inter, exps)?;
+        let down_exps = self.load_experts_3d(&p("ffn_down_exps.weight"), e_inter, hidden, exps)?;
+        let up_exps = self.load_experts_3d(&p("ffn_up_exps.weight"), hidden, e_inter, exps)?;
+
+        let gate_shexp = self.load_dot_2d(&p("ffn_gate_shexp.weight"), hidden, s_inter)?;
+        let down_shexp = self.load_dot_2d(&p("ffn_down_shexp.weight"), s_inter, hidden)?;
+        let up_shexp = self.load_dot_2d(&p("ffn_up_shexp.weight"), hidden, s_inter)?;
+
+        let mapped = MappedMoe {
+            router_w,
+            router_b,
+            gate_exps,
+            up_exps,
+            down_exps,
+            gate_shexp,
+            up_shexp,
+            down_shexp,
+            clamp_exp,
+            clamp_shexp,
+        };
+        let _ = mapped.build(config, self.map).map_err(|err| match err {
+            Glm5RunnerError::Ffn(e) => Glm5GgufError::Ffn(e),
+            Glm5RunnerError::Quant(e) => Glm5GgufError::Quant(e),
+            Glm5RunnerError::Glm5(e) => Glm5GgufError::Glm5(e),
+            _ => Glm5GgufError::DimensionOverflow,
+        })?;
+        Ok(mapped)
+    }
 }
 
 impl Glm5GgufModel {
@@ -805,19 +1001,24 @@ impl Glm5GgufModel {
         let vocab_size = config.vocab_size();
         let spec = config.spec();
         let kda = config.kda();
-        let mla = config.mla();
-        let idx = config.indexer();
         let num_layers = spec.layers();
+        let nextn_layers = spec.nextn_layers();
+        if nextn_layers > 1 {
+            return Err(Glm5GgufError::UnsupportedNextnLayers(nextn_layers));
+        }
 
-        let mut loader = TensorLoader::new(&map, num_layers * 22 + 3);
-        let embed = loader.load_dot_2d("token_embd.weight", hidden, vocab_size)?;
-        let embed_qtype = embed.weight.quant_type();
-        let embed_row_bytes = embed_qtype.row_bytes(hidden)?;
-        let embed_slice = embed.slice;
+        let mut loader = TensorLoader::new(&map, (num_layers + nextn_layers) * 24 + 6);
+        let embed_dot = loader.load_dot_2d("token_embd.weight", hidden, vocab_size)?;
+        let embed_qtype = embed_dot.weight.quant_type();
+        let embed = MappedEmbed {
+            qtype: embed_qtype,
+            row_bytes: embed_qtype.row_bytes(hidden)?,
+            slice: embed_dot.slice,
+        };
 
         let output_norm = loader.load_f32_island("output_norm.weight", &[hidden as u64])?;
         let lm_head = if config.tie_word_embeddings() {
-            embed
+            embed_dot
         } else {
             loader.load_dot_2d("output.weight", hidden, vocab_size)?
         };
@@ -890,73 +1091,7 @@ impl Glm5GgufModel {
                         norm,
                     }
                 }
-                Glm5Mixer::Dsa => {
-                    let q_rank = mla.q_rank();
-                    let latent = mla.latent();
-                    let mla_heads = mla.heads();
-                    let k_dim = mla.key_dim();
-                    let v_dim = mla.value_dim();
-                    let q_total = mla_heads
-                        .checked_mul(k_dim)
-                        .ok_or(Glm5GgufError::DimensionOverflow)?;
-                    let v_total = mla_heads
-                        .checked_mul(v_dim)
-                        .ok_or(Glm5GgufError::DimensionOverflow)?;
-
-                    let q_a_norm =
-                        loader.load_f32_island(&p("attn_q_a_norm.weight"), &[q_rank as u64])?;
-                    let kv_a_norm =
-                        loader.load_f32_island(&p("attn_kv_a_norm.weight"), &[latent as u64])?;
-                    let q_a = loader.load_dot_2d(&p("attn_q_a.weight"), hidden, q_rank)?;
-                    let q_b = loader.load_dot_2d(&p("attn_q_b.weight"), q_rank, q_total)?;
-                    let kv_a = loader.load_dot_2d(&p("attn_kv_a_mqa.weight"), hidden, latent)?;
-                    let k_b =
-                        loader.load_dot_3d(&p("attn_k_b.weight"), k_dim, latent, mla_heads)?;
-                    let v_b =
-                        loader.load_dot_3d(&p("attn_v_b.weight"), latent, v_dim, mla_heads)?;
-                    let output = loader.load_dot_2d(&p("attn_output.weight"), v_total, hidden)?;
-
-                    let d_idx = idx.head_dim();
-                    let h_idx = idx.heads();
-                    let idx_q_total = h_idx
-                        .checked_mul(d_idx)
-                        .ok_or(Glm5GgufError::DimensionOverflow)?;
-                    let idx_k_norm =
-                        loader.load_f32_island(&p("indexer.k_norm.weight"), &[d_idx as u64])?;
-                    let idx_k_norm_bias =
-                        loader.load_f32_island(&p("indexer.k_norm.bias"), &[d_idx as u64])?;
-                    let idx_proj = loader.load_f32_island(
-                        &p("indexer.proj.weight"),
-                        &[hidden as u64, h_idx as u64],
-                    )?;
-                    let idx_k = loader.load_dot_2d(&p("indexer.attn_k.weight"), hidden, d_idx)?;
-                    let idx_q_b =
-                        loader.load_dot_2d(&p("indexer.attn_q_b.weight"), q_rank, idx_q_total)?;
-                    let idx_gate =
-                        loader.load_dot_2d(&p("indexer_compressor_gate.weight"), hidden, d_idx)?;
-                    let idx_ape = loader.load_f32_island(
-                        &p("indexer_compressor_ape.weight"),
-                        &[d_idx as u64, idx.pool() as u64],
-                    )?;
-
-                    MappedMixer::Dsa {
-                        q_a,
-                        q_b,
-                        kv_a,
-                        k_b,
-                        v_b,
-                        output,
-                        q_a_norm,
-                        kv_a_norm,
-                        idx_q_b,
-                        idx_k,
-                        idx_gate,
-                        idx_k_norm,
-                        idx_k_norm_bias,
-                        idx_proj,
-                        idx_ape,
-                    }
-                }
+                Glm5Mixer::Dsa => MappedMixer::Dsa(loader.load_dsa(il, &config)?),
             };
 
             let clamp_shexp = config
@@ -984,81 +1119,7 @@ impl Glm5GgufModel {
                         limit: clamp_shexp,
                     }
                 }
-                Some(Glm5Ffn::Moe) => {
-                    let exps = config.num_experts();
-                    let e_inter = config.expert_ffn();
-                    let s_inter = config.shared_ffn();
-                    let clamp_exp = config
-                        .swiglu_clamp_exp(il)
-                        .ok_or(Glm5GgufError::DimensionOverflow)?;
-
-                    let router_w = loader.load_f32_island(
-                        &p("ffn_gate_inp.weight"),
-                        &[hidden as u64, exps as u64],
-                    )?;
-                    let router_b =
-                        loader.load_f32_island(&p("exp_probs_b.bias"), &[exps as u64])?;
-                    let gate_exps = loader.load_experts_3d(
-                        &p("ffn_gate_exps.weight"),
-                        hidden,
-                        e_inter,
-                        exps,
-                    )?;
-                    let down_exps = loader.load_experts_3d(
-                        &p("ffn_down_exps.weight"),
-                        e_inter,
-                        hidden,
-                        exps,
-                    )?;
-                    let up_exps =
-                        loader.load_experts_3d(&p("ffn_up_exps.weight"), hidden, e_inter, exps)?;
-
-                    let gate_shexp =
-                        loader.load_dot_2d(&p("ffn_gate_shexp.weight"), hidden, s_inter)?;
-                    let down_shexp =
-                        loader.load_dot_2d(&p("ffn_down_shexp.weight"), s_inter, hidden)?;
-                    let up_shexp =
-                        loader.load_dot_2d(&p("ffn_up_shexp.weight"), hidden, s_inter)?;
-
-                    // Validate router, routed experts, shared expert, and MoE composition up front.
-                    let router = Glm5Router::new(
-                        &router_w,
-                        &router_b,
-                        hidden,
-                        config.experts_per_tok(),
-                        config.routed_scale(),
-                    )?;
-                    let routed = RoutedExperts::new(
-                        ExpertStack::new(gate_exps.weight, map.bytes(gate_exps.slice)?, exps)?,
-                        ExpertStack::new(up_exps.weight, map.bytes(up_exps.slice)?, exps)?,
-                        ExpertStack::new(down_exps.weight, map.bytes(down_exps.slice)?, exps)?,
-                        hidden,
-                        e_inter,
-                        clamp_exp,
-                    )?;
-                    let shared = SwiGlu::new(
-                        DotMatrix::new(gate_shexp.weight, map.bytes(gate_shexp.slice)?),
-                        DotMatrix::new(up_shexp.weight, map.bytes(up_shexp.slice)?),
-                        DotMatrix::new(down_shexp.weight, map.bytes(down_shexp.slice)?),
-                        hidden,
-                        s_inter,
-                        clamp_shexp,
-                    )?;
-                    let _ = Glm5Moe::new(router, routed, shared)?;
-
-                    MappedFfn::Moe {
-                        router_w,
-                        router_b,
-                        gate_exps,
-                        up_exps,
-                        down_exps,
-                        gate_shexp,
-                        up_shexp,
-                        down_shexp,
-                        clamp_exp,
-                        clamp_shexp,
-                    }
-                }
+                Some(Glm5Ffn::Moe) => MappedFfn::Moe(loader.load_moe(il, &config, clamp_shexp)?),
                 None => return Err(Glm5GgufError::DimensionOverflow),
             };
 
@@ -1074,6 +1135,68 @@ impl Glm5GgufModel {
             });
         }
 
+        let nextn = if nextn_layers == 1 {
+            let il = num_layers;
+            let p = |suffix: &str| format!("blk.{il}.{suffix}");
+            let two_hidden = hidden
+                .checked_mul(2)
+                .ok_or(Glm5GgufError::DimensionOverflow)?;
+
+            let enorm = loader.load_f32_island(&p("nextn.enorm.weight"), &[hidden as u64])?;
+            let hnorm = loader.load_f32_island(&p("nextn.hnorm.weight"), &[hidden as u64])?;
+            let eh_proj = loader.load_dot_2d(&p("nextn.eh_proj.weight"), two_hidden, hidden)?;
+
+            let opt_embed_name = p("nextn.embed_tokens.weight");
+            let nextn_embed = if map.tensor(&opt_embed_name).is_some() {
+                let d = loader.load_dot_2d(&opt_embed_name, hidden, vocab_size)?;
+                let qt = d.weight.quant_type();
+                Some(MappedEmbed {
+                    qtype: qt,
+                    row_bytes: qt.row_bytes(hidden)?,
+                    slice: d.slice,
+                })
+            } else {
+                None
+            };
+
+            let attn_norm = loader.load_f32_island(&p("attn_norm.weight"), &[hidden as u64])?;
+            let dsa = loader.load_dsa(il, &config)?;
+            let ffn_norm = loader.load_f32_island(&p("ffn_norm.weight"), &[hidden as u64])?;
+            let clamp_shexp = config
+                .swiglu_clamp_shexp(il)
+                .ok_or(Glm5GgufError::DimensionOverflow)?;
+            let moe = loader.load_moe(il, &config, clamp_shexp)?;
+
+            let opt_norm_name = p("nextn.shared_head_norm.weight");
+            let shared_head_norm = if map.tensor(&opt_norm_name).is_some() {
+                Some(loader.load_f32_island(&opt_norm_name, &[hidden as u64])?)
+            } else {
+                None
+            };
+
+            let opt_head_name = p("nextn.shared_head_head.weight");
+            let shared_head_head = if map.tensor(&opt_head_name).is_some() {
+                Some(loader.load_dot_2d(&opt_head_name, hidden, vocab_size)?)
+            } else {
+                None
+            };
+
+            Some(MappedNextnLayer {
+                embed: nextn_embed,
+                enorm,
+                hnorm,
+                eh_proj,
+                attn_norm,
+                dsa,
+                ffn_norm,
+                moe,
+                shared_head_norm,
+                shared_head_head,
+            })
+        } else {
+            None
+        };
+
         let f32_island_bytes = loader.f32_island_bytes;
         let loaded_tensors = loader.records;
         // `CpuBackend` only sizes internal scratch for `max_rows`; `for_each_mut` operates directly
@@ -1085,12 +1208,11 @@ impl Glm5GgufModel {
             store: Glm5WeightStore {
                 config,
                 map,
-                embed_qtype,
-                embed_row_bytes,
-                embed_slice,
+                embed,
                 output_norm,
                 lm_head,
                 layers,
+                nextn,
                 f32_island_bytes,
                 loaded_tensors,
             },
@@ -1139,7 +1261,7 @@ impl Glm5GgufModel {
 
     #[must_use]
     pub const fn has_mtp(&self) -> bool {
-        false
+        self.store.nextn.is_some()
     }
 
     pub fn set_profile_enabled(&mut self, enabled: bool) {
@@ -1166,39 +1288,17 @@ impl Glm5WeightProvider for Glm5GgufModel {
     }
 
     fn embed_token(&self, token_id: u32, dst: &mut [f32]) -> Result<(), Glm5RunnerError> {
-        let vocab_size = self.store.config.vocab_size();
-        let row = token_id as usize;
-        if row >= vocab_size {
-            return Err(Glm5RunnerError::TokenOutOfVocabulary {
-                token_id,
-                vocab_size,
-            });
-        }
-        let hidden = self.store.config.hidden();
-        if dst.len() != hidden {
-            return Err(Glm5Error::Length {
-                what: "embedding destination",
-                expected: hidden,
-                actual: dst.len(),
-            }
-            .into());
-        }
-        let embed_bytes = self
+        self.store.embed_from(&self.store.embed, token_id, dst)
+    }
+
+    fn embed_mtp_token(&self, token_id: u32, dst: &mut [f32]) -> Result<(), Glm5RunnerError> {
+        let emb = self
             .store
-            .map
-            .bytes(self.store.embed_slice)
-            .map_err(|_| Glm5RunnerError::ConfigMismatch)?;
-        let start = row
-            .checked_mul(self.store.embed_row_bytes)
-            .ok_or(Glm5RunnerError::ConfigMismatch)?;
-        let end = start
-            .checked_add(self.store.embed_row_bytes)
-            .ok_or(Glm5RunnerError::ConfigMismatch)?;
-        let row_slice = embed_bytes
-            .get(start..end)
-            .ok_or(Glm5RunnerError::ConfigMismatch)?;
-        dequantize_row(self.store.embed_qtype, row_slice, dst)?;
-        Ok(())
+            .nextn
+            .as_ref()
+            .and_then(|n| n.embed.as_ref())
+            .unwrap_or(&self.store.embed);
+        self.store.embed_from(emb, token_id, dst)
     }
 
     fn trunk_layer_and_ops(
@@ -1207,6 +1307,13 @@ impl Glm5WeightProvider for Glm5GgufModel {
     ) -> Result<(Glm5TrunkLayerWeights<'_>, &mut dyn Glm5MatrixOps), Glm5RunnerError> {
         let lw = self.store.trunk_layer(layer)?;
         Ok((lw, &mut self.exec))
+    }
+
+    fn nextn_layer_and_ops(
+        &mut self,
+    ) -> Result<(Glm5NextnWeights<'_>, &mut dyn Glm5MatrixOps), Glm5RunnerError> {
+        let nw = self.store.nextn_layer()?;
+        Ok((nw, &mut self.exec))
     }
 
     fn output_norm(&self) -> &[f32] {
@@ -1220,6 +1327,24 @@ impl Glm5WeightProvider for Glm5GgufModel {
         logits_out: &mut [f32],
     ) -> Result<(), Glm5RunnerError> {
         let mat = self.store.lm_head.matrix(&self.store.map)?;
+        self.exec
+            .execute_dot_mat_vec(mat, hidden, xq_scratch, logits_out, true)?;
+        Ok(())
+    }
+
+    fn project_mtp_lm_head(
+        &mut self,
+        hidden: &[f32],
+        xq_scratch: &mut [u8],
+        logits_out: &mut [f32],
+    ) -> Result<(), Glm5RunnerError> {
+        let head = self
+            .store
+            .nextn
+            .as_ref()
+            .and_then(|n| n.shared_head_head)
+            .unwrap_or(self.store.lm_head);
+        let mat = head.matrix(&self.store.map)?;
         self.exec
             .execute_dot_mat_vec(mat, hidden, xq_scratch, logits_out, true)?;
         Ok(())
@@ -1320,6 +1445,9 @@ mod tests {
                 | "indexer_compressor_ape.weight"
                 | "ffn_gate_inp.weight"
                 | "exp_probs_b.bias"
+                | "nextn.enorm.weight"
+                | "nextn.hnorm.weight"
+                | "nextn.shared_head_norm.weight"
         )
     }
 
@@ -1345,7 +1473,7 @@ mod tests {
         assert_eq!(model.mapped_weight_bytes(), bytes.len() as u64);
         assert!(model.f32_island_bytes() > 0);
 
-        let trunk_layers = model.config().spec().layers();
+        assert!(model.has_mtp());
         let loaded_by_name: HashMap<&str, &LoadedGlm5Tensor> = model
             .loaded_tensors()
             .iter()
@@ -1356,22 +1484,18 @@ mod tests {
             model.loaded_tensors().len(),
             "duplicate tensor recorded in loaded_tensors"
         );
+        assert_eq!(
+            loaded_by_name.len(),
+            header_types.len(),
+            "every trunk and NextN tensor in tiny_glm5.gguf must be bound in loaded_tensors"
+        );
 
         let mut seen_quant_types = HashSet::new();
         let mut f32_island_count = 0usize;
         for (name, &(hdr_type, hdr_bytes)) in &header_types {
-            // NextN draft block (`blk.45.*`) is not part of the trunk weight store.
-            let is_nextn = name
-                .strip_prefix("blk.")
-                .and_then(|r| r.split_once('.'))
-                .and_then(|(idx, _)| idx.parse::<usize>().ok())
-                .is_some_and(|il| il >= trunk_layers);
-            if is_nextn {
-                continue;
-            }
             let rec = loaded_by_name
                 .get(name.as_str())
-                .ok_or_else(|| format!("trunk tensor `{name}` missing from loaded_tensors"))?;
+                .ok_or_else(|| format!("tensor `{name}` missing from loaded_tensors"))?;
             assert_eq!(
                 rec.ggml_type(),
                 hdr_type,
@@ -2077,13 +2201,11 @@ mod tests {
 
         let path_str = gguf_path.display().to_string();
 
-        // Unsupported `--kv`, `--gpu-vram-mib`, `--use-mtp` (until NextN DraftHead lands), and
-        // `--call-trace` fail loudly on `glm5-next`.
+        // Unsupported `--kv`, `--gpu-vram-mib`, and `--call-trace` fail loudly on `glm5-next`.
         for bad_extra in [
             &["--kv", "q8_0"][..],
             &["--kv", "f32"][..],
             &["--gpu-vram-mib", "64"][..],
-            &["--use-mtp"][..],
             &["--call-trace", "unused.csv"][..],
         ] {
             let mut bad_args = vec![
@@ -2227,6 +2349,119 @@ mod tests {
             gp2.chain
         );
 
+        // Lossless NextN `--use-mtp` speculation:
+        // - Full 64-token `golden.json` chain match on Prompt 0 (`--use-mtp --spec-draft-max 1`,
+        //   exercising `pos = 0` `(prompt[0], h = 0)` auto-seeding + 64 steps).
+        // - 16-token prefix + per-step `logits_fnv` match across all 3 prompts (`5`, `37`, and
+        //   `131` tokens) for both `--use-mtp --spec-draft-max 3` (chained `h_nextn` + pool-crossing
+        //   `rollback_mtp_to`) and hybrid `--use-mtp --spec-ngram 1 --spec-draft-max 3`.
+        for (p_idx, gp) in golden.iter().enumerate() {
+            let prompt_csv = gp
+                .prompt
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<String>>()
+                .join(",");
+            let cases: &[(&[&str], usize)] = if p_idx == 0 {
+                &[
+                    (&["--use-mtp", "--spec-draft-max", "1"], 64),
+                    (&["--use-mtp", "--spec-draft-max", "3"], 16),
+                    (
+                        &["--use-mtp", "--spec-ngram", "1", "--spec-draft-max", "3"],
+                        16,
+                    ),
+                ]
+            } else {
+                &[
+                    (&["--use-mtp", "--spec-draft-max", "3"], 16),
+                    (
+                        &["--use-mtp", "--spec-ngram", "1", "--spec-draft-max", "3"],
+                        16,
+                    ),
+                ]
+            };
+            for &(extra, n_toks) in cases {
+                let mut args = vec![
+                    path_str.clone(),
+                    "--prompt-ids".to_owned(),
+                    prompt_csv.clone(),
+                    "--max-tokens".to_owned(),
+                    n_toks.to_string(),
+                    "--threads".to_owned(),
+                    "4".to_owned(),
+                    "--max-seq-len".to_owned(),
+                    "256".to_owned(),
+                    "--ignore-eos".to_owned(),
+                    "--logits-fnv".to_owned(),
+                ];
+                args.extend(extra.iter().map(|s| (*s).to_owned()));
+                let (rep_mtp, mtp_fnv_opt) = crate::run_generate_with_mtp_fnv(&args)?;
+                assert_eq!(
+                    rep_mtp.generated_ids,
+                    &gp.generated[..n_toks],
+                    "prompt {p_idx} ({extra:?}): generated IDs mismatch golden.json"
+                );
+                let mtp_fnv_hex: Vec<String> = rep_mtp
+                    .logits_fnv
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect();
+                assert_eq!(
+                    mtp_fnv_hex,
+                    &gp.logits_fnv[..=n_toks],
+                    "prompt {p_idx} ({extra:?}): per-step logits_fnv mismatch golden.json"
+                );
+                if n_toks == 64 {
+                    assert_eq!(
+                        format!(
+                            "{:016x}",
+                            rep_mtp.logits_fnv_chain.ok_or("missing mtp chain")?
+                        ),
+                        gp.chain,
+                        "prompt {p_idx} ({extra:?}): logits_fnv chain mismatch golden.json"
+                    );
+                }
+                assert_eq!(
+                    (
+                        rep_mtp.argmax_ties,
+                        rep_mtp.router_ties,
+                        rep_mtp.indexer_cut_ties
+                    ),
+                    (0, 0, 0),
+                    "prompt {p_idx} ({extra:?}): trunk tie counters polluted by NextN MTP"
+                );
+                let mtp_rep = mtp_fnv_opt.ok_or("missing MtpFnvReport under --use-mtp")?;
+                assert_eq!(
+                    (
+                        mtp_rep.argmax_ties,
+                        mtp_rep.router_ties,
+                        mtp_rep.indexer_cut_ties
+                    ),
+                    (0, 0, 0),
+                    "prompt {p_idx} ({extra:?}): unexpected NextN draft ties"
+                );
+                if extra == ["--use-mtp", "--spec-draft-max", "3"] {
+                    match p_idx {
+                        0 => {
+                            assert_eq!(mtp_rep.first_cluster_drafted, [44, 149, 428]);
+                            assert_eq!(
+                                format!("{:016x}", mtp_rep.first_cluster_chain),
+                                "9decf5f6353051cb"
+                            );
+                        }
+                        1 => {
+                            assert_eq!(mtp_rep.first_cluster_drafted, [161, 340, 157]);
+                            assert_eq!(
+                                format!("{:016x}", mtp_rep.first_cluster_chain),
+                                "d4b8d5af26a06bd7"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         // Early-EOS `--logits-fnv` without `--ignore-eos`: Prompt 2 hits `EOS_TOKEN = 480` at
         // `generated[15]`, so both plain and `--spec-ngram 1` decode stop at 16 emitted tokens
         // with 16 recorded logit digests (`steps 0..=15`) and identical tie counters.
@@ -2251,7 +2486,7 @@ mod tests {
         let rep_early_spec = crate::run_generate(&[
             path_str.clone(),
             "--prompt-ids".to_owned(),
-            gp2_ids_early,
+            gp2_ids_early.clone(),
             "--max-tokens".to_owned(),
             "64".to_owned(),
             "--threads".to_owned(),
@@ -2262,6 +2497,21 @@ mod tests {
             "1".to_owned(),
             "--spec-draft-max".to_owned(),
             "3".to_owned(),
+            "--logits-fnv".to_owned(),
+        ])?;
+        let rep_early_mtp = crate::run_generate(&[
+            path_str.clone(),
+            "--prompt-ids".to_owned(),
+            gp2_ids_early,
+            "--max-tokens".to_owned(),
+            "64".to_owned(),
+            "--threads".to_owned(),
+            "2".to_owned(),
+            "--max-seq-len".to_owned(),
+            "256".to_owned(),
+            "--use-mtp".to_owned(),
+            "--spec-draft-max".to_owned(),
+            "2".to_owned(),
             "--logits-fnv".to_owned(),
         ])?;
         assert_eq!(rep_early_plain.generated_ids.len(), 16);
@@ -2275,6 +2525,7 @@ mod tests {
             .collect();
         assert_eq!(early_fnv_hex, &gp2.logits_fnv[..16]);
         assert_eq!(rep_early_spec, rep_early_plain);
+        assert_eq!(rep_early_mtp, rep_early_plain);
 
         // `--prompt-ids` CLI validation rejects missing prompt flags, `--prompt` + `--prompt-ids`
         // together, empty ID lists, non-integers, out-of-vocabulary token IDs (`>= 512`), and
@@ -2515,9 +2766,9 @@ mod tests {
 
         // 3. Without `--logits-fnv`, tie fields stay `(0, 0, 0)` across plain and speculative runs.
         let rep_no_fnv = crate::run_generate(&[
-            path_str,
+            path_str.clone(),
             "--prompt-ids".to_owned(),
-            eos_prompt,
+            eos_prompt.clone(),
             "--max-tokens".to_owned(),
             "16".to_owned(),
             "--threads".to_owned(),
@@ -2538,6 +2789,218 @@ mod tests {
             ),
             (0, 0, 0)
         );
+
+        // 4. Trunk-only checkpoint (`nextn_predict_layers == 0`) rejects `--use-mtp` cleanly.
+        let err = crate::run_generate(&[
+            path_str,
+            "--prompt-ids".to_owned(),
+            eos_prompt,
+            "--max-tokens".to_owned(),
+            "4".to_owned(),
+            "--threads".to_owned(),
+            "1".to_owned(),
+            "--use-mtp".to_owned(),
+        ]);
+        assert!(
+            err.is_err(),
+            "expected `--use-mtp` rejection on nextn=0 GGUF"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_nextn_optional_embed_and_head_tensors_override_defaults_and_fallback_when_omitted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0, quantize_q8_0_block};
+
+        let dir = tempfile::tempdir()?;
+        let (base_kvs, base_tensors) = make_compact_glm5_parts(false, false)?;
+        let h = 64usize;
+        let vocab = 64usize;
+        let f32_bytes = |n: usize, val: f32| -> Vec<u8> {
+            let mut b = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                b.extend_from_slice(&val.to_le_bytes());
+            }
+            b
+        };
+        let q8_uniform = |rows: usize, cols: usize, val: f32| -> Result<Vec<u8>, QuantError> {
+            let mut blk = [0u8; Q8_0_BLOCK_BYTES];
+            quantize_q8_0_block(&[val; QK8_0], &mut blk)?;
+            let blocks = rows * (cols / QK8_0);
+            let mut out = Vec::with_capacity(blocks * Q8_0_BLOCK_BYTES);
+            for _ in 0..blocks {
+                out.extend_from_slice(&blk);
+            }
+            Ok(out)
+        };
+
+        type RawTensorRecord = (String, Vec<u64>, GgmlType, Vec<u8>);
+        let build_nextn_tensors = |with_optionals: bool,
+                                   with_eh_proj: bool|
+         -> Result<Vec<RawTensorRecord>, QuantError> {
+            let mut tensors = base_tensors.clone();
+            // Clone `blk.1.*` (DSA + MoE, minus mHC tensors) into `blk.2.*`.
+            for (name, dims, ty, payload) in &base_tensors {
+                if let Some(suffix) = name.strip_prefix("blk.1.")
+                    && !suffix.starts_with("hc_")
+                {
+                    tensors.push((
+                        format!("blk.2.{suffix}"),
+                        dims.clone(),
+                        *ty,
+                        payload.clone(),
+                    ));
+                }
+            }
+            tensors.push((
+                "blk.2.nextn.enorm.weight".to_owned(),
+                vec![h as u64],
+                GgmlType::F32,
+                f32_bytes(h, 1.0),
+            ));
+            tensors.push((
+                "blk.2.nextn.hnorm.weight".to_owned(),
+                vec![h as u64],
+                GgmlType::F32,
+                f32_bytes(h, 1.0),
+            ));
+            if with_eh_proj {
+                tensors.push((
+                    "blk.2.nextn.eh_proj.weight".to_owned(),
+                    vec![(2 * h) as u64, h as u64],
+                    GgmlType::Q8_0,
+                    q8_uniform(h, 2 * h, 0.0)?,
+                ));
+            }
+            if with_optionals {
+                tensors.push((
+                    "blk.2.nextn.embed_tokens.weight".to_owned(),
+                    vec![h as u64, vocab as u64],
+                    GgmlType::Q8_0,
+                    q8_uniform(vocab, h, 0.5)?,
+                ));
+                tensors.push((
+                    "blk.2.nextn.shared_head_norm.weight".to_owned(),
+                    vec![h as u64],
+                    GgmlType::F32,
+                    f32_bytes(h, 2.25),
+                ));
+                tensors.push((
+                    "blk.2.nextn.shared_head_head.weight".to_owned(),
+                    vec![h as u64, vocab as u64],
+                    GgmlType::Q8_0,
+                    q8_uniform(vocab, h, 0.25)?,
+                ));
+            }
+            Ok(tensors)
+        };
+
+        let clamp3 = [10.0_f32, 10.0, 10.0];
+        let kv_heads3 = [0_u32, 1, 1];
+        let kvs: Vec<GgufKv<'_>> = base_kvs
+            .iter()
+            .map(|(k, kv)| match *k {
+                "glm5-next.block_count" => GgufKv::U32("glm5-next.block_count", 3),
+                "glm5-next.nextn_predict_layers" => {
+                    GgufKv::U32("glm5-next.nextn_predict_layers", 1)
+                }
+                "glm5-next.attention.head_count_kv" => {
+                    GgufKv::U32Array("glm5-next.attention.head_count_kv", &kv_heads3)
+                }
+                "glm5-next.swiglu_clamp_exp" => {
+                    GgufKv::F32Array("glm5-next.swiglu_clamp_exp", &clamp3)
+                }
+                "glm5-next.swiglu_clamp_shexp" => {
+                    GgufKv::F32Array("glm5-next.swiglu_clamp_shexp", &clamp3)
+                }
+                _ => *kv,
+            })
+            .collect();
+
+        // 1. Missing required `blk.2.nextn.eh_proj.weight` fails at load time.
+        let missing_path = dir.path().join("missing_eh.gguf");
+        let missing_tensors = build_nextn_tensors(false, false)?;
+        {
+            let td: Vec<GgufTensorData<'_>> = missing_tensors
+                .iter()
+                .map(|(n, d, ty, p)| GgufTensorData {
+                    name: n,
+                    dims: d,
+                    ggml_type: *ty,
+                    payload: p,
+                })
+                .collect();
+            write_gguf_file(&missing_path, &kvs, &td)?;
+        }
+        assert!(matches!(
+            Glm5GgufModel::from_sharded_gguf(ShardedGgufFile::open(&missing_path)?, 1),
+            Err(Glm5GgufError::MissingTensor(ref name)) if name == "blk.2.nextn.eh_proj.weight"
+        ));
+
+        // 2. Omitted optional tensors fall back cleanly to `token_embd`, `output_norm`, and `output`.
+        let fallback_path = dir.path().join("nextn_fallback.gguf");
+        let fallback_tensors = build_nextn_tensors(false, true)?;
+        {
+            let td: Vec<GgufTensorData<'_>> = fallback_tensors
+                .iter()
+                .map(|(n, d, ty, p)| GgufTensorData {
+                    name: n,
+                    dims: d,
+                    ggml_type: *ty,
+                    payload: p,
+                })
+                .collect();
+            write_gguf_file(&fallback_path, &kvs, &td)?;
+        }
+        let mut fb_model =
+            Glm5GgufModel::from_sharded_gguf(ShardedGgufFile::open(&fallback_path)?, 1)?;
+        assert!(fb_model.has_mtp());
+        let mut emb_trunk = vec![0.0_f32; h];
+        let mut emb_mtp = vec![0.0_f32; h];
+        fb_model.embed_token(3, &mut emb_trunk)?;
+        fb_model.embed_mtp_token(3, &mut emb_mtp)?;
+        assert_eq!(emb_mtp, emb_trunk);
+        {
+            let out_norm = fb_model.output_norm().to_vec();
+            let (nw, _) = fb_model.nextn_layer_and_ops()?;
+            assert_eq!(nw.shared_head_norm, out_norm.as_slice());
+        }
+
+        // 3. Present optional tensors override `token_embd`, `output_norm`, and `output`.
+        let override_path = dir.path().join("nextn_override.gguf");
+        let override_tensors = build_nextn_tensors(true, true)?;
+        {
+            let td: Vec<GgufTensorData<'_>> = override_tensors
+                .iter()
+                .map(|(n, d, ty, p)| GgufTensorData {
+                    name: n,
+                    dims: d,
+                    ggml_type: *ty,
+                    payload: p,
+                })
+                .collect();
+            write_gguf_file(&override_path, &kvs, &td)?;
+        }
+        let mut ov_model =
+            Glm5GgufModel::from_sharded_gguf(ShardedGgufFile::open(&override_path)?, 1)?;
+        assert!(ov_model.has_mtp());
+        ov_model.embed_token(3, &mut emb_trunk)?;
+        ov_model.embed_mtp_token(3, &mut emb_mtp)?;
+        assert_ne!(emb_mtp, emb_trunk);
+        assert!(emb_mtp.iter().all(|&v| (v - 0.5).abs() < 0.01));
+        {
+            let (nw, _) = ov_model.nextn_layer_and_ops()?;
+            assert_eq!(nw.shared_head_norm, vec![2.25_f32; h].as_slice());
+        }
+        let mut xq = vec![0_u8; 512];
+        let probe_h = vec![1.0_f32; h];
+        let mut logits_trunk = vec![0.0_f32; vocab];
+        let mut logits_mtp = vec![0.0_f32; vocab];
+        ov_model.project_lm_head(&probe_h, &mut xq, &mut logits_trunk)?;
+        ov_model.project_mtp_lm_head(&probe_h, &mut xq, &mut logits_mtp)?;
+        assert_ne!(logits_mtp, logits_trunk);
+        assert!(logits_mtp.iter().all(|&v| v > 15.0));
         Ok(())
     }
 }

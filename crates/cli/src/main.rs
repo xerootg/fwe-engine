@@ -946,6 +946,88 @@ pub(crate) struct GenerateReport {
     pub(crate) indexer_cut_ties: u64,
 }
 
+/// Draft-head (`graph_mtp` / NextN) logit FNV-1a digest report emitted when both `--use-mtp` and
+/// `--logits-fnv` are enabled.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MtpFnvReport {
+    /// Drafted token IDs from the initial post-prefill MTP draft chain (`pos = N .. N + m - 1`).
+    pub(crate) first_cluster_drafted: Vec<u32>,
+    /// Per-step FNV-1a 64 digests of the initial post-prefill MTP draft chain.
+    pub(crate) first_cluster_fnv: Vec<u64>,
+    /// Chained FNV-1a 64 digest across the initial post-prefill MTP draft chain (matches
+    /// `tools/glm5-ref/mtpdump` `chain` for `N_CHAIN = first_cluster_fnv.len()`).
+    pub(crate) first_cluster_chain: u64,
+    /// Per-step FNV-1a 64 digests across every executed MTP draft evaluation in the run.
+    pub(crate) drafts_fnv: Vec<u64>,
+    /// Chained FNV-1a 64 digest across every executed MTP draft evaluation in the run.
+    pub(crate) chain: u64,
+    pub(crate) argmax_ties: u64,
+    pub(crate) router_ties: u64,
+    pub(crate) indexer_cut_ties: u64,
+}
+
+struct MtpFnvTracker {
+    enabled: bool,
+    recording_first_cluster: bool,
+    first_cluster_drafted: Vec<u32>,
+    first_cluster_steps: Vec<u64>,
+    first_cluster_chain: u64,
+    steps: Vec<u64>,
+    chain: u64,
+    argmax_ties: u64,
+}
+
+impl MtpFnvTracker {
+    fn new(enabled: bool, max_tokens: usize) -> Self {
+        Self {
+            enabled,
+            recording_first_cluster: false,
+            first_cluster_drafted: Vec::new(),
+            first_cluster_steps: Vec::new(),
+            first_cluster_chain: FORK_FNV_BASIS,
+            steps: if enabled {
+                Vec::with_capacity(max_tokens)
+            } else {
+                Vec::new()
+            },
+            chain: FORK_FNV_BASIS,
+            argmax_ties: 0,
+        }
+    }
+
+    fn begin_cluster(&mut self, at_prompt_tail: bool) {
+        self.recording_first_cluster =
+            self.enabled && at_prompt_tail && self.first_cluster_steps.is_empty();
+    }
+
+    fn end_cluster(&mut self) {
+        self.recording_first_cluster = false;
+    }
+
+    fn record(&mut self, logits: &[f32], best: u32) {
+        if !self.enabled {
+            return;
+        }
+        let idx = self.steps.len();
+        let step_fnv = fork_fnv1a64_f32(logits);
+        self.chain = fork_fnv1a64_update_f32(self.chain, logits);
+        if logits_have_argmax_tie(logits, best) {
+            self.argmax_ties = self.argmax_ties.saturating_add(1);
+        }
+        self.steps.push(step_fnv);
+        if self.recording_first_cluster {
+            self.first_cluster_drafted.push(best);
+            self.first_cluster_steps.push(step_fnv);
+            self.first_cluster_chain = fork_fnv1a64_update_f32(self.first_cluster_chain, logits);
+        }
+        eprintln!(
+            "MTP_LOGITS_FNV {idx} {step_fnv:016x} chain {:016x}",
+            self.chain
+        );
+    }
+}
+
 fn logits_have_argmax_tie(logits: &[f32], best: u32) -> bool {
     let idx = best as usize;
     let Some(&max_val) = logits.get(idx) else {
@@ -1015,6 +1097,12 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
 }
 
 pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn std::error::Error>> {
+    run_generate_with_mtp_fnv(args).map(|(rep, _)| rep)
+}
+
+pub(crate) fn run_generate_with_mtp_fnv(
+    args: &[String],
+) -> Result<(GenerateReport, Option<MtpFnvReport>), Box<dyn std::error::Error>> {
     if args.is_empty() {
         return Err("usage: fwe generate <path.gguf> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv]".into());
     }
@@ -1294,6 +1382,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut stage_digest_lines: Vec<String> = Vec::new();
     let mut logits_chain: u64 = FORK_FNV_BASIS;
     let mut fnv_tracker = LogitsFnvTracker::new(logits_fnv, max_tokens);
+    let mut mtp_fnv_tracker = MtpFnvTracker::new(use_mtp && logits_fnv, max_tokens);
 
     let t_prefill = Instant::now();
     let mut next_token: u32 = 0;
@@ -1425,9 +1514,13 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                         .min(rem - 1)
                         .min(trunk_room - 1)
                         .min(MAX_DECODE_COLUMNS - 1);
+                    let at_prompt_tail = generated.len() == 1
+                        && usize::try_from(cur_h_pos).ok() == prompt_tokens.len().checked_sub(1);
+                    mtp_fnv_tracker.begin_cluster(at_prompt_tail);
                     let mtp_logits =
                         engine.forward_mtp_from_trunk(cur_tok, cur_h_col, cur_h_pos)?;
                     let mut prev_draft = argmax_token(mtp_logits)?;
+                    mtp_fnv_tracker.record(mtp_logits, prev_draft);
                     drafts[0] = prev_draft;
                     m = 1;
                     mtp_drafted += 1;
@@ -1444,6 +1537,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                             let next_logits =
                                 engine.forward_mtp_from_hidden(prev_draft, step_pos)?;
                             let next_draft = argmax_token(next_logits)?;
+                            mtp_fnv_tracker.record(next_logits, next_draft);
                             *slot = next_draft;
                             m += 1;
                             mtp_drafted += 1;
@@ -1456,6 +1550,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                             engine.rollback_mtp_to(mtp_verified_pos)?;
                         }
                     }
+                    mtp_fnv_tracker.end_cluster();
                 }
 
                 if m == 0 {
@@ -1644,7 +1739,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     // Match the reference rig's `step = 0..=n_gen` digest chain and tie accounting
     // (`opdump.cpp:328-350`) when `--logits-fnv` is enabled without paying redundant replay work
     // on plain CLI invocations.
-    let (router_ties, indexer_cut_ties) = if logits_fnv {
+    let (router_ties, indexer_cut_ties, mtp_report) = if logits_fnv {
         if let Some((verify_buf, verify_len, committed_drafts, pos_t0)) = pending_spec_stop_commit {
             let _ = engine.commit_verify_outcome(
                 &verify_buf[..verify_len],
@@ -1666,9 +1761,32 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             fnv_tracker.chain,
             fnv_tracker.argmax_ties,
         );
-        (rt, it)
+        let mtp_rep = if use_mtp {
+            let (mrt, mit) = engine.mtp_selection_ties();
+            eprintln!(
+                "MTP_LOGITS_FNV_SUMMARY drafts={} first_cluster_steps={} first_cluster_chain={:016x} chain={:016x} argmax_ties={} router_ties={mrt} indexer_cut_ties={mit}",
+                mtp_fnv_tracker.steps.len(),
+                mtp_fnv_tracker.first_cluster_steps.len(),
+                mtp_fnv_tracker.first_cluster_chain,
+                mtp_fnv_tracker.chain,
+                mtp_fnv_tracker.argmax_ties,
+            );
+            Some(MtpFnvReport {
+                first_cluster_drafted: mtp_fnv_tracker.first_cluster_drafted,
+                first_cluster_fnv: mtp_fnv_tracker.first_cluster_steps,
+                first_cluster_chain: mtp_fnv_tracker.first_cluster_chain,
+                drafts_fnv: mtp_fnv_tracker.steps,
+                chain: mtp_fnv_tracker.chain,
+                argmax_ties: mtp_fnv_tracker.argmax_ties,
+                router_ties: mrt,
+                indexer_cut_ties: mit,
+            })
+        } else {
+            None
+        };
+        (rt, it, mtp_rep)
     } else {
-        (0, 0)
+        (0, 0, None)
     };
 
     if stage_digests {
@@ -1755,16 +1873,19 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         eprint!("{summary}");
         eprintln!("{written_line}");
     }
-    Ok(GenerateReport {
-        generated_ids: generated,
-        stage_digest_lines,
-        logits_chain: stage_digests.then_some(logits_chain),
-        logits_fnv: fnv_tracker.steps,
-        logits_fnv_chain: logits_fnv.then_some(fnv_tracker.chain),
-        argmax_ties: fnv_tracker.argmax_ties,
-        router_ties,
-        indexer_cut_ties,
-    })
+    Ok((
+        GenerateReport {
+            generated_ids: generated,
+            stage_digest_lines,
+            logits_chain: stage_digests.then_some(logits_chain),
+            logits_fnv: fnv_tracker.steps,
+            logits_fnv_chain: logits_fnv.then_some(fnv_tracker.chain),
+            argmax_ties: fnv_tracker.argmax_ties,
+            router_ties,
+            indexer_cut_ties,
+        },
+        mtp_report,
+    ))
 }
 
 /// Formats the Qwen3.8 FPGA summary line whenever at least one job completed or at least one

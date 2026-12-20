@@ -57,17 +57,36 @@ impl Dumps {
         Ok(Self { dir, dims })
     }
 
-    /// Tensor `name` (occurrence `k` within the evaluation) of decode step `step`.
+    /// Directory backing `data/<component>`.
+    #[allow(dead_code)]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Tensor `name` (occurrence `k` within the evaluation) of prompt 0, decode step `step`.
+    #[allow(dead_code)]
     pub fn get<T: DumpValue>(
         &self,
         step: usize,
         name: &str,
         k: usize,
     ) -> Result<(Vec<T>, [usize; 4]), Box<dyn Error>> {
+        self.get_prompt(0, step, name, k)
+    }
+
+    /// Tensor `name` (occurrence `k` within the evaluation) of `prompt`, decode step `step`.
+    #[allow(dead_code)]
+    pub fn get_prompt<T: DumpValue>(
+        &self,
+        prompt: usize,
+        step: usize,
+        name: &str,
+        k: usize,
+    ) -> Result<(Vec<T>, [usize; 4]), Box<dyn Error>> {
         let file = if k == 0 {
-            format!("p0-s{step}-{name}.bin")
+            format!("p{prompt}-s{step}-{name}.bin")
         } else {
-            format!("p0-s{step}-{name}.{k}.bin")
+            format!("p{prompt}-s{step}-{name}.{k}.bin")
         };
         let (ty, dims) = self
             .dims

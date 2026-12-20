@@ -12,6 +12,8 @@ fork's CPU build at the commit and flags pinned in `docs/spec/glm-5.3-flash/READ
 | `dump_ops.sh FORK_DIR OUT NAMES [SEQS [TOKENS]]` | Named graph tensors of the tiny GGUF for the component tests: the first three tokens of the first prompt as one batch, then two decode steps, one thread (opdump `--observe --dump`). With `SEQS` > 1, that many sequences of three tokens share every batch (opdump `--seqs`). With `TOKENS` (one sequence only), the batch is the first `TOKENS` tokens of the first prompt that long. |
 | `clampdump.cpp` | The fork's `ggml_swiglu_clamp` on a built row with values on, inside and past both limits, and layer 0's dense FFN on built inputs scaled until most gate and up values are clamped (the tiny GGUF's own activations never reach the limit). Built values and file names in its header. |
 | `fattndump.cpp` | The fork's CPU flash attention at the real latent width (512) on built inputs: one query at a time with 64 heads, the tiled path, queries that see no cell, the split-KV path of one query over 512 and 700 cells at several thread counts, and several queries over 700 cells (not split). Built values and file names in its header. |
+| `mtpdump.cpp` | The fork's NextN (`graph_mtp`, `LLAMA_CONTEXT_TYPE_MTP`) draft block: feeds post-`output_norm` trunk states `(prompt[0], 0)` and `(prompt[k], h_{k-1})` into the MTP context, runs `N_CHAIN` greedy chained draft steps, checks router/indexer ties, verifies batched vs single-token catch-up equality (`--check-sync`), and dumps named `graph_mtp` tensors. |
+| `dump_mtp.sh FORK_DIR OUT [THREADS]` | Generates the tiny GGUF, builds `mtpdump`, dumps 3 chained NextN draft steps across prompt lengths 1, 4, 5, and 37, and verifies 1-thread == `THREADS` equality with zero ties. |
 | `prompts.txt` | The three prompts of the golds, as token ids (5, 37 and 131 tokens). |
 | `inventory.py OUT SHARD...` | Metadata, per-role tensor types and the embedded chat template of a GGUF, from its headers only. Needs the fork's `gguf-py`. |
 
@@ -137,4 +139,14 @@ cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny -- --tokenizer /tmp/glm4_tok.g
 /path/to/llama-fork/build-cpu/bin/llama-tokenize -m /tmp/glm4_tok.gguf \
   -f crates/glm5-fixture/data/tokenizer/corpus.txt --no-parse-special --no-escape --ids \
   > crates/glm5-fixture/data/tokenizer/fixture_no_special_ids.txt
+```
+
+`mtp/` (same build): NextN (`graph_mtp`, layer 45) intermediate stages and 3-step chained draft
+logit digests across prompt lengths 1 (pos-0 zero-hidden seed), 4 (closed pool boundary), 5 (open
+tail after pool close), and 37 (9 closed pools + 1 open tail):
+
+```sh
+tools/glm5-ref/dump_mtp.sh /path/to/llama-fork /tmp/mtp 16
+mkdir -p crates/glm5-fixture/data/mtp
+cp /tmp/mtp/manifest.tsv /tmp/mtp/mtp_golden.json /tmp/mtp/*.bin crates/glm5-fixture/data/mtp/
 ```
