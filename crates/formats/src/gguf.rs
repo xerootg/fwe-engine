@@ -974,20 +974,11 @@ impl GgufFile {
     fn opt_present_u64(&self, key: &'static str) -> Result<Option<u64>, GgufError> {
         meta_opt_u64(&self.metadata, key)
     }
-
-    /// Maps `[0 .. self.file_len)` of this shard read-only (`PROT_READ, MAP_PRIVATE` on Unix)
-    /// without copying tensor payloads into anonymous heap memory.
-    ///
-    /// # Safety
-    ///
-    /// The caller must guarantee that the backing GGUF shard file on disk is not concurrently
-    /// modified or truncated by this process or any external process for the entire lifetime of
-    /// the returned [`GgufShardMap`].
-    unsafe fn mmap_read_only(&self) -> Result<GgufShardMap, GgufError> {
-        // SAFETY: Upheld by caller of `mmap_read_only`.
-        unsafe { GgufShardMap::from_gguf_file(self) }
-    }
 }
+
+/// Byte ranges of mapped shard pages are advised cold at this alignment so the advice stays
+/// page-aligned on every supported OS page size (4 KiB x86 and 64 KiB aarch64).
+const RELEASE_PAGE_ALIGN: usize = 64 * 1024;
 
 static NEXT_GGUF_MAP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -996,11 +987,16 @@ static NEXT_GGUF_MAP_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_FALLBACK_SHARD_MAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Read-only mapping of a single GGUF shard file (`PROT_READ, MAP_PRIVATE` on Unix).
+///
+/// On Unix the shard's file descriptor is retained for the mapping's lifetime so page-cache
+/// advice (`advise_cold`) can address the file directly.
 struct GgufShardMap {
     #[cfg(unix)]
     ptr: core::ptr::NonNull<u8>,
     #[cfg(unix)]
     len: usize,
+    #[cfg(unix)]
+    file: File,
     #[cfg(not(unix))]
     bytes: Box<[u8]>,
 }
@@ -1026,7 +1022,7 @@ impl GgufShardMap {
     ///
     /// The backing GGUF shard file on disk must not be concurrently modified or truncated while
     /// the returned `GgufShardMap` remains alive.
-    unsafe fn from_gguf_file(gguf: &GgufFile) -> Result<Self, GgufError> {
+    unsafe fn from_gguf_file(gguf: GgufFile) -> Result<Self, GgufError> {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -1047,6 +1043,7 @@ impl GgufShardMap {
                 return Ok(Self {
                     ptr: core::ptr::NonNull::dangling(),
                     len: 0,
+                    file: gguf.file,
                 });
             }
             // SAFETY: `gguf.file` is a valid open descriptor of at least `len` bytes,
@@ -1070,7 +1067,11 @@ impl GgufShardMap {
                 // mapping exists to unmap.
                 GgufError::Io(std::io::Error::other("mmap returned null pointer"))
             })?;
-            Ok(Self { ptr, len })
+            Ok(Self {
+                ptr,
+                len,
+                file: gguf.file,
+            })
         }
         #[cfg(not(unix))]
         {
@@ -1100,9 +1101,62 @@ impl GgufShardMap {
             guard.seek(SeekFrom::Start(0)).map_err(GgufError::Io)?;
             let mut buf = vec![0u8; len];
             guard.read_exact(&mut buf).map_err(GgufError::Io)?;
+            drop(guard);
             Ok(Self {
                 bytes: buf.into_boxed_slice(),
             })
+        }
+    }
+
+    /// Advises the OS that the clean page-cache pages backing `[start .. end)` inside this shard's
+    /// mapping are no longer part of the hot working set.
+    ///
+    /// The range is expanded outward to 64 KiB boundaries and marked cold with `madvise(MADV_COLD)`;
+    /// when that is unavailable, the clean pages are dropped from the page cache with
+    /// `posix_fadvise(POSIX_FADV_DONTNEED)` on the retained file descriptor. Purely a caching
+    /// hint: the mapping stays valid and every later read re-faults the identical on-disk bytes.
+    fn advise_cold(&self, start: usize, end: usize) -> Result<(), GgufError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+
+            if end <= start || self.len == 0 {
+                return Ok(());
+            }
+            let start_aligned = start - (start % RELEASE_PAGE_ALIGN);
+            let end_aligned = end.next_multiple_of(RELEASE_PAGE_ALIGN).min(self.len);
+            // SAFETY: `self.ptr` is a live `PROT_READ, MAP_PRIVATE` mapping of `self.len` bytes,
+            // `start_aligned` is a multiple of 64 KiB (hence page-aligned) and
+            // `end_aligned <= self.len`.
+            let addr = unsafe { self.ptr.as_ptr().add(start_aligned) };
+            // SAFETY: `addr` is page-aligned and inside the live mapping of `self.len` bytes.
+            let advised = unsafe {
+                libc::madvise(
+                    addr.cast::<libc::c_void>(),
+                    end_aligned - start_aligned,
+                    libc::MADV_COLD,
+                )
+            };
+            if advised == 0 {
+                return Ok(());
+            }
+            let off = libc::off_t::try_from(start_aligned).map_err(|_| GgufError::SizeOverflow)?;
+            let flen = libc::off_t::try_from(end_aligned - start_aligned)
+                .map_err(|_| GgufError::SizeOverflow)?;
+            // SAFETY: `fd` is a valid open descriptor and `[off .. off + flen)` lies within the
+            // file (the mapping covers the whole file from offset zero).
+            let dropped = unsafe {
+                libc::posix_fadvise(self.file.as_raw_fd(), off, flen, libc::POSIX_FADV_DONTNEED)
+            };
+            if dropped == 0 {
+                return Ok(());
+            }
+            Err(GgufError::Io(std::io::Error::last_os_error()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (start, end);
+            Ok(())
         }
     }
 
@@ -1228,6 +1282,25 @@ impl ShardedGgufMap {
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8], GgufError> {
         let loc = self.tensor_slice(name)?;
         self.bytes(loc)
+    }
+
+    /// Advises the OS that the clean page-cache pages backing `slices` are no longer part of the
+    /// hot working set: each slice's byte range is expanded outward to 64 KiB boundaries and
+    /// marked cold (`madvise(MADV_COLD)`), falling back to `posix_fadvise(POSIX_FADV_DONTNEED)`
+    /// when `madvise` is unavailable. Purely a caching hint — the mapping stays valid and every
+    /// later read observes the identical on-disk bytes — so results are unaffected either way.
+    pub fn advise_cold_ranges(&self, slices: &[MappedTensorSlice]) -> Result<(), GgufError> {
+        for slice in slices {
+            if slice.map_id != self.map_id {
+                return Err(GgufError::ForeignTensorSlice);
+            }
+            let shard = self
+                .shards
+                .get(slice.shard_idx)
+                .ok_or(GgufError::ForeignTensorSlice)?;
+            shard.advise_cold(slice.start, slice.end)?;
+        }
+        Ok(())
     }
 }
 
@@ -1498,9 +1571,8 @@ impl ShardedGgufFile {
     /// pages directly as `&[u8]` slices, the caller must guarantee that none of the backing shard
     /// files on disk are concurrently modified or truncated by this process or any external
     /// process while the returned [`ShardedGgufMap`] remains alive.
-    pub unsafe fn into_read_only_map(self) -> Result<ShardedGgufMap, GgufError> {
+    pub unsafe fn into_read_only_map(mut self) -> Result<ShardedGgufMap, GgufError> {
         let map_id = NEXT_GGUF_MAP_ID.fetch_add(1, Ordering::Relaxed);
-        let mut mapped_shards = Vec::with_capacity(self.shards.len());
         let mut data_offsets = Vec::with_capacity(self.shards.len());
         let mut mapped_bytes: u64 = 0;
         for shard in &self.shards {
@@ -1508,8 +1580,11 @@ impl ShardedGgufFile {
                 .checked_add(shard.file_len())
                 .ok_or(GgufError::SizeOverflow)?;
             data_offsets.push(shard.data_offset());
+        }
+        let mut mapped_shards = Vec::with_capacity(self.shards.len());
+        for shard in core::mem::take(&mut self.shards) {
             // SAFETY: Upheld by caller of `into_read_only_map`.
-            mapped_shards.push(unsafe { shard.mmap_read_only() }?);
+            mapped_shards.push(unsafe { GgufShardMap::from_gguf_file(shard) }?);
         }
 
         let mut resolved_map = HashMap::with_capacity(self.tensor_map.len());
@@ -3693,6 +3768,56 @@ mod tests {
         assert!(matches!(
             unsafe { opened.into_read_only_map() },
             Err(GgufError::TensorOutOfBounds { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_shard_page_release_advise_keeps_bytes_readable_and_checks_provenance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("release.gguf");
+
+        // Span several 64 KiB alignment windows so the outward expansion is exercised.
+        let elems = 4 * 16384 + 7;
+        let payload: Vec<u8> = (0..elems * 4).map(|i| (i % 251) as u8).collect();
+        write_gguf_file(
+            &path,
+            &[GgufKv::Str("general.architecture", "glm5-next")],
+            &[GgufTensorData {
+                name: "blk.0.attn_norm.weight",
+                dims: &[elems as u64],
+                ggml_type: GgmlType::F32,
+                payload: &payload,
+            }],
+        )?;
+
+        let sharded = ShardedGgufFile::open(&path)?;
+        // SAFETY: `path` lives in a private `tempdir` and is never modified after creation.
+        let map = unsafe { sharded.into_read_only_map() }?;
+        let slice = map.tensor_slice("blk.0.attn_norm.weight")?;
+        map.advise_cold_ranges(&[slice])?;
+        assert_eq!(map.bytes(slice)?, payload.as_slice());
+
+        // Provenance check rejects handles obtained from a distinct `ShardedGgufMap`.
+        let other_path = dir.path().join("other_release.gguf");
+        write_gguf_file(
+            &other_path,
+            &[GgufKv::Str("general.architecture", "glm5-next")],
+            &[GgufTensorData {
+                name: "blk.0.attn_norm.weight",
+                dims: &[elems as u64],
+                ggml_type: GgmlType::F32,
+                payload: &payload,
+            }],
+        )?;
+        let other_sharded = ShardedGgufFile::open(&other_path)?;
+        // SAFETY: `other_path` lives in the private `tempdir` and is never modified after creation.
+        let other_map = unsafe { other_sharded.into_read_only_map() }?;
+        let foreign_slice = other_map.tensor_slice("blk.0.attn_norm.weight")?;
+        assert!(matches!(
+            map.advise_cold_ranges(&[foreign_slice]),
+            Err(GgufError::ForeignTensorSlice)
         ));
         Ok(())
     }

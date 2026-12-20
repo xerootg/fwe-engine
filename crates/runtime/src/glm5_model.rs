@@ -135,6 +135,15 @@ pub trait Glm5WeightProvider {
     /// Trunk final RMSNorm weight (`output_norm.weight`, `[hidden]`).
     fn output_norm(&self) -> &[f32];
 
+    /// Caching hint delivered after trunk layer `layer`'s weights were last read in the current
+    /// pass: a streaming provider may advise the OS that the layer's mapped weight pages are no
+    /// longer hot. Purely advisory — every later read observes identical bytes — so generation
+    /// results are unaffected whether this is implemented or not; the default does nothing.
+    fn release_layer_weights(&mut self, layer: usize) -> Result<(), Glm5RunnerError> {
+        let _ = layer;
+        Ok(())
+    }
+
     /// Projects `[hidden]` post-`output_norm` hidden state into `[vocab_size]` `logits_out`.
     fn project_lm_head(
         &mut self,
@@ -166,14 +175,33 @@ pub enum Glm5RunnerError {
     Ffn(FfnError),
     Quant(QuantError),
     Op(OpError),
-    UnsupportedKvPrecision { got: KvPrecision },
+    UnsupportedKvPrecision {
+        got: KvPrecision,
+    },
     EmptyTokenBatch,
-    BatchTooLarge { got: usize, max: usize },
-    VerifyBatchOutOfRange { got: usize, max: usize },
-    TokenOutOfVocabulary { token_id: u32, vocab_size: usize },
-    LayerOutOfRange { layer: usize, num_layers: usize },
-    LayerKindMismatch { layer: usize },
-    InvalidTrunkColumn { col: usize, valid_cols: usize },
+    BatchTooLarge {
+        got: usize,
+        max: usize,
+    },
+    VerifyBatchOutOfRange {
+        got: usize,
+        max: usize,
+    },
+    TokenOutOfVocabulary {
+        token_id: u32,
+        vocab_size: usize,
+    },
+    LayerOutOfRange {
+        layer: usize,
+        num_layers: usize,
+    },
+    LayerKindMismatch {
+        layer: usize,
+    },
+    InvalidTrunkColumn {
+        col: usize,
+        valid_cols: usize,
+    },
     SequenceFamilyMismatch,
     SequenceSwapUnsupportedWithAccelState,
     AccelRollbackUnsupported,
@@ -182,6 +210,11 @@ pub enum Glm5RunnerError {
     CachePoisoned,
     InvalidSnapshot,
     MtpNotConfigured,
+    /// Advising the OS to release a trunk layer's mapped weight pages failed.
+    WeightRelease {
+        layer: usize,
+        reason: String,
+    },
 }
 
 impl fmt::Display for Glm5RunnerError {
@@ -252,6 +285,9 @@ impl fmt::Display for Glm5RunnerError {
                 f.write_str("snapshot is uncaptured, stale, or mismatched with cache geometry")
             }
             Self::MtpNotConfigured => f.write_str("NextN draft block is not configured"),
+            Self::WeightRelease { layer, reason } => {
+                write!(f, "releasing trunk layer {layer} weight pages failed: {reason}")
+            }
         }
     }
 }
@@ -2100,6 +2136,7 @@ impl Glm5Runner {
                         &scratch.streams[..k * hc_dim],
                     );
                 }
+                weights.release_layer_weights(il)?;
             }
 
             // 3. Trunk exit: 4-stream mean (`hc_head`) -> `output_norm` (`result_norm` / `h_nextn`).

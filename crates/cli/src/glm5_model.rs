@@ -63,6 +63,7 @@ pub struct LoadedGlm5Tensor {
     ggml_type: GgmlType,
     role: Glm5TensorRole,
     byte_len: usize,
+    slice: MappedTensorSlice,
 }
 
 impl LoadedGlm5Tensor {
@@ -84,6 +85,12 @@ impl LoadedGlm5Tensor {
     #[must_use]
     pub const fn byte_len(&self) -> usize {
         self.byte_len
+    }
+
+    /// Validated mapped byte range backing this tensor inside the model's [`ShardedGgufMap`].
+    #[must_use]
+    pub const fn slice(&self) -> MappedTensorSlice {
+        self.slice
     }
 }
 
@@ -118,6 +125,8 @@ pub enum Glm5GgufError {
     },
     NonFiniteTensor(String),
     DimensionOverflow,
+    /// A trunk tensor's name does not carry a valid `blk.<index>.` prefix.
+    UnexpectedTensorName(String),
 }
 
 impl fmt::Display for Glm5GgufError {
@@ -166,6 +175,12 @@ impl fmt::Display for Glm5GgufError {
                 write!(f, "non-finite float in GLM-5.3-Flash F32 tensor `{name}`")
             }
             Self::DimensionOverflow => f.write_str("GLM-5.3-Flash tensor dimension overflow"),
+            Self::UnexpectedTensorName(name) => {
+                write!(
+                    f,
+                    "GLM-5.3-Flash tensor `{name}` is not a valid `blk.<index>.<name>` trunk tensor"
+                )
+            }
         }
     }
 }
@@ -312,6 +327,9 @@ struct Glm5WeightStore {
     layers: Vec<MappedTrunkLayer>,
     f32_island_bytes: usize,
     loaded_tensors: Vec<LoadedGlm5Tensor>,
+    /// Mapped byte ranges of every tensor belonging to each trunk layer, grouped so a streaming
+    /// load can advise the OS per layer once its weights were last read in a step.
+    layer_slices: Vec<Vec<MappedTensorSlice>>,
 }
 
 impl Glm5WeightStore {
@@ -570,6 +588,7 @@ impl Glm5MatrixOps for Glm5CpuExec {
 pub struct Glm5GgufModel {
     store: Glm5WeightStore,
     exec: Glm5CpuExec,
+    mmap_release_after_use: bool,
 }
 
 struct TensorLoader<'a> {
@@ -653,11 +672,13 @@ impl<'a> TensorLoader<'a> {
             .f32_island_bytes
             .checked_add(expected_bytes)
             .ok_or(Glm5GgufError::DimensionOverflow)?;
+        let slice = self.map.tensor_slice(name)?;
         self.records.push(LoadedGlm5Tensor {
             name: name.to_owned(),
             ggml_type: GgmlType::F32,
             role: Glm5TensorRole::F32Island,
             byte_len: expected_bytes,
+            slice,
         });
         Ok(out.into_boxed_slice())
     }
@@ -727,6 +748,7 @@ impl<'a> TensorLoader<'a> {
             ggml_type,
             role: Glm5TensorRole::QuantizedMatrix,
             byte_len: bytes.len(),
+            slice,
         });
         Ok(MappedDot { weight, slice })
     }
@@ -782,6 +804,7 @@ impl<'a> TensorLoader<'a> {
             ggml_type,
             role: Glm5TensorRole::QuantizedExperts,
             byte_len: bytes.len(),
+            slice,
         });
         Ok(MappedDot { weight, slice })
     }
@@ -1076,6 +1099,23 @@ impl Glm5GgufModel {
 
         let f32_island_bytes = loader.f32_island_bytes;
         let loaded_tensors = loader.records;
+        let mut layer_slices: Vec<Vec<MappedTensorSlice>> = vec![Vec::new(); num_layers];
+        for record in &loaded_tensors {
+            let Some((index, _)) = record
+                .name()
+                .strip_prefix("blk.")
+                .and_then(|rest| rest.split_once('.'))
+            else {
+                continue;
+            };
+            let il: usize = index
+                .parse()
+                .map_err(|_| Glm5GgufError::UnexpectedTensorName(record.name().to_owned()))?;
+            let slot = layer_slices
+                .get_mut(il)
+                .ok_or_else(|| Glm5GgufError::UnexpectedTensorName(record.name().to_owned()))?;
+            slot.push(record.slice());
+        }
         // `CpuBackend` only sizes internal scratch for `max_rows`; `for_each_mut` operates directly
         // on caller-provided output slices, so a small scratch footprint (`hidden`) avoids wasting
         // host RAM while spawning the persistent `num_threads` worker pool.
@@ -1093,6 +1133,7 @@ impl Glm5GgufModel {
                 layers,
                 f32_island_bytes,
                 loaded_tensors,
+                layer_slices,
             },
             exec: Glm5CpuExec {
                 cpu,
@@ -1100,7 +1141,16 @@ impl Glm5GgufModel {
                 profile_enabled: false,
                 profile: Glm5CpuProfile::default(),
             },
+            mmap_release_after_use: false,
         })
+    }
+
+    /// Opt-in streaming hint: after each trunk layer's weights were last read in a step, advise
+    /// the OS that the layer's mapped weight pages are reclaimable (`madvise(MADV_COLD)` with a
+    /// `posix_fadvise(DONTNEED)` fallback). Off by default; generation results are identical
+    /// either way, so this only trades re-fault latency for a smaller resident working set.
+    pub fn enable_mmap_release_after_use(&mut self) {
+        self.mmap_release_after_use = true;
     }
 
     #[must_use]
@@ -1211,6 +1261,25 @@ impl Glm5WeightProvider for Glm5GgufModel {
 
     fn output_norm(&self) -> &[f32] {
         &self.store.output_norm
+    }
+
+    fn release_layer_weights(&mut self, layer: usize) -> Result<(), Glm5RunnerError> {
+        if !self.mmap_release_after_use {
+            return Ok(());
+        }
+        let Some(slices) = self.store.layer_slices.get(layer) else {
+            return Err(Glm5RunnerError::LayerOutOfRange {
+                layer,
+                num_layers: self.store.layer_slices.len(),
+            });
+        };
+        self.store
+            .map
+            .advise_cold_ranges(slices)
+            .map_err(|err| Glm5RunnerError::WeightRelease {
+                layer,
+                reason: err.to_string(),
+            })
     }
 
     fn project_lm_head(
@@ -2275,6 +2344,60 @@ mod tests {
             .collect();
         assert_eq!(early_fnv_hex, &gp2.logits_fnv[..16]);
         assert_eq!(rep_early_spec, rep_early_plain);
+
+        // With `--mmap-release-after-use` the loader advises the OS that each trunk layer's mapped
+        // weight pages are reclaimable after its last read in a step. Purely a caching hint: token
+        // IDs, per-step logit digests, the running chain, and every tie counter are identical to
+        // the same run without the hint.
+        let gp0 = &golden[0];
+        let gp0_ids = gp0
+            .prompt
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<String>>()
+            .join(" ");
+        let release_args = |enabled: bool| {
+            let mut run = vec![
+                path_str.clone(),
+                "--prompt-ids".to_owned(),
+                gp0_ids.clone(),
+                "--max-tokens".to_owned(),
+                "64".to_owned(),
+                "--threads".to_owned(),
+                "1".to_owned(),
+                "--max-seq-len".to_owned(),
+                "256".to_owned(),
+                "--ignore-eos".to_owned(),
+                "--logits-fnv".to_owned(),
+            ];
+            if enabled {
+                run.push("--mmap-release-after-use".to_owned());
+            }
+            run
+        };
+        let rep_release = crate::run_generate(&release_args(true))?;
+        let rep_plain = crate::run_generate(&release_args(false))?;
+        assert_eq!(
+            rep_release.generated_ids, gp0.generated,
+            "release-after-use generated token IDs mismatch golden.json"
+        );
+        assert_eq!(rep_release, rep_plain, "release-after-use report mismatch");
+        assert_eq!(rep_release.logits_fnv.len(), 65);
+        let release_fnv_hex: Vec<String> = rep_release
+            .logits_fnv
+            .iter()
+            .map(|h| format!("{h:016x}"))
+            .collect();
+        assert_eq!(release_fnv_hex, gp0.logits_fnv);
+        assert_eq!(
+            format!(
+                "{:016x}",
+                rep_release
+                    .logits_fnv_chain
+                    .ok_or("missing release-after-use chain")?
+            ),
+            gp0.chain
+        );
 
         // `--prompt-ids` CLI validation rejects missing prompt flags, `--prompt` + `--prompt-ids`
         // together, empty ID lists, non-integers, out-of-vocabulary token IDs (`>= 512`), and

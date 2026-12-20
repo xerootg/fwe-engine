@@ -1206,6 +1206,9 @@ pub(crate) struct ModelLoadArgs<'a> {
     pub(crate) cuda_state: Option<CudaStateConfig>,
     pub(crate) fpga_cfg: Option<&'a FpgaSplitConfig>,
     pub(crate) use_speculative: bool,
+    /// Opt-in streaming hint for mapped-checkpoint architectures: advise the OS after each trunk
+    /// layer's weights were last read in a step that its mapped pages are reclaimable.
+    pub(crate) mmap_release_after_use: bool,
 }
 
 /// Opened checkpoint payload resolved once before dispatching to a registered [`ModelLoader`].
@@ -1583,7 +1586,10 @@ impl ModelLoader for Glm5Loader {
         match checkpoint {
             ModelCheckpoint::Gguf(mut sharded) => {
                 let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
-                let model = Glm5GgufModel::from_sharded_gguf(sharded, args.threads)?;
+                let mut model = Glm5GgufModel::from_sharded_gguf(sharded, args.threads)?;
+                if args.mmap_release_after_use {
+                    model.enable_mmap_release_after_use();
+                }
                 let runner = Glm5Runner::new_boxed(
                     model.config().clone(),
                     args.max_seq_len,
@@ -1673,6 +1679,7 @@ impl ModelLoaderRegistry {
         fpga_cfg: Option<&FpgaSplitConfig>,
         use_speculative: bool,
         accel_qsa: bool,
+        mmap_release_after_use: bool,
     ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
         let loader = self.resolve(arch)?;
         let resolved_kv = kv_precision.unwrap_or_else(|| loader.default_kv_precision());
@@ -1690,6 +1697,7 @@ impl ModelLoaderRegistry {
             cuda_state,
             fpga_cfg,
             use_speculative,
+            mmap_release_after_use,
         };
         let (tokenizer, engine) = loader.load(checkpoint, &args)?;
         Ok(LoadedEngine {
@@ -1713,6 +1721,7 @@ impl ModelLoaderRegistry {
         fpga_cfg: Option<&FpgaSplitConfig>,
         use_speculative: bool,
         accel_qsa: bool,
+        mmap_release_after_use: bool,
     ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
         let (arch, checkpoint) = ModelCheckpoint::open(model_path)?;
         self.load_opened(
@@ -1725,6 +1734,7 @@ impl ModelLoaderRegistry {
             fpga_cfg,
             use_speculative,
             accel_qsa,
+            mmap_release_after_use,
         )
     }
 
@@ -1752,6 +1762,7 @@ pub(crate) fn load_engine(
     fpga_cfg: Option<&FpgaSplitConfig>,
     use_speculative: bool,
     accel_qsa: bool,
+    mmap_release_after_use: bool,
 ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
     ModelLoaderRegistry::builtin()?.load_path(
         model_path,
@@ -1762,6 +1773,7 @@ pub(crate) fn load_engine(
         fpga_cfg,
         use_speculative,
         accel_qsa,
+        mmap_release_after_use,
     )
 }
 
@@ -2088,6 +2100,7 @@ mod tests {
             None,
             false,
             true,
+            false,
         )?
         .engine;
         let mut q35_spec = load_engine(
@@ -2099,6 +2112,7 @@ mod tests {
             None,
             true,
             true,
+            false,
         )?
         .engine;
         assert_eq!(q35_plain.arch_label(), "qwen35");
@@ -2224,8 +2238,18 @@ mod tests {
         assert!(trace_csv.is_file());
 
         let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
-        let mut q4_eng =
-            load_engine(&shard, 2, 32, Some(KvPrecision::F32), 0, None, false, true)?.engine;
+        let mut q4_eng = load_engine(
+            &shard,
+            2,
+            32,
+            Some(KvPrecision::F32),
+            0,
+            None,
+            false,
+            true,
+            false,
+        )?
+        .engine;
         assert_eq!(q4_eng.arch_label(), "qwen4exp");
         assert!(q4_eng.enable_call_trace(64).is_err());
         assert!(q4_eng.call_trace().is_none());
@@ -2409,7 +2433,7 @@ mod tests {
         // 1. Auto-detect `qwen35` single-file GGUF, packed `.fwe` bundle, and `qwen4exp` sharded GGUF.
         let q35_path = dir.path().join("auto_qwen35.gguf");
         crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
-        let q35_loaded = load_engine(&q35_path, 2, 32, None, 0, None, false, true)?;
+        let q35_loaded = load_engine(&q35_path, 2, 32, None, 0, None, false, true, false)?;
         assert_eq!(q35_loaded.engine.arch_label(), "qwen35");
         assert_eq!(q35_loaded.kv_precision, KvPrecision::Q8_0);
 
@@ -2435,6 +2459,7 @@ mod tests {
             None,
             false,
             true,
+            false,
         )?
         .engine;
         assert_eq!(bundle_eng.arch_label(), "qwen35");
@@ -2453,6 +2478,7 @@ mod tests {
             None,
             false,
             true,
+            false,
         )?;
         assert_eq!(q4_loaded.engine.arch_label(), "qwen4exp");
         assert_eq!(q4_loaded.kv_precision, KvPrecision::F32);
@@ -2465,7 +2491,7 @@ mod tests {
 
         let glm5_path = dir.path().join("auto_glm5.gguf");
         std::fs::write(&glm5_path, fwe_glm5_fixture::tiny_glm5_gguf()?)?;
-        let glm5_loaded = load_engine(&glm5_path, 2, 32, None, 0, None, false, true)?;
+        let glm5_loaded = load_engine(&glm5_path, 2, 32, None, 0, None, false, true, false)?;
         assert_eq!(glm5_loaded.engine.arch_label(), "glm5-next");
         assert_eq!(glm5_loaded.kv_precision, KvPrecision::F16);
         let glm5_sharded = ShardedGgufFile::open(&glm5_path)?;
@@ -2492,6 +2518,7 @@ mod tests {
                 None,
                 false,
                 true,
+                false,
             ) {
                 Ok(_) => return Err("unknown architecture unexpectedly loaded".into()),
                 Err(err) => err.to_string(),
@@ -2529,6 +2556,7 @@ mod tests {
             None,
             false,
             true,
+            false,
         ) {
             Ok(_) => return Err("missing architecture unexpectedly loaded".into()),
             Err(err) => err,
@@ -2565,6 +2593,7 @@ mod tests {
                 None,
                 false,
                 true,
+                false,
             ) {
                 Ok(_) => return Err("invalid architecture metadata unexpectedly loaded".into()),
                 Err(err) => err,
@@ -2601,6 +2630,7 @@ mod tests {
             cuda_state: None,
             fpga_cfg: None,
             use_speculative: false,
+            mmap_release_after_use: false,
         };
         let q35_multi_err = match Qwen35Loader.load(ModelCheckpoint::Gguf(multi), &default_args) {
             Ok(_) => return Err("Qwen35Loader unexpectedly accepted multi-shard GGUF".into()),
@@ -2679,7 +2709,7 @@ mod tests {
             )?;
         }
         let dispatched_err =
-            match custom_reg.load_path(&custom_path, 1, 16, None, 0, None, false, true) {
+            match custom_reg.load_path(&custom_path, 1, 16, None, 0, None, false, true, false) {
                 Ok(_) => return Err("synthetic loader unexpectedly returned Ok".into()),
                 Err(err) => err.to_string(),
             };
