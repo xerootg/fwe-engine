@@ -667,10 +667,11 @@ mod tests {
         );
         assert!(verify_uncontracted_warp_reduce_ptx(&tight_fma_ptx, false).is_err());
 
-        // Line-delimited `.loc` debug directives without `;` must not hide `add.rn.f32` or `fma.*`.
+        // Token-delimited `.loc` / `.file` debug directives without `;` (single-line, same-line,
+        // and multi-line wrapped) must not hide `add.rn.f32` or `fma.*`.
         let loc_valid_ptx = valid_ptx.replacen(
             "add.rn.f32 \t%f4, %f3, %f10;",
-            ".loc 1 42 7\n\tadd.rn.f32 \t%f4, %f3, %f10;",
+            ".loc 1 42 7,\n\tfunction_name $L__info_string0+4,\n\tinlined_at 1 10 3 add.rn.f32 \t%f4, %f3, %f10;",
             1,
         );
         assert_eq!(
@@ -681,7 +682,7 @@ mod tests {
             .replacen("mul.f32 \t%f3, %f1, %f2;\n", "", 1)
             .replacen(
                 "add.rn.f32 \t%f4, %f3, %f10;",
-                ".loc 1 42 7\n\tfma.rn.f32 \t%f4, %f1, %f2, %f10;",
+                ".loc 1 42 7 fma.rn.f32 \t%f4, %f1, %f2, %f10;",
                 1,
             );
         assert!(verify_uncontracted_warp_reduce_ptx(&loc_fma_ptx, false).is_err());

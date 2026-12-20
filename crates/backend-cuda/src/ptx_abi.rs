@@ -10,7 +10,7 @@
 //! pointer, writable pointer, scalar, dead 8-byte slot, or by-value aggregate before packing launch
 //! bytes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use fwe_core::backend::{BackendError, KernelArg};
 
@@ -398,17 +398,160 @@ pub fn skip_ptx_entry_tuning_directives(s: &str, mut idx: usize) -> usize {
     }
 }
 
-/// Strips leading block braces `{`/`}`, line-delimited PTX debug directives (`.loc`, `.file`,
-/// `.ident`), labels (`$L1:` or `$L1 :`), and predicate guards (`@%p1`, `@!%p1`, `@ %p1`,
-/// `@! %p1`) from a `;`-delimited PTX statement and returns `(opcode, operands_slice)`, or `None`
-/// for empty statements and `;`-terminated `.`-prefixed directives.
-#[must_use]
-pub fn split_ptx_statement(raw_stmt: &str) -> Option<(&str, &str)> {
+#[derive(Debug, Clone, Default)]
+struct ParsedPtxStmt<'a> {
+    labels: Vec<&'a str>,
+    predicated: bool,
+    inst: Option<(&'a str, &'a str)>,
+}
+
+fn consume_ptx_uint(s: &str) -> Option<&str> {
+    let s = s.trim_start();
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    if b.len() >= 2 && b[0] == b'0' && matches!(b[1], b'x' | b'X') {
+        i = 2;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_hexdigit() {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+    } else if b.len() >= 2 && b[0] == b'0' && matches!(b[1], b'b' | b'B') {
+        i = 2;
+        let start = i;
+        while i < b.len() && matches!(b[i], b'0' | b'1') {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+    } else {
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == 0 {
+            return None;
+        }
+    }
+    while i < b.len() && matches!(b[i], b'u' | b'U' | b'l' | b'L') {
+        i += 1;
+    }
+    if i < b.len() && (is_ptx_ident_char(b[i]) || b[i] == b'.') {
+        return None;
+    }
+    Some(&s[i..])
+}
+
+fn consume_ptx_string(s: &str) -> Option<&str> {
+    let s = s.trim_start();
+    let mut chars = s.char_indices();
+    let Some((0, '"')) = chars.next() else {
+        return None;
+    };
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            let _ = chars.next()?;
+        } else if ch == '"' {
+            return Some(&s[idx + 1..]);
+        }
+    }
+    None
+}
+
+fn consume_ptx_label_token(s: &str) -> Option<&str> {
+    let s = s.trim_start();
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'$' | b'%' | b'.'))
+    {
+        i += 1;
+    }
+    if i == 0 { None } else { Some(&s[i..]) }
+}
+
+fn skip_ptx_debug_directive<'a>(directive: &str, after_kw: &'a str) -> Option<&'a str> {
+    if after_kw.is_empty() {
+        return None;
+    }
+    match directive {
+        ".ident" => {
+            if !after_kw.as_bytes()[0].is_ascii_whitespace() && !after_kw.starts_with('"') {
+                return None;
+            }
+            consume_ptx_string(after_kw)
+        }
+        ".file" => {
+            if !after_kw.as_bytes()[0].is_ascii_whitespace() {
+                return None;
+            }
+            let mut cur = consume_ptx_uint(after_kw)?;
+            cur = consume_ptx_string(cur)?;
+            while let Some(after_comma) = cur.trim_start().strip_prefix(',') {
+                cur = consume_ptx_uint(after_comma)?;
+            }
+            Some(cur)
+        }
+        ".loc" => {
+            if !after_kw.as_bytes()[0].is_ascii_whitespace() {
+                return None;
+            }
+            let mut cur = consume_ptx_uint(after_kw)?;
+            cur = consume_ptx_uint(cur)?;
+            cur = consume_ptx_uint(cur)?;
+            while let Some(after_comma) = cur.trim_start().strip_prefix(',') {
+                let kw_start = after_comma.trim_start();
+                let kb = kw_start.as_bytes();
+                let mut klen = 0usize;
+                while klen < kb.len() && (kb[klen].is_ascii_alphanumeric() || kb[klen] == b'_') {
+                    klen += 1;
+                }
+                if klen == 0 {
+                    return None;
+                }
+                let kw = &kw_start[..klen];
+                let after_attr = &kw_start[klen..];
+                match kw {
+                    "function_name" => {
+                        cur = consume_ptx_label_token(after_attr)?;
+                        let trimmed = cur.trim_start();
+                        if let Some(after_sign) = trimmed
+                            .strip_prefix('+')
+                            .or_else(|| trimmed.strip_prefix('-'))
+                        {
+                            cur = consume_ptx_uint(after_sign)?;
+                        }
+                    }
+                    "inlined_at" => {
+                        cur = consume_ptx_uint(after_attr)?;
+                        cur = consume_ptx_uint(cur)?;
+                        cur = consume_ptx_uint(cur)?;
+                    }
+                    _ => return None,
+                }
+            }
+            Some(cur)
+        }
+        _ => None,
+    }
+}
+
+fn parse_ptx_stmt_full(raw_stmt: &str) -> ParsedPtxStmt<'_> {
     let mut s = raw_stmt;
+    let mut labels = Vec::new();
+    let mut predicated = false;
     loop {
         s = s.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '{' || c == '}');
         if s.is_empty() {
-            return None;
+            return ParsedPtxStmt {
+                labels,
+                predicated,
+                inst: None,
+            };
         }
         if s.starts_with('.') {
             let sb = s.as_bytes();
@@ -418,13 +561,24 @@ pub fn split_ptx_statement(raw_stmt: &str) -> Option<(&str, &str)> {
             }
             let directive = &s[..dlen];
             if matches!(directive, ".loc" | ".file" | ".ident") {
-                let nl = s.find('\n')?;
-                s = &s[nl + 1..];
+                let Some(rem) = skip_ptx_debug_directive(directive, &s[dlen..]) else {
+                    return ParsedPtxStmt {
+                        labels,
+                        predicated,
+                        inst: None,
+                    };
+                };
+                s = rem;
                 continue;
             }
-            return None;
+            return ParsedPtxStmt {
+                labels,
+                predicated,
+                inst: None,
+            };
         }
         if s.starts_with('@') {
+            predicated = true;
             s = s[1..].trim_start();
             if let Some(after_bang) = s.strip_prefix('!') {
                 s = after_bang.trim_start();
@@ -440,7 +594,11 @@ pub fn split_ptx_statement(raw_stmt: &str) -> Option<(&str, &str)> {
                 k += 1;
             }
             if k == 0 {
-                return None;
+                return ParsedPtxStmt {
+                    labels,
+                    predicated,
+                    inst: None,
+                };
             }
             s = &s[k..];
             continue;
@@ -457,6 +615,7 @@ pub fn split_ptx_statement(raw_stmt: &str) -> Option<(&str, &str)> {
         if k > 0 {
             let after_ident = s[k..].trim_start();
             if after_ident.starts_with(':') && !after_ident.starts_with("::") {
+                labels.push(&s[..k]);
                 s = &after_ident[1..];
                 continue;
             }
@@ -465,7 +624,11 @@ pub fn split_ptx_statement(raw_stmt: &str) -> Option<(&str, &str)> {
     }
 
     if s.is_empty() || s.starts_with('.') {
-        return None;
+        return ParsedPtxStmt {
+            labels,
+            predicated,
+            inst: None,
+        };
     }
 
     let sb = s.as_bytes();
@@ -479,9 +642,26 @@ pub fn split_ptx_statement(raw_stmt: &str) -> Option<(&str, &str)> {
         op_len += 1;
     }
     if op_len == 0 {
-        return None;
+        return ParsedPtxStmt {
+            labels,
+            predicated,
+            inst: None,
+        };
     }
-    Some((&s[..op_len], s[op_len..].trim()))
+    ParsedPtxStmt {
+        labels,
+        predicated,
+        inst: Some((&s[..op_len], s[op_len..].trim())),
+    }
+}
+
+/// Strips leading block braces `{`/`}`, token-delimited PTX debug directives (`.loc`, `.file`,
+/// `.ident`), labels (`$L1:` or `$L1 :`), and predicate guards (`@%p1`, `@!%p1`, `@ %p1`,
+/// `@! %p1`) from a `;`-delimited PTX statement and returns `(opcode, operands_slice)`, or `None`
+/// for empty statements and `;`-terminated `.`-prefixed directives.
+#[must_use]
+pub fn split_ptx_statement(raw_stmt: &str) -> Option<(&str, &str)> {
+    parse_ptx_stmt_full(raw_stmt).inst
 }
 
 /// Parses every `.entry` kernel in `ptx_bytes` and returns a map from entry symbol name to ordered
@@ -868,9 +1048,9 @@ fn extract_registers(text: &str) -> Vec<&str> {
     regs
 }
 
-fn extract_bare_param_symbols(text: &str, param_index_by_name: &HashMap<&str, usize>) -> ParamMask {
+fn extract_symbol_identifiers(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
-    let mut mask = ParamMask::EMPTY;
+    let mut syms = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$' {
@@ -885,11 +1065,21 @@ fn extract_bare_param_symbols(text: &str, param_index_by_name: &HashMap<&str, us
             {
                 i += 1;
             }
-            if !prev_is_reg_or_dot && let Some(&pidx) = param_index_by_name.get(&text[start..i]) {
-                mask = mask.bitor(ParamMask::singleton(pidx));
+            if !prev_is_reg_or_dot {
+                syms.push(&text[start..i]);
             }
         } else {
             i += 1;
+        }
+    }
+    syms
+}
+
+fn extract_bare_param_symbols(text: &str, param_index_by_name: &HashMap<&str, usize>) -> ParamMask {
+    let mut mask = ParamMask::EMPTY;
+    for sym in extract_symbol_identifiers(text) {
+        if let Some(&pidx) = param_index_by_name.get(sym) {
+            mask = mask.bitor(ParamMask::singleton(pidx));
         }
     }
     mask
@@ -995,17 +1185,77 @@ fn is_high_alignment_and_mask(op: &str) -> bool {
         && parse_u64_imm(op).is_some_and(|v| v >= 0xffff_ffff_ffff_f000)
 }
 
-fn propagate_pointer_like_alu(
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct RegTaint {
+    raw: ParamMask,
+    base64: ParamMask,
+    ptr: ParamMask,
+    arith: ParamMask,
+    entry_param_addr: ParamMask,
+    local_param_addr: u64,
+    local_param_overflow: bool,
+    non_global_addr: bool,
+}
+
+impl RegTaint {
+    fn merge(&mut self, other: Self) -> bool {
+        let before = *self;
+        self.raw.bitor_assign(other.raw);
+        self.base64.bitor_assign(other.base64);
+        self.ptr.bitor_assign(other.ptr);
+        self.arith.bitor_assign(other.arith);
+        self.entry_param_addr.bitor_assign(other.entry_param_addr);
+        self.local_param_addr |= other.local_param_addr;
+        self.local_param_overflow |= other.local_param_overflow;
+        self.non_global_addr |= other.non_global_addr;
+        *self != before
+    }
+
+    fn is_pure_non_global_base(&self) -> bool {
+        (self.non_global_addr
+            || !self.entry_param_addr.is_empty()
+            || self.local_param_addr != 0
+            || self.local_param_overflow)
+            && self.ptr.is_empty()
+            && self.base64.is_empty()
+    }
+}
+
+fn is_stack_ptr_reg(name: &str) -> bool {
+    matches!(name, "%SP" | "%SPL" | "%sp" | "%spl")
+}
+
+fn eval_expr_taint(text: &str, reg_ids: &HashMap<&str, usize>, regs: &[RegTaint]) -> RegTaint {
+    let mut acc = RegTaint::default();
+    for r in extract_registers(text) {
+        if let Some(&id) = reg_ids.get(r) {
+            let _ = acc.merge(regs[id]);
+        }
+    }
+    acc
+}
+
+fn propagate_mask_alu(
     base: &str,
     ops: &[&str],
-    map: &HashMap<&str, ParamMask>,
-    arith_map: &HashMap<&str, ParamMask>,
+    reg_ids: &HashMap<&str, usize>,
+    regs: &[RegTaint],
+    proj: fn(&RegTaint) -> ParamMask,
 ) -> ParamMask {
-    let union_regs = |m: &HashMap<&str, ParamMask>, text: &str| -> ParamMask {
+    let get = |text: &str| -> ParamMask {
         let mut acc = ParamMask::EMPTY;
         for r in extract_registers(text) {
-            if let Some(&v) = m.get(r) {
-                acc = acc.bitor(v);
+            if let Some(&id) = reg_ids.get(r) {
+                acc = acc.bitor(proj(&regs[id]));
+            }
+        }
+        acc
+    };
+    let get_arith = |text: &str| -> ParamMask {
+        let mut acc = ParamMask::EMPTY;
+        for r in extract_registers(text) {
+            if let Some(&id) = reg_ids.get(r) {
+                acc = acc.bitor(regs[id].arith);
             }
         }
         acc
@@ -1015,49 +1265,40 @@ fn propagate_pointer_like_alu(
         "mov" | "selp" | "shfl" | "prmt" => {
             let mut acc = ParamMask::EMPTY;
             for &src_op in &ops[1..] {
-                acc = acc.bitor(union_regs(map, src_op));
+                acc = acc.bitor(get(src_op));
             }
             acc
         }
-        "add" | "addc" if ops.len() >= 3 => {
-            let m1 = union_regs(map, ops[1]);
-            let m2 = union_regs(map, ops[2]);
-            if m1.is_empty() {
-                m2
-            } else if m2.is_empty() {
-                m1
-            } else {
-                // `ptr + ptr` is never a valid single-base offset; clear so memory resolution
-                // falls back to `arith_taint` and marks both pointer parameters.
-                ParamMask::EMPTY
-            }
-        }
+        "add" | "addc" if ops.len() >= 3 => get(ops[1]).bitor(get(ops[2])),
         "sub" | "subc" if ops.len() >= 3 => {
-            let m1 = union_regs(map, ops[1]);
-            let m2 = union_regs(map, ops[2]);
+            let m1 = get(ops[1]);
+            let m2 = get(ops[2]);
             if m2.is_empty() { m1 } else { ParamMask::EMPTY }
         }
         "mad" if ops.len() >= 4 => {
-            let m1 = union_regs(map, ops[1]);
-            let m2 = union_regs(map, ops[2]);
-            if m1.is_empty() && m2.is_empty() {
-                union_regs(map, ops[3])
-            } else {
-                ParamMask::EMPTY
+            let m1 = get(ops[1]);
+            let m2 = get(ops[2]);
+            let mut out = get(ops[3]);
+            if extract_registers(ops[2]).is_empty() && parse_u64_imm(ops[2]) == Some(1) {
+                out = out.bitor(m1);
             }
+            if extract_registers(ops[1]).is_empty() && parse_u64_imm(ops[1]) == Some(1) {
+                out = out.bitor(m2);
+            }
+            out
         }
         "or" if ops.len() >= 3 => {
-            let m1 = union_regs(map, ops[1]);
-            let m2 = union_regs(map, ops[2]);
+            let m1 = get(ops[1]);
+            let m2 = get(ops[2]);
             if !m1.is_empty()
                 && m2.is_empty()
-                && union_regs(arith_map, ops[2]).is_empty()
+                && get_arith(ops[2]).is_empty()
                 && is_small_disjoint_or_offset(ops[2])
             {
                 m1
             } else if !m2.is_empty()
                 && m1.is_empty()
-                && union_regs(arith_map, ops[1]).is_empty()
+                && get_arith(ops[1]).is_empty()
                 && is_small_disjoint_or_offset(ops[1])
             {
                 m2
@@ -1066,17 +1307,17 @@ fn propagate_pointer_like_alu(
             }
         }
         "and" if ops.len() >= 3 => {
-            let m1 = union_regs(map, ops[1]);
-            let m2 = union_regs(map, ops[2]);
+            let m1 = get(ops[1]);
+            let m2 = get(ops[2]);
             if !m1.is_empty()
                 && m2.is_empty()
-                && union_regs(arith_map, ops[2]).is_empty()
+                && get_arith(ops[2]).is_empty()
                 && is_high_alignment_and_mask(ops[2])
             {
                 m1
             } else if !m2.is_empty()
                 && m1.is_empty()
-                && union_regs(arith_map, ops[1]).is_empty()
+                && get_arith(ops[1]).is_empty()
                 && is_high_alignment_and_mask(ops[1])
             {
                 m2
@@ -1085,6 +1326,101 @@ fn propagate_pointer_like_alu(
             }
         }
         _ => ParamMask::EMPTY,
+    }
+}
+
+fn propagate_non_global_alu(
+    base: &str,
+    ops: &[&str],
+    reg_ids: &HashMap<&str, usize>,
+    regs: &[RegTaint],
+) -> (u64, bool, bool) {
+    let get = |text: &str| -> (u64, bool, bool) {
+        let t = eval_expr_taint(text, reg_ids, regs);
+        (
+            t.local_param_addr,
+            t.local_param_overflow,
+            t.non_global_addr,
+        )
+    };
+    let get_arith = |text: &str| -> ParamMask { eval_expr_taint(text, reg_ids, regs).arith };
+
+    match base {
+        "mov" | "selp" | "shfl" | "prmt" => {
+            let mut lp = 0u64;
+            let mut lpo = false;
+            let mut ng = false;
+            for &src_op in &ops[1..] {
+                let (a, b, c) = get(src_op);
+                lp |= a;
+                lpo |= b;
+                ng |= c;
+            }
+            (lp, lpo, ng)
+        }
+        "add" | "addc" if ops.len() >= 3 => {
+            let (lp1, lpo1, ng1) = get(ops[1]);
+            let (lp2, lpo2, ng2) = get(ops[2]);
+            (lp1 | lp2, lpo1 || lpo2, ng1 || ng2)
+        }
+        "sub" | "subc" if ops.len() >= 3 => {
+            let (lp1, lpo1, ng1) = get(ops[1]);
+            let (lp2, lpo2, ng2) = get(ops[2]);
+            let rhs_has_any = lp2 != 0 || lpo2 || ng2;
+            if rhs_has_any {
+                (0, false, false)
+            } else {
+                (lp1, lpo1, ng1)
+            }
+        }
+        "mad" if ops.len() >= 4 => get(ops[3]),
+        "or" if ops.len() >= 3 => {
+            let (lp1, lpo1, ng1) = get(ops[1]);
+            let (lp2, lpo2, ng2) = get(ops[2]);
+            if (lp1 != 0 || lpo1 || ng1)
+                && lp2 == 0
+                && !lpo2
+                && !ng2
+                && get_arith(ops[2]).is_empty()
+                && is_small_disjoint_or_offset(ops[2])
+            {
+                (lp1, lpo1, ng1)
+            } else if (lp2 != 0 || lpo2 || ng2)
+                && lp1 == 0
+                && !lpo1
+                && !ng1
+                && get_arith(ops[1]).is_empty()
+                && is_small_disjoint_or_offset(ops[1])
+            {
+                (lp2, lpo2, ng2)
+            } else {
+                (0, false, false)
+            }
+        }
+        "and" if ops.len() >= 3 => {
+            let (lp1, lpo1, ng1) = get(ops[1]);
+            let (lp2, lpo2, ng2) = get(ops[2]);
+            if (lp1 != 0 || lpo1 || ng1)
+                && lp2 == 0
+                && !lpo2
+                && !ng2
+                && get_arith(ops[2]).is_empty()
+                && is_high_alignment_and_mask(ops[2])
+            {
+                (lp1, lpo1, ng1)
+            } else if (lp2 != 0 || lpo2 || ng2)
+                && lp1 == 0
+                && !lpo1
+                && !ng1
+                && get_arith(ops[1]).is_empty()
+                && is_high_alignment_and_mask(ops[1])
+            {
+                (lp2, lpo2, ng2)
+            } else {
+                (0, false, false)
+            }
+        }
+        _ => (0, false, false),
     }
 }
 
@@ -1102,12 +1438,67 @@ fn analyze_entry_body(
         .map(|(i, p)| (p.name.as_str(), i))
         .collect();
 
-    let mut insts: Vec<(&str, &str)> = Vec::new();
+    let mut stmts: Vec<ParsedPtxStmt<'_>> = Vec::new();
     for raw_stmt in body.split(';') {
-        if let Some(pair) = split_ptx_statement(raw_stmt) {
-            insts.push(pair);
+        let parsed = parse_ptx_stmt_full(raw_stmt);
+        if !parsed.labels.is_empty() || parsed.inst.is_some() {
+            stmts.push(parsed);
         }
     }
+
+    // Intern all registers (`%rd1`, `%r0`, `%SP`, ...) and local call `.param` symbols (`param0`,
+    // `retval0`, ...) referenced in the `.entry` body so CFG states are flat, compact vectors.
+    let mut reg_ids: HashMap<&str, usize> = HashMap::new();
+    for sp in ["%SP", "%SPL", "%sp", "%spl"] {
+        let next = reg_ids.len();
+        reg_ids.insert(sp, next);
+    }
+    let mut local_param_ids: HashMap<&str, usize> = HashMap::new();
+    let mut label_indices: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut all_labeled_stmts: Vec<usize> = Vec::new();
+
+    for (sidx, stmt) in stmts.iter().enumerate() {
+        if !stmt.labels.is_empty() {
+            all_labeled_stmts.push(sidx);
+            for &lbl in &stmt.labels {
+                label_indices.entry(lbl).or_default().push(sidx);
+            }
+        }
+        if let Some((opcode, rest)) = stmt.inst {
+            for r in extract_registers(rest) {
+                if !reg_ids.contains_key(r) {
+                    let next = reg_ids.len();
+                    reg_ids.insert(r, next);
+                }
+            }
+            let (base, space) = classify_ptx_opcode(opcode);
+            if space == PtxSpace::Param || base == "call" {
+                for sym in extract_symbol_identifiers(rest) {
+                    if !param_index_by_name.contains_key(sym) && !local_param_ids.contains_key(sym)
+                    {
+                        let next = local_param_ids.len();
+                        local_param_ids.insert(sym, next);
+                    }
+                }
+            }
+        }
+    }
+    let num_regs = reg_ids.len();
+
+    let assign_dst_regs = |regs: &mut [RegTaint], dst_op: &str, val: RegTaint, predicated: bool| {
+        for dst_r in extract_registers(dst_op) {
+            if is_stack_ptr_reg(dst_r) {
+                continue;
+            }
+            if let Some(&id) = reg_ids.get(dst_r) {
+                if predicated {
+                    let _ = regs[id].merge(val);
+                } else {
+                    regs[id] = val;
+                }
+            }
+        }
+    };
 
     let mut param_loaded = vec![false; n];
     let mut param_is_ptr: Vec<bool> = params.iter().map(|p| p.has_explicit_ptr).collect();
@@ -1123,7 +1514,13 @@ fn analyze_entry_body(
         }
     }
 
-    let max_inner_iters = insts.len().saturating_add(n).saturating_add(4);
+    let max_inner_iters = all_labeled_stmts
+        .len()
+        .saturating_mul(8)
+        .saturating_add(stmts.len())
+        .saturating_add(n)
+        .saturating_add(16);
+
     for _ in 0..=n {
         let mut ptr_set_grew = false;
         let mut current_ptr_mask = ParamMask::EMPTY;
@@ -1133,153 +1530,240 @@ fn analyze_entry_body(
             }
         }
 
-        let mut raw_taint: HashMap<&str, ParamMask> = HashMap::new();
-        let mut base64_taint: HashMap<&str, ParamMask> = HashMap::new();
-        let mut ptr_taint: HashMap<&str, ParamMask> = HashMap::new();
-        let mut arith_taint: HashMap<&str, ParamMask> = HashMap::new();
-        let mut param_addr_taint: HashMap<&str, ParamMask> = HashMap::new();
-        let mut local_call_param_addr_regs: HashSet<&str> = HashSet::new();
-        let mut local_shared_addr_regs: HashSet<&str> =
-            HashSet::from(["%SP", "%SPL", "%sp", "%spl"]);
-        let mut local_shared_mem: (ParamMask, ParamMask, ParamMask, ParamMask) = (
-            ParamMask::EMPTY,
-            ParamMask::EMPTY,
-            ParamMask::EMPTY,
-            ParamMask::EMPTY,
-        );
-        let mut local_param_mem: (ParamMask, ParamMask, ParamMask, ParamMask) = (
-            ParamMask::EMPTY,
-            ParamMask::EMPTY,
-            ParamMask::EMPTY,
-            ParamMask::EMPTY,
-        );
+        let mut label_in: HashMap<usize, Vec<RegTaint>> = all_labeled_stmts
+            .iter()
+            .map(|&idx| (idx, vec![RegTaint::default(); num_regs]))
+            .collect();
+        let mut label_reachable: HashMap<usize, bool> =
+            all_labeled_stmts.iter().map(|&idx| (idx, false)).collect();
+        let mut regs = vec![RegTaint::default(); num_regs];
+        let mut local_shared_mem = RegTaint::default();
+        let mut local_params = vec![RegTaint::default(); local_param_ids.len()];
+        let mut local_param_overflow_mem = RegTaint::default();
         // `(known_ptr_taint, base64_taint)` for 64-bit values written into global memory.
         let mut global_ptr_mem: (ParamMask, ParamMask) = (ParamMask::EMPTY, ParamMask::EMPTY);
 
+        let resolve_mem_addr_mask = |addr_t: RegTaint, known_ptrs: ParamMask| -> ParamMask {
+            let pm = addr_t.ptr;
+            let bm = addr_t.base64;
+            let am = addr_t.arith;
+            let am_ptrs = ParamMask([
+                am.0[0] & known_ptrs.0[0],
+                am.0[1] & known_ptrs.0[1],
+                am.0[2] & known_ptrs.0[2],
+                am.0[3] & known_ptrs.0[3],
+            ]);
+            let has_non_global_base = addr_t.non_global_addr
+                || !addr_t.entry_param_addr.is_empty()
+                || addr_t.local_param_addr != 0
+                || addr_t.local_param_overflow;
+            let base = if !pm.is_empty() {
+                pm
+            } else if !bm.is_empty() {
+                let am_8 = ParamMask([
+                    am.0[0] & mask_8byte_params.0[0],
+                    am.0[1] & mask_8byte_params.0[1],
+                    am.0[2] & mask_8byte_params.0[2],
+                    am.0[3] & mask_8byte_params.0[3],
+                ]);
+                bm.bitor(am_8)
+            } else if has_non_global_base {
+                ParamMask::EMPTY
+            } else {
+                am
+            };
+            base.bitor(am_ptrs)
+        };
+
+        let make_entry_param_load_taint = |sym_mask: ParamMask,
+                                           param_is_ptr: &[bool],
+                                           param_loaded: &mut [bool],
+                                           changed: &mut bool|
+         -> RegTaint {
+            let mut ptr_seed = ParamMask::EMPTY;
+            let mut base64_seed = ParamMask::EMPTY;
+            for pidx in sym_mask.indices() {
+                if !param_loaded[pidx] {
+                    param_loaded[pidx] = true;
+                    *changed = true;
+                }
+                if params[pidx].has_explicit_ptr || param_is_ptr[pidx] {
+                    ptr_seed = ptr_seed.bitor(ParamMask::singleton(pidx));
+                }
+                if !params[pidx].is_aggregate && params[pidx].size_bytes == 8 {
+                    base64_seed = base64_seed.bitor(ParamMask::singleton(pidx));
+                }
+            }
+            RegTaint {
+                raw: sym_mask,
+                base64: base64_seed,
+                ptr: ptr_seed,
+                arith: sym_mask,
+                ..RegTaint::default()
+            }
+        };
+
         for _ in 0..max_inner_iters {
             let mut changed = false;
+            regs.fill(RegTaint::default());
+            for sp_id in 0..4 {
+                regs[sp_id].non_global_addr = true;
+            }
+            let mut reachable = true;
 
-            let union_regs = |map: &HashMap<&str, ParamMask>, text: &str| -> ParamMask {
-                let mut acc = ParamMask::EMPTY;
-                for r in extract_registers(text) {
-                    if let Some(&m) = map.get(r) {
-                        acc = acc.bitor(m);
+            for (sidx, stmt) in stmts.iter().enumerate() {
+                if !stmt.labels.is_empty() {
+                    if reachable {
+                        if let Some(rflag) = label_reachable.get_mut(&sidx)
+                            && !*rflag
+                        {
+                            *rflag = true;
+                            changed = true;
+                        }
+                        if let Some(in_vec) = label_in.get_mut(&sidx) {
+                            for (dst, &src) in in_vec.iter_mut().zip(regs.iter()) {
+                                changed |= dst.merge(src);
+                            }
+                        }
+                    }
+                    reachable = label_reachable.get(&sidx).copied().unwrap_or(false);
+                    if reachable && let Some(in_vec) = label_in.get(&sidx) {
+                        regs.copy_from_slice(in_vec);
                     }
                 }
-                acc
-            };
+                if !reachable {
+                    continue;
+                }
 
-            let resolve_mem_addr_mask = |addr_expr: &str,
-                                         ptr_map: &HashMap<&str, ParamMask>,
-                                         base64_map: &HashMap<&str, ParamMask>,
-                                         arith_map: &HashMap<&str, ParamMask>,
-                                         known_ptrs: ParamMask|
-             -> ParamMask {
-                let pm = union_regs(ptr_map, addr_expr);
-                let bm = union_regs(base64_map, addr_expr);
-                let am = union_regs(arith_map, addr_expr);
-                let am_ptrs = ParamMask([
-                    am.0[0] & known_ptrs.0[0],
-                    am.0[1] & known_ptrs.0[1],
-                    am.0[2] & known_ptrs.0[2],
-                    am.0[3] & known_ptrs.0[3],
-                ]);
-                let base = if !pm.is_empty() {
-                    pm
-                } else if !bm.is_empty() {
-                    let am_8 = ParamMask([
-                        am.0[0] & mask_8byte_params.0[0],
-                        am.0[1] & mask_8byte_params.0[1],
-                        am.0[2] & mask_8byte_params.0[2],
-                        am.0[3] & mask_8byte_params.0[3],
-                    ]);
-                    bm.bitor(am_8)
-                } else {
-                    am
+                let Some((opcode, rest)) = stmt.inst else {
+                    continue;
                 };
-                base.bitor(am_ptrs)
-            };
-
-            for &(opcode, rest) in &insts {
                 let (base, space) = classify_ptx_opcode(opcode);
+
+                if base == "bra" {
+                    let ops = split_top_level_operands(rest);
+                    let targets: Option<&[usize]> = ops
+                        .last()
+                        .and_then(|tgt| label_indices.get(tgt.trim()))
+                        .map(Vec::as_slice);
+                    let slice = targets.unwrap_or(all_labeled_stmts.as_slice());
+                    for &t_idx in slice {
+                        if let Some(rflag) = label_reachable.get_mut(&t_idx)
+                            && !*rflag
+                        {
+                            *rflag = true;
+                            changed = true;
+                        }
+                        if let Some(in_vec) = label_in.get_mut(&t_idx) {
+                            for (dst, &src) in in_vec.iter_mut().zip(regs.iter()) {
+                                changed |= dst.merge(src);
+                            }
+                        }
+                    }
+                    if !stmt.predicated {
+                        reachable = false;
+                    }
+                    continue;
+                }
+
+                if base == "brx" {
+                    for &t_idx in &all_labeled_stmts {
+                        if let Some(rflag) = label_reachable.get_mut(&t_idx)
+                            && !*rflag
+                        {
+                            *rflag = true;
+                            changed = true;
+                        }
+                        if let Some(in_vec) = label_in.get_mut(&t_idx) {
+                            for (dst, &src) in in_vec.iter_mut().zip(regs.iter()) {
+                                changed |= dst.merge(src);
+                            }
+                        }
+                    }
+                    if !stmt.predicated {
+                        reachable = false;
+                    }
+                    continue;
+                }
+
+                if matches!(base, "ret" | "exit") {
+                    if !stmt.predicated {
+                        reachable = false;
+                    }
+                    continue;
+                }
 
                 if matches!(base, "ld" | "ldu") && space == PtxSpace::Param {
                     let ops = split_top_level_operands(rest);
                     if ops.len() >= 2
                         && let Some(inner) = first_bracket_inner(ops[1])
                     {
+                        let addr_t = eval_expr_taint(inner, &reg_ids, &regs);
                         let sym_mask = extract_bare_param_symbols(inner, &param_index_by_name)
-                            .bitor(union_regs(&param_addr_taint, inner));
-                        if !sym_mask.is_empty() {
-                            let mut ptr_seed = ParamMask::EMPTY;
-                            let mut base64_seed = ParamMask::EMPTY;
-                            for pidx in sym_mask.indices() {
-                                if !param_loaded[pidx] {
-                                    param_loaded[pidx] = true;
-                                    changed = true;
-                                }
-                                if params[pidx].has_explicit_ptr || param_is_ptr[pidx] {
-                                    ptr_seed = ptr_seed.bitor(ParamMask::singleton(pidx));
-                                }
-                                if !params[pidx].is_aggregate && params[pidx].size_bytes == 8 {
-                                    base64_seed = base64_seed.bitor(ParamMask::singleton(pidx));
-                                }
-                            }
-                            for dst_r in extract_registers(ops[0]) {
-                                changed |=
-                                    raw_taint.entry(dst_r).or_default().bitor_assign(sym_mask);
-                                changed |=
-                                    arith_taint.entry(dst_r).or_default().bitor_assign(sym_mask);
-                                if !base64_seed.is_empty() {
-                                    changed |= base64_taint
-                                        .entry(dst_r)
-                                        .or_default()
-                                        .bitor_assign(base64_seed);
-                                }
-                                if !ptr_seed.is_empty() {
-                                    changed |=
-                                        ptr_taint.entry(dst_r).or_default().bitor_assign(ptr_seed);
-                                }
-                            }
+                            .bitor(addr_t.entry_param_addr);
+                        let mut loaded = if !sym_mask.is_empty() {
+                            make_entry_param_load_taint(
+                                sym_mask,
+                                &param_is_ptr,
+                                &mut param_loaded,
+                                &mut changed,
+                            )
                         } else {
-                            // Local `.param` return buffer from a `.func` call (`ld.param [retval0]`).
-                            let (rm, bm, pm, am) = local_param_mem;
-                            for dst_r in extract_registers(ops[0]) {
-                                if !rm.is_empty() {
-                                    changed |= raw_taint.entry(dst_r).or_default().bitor_assign(rm);
-                                }
-                                if !bm.is_empty() {
-                                    changed |=
-                                        base64_taint.entry(dst_r).or_default().bitor_assign(bm);
-                                }
-                                if !pm.is_empty() {
-                                    changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(pm);
-                                }
-                                if !am.is_empty() {
-                                    changed |=
-                                        arith_taint.entry(dst_r).or_default().bitor_assign(am);
-                                }
+                            RegTaint::default()
+                        };
+                        for sym in extract_symbol_identifiers(inner) {
+                            if let Some(&lp_id) = local_param_ids.get(sym) {
+                                let _ = loaded.merge(local_params[lp_id]);
                             }
                         }
+                        let mut lp_bits = addr_t.local_param_addr;
+                        while lp_bits != 0 {
+                            let bit = lp_bits.trailing_zeros() as usize;
+                            if bit < local_params.len() {
+                                let _ = loaded.merge(local_params[bit]);
+                            }
+                            lp_bits &= lp_bits - 1;
+                        }
+                        if addr_t.local_param_overflow {
+                            let _ = loaded.merge(local_param_overflow_mem);
+                        }
+                        assign_dst_regs(&mut regs, ops[0], loaded, stmt.predicated);
                     }
                     continue;
                 }
 
                 if base == "st" && space == PtxSpace::Param {
                     let ops = split_top_level_operands(rest);
-                    if ops.len() >= 2 {
-                        changed |= local_param_mem
-                            .0
-                            .bitor_assign(union_regs(&raw_taint, ops[1]));
-                        changed |= local_param_mem
-                            .1
-                            .bitor_assign(union_regs(&base64_taint, ops[1]));
-                        changed |= local_param_mem
-                            .2
-                            .bitor_assign(union_regs(&ptr_taint, ops[1]));
-                        changed |= local_param_mem
-                            .3
-                            .bitor_assign(union_regs(&arith_taint, ops[1]));
+                    if ops.len() >= 2
+                        && let Some(inner) = first_bracket_inner(ops[0])
+                    {
+                        let mut val_t = RegTaint::default();
+                        for &vop in &ops[1..] {
+                            let _ = val_t.merge(eval_expr_taint(vop, &reg_ids, &regs));
+                        }
+                        // strip address properties from stored data values if pure non-global addr
+                        val_t.entry_param_addr = ParamMask::EMPTY;
+                        val_t.local_param_addr = 0;
+                        val_t.local_param_overflow = false;
+                        val_t.non_global_addr = false;
+
+                        let addr_t = eval_expr_taint(inner, &reg_ids, &regs);
+                        for sym in extract_symbol_identifiers(inner) {
+                            if let Some(&lp_id) = local_param_ids.get(sym) {
+                                changed |= local_params[lp_id].merge(val_t);
+                            }
+                        }
+                        let mut lp_bits = addr_t.local_param_addr;
+                        while lp_bits != 0 {
+                            let bit = lp_bits.trailing_zeros() as usize;
+                            if bit < local_params.len() {
+                                changed |= local_params[bit].merge(val_t);
+                            }
+                            lp_bits &= lp_bits - 1;
+                        }
+                        if addr_t.local_param_overflow {
+                            changed |= local_param_overflow_mem.merge(val_t);
+                        }
                     }
                     continue;
                 }
@@ -1293,31 +1777,14 @@ fn analyze_entry_body(
                         .and_then(|idx| ops.get(idx + 1..))
                         .unwrap_or(&[]);
                     for &vop in val_ops {
-                        changed |= local_shared_mem.0.bitor_assign(union_regs(&raw_taint, vop));
-                        changed |= local_shared_mem
-                            .1
-                            .bitor_assign(union_regs(&base64_taint, vop));
-                        changed |= local_shared_mem.2.bitor_assign(union_regs(&ptr_taint, vop));
-                        changed |= local_shared_mem
-                            .3
-                            .bitor_assign(union_regs(&arith_taint, vop));
+                        let mut vt = eval_expr_taint(vop, &reg_ids, &regs);
+                        vt.non_global_addr = false;
+                        vt.local_param_addr = 0;
+                        vt.local_param_overflow = false;
+                        changed |= local_shared_mem.merge(vt);
                     }
                     if base == "atom" && !ops.is_empty() && bracket_pos != Some(0) {
-                        let (rm, bm, pm, am) = local_shared_mem;
-                        for dst_r in extract_registers(ops[0]) {
-                            if !rm.is_empty() {
-                                changed |= raw_taint.entry(dst_r).or_default().bitor_assign(rm);
-                            }
-                            if !bm.is_empty() {
-                                changed |= base64_taint.entry(dst_r).or_default().bitor_assign(bm);
-                            }
-                            if !pm.is_empty() {
-                                changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(pm);
-                            }
-                            if !am.is_empty() {
-                                changed |= arith_taint.entry(dst_r).or_default().bitor_assign(am);
-                            }
-                        }
+                        assign_dst_regs(&mut regs, ops[0], local_shared_mem, stmt.predicated);
                     }
                     continue;
                 }
@@ -1327,21 +1794,7 @@ fn analyze_entry_body(
                 {
                     let ops = split_top_level_operands(rest);
                     if !ops.is_empty() {
-                        let (rm, bm, pm, am) = local_shared_mem;
-                        for dst_r in extract_registers(ops[0]) {
-                            if !rm.is_empty() {
-                                changed |= raw_taint.entry(dst_r).or_default().bitor_assign(rm);
-                            }
-                            if !bm.is_empty() {
-                                changed |= base64_taint.entry(dst_r).or_default().bitor_assign(bm);
-                            }
-                            if !pm.is_empty() {
-                                changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(pm);
-                            }
-                            if !am.is_empty() {
-                                changed |= arith_taint.entry(dst_r).or_default().bitor_assign(am);
-                            }
-                        }
+                        assign_dst_regs(&mut regs, ops[0], local_shared_mem, stmt.predicated);
                     }
                     continue;
                 }
@@ -1349,48 +1802,61 @@ fn analyze_entry_body(
                 if base == "cvta" {
                     let ops = split_top_level_operands(rest);
                     if ops.len() >= 2 {
+                        let src_t = eval_expr_taint(ops[1], &reg_ids, &regs);
                         match space {
                             PtxSpace::Param => {
                                 let pam = extract_bare_param_symbols(ops[1], &param_index_by_name)
-                                    .bitor(union_regs(&param_addr_taint, ops[1]));
-                                if !pam.is_empty() {
-                                    for pidx in pam.indices() {
-                                        if !param_loaded[pidx] {
-                                            param_loaded[pidx] = true;
-                                            changed = true;
+                                    .bitor(src_t.entry_param_addr);
+                                let mut lp_mask = src_t.local_param_addr;
+                                let mut lp_ovf = src_t.local_param_overflow;
+                                for sym in extract_symbol_identifiers(ops[1]) {
+                                    if let Some(&lp_id) = local_param_ids.get(sym) {
+                                        if lp_id < 64 {
+                                            lp_mask |= 1u64 << lp_id;
+                                        } else {
+                                            lp_ovf = true;
                                         }
                                     }
-                                    for dst_r in extract_registers(ops[0]) {
-                                        changed |= param_addr_taint
-                                            .entry(dst_r)
-                                            .or_default()
-                                            .bitor_assign(pam);
-                                    }
-                                } else {
-                                    for dst_r in extract_registers(ops[0]) {
-                                        changed |= local_call_param_addr_regs.insert(dst_r);
+                                }
+                                for pidx in pam.indices() {
+                                    if !param_loaded[pidx] {
+                                        param_loaded[pidx] = true;
+                                        changed = true;
                                     }
                                 }
+                                let out_t = RegTaint {
+                                    entry_param_addr: pam,
+                                    local_param_addr: lp_mask,
+                                    local_param_overflow: lp_ovf,
+                                    non_global_addr: lp_mask != 0 || lp_ovf,
+                                    ..RegTaint::default()
+                                };
+                                assign_dst_regs(&mut regs, ops[0], out_t, stmt.predicated);
                             }
                             PtxSpace::Local | PtxSpace::Shared => {
-                                for dst_r in extract_registers(ops[0]) {
-                                    changed |= local_shared_addr_regs.insert(dst_r);
-                                }
+                                let out_t = RegTaint {
+                                    non_global_addr: true,
+                                    ..RegTaint::default()
+                                };
+                                assign_dst_regs(&mut regs, ops[0], out_t, stmt.predicated);
                             }
-                            PtxSpace::Const => {}
+                            PtxSpace::Const => {
+                                assign_dst_regs(
+                                    &mut regs,
+                                    ops[0],
+                                    RegTaint::default(),
+                                    stmt.predicated,
+                                );
+                            }
                             PtxSpace::Global | PtxSpace::Generic => {
-                                let pm = union_regs(&ptr_taint, ops[1]);
-                                let bm = union_regs(&base64_taint, ops[1]);
-                                let rm = union_regs(&raw_taint, ops[1]);
-                                let am = union_regs(&arith_taint, ops[1]);
-                                let src_m = if !pm.is_empty() {
-                                    pm
-                                } else if !bm.is_empty() {
-                                    bm
-                                } else if !rm.is_empty() {
-                                    rm
+                                let src_m = if !src_t.ptr.is_empty() {
+                                    src_t.ptr
+                                } else if !src_t.base64.is_empty() {
+                                    src_t.base64
+                                } else if !src_t.raw.is_empty() {
+                                    src_t.raw
                                 } else {
-                                    am
+                                    src_t.arith
                                 };
                                 for pidx in src_m.indices() {
                                     if !param_is_ptr[pidx] {
@@ -1401,14 +1867,14 @@ fn analyze_entry_body(
                                         changed = true;
                                     }
                                 }
-                                for dst_r in extract_registers(ops[0]) {
-                                    changed |=
-                                        ptr_taint.entry(dst_r).or_default().bitor_assign(src_m);
-                                    changed |=
-                                        base64_taint.entry(dst_r).or_default().bitor_assign(src_m);
-                                    changed |=
-                                        arith_taint.entry(dst_r).or_default().bitor_assign(src_m);
-                                }
+                                let out_t = RegTaint {
+                                    raw: src_t.raw,
+                                    base64: src_m,
+                                    ptr: src_m,
+                                    arith: src_m.bitor(src_t.arith),
+                                    ..RegTaint::default()
+                                };
+                                assign_dst_regs(&mut regs, ops[0], out_t, stmt.predicated);
                             }
                         }
                     }
@@ -1416,18 +1882,66 @@ fn analyze_entry_body(
                 }
 
                 if base == "call" {
-                    let m = union_regs(&ptr_taint, rest)
-                        .bitor(union_regs(&base64_taint, rest))
-                        .bitor(union_regs(&raw_taint, rest))
-                        .bitor(union_regs(&arith_taint, rest))
-                        .bitor(union_regs(&param_addr_taint, rest))
-                        .bitor(extract_bare_param_symbols(rest, &param_index_by_name))
-                        .bitor(local_param_mem.0)
-                        .bitor(local_param_mem.1)
-                        .bitor(local_param_mem.2)
-                        .bitor(local_param_mem.3);
+                    let ops = split_top_level_operands(rest);
+                    let has_ret_tuple = ops.first().is_some_and(|op| op.starts_with('('));
+                    let (ret_op, callee_op, arg_op) = if has_ret_tuple {
+                        (
+                            ops.first().copied(),
+                            ops.get(1).copied(),
+                            ops.get(2).copied().filter(|s| s.starts_with('(')),
+                        )
+                    } else {
+                        (
+                            None,
+                            ops.first().copied(),
+                            ops.get(1).copied().filter(|s| s.starts_with('(')),
+                        )
+                    };
+
+                    let mut arg_mask = ParamMask::EMPTY;
+                    for part in [callee_op, arg_op].into_iter().flatten() {
+                        let rt = eval_expr_taint(part, &reg_ids, &regs);
+                        arg_mask = arg_mask
+                            .bitor(rt.ptr)
+                            .bitor(rt.base64)
+                            .bitor(rt.raw)
+                            .bitor(rt.arith)
+                            .bitor(rt.entry_param_addr)
+                            .bitor(extract_bare_param_symbols(part, &param_index_by_name));
+                        let mut lp_bits = rt.local_param_addr;
+                        while lp_bits != 0 {
+                            let bit = lp_bits.trailing_zeros() as usize;
+                            if bit < local_params.len() {
+                                let lpt = local_params[bit];
+                                arg_mask = arg_mask
+                                    .bitor(lpt.ptr)
+                                    .bitor(lpt.base64)
+                                    .bitor(lpt.raw)
+                                    .bitor(lpt.arith);
+                            }
+                            lp_bits &= lp_bits - 1;
+                        }
+                        if rt.local_param_overflow {
+                            arg_mask = arg_mask
+                                .bitor(local_param_overflow_mem.ptr)
+                                .bitor(local_param_overflow_mem.base64)
+                                .bitor(local_param_overflow_mem.raw)
+                                .bitor(local_param_overflow_mem.arith);
+                        }
+                        for sym in extract_symbol_identifiers(part) {
+                            if let Some(&lp_id) = local_param_ids.get(sym) {
+                                let lpt = local_params[lp_id];
+                                arg_mask = arg_mask
+                                    .bitor(lpt.ptr)
+                                    .bitor(lpt.base64)
+                                    .bitor(lpt.raw)
+                                    .bitor(lpt.arith);
+                            }
+                        }
+                    }
+
                     let mut call_ptr_ret = ParamMask::EMPTY;
-                    for pidx in m.indices() {
+                    for pidx in arg_mask.indices() {
                         if !param_loaded[pidx] {
                             param_loaded[pidx] = true;
                             changed = true;
@@ -1450,30 +1964,23 @@ fn analyze_entry_body(
                             }
                         }
                     }
-                    if !call_ptr_ret.is_empty() {
-                        changed |= local_param_mem.0.bitor_assign(call_ptr_ret);
-                        changed |= local_param_mem.1.bitor_assign(call_ptr_ret);
-                        changed |= local_param_mem.2.bitor_assign(call_ptr_ret);
-                        changed |= local_param_mem.3.bitor_assign(call_ptr_ret);
-                        let ops = split_top_level_operands(rest);
-                        if rest.trim_start().starts_with('(') && !ops.is_empty() {
-                            for dst_r in extract_registers(ops[0]) {
-                                changed |= raw_taint
-                                    .entry(dst_r)
-                                    .or_default()
-                                    .bitor_assign(call_ptr_ret);
-                                changed |= base64_taint
-                                    .entry(dst_r)
-                                    .or_default()
-                                    .bitor_assign(call_ptr_ret);
-                                changed |= ptr_taint
-                                    .entry(dst_r)
-                                    .or_default()
-                                    .bitor_assign(call_ptr_ret);
-                                changed |= arith_taint
-                                    .entry(dst_r)
-                                    .or_default()
-                                    .bitor_assign(call_ptr_ret);
+
+                    if let Some(rets) = ret_op {
+                        let ret_t = RegTaint {
+                            raw: call_ptr_ret,
+                            base64: call_ptr_ret,
+                            ptr: call_ptr_ret,
+                            arith: if call_ptr_ret.is_empty() {
+                                arg_mask
+                            } else {
+                                call_ptr_ret
+                            },
+                            ..RegTaint::default()
+                        };
+                        assign_dst_regs(&mut regs, rets, ret_t, stmt.predicated);
+                        for sym in extract_symbol_identifiers(rets) {
+                            if let Some(&lp_id) = local_param_ids.get(sym) {
+                                changed |= local_params[lp_id].merge(ret_t);
                             }
                         }
                     }
@@ -1483,10 +1990,7 @@ fn analyze_entry_body(
                 if opcode.starts_with("cp.reduce.async.") {
                     if let Some(dst_addr) = first_bracket_inner(rest) {
                         let eff = resolve_mem_addr_mask(
-                            dst_addr,
-                            &ptr_taint,
-                            &base64_taint,
-                            &arith_taint,
+                            eval_expr_taint(dst_addr, &reg_ids, &regs),
                             current_ptr_mask,
                         );
                         for pidx in eff.indices() {
@@ -1512,10 +2016,7 @@ fn analyze_entry_body(
                         && let Some(&dst_addr) = brackets.first()
                     {
                         let eff = resolve_mem_addr_mask(
-                            dst_addr,
-                            &ptr_taint,
-                            &base64_taint,
-                            &arith_taint,
+                            eval_expr_taint(dst_addr, &reg_ids, &regs),
                             current_ptr_mask,
                         );
                         for pidx in eff.indices() {
@@ -1535,10 +2036,7 @@ fn analyze_entry_body(
                         let read_bracket = brackets.get(1).or_else(|| brackets.first()).copied();
                         if let Some(src_addr) = read_bracket {
                             let eff = resolve_mem_addr_mask(
-                                src_addr,
-                                &ptr_taint,
-                                &base64_taint,
-                                &arith_taint,
+                                eval_expr_taint(src_addr, &reg_ids, &regs),
                                 current_ptr_mask,
                             );
                             for pidx in eff.indices() {
@@ -1567,77 +2065,51 @@ fn analyze_entry_body(
                         .and_then(|idx| ops.get(idx + 1..))
                         .unwrap_or(&[]);
                     if let Some(addr_expr) = first_bracket_inner(rest) {
-                        let addr_regs = extract_registers(addr_expr);
-                        if space == PtxSpace::Generic
-                            && !addr_regs.is_empty()
-                            && addr_regs
-                                .iter()
-                                .all(|r| local_call_param_addr_regs.contains(r))
-                        {
-                            for &vop in val_ops {
-                                changed |=
-                                    local_param_mem.0.bitor_assign(union_regs(&raw_taint, vop));
-                                changed |= local_param_mem
-                                    .1
-                                    .bitor_assign(union_regs(&base64_taint, vop));
-                                changed |=
-                                    local_param_mem.2.bitor_assign(union_regs(&ptr_taint, vop));
-                                changed |= local_param_mem
-                                    .3
-                                    .bitor_assign(union_regs(&arith_taint, vop));
-                            }
-                            continue;
+                        let addr_t = eval_expr_taint(addr_expr, &reg_ids, &regs);
+
+                        let mut combined_val = RegTaint::default();
+                        for &vop in val_ops {
+                            let _ = combined_val.merge(eval_expr_taint(vop, &reg_ids, &regs));
                         }
-                        if space == PtxSpace::Generic
-                            && !addr_regs.is_empty()
-                            && addr_regs.iter().all(|r| local_shared_addr_regs.contains(r))
-                        {
-                            for &vop in val_ops {
-                                changed |=
-                                    local_shared_mem.0.bitor_assign(union_regs(&raw_taint, vop));
-                                changed |= local_shared_mem
-                                    .1
-                                    .bitor_assign(union_regs(&base64_taint, vop));
-                                changed |=
-                                    local_shared_mem.2.bitor_assign(union_regs(&ptr_taint, vop));
-                                changed |= local_shared_mem
-                                    .3
-                                    .bitor_assign(union_regs(&arith_taint, vop));
-                            }
-                            if base == "atom" && !ops.is_empty() && bracket_pos != Some(0) {
-                                let (rm, bm, pm, am) = local_shared_mem;
-                                for dst_r in extract_registers(ops[0]) {
-                                    if !rm.is_empty() {
-                                        changed |=
-                                            raw_taint.entry(dst_r).or_default().bitor_assign(rm);
-                                    }
-                                    if !bm.is_empty() {
-                                        changed |=
-                                            base64_taint.entry(dst_r).or_default().bitor_assign(bm);
-                                    }
-                                    if !pm.is_empty() {
-                                        changed |=
-                                            ptr_taint.entry(dst_r).or_default().bitor_assign(pm);
-                                    }
-                                    if !am.is_empty() {
-                                        changed |=
-                                            arith_taint.entry(dst_r).or_default().bitor_assign(am);
-                                    }
+                        combined_val.entry_param_addr = ParamMask::EMPTY;
+                        combined_val.local_param_addr = 0;
+                        combined_val.local_param_overflow = false;
+                        combined_val.non_global_addr = false;
+
+                        if space == PtxSpace::Generic {
+                            let mut lp_bits = addr_t.local_param_addr;
+                            while lp_bits != 0 {
+                                let bit = lp_bits.trailing_zeros() as usize;
+                                if bit < local_params.len() {
+                                    changed |= local_params[bit].merge(combined_val);
                                 }
+                                lp_bits &= lp_bits - 1;
                             }
-                            continue;
+                            if addr_t.local_param_overflow {
+                                changed |= local_param_overflow_mem.merge(combined_val);
+                            }
+                            if addr_t.non_global_addr {
+                                changed |= local_shared_mem.merge(combined_val);
+                            }
                         }
 
-                        for &vop in val_ops {
-                            let am = union_regs(&arith_taint, vop);
+                        // Always resolve global pointer provenance without `continue;` short-circuits
+                        // so `selp` / CFG joins mixing `.shared` and `.global` addresses still mark
+                        // the global pointer writable!
+                        let eff = resolve_mem_addr_mask(addr_t, current_ptr_mask);
+                        let may_hit_global = space == PtxSpace::Global
+                            || !eff.is_empty()
+                            || !addr_t.is_pure_non_global_base();
+                        if may_hit_global {
+                            let am = combined_val.arith;
                             let am_ptrs = ParamMask([
                                 am.0[0] & current_ptr_mask.0[0],
                                 am.0[1] & current_ptr_mask.0[1],
                                 am.0[2] & current_ptr_mask.0[2],
                                 am.0[3] & current_ptr_mask.0[3],
                             ]);
-                            let pm = union_regs(&ptr_taint, vop).bitor(am_ptrs);
-                            let bm = union_regs(&base64_taint, vop);
+                            let pm = combined_val.ptr.bitor(am_ptrs);
+                            let bm = combined_val.base64;
                             if !pm.is_empty() {
                                 changed |= global_ptr_mem.0.bitor_assign(pm);
                             }
@@ -1645,29 +2117,7 @@ fn analyze_entry_body(
                                 changed |= global_ptr_mem.1.bitor_assign(bm);
                             }
                         }
-                        if base == "atom" && !ops.is_empty() && bracket_pos != Some(0) {
-                            let (gpm, gbm) = global_ptr_mem;
-                            for dst_r in extract_registers(ops[0]) {
-                                if !gpm.is_empty() {
-                                    changed |=
-                                        ptr_taint.entry(dst_r).or_default().bitor_assign(gpm);
-                                    changed |=
-                                        arith_taint.entry(dst_r).or_default().bitor_assign(gpm);
-                                }
-                                if !gbm.is_empty() {
-                                    changed |=
-                                        base64_taint.entry(dst_r).or_default().bitor_assign(gbm);
-                                }
-                            }
-                        }
 
-                        let eff = resolve_mem_addr_mask(
-                            addr_expr,
-                            &ptr_taint,
-                            &base64_taint,
-                            &arith_taint,
-                            current_ptr_mask,
-                        );
                         for pidx in eff.indices() {
                             if !param_is_ptr[pidx] {
                                 param_is_ptr[pidx] = true;
@@ -1681,6 +2131,19 @@ fn analyze_entry_body(
                                 changed = true;
                             }
                         }
+
+                        if base == "atom" && !ops.is_empty() && bracket_pos != Some(0) {
+                            let mut atom_out = RegTaint::default();
+                            if space == PtxSpace::Generic && addr_t.non_global_addr {
+                                let _ = atom_out.merge(local_shared_mem);
+                            }
+                            if may_hit_global {
+                                atom_out.ptr = atom_out.ptr.bitor(global_ptr_mem.0);
+                                atom_out.arith = atom_out.arith.bitor(global_ptr_mem.0);
+                                atom_out.base64 = atom_out.base64.bitor(global_ptr_mem.1);
+                            }
+                            assign_dst_regs(&mut regs, ops[0], atom_out, stmt.predicated);
+                        }
                     }
                     continue;
                 }
@@ -1692,114 +2155,82 @@ fn analyze_entry_body(
                 if is_read {
                     let ops = split_top_level_operands(rest);
                     if let Some(addr_expr) = first_bracket_inner(rest) {
-                        let pam = union_regs(&param_addr_taint, addr_expr);
-                        if matches!(base, "ld" | "ldu")
-                            && space == PtxSpace::Generic
-                            && !pam.is_empty()
-                            && !ops.is_empty()
-                        {
-                            let mut ptr_seed = ParamMask::EMPTY;
-                            let mut base64_seed = ParamMask::EMPTY;
-                            for pidx in pam.indices() {
-                                if !param_loaded[pidx] {
-                                    param_loaded[pidx] = true;
-                                    changed = true;
-                                }
-                                if params[pidx].has_explicit_ptr || param_is_ptr[pidx] {
-                                    ptr_seed = ptr_seed.bitor(ParamMask::singleton(pidx));
-                                }
-                                if !params[pidx].is_aggregate && params[pidx].size_bytes == 8 {
-                                    base64_seed = base64_seed.bitor(ParamMask::singleton(pidx));
-                                }
+                        let addr_t = eval_expr_taint(addr_expr, &reg_ids, &regs);
+                        let eff = resolve_mem_addr_mask(addr_t, current_ptr_mask);
+                        for pidx in eff.indices() {
+                            if !param_is_ptr[pidx] {
+                                param_is_ptr[pidx] = true;
+                                current_ptr_mask =
+                                    current_ptr_mask.bitor(ParamMask::singleton(pidx));
+                                ptr_set_grew = true;
+                                changed = true;
                             }
-                            for dst_r in extract_registers(ops[0]) {
-                                changed |= raw_taint.entry(dst_r).or_default().bitor_assign(pam);
-                                changed |= arith_taint.entry(dst_r).or_default().bitor_assign(pam);
-                                if !base64_seed.is_empty() {
-                                    changed |= base64_taint
-                                        .entry(dst_r)
-                                        .or_default()
-                                        .bitor_assign(base64_seed);
-                                }
-                                if !ptr_seed.is_empty() {
-                                    changed |=
-                                        ptr_taint.entry(dst_r).or_default().bitor_assign(ptr_seed);
-                                }
-                            }
-                            continue;
                         }
 
-                        let addr_regs = extract_registers(addr_expr);
-                        if matches!(base, "ld" | "ldu")
-                            && space == PtxSpace::Generic
-                            && !ops.is_empty()
-                            && addr_regs
-                                .iter()
-                                .any(|r| local_call_param_addr_regs.contains(r))
-                        {
-                            let (rm, bm, pm, am) = local_param_mem;
-                            for dst_r in extract_registers(ops[0]) {
-                                if !rm.is_empty() {
-                                    changed |= raw_taint.entry(dst_r).or_default().bitor_assign(rm);
-                                }
-                                if !bm.is_empty() {
-                                    changed |=
-                                        base64_taint.entry(dst_r).or_default().bitor_assign(bm);
-                                }
-                                if !pm.is_empty() {
-                                    changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(pm);
-                                }
-                                if !am.is_empty() {
-                                    changed |=
-                                        arith_taint.entry(dst_r).or_default().bitor_assign(am);
-                                }
-                            }
-                            continue;
-                        }
-                        if matches!(base, "ld" | "ldu")
-                            && space == PtxSpace::Generic
-                            && !ops.is_empty()
-                            && addr_regs.iter().any(|r| local_shared_addr_regs.contains(r))
-                        {
-                            let (rm, bm, pm, am) = local_shared_mem;
-                            for dst_r in extract_registers(ops[0]) {
-                                if !rm.is_empty() {
-                                    changed |= raw_taint.entry(dst_r).or_default().bitor_assign(rm);
-                                }
-                                if !bm.is_empty() {
-                                    changed |=
-                                        base64_taint.entry(dst_r).or_default().bitor_assign(bm);
-                                }
-                                if !pm.is_empty() {
-                                    changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(pm);
-                                }
-                                if !am.is_empty() {
-                                    changed |=
-                                        arith_taint.entry(dst_r).or_default().bitor_assign(am);
-                                }
-                            }
-                        }
                         if (matches!(base, "ld" | "ldu") || base == "multimem") && !ops.is_empty() {
-                            let (gpm, gbm) = global_ptr_mem;
-                            for dst_r in extract_registers(ops[0]) {
-                                if !gpm.is_empty() {
-                                    changed |=
-                                        ptr_taint.entry(dst_r).or_default().bitor_assign(gpm);
-                                    changed |=
-                                        arith_taint.entry(dst_r).or_default().bitor_assign(gpm);
+                            let mut loaded = RegTaint::default();
+                            if space == PtxSpace::Generic {
+                                if !addr_t.entry_param_addr.is_empty() {
+                                    let _ = loaded.merge(make_entry_param_load_taint(
+                                        addr_t.entry_param_addr,
+                                        &param_is_ptr,
+                                        &mut param_loaded,
+                                        &mut changed,
+                                    ));
                                 }
-                                if !gbm.is_empty() {
-                                    changed |=
-                                        base64_taint.entry(dst_r).or_default().bitor_assign(gbm);
+                                let mut lp_bits = addr_t.local_param_addr;
+                                while lp_bits != 0 {
+                                    let bit = lp_bits.trailing_zeros() as usize;
+                                    if bit < local_params.len() {
+                                        let _ = loaded.merge(local_params[bit]);
+                                    }
+                                    lp_bits &= lp_bits - 1;
+                                }
+                                if addr_t.local_param_overflow {
+                                    let _ = loaded.merge(local_param_overflow_mem);
+                                }
+                                if addr_t.non_global_addr {
+                                    let _ = loaded.merge(local_shared_mem);
                                 }
                             }
+                            let may_hit_global = space == PtxSpace::Global
+                                || !eff.is_empty()
+                                || !addr_t.is_pure_non_global_base();
+                            if may_hit_global {
+                                loaded.ptr = loaded.ptr.bitor(global_ptr_mem.0);
+                                loaded.arith = loaded.arith.bitor(global_ptr_mem.0);
+                                loaded.base64 = loaded.base64.bitor(global_ptr_mem.1);
+                            }
+                            assign_dst_regs(&mut regs, ops[0], loaded, stmt.predicated);
                         }
+                    }
+                    continue;
+                }
 
+                if matches!(
+                    base,
+                    "bar" | "barrier" | "membar" | "fence" | "trap" | "brkpt" | "setp"
+                ) {
+                    continue;
+                }
+
+                if matches!(base, "ld" | "ldu" | "prefetch" | "prefetchu")
+                    && space == PtxSpace::Const
+                {
+                    let ops = split_top_level_operands(rest);
+                    if matches!(base, "ld" | "ldu") && !ops.is_empty() && !ops[0].contains('[') {
+                        assign_dst_regs(&mut regs, ops[0], RegTaint::default(), stmt.predicated);
+                    }
+                    continue;
+                }
+
+                let ops = split_top_level_operands(rest);
+                if ops.first().is_some_and(|op0| op0.contains('[')) {
+                    if matches!(space, PtxSpace::Global | PtxSpace::Generic)
+                        && let Some(addr_expr) = first_bracket_inner(ops[0])
+                    {
                         let eff = resolve_mem_addr_mask(
-                            addr_expr,
-                            &ptr_taint,
-                            &base64_taint,
-                            &arith_taint,
+                            eval_expr_taint(addr_expr, &reg_ids, &regs),
                             current_ptr_mask,
                         );
                         for pidx in eff.indices() {
@@ -1815,33 +2246,14 @@ fn analyze_entry_body(
                     continue;
                 }
 
-                if matches!(
-                    base,
-                    "ret"
-                        | "exit"
-                        | "bra"
-                        | "bar"
-                        | "barrier"
-                        | "membar"
-                        | "fence"
-                        | "trap"
-                        | "brkpt"
-                        | "setp"
-                ) || (matches!(base, "ld" | "ldu" | "prefetch" | "prefetchu")
-                    && space == PtxSpace::Const)
-                {
-                    continue;
-                }
-
-                let ops = split_top_level_operands(rest);
                 if ops.len() >= 2 {
                     let mut src_arith = ParamMask::EMPTY;
                     let mut src_raw = ParamMask::EMPTY;
-                    let mut src_param_addr = ParamMask::EMPTY;
-                    let mut any_src_local_shared = false;
+                    let mut bare_all = ParamMask::EMPTY;
                     for &src_op in &ops[1..] {
-                        src_arith = src_arith.bitor(union_regs(&arith_taint, src_op));
-                        src_raw = src_raw.bitor(union_regs(&raw_taint, src_op));
+                        let st = eval_expr_taint(src_op, &reg_ids, &regs);
+                        src_arith = src_arith.bitor(st.arith);
+                        src_raw = src_raw.bitor(st.raw);
                         let bare_syms = extract_bare_param_symbols(src_op, &param_index_by_name);
                         for pidx in bare_syms.indices() {
                             if !param_loaded[pidx] {
@@ -1849,51 +2261,48 @@ fn analyze_entry_body(
                                 changed = true;
                             }
                         }
-                        src_param_addr = src_param_addr
-                            .bitor(bare_syms)
-                            .bitor(union_regs(&param_addr_taint, src_op));
-                        if extract_registers(src_op)
-                            .iter()
-                            .any(|r| local_shared_addr_regs.contains(r))
-                        {
-                            any_src_local_shared = true;
-                        }
+                        bare_all = bare_all.bitor(bare_syms);
                     }
+                    src_arith = src_arith.bitor(bare_all);
 
-                    let src_base64 =
-                        propagate_pointer_like_alu(base, &ops, &base64_taint, &arith_taint);
-                    let src_ptr = propagate_pointer_like_alu(base, &ops, &ptr_taint, &arith_taint);
+                    let src_ptr = propagate_mask_alu(base, &ops, &reg_ids, &regs, |t| t.ptr);
+                    let src_base64 = if matches!(base, "add" | "addc") && ops.len() >= 3 {
+                        let t1 = eval_expr_taint(ops[1], &reg_ids, &regs);
+                        let t2 = eval_expr_taint(ops[2], &reg_ids, &regs);
+                        if (t1.is_pure_non_global_base() && t2.ptr.is_empty())
+                            || (t2.is_pure_non_global_base() && t1.ptr.is_empty())
+                        {
+                            ParamMask::EMPTY
+                        } else {
+                            propagate_mask_alu(base, &ops, &reg_ids, &regs, |t| t.base64)
+                        }
+                    } else {
+                        propagate_mask_alu(base, &ops, &reg_ids, &regs, |t| t.base64)
+                    };
+                    let mut src_entry_param_addr =
+                        propagate_mask_alu(base, &ops, &reg_ids, &regs, |t| t.entry_param_addr);
+                    if matches!(base, "mov" | "selp" | "add" | "addc") {
+                        src_entry_param_addr = src_entry_param_addr.bitor(bare_all);
+                    }
+                    let (src_lp, src_lpo, src_ng) =
+                        propagate_non_global_alu(base, &ops, &reg_ids, &regs);
 
                     let is_copy_op = matches!(base, "mov" | "selp");
-                    for dst_r in extract_registers(ops[0]) {
-                        if !src_arith.is_empty() {
-                            changed |= arith_taint
-                                .entry(dst_r)
-                                .or_default()
-                                .bitor_assign(src_arith);
-                        }
-                        if is_copy_op && !src_raw.is_empty() {
-                            changed |= raw_taint.entry(dst_r).or_default().bitor_assign(src_raw);
-                        }
-                        if !src_base64.is_empty() {
-                            changed |= base64_taint
-                                .entry(dst_r)
-                                .or_default()
-                                .bitor_assign(src_base64);
-                        }
-                        if !src_ptr.is_empty() {
-                            changed |= ptr_taint.entry(dst_r).or_default().bitor_assign(src_ptr);
-                        }
-                        if !src_param_addr.is_empty() {
-                            changed |= param_addr_taint
-                                .entry(dst_r)
-                                .or_default()
-                                .bitor_assign(src_param_addr);
-                        }
-                        if any_src_local_shared {
-                            changed |= local_shared_addr_regs.insert(dst_r);
-                        }
-                    }
+                    let out_t = RegTaint {
+                        raw: if is_copy_op {
+                            src_raw
+                        } else {
+                            ParamMask::EMPTY
+                        },
+                        base64: src_base64,
+                        ptr: src_ptr,
+                        arith: src_arith,
+                        entry_param_addr: src_entry_param_addr,
+                        local_param_addr: src_lp,
+                        local_param_overflow: src_lpo,
+                        non_global_addr: src_ng,
+                    };
+                    assign_dst_regs(&mut regs, ops[0], out_t, stmt.predicated);
                 }
             }
 
@@ -2418,6 +2827,155 @@ mod tests {
                 CudaParamKind::Pointer { writable: false },
                 CudaParamKind::Scalar,
                 CudaParamKind::Pointer { writable: true },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn handles_same_line_and_multiline_debug_directives_selp_space_mix_reg_reuse_and_multi_call()
+    -> Result<(), BackendError> {
+        let ptx = b"\
+.version 8.5
+.target sm_90
+.address_size 64
+
+.func void_writer(.param .b64 vp0)
+{
+\tret;
+}
+
+.func (.param .b64 s_ret) scale_u32(.param .b32 sp0)
+{
+\t.reg .u32 %r<2>;
+\t.reg .u64 %rd<2>;
+\tld.param.u32 %r1, [sp0];
+\tcvt.u64.u32 %rd1, %r1;
+\tst.param.b64 [s_ret+0], %rd1;
+\tret;
+}
+
+.func (.param .b64 m_ret) mixed_off(.param .b64 mp0, .param .b32 mp1)
+{
+\t.reg .u32 %r<2>;
+\t.reg .u64 %rd<2>;
+\tld.param.u32 %r1, [mp1];
+\tcvt.u64.u32 %rd1, %r1;
+\tst.param.b64 [m_ret+0], %rd1;
+\tret;
+}
+
+.entry cfg_and_debug_edges(
+\t.param .u64 p_sameline_loc_rw,
+\t.param .u64 p_multiline_loc_rw,
+\t.param .u64 p_selp_shared_global_rw,
+\t.param .u64 p_shared_sub_zero_rw,
+\t.param .u64 p_reused_reg_rw,
+\t.param .u64 p_smem_u64_idx_scalar,
+\t.param .u64 p_call_rw_ptr,
+\t.param .u32 p_call_u32_a,
+\t.param .u32 p_call_u32_b,
+\t.param .u64 .ptr p_ro_lookup,
+\t.param .align 8 .b8 p_agg_ro[16]
+)
+{
+\t.reg .pred %p<3>;
+\t.reg .b64 %rd<36>;
+\t.reg .u32 %r<12>;
+\t.shared .align 8 .b8 smem[64];
+
+\t// 1. Same-line `.file` (with timestamp + size) and `.loc` without newline before instruction.
+\t.file 3 \"inline.cu\", 1700000000, 4096 ld.param.u64 %rd2, [p_sameline_loc_rw];
+\t.loc 3 21 5 st.global.u32 [%rd2], 11;
+
+\t// 2. Multi-line wrapped extended `.loc` (`function_name label+off, inlined_at ...`).
+\tld.param.u64 %rd3, [p_multiline_loc_rw];
+\t.loc 3 42 7,
+\t\tfunction_name $L__info_string0+16,
+\t\tinlined_at 3 10 2
+\t\tst.global.u32 [%rd3], 22;
+
+\t// 3. `selp.b64` choosing between `.shared` and `.global` followed by generic `st.u32`.
+\tcvta.to.shared.u64 %rd4, smem;
+\tld.param.u64 %rd5, [p_selp_shared_global_rw];
+\tcvta.to.global.u64 %rd6, %rd5;
+\tselp.b64 %rd7, %rd4, %rd6, %p1;
+\tst.u32 [%rd7], 33;
+
+\t// 4. `sub.u64 %rd_z, %rd_sh, %rd_sh` added to global pointer followed by generic `st.u32`.
+\tsub.u64 %rd8, %rd4, %rd4;
+\tld.param.u64 %rd9, [p_shared_sub_zero_rw];
+\tadd.u64 %rd10, %rd9, %rd8;
+\tst.u32 [%rd10], 44;
+
+\t// 5. Pure `.shared` address + 64-bit scalar offset (`p_smem_u64_idx_scalar` stays Scalar).
+\tld.param.u64 %rd11, [p_smem_u64_idx_scalar];
+\tadd.u64 %rd12, %rd4, %rd11;
+\tst.u32 [%rd12], 55;
+
+\t// 6. Non-SSA virtual register reuse: `%rd1` holds `.shared`, then `.param`, then global `out`.
+\tcvta.to.shared.u64 %rd1, smem;
+\tst.u32 [%rd1], 1;
+\tcvta.param.u64 %rd1, p_agg_ro;
+\tld.u32 %r1, [%rd1];
+\tld.param.u64 %rd1, [p_reused_reg_rw];
+\tst.u32 [%rd1], %r1;
+
+\t// 7. Sequential `.func` calls with distinct `.param` buffers + mixed `(ptr, u32)` return
+\t//    offset indexing a read-only base pointer without tainting 32-bit scalars as pointers.
+\tld.param.u64 %rd20, [p_call_rw_ptr];
+\tld.param.u32 %r2, [p_call_u32_a];
+\tld.param.u32 %r3, [p_call_u32_b];
+\tld.param.u64 %rd21, [p_ro_lookup];
+\tcvta.to.global.u64 %rd22, %rd21;
+\t{
+\t\t.param .b64 c0_p0;
+\t\tst.param.b64 [c0_p0+0], %rd20;
+\t\tcall.uni void_writer, (c0_p0);
+\t}
+\t{
+\t\t.param .b32 c1_p0;
+\t\t.param .b64 c1_ret;
+\t\tst.param.b32 [c1_p0+0], %r2;
+\t\tcall.uni (c1_ret), scale_u32, (c1_p0);
+\t\tld.param.b64 %rd23, [c1_ret+0];
+\t}
+\tadd.s64 %rd24, %rd22, %rd23;
+\tld.global.u32 %r4, [%rd24];
+\t{
+\t\t.param .b64 c2_p0;
+\t\t.param .b32 c2_p1;
+\t\t.param .b64 c2_ret;
+\t\tst.param.b64 [c2_p0+0], %rd20;
+\t\tst.param.b32 [c2_p1+0], %r3;
+\t\tcall.uni (c2_ret), mixed_off, (c2_p0, c2_p1);
+\t\tld.param.b64 %rd25, [c2_ret+0];
+\t}
+\tadd.s64 %rd26, %rd22, %rd25;
+\tld.global.u32 %r5, [%rd26];
+\tret;
+}
+";
+        let kernels = parse_ptx_kernels(ptx)?;
+        let kinds = kernels
+            .get("cfg_and_debug_edges")
+            .ok_or(BackendError::InvalidCapability(
+                "missing cfg_and_debug_edges",
+            ))?;
+        assert_eq!(
+            kinds.as_slice(),
+            &[
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Scalar,
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Scalar,
+                CudaParamKind::Scalar,
+                CudaParamKind::Pointer { writable: false },
+                CudaParamKind::Aggregate,
             ]
         );
         Ok(())
