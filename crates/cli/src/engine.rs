@@ -2320,6 +2320,31 @@ mod tests {
     }
 
     #[test]
+    fn mmap_release_after_use_flag_is_rejected_for_unmapped_architectures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let q35_path = dir.path().join("tiny_qwen35.gguf");
+        crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
+        let err = crate::run_generate(&[
+            q35_path.display().to_string(),
+            "--prompt-ids".to_owned(),
+            "7".to_owned(),
+            "--max-tokens".to_owned(),
+            "2".to_owned(),
+            "--max-seq-len".to_owned(),
+            "128".to_owned(),
+            "--mmap-release-after-use".to_owned(),
+        ])
+        .err()
+        .ok_or("`--mmap-release-after-use` unexpectedly accepted for `qwen35`")?;
+        assert!(
+            err.to_string().contains("--mmap-release-after-use"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn stage_digests_are_stable_across_runs_and_thread_counts_for_both_models()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;

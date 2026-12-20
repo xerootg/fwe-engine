@@ -1151,7 +1151,8 @@ impl GgufShardMap {
             if dropped == 0 {
                 return Ok(());
             }
-            Err(GgufError::Io(std::io::Error::last_os_error()))
+            // `posix_fadvise` returns its error number directly without setting `errno`.
+            Err(GgufError::Io(std::io::Error::from_raw_os_error(dropped)))
         }
         #[cfg(not(unix))]
         {
@@ -1562,8 +1563,8 @@ impl ShardedGgufFile {
     }
 
     /// Converts all shards into read-only virtual memory mappings ([`ShardedGgufMap`]), validating
-    /// every tensor's byte range against its owning shard mapping and closing the raw `File`
-    /// handles once mapped.
+    /// every tensor's byte range against its owning shard mapping and retaining each shard's open
+    /// file descriptor for page-cache advice for the mapping's lifetime.
     ///
     /// # Safety
     ///
@@ -1624,7 +1625,6 @@ impl ShardedGgufFile {
             resolved_map.insert(name, (slice, unified_idx));
         }
 
-        drop(self.shards);
         Ok(ShardedGgufMap {
             map_id,
             shards: mapped_shards,

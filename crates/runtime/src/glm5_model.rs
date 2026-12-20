@@ -137,8 +137,10 @@ pub trait Glm5WeightProvider {
 
     /// Caching hint delivered after trunk layer `layer`'s weights were last read in the current
     /// pass: a streaming provider may advise the OS that the layer's mapped weight pages are no
-    /// longer hot. Purely advisory — every later read observes identical bytes — so generation
-    /// results are unaffected whether this is implemented or not; the default does nothing.
+    /// longer hot. Speculative verify replays each column through its own pass, so the hint can
+    /// arrive several times per step for the same layer; it is purely advisory and idempotent —
+    /// every later read observes identical bytes — so generation results are unaffected whether
+    /// this is implemented or not; the default does nothing.
     fn release_layer_weights(&mut self, layer: usize) -> Result<(), Glm5RunnerError> {
         let _ = layer;
         Ok(())

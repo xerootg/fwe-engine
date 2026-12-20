@@ -1227,6 +1227,13 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         mmap_release_after_use,
     )?;
     let load_secs = t_load.elapsed().as_secs_f64();
+    if mmap_release_after_use && engine.arch_label() != "glm5-next" {
+        return Err(format!(
+            "`--mmap-release-after-use` is only implemented for architecture `glm5-next`, got `{}`",
+            engine.arch_label()
+        )
+        .into());
+    }
     if call_trace.is_some() {
         engine.enable_call_trace(CALL_TRACE_CAPACITY)?;
     }
