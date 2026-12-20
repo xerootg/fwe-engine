@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::slot::{
-    GenerationOutcome, GenerationRequest, SeqId, SlotEngine, StepStatus, TimingsOut,
+    GenerationOutcome, GenerationRequest, SeqId, SlotEngine, StepStatus, StreamDelta, TimingsOut,
 };
 use crate::chat::ToolCallOut;
 
@@ -60,6 +60,21 @@ struct FakeConversation {
     stopped: bool,
     finished: bool,
     tool_calls: Vec<ToolCallOut>,
+}
+
+impl FakeConversation {
+    /// Script timings: one predicted token per replayed piece, no wall-clock figures.
+    fn timings(&self) -> TimingsOut {
+        TimingsOut {
+            cache_n: 0,
+            prompt_n: self.request.prompt_tokens.len(),
+            prompt_ms: 0.0,
+            prompt_per_second: 0.0,
+            predicted_n: self.next_piece,
+            predicted_ms: 0.0,
+            predicted_per_second: 0.0,
+        }
+    }
 }
 
 impl FakeEngine {
@@ -113,7 +128,7 @@ impl SlotEngine for FakeEngine {
         &mut self,
         seq: SeqId,
         cancel: &AtomicBool,
-        on_delta: &mut dyn FnMut(String, String),
+        on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepStatus, String> {
         let conv = self
             .conversations
@@ -135,7 +150,11 @@ impl SlotEngine for FakeEngine {
                 self.log.emitted.fetch_add(1, Ordering::AcqRel);
                 let delta = conv.request.splitter.push_text(piece);
                 if !delta.reasoning.is_empty() || !delta.content.is_empty() {
-                    on_delta(delta.reasoning, delta.content);
+                    on_delta(StreamDelta {
+                        reasoning: delta.reasoning,
+                        content: delta.content,
+                        timings: conv.timings(),
+                    });
                 }
                 if delta.hit_stop {
                     conv.hit_stop = true;
@@ -154,7 +173,11 @@ impl SlotEngine for FakeEngine {
         } else {
             let (tail, calls) = conv.request.splitter.finish();
             if !tail.reasoning.is_empty() || !tail.content.is_empty() {
-                on_delta(tail.reasoning, tail.content);
+                on_delta(StreamDelta {
+                    reasoning: tail.reasoning,
+                    content: tail.content,
+                    timings: conv.timings(),
+                });
             }
             conv.hit_stop |= tail.hit_stop;
             conv.tool_calls = calls;
@@ -173,20 +196,12 @@ impl SlotEngine for FakeEngine {
         if !conv.finished {
             return Err("request did not finish".to_owned());
         }
-        let generated = conv.next_piece;
+        let timings = conv.timings();
         Ok(GenerationOutcome {
-            generated_tokens: generated,
+            generated_tokens: conv.next_piece,
             hit_stop_or_eos: conv.hit_stop,
             tool_calls: conv.tool_calls,
-            timings: TimingsOut {
-                cache_n: 0,
-                prompt_n: conv.request.prompt_tokens.len(),
-                prompt_ms: 0.0,
-                prompt_per_second: 0.0,
-                predicted_n: generated,
-                predicted_ms: 0.0,
-                predicted_per_second: 0.0,
-            },
+            timings,
         })
     }
 }

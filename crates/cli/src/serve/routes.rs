@@ -16,7 +16,7 @@ use super::http::{
     write_bytes_response, write_empty_cors, write_json_response, write_sse_chunk,
     write_sse_headers, write_sse_json,
 };
-use super::slot::{GenerationOutcome, GenerationRequest};
+use super::slot::{GenerationOutcome, GenerationRequest, StreamDelta};
 use super::{EnqueuedJob, InferenceJob, READ_TIMEOUT, SharedState, StreamEvent, WRITE_TIMEOUT};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -176,6 +176,27 @@ struct CompletionJobSpec {
     splitter: StreamContentSplitter,
 }
 
+/// Which chunks of a streamed chat answer carry llama.cpp's top-level `timings` object.
+///
+/// The llama.cpp web UI asks for it with `timings_per_token` and reads it from the stream to
+/// show the token rate; plain OpenAI clients never send that field and get no extra data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamTimings {
+    Off,
+    LastChunk,
+    EveryChunk,
+}
+
+impl StreamTimings {
+    fn from_request(timings_per_token: Option<bool>) -> Self {
+        match timings_per_token {
+            None => Self::Off,
+            Some(false) => Self::LastChunk,
+            Some(true) => Self::EveryChunk,
+        }
+    }
+}
+
 enum CompletionMode<'a> {
     Chat {
         completion_id: &'a str,
@@ -183,6 +204,7 @@ enum CompletionMode<'a> {
         model: &'a str,
         stream: bool,
         include_usage: bool,
+        timings: StreamTimings,
     },
     Legacy {
         completion_id: &'a str,
@@ -301,6 +323,7 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
             model: response_model,
             stream: parsed.stream,
             include_usage,
+            timings: StreamTimings::from_request(parsed.timings_per_token),
         },
     );
 }
@@ -417,7 +440,11 @@ fn execute_completion_http(
 
     while let Ok(ev) = event_rx.recv() {
         match ev {
-            StreamEvent::Delta { reasoning, content } => {
+            StreamEvent::Delta(StreamDelta {
+                reasoning,
+                content,
+                timings: delta_timings,
+            }) => {
                 if is_stream {
                     if !stream_headers_sent {
                         let init_ok = match mode {
@@ -434,6 +461,7 @@ fn execute_completion_http(
                                         created,
                                         model,
                                         json!({"role": "assistant", "content": ""}),
+                                        None,
                                         None,
                                     )
                                     .is_ok()
@@ -452,8 +480,11 @@ fn execute_completion_http(
                             completion_id,
                             created,
                             model,
+                            timings,
                             ..
                         } => {
+                            let chunk_timings =
+                                (timings == StreamTimings::EveryChunk).then_some(&delta_timings);
                             let r_ok = reasoning.is_empty()
                                 || write_sse_chunk(
                                     stream,
@@ -462,6 +493,7 @@ fn execute_completion_http(
                                     model,
                                     json!({"reasoning_content": reasoning}),
                                     None,
+                                    chunk_timings,
                                 )
                                 .is_ok();
                             let c_ok = !r_ok
@@ -473,6 +505,7 @@ fn execute_completion_http(
                                     model,
                                     json!({"content": content}),
                                     None,
+                                    chunk_timings,
                                 )
                                 .is_ok();
                             r_ok && c_ok
@@ -558,6 +591,7 @@ fn execute_completion_http(
             model,
             stream: true,
             include_usage,
+            timings,
         } => {
             let finish_reason = if !outcome.tool_calls.is_empty() {
                 "tool_calls"
@@ -574,6 +608,7 @@ fn execute_completion_http(
                         created,
                         model,
                         json!({"role": "assistant", "content": ""}),
+                        None,
                         None,
                     )
                     .is_err())
@@ -604,6 +639,7 @@ fn execute_completion_http(
                     model,
                     json!({"tool_calls": indexed}),
                     None,
+                    None,
                 );
             }
             let _ = write_sse_chunk(
@@ -613,6 +649,7 @@ fn execute_completion_http(
                 model,
                 json!({}),
                 Some(finish_reason),
+                (timings != StreamTimings::Off).then_some(&outcome.timings),
             );
             if include_usage {
                 let usage_chunk = json!({

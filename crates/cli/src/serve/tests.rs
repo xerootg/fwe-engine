@@ -188,6 +188,86 @@ fn streamed_chat_sends_each_piece_then_done() -> TestResult {
     Ok(())
 }
 
+/// Streams one scripted answer with `timings_per_token` set as given (absent for `None`) and
+/// returns each data chunk with whether it carried a top-level `timings` object.
+fn stream_with_timings_flag(
+    timings_per_token: Option<bool>,
+) -> Result<Vec<(Value, bool)>, Box<dyn std::error::Error>> {
+    let (engine, _log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO, 1);
+    let addr = start(engine)?;
+    let mut body = chat_body(true, 16);
+    if let Some(flag) = timings_per_token {
+        body["timings_per_token"] = json!(flag);
+    }
+    let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+    let (status, sse) = split_response(&response)?;
+    assert_eq!(status, 200, "{response}");
+    let mut chunks = Vec::new();
+    for line in sse.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let chunk: Value = serde_json::from_str(data)?;
+        let has_timings = chunk.get("timings").is_some();
+        chunks.push((chunk, has_timings));
+    }
+    Ok(chunks)
+}
+
+fn is_content_chunk(chunk: &Value) -> bool {
+    chunk["choices"][0]["delta"]["content"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty())
+}
+
+fn is_finish_chunk(chunk: &Value) -> bool {
+    !chunk["choices"][0]["finish_reason"].is_null()
+}
+
+#[test]
+fn streams_without_timings_per_token_carry_no_timings() -> TestResult {
+    let chunks = stream_with_timings_flag(None)?;
+    assert!(chunks.iter().all(|(_, has)| !has), "{chunks:?}");
+    Ok(())
+}
+
+#[test]
+fn timings_per_token_false_puts_timings_on_the_finish_chunk_only() -> TestResult {
+    let chunks = stream_with_timings_flag(Some(false))?;
+    for (chunk, has) in &chunks {
+        assert_eq!(*has, is_finish_chunk(chunk), "{chunk}");
+    }
+    let (finish, _) = chunks
+        .iter()
+        .find(|(c, _)| is_finish_chunk(c))
+        .ok_or("no finish chunk")?;
+    assert_eq!(finish["timings"]["predicted_n"], json!(3));
+    Ok(())
+}
+
+#[test]
+fn timings_per_token_true_puts_running_timings_on_every_piece() -> TestResult {
+    let chunks = stream_with_timings_flag(Some(true))?;
+    let counts: Vec<Value> = chunks
+        .iter()
+        .filter(|(c, _)| is_content_chunk(c))
+        .map(|(c, has)| {
+            assert!(has, "{c}");
+            c["timings"]["predicted_n"].clone()
+        })
+        .collect();
+    assert_eq!(counts, vec![json!(1), json!(2), json!(3)]);
+    let (finish, has) = chunks
+        .iter()
+        .find(|(c, _)| is_finish_chunk(c))
+        .ok_or("no finish chunk")?;
+    assert!(has, "{finish}");
+    Ok(())
+}
+
 #[test]
 fn requests_without_the_api_key_are_rejected() -> TestResult {
     let (engine, log) = FakeEngine::new(vec!["x"], Duration::ZERO, 1);
@@ -323,9 +403,9 @@ fn drive(
         }
         let mut still = Vec::new();
         for (index, seq, mut text) in active.drain(..) {
-            let status = slot.step(seq, &cancel, &mut |reasoning, content| {
-                text.push_str(&reasoning);
-                text.push_str(&content);
+            let status = slot.step(seq, &cancel, &mut |delta| {
+                text.push_str(&delta.reasoning);
+                text.push_str(&delta.content);
             })?;
             if status == StepStatus::Finished {
                 let outcome = slot.retire(seq)?;
@@ -527,14 +607,14 @@ fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
     let mut deltas = 0usize;
     let finished = loop {
         match reader.recv_timeout(Duration::from_secs(10))? {
-            StreamEvent::Delta { .. } => deltas += 1,
+            StreamEvent::Delta(_) => deltas += 1,
             StreamEvent::Finished(outcome) => break outcome?,
         }
     };
     assert_eq!(finished.generated_tokens, 200);
     assert_eq!(deltas, 200);
     assert!(
-        matches!(stalled.try_recv(), Ok(StreamEvent::Delta { .. })),
+        matches!(stalled.try_recv(), Ok(StreamEvent::Delta(_))),
         "the stalled conversation produced its first piece"
     );
     assert!(log.emitted() < 400, "the stalled conversation kept running");

@@ -37,6 +37,7 @@ use http::write_json_response;
 use routes::handle_connection;
 use slot::{
     GenerationOutcome, GenerationRequest, ModelSlot, SeqId, SlotEngine, SlotSettings, StepStatus,
+    StreamDelta,
 };
 
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -61,7 +62,7 @@ struct ServerConfig {
 }
 
 enum StreamEvent {
-    Delta { reasoning: String, content: String },
+    Delta(StreamDelta),
     Finished(Result<GenerationOutcome, String>),
 }
 
@@ -565,8 +566,8 @@ fn run_slot_worker(
             };
             moved = true;
             let backlog = &mut job.backlog;
-            let status = engine.step(seq, &job.cancel, &mut |reasoning, content| {
-                backlog.push_back(StreamEvent::Delta { reasoning, content });
+            let status = engine.step(seq, &job.cancel, &mut |delta| {
+                backlog.push_back(StreamEvent::Delta(delta));
             });
             let outcome = match status {
                 Ok(StepStatus::Running) => {
