@@ -1237,6 +1237,70 @@ fn is_stack_ptr_reg(name: &str) -> bool {
     matches!(name, "%SP" | "%SPL" | "%sp" | "%spl")
 }
 
+/// Returns `true` only for standard PTX ALU/move/conversion opcodes whose `ops[0]` is guaranteed
+/// by the PTX ISA to be a pure write-only destination register operand (never a read-only source
+/// register as in `nanosleep.u32 %r1` or `tcgen05.dealloc %r1, %r2`). Unrecognized opcodes
+/// conservatively merge (`predicated = true`) instead of overwriting `ops[0]` so unknown PTX
+/// extensions fail closed and can never erase pointer or scalar provenance.
+fn is_known_pure_def_alu(base: &str) -> bool {
+    matches!(
+        base,
+        "mov"
+            | "selp"
+            | "slct"
+            | "shfl"
+            | "prmt"
+            | "add"
+            | "addc"
+            | "sub"
+            | "subc"
+            | "mul"
+            | "mul24"
+            | "mad"
+            | "madc"
+            | "mad24"
+            | "fma"
+            | "div"
+            | "rem"
+            | "abs"
+            | "neg"
+            | "min"
+            | "max"
+            | "and"
+            | "or"
+            | "xor"
+            | "not"
+            | "cnot"
+            | "lop3"
+            | "shl"
+            | "shr"
+            | "shf"
+            | "cvt"
+            | "cvtpack"
+            | "rcp"
+            | "sqrt"
+            | "rsqrt"
+            | "sin"
+            | "cos"
+            | "lg2"
+            | "ex2"
+            | "tanh"
+            | "bfi"
+            | "bfe"
+            | "bfind"
+            | "brev"
+            | "clz"
+            | "popc"
+            | "fns"
+            | "dp4a"
+            | "dp2a"
+            | "sad"
+            | "testp"
+            | "copysign"
+            | "redux"
+    )
+}
+
 fn eval_expr_taint(text: &str, reg_ids: &HashMap<&str, usize>, regs: &[RegTaint]) -> RegTaint {
     let mut acc = RegTaint::default();
     for r in extract_registers(text) {
@@ -2208,7 +2272,10 @@ fn analyze_entry_body(
                     continue;
                 }
 
-                if matches!(base, "setp" | "set" | "isspacep") {
+                if matches!(
+                    base,
+                    "setp" | "set" | "isspacep" | "vote" | "elect" | "activemask"
+                ) {
                     let ops = split_top_level_operands(rest);
                     if !ops.is_empty() && !ops[0].contains('[') {
                         assign_dst_regs(&mut regs, ops[0], RegTaint::default(), stmt.predicated);
@@ -2276,7 +2343,7 @@ fn analyze_entry_body(
 
                 if matches!(
                     base,
-                    "bar" | "barrier" | "membar" | "fence" | "trap" | "brkpt"
+                    "bar" | "barrier" | "membar" | "fence" | "trap" | "brkpt" | "nanosleep"
                 ) {
                     continue;
                 }
@@ -2310,11 +2377,6 @@ fn analyze_entry_body(
                             }
                         }
                     }
-                    continue;
-                }
-
-                if ops.len() == 1 {
-                    assign_dst_regs(&mut regs, ops[0], RegTaint::default(), stmt.predicated);
                     continue;
                 }
 
@@ -2381,7 +2443,8 @@ fn analyze_entry_body(
                         local_param_overflow: src_lpo,
                         non_global_addr: src_ng,
                     };
-                    assign_dst_regs(&mut regs, ops[0], out_t, stmt.predicated);
+                    let merge_only = stmt.predicated || !is_known_pure_def_alu(base);
+                    assign_dst_regs(&mut regs, ops[0], out_t, merge_only);
                 }
             }
 
@@ -3198,6 +3261,49 @@ mod tests {
 }
 ";
         assert!(parse_ptx_kernels(forge_via_pred_ptx).is_err());
+
+        // 1-operand source-register instructions (`nanosleep.u32 %r1`) and unknown multi-operand
+        // instructions (`tcgen05.dealloc ... %r1, %r2`) must fail closed and never erase taint.
+        let nanosleep_rw_ptx = b"\
+.version 8.5
+.target sm_90
+.address_size 64
+.entry sleep_launder(.param .u64 .ptr p_sleep_rw)
+{
+\t.reg .b32 %r<4>;
+\t.reg .b64 %rd<4>;
+\tld.param.u64 %rd1, [p_sleep_rw];
+\tmov.b64 {%r1, %r2}, %rd1;
+\tnanosleep.u32 %r1;
+\tnanosleep.u32 %r2;
+\ttcg_future_op.u32 %r1, %r3;
+\tmov.b64 %rd2, {%r1, %r2};
+\tst.global.u32 [%rd2], 1;
+\tret;
+}
+";
+        let sleep_kernels = parse_ptx_kernels(nanosleep_rw_ptx)?;
+        assert_eq!(
+            sleep_kernels.get("sleep_launder").map(Vec::as_slice),
+            Some([CudaParamKind::Pointer { writable: true }].as_slice())
+        );
+
+        let nanosleep_forge32_ptx = b"\
+.version 8.5
+.target sm_90
+.address_size 64
+.entry sleep_forge32(.param .u32 p_bad32)
+{
+\t.reg .b32 %r<2>;
+\t.reg .b64 %rd<2>;
+\tld.param.u32 %r1, [p_bad32];
+\tnanosleep.u32 %r1;
+\tcvt.u64.u32 %rd1, %r1;
+\tst.global.u32 [%rd1], 1;
+\tret;
+}
+";
+        assert!(parse_ptx_kernels(nanosleep_forge32_ptx).is_err());
         Ok(())
     }
 }
