@@ -1268,6 +1268,26 @@ fn parse_nvidia_smi_csv_line(line: &str) -> Result<NvidiaDeviceQuery, ProbeError
     })
 }
 
+/// Rounds a positive measured bandwidth in GB/s to 6 decimal places (`1 KB/s` resolution) so
+/// Clinger's fast decimal-to-binary path (`m / 1e6` with `m < 2^53`) round-trips bit-identically
+/// through `serde_json` without `serde_json/float_roundtrip`.
+fn round_measured_gbps(raw_gbps: f64) -> Result<f64, ProbeError> {
+    if !raw_gbps.is_finite() || raw_gbps <= 0.0 {
+        return Err(ProbeError::InvalidReport(format!(
+            "invalid measured streaming bandwidth {raw_gbps}"
+        )));
+    }
+    let scaled = (raw_gbps * 1_000_000.0).round();
+    let candidate = if (1.0..9_007_199_254_740_992.0).contains(&scaled) {
+        scaled / 1_000_000.0
+    } else {
+        raw_gbps
+    };
+    let text = serde_json::to_string(&candidate)?;
+    let canonical: f64 = serde_json::from_str(&text)?;
+    Ok(canonical)
+}
+
 /// Compiles `fwe_probe_stream_read.cu` and loads `fwe_probe_stream_read` once on `backend`.
 #[cfg(any(test, all(target_os = "linux", any(feature = "cuda", feature = "hip"))))]
 fn compile_and_load_stream_read_fn<B, C>(
@@ -1349,12 +1369,7 @@ where
                 "non-positive elapsed duration during GPU streaming-read probe".to_owned(),
             ));
         }
-        let gbps = (aligned_bytes as f64) * f64::from(passes) / (secs * 1e9);
-        if !gbps.is_finite() || gbps <= 0.0 {
-            return Err(ProbeError::InvalidReport(format!(
-                "invalid measured GPU streaming bandwidth {gbps}"
-            )));
-        }
+        let gbps = round_measured_gbps((aligned_bytes as f64) * f64::from(passes) / (secs * 1e9))?;
         Ok(gbps)
     })();
 
@@ -1769,7 +1784,7 @@ fn measure_cpu_streaming_read_gbps(
             "non-positive elapsed duration during CPU streaming-read probe".to_owned(),
         ));
     }
-    let gbps = (total_bytes_read as f64) / (secs * 1e9);
+    let gbps = round_measured_gbps((total_bytes_read as f64) / (secs * 1e9))?;
     let caps = DeviceCapabilities::new(
         DeviceKind::Cpu,
         format!("Host {} CPU", arch.as_str()),
@@ -3207,6 +3222,20 @@ mod tests {
         assert!(validate_rfc3339_utc("2026-12-19T00:00:00+00:00").is_err());
         assert!(validate_rfc3339_utc("+026-+1-+9T+0:+0:+0Z").is_err());
         assert!(validate_rfc3339_utc("2026-+2-19T00:00:00Z").is_err());
+
+        // Regression test for 1-ULP `serde_json` float round-trip without `float_roundtrip`:
+        // `0.09401553981525608` (and a dense sweep of arbitrary timings) canonicalizes via
+        // `round_measured_gbps` so `to_json_line` -> `parse_json` is always bit-identical.
+        let exact_fail_sample = round_measured_gbps(0.094_015_539_815_256_08)?;
+        let re_parsed_sample: f64 =
+            serde_json::from_str(&serde_json::to_string(&exact_fail_sample)?)?;
+        assert_eq!(exact_fail_sample.to_bits(), re_parsed_sample.to_bits());
+        for step in 1..2_000_u64 {
+            let raw = (step as f64) * std::f64::consts::PI / 33_333.7;
+            let rounded = round_measured_gbps(raw)?;
+            let roundtripped: f64 = serde_json::from_str(&serde_json::to_string(&rounded)?)?;
+            assert_eq!(rounded.to_bits(), roundtripped.to_bits());
+        }
 
         // CLI flag validation.
         assert!(parse_cli_args(&s_args(&["--no-bench", "--bench-mib", "64"]), None).is_err());
