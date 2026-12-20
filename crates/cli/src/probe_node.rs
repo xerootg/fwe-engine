@@ -24,8 +24,8 @@ use fwe_core::backend::{
 };
 #[cfg(any(test, all(target_os = "linux", any(feature = "cuda", feature = "hip"))))]
 use fwe_core::backend::{
-    CompileOptions, DeviceAllocator, DeviceCodeCompiler, DeviceTarget, KernelArg, KernelUnit,
-    Launch, StreamHandle,
+    CompileOptions, DeviceAllocator, DeviceCodeCompiler, DeviceTarget, FnHandle, KernelArg,
+    KernelUnit, Launch, StreamHandle,
 };
 use fwe_core::ggml_quant::QuantType;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock, QK_K};
@@ -569,23 +569,45 @@ impl NodeProbeReport {
 
         match (self.vendor, self.driver) {
             (ProbeVendor::Amd, ProbeDriver::Amdgpu) => {
-                if self.vram_bytes.is_none() || self.gtt_bytes.is_none() {
+                let (Some(vram), Some(gtt)) = (self.vram_bytes, self.gtt_bytes) else {
                     return Err(ProbeError::InvalidReport(
                         "amdgpu probe requires both vram_bytes and gtt_bytes".to_owned(),
                     ));
-                }
-                if self.vram_bytes == Some(0) && self.gtt_bytes == Some(0) {
+                };
+                if vram == 0 && gtt == 0 {
                     return Err(ProbeError::InvalidReport(
                         "amdgpu probe cannot report zero bytes for both vram_bytes and gtt_bytes"
                             .to_owned(),
                     ));
                 }
-                if self.memory_topology == MemoryTopologyWire::Discrete
-                    && self.vram_bytes == Some(0)
-                {
-                    return Err(ProbeError::InvalidReport(
-                        "discrete amdgpu probe requires positive vram_bytes".to_owned(),
-                    ));
+                match self.memory_topology {
+                    MemoryTopologyWire::Discrete => {
+                        if vram == 0 {
+                            return Err(ProbeError::InvalidReport(
+                                "discrete amdgpu probe requires positive vram_bytes".to_owned(),
+                            ));
+                        }
+                        if self.memory_bytes != vram {
+                            return Err(ProbeError::InvalidReport(format!(
+                                "discrete amdgpu memory_bytes ({}) must equal vram_bytes ({vram})",
+                                self.memory_bytes
+                            )));
+                        }
+                    }
+                    MemoryTopologyWire::UnifiedWithCarveOut => {
+                        let expected_mem = vram.saturating_add(gtt);
+                        if self.memory_bytes != expected_mem {
+                            return Err(ProbeError::InvalidReport(format!(
+                                "unified_with_carve_out amdgpu memory_bytes ({}) must equal vram_bytes + gtt_bytes ({expected_mem})",
+                                self.memory_bytes
+                            )));
+                        }
+                    }
+                    other => {
+                        return Err(ProbeError::InvalidReport(format!(
+                            "amdgpu probe requires `discrete` or `unified_with_carve_out` memory_topology, got {other:?}"
+                        )));
+                    }
                 }
             }
             (ProbeVendor::Intel, ProbeDriver::Xe) => {
@@ -600,6 +622,12 @@ impl NodeProbeReport {
                         "Intel xe iGPU probe requires `unified_flat` memory_topology".to_owned(),
                     ));
                 }
+                if self.memory_bytes != self.system_memory_bytes {
+                    return Err(ProbeError::InvalidReport(format!(
+                        "Intel xe iGPU memory_bytes ({}) must equal system_memory_bytes ({})",
+                        self.memory_bytes, self.system_memory_bytes
+                    )));
+                }
             }
             (ProbeVendor::Nvidia, ProbeDriver::Nvidia) => {
                 if self.vram_bytes == Some(0) || self.gtt_bytes.is_some() {
@@ -608,19 +636,108 @@ impl NodeProbeReport {
                             .to_owned(),
                     ));
                 }
-                if self.vram_bytes.is_none()
-                    && self.memory_topology != MemoryTopologyWire::UnifiedFlat
-                {
-                    return Err(ProbeError::InvalidReport(
-                        "NVIDIA probe without dedicated vram_bytes requires `unified_flat` memory_topology"
-                            .to_owned(),
-                    ));
+                match (self.vram_bytes, self.memory_topology) {
+                    (None, MemoryTopologyWire::UnifiedFlat) => {
+                        if self.memory_bytes != self.system_memory_bytes {
+                            return Err(ProbeError::InvalidReport(format!(
+                                "unified_flat NVIDIA memory_bytes ({}) must equal system_memory_bytes ({})",
+                                self.memory_bytes, self.system_memory_bytes
+                            )));
+                        }
+                    }
+                    (None, _) => {
+                        return Err(ProbeError::InvalidReport(
+                            "NVIDIA probe without dedicated vram_bytes requires `unified_flat` memory_topology"
+                                .to_owned(),
+                        ));
+                    }
+                    (Some(_), MemoryTopologyWire::UnifiedFlat) => {
+                        return Err(ProbeError::InvalidReport(
+                            "NVIDIA `unified_flat` probe cannot report dedicated vram_bytes"
+                                .to_owned(),
+                        ));
+                    }
+                    (
+                        Some(vram),
+                        MemoryTopologyWire::Discrete
+                        | MemoryTopologyWire::TwoTierNuma
+                        | MemoryTopologyWire::UnifiedWithCarveOut,
+                    ) => {
+                        if self.memory_bytes != vram {
+                            return Err(ProbeError::InvalidReport(format!(
+                                "NVIDIA memory_bytes ({}) must equal vram_bytes ({vram})",
+                                self.memory_bytes
+                            )));
+                        }
+                    }
                 }
             }
             (v, d) => {
                 return Err(ProbeError::InvalidReport(format!(
                     "driver {d:?} does not belong to vendor {v:?}"
                 )));
+            }
+        }
+
+        for (i, fmt) in self.supported_formats.iter().enumerate() {
+            if self.supported_formats[..i].contains(fmt) {
+                return Err(ProbeError::InvalidReport(
+                    "supported_formats contains duplicate entries".to_owned(),
+                ));
+            }
+        }
+        for (i, qt) in self.supported_quants.iter().enumerate() {
+            if self.supported_quants[..i].contains(qt) {
+                return Err(ProbeError::InvalidReport(
+                    "supported_quants contains duplicate entries".to_owned(),
+                ));
+            }
+        }
+        match self.vendor {
+            ProbeVendor::Nvidia => {
+                if self.supported_formats.is_empty() && self.supported_quants.is_empty() {
+                    return Err(ProbeError::InvalidReport(
+                        "NVIDIA probe must advertise at least one supported format or quant"
+                            .to_owned(),
+                    ));
+                }
+                if self
+                    .supported_formats
+                    .iter()
+                    .any(|f| !WeightFormat::from(*f).matches_device(DeviceKind::Cuda))
+                {
+                    return Err(ProbeError::InvalidReport(
+                        "every NVIDIA supported_format must match DeviceKind::Cuda".to_owned(),
+                    ));
+                }
+            }
+            ProbeVendor::Amd => {
+                if self.supported_formats.is_empty() && self.supported_quants.is_empty() {
+                    return Err(ProbeError::InvalidReport(
+                        "AMD probe must advertise at least one supported format or quant"
+                            .to_owned(),
+                    ));
+                }
+                if self
+                    .supported_formats
+                    .iter()
+                    .any(|f| !WeightFormat::from(*f).matches_device(DeviceKind::Hip))
+                {
+                    return Err(ProbeError::InvalidReport(
+                        "every AMD supported_format must match DeviceKind::Hip".to_owned(),
+                    ));
+                }
+            }
+            ProbeVendor::Intel => {
+                if self
+                    .supported_formats
+                    .iter()
+                    .any(|f| !matches!(f, WeightFormatWire::GpuWarpIq4Xs))
+                {
+                    return Err(ProbeError::InvalidReport(
+                        "Intel xe probe cannot advertise CPU or FPGA weight formats".to_owned(),
+                    ));
+                }
             }
         }
 
@@ -1026,10 +1143,43 @@ struct NvidiaDeviceQuery {
     memory_total_bytes: Option<u64>,
 }
 
+/// Target identity hints from sysfs + KFD used to bind the matching HIP device ordinal on
+/// multi-AMD hosts (for example, discrete Radeon ahead of a motherboard AM5 iGPU).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HipTargetHint<'a> {
+    expected_vram_bytes: u64,
+    expected_gfx: Option<&'a str>,
+    expected_apu: Option<bool>,
+}
+
+#[cfg(any(test, all(feature = "hip", target_os = "linux")))]
+fn hip_device_matches_hint(
+    target_gfx: &str,
+    target_unified: bool,
+    hip_total_bytes: u64,
+    hint: HipTargetHint<'_>,
+) -> bool {
+    if let Some(want_gfx) = hint.expected_gfx
+        && target_gfx != want_gfx
+    {
+        return false;
+    }
+    if let Some(want_apu) = hint.expected_apu
+        && target_unified != want_apu
+    {
+        return false;
+    }
+    if hint.expected_vram_bytes == 0 {
+        return target_unified;
+    }
+    let tol = (hint.expected_vram_bytes / 16).max(64 * MIB);
+    hip_total_bytes.abs_diff(hint.expected_vram_bytes) <= tol
+}
+
 /// Runtime hardware probe hook allowing live GPU runtimes (CUDA/HIP/`nvidia-smi`) in production
 /// and deterministic synthetic hardware snapshots in self-contained unit tests.
 trait RuntimeAcceleratorProbe {
-    fn query_nvidia_smi(&self) -> Option<NvidiaDeviceQuery>;
+    fn query_nvidia_smi(&self) -> Vec<NvidiaDeviceQuery>;
 
     fn probe_live_cuda(
         &self,
@@ -1039,6 +1189,7 @@ trait RuntimeAcceleratorProbe {
     fn probe_live_hip(
         &self,
         bench_bytes: Option<u64>,
+        hint: HipTargetHint<'_>,
     ) -> Result<Option<(DeviceCapabilities, Option<f64>)>, ProbeError>;
 
     fn now_rfc3339(&self) -> Result<String, ProbeError>;
@@ -1096,30 +1247,41 @@ fn parse_nvidia_smi_csv_line(line: &str) -> Result<NvidiaDeviceQuery, ProbeError
     })
 }
 
-/// Runs a timed device-resident `uint4` streaming-read kernel over [`DeviceAllocator`] + [`Launch`]
-/// and [`DeviceCodeCompiler`], returning sustained read bandwidth in GB/s (`10^9` bytes/s).
+/// Compiles `fwe_probe_stream_read.cu` and loads `fwe_probe_stream_read` once on `backend`.
 #[cfg(any(test, all(target_os = "linux", any(feature = "cuda", feature = "hip"))))]
-fn measure_gpu_streaming_read_gbps<B, C>(
+fn compile_and_load_stream_read_fn<B, C>(
     backend: &mut B,
     compiler: &C,
     target: &dyn DeviceTarget,
+) -> Result<FnHandle, ProbeError>
+where
+    B: Launch,
+    C: DeviceCodeCompiler,
+{
+    let unit = KernelUnit::new("fwe_probe_stream_read.cu", STREAM_READ_KERNEL_SOURCE)
+        .map_err(BackendError::from)?;
+    let compiled = compiler.compile(&unit, target.id(), &CompileOptions::engine())?;
+    let module = backend.load_module(&compiled)?;
+    let func = backend.function(module, c"fwe_probe_stream_read")?;
+    Ok(func)
+}
+
+/// Allocates `bench_bytes` + sink buffer for an already-loaded `fwe_probe_stream_read` function,
+/// runs warmup + 4 timed passes, frees both buffers, and returns sustained GB/s (`10^9` bytes/s).
+#[cfg(any(test, all(target_os = "linux", any(feature = "cuda", feature = "hip"))))]
+fn run_stream_read_pass_gbps<B>(
+    backend: &mut B,
+    func: FnHandle,
     bench_bytes: usize,
 ) -> Result<f64, ProbeError>
 where
     B: DeviceAllocator + Launch,
-    C: DeviceCodeCompiler,
 {
     let aligned_bytes = (bench_bytes & !4095).max(4096);
     let n_vec = (aligned_bytes as u64) / 16;
     let grid_x: u32 = 256;
     let block_x: u32 = 256;
     let sink_bytes = (grid_x as usize) * (block_x as usize) * core::mem::size_of::<u32>();
-
-    let unit = KernelUnit::new("fwe_probe_stream_read.cu", STREAM_READ_KERNEL_SOURCE)
-        .map_err(BackendError::from)?;
-    let compiled = compiler.compile(&unit, target.id(), &CompileOptions::engine())?;
-    let module = backend.load_module(&compiled)?;
-    let func = backend.function(module, c"fwe_probe_stream_read")?;
 
     let src_ptr = backend.alloc_device(aligned_bytes)?;
     let sink_ptr = match backend.alloc_device(sink_bytes) {
@@ -1207,21 +1369,47 @@ where
     }
 }
 
+/// Compiles and loads `fwe_probe_stream_read` once, then steps down only the device allocation
+/// size on [`BackendError::HardwareUnavailable`].
+#[cfg(any(test, all(target_os = "linux", any(feature = "cuda", feature = "hip"))))]
+fn measure_gpu_streaming_read_with_step_down_gbps<B, C>(
+    backend: &mut B,
+    compiler: &C,
+    target: &dyn DeviceTarget,
+    want_bench: u64,
+    avail_bytes: u64,
+) -> Result<Option<f64>, ProbeError>
+where
+    B: DeviceAllocator + Launch,
+    C: DeviceCodeCompiler,
+{
+    let func = compile_and_load_stream_read_fn(backend, compiler, target)?;
+    step_down_gpu_bench(want_bench, avail_bytes, |bench_usize| {
+        run_stream_read_pass_gbps(backend, func, bench_usize)
+    })
+}
+
 impl RuntimeAcceleratorProbe for LiveRuntimeProbe {
-    fn query_nvidia_smi(&self) -> Option<NvidiaDeviceQuery> {
-        let out = Command::new("nvidia-smi")
+    fn query_nvidia_smi(&self) -> Vec<NvidiaDeviceQuery> {
+        let Ok(out) = Command::new("nvidia-smi")
             .args([
                 "--query-gpu=pci.device_id,name,memory.total",
                 "--format=csv,noheader,nounits",
             ])
             .output()
-            .ok()?;
+        else {
+            return Vec::new();
+        };
         if !out.status.success() {
-            return None;
+            return Vec::new();
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let first_line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
-        parse_nvidia_smi_csv_line(first_line).ok()
+        stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .filter_map(|line| parse_nvidia_smi_csv_line(line).ok())
+            .collect()
     }
 
     fn probe_live_cuda(
@@ -1279,9 +1467,13 @@ impl RuntimeAcceleratorProbe for LiveRuntimeProbe {
             };
             let target = bench_gpu.target().clone();
             let compiler = NvrtcCompiler;
-            let maybe_gbps = step_down_gpu_bench(want_bench, free_vram, |bench_usize| {
-                measure_gpu_streaming_read_gbps(&mut bench_gpu, &compiler, &target, bench_usize)
-            })?;
+            let maybe_gbps = measure_gpu_streaming_read_with_step_down_gbps(
+                &mut bench_gpu,
+                &compiler,
+                &target,
+                want_bench,
+                free_vram,
+            )?;
             let bw_for_caps = maybe_gbps.unwrap_or_else(|| base_caps.sustained_bandwidth_gbps());
             let caps = DeviceCapabilities::new(
                 DeviceKind::Cuda,
@@ -1305,20 +1497,55 @@ impl RuntimeAcceleratorProbe for LiveRuntimeProbe {
     fn probe_live_hip(
         &self,
         bench_bytes: Option<u64>,
+        hint: HipTargetHint<'_>,
     ) -> Result<Option<(DeviceCapabilities, Option<f64>)>, ProbeError> {
         #[cfg(all(feature = "hip", target_os = "linux"))]
         {
             use fwe_backend_hip::HipBackend;
             use fwe_backend_hip::hiprtc::HiprtcCompiler;
 
-            let mut hip = match HipBackend::initialize() {
-                Ok(b) => b,
-                Err(BackendError::HardwareUnavailable(_)) => return Ok(None),
-                Err(other) => return Err(ProbeError::Backend(other)),
+            const MAX_HIP_ORDINALS: usize = 8;
+            let mut matched: Option<(usize, HipBackend)> = None;
+            let mut saw_invalid_capability: Option<BackendError> = None;
+
+            for ordinal in 0..MAX_HIP_ORDINALS {
+                match HipBackend::initialize_with_budget(ordinal, 1) {
+                    Ok(candidate) => {
+                        let t = candidate.profile().target();
+                        let c = candidate.profile().capabilities();
+                        if hip_device_matches_hint(
+                            t.id(),
+                            t.unified_memory(),
+                            c.memory_bytes(),
+                            hint,
+                        ) {
+                            matched = Some((ordinal, candidate));
+                            break;
+                        }
+                    }
+                    Err(BackendError::InvalidCapability(msg)) => {
+                        if saw_invalid_capability.is_none() {
+                            saw_invalid_capability = Some(BackendError::InvalidCapability(msg));
+                        }
+                    }
+                    Err(BackendError::HardwareUnavailable(_)) => break,
+                    Err(other) => return Err(ProbeError::Backend(other)),
+                }
+            }
+
+            let Some((ordinal, inspect_hip)) = matched else {
+                if hint.expected_gfx.is_none()
+                    && let Some(err) = saw_invalid_capability
+                {
+                    return Err(ProbeError::Backend(err));
+                }
+                return Ok(None);
             };
-            let base_caps = hip.profile().capabilities().clone();
-            let target = hip.profile().target().clone();
+
+            let base_caps = inspect_hip.profile().capabilities().clone();
+            let target = inspect_hip.profile().target().clone();
             let sram_bytes = target.shared_bytes();
+            drop(inspect_hip);
 
             let Some(want_bench) = bench_bytes else {
                 let caps = DeviceCapabilities::new(
@@ -1334,11 +1561,65 @@ impl RuntimeAcceleratorProbe for LiveRuntimeProbe {
                 return Ok(Some((caps, None)));
             };
 
+            let (mut hip, avail_for_bench) = if ordinal == 0 {
+                match HipBackend::initialize() {
+                    Ok(b) => (b, base_caps.memory_bytes()),
+                    Err(BackendError::HardwareUnavailable(_)) => {
+                        let caps = DeviceCapabilities::new(
+                            DeviceKind::Hip,
+                            base_caps.name(),
+                            base_caps.memory_topology(),
+                            base_caps.memory_bytes(),
+                            base_caps.sustained_bandwidth_gbps(),
+                            sram_bytes,
+                            base_caps.supported_formats().to_vec(),
+                            base_caps.supported_quants().to_vec(),
+                        )?;
+                        return Ok(Some((caps, None)));
+                    }
+                    Err(other) => return Err(ProbeError::Backend(other)),
+                }
+            } else {
+                let min_bench = 4 * MIB;
+                let mut candidate_bench =
+                    want_bench.min(base_caps.memory_bytes() / 2).max(min_bench);
+                let opened = loop {
+                    let budget = candidate_bench.saturating_add(min_bench);
+                    match HipBackend::initialize_with_budget(ordinal, budget) {
+                        Ok(b) => break Some((b, candidate_bench.saturating_mul(2))),
+                        Err(BackendError::HardwareUnavailable(_)) => {
+                            if candidate_bench <= min_bench {
+                                break None;
+                            }
+                            candidate_bench = (candidate_bench / 2).max(min_bench);
+                        }
+                        Err(other) => return Err(ProbeError::Backend(other)),
+                    }
+                };
+                let Some(pair) = opened else {
+                    let caps = DeviceCapabilities::new(
+                        DeviceKind::Hip,
+                        base_caps.name(),
+                        base_caps.memory_topology(),
+                        base_caps.memory_bytes(),
+                        base_caps.sustained_bandwidth_gbps(),
+                        sram_bytes,
+                        base_caps.supported_formats().to_vec(),
+                        base_caps.supported_quants().to_vec(),
+                    )?;
+                    return Ok(Some((caps, None)));
+                };
+                pair
+            };
+
             let compiler = HiprtcCompiler::new();
-            let maybe_gbps =
-                step_down_gpu_bench(want_bench, base_caps.memory_bytes(), |bench_usize| {
-                    measure_gpu_streaming_read_gbps(&mut hip, &compiler, &target, bench_usize)
-                })?;
+            let maybe_gbps = measure_gpu_streaming_read_with_step_down_gbps(
+                &mut hip,
+                &compiler,
+                &target,
+                want_bench,
+                avail_for_bench,
+            )?;
             let bw_for_caps = maybe_gbps.unwrap_or_else(|| base_caps.sustained_bandwidth_gbps());
             let caps = DeviceCapabilities::new(
                 DeviceKind::Hip,
@@ -1354,7 +1635,7 @@ impl RuntimeAcceleratorProbe for LiveRuntimeProbe {
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
-            let _ = bench_bytes;
+            let _ = (bench_bytes, hint);
             Ok(None)
         }
     }
@@ -1742,7 +2023,6 @@ fn discover_sysfs_accelerator(sysfs_root: &Path) -> Result<Option<SysfsAccelerat
                     dev_dir,
                     vram_hint_bytes: 0,
                 });
-                break;
             }
         }
     }
@@ -1828,8 +2108,43 @@ fn probe_node_with(
                 ));
             }
             let kfd = read_kfd_topology_summary(&cfg.sysfs_root, &accel.pci_id)?;
+            let kfd_is_apu = kfd.as_ref().is_some_and(|k| k.is_apu);
+            let hip_hint = HipTargetHint {
+                expected_vram_bytes: vram,
+                expected_gfx: kfd.as_ref().and_then(|k| k.gfx_name.as_deref()),
+                expected_apu: kfd.as_ref().map(|k| k.is_apu),
+            };
 
-            if let Some((live_caps, measured_gpu_bw)) = runtime.probe_live_hip(bench_bytes)? {
+            if let Some((live_caps, measured_gpu_bw)) =
+                runtime.probe_live_hip(bench_bytes, hip_hint)?
+            {
+                let is_apu = live_caps.memory_topology() == MemoryTopology::UnifiedWithCarveOut
+                    || kfd_is_apu;
+                if !is_apu && vram == 0 {
+                    return Err(ProbeError::InvalidSysfs(
+                        "discrete amdgpu reported zero bytes in mem_info_vram_total".to_owned(),
+                    ));
+                }
+                let topology = if is_apu {
+                    MemoryTopology::UnifiedWithCarveOut
+                } else {
+                    MemoryTopology::Discrete
+                };
+                let memory_bytes = if is_apu {
+                    vram.saturating_add(gtt)
+                } else {
+                    vram
+                };
+                let normalized_caps = DeviceCapabilities::new(
+                    DeviceKind::Hip,
+                    live_caps.name(),
+                    topology,
+                    memory_bytes,
+                    live_caps.sustained_bandwidth_gbps(),
+                    live_caps.on_chip_sram_bytes(),
+                    live_caps.supported_formats().to_vec(),
+                    live_caps.supported_quants().to_vec(),
+                )?;
                 let ts = if measured_gpu_bw.is_some() || cpu_bandwidth_gbps.is_some() {
                     Some(runtime.now_rfc3339()?)
                 } else {
@@ -1837,7 +2152,7 @@ fn probe_node_with(
                 };
                 if measured_gpu_bw.is_some() {
                     return NodeProbeReport::from_device_capabilities(
-                        &live_caps,
+                        &normalized_caps,
                         HostProbeContext {
                             arch,
                             driver: ProbeDriver::Amdgpu,
@@ -1852,18 +2167,19 @@ fn probe_node_with(
                         },
                     );
                 }
-                let sram_u64 = u64::try_from(live_caps.on_chip_sram_bytes()).map_err(|_| {
-                    ProbeError::InvalidReport("on_chip_sram_bytes overflow".to_owned())
-                })?;
+                let sram_u64 =
+                    u64::try_from(normalized_caps.on_chip_sram_bytes()).map_err(|_| {
+                        ProbeError::InvalidReport("on_chip_sram_bytes overflow".to_owned())
+                    })?;
                 return NodeProbeReport {
                     arch,
                     vendor: ProbeVendor::Amd,
                     driver: ProbeDriver::Amdgpu,
                     pci_id: accel.pci_id,
-                    device_name: live_caps.name().to_owned(),
+                    device_name: normalized_caps.name().to_owned(),
                     order_id: HIP_REFERENCE_ORDER.order_id().to_owned(),
-                    memory_topology: live_caps.memory_topology().into(),
-                    memory_bytes: live_caps.memory_bytes(),
+                    memory_topology: topology.into(),
+                    memory_bytes,
                     system_memory_bytes: meminfo.mem_total_bytes,
                     vram_bytes: Some(vram),
                     gtt_bytes: Some(gtt),
@@ -1882,7 +2198,7 @@ fn probe_node_with(
                 .validated();
             }
 
-            let is_apu = kfd.as_ref().is_some_and(|k| k.is_apu);
+            let is_apu = kfd_is_apu;
             if !is_apu && vram == 0 {
                 return Err(ProbeError::InvalidSysfs(
                     "discrete amdgpu reported zero bytes in mem_info_vram_total".to_owned(),
@@ -1985,57 +2301,140 @@ fn probe_node_with(
         }
         Some(accel) => {
             let nv_smi = runtime.query_nvidia_smi();
-            let pci_id = nv_smi
-                .as_ref()
-                .map(|q| q.pci_id.clone())
-                .unwrap_or(accel.pci_id);
             build_nvidia_probe_report(
                 arch,
-                pci_id,
+                Some(&accel.pci_id),
                 page_size_bytes,
                 meminfo.mem_total_bytes,
                 cpu_caps,
-                nv_smi.as_ref(),
+                &nv_smi,
                 bench_bytes,
                 runtime,
+                &cfg.sysfs_root,
             )
         }
         None => {
-            let Some(nv) = runtime.query_nvidia_smi() else {
+            let nv_smi = runtime.query_nvidia_smi();
+            if nv_smi.is_empty() {
                 return Err(ProbeError::NoSupportedAccelerator {
                     sysfs_root: cfg.sysfs_root.clone(),
                 });
-            };
+            }
             build_nvidia_probe_report(
                 arch,
-                nv.pci_id.clone(),
+                None,
                 page_size_bytes,
                 meminfo.mem_total_bytes,
                 cpu_caps,
-                Some(&nv),
+                &nv_smi,
                 bench_bytes,
                 runtime,
+                &cfg.sysfs_root,
             )
         }
+    }
+}
+
+fn nvidia_name_matches_live(live_name: &str, smi_name: &str) -> bool {
+    live_name == smi_name
+        || live_name
+            .strip_prefix(smi_name)
+            .is_some_and(|rest| rest.starts_with(" (sm_"))
+}
+
+fn select_nvidia_pci_and_query<'a>(
+    sysfs_pci_id: Option<&str>,
+    nv_smi: &'a [NvidiaDeviceQuery],
+    live_caps: Option<&DeviceCapabilities>,
+    system_memory_bytes: u64,
+) -> (Option<String>, Option<&'a NvidiaDeviceQuery>) {
+    if let Some(caps) = live_caps {
+        let is_uma = caps.memory_topology() == MemoryTopology::UnifiedFlat;
+        let name_matches: Vec<(usize, &'a NvidiaDeviceQuery)> = nv_smi
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| nvidia_name_matches_live(caps.name(), &q.name))
+            .collect();
+        let pool: Vec<(usize, &'a NvidiaDeviceQuery)> = if !name_matches.is_empty() {
+            name_matches
+        } else {
+            nv_smi
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| match (is_uma, q.memory_total_bytes) {
+                    (true, None) => true,
+                    (false, Some(mem)) => {
+                        let tol = (caps.memory_bytes() / 16).max(64 * MIB);
+                        mem.abs_diff(caps.memory_bytes()) <= tol
+                    }
+                    _ => false,
+                })
+                .collect()
+        };
+        let best = pool.into_iter().min_by_key(|(idx, q)| {
+            let mem_diff = match (is_uma, q.memory_total_bytes) {
+                (true, None) => 0,
+                (false, Some(mem)) => mem.abs_diff(caps.memory_bytes()),
+                _ => u64::MAX,
+            };
+            let sysfs_tie = u8::from(Some(q.pci_id.as_str()) != sysfs_pci_id);
+            (mem_diff, sysfs_tie, *idx)
+        });
+        if let Some((_, q)) = best {
+            return (Some(q.pci_id.clone()), Some(q));
+        }
+        let fallback_pci = if nv_smi.len() == 1 {
+            Some(nv_smi[0].pci_id.clone())
+        } else {
+            sysfs_pci_id
+                .map(str::to_owned)
+                .or_else(|| nv_smi.first().map(|q| q.pci_id.clone()))
+        };
+        return (fallback_pci, None);
+    }
+
+    let best_smi = nv_smi.iter().enumerate().min_by_key(|(idx, q)| {
+        let cap = q.memory_total_bytes.unwrap_or(system_memory_bytes);
+        let sysfs_tie = u8::from(Some(q.pci_id.as_str()) != sysfs_pci_id);
+        (core::cmp::Reverse(cap), sysfs_tie, *idx)
+    });
+    if let Some((_, q)) = best_smi {
+        (Some(q.pci_id.clone()), Some(q))
+    } else {
+        (sysfs_pci_id.map(str::to_owned), None)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_nvidia_probe_report(
     arch: ProbeArch,
-    pci_id: String,
+    sysfs_pci_id: Option<&str>,
     page_size_bytes: u64,
     system_memory_bytes: u64,
     cpu_caps: Option<DeviceCapabilities>,
-    nv_smi: Option<&NvidiaDeviceQuery>,
+    nv_smi: &[NvidiaDeviceQuery],
     bench_bytes: Option<u64>,
     runtime: &dyn RuntimeAcceleratorProbe,
+    sysfs_root: &Path,
 ) -> Result<NodeProbeReport, ProbeError> {
     let cpu_bandwidth_gbps = cpu_caps
         .as_ref()
         .map(DeviceCapabilities::sustained_bandwidth_gbps);
 
-    if let Some((live_caps, measured_gpu_bw)) = runtime.probe_live_cuda(bench_bytes)? {
+    let live_cuda = runtime.probe_live_cuda(bench_bytes)?;
+    let (maybe_pci_id, selected_smi) = select_nvidia_pci_and_query(
+        sysfs_pci_id,
+        nv_smi,
+        live_cuda.as_ref().map(|(caps, _)| caps),
+        system_memory_bytes,
+    );
+    let Some(pci_id) = maybe_pci_id else {
+        return Err(ProbeError::NoSupportedAccelerator {
+            sysfs_root: sysfs_root.to_path_buf(),
+        });
+    };
+
+    if let Some((live_caps, measured_gpu_bw)) = live_cuda {
         let vram_bytes = match live_caps.memory_topology() {
             MemoryTopology::UnifiedFlat => None,
             MemoryTopology::Discrete
@@ -2093,7 +2492,7 @@ fn build_nvidia_probe_report(
         .validated();
     }
 
-    let Some(q) = nv_smi else {
+    let Some(q) = selected_smi else {
         return Err(ProbeError::InvalidSysfs(format!(
             "NVIDIA device `{pci_id}` discovered in sysfs, but neither CUDA driver nor `nvidia-smi` could query device memory topology"
         )));
@@ -2155,7 +2554,7 @@ mod tests {
     use super::*;
     use core::ffi::CStr;
     use fwe_core::backend::{
-        CompiledModule, DevicePtr, FnHandle, HostBuffer, HostKind, ModuleHandle, SharedHostRegion,
+        CompiledModule, DevicePtr, HostBuffer, HostKind, ModuleHandle, SharedHostRegion,
     };
 
     fn s_args(items: &[&str]) -> Vec<String> {
@@ -2164,13 +2563,13 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct StubRuntimeProbe {
-        nv_smi: Option<NvidiaDeviceQuery>,
+        nv_smi: Vec<NvidiaDeviceQuery>,
         live_cuda: Option<(DeviceCapabilities, Option<f64>)>,
         live_hip: Option<(DeviceCapabilities, Option<f64>)>,
     }
 
     impl RuntimeAcceleratorProbe for StubRuntimeProbe {
-        fn query_nvidia_smi(&self) -> Option<NvidiaDeviceQuery> {
+        fn query_nvidia_smi(&self) -> Vec<NvidiaDeviceQuery> {
             self.nv_smi.clone()
         }
 
@@ -2184,8 +2583,21 @@ mod tests {
         fn probe_live_hip(
             &self,
             _bench_bytes: Option<u64>,
+            hint: HipTargetHint<'_>,
         ) -> Result<Option<(DeviceCapabilities, Option<f64>)>, ProbeError> {
-            Ok(self.live_hip.clone())
+            if let Some((caps, bw)) = &self.live_hip {
+                let target_gfx = caps
+                    .name()
+                    .rsplit_once('(')
+                    .and_then(|(_, rest)| rest.strip_suffix(')'))
+                    .unwrap_or_else(|| caps.name());
+                let unified = caps.memory_topology() == MemoryTopology::UnifiedWithCarveOut;
+                if !hip_device_matches_hint(target_gfx, unified, caps.memory_bytes(), hint) {
+                    return Ok(None);
+                }
+                return Ok(Some((caps.clone(), *bw)));
+            }
+            Ok(None)
         }
 
         fn now_rfc3339(&self) -> Result<String, ProbeError> {
@@ -2232,7 +2644,10 @@ mod tests {
             proc_meminfo: meminfo_path,
             bench_mib: Some(4),
         };
-        let hip_caps = DeviceCapabilities::new(
+        // Live HIP reports only the 128 GiB local VRAM carve-out pool from `hipMemGetInfo`, while
+        // `probe_node_with` normalizes `UnifiedWithCarveOut` `memory_bytes` to `vram + gtt` (159 GiB)
+        // so live-HIP and sysfs-only paths agree identically.
+        let raw_hip_caps = DeviceCapabilities::new(
             DeviceKind::Hip,
             "gfx1151",
             MemoryTopology::UnifiedWithCarveOut,
@@ -2242,8 +2657,18 @@ mod tests {
             vec![WeightFormat::GpuWarpIq4Xs],
             HIP_SUPPORTED_QUANTS.to_vec(),
         )?;
+        let expected_hip_caps = DeviceCapabilities::new(
+            DeviceKind::Hip,
+            "gfx1151",
+            MemoryTopology::UnifiedWithCarveOut,
+            170_724_950_016,
+            241.5,
+            65_536,
+            vec![WeightFormat::GpuWarpIq4Xs],
+            HIP_SUPPORTED_QUANTS.to_vec(),
+        )?;
         let stub = StubRuntimeProbe {
-            live_hip: Some((hip_caps.clone(), Some(241.5))),
+            live_hip: Some((raw_hip_caps, Some(241.5))),
             ..Default::default()
         };
         let report = probe_node_with(&cfg, ProbeArch::Amd64, 4096, &stub)?;
@@ -2256,6 +2681,7 @@ mod tests {
             report.memory_topology,
             MemoryTopologyWire::UnifiedWithCarveOut
         );
+        assert_eq!(report.memory_bytes, 170_724_950_016);
         assert_eq!(report.vram_bytes, Some(137_438_953_472));
         assert_eq!(report.gtt_bytes, Some(33_285_996_544));
         assert_eq!(report.page_size_bytes, 4096);
@@ -2265,7 +2691,7 @@ mod tests {
         assert!(!json_line.contains('\n'));
         let reparsed = NodeProbeReport::parse_json(&json_line)?;
         assert_eq!(reparsed, report);
-        assert_eq!(reparsed.to_device_capabilities()?, Some(hip_caps));
+        assert_eq!(reparsed.to_device_capabilities()?, Some(expected_hip_caps));
         assert!(reparsed.to_host_cpu_capabilities()?.is_some());
 
         // Sysfs-only fallback (when live HIP runtime is absent) still resolves `gfx1151` and `UnifiedWithCarveOut` from KFD.
@@ -2284,6 +2710,7 @@ mod tests {
             sysfs_report.memory_topology,
             MemoryTopologyWire::UnifiedWithCarveOut
         );
+        assert_eq!(sysfs_report.memory_bytes, 170_724_950_016);
         assert_eq!(sysfs_report.gpu_bandwidth_gbps, None);
         assert_eq!(sysfs_report.cpu_bandwidth_gbps, None);
         assert_eq!(sysfs_report.measured_at, None);
@@ -2375,7 +2802,7 @@ mod tests {
             bench_mib: None,
         };
         let stub = StubRuntimeProbe {
-            nv_smi: Some(nv_query),
+            nv_smi: vec![nv_query],
             live_cuda: Some((hopper_caps.clone(), Some(3620.0))),
             ..Default::default()
         };
@@ -2405,13 +2832,73 @@ mod tests {
             ProbeArch::Arm64,
             4096,
             &StubRuntimeProbe {
-                nv_smi: Some(uma_smi),
+                nv_smi: vec![uma_smi],
                 ..Default::default()
             },
         )?;
         assert_eq!(uma_report.pci_id, "10de:2e12");
         assert_eq!(uma_report.vram_bytes, None);
         assert_eq!(uma_report.memory_topology, MemoryTopologyWire::UnifiedFlat);
+
+        // Heterogeneous multi-NVIDIA node: PCI slot 0 is a small 8 GiB display card (`10de:2504`),
+        // while PCI slot 1 is a 48 GiB Ada card (`10de:26b9`, CUDA `FASTEST_FIRST` ordinal 0).
+        let multi_nv_sysfs = dir.path().join("multi-nv-sys");
+        let slot0 = multi_nv_sysfs.join("bus/pci/devices/0000:01:00.0");
+        let slot1 = multi_nv_sysfs.join("bus/pci/devices/0000:41:00.0");
+        fs::create_dir_all(&slot0)?;
+        fs::create_dir_all(&slot1)?;
+        fs::write(slot0.join("uevent"), "DRIVER=nvidia\nPCI_ID=10DE:2504\n")?;
+        fs::write(slot1.join("uevent"), "DRIVER=nvidia\nPCI_ID=10DE:26B9\n")?;
+        let smi_small = parse_nvidia_smi_csv_line("0x250410DE, NVIDIA GeForce RTX 3060, 8192")?;
+        let smi_large =
+            parse_nvidia_smi_csv_line("0x26B910DE, NVIDIA RTX 6000 Ada Generation, 49152")?;
+        let ada_caps = DeviceCapabilities::new(
+            DeviceKind::Cuda,
+            "NVIDIA RTX 6000 Ada Generation (sm_89)",
+            MemoryTopology::Discrete,
+            49_152 * MIB,
+            880.0,
+            102_400,
+            vec![WeightFormat::GpuWarpIq4Xs],
+            CUDA_SUPPORTED_QUANTS.to_vec(),
+        )?;
+        let multi_nv_cfg = ProbeCliConfig {
+            sysfs_root: multi_nv_sysfs,
+            proc_meminfo: cfg.proc_meminfo.clone(),
+            bench_mib: None,
+        };
+        let multi_live_report = probe_node_with(
+            &multi_nv_cfg,
+            ProbeArch::Amd64,
+            4096,
+            &StubRuntimeProbe {
+                nv_smi: vec![smi_small.clone(), smi_large.clone()],
+                live_cuda: Some((ada_caps, Some(880.0))),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(multi_live_report.pci_id, "10de:26b9");
+        assert_eq!(
+            multi_live_report.device_name,
+            "NVIDIA RTX 6000 Ada Generation (sm_89)"
+        );
+        assert_eq!(multi_live_report.vram_bytes, Some(49_152 * MIB));
+
+        let multi_smi_only_report = probe_node_with(
+            &multi_nv_cfg,
+            ProbeArch::Amd64,
+            4096,
+            &StubRuntimeProbe {
+                nv_smi: vec![smi_small, smi_large],
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(multi_smi_only_report.pci_id, "10de:26b9");
+        assert_eq!(
+            multi_smi_only_report.device_name,
+            "NVIDIA RTX 6000 Ada Generation"
+        );
+        assert_eq!(multi_smi_only_report.vram_bytes, Some(49_152 * MIB));
         Ok(())
     }
 
@@ -2419,6 +2906,8 @@ mod tests {
     struct MockGpuBackend {
         next_addr: u64,
         launches: u32,
+        loaded_modules: u32,
+        max_alloc_bytes: Option<usize>,
     }
 
     #[derive(Debug)]
@@ -2442,8 +2931,10 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct MockCompiler;
+    #[derive(Debug, Default)]
+    struct MockCompiler {
+        compiles: std::sync::atomic::AtomicU32,
+    }
 
     impl DeviceCodeCompiler for MockCompiler {
         fn targets(&self) -> Result<Vec<String>, BackendError> {
@@ -2456,12 +2947,21 @@ mod tests {
             target: &str,
             _opts: &CompileOptions,
         ) -> Result<CompiledModule, BackendError> {
+            self.compiles
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             CompiledModule::new(unit.name(), target, vec![0x7f, b'E', b'L', b'F'])
         }
     }
 
     impl DeviceAllocator for MockGpuBackend {
         fn alloc_device(&mut self, bytes: usize) -> Result<DevicePtr, BackendError> {
+            if let Some(cap) = self.max_alloc_bytes
+                && bytes > cap
+            {
+                return Err(BackendError::HardwareUnavailable(
+                    "exceeds mock free device memory",
+                ));
+            }
             self.next_addr = self.next_addr.saturating_add(0x10_0000);
             DevicePtr::new(self.next_addr, bytes)
         }
@@ -2497,6 +2997,7 @@ mod tests {
 
     impl Launch for MockGpuBackend {
         fn load_module(&mut self, _module: &CompiledModule) -> Result<ModuleHandle, BackendError> {
+            self.loaded_modules += 1;
             Ok(ModuleHandle::new(0))
         }
 
@@ -2551,15 +3052,27 @@ mod tests {
     #[test]
     fn gpu_streaming_benchmark_and_invariant_guards_reject_malformed_inputs()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut mock_gpu = MockGpuBackend::default();
-        let gbps = measure_gpu_streaming_read_gbps(
+        let mut mock_gpu = MockGpuBackend {
+            max_alloc_bytes: Some(16 * 1024 * 1024),
+            ..Default::default()
+        };
+        let compiler = MockCompiler::default();
+        let gbps = measure_gpu_streaming_read_with_step_down_gbps(
             &mut mock_gpu,
-            &MockCompiler,
+            &compiler,
             &MockTarget,
-            4 * 1024 * 1024,
-        )?;
+            128 * MIB,
+            512 * MIB,
+        )?
+        .ok_or("expected stepped-down benchmark measurement")?;
         assert!(gbps.is_finite() && gbps > 0.0);
-        // 1 warmup + 4 timed passes.
+        // Compiled and loaded once across all step-down allocation retries (128 -> 64 -> 32 -> 16 MiB),
+        // then 1 warmup + 4 timed passes.
+        assert_eq!(
+            compiler.compiles.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(mock_gpu.loaded_modules, 1);
         assert_eq!(mock_gpu.launches, 5);
 
         assert_eq!(format_unix_secs_rfc3339(0), "1970-01-01T00:00:00Z");
@@ -2581,8 +3094,9 @@ mod tests {
         assert_eq!(env_cfg.sysfs_root, PathBuf::from("/host-sys"));
         assert_eq!(env_cfg.bench_mib, None);
 
-        // Non-power-of-two page sizes, cross-vendor PCI IDs, and mismatched order IDs fail validation.
-        let bad_page = NodeProbeReport {
+        // Non-power-of-two page sizes, cross-vendor PCI IDs, mismatched order IDs, wrong-device formats,
+        // duplicate quants, and inconsistent topology/memory invariants fail validation even when unbenched.
+        let valid_amd = NodeProbeReport {
             arch: ProbeArch::Amd64,
             vendor: ProbeVendor::Amd,
             driver: ProbeDriver::Amdgpu,
@@ -2594,20 +3108,48 @@ mod tests {
             system_memory_bytes: 1024,
             vram_bytes: Some(1024),
             gtt_bytes: Some(1024),
-            page_size_bytes: 6000,
+            page_size_bytes: 4096,
             gpu_bandwidth_gbps: None,
             cpu_bandwidth_gbps: None,
             on_chip_sram_bytes: None,
-            supported_formats: Vec::new(),
-            supported_quants: Vec::new(),
+            supported_formats: vec![WeightFormatWire::GpuWarpIq4Xs],
+            supported_quants: vec![QuantTypeWire::Iq4Xs],
             measured_at: None,
         };
-        assert!(bad_page.clone().validated().is_err());
+        assert!(valid_amd.clone().validated().is_ok());
 
-        let mut wrong_order = bad_page;
-        wrong_order.page_size_bytes = 4096;
+        let mut bad_page = valid_amd.clone();
+        bad_page.page_size_bytes = 6000;
+        assert!(bad_page.validated().is_err());
+
+        let mut wrong_order = valid_amd.clone();
         wrong_order.order_id = "cuda-mmvq-fourwarp-fastmath@028082ef8".to_owned();
         assert!(wrong_order.validated().is_err());
+
+        let mut wrong_fmt_unbenched = valid_amd.clone();
+        wrong_fmt_unbenched.supported_formats = vec![WeightFormatWire::CpuTiledIq4Xs];
+        assert!(wrong_fmt_unbenched.validated().is_err());
+
+        let mut dup_quants_unbenched = valid_amd.clone();
+        dup_quants_unbenched.supported_quants = vec![QuantTypeWire::Iq4Xs, QuantTypeWire::Iq4Xs];
+        assert!(dup_quants_unbenched.validated().is_err());
+
+        let mut bad_nv_uma = NodeProbeReport {
+            vendor: ProbeVendor::Nvidia,
+            driver: ProbeDriver::Nvidia,
+            pci_id: "10de:2e12".to_owned(),
+            device_name: "NVIDIA Blackwell Integrated".to_owned(),
+            order_id: "cuda-mmvq-fourwarp-fastmath@028082ef8".to_owned(),
+            memory_topology: MemoryTopologyWire::UnifiedFlat,
+            memory_bytes: 1024,
+            system_memory_bytes: 1024,
+            vram_bytes: Some(1024),
+            gtt_bytes: None,
+            ..valid_amd
+        };
+        assert!(bad_nv_uma.clone().validated().is_err());
+        bad_nv_uma.vram_bytes = None;
+        assert!(bad_nv_uma.validated().is_ok());
 
         // Comma-containing GPU product names and bracketed `[Not Supported]` UMA sentinels in `nvidia-smi` CSV output parse cleanly.
         let comma_gpu = parse_nvidia_smi_csv_line(
@@ -2670,7 +3212,7 @@ mod tests {
             ProbeArch::Amd64,
             4096,
             &StubRuntimeProbe {
-                nv_smi: Some(comma_gpu),
+                nv_smi: vec![comma_gpu],
                 ..Default::default()
             },
         )?;
@@ -2681,6 +3223,65 @@ mod tests {
             dual_report.order_id,
             "cuda-mmvq-fourwarp-fastmath@028082ef8"
         );
+
+        // Dual-AMD node (`card0` = 512 MiB AM5 motherboard iGPU `1002:164e` `gfx1036`,
+        // `card1` = 16 GiB discrete Radeon `1002:744c` `gfx1100`): selects `card1` (`gfx1100`),
+        // correlates KFD `device_id`, and ignores a mismatched iGPU `live_hip` ordinal.
+        let dual_amd_sysfs = dir.path().join("dual-amd-sys");
+        let igpu_amd = dual_amd_sysfs.join("class/drm/card0/device");
+        let dgpu_amd = dual_amd_sysfs.join("class/drm/card1/device");
+        fs::create_dir_all(&igpu_amd)?;
+        fs::create_dir_all(&dgpu_amd)?;
+        fs::write(igpu_amd.join("uevent"), "DRIVER=amdgpu\nPCI_ID=1002:164E\n")?;
+        fs::write(igpu_amd.join("mem_info_vram_total"), "536870912\n")?;
+        fs::write(igpu_amd.join("mem_info_gtt_total"), "17179869184\n")?;
+        fs::write(dgpu_amd.join("uevent"), "DRIVER=amdgpu\nPCI_ID=1002:744C\n")?;
+        fs::write(dgpu_amd.join("mem_info_vram_total"), "17179869184\n")?;
+        fs::write(dgpu_amd.join("mem_info_gtt_total"), "17179869184\n")?;
+        let kfd_igpu = dual_amd_sysfs.join("class/kfd/kfd/topology/nodes/1");
+        let kfd_dgpu = dual_amd_sysfs.join("class/kfd/kfd/topology/nodes/2");
+        fs::create_dir_all(&kfd_igpu)?;
+        fs::create_dir_all(&kfd_dgpu)?;
+        fs::write(
+            kfd_igpu.join("properties"),
+            "cpu_cores_count 0\nsimd_count 4\nmem_banks_count 0\ndevice_id 5710\ngfx_target_version 100306\nlds_size_in_kb 64\n",
+        )?;
+        fs::write(
+            kfd_dgpu.join("properties"),
+            "cpu_cores_count 0\nsimd_count 192\nmem_banks_count 1\ndevice_id 29772\ngfx_target_version 110000\nlds_size_in_kb 64\n",
+        )?;
+        let mismatched_igpu_hip = DeviceCapabilities::new(
+            DeviceKind::Hip,
+            "AMD Radeon Graphics (gfx1036)",
+            MemoryTopology::UnifiedWithCarveOut,
+            536_870_912,
+            64.0,
+            65_536,
+            vec![WeightFormat::GpuWarpIq4Xs],
+            HIP_SUPPORTED_QUANTS.to_vec(),
+        )?;
+        let dual_amd_cfg = ProbeCliConfig {
+            sysfs_root: dual_amd_sysfs,
+            proc_meminfo: meminfo_path.clone(),
+            bench_mib: None,
+        };
+        let dual_amd_report = probe_node_with(
+            &dual_amd_cfg,
+            ProbeArch::Amd64,
+            4096,
+            &StubRuntimeProbe {
+                live_hip: Some((mismatched_igpu_hip, Some(64.0))),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(dual_amd_report.pci_id, "1002:744c");
+        assert_eq!(dual_amd_report.device_name, "gfx1100");
+        assert_eq!(
+            dual_amd_report.memory_topology,
+            MemoryTopologyWire::Discrete
+        );
+        assert_eq!(dual_amd_report.memory_bytes, 17_179_869_184);
+        assert_eq!(dual_amd_report.gpu_bandwidth_gbps, None);
 
         // Discrete `amdgpu` (`!is_apu`, `gfx1100`) where `gtt > vram` reports physical GDDR6 `vram`
         // (16 GiB) as `memory_bytes` rather than `gtt` (64 GiB), and rejects `vram == 0`.
