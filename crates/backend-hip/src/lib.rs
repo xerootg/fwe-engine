@@ -201,9 +201,15 @@ impl HipDeviceProfile {
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
 fn read_sysfs_ttm_pages_limit_bytes(host_page_bytes: u64) -> Result<Option<u64>, BackendError> {
-    let Ok(file) = std::fs::File::open(TTM_PAGES_LIMIT_SYSFS_PATH) else {
+    let file = match std::fs::File::open(TTM_PAGES_LIMIT_SYSFS_PATH) {
+        Ok(file) => file,
         // Absent sysfs parameter: the module is not loaded, so there is no ceiling to honor.
-        return Ok(None);
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(BackendError::InvalidCapability(
+                "ttm.pages_limit sysfs file exists but could not be opened",
+            ));
+        }
     };
     let cap = (MAX_TTM_SYSFS_BYTES as usize) + 1;
     let mut buf = Vec::with_capacity(cap);
@@ -218,6 +224,15 @@ fn read_sysfs_ttm_pages_limit_bytes(host_page_bytes: u64) -> Result<Option<u64>,
     let text = core::str::from_utf8(&buf)
         .map_err(|_| BackendError::InvalidCapability("ttm.pages_limit sysfs value is not UTF-8"))?;
     parse_ttm_pages_limit_bytes(text, host_page_bytes).map(Some)
+}
+
+/// Returns the rollback's own error when the rollback itself failed, otherwise `err`, so a
+/// failed release never silently leaks the accounting it was meant to undo.
+fn rollback_error_or(err: BackendError, cleanup: Result<(), BackendError>) -> BackendError {
+    match cleanup {
+        Ok(()) => err,
+        Err(cleanup_err) => cleanup_err,
+    }
 }
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
@@ -415,8 +430,10 @@ impl HipBackend {
                 match HipCoarseWeightArena::alloc(Arc::clone(&self.live.ctx), capacity_bytes) {
                     Ok(a) => a,
                     Err(err) => {
-                        let _ = self.memory_plan.release_weight_arena(cap_u64);
-                        return Err(err);
+                        return Err(rollback_error_or(
+                            err,
+                            self.memory_plan.release_weight_arena(cap_u64),
+                        ));
                     }
                 };
             debug_assert_eq!(arena.capacity_bytes(), capacity_bytes);
@@ -425,8 +442,10 @@ impl HipBackend {
                 Ok(l) => l,
                 Err(err) => {
                     drop(arena);
-                    let _ = self.memory_plan.release_weight_arena(cap_u64);
-                    return Err(err);
+                    return Err(rollback_error_or(
+                        err,
+                        self.memory_plan.release_weight_arena(cap_u64),
+                    ));
                 }
             };
             self.live.weight_arena = Some((arena, layout));
@@ -518,8 +537,7 @@ impl HipBackend {
             if let Err(err) =
                 arena.write_slice(reservation.offset_bytes(), bytes, &self.live.stream)
             {
-                let _ = layout.rollback(reservation);
-                return Err(err);
+                return Err(rollback_error_or(err, layout.rollback(reservation)));
             }
             Ok(slice_ptr)
         }
@@ -561,8 +579,7 @@ impl HipBackend {
                 &self.live.stream,
                 init,
             ) {
-                let _ = layout.rollback(reservation);
-                return Err(err);
+                return Err(rollback_error_or(err, layout.rollback(reservation)));
             }
             Ok(slice_ptr)
         }
@@ -836,16 +853,20 @@ impl DeviceAllocator for HipBackend {
             let buf = match HipBuffer::alloc(Arc::clone(&self.live.ctx), bytes) {
                 Ok(b) => b,
                 Err(err) => {
-                    let _ = self.memory_plan.release_device(bytes_u64);
-                    return Err(err);
+                    return Err(rollback_error_or(
+                        err,
+                        self.memory_plan.release_device(bytes_u64),
+                    ));
                 }
             };
             let ptr = match DevicePtr::new(buf.device_ptr(), buf.byte_len()) {
                 Ok(p) => p,
                 Err(err) => {
                     drop(buf);
-                    let _ = self.memory_plan.release_device(bytes_u64);
-                    return Err(err);
+                    return Err(rollback_error_or(
+                        err,
+                        self.memory_plan.release_device(bytes_u64),
+                    ));
                 }
             };
             self.live.device_buffers.push(buf);
@@ -928,8 +949,10 @@ impl DeviceAllocator for HipBackend {
             ) {
                 Ok(r) => r,
                 Err(err) => {
-                    let _ = self.memory_plan.release_registered_host(bytes_u64);
-                    return Err(err);
+                    return Err(rollback_error_or(
+                        err,
+                        self.memory_plan.release_registered_host(bytes_u64),
+                    ));
                 }
             };
             let ptr = reg.device_ptr();
