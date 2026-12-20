@@ -246,7 +246,8 @@ impl std::error::Error for ReplayError {}
 ///
 /// The digest folds, per record, little-endian `u32`s: layer, kind (0 to 3), then for a plan
 /// the hit count, the fill count and each fill's expert and slot; for a lookup the selected
-/// and hit counts. Two banks that make the same decisions give the same digest.
+/// and hit counts; for an uncached group (`0` slots) `u32::MAX` and the selected count. Two
+/// banks that make the same decisions give the same digest.
 pub fn replay(
     reader: &mut TraceReader<'_>,
     bank: &mut ExpertBank,
@@ -291,6 +292,20 @@ pub fn replay(
                 report.prompt_hits += hits as u64;
                 h = fnv_u32(h, u32::try_from(selected).unwrap_or(u32::MAX));
                 h = fnv_u32(h, u32::try_from(hits).unwrap_or(u32::MAX));
+            }
+            Selection::Uncached { selected } => {
+                match record.kind {
+                    RoutingKind::Decode | RoutingKind::DecodeColumns => {
+                        report.decode_selected += selected as u64;
+                    }
+                    RoutingKind::PromptBank | RoutingKind::PromptStaged => {
+                        report.prompt_selected += selected as u64;
+                    }
+                }
+                h = fnv_u32(
+                    fnv_u32(h, u32::MAX),
+                    u32::try_from(selected).unwrap_or(u32::MAX),
+                );
             }
         }
         report.digest = h;

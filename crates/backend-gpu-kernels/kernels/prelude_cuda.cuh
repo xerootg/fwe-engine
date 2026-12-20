@@ -204,11 +204,11 @@ __device__ __forceinline__ float fwe_ieee_exp_f32(float x) {
 }
 
 __device__ __forceinline__ float fwe_warp_reduce_sum_xor_f32(float val) {
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 16);
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 8);
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 4);
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 2);
-    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 1);
+    val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 16));
+    val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 8));
+    val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 4));
+    val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 2));
+    val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 1));
     return val;
 }
 

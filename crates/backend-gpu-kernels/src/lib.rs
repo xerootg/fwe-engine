@@ -165,7 +165,11 @@ mod tests {
 #define __device__
 #define __shared__
 #define __constant__
+#if defined(__clang__)
+#define __forceinline__ inline __attribute__((always_inline))
+#else
 #define __forceinline__ inline
+#endif
 #define __restrict__
 
 struct dim3 { unsigned int x, y, z; };
@@ -528,6 +532,553 @@ int main(int argc, char** argv) {
                 "fwe_ieee_max_f32(qnan, x) mismatch at 0x{u:08x}: prelude=0x{got_mnan:08x} rust=0x{want_mnan:08x}"
             );
         }
+        Ok(())
+    }
+
+    const HOST_CUDA_BUILTINS_STUB: &str = r#"
+template <typename T>
+inline T __ldg(const T* p) { return *p; }
+
+inline int __dp4a(int a, int b, int c) {
+    const signed char* a8 = (const signed char*)&a;
+    const signed char* b8 = (const signed char*)&b;
+    return c + (int)a8[0] * (int)b8[0] + (int)a8[1] * (int)b8[1]
+             + (int)a8[2] * (int)b8[2] + (int)a8[3] * (int)b8[3];
+}
+
+inline int __popc(unsigned int x) { return __builtin_popcount(x); }
+inline int __clz(int x) { return x == 0 ? 32 : __builtin_clz((unsigned int)x); }
+inline float __uint_as_float(unsigned int bits) { return __builtin_bit_cast(float, bits); }
+inline unsigned int __float_as_uint(float x) { return __builtin_bit_cast(unsigned int, x); }
+inline float __int_as_float(int bits) { return __builtin_bit_cast(float, bits); }
+
+[[gnu::noinline]] float __fadd_rn(float a, float b) { return a + b; }
+[[gnu::noinline]] float __fsub_rn(float a, float b) { return a - b; }
+[[gnu::noinline]] float __fmul_rn(float a, float b) { return a * b; }
+inline float __fmaf_rn(float a, float b, float c) { return fmaf(a, b, c); }
+"#;
+
+    #[test]
+    fn preludes_warp_reduce_all_32_lanes_match_ieee_lane32_butterfly() -> Result<(), String> {
+        use fwe_core::ieee_lane32::{butterfly_reduce_add_32, ieee_mul};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        struct TempFiles {
+            cpp: std::path::PathBuf,
+            inp: std::path::PathBuf,
+            bin: std::path::PathBuf,
+        }
+        impl Drop for TempFiles {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.cpp);
+                let _ = std::fs::remove_file(&self.inp);
+                let _ = std::fs::remove_file(&self.bin);
+            }
+        }
+
+        // Build 32-lane probe vectors `(a[32], b[32])` covering:
+        // - all-lane `-0.0` (`[-0.0; 32] -> -0.0`)
+        // - stage-1 cancellation plus nonzero sub-ULP values across non-basis lanes (`3, 5, ...`)
+        // - non-associative cancellation triples across every butterfly stage and partner lane
+        // - dense pseudo-random 32-lane vectors with mixed exponents, signs, and subnormals
+        let mut cases: Vec<([u32; 32], [u32; 32])> = Vec::new();
+        let neg_zero = (-0.0_f32).to_bits();
+        let pos_one = 1.0_f32.to_bits();
+        cases.push(([neg_zero; 32], [pos_one; 32]));
+
+        let mut c1_a = [0u32; 32];
+        let mut c1_b = [pos_one; 32];
+        c1_a[0] = 0x3f80_0001;
+        c1_b[0] = 0x3f80_0001;
+        c1_a[16] = 0xbf80_0002;
+        c1_a[23] = 0x2800_0000; // non-basis lane 23 (`2^-47`) must reach every lane
+        cases.push((c1_a, c1_b));
+
+        let big = 1.0e8_f32.to_bits();
+        let neg_big = (-1.0e8_f32).to_bits();
+        for base_lane in [0usize, 3, 7, 13, 29] {
+            for (m_cancel, m_tail) in [(16usize, 8usize), (8, 4), (4, 2), (2, 1)] {
+                let mut a = [0u32; 32];
+                let b = [pos_one; 32];
+                a[base_lane] = big;
+                a[base_lane ^ m_cancel] = neg_big;
+                a[base_lane ^ m_tail] = pos_one;
+                cases.push((a, b));
+            }
+        }
+
+        let mut lcg = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_f32_bits = || -> u32 {
+            lcg = lcg
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let sign = ((lcg >> 63) as u32) << 31;
+            let exp_choice = ((lcg >> 55) & 0x3f) as u32;
+            let exp = if exp_choice == 0 {
+                0u32
+            } else {
+                96 + (exp_choice % 48)
+            };
+            let frac = ((lcg >> 24) as u32) & 0x007f_ffff;
+            sign | (exp << 23) | frac
+        };
+        for _ in 0..24 {
+            let mut a = [0u32; 32];
+            let mut b = [0u32; 32];
+            for lane in 0..32 {
+                a[lane] = next_f32_bits();
+                b[lane] = next_f32_bits();
+            }
+            cases.push((a, b));
+        }
+
+        let mut input_text = String::with_capacity(cases.len() * 64 * 9);
+        for (a, b) in &cases {
+            for lane in 0..32 {
+                input_text.push_str(&format!("{:08x} {:08x} ", a[lane], b[lane]));
+            }
+            input_text.push('\n');
+        }
+
+        let barrier_stub = r#"
+#include <barrier>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <thread>
+
+#define __global__
+#define __device__
+#define __shared__
+#define __constant__
+#if defined(__clang__)
+#define __forceinline__ inline __attribute__((always_inline))
+#else
+#define __forceinline__ inline
+#endif
+#define __restrict__
+
+static std::barrier<> g_warp_barrier(32);
+static float g_shfl_f32[32];
+static thread_local unsigned int g_lane = 0;
+
+template <typename MaskT, typename T>
+inline T __shfl_sync(MaskT, T val, int src_lane, int width = 32) {
+    g_shfl_f32[g_lane] = (float)val;
+    g_warp_barrier.arrive_and_wait();
+    const unsigned int base = g_lane & ~(unsigned int)(width - 1);
+    const float out = g_shfl_f32[base | ((unsigned int)src_lane & (unsigned int)(width - 1))];
+    g_warp_barrier.arrive_and_wait();
+    return (T)out;
+}
+
+template <typename MaskT, typename T>
+inline T __shfl_down_sync(MaskT, T val, unsigned int delta, int width = 32) {
+    g_shfl_f32[g_lane] = (float)val;
+    g_warp_barrier.arrive_and_wait();
+    const unsigned int sub = g_lane & (unsigned int)(width - 1);
+    const unsigned int src = (sub + delta < (unsigned int)width) ? (g_lane + delta) : g_lane;
+    const float out = g_shfl_f32[src];
+    g_warp_barrier.arrive_and_wait();
+    return (T)out;
+}
+
+template <typename MaskT, typename T>
+inline T __shfl_xor_sync(MaskT, T val, int lane_mask, int width = 32) {
+    g_shfl_f32[g_lane] = (float)val;
+    g_warp_barrier.arrive_and_wait();
+    const unsigned int partner = g_lane ^ ((unsigned int)lane_mask & (unsigned int)(width - 1));
+    const float out = g_shfl_f32[partner];
+    g_warp_barrier.arrive_and_wait();
+    return (T)out;
+}
+
+template <typename MaskT>
+inline unsigned long long __ballot_sync(MaskT, int pred) { return pred ? 1ull : 0ull; }
+"#;
+
+        let driver_main = r#"
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    FILE* fp = fopen(argv[1], "r");
+    if (!fp) return 3;
+    float a[32], b[32];
+    u32 out_bits[32];
+    for (;;) {
+        for (int i = 0; i < 32; ++i) {
+            unsigned int ua = 0, ub = 0;
+            if (fscanf(fp, "%x %x", &ua, &ub) != 2) {
+                fclose(fp);
+                return i == 0 ? 0 : 4;
+            }
+            a[i] = fwe_uint_as_float(ua);
+            b[i] = fwe_uint_as_float(ub);
+        }
+        std::thread threads[32];
+        for (unsigned int lane = 0; lane < 32; ++lane) {
+            threads[lane] = std::thread([&, lane]() {
+                g_lane = lane;
+                const float sum = fwe_warp_reduce_sum_xor_f32(a[lane] * b[lane]);
+                out_bits[lane] = fwe_float_as_uint(sum);
+            });
+        }
+        for (auto& th : threads) th.join();
+        for (int i = 0; i < 32; ++i) {
+            printf("%08x%c", out_bits[i], i == 31 ? '\n' : ' ');
+        }
+    }
+}
+"#;
+
+        for (label, vendor_extra, prelude_name, prelude_src) in [
+            ("hip", "", "prelude_hip.cuh", HIP_PRELUDE),
+            (
+                "cuda",
+                HOST_CUDA_BUILTINS_STUB,
+                "prelude_cuda.cuh",
+                CUDA_PRELUDE,
+            ),
+        ] {
+            let tag = format!(
+                "fwe_warp32_{label}_{}_{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let dir = std::env::temp_dir();
+            let files = TempFiles {
+                cpp: dir.join(format!("{tag}.cpp")),
+                inp: dir.join(format!("{tag}.in")),
+                bin: dir.join(&tag),
+            };
+            let asm_guard_open = if label == "cuda" {
+                "#define asm(...) (res = 0.0f)\n"
+            } else {
+                ""
+            };
+            let asm_guard_close = if label == "cuda" {
+                "\n#undef asm\n"
+            } else {
+                ""
+            };
+            let full_source = format!(
+                "{barrier_stub}\n{vendor_extra}\n{asm_guard_open}#line 1 \"{prelude_name}\"\n{prelude_src}{asm_guard_close}\n{driver_main}"
+            );
+            std::fs::write(&files.cpp, full_source)
+                .map_err(|e| format!("failed writing {label} 32-lane probe C++: {e}"))?;
+            std::fs::write(&files.inp, &input_text)
+                .map_err(|e| format!("failed writing {label} 32-lane probe inputs: {e}"))?;
+
+            let compile = Command::new("c++")
+                .args([
+                    "-std=c++20",
+                    "-O2",
+                    "-ffp-contract=off",
+                    "-pthread",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wno-unknown-pragmas",
+                ])
+                .arg(&files.cpp)
+                .arg("-lm")
+                .arg("-o")
+                .arg(&files.bin)
+                .output()
+                .map_err(|e| format!("failed spawning `c++` for {label} 32-lane probe: {e}"))?;
+            if !compile.status.success() {
+                return Err(format!(
+                    "`c++` failed compiling {label} 32-lane probe ({}):\n{}",
+                    compile.status,
+                    String::from_utf8_lossy(&compile.stderr)
+                ));
+            }
+
+            let run = Command::new(&files.bin)
+                .arg(&files.inp)
+                .output()
+                .map_err(|e| format!("failed running {label} 32-lane probe: {e}"))?;
+            if !run.status.success() {
+                return Err(format!(
+                    "{label} 32-lane probe exited with {}: {}",
+                    run.status,
+                    String::from_utf8_lossy(&run.stderr)
+                ));
+            }
+
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            let lines: Vec<&str> = stdout.lines().collect();
+            if lines.len() != cases.len() {
+                return Err(format!(
+                    "{label} 32-lane probe returned {} lines, expected {}",
+                    lines.len(),
+                    cases.len()
+                ));
+            }
+            for (case_idx, ((a, b), line)) in cases.iter().zip(lines.iter()).enumerate() {
+                let mut products = [0.0_f32; 32];
+                for lane in 0..32 {
+                    products[lane] = ieee_mul(f32::from_bits(a[lane]), f32::from_bits(b[lane]));
+                }
+                let expected = butterfly_reduce_add_32(products).to_bits();
+                let words: Vec<&str> = line.split_whitespace().collect();
+                if words.len() != 32 {
+                    return Err(format!("malformed {label} 32-lane output line: {line}"));
+                }
+                for (lane, word) in words.iter().enumerate() {
+                    let got = u32::from_str_radix(word, 16).map_err(|e| e.to_string())?;
+                    assert_eq!(
+                        got, expected,
+                        "{label} prelude warp reduce mismatch on case {case_idx} lane {lane}: got=0x{got:08x} expected=0x{expected:08x}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preludes_warp_reduce_resist_compiler_fma_contraction() -> Result<(), String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        struct TempFiles {
+            cpp: std::path::PathBuf,
+            bin: std::path::PathBuf,
+        }
+        impl Drop for TempFiles {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.cpp);
+                let _ = std::fs::remove_file(&self.bin);
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let (hw_fma_available, arch_fma_flag): (bool, Option<&str>) =
+            if std::arch::is_x86_feature_detected!("fma") {
+                (true, Some("-mfma"))
+            } else {
+                (false, None)
+            };
+        #[cfg(target_arch = "aarch64")]
+        let (hw_fma_available, arch_fma_flag): (bool, Option<&str>) = (true, None);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let (hw_fma_available, arch_fma_flag): (bool, Option<&str>) = (false, None);
+
+        let stub_header = r#"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#define __global__
+#define __device__
+#define __shared__
+#define __constant__
+#if defined(__clang__)
+#define __forceinline__ inline __attribute__((always_inline))
+#else
+#define __forceinline__ inline
+#endif
+#define __restrict__
+
+static float g_peers[33] = {};
+
+template <typename MaskT, typename T>
+inline T __shfl_sync(MaskT, T val, int, int = 32) { return val; }
+
+template <typename MaskT, typename T>
+inline T __shfl_down_sync(MaskT, T val, unsigned int, int = 32) { return val; }
+
+template <typename MaskT>
+inline float __shfl_xor_sync(MaskT, float, int lane_mask, int = 32) {
+    return g_peers[lane_mask & 31];
+}
+
+template <typename MaskT>
+inline unsigned long long __ballot_sync(MaskT, int pred) { return pred ? 1ull : 0ull; }
+"#;
+
+        // `run_prelude_reduce` calls the shipped prelude's `fwe_warp_reduce_sum_xor_f32(a * b)`;
+        // `run_unprotected_reduce` uses raw `val += fwe_shfl_xor_sync(...)` inside the same
+        // contracting translation unit so the compiler genuinely contracts `a * b + peer_16` into
+        // hardware FMA when FMA codegen is enabled.
+        let driver = r#"
+static inline float raw_unprotected_warp_reduce(float val) {
+    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 16);
+    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 8);
+    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 4);
+    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 2);
+    val += fwe_shfl_xor_sync(FWE_FULL_MASK, val, 1);
+    return val;
+}
+
+[[gnu::noinline]] float run_prelude_reduce(float a, float b) {
+    return fwe_warp_reduce_sum_xor_f32(a * b);
+}
+
+[[gnu::noinline]] float run_unprotected_reduce(float a, float b) {
+    return raw_unprotected_warp_reduce(a * b);
+}
+
+int main() {
+    const float a = fwe_uint_as_float(0x3f800001u); // 1 + 2^-23
+    const float b = fwe_uint_as_float(0x3f800001u); // 1 + 2^-23
+    g_peers[16] = fwe_uint_as_float(0xbf800002u);   // -(1 + 2^-22)
+    const u32 got_prelude = fwe_float_as_uint(run_prelude_reduce(a, b));
+    const u32 got_raw = fwe_float_as_uint(run_unprotected_reduce(a, b));
+    printf("%08x %08x\n", got_prelude, got_raw);
+    return 0;
+}
+"#;
+
+        let run_case = |compiler_bin: &str,
+                        contract_flag: &str,
+                        label: &str,
+                        vendor_extra: &str,
+                        prelude_name: &str,
+                        prelude_src: &str|
+         -> Result<(), String> {
+            let tag = format!(
+                "fwe_contract_{label}_{}_{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let dir = std::env::temp_dir();
+            let files = TempFiles {
+                cpp: dir.join(format!("{tag}.cpp")),
+                bin: dir.join(&tag),
+            };
+            let asm_open = if label == "cuda" {
+                "#define asm(...) (res = 0.0f)\n"
+            } else {
+                ""
+            };
+            let asm_close = if label == "cuda" {
+                "\n#undef asm\n"
+            } else {
+                ""
+            };
+            let source = format!(
+                "{stub_header}\n{vendor_extra}\n{asm_open}#line 1 \"{prelude_name}\"\n{prelude_src}{asm_close}\n{driver}"
+            );
+            std::fs::write(&files.cpp, source)
+                .map_err(|e| format!("failed writing {label} contraction C++: {e}"))?;
+
+            let mut cmd = Command::new(compiler_bin);
+            cmd.args([
+                "-std=c++20",
+                "-O2",
+                contract_flag,
+                "-Wall",
+                "-Wextra",
+                "-Wno-unknown-pragmas",
+            ]);
+            if let Some(fma_flag) = arch_fma_flag {
+                cmd.arg(fma_flag);
+            }
+            let compile = cmd
+                .arg(&files.cpp)
+                .arg("-lm")
+                .arg("-o")
+                .arg(&files.bin)
+                .output()
+                .map_err(|e| format!("failed spawning `{compiler_bin}` for {label}: {e}"))?;
+            if !compile.status.success() {
+                return Err(format!(
+                    "`{compiler_bin}` failed compiling {label} contraction probe ({}):\n{}",
+                    compile.status,
+                    String::from_utf8_lossy(&compile.stderr)
+                ));
+            }
+            let out = Command::new(&files.bin)
+                .output()
+                .map_err(|e| format!("failed executing {label} contraction probe: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "{label} contraction probe exited with {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let parts: Vec<&str> = stdout.split_whitespace().collect();
+            let [prelude_h, raw_h] = parts[..] else {
+                return Err(format!("malformed {label} contraction output: {stdout}"));
+            };
+            let got_prelude = u32::from_str_radix(prelude_h, 16).map_err(|e| e.to_string())?;
+            let got_raw = u32::from_str_radix(raw_h, 16).map_err(|e| e.to_string())?;
+
+            // Unfused `(1 + 2^-23)^2` rounds to `1 + 2^-22` and cancels `-(1 + 2^-22)` to `+0.0`
+            // (`0x0000_0000`); contracted FMA retains `2^-46` (`0x2880_0000`).
+            assert_eq!(
+                got_prelude, 0x0000_0000,
+                "{label} prelude warp reduce contracted under `{compiler_bin} {contract_flag}`: got 0x{got_prelude:08x}"
+            );
+            if hw_fma_available {
+                assert_eq!(
+                    got_raw, 0x2880_0000,
+                    "{label} negative control failed to contract under `{compiler_bin} {contract_flag}`: got 0x{got_raw:08x}"
+                );
+            }
+            Ok(())
+        };
+
+        let cxx_ver = Command::new("c++")
+            .arg("--version")
+            .output()
+            .map_err(|e| format!("failed invoking `c++ --version`: {e}"))?;
+        let cxx_is_clang = String::from_utf8_lossy(&cxx_ver.stdout)
+            .to_ascii_lowercase()
+            .contains("clang");
+        let hip_cxx_contract_flag = if cxx_is_clang {
+            "-ffp-contract=fast-honor-pragmas"
+        } else {
+            "-ffp-contract=fast"
+        };
+
+        // 1. Both CUDA and HIP preludes run unconditionally under `c++` in fast-contraction mode
+        //    (`-ffp-contract=fast-honor-pragmas` when `c++` is Clang, `-ffp-contract=fast` on GCC):
+        //    CUDA's `__fadd_rn` and HIP's per-function contraction barrier must block FMA fusion
+        //    while `raw_unprotected_warp_reduce` contracts to `0x2880_0000`.
+        run_case(
+            "c++",
+            "-ffp-contract=fast",
+            "cuda",
+            HOST_CUDA_BUILTINS_STUB,
+            "prelude_cuda.cuh",
+            CUDA_PRELUDE,
+        )?;
+        run_case(
+            "c++",
+            hip_cxx_contract_flag,
+            "hip",
+            "",
+            "prelude_hip.cuh",
+            HIP_PRELUDE,
+        )?;
+
+        // 2. When `c++` is GCC and `clang++` is also installed, exercise `clang++`
+        //    `-ffp-contract=fast-honor-pragmas` (`hipRTC`'s front-end) with `always_inline`.
+        if !cxx_is_clang {
+            let clang_available = Command::new("clang++")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if clang_available {
+                run_case(
+                    "clang++",
+                    "-ffp-contract=fast-honor-pragmas",
+                    "hip_clang",
+                    "",
+                    "prelude_hip.cuh",
+                    HIP_PRELUDE,
+                )?;
+            } else {
+                eprintln!(
+                    "note: `clang++` not on PATH; HIP contraction already verified under `c++ -ffp-contract=fast`"
+                );
+            }
+        }
+
         Ok(())
     }
 }

@@ -4,7 +4,7 @@
 //
 // usage: bank_replay TRACE lfu:HALF_LIFE|lru:SECOND_CHANCE N_EXPERT N_USED N_LAYER MAX_IDS LAYERS:N_SLOTS...
 //   LAYERS is a comma list of layers and ranges; N_SLOTS is the group's slot count as `fwe bench-bank`
-//   prints it (the slot sizing is checked there against the fork's arithmetic, not here).
+//   prints it (`0` for an uncached group whose budget fits fewer than N_USED slots).
 //
 // What the harness adds around the planner, each as the fork does it:
 // - protect_layer: llama-moe-cache.cpp impl::protect_layer (the last four distinct layers looked up and
@@ -104,6 +104,7 @@ int main(int argc, char ** argv) {
     const unsigned long long knob = strtoull(policy.c_str() + 4, nullptr, 10);
 
     std::vector<moe_cache_lru> groups;
+    std::vector<bool> group_cached;
     std::vector<int32_t> group_of(n_layer_lim, -1);
     std::vector<std::vector<int32_t>> maps(n_layer_lim);
     for (int a = 7; a < argc; ++a) {
@@ -111,13 +112,16 @@ int main(int argc, char ** argv) {
         const size_t colon = spec.find(':');
         const int32_t n_slots = atoi(spec.c_str() + colon + 1);
         groups.emplace_back();
-        moe_cache_lru & g = groups.back();
-        g.lfu = lfu;
-        if (lfu) g.lfu_half_life = knob; else g.chance_max = (int32_t) knob;
-        g.protected_layers = protected_il;
-        g.protected_keys = protected_keys;
-        g.protected_lengths = protected_lengths;
-        g.init(n_layer_lim, n_expert_lim, n_slots);
+        group_cached.push_back(n_slots > 0);
+        if (n_slots > 0) {
+            moe_cache_lru & g = groups.back();
+            g.lfu = lfu;
+            if (lfu) g.lfu_half_life = knob; else g.chance_max = (int32_t) knob;
+            g.protected_layers = protected_il;
+            g.protected_keys = protected_keys;
+            g.protected_lengths = protected_lengths;
+            g.init(n_layer_lim, n_expert_lim, n_slots);
+        }
         std::string list = spec.substr(0, colon);
         size_t p = 0;
         while (p < list.size()) {
@@ -130,7 +134,7 @@ int main(int argc, char ** argv) {
         }
     }
     for (int32_t il = 0; il < n_layer_lim; ++il) {
-        if (group_of[il] >= 0) {
+        if (group_of[il] >= 0 && group_cached[group_of[il]]) {
             maps[il].assign(n_expert_lim, -1);
             groups[group_of[il]].slot_map[il] = maps[il].data();
         }
@@ -159,10 +163,19 @@ int main(int argc, char ** argv) {
         memcpy(ids.data(), &data[off + 12], 4 * (size_t) n);
         off = end;
         if (group_of[il] < 0) { fprintf(stderr, "layer %d is in no group\n", il); return 1; }
-        moe_cache_lru & g = groups[group_of[il]];
+        const int32_t ig = group_of[il];
+        moe_cache_lru & g = groups[ig];
         records[kind]++;
         h = fnv(fnv(h, (uint32_t) il), (uint32_t) kind);
-        if (kind == 0 || kind == 1) {
+        if (!group_cached[ig]) {
+            ++gen;
+            uint32_t sel = 0;
+            for (int32_t x : ids) {
+                if (seen[x] != gen) { seen[x] = gen; sel++; }
+            }
+            if (kind == 0 || kind == 1) dsel += sel; else psel += sel;
+            h = fnv(fnv(h, 0xffffffffU), sel);
+        } else if (kind == 0 || kind == 1) {
             protect_layer(il, ids.data(), ids.size());
             size_t n_hit = 0;
             if (!g.plan(il, ids.data(), ids.size(), fills, n_hit, ids.size() <= (size_t) 32 * n_used)) {
