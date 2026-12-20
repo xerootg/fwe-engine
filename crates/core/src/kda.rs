@@ -517,16 +517,17 @@ impl KdaState {
 
     /// Zero-allocation variant of [`Self::forward`] using caller-supplied activation quantization
     /// scratch `xq_scratch` and customizable `mat_vec_fn` dispatch.
-    pub fn forward_with_ops<F>(
+    pub fn forward_with_ops<M, E, F>(
         &mut self,
         w: &KdaWeights<'_>,
         x: &[f32],
         xq_scratch: &mut [u8],
         out: &mut [f32],
         mut mat_vec_fn: F,
-    ) -> Result<(), KdaError>
+    ) -> Result<(), E>
     where
-        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), QuantError>,
+        E: From<KdaError> + From<M>,
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), M>,
     {
         let Self {
             spec,
@@ -540,7 +541,9 @@ impl KdaState {
             check_len("conv weight", w.conv(p), inner * KDA_CONV_KERNEL)?;
         }
         check_len("norm weight", w.norm, spec.head_dim)?;
-        w.out.check_shape(out.len(), inner)?;
+        w.out
+            .check_shape(out.len(), inner)
+            .map_err(KdaError::from)?;
         for (mat, cols) in [
             (w.q, x.len()),
             (w.k, x.len()),
@@ -552,12 +555,16 @@ impl KdaState {
             (w.g_b, spec.head_dim),
             (w.out, inner),
         ] {
-            let req = mat.weight().activation_format().row_bytes(cols)?;
+            let req = mat
+                .weight()
+                .activation_format()
+                .row_bytes(cols)
+                .map_err(KdaError::from)?;
             if xq_scratch.len() < req {
-                return Err(QuantError::InvalidBlockLength {
+                return Err(KdaError::from(QuantError::InvalidBlockLength {
                     expected: req,
                     actual: xq_scratch.len(),
-                }
+                })
                 .into());
             }
         }

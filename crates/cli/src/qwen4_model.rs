@@ -4099,8 +4099,8 @@ pub(crate) mod tests {
         out
     }
 
-    fn gpt2_byte_vocab_plus_specials() -> Result<(Vec<String>, Vec<i32>), Box<dyn std::error::Error>>
-    {
+    pub(crate) fn gpt2_byte_vocab_plus_specials()
+    -> Result<(Vec<String>, Vec<i32>), Box<dyn std::error::Error>> {
         let mut vocab = Vec::with_capacity(259);
         let mut is_direct = [false; 256];
         for b in 0x21u8..=0x7eu8 {
@@ -4693,10 +4693,10 @@ pub(crate) mod tests {
             assert!(mtp_logits.iter().all(|v| v.is_finite()));
 
             // Verify EngineHandle auto-detection and speculative verify/commit exactness vs K=1!
-            let (_, mut plain_eng) =
-                load_engine(&shard1, 2, 48, KvPrecision::F32, 0, None, false, true)?;
-            let (_, mut spec_eng) =
-                load_engine(&shard1, 2, 48, KvPrecision::F32, 0, None, true, true)?;
+            let mut plain_eng =
+                load_engine(&shard1, 2, 48, Some(KvPrecision::F32), 0, None, false, true)?.engine;
+            let mut spec_eng =
+                load_engine(&shard1, 2, 48, Some(KvPrecision::F32), 0, None, true, true)?.engine;
             assert_eq!(plain_eng.arch_label(), "qwen4exp");
 
             let plain_first = argmax_token(
@@ -5503,16 +5503,17 @@ pub(crate) mod tests {
             }
 
             // The engine loads a Qwen4 model with an FPGA config and reports the placement.
-            let (_, eng) = load_engine(
+            let eng = load_engine(
                 &fx.gpath,
                 2,
                 16,
-                KvPrecision::F32,
+                Some(KvPrecision::F32),
                 0,
                 Some(&cfg),
                 false,
                 true,
-            )?;
+            )?
+            .engine;
             assert!(
                 eng.format_load_summary(0.0, KvPrecision::F32, "")
                     .contains("fpga_ddr4=")

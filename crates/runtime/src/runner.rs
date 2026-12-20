@@ -48,6 +48,17 @@ pub trait ModelRunner {
     /// Number of trunk tokens currently committed in the bound conversation.
     fn trunk_position(&self) -> usize;
 
+    /// Maximum prompt columns accepted by [`Self::forward_prefill_chunk`] in a single call.
+    fn max_prefill_columns(&self) -> usize {
+        fwe_core::tensor::MAX_BATCH_COLUMNS
+    }
+
+    /// Cumulative `(router_ties, indexer_cut_ties)` observed across top-k selections on this
+    /// runner (`(0, 0)` for architectures without sparse routing/indexing tie counters).
+    fn selection_ties(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
     /// Saved trunk hidden state for column `col` of the most recent trunk pass, or `None` before
     /// a pass, after `reset`, when poisoned, or when `col` is out of bounds.
     fn trunk_hidden_col(&self, col: usize) -> Option<&[f32]>;
