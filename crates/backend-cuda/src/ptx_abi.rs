@@ -401,6 +401,7 @@ pub fn skip_ptx_entry_tuning_directives(s: &str, mut idx: usize) -> usize {
 #[derive(Debug, Clone, Default)]
 struct ParsedPtxStmt<'a> {
     labels: Vec<&'a str>,
+    local_param_decls: Vec<&'a str>,
     predicated: bool,
     inst: Option<(&'a str, &'a str)>,
 }
@@ -543,12 +544,14 @@ fn skip_ptx_debug_directive<'a>(directive: &str, after_kw: &'a str) -> Option<&'
 fn parse_ptx_stmt_full(raw_stmt: &str) -> ParsedPtxStmt<'_> {
     let mut s = raw_stmt;
     let mut labels = Vec::new();
+    let mut local_param_decls = Vec::new();
     let mut predicated = false;
     loop {
         s = s.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '{' || c == '}');
         if s.is_empty() {
             return ParsedPtxStmt {
                 labels,
+                local_param_decls,
                 predicated,
                 inst: None,
             };
@@ -564,6 +567,7 @@ fn parse_ptx_stmt_full(raw_stmt: &str) -> ParsedPtxStmt<'_> {
                 let Some(rem) = skip_ptx_debug_directive(directive, &s[dlen..]) else {
                     return ParsedPtxStmt {
                         labels,
+                        local_param_decls,
                         predicated,
                         inst: None,
                     };
@@ -571,8 +575,12 @@ fn parse_ptx_stmt_full(raw_stmt: &str) -> ParsedPtxStmt<'_> {
                 s = rem;
                 continue;
             }
+            if directive == ".param" {
+                local_param_decls.extend(extract_symbol_identifiers(&s[dlen..]));
+            }
             return ParsedPtxStmt {
                 labels,
+                local_param_decls,
                 predicated,
                 inst: None,
             };
@@ -596,6 +604,7 @@ fn parse_ptx_stmt_full(raw_stmt: &str) -> ParsedPtxStmt<'_> {
             if k == 0 {
                 return ParsedPtxStmt {
                     labels,
+                    local_param_decls,
                     predicated,
                     inst: None,
                 };
@@ -626,6 +635,7 @@ fn parse_ptx_stmt_full(raw_stmt: &str) -> ParsedPtxStmt<'_> {
     if s.is_empty() || s.starts_with('.') {
         return ParsedPtxStmt {
             labels,
+            local_param_decls,
             predicated,
             inst: None,
         };
@@ -644,12 +654,14 @@ fn parse_ptx_stmt_full(raw_stmt: &str) -> ParsedPtxStmt<'_> {
     if op_len == 0 {
         return ParsedPtxStmt {
             labels,
+            local_param_decls,
             predicated,
             inst: None,
         };
     }
     ParsedPtxStmt {
         labels,
+        local_param_decls,
         predicated,
         inst: Some((&s[..op_len], s[op_len..].trim())),
     }
@@ -1262,13 +1274,16 @@ fn propagate_mask_alu(
     };
 
     match base {
-        "mov" | "selp" | "shfl" | "prmt" => {
+        "mov" => {
             let mut acc = ParamMask::EMPTY;
             for &src_op in &ops[1..] {
                 acc = acc.bitor(get(src_op));
             }
             acc
         }
+        "selp" | "slct" if ops.len() >= 3 => get(ops[1]).bitor(get(ops[2])),
+        "shfl" if ops.len() >= 2 => get(ops[1]),
+        "prmt" if ops.len() >= 3 => get(ops[1]).bitor(get(ops[2])),
         "add" | "addc" if ops.len() >= 3 => get(ops[1]).bitor(get(ops[2])),
         "sub" | "subc" if ops.len() >= 3 => {
             let m1 = get(ops[1]);
@@ -1346,7 +1361,7 @@ fn propagate_non_global_alu(
     let get_arith = |text: &str| -> ParamMask { eval_expr_taint(text, reg_ids, regs).arith };
 
     match base {
-        "mov" | "selp" | "shfl" | "prmt" => {
+        "mov" => {
             let mut lp = 0u64;
             let mut lpo = false;
             let mut ng = false;
@@ -1358,6 +1373,12 @@ fn propagate_non_global_alu(
             }
             (lp, lpo, ng)
         }
+        "selp" | "slct" | "prmt" if ops.len() >= 3 => {
+            let (lp1, lpo1, ng1) = get(ops[1]);
+            let (lp2, lpo2, ng2) = get(ops[2]);
+            (lp1 | lp2, lpo1 || lpo2, ng1 || ng2)
+        }
+        "shfl" if ops.len() >= 2 => get(ops[1]),
         "add" | "addc" if ops.len() >= 3 => {
             let (lp1, lpo1, ng1) = get(ops[1]);
             let (lp2, lpo2, ng2) = get(ops[2]);
@@ -1441,13 +1462,18 @@ fn analyze_entry_body(
     let mut stmts: Vec<ParsedPtxStmt<'_>> = Vec::new();
     for raw_stmt in body.split(';') {
         let parsed = parse_ptx_stmt_full(raw_stmt);
-        if !parsed.labels.is_empty() || parsed.inst.is_some() {
+        if !parsed.labels.is_empty()
+            || !parsed.local_param_decls.is_empty()
+            || parsed.inst.is_some()
+        {
             stmts.push(parsed);
         }
     }
 
     // Intern all registers (`%rd1`, `%r0`, `%SP`, ...) and local call `.param` symbols (`param0`,
-    // `retval0`, ...) referenced in the `.entry` body so CFG states are flat, compact vectors.
+    // `retval0`, ...) referenced in the `.entry` body into one flat CFG state vector so both
+    // virtual registers and scoped `{ .param ... param0; }` call buffers are tracked
+    // flow-sensitively across redeclarations, overwrites, and branches.
     let mut reg_ids: HashMap<&str, usize> = HashMap::new();
     for sp in ["%SP", "%SPL", "%sp", "%spl"] {
         let next = reg_ids.len();
@@ -1462,6 +1488,12 @@ fn analyze_entry_body(
             all_labeled_stmts.push(sidx);
             for &lbl in &stmt.labels {
                 label_indices.entry(lbl).or_default().push(sidx);
+            }
+        }
+        for &sym in &stmt.local_param_decls {
+            if !param_index_by_name.contains_key(sym) && !local_param_ids.contains_key(sym) {
+                let next = local_param_ids.len();
+                local_param_ids.insert(sym, next);
             }
         }
         if let Some((opcode, rest)) = stmt.inst {
@@ -1484,9 +1516,15 @@ fn analyze_entry_body(
         }
     }
     let num_regs = reg_ids.len();
+    let num_local_params = local_param_ids.len();
+    let total_slots = num_regs + num_local_params;
 
     let assign_dst_regs = |regs: &mut [RegTaint], dst_op: &str, val: RegTaint, predicated: bool| {
-        for dst_r in extract_registers(dst_op) {
+        let (primary_dst, pred_dst) = match dst_op.split_once('|') {
+            Some((a, b)) => (a, Some(b)),
+            None => (dst_op, None),
+        };
+        for dst_r in extract_registers(primary_dst) {
             if is_stack_ptr_reg(dst_r) {
                 continue;
             }
@@ -1495,6 +1533,21 @@ fn analyze_entry_body(
                     let _ = regs[id].merge(val);
                 } else {
                     regs[id] = val;
+                }
+            }
+        }
+        // In PTX `d|p` syntax (e.g. `shfl.sync %r3|%p1`, `setp %p1|%p2`, `ld.global %f1|%p1`),
+        // any register after `|` is a 1-bit boolean predicate and carries zero pointer/integer
+        // provenance.
+        if let Some(p_part) = pred_dst {
+            for pred_r in extract_registers(p_part) {
+                if is_stack_ptr_reg(pred_r) {
+                    continue;
+                }
+                if let Some(&id) = reg_ids.get(pred_r)
+                    && !predicated
+                {
+                    regs[id] = RegTaint::default();
                 }
             }
         }
@@ -1532,13 +1585,12 @@ fn analyze_entry_body(
 
         let mut label_in: HashMap<usize, Vec<RegTaint>> = all_labeled_stmts
             .iter()
-            .map(|&idx| (idx, vec![RegTaint::default(); num_regs]))
+            .map(|&idx| (idx, vec![RegTaint::default(); total_slots]))
             .collect();
         let mut label_reachable: HashMap<usize, bool> =
             all_labeled_stmts.iter().map(|&idx| (idx, false)).collect();
-        let mut regs = vec![RegTaint::default(); num_regs];
+        let mut regs = vec![RegTaint::default(); total_slots];
         let mut local_shared_mem = RegTaint::default();
-        let mut local_params = vec![RegTaint::default(); local_param_ids.len()];
         let mut local_param_overflow_mem = RegTaint::default();
         // `(known_ptr_taint, base64_taint)` for 64-bit values written into global memory.
         let mut global_ptr_mem: (ParamMask, ParamMask) = (ParamMask::EMPTY, ParamMask::EMPTY);
@@ -1635,6 +1687,14 @@ fn analyze_entry_body(
                     continue;
                 }
 
+                // Scoped `.param` declarations inside `{ // Callseq Start ... }` blocks reset
+                // reused NVRTC call-parameter symbols (`param0`, `retval0`, ...) for the new scope.
+                for &decl_sym in &stmt.local_param_decls {
+                    if let Some(&lp_id) = local_param_ids.get(decl_sym) {
+                        regs[num_regs + lp_id] = RegTaint::default();
+                    }
+                }
+
                 let Some((opcode, rest)) = stmt.inst else {
                     continue;
                 };
@@ -1713,14 +1773,14 @@ fn analyze_entry_body(
                         };
                         for sym in extract_symbol_identifiers(inner) {
                             if let Some(&lp_id) = local_param_ids.get(sym) {
-                                let _ = loaded.merge(local_params[lp_id]);
+                                let _ = loaded.merge(regs[num_regs + lp_id]);
                             }
                         }
                         let mut lp_bits = addr_t.local_param_addr;
                         while lp_bits != 0 {
                             let bit = lp_bits.trailing_zeros() as usize;
-                            if bit < local_params.len() {
-                                let _ = loaded.merge(local_params[bit]);
+                            if bit < num_local_params {
+                                let _ = loaded.merge(regs[num_regs + bit]);
                             }
                             lp_bits &= lp_bits - 1;
                         }
@@ -1741,8 +1801,6 @@ fn analyze_entry_body(
                         for &vop in &ops[1..] {
                             let _ = val_t.merge(eval_expr_taint(vop, &reg_ids, &regs));
                         }
-                        // strip address properties from stored data values if pure non-global addr
-                        val_t.entry_param_addr = ParamMask::EMPTY;
                         val_t.local_param_addr = 0;
                         val_t.local_param_overflow = false;
                         val_t.non_global_addr = false;
@@ -1750,14 +1808,14 @@ fn analyze_entry_body(
                         let addr_t = eval_expr_taint(inner, &reg_ids, &regs);
                         for sym in extract_symbol_identifiers(inner) {
                             if let Some(&lp_id) = local_param_ids.get(sym) {
-                                changed |= local_params[lp_id].merge(val_t);
+                                let _ = regs[num_regs + lp_id].merge(val_t);
                             }
                         }
                         let mut lp_bits = addr_t.local_param_addr;
                         while lp_bits != 0 {
                             let bit = lp_bits.trailing_zeros() as usize;
-                            if bit < local_params.len() {
-                                changed |= local_params[bit].merge(val_t);
+                            if bit < num_local_params {
+                                let _ = regs[num_regs + bit].merge(val_t);
                             }
                             lp_bits &= lp_bits - 1;
                         }
@@ -1911,13 +1969,14 @@ fn analyze_entry_body(
                         let mut lp_bits = rt.local_param_addr;
                         while lp_bits != 0 {
                             let bit = lp_bits.trailing_zeros() as usize;
-                            if bit < local_params.len() {
-                                let lpt = local_params[bit];
+                            if bit < num_local_params {
+                                let lpt = regs[num_regs + bit];
                                 arg_mask = arg_mask
                                     .bitor(lpt.ptr)
                                     .bitor(lpt.base64)
                                     .bitor(lpt.raw)
-                                    .bitor(lpt.arith);
+                                    .bitor(lpt.arith)
+                                    .bitor(lpt.entry_param_addr);
                             }
                             lp_bits &= lp_bits - 1;
                         }
@@ -1926,16 +1985,18 @@ fn analyze_entry_body(
                                 .bitor(local_param_overflow_mem.ptr)
                                 .bitor(local_param_overflow_mem.base64)
                                 .bitor(local_param_overflow_mem.raw)
-                                .bitor(local_param_overflow_mem.arith);
+                                .bitor(local_param_overflow_mem.arith)
+                                .bitor(local_param_overflow_mem.entry_param_addr);
                         }
                         for sym in extract_symbol_identifiers(part) {
                             if let Some(&lp_id) = local_param_ids.get(sym) {
-                                let lpt = local_params[lp_id];
+                                let lpt = regs[num_regs + lp_id];
                                 arg_mask = arg_mask
                                     .bitor(lpt.ptr)
                                     .bitor(lpt.base64)
                                     .bitor(lpt.raw)
-                                    .bitor(lpt.arith);
+                                    .bitor(lpt.arith)
+                                    .bitor(lpt.entry_param_addr);
                             }
                         }
                     }
@@ -1970,17 +2031,17 @@ fn analyze_entry_body(
                             raw: call_ptr_ret,
                             base64: call_ptr_ret,
                             ptr: call_ptr_ret,
-                            arith: if call_ptr_ret.is_empty() {
-                                arg_mask
-                            } else {
-                                call_ptr_ret
-                            },
+                            arith: call_ptr_ret,
                             ..RegTaint::default()
                         };
                         assign_dst_regs(&mut regs, rets, ret_t, stmt.predicated);
                         for sym in extract_symbol_identifiers(rets) {
                             if let Some(&lp_id) = local_param_ids.get(sym) {
-                                changed |= local_params[lp_id].merge(ret_t);
+                                if stmt.predicated {
+                                    let _ = regs[num_regs + lp_id].merge(ret_t);
+                                } else {
+                                    regs[num_regs + lp_id] = ret_t;
+                                }
                             }
                         }
                     }
@@ -2071,7 +2132,6 @@ fn analyze_entry_body(
                         for &vop in val_ops {
                             let _ = combined_val.merge(eval_expr_taint(vop, &reg_ids, &regs));
                         }
-                        combined_val.entry_param_addr = ParamMask::EMPTY;
                         combined_val.local_param_addr = 0;
                         combined_val.local_param_overflow = false;
                         combined_val.non_global_addr = false;
@@ -2080,8 +2140,8 @@ fn analyze_entry_body(
                             let mut lp_bits = addr_t.local_param_addr;
                             while lp_bits != 0 {
                                 let bit = lp_bits.trailing_zeros() as usize;
-                                if bit < local_params.len() {
-                                    changed |= local_params[bit].merge(combined_val);
+                                if bit < num_local_params {
+                                    let _ = regs[num_regs + bit].merge(combined_val);
                                 }
                                 lp_bits &= lp_bits - 1;
                             }
@@ -2148,9 +2208,16 @@ fn analyze_entry_body(
                     continue;
                 }
 
+                if matches!(base, "setp" | "set" | "isspacep") {
+                    let ops = split_top_level_operands(rest);
+                    if !ops.is_empty() && !ops[0].contains('[') {
+                        assign_dst_regs(&mut regs, ops[0], RegTaint::default(), stmt.predicated);
+                    }
+                    continue;
+                }
+
                 let is_read = (matches!(base, "ld" | "ldu" | "prefetch" | "prefetchu")
                     && matches!(space, PtxSpace::Global | PtxSpace::Generic))
-                    || base == "isspacep"
                     || (base == "multimem" && opcode.contains(".ld_reduce."));
                 if is_read {
                     let ops = split_top_level_operands(rest);
@@ -2181,8 +2248,8 @@ fn analyze_entry_body(
                                 let mut lp_bits = addr_t.local_param_addr;
                                 while lp_bits != 0 {
                                     let bit = lp_bits.trailing_zeros() as usize;
-                                    if bit < local_params.len() {
-                                        let _ = loaded.merge(local_params[bit]);
+                                    if bit < num_local_params {
+                                        let _ = loaded.merge(regs[num_regs + bit]);
                                     }
                                     lp_bits &= lp_bits - 1;
                                 }
@@ -2209,7 +2276,7 @@ fn analyze_entry_body(
 
                 if matches!(
                     base,
-                    "bar" | "barrier" | "membar" | "fence" | "trap" | "brkpt" | "setp"
+                    "bar" | "barrier" | "membar" | "fence" | "trap" | "brkpt"
                 ) {
                     continue;
                 }
@@ -2246,11 +2313,23 @@ fn analyze_entry_body(
                     continue;
                 }
 
+                if ops.len() == 1 {
+                    assign_dst_regs(&mut regs, ops[0], RegTaint::default(), stmt.predicated);
+                    continue;
+                }
+
                 if ops.len() >= 2 {
                     let mut src_arith = ParamMask::EMPTY;
                     let mut src_raw = ParamMask::EMPTY;
                     let mut bare_all = ParamMask::EMPTY;
-                    for &src_op in &ops[1..] {
+                    let value_src_ops = if matches!(base, "selp" | "slct") && ops.len() >= 4 {
+                        &ops[1..3]
+                    } else if base == "shfl" && ops.len() >= 2 {
+                        &ops[1..2]
+                    } else {
+                        &ops[1..]
+                    };
+                    for &src_op in value_src_ops {
                         let st = eval_expr_taint(src_op, &reg_ids, &regs);
                         src_arith = src_arith.bitor(st.arith);
                         src_raw = src_raw.bitor(st.raw);
@@ -2978,6 +3057,147 @@ mod tests {
                 CudaParamKind::Aggregate,
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn isolates_reused_scoped_call_params_predicate_defs_and_generic_stack_param_spills()
+    -> Result<(), BackendError> {
+        let ptx = b"\
+.version 8.5
+.target sm_90
+.address_size 64
+
+.func (.param .b64 f_ret) ptr_helper(.param .b64 f_p0)
+{
+\t.reg .b64 %rd<2>;
+\tld.param.u64 %rd1, [f_p0];
+\tst.param.b64 [f_ret+0], %rd1;
+\tret;
+}
+
+.func (.param .b64 f_ret2) slot_from_u32(.param .b32 f_idx)
+{
+\t.reg .b64 %rd<2>;
+\tmov.u64 %rd1, 0;
+\tst.param.b64 [f_ret2+0], %rd1;
+\tret;
+}
+
+.entry scoped_and_pred_edges(
+\t.param .u64 p_call0_rw,
+\t.param .u32 p_call1_u32_idx,
+\t.param .u32 p_call2_slot_idx,
+\t.param .u64 .ptr p_ro_shfl_pred,
+\t.param .u64 p_selp_out_a_rw,
+\t.param .u64 p_selp_out_b_rw,
+\t.param .u64 .ptr p_sp_spilled_indirect_rw
+)
+{
+\t.reg .pred %p<4>;
+\t.reg .b32 %r<12>;
+\t.reg .b64 %rd<24>;
+
+\t// 1. Standard NVRTC reused `param0` / `retval0` across distinct `{ ... }` call blocks:
+\t//    Call 0 passes 64-bit pointer `p_call0_rw`; Call 1 redeclares `param0`/`retval0` for
+\t//    32-bit `p_call1_u32_idx` and adds `retval0` to read-only `p_ro_shfl_pred` (`p_ro_shfl_pred`
+\t//    must NOT inherit `p_call0_rw` or become writable); Call 2 redeclares `param0`/`retval0`
+\t//    for 32-bit `p_call2_slot_idx` returning a module-global slot pointer and stores to it.
+\tld.param.u64 %rd1, [p_call0_rw];
+\t{
+\t\t.param .b64 param0;
+\t\t.param .b64 retval0;
+\t\tst.param.b64 [param0+0], %rd1;
+\t\tcall.uni (retval0), ptr_helper, (param0);
+\t\tld.param.b64 %rd2, [retval0+0];
+\t}
+\tst.global.u32 [%rd2], 1;
+
+\tld.param.u32 %r1, [p_call1_u32_idx];
+\t{
+\t\t.param .b32 param0;
+\t\t.param .b64 retval0;
+\t\tst.param.b32 [param0+0], %r1;
+\t\tcall.uni (retval0), slot_from_u32, (param0);
+\t\tld.param.b64 %rd3, [retval0+0];
+\t}
+\tld.param.u64 %rd4, [p_ro_shfl_pred];
+\tcvta.to.global.u64 %rd5, %rd4;
+\tadd.s64 %rd6, %rd5, %rd3;
+\tld.global.u32 %r2, [%rd6];
+
+\tld.param.u32 %r3, [p_call2_slot_idx];
+\t{
+\t\t.param .b32 param0;
+\t\t.param .b64 retval0;
+\t\tst.param.b32 [param0+0], %r3;
+\t\tcall.uni (retval0), slot_from_u32, (param0);
+\t\tld.param.b64 %rd7, [retval0+0];
+\t}
+\tst.global.u32 [%rd7], %r2;
+
+\t// 2. `shfl.sync %r5|%p1` + `setp %p1` + `isspacep %p2` + 1-operand `activemask.b32 %r6` +
+\t//    `selp.b64 ..., %p1`: read-only `p_ro_shfl_pred` must NOT leak through `%p1` into `selp`.
+\tmov.b64 {%r4, %r5}, %rd5;
+\tshfl.sync.idx.b32 %r6|%p1, %r4, 0, 31, -1;
+\tactivemask.b32 %r6;
+\tisspacep.global %p2, %rd5;
+\tsetp.eq.u32 %p1, %r6, 0;
+\tld.param.u64 %rd8, [p_selp_out_a_rw];
+\tld.param.u64 %rd9, [p_selp_out_b_rw];
+\tselp.b64 %rd10, %rd8, %rd9, %p1;
+\tst.global.u32 [%rd10], 9;
+
+\t// 3. Generic stack spill (`st.u64 [%SP+0]`) of a `cvta.param.u64` handle reloaded and written.
+\tcvta.param.u64 %rd11, p_sp_spilled_indirect_rw;
+\tst.u64 [%SP+0], %rd11;
+\tld.u64 %rd12, [%SP+0];
+\tld.u64 %rd13, [%rd12];
+\tst.global.u32 [%rd13], 77;
+\tret;
+}
+";
+        let kernels = parse_ptx_kernels(ptx)?;
+        let kinds = kernels
+            .get("scoped_and_pred_edges")
+            .ok_or(BackendError::InvalidCapability(
+                "missing scoped_and_pred_edges",
+            ))?;
+        assert_eq!(
+            kinds.as_slice(),
+            &[
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Scalar,
+                CudaParamKind::Scalar,
+                CudaParamKind::Pointer { writable: false },
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Pointer { writable: true },
+                CudaParamKind::Pointer { writable: true },
+            ]
+        );
+
+        // Also ensure 32-bit forge cannot hide behind `shfl d|p` + `selp` predicate taint.
+        let forge_via_pred_ptx = b"\
+.version 8.5
+.target sm_90
+.address_size 64
+.entry forge_pred(.param .u32 p_bad32)
+{
+\t.reg .pred %p<2>;
+\t.reg .b32 %r<5>;
+\t.reg .b64 %rd<4>;
+\t.shared .align 8 .b8 smem[16];
+\tcvta.to.shared.u64 %rd1, smem;
+\tmov.b64 {%r1, %r2}, %rd1;
+\tshfl.sync.idx.b32 %r3|%p1, %r1, 0, 31, -1;
+\tld.param.u32 %r4, [p_bad32];
+\tcvt.u64.u32 %rd2, %r4;
+\tselp.b64 %rd3, %rd2, %rd2, %p1;
+\tst.u32 [%rd3], 1;
+\tret;
+}
+";
+        assert!(parse_ptx_kernels(forge_via_pred_ptx).is_err());
         Ok(())
     }
 }
