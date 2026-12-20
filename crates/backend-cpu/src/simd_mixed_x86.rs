@@ -90,10 +90,16 @@ pub fn dot_mixed_row_k_columns(
 
     #[cfg(target_arch = "x86_64")]
     if use_avx2 && has_avx2_fma() {
+        let mut act_ptrs = [core::ptr::null::<f32>(); MAX_DECODE_COLUMNS];
         let mut c0 = 0usize;
         while c0 < k {
             let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
-            // SAFETY: runtime CPUID confirmed AVX2+FMA, and `row_bytes`, `activations`,
+            for (c, slot) in act_ptrs.iter_mut().enumerate().take(tile_k) {
+                // SAFETY: `activations.len() >= k * in_dim` was verified above, so column
+                // `c0 + c` admits `in_dim` readable floats.
+                *slot = unsafe { activations.as_ptr().add((c0 + c) * in_dim) };
+            }
+            // SAFETY: runtime CPUID confirmed AVX2+FMA, and `row_bytes`, `act_ptrs`,
             // `out_cols`, `in_dim`, and `1 <= tile_k <= 8` were all validated above.
             unsafe {
                 dot_mixed_row_avx2_dispatch(
@@ -101,7 +107,7 @@ pub fn dot_mixed_row_k_columns(
                     row_bytes,
                     in_dim,
                     tile_k,
-                    &activations[c0 * in_dim..(c0 + tile_k) * in_dim],
+                    &act_ptrs,
                     &mut out_cols[c0..c0 + tile_k],
                 )?;
             }
@@ -114,6 +120,117 @@ pub fn dot_mixed_row_k_columns(
     dot_row_k_columns(qtype, row_bytes, in_dim, k, activations, out_cols)
 }
 
+/// Column-indirected variant of [`dot_mixed_row_k_columns`] for the expert-grouped MoE workers,
+/// whose activation columns are scattered token columns addressed by a CSR expert group:
+/// logical column `cs` reads the `in_dim` floats starting at `col_map[cs] * in_dim` and writes
+/// `out_cols[cs]`.
+///
+/// Per-column accumulation order is identical to the `k = 1` path of
+/// [`dot_mixed_row_k_columns`], so every column's dot product is bit-identical to evaluating
+/// that column alone.
+///
+/// `col_map.len()` defines the column count `k` (`1..=MAX_BATCH_COLUMNS`).
+pub fn dot_mixed_row_k_columns_mapped(
+    qtype: QuantType,
+    row_bytes: &[u8],
+    in_dim: usize,
+    col_map: &[u32],
+    use_avx2: bool,
+    activations: &[f32],
+    out_cols: &mut [f32],
+) -> Result<(), QuantError> {
+    let k = col_map.len();
+    if k == 0 || k > MAX_BATCH_COLUMNS || out_cols.len() < k {
+        return Err(QuantError::InvalidActivationLength {
+            expected: k.clamp(1, MAX_BATCH_COLUMNS),
+            actual: out_cols.len(),
+        });
+    }
+    let expected_bytes = qtype.row_bytes(in_dim)?;
+    if row_bytes.len() != expected_bytes {
+        return Err(QuantError::InvalidBlockLength {
+            expected: expected_bytes,
+            actual: row_bytes.len(),
+        });
+    }
+    if col_map.iter().any(|&c| {
+        (c as usize + 1)
+            .checked_mul(in_dim)
+            .is_none_or(|e| e > activations.len())
+    }) {
+        return Err(QuantError::InvalidActivationLength {
+            expected: activations.len(),
+            actual: col_map
+                .iter()
+                .copied()
+                .max()
+                .map_or(0, |c| (c as usize + 1) * in_dim),
+        });
+    }
+
+    if let Some(half) = HalfType::from_quant(qtype) {
+        // Sequential-order kernel: evaluate each mapped column alone, which reproduces the
+        // multi-column accumulation order of `dot_half_rows_k_columns` per column.
+        for (cs, &c) in col_map.iter().enumerate() {
+            let off = c as usize * in_dim;
+            dot_half_rows_k_columns(
+                half,
+                row_bytes,
+                in_dim,
+                1,
+                1,
+                use_avx2,
+                &activations[off..off + in_dim],
+                &mut out_cols[cs..cs + 1],
+                1,
+            )?;
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && has_avx2_fma() {
+        let mut act_ptrs = [core::ptr::null::<f32>(); MAX_DECODE_COLUMNS];
+        let mut c0 = 0usize;
+        while c0 < k {
+            let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
+            for (c, slot) in act_ptrs.iter_mut().enumerate().take(tile_k) {
+                // SAFETY: `(col_map[c0 + c] + 1) * in_dim <= activations.len()` was verified
+                // above, so the mapped column admits `in_dim` readable floats.
+                *slot = unsafe { activations.as_ptr().add(col_map[c0 + c] as usize * in_dim) };
+            }
+            // SAFETY: runtime CPUID confirmed AVX2+FMA, and `row_bytes`, `act_ptrs`,
+            // `out_cols`, `in_dim`, and `1 <= tile_k <= 8` were all validated above.
+            unsafe {
+                dot_mixed_row_avx2_dispatch(
+                    qtype,
+                    row_bytes,
+                    in_dim,
+                    tile_k,
+                    &act_ptrs,
+                    &mut out_cols[c0..c0 + tile_k],
+                )?;
+            }
+            c0 += tile_k;
+        }
+        return Ok(());
+    }
+
+    let _ = use_avx2;
+    for (cs, &c) in col_map.iter().enumerate() {
+        let off = c as usize * in_dim;
+        dot_row_k_columns(
+            qtype,
+            row_bytes,
+            in_dim,
+            1,
+            &activations[off..off + in_dim],
+            &mut out_cols[cs..cs + 1],
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_mixed_row_avx2_dispatch(
@@ -121,21 +238,24 @@ unsafe fn dot_mixed_row_avx2_dispatch(
     row_bytes: &[u8],
     in_dim: usize,
     k: usize,
-    activations: &[f32],
+    act_ptrs: &[*const f32; MAX_DECODE_COLUMNS],
     out_cols: &mut [f32],
 ) -> Result<(), QuantError> {
     // SAFETY: Caller validated AVX2+FMA and all slice lengths for `1 <= k <= 8`.
     unsafe {
         match k {
-            1 => dot_mixed_row_avx2_const::<1>(qtype, row_bytes, in_dim, activations, out_cols),
-            2 => dot_mixed_row_avx2_const::<2>(qtype, row_bytes, in_dim, activations, out_cols),
-            3 => dot_mixed_row_avx2_const::<3>(qtype, row_bytes, in_dim, activations, out_cols),
-            4 => dot_mixed_row_avx2_const::<4>(qtype, row_bytes, in_dim, activations, out_cols),
-            5 => dot_mixed_row_avx2_const::<5>(qtype, row_bytes, in_dim, activations, out_cols),
-            6 => dot_mixed_row_avx2_const::<6>(qtype, row_bytes, in_dim, activations, out_cols),
-            7 => dot_mixed_row_avx2_const::<7>(qtype, row_bytes, in_dim, activations, out_cols),
-            8 => dot_mixed_row_avx2_const::<8>(qtype, row_bytes, in_dim, activations, out_cols),
-            _ => dot_row_k_columns(qtype, row_bytes, in_dim, k, activations, out_cols),
+            1 => dot_mixed_row_avx2_const::<1>(qtype, row_bytes, in_dim, act_ptrs, out_cols),
+            2 => dot_mixed_row_avx2_const::<2>(qtype, row_bytes, in_dim, act_ptrs, out_cols),
+            3 => dot_mixed_row_avx2_const::<3>(qtype, row_bytes, in_dim, act_ptrs, out_cols),
+            4 => dot_mixed_row_avx2_const::<4>(qtype, row_bytes, in_dim, act_ptrs, out_cols),
+            5 => dot_mixed_row_avx2_const::<5>(qtype, row_bytes, in_dim, act_ptrs, out_cols),
+            6 => dot_mixed_row_avx2_const::<6>(qtype, row_bytes, in_dim, act_ptrs, out_cols),
+            7 => dot_mixed_row_avx2_const::<7>(qtype, row_bytes, in_dim, act_ptrs, out_cols),
+            8 => dot_mixed_row_avx2_const::<8>(qtype, row_bytes, in_dim, act_ptrs, out_cols),
+            _ => Err(QuantError::InvalidActivationLength {
+                expected: MAX_DECODE_COLUMNS,
+                actual: k,
+            }),
         }
     }
 }
@@ -158,7 +278,7 @@ unsafe fn hsum256_ps(v: __m256) -> f32 {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn fmadd_8_across_k<const K: usize>(
     w_vec: __m256,
-    act_ptrs: &[*const f32; K],
+    act_ptrs: &[*const f32],
     offset: usize,
     acc: &mut [__m256; K],
 ) {
@@ -175,15 +295,9 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
     qtype: QuantType,
     row_bytes: &[u8],
     in_dim: usize,
-    activations: &[f32],
+    act_ptrs: &[*const f32; MAX_DECODE_COLUMNS],
     out_cols: &mut [f32],
 ) -> Result<(), QuantError> {
-    let mut act_ptrs = [core::ptr::null::<f32>(); K];
-    for (c, slot) in act_ptrs.iter_mut().enumerate() {
-        // SAFETY: `activations.len() >= K * in_dim` was verified by `dot_mixed_row_k_columns`.
-        *slot = unsafe { activations.as_ptr().add(c * in_dim) };
-    }
-
     let mut acc = [_mm256_setzero_ps(); K];
     let mut scalar_tail = [0.0_f32; K];
 
@@ -198,7 +312,7 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
                 let w_vec = unsafe { _mm256_loadu_ps(w_ptr.add(idx * 4).cast::<f32>()) };
                 // SAFETY: `idx + 8 <= in_dim` for all columns in `act_ptrs`.
                 unsafe {
-                    fmadd_8_across_k(w_vec, &act_ptrs, idx, &mut acc);
+                    fmadd_8_across_k(w_vec, act_ptrs, idx, &mut acc);
                 }
                 idx += 8;
             }
@@ -233,7 +347,7 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
                     let w_vec = _mm256_mul_ps(q_f32, d_vec);
                     // SAFETY: `base + g * 8 + 8 <= in_dim`.
                     unsafe {
-                        fmadd_8_across_k(w_vec, &act_ptrs, base + g * 8, &mut acc);
+                        fmadd_8_across_k(w_vec, act_ptrs, base + g * 8, &mut acc);
                     }
                 }
             }
@@ -267,10 +381,10 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
                 );
                 // SAFETY: `base + 32 <= in_dim`.
                 unsafe {
-                    fmadd_8_across_k(w0, &act_ptrs, base, &mut acc);
-                    fmadd_8_across_k(w1, &act_ptrs, base + 8, &mut acc);
-                    fmadd_8_across_k(w2, &act_ptrs, base + 16, &mut acc);
-                    fmadd_8_across_k(w3, &act_ptrs, base + 24, &mut acc);
+                    fmadd_8_across_k(w0, act_ptrs, base, &mut acc);
+                    fmadd_8_across_k(w1, act_ptrs, base + 8, &mut acc);
+                    fmadd_8_across_k(w2, act_ptrs, base + 16, &mut acc);
+                    fmadd_8_across_k(w3, act_ptrs, base + 24, &mut acc);
                 }
             }
         }
@@ -313,8 +427,8 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
                         );
                         // SAFETY: `base + 64 <= in_dim`.
                         unsafe {
-                            fmadd_8_across_k(w_lo, &act_ptrs, base + g * 8, &mut acc);
-                            fmadd_8_across_k(w_hi, &act_ptrs, base + 32 + g * 8, &mut acc);
+                            fmadd_8_across_k(w_lo, act_ptrs, base + g * 8, &mut acc);
+                            fmadd_8_across_k(w_hi, act_ptrs, base + 32 + g * 8, &mut acc);
                         }
                     }
                     is += 2;
@@ -376,8 +490,8 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
                         );
                         // SAFETY: `base + 64 <= in_dim`.
                         unsafe {
-                            fmadd_8_across_k(w_lo, &act_ptrs, base + g * 8, &mut acc);
-                            fmadd_8_across_k(w_hi, &act_ptrs, base + 32 + g * 8, &mut acc);
+                            fmadd_8_across_k(w_lo, act_ptrs, base + g * 8, &mut acc);
+                            fmadd_8_across_k(w_hi, act_ptrs, base + 32 + g * 8, &mut acc);
                         }
                     }
                     is += 2;
@@ -444,18 +558,26 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
 
                         // SAFETY: `half_base + 96 + l + 8 <= in_dim`.
                         unsafe {
-                            fmadd_8_across_k(w1, &act_ptrs, half_base + l, &mut acc);
-                            fmadd_8_across_k(w2, &act_ptrs, half_base + 32 + l, &mut acc);
-                            fmadd_8_across_k(w3, &act_ptrs, half_base + 64 + l, &mut acc);
-                            fmadd_8_across_k(w4, &act_ptrs, half_base + 96 + l, &mut acc);
+                            fmadd_8_across_k(w1, act_ptrs, half_base + l, &mut acc);
+                            fmadd_8_across_k(w2, act_ptrs, half_base + 32 + l, &mut acc);
+                            fmadd_8_across_k(w3, act_ptrs, half_base + 64 + l, &mut acc);
+                            fmadd_8_across_k(w4, act_ptrs, half_base + 96 + l, &mut acc);
                         }
                     }
                 }
             }
         }
         QuantType::F16 | QuantType::Bf16 => {
-            // Sequential-order kernel; `dot_mixed_row_k_columns` routes half types there first.
-            return dot_row_k_columns(qtype, row_bytes, in_dim, K, activations, out_cols);
+            // Sequential-order kernel; both public entries route half types to
+            // `dot_half_rows_k_columns` before dispatching here, so this arm only keeps the
+            // kernel total. Every column pointer admits `in_dim` readable floats (verified by
+            // the caller), so the per-column `k = 1` calls reproduce the reference order.
+            for c in 0..K {
+                // SAFETY: caller validation guarantees `in_dim` readable floats at `act_ptrs[c]`.
+                let acts = unsafe { core::slice::from_raw_parts(act_ptrs[c], in_dim) };
+                dot_row_k_columns(qtype, row_bytes, in_dim, 1, acts, &mut out_cols[c..c + 1])?;
+            }
+            return Ok(());
         }
         QuantType::Q2K
         | QuantType::Q3K
@@ -475,7 +597,7 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
                     let w_vec = unsafe { _mm256_loadu_ps(tile.as_ptr().add(i)) };
                     // SAFETY: `base + i + 8 <= in_dim`.
                     unsafe {
-                        fmadd_8_across_k(w_vec, &act_ptrs, base + i, &mut acc);
+                        fmadd_8_across_k(w_vec, act_ptrs, base + i, &mut acc);
                     }
                     i += 8;
                 }
@@ -668,6 +790,67 @@ mod tests {
         dot_row_k_columns(QuantType::F32, &raw, in_dim, 3, &acts, &mut expected)?;
         for c in 0..3 {
             assert!((got[c] - expected[c]).abs() < 1e-5);
+        }
+        Ok(())
+    }
+
+    /// Mapped mixed columns are bit-identical to the standalone `k = 1` evaluation of the
+    /// activation column each map entry names (the expert-grouped MoE contract).
+    #[test]
+    fn mapped_mixed_columns_match_k1_reference_bit_for_bit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let in_dim = 256usize;
+        let n_acts = 12usize;
+        let acts: Vec<f32> = (0..n_acts * in_dim)
+            .map(|i| ((i as f32) * 0.03 + (i / in_dim) as f32 * 0.7).cos() * 0.6)
+            .collect();
+
+        // Two representative kernel families: a dedicated AVX2 format and the dequantize
+        // fallback, plus the half-type sequential route.
+        for qtype in [
+            QuantType::Q8_0,
+            QuantType::Q4K,
+            QuantType::Iq4Nl,
+            QuantType::F16,
+            QuantType::Bf16,
+        ] {
+            let raw = make_test_row(qtype, in_dim, 0x3800)?;
+            // Identity and reversed maps, tiled and untiled column counts.
+            for k in [1usize, 3, 8, 9, MAX_BATCH_COLUMNS] {
+                if k > n_acts {
+                    continue;
+                }
+                for map_kind in 0..2 {
+                    let col_map: Vec<u32> = if map_kind == 0 {
+                        (0..k as u32).collect()
+                    } else {
+                        (0..k as u32).map(|c| (n_acts as u32 - 1) - c).collect()
+                    };
+                    let mut got = vec![0.0_f32; k];
+                    for use_avx2 in [false, true] {
+                        dot_mixed_row_k_columns_mapped(
+                            qtype, &raw, in_dim, &col_map, use_avx2, &acts, &mut got,
+                        )?;
+                        for (cs, &src) in col_map.iter().enumerate() {
+                            let mut single = [0.0_f32; 1];
+                            dot_mixed_row_k_columns(
+                                qtype,
+                                &raw,
+                                in_dim,
+                                1,
+                                use_avx2,
+                                &acts[src as usize * in_dim..(src as usize + 1) * in_dim],
+                                &mut single,
+                            )?;
+                            assert_eq!(
+                                got[cs].to_bits(),
+                                single[0].to_bits(),
+                                "{qtype:?} mapped mismatch (avx2={use_avx2}) at k={k}, map_kind={map_kind}, col={cs}"
+                            );
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
