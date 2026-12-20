@@ -200,18 +200,24 @@ impl HipDeviceProfile {
 }
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
-fn read_sysfs_ttm_pages_limit_bytes(host_page_bytes: u64) -> Option<u64> {
-    let file = std::fs::File::open(TTM_PAGES_LIMIT_SYSFS_PATH).ok()?;
+fn read_sysfs_ttm_pages_limit_bytes(host_page_bytes: u64) -> Result<Option<u64>, BackendError> {
+    let Ok(file) = std::fs::File::open(TTM_PAGES_LIMIT_SYSFS_PATH) else {
+        // Absent sysfs parameter: the module is not loaded, so there is no ceiling to honor.
+        return Ok(None);
+    };
     let cap = (MAX_TTM_SYSFS_BYTES as usize) + 1;
     let mut buf = Vec::with_capacity(cap);
     file.take(MAX_TTM_SYSFS_BYTES + 1)
         .read_to_end(&mut buf)
-        .ok()?;
+        .map_err(|_| BackendError::InvalidCapability("ttm.pages_limit sysfs read failed"))?;
     if buf.len() > MAX_TTM_SYSFS_BYTES as usize {
-        return None;
+        return Err(BackendError::InvalidCapability(
+            "ttm.pages_limit sysfs value exceeds the readable size bound",
+        ));
     }
-    let text = core::str::from_utf8(&buf).ok()?;
-    parse_ttm_pages_limit_bytes(text, host_page_bytes).ok()
+    let text = core::str::from_utf8(&buf)
+        .map_err(|_| BackendError::InvalidCapability("ttm.pages_limit sysfs value is not UTF-8"))?;
+    parse_ttm_pages_limit_bytes(text, host_page_bytes).map(Some)
 }
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
@@ -288,7 +294,7 @@ impl HipBackend {
             let (free_bytes, total_bytes) = ctx.mem_info()?;
             let topology = classify_hip_memory_topology(ctx.unified_memory());
             let ttm_limit = if ctx.unified_memory() {
-                read_sysfs_ttm_pages_limit_bytes(host_page_bytes)
+                read_sysfs_ttm_pages_limit_bytes(host_page_bytes)?
             } else {
                 None
             };
@@ -724,8 +730,8 @@ impl HipBackend {
                 })();
 
                 let free_partials_res = self.free_device(d_partials);
-                let (median_gbps, best_gbps) = sweep_res?;
                 free_partials_res?;
+                let (median_gbps, best_gbps) = sweep_res?;
                 Ok(HipArenaStreamBench {
                     bytes: byte_len,
                     passes,
@@ -1563,7 +1569,9 @@ mod device_tests {
         let bandwidth_floor_gbps = BASELINE_ARENA_STREAM_GBPS * 0.95;
         assert!(
             bench.best_gbps >= bandwidth_floor_gbps,
-            "GPU streaming bandwidth {:.2} GB/s is more than five percent below the measured {:.2} GB/s baseline",
+            "GPU streaming bandwidth {:.2} GB/s is more than five percent below the measured {:.2} GB/s baseline; \
+             the floor presumes the same device ordinal and a quiet GPU inside the process-local test lock, \
+             so re-run in a dedicated measurement window before treating this as a device fault",
             bench.best_gbps,
             BASELINE_ARENA_STREAM_GBPS
         );
