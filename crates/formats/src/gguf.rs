@@ -1180,9 +1180,9 @@ impl MappedTensorSlice {
     }
 }
 
-/// Provenance-stamped set of read-only [`DevicePtr`] registrations covering every shard of a
-/// [`ShardedGgufMap`] in a [`DeviceAllocator`]'s address space.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Provenance-stamped, move-only set of read-only [`DevicePtr`] registrations covering every shard
+/// of a [`ShardedGgufMap`] in a [`DeviceAllocator`]'s address space.
+#[derive(Debug, PartialEq, Eq)]
 pub struct RegisteredGgufShards {
     map_id: u64,
     shard_ptrs: Vec<DevicePtr>,

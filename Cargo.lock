@@ -66,6 +66,7 @@ dependencies = [
  "fwe-backend-gpu-kernels",
  "fwe-core",
  "fwe-formats",
+ "libc",
  "tempfile",
 ]
 

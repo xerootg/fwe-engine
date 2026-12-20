@@ -20,6 +20,9 @@ hip-device-tests = ["hip"]
 fwe-backend-gpu-kernels.workspace = true
 fwe-core.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 fwe-formats.workspace = true
 tempfile.workspace = true

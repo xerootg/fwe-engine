@@ -47,20 +47,22 @@ pub const REFERENCE_ORDER: ReferenceOrder = ReferenceOrder::IeeeLane32;
 use crate::code_object::{HipParamSpec, pack_hip_kernel_args, parse_code_object_kernels};
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use crate::hiprtc::HiprtcCompiler;
-use crate::hiprtc::{GfxArch, HipTarget};
+use crate::hiprtc::{DEFAULT_HIP_SHARED_BYTES, GfxArch, HipTarget};
 pub use crate::memory_plan::{DEFAULT_WEIGHT_ARENA_ALIGN, HipMemoryPlan};
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use crate::memory_plan::{
     STREAM_BENCH_SEED, TTM_PAGES_LIMIT_SYSFS_PATH, WeightArenaLayout, classify_hip_memory_topology,
     fill_stream_pattern_bytes, parse_ttm_pages_limit_bytes, validate_non_overlapping_host_range,
 };
+#[cfg(any(test, all(feature = "hip", target_os = "linux")))]
+use crate::memory_plan::{range_contains, registered_range_matches, weight_arena_range_matches};
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use crate::raii::{
     HipBuffer, HipCoarseWeightArena, HipContext, HipHostAllocation, HipModule, HipRegisteredRegion,
     HipStream,
 };
 #[cfg(all(feature = "hip", target_os = "linux"))]
-use crate::sys::HipFunction;
+use crate::sys::{HipFunction, host_page_size_bytes};
 
 /// Native GGML quantization formats compiled in the shared GPU kernel bundle for HIP execution.
 pub const HIP_SUPPORTED_QUANTS: [QuantType; 10] = [
@@ -87,12 +89,17 @@ struct __align__(16) FweU64x2 {
     u64 hi;
 };
 
-extern "C" __global__ void fwe_hip_arena_stream_read_u64x2(
+extern "C" __global__ __launch_bounds__(1024) void fwe_hip_arena_stream_read_u64x2(
     const FweU64x2* __restrict__ src,
     u64* __restrict__ block_xor_out,
     u64 n_vec
 ) {
-    __shared__ u64 warp_partials[8];
+    // 1024 threads / 32 lanes per wave = 32 maximum concurrent wave32 waves per workgroup.
+    __shared__ u64 warp_partials[32];
+    if (blockDim.x == 0u || blockDim.x > 1024u || (blockDim.x & 31u) != 0u ||
+        blockDim.y != 1u || blockDim.z != 1u) {
+        return;
+    }
     const u64 tid = (u64)blockIdx.x * (u64)blockDim.x + (u64)threadIdx.x;
     const u64 stride = (u64)gridDim.x * (u64)blockDim.x;
 
@@ -171,7 +178,7 @@ impl HipDeviceProfile {
             MemoryTopology::UnifiedWithCarveOut,
             192 * 1024 * 1024 * 1024,
             256.0,
-            2 * 1024 * 1024,
+            DEFAULT_HIP_SHARED_BYTES,
             vec![WeightFormat::GpuWarpIq4Xs],
             HIP_SUPPORTED_QUANTS.to_vec(),
         )?;
@@ -193,12 +200,18 @@ impl HipDeviceProfile {
 }
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
-fn read_sysfs_ttm_pages_limit_bytes() -> Option<u64> {
+fn read_sysfs_ttm_pages_limit_bytes(host_page_bytes: u64) -> Option<u64> {
     let file = std::fs::File::open(TTM_PAGES_LIMIT_SYSFS_PATH).ok()?;
-    let mut buf = Vec::with_capacity(MAX_TTM_SYSFS_BYTES as usize);
-    file.take(MAX_TTM_SYSFS_BYTES).read_to_end(&mut buf).ok()?;
+    let cap = (MAX_TTM_SYSFS_BYTES as usize) + 1;
+    let mut buf = Vec::with_capacity(cap);
+    file.take(MAX_TTM_SYSFS_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_TTM_SYSFS_BYTES as usize {
+        return None;
+    }
     let text = core::str::from_utf8(&buf).ok()?;
-    parse_ttm_pages_limit_bytes(text).ok()
+    parse_ttm_pages_limit_bytes(text, host_page_bytes).ok()
 }
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
@@ -270,14 +283,12 @@ impl HipBackend {
     ) -> Result<Self, BackendError> {
         #[cfg(all(feature = "hip", target_os = "linux"))]
         {
+            let host_page_bytes = host_page_size_bytes()?;
             let ctx = HipContext::retain(device_ordinal)?;
             let (free_bytes, total_bytes) = ctx.mem_info()?;
-            let topology = classify_hip_memory_topology(
-                ctx.unified_memory(),
-                ctx.pageable_uses_host_page_tables(),
-            );
+            let topology = classify_hip_memory_topology(ctx.unified_memory());
             let ttm_limit = if ctx.unified_memory() {
-                read_sysfs_ttm_pages_limit_bytes()
+                read_sysfs_ttm_pages_limit_bytes(host_page_bytes)
             } else {
                 None
             };
@@ -295,18 +306,13 @@ impl HipBackend {
                 ctx.shared_bytes_per_block(),
                 ctx.unified_memory(),
             )?;
-            let sram_bytes = if ctx.l2_cache_bytes() > 0 {
-                ctx.l2_cache_bytes()
-            } else {
-                ctx.shared_bytes_per_block()
-            };
             let capabilities = DeviceCapabilities::new(
                 DeviceKind::Hip,
                 format!("{} ({})", ctx.device_name(), ctx.arch()),
                 topology,
                 memory_plan.pool_capacity_bytes(),
                 DEFAULT_HIP_BANDWIDTH_GBPS,
-                sram_bytes,
+                target.shared_bytes(),
                 vec![WeightFormat::GpuWarpIq4Xs],
                 HIP_SUPPORTED_QUANTS.to_vec(),
             )?;
@@ -365,14 +371,28 @@ impl HipBackend {
         }
     }
 
+    /// Device L2 cache capacity in bytes reported by the HIP runtime (`0` when unreported).
+    #[must_use]
+    pub fn l2_cache_bytes(&self) -> usize {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            self.live.ctx.l2_cache_bytes()
+        }
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            0
+        }
+    }
+
     /// Allocates the single coarse-grained weight arena of `capacity_bytes`, returning its
     /// read-only base [`DevicePtr`].
     ///
-    /// On unified APUs (`UnifiedWithCarveOut` / `UnifiedFlat`), backs the arena with
-    /// `hipMallocManaged` + `hipMemAdviseSetCoarseGrain` so subsequent [`Self::alloc_weight_slice`]
-    /// and [`Self::alloc_weight_slice_with`] calls populate tensor bytes directly in place without
-    /// `hipMemcpy` staging copies. Fails loudly if an arena is already active or if the device or
-    /// memory budget cannot satisfy the request.
+    /// On unified APUs (`UnifiedWithCarveOut`), backs the arena with `hipMallocManaged` +
+    /// `hipMemAdviseSetCoarseGrain` so subsequent [`Self::alloc_weight_slice`] and
+    /// [`Self::alloc_weight_slice_with`] calls populate tensor bytes directly in place without
+    /// `hipMemcpy` staging copies. Note that sub-ranges of the arena only become eligible for
+    /// kernel launch or readback once populated through [`Self::alloc_weight_slice`] or
+    /// [`Self::alloc_weight_slice_with`].
     pub fn init_weight_arena(&mut self, capacity_bytes: usize) -> Result<DevicePtr, BackendError> {
         #[cfg(all(feature = "hip", target_os = "linux"))]
         {
@@ -488,13 +508,14 @@ impl HipBackend {
                         "HIP coarse-grained weight arena has not been initialized",
                     ))?;
             let reservation = layout.reserve(bytes.len(), align)?;
+            let slice_ptr = reservation.device_ptr();
             if let Err(err) =
                 arena.write_slice(reservation.offset_bytes(), bytes, &self.live.stream)
             {
                 let _ = layout.rollback(reservation);
                 return Err(err);
             }
-            Ok(reservation.device_ptr())
+            Ok(slice_ptr)
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -527,6 +548,7 @@ impl HipBackend {
                         "HIP coarse-grained weight arena has not been initialized",
                     ))?;
             let reservation = layout.reserve(byte_len, align)?;
+            let slice_ptr = reservation.device_ptr();
             if let Err(err) = arena.populate_slice_with(
                 reservation.offset_bytes(),
                 byte_len,
@@ -536,7 +558,7 @@ impl HipBackend {
                 let _ = layout.rollback(reservation);
                 return Err(err);
             }
-            Ok(reservation.device_ptr())
+            Ok(slice_ptr)
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -547,7 +569,8 @@ impl HipBackend {
         }
     }
 
-    /// Drains active stream work and resets the coarse-grained weight arena cursor to offset `0`.
+    /// Drains active stream work and resets the coarse-grained weight arena cursor to offset `0`
+    /// (invalidating any pre-reset arena [`DevicePtr`] slices).
     pub fn reset_weight_arena(&mut self) -> Result<(), BackendError> {
         #[cfg(all(feature = "hip", target_os = "linux"))]
         {
@@ -570,23 +593,22 @@ impl HipBackend {
         }
     }
 
-    /// Drains active stream work, releases the coarse-grained weight arena, and returns its bytes
-    /// to [`Self::memory_plan`].
+    /// Drains active stream work, unconditionally releases the coarse-grained weight arena, and
+    /// returns its bytes to [`Self::memory_plan`].
     pub fn free_weight_arena(&mut self) -> Result<(), BackendError> {
         #[cfg(all(feature = "hip", target_os = "linux"))]
         {
-            if self.live.weight_arena.is_none() {
+            let Some((arena, _)) = self.live.weight_arena.take() else {
                 return Err(BackendError::InvalidCapability(
                     "HIP coarse-grained weight arena is not active",
                 ));
-            }
-            self.live.stream.synchronize()?;
-            if let Some((arena, _)) = self.live.weight_arena.take() {
-                let cap_u64 = arena.capacity_bytes() as u64;
-                drop(arena);
-                self.memory_plan.release_weight_arena(cap_u64)?;
-            }
-            Ok(())
+            };
+            let sync_res = self.live.stream.synchronize();
+            let cap_u64 = arena.capacity_bytes() as u64;
+            drop(arena);
+            let release_res = self.memory_plan.release_weight_arena(cap_u64);
+            sync_res?;
+            release_res
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -708,8 +730,9 @@ impl HipBackend {
                     Ok((median_gbps, best_gbps))
                 })();
 
-                let _ = self.free_device(d_partials);
+                let free_partials_res = self.free_device(d_partials);
                 let (median_gbps, best_gbps) = sweep_res?;
+                free_partials_res?;
                 Ok(HipArenaStreamBench {
                     bytes: byte_len,
                     passes,
@@ -720,8 +743,10 @@ impl HipBackend {
                 })
             })();
 
-            let _ = self.free_weight_arena();
-            run_result
+            let free_arena_res = self.free_weight_arena();
+            let bench = run_result?;
+            free_arena_res?;
+            Ok(bench)
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -753,14 +778,16 @@ impl HipBackend {
             .iter()
             .filter_map(|(_, h)| h.mapped_device_ptr())
             .any(|dp| range_contains(dp.raw(), dp.byte_len(), start, end));
-        // Read-only weight-arena slices and registered host mappings only match read-only
-        // `DevicePtr` handles; forging a writable `DevicePtr::new(raw, len)` over either is
-        // rejected.
+        // Read-only weight-arena slices are restricted strictly to the populated prefix
+        // `[base, base + layout.used_bytes())`, rejecting unallocated tail capacity, post-reset /
+        // post-rollback stale slices, and writable `DevicePtr` forgery.
         let in_weight_arena = self
             .live
             .weight_arena
             .as_ref()
-            .is_some_and(|(arena, _)| registered_range_matches(arena.base_device_ptr(), ptr));
+            .is_some_and(|(arena, layout)| {
+                weight_arena_range_matches(arena.base_device_ptr(), layout.used_bytes(), ptr)
+            });
         let in_registered = self
             .live
             .registered_regions
@@ -774,26 +801,6 @@ impl HipBackend {
             ))
         }
     }
-}
-
-#[cfg(any(test, all(feature = "hip", target_os = "linux")))]
-fn range_contains(base: u64, cap_bytes: usize, start: u64, end: u64) -> bool {
-    u64::try_from(cap_bytes)
-        .ok()
-        .and_then(|c| base.checked_add(c))
-        .is_some_and(|limit| start >= base && end <= limit)
-}
-
-#[cfg(any(test, all(feature = "hip", target_os = "linux")))]
-fn registered_range_matches(reg_ptr: DevicePtr, query_ptr: DevicePtr) -> bool {
-    let Ok(len_u64) = u64::try_from(query_ptr.byte_len()) else {
-        return false;
-    };
-    let Some(end) = query_ptr.raw().checked_add(len_u64) else {
-        return false;
-    };
-    query_ptr.is_read_only()
-        && range_contains(reg_ptr.raw(), reg_ptr.byte_len(), query_ptr.raw(), end)
 }
 
 impl DeviceAllocator for HipBackend {
@@ -968,6 +975,11 @@ impl DeviceAllocator for HipBackend {
     fn free_device(&mut self, ptr: DevicePtr) -> Result<(), BackendError> {
         #[cfg(all(feature = "hip", target_os = "linux"))]
         {
+            if ptr.is_read_only() {
+                return Err(BackendError::InvalidCapability(
+                    "free_device refuses read-only HIP DevicePtr handles",
+                ));
+            }
             let pos = self
                 .live
                 .device_buffers
@@ -976,10 +988,11 @@ impl DeviceAllocator for HipBackend {
                 .ok_or(BackendError::InvalidCapability(
                     "free_device called with unknown or sub-sliced HIP DevicePtr",
                 ))?;
-            self.live.stream.synchronize()?;
+            let sync_res = self.live.stream.synchronize();
             let removed = self.live.device_buffers.swap_remove(pos);
-            self.memory_plan.release_device(removed.byte_len() as u64)?;
-            Ok(())
+            let release_res = self.memory_plan.release_device(removed.byte_len() as u64);
+            sync_res?;
+            release_res
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -1001,11 +1014,13 @@ impl DeviceAllocator for HipBackend {
                 .ok_or(BackendError::InvalidCapability(
                     "free_host called with unknown HIP HostBuffer",
                 ))?;
-            self.live.stream.synchronize()?;
+            let sync_res = self.live.stream.synchronize();
             let (_, removed) = self.live.host_buffers.swap_remove(pos);
-            self.memory_plan
-                .release_host_pinned(removed.byte_len() as u64)?;
-            Ok(())
+            let release_res = self
+                .memory_plan
+                .release_host_pinned(removed.byte_len() as u64);
+            sync_res?;
+            release_res
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -1027,11 +1042,13 @@ impl DeviceAllocator for HipBackend {
                 .ok_or(BackendError::InvalidCapability(
                     "unregister_host called with unknown HIP registered DevicePtr",
                 ))?;
-            self.live.stream.synchronize()?;
+            let sync_res = self.live.stream.synchronize();
             let removed = self.live.registered_regions.swap_remove(pos);
-            self.memory_plan
-                .release_registered_host(removed.byte_len() as u64)?;
-            Ok(())
+            let release_res = self
+                .memory_plan
+                .release_registered_host(removed.byte_len() as u64);
+            sync_res?;
+            release_res
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -1226,7 +1243,10 @@ mod tests {
             profile.capabilities().memory_topology(),
             MemoryTopology::UnifiedWithCarveOut
         );
-        assert_eq!(profile.capabilities().on_chip_sram_bytes(), 2 * 1024 * 1024);
+        assert_eq!(
+            profile.capabilities().on_chip_sram_bytes(),
+            DEFAULT_HIP_SHARED_BYTES
+        );
         assert_eq!(profile.target().id(), "gfx1151");
         assert_eq!(profile.target().lane_width(), 32);
         assert!(profile.target().unified_memory());
@@ -1245,12 +1265,17 @@ mod tests {
         assert_eq!(REFERENCE_ORDER.order_id(), "ieee-lane32@v1");
 
         // Registered read-only mappings and weight-arena slices must refuse writable re-wrapped
-        // `DevicePtr` handles.
+        // `DevicePtr` handles and unallocated arena tails.
         let reg_ro = DevicePtr::new_read_only(0x4000, 128)?;
         let forged_rw = DevicePtr::new(0x4000, 64)?;
         let sub_ro = DevicePtr::new_read_only(0x4020, 64)?;
         assert!(registered_range_matches(reg_ro, sub_ro));
         assert!(!registered_range_matches(reg_ro, forged_rw));
+        assert!(weight_arena_range_matches(reg_ro, 96, sub_ro));
+        assert!(!weight_arena_range_matches(reg_ro, 64, sub_ro));
+        assert!(!weight_arena_range_matches(reg_ro, 0, sub_ro));
+        assert!(!weight_arena_range_matches(reg_ro, 128, forged_rw));
+        assert!(range_contains(0x4000, 128, 0x4020, 0x4060));
         assert!(HipBackend::initialize_with_budget(0, 0).is_err());
         Ok(())
     }
@@ -1267,25 +1292,36 @@ mod tests {
 
 #[cfg(all(test, feature = "hip-device-tests", target_os = "linux"))]
 mod device_tests {
+    use std::sync::Mutex;
+
     use fwe_core::digest::fork_fnv1a64_bytes;
     use fwe_formats::gguf::{GgmlType, ShardedGgufFile};
     use fwe_formats::gguf_writer::{GgufKv, GgufTensorData, write_gguf_file};
 
     use super::*;
     use crate::memory_plan::{STREAM_BENCH_SEED, fill_stream_pattern_bytes};
+    use crate::sys::fs_available_bytes;
 
     const ONE_GIB: usize = 1024 * 1024 * 1024;
     const FOUR_GIB: usize = 4 * ONE_GIB;
+    const MIN_SHM_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
     const EXPECTED_4GIB_XOR_DIGEST: u64 = 0xb6f0_d179_4000_0000;
 
-    fn device_test_scratch_dir() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
+    /// Process-wide lock serializing multi-GiB GPU tests on device 0 so timed streaming-read
+    /// benchmarks never contend with concurrent DMA or kernel sweeps.
+    static DEVICE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn device_test_scratch_dir(
+        required_bytes: u64,
+    ) -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
         if let Ok(dir) = std::env::var("FWE_HIP_TEST_SCRATCH_DIR")
             && !dir.trim().is_empty()
         {
             return Ok(tempfile::tempdir_in(dir)?);
         }
-        if std::path::Path::new("/dev/shm").is_dir() {
-            return Ok(tempfile::tempdir_in("/dev/shm")?);
+        let shm = std::path::Path::new("/dev/shm");
+        if shm.is_dir() && fs_available_bytes(shm).is_some_and(|free| free >= required_bytes) {
+            return Ok(tempfile::tempdir_in(shm)?);
         }
         Ok(tempfile::tempdir()?)
     }
@@ -1293,8 +1329,12 @@ mod device_tests {
     #[test]
     fn double_register_1gib_readonly_gguf_mmap_gives_identical_digests_and_rejects_invalid()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut hip = HipBackend::initialize()?;
-        let dir = device_test_scratch_dir()?;
+        let mut second_hip = HipBackend::initialize()?;
+        let dir = device_test_scratch_dir(MIN_SHM_FREE_BYTES)?;
         let gguf_path = dir.path().join("reg_1gib.gguf");
 
         let mut payload = vec![0_u8; ONE_GIB];
@@ -1334,10 +1374,21 @@ mod device_tests {
         let partials_bytes = (grid_blocks as usize) * 8;
         let d_partials = hip.alloc_device(partials_bytes)?;
 
-        let verify_cycle = |backend: &mut HipBackend| -> Result<(u64, u64), BackendError> {
+        // Read-only `DevicePtr` forgery over a writable device buffer must be rejected by `free_device`.
+        let ro_view = DevicePtr::new_read_only(d_partials.raw(), d_partials.byte_len())?;
+        assert!(hip.free_device(ro_view).is_err());
+
+        let verify_cycle = |backend: &mut HipBackend,
+                            peer_backend: &mut HipBackend|
+         -> Result<(u64, u64), BackendError> {
             let reg = gguf_map.register_shards(backend)?;
-            // Duplicate live registration over the same mapped shard must fail loudly.
+            // 1. Same-handle overlap check fails loudly.
             assert!(gguf_map.register_shards(backend).is_err());
+            // 2. Peer-handle `hipHostRegister` over an already-mapped KFD range fails loudly at the
+            //    ROCm runtime without falling back to `alloc_device` and rolls back byte accounting.
+            assert!(gguf_map.register_shards(peer_backend).is_err());
+            assert_eq!(peer_backend.memory_plan().registered_host_bytes(), 0);
+            assert_eq!(peer_backend.memory_plan().device_bytes(), 0);
 
             let tensor_ptr = gguf_map.registered_tensor_ptr(&reg, tensor_loc)?;
             assert!(tensor_ptr.is_read_only());
@@ -1388,14 +1439,13 @@ mod device_tests {
                 gpu_xor ^= u64::from_le_bytes(chunk);
             }
 
-            // Also check `DigestHook::readback_digest` on a 16 MiB prefix and full 1 GiB tensor.
             let fnv_digest = backend.readback_digest(tensor_ptr, ONE_GIB)?;
             reg.unregister(backend)?;
             Ok((gpu_xor, fnv_digest))
         };
 
-        let (xor1, fnv1) = verify_cycle(&mut hip)?;
-        let (xor2, fnv2) = verify_cycle(&mut hip)?;
+        let (xor1, fnv1) = verify_cycle(&mut hip, &mut second_hip)?;
+        let (xor2, fnv2) = verify_cycle(&mut hip, &mut second_hip)?;
         hip.free_device(d_partials)?;
 
         assert_eq!(xor1, expected_xor);
@@ -1409,7 +1459,13 @@ mod device_tests {
     #[test]
     fn coarse_weight_arena_and_explicit_host_kinds_roundtrip_and_stream_4gib()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut hip = HipBackend::initialize()?;
+        if hip.profile().target().unified_memory() {
+            assert!(hip.l2_cache_bytes() > 0);
+        }
 
         // Verify explicit `HostKind::{Pinned, Coherent, Mapped}` allocations.
         let h_pinned = hip.alloc_host(4096, HostKind::Pinned)?;
@@ -1448,9 +1504,12 @@ mod device_tests {
         hip.free_host(h_mapped)?;
         assert_eq!(hip.memory_plan().host_pinned_bytes(), 0);
 
-        // Verify coarse-grained weight arena bump sub-allocation and read-only enforcement.
-        let _ = hip.init_weight_arena(1024 * 1024)?;
+        // Verify coarse-grained weight arena bump sub-allocation, unallocated/post-reset rejection,
+        // and read-only enforcement.
+        let arena_base = hip.init_weight_arena(1024 * 1024)?;
         assert!(hip.init_weight_arena(4096).is_err());
+        // Empty arena (`used_bytes == 0`) rejects readback before slices are populated.
+        assert!(hip.readback_digest(arena_base.slice(0, 64)?, 64).is_err());
         if hip.profile().target().unified_memory() {
             assert_eq!(hip.weight_arena_is_direct_host_writable(), Some(true));
         }
@@ -1465,6 +1524,14 @@ mod device_tests {
         );
         assert_eq!(hip.readback_digest(p1, s1.len())?, fork_fnv1a64_bytes(&s1));
         assert_eq!(hip.readback_digest(p2, s2.len())?, fork_fnv1a64_bytes(&s2));
+        // Unallocated tail past `used_bytes` is rejected.
+        assert!(
+            hip.readback_digest(arena_base.slice(4096, 64)?, 64)
+                .is_err()
+        );
+        // `reset_weight_arena()` invalidates pre-reset slice `p1`.
+        hip.reset_weight_arena()?;
+        assert!(hip.readback_digest(p1, s1.len()).is_err());
         hip.free_weight_arena()?;
         assert_eq!(hip.memory_plan().weight_arena_bytes(), 0);
 

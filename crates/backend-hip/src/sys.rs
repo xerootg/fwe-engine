@@ -32,7 +32,6 @@ pub const HIP_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 16;
 pub const HIP_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: c_int = 19;
 pub const HIP_DEVICE_ATTRIBUTE_MANAGED_MEMORY: c_int = 24;
 pub const HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 63;
-pub const HIP_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES: c_int = 66;
 pub const HIP_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: c_int = 74;
 pub const HIP_DEVICE_ATTRIBUTE_WARP_SIZE: c_int = 87;
 pub const HIP_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED: c_int = 90;
@@ -323,4 +322,41 @@ impl HiprtcApi {
         guard.0 = core::ptr::null_mut();
         Ok(api)
     }
+}
+
+/// Queries the active OS virtual memory page size in bytes (`sysconf(_SC_PAGESIZE)`).
+pub fn host_page_size_bytes() -> Result<u64, BackendError> {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions on Unix.
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let Ok(bytes) = u64::try_from(raw) else {
+        return Err(BackendError::HardwareUnavailable(
+            "sysconf(_SC_PAGESIZE) returned non-positive page size",
+        ));
+    };
+    if bytes < 4096 || !bytes.is_power_of_two() {
+        return Err(BackendError::HardwareUnavailable(
+            "sysconf(_SC_PAGESIZE) returned non-power-of-two page size",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Queries unprivileged available filesystem bytes (`f_bavail * f_frsize`) for `path`.
+#[cfg(all(test, feature = "hip-device-tests"))]
+pub fn fs_available_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { core::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `st` is writable.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+    if rc != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let bavail = st.f_bavail as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let frsize = st.f_frsize as u64;
+    bavail.checked_mul(frsize)
 }

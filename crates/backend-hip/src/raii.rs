@@ -13,7 +13,6 @@ use crate::sys::{
     HIP_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED, HIP_DEVICE_ATTRIBUTE_INTEGRATED,
     HIP_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, HIP_DEVICE_ATTRIBUTE_MANAGED_MEMORY,
     HIP_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-    HIP_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
     HIP_DEVICE_ATTRIBUTE_WARP_SIZE, HIP_DEVICE_PROP_GCN_ARCH_NAME_LEN,
     HIP_DEVICE_PROP_GCN_ARCH_NAME_OFFSET, HIP_DEVICE_PROP_R0600_BYTES, HIP_HOST_REGISTER_MAPPED,
     HIP_HOST_REGISTER_PORTABLE, HIP_HOST_REGISTER_READ_ONLY, HIP_LAUNCH_PARAM_BUFFER_POINTER,
@@ -46,7 +45,6 @@ pub struct HipContext {
     unified_memory: bool,
     host_register_supported: bool,
     managed_memory_supported: bool,
-    pageable_uses_host_page_tables: bool,
 }
 
 // SAFETY: HIP primary contexts are thread-safe when bound via `hipCtxSetCurrent`.
@@ -133,7 +131,6 @@ impl HipContext {
         let mut integrated_raw: c_int = 0;
         let mut host_reg_raw: c_int = 0;
         let mut managed_raw: c_int = 0;
-        let mut pageable_pt_raw: c_int = 0;
         // SAFETY: valid out pointers for HIP device attribute queries.
         check_hip(
             unsafe {
@@ -205,16 +202,6 @@ impl HipContext {
             },
             "hipDeviceGetAttribute(managedMemory) failed",
         )?;
-        check_hip(
-            unsafe {
-                (api.hip_device_get_attribute)(
-                    &mut pageable_pt_raw,
-                    HIP_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
-                    device,
-                )
-            },
-            "hipDeviceGetAttribute(pageableMemoryAccessUsesHostPageTables) failed",
-        )?;
         if warp_raw != 32 {
             return Err(BackendError::InvalidCapability(
                 "HIP device warpSize is not 32; wave64 and 16-lane devices are refused",
@@ -251,7 +238,6 @@ impl HipContext {
             unified_memory: integrated_raw != 0,
             host_register_supported: host_reg_raw != 0,
             managed_memory_supported: managed_raw != 0,
-            pageable_uses_host_page_tables: pageable_pt_raw != 0,
         });
         handle.make_current()?;
         Ok(handle)
@@ -320,11 +306,6 @@ impl HipContext {
     #[must_use]
     pub const fn managed_memory_supported(&self) -> bool {
         self.managed_memory_supported
-    }
-
-    #[must_use]
-    pub const fn pageable_uses_host_page_tables(&self) -> bool {
-        self.pageable_uses_host_page_tables
     }
 
     /// Queries `(free_bytes, total_bytes)` from the HIP runtime.

@@ -6,8 +6,8 @@ use fwe_core::backend::{BackendError, DevicePtr, HostKind, MemoryTopology};
 /// Linux sysfs parameter exposing the kernel TTM page pool ceiling (`drivers/gpu/drm/ttm/ttm_tt.c`).
 pub const TTM_PAGES_LIMIT_SYSFS_PATH: &str = "/sys/module/ttm/parameters/pages_limit";
 
-/// Kernel TTM pool accounting unit in bytes (`4 KiB` pages in `amdgpu_ttm_init`).
-pub const TTM_PAGE_BYTES: u64 = 4096;
+/// Minimum valid OS virtual memory page size in bytes (`4 KiB`).
+pub const MIN_HOST_PAGE_BYTES: u64 = 4096;
 
 /// Default byte alignment for sub-allocated slices inside a coarse-grained HIP weight arena
 /// (256-byte GPU cache-line and quantized super-block boundary).
@@ -48,25 +48,32 @@ pub const fn host_kind_is_device_mapped(kind: HostKind) -> bool {
     (host_malloc_flags(kind) & HIP_HOST_MALLOC_MAPPED) != 0
 }
 
-/// Classifies an AMD HIP device's physical memory topology from its `Integrated` and
-/// `PageableMemoryAccessUsesHostPageTables` runtime attributes.
+/// Classifies an AMD HIP device's physical memory topology from its `Integrated` attribute.
+///
+/// On Linux `amdgpu`, every integrated AMD APU partitions shared system DRAM into a fixed BIOS
+/// UMA carve-out (`mem_info_vram_total`) plus dynamic TTM GTT pages (`mem_info_gtt_total`),
+/// corresponding to [`MemoryTopology::UnifiedWithCarveOut`].
 #[must_use]
-pub const fn classify_hip_memory_topology(
-    integrated: bool,
-    pageable_uses_host_page_tables: bool,
-) -> MemoryTopology {
-    if !integrated {
-        MemoryTopology::Discrete
-    } else if pageable_uses_host_page_tables {
-        MemoryTopology::UnifiedFlat
-    } else {
+pub const fn classify_hip_memory_topology(integrated: bool) -> MemoryTopology {
+    if integrated {
         MemoryTopology::UnifiedWithCarveOut
+    } else {
+        MemoryTopology::Discrete
     }
 }
 
-/// Parses the contents of `/sys/module/ttm/parameters/pages_limit` (`4 KiB` TTM pages) into a
+/// Parses the contents of `/sys/module/ttm/parameters/pages_limit` (expressed in units of the
+/// kernel's `PAGE_SIZE`, `ttm_tt_pages_limit() << PAGE_SHIFT` in `amdgpu_ttm_init`) into a
 /// positive GTT byte ceiling.
-pub fn parse_ttm_pages_limit_bytes(raw_text: &str) -> Result<u64, BackendError> {
+pub fn parse_ttm_pages_limit_bytes(
+    raw_text: &str,
+    host_page_size_bytes: u64,
+) -> Result<u64, BackendError> {
+    if host_page_size_bytes < MIN_HOST_PAGE_BYTES || !host_page_size_bytes.is_power_of_two() {
+        return Err(BackendError::InvalidCapability(
+            "host page size must be a power of two >= 4096",
+        ));
+    }
     let trimmed = raw_text.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return Err(BackendError::InvalidCapability(
@@ -82,7 +89,7 @@ pub fn parse_ttm_pages_limit_bytes(raw_text: &str) -> Result<u64, BackendError> 
         ));
     }
     pages
-        .checked_mul(TTM_PAGE_BYTES)
+        .checked_mul(host_page_size_bytes)
         .ok_or(BackendError::InvalidCapability(
             "ttm.pages_limit byte ceiling overflow",
         ))
@@ -114,6 +121,50 @@ pub fn validate_non_overlapping_host_range(
         }
     }
     Ok(())
+}
+
+/// Checks whether `[start, end)` lies within `[base, base + cap_bytes)`.
+#[must_use]
+pub fn range_contains(base: u64, cap_bytes: usize, start: u64, end: u64) -> bool {
+    start <= end
+        && u64::try_from(cap_bytes)
+            .ok()
+            .and_then(|c| base.checked_add(c))
+            .is_some_and(|limit| start >= base && end <= limit)
+}
+
+/// Checks whether `query_ptr` is a read-only sub-range of `reg_ptr`.
+#[must_use]
+pub fn registered_range_matches(reg_ptr: DevicePtr, query_ptr: DevicePtr) -> bool {
+    let Ok(len_u64) = u64::try_from(query_ptr.byte_len()) else {
+        return false;
+    };
+    let Some(end) = query_ptr.raw().checked_add(len_u64) else {
+        return false;
+    };
+    query_ptr.is_read_only()
+        && range_contains(reg_ptr.raw(), reg_ptr.byte_len(), query_ptr.raw(), end)
+}
+
+/// Checks whether `query_ptr` is a read-only sub-range strictly inside the populated
+/// `[base_ptr.raw(), base_ptr.raw() + used_bytes)` prefix of an active coarse-grained weight
+/// arena, rejecting unallocated tail capacity and post-`reset` / post-`rollback` stale slices.
+#[must_use]
+pub fn weight_arena_range_matches(
+    base_ptr: DevicePtr,
+    used_bytes: usize,
+    query_ptr: DevicePtr,
+) -> bool {
+    if used_bytes == 0 || used_bytes > base_ptr.byte_len() || !query_ptr.is_read_only() {
+        return false;
+    }
+    let Ok(len_u64) = u64::try_from(query_ptr.byte_len()) else {
+        return false;
+    };
+    let Some(end) = query_ptr.raw().checked_add(len_u64) else {
+        return false;
+    };
+    range_contains(base_ptr.raw(), used_bytes, query_ptr.raw(), end)
 }
 
 /// Authoritative byte budget and pool accounting for an initialized [`crate::HipBackend`].
@@ -150,6 +201,11 @@ impl HipMemoryPlan {
                 "HIP runtime reported zero device memory",
             ));
         }
+        if runtime_free_bytes > runtime_total_bytes {
+            return Err(BackendError::InvalidCapability(
+                "HIP runtime free memory cannot exceed total device memory",
+            ));
+        }
         if ttm_gtt_limit_bytes == Some(0) {
             return Err(BackendError::InvalidCapability(
                 "HIP ttm_gtt_limit_bytes cannot be zero",
@@ -161,7 +217,13 @@ impl HipMemoryPlan {
                 ttm_gtt_limit_bytes
             }
         };
-        let pool_capacity_bytes = effective_ttm.unwrap_or(runtime_total_bytes);
+        // `ttm.pages_limit` is an upper-bound ceiling on GTT pages, never additional physical RAM:
+        // cap `runtime_total_bytes` from above rather than inflating `pool_capacity_bytes` past
+        // the device's reported total pool.
+        let pool_capacity_bytes = match effective_ttm {
+            Some(ttm) => runtime_total_bytes.min(ttm),
+            None => runtime_total_bytes,
+        };
         let available_ceiling = runtime_free_bytes.min(pool_capacity_bytes);
         if available_ceiling == 0 {
             return Err(BackendError::HardwareUnavailable(
@@ -199,8 +261,8 @@ impl HipMemoryPlan {
         self.topology
     }
 
-    /// Total addressable device pool capacity in bytes (sized from `ttm.pages_limit` on unified
-    /// APUs when available, otherwise `runtime_total_bytes`).
+    /// Total addressable device pool capacity in bytes (`runtime_total_bytes` capped by
+    /// `ttm.pages_limit` on unified APUs when present).
     #[must_use]
     pub const fn pool_capacity_bytes(&self) -> u64 {
         self.pool_capacity_bytes
@@ -394,23 +456,26 @@ pub struct WeightArenaLayout {
     cursor_bytes: usize,
 }
 
-/// Reservation returned by [`WeightArenaLayout::reserve`], carrying the byte offset, read-only
-/// sub-slice [`DevicePtr`], and previous cursor for atomic rollback on load failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Move-only top-of-arena reservation returned by [`WeightArenaLayout::reserve`], carrying the
+/// byte offset, read-only sub-slice [`DevicePtr`], arena provenance, and cursor bounds for exact
+/// LIFO rollback on load failure.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ArenaSliceReservation {
+    arena_base_raw: u64,
     offset_bytes: usize,
     saved_cursor_bytes: usize,
+    end_cursor_bytes: usize,
     device_ptr: DevicePtr,
 }
 
 impl ArenaSliceReservation {
     #[must_use]
-    pub const fn offset_bytes(self) -> usize {
+    pub const fn offset_bytes(&self) -> usize {
         self.offset_bytes
     }
 
     #[must_use]
-    pub const fn device_ptr(self) -> DevicePtr {
+    pub const fn device_ptr(&self) -> DevicePtr {
         self.device_ptr
     }
 }
@@ -450,7 +515,7 @@ impl WeightArenaLayout {
     }
 
     /// Reserves an `align`-byte-aligned sub-slice of `byte_len` bytes within the arena, returning
-    /// its byte offset and read-only [`DevicePtr`].
+    /// its move-only reservation token and read-only [`DevicePtr`].
     pub fn reserve(
         &mut self,
         byte_len: usize,
@@ -491,18 +556,23 @@ impl WeightArenaLayout {
         let saved = self.cursor_bytes;
         self.cursor_bytes = next_cursor;
         Ok(ArenaSliceReservation {
+            arena_base_raw: self.base_ptr.raw(),
             offset_bytes: aligned_offset,
             saved_cursor_bytes: saved,
+            end_cursor_bytes: next_cursor,
             device_ptr: slice_ptr,
         })
     }
 
-    /// Rolls the bump cursor back to the position prior to `reservation` when slice population
-    /// fails.
+    /// Rolls the bump cursor back to the position prior to `reservation`, requiring `reservation`
+    /// to belong to `self` and to represent the most recent active top-of-stack reservation.
     pub fn rollback(&mut self, reservation: ArenaSliceReservation) -> Result<(), BackendError> {
-        if reservation.saved_cursor_bytes > self.cursor_bytes {
+        if reservation.arena_base_raw != self.base_ptr.raw()
+            || reservation.saved_cursor_bytes >= reservation.end_cursor_bytes
+            || self.cursor_bytes != reservation.end_cursor_bytes
+        {
             return Err(BackendError::InvalidCapability(
-                "invalid HIP weight arena rollback cursor",
+                "HIP weight arena rollback requires the active top-of-stack reservation of this arena",
             ));
         }
         self.cursor_bytes = reservation.saved_cursor_bytes;
@@ -621,36 +691,50 @@ mod tests {
     }
 
     #[test]
-    fn topology_and_ttm_pages_limit_classify_unified_apu_and_reject_invalid_sysfs()
+    fn topology_and_ttm_pages_limit_honor_host_page_size_and_reject_invalid_sysfs()
     -> Result<(), BackendError> {
         assert_eq!(
-            classify_hip_memory_topology(false, false),
+            classify_hip_memory_topology(false),
             MemoryTopology::Discrete
         );
         assert_eq!(
-            classify_hip_memory_topology(true, false),
+            classify_hip_memory_topology(true),
             MemoryTopology::UnifiedWithCarveOut
         );
-        assert_eq!(
-            classify_hip_memory_topology(true, true),
-            MemoryTopology::UnifiedFlat
-        );
 
-        let gtt_160_gib = parse_ttm_pages_limit_bytes("41943040\n")?;
-        assert_eq!(gtt_160_gib, 160 * 1024 * 1024 * 1024);
-        assert!(parse_ttm_pages_limit_bytes("").is_err());
-        assert!(parse_ttm_pages_limit_bytes("0\n").is_err());
-        assert!(parse_ttm_pages_limit_bytes("-10").is_err());
-        assert!(parse_ttm_pages_limit_bytes("41943040 pages").is_err());
-        assert!(parse_ttm_pages_limit_bytes("18446744073709551615").is_err());
+        let gib = 1024 * 1024 * 1024_u64;
+        assert_eq!(parse_ttm_pages_limit_bytes("41943040\n", 4096)?, 160 * gib);
+        // 64 KiB-page kernels scale `ttm.pages_limit` by 65,536 bytes per page.
+        assert_eq!(parse_ttm_pages_limit_bytes("2621440\n", 65_536)?, 160 * gib);
+        assert!(parse_ttm_pages_limit_bytes("41943040", 0).is_err());
+        assert!(parse_ttm_pages_limit_bytes("41943040", 2048).is_err());
+        assert!(parse_ttm_pages_limit_bytes("41943040", 6000).is_err());
+        assert!(parse_ttm_pages_limit_bytes("", 4096).is_err());
+        assert!(parse_ttm_pages_limit_bytes("0\n", 4096).is_err());
+        assert!(parse_ttm_pages_limit_bytes("-10", 4096).is_err());
+        assert!(parse_ttm_pages_limit_bytes("41943040 pages", 4096).is_err());
+        assert!(parse_ttm_pages_limit_bytes("18446744073709551615", 4096).is_err());
         Ok(())
     }
 
     #[test]
-    fn unified_memory_plan_caps_pool_by_ttm_and_charges_all_shared_pools()
+    fn unified_memory_plan_caps_pool_by_ttm_without_inflating_past_total_ram()
     -> Result<(), BackendError> {
         let gib = 1024 * 1024 * 1024_u64;
-        // Suppose vendor runtime reports 180 GiB total / 170 GiB free, while TTM caps GTT at 160 GiB.
+        // `free > total` is rejected loudly.
+        assert!(
+            HipMemoryPlan::new(
+                MemoryTopology::UnifiedWithCarveOut,
+                181 * gib,
+                180 * gib,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // When vendor runtime reports 180 GiB total / 170 GiB free and TTM caps GTT at 160 GiB,
+        // `pool_capacity_bytes` is capped down to 160 GiB.
         let mut plan = HipMemoryPlan::new(
             MemoryTopology::UnifiedWithCarveOut,
             170 * gib,
@@ -662,6 +746,18 @@ mod tests {
         assert_eq!(plan.budget_bytes(), 160 * gib);
         assert_eq!(plan.ttm_gtt_limit_bytes(), Some(160 * gib));
         assert!(plan.shares_unified_budget());
+
+        // Conversely, an oversized `ttm.pages_limit` (e.g. 256 GiB fleet setting on a 60 GiB APU)
+        // never inflates `pool_capacity_bytes` past `runtime_total_bytes` (60 GiB).
+        let uncapped_ttm = HipMemoryPlan::new(
+            MemoryTopology::UnifiedWithCarveOut,
+            58 * gib,
+            60 * gib,
+            Some(256 * gib),
+            None,
+        )?;
+        assert_eq!(uncapped_ttm.pool_capacity_bytes(), 60 * gib);
+        assert_eq!(uncapped_ttm.budget_bytes(), 58 * gib);
 
         // Explicit budget above TTM ceiling fails loudly.
         assert!(
@@ -718,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn weight_arena_layout_aligns_read_only_slices_enforces_bounds_and_rolls_back()
+    fn weight_arena_layout_enforces_lifo_rollback_and_populated_prefix_bounds()
     -> Result<(), BackendError> {
         let writable = DevicePtr::new(0x10_0000, 4096)?;
         assert!(WeightArenaLayout::new(writable).is_err());
@@ -727,23 +823,54 @@ mod tests {
         let mut arena = WeightArenaLayout::new(base)?;
         assert_eq!(arena.capacity_bytes(), 1024);
         assert_eq!(arena.used_bytes(), 0);
+        // Empty arena (`used_bytes == 0`) refuses every pointer in `[0..capacity_bytes)`.
+        assert!(!weight_arena_range_matches(
+            base,
+            arena.used_bytes(),
+            base.slice(0, 64)?
+        ));
 
         let r1 = arena.reserve(100, DEFAULT_WEIGHT_ARENA_ALIGN)?;
+        let p1 = r1.device_ptr();
         assert_eq!(r1.offset_bytes(), 0);
-        assert!(r1.device_ptr().is_read_only());
-        assert_eq!(r1.device_ptr().raw(), 0x10_0000);
-        assert_eq!(r1.device_ptr().byte_len(), 100);
+        assert!(p1.is_read_only());
+        assert_eq!(p1.raw(), 0x10_0000);
+        assert_eq!(p1.byte_len(), 100);
         assert_eq!(arena.used_bytes(), 100);
+        assert!(weight_arena_range_matches(base, arena.used_bytes(), p1));
+        // Unallocated tail `[100..1024)` is rejected.
+        assert!(!weight_arena_range_matches(
+            base,
+            arena.used_bytes(),
+            base.slice(64, 64)?
+        ));
 
         // Next 256-byte-aligned slice lands at offset 256.
         let r2 = arena.reserve(300, DEFAULT_WEIGHT_ARENA_ALIGN)?;
+        let p2 = r2.device_ptr();
         assert_eq!(r2.offset_bytes(), 256);
-        assert_eq!(r2.device_ptr().raw(), 0x10_0100);
+        assert_eq!(p2.raw(), 0x10_0100);
+        assert_eq!(arena.used_bytes(), 556);
+        assert!(weight_arena_range_matches(base, arena.used_bytes(), p2));
+
+        // Out-of-order rollback of `r1` while `r2` is on top of the stack must fail without
+        // rewinding over `r2`.
+        assert!(arena.rollback(r1).is_err());
         assert_eq!(arena.used_bytes(), 556);
 
-        // Simulate a failed load into `r2` and verify rollback restores cursor to 100.
+        // Foreign-arena reservation is rejected even if cursor offsets happen to match.
+        let foreign_base = DevicePtr::new_read_only(0x20_0000, 1024)?;
+        let mut foreign_arena = WeightArenaLayout::new(foreign_base)?;
+        let _ = foreign_arena.reserve(100, DEFAULT_WEIGHT_ARENA_ALIGN)?;
+        let foreign_r2 = foreign_arena.reserve(300, DEFAULT_WEIGHT_ARENA_ALIGN)?;
+        assert!(arena.rollback(foreign_r2).is_err());
+        assert_eq!(arena.used_bytes(), 556);
+
+        // Top-of-stack LIFO rollback of `r2` restores cursor to 100 and invalidates `p2`.
         arena.rollback(r2)?;
         assert_eq!(arena.used_bytes(), 100);
+        assert!(weight_arena_range_matches(base, arena.used_bytes(), p1));
+        assert!(!weight_arena_range_matches(base, arena.used_bytes(), p2));
 
         // Non-power-of-two alignment and out-of-bounds slices fail loudly.
         assert!(arena.reserve(64, 3).is_err());
@@ -754,8 +881,10 @@ mod tests {
         ));
         assert_eq!(arena.used_bytes(), 100);
 
+        // `reset()` sets `used_bytes == 0`, invalidating pre-reset `p1`.
         arena.reset();
         assert_eq!(arena.used_bytes(), 0);
+        assert!(!weight_arena_range_matches(base, arena.used_bytes(), p1));
         Ok(())
     }
 
