@@ -1606,8 +1606,8 @@ fn analyze_entry_body(
         for _ in 0..max_inner_iters {
             let mut changed = false;
             regs.fill(RegTaint::default());
-            for sp_id in 0..4 {
-                regs[sp_id].non_global_addr = true;
+            for sp_reg in regs.iter_mut().take(4) {
+                sp_reg.non_global_addr = true;
             }
             let mut reachable = true;
 
