@@ -8,16 +8,19 @@ use std::sync::Arc;
 use fwe_core::backend::{BackendError, CompiledModule, DevicePtr, HostKind, SharedHostRegion};
 
 use crate::hiprtc::GfxArch;
+use crate::memory_plan::{host_kind_is_device_mapped, host_malloc_flags};
 use crate::sys::{
     HIP_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED, HIP_DEVICE_ATTRIBUTE_INTEGRATED,
-    HIP_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, HIP_DEVICE_ATTRIBUTE_WARP_SIZE,
-    HIP_DEVICE_PROP_GCN_ARCH_NAME_LEN, HIP_DEVICE_PROP_GCN_ARCH_NAME_OFFSET,
-    HIP_DEVICE_PROP_R0600_BYTES, HIP_HOST_MALLOC_COHERENT, HIP_HOST_MALLOC_MAPPED,
-    HIP_HOST_MALLOC_NON_COHERENT, HIP_HOST_MALLOC_PORTABLE, HIP_HOST_REGISTER_MAPPED,
+    HIP_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, HIP_DEVICE_ATTRIBUTE_MANAGED_MEMORY,
+    HIP_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+    HIP_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
+    HIP_DEVICE_ATTRIBUTE_WARP_SIZE, HIP_DEVICE_PROP_GCN_ARCH_NAME_LEN,
+    HIP_DEVICE_PROP_GCN_ARCH_NAME_OFFSET, HIP_DEVICE_PROP_R0600_BYTES, HIP_HOST_REGISTER_MAPPED,
     HIP_HOST_REGISTER_PORTABLE, HIP_HOST_REGISTER_READ_ONLY, HIP_LAUNCH_PARAM_BUFFER_POINTER,
-    HIP_LAUNCH_PARAM_BUFFER_SIZE, HIP_LAUNCH_PARAM_END, HIP_STREAM_NON_BLOCKING, HIP_SUCCESS,
-    HipContext as RawHipContext, HipDevice, HipError, HipFunction, HipModule as RawHipModule,
-    HipRuntimeApi, HipStream as RawHipStream,
+    HIP_LAUNCH_PARAM_BUFFER_SIZE, HIP_LAUNCH_PARAM_END, HIP_MEM_ADVISE_SET_COARSE_GRAIN,
+    HIP_MEM_ATTACH_GLOBAL, HIP_STREAM_NON_BLOCKING, HIP_SUCCESS, HipContext as RawHipContext,
+    HipDevice, HipError, HipFunction, HipModule as RawHipModule, HipRuntimeApi,
+    HipStream as RawHipStream,
 };
 
 fn check_hip(res: HipError, msg: &'static str) -> Result<(), BackendError> {
@@ -37,9 +40,13 @@ pub struct HipContext {
     device_name: String,
     arch: GfxArch,
     warp_size: u32,
+    multiprocessor_count: u32,
     shared_bytes_per_block: usize,
+    l2_cache_bytes: usize,
     unified_memory: bool,
     host_register_supported: bool,
+    managed_memory_supported: bool,
+    pageable_uses_host_page_tables: bool,
 }
 
 // SAFETY: HIP primary contexts are thread-safe when bound via `hipCtxSetCurrent`.
@@ -120,9 +127,13 @@ impl HipContext {
         let arch = GfxArch::parse(&arch_raw)?;
 
         let mut warp_raw: c_int = 0;
+        let mut mp_raw: c_int = 0;
         let mut shared_raw: c_int = 0;
+        let mut l2_raw: c_int = 0;
         let mut integrated_raw: c_int = 0;
         let mut host_reg_raw: c_int = 0;
+        let mut managed_raw: c_int = 0;
+        let mut pageable_pt_raw: c_int = 0;
         // SAFETY: valid out pointers for HIP device attribute queries.
         check_hip(
             unsafe {
@@ -137,12 +148,32 @@ impl HipContext {
         check_hip(
             unsafe {
                 (api.hip_device_get_attribute)(
+                    &mut mp_raw,
+                    HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                    device,
+                )
+            },
+            "hipDeviceGetAttribute(multiprocessorCount) failed",
+        )?;
+        check_hip(
+            unsafe {
+                (api.hip_device_get_attribute)(
                     &mut shared_raw,
                     HIP_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
                     device,
                 )
             },
             "hipDeviceGetAttribute(maxSharedMemoryPerBlock) failed",
+        )?;
+        check_hip(
+            unsafe {
+                (api.hip_device_get_attribute)(
+                    &mut l2_raw,
+                    HIP_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
+                    device,
+                )
+            },
+            "hipDeviceGetAttribute(l2CacheSize) failed",
         )?;
         check_hip(
             unsafe {
@@ -164,9 +195,34 @@ impl HipContext {
             },
             "hipDeviceGetAttribute(hostRegisterSupported) failed",
         )?;
+        check_hip(
+            unsafe {
+                (api.hip_device_get_attribute)(
+                    &mut managed_raw,
+                    HIP_DEVICE_ATTRIBUTE_MANAGED_MEMORY,
+                    device,
+                )
+            },
+            "hipDeviceGetAttribute(managedMemory) failed",
+        )?;
+        check_hip(
+            unsafe {
+                (api.hip_device_get_attribute)(
+                    &mut pageable_pt_raw,
+                    HIP_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
+                    device,
+                )
+            },
+            "hipDeviceGetAttribute(pageableMemoryAccessUsesHostPageTables) failed",
+        )?;
         if warp_raw != 32 {
             return Err(BackendError::InvalidCapability(
                 "HIP device warpSize is not 32; wave64 and 16-lane devices are refused",
+            ));
+        }
+        if mp_raw <= 0 {
+            return Err(BackendError::HardwareUnavailable(
+                "invalid HIP multiprocessorCount attribute reported",
             ));
         }
         if shared_raw <= 0 {
@@ -174,6 +230,7 @@ impl HipContext {
                 "invalid HIP shared memory attribute reported",
             ));
         }
+        let l2_cache_bytes = usize::try_from(l2_raw).unwrap_or(0);
 
         let mut ctx: RawHipContext = core::ptr::null_mut();
         // SAFETY: retains the device primary context; matched by `hipDevicePrimaryCtxRelease` on Drop.
@@ -188,9 +245,13 @@ impl HipContext {
             device_name,
             arch,
             warp_size: warp_raw as u32,
+            multiprocessor_count: mp_raw as u32,
             shared_bytes_per_block: shared_raw as usize,
+            l2_cache_bytes,
             unified_memory: integrated_raw != 0,
             host_register_supported: host_reg_raw != 0,
+            managed_memory_supported: managed_raw != 0,
+            pageable_uses_host_page_tables: pageable_pt_raw != 0,
         });
         handle.make_current()?;
         Ok(handle)
@@ -220,13 +281,30 @@ impl HipContext {
     }
 
     #[must_use]
+    pub const fn device_handle(&self) -> HipDevice {
+        self.device
+    }
+
+    #[must_use]
     pub const fn warp_size(&self) -> u32 {
         self.warp_size
+    }
+
+    /// Driver-reported multiprocessor count (on RDNA 3 / 3.5 targets ROCm reports WGP count, e.g.
+    /// `20` WGPs for a `40`-CU APU).
+    #[must_use]
+    pub const fn multiprocessor_count(&self) -> u32 {
+        self.multiprocessor_count
     }
 
     #[must_use]
     pub const fn shared_bytes_per_block(&self) -> usize {
         self.shared_bytes_per_block
+    }
+
+    #[must_use]
+    pub const fn l2_cache_bytes(&self) -> usize {
+        self.l2_cache_bytes
     }
 
     #[must_use]
@@ -237,6 +315,16 @@ impl HipContext {
     #[must_use]
     pub const fn host_register_supported(&self) -> bool {
         self.host_register_supported
+    }
+
+    #[must_use]
+    pub const fn managed_memory_supported(&self) -> bool {
+        self.managed_memory_supported
+    }
+
+    #[must_use]
+    pub const fn pageable_uses_host_page_tables(&self) -> bool {
+        self.pageable_uses_host_page_tables
     }
 
     /// Queries `(free_bytes, total_bytes)` from the HIP runtime.
@@ -425,13 +513,7 @@ impl HipHostAllocation {
     /// is never used).
     #[must_use]
     pub const fn flags_for_kind(kind: HostKind) -> c_uint {
-        match kind {
-            HostKind::Pinned => HIP_HOST_MALLOC_PORTABLE | HIP_HOST_MALLOC_NON_COHERENT,
-            HostKind::Coherent => HIP_HOST_MALLOC_PORTABLE | HIP_HOST_MALLOC_COHERENT,
-            HostKind::Mapped => {
-                HIP_HOST_MALLOC_PORTABLE | HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_COHERENT
-            }
-        }
+        host_malloc_flags(kind)
     }
 
     pub fn alloc(
@@ -461,7 +543,7 @@ impl HipHostAllocation {
         unsafe {
             core::ptr::write_bytes(raw.cast::<u8>(), 0, byte_len);
         }
-        let mapped_dev_ptr = if kind == HostKind::Mapped {
+        let mapped_dev_ptr = if host_kind_is_device_mapped(kind) {
             let mut dptr: *mut c_void = core::ptr::null_mut();
             // SAFETY: `raw` was allocated with `HIP_HOST_MALLOC_MAPPED`.
             let rc = unsafe { (ctx.api().hip_host_get_device_pointer)(&mut dptr, raw, 0) };
@@ -532,6 +614,239 @@ impl Drop for HipHostAllocation {
         // SAFETY: `self.ptr` was allocated by `hipHostMalloc` and is freed once.
         unsafe {
             let _ = (self.ctx.api().hip_host_free)(self.ptr.cast::<c_void>());
+        }
+    }
+}
+
+/// RAII coarse-grained weight arena for resident model tensors.
+///
+/// On unified APUs (`ctx.unified_memory()`), allocates a single `hipMallocManaged` region advised
+/// with `hipMemAdviseSetCoarseGrain` so model weights are populated directly in place from host
+/// I/O or host slices with zero `hipMemcpy` staging copy while remaining GPU-L2-cached at full
+/// coarse-grained streaming bandwidth. On discrete GPUs, allocates a single coarse-grained
+/// `hipMalloc` VRAM arena populated asynchronously over `stream`.
+#[derive(Debug)]
+pub struct HipCoarseWeightArena {
+    ctx: Arc<HipContext>,
+    base_dev_ptr: DevicePtr,
+    host_ptr: Option<*mut u8>,
+    capacity_bytes: usize,
+}
+
+// SAFETY: Exclusively owns its HIP managed or device allocation and holds thread-safe `Arc<HipContext>`.
+unsafe impl Send for HipCoarseWeightArena {}
+unsafe impl Sync for HipCoarseWeightArena {}
+
+impl HipCoarseWeightArena {
+    pub fn alloc(ctx: Arc<HipContext>, capacity_bytes: usize) -> Result<Self, BackendError> {
+        if capacity_bytes == 0 {
+            return Err(BackendError::InvalidCapability(
+                "HIP weight arena capacity_bytes must be > 0",
+            ));
+        }
+        ctx.make_current()?;
+        if ctx.unified_memory() {
+            if !ctx.managed_memory_supported() {
+                return Err(BackendError::HardwareUnavailable(
+                    "unified HIP device does not support hipMallocManaged for coarse-grained weight arena",
+                ));
+            }
+            let mut raw: *mut c_void = core::ptr::null_mut();
+            // SAFETY: valid out pointer with active HIP context.
+            check_hip(
+                unsafe {
+                    (ctx.api().hip_malloc_managed)(&mut raw, capacity_bytes, HIP_MEM_ATTACH_GLOBAL)
+                },
+                "hipMallocManaged failed for HIP weight arena",
+            )?;
+            if raw.is_null() {
+                return Err(BackendError::HardwareUnavailable(
+                    "hipMallocManaged returned null pointer for HIP weight arena",
+                ));
+            }
+            // SAFETY: `[raw, raw + capacity_bytes)` is a live `hipMallocManaged` allocation on `ctx`.
+            let advise_rc = unsafe {
+                (ctx.api().hip_mem_advise)(
+                    raw.cast_const(),
+                    capacity_bytes,
+                    HIP_MEM_ADVISE_SET_COARSE_GRAIN,
+                    ctx.device_handle(),
+                )
+            };
+            if advise_rc != HIP_SUCCESS {
+                // SAFETY: release `raw` before returning loud failure (never silently fall back).
+                unsafe {
+                    let _ = (ctx.api().hip_free)(raw);
+                }
+                return Err(BackendError::HardwareUnavailable(
+                    "hipMemAdvise(hipMemAdviseSetCoarseGrain) failed on HIP weight arena",
+                ));
+            }
+            let base_dev_ptr = match DevicePtr::new_read_only(raw as usize as u64, capacity_bytes) {
+                Ok(dp) => dp,
+                Err(err) => {
+                    // SAFETY: release `raw` before propagating error.
+                    unsafe {
+                        let _ = (ctx.api().hip_free)(raw);
+                    }
+                    return Err(err);
+                }
+            };
+            Ok(Self {
+                ctx,
+                base_dev_ptr,
+                host_ptr: Some(raw.cast::<u8>()),
+                capacity_bytes,
+            })
+        } else {
+            let mut raw: *mut c_void = core::ptr::null_mut();
+            // SAFETY: valid out pointer with active HIP context.
+            check_hip(
+                unsafe { (ctx.api().hip_malloc)(&mut raw, capacity_bytes) },
+                "hipMalloc failed for discrete HIP weight arena",
+            )?;
+            if raw.is_null() {
+                return Err(BackendError::HardwareUnavailable(
+                    "hipMalloc returned null pointer for discrete HIP weight arena",
+                ));
+            }
+            let base_dev_ptr = match DevicePtr::new_read_only(raw as usize as u64, capacity_bytes) {
+                Ok(dp) => dp,
+                Err(err) => {
+                    // SAFETY: release `raw` before propagating error.
+                    unsafe {
+                        let _ = (ctx.api().hip_free)(raw);
+                    }
+                    return Err(err);
+                }
+            };
+            Ok(Self {
+                ctx,
+                base_dev_ptr,
+                host_ptr: None,
+                capacity_bytes,
+            })
+        }
+    }
+
+    #[must_use]
+    pub const fn base_device_ptr(&self) -> DevicePtr {
+        self.base_dev_ptr
+    }
+
+    #[must_use]
+    pub const fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes
+    }
+
+    #[must_use]
+    pub const fn is_direct_host_writable(&self) -> bool {
+        self.host_ptr.is_some()
+    }
+
+    fn check_bounds(&self, offset: usize, len: usize) -> Result<(), BackendError> {
+        if len == 0 {
+            return Err(BackendError::InvalidCapability(
+                "HIP weight arena write length must be > 0",
+            ));
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or(BackendError::InvalidCapability(
+                "HIP weight arena write offset overflow",
+            ))?;
+        if end > self.capacity_bytes {
+            return Err(BackendError::BufferBoundsExceeded {
+                buffer_len: self.capacity_bytes,
+                offset,
+                len,
+            });
+        }
+        Ok(())
+    }
+
+    /// Writes `src` into `[offset .. offset + src.len())` of the arena, bypassing `hipMemcpy` on
+    /// unified APUs.
+    pub fn write_slice(
+        &mut self,
+        offset: usize,
+        src: &[u8],
+        stream: &HipStream,
+    ) -> Result<(), BackendError> {
+        self.check_bounds(offset, src.len())?;
+        stream.synchronize()?;
+        if let Some(base_host) = self.host_ptr {
+            // SAFETY: `offset + src.len() <= self.capacity_bytes`, `stream.synchronize()` completed
+            // any in-flight device accesses, and `src` cannot alias `&mut self`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr(), base_host.add(offset), src.len());
+            }
+            Ok(())
+        } else {
+            let dst_addr = self.base_dev_ptr.raw().checked_add(offset as u64).ok_or(
+                BackendError::InvalidCapability("HIP weight arena device address overflow"),
+            )?;
+            let dst_raw = usize::try_from(dst_addr)
+                .map_err(|_| BackendError::InvalidCapability("HIP device pointer overflow"))?
+                as *mut c_void;
+            self.ctx.make_current()?;
+            // SAFETY: `[dst_raw, dst_raw + src.len())` lies inside `self`'s `hipMalloc` arena and
+            // `src` outlives the immediate `stream.synchronize()`.
+            let copy_res = check_hip(
+                unsafe {
+                    (self.ctx.api().hip_memcpy_h_to_d_async)(
+                        dst_raw,
+                        src.as_ptr().cast::<c_void>(),
+                        src.len(),
+                        stream.raw(),
+                    )
+                },
+                "hipMemcpyHtoDAsync into discrete HIP weight arena failed",
+            );
+            let sync_res = stream.synchronize();
+            copy_res?;
+            sync_res
+        }
+    }
+
+    /// Populates `[offset .. offset + len)` via `init`, writing directly in place on unified APUs
+    /// without allocating an intermediate staging buffer or calling `hipMemcpy`.
+    pub fn populate_slice_with<F>(
+        &mut self,
+        offset: usize,
+        len: usize,
+        stream: &HipStream,
+        init: F,
+    ) -> Result<(), BackendError>
+    where
+        F: FnOnce(&mut [u8]) -> Result<(), BackendError>,
+    {
+        self.check_bounds(offset, len)?;
+        stream.synchronize()?;
+        if let Some(base_host) = self.host_ptr {
+            // SAFETY: `offset + len <= self.capacity_bytes` and `stream.synchronize()` completed
+            // any in-flight GPU work; zeroing `len` bytes guarantees initialized `u8` elements
+            // before forming `&mut [u8]`.
+            let slice = unsafe {
+                let dst = base_host.add(offset);
+                core::ptr::write_bytes(dst, 0, len);
+                core::slice::from_raw_parts_mut(dst, len)
+            };
+            init(slice)
+        } else {
+            let mut staging = vec![0_u8; len];
+            init(&mut staging)?;
+            self.write_slice(offset, &staging, stream)
+        }
+    }
+}
+
+impl Drop for HipCoarseWeightArena {
+    fn drop(&mut self) {
+        let _ = self.ctx.make_current();
+        // SAFETY: Both `hipMallocManaged` and `hipMalloc` buffers are released once with `hipFree`.
+        unsafe {
+            let _ = (self.ctx.api().hip_free)(self.base_dev_ptr.raw() as usize as *mut c_void);
         }
     }
 }

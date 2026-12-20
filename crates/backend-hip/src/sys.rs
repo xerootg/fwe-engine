@@ -29,16 +29,18 @@ pub const HIP_STREAM_NON_BLOCKING: c_uint = 0x01;
 
 /// `hipDeviceAttribute_t` values verified from ROCm 10.2.0 `hip_runtime_api.h`.
 pub const HIP_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 16;
+pub const HIP_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: c_int = 19;
+pub const HIP_DEVICE_ATTRIBUTE_MANAGED_MEMORY: c_int = 24;
+pub const HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 63;
+pub const HIP_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES: c_int = 66;
 pub const HIP_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: c_int = 74;
 pub const HIP_DEVICE_ATTRIBUTE_WARP_SIZE: c_int = 87;
 pub const HIP_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED: c_int = 90;
 
-/// Explicit `hipHostMalloc` flags (`hipHostMallocDefault = 0` is intentionally omitted so coherence
-/// and mapping are always specified explicitly).
-pub const HIP_HOST_MALLOC_PORTABLE: c_uint = 0x01;
-pub const HIP_HOST_MALLOC_MAPPED: c_uint = 0x02;
-pub const HIP_HOST_MALLOC_COHERENT: c_uint = 0x4000_0000;
-pub const HIP_HOST_MALLOC_NON_COHERENT: c_uint = 0x8000_0000;
+/// Managed-memory attachment and coarse-grained advice constants verified from ROCm 10.2.0
+/// `hip_runtime_api.h`.
+pub const HIP_MEM_ATTACH_GLOBAL: c_uint = 0x01;
+pub const HIP_MEM_ADVISE_SET_COARSE_GRAIN: c_int = 100;
 
 /// `hipHostRegister` flags (`hip_runtime_api.h`).
 pub const HIP_HOST_REGISTER_PORTABLE: c_uint = 0x01;
@@ -80,6 +82,8 @@ pub struct HipRuntimeApi {
     pub hip_ctx_set_current: unsafe extern "C" fn(HipContext) -> HipError,
     pub hip_mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> HipError,
     pub hip_malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> HipError,
+    pub hip_malloc_managed: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> HipError,
+    pub hip_mem_advise: unsafe extern "C" fn(*const c_void, usize, c_int, c_int) -> HipError,
     pub hip_free: unsafe extern "C" fn(*mut c_void) -> HipError,
     pub hip_host_malloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> HipError,
     pub hip_host_free: unsafe extern "C" fn(*mut c_void) -> HipError,
@@ -87,6 +91,8 @@ pub struct HipRuntimeApi {
         unsafe extern "C" fn(*mut *mut c_void, *mut c_void, c_uint) -> HipError,
     pub hip_host_register: unsafe extern "C" fn(*mut c_void, usize, c_uint) -> HipError,
     pub hip_host_unregister: unsafe extern "C" fn(*mut c_void) -> HipError,
+    pub hip_memcpy_h_to_d_async:
+        unsafe extern "C" fn(*mut c_void, *const c_void, usize, HipStream) -> HipError,
     pub hip_memcpy_d_to_h_async:
         unsafe extern "C" fn(*mut c_void, *mut c_void, usize, HipStream) -> HipError,
     pub hip_stream_create_with_flags: unsafe extern "C" fn(*mut HipStream, c_uint) -> HipError,
@@ -257,12 +263,15 @@ impl HipRuntimeApi {
                 hip_ctx_set_current: load_sym(raw_handle, c"hipCtxSetCurrent")?,
                 hip_mem_get_info: load_sym(raw_handle, c"hipMemGetInfo")?,
                 hip_malloc: load_sym(raw_handle, c"hipMalloc")?,
+                hip_malloc_managed: load_sym(raw_handle, c"hipMallocManaged")?,
+                hip_mem_advise: load_sym(raw_handle, c"hipMemAdvise")?,
                 hip_free: load_sym(raw_handle, c"hipFree")?,
                 hip_host_malloc: load_sym(raw_handle, c"hipHostMalloc")?,
                 hip_host_free: load_sym(raw_handle, c"hipHostFree")?,
                 hip_host_get_device_pointer: load_sym(raw_handle, c"hipHostGetDevicePointer")?,
                 hip_host_register: load_sym(raw_handle, c"hipHostRegister")?,
                 hip_host_unregister: load_sym(raw_handle, c"hipHostUnregister")?,
+                hip_memcpy_h_to_d_async: load_sym(raw_handle, c"hipMemcpyHtoDAsync")?,
                 hip_memcpy_d_to_h_async: load_sym(raw_handle, c"hipMemcpyDtoHAsync")?,
                 hip_stream_create_with_flags: load_sym(raw_handle, c"hipStreamCreateWithFlags")?,
                 hip_stream_destroy: load_sym(raw_handle, c"hipStreamDestroy")?,
