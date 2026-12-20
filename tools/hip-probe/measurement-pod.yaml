@@ -564,8 +564,14 @@ data:
 
     // Device kernel unit compiled via hipRTC (`prelude_hip.cuh` is prepended verbatim).
     const char* const FWE_PROBE_KERNEL_UNIT = R"HIP(
-    // 1-warp-per-row `IeeeLane32` Q8_0 x Q8_1 dot product (`fwe_f16_to_f32`, `fwe_dp4a`,
-    // `fwe_fma_f32`, and 32-lane xor butterfly `fwe_warp_reduce_sum_xor_f32`).
+    // 1-warp-per-row `IeeeLane32` (`ieee-lane32@v1`) `Q8_0 x Q8_1` dot product:
+    // - `Q8_0` block: 34 bytes `(u16 d_f16, i8 qs[32])`
+    // - `Q8_1` block: 36 bytes `(u16 d_f16, u16 s_f16, i8 qs[32])` (`qs[i] in -127..=127`)
+    // - 4 lanes per 32-element block, 8 blocks per wave step (`sub = lane & 3u`,
+    //   `kbx = (lane >> 2) + 8u * step`, 2 `fwe_dp4a` calls / 8 elements per lane),
+    //   `scale = fwe_ieee_mul_f32(fwe_f16_to_f32(w.d), fwe_f16_to_f32(y.d))`,
+    //   `lane_acc = fwe_fma_f32(scale, (float)sumi, lane_acc)`, and 32-lane xor butterfly
+    //   `fwe_warp_reduce_sum_xor_f32`.
     extern "C" __global__ void fwe_probe_q8_0_row_dot(
         const u8* __restrict__ w_bytes,
         const u8* __restrict__ x_bytes,
@@ -579,29 +585,32 @@ data:
 
         const u64 row_stride = (u64)n_blocks * 34ull;
         const u8* row_w = w_bytes + (u64)row * row_stride;
+        const u32 sub = lane & 3u;
+        const u32 elem_off = 8u * sub;
+        const u32 kbx_step = FWE_WARP / 4u;
 
         float lane_acc = 0.0f;
-        for (u32 b = lane; b < n_blocks; b += FWE_WARP) {
-            const u8* wb = row_w + (u64)b * 34ull;
-            const u8* xb = x_bytes + (u64)b * 40ull;
+        for (u32 kbx = (lane >> 2); kbx < n_blocks; kbx += kbx_step) {
+            const u8* wb = row_w + (u64)kbx * 34ull;
+            const u8* yb = x_bytes + (u64)kbx * 36ull;
 
             const u16 wd_bits = (u16)wb[0] | ((u16)wb[1] << 8);
+            const u16 yd_bits = (u16)yb[0] | ((u16)yb[1] << 8);
             const float wd = fwe_f16_to_f32(wd_bits);
-            const u32 xd_bits = (u32)xb[0] | ((u32)xb[1] << 8) | ((u32)xb[2] << 16) | ((u32)xb[3] << 24);
-            const float xd = fwe_uint_as_float(xd_bits);
+            const float yd = fwe_f16_to_f32(yd_bits);
 
             int sumi = 0;
-            for (u32 k = 0; k < 8u; ++k) {
-                const u32 wo = 2u + k * 4u;
-                const u32 xo = 8u + k * 4u;
+            for (u32 k = 0; k < 2u; ++k) {
+                const u32 wo = 2u + elem_off + k * 4u;
+                const u32 yo = 4u + elem_off + k * 4u;
                 const int wq = (int)((u32)wb[wo] | ((u32)wb[wo + 1u] << 8) |
                                      ((u32)wb[wo + 2u] << 16) | ((u32)wb[wo + 3u] << 24));
-                const int xq = (int)((u32)xb[xo] | ((u32)xb[xo + 1u] << 8) |
-                                     ((u32)xb[xo + 2u] << 16) | ((u32)xb[xo + 3u] << 24));
-                sumi = fwe_dp4a(wq, xq, sumi);
+                const int yq = (int)((u32)yb[yo] | ((u32)yb[yo + 1u] << 8) |
+                                     ((u32)yb[yo + 2u] << 16) | ((u32)yb[yo + 3u] << 24));
+                sumi = fwe_dp4a(wq, yq, sumi);
             }
 
-            const float scale = fwe_ieee_mul_f32(wd, xd);
+            const float scale = fwe_ieee_mul_f32(wd, yd);
             lane_acc = fwe_fma_f32(scale, (float)sumi, lane_acc);
         }
 
@@ -903,7 +912,7 @@ data:
         constexpr uint32_t N_ROWS = 64;
         constexpr uint32_t N_BLOCKS = 64;
         constexpr size_t W_BLOCK_BYTES = 34;
-        constexpr size_t X_BLOCK_BYTES = 40;
+        constexpr size_t X_BLOCK_BYTES = 36;
 
         std::vector<uint8_t> h_w(static_cast<size_t>(N_ROWS) * N_BLOCKS * W_BLOCK_BYTES);
         std::vector<uint8_t> h_x(static_cast<size_t>(N_BLOCKS) * X_BLOCK_BYTES);
@@ -917,27 +926,34 @@ data:
             return static_cast<uint32_t>((rng * 0x2545f4914f6cdd1dULL) >> 32);
         };
 
+        // Populate `Q8_1` activation blocks (`(u16 d_f16, u16 s_f16, i8 qs[32])`, `qs in -127..=127`).
         for (uint32_t b = 0; b < N_BLOCKS; ++b) {
-            uint8_t* xb = h_x.data() + static_cast<size_t>(b) * X_BLOCK_BYTES;
-            const float xd = (b == 3) ? bits_to_f32(0x00400001u)
-                                      : (0.0078125f * static_cast<float>((b % 17) + 1));
-            const uint32_t xd_u = f32_to_bits(xd);
-            std::memcpy(xb, &xd_u, 4);
-            const float xs = 0.0f;
-            std::memcpy(xb + 4, &xs, 4);
+            uint8_t* yb = h_x.data() + static_cast<size_t>(b) * X_BLOCK_BYTES;
+            uint16_t yd_f16 = 0x3000u;
+            if (b == 3) {
+                yd_f16 = 0x0007u; // f16 subnormal activation scale
+            } else {
+                const uint16_t exp = static_cast<uint16_t>(9 + (b % 7)) << 10;
+                const uint16_t frac = static_cast<uint16_t>(next_u32() & 0x03ffu);
+                yd_f16 = exp | frac;
+            }
+            yb[0] = static_cast<uint8_t>(yd_f16 & 0xffu);
+            yb[1] = static_cast<uint8_t>(yd_f16 >> 8);
+            yb[2] = 0u;
+            yb[3] = 0u;
             for (uint32_t q = 0; q < 32; ++q) {
-                const int8_t v = static_cast<int8_t>(static_cast<int>(next_u32() & 0xffu) - 128);
-                xb[8 + q] = static_cast<uint8_t>(v);
+                // `Q8_1` activations strictly span `-127..=127` (255 levels; `-128` is forbidden).
+                const int v_int = static_cast<int>(next_u32() % 255u) - 127;
+                yb[4 + q] = static_cast<uint8_t>(static_cast<int8_t>(v_int));
             }
         }
 
         for (uint32_t r = 0; r < N_ROWS; ++r) {
-            float lane_acc[32] = {};
             for (uint32_t b = 0; b < N_BLOCKS; ++b) {
                 uint8_t* wb = h_w.data() + (static_cast<size_t>(r) * N_BLOCKS + b) * W_BLOCK_BYTES;
                 uint16_t wd_f16 = 0x3400u;
                 if ((r + b) % 19 == 0) {
-                    wd_f16 = 0x0005u; // f16 subnormal
+                    wd_f16 = 0x0005u; // f16 subnormal weight scale
                 } else {
                     const uint16_t sign = ((r ^ b) & 1u) ? 0x8000u : 0x0000u;
                     const uint16_t exp = static_cast<uint16_t>(10 + ((r + 3 * b) % 8)) << 10;
@@ -953,21 +969,33 @@ data:
                             : static_cast<int8_t>(static_cast<int>(next_u32() & 0xffu) - 128);
                     wb[2 + q] = static_cast<uint8_t>(v);
                 }
+            }
 
-                const uint8_t* xb = h_x.data() + static_cast<size_t>(b) * X_BLOCK_BYTES;
-                uint32_t xd_u = 0;
-                std::memcpy(&xd_u, xb, 4);
-                const float wd = host_f16_to_f32(wd_f16);
-                const float xd = bits_to_f32(xd_u);
-
-                int32_t sumi = 0;
-                for (uint32_t q = 0; q < 32; ++q) {
-                    sumi += static_cast<int32_t>(static_cast<int8_t>(wb[2 + q])) *
-                            static_cast<int32_t>(static_cast<int8_t>(xb[8 + q]));
+            // Exact `fwe_core::ieee_lane32::lanes_q8_0` 32-lane reference (4 lanes/block, 8 blocks/step).
+            float lane_acc[32] = {};
+            const uint8_t* row_w = h_w.data() + static_cast<size_t>(r) * N_BLOCKS * W_BLOCK_BYTES;
+            for (uint32_t lane = 0; lane < 32; ++lane) {
+                const uint32_t kbx0 = lane / 4u;
+                const uint32_t sub = lane % 4u;
+                const uint32_t elem_off = 8u * sub;
+                float sum = 0.0f;
+                for (uint32_t kbx = kbx0; kbx < N_BLOCKS; kbx += 8u) {
+                    const uint8_t* wb = row_w + static_cast<size_t>(kbx) * W_BLOCK_BYTES;
+                    const uint8_t* yb = h_x.data() + static_cast<size_t>(kbx) * X_BLOCK_BYTES;
+                    const uint16_t wd_f16 =
+                        static_cast<uint16_t>(wb[0]) | (static_cast<uint16_t>(wb[1]) << 8);
+                    const uint16_t yd_f16 =
+                        static_cast<uint16_t>(yb[0]) | (static_cast<uint16_t>(yb[1]) << 8);
+                    int32_t sumi = 0;
+                    for (uint32_t k = 0; k < 8u; ++k) {
+                        const int32_t wq = static_cast<int32_t>(static_cast<int8_t>(wb[2 + elem_off + k]));
+                        const int32_t yq = static_cast<int32_t>(static_cast<int8_t>(yb[4 + elem_off + k]));
+                        sumi += wq * yq;
+                    }
+                    const float scale = host_ieee_mul(host_f16_to_f32(wd_f16), host_f16_to_f32(yd_f16));
+                    sum = std::fma(scale, static_cast<float>(sumi), sum);
                 }
-                const uint32_t lane = b & 31u;
-                const float scale = host_ieee_mul(wd, xd);
-                lane_acc[lane] = std::fma(scale, static_cast<float>(sumi), lane_acc[lane]);
+                lane_acc[lane] = sum;
             }
             ref_out[r] = host_butterfly_reduce_32(lane_acc);
         }
