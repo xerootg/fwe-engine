@@ -21,8 +21,8 @@ use fwe_formats::gguf::GgufFile;
 use fwe_glm5_fixture::{GOLDEN_JSON, tiny_glm5_gguf};
 use fwe_runtime::cache::LayerCache;
 use fwe_runtime::glm5_model::{
-    Glm5FfnWeights, Glm5KdaPrefixState, Glm5MixerWeights, Glm5PrefixSnapshot, Glm5Runner,
-    Glm5RunnerError, Glm5TrunkLayerWeights, Glm5WeightProvider,
+    Glm5FfnWeights, Glm5KdaPrefixState, Glm5MatrixOps, Glm5MixerWeights, Glm5PrefixSnapshot,
+    Glm5Runner, Glm5RunnerError, Glm5TrunkLayerWeights, Glm5WeightProvider, SequentialMatrixOps,
 };
 use fwe_runtime::runner::ModelRunner;
 use fwe_runtime::stage_digest::{StageDigest, StageId};
@@ -174,6 +174,7 @@ struct TinyGgufWeights {
     output_norm: Vec<f32>,
     lm_head: OwnedDot,
     layers: Vec<OwnedTrunkLayer>,
+    ops: SequentialMatrixOps,
 }
 
 fn read_dot(gguf: &mut GgufFile, name: &str) -> Result<OwnedDot, Box<dyn Error>> {
@@ -327,6 +328,7 @@ impl TinyGgufWeights {
             output_norm,
             lm_head,
             layers,
+            ops: SequentialMatrixOps,
         })
     }
 }
@@ -354,7 +356,10 @@ impl Glm5WeightProvider for TinyGgufWeights {
         Ok(())
     }
 
-    fn trunk_layer(&self, layer: usize) -> Result<Glm5TrunkLayerWeights<'_>, Glm5RunnerError> {
+    fn trunk_layer_and_ops(
+        &mut self,
+        layer: usize,
+    ) -> Result<(Glm5TrunkLayerWeights<'_>, &mut dyn Glm5MatrixOps), Glm5RunnerError> {
         let num_layers = self.layers.len();
         let lw = self
             .layers
@@ -488,16 +493,19 @@ impl Glm5WeightProvider for TinyGgufWeights {
             }
         };
 
-        Ok(Glm5TrunkLayerWeights {
-            hc_attn_fn: lw.hc_attn_fn.as_matrix(),
-            hc_attn: lw.hc_attn,
-            attn_norm: &lw.attn_norm,
-            mixer,
-            hc_ffn_fn: lw.hc_ffn_fn.as_matrix(),
-            hc_ffn: lw.hc_ffn,
-            ffn_norm: &lw.ffn_norm,
-            ffn,
-        })
+        Ok((
+            Glm5TrunkLayerWeights {
+                hc_attn_fn: lw.hc_attn_fn.as_matrix(),
+                hc_attn: lw.hc_attn,
+                attn_norm: &lw.attn_norm,
+                mixer,
+                hc_ffn_fn: lw.hc_ffn_fn.as_matrix(),
+                hc_ffn: lw.hc_ffn,
+                ffn_norm: &lw.ffn_norm,
+                ffn,
+            },
+            &mut self.ops,
+        ))
     }
 
     fn output_norm(&self) -> &[f32] {
@@ -505,7 +513,7 @@ impl Glm5WeightProvider for TinyGgufWeights {
     }
 
     fn project_lm_head(
-        &self,
+        &mut self,
         hidden: &[f32],
         xq_scratch: &mut [u8],
         logits_out: &mut [f32],
@@ -630,10 +638,10 @@ fn runner_matches_fork_mhc_dumps_and_all_three_golden_prompts_64_tokens() -> Tes
     //    the running `chain` digest (`opdump.cpp` steps `0..=64`).
     let golden = parse_golden()?;
     assert_eq!(golden.prompts.len(), 3);
-    runner.reset_indexer_cut_ties();
 
     for (p_idx, gp) in golden.prompts.iter().enumerate() {
         runner.reset(&mut weights)?;
+        assert_eq!((runner.router_ties(), runner.indexer_cut_ties()), (0, 0));
         let mut logits = runner.forward_columns(&mut weights, &gp.prompt)?.to_vec();
         assert_eq!(gp.generated.len(), 64);
         assert_eq!(gp.logits_fnv.len(), 65);
@@ -667,8 +675,13 @@ fn runner_matches_fork_mhc_dumps_and_all_three_golden_prompts_64_tokens() -> Tes
             gp.chain,
             "prompt {p_idx} chain FNV mismatch"
         );
+        assert_eq!(runner.router_ties(), 0, "prompt {p_idx} router ties");
+        assert_eq!(
+            runner.indexer_cut_ties(),
+            0,
+            "prompt {p_idx} indexer cut ties"
+        );
     }
-    assert_eq!(runner.indexer_cut_ties(), 0);
     Ok(())
 }
 
