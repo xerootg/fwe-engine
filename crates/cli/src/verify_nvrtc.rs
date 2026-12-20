@@ -666,5 +666,24 @@ mod tests {
             1,
         );
         assert!(verify_uncontracted_warp_reduce_ptx(&tight_fma_ptx, false).is_err());
+
+        // Line-delimited `.loc` debug directives without `;` must not hide `add.rn.f32` or `fma.*`.
+        let loc_valid_ptx = valid_ptx.replacen(
+            "add.rn.f32 \t%f4, %f3, %f10;",
+            ".loc 1 42 7\n\tadd.rn.f32 \t%f4, %f3, %f10;",
+            1,
+        );
+        assert_eq!(
+            verify_uncontracted_warp_reduce_ptx(&loc_valid_ptx, false),
+            Ok(())
+        );
+        let loc_fma_ptx = valid_ptx
+            .replacen("mul.f32 \t%f3, %f1, %f2;\n", "", 1)
+            .replacen(
+                "add.rn.f32 \t%f4, %f3, %f10;",
+                ".loc 1 42 7\n\tfma.rn.f32 \t%f4, %f1, %f2, %f10;",
+                1,
+            );
+        assert!(verify_uncontracted_warp_reduce_ptx(&loc_fma_ptx, false).is_err());
     }
 }
