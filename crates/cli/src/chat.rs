@@ -34,6 +34,10 @@ pub(crate) struct ChatCompletionRequest {
     pub(crate) stream: bool,
     #[serde(default)]
     pub(crate) stream_options: Option<StreamOptions>,
+    /// llama.cpp server extension: when present, a streamed answer carries a top-level
+    /// `timings` object on its last chunk, and on every chunk when `true`.
+    #[serde(default)]
+    pub(crate) timings_per_token: Option<bool>,
     #[serde(default)]
     pub(crate) stop: Option<StopParam>,
     #[serde(default)]
