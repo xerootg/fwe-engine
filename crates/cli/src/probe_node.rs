@@ -1048,6 +1048,17 @@ const fn is_leap_year(year: u32) -> bool {
     (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
+fn parse_ascii_digits_u32(slice: &str, field: &str, ts: &str) -> Result<u32, ProbeError> {
+    if slice.is_empty() || !slice.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ProbeError::InvalidReport(format!(
+            "invalid {field} in `{ts}`"
+        )));
+    }
+    slice
+        .parse()
+        .map_err(|_| ProbeError::InvalidReport(format!("invalid {field} in `{ts}`")))
+}
+
 fn validate_rfc3339_utc(ts: &str) -> Result<(), ProbeError> {
     let Some(body) = ts.strip_suffix('Z').or_else(|| ts.strip_suffix('z')) else {
         return Err(ProbeError::InvalidReport(format!(
@@ -1070,15 +1081,9 @@ fn validate_rfc3339_utc(ts: &str) -> Result<(), ProbeError> {
             "measured_at `{ts}` has malformed date separators"
         )));
     }
-    let year: u32 = date_part[0..4]
-        .parse()
-        .map_err(|_| ProbeError::InvalidReport(format!("invalid year in `{ts}`")))?;
-    let month: u32 = date_part[5..7]
-        .parse()
-        .map_err(|_| ProbeError::InvalidReport(format!("invalid month in `{ts}`")))?;
-    let day: u32 = date_part[8..10]
-        .parse()
-        .map_err(|_| ProbeError::InvalidReport(format!("invalid day in `{ts}`")))?;
+    let year = parse_ascii_digits_u32(&date_part[0..4], "year", ts)?;
+    let month = parse_ascii_digits_u32(&date_part[5..7], "month", ts)?;
+    let day = parse_ascii_digits_u32(&date_part[8..10], "day", ts)?;
     let max_day = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -1111,15 +1116,9 @@ fn validate_rfc3339_utc(ts: &str) -> Result<(), ProbeError> {
             "measured_at `{ts}` has malformed time separators"
         )));
     }
-    let hour: u32 = hms_part[0..2]
-        .parse()
-        .map_err(|_| ProbeError::InvalidReport(format!("invalid hour in `{ts}`")))?;
-    let minute: u32 = hms_part[3..5]
-        .parse()
-        .map_err(|_| ProbeError::InvalidReport(format!("invalid minute in `{ts}`")))?;
-    let second: u32 = hms_part[6..8]
-        .parse()
-        .map_err(|_| ProbeError::InvalidReport(format!("invalid second in `{ts}`")))?;
+    let hour = parse_ascii_digits_u32(&hms_part[0..2], "hour", ts)?;
+    let minute = parse_ascii_digits_u32(&hms_part[3..5], "minute", ts)?;
+    let second = parse_ascii_digits_u32(&hms_part[6..8], "second", ts)?;
     if hour > 23 || minute > 59 || second > 60 {
         return Err(ProbeError::InvalidReport(format!(
             "time out of bounds in `{ts}`"
@@ -1148,6 +1147,8 @@ struct NvidiaDeviceQuery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HipTargetHint<'a> {
     expected_vram_bytes: u64,
+    expected_gtt_bytes: u64,
+    system_memory_bytes: u64,
     expected_gfx: Option<&'a str>,
     expected_apu: Option<bool>,
 }
@@ -1169,8 +1170,23 @@ fn hip_device_matches_hint(
     {
         return false;
     }
+    if target_unified {
+        if hint.expected_vram_bytes == 0 && hint.expected_gtt_bytes == 0 {
+            return true;
+        }
+        let pools = [
+            hint.expected_vram_bytes,
+            hint.expected_gtt_bytes,
+            hint.expected_vram_bytes
+                .saturating_add(hint.expected_gtt_bytes),
+            hint.system_memory_bytes,
+        ];
+        return pools
+            .into_iter()
+            .any(|pool| pool > 0 && hip_total_bytes.abs_diff(pool) <= (pool / 16).max(64 * MIB));
+    }
     if hint.expected_vram_bytes == 0 {
-        return target_unified;
+        return false;
     }
     let tol = (hint.expected_vram_bytes / 16).max(64 * MIB);
     hip_total_bytes.abs_diff(hint.expected_vram_bytes) <= tol
@@ -1383,7 +1399,11 @@ where
     B: DeviceAllocator + Launch,
     C: DeviceCodeCompiler,
 {
-    let func = compile_and_load_stream_read_fn(backend, compiler, target)?;
+    let func = match compile_and_load_stream_read_fn(backend, compiler, target) {
+        Ok(f) => f,
+        Err(ProbeError::Backend(BackendError::HardwareUnavailable(_))) => return Ok(None),
+        Err(other) => return Err(other),
+    };
     step_down_gpu_bench(want_bench, avail_bytes, |bench_usize| {
         run_stream_read_pass_gbps(backend, func, bench_usize)
     })
@@ -1870,8 +1890,11 @@ fn read_kfd_topology_summary(
     let chosen = gpu_nodes
         .iter()
         .find(|n| want_dev_id.is_some() && n.device_id == want_dev_id)
-        .or_else(|| gpu_nodes.iter().find(|n| n.device_id.is_none()))
-        .or_else(|| gpu_nodes.first());
+        .or_else(|| {
+            (gpu_nodes.len() == 1)
+                .then(|| gpu_nodes.first().filter(|n| n.device_id.is_none()))
+                .flatten()
+        });
 
     let Some(node) = chosen else {
         return Ok(None);
@@ -2111,6 +2134,8 @@ fn probe_node_with(
             let kfd_is_apu = kfd.as_ref().is_some_and(|k| k.is_apu);
             let hip_hint = HipTargetHint {
                 expected_vram_bytes: vram,
+                expected_gtt_bytes: gtt,
+                system_memory_bytes: meminfo.mem_total_bytes,
                 expected_gfx: kfd.as_ref().and_then(|k| k.gfx_name.as_deref()),
                 expected_apu: kfd.as_ref().map(|k| k.is_apu),
             };
@@ -2363,19 +2388,28 @@ fn select_nvidia_pci_and_query<'a>(
                 .enumerate()
                 .filter(|(_, q)| match (is_uma, q.memory_total_bytes) {
                     (true, None) => true,
+                    (true, Some(mem)) => {
+                        let tol_caps = (caps.memory_bytes() / 16).max(64 * MIB);
+                        let tol_sys = (system_memory_bytes / 16).max(64 * MIB);
+                        mem.abs_diff(caps.memory_bytes()) <= tol_caps
+                            || mem.abs_diff(system_memory_bytes) <= tol_sys
+                    }
                     (false, Some(mem)) => {
                         let tol = (caps.memory_bytes() / 16).max(64 * MIB);
                         mem.abs_diff(caps.memory_bytes()) <= tol
                     }
-                    _ => false,
+                    (false, None) => false,
                 })
                 .collect()
         };
         let best = pool.into_iter().min_by_key(|(idx, q)| {
             let mem_diff = match (is_uma, q.memory_total_bytes) {
                 (true, None) => 0,
+                (true, Some(mem)) => mem
+                    .abs_diff(caps.memory_bytes())
+                    .min(mem.abs_diff(system_memory_bytes)),
                 (false, Some(mem)) => mem.abs_diff(caps.memory_bytes()),
-                _ => u64::MAX,
+                (false, None) => u64::MAX,
             };
             let sysfs_tie = u8::from(Some(q.pci_id.as_str()) != sysfs_pci_id);
             (mem_diff, sysfs_tie, *idx)
@@ -2435,12 +2469,24 @@ fn build_nvidia_probe_report(
     };
 
     if let Some((live_caps, measured_gpu_bw)) = live_cuda {
-        let vram_bytes = match live_caps.memory_topology() {
-            MemoryTopology::UnifiedFlat => None,
+        let (vram_bytes, normalized_memory_bytes) = match live_caps.memory_topology() {
+            MemoryTopology::UnifiedFlat => (None, system_memory_bytes),
             MemoryTopology::Discrete
             | MemoryTopology::UnifiedWithCarveOut
-            | MemoryTopology::TwoTierNuma => Some(live_caps.memory_bytes()),
+            | MemoryTopology::TwoTierNuma => {
+                (Some(live_caps.memory_bytes()), live_caps.memory_bytes())
+            }
         };
+        let normalized_caps = DeviceCapabilities::new(
+            DeviceKind::Cuda,
+            live_caps.name(),
+            live_caps.memory_topology(),
+            normalized_memory_bytes,
+            live_caps.sustained_bandwidth_gbps(),
+            live_caps.on_chip_sram_bytes(),
+            live_caps.supported_formats().to_vec(),
+            live_caps.supported_quants().to_vec(),
+        )?;
         let ts = if measured_gpu_bw.is_some() || cpu_bandwidth_gbps.is_some() {
             Some(runtime.now_rfc3339()?)
         } else {
@@ -2448,7 +2494,7 @@ fn build_nvidia_probe_report(
         };
         if measured_gpu_bw.is_some() {
             return NodeProbeReport::from_device_capabilities(
-                &live_caps,
+                &normalized_caps,
                 HostProbeContext {
                     arch,
                     driver: ProbeDriver::Nvidia,
@@ -2463,17 +2509,17 @@ fn build_nvidia_probe_report(
                 },
             );
         }
-        let sram_u64 = u64::try_from(live_caps.on_chip_sram_bytes())
+        let sram_u64 = u64::try_from(normalized_caps.on_chip_sram_bytes())
             .map_err(|_| ProbeError::InvalidReport("on_chip_sram_bytes overflow".to_owned()))?;
         return NodeProbeReport {
             arch,
             vendor: ProbeVendor::Nvidia,
             driver: ProbeDriver::Nvidia,
             pci_id,
-            device_name: live_caps.name().to_owned(),
+            device_name: normalized_caps.name().to_owned(),
             order_id: CUDA_REFERENCE_ORDER.order_id().to_owned(),
-            memory_topology: live_caps.memory_topology().into(),
-            memory_bytes: live_caps.memory_bytes(),
+            memory_topology: normalized_caps.memory_topology().into(),
+            memory_bytes: normalized_memory_bytes,
             system_memory_bytes,
             vram_bytes,
             gtt_bytes: None,
@@ -2821,7 +2867,8 @@ mod tests {
         let reparsed = NodeProbeReport::parse_json(&json_line)?;
         assert_eq!(reparsed.to_device_capabilities()?, Some(hopper_caps));
 
-        // Unified-memory NVIDIA SoC (`[N/A]` in `nvidia-smi` + PCI sysfs discovery without `nvidia-drm`).
+        // Unified-memory NVIDIA SoC (`[N/A]` in `nvidia-smi` + PCI sysfs discovery without `nvidia-drm`),
+        // both without live CUDA and with live CUDA reporting a smaller `cuMemGetInfo` pool than `MemTotal`.
         let pci_slot = sysfs.join("bus/pci/devices/0000:01:00.0");
         fs::create_dir_all(&pci_slot)?;
         fs::write(pci_slot.join("uevent"), "DRIVER=nvidia\nPCI_ID=10DE:2E12\n")?;
@@ -2832,13 +2879,45 @@ mod tests {
             ProbeArch::Arm64,
             4096,
             &StubRuntimeProbe {
-                nv_smi: vec![uma_smi],
+                nv_smi: vec![uma_smi.clone()],
                 ..Default::default()
             },
         )?;
         assert_eq!(uma_report.pci_id, "10de:2e12");
         assert_eq!(uma_report.vram_bytes, None);
         assert_eq!(uma_report.memory_topology, MemoryTopologyWire::UnifiedFlat);
+
+        let live_uma_caps = DeviceCapabilities::new(
+            DeviceKind::Cuda,
+            "NVIDIA Blackwell Integrated (sm_121)",
+            MemoryTopology::UnifiedFlat,
+            450_000_000_000,
+            273.0,
+            101_376,
+            vec![WeightFormat::GpuWarpIq4Xs],
+            CUDA_SUPPORTED_QUANTS.to_vec(),
+        )?;
+        let live_uma_report = probe_node_with(
+            &cfg,
+            ProbeArch::Arm64,
+            4096,
+            &StubRuntimeProbe {
+                nv_smi: vec![uma_smi],
+                live_cuda: Some((live_uma_caps, Some(273.0))),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(live_uma_report.pci_id, "10de:2e12");
+        assert_eq!(live_uma_report.vram_bytes, None);
+        assert_eq!(
+            live_uma_report.memory_topology,
+            MemoryTopologyWire::UnifiedFlat
+        );
+        assert_eq!(
+            live_uma_report.memory_bytes,
+            live_uma_report.system_memory_bytes
+        );
+        assert_eq!(live_uma_report.gpu_bandwidth_gbps, Some(273.0));
 
         // Heterogeneous multi-NVIDIA node: PCI slot 0 is a small 8 GiB display card (`10de:2504`),
         // while PCI slot 1 is a 48 GiB Ada card (`10de:26b9`, CUDA `FASTEST_FIRST` ordinal 0).
@@ -2934,6 +3013,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct MockCompiler {
         compiles: std::sync::atomic::AtomicU32,
+        unavailable: bool,
     }
 
     impl DeviceCodeCompiler for MockCompiler {
@@ -2947,6 +3027,11 @@ mod tests {
             target: &str,
             _opts: &CompileOptions,
         ) -> Result<CompiledModule, BackendError> {
+            if self.unavailable {
+                return Err(BackendError::HardwareUnavailable(
+                    "libhiprtc.so.7 not found on host",
+                ));
+            }
             self.compiles
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             CompiledModule::new(unit.name(), target, vec![0x7f, b'E', b'L', b'F'])
@@ -3075,6 +3160,22 @@ mod tests {
         assert_eq!(mock_gpu.loaded_modules, 1);
         assert_eq!(mock_gpu.launches, 5);
 
+        // Missing `libhiprtc.so.7` (`HardwareUnavailable` on compile) degrades cleanly to `Ok(None)`.
+        let missing_rtc = MockCompiler {
+            unavailable: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            measure_gpu_streaming_read_with_step_down_gbps(
+                &mut mock_gpu,
+                &missing_rtc,
+                &MockTarget,
+                16 * MIB,
+                512 * MIB,
+            )?,
+            None
+        );
+
         assert_eq!(format_unix_secs_rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(
             format_unix_secs_rfc3339(1_797_638_400),
@@ -3084,6 +3185,8 @@ mod tests {
         assert!(validate_rfc3339_utc("2024-02-29T23:59:59.125Z").is_ok());
         assert!(validate_rfc3339_utc("2026-02-29T00:00:00Z").is_err());
         assert!(validate_rfc3339_utc("2026-12-19T00:00:00+00:00").is_err());
+        assert!(validate_rfc3339_utc("+026-+1-+9T+0:+0:+0Z").is_err());
+        assert!(validate_rfc3339_utc("2026-+2-19T00:00:00Z").is_err());
 
         // CLI flag validation.
         assert!(parse_cli_args(&s_args(&["--no-bench", "--bench-mib", "64"]), None).is_err());
@@ -3283,6 +3386,23 @@ mod tests {
         assert_eq!(dual_amd_report.memory_bytes, 17_179_869_184);
         assert_eq!(dual_amd_report.gpu_bandwidth_gbps, None);
 
+        // If KFD omitted the discrete card's topology node while retaining the iGPU's tagged KFD
+        // node (`device_id 5710 != 29772`), KFD does not cross-attribute `gfx1036`/APU onto `1002:744c`.
+        fs::remove_dir_all(&kfd_dgpu)?;
+        let no_dgpu_kfd_report = probe_node_with(
+            &dual_amd_cfg,
+            ProbeArch::Amd64,
+            4096,
+            &StubRuntimeProbe::default(),
+        )?;
+        assert_eq!(no_dgpu_kfd_report.pci_id, "1002:744c");
+        assert_eq!(no_dgpu_kfd_report.device_name, "AMD GPU (1002:744c)");
+        assert_eq!(
+            no_dgpu_kfd_report.memory_topology,
+            MemoryTopologyWire::Discrete
+        );
+        assert_eq!(no_dgpu_kfd_report.memory_bytes, 17_179_869_184);
+
         // Discrete `amdgpu` (`!is_apu`, `gfx1100`) where `gtt > vram` reports physical GDDR6 `vram`
         // (16 GiB) as `memory_bytes` rather than `gtt` (64 GiB), and rejects `vram == 0`.
         let disc_amd_sysfs = dir.path().join("disc-amd-sys");
@@ -3365,6 +3485,34 @@ mod tests {
         assert_eq!(
             crat_report.memory_topology,
             MemoryTopologyWire::UnifiedWithCarveOut
+        );
+
+        // Live HIP on an APU with 4 GiB carve-out + 160 GiB GTT where ROCm `hipMemGetInfo` reports
+        // the 160 GiB GTT pool still matches `hip_device_matches_hint` and normalizes `memory_bytes` to 164 GiB.
+        let gtt_pool_hip_caps = DeviceCapabilities::new(
+            DeviceKind::Hip,
+            "AMD Radeon 8060S (gfx1151)",
+            MemoryTopology::UnifiedWithCarveOut,
+            171_798_691_840,
+            241.5,
+            65_536,
+            vec![WeightFormat::GpuWarpIq4Xs],
+            HIP_SUPPORTED_QUANTS.to_vec(),
+        )?;
+        let crat_live_report = probe_node_with(
+            &kfd_cfg,
+            ProbeArch::Amd64,
+            4096,
+            &StubRuntimeProbe {
+                live_hip: Some((gtt_pool_hip_caps, Some(241.5))),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(crat_live_report.device_name, "AMD Radeon 8060S (gfx1151)");
+        assert_eq!(crat_live_report.gpu_bandwidth_gbps, Some(241.5));
+        assert_eq!(
+            crat_live_report.memory_bytes,
+            4_294_967_296 + 171_798_691_840
         );
 
         fs::write(
