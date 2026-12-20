@@ -120,6 +120,15 @@ impl ProbeVendor {
             Self::Nvidia => "10de",
         }
     }
+
+    #[must_use]
+    const fn discovery_rank(self) -> u8 {
+        match self {
+            Self::Nvidia => 0,
+            Self::Amd => 1,
+            Self::Intel => 2,
+        }
+    }
 }
 
 /// Kernel GPU driver identifier.
@@ -563,6 +572,19 @@ impl NodeProbeReport {
                 if self.vram_bytes.is_none() || self.gtt_bytes.is_none() {
                     return Err(ProbeError::InvalidReport(
                         "amdgpu probe requires both vram_bytes and gtt_bytes".to_owned(),
+                    ));
+                }
+                if self.vram_bytes == Some(0) && self.gtt_bytes == Some(0) {
+                    return Err(ProbeError::InvalidReport(
+                        "amdgpu probe cannot report zero bytes for both vram_bytes and gtt_bytes"
+                            .to_owned(),
+                    ));
+                }
+                if self.memory_topology == MemoryTopologyWire::Discrete
+                    && self.vram_bytes == Some(0)
+                {
+                    return Err(ProbeError::InvalidReport(
+                        "discrete amdgpu probe requires positive vram_bytes".to_owned(),
                     ));
                 }
             }
@@ -1041,16 +1063,20 @@ fn parse_nvidia_smi_csv_line(line: &str) -> Result<NvidiaDeviceQuery, ProbeError
         ));
     }
     let mem_raw = mem_part.trim();
-    let memory_total_bytes = if mem_raw.eq_ignore_ascii_case("[N/A]")
-        || mem_raw.eq_ignore_ascii_case("N/A")
-        || mem_raw.eq_ignore_ascii_case("Not Supported")
+    let mem_unbracketed = mem_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .map(str::trim)
+        .unwrap_or(mem_raw);
+    let memory_total_bytes = if mem_unbracketed.eq_ignore_ascii_case("N/A")
+        || mem_unbracketed.eq_ignore_ascii_case("Not Supported")
     {
         None
     } else {
         let mib_str = mem_raw.strip_suffix("MiB").unwrap_or(mem_raw).trim();
         let mib: u64 = mib_str.parse().map_err(|_| {
             ProbeError::InvalidSysfs(format!(
-                "invalid nvidia-smi memory.total `{mem_raw}` (expected MiB integer or [N/A])"
+                "invalid nvidia-smi memory.total `{mem_raw}` (expected MiB integer or [N/A] / [Not Supported])"
             ))
         })?;
         if mib == 0 {
@@ -1154,20 +1180,20 @@ where
     run_bench
 }
 
-#[cfg(any(test, all(feature = "hip", target_os = "linux")))]
-fn step_down_hip_bench<F>(
+#[cfg(any(test, all(target_os = "linux", any(feature = "cuda", feature = "hip"))))]
+fn step_down_gpu_bench<F>(
     want_bench: u64,
-    total_bytes: u64,
+    avail_bytes: u64,
     mut try_bench: F,
 ) -> Result<Option<f64>, ProbeError>
 where
     F: FnMut(usize) -> Result<f64, ProbeError>,
 {
     let min_bench = 4 * MIB;
-    let mut candidate = want_bench.min(total_bytes / 2).max(min_bench);
+    let mut candidate = want_bench.min(avail_bytes / 2).max(min_bench);
     loop {
         let bench_usize = usize::try_from(candidate)
-            .map_err(|_| ProbeError::InvalidReport("HIP bench size overflow".to_owned()))?;
+            .map_err(|_| ProbeError::InvalidReport("GPU bench size overflow".to_owned()))?;
         match try_bench(bench_usize) {
             Ok(gbps) => return Ok(Some(gbps)),
             Err(ProbeError::Backend(BackendError::HardwareUnavailable(_))) => {
@@ -1232,8 +1258,8 @@ impl RuntimeAcceleratorProbe for LiveRuntimeProbe {
 
             let (free_vram, _) = gpu.vram_mem_info()?;
             drop(gpu);
-            let safe_bench = want_bench.min(free_vram / 2).max(4 * MIB);
-            let budget = safe_bench.saturating_add(32 * MIB);
+            let max_bench = want_bench.min(free_vram / 2).max(4 * MIB);
+            let budget = max_bench.saturating_add(32 * MIB);
             let mut bench_gpu = match CudaBackend::initialize_with_limits(0, budget, 256, 256) {
                 Ok(b) => b,
                 Err(BackendError::HardwareUnavailable(_)) => {
@@ -1252,25 +1278,22 @@ impl RuntimeAcceleratorProbe for LiveRuntimeProbe {
                 Err(other) => return Err(ProbeError::Backend(other)),
             };
             let target = bench_gpu.target().clone();
-            let bench_usize = usize::try_from(safe_bench)
-                .map_err(|_| ProbeError::InvalidReport("CUDA bench size overflow".to_owned()))?;
-            let gbps = measure_gpu_streaming_read_gbps(
-                &mut bench_gpu,
-                &NvrtcCompiler,
-                &target,
-                bench_usize,
-            )?;
+            let compiler = NvrtcCompiler;
+            let maybe_gbps = step_down_gpu_bench(want_bench, free_vram, |bench_usize| {
+                measure_gpu_streaming_read_gbps(&mut bench_gpu, &compiler, &target, bench_usize)
+            })?;
+            let bw_for_caps = maybe_gbps.unwrap_or_else(|| base_caps.sustained_bandwidth_gbps());
             let caps = DeviceCapabilities::new(
                 DeviceKind::Cuda,
                 base_caps.name(),
                 base_caps.memory_topology(),
                 base_caps.memory_bytes(),
-                gbps,
+                bw_for_caps,
                 sram_bytes,
                 base_caps.supported_formats().to_vec(),
                 base_caps.supported_quants().to_vec(),
             )?;
-            Ok(Some((caps, Some(gbps))))
+            Ok(Some((caps, maybe_gbps)))
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
@@ -1313,7 +1336,7 @@ impl RuntimeAcceleratorProbe for LiveRuntimeProbe {
 
             let compiler = HiprtcCompiler::new();
             let maybe_gbps =
-                step_down_hip_bench(want_bench, base_caps.memory_bytes(), |bench_usize| {
+                step_down_gpu_bench(want_bench, base_caps.memory_bytes(), |bench_usize| {
                     measure_gpu_streaming_read_gbps(&mut hip, &compiler, &target, bench_usize)
                 })?;
             let bw_for_caps = maybe_gbps.unwrap_or_else(|| base_caps.sustained_bandwidth_gbps());
@@ -1486,7 +1509,10 @@ const fn is_known_rdna_apu_arch(gfx: &str) -> bool {
     )
 }
 
-fn read_kfd_topology_summary(sysfs_root: &Path) -> Result<Option<KfdTopologySummary>, ProbeError> {
+fn read_kfd_topology_summary(
+    sysfs_root: &Path,
+    target_pci_id: &str,
+) -> Result<Option<KfdTopologySummary>, ProbeError> {
     let nodes_dir = sysfs_root
         .join("class")
         .join("kfd")
@@ -1508,11 +1534,21 @@ fn read_kfd_topology_summary(sysfs_root: &Path) -> Result<Option<KfdTopologySumm
     }
     node_dirs.sort_by_key(|(idx, _)| *idx);
 
+    struct RawKfdGpuNode {
+        device_id: Option<u64>,
+        cpu_cores_count: u64,
+        mem_banks_count: Option<u64>,
+        gfx_ver: u64,
+        lds_kb: u64,
+    }
+
+    let mut gpu_nodes: Vec<RawKfdGpuNode> = Vec::new();
     for (_idx, dir) in node_dirs {
         let Ok(props) = read_sysfs_string(&dir.join("properties")) else {
             continue;
         };
         let mut simd_count: u64 = 0;
+        let mut device_id: Option<u64> = None;
         let mut cpu_cores_count: u64 = 0;
         let mut mem_banks_count: Option<u64> = None;
         let mut gfx_ver: u64 = 0;
@@ -1527,6 +1563,7 @@ fn read_kfd_topology_summary(sysfs_root: &Path) -> Result<Option<KfdTopologySumm
             };
             match k {
                 "simd_count" => simd_count = v,
+                "device_id" if v > 0 => device_id = Some(v),
                 "cpu_cores_count" => cpu_cores_count = v,
                 "mem_banks_count" => mem_banks_count = Some(v),
                 "gfx_target_version" => gfx_ver = v,
@@ -1537,19 +1574,38 @@ fn read_kfd_topology_summary(sysfs_root: &Path) -> Result<Option<KfdTopologySumm
         if simd_count == 0 {
             continue;
         }
-        let gfx_arch = parse_kfd_gfx_target_version(gfx_ver)?;
-        let is_apu = cpu_cores_count > 0
-            || mem_banks_count == Some(0)
-            || gfx_arch
-                .as_ref()
-                .is_some_and(|g| is_known_rdna_apu_arch(g.as_str()));
-        return Ok(Some(KfdTopologySummary {
-            gfx_name: gfx_arch.map(|g| g.as_str().to_owned()),
-            lds_bytes: (lds_kb > 0).then(|| lds_kb.saturating_mul(1024)),
-            is_apu,
-        }));
+        gpu_nodes.push(RawKfdGpuNode {
+            device_id,
+            cpu_cores_count,
+            mem_banks_count,
+            gfx_ver,
+            lds_kb,
+        });
     }
-    Ok(None)
+
+    let want_dev_id = target_pci_id
+        .split_once(':')
+        .and_then(|(_, hex_dev)| u64::from_str_radix(hex_dev, 16).ok());
+    let chosen = gpu_nodes
+        .iter()
+        .find(|n| want_dev_id.is_some() && n.device_id == want_dev_id)
+        .or_else(|| gpu_nodes.iter().find(|n| n.device_id.is_none()))
+        .or_else(|| gpu_nodes.first());
+
+    let Some(node) = chosen else {
+        return Ok(None);
+    };
+    let gfx_arch = parse_kfd_gfx_target_version(node.gfx_ver)?;
+    let is_apu = node.cpu_cores_count > 0
+        || node.mem_banks_count == Some(0)
+        || gfx_arch
+            .as_ref()
+            .is_some_and(|g| is_known_rdna_apu_arch(g.as_str()));
+    Ok(Some(KfdTopologySummary {
+        gfx_name: gfx_arch.map(|g| g.as_str().to_owned()),
+        lds_bytes: (node.lds_kb > 0).then(|| node.lds_kb.saturating_mul(1024)),
+        is_apu,
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1558,6 +1614,7 @@ struct SysfsAccelerator {
     driver: ProbeDriver,
     pci_id: String,
     dev_dir: PathBuf,
+    vram_hint_bytes: u64,
 }
 
 fn parse_uevent_driver_and_pci(
@@ -1592,6 +1649,7 @@ fn parse_uevent_driver_and_pci(
 }
 
 fn discover_sysfs_accelerator(sysfs_root: &Path) -> Result<Option<SysfsAccelerator>, ProbeError> {
+    let mut candidates: Vec<SysfsAccelerator> = Vec::new();
     let drm_dir = sysfs_root.join("class").join("drm");
     if let Ok(read_dir) = fs::read_dir(&drm_dir) {
         let mut cards: Vec<(u32, PathBuf)> = Vec::new();
@@ -1628,53 +1686,77 @@ fn discover_sysfs_accelerator(sysfs_root: &Path) -> Result<Option<SysfsAccelerat
                     "`{pci_source}` does not match driver {driver:?}"
                 )));
             }
-            return Ok(Some(SysfsAccelerator {
+            let vram_hint_bytes = read_sysfs_string(&dev_dir.join("mem_info_vram_total"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            candidates.push(SysfsAccelerator {
                 vendor,
                 driver,
                 pci_id,
                 dev_dir,
-            }));
+                vram_hint_bytes,
+            });
         }
     }
 
-    // Headless NVIDIA nodes without `nvidia-drm` still expose `DRIVER=nvidia` under `bus/pci/devices`.
-    let pci_devices_dir = sysfs_root.join("bus").join("pci").join("devices");
-    if let Ok(read_dir) = fs::read_dir(&pci_devices_dir) {
-        let mut slots: Vec<(String, PathBuf)> = Vec::new();
-        for entry in read_dir.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                slots.push((name.to_owned(), entry.path()));
+    // Headless NVIDIA nodes (or dual-GPU nodes with an `amdgpu`/`xe` motherboard iGPU at `card0`
+    // and a discrete NVIDIA GPU without `nvidia-drm`) expose `DRIVER=nvidia` under `bus/pci/devices`.
+    if !candidates.iter().any(|c| c.vendor == ProbeVendor::Nvidia) {
+        let pci_devices_dir = sysfs_root.join("bus").join("pci").join("devices");
+        if let Ok(read_dir) = fs::read_dir(&pci_devices_dir) {
+            let mut slots: Vec<(String, PathBuf)> = Vec::new();
+            for entry in read_dir {
+                let entry = entry.map_err(|err| ProbeError::Io {
+                    path: pci_devices_dir.clone(),
+                    detail: err.to_string(),
+                })?;
+                if let Some(name) = entry.file_name().to_str() {
+                    slots.push((name.to_owned(), entry.path()));
+                }
             }
-        }
-        slots.sort_by(|a, b| a.0.cmp(&b.0));
+            slots.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for (_slot, dev_dir) in slots {
-            let Ok(uevent) = read_sysfs_string(&dev_dir.join("uevent")) else {
-                continue;
-            };
-            let Some((vendor, driver, pci_source)) = parse_uevent_driver_and_pci(&uevent, &dev_dir)
-            else {
-                continue;
-            };
-            if driver != ProbeDriver::Nvidia {
-                continue;
+            for (_slot, dev_dir) in slots {
+                let Ok(uevent) = read_sysfs_string(&dev_dir.join("uevent")) else {
+                    continue;
+                };
+                let Some((vendor, driver, pci_source)) =
+                    parse_uevent_driver_and_pci(&uevent, &dev_dir)
+                else {
+                    continue;
+                };
+                if driver != ProbeDriver::Nvidia {
+                    continue;
+                }
+                let (v_prefix, pci_id) = normalize_pci_id(&pci_source, vendor)?;
+                if v_prefix != vendor.expected_pci_vendor() {
+                    return Err(ProbeError::InvalidPciId(format!(
+                        "`{pci_source}` does not match driver {driver:?}"
+                    )));
+                }
+                candidates.push(SysfsAccelerator {
+                    vendor,
+                    driver,
+                    pci_id,
+                    dev_dir,
+                    vram_hint_bytes: 0,
+                });
+                break;
             }
-            let (v_prefix, pci_id) = normalize_pci_id(&pci_source, vendor)?;
-            if v_prefix != vendor.expected_pci_vendor() {
-                return Err(ProbeError::InvalidPciId(format!(
-                    "`{pci_source}` does not match driver {driver:?}"
-                )));
-            }
-            return Ok(Some(SysfsAccelerator {
-                vendor,
-                driver,
-                pci_id,
-                dev_dir,
-            }));
         }
     }
 
-    Ok(None)
+    // Select by `Nvidia > Amd > Intel` precedence (matching `fwe-operator` node scheduling),
+    // preferring larger dedicated `mem_info_vram_total` among multiple `amdgpu` devices (e.g.,
+    // discrete Radeon ahead of a motherboard AM5 iGPU) and preserving `cardN` order on ties.
+    candidates.sort_by_key(|c| {
+        (
+            c.vendor.discovery_rank(),
+            core::cmp::Reverse(c.vram_hint_bytes),
+        )
+    });
+    Ok(candidates.into_iter().next())
 }
 
 fn parse_required_sysfs_u64(dev_dir: &Path, file_name: &str) -> Result<u64, ProbeError> {
@@ -1745,7 +1827,7 @@ fn probe_node_with(
                         .to_owned(),
                 ));
             }
-            let kfd = read_kfd_topology_summary(&cfg.sysfs_root)?;
+            let kfd = read_kfd_topology_summary(&cfg.sysfs_root, &accel.pci_id)?;
 
             if let Some((live_caps, measured_gpu_bw)) = runtime.probe_live_hip(bench_bytes)? {
                 let ts = if measured_gpu_bw.is_some() || cpu_bandwidth_gbps.is_some() {
@@ -1801,15 +1883,20 @@ fn probe_node_with(
             }
 
             let is_apu = kfd.as_ref().is_some_and(|k| k.is_apu);
+            if !is_apu && vram == 0 {
+                return Err(ProbeError::InvalidSysfs(
+                    "discrete amdgpu reported zero bytes in mem_info_vram_total".to_owned(),
+                ));
+            }
             let topology = if is_apu {
                 MemoryTopology::UnifiedWithCarveOut
             } else {
                 MemoryTopology::Discrete
             };
             let memory_bytes = if is_apu {
-                vram.saturating_add(gtt).max(1)
+                vram.saturating_add(gtt)
             } else {
-                vram.max(gtt)
+                vram
             };
             let device_name = kfd
                 .as_ref()
@@ -2522,13 +2609,18 @@ mod tests {
         wrong_order.order_id = "cuda-mmvq-fourwarp-fastmath@028082ef8".to_owned();
         assert!(wrong_order.validated().is_err());
 
-        // Comma-containing GPU product names in `nvidia-smi` CSV output parse cleanly.
+        // Comma-containing GPU product names and bracketed `[Not Supported]` UMA sentinels in `nvidia-smi` CSV output parse cleanly.
         let comma_gpu = parse_nvidia_smi_csv_line(
             "0x280310DE, NVIDIA RTX 4000 Ada, Workstation Edition, 20480",
         )?;
         assert_eq!(comma_gpu.pci_id, "10de:2803");
         assert_eq!(comma_gpu.name, "NVIDIA RTX 4000 Ada, Workstation Edition");
         assert_eq!(comma_gpu.memory_total_bytes, Some(20_480 * MIB));
+
+        let bracketed_uma =
+            parse_nvidia_smi_csv_line("0x2E1210DE, NVIDIA Blackwell Integrated, [Not Supported]")?;
+        assert_eq!(bracketed_uma.pci_id, "10de:2e12");
+        assert_eq!(bracketed_uma.memory_total_bytes, None);
 
         // Unqueried NVIDIA sysfs device (both live CUDA and `nvidia-smi` absent) fails rather than fabricating UMA.
         let dir = tempfile::tempdir()?;
@@ -2549,6 +2641,85 @@ mod tests {
         assert!(
             probe_node_with(
                 &nv_unqueried_cfg,
+                ProbeArch::Amd64,
+                4096,
+                &StubRuntimeProbe::default(),
+            )
+            .is_err()
+        );
+
+        // Dual-GPU node with an `xe` or `amdgpu` motherboard iGPU at `card0` alongside a headless
+        // discrete NVIDIA GPU in `bus/pci/devices` selects NVIDIA (`Nvidia > Amd > Intel`).
+        let dual_sysfs = dir.path().join("dual-sys");
+        let dual_igpu = dual_sysfs.join("class/drm/card0/device");
+        fs::create_dir_all(&dual_igpu)?;
+        fs::write(dual_igpu.join("uevent"), "DRIVER=xe\nPCI_ID=8086:7D51\n")?;
+        let dual_nv_pci = dual_sysfs.join("bus/pci/devices/0000:01:00.0");
+        fs::create_dir_all(&dual_nv_pci)?;
+        fs::write(
+            dual_nv_pci.join("uevent"),
+            "DRIVER=nvidia\nPCI_ID=10DE:2803\n",
+        )?;
+        let dual_cfg = ProbeCliConfig {
+            sysfs_root: dual_sysfs,
+            proc_meminfo: meminfo_path.clone(),
+            bench_mib: None,
+        };
+        let dual_report = probe_node_with(
+            &dual_cfg,
+            ProbeArch::Amd64,
+            4096,
+            &StubRuntimeProbe {
+                nv_smi: Some(comma_gpu),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(dual_report.vendor, ProbeVendor::Nvidia);
+        assert_eq!(dual_report.driver, ProbeDriver::Nvidia);
+        assert_eq!(dual_report.pci_id, "10de:2803");
+        assert_eq!(
+            dual_report.order_id,
+            "cuda-mmvq-fourwarp-fastmath@028082ef8"
+        );
+
+        // Discrete `amdgpu` (`!is_apu`, `gfx1100`) where `gtt > vram` reports physical GDDR6 `vram`
+        // (16 GiB) as `memory_bytes` rather than `gtt` (64 GiB), and rejects `vram == 0`.
+        let disc_amd_sysfs = dir.path().join("disc-amd-sys");
+        let disc_card = disc_amd_sysfs.join("class/drm/card0/device");
+        fs::create_dir_all(&disc_card)?;
+        fs::write(
+            disc_card.join("uevent"),
+            "DRIVER=amdgpu\nPCI_ID=1002:744C\n",
+        )?;
+        fs::write(disc_card.join("mem_info_vram_total"), "17179869184\n")?;
+        fs::write(disc_card.join("mem_info_gtt_total"), "68719476736\n")?;
+        let disc_kfd = disc_amd_sysfs.join("class/kfd/kfd/topology/nodes/1");
+        fs::create_dir_all(&disc_kfd)?;
+        fs::write(
+            disc_kfd.join("properties"),
+            "cpu_cores_count 0\nsimd_count 192\nmem_banks_count 1\ngfx_target_version 110000\nlds_size_in_kb 64\n",
+        )?;
+        let disc_amd_cfg = ProbeCliConfig {
+            sysfs_root: disc_amd_sysfs,
+            proc_meminfo: meminfo_path.clone(),
+            bench_mib: None,
+        };
+        let disc_report = probe_node_with(
+            &disc_amd_cfg,
+            ProbeArch::Amd64,
+            4096,
+            &StubRuntimeProbe::default(),
+        )?;
+        assert_eq!(disc_report.device_name, "gfx1100");
+        assert_eq!(disc_report.memory_topology, MemoryTopologyWire::Discrete);
+        assert_eq!(disc_report.memory_bytes, 17_179_869_184);
+        assert_eq!(disc_report.vram_bytes, Some(17_179_869_184));
+        assert_eq!(disc_report.gtt_bytes, Some(68_719_476_736));
+
+        fs::write(disc_card.join("mem_info_vram_total"), "0\n")?;
+        assert!(
+            probe_node_with(
+                &disc_amd_cfg,
                 ProbeArch::Amd64,
                 4096,
                 &StubRuntimeProbe::default(),
@@ -2609,9 +2780,9 @@ mod tests {
             .is_err()
         );
 
-        // HIP free-memory step-down halves candidate buffer down to free capacity and falls back to `Ok(None)` below 4 MiB.
+        // GPU free-memory step-down halves candidate buffer down to free capacity and falls back to `Ok(None)` below 4 MiB.
         let mut tried_sizes = Vec::new();
-        let stepped = step_down_hip_bench(128 * MIB, 512 * MIB, |sz| {
+        let stepped = step_down_gpu_bench(128 * MIB, 512 * MIB, |sz| {
             tried_sizes.push(sz as u64);
             if (sz as u64) > 16 * MIB {
                 Err(ProbeError::Backend(BackendError::HardwareUnavailable(
@@ -2624,7 +2795,7 @@ mod tests {
         assert_eq!(stepped, Some(225.0));
         assert_eq!(tried_sizes, vec![128 * MIB, 64 * MIB, 32 * MIB, 16 * MIB]);
 
-        let exhausted = step_down_hip_bench(16 * MIB, 512 * MIB, |_sz| {
+        let exhausted = step_down_gpu_bench(16 * MIB, 512 * MIB, |_sz| {
             Err(ProbeError::Backend(BackendError::HardwareUnavailable(
                 "less than 4 MiB free",
             )))
