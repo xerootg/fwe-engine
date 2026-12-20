@@ -13,6 +13,7 @@ macro_rules! param_ptrs {
 }
 
 pub mod nvrtc;
+pub mod ptx_abi;
 pub mod qsa_bench;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod raii;
@@ -326,10 +327,17 @@ impl std::fmt::Debug for GemvKernels {
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 #[derive(Debug)]
+struct LoadedCudaModule {
+    raw: CudaModule,
+    kernels: std::collections::HashMap<String, Vec<ptx_abi::CudaParamKind>>,
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[derive(Debug)]
 struct ResolvedCudaFunction {
     module_index: usize,
     raw: CuFunction,
-    param_layout: Vec<(usize, usize)>,
+    param_specs: Vec<ptx_abi::CudaParamSpec>,
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -356,7 +364,7 @@ struct LiveCudaState {
     user_device_buffers: Vec<CudaBuffer>,
     user_host_buffers: Vec<(HostBuffer, CudaHostAllocation)>,
     registered_regions: Vec<CudaRegisteredRegion>,
-    user_modules: Vec<CudaModule>,
+    user_modules: Vec<LoadedCudaModule>,
     user_functions: Vec<ResolvedCudaFunction>,
 }
 
@@ -2622,34 +2630,30 @@ impl CudaBackend {
             .ok_or(BackendError::InvalidCapability(
                 "device pointer range overflow",
             ))?;
-        let contains = |base: u64, cap_bytes: usize| -> bool {
-            u64::try_from(cap_bytes)
-                .ok()
-                .and_then(|c| base.checked_add(c))
-                .is_some_and(|limit| start >= base && end <= limit)
-        };
-        if self
+        // Read-only registered host regions can only match read-only `DevicePtr` handles; a
+        // writable `DevicePtr::new(raw, len)` forged over a registered address is rejected.
+        let in_device = self
             .live
             .user_device_buffers
             .iter()
-            .any(|b| contains(b.device_ptr(), b.byte_len()))
-            || self
-                .live
-                .user_host_buffers
-                .iter()
-                .filter_map(|(_, h)| h.mapped_device_ptr())
-                .any(|dp| contains(dp.raw(), dp.byte_len()))
-            || self
-                .live
-                .registered_regions
-                .iter()
-                .any(|r| contains(r.device_ptr().raw(), r.byte_len()))
-            || self
-                .live
-                .matrices
-                .iter()
-                .any(|m| contains(m.buffer.device_ptr(), m.buffer.byte_len()))
-        {
+            .any(|b| range_contains(b.device_ptr(), b.byte_len(), start, end));
+        let in_mapped_host = self
+            .live
+            .user_host_buffers
+            .iter()
+            .filter_map(|(_, h)| h.mapped_device_ptr())
+            .any(|dp| range_contains(dp.raw(), dp.byte_len(), start, end));
+        let in_registered = self
+            .live
+            .registered_regions
+            .iter()
+            .any(|r| registered_range_matches(r.device_ptr(), ptr));
+        let in_matrices = self
+            .live
+            .matrices
+            .iter()
+            .any(|m| range_contains(m.buffer.device_ptr(), m.buffer.byte_len(), start, end));
+        if in_device || in_mapped_host || in_registered || in_matrices {
             Ok(())
         } else {
             Err(BackendError::InvalidCapability(
@@ -2657,6 +2661,26 @@ impl CudaBackend {
             ))
         }
     }
+}
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+fn range_contains(base: u64, cap_bytes: usize, start: u64, end: u64) -> bool {
+    u64::try_from(cap_bytes)
+        .ok()
+        .and_then(|c| base.checked_add(c))
+        .is_some_and(|limit| start >= base && end <= limit)
+}
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+fn registered_range_matches(reg_ptr: DevicePtr, query_ptr: DevicePtr) -> bool {
+    let Ok(len_u64) = u64::try_from(query_ptr.byte_len()) else {
+        return false;
+    };
+    let Some(end) = query_ptr.raw().checked_add(len_u64) else {
+        return false;
+    };
+    query_ptr.is_read_only()
+        && range_contains(reg_ptr.raw(), reg_ptr.byte_len(), query_ptr.raw(), end)
 }
 
 impl DeviceAllocator for CudaBackend {
@@ -2818,13 +2842,16 @@ impl DeviceAllocator for CudaBackend {
     fn free_device(&mut self, ptr: DevicePtr) -> Result<(), BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
-            let pos = self
-                .live
-                .user_device_buffers
-                .iter()
-                .position(|b| b.device_ptr() == ptr.raw() && b.byte_len() == ptr.byte_len())
+            let pos = (!ptr.is_read_only())
+                .then(|| {
+                    self.live
+                        .user_device_buffers
+                        .iter()
+                        .position(|b| b.device_ptr() == ptr.raw() && b.byte_len() == ptr.byte_len())
+                })
+                .flatten()
                 .ok_or(BackendError::InvalidCapability(
-                    "free_device called with unknown or sub-sliced CUDA DevicePtr",
+                    "free_device called with unknown, read-only, or sub-sliced CUDA DevicePtr",
                 ))?;
             self.live.stream.synchronize()?;
             let removed = self.live.user_device_buffers.swap_remove(pos);
@@ -2896,9 +2923,13 @@ impl Launch for CudaBackend {
     fn load_module(&mut self, module: &CompiledModule) -> Result<ModuleHandle, BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
+            let kernels = ptx_abi::parse_ptx_kernels(module.as_bytes())?;
             let loaded = CudaModule::from_compiled(Arc::clone(&self.live.ctx), module)?;
             let idx = self.live.user_modules.len();
-            self.live.user_modules.push(loaded);
+            self.live.user_modules.push(LoadedCudaModule {
+                raw: loaded,
+                kernels,
+            });
             Ok(ModuleHandle::new(idx))
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
@@ -2913,19 +2944,39 @@ impl Launch for CudaBackend {
     fn function(&mut self, module: ModuleHandle, name: &CStr) -> Result<FnHandle, BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
-            let cuda_mod = self
+            let name_str = name.to_str().map_err(|_| {
+                BackendError::InvalidCapability("CUDA kernel symbol name must be valid UTF-8")
+            })?;
+            let loaded_mod = self
                 .live
                 .user_modules
                 .get(module.index())
                 .ok_or(BackendError::InvalidCapability("invalid CUDA ModuleHandle"))?;
-            let raw_fn = cuda_mod.get_function(name)?;
-            // SAFETY: `raw_fn` was just resolved from `cuda_mod` and remains live for `self`.
-            let param_layout = unsafe { cuda_mod.query_function_params(raw_fn)? };
+            let param_kinds =
+                loaded_mod
+                    .kernels
+                    .get(name_str)
+                    .ok_or(BackendError::InvalidCapability(
+                        "CUDA kernel symbol missing from PTX metadata",
+                    ))?;
+            let raw_fn = loaded_mod.raw.get_function(name)?;
+            // SAFETY: `raw_fn` was just resolved from `loaded_mod.raw` and remains live for `self`.
+            let param_layout = unsafe { loaded_mod.raw.query_function_params(raw_fn)? };
+            if param_layout.len() != param_kinds.len() {
+                return Err(BackendError::InvalidCapability(
+                    "CUDA driver parameter count disagrees with PTX `.entry` declaration",
+                ));
+            }
+            let param_specs = param_layout
+                .into_iter()
+                .zip(param_kinds.iter().copied())
+                .map(|((offset, size), kind)| ptx_abi::CudaParamSpec::new(offset, size, kind))
+                .collect::<Result<Vec<_>, _>>()?;
             let idx = self.live.user_functions.len();
             self.live.user_functions.push(ResolvedCudaFunction {
                 module_index: module.index(),
                 raw: raw_fn,
-                param_layout,
+                param_specs,
             });
             Ok(FnHandle::new(idx))
         }
@@ -2964,18 +3015,20 @@ impl Launch for CudaBackend {
                 .ok_or(BackendError::InvalidCapability("invalid CUDA FnHandle"))?;
             let mod_idx = resolved.module_index;
             let raw_fn = resolved.raw;
-            let mut packed = pack_kernel_args(args, &resolved.param_layout)?;
-            let cuda_mod =
+            let mut packed = ptx_abi::pack_cuda_kernel_args(args, &resolved.param_specs)?;
+            let loaded_mod =
                 self.live
                     .user_modules
                     .get(mod_idx)
                     .ok_or(BackendError::InvalidCapability(
                         "CUDA module handle out of bounds",
                     ))?;
-            // SAFETY: `raw_fn` belongs to live `cuda_mod`, `packed` matches its `cuFuncGetParamInfo`
-            // layout, and every `DevPtr` in `args` was validated against live allocations in `self`.
+            // SAFETY: `raw_fn` belongs to live `loaded_mod.raw`, `packed` matches its
+            // `cuFuncGetParamInfo` + PTX pointer/access ABI, and every pointer parameter in `args`
+            // was required to be a `DevPtr` (or `NullDevPtr`) validated against live allocations
+            // with read-only regions barred from writable pointer slots.
             unsafe {
-                cuda_mod.launch_3d_packed(
+                loaded_mod.raw.launch_3d_packed(
                     raw_fn,
                     grid,
                     block,
@@ -3047,59 +3100,6 @@ impl DigestHook for CudaBackend {
     }
 }
 
-/// Packs typed [`KernelArg`] values into a zero-initialized parameter bank matching `expected`
-/// `(offset, size)` metadata queried from `cuFuncGetParamInfo` for
-/// `CU_LAUNCH_PARAM_BUFFER_POINTER` + `CU_LAUNCH_PARAM_BUFFER_SIZE`.
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
-fn pack_kernel_args(
-    args: &[KernelArg],
-    expected: &[(usize, usize)],
-) -> Result<Vec<u8>, BackendError> {
-    if args.len() != expected.len() {
-        return Err(BackendError::InvalidCapability(
-            "kernel launch argument count does not match compiled function signature",
-        ));
-    }
-    let write_arg = |dst: &mut [u8], arg: KernelArg| match arg {
-        KernelArg::DevPtr(p) => dst.copy_from_slice(&p.raw().to_ne_bytes()),
-        KernelArg::NullDevPtr => dst.copy_from_slice(&0u64.to_ne_bytes()),
-        KernelArg::U32(v) => dst.copy_from_slice(&v.to_ne_bytes()),
-        KernelArg::I32(v) => dst.copy_from_slice(&v.to_ne_bytes()),
-        KernelArg::U64(v) => dst.copy_from_slice(&v.to_ne_bytes()),
-        KernelArg::I64(v) => dst.copy_from_slice(&v.to_ne_bytes()),
-        KernelArg::F32(v) => dst.copy_from_slice(&v.to_ne_bytes()),
-    };
-    let arg_size = |arg: KernelArg| -> usize {
-        match arg {
-            KernelArg::DevPtr(_)
-            | KernelArg::NullDevPtr
-            | KernelArg::U64(_)
-            | KernelArg::I64(_) => 8,
-            KernelArg::U32(_) | KernelArg::I32(_) | KernelArg::F32(_) => 4,
-        }
-    };
-
-    let mut total_bytes = 0usize;
-    for (&arg, &(offset, size)) in args.iter().zip(expected.iter()) {
-        if arg_size(arg) != size {
-            return Err(BackendError::InvalidCapability(
-                "kernel launch argument byte width does not match compiled function parameter",
-            ));
-        }
-        let end = offset
-            .checked_add(size)
-            .ok_or(BackendError::InvalidCapability(
-                "kernel parameter layout offset overflow",
-            ))?;
-        total_bytes = total_bytes.max(end);
-    }
-    let mut buf = vec![0u8; total_bytes];
-    for (&arg, &(offset, size)) in args.iter().zip(expected.iter()) {
-        write_arg(&mut buf[offset..offset + size], arg);
-    }
-    Ok(buf)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3139,20 +3139,40 @@ mod tests {
     #[test]
     fn pack_kernel_args_enforces_abi_layout_and_zeroes_alignment_padding()
     -> Result<(), BackendError> {
-        let ptr = DevicePtr::new(0x1234_5678_9abc_def0, 64)?;
-        let args = [KernelArg::U32(0x1122_3344), KernelArg::DevPtr(ptr)];
-        let layout = [(0usize, 4usize), (8usize, 8usize)];
+        use crate::ptx_abi::{CudaParamKind, CudaParamSpec, pack_cuda_kernel_args};
 
-        let packed = pack_kernel_args(&args, &layout)?;
+        let rw_ptr = DevicePtr::new(0x1234_5678_9abc_def0, 64)?;
+        let ro_ptr = DevicePtr::new_read_only(0x1234_5678_9abc_def0, 64)?;
+        let args = [KernelArg::U32(0x1122_3344), KernelArg::DevPtr(rw_ptr)];
+        let specs = [
+            CudaParamSpec::new(0, 4, CudaParamKind::Scalar)?,
+            CudaParamSpec::new(8, 8, CudaParamKind::Pointer { writable: true })?,
+        ];
+
+        let packed = pack_cuda_kernel_args(&args, &specs)?;
         assert_eq!(packed.len(), 16);
         assert_eq!(&packed[0..4], &0x1122_3344u32.to_ne_bytes());
         assert_eq!(&packed[4..8], &[0, 0, 0, 0]);
         assert_eq!(&packed[8..16], &0x1234_5678_9abc_def0u64.to_ne_bytes());
 
-        // Wrong count, wrong scalar width, or >8-byte struct parameter must all be rejected.
-        assert!(pack_kernel_args(&args[..1], &layout).is_err());
-        assert!(pack_kernel_args(&args, &[(0, 8), (8, 8)]).is_err());
-        assert!(pack_kernel_args(&[KernelArg::U64(1)], &[(0, 16)]).is_err());
+        // Read-only `DevicePtr` or `KernelArg::U64` passed to a writable pointer slot is rejected.
+        assert!(
+            pack_cuda_kernel_args(&[KernelArg::U32(1), KernelArg::DevPtr(ro_ptr)], &specs).is_err()
+        );
+        assert!(
+            pack_cuda_kernel_args(&[KernelArg::U32(1), KernelArg::U64(ro_ptr.raw())], &specs)
+                .is_err()
+        );
+
+        // Wrong count, wrong scalar width, or >8-byte aggregate parameter must all be rejected.
+        assert!(pack_cuda_kernel_args(&args[..1], &specs).is_err());
+        let bad_width = [
+            CudaParamSpec::new(0, 8, CudaParamKind::Scalar)?,
+            CudaParamSpec::new(8, 8, CudaParamKind::Pointer { writable: false })?,
+        ];
+        assert!(pack_cuda_kernel_args(&args, &bad_width).is_err());
+        let agg = [CudaParamSpec::new(0, 16, CudaParamKind::Aggregate)?];
+        assert!(pack_cuda_kernel_args(&[KernelArg::U64(1)], &agg).is_err());
         Ok(())
     }
 
@@ -3180,6 +3200,30 @@ mod tests {
             classify_cuda_memory_topology(false, false, false),
             MemoryTopology::Discrete
         );
+    }
+
+    #[test]
+    fn registered_range_matches_enforces_read_only_and_bounds() -> Result<(), BackendError> {
+        let reg = DevicePtr::new_read_only(0x7000_0000, 128)?;
+        assert!(registered_range_matches(reg, reg));
+        assert!(registered_range_matches(reg, reg.slice(16, 48)?));
+
+        // A writable `DevicePtr` forged over a read-only registered region must be rejected.
+        let forged_writable = DevicePtr::new(0x7000_0000, 128)?;
+        assert!(!registered_range_matches(reg, forged_writable));
+        let forged_sub = DevicePtr::new(0x7000_0010, 48)?;
+        assert!(!registered_range_matches(reg, forged_sub));
+
+        // Out-of-bounds and wrapping read-only ranges must also be rejected.
+        let past_end = DevicePtr::new_read_only(0x7000_0000, 129)?;
+        assert!(!registered_range_matches(reg, past_end));
+        let shifted = DevicePtr::new_read_only(0x7000_0060, 48)?;
+        assert!(!registered_range_matches(reg, shifted));
+        let before_start = DevicePtr::new_read_only(0x6fff_fff0, 32)?;
+        assert!(!registered_range_matches(reg, before_start));
+        assert!(DevicePtr::new_read_only(u64::MAX - 7, 16).is_err());
+        assert!(!range_contains(u64::MAX - 7, 16, u64::MAX - 7, u64::MAX));
+        Ok(())
     }
 
     #[cfg(not(feature = "cuda"))]

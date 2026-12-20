@@ -9,8 +9,9 @@
 //!   model's expert bytes, so every group caches the same fraction of its experts.
 //! - **Slots.** Byte stride: a slot is the record rounded up to the slot alignment (4 KiB pages,
 //!   or 2 MiB when the bank sits on huge pages), never padded further to a quant block size.
-//!   A group of `n` slots takes `stride * (n + 1)` bytes: one slot past the end stays free for
-//!   kernels that read beyond the last expert.
+//!   A cached group of `n` slots (`n > 0`) takes `stride * (n + 1)` bytes: one slot past the end
+//!   stays free for kernels that read beyond the last expert. A group whose budget share fits
+//!   fewer than `n_used` slots gets `n_slots == 0` (uncached) and takes zero region bytes.
 //! - **Recency.** Every group keeps its slots in one list, least recently used first. A hit moves
 //!   its slot to the tail; a filled slot goes to the tail.
 //! - **Eviction.** [`EvictionPolicy::Lru`] takes the head, and a hit buys a resident expert up to
@@ -20,8 +21,8 @@
 //!   planned use and are rescaled by `2^(-t / h)` whenever the clock `t` (unique ids planned since
 //!   the last rescale) reaches the half-life `h`. Under LFU the fork's second-chance counter is
 //!   kept but never read by the victim search, so LFU has no second-chance parameter here.
-//! - **Protection.** The experts selected in the last four distinct layers looked up may still be
-//!   read by the accelerator, so LFU never evicts them ([`ExpertBank::protect`]).
+//! - **Protection.** The experts selected in the last four distinct cached layers looked up may
+//!   still be read by the accelerator, so LFU never evicts them ([`ExpertBank::select`]).
 //! - **Scan resistance.** A plan with `promote == false` (a prefill batch) into a full group
 //!   leaves the hits where they are and parks its fills at the head, so a long prompt does not
 //!   evict the working set of the generation that follows.
@@ -38,8 +39,7 @@
 //! layer, experts a remote tier takes out of a plan, the accelerator-memory tier's exchanges,
 //! slots the memory valve parks, the self-prefetch's untraced early plan of a layer's own
 //! experts, the switch that makes every prefill fill promote, and the protection-window moves of
-//! prediction lookups. A group too small for one token is an error here; the fork
-//! leaves such a group uncached. Slots always use byte stride; the fork's block-padded stride
+//! prediction lookups. Slots always use byte stride; the fork's block-padded stride
 //! (byte stride off) is not offered.
 
 use core::fmt;
@@ -179,10 +179,21 @@ impl GroupGeometry {
         self.n_slots
     }
 
-    /// Bytes the group's region takes: its slots plus the one free slot past the end.
+    /// Whether the group holds bank slots (`n_slots > 0`).
+    #[must_use]
+    pub const fn is_cached(&self) -> bool {
+        self.n_slots > 0
+    }
+
+    /// Bytes the group's region takes: zero when uncached (`n_slots == 0`), otherwise its
+    /// slots plus the one free slot past the end.
     #[must_use]
     pub const fn region_bytes(&self) -> u64 {
-        self.slot_stride * (self.n_slots as u64 + 1)
+        if self.n_slots == 0 {
+            0
+        } else {
+            self.slot_stride * (self.n_slots as u64 + 1)
+        }
     }
 }
 
@@ -197,8 +208,9 @@ impl BankGeometry {
     /// Splits `budget_bytes` among `layouts` by their share of the expert bytes and gives each
     /// group as many slots as fit, at most one per `(layer, expert)`.
     ///
-    /// `slot_align` must be a power of two. A group that would get fewer slots than the experts
-    /// one token selects in a layer cannot serve a token and is an error.
+    /// `slot_align` must be a power of two. A group whose budget share fits fewer slots than the
+    /// `n_used` experts one token selects in a layer cannot serve a token from the bank and gets
+    /// `n_slots == 0` (uncached), matching the fork's group sizing.
     pub fn plan(
         budget_bytes: u64,
         slot_align: u64,
@@ -251,14 +263,8 @@ impl BankGeometry {
             // n slots fit when stride * (n + 1) <= budget; the stride is a multiple of the
             // alignment, so the region needs no rounding of its own.
             let fit = (budget / slot_stride).saturating_sub(1).min(max_slots);
-            let n_slots = u32::try_from(fit).map_err(|_| BankError::SizeOverflow)?;
-            if n_slots < n_used {
-                return Err(BankError::GroupTooSmall {
-                    first_layer: layout.layers[0],
-                    n_slots,
-                    n_used,
-                });
-            }
+            let fit = u32::try_from(fit).map_err(|_| BankError::SizeOverflow)?;
+            let n_slots = if fit < n_used { 0 } else { fit };
             groups.push(GroupGeometry {
                 layers: layout.layers,
                 record_bytes: layout.record_bytes,
@@ -315,11 +321,6 @@ pub enum BankError {
     LayerOutOfRange(u32),
     LayerInTwoGroups(u32),
     SizeOverflow,
-    GroupTooSmall {
-        first_layer: u32,
-        n_slots: u32,
-        n_used: u32,
-    },
     /// The layer belongs to no group of the bank.
     UnknownLayer(u32),
     ExpertOutOfRange {
@@ -363,14 +364,6 @@ impl fmt::Display for BankError {
             Self::LayerOutOfRange(l) => write!(f, "expert bank: layer {l} is out of range"),
             Self::LayerInTwoGroups(l) => write!(f, "expert bank: layer {l} is in two groups"),
             Self::SizeOverflow => write!(f, "expert bank: size overflow"),
-            Self::GroupTooSmall {
-                first_layer,
-                n_slots,
-                n_used,
-            } => write!(
-                f,
-                "expert bank: the group of layer {first_layer} gets {n_slots} slots, fewer than the {n_used} one token uses"
-            ),
             Self::UnknownLayer(l) => write!(f, "expert bank: layer {l} is in no group"),
             Self::ExpertOutOfRange { layer, expert } => {
                 write!(
@@ -469,7 +462,11 @@ struct GroupBank {
 impl GroupBank {
     fn new(geometry: &GroupGeometry, n_expert: u32, lfu: bool) -> Self {
         let n = geometry.n_slots;
-        let keys = geometry.layers.len() * n_expert as usize;
+        let keys = if n == 0 {
+            0
+        } else {
+            geometry.layers.len() * n_expert as usize
+        };
         Self {
             layers: geometry.layers.clone(),
             n_slots: n,
@@ -479,8 +476,8 @@ impl GroupBank {
             next: (0..n)
                 .map(|s| if s + 1 < n { s + 1 } else { NIL })
                 .collect(),
-            head: 0,
-            tail: n - 1,
+            head: if n == 0 { NIL } else { 0 },
+            tail: if n == 0 { NIL } else { n - 1 },
             n_filled: 0,
             chance: vec![0; n as usize],
             frequency: vec![0.0; if lfu { keys } else { 0 }],
@@ -619,19 +616,43 @@ impl ExpertBank {
         }
     }
 
+    fn count_distinct(&mut self, ids: &[u32]) -> usize {
+        self.next_generation();
+        let mut selected = 0;
+        for &e in ids {
+            if self.seen[e as usize] != self.seen_gen {
+                self.seen[e as usize] = self.seen_gen;
+                selected += 1;
+            }
+        }
+        selected
+    }
+
+    /// Whether `layer`'s group holds bank slots (`n_slots > 0`).
+    pub fn is_layer_cached(&self, layer: u32) -> Result<bool, BankError> {
+        let (g, _) = self.locate(layer)?;
+        Ok(self.groups[g].n_slots > 0)
+    }
+
     /// Records that the accelerator may read `layer`'s selected `ids` from their slots until
-    /// four other layers have been looked up. Every lookup protects its layer before it plans.
+    /// four other cached layers have been looked up. Uncached layers hold no bank slots and never
+    /// enter the protection window.
     fn protect(&mut self, layer: u32, ids: &[u32]) -> Result<(), BankError> {
-        self.locate(layer)?;
+        let (g, _) = self.locate(layer)?;
         self.check_ids(layer, ids)?;
-        self.window.protect(layer, ids);
+        if self.groups[g].n_slots > 0 {
+            self.window.protect(layer, ids);
+        }
         Ok(())
     }
 
-    /// The slot holding `(layer, expert)`, if resident.
+    /// The slot holding `(layer, expert)`, if resident. Always `Ok(None)` for an uncached group.
     pub fn resident_slot(&self, layer: u32, expert: u32) -> Result<Option<u32>, BankError> {
         let (g, local) = self.locate(layer)?;
         self.check_ids(layer, &[expert])?;
+        if self.groups[g].n_slots == 0 {
+            return Ok(None);
+        }
         let s = self.groups[g].slot_of[local * self.n_expert as usize + expert as usize];
         Ok((s != NIL).then_some(s))
     }
@@ -658,7 +679,7 @@ impl ExpertBank {
         }
         self.fills.clear();
         let g = &mut self.groups[gi];
-        if self.uniq.len() > g.n_slots as usize {
+        if g.n_slots == 0 || self.uniq.len() > g.n_slots as usize {
             return Err(BankError::TooManyExperts {
                 layer,
                 selected: self.uniq.len(),
@@ -825,23 +846,34 @@ pub enum RoutingKind {
 /// The effect of one selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection<'a> {
-    /// The bank planned the selection.
+    /// The bank planned the selection into slots of a cached group.
     Planned(FillPlan<'a>),
     /// The selection only looked the bank up.
     Looked { selected: usize, hits: usize },
+    /// The layer's group is uncached (`n_slots == 0`); no slots or protection-window entries
+    /// were touched, and every distinct expert in `ids` must be served outside the bank.
+    Uncached { selected: usize },
 }
 
 impl ExpertBank {
     /// Applies the experts `ids` that `layer` selected on the path `kind`, the way the fork's
     /// cache does: decode lookups protect their layer and plan (promoting unless the batch is
     /// larger than 32 tokens' worth of selections); a prefill-bank batch protects its layer
-    /// and only looks up; a staged batch only looks up.
+    /// and only looks up; a staged batch only looks up. When `layer` belongs to an uncached
+    /// (`0`-slot) group, validates `ids` and returns [`Selection::Uncached`] without disturbing
+    /// cached groups or the protection window.
     pub fn select(
         &mut self,
         layer: u32,
         kind: RoutingKind,
         ids: &[u32],
     ) -> Result<Selection<'_>, BankError> {
+        let (g, _) = self.locate(layer)?;
+        if self.groups[g].n_slots == 0 {
+            self.check_ids(layer, ids)?;
+            let selected = self.count_distinct(ids);
+            return Ok(Selection::Uncached { selected });
+        }
         match kind {
             RoutingKind::Decode | RoutingKind::DecodeColumns => {
                 self.protect(layer, ids)?;
@@ -859,6 +891,10 @@ impl ExpertBank {
     fn look_up(&mut self, layer: u32, ids: &[u32]) -> Result<Selection<'_>, BankError> {
         let (g, local) = self.locate(layer)?;
         self.check_ids(layer, ids)?;
+        if self.groups[g].n_slots == 0 {
+            let selected = self.count_distinct(ids);
+            return Ok(Selection::Uncached { selected });
+        }
         self.next_generation();
         let base = local * self.n_expert as usize;
         let (mut selected, mut hits) = (0, 0);
@@ -922,7 +958,14 @@ mod tests {
                 order.push(s);
                 s = g.next[s as usize];
             }
-            assert_eq!(order.last().copied(), Some(g.tail));
+            if g.n_slots == 0 {
+                assert_eq!(g.head, NIL);
+                assert_eq!(g.tail, NIL);
+                assert!(g.slot_of.is_empty());
+                assert!(g.frequency.is_empty());
+            } else {
+                assert_eq!(order.last().copied(), Some(g.tail));
+            }
             order.sort_unstable();
             assert_eq!(order, (0..g.n_slots).collect::<Vec<_>>());
             let filled = g.key_of.iter().filter(|&&k| k != NIL).count();
@@ -1211,14 +1254,16 @@ mod tests {
             BankGeometry::plan(1 << 20, 4096, r, vec![l(vec![0, 1])?, l(vec![1])?]).err(),
             Some(BankError::LayerInTwoGroups(1))
         );
-        assert_eq!(
-            BankGeometry::plan(4096 * 2, 4096, r, vec![l(vec![0])?]).err(),
-            Some(BankError::GroupTooSmall {
-                first_layer: 0,
-                n_slots: 1,
-                n_used: 2
-            })
-        );
+        // A group whose budget fits fewer than `n_used` slots becomes uncached (`0` slots, `0` region bytes).
+        let uncached = BankGeometry::plan(4096 * 2, 4096, r, vec![l(vec![0])?])?;
+        assert_eq!(uncached.groups()[0].n_slots(), 0);
+        assert!(!uncached.groups()[0].is_cached());
+        assert_eq!(uncached.groups()[0].region_bytes(), 0);
+        // Once at least `n_used` slots fit (`stride * (2 + 1)`), the group is cached.
+        let cached = BankGeometry::plan(4096 * 3, 4096, r, vec![l(vec![0])?])?;
+        assert_eq!(cached.groups()[0].n_slots(), 2);
+        assert!(cached.groups()[0].is_cached());
+        assert_eq!(cached.groups()[0].region_bytes(), 4096 * 3);
         assert_eq!(
             BankGroupLayout::new(vec![0], 4097, 4096).err(),
             Some(BankError::BadRecord {
@@ -1229,6 +1274,132 @@ mod tests {
         // Never more slots than keys.
         let g = BankGeometry::plan(1 << 30, 4096, r, vec![l(vec![0])?])?;
         assert_eq!(g.groups()[0].n_slots(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn uncached_groups_allocate_zero_region_and_serve_without_disturbing_cached_groups()
+    -> TestResult {
+        // Mixed 3-group model at a 2048 MiB budget: the 39-layer and 2-layer groups fit >= 8
+        // slots, while layer 11's single-layer group fits only 4 (< n_used = 8) -> 0 slots.
+        let mut main_layers: Vec<u32> = (3..=10).collect();
+        main_layers.extend(13..=43);
+        let mk_layouts = || -> Result<Vec<BankGroupLayout>, BankError> {
+            Ok(vec![
+                BankGroupLayout::new(main_layers.clone(), 8_060_928, 8_060_928)?,
+                BankGroupLayout::new(vec![11], 10_878_976, 10_878_976)?,
+                BankGroupLayout::new(vec![12, 44], 9_306_112, 9_306_112)?,
+            ])
+        };
+
+        let runtime_geom = BankGeometry::plan(
+            2048 << 20,
+            2 << 20,
+            Routing::new(46, 288, 8)?,
+            mk_layouts()?,
+        )?;
+        let runtime_slots: Vec<(u32, bool, u64)> = runtime_geom
+            .groups()
+            .iter()
+            .map(|g| (g.n_slots(), g.is_cached(), g.region_bytes()))
+            .collect();
+        assert_eq!(
+            runtime_slots,
+            [
+                (233, true, 8_388_608 * 234),
+                (0, false, 0),
+                (10, true, 10_485_760 * 11),
+            ]
+        );
+
+        // Placement-planner mode (`n_used == 1`): the 4-slot group stays cached (`4 >= 1`),
+        // and a 0-byte budget produces `[0, 0, 0]` cleanly in one multi-group call.
+        let place_geom = BankGeometry::plan(
+            2048 << 20,
+            2 << 20,
+            Routing::new(46, 288, 1)?,
+            mk_layouts()?,
+        )?;
+        let place_slots: Vec<u32> = place_geom
+            .groups()
+            .iter()
+            .map(GroupGeometry::n_slots)
+            .collect();
+        assert_eq!(place_slots, [233, 4, 10]);
+
+        let zero_geom = BankGeometry::plan(0, 2 << 20, Routing::new(46, 288, 8)?, mk_layouts()?)?;
+        assert!(
+            zero_geom
+                .groups()
+                .iter()
+                .all(|g| g.n_slots() == 0 && g.region_bytes() == 0)
+        );
+
+        // Build a compact mixed bank (`n_used == 4`): group 0 (layers 0..5) gets 5 slots, while
+        // group 1 (layers 5..9) fits only 3 (< `n_used`) -> 0 slots (uncached).
+        let mixed_layouts = vec![
+            BankGroupLayout::new((0..5).collect(), 4096, 4096)?,
+            BankGroupLayout::new((5..9).collect(), 65_536, 65_536)?,
+        ];
+        // Total payload = 5 * 8 * 4096 + 4 * 8 * 65_536 = 163_840 + 2_097_152 = 2_260_992.
+        // At 3/20 budget (339_149 B): group 0 gets 24_576 B (`24_576 / 4096 - 1 = 5 >= 4` slots),
+        // group 1 gets 314_572 B (`314_572 / 65_536 - 1 = 3 < 4` -> 0 slots).
+        let mixed_geom = BankGeometry::plan(339_149, 4096, Routing::new(9, 8, 4)?, mixed_layouts)?;
+        assert_eq!(mixed_geom.groups()[0].n_slots(), 5);
+        assert_eq!(mixed_geom.groups()[1].n_slots(), 0);
+        assert_eq!(mixed_geom.groups()[1].region_bytes(), 0);
+
+        let mut b = ExpertBank::new(&mixed_geom, LFU);
+        assert_eq!(b.is_layer_cached(0), Ok(true));
+        assert_eq!(b.is_layer_cached(5), Ok(false));
+        assert_eq!(b.is_layer_cached(9), Err(BankError::UnknownLayer(9)));
+        assert_eq!(b.resident_slot(5, 0), Ok(None));
+        assert_eq!(
+            b.resident_slot(5, 8),
+            Err(BankError::ExpertOutOfRange {
+                layer: 5,
+                expert: 8
+            })
+        );
+
+        // Fill and protect 4 of the 5 slots of group 0 across cached layers 2 and 3.
+        b.select(2, RoutingKind::Decode, &[0, 1])?;
+        b.select(3, RoutingKind::Decode, &[2, 3])?;
+
+        // Run every `RoutingKind` across four distinct uncached layers `5..9` (enough distinct
+        // layers to overwrite the entire `PROTECTED_LAYERS == 4` ring if uncached layers ever
+        // entered it): each returns `Selection::Uncached` and leaves `ProtectedWindow` untouched.
+        assert_eq!(
+            b.select(5, RoutingKind::Decode, &[3, 1, 3])?,
+            Selection::Uncached { selected: 2 }
+        );
+        assert_eq!(
+            b.select(6, RoutingKind::DecodeColumns, &[0, 1, 2, 3, 4, 5, 6, 7])?,
+            Selection::Uncached { selected: 8 }
+        );
+        assert_eq!(
+            b.select(7, RoutingKind::PromptBank, &[2, 2, 6])?,
+            Selection::Uncached { selected: 2 }
+        );
+        assert_eq!(
+            b.select(8, RoutingKind::PromptStaged, &[])?,
+            Selection::Uncached { selected: 0 }
+        );
+        assert_eq!(
+            b.select(5, RoutingKind::Decode, &[8]),
+            Err(BankError::ExpertOutOfRange {
+                layer: 5,
+                expert: 8
+            })
+        );
+
+        // Layers 2 and 3 still occupy 4 of the 5 slots of group 0 and remain protected in the
+        // 4-layer window, leaving only 1 evictable slot when layer 0 requests 2 misses.
+        assert_eq!(
+            b.select(0, RoutingKind::Decode, &[6, 7]),
+            Err(BankError::NoEvictableSlot { layer: 0 })
+        );
+        check_invariants(&b);
         Ok(())
     }
 }

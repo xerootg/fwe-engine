@@ -996,15 +996,19 @@ impl CudaModule {
         ctx: Arc<CudaContext>,
         compiled: &CompiledModule,
     ) -> Result<Self, BackendError> {
-        let bytes = compiled.as_bytes();
-        if bytes.last().copied() == Some(0) {
-            Self::load_ptx_bytes(ctx, bytes)
-        } else {
-            let mut nul_terminated = Vec::with_capacity(bytes.len() + 1);
-            nul_terminated.extend_from_slice(bytes);
-            nul_terminated.push(0);
-            Self::load_ptx_bytes(ctx, &nul_terminated)
+        let mut bytes = compiled.as_bytes();
+        while bytes.last().copied() == Some(0) {
+            bytes = &bytes[..bytes.len() - 1];
         }
+        if bytes.is_empty() || bytes.contains(&0) {
+            return Err(BackendError::InvalidCapability(
+                "PTX buffer passed to cuModuleLoadData is empty or contains an interior NUL byte",
+            ));
+        }
+        let mut nul_terminated = Vec::with_capacity(bytes.len() + 1);
+        nul_terminated.extend_from_slice(bytes);
+        nul_terminated.push(0);
+        Self::load_ptx_bytes(ctx, &nul_terminated)
     }
 
     fn load_ptx_bytes(ctx: Arc<CudaContext>, nul_ptx: &[u8]) -> Result<Self, BackendError> {
