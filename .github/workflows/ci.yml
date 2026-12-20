@@ -89,3 +89,5 @@ jobs:
           key: hiprtc
       - name: Compile every kernel unit for gfx1151
         run: cargo run -p fwe-cli --features hip -- verify-hip-rtc --arch gfx1151
+      - name: Verify HIP measurement pod manifest matches probe sources
+        run: python3 tools/hip-probe/render_manifest.py --check
