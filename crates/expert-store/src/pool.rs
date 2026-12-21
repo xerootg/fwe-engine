@@ -319,9 +319,12 @@ impl ReadPool {
         // the run pointer before this store may still follow it, to read a job or a field of
         // the run; it added itself to the count before that read, so the count read after
         // this store sees it, and the caller waits. A worker that reads the pointer after
-        // this store finds no run, or the next one, and touches nothing of this one; it may
-        // still be on its way out when the next run starts, which is why the count is read
-        // again after the store and not before.
+        // this store finds no run and touches nothing of this one. No worker is inside the
+        // run when the next one starts: this call returns only after the count read zero,
+        // and the next run starts only after that. The count is read after the store and not
+        // before because a worker can enter between an earlier read of the count and the
+        // store, and read the pointer before the store: it follows this run, and that read
+        // did not see it.
         shared.run.store(ptr::null_mut(), Ordering::SeqCst);
         while shared.workers_inside() != 0 {
             hint::spin_loop();
