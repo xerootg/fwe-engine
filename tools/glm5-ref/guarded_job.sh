@@ -25,6 +25,12 @@
 #   --stop-gib N          stopped under N GiB of MemAvailable (default 20)
 #   --start-psi N         not started with memory pressure some avg10 over N (default 5)
 #   --stop-psi N          stopped with it over N on two samples in a row (default 5)
+#   --pressure-of CMD     a shell command that prints the path of the memory.pressure file of the
+#                         work that must not be slowed, found at run time (for example from the
+#                         server's process). A job with a memory cap needs it: a job at its high
+#                         limit stalls on that limit, which the system-wide pressure counts, so a
+#                         capped job is judged by that work's pressure instead and is not started
+#                         when the file is not found. Both pressures are logged at every sample.
 #   --node N[:GIB]        a NUMA node whose MemFree and FilePages are logged every ten seconds;
 #                         with GIB, stopped when its MemFree has fallen by more than GIB GiB
 #                         since the start
@@ -73,7 +79,7 @@ amount() { [[ $2 =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "$1 must be a number of Gi
 self=$0
 [[ $self == */* ]] && self=$(cd "$(dirname "$self")" && pwd -P)/$(basename "$self")
 pass=("$self")
-dir=. lock= under= after= relief= decode_log= detach=
+dir=. lock= under= after= relief= decode_log= pressure_of= detach=
 quiet_minutes=0 start_gib=60 relief_gib=60 stop_gib=20 start_psi=5 stop_psi=5
 decode_drop=20 decode_minutes=1 memory_high=
 declare -A watched node_drop free_start free_run pages_start pages_run
@@ -119,6 +125,7 @@ while (($#)); do
         --after) take after "${2-}" "$1"; shift 2 ;;
         --relief) take relief "${2-}" "$1"; shift 2 ;;
         --decode-log) take decode_log "${2-}" "$1"; shift 2 ;;
+        --pressure-of) take pressure_of "${2-}" "$1"; shift 2 ;;
         --start-gib) take start_gib "${2-}" "$1"; whole "$1" "$start_gib"; shift 2 ;;
         --relief-gib) take relief_gib "${2-}" "$1"; whole "$1" "$relief_gib"; shift 2 ;;
         --stop-gib) take stop_gib "${2-}" "$1"; whole "$1" "$stop_gib"; shift 2 ;;
@@ -160,6 +167,16 @@ dir=$(cd -- "$dir" && pwd -P)
 log=$dir/$name.log
 dec=$dir/decode-$name.log
 stopped=$dir/$name.stopped
+# watched_pressure: the memory.pressure of the work that must not be slowed, when its path is
+# asked for. A capped job is judged by it, so it has to be there before anything starts.
+watched_pressure=
+if [[ $pressure_of ]]; then
+    watched_pressure=$(bash -c "$pressure_of" 2>/dev/null | head -n 1)
+fi
+if [[ $memory_high && ! -r $watched_pressure ]]; then
+    echo "NOT STARTED: a job with a memory cap is judged by the memory.pressure of the work that must not be slowed, and --pressure-of did not find it ('${watched_pressure:-nothing}')" >> "$log"
+    exit 3
+fi
 
 # The job runs where it was asked to, each step a re-execution that carries the options on:
 # in a tmux session of its own, then in a transient scope with a memory high limit, then under
@@ -207,6 +224,17 @@ fi
 
 mem() { awk '/MemAvailable/ {print $2}' /proc/meminfo; }
 psi() { awk '/^some/ { sub("avg10=", "", $2); print $2 }' /proc/pressure/memory; }
+# watched_psi: the some avg10 of the watched work's memory.pressure, nothing when it is not there
+watched_psi() { awk '/^some/ { sub("avg10=", "", $2); print $2 }' "$watched_pressure" 2>/dev/null; }
+# judged_psi: what the job is judged by: the watched work's pressure under a cap, the system's
+# without one
+judged_psi() {
+    if [[ $memory_high ]]; then
+        watched_psi
+    else
+        psi
+    fi
+}
 # node_kb N COUNTER: a counter of a NUMA node's meminfo, in kB; gib KIB: the same in GiB
 node_kb() { awk -v n="$1" -v c="$2" '$1 == "Node" && $2 == n && $3 == c ":" { print $4 }' "/sys/devices/system/node/node$1/meminfo"; }
 gib() { awk -v kb="$1" 'BEGIN { printf "%.2f", kb / 1048576 }'; }
@@ -339,6 +367,9 @@ state() {
     echo "--- $1 $(date -u +%FT%TZ)"
     free -g | sed -n 1,2p
     echo "memory pressure some: $(grep '^some' /proc/pressure/memory)"
+    if [[ $pressure_of ]]; then
+        echo "watched memory pressure some: $(grep '^some' "$watched_pressure" 2>/dev/null || echo "not found: $watched_pressure")"
+    fi
     [[ $scope_stat ]] && echo "scope$(scope_line)"
     for n in "${nodes[@]}"; do
         echo "NUMA node $n: $(grep -E 'MemFree|FilePages' "/sys/devices/system/node/node$n/meminfo" | awk '{ print $3, $4, $5 }' | tr '\n' ' ')"
@@ -365,7 +396,12 @@ fi
 } >> "$log" 2>&1
 refused=
 (( $(mem) >= start_gib * 1048576 )) || refused+=" MemAvailable under $start_gib GiB;"
-over "$(psi)" "$start_psi" && refused+=" memory pressure some avg10 over $start_psi;"
+judged=$(judged_psi)
+if [[ -z $judged ]]; then
+    refused+=" no memory pressure to judge by;"
+elif over "$judged" "$start_psi"; then
+    refused+=" memory pressure some avg10 over $start_psi;"
+fi
 for n in "${nodes[@]}"; do
     if [[ -n ${free_start[$n]:-} ]] && over "${free_start[$n]}" "$(gib "$(node_kb "$n" MemFree)")"; then
         refused+=" NUMA node $n MemFree under ${free_start[$n]} GiB;"
@@ -464,7 +500,11 @@ signal() {
         now=$(date -u +%FT%T)
         a=$(( $(mem) / 1048576 ))
         p=$(psi)
+        w=$(watched_psi)
         line="$now MemAvailable_GiB=$a PSI_some_avg10=$p"
+        [[ $pressure_of ]] && line+=" watched_PSI_some_avg10=${w:-none}"
+        q=$p
+        [[ $memory_high ]] && q=$w
         for n in "${nodes[@]}"; do
             free[$n]=$(node_kb "$n" MemFree)
             pages[$n]=$(node_kb "$n" FilePages)
@@ -477,8 +517,13 @@ signal() {
             bash -c "$relief" >> "$log" 2>&1
         fi
         if (( a < stop_gib )); then stop "MemAvailable under $stop_gib GiB"; fi
-        if over "$p" "$stop_psi"; then high=$((high + 1)); else high=0; fi
-        if (( high >= 2 )); then stop "memory pressure some avg10 over $stop_psi on two samples in a row"; fi
+        if [[ -n $q ]] && over "$q" "$stop_psi"; then high=$((high + 1)); else high=0; fi
+        if (( high >= 2 )); then
+            if [[ $memory_high ]]; then
+                stop "the watched work's memory pressure some avg10 over $stop_psi on two samples in a row"
+            fi
+            stop "memory pressure some avg10 over $stop_psi on two samples in a row"
+        fi
         for n in "${nodes[@]}"; do
             if [[ -n ${free_run[$n]:-} ]] && over "${free_run[$n]}" "$(gib "${free[$n]}")"; then
                 stop "NUMA node $n MemFree under ${free_run[$n]} GiB"

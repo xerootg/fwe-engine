@@ -83,6 +83,18 @@ $G --dir "$T" --file-pages 0 100000 0 t-pages -- sh -c 'sleep 30' > "$T/pages.ou
 check "guard stop on a node's file pages (exit 149)" \
     "[[ $s == 149 ]] && grep -q 'NUMA node 0 file pages over 0 GiB' '$T/t-pages.log'"
 
+# the pressure a job is judged by: the watched work's under a memory cap, the system's without
+printf 'some avg10=9.99 avg60=0.00 avg300=0.00 total=0\n' > "$T/pressure"
+$G --dir "$T" --pressure-of "echo $T/pressure" t-watched -- sh -c 'sleep 12' > "$T/watched.out" 2>&1; s=$?
+check "pressure: without a cap the watched work's pressure is logged and does not stop the job (exit 0)" \
+    "[[ $s == 0 ]] && grep -q 'PSI_some_avg10=.*watched_PSI_some_avg10=9.99' '$T/t-watched.log'"
+$G --dir "$T" --memory-high 50G t-cap-nopressure -- true > "$T/cap-nopressure.out" 2>&1; s=$?
+check "pressure: a capped job is not started without the watched work's pressure (exit 3)" \
+    "[[ $s == 3 ]] && grep -q 'NOT STARTED: a job with a memory cap is judged by the memory.pressure' '$T/t-cap-nopressure.log'"
+$G --dir "$T" --memory-high 50G --pressure-of false t-cap-nopressure2 -- true > "$T/cap-nopressure2.out" 2>&1; s=$?
+check "pressure: a capped job is not started when that pressure is not found (exit 3)" \
+    "[[ $s == 3 ]] && grep -q 'did not find it' '$T/t-cap-nopressure2.log'"
+
 # the command leaves a process behind on purpose: it is ended and counted
 $G --dir "$T" t-leftover -- sh -c 'sleep 40 & echo started-one' > "$T/leftover.out" 2>&1; s=$?
 check "a process the command left is ended and counted" \
@@ -172,13 +184,20 @@ check "signal: no sleeper left after the script ended" '[[ -z "$(pgrep -f "^slee
 
 # the cap: a job with --memory-high runs inside its own scope, as the user, under the prefix
 if sudo -n true 2>/dev/null && command -v systemd-run >/dev/null; then
-    $G --dir "$T" --memory-high 50G --under 'nice -n 5' --node 0 t-cap -- sh -c 'echo "cap-run $(id -un) $(nice) $(cut -d: -f3 /proc/self/cgroup)"; sleep 12' > "$T/cap.out" 2>&1; s=$?
+    # the system's own pressure file stands in for the watched work's: the same lines
+    $G --dir "$T" --memory-high 50G --pressure-of 'echo /proc/pressure/memory' --under 'nice -n 5' --node 0 t-cap -- \
+        sh -c 'echo "cap-run $(id -un) $(nice) $(cut -d: -f3 /proc/self/cgroup)"; sleep 12' > "$T/cap.out" 2>&1; s=$?
     check "cap: job exit 0 inside its scope, as this user, under the prefix" \
         "[[ $s == 0 ]] && grep -q \"^cap-run $(id -un) 5 /system.slice/fwe-t-cap.scope\" '$T/t-cap.log'"
     check "cap: the scope's own accounting is in the state and the ten-second lines" \
         "grep -q '^scope scope_file_GiB=' '$T/t-cap.log' && grep -q 'MemAvailable_GiB=.*scope_file_GiB=.*scope_mem_GiB=.*scope_high=' '$T/t-cap.log'"
-    $G --dir "$T" --memory-high 50G t-cap -- true > "$T/captwice.out" 2>&1; s=$?
+    $G --dir "$T" --memory-high 50G --pressure-of 'echo /proc/pressure/memory' t-cap -- true > "$T/captwice.out" 2>&1; s=$?
     check "cap: a name with a log is still refused (exit 2)" "[[ $s == 2 ]]"
+    printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' > "$T/pressure-cap"
+    $G --dir "$T" --memory-high 50G --pressure-of "echo $T/pressure-cap" t-cap-pressure -- \
+        sh -c "sleep 3; printf 'some avg10=9.99 avg60=0.00 avg300=0.00 total=0\\n' > $T/pressure-cap; sleep 40" > "$T/cap-pressure.out" 2>&1; s=$?
+    check "cap: the watched work's pressure over 5 on two samples stops the job (exit 149)" \
+        "[[ $s == 149 ]] && grep -q \"GUARD: stopping t-cap-pressure: the watched work's memory pressure some avg10 over 5 on two samples in a row\" '$T/t-cap-pressure.log'"
 else
     echo "SKIP cap (no passwordless sudo and systemd-run here)"
 fi

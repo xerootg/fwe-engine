@@ -6,18 +6,19 @@ fork's CPU build at the commit and flags pinned in `docs/spec/glm-5.3-flash/READ
 | File | What it does |
 |---|---|
 | `build_fork.sh FORK_DIR` | CPU-only build of the fork with the pinned flags into `FORK_DIR/build-cpu`. |
-| `run_fork.sh FORK_DIR OUT [THREADS]` | Generates the tiny GGUF (`cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny`), builds `opdump`, and makes `OUT/golden.json`. Fails unless the golds are identical at 1 and THREADS threads and with the eval callback observing the graph, and unless the tie detector finds no tie. |
-| `opdump.cpp` | Greedy decode of every prompt in `prompts.txt` with a logit digest per step, each prompt in its own context or all as parallel sequences of one (`--seqs`); the tie detector; raw f32 dumps of named graph tensors and of the unnamed inputs of the fused KDA ops (`--dump NAMES --out DIR`). Usage in its header. |
+| `run_fork.sh FORK_DIR OUT [THREADS]` | Generates the tiny GGUF (`cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny`), builds `opdump`, gathers its documents into `OUT/golden.json`. Fails unless the golds are identical at 1 and THREADS threads and with the eval callback observing the graph, and unless the tie detector finds no tie. |
+| `opdump.cpp` | Greedy decode of every prompt in `prompts.txt` with a logit digest per step, each prompt in its own context or all as parallel sequences of one (`--seqs`); the tie detector; raw f32 dumps of named graph tensors and of the unnamed inputs of the fused KDA ops (`--dump NAMES --out DIR`). Prints one JSON document per prompt, on a line, the moment that prompt is done, so a stopped run keeps the prompts it finished. Usage in its header. |
 | `quantdump.cpp` | For every quantized tensor: digests of the dequantized rows, of the `vec_dot` results against a fixed activation and of that activation's quantized bytes, one long `vec_dot` over the whole tensor, and the quantization of an activation built to hit rounding ties. Line format in its header. `run_fork.sh` writes its output as `ggml_dots.txt`. |
 | `dump_ops.sh FORK_DIR OUT NAMES [SEQS [TOKENS]]` | Named graph tensors of the tiny GGUF for the component tests: the first three tokens of the first prompt as one batch, then two decode steps, one thread (opdump `--observe --dump`). With `SEQS` > 1, that many sequences of three tokens share every batch (opdump `--seqs`). With `TOKENS` (one sequence only), the batch is the first `TOKENS` tokens of the first prompt that long. |
 | `clampdump.cpp` | The fork's `ggml_swiglu_clamp` on a built row with values on, inside and past both limits, and layer 0's dense FFN on built inputs scaled until most gate and up values are clamped (the tiny GGUF's own activations never reach the limit). Built values and file names in its header. |
 | `fattndump.cpp` | The fork's CPU flash attention at the real latent width (512) on built inputs: one query at a time with 64 heads, the tiled path, queries that see no cell, the split-KV path of one query over 512 and 700 cells at several thread counts, and several queries over 700 cells (not split). Built values and file names in its header. |
 | `prompts.txt` | The three prompts of the golds, as token ids (5, 37 and 131 tokens). |
 | `real_weights_256.txt`, `real_weights_2k.txt` | The prompts of the real-weight check, as token ids (192 and 2,048): section "Real weights". |
-| `real_weights.sh` | Runs `opdump` and `fwe generate` on one GGUF and the prompts of token-id files, 64 greedy tokens each at one thread count, and compares them: section "Real weights". |
-| `compare_logits.py` | Compares one opdump document with the log of one `fwe generate --logits-fnv --print-ids` run: generated ids, one logit digest per step, the digest chain, the tie counts of both sides. Exit status 0 when equal, 1 when different, 2 on a parse error. |
+| `real_weights.sh` | Runs `opdump` and `fwe generate` on one GGUF and the prompts of token-id files, 64 greedy tokens each at one thread count, and compares them: section "Real weights". `--side fork` and `--side fwe` make each its own job. |
+| `compare_logits.py` | Compares opdump's documents with the log of one `fwe generate --logits-fnv --print-ids` run: generated ids, one logit digest per step, the digest chain, the tie counts of both sides; `--aggregate` gathers the documents into one. Exit status 0 when equal, 1 when different, 2 on a parse error. |
 | `fork_commit.sh` | The fork commit the golds and the dumps come from; the scripts that check a fork checkout source it. |
-| `guarded_job.sh` | Runs one command in a tmux session, logs the machine's memory and a server's decode speed beside it, and stops the command when either runs short: how a real-weight command runs beside a serving instance. Its header lists the limits. |
+| `guarded_job.sh` | Runs one command in a tmux session, logs the machine's memory and a server's decode speed beside it, and stops the command when either runs short: how a real-weight command runs beside a serving instance. Its header lists the limits and their blind spots. |
+| `guarded_job_checks.sh` | Exercises `guarded_job.sh` on any Linux machine: every limit and every path, one PASS or FAIL line per check. About seven minutes; nothing of a box in it. |
 | `drop_file_pages.py FILE...` | Drops the file pages of each file (`posix_fadvise(DONTNEED)`): what a run mapped does not stay in the page cache. |
 | `inventory.py OUT SHARD...` | Metadata, per-role tensor types and the embedded chat template of a GGUF, from its headers only. Needs the fork's `gguf-py`. |
 
@@ -41,7 +42,7 @@ no top-k decision falls between equal scores, so `opdump --observe` checks every
 (`ffn_moe_probs_biased`: are any two of the 9 largest equal? The order of the chosen 8 is the order
 their outputs are summed in, so a tie inside them matters too) and every indexer column with more
 visible pools than the pool budget (`indexer_score`: is the budget-th largest equal to the next?).
-`golden.json` records the counts checked and every tie found; the tiny GGUF's golds have none.
+opdump prints each prompt's counts and ties with that prompt's document; `golden.json` records them summed over its prompts. The tiny GGUF's golds have none.
 
 ## Component dumps
 
@@ -164,7 +165,7 @@ nothing (fwe with `--mmap-release-after-use`). Per fixture, each prompt goes to 
 fixture, each prompt in its own context, and once per prompt
 `fwe generate MODEL --prompt-ids <ids> --max-tokens 64 --threads THREADS --max-seq-len <ids + 80>
 --ignore-eos --logits-fnv --print-ids --mmap-release-after-use`. `compare_logits.py` compares
-every fwe log with the opdump document. `OUTDIR` receives `opdump`, one directory per run with
+every fwe log with the opdump documents. `OUTDIR` receives `opdump`, one directory per run with
 every raw output and comparison, and `summary.txt`, one line per prompt per run:
 
 ```
@@ -217,7 +218,7 @@ tools/glm5-ref/real_weights.sh --golden crates/glm5-fixture/data/golden.json \
     tools/glm5-ref/prompts.txt
 ```
 
-With `--golden` every opdump document must equal that file without its `fork` block
+With `--golden` opdump's documents, gathered into one, must equal that file without its `fork` block
 (`golden=EQUAL`). That holds for the aarch64 fork build the golds come from. On x86_64 the
 fork's build gives other logits ("Reference order of the quantized dot products" in
 `docs/spec/glm-5.3-flash/README.md`), so the lines there read `golden=DIFFER` and `FAIL` at
