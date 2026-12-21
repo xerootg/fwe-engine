@@ -55,8 +55,8 @@ pub const QSA_BENCH_UNIT: KernelUnit =
         Err(_) => panic!("embedded qsa_bench.cu unit must be non-empty"),
     };
 
-/// Dense `IeeeLane32` GEMV over `Q8_1`-encoded activations for Q8_0, Q4_K, Q5_K, and Q6_K
-/// weights, K columns 1..=8.
+/// Dense `IeeeLane32` GEMV over `Q8_1`-encoded activations for all nine `IeeeDotWeight` weight
+/// types, K columns 1..=8.
 pub const GLM_MMVQ_UNIT: KernelUnit =
     match KernelUnit::new("glm_mmvq.cu", include_str!("../kernels/glm_mmvq.cu")) {
         Ok(unit) => unit,
