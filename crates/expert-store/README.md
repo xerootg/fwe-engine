@@ -5,9 +5,11 @@ The expert store on disk, served into a bank of host slots.
 GLM-5.3-Flash keeps most of its bytes in routed experts. A store file (K3XS v1,
 `fwe_formats::expert_store`) holds one record per expert; a bank keeps the records a routing is
 likely to need again in host memory. This crate is **the one place where the operating-system
-side of that lives**: the system's page size, page-aligned and optionally locked memory, direct
-I/O (`O_DIRECT`) and the read workers. Every `unsafe` block and every system call for the expert
-store is here and nowhere else.
+side of that lives**: the page size for the expert store and the CLI, page-aligned and optionally
+locked memory, direct I/O (`O_DIRECT`) and the read workers. Every `unsafe` block and every raw
+system call for the expert store is here and nowhere else; the format's plain reader and writer
+(`ExpertStore`, `write_store_file`) stay edge persistence in `fwe-formats`, which this crate
+builds on.
 
 It decides nothing and keeps no state of its own:
 
@@ -24,7 +26,7 @@ free.
 
 | Module | What it holds |
 |---|---|
-| `aligned` | `page_size()`, the owner of the page size (never a constant: a 64 KiB page kernel is a supported target), and `AlignedBytes`, page-aligned anonymous memory |
+| `aligned` | `page_size()`, the owner of the page size for the expert store and the CLI (never a constant: a 64 KiB page kernel is a supported target), and `AlignedBytes`, page-aligned anonymous memory |
 | `region` | `RegionLayout` (where each group's slots sit) and `BankRegion` (one page-aligned allocation; `MemoryLock::Locked` is validated by the allocation, not by the caller). Memory and nothing else |
 | `file` | `StoreFile`, opened read-only and read in whole records through the page cache (`IoMode::Buffered`) or with direct I/O (`IoMode::Direct`); `RecordSource`, the seam every read comes through |
 | `pool` | `ReadPool`, a fixed pool of read workers: no unbounded queue, no allocation and no lock on the way, every job reported exactly once |

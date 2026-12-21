@@ -58,9 +58,9 @@ pub struct Resident {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Miss {
     pub expert: u32,
-    /// The bank slot the record lands in, or `None` when the lookup only looked the bank up or
-    /// the layer's group is uncached: the record then lands outside the bank, and `offset` says
-    /// where it comes from.
+    /// The bank slot the record lands in, or `None` when the expert holds no assignment: its
+    /// layer's group is uncached, or no plan gave it a slot yet. The record then lands outside
+    /// the bank, and `offset` says where it comes from.
     pub slot: Option<u32>,
     /// Byte offset of the record in the store file.
     pub offset: u64,
@@ -218,9 +218,10 @@ impl StoreBank {
     }
 
     /// Applies the experts `ids` that `layer` selected on the path `kind`, the way the core
-    /// bank does, and says what the selection found. Every miss of a decode path has a slot and
-    /// a [`StoreBank::fill`] reads it; a lookup that only looked the bank up, or a layer whose
-    /// group is uncached, leaves every miss outside the bank, with its record's offset.
+    /// bank does, and says what the selection found. A miss names the slot the bank assigned to
+    /// the expert when it holds one, which every miss of a decode path does and a miss of a
+    /// lookup that only looked the bank up may; a miss of an expert that holds no assignment
+    /// lands outside the bank, with its record's offset.
     pub fn lookup(
         &mut self,
         lookup: &mut Lookup,
