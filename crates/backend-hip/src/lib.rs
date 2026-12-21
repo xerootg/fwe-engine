@@ -78,7 +78,8 @@ pub const HIP_SUPPORTED_QUANTS: [QuantType; 10] = [
     QuantType::Iq4Xs,
 ];
 
-/// Streaming-read bandwidth in GB/s used when the driver reports none for the device.
+/// Streaming-read bandwidth in GB/s used when the driver reports none for the device; same
+/// first on-device measurement window as the device-test baseline `BASELINE_ARENA_STREAM_GBPS`.
 const DEFAULT_HIP_BANDWIDTH_GBPS: f64 = 241.27;
 #[cfg(all(feature = "hip", target_os = "linux"))]
 const MAX_TTM_SYSFS_BYTES: u64 = 64;
@@ -205,17 +206,21 @@ fn read_sysfs_ttm_pages_limit_bytes(host_page_bytes: u64) -> Result<Option<u64>,
         Ok(file) => file,
         // Absent sysfs parameter: the module is not loaded, so there is no ceiling to honor.
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
-            return Err(BackendError::InvalidCapability(
-                "ttm.pages_limit sysfs file exists but could not be opened",
-            ));
+        Err(err) => {
+            return Err(BackendError::Io {
+                context: "opening the ttm.pages_limit sysfs file",
+                message: err.to_string(),
+            });
         }
     };
     let cap = (MAX_TTM_SYSFS_BYTES as usize) + 1;
     let mut buf = Vec::with_capacity(cap);
     file.take(MAX_TTM_SYSFS_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|_| BackendError::InvalidCapability("ttm.pages_limit sysfs read failed"))?;
+        .map_err(|err| BackendError::Io {
+            context: "reading the ttm.pages_limit sysfs file",
+            message: err.to_string(),
+        })?;
     if buf.len() > MAX_TTM_SYSFS_BYTES as usize {
         return Err(BackendError::InvalidCapability(
             "ttm.pages_limit sysfs value exceeds the readable size bound",
@@ -767,7 +772,10 @@ impl HipBackend {
                 })();
 
                 let free_partials_res = self.free_device(d_partials);
-                let (median_gbps, best_gbps) = sweep_res?;
+                let (median_gbps, best_gbps) = match sweep_res {
+                    Ok(values) => values,
+                    Err(err) => return Err(rollback_error_or(err, free_partials_res)),
+                };
                 free_partials_res?;
                 Ok(HipArenaStreamBench {
                     bytes: byte_len,

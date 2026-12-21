@@ -830,6 +830,13 @@ pub enum BackendError {
         len: usize,
     },
     HardwareUnavailable(&'static str),
+    /// An OS I/O operation failed while servicing a backend request. `context` names the
+    /// operation; `message` is the OS error's own text, kept whole so the real cause reaches
+    /// the operator.
+    Io {
+        context: &'static str,
+        message: String,
+    },
     /// A backend's device-code compiler rejected a kernel unit. `log` is the compiler's own
     /// diagnostic text, kept whole so the failing line and message reach the operator.
     DeviceCodeCompile {
@@ -884,6 +891,7 @@ impl fmt::Display for BackendError {
                 offset.saturating_add(*len),
             ),
             Self::HardwareUnavailable(msg) => write!(f, "hardware backend unavailable: {msg}"),
+            Self::Io { context, message } => write!(f, "io error while {context}: {message}"),
             Self::DeviceCodeCompile {
                 unit,
                 target,

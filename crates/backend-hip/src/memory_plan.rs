@@ -196,9 +196,14 @@ impl HipMemoryPlan {
         ttm_gtt_limit_bytes: Option<u64>,
         explicit_budget_bytes: Option<u64>,
     ) -> Result<Self, BackendError> {
-        if runtime_total_bytes == 0 || runtime_free_bytes == 0 {
+        if runtime_total_bytes == 0 {
             return Err(BackendError::HardwareUnavailable(
-                "HIP runtime reported zero device memory",
+                "HIP runtime reported zero total device memory",
+            ));
+        }
+        if runtime_free_bytes == 0 {
+            return Err(BackendError::HardwareUnavailable(
+                "HIP runtime reported zero free device memory",
             ));
         }
         if runtime_free_bytes > runtime_total_bytes {
@@ -650,7 +655,8 @@ pub fn fill_stream_pattern_bytes(dst: &mut [u8], seed: u64) -> Result<u64, Backe
     Ok(total_xor)
 }
 
-/// Computes the 64-bit streaming-read XOR digest of an arbitrary 16-byte-aligned host slice.
+/// Computes the 64-bit streaming-read XOR digest of a host slice whose byte length is a positive
+/// multiple of 16.
 pub fn compute_stream_xor_digest(src: &[u8]) -> Result<u64, BackendError> {
     if src.is_empty() || !src.len().is_multiple_of(16) {
         return Err(BackendError::InvalidCapability(
