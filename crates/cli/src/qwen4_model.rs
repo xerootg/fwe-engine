@@ -1419,10 +1419,13 @@ impl Qwen4GgufModel {
             .and_then(|v| v.checked_add(hc))
             .and_then(|v| v.checked_add(hc_di_out))
             .and_then(|v| v.checked_add(lr))
+            .and_then(|v| v.checked_mul(MAX_BATCH_COLUMNS))
             .ok_or(Qwen4GgufError::DimensionOverflow)?;
 
-        let max_in_dim = h
-            .max(hc_dim)
+        let max_in_dim = hc_dim
+            .checked_mul(MAX_BATCH_COLUMNS)
+            .ok_or(Qwen4GgufError::DimensionOverflow)?
+            .max(h)
             .max(lr)
             .max(q_dim)
             .max(val_dim)

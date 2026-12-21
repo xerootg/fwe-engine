@@ -2229,30 +2229,34 @@ impl CudaBackend {
                 .ok_or(BackendError::InvalidCapability(
                     "fused HC dev staging overflow",
                 ))?;
-            let max_tile_k = k.min(MAX_DECODE_COLUMNS);
-            let max_tile_in = max_tile_k
+            // The whole chunk is staged and processed in one pass: tiles only bound the
+            // per-launch grids, not the host round trips. dev_out holds one full-width slot
+            // per tile (MAX_DECODE_COLUMNS * per_col_dev): [mixed | alpha | up | inject |
+            // di_raw | down_silu], with the [mixed | alpha] D2H spans at each slot's start.
+            let total_in = k
                 .checked_mul(hc_dim)
-                .ok_or(BackendError::InvalidCapability("fused HC tile overflow"))?;
-            let max_tile_d2h =
-                max_tile_k
-                    .checked_mul(per_col_d2h)
-                    .ok_or(BackendError::InvalidCapability(
-                        "fused HC d2h tile overflow",
-                    ))?;
-            let max_tile_dev_bytes = max_tile_k
-                .checked_mul(per_col_dev)
+                .ok_or(BackendError::InvalidCapability("fused HC chunk overflow"))?;
+            let total_d2h = k
+                .checked_mul(per_col_d2h)
+                .ok_or(BackendError::InvalidCapability(
+                    "fused HC d2h chunk overflow",
+                ))?;
+            let tile_slots = k.div_ceil(MAX_DECODE_COLUMNS);
+            let total_dev_bytes = tile_slots
+                .checked_mul(MAX_DECODE_COLUMNS)
+                .and_then(|v| v.checked_mul(per_col_dev))
                 .and_then(|v| v.checked_mul(4))
                 .ok_or(BackendError::InvalidCapability("fused HC byte overflow"))?;
-            if max_tile_in > self.live.pinned_in.as_slice().len()
-                || max_tile_d2h > self.live.pinned_out.as_slice().len()
-                || max_tile_dev_bytes > self.live.dev_out.byte_len()
+            if total_in > self.live.pinned_in.as_slice().len()
+                || total_d2h > self.live.pinned_out.as_slice().len()
+                || total_dev_bytes > self.live.dev_out.byte_len()
             {
                 return Err(BackendError::HardwareUnavailable(
                     "CUDA staging buffers under-allocated for fused HC mix",
                 ));
             }
 
-            let mut in_ptr = self.live.dev_in.device_ptr();
+            let in_ptr = self.live.dev_in.device_ptr();
             let out_base = self.live.dev_out.device_ptr();
             let mut inv_hc_f32 = 1.0_f32 / (hc_count as f32);
             let mut h_u32 = h as u32;
@@ -2260,24 +2264,43 @@ impl CudaBackend {
             let mut hc_u32 = hc_count as u32;
             let mut di_stride_u32 = di_stride as u32;
 
+            self.live.pinned_in.as_mut_slice()[..total_in]
+                .copy_from_slice(&normed_streams[..total_in]);
+            let in_bytes = self.live.pinned_in.as_bytes(total_in)?;
+            // SAFETY: `pinned_in` stays alive and unmodified until `stream.synchronize()` below.
+            unsafe {
+                self.live
+                    .dev_in
+                    .copy_from_host_async(in_bytes, &self.live.stream)?;
+            }
+
+            let int_slot_elems = MAX_DECODE_COLUMNS
+                .checked_mul(hc_dim)
+                .and_then(|v| {
+                    v.checked_add(MAX_DECODE_COLUMNS * hc_count)
+                        .and_then(|v| v.checked_add(MAX_DECODE_COLUMNS * di_stride))
+                        .and_then(|v| v.checked_add(MAX_DECODE_COLUMNS * lr))
+                })
+                .ok_or(BackendError::InvalidCapability(
+                    "fused HC int slot overflow",
+                ))?;
+
             let mut c0 = 0usize;
+            let mut run_res: Result<(), BackendError> = Ok(());
             while c0 < k {
+                let tile = c0 / MAX_DECODE_COLUMNS;
                 let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
                 let tile_cols = ColumnBatch::new(tile_k)
                     .map_err(|_| BackendError::InvalidCapability("invalid fused HC tile width"))?;
-                let tile_in = tile_k * hc_dim;
                 let tile_h = tile_k * h;
                 let tile_inj = tile_k * hc_count;
-                let tile_d2h = tile_h + tile_inj;
                 let tile_di_raw = tile_k * di_stride;
+                let tile_in = tile_k * hc_dim;
+                let slot_base = out_base
+                    .checked_add((tile as u64 * int_slot_elems as u64) * 4)
+                    .ok_or(BackendError::InvalidCapability("fused HC ptr overflow"))?;
 
-                let mut mixed_ptr = out_base;
-                let mut alpha_ptr = mixed_ptr
-                    .checked_add((tile_h as u64) * 4)
-                    .ok_or(BackendError::InvalidCapability("fused HC ptr overflow"))?;
-                let mut up_ptr = alpha_ptr
-                    .checked_add((tile_inj as u64) * 4)
-                    .ok_or(BackendError::InvalidCapability("fused HC ptr overflow"))?;
+                let mut up_ptr = slot_base;
                 let mut inject_ptr = up_ptr
                     .checked_add((tile_in as u64) * 4)
                     .ok_or(BackendError::InvalidCapability("fused HC ptr overflow"))?;
@@ -2287,9 +2310,12 @@ impl CudaBackend {
                 let mut down_silu_ptr = di_raw_ptr
                     .checked_add((tile_di_raw as u64) * 4)
                     .ok_or(BackendError::InvalidCapability("fused HC ptr overflow"))?;
-
-                self.live.pinned_in.as_mut_slice()[..tile_in]
-                    .copy_from_slice(&normed_streams[c0 * hc_dim..(c0 + tile_k) * hc_dim]);
+                let mut mixed_ptr = out_base
+                    .checked_add((c0 * per_col_d2h) as u64 * 4)
+                    .ok_or(BackendError::InvalidCapability("fused HC ptr overflow"))?;
+                let mut alpha_ptr = mixed_ptr
+                    .checked_add((tile_h as u64) * 4)
+                    .ok_or(BackendError::InvalidCapability("fused HC ptr overflow"))?;
 
                 let mut tile_k_u32 = tile_k as u32;
                 let mut kernel_inject_ptr: CuDevicePtr = match down_inject {
@@ -2300,94 +2326,138 @@ impl CudaBackend {
                     .map_err(|_| BackendError::InvalidCapability("fused HC elem count overflow"))?;
                 let mix_threads_total = u32::try_from(tile_k * h.max(hc_count))
                     .map_err(|_| BackendError::InvalidCapability("fused HC mix count overflow"))?;
+                let mut tile_in_ptr = in_ptr
+                    .checked_add((c0 * hc_dim) as u64 * 4)
+                    .ok_or(BackendError::InvalidCapability("fused HC ptr overflow"))?;
 
-                let run_res = (|| -> Result<(), BackendError> {
-                    let in_bytes = self.live.pinned_in.as_bytes(tile_in)?;
-                    // SAFETY: All device spans inside `dev_out` are non-overlapping; host buffers
-                    // remain alive until `stream.synchronize()`.
-                    unsafe {
-                        self.live
-                            .dev_in
-                            .copy_from_host_async(in_bytes, &self.live.stream)?;
-                        match down_inject {
-                            CudaHcDownInjectHandles::Merged(di) => {
-                                self.enqueue_gemv_on_stream(di, in_ptr, di_raw_ptr, tile_cols)?;
+                if run_res.is_ok() {
+                    let res = (|| -> Result<(), BackendError> {
+                        // SAFETY: All device spans inside `dev_out` are non-overlapping; host
+                        // buffers remain alive until `stream.synchronize()` below.
+                        unsafe {
+                            match down_inject {
+                                CudaHcDownInjectHandles::Merged(di) => {
+                                    self.enqueue_gemv_on_stream(
+                                        di,
+                                        tile_in_ptr,
+                                        di_raw_ptr,
+                                        tile_cols,
+                                    )?;
+                                }
+                                CudaHcDownInjectHandles::Separate { down, inject } => {
+                                    self.enqueue_gemv_on_stream(
+                                        down,
+                                        tile_in_ptr,
+                                        di_raw_ptr,
+                                        tile_cols,
+                                    )?;
+                                    self.enqueue_gemv_on_stream(
+                                        inject,
+                                        tile_in_ptr,
+                                        inject_ptr,
+                                        tile_cols,
+                                    )?;
+                                }
                             }
-                            CudaHcDownInjectHandles::Separate { down, inject } => {
-                                self.enqueue_gemv_on_stream(down, in_ptr, di_raw_ptr, tile_cols)?;
-                                self.enqueue_gemv_on_stream(inject, in_ptr, inject_ptr, tile_cols)?;
-                            }
+                            let mut act_params: [*mut c_void; 8] = [
+                                core::ptr::from_mut(&mut di_raw_ptr).cast::<c_void>(),
+                                core::ptr::from_mut(&mut down_silu_ptr).cast::<c_void>(),
+                                core::ptr::from_mut(&mut kernel_inject_ptr).cast::<c_void>(),
+                                core::ptr::from_mut(&mut tile_k_u32).cast::<c_void>(),
+                                core::ptr::from_mut(&mut lr_u32).cast::<c_void>(),
+                                core::ptr::from_mut(&mut hc_u32).cast::<c_void>(),
+                                core::ptr::from_mut(&mut di_stride_u32).cast::<c_void>(),
+                                core::ptr::from_mut(&mut inv_hc_f32).cast::<c_void>(),
+                            ];
+                            self.live.module.launch_2d(
+                                self.live.kernels.hc_extract_scale_silu_fn,
+                                elem_threads_total.div_ceil(256),
+                                256,
+                                1,
+                                &self.live.stream,
+                                &mut act_params,
+                            )?;
+                            self.enqueue_gemv_on_stream(up, down_silu_ptr, up_ptr, tile_cols)?;
+
+                            let mut mix_params: [*mut c_void; 8] = [
+                                core::ptr::from_mut(&mut tile_in_ptr).cast::<c_void>(),
+                                core::ptr::from_mut(&mut up_ptr).cast::<c_void>(),
+                                core::ptr::from_mut(&mut inject_ptr).cast::<c_void>(),
+                                core::ptr::from_mut(&mut mixed_ptr).cast::<c_void>(),
+                                core::ptr::from_mut(&mut alpha_ptr).cast::<c_void>(),
+                                core::ptr::from_mut(&mut tile_k_u32).cast::<c_void>(),
+                                core::ptr::from_mut(&mut h_u32).cast::<c_void>(),
+                                core::ptr::from_mut(&mut hc_u32).cast::<c_void>(),
+                            ];
+                            self.live.module.launch_2d(
+                                self.live.kernels.hc_gates_mean_alpha_fn,
+                                mix_threads_total.div_ceil(256),
+                                256,
+                                1,
+                                &self.live.stream,
+                                &mut mix_params,
+                            )?;
                         }
-                        let mut act_params: [*mut c_void; 8] = [
-                            core::ptr::from_mut(&mut di_raw_ptr).cast::<c_void>(),
-                            core::ptr::from_mut(&mut down_silu_ptr).cast::<c_void>(),
-                            core::ptr::from_mut(&mut kernel_inject_ptr).cast::<c_void>(),
-                            core::ptr::from_mut(&mut tile_k_u32).cast::<c_void>(),
-                            core::ptr::from_mut(&mut lr_u32).cast::<c_void>(),
-                            core::ptr::from_mut(&mut hc_u32).cast::<c_void>(),
-                            core::ptr::from_mut(&mut di_stride_u32).cast::<c_void>(),
-                            core::ptr::from_mut(&mut inv_hc_f32).cast::<c_void>(),
-                        ];
-                        self.live.module.launch_2d(
-                            self.live.kernels.hc_extract_scale_silu_fn,
-                            elem_threads_total.div_ceil(256),
-                            256,
-                            1,
-                            &self.live.stream,
-                            &mut act_params,
-                        )?;
-                        self.enqueue_gemv_on_stream(up, down_silu_ptr, up_ptr, tile_cols)?;
-
-                        let mut mix_params: [*mut c_void; 8] = [
-                            core::ptr::from_mut(&mut in_ptr).cast::<c_void>(),
-                            core::ptr::from_mut(&mut up_ptr).cast::<c_void>(),
-                            core::ptr::from_mut(&mut inject_ptr).cast::<c_void>(),
-                            core::ptr::from_mut(&mut mixed_ptr).cast::<c_void>(),
-                            core::ptr::from_mut(&mut alpha_ptr).cast::<c_void>(),
-                            core::ptr::from_mut(&mut tile_k_u32).cast::<c_void>(),
-                            core::ptr::from_mut(&mut h_u32).cast::<c_void>(),
-                            core::ptr::from_mut(&mut hc_u32).cast::<c_void>(),
-                        ];
-                        self.live.module.launch_2d(
-                            self.live.kernels.hc_gates_mean_alpha_fn,
-                            mix_threads_total.div_ceil(256),
-                            256,
-                            1,
-                            &self.live.stream,
-                            &mut mix_params,
-                        )?;
+                        Ok(())
+                    })();
+                    if res.is_err() {
+                        run_res = res;
                     }
-                    let out_bytes = self.live.pinned_out.as_mut_bytes(tile_d2h)?;
-                    // SAFETY: `pinned_out` stays alive and unread until `stream.synchronize()`.
-                    unsafe {
-                        self.live
-                            .dev_out
-                            .copy_to_host_async(out_bytes, &self.live.stream)?;
-                    }
-                    Ok(())
-                })();
-                let is_last_tile = c0 + tile_k >= k;
-                let cb = if run_res.is_ok() && is_last_tile {
-                    on_submit.take()
-                } else {
-                    None
-                };
-                let sync_res = match cb {
-                    Some(cb) => self.live.stream.flush_run_and_synchronize(cb),
-                    None => self.live.stream.synchronize(),
-                };
-                run_res?;
-                sync_res?;
-
-                let host_out = &self.live.pinned_out.as_slice()[..tile_d2h];
-                if !host_out.iter().all(|v| v.is_finite()) {
-                    return Err(BackendError::InvalidCapability(
-                        "fused CUDA HC mix produced non-finite output",
-                    ));
                 }
-                mixed_out[c0 * h..(c0 + tile_k) * h].copy_from_slice(&host_out[..tile_h]);
+                c0 += tile_k;
+            }
+
+            // One batched D2H of every tile's [mixed | alpha] spans, then one sync (the
+            // worker-pool prewake hook fires after the last tile's enqueue, as before).
+            let mut d2h_off = 0usize;
+            let mut c0 = 0usize;
+            while c0 < k {
+                let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
+                let tile_h = tile_k * h;
+                let tile_inj = tile_k * hc_count;
+                let tile_d2h = tile_h + tile_inj;
+                let span = self.live.pinned_out.as_mut_bytes(tile_d2h)?;
+                // SAFETY: `pinned_out` stays alive and unread until `stream.synchronize()` below.
+                unsafe {
+                    self.live.dev_out.copy_to_host_async_at(
+                        span,
+                        d2h_off * 4,
+                        &self.live.stream,
+                    )?;
+                }
+                d2h_off += tile_d2h;
+                c0 += tile_k;
+            }
+            let cb = if run_res.is_ok() {
+                on_submit.take()
+            } else {
+                None
+            };
+            let sync_res = match cb {
+                Some(cb) => self.live.stream.flush_run_and_synchronize(cb),
+                None => self.live.stream.synchronize(),
+            };
+            run_res?;
+            sync_res?;
+
+            let host_out = &self.live.pinned_out.as_slice()[..total_d2h];
+            if !host_out.iter().all(|v| v.is_finite()) {
+                return Err(BackendError::InvalidCapability(
+                    "fused CUDA HC mix produced non-finite output",
+                ));
+            }
+            let mut c0 = 0usize;
+            let mut d2h_off = 0usize;
+            while c0 < k {
+                let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
+                let tile_h = tile_k * h;
+                let tile_inj = tile_k * hc_count;
+                let tile_d2h = tile_h + tile_inj;
+                mixed_out[c0 * h..(c0 + tile_k) * h]
+                    .copy_from_slice(&host_out[d2h_off..d2h_off + tile_h]);
                 alpha_out[c0 * hc_count..(c0 + tile_k) * hc_count]
-                    .copy_from_slice(&host_out[tile_h..tile_d2h]);
+                    .copy_from_slice(&host_out[d2h_off + tile_h..d2h_off + tile_d2h]);
+                d2h_off += tile_d2h;
                 c0 += tile_k;
             }
             Ok(())

@@ -138,14 +138,14 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let config = Qwen4Config::qwen4_35b_a3b()?;
     let eps = config.rms_norm_eps();
     let hc_count = config.hyper_connection().count();
-    // `dev_out` must hold one tile's full per-column span (mixed + alpha + hc_dim-wide up
-    // input + inject), sized here like the model loader sizes it: generously above any single
-    // stage's own dimensions.
+    // `dev_out` must hold one full-width slot per tile (MAX_DECODE_COLUMNS * per-column
+    // span) now that the whole chunk is processed in one pass, matching the model loader's
+    // hc_fused_out sizing.
     let mut gpu = CudaBackend::initialize_with_limits(
         a.device,
         1024 * 1024 * 1024,
         HC_DIM,
-        HC_DIM + HC_COUNT + HC_DIM + LOW_RANK,
+        MAX_BATCH_COLUMNS * (HC_DIM + HC_COUNT + HC_DIM + HC_COUNT + LOW_RANK),
     )?;
     println!(
         "bench-hc-mix on {} (Qwen4-35B-A3B HC sublayer: streams {}x{}, down {}x{}, \

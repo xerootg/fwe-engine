@@ -509,6 +509,43 @@ impl CudaBuffer {
         self.byte_len
     }
 
+    /// Async D2H of `dst.len()` bytes starting at `byte_offset` in this buffer.
+    ///
+    /// # Safety
+    /// Caller guarantees `dst` outlives the async transfer on `stream`; bounds checked.
+    pub unsafe fn copy_to_host_async_at(
+        &self,
+        dst: &mut [u8],
+        byte_offset: usize,
+        stream: &CudaStream,
+    ) -> Result<(), BackendError> {
+        if byte_offset
+            .checked_add(dst.len())
+            .is_none_or(|end| end > self.byte_len)
+        {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: self.byte_len,
+                actual: byte_offset.saturating_add(dst.len()),
+            });
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        self.ctx.make_current()?;
+        // SAFETY: Caller guarantees `dst` outlives the async transfer on `stream`; bounds checked above.
+        check_cu(
+            unsafe {
+                (self.ctx.api().cu_memcpy_d_to_h_async)(
+                    dst.as_mut_ptr().cast::<c_void>(),
+                    self.ptr + byte_offset as u64,
+                    dst.len(),
+                    stream.raw(),
+                )
+            },
+            "cuMemcpyDtoHAsync failed",
+        )
+    }
+
     /// Zeroes all bytes in this device buffer asynchronously on `stream`.
     ///
     /// # Safety
