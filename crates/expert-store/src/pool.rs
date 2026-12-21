@@ -10,7 +10,7 @@ use std::cell::UnsafeCell;
 use std::fmt;
 use std::hint;
 use std::io;
-use std::mem::{self, MaybeUninit};
+use std::mem;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
@@ -117,13 +117,17 @@ struct Shared {
 
 impl Shared {
     /// A worker joins the run in progress.
+    ///
+    /// Sequentially consistent, like the worker's load of the run pointer and the caller's
+    /// load of this count: the three together are what makes the caller's wait after it
+    /// withdraws a run complete (see `ReadPool::run`).
     fn enter(&self) {
         let mut state = self.state.load(Ordering::Relaxed);
         loop {
             match self.state.compare_exchange_weak(
                 state,
                 state + 1,
-                Ordering::Acquire,
+                Ordering::SeqCst,
                 Ordering::Relaxed,
             ) {
                 Ok(_) => return,
@@ -149,7 +153,7 @@ impl Shared {
     }
 
     fn workers_inside(&self) -> u64 {
-        self.state.load(Ordering::Acquire) & STATE_ACTIVE_MASK
+        self.state.load(Ordering::SeqCst) & STATE_ACTIVE_MASK
     }
 
     fn run_counter(state: u64) -> u64 {
@@ -176,11 +180,16 @@ impl Shared {
     }
 }
 
+// `Some(run)` has the run's address, so a pointer to the one is a pointer to the other.
+const _: () = assert!(size_of::<Option<Run<'static>>>() == size_of::<Run<'static>>());
+
 /// A fixed pool of read workers.
 pub struct ReadPool {
     n_threads: usize,
     shared: Arc<Shared>,
-    run: Box<UnsafeCell<MaybeUninit<Run<'static>>>>,
+    /// The run in progress, while `run` is on the stack: `None` before it starts, after
+    /// it ends, and between runs.
+    run: Box<UnsafeCell<Option<Run<'static>>>>,
     handles: Vec<JoinHandle<()>>,
     threads: Vec<Thread>,
 }
@@ -245,7 +254,7 @@ impl ReadPool {
         Ok(Self {
             n_threads,
             shared,
-            run: Box::new(UnsafeCell::new(MaybeUninit::uninit())),
+            run: Box::new(UnsafeCell::new(None)),
             handles,
             threads,
         })
@@ -273,19 +282,22 @@ impl ReadPool {
             sink,
             caller: thread::current(),
         };
-        let slot = self.run.get().cast::<Run<'static>>();
         // SAFETY: `Run<'a>` and `Run<'static>` have one layout. The `'static` is bounded by
         // this call: the references are followed only between the publication below and the
         // withdrawal at the end, and this call's arguments outlive it.
         let run = unsafe { mem::transmute::<Run<'_>, Run<'static>>(this) };
-        // SAFETY: the slot is uninitialized between runs, and nothing reads it until the run
-        // counter moves below.
-        unsafe { slot.write(run) };
+        // The slot holds the run from here until the `take` at the end of this call.
+        let cell = self.run.get_mut();
+        *cell = Some(run);
+        // SAFETY: the `Some` just stored in the slot is the run, and `Some(run)` has the
+        // run's address (the assertion beside `ReadPool`): the pointer names it. The run stays in the
+        // slot, whole and unchanged, until the `take` at the end of this call, which comes
+        // after every worker left it.
+        let slot = NonNull::from(cell).cast::<Run<'static>>();
         shared.next_job.store(0, Ordering::Relaxed);
         shared.remaining.store(jobs.len(), Ordering::Relaxed);
         shared.caller_sleeping.store(false, Ordering::SeqCst);
-        // SAFETY: the slot holds this call's run from here until it is dropped at the end.
-        shared.run.store(slot, Ordering::Release);
+        shared.run.store(slot.as_ptr(), Ordering::Release);
         shared.start_run();
         // One job is the caller's own; only the others need a worker.
         let woken = (jobs.len() - 1).min(self.threads.len());
@@ -295,17 +307,25 @@ impl ReadPool {
             }
         }
         // SAFETY: the run in the slot is this call's, whole and unchanged.
-        work(shared, unsafe { &*slot });
+        work(shared, unsafe { slot.as_ref() });
         wait_for_jobs(shared);
-        // Withdraw the run, then wait for every worker that saw it. A worker that notices
-        // this run's counter only now finds no run, or the next one, and touches nothing of
-        // this one; it may still be on its way out when the next run starts.
+        // Withdraw the run, then wait for every worker that saw it. Five operations are
+        // sequentially consistent: this store, a worker's load of the run pointer, the count
+        // a worker adds itself to, the count read here, and (with the run counter) the state
+        // each worker starts from. That is what makes the wait complete. A worker that reads
+        // the run pointer before this store may still follow it, to read a job or a field of
+        // the run; it added itself to the count before that read, so the count read after
+        // this store sees it, and the caller waits. A worker that reads the pointer after
+        // this store finds no run, or the next one, and touches nothing of this one; it may
+        // still be on its way out when the next run starts, which is why the count is read
+        // again after the store and not before.
         shared.run.store(ptr::null_mut(), Ordering::SeqCst);
         while shared.workers_inside() != 0 {
             hint::spin_loop();
         }
-        // SAFETY: the run is withdrawn and every worker that ever saw it has left.
-        unsafe { ptr::drop_in_place(slot) };
+        // Every worker that ever saw the run has left it: its last access is ordered before
+        // its `leave`, which the count's load observes. So the run is nobody's now.
+        drop(self.run.get_mut().take());
     }
 }
 
@@ -318,9 +338,9 @@ impl Drop for ReadPool {
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
-        // SAFETY: no run is in progress through a mutable borrow of the pool; the slot drops
-        // the run a panic could have left in it.
-        unsafe { ptr::drop_in_place(self.run.get()) };
+        // No run is in progress through a mutable borrow of the pool; a run a panic could
+        // have left in the slot is dropped here.
+        *self.run.get_mut() = None;
     }
 }
 
@@ -380,9 +400,12 @@ fn worker_loop(shared: &Shared, worker: usize) {
             seen = counter;
             spins = 0;
             shared.enter();
-            let run = shared.run.load(Ordering::Acquire);
-            // SAFETY: a published run stays whole until every worker that entered has left
-            // it.
+            let run = shared.run.load(Ordering::SeqCst);
+            // SAFETY: the pointer is the caller's, published before the run counter moved and
+            // withdrawn only after every worker that entered has left, which the count read
+            // after the withdrawal guarantees; so the run it names stays whole while this
+            // worker is inside, whether this load came before the withdrawal or names the next
+            // run.
             if let Some(run) = unsafe { run.as_ref() } {
                 work(shared, run);
             }
