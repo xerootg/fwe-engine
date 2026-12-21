@@ -324,3 +324,49 @@ fn a_bank_without_slots_serves_every_lookup_outside_the_bank() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn a_direct_read_needs_a_destination_that_starts_on_a_page() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = pack(
+        dir.path(),
+        &[LayerSpec {
+            layer: 0,
+            rows: RECORD_8K_ROWS,
+        }],
+        13,
+    )?;
+    let layout = &store.layout;
+    let reference = ExpertStore::open(&store.path)?;
+    let record = usize::try_from(layout.record(0, 4)?.bytes())?;
+    for mode in modes(&store.path)? {
+        let file = StoreFile::open(&store.path, mode)?;
+        // One byte into an ordinary buffer: no page boundary.
+        let mut around = vec![0xA5u8; record + 2];
+        let read = file.read_record(0, 4, &mut around[1..1 + record]);
+        match mode {
+            IoMode::Direct => {
+                assert!(
+                    matches!(read, Err(Error::UnalignedDestination { .. })),
+                    "{read:?}"
+                );
+                assert_eq!(around, vec![0xA5u8; record + 2], "nothing was written");
+            }
+            IoMode::Buffered => {
+                read?;
+                let mut want = vec![0u8; record];
+                reference.read_record(0, 4, &mut want)?;
+                assert_eq!(&around[1..1 + record], &want[..]);
+            }
+        }
+        // A destination of another length than the record is refused before anything is read.
+        assert!(matches!(
+            file.read_record(0, 4, &mut around[..record + 1]),
+            Err(Error::Store(StoreError::BadRequest {
+                layer: 0,
+                expert: 4
+            }))
+        ));
+    }
+    Ok(())
+}
