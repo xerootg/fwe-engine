@@ -226,6 +226,7 @@ fn read_sysfs_ttm_pages_limit_bytes(host_page_bytes: u64) -> Result<Option<u64>,
     parse_ttm_pages_limit_bytes(text, host_page_bytes).map(Some)
 }
 
+#[cfg(all(feature = "hip", target_os = "linux"))]
 /// Returns the rollback's own error when the rollback itself failed, otherwise `err`, so a
 /// failed release never silently leaks the accounting it was meant to undo.
 fn rollback_error_or(err: BackendError, cleanup: Result<(), BackendError>) -> BackendError {
@@ -890,16 +891,18 @@ impl DeviceAllocator for HipBackend {
             let alloc = match HipHostAllocation::alloc(Arc::clone(&self.live.ctx), bytes, kind) {
                 Ok(a) => a,
                 Err(err) => {
-                    let _ = self.memory_plan.release_host_pinned(bytes_u64);
-                    return Err(err);
+                    return Err(rollback_error_or(
+                        err,
+                        self.memory_plan.release_host_pinned(bytes_u64),
+                    ));
                 }
             };
             let id = self.live.next_host_id;
             let Some(next_id) = self.live.next_host_id.checked_add(1) else {
                 drop(alloc);
-                let _ = self.memory_plan.release_host_pinned(bytes_u64);
-                return Err(BackendError::InvalidCapability(
-                    "HIP host buffer id overflow",
+                return Err(rollback_error_or(
+                    BackendError::InvalidCapability("HIP host buffer id overflow"),
+                    self.memory_plan.release_host_pinned(bytes_u64),
                 ));
             };
             let handle =
@@ -907,8 +910,10 @@ impl DeviceAllocator for HipBackend {
                     Ok(h) => h,
                     Err(err) => {
                         drop(alloc);
-                        let _ = self.memory_plan.release_host_pinned(bytes_u64);
-                        return Err(err);
+                        return Err(rollback_error_or(
+                            err,
+                            self.memory_plan.release_host_pinned(bytes_u64),
+                        ));
                     }
                 };
             self.live.next_host_id = next_id;
@@ -1243,25 +1248,13 @@ impl DigestHook for HipBackend {
     fn readback_digest(&self, ptr: DevicePtr, bytes: usize) -> Result<u64, BackendError> {
         #[cfg(all(feature = "hip", target_os = "linux"))]
         {
-            if bytes > ptr.byte_len() {
-                return Err(BackendError::BufferBoundsExceeded {
-                    buffer_len: ptr.byte_len(),
-                    offset: 0,
-                    len: bytes,
-                });
-            }
-            self.validate_live_device_range(ptr)?;
             if bytes == 0 {
+                self.validate_live_device_range(ptr)?;
                 self.live.stream.synchronize()?;
                 return Ok(FORK_FNV_BASIS);
             }
             let mut host_buf = vec![0u8; bytes];
-            // SAFETY: `ptr` was validated against live allocations in `self`, and `bytes <= ptr.byte_len()`.
-            unsafe {
-                self.live
-                    .ctx
-                    .readback_bytes(ptr.raw(), &mut host_buf, &self.live.stream)?;
-            }
+            self.copy_device_to_host(ptr, &mut host_buf)?;
             Ok(fork_fnv1a64_bytes(&host_buf))
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]

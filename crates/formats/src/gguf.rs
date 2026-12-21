@@ -1298,8 +1298,8 @@ impl ShardedGgufMap {
     /// Registers every mapped shard read-only into `allocator` via [`DeviceAllocator::register_host`].
     ///
     /// Fails loudly without fallback if any shard registration fails or returns a writable /
-    /// size-mismatched [`DevicePtr`], automatically unregistering any earlier shards before
-    /// returning the error.
+    /// size-mismatched [`DevicePtr`], unregistering the rejected shard and any earlier shards
+    /// before returning; a failed unregister is reported in place of the original error.
     pub fn register_shards<A: DeviceAllocator>(
         &self,
         allocator: &mut A,
@@ -1308,26 +1308,30 @@ impl ShardedGgufMap {
         for (idx, shard) in self.shards.iter().enumerate() {
             let region = self.shard_region(idx)?;
             let expected_len = shard.as_bytes().len();
-            match allocator.register_host(region) {
-                Ok(ptr) => {
-                    if !ptr.is_read_only() || ptr.byte_len() != expected_len {
-                        let _ = allocator.unregister_host(ptr);
-                        for prev in shard_ptrs.into_iter().rev() {
-                            let _ = allocator.unregister_host(prev);
-                        }
-                        return Err(BackendError::InvalidCapability(
-                            "register_host on GGUF shard must return a read-only DevicePtr of exact shard length",
-                        ));
-                    }
+            let (rejected_ptr, reported) = match allocator.register_host(region) {
+                Ok(ptr) if ptr.is_read_only() && ptr.byte_len() == expected_len => {
                     shard_ptrs.push(ptr);
+                    continue;
                 }
-                Err(err) => {
-                    for prev in shard_ptrs.into_iter().rev() {
-                        let _ = allocator.unregister_host(prev);
-                    }
-                    return Err(err);
+                Ok(ptr) => (
+                    Some(ptr),
+                    BackendError::InvalidCapability(
+                        "register_host on GGUF shard must return a read-only DevicePtr of exact shard length",
+                    ),
+                ),
+                Err(err) => (None, err),
+            };
+            let mut rollback_err = None;
+            for ptr in rejected_ptr
+                .into_iter()
+                .chain(core::mem::take(&mut shard_ptrs).into_iter().rev())
+            {
+                if let Err(unregister_err) = allocator.unregister_host(ptr) {
+                    rollback_err = Some(unregister_err);
+                    break;
                 }
             }
+            return Err(rollback_err.unwrap_or(reported));
         }
         Ok(RegisteredGgufShards {
             map_id: self.map_id,
