@@ -17,12 +17,12 @@ use crate::sys::{
     CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
     CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS,
     CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
-    CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_LAUNCH_PARAM_BUFFER_POINTER, CU_LAUNCH_PARAM_BUFFER_SIZE,
-    CU_LAUNCH_PARAM_END, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE,
-    CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_READ_ONLY,
-    CU_STREAM_NON_BLOCKING, CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NOT_READY, CUDA_SUCCESS,
-    CuContext, CuDevice, CuDevicePtr, CuEvent, CuFunction, CuModule, CuResult, CuStream,
-    CudaDriverApi,
+    CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+    CU_LAUNCH_PARAM_BUFFER_POINTER, CU_LAUNCH_PARAM_BUFFER_SIZE, CU_LAUNCH_PARAM_END,
+    CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTREGISTER_DEVICEMAP,
+    CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_READ_ONLY, CU_STREAM_NON_BLOCKING,
+    CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NOT_READY, CUDA_SUCCESS, CuContext, CuDevice, CuDevicePtr,
+    CuEvent, CuFunction, CuModule, CuResult, CuStream, CudaDriverApi,
 };
 
 fn check_cu(res: CuResult, msg: &'static str) -> Result<(), BackendError> {
@@ -471,7 +471,6 @@ impl Drop for CudaEvent {
         }
     }
 }
-
 /// RAII device VRAM allocation (`cuMemAlloc_v2` / `cuMemFree_v2`).
 #[derive(Debug)]
 pub struct CudaBuffer {
@@ -1212,6 +1211,27 @@ impl CudaModule {
     ) -> Result<(), BackendError> {
         // SAFETY: forwarded from the caller.
         unsafe { self.launch_2d_shared(func, grid_x, block_x, block_y, 0, stream, params) }
+    }
+
+    /// Opts `func` into `bytes` of dynamic shared memory per block, past the 48 KiB default
+    /// (`cuFuncSetAttribute` with `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`).
+    pub fn set_function_max_dynamic_shared(
+        &self,
+        func: CuFunction,
+        bytes: u32,
+    ) -> Result<(), BackendError> {
+        self.ctx.make_current()?;
+        // SAFETY: `func` is a live function of this module's context.
+        check_cu(
+            unsafe {
+                (self.ctx.api().cu_func_set_attribute)(
+                    func,
+                    CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    bytes,
+                )
+            },
+            "cuFuncSetAttribute failed",
+        )
     }
 
     /// Launches a 1D grid of `(block_x, block_y, 1)` thread blocks on `stream`, giving each block

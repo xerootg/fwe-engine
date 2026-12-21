@@ -192,6 +192,12 @@ impl CudaStateArena {
         }
         let module = CudaModule::compile_and_load(Arc::clone(ctx), &STATE_UNIT)?;
         let kernels = StateKernels::load(&module)?;
+        // The tile kernel's dynamic shared memory holds one head's recurrent state, past the
+        // 48 KiB default ceiling.
+        module.set_function_max_dynamic_shared(
+            kernels.gdn_recurrent_tile,
+            MAX_TILE_STATE_BYTES as u32,
+        )?;
         self.module = Some(module);
         self.kernels = Some(kernels);
         Ok(())
