@@ -55,6 +55,10 @@ const fn recur_shared_bytes(precision: KvPrecision) -> u32 {
 }
 
 /// Resolved CUDA kernel handles for KV cache append, decode attention, and GDN state updates.
+/// Largest recurrent-state slice (`dk * dv * 4` bytes) the tile-fused GDN kernel holds in
+/// dynamic shared memory (one block per value head).
+const MAX_TILE_STATE_BYTES: usize = 96 * 1024;
+
 pub(crate) struct StateKernels {
     kv_append_f32: CuFunction,
     kv_append_f16: CuFunction,
@@ -64,7 +68,7 @@ pub(crate) struct StateKernels {
     qsa_recur: CuFunction,
     qsa_indexer_score: CuFunction,
     gdn_conv1d_silu: CuFunction,
-    gdn_recurrent_step: CuFunction,
+    gdn_recurrent_tile: CuFunction,
 }
 
 impl std::fmt::Debug for StateKernels {
@@ -84,7 +88,7 @@ impl StateKernels {
             qsa_recur: module.get_function(c"fwe_qsa_recur")?,
             qsa_indexer_score: module.get_function(c"fwe_qsa_indexer_score")?,
             gdn_conv1d_silu: module.get_function(c"fwe_gdn_conv1d_silu")?,
-            gdn_recurrent_step: module.get_function(c"fwe_gdn_recurrent_step")?,
+            gdn_recurrent_tile: module.get_function(c"fwe_gdn_recurrent_tile")?,
         })
     }
 }
@@ -150,6 +154,7 @@ pub(crate) struct CudaStateArena {
     kv_layers: Vec<CudaKvLayer>,
     qsa_indexer_layers: Vec<CudaQsaIndexerLayer>,
     gdn_layers: Vec<CudaGdnLayer>,
+    tile_shared_ceiling: u32,
 }
 
 /// f32 capacities a new layer needs from the shared staging buffers.
@@ -179,6 +184,7 @@ impl CudaStateArena {
             kv_layers: Vec::new(),
             qsa_indexer_layers: Vec::new(),
             gdn_layers: Vec::new(),
+            tile_shared_ceiling: 0,
         }
     }
 
@@ -1245,6 +1251,12 @@ impl CudaStateArena {
                 .ok_or(BackendError::InvalidCapability(
                     "GDN K-column staging output overflow",
                 ))?;
+        let need_dev_conv_f32 =
+            conv_dim
+                .checked_mul(MAX_DECODE_COLUMNS)
+                .ok_or(BackendError::InvalidCapability(
+                    "GDN K-column staging conv overflow",
+                ))?;
 
         let bytes = Self::check_staging_and_layer_budget(
             &self.staging,
@@ -1252,13 +1264,41 @@ impl CudaStateArena {
             *vram_allocated,
             StagingNeed {
                 in_f32: need_dev_in_f32,
-                conv_f32: conv_dim,
+                conv_f32: need_dev_conv_f32,
                 out_f32: need_dev_out_f32,
                 attn_f32: 0,
             },
             layer_vram,
         )?;
         self.ensure_module(ctx)?;
+        // The tile kernel holds one head's recurrent state in dynamic shared memory: raise the
+        // function's ceiling to this layer's exact need (its ~2 KiB of static shared memory plus
+        // this ceiling must stay within the device's per-block opt-in limit).
+        let tile_state_bytes = dk.checked_mul(dv).and_then(|v| v.checked_mul(4)).ok_or(
+            BackendError::InvalidCapability("GDN tile state byte overflow"),
+        )?;
+        if tile_state_bytes > MAX_TILE_STATE_BYTES {
+            return Err(BackendError::InvalidCapability(
+                "GDN tile state exceeds fused shared-memory capacity",
+            ));
+        }
+        let need_ceiling = tile_state_bytes as u32;
+        if need_ceiling > self.tile_shared_ceiling {
+            let module = self
+                .module
+                .as_ref()
+                .ok_or(BackendError::HardwareUnavailable(
+                    "CUDA state module not loaded",
+                ))?;
+            let kernels = self
+                .kernels
+                .as_ref()
+                .ok_or(BackendError::HardwareUnavailable(
+                    "CUDA state kernels not loaded",
+                ))?;
+            module.set_function_max_dynamic_shared(kernels.gdn_recurrent_tile, need_ceiling)?;
+            self.tile_shared_ceiling = need_ceiling;
+        }
         Self::grow_staging_f32(
             ctx,
             vram_allocated,
@@ -1781,17 +1821,38 @@ impl CudaStateArena {
                 )?;
             }
 
-            // 2. Recurrent DeltaNet state update + fused gated RMSNorm on same stream.
-            let mut rec_params: [*mut c_void; 17] = [
+            // 2. Recurrent DeltaNet state update + fused gated RMSNorm on same stream. One
+            // tile launch with a single column: strides are unused because every offset is 0.
+            let state_bytes = dk.checked_mul(dv).and_then(|v| v.checked_mul(4)).ok_or(
+                BackendError::InvalidCapability("GDN tile state byte overflow"),
+            )?;
+            if state_bytes > MAX_TILE_STATE_BYTES {
+                return Err(BackendError::InvalidCapability(
+                    "GDN tile state exceeds fused shared-memory capacity",
+                ));
+            }
+            let mut k_cols_u32 = 1u32;
+            let mut snap_col_u32 = 1u32;
+            let mut zero_stride_u32 = 0u32;
+            let mut conv_stride_u32 = conv_dim as u32;
+            let mut out_stride_u32 = val_dim as u32;
+            let mut snap_state_ptr: CuDevicePtr = 0;
+            let shared_bytes_u32 = state_bytes as u32;
+            let mut rec_params: [*mut c_void; 25] = [
                 core::ptr::from_mut(&mut state_ptr).cast::<c_void>(),
                 core::ptr::from_mut(&mut mixed_conv_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut conv_stride_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut z_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut zero_stride_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut a_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut zero_stride_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut b_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut zero_stride_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut a_param_ptr).cast::<c_void>(),
                 core::ptr::from_mut(&mut dt_bias_ptr).cast::<c_void>(),
                 core::ptr::from_mut(&mut norm_w_ptr).cast::<c_void>(),
                 core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut out_stride_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut nk_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut dk_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut nv_u32).cast::<c_void>(),
@@ -1800,14 +1861,19 @@ impl CudaStateArena {
                 core::ptr::from_mut(&mut head_map_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut gate_mode_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut eps_f32).cast::<c_void>(),
+                core::ptr::from_mut(&mut k_cols_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut snap_col_u32).cast::<c_void>(),
+                core::ptr::from_mut(&mut snap_state_ptr).cast::<c_void>(),
             ];
-            // SAFETY: `rec_params` matches `fwe_gdn_recurrent_step`; `dv_u32` validated in `32..=256`.
+            // SAFETY: `rec_params` matches `fwe_gdn_recurrent_tile`; `dv_u32` validated in `32..=256`;
+            // `shared_bytes_u32` holds one head's state (`dk * dv * 4 <= MAX_TILE_STATE_BYTES`).
             unsafe {
-                module.launch_2d(
-                    kernels.gdn_recurrent_step,
+                module.launch_2d_shared(
+                    kernels.gdn_recurrent_tile,
                     nv_u32,
                     dv_u32,
                     1,
+                    shared_bytes_u32,
                     stream,
                     &mut rec_params,
                 )?;
@@ -1942,8 +2008,11 @@ impl CudaStateArena {
             .ok_or(BackendError::InvalidCapability(
                 "GDN total_in_bytes overflow",
             ))?;
+        let conv_tile_bytes = conv_col_bytes
+            .checked_mul(k)
+            .ok_or(BackendError::InvalidCapability("GDN conv_bytes overflow"))?;
         if dev_in.byte_len() < total_in_bytes
-            || dev_conv_out.byte_len() < conv_col_bytes
+            || dev_conv_out.byte_len() < conv_tile_bytes
             || dev_out.byte_len() < z_bytes
         {
             return Err(BackendError::HardwareUnavailable(
@@ -2084,18 +2153,16 @@ impl CudaStateArena {
         let conv_threads = 256u32;
         let conv_grid = conv_dim_u32.div_ceil(conv_threads);
 
+        // One conv per column: the causal window advances once per column, so the window
+        // snapshot as of column `snap_col` is taken immediately after that column's conv.
         for c in 0..k {
             let mut mixed_in_ptr = qkv_base + ((c * qkv_col_stride) as u64) * 4;
-            let mut z_ptr = z_base + ((c * z_col_stride) as u64) * 4;
-            let mut a_ptr = a_base + ((c * a_col_stride) as u64) * 4;
-            let mut b_ptr = b_base + ((c * b_col_stride) as u64) * 4;
-            let mut out_ptr = out_base + ((c * val_dim) as u64) * 4;
-
+            let mut mixed_conv_col_ptr = mixed_conv_ptr + ((c * conv_dim) as u64) * 4;
             let mut conv_params: [*mut c_void; 6] = [
                 core::ptr::from_mut(&mut conv_win_ptr).cast::<c_void>(),
                 core::ptr::from_mut(&mut conv_w_ptr).cast::<c_void>(),
                 core::ptr::from_mut(&mut mixed_in_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut mixed_conv_ptr).cast::<c_void>(),
+                core::ptr::from_mut(&mut mixed_conv_col_ptr).cast::<c_void>(),
                 core::ptr::from_mut(&mut conv_dim_u32).cast::<c_void>(),
                 core::ptr::from_mut(&mut conv_k_u32).cast::<c_void>(),
             ];
@@ -2111,41 +2178,8 @@ impl CudaStateArena {
                 )?;
             }
 
-            let mut rec_params: [*mut c_void; 17] = [
-                core::ptr::from_mut(&mut state_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut mixed_conv_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut z_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut a_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut b_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut a_param_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut dt_bias_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut norm_w_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut out_ptr).cast::<c_void>(),
-                core::ptr::from_mut(&mut nk_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut dk_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut nv_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut dv_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut decay_mode_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut head_map_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut gate_mode_u32).cast::<c_void>(),
-                core::ptr::from_mut(&mut eps_f32).cast::<c_void>(),
-            ];
-            // SAFETY: `rec_params` matches `fwe_gdn_recurrent_step`; `dv_u32` validated in `32..=256`.
-            unsafe {
-                module.launch_2d(
-                    kernels.gdn_recurrent_step,
-                    nv_u32,
-                    dv_u32,
-                    1,
-                    stream,
-                    &mut rec_params,
-                )?;
-            }
-
             if snap_col == Some(c) {
-                let (Some(snap_conv), Some(snap_rec)) =
-                    (layer.snap_conv.as_mut(), layer.snap_recurrent.as_mut())
-                else {
+                let Some(snap_conv) = layer.snap_conv.as_mut() else {
                     return Err(BackendError::InvalidCapability(
                         "GDN layer was allocated without GPU snapshot buffers",
                     ));
@@ -2153,9 +2187,77 @@ impl CudaStateArena {
                 // SAFETY: Caller synchronizes `stream` before dropping or accessing snapshot buffers.
                 unsafe {
                     snap_conv.copy_from_device_async(&layer.conv_window, stream)?;
-                    snap_rec.copy_from_device_async(&layer.recurrent_state, stream)?;
                 }
             }
+        }
+
+        // One recurrent launch for the whole tile: each block holds its head's state in shared
+        // memory and runs the columns in order, so the per-column math matches the sequential
+        // per-column kernel bit for bit while the state crosses global memory once per tile.
+        let state_bytes = dk.checked_mul(dv).and_then(|v| v.checked_mul(4)).ok_or(
+            BackendError::InvalidCapability("GDN tile state byte overflow"),
+        )?;
+        if state_bytes > MAX_TILE_STATE_BYTES {
+            return Err(BackendError::InvalidCapability(
+                "GDN tile state exceeds fused shared-memory capacity",
+            ));
+        }
+        let mut k_u32 = k as u32;
+        let mut snap_col_u32 = snap_col.unwrap_or(k) as u32;
+        let mut conv_stride_u32 = conv_dim as u32;
+        let mut z_stride_u32 = z_col_stride as u32;
+        let mut a_stride_u32 = a_col_stride as u32;
+        let mut b_stride_u32 = b_col_stride as u32;
+        let mut out_base = out_base;
+        let mut out_stride_u32 = val_dim as u32;
+        let mut z_base_ptr = z_base;
+        let mut a_base_ptr = a_base;
+        let mut b_base_ptr = b_base;
+        let mut snap_state_ptr: CuDevicePtr = layer
+            .snap_recurrent
+            .as_ref()
+            .map(CudaBuffer::device_ptr)
+            .unwrap_or(0);
+        let shared_bytes_u32 = state_bytes as u32;
+        let mut rec_params: [*mut c_void; 25] = [
+            core::ptr::from_mut(&mut state_ptr).cast::<c_void>(),
+            core::ptr::from_mut(&mut mixed_conv_ptr).cast::<c_void>(),
+            core::ptr::from_mut(&mut conv_stride_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut z_base_ptr).cast::<c_void>(),
+            core::ptr::from_mut(&mut z_stride_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut a_base_ptr).cast::<c_void>(),
+            core::ptr::from_mut(&mut a_stride_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut b_base_ptr).cast::<c_void>(),
+            core::ptr::from_mut(&mut b_stride_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut a_param_ptr).cast::<c_void>(),
+            core::ptr::from_mut(&mut dt_bias_ptr).cast::<c_void>(),
+            core::ptr::from_mut(&mut norm_w_ptr).cast::<c_void>(),
+            core::ptr::from_mut(&mut out_base).cast::<c_void>(),
+            core::ptr::from_mut(&mut out_stride_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut nk_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut dk_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut nv_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut dv_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut decay_mode_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut head_map_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut gate_mode_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut eps_f32).cast::<c_void>(),
+            core::ptr::from_mut(&mut k_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut snap_col_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut snap_state_ptr).cast::<c_void>(),
+        ];
+        // SAFETY: `rec_params` matches `fwe_gdn_recurrent_tile`; `dv_u32` validated in `32..=256`;
+        // `shared_bytes_u32` holds one head's state (`dk * dv * 4 <= MAX_TILE_STATE_BYTES`).
+        unsafe {
+            module.launch_2d_shared(
+                kernels.gdn_recurrent_tile,
+                nv_u32,
+                dv_u32,
+                1,
+                shared_bytes_u32,
+                stream,
+                &mut rec_params,
+            )?;
         }
         Ok(())
     }

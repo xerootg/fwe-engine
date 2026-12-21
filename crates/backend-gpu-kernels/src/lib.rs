@@ -113,7 +113,7 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 24] = [
     c"fwe_qsa_recur",
     c"fwe_qsa_indexer_score",
     c"fwe_gdn_conv1d_silu",
-    c"fwe_gdn_recurrent_step",
+    c"fwe_gdn_recurrent_tile",
     c"fwe_qsa_reference_decode_q8_0",
 ];
 
