@@ -23,7 +23,9 @@
 //!
 //! [`StoreLayout::plan`] derives the layout from a GGUF; [`write_store`] packs it;
 //! [`ExpertStore::open`] parses and validates a store; [`verify_store`] proves a store equals
-//! the GGUF it claims to hold.
+//! the GGUF it claims to hold. [`StoreLayout::read_from`] validates any open store file,
+//! [`StoreLayout::from_head`] a head read under the caller's own rules (a direct-I/O descriptor
+//! reads whole blocks only), and [`StoreLayout::record`] says where one record sits.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -377,6 +379,69 @@ impl StoreLayout {
         self.total_bytes
     }
 
+    /// Reads and validates the head of the open store `file` against its length. `file` must
+    /// allow a read of any length at any offset, so not a direct-I/O descriptor.
+    pub fn read_from(file: &File) -> Result<Self, StoreError> {
+        let file_len = file.metadata().map_err(StoreError::Io)?.len();
+        let mut header = [0u8; STORE_HEADER_BYTES];
+        read_exact_at(file, &mut header, 0)?;
+        let mut head = vec![0u8; Self::head_len(&header)?];
+        read_exact_at(file, &mut head, 0)?;
+        Self::from_head(&head, file_len)
+    }
+
+    /// Length of a store's head, from its first [`STORE_HEADER_BYTES`] bytes: the offset the
+    /// records start at. Bounded by the layer limit, so a reader can allocate for it.
+    pub fn head_len(header: &[u8]) -> Result<usize, StoreError> {
+        let header = header
+            .get(..STORE_HEADER_BYTES)
+            .ok_or(StoreError::BadHeader("head is shorter than the header"))?;
+        usize::try_from(parse_header(header)?.records_offset).map_err(|_| StoreError::SizeOverflow)
+    }
+
+    /// Validates the head of a store against a file of `file_len` bytes: `head` holds the
+    /// bytes from `0` up to the records offset, exactly. The header and the index are parsed
+    /// and checked against the length; everything else in the head must be the zeros the
+    /// packer writes, so a head that passes is byte-identical to a fresh pack of its layout.
+    pub fn from_head(head: &[u8], file_len: u64) -> Result<Self, StoreError> {
+        let head_len = Self::head_len(head)?;
+        if head.len() != head_len {
+            return Err(StoreError::BadHeader(
+                "head is not the header, the index and their padding",
+            ));
+        }
+        let header = &head[..STORE_HEADER_BYTES];
+        let n_layers = parse_header(header)?.n_layers;
+        let index = &head
+            [INDEX_OFFSET as usize..INDEX_OFFSET as usize + n_layers as usize * STORE_ENTRY_BYTES];
+        let layout = Self::decode(header, index, file_len)?;
+        if layout.encode_head()? != head {
+            return Err(StoreError::BadHeader(
+                "padding before the index or the records is not zero",
+            ));
+        }
+        Ok(layout)
+    }
+
+    /// Where expert `expert`'s whole record (payload and padding) of MoE layer `layer` sits in
+    /// the store file.
+    pub fn record(&self, layer: u32, expert: u32) -> Result<StoreRecord, StoreError> {
+        let bad = || StoreError::BadRequest { layer, expert };
+        let layer = self.layer(layer).ok_or_else(bad)?;
+        if expert >= self.n_expert {
+            return Err(bad());
+        }
+        let offset = layer
+            .record_size
+            .checked_mul(u64::from(expert))
+            .and_then(|b| b.checked_add(layer.base_offset))
+            .ok_or(StoreError::SizeOverflow)?;
+        Ok(StoreRecord {
+            offset,
+            bytes: layer.record_size,
+        })
+    }
+
     /// Header and index, zero-padded to the records offset.
     fn encode_head(&self) -> Result<Vec<u8>, StoreError> {
         let len = usize::try_from(self.records_offset).map_err(|_| StoreError::SizeOverflow)?;
@@ -406,12 +471,6 @@ impl StoreLayout {
         }
         if layers.len() != h.n_layers as usize {
             return Err(StoreError::BadHeader("index shorter than the layer count"));
-        }
-        let index_end = INDEX_OFFSET + u64::from(h.n_layers) * STORE_ENTRY_BYTES as u64;
-        if h.records_offset != round_up(index_end)? {
-            return Err(StoreError::BadHeader(
-                "records do not start after the index",
-            ));
         }
         let mut cursor = h.records_offset;
         let mut previous: Option<u32> = None;
@@ -490,6 +549,14 @@ fn parse_header(header: &[u8]) -> Result<Header, StoreError> {
     let n_expert = u32_at(12);
     if n_layers == 0 || n_layers > MAX_STORE_LAYERS || n_expert == 0 {
         return Err(StoreError::BadHeader("layer or expert count out of range"));
+    }
+    // The records follow the index. Checked here, where the layer count is already bounded,
+    // because the records offset is also the length a reader allocates for the head.
+    let index_end = INDEX_OFFSET + u64::from(n_layers) * STORE_ENTRY_BYTES as u64;
+    if u64_at(32) != round_up(index_end)? {
+        return Err(StoreError::BadHeader(
+            "records do not start after the index",
+        ));
     }
     Ok(Header {
         n_layers,
@@ -570,6 +637,27 @@ fn read_gguf_record(
     Ok(())
 }
 
+/// One expert's whole record in a store file: payload and padding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreRecord {
+    offset: u64,
+    bytes: u64,
+}
+
+impl StoreRecord {
+    /// Byte offset of the record in the store file.
+    #[must_use]
+    pub const fn offset(self) -> u64 {
+        self.offset
+    }
+
+    /// Length of the record: the layer's record size.
+    #[must_use]
+    pub const fn bytes(self) -> u64 {
+        self.bytes
+    }
+}
+
 /// An open, validated K3XS v1 store.
 #[derive(Debug)]
 pub struct ExpertStore {
@@ -581,24 +669,7 @@ impl ExpertStore {
     /// Opens `path` and validates its header and index against the file length.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let file = File::open(path).map_err(StoreError::Io)?;
-        let file_len = file.metadata().map_err(StoreError::Io)?.len();
-        let mut header = [0u8; STORE_HEADER_BYTES];
-        read_exact_at(&file, &mut header, 0)?;
-        let h = parse_header(&header)?;
-        let mut index = vec![0u8; h.n_layers as usize * STORE_ENTRY_BYTES];
-        read_exact_at(&file, &mut index, INDEX_OFFSET)?;
-        let layout = StoreLayout::decode(&header, &index, file_len)?;
-        // Header and index parsed; what is left of the head (the gap before the index and the
-        // gap before the records) must be the zeros the packer writes, so a store that opens
-        // is byte-identical to a fresh pack of its layout.
-        let canonical = layout.encode_head()?;
-        let mut head = vec![0u8; canonical.len()];
-        read_exact_at(&file, &mut head, 0)?;
-        if head != canonical {
-            return Err(StoreError::BadHeader(
-                "padding before the index or the records is not zero",
-            ));
-        }
+        let layout = StoreLayout::read_from(&file)?;
         Ok(Self { file, layout })
     }
 
@@ -610,19 +681,11 @@ impl ExpertStore {
     /// Reads expert `expert`'s whole record (payload and padding) of MoE layer `layer` into
     /// `dst`, which must be exactly the layer's record size.
     pub fn read_record(&self, layer: u32, expert: u32, dst: &mut [u8]) -> Result<(), StoreError> {
-        let bad = StoreError::BadRequest { layer, expert };
-        let Some(layer) = self.layout.layer(layer) else {
-            return Err(bad);
-        };
-        if expert >= self.layout.n_expert || dst.len() as u64 != layer.record_size {
-            return Err(bad);
+        let record = self.layout.record(layer, expert)?;
+        if dst.len() as u64 != record.bytes {
+            return Err(StoreError::BadRequest { layer, expert });
         }
-        let offset = layer
-            .record_size
-            .checked_mul(u64::from(expert))
-            .and_then(|b| b.checked_add(layer.base_offset))
-            .ok_or(StoreError::SizeOverflow)?;
-        read_exact_at(&self.file, dst, offset)
+        read_exact_at(&self.file, dst, record.offset)
     }
 }
 

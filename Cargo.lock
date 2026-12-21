@@ -76,6 +76,7 @@ dependencies = [
  "fwe-backend-fpga",
  "fwe-backend-hip",
  "fwe-core",
+ "fwe-expert-store",
  "fwe-formats",
  "fwe-glm5-fixture",
  "fwe-runtime",
@@ -87,6 +88,17 @@ dependencies = [
 [[package]]
 name = "fwe-core"
 version = "0.1.0"
+
+[[package]]
+name = "fwe-expert-store"
+version = "0.1.0"
+dependencies = [
+ "fwe-core",
+ "fwe-formats",
+ "fwe-glm5-fixture",
+ "libc",
+ "tempfile",
+]
 
 [[package]]
 name = "fwe-formats"

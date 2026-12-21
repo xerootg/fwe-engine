@@ -49,7 +49,7 @@ fn parse_layers(s: &str) -> Result<Vec<u32>, String> {
     Ok(out)
 }
 
-fn parse_policy(s: &str) -> Result<EvictionPolicy, String> {
+pub(crate) fn parse_policy(s: &str) -> Result<EvictionPolicy, String> {
     let bad =
         || format!("bad policy `{s}`: lfu:HALF_LIFE (at least 1) or lru:SECOND_CHANCE (0 to 255)");
     match s.split_once(':') {

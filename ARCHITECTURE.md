@@ -32,6 +32,12 @@
 `fwe-formats` only) that generates the tiny GLM-5.3-Flash GGUF and carries the llama.cpp fork's
 golds for it. Engine crates use it only as a dev-dependency.
 
+`fwe-expert-store` sits between `fwe-core`, `fwe-formats` and the operating system: the expert
+store's one place for `unsafe` code and system calls (the page size, page-aligned and locked
+bank regions, `O_DIRECT` record reads, read workers). It decides nothing about which slot holds
+which record: that stays in `fwe_core::expert_bank`, and the store file's layout stays in
+`fwe_formats::expert_store`.
+
 ### Enforced Firewalls
 
 1. **`fwe-core` has zero external dependencies.** Every domain invariant (`ModelConfig`, `LayerIndex`, `ColumnBatch`, `RowRange`, `TensorShape`, `WeightFormat`) is enforced at construction time ("parse, don't validate").
@@ -43,6 +49,7 @@ golds for it. Engine crates use it only as a dev-dependency.
    - `fwe-backend-cuda`: safe Rust RAII wrappers over the CUDA driver API (`libcuda`) and `libnvrtc` compiling the shared GPU kernel bundle with the CUDA prelude for warp-striped 4-bit matmuls, GQA attention, KV cache, GDN recurrence, and `lm_head`.
    - `fwe-backend-hip`: zero-link-time-dependency `dlopen` facade and RAII wrappers over `libamdhip64.so.7` and `libhiprtc.so.7`, compiling the shared GPU kernel bundle with the HIP prelude and `-ffp-contract=off` / IEEE denormals for wave32 RDNA targets (`gfx1151`).
    - `fwe-backend-fpga`: pure Rust XDMA/BAR control, lock-free host-RAM descriptor/completion rings, and board-agnostic DDR4 memory management supporting burst-aligned IQ4_XS and dense CPTC trellis formats, using on-chip UltraRAM (URAM) for multi-column activation tiles and accumulators.
+5. **`fwe-expert-store` owns the expert store's system boundary:** every `unsafe` block and operating-system call for the expert store (page size, anonymous memory, `mlock`, `O_DIRECT`) lives there and nowhere else. It makes no decision of its own: every plan is `ExpertBank::select`, a slot counts as filled only once a whole record landed in it, and a failed read never leaves a stale slot.
 
 ## Execution Model (Role-Split Default)
 
