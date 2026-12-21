@@ -90,6 +90,7 @@ pub fn eval_rows_k_col(
             eval_rows_avx2_dispatch(
                 weight_blocks,
                 activation_blocks,
+                None,
                 sb_per_row,
                 row_start,
                 row_end,
@@ -105,6 +106,86 @@ pub fn eval_rows_k_col(
     eval_rows_scalar(
         weight_blocks,
         activation_blocks,
+        None,
+        sb_per_row,
+        row_start,
+        row_end,
+        total_rows,
+        k,
+        output,
+    );
+}
+
+/// Column-indirected variant of [`eval_rows_k_col`] for the expert-grouped MoE workers, whose
+/// activation columns are scattered token columns addressed by a CSR expert group: logical
+/// column `cs` reads the Q8_K activation blocks starting at `col_map[cs]` (`col_map[cs] *
+/// sb_per_row`, an absolute index into `activation_blocks`) and writes
+/// `output[cs * total_rows + row]`.
+///
+/// Per-column accumulation order is identical to the `k = 1` path of [`eval_rows_k_col`], so
+/// every column's dot product is bit-identical to evaluating that column alone.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_rows_k_col_mapped(
+    weight_blocks: &[Iq4XsBlock],
+    activation_blocks: &[Q8KBlock],
+    col_map: &[u32],
+    sb_per_row: usize,
+    row_start: usize,
+    row_end: usize,
+    total_rows: usize,
+    k: usize,
+    use_avx2: bool,
+    output: &mut [f32],
+) {
+    if row_start >= row_end
+        || row_end > total_rows
+        || sb_per_row == 0
+        || k == 0
+        || k > MAX_BATCH_COLUMNS
+        || col_map.len() != k
+        || col_map.iter().any(|&c| {
+            (c as usize + 1)
+                .checked_mul(sb_per_row)
+                .is_none_or(|e| e > activation_blocks.len())
+        })
+    {
+        return;
+    }
+    let Some(req_weights) = row_end.checked_mul(sb_per_row) else {
+        return;
+    };
+    let Some(req_out) = k.checked_mul(total_rows) else {
+        return;
+    };
+    if weight_blocks.len() < req_weights || output.len() < req_out {
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && has_avx2_fma() {
+        // SAFETY: runtime feature detection confirmed both AVX2 and FMA are enabled, and all
+        // slice lengths, row bounds, and mapped column bounds were verified above.
+        unsafe {
+            eval_rows_avx2_dispatch(
+                weight_blocks,
+                activation_blocks,
+                Some(col_map),
+                sb_per_row,
+                row_start,
+                row_end,
+                total_rows,
+                k,
+                output,
+            );
+        }
+        return;
+    }
+
+    let _ = use_avx2;
+    eval_rows_scalar(
+        weight_blocks,
+        activation_blocks,
+        Some(col_map),
         sb_per_row,
         row_start,
         row_end,
@@ -118,6 +199,7 @@ pub fn eval_rows_k_col(
 fn eval_rows_scalar(
     weight_blocks: &[Iq4XsBlock],
     activation_blocks: &[Q8KBlock],
+    col_map: Option<&[u32]>,
     sb_per_row: usize,
     row_start: usize,
     row_end: usize,
@@ -128,7 +210,11 @@ fn eval_rows_scalar(
     for local_row in row_start..row_end {
         let w_row = &weight_blocks[local_row * sb_per_row..(local_row + 1) * sb_per_row];
         for col in 0..k {
-            let a_col = &activation_blocks[col * sb_per_row..(col + 1) * sb_per_row];
+            let acol = match col_map {
+                Some(m) => m[col] as usize,
+                None => col,
+            };
+            let a_col = &activation_blocks[acol * sb_per_row..(acol + 1) * sb_per_row];
             if let Ok(dot) = vec_dot_iq4_xs_q8_k(w_row, a_col) {
                 output[col * total_rows + local_row] = dot;
             }
@@ -142,6 +228,7 @@ fn eval_rows_scalar(
 unsafe fn eval_rows_avx2_dispatch(
     weight_blocks: &[Iq4XsBlock],
     activation_blocks: &[Q8KBlock],
+    col_map: Option<&[u32]>,
     sb_per_row: usize,
     row_start: usize,
     row_end: usize,
@@ -149,12 +236,14 @@ unsafe fn eval_rows_avx2_dispatch(
     k: usize,
     output: &mut [f32],
 ) {
-    // SAFETY: `eval_rows_k_col` validated AVX2+FMA and all slice lengths and bounds (`1 <= k <= MAX_BATCH_COLUMNS`).
+    // SAFETY: `eval_rows_k_col`/`eval_rows_k_col_mapped` validated AVX2+FMA and all slice
+    // lengths and bounds (`1 <= k <= MAX_BATCH_COLUMNS`).
     unsafe {
         match k {
             1 => eval_rows_avx2_const::<1>(
                 weight_blocks,
                 activation_blocks,
+                col_map,
                 sb_per_row,
                 row_start,
                 row_end,
@@ -164,6 +253,7 @@ unsafe fn eval_rows_avx2_dispatch(
             2 => eval_rows_avx2_const::<2>(
                 weight_blocks,
                 activation_blocks,
+                col_map,
                 sb_per_row,
                 row_start,
                 row_end,
@@ -173,6 +263,7 @@ unsafe fn eval_rows_avx2_dispatch(
             3 => eval_rows_avx2_const::<3>(
                 weight_blocks,
                 activation_blocks,
+                col_map,
                 sb_per_row,
                 row_start,
                 row_end,
@@ -182,6 +273,7 @@ unsafe fn eval_rows_avx2_dispatch(
             4 => eval_rows_avx2_const::<4>(
                 weight_blocks,
                 activation_blocks,
+                col_map,
                 sb_per_row,
                 row_start,
                 row_end,
@@ -191,6 +283,7 @@ unsafe fn eval_rows_avx2_dispatch(
             5 => eval_rows_avx2_const::<5>(
                 weight_blocks,
                 activation_blocks,
+                col_map,
                 sb_per_row,
                 row_start,
                 row_end,
@@ -200,6 +293,7 @@ unsafe fn eval_rows_avx2_dispatch(
             6 => eval_rows_avx2_const::<6>(
                 weight_blocks,
                 activation_blocks,
+                col_map,
                 sb_per_row,
                 row_start,
                 row_end,
@@ -209,6 +303,7 @@ unsafe fn eval_rows_avx2_dispatch(
             7 => eval_rows_avx2_const::<7>(
                 weight_blocks,
                 activation_blocks,
+                col_map,
                 sb_per_row,
                 row_start,
                 row_end,
@@ -218,6 +313,7 @@ unsafe fn eval_rows_avx2_dispatch(
             8 => eval_rows_avx2_const::<8>(
                 weight_blocks,
                 activation_blocks,
+                col_map,
                 sb_per_row,
                 row_start,
                 row_end,
@@ -227,6 +323,7 @@ unsafe fn eval_rows_avx2_dispatch(
             9..=MAX_BATCH_COLUMNS => eval_rows_avx2_batched(
                 weight_blocks,
                 activation_blocks,
+                col_map,
                 sb_per_row,
                 row_start,
                 row_end,
@@ -237,6 +334,7 @@ unsafe fn eval_rows_avx2_dispatch(
             _ => eval_rows_scalar(
                 weight_blocks,
                 activation_blocks,
+                col_map,
                 sb_per_row,
                 row_start,
                 row_end,
@@ -249,10 +347,12 @@ unsafe fn eval_rows_avx2_dispatch(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn eval_rows_avx2_const<const K: usize>(
     weight_blocks: &[Iq4XsBlock],
     activation_blocks: &[Q8KBlock],
+    col_map: Option<&[u32]>,
     sb_per_row: usize,
     row_start: usize,
     row_end: usize,
@@ -277,6 +377,11 @@ unsafe fn eval_rows_avx2_const<const K: usize>(
             }
         }
         let mut accum = [_mm256_setzero_ps(); K];
+        // Resolved once per row: the activation block index each logical column reads.
+        let acols: [usize; K] = match col_map {
+            Some(m) => core::array::from_fn(|col| m[col] as usize),
+            None => core::array::from_fn(|col| col),
+        };
 
         for (ibl, w_blk) in w_row.iter().enumerate() {
             if ibl + 2 < sb_per_row {
@@ -319,7 +424,8 @@ unsafe fn eval_rows_avx2_const<const K: usize>(
                 let ax = _mm256_sign_epi8(q4b, q4b);
 
                 for col in 0..K {
-                    let a_blk = &activation_blocks[col * sb_per_row + ibl];
+                    let acol = acols[col];
+                    let a_blk = &activation_blocks[acol * sb_per_row + ibl];
                     // SAFETY: `ib * 32 + 32 <= 256 == a_blk.qs().len()`.
                     let q8b = unsafe {
                         _mm256_loadu_si256(a_blk.qs().as_ptr().add(ib * 32).cast::<__m256i>())
@@ -332,7 +438,8 @@ unsafe fn eval_rows_avx2_const<const K: usize>(
             }
 
             for col in 0..K {
-                let d4d8 = _mm256_set1_ps(d_w * activation_blocks[col * sb_per_row + ibl].d());
+                let acol = acols[col];
+                let d4d8 = _mm256_set1_ps(d_w * activation_blocks[acol * sb_per_row + ibl].d());
                 accum[col] = _mm256_fmadd_ps(d4d8, _mm256_cvtepi32_ps(sumi[col]), accum[col]);
             }
         }
@@ -354,6 +461,7 @@ unsafe fn eval_rows_avx2_const<const K: usize>(
 unsafe fn eval_rows_avx2_batched(
     weight_blocks: &[Iq4XsBlock],
     activation_blocks: &[Q8KBlock],
+    col_map: Option<&[u32]>,
     sb_per_row: usize,
     row_start: usize,
     row_end: usize,
@@ -365,7 +473,15 @@ unsafe fn eval_rows_avx2_batched(
         let mut c0 = 0usize;
         while c0 < k {
             let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
-            let act_tile = &activation_blocks[c0 * sb_per_row..(c0 + tile_k) * sb_per_row];
+            // Mapped columns address `activation_blocks` absolutely, so the mapped tile keeps
+            // the full slice and slices the map instead; the contiguous tile slices blocks.
+            let (act_tile, map_tile): (&[Q8KBlock], Option<&[u32]>) = match col_map {
+                Some(m) => (activation_blocks, Some(&m[c0..c0 + tile_k])),
+                None => (
+                    &activation_blocks[c0 * sb_per_row..(c0 + tile_k) * sb_per_row],
+                    None,
+                ),
+            };
             let out_tile = &mut output[c0 * total_rows..(c0 + tile_k) * total_rows];
             // SAFETY: `1 <= tile_k <= 8`, slices cover `local_row..local_row + 1` and `tile_k` cols.
             unsafe {
@@ -373,6 +489,7 @@ unsafe fn eval_rows_avx2_batched(
                     1 => eval_rows_avx2_const::<1>(
                         weight_blocks,
                         act_tile,
+                        map_tile,
                         sb_per_row,
                         local_row,
                         local_row + 1,
@@ -382,6 +499,7 @@ unsafe fn eval_rows_avx2_batched(
                     2 => eval_rows_avx2_const::<2>(
                         weight_blocks,
                         act_tile,
+                        map_tile,
                         sb_per_row,
                         local_row,
                         local_row + 1,
@@ -391,6 +509,7 @@ unsafe fn eval_rows_avx2_batched(
                     3 => eval_rows_avx2_const::<3>(
                         weight_blocks,
                         act_tile,
+                        map_tile,
                         sb_per_row,
                         local_row,
                         local_row + 1,
@@ -400,6 +519,7 @@ unsafe fn eval_rows_avx2_batched(
                     4 => eval_rows_avx2_const::<4>(
                         weight_blocks,
                         act_tile,
+                        map_tile,
                         sb_per_row,
                         local_row,
                         local_row + 1,
@@ -409,6 +529,7 @@ unsafe fn eval_rows_avx2_batched(
                     5 => eval_rows_avx2_const::<5>(
                         weight_blocks,
                         act_tile,
+                        map_tile,
                         sb_per_row,
                         local_row,
                         local_row + 1,
@@ -418,6 +539,7 @@ unsafe fn eval_rows_avx2_batched(
                     6 => eval_rows_avx2_const::<6>(
                         weight_blocks,
                         act_tile,
+                        map_tile,
                         sb_per_row,
                         local_row,
                         local_row + 1,
@@ -427,6 +549,7 @@ unsafe fn eval_rows_avx2_batched(
                     7 => eval_rows_avx2_const::<7>(
                         weight_blocks,
                         act_tile,
+                        map_tile,
                         sb_per_row,
                         local_row,
                         local_row + 1,
@@ -436,6 +559,7 @@ unsafe fn eval_rows_avx2_batched(
                     8 => eval_rows_avx2_const::<8>(
                         weight_blocks,
                         act_tile,
+                        map_tile,
                         sb_per_row,
                         local_row,
                         local_row + 1,
@@ -582,6 +706,167 @@ mod tests {
                         a.to_bits(),
                         b.to_bits()
                     );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds a pseudo-random IQ4_XS weight matrix and Q8_K activation columns (the same
+    /// edge-value pools as the decode-once test above) for the mapped-column tests.
+    fn mapped_test_inputs(
+        rows: usize,
+        sb_per_row: usize,
+    ) -> Result<(Vec<Iq4XsBlock>, Vec<Q8KBlock>), Box<dyn std::error::Error>> {
+        let mut weights = Vec::with_capacity(rows * sb_per_row);
+        let mut state: u64 = 0x0ddb_a115_f00d_5eed;
+        let mut next_u64 = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        for idx in 0..(rows * sb_per_row) {
+            if idx == 0 {
+                weights.push(Iq4XsBlock::from_parts(
+                    0x3c00,
+                    0x0000,
+                    [0x00; 4],
+                    [0x00; 128],
+                ));
+                continue;
+            }
+            if idx == 1 {
+                weights.push(Iq4XsBlock::from_parts(
+                    0x3c00,
+                    0xffff,
+                    [0xff; 4],
+                    [0xff; 128],
+                ));
+                continue;
+            }
+            let d_f16 = [0x3c00u16, 0xbc00, 0x2c00, 0x4200][(next_u64() as usize) & 3];
+            let scales_h = (next_u64() & 0xffff) as u16;
+            let s_raw = next_u64();
+            let scales_l = [
+                (s_raw & 0xff) as u8,
+                ((s_raw >> 8) & 0xff) as u8,
+                ((s_raw >> 16) & 0xff) as u8,
+                ((s_raw >> 24) & 0xff) as u8,
+            ];
+            let mut qs = [0u8; 128];
+            let (chunks, _) = qs.as_chunks_mut::<8>();
+            for chunk in chunks {
+                *chunk = next_u64().to_le_bytes();
+            }
+            weights.push(Iq4XsBlock::from_parts(d_f16, scales_h, scales_l, qs));
+        }
+        let mut activations = Vec::with_capacity(MAX_BATCH_COLUMNS * sb_per_row);
+        for idx in 0..(MAX_BATCH_COLUMNS * sb_per_row) {
+            if idx == 0 {
+                activations.push(Q8KBlock::from_parts(1.0, [-127i8; QK_K])?);
+                continue;
+            }
+            if idx == 1 {
+                activations.push(Q8KBlock::from_parts(1.0, [127i8; QK_K])?);
+                continue;
+            }
+            let mut raw = [0.0_f32; QK_K];
+            for v in &mut raw {
+                let bits = (next_u64() & 0xffff) as i32 - 32768;
+                *v = (bits as f32) * 0.0005;
+            }
+            activations.push(Q8KBlock::quantize(&raw)?);
+        }
+        Ok((weights, activations))
+    }
+
+    /// Mapped columns are bit-identical to the contiguous kernel under an identity map and to
+    /// per-column `k = 1` evaluation under a permuted map (the expert-grouped MoE contract).
+    #[test]
+    fn mapped_columns_match_contiguous_and_k1_reference_bit_for_bit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rows = 11usize;
+        let sb_per_row = 5usize;
+        let (weights, activations) = mapped_test_inputs(rows, sb_per_row)?;
+
+        for k in [1usize, 2, 3, 5, 8, 9, 17, MAX_BATCH_COLUMNS] {
+            // Identity map: every mapped column must equal the contiguous kernel's column.
+            let identity: Vec<u32> = (0..k as u32).collect();
+            let mut ref_out = vec![0.0_f32; k * rows];
+            let mut mapped_out = vec![0.0_f32; k * rows];
+            for use_avx2 in [false, true] {
+                eval_rows_k_col(
+                    &weights,
+                    &activations[..k * sb_per_row],
+                    sb_per_row,
+                    0,
+                    rows,
+                    rows,
+                    k,
+                    use_avx2,
+                    &mut ref_out,
+                );
+                eval_rows_k_col_mapped(
+                    &weights,
+                    &activations,
+                    &identity,
+                    sb_per_row,
+                    0,
+                    rows,
+                    rows,
+                    k,
+                    use_avx2,
+                    &mut mapped_out,
+                );
+                for (idx, (&a, &b)) in ref_out.iter().zip(mapped_out.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "identity-map mismatch (avx2={use_avx2}) at k={k}, idx={idx}"
+                    );
+                }
+            }
+
+            // Permuted map: mapped column `cs` must equal the standalone `k = 1` evaluation of
+            // activation column `map[cs]`. `(c * 7 + 3) % k` is a permutation for every `k`
+            // tested here (7 is coprime to 8, 9, 17 and 32, and the small cases enumerate to
+            // distinct residues).
+            let perm: Vec<u32> = (0..k as u32).map(|c| (c * 7 + 3) % k as u32).collect();
+            for use_avx2 in [false, true] {
+                let mut mapped_out = vec![0.0_f32; k * rows];
+                eval_rows_k_col_mapped(
+                    &weights,
+                    &activations,
+                    &perm,
+                    sb_per_row,
+                    0,
+                    rows,
+                    rows,
+                    k,
+                    use_avx2,
+                    &mut mapped_out,
+                );
+                for (cs, &src) in perm.iter().enumerate() {
+                    let mut single = vec![0.0_f32; rows];
+                    eval_rows_k_col(
+                        &weights,
+                        &activations[src as usize * sb_per_row..(src as usize + 1) * sb_per_row],
+                        sb_per_row,
+                        0,
+                        rows,
+                        rows,
+                        1,
+                        use_avx2,
+                        &mut single,
+                    );
+                    for row in 0..rows {
+                        assert_eq!(
+                            single[row].to_bits(),
+                            mapped_out[cs * rows + row].to_bits(),
+                            "permuted-map mismatch (avx2={use_avx2}) at k={k}, col={cs}, row={row}"
+                        );
+                    }
                 }
             }
         }

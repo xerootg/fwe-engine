@@ -96,6 +96,8 @@ struct Routing {
     unique: Vec<usize>,
     offsets: Vec<usize>,
     slots: Vec<usize>,
+    /// Token column of each CSR slot (`slot / TOP_K`), the gate/up activation map.
+    cols: Vec<u32>,
 }
 
 impl Routing {
@@ -114,8 +116,10 @@ impl Routing {
         let mut unique: Vec<usize> = Vec::with_capacity(u);
         let mut offsets = vec![0usize];
         let mut slots = Vec::with_capacity(indices.len());
+        let mut cols = Vec::with_capacity(indices.len());
         for j in 0..u {
             let exp = (base + j) % EXPERTS;
+            let start = slots.len();
             slots.extend(
                 indices
                     .iter()
@@ -123,6 +127,7 @@ impl Routing {
                     .filter(|&(_, &e)| e == exp)
                     .map(|(s, _)| s),
             );
+            cols.extend(slots[start..].iter().map(|&s| (s / TOP_K) as u32));
             unique.push(exp);
             offsets.push(slots.len());
         }
@@ -130,6 +135,7 @@ impl Routing {
             unique,
             offsets,
             slots,
+            cols,
         }
     }
 }
@@ -260,6 +266,7 @@ pub fn cmd_bench_fpga_moe(args: &[String]) -> Result<(), Box<dyn std::error::Err
                         &r.unique,
                         &r.offsets,
                         &r.slots,
+                        &r.cols,
                         &x[..k * HIDDEN],
                         Some(&x_q8k),
                         out,
