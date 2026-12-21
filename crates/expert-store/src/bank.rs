@@ -1,25 +1,22 @@
 //! The store's bank: [`fwe_core::expert_bank::ExpertBank`] decides which slot holds which
-//! record, [`BankRegion`] holds the records, and the reads that land them go through
-//! [`ReadPool`].
+//! record and says when a record is resident, [`BankRegion`] holds the records, and the reads
+//! that land them go through [`ReadPool`].
 //!
 //! Two steps serve a routing. A [`StoreBank::lookup`] applies the selection to the bank the way
 //! [`ExpertBank::select`] does and says what came out: the selected experts whose records are
-//! in their slots ([`Resident`]), and those that must be read before anything uses them
+//! resident ([`Resident`]), and those that must be read before anything uses them
 //! ([`Miss`]), each with the slot it lands in and where its record sits in the store file. A
-//! [`StoreBank::fill`] reads every miss that has a slot.
-//!
-//! A slot counts as filled only once a whole record landed in it. The bank assigns a slot to an
-//! expert when it plans, before anything was read into it, so the store's bank keeps that
-//! distinction itself. A planned slot stops being filled the moment the bank gives it to
-//! another expert; a slot the bank assigned but no read landed in is a miss again at the next
-//! lookup; and only a [`Resident`] has bytes to read.
+//! [`StoreBank::fill`] reads the misses that have a slot. Every record is handed to the core
+//! bank the moment its read completes ([`ExpertBank::land`]), and a read that fails voids its
+//! assignment ([`ExpertBank::void`]). The store's bank keeps no state of its own.
 
 use std::num::NonZeroUsize;
+use std::ptr::NonNull;
 use std::sync::{Mutex, PoisonError};
 
 use fwe_core::expert_bank::{
-    BankError, BankGeometry, BankGroupLayout, EvictionPolicy, ExpertBank, Routing, RoutingKind,
-    Selection,
+    BankError, BankGeometry, BankGroupLayout, EvictionPolicy, ExpertBank, Fill, Routing,
+    RoutingKind,
 };
 use fwe_formats::expert_store::StoreLayout;
 
@@ -50,7 +47,7 @@ pub fn groups_of(layout: &StoreLayout) -> Result<Vec<BankGroupLayout>, Error> {
         .collect()
 }
 
-/// A selected expert whose record is in its slot.
+/// A selected expert whose record is resident.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Resident {
     pub expert: u32,
@@ -120,22 +117,22 @@ impl Lookup {
     }
 }
 
-/// The store's bank: the core bank's decisions, the region their records live in, and the reads
-/// that land them.
+/// The store's bank: the core bank's decisions and its landing state, the region their records
+/// live in, and the reads that land them.
 #[derive(Debug)]
 pub struct StoreBank {
     bank: ExpertBank,
     geometry: BankGeometry,
+    layout: StoreLayout,
     region: BankRegion,
     pool: ReadPool,
-    layout: StoreLayout,
     /// Per model layer: the group its slots belong to, or `None` for a layer the store lacks.
     group_of_layer: Vec<Option<usize>>,
     /// Scratch of the steps, sized for one layer's experts: the distinct ids of a lookup, the
-    /// jobs of a fill and the flags they land.
+    /// reads of a fill and the fills they read.
     distinct: Vec<u32>,
     jobs: Vec<ReadJob>,
-    targets: Vec<usize>,
+    fills: Vec<Fill>,
 }
 
 impl StoreBank {
@@ -177,13 +174,13 @@ impl StoreBank {
         Ok(Self {
             bank: ExpertBank::new(&geometry, policy),
             geometry,
+            layout: layout.clone(),
             region,
             pool,
-            layout: layout.clone(),
             group_of_layer,
             distinct: Vec::with_capacity(n_expert),
             jobs: Vec::with_capacity(n_expert),
-            targets: Vec::with_capacity(n_expert),
+            fills: Vec::with_capacity(n_expert),
         })
     }
 
@@ -199,7 +196,7 @@ impl StoreBank {
         &self.geometry
     }
 
-    /// The core bank, for asking what it assigned to which slot.
+    /// The core bank, for asking what it assigned to which slot and what is resident.
     #[must_use]
     pub fn expert_bank(&self) -> &ExpertBank {
         &self.bank
@@ -211,9 +208,13 @@ impl StoreBank {
         &self.region
     }
 
-    /// The record in slot `slot` of `layer`, or `None` until a whole record landed in it.
-    pub fn record(&self, layer: u32, slot: u32) -> Result<Option<&[u8]>, Error> {
-        self.region.record(self.group_of(layer)?, slot)
+    /// The record of `expert` of `layer` as the bank holds it, or `None` while the expert is
+    /// not resident.
+    pub fn record(&self, layer: u32, expert: u32) -> Result<Option<&[u8]>, Error> {
+        let Some(slot) = self.bank.resident_slot(layer, expert)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.region.slot(self.group_of(layer)?, slot)?))
     }
 
     /// Applies the experts `ids` that `layer` selected on the path `kind`, the way the core
@@ -227,21 +228,13 @@ impl StoreBank {
         kind: RoutingKind,
         ids: &[u32],
     ) -> Result<(), Error> {
-        let group = self.group_of(layer)?;
         let Self {
             bank,
-            region,
             layout,
             distinct,
             ..
         } = self;
-        let selection = bank.select(layer, kind, ids)?;
-        // A planned fill gives its slot to another expert: the record in it is nobody's now.
-        if let Selection::Planned(plan) = &selection {
-            for fill in plan.fills {
-                region.unfill(group, fill.slot)?;
-            }
-        }
+        bank.select(layer, kind, ids)?;
         lookup.start(layer);
         distinct.clear();
         distinct.extend_from_slice(ids);
@@ -249,74 +242,89 @@ impl StoreBank {
         distinct.dedup();
         for &expert in distinct.iter() {
             let offset = layout.record(layer, expert)?.offset();
-            let slot = bank.resident_slot(layer, expert)?;
-            match slot {
-                Some(slot) if region.is_filled(group, slot)? => {
+            let slot = match bank.resident_slot(layer, expert)? {
+                Some(slot) => {
                     lookup.resident.push(Resident { expert, slot });
+                    continue;
                 }
-                Some(slot) => lookup.misses.push(Miss {
-                    expert,
-                    slot: Some(slot),
-                    offset,
-                }),
-                None => lookup.misses.push(Miss {
-                    expert,
-                    slot: None,
-                    offset,
-                }),
-            }
+                None => bank.assigned_slot(layer, expert)?,
+            };
+            lookup.misses.push(Miss {
+                expert,
+                slot,
+                offset,
+            });
         }
         Ok(())
     }
 
-    /// Reads every miss of `lookup` that has a slot, into that slot. A read that fails is an
-    /// error naming the record of the first failed job, and its slot stays unfilled; the other
-    /// reads of the same fill land as they may. A lookup whose slots the bank gave away since
-    /// is refused and reads nothing.
+    /// Reads every miss of `lookup` that has a slot and has not landed, into that slot. Each
+    /// record is landed in the core bank as its read completes. A read that fails is an error
+    /// naming the record of the first failed read; its assignment is voided, so its slot is
+    /// free again, and the other reads of the same fill land as they may. A lookup whose slots
+    /// the bank gave away since is refused and reads nothing.
     pub fn fill(&mut self, source: &dyn RecordSource, lookup: &Lookup) -> Result<(), Error> {
         let layer = lookup.layer();
         let group = self.group_of(layer)?;
         let Self {
             bank,
             region,
-            layout,
             pool,
+            layout,
             jobs,
-            targets,
+            fills,
             ..
         } = self;
-        jobs.clear();
-        targets.clear();
+        fills.clear();
         for miss in lookup.misses() {
             let Some(slot) = miss.slot else {
                 continue;
             };
-            let still_there = bank.resident_slot(layer, miss.expert)? == Some(slot)
+            // The lookup has to describe the bank now: its slot is where the expert is
+            // assigned, and its offset is where the record is.
+            let current = bank.assigned_slot(layer, miss.expert)? == Some(slot)
                 && layout.record(layer, miss.expert)?.offset() == miss.offset;
-            if !still_there {
+            if !current {
                 return Err(Error::StaleLookup {
                     layer,
                     expert: miss.expert,
                     slot,
                 });
             }
-            let target = region.write_target(group, slot)?;
-            targets.push(target.filled);
-            // SAFETY: the target is a slot of this bank's region, which this call holds alone,
-            // and `run` returns only once every read into it has ended.
-            jobs.push(unsafe { ReadJob::new(layer, miss.expert, target.ptr, target.len) });
+            // A record that landed since the lookup (a fill tried again) is not read twice.
+            if bank.resident_slot(layer, miss.expert)?.is_some() {
+                continue;
+            }
+            fills.push(Fill {
+                expert: miss.expert,
+                slot,
+            });
         }
         let failure = Failure::default();
-        let landing = Landing {
+        read_fills(
+            ReadPlan {
+                bank,
+                group,
+                layer,
+                fills,
+            },
             region,
-            targets,
-            failure: &failure,
-        };
-        pool.run(source, jobs, &landing);
+            pool,
+            source,
+            jobs,
+            &failure,
+        )?;
+        // Every read that did not land voids its assignment: the expert is not resident and
+        // the slot is free again.
+        for fill in fills.iter() {
+            if bank.resident_slot(layer, fill.expert)? != Some(fill.slot) {
+                bank.void(layer, fill)?;
+            }
+        }
         match failure.take() {
             Some((job, source)) => Err(Error::Read {
                 layer,
-                expert: jobs[job].expert(),
+                expert: fills[job].expert,
                 source: Box::new(source),
             }),
             None => Ok(()),
@@ -332,9 +340,19 @@ impl StoreBank {
     }
 }
 
-/// The failure of a fill, if one came: the job it came from, the lowest one first.
+/// What one fill reads: the fills of a layer, the group their slots belong to, and the bank
+/// they land in.
+#[derive(Debug)]
+pub(crate) struct ReadPlan<'a> {
+    pub(crate) bank: &'a ExpertBank,
+    pub(crate) group: usize,
+    pub(crate) layer: u32,
+    pub(crate) fills: &'a [Fill],
+}
+
+/// The failed read of a fill, if one came: the job it came from, the lowest one first.
 #[derive(Debug, Default)]
-struct Failure(Mutex<Option<(usize, Error)>>);
+pub(crate) struct Failure(Mutex<Option<(usize, Error)>>);
 
 impl Failure {
     fn keep(&self, job: usize, err: Error) {
@@ -344,23 +362,69 @@ impl Failure {
         }
     }
 
-    fn take(&self) -> Option<(usize, Error)> {
+    pub(crate) fn take(&self) -> Option<(usize, Error)> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 }
 
-/// What a fill's reads report back: a landed record fills its slot, a failed one is kept.
+/// What a fill's reads report back: a record that landed fills its slot, a read that failed is
+/// kept.
 struct Landing<'a> {
-    region: &'a BankRegion,
-    targets: &'a [usize],
+    bank: &'a ExpertBank,
+    layer: u32,
+    fills: &'a [Fill],
     failure: &'a Failure,
 }
 
 impl FillSink for Landing<'_> {
     fn report(&self, job: usize, result: Result<(), Error>) {
         match result {
-            Ok(()) => self.region.land(self.targets[job]),
+            Ok(()) => {
+                if let Err(err) = self.bank.land(self.layer, &self.fills[job]) {
+                    self.failure.keep(job, err.into());
+                }
+            }
             Err(err) => self.failure.keep(job, err),
         }
     }
+}
+
+/// Reads every fill's record from `source` into its slot and lands it in the bank as its read
+/// completes. Nothing is left in flight when this returns.
+pub(crate) fn read_fills(
+    read: ReadPlan<'_>,
+    region: &mut BankRegion,
+    pool: &mut ReadPool,
+    source: &dyn RecordSource,
+    jobs: &mut Vec<ReadJob>,
+    failure: &Failure,
+) -> Result<(), Error> {
+    jobs.clear();
+    for fill in read.fills {
+        let slot = region.slot_mut(read.group, fill.slot)?;
+        let len = slot.len();
+        // SAFETY: the job's destination is this slot alone, a part of the region this call
+        // holds alone until the pool returns, which is only after every read into it ended.
+        // The fills are one plan's, and the bank gives no slot twice in a plan, so no two jobs
+        // overlap.
+        jobs.push(unsafe {
+            ReadJob::new(
+                read.layer,
+                fill.expert,
+                NonNull::from(slot).cast::<u8>(),
+                len,
+            )
+        });
+    }
+    pool.run(
+        source,
+        jobs,
+        &Landing {
+            bank: read.bank,
+            layer: read.layer,
+            fills: read.fills,
+            failure,
+        },
+    );
+    Ok(())
 }

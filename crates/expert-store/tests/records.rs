@@ -7,7 +7,7 @@
 mod common;
 
 use common::{
-    LayerSpec, RECORD_4K_ROWS, RECORD_8K_ROWS, TestResult, bank, modes, pack, slot_equals_file,
+    LayerSpec, RECORD_4K_ROWS, RECORD_8K_ROWS, TestResult, bank, modes, pack, record_equals_file,
 };
 use fwe_core::expert_bank::{BankGeometry, EvictionPolicy, Routing, RoutingKind};
 use fwe_expert_store::aligned::{AlignedBytes, page_size};
@@ -59,7 +59,7 @@ fn read_back_everything(
         }
 
         // Through a bank that holds every record of the store.
-        let mut bank = bank(
+        let mut store_bank = bank(
             layout,
             layout.total_bytes() * 2,
             8,
@@ -67,38 +67,52 @@ fn read_back_everything(
         )?;
         let mut lookup = Lookup::with_capacity(n_expert);
         for layer in layout.layers() {
-            bank.lookup(&mut lookup, layer.layer(), RoutingKind::Decode, &ids)?;
+            store_bank.lookup(&mut lookup, layer.layer(), RoutingKind::Decode, &ids)?;
             assert!(
                 lookup.resident().is_empty(),
                 "{mode:?}: nothing is resident in a cold bank"
             );
-            let landed: Vec<(u32, u32)> = lookup
+            let planned: Vec<(u32, u32)> = lookup
                 .misses()
                 .iter()
                 .filter_map(|miss| miss.slot.map(|slot| (miss.expert, slot)))
                 .collect();
-            assert_eq!(landed.len(), n_expert as usize);
-            bank.fill(&file, &lookup)?;
-            for &(expert, slot) in &landed {
+            assert_eq!(planned.len(), n_expert as usize);
+            // Planned, not read: none of them is resident.
+            for &(expert, _) in &planned {
                 assert!(
-                    slot_equals_file(&bank, reference, layer.layer(), expert, slot, &mut scratch)?,
+                    store_bank.record(layer.layer(), expert)?.is_none(),
+                    "{mode:?}: layer {} expert {expert} is resident before its read",
+                    layer.layer()
+                );
+            }
+            store_bank.fill(&file, &lookup)?;
+            for &(expert, _) in &planned {
+                assert!(
+                    record_equals_file(
+                        &store_bank,
+                        reference,
+                        layer.layer(),
+                        expert,
+                        &mut scratch
+                    )?,
                     "{mode:?}: layer {} expert {expert} landed different",
                     layer.layer()
                 );
             }
             // Looked up again, every record is a hit in the slot it landed in.
-            bank.lookup(&mut lookup, layer.layer(), RoutingKind::Decode, &ids)?;
+            store_bank.lookup(&mut lookup, layer.layer(), RoutingKind::Decode, &ids)?;
             let hits: Vec<(u32, u32)> = lookup
                 .resident()
                 .iter()
                 .map(|resident| (resident.expert, resident.slot))
                 .collect();
             assert_eq!(
-                hits, landed,
+                hits, planned,
                 "{mode:?}: a landed record is a hit in the slot it landed in"
             );
             assert!(lookup.misses().is_empty());
-            bank.fill(&file, &lookup)?;
+            store_bank.fill(&file, &lookup)?;
         }
     }
     Ok(records)
@@ -220,6 +234,52 @@ fn records_across_a_64_kib_boundary_and_the_last_one_read_back_equal() -> TestRe
 }
 
 #[test]
+fn a_direct_read_needs_a_destination_that_starts_on_a_page() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = pack(
+        dir.path(),
+        &[LayerSpec {
+            layer: 0,
+            rows: RECORD_8K_ROWS,
+        }],
+        13,
+    )?;
+    let layout = &store.layout;
+    let reference = ExpertStore::open(&store.path)?;
+    let record = usize::try_from(layout.record(0, 4)?.bytes())?;
+    for mode in modes(&store.path)? {
+        let file = StoreFile::open(&store.path, mode)?;
+        // One byte into an ordinary buffer: no page boundary.
+        let mut around = vec![0xA5u8; record + 2];
+        let read = file.read_record(0, 4, &mut around[1..1 + record]);
+        match mode {
+            IoMode::Direct => {
+                assert!(
+                    matches!(read, Err(Error::UnalignedDestination { .. })),
+                    "{read:?}"
+                );
+                assert_eq!(around, vec![0xA5u8; record + 2], "nothing was written");
+            }
+            IoMode::Buffered => {
+                read?;
+                let mut want = vec![0u8; record];
+                reference.read_record(0, 4, &mut want)?;
+                assert_eq!(&around[1..1 + record], &want[..]);
+            }
+        }
+        // A destination of another length than the record is refused before anything is read.
+        assert!(matches!(
+            file.read_record(0, 4, &mut around[..record + 1]),
+            Err(Error::Store(StoreError::BadRequest {
+                layer: 0,
+                expert: 4
+            }))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_bank_without_slots_serves_every_lookup_outside_the_bank() -> TestResult {
     let dir = tempfile::tempdir()?;
     let store = pack(
@@ -293,27 +353,25 @@ fn a_bank_without_slots_serves_every_lookup_outside_the_bank() -> TestResult {
     }
     // Nothing to read into: the fill reads nothing and fails nothing.
     store_bank.fill(&file, &lookup)?;
-    assert!(matches!(
-        store_bank.record(0, 0),
-        Err(Error::NoSuchSlot { group: 0, slot: 0 })
-    ));
+    assert_eq!(store_bank.record(0, 1)?, None);
+    assert_eq!(store_bank.expert_bank().assigned_slot(0, 1)?, None);
 
     // A cached layer lands in its slots as usual.
     store_bank.lookup(&mut lookup, 2, RoutingKind::Decode, &[7, 0])?;
-    let landed: Vec<(u32, u32)> = lookup
+    let planned: Vec<u32> = lookup
         .misses()
         .iter()
-        .filter_map(|miss| miss.slot.map(|slot| (miss.expert, slot)))
+        .filter(|miss| miss.slot.is_some())
+        .map(|miss| miss.expert)
         .collect();
-    assert_eq!(landed.len(), 2);
+    assert_eq!(planned.len(), 2);
     store_bank.fill(&file, &lookup)?;
-    for &(expert, slot) in &landed {
-        assert!(slot_equals_file(
+    for expert in planned {
+        assert!(record_equals_file(
             &store_bank,
             &reference,
             2,
             expert,
-            slot,
             &mut scratch
         )?);
     }
@@ -322,51 +380,5 @@ fn a_bank_without_slots_serves_every_lookup_outside_the_bank() -> TestResult {
         store_bank.lookup(&mut lookup, 3, RoutingKind::Decode, &[0]),
         Err(Error::Bank(_))
     ));
-    Ok(())
-}
-
-#[test]
-fn a_direct_read_needs_a_destination_that_starts_on_a_page() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    let store = pack(
-        dir.path(),
-        &[LayerSpec {
-            layer: 0,
-            rows: RECORD_8K_ROWS,
-        }],
-        13,
-    )?;
-    let layout = &store.layout;
-    let reference = ExpertStore::open(&store.path)?;
-    let record = usize::try_from(layout.record(0, 4)?.bytes())?;
-    for mode in modes(&store.path)? {
-        let file = StoreFile::open(&store.path, mode)?;
-        // One byte into an ordinary buffer: no page boundary.
-        let mut around = vec![0xA5u8; record + 2];
-        let read = file.read_record(0, 4, &mut around[1..1 + record]);
-        match mode {
-            IoMode::Direct => {
-                assert!(
-                    matches!(read, Err(Error::UnalignedDestination { .. })),
-                    "{read:?}"
-                );
-                assert_eq!(around, vec![0xA5u8; record + 2], "nothing was written");
-            }
-            IoMode::Buffered => {
-                read?;
-                let mut want = vec![0u8; record];
-                reference.read_record(0, 4, &mut want)?;
-                assert_eq!(&around[1..1 + record], &want[..]);
-            }
-        }
-        // A destination of another length than the record is refused before anything is read.
-        assert!(matches!(
-            file.read_record(0, 4, &mut around[..record + 1]),
-            Err(Error::Store(StoreError::BadRequest {
-                layer: 0,
-                expert: 4
-            }))
-        ));
-    }
     Ok(())
 }

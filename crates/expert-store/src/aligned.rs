@@ -120,11 +120,6 @@ impl AlignedBytes {
         }
         Ok(())
     }
-
-    /// The bytes, for the one owner that takes their address and keeps it.
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
-        self
-    }
 }
 
 /// Maps `map_len` bytes (a multiple of `page`) at an address that is a multiple of `alignment`.

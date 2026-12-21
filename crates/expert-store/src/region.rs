@@ -1,14 +1,13 @@
 //! The bank region: one page-aligned host allocation holding every group's slots at the byte
-//! stride the bank geometry plans, and the record each slot holds once a whole one landed in
-//! it.
+//! stride the bank geometry plans them.
 //!
-//! A slot is filled only after a whole record landed in it. [`BankRegion::record`] hands out a
-//! slot's bytes only then. The slot past each group's last one, which the geometry keeps free
-//! for kernels that read beyond the last expert, is not a slot here and stays zero.
+//! The region is memory and nothing else. Which slot holds whose record, and whether that
+//! record landed, is the expert bank's (`fwe_core::expert_bank`): a slot is written only by
+//! the read of the fill the bank planned into it, and read only for an expert the bank says is
+//! resident. The slot past each group's last one, which the geometry keeps free for kernels
+//! that read beyond the last expert, is not a slot here and stays zero.
 
-use std::ptr::NonNull;
-use std::slice;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::Range;
 
 use fwe_core::expert_bank::BankGeometry;
 
@@ -166,34 +165,12 @@ pub enum MemoryLock {
     Locked,
 }
 
-/// The write target of one slot read, and the right to mark that slot landed.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SlotWrite {
-    pub ptr: NonNull<u8>,
-    pub len: usize,
-    pub filled: usize,
-}
-
 /// One page-aligned host allocation holding every group's slots.
-///
-/// A slot counts as filled only once a whole record landed in it: nothing reads a slot's bytes
-/// before that, and [`BankRegion::record`] gives none.
 #[derive(Debug)]
 pub struct BankRegion {
-    /// The owner of the memory. Its own accessors stay unused: every access to the region's
-    /// bytes goes through `base`.
     memory: AlignedBytes,
-    base: NonNull<u8>,
     layout: RegionLayout,
-    /// One per slot over all groups, in the groups' order.
-    filled: Box<[AtomicBool]>,
 }
-
-// SAFETY: the base pointer is only followed by the region's own methods. A read comes after
-// the slot's filled flag was seen set, which synchronises it with the writer that set it, and
-// nothing writes a filled slot; a write target is handed out through a shared reference, but
-// only the bank that owns the region may use it, while it holds the region alone.
-unsafe impl Sync for BankRegion {}
 
 impl BankRegion {
     /// Maps the region `layout` plans and makes its pages resident; with [`MemoryLock::Locked`]
@@ -217,17 +194,9 @@ impl BankRegion {
         if lock == MemoryLock::Locked {
             memory.lock()?;
         }
-        // SAFETY: the base is taken once, from the only mutable borrow of fresh memory. Every
-        // later access to the region's bytes goes through it and through nothing else.
-        let base = NonNull::from(memory.as_mut_slice()).cast::<u8>();
-        let filled = (0..layout.slots())
-            .map(|_| AtomicBool::new(false))
-            .collect();
         Ok(Self {
             memory,
-            base,
             layout: layout.clone(),
-            filled,
         })
     }
 
@@ -237,9 +206,20 @@ impl BankRegion {
         &self.layout
     }
 
-    /// Slot `slot` of group `group`: the group's plan, the slot's index among all the slots,
-    /// and where its bytes start in the region.
-    fn locate(&self, group: usize, slot: u32) -> Result<(&GroupRegion, usize, usize), Error> {
+    /// The bytes of slot `slot` of group `group`: the record the slot holds, and none of the
+    /// rest of its stride.
+    pub fn slot(&self, group: usize, slot: u32) -> Result<&[u8], Error> {
+        Ok(&self.memory[self.locate(group, slot)?])
+    }
+
+    /// The bytes of slot `slot` of group `group`, to read a record into.
+    pub fn slot_mut(&mut self, group: usize, slot: u32) -> Result<&mut [u8], Error> {
+        let range = self.locate(group, slot)?;
+        Ok(&mut self.memory[range])
+    }
+
+    /// Where the record of slot `slot` of group `group` lies in the region.
+    fn locate(&self, group: usize, slot: u32) -> Result<Range<usize>, Error> {
         let missing = || Error::NoSuchSlot { group, slot };
         let plan = self
             .layout
@@ -247,77 +227,25 @@ impl BankRegion {
             .get(group)
             .filter(|g| slot < g.n_slots)
             .ok_or_else(missing)?;
-        let slot = usize::try_from(slot).map_err(|_| Error::SizeOverflow)?;
         let start = plan
             .offset
-            .checked_add(slot * plan.stride)
+            .checked_add(usize::try_from(slot)? * plan.stride)
             .ok_or(Error::SizeOverflow)?;
-        // The slot's record has to lie inside the mapping, which makes every later access
-        // through the base pointer in bounds.
-        if start
+        let end = start
             .checked_add(plan.record_bytes)
-            .is_none_or(|end| end > self.memory.len())
-        {
+            .ok_or(Error::SizeOverflow)?;
+        // The record has to lie inside the allocation.
+        if end > self.memory.len() {
             return Err(missing());
         }
-        Ok((plan, plan.first_slot + slot, start))
-    }
-
-    /// Whether a whole record has landed in slot `slot` of group `group`.
-    pub fn is_filled(&self, group: usize, slot: u32) -> Result<bool, Error> {
-        let (_, filled, _) = self.locate(group, slot)?;
-        Ok(self.filled[filled].load(Ordering::Acquire))
-    }
-
-    /// The record in slot `slot` of group `group`, or `None` until a whole record landed in it.
-    /// The bytes may be read until the next lookup of the bank that owns the region.
-    pub fn record(&self, group: usize, slot: u32) -> Result<Option<&[u8]>, Error> {
-        let (plan, filled, start) = self.locate(group, slot)?;
-        if !self.filled[filled].load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        // SAFETY: `record_bytes` from `start` lie inside the region (the stride carries them),
-        // and the slot was marked filled after its whole record was written, which this load
-        // synchronises with. Nothing writes a filled slot.
-        Ok(Some(unsafe {
-            slice::from_raw_parts(self.base.as_ptr().add(start), plan.record_bytes)
-        }))
-    }
-
-    /// Where a record read into slot `slot` of group `group` lands. From here on the slot does
-    /// not count as filled, whatever it held: the read may overwrite any part of it.
-    pub(crate) fn write_target(&self, group: usize, slot: u32) -> Result<SlotWrite, Error> {
-        let (plan, filled, start) = self.locate(group, slot)?;
-        self.filled[filled].store(false, Ordering::Release);
-        // SAFETY: the slot's record bytes, inside the region.
-        let ptr = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(start)) };
-        Ok(SlotWrite {
-            ptr,
-            len: plan.record_bytes,
-            filled,
-        })
-    }
-
-    /// Marks slot `slot` of group `group` unfilled: the bank gave it to another expert, so the
-    /// record in it is nobody's any more.
-    pub(crate) fn unfill(&self, group: usize, slot: u32) -> Result<(), Error> {
-        let (_, filled, _) = self.locate(group, slot)?;
-        self.filled[filled].store(false, Ordering::Release);
-        Ok(())
-    }
-
-    /// Marks slot number `filled` (a write target's) filled: its whole record landed.
-    pub(crate) fn land(&self, filled: usize) {
-        self.filled[filled].store(true, Ordering::Release);
+        Ok(start..end)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aligned::page_size;
     use fwe_core::expert_bank::{BankGroupLayout, Routing};
-    use fwe_formats::expert_store::STORE_ALIGN;
     use fwe_formats::model_bundle::MODEL_BUNDLE_ALIGNMENT;
 
     type TestResult = Result<(), Error>;
@@ -390,7 +318,11 @@ mod tests {
         // A record of one 4 KiB page, at a 4 KiB slot alignment: its stride is off the page.
         let refused = plan(1 << 20, 4096, page, vec![small.clone()]);
         assert!(
-            matches!(&refused, Err(Error::SlotStrideOffPage { stride, page: need }) if *stride == 4096 && *need == page.bytes()),
+            matches!(
+                &refused,
+                Err(Error::SlotStrideOffPage { stride, page: need })
+                    if *stride == 4096 && *need == page.bytes()
+            ),
             "{refused:?}"
         );
         // Aligned up to the page it passes.
@@ -403,9 +335,9 @@ mod tests {
         assert_eq!(aligned.groups()[0].stride(), page.bytes());
         assert!(aligned.groups()[0].n_slots() > 0);
         // On 4 KiB pages the small stride is a multiple of the page already.
-        let page_4k = PageSize::from_bytes(usize::try_from(STORE_ALIGN)?)?;
+        let page_4k = PageSize::from_bytes(4096)?;
         let layout = plan(1 << 20, 4096, page_4k, vec![small])?;
-        assert_eq!(layout.groups()[0].stride(), usize::try_from(STORE_ALIGN)?);
+        assert_eq!(layout.groups()[0].stride(), 4096);
         assert_eq!(layout.alignment(), page_4k.bytes());
         Ok(())
     }
@@ -423,7 +355,11 @@ mod tests {
         let layout = RegionLayout::plan(&geometry, other)?;
         let refused = BankRegion::allocate(&layout, MemoryLock::Unlocked);
         assert!(
-            matches!(&refused, Err(Error::RegionPage { planned, system: actual }) if *planned == other.bytes() && *actual == system.bytes()),
+            matches!(
+                &refused,
+                Err(Error::RegionPage { planned, system: actual })
+                    if *planned == other.bytes() && *actual == system.bytes()
+            ),
             "{refused:?}"
         );
         Ok(())
@@ -442,82 +378,60 @@ mod tests {
         let layout = RegionLayout::plan(&geometry, page)?;
         assert_eq!(layout.bytes(), 0);
         assert_eq!(layout.slots(), 0);
-        let region = BankRegion::allocate(&layout, MemoryLock::Unlocked)?;
+        let mut region = BankRegion::allocate(&layout, MemoryLock::Unlocked)?;
         assert_eq!(region.layout(), &layout);
         assert!(matches!(
-            region.is_filled(0, 0),
+            region.slot(0, 0),
             Err(Error::NoSuchSlot { group: 0, slot: 0 })
         ));
         assert!(matches!(
-            region.record(0, 0),
+            region.slot_mut(0, 0),
             Err(Error::NoSuchSlot { group: 0, slot: 0 })
         ));
         Ok(())
     }
 
     #[test]
-    fn a_slot_is_filled_only_once_its_read_lands() -> TestResult {
+    fn a_slot_holds_its_record_at_its_stride_and_nothing_else() -> TestResult {
+        // A record of 8 KiB in slots of 64 KiB, so that a slot is more than its record.
         let page = page_size()?;
-        let stride = u64::try_from(page.bytes())?.max(8192);
+        let slot_align = u64::try_from(page.bytes().max(65_536))?;
         let geometry = BankGeometry::plan(
-            stride * 4,
-            stride,
-            Routing::new(1, 4, 2)?,
+            slot_align * 4,
+            slot_align,
+            Routing::new(1, 8, 2)?,
             vec![BankGroupLayout::new(vec![0], 8160, 8192)?],
         )?;
         let layout = RegionLayout::plan(&geometry, page)?;
-        let region = BankRegion::allocate(&layout, MemoryLock::Locked)?;
+        let mut region = BankRegion::allocate(&layout, MemoryLock::Unlocked)?;
+        let stride = usize::try_from(slot_align)?;
         assert_eq!(layout.slots(), 3);
-        assert!(!region.is_filled(0, 0)?);
-        assert_eq!(region.record(0, 0)?, None);
 
-        let write = region.write_target(0, 0)?;
-        assert_eq!(write.len, 8192);
-        // SAFETY: the target is the slot's own record bytes in the region, held alone here.
-        unsafe { slice::from_raw_parts_mut(write.ptr.as_ptr(), write.len) }.fill(7);
-        assert_eq!(region.record(0, 0)?, None, "bytes in a slot do not fill it");
-        assert!(!region.is_filled(0, 0)?);
-        region.land(write.filled);
-        assert_eq!(region.record(0, 0)?, Some(&[7u8; 8192][..]));
-        assert_eq!(region.record(0, 1)?, None, "the next slot is untouched");
+        // Written through one slot, read back from it alone.
+        region.slot_mut(0, 1)?.fill(7);
+        assert!(region.slot(0, 1)? == [7u8; 8192]);
+        assert!(region.slot(0, 0)? == [0u8; 8192]);
+        assert!(region.slot(0, 2)? == [0u8; 8192]);
 
-        // The slot past the end is nobody's.
+        // The neighbours, the rest of the stride and the free slot past the end stay zero.
+        for (slot, bytes) in region.memory.chunks(stride).enumerate() {
+            let expected = u8::from(slot == 1) * 7;
+            assert!(
+                bytes[..8192].iter().all(|&byte| byte == expected),
+                "slot {slot}"
+            );
+            assert!(bytes[8192..].iter().all(|&byte| byte == 0), "slot {slot}");
+        }
+
+        // The slot past the end is nobody's, and neither is another group's.
         assert!(matches!(
-            region.write_target(0, 3),
+            region.slot(0, 3),
             Err(Error::NoSuchSlot { group: 0, slot: 3 })
         ));
         assert!(matches!(
-            region.write_target(1, 0),
+            region.slot_mut(1, 0),
             Err(Error::NoSuchSlot { group: 1, slot: 0 })
         ));
-
-        // Given away, the slot is nobody's until a read lands in it again.
-        region.unfill(0, 0)?;
-        assert_eq!(region.record(0, 0)?, None);
-        let again = region.write_target(0, 0)?;
-        region.land(again.filled);
-        assert_eq!(region.record(0, 0)?, Some(&[7u8; 8192][..]));
-
-        // Filled now: a second read into it takes that away the moment the slot is that
-        // read's target, before a byte is written, and gives it back only when the read lands.
-        let third = region.write_target(0, 0)?;
-        assert!(
-            !region.is_filled(0, 0)?,
-            "a filled slot stops reading as filled once a read targets it"
-        );
-        assert_eq!(region.record(0, 0)?, None);
-        // SAFETY: the target is the slot's own record bytes in the region, held alone here.
-        let bytes = unsafe { slice::from_raw_parts_mut(third.ptr.as_ptr(), third.len) };
-        bytes[..4].fill(9);
-        assert_eq!(
-            region.record(0, 0)?,
-            None,
-            "a half-written record does not read as filled"
-        );
-        region.land(third.filled);
-        let mut landed = [7u8; 8192];
-        landed[..4].fill(9);
-        assert_eq!(region.record(0, 0)?, Some(&landed[..]));
         Ok(())
     }
 }

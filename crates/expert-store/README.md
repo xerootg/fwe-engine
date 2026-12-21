@@ -9,24 +9,26 @@ side of that lives**: the system's page size, page-aligned and optionally locked
 I/O (`O_DIRECT`) and the read workers. Every `unsafe` block and every system call for the expert
 store is here and nowhere else.
 
-It decides nothing itself:
+It decides nothing and keeps no state of its own:
 
-- which slot holds which record is `fwe_core::expert_bank`'s decision (`ExpertBank::select` is
-  the one operation the store's bank calls, and nothing plans beside it);
-- the store file's layout and validation are `fwe_formats::expert_store`'s;
-- a slot counts as filled only once a whole record landed in it. A read error is an error, never
-  a stale slot: a short read, an I/O error or a record past the end of the file leaves the slot
-  unfilled and comes back as `Error::Read`.
+- which slot holds which record, and whether that record landed, is `fwe_core::expert_bank`'s:
+  `ExpertBank::select` is the one operation that decides, `ExpertBank::land` makes a planned
+  record resident, `ExpertBank::void` frees the slot of a read that failed;
+- the store file's layout and validation are `fwe_formats::expert_store`'s.
+
+A read error is an error, never a stale slot: a short read, an I/O error or a record past the
+end of the file comes back as `Error::Read`, and the expert stays not resident with its slot
+free.
 
 ## Parts
 
 | Module | What it holds |
 |---|---|
 | `aligned` | `page_size()`, the owner of the page size (never a constant: a 64 KiB page kernel is a supported target), and `AlignedBytes`, page-aligned anonymous memory |
-| `region` | `RegionLayout` (where each group's slots sit) and `BankRegion` (one page-aligned allocation; `MemoryLock::Locked` is validated by the allocation, not by the caller) |
+| `region` | `RegionLayout` (where each group's slots sit) and `BankRegion` (one page-aligned allocation; `MemoryLock::Locked` is validated by the allocation, not by the caller). Memory and nothing else |
 | `file` | `StoreFile`, opened read-only and read in whole records through the page cache (`IoMode::Buffered`) or with direct I/O (`IoMode::Direct`); `RecordSource`, the seam every read comes through |
 | `pool` | `ReadPool`, a fixed pool of read workers: no unbounded queue, no allocation and no lock on the way, every job reported exactly once |
-| `bank` | `StoreBank`: `lookup` turns a routing into resident slots and misses with their file offsets; `fill` reads the misses into their slots |
+| `bank` | `StoreBank`: `lookup` turns a routing into resident slots and misses with their file offsets; `fill` reads the misses into their slots and lands each record in the core bank as its read completes |
 | `rng` | `SplitMix64` and `SyntheticRoutings`, for driving a bank when no routing trace is at hand |
 
 The crate needs Linux.

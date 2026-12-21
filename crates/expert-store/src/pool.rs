@@ -52,9 +52,18 @@ pub struct ReadJob {
 impl ReadJob {
     /// # Safety
     ///
-    /// `len` bytes at `dst` must be writable, and nothing else may read or write them before
-    /// every [`ReadPool::run`] that receives this job has returned. The destinations of the
-    /// jobs of one run must not overlap.
+    /// The pool reads the job's record straight into `dst`, on one of its threads, during every
+    /// [`ReadPool::run`] that receives the job. Until each such `run` has returned, the caller
+    /// has to make all of this hold:
+    ///
+    /// - `len` bytes at `dst` are valid for writes (and so `dst` is not dangling for `len > 0`);
+    /// - the memory stays where it is: it is not freed, moved or reallocated;
+    /// - nothing else reads or writes those bytes, and no reference to them is live: the pool
+    ///   writes through the pointer behind the borrow checker's back;
+    /// - no other job of the same run names bytes that overlap these.
+    ///
+    /// [`ReadPool::run`] keeps its side: it returns only after every read it started has ended,
+    /// so the caller may use the bytes freely afterwards.
     pub unsafe fn new(layer: u32, expert: u32, dst: NonNull<u8>, len: usize) -> Self {
         Self {
             layer,
@@ -405,8 +414,11 @@ mod tests {
 
     use super::*;
     use crate::aligned::page_size;
+    use crate::bank::{Failure, ReadPlan, read_fills};
     use crate::region::{BankRegion, MemoryLock, RegionLayout};
-    use fwe_core::expert_bank::{BankGeometry, BankGroupLayout, Routing};
+    use fwe_core::expert_bank::{
+        BankGeometry, BankGroupLayout, EvictionPolicy, ExpertBank, Routing, RoutingKind, Selection,
+    };
 
     type TestResult = Result<(), Error>;
 
@@ -530,19 +542,20 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_is_unfilled_while_its_read_is_in_flight() -> TestResult {
+    fn a_record_is_not_resident_while_its_read_is_in_flight() -> TestResult {
         /// Spin iterations a read waits for the other one before it gives up.
         const SPIN_LIMIT: u32 = 50_000_000;
+        const ROUNDS: u32 = 20;
 
-        /// Two reads at once. Each waits until the other is in flight, looks at the other's
-        /// slot, and only then lets the other finish: a read that is still on its way must
-        /// not count as landed.
+        /// Two reads at once, of the two experts a round selects. Each waits until the other
+        /// is in flight, asks the bank whether the other's expert is resident, and only then
+        /// lets the other finish: a record still on its way must not be resident.
         struct InFlight<'a> {
-            region: &'a BankRegion,
+            bank: &'a ExpertBank,
             entered: [AtomicBool; 2],
             checked: [AtomicBool; 2],
             overlapped: AtomicBool,
-            filled_too_early: AtomicUsize,
+            resident_too_early: AtomicUsize,
         }
 
         impl InFlight<'_> {
@@ -560,74 +573,50 @@ mod tests {
 
         impl RecordSource for InFlight<'_> {
             fn read_record(&self, _layer: u32, expert: u32, dst: &mut [u8]) -> Result<(), Error> {
-                let me = usize::try_from(expert)?;
-                let other = 1 - me;
+                // A round selects the pair (2 * round, 2 * round + 1): the other read is the
+                // expert next to this one.
+                let me = (expert % 2) as usize;
+                let other = expert ^ 1;
                 self.entered[me].store(true, Ordering::SeqCst);
-                self.wait_for(&self.entered[other]);
-                if self.region.is_filled(0, u32::try_from(other)?)? {
-                    self.filled_too_early.fetch_add(1, Ordering::SeqCst);
+                self.wait_for(&self.entered[1 - me]);
+                if self.bank.resident_slot(0, other)?.is_some() {
+                    self.resident_too_early.fetch_add(1, Ordering::SeqCst);
                 }
                 self.checked[me].store(true, Ordering::SeqCst);
-                self.wait_for(&self.checked[other]);
-                dst.fill(u8::try_from(expert)? + 1);
+                self.wait_for(&self.checked[1 - me]);
+                dst.fill(u8::try_from(expert % 251)? + 1);
                 Ok(())
-            }
-        }
-
-        struct Landings<'a> {
-            region: &'a BankRegion,
-            filled: [usize; 2],
-            reports: [AtomicUsize; 2],
-        }
-
-        impl FillSink for Landings<'_> {
-            fn report(&self, job: usize, result: Result<(), Error>) {
-                self.reports[job].fetch_add(1, Ordering::SeqCst);
-                if result.is_ok() {
-                    self.region.land(self.filled[job]);
-                }
             }
         }
 
         let page = page_size()?;
         let stride = u64::try_from(page.bytes())?.max(8192);
+        // Six slots for the two experts a token selects: every round from the fourth evicts.
         let geometry = BankGeometry::plan(
-            stride * 3,
+            stride * 7,
             stride,
-            Routing::new(1, 2, 2)?,
+            Routing::new(1, 2 * ROUNDS, 2)?,
             vec![BankGroupLayout::new(vec![0], 8160, 8192)?],
         )?;
         let layout = RegionLayout::plan(&geometry, page)?;
-        let region = BankRegion::allocate(&layout, MemoryLock::Unlocked)?;
-        let first = region.write_target(0, 0)?;
-        let second = region.write_target(0, 1)?;
-        // SAFETY: the two targets are slots of `region`, held alone here, and the pool returns
-        // only once both reads ended.
-        let jobs = [
-            unsafe { ReadJob::new(0, 0, first.ptr, first.len) },
-            unsafe { ReadJob::new(0, 1, second.ptr, second.len) },
-        ];
-        let source = InFlight {
-            region: &region,
-            entered: [AtomicBool::new(false), AtomicBool::new(false)],
-            checked: [AtomicBool::new(false), AtomicBool::new(false)],
-            overlapped: AtomicBool::new(true),
-            filled_too_early: AtomicUsize::new(0),
-        };
-        let sink = Landings {
-            region: &region,
-            filled: [first.filled, second.filled],
-            reports: [AtomicUsize::new(0), AtomicUsize::new(0)],
-        };
+        let mut region = BankRegion::allocate(&layout, MemoryLock::Unlocked)?;
+        let mut bank = ExpertBank::new(&geometry, EvictionPolicy::Lru { second_chance: 0 });
         let mut pool = ReadPool::new(threads(2)?)?;
-        for _ in 0..20 {
-            for flag in source.entered.iter().chain(&source.checked) {
-                flag.store(false, Ordering::SeqCst);
+        let mut jobs = Vec::new();
+        for round in 0..ROUNDS {
+            let ids = [2 * round, 2 * round + 1];
+            let planned = bank.select(0, RoutingKind::Decode, &ids)?;
+            let fills = match &planned {
+                Selection::Planned(plan) => plan.fills,
+                _ => &[],
+            };
+            assert_eq!(fills.len(), 2, "round {round}");
+            let fills = fills.to_vec();
+            for fill in &fills {
+                assert_eq!(bank.resident_slot(0, fill.expert)?, None);
             }
-            region.unfill(0, 0)?;
-            region.unfill(0, 1)?;
-            // The worker has to be parked when the run starts, so that the run has to wake
-            // it for the two reads to overlap.
+            // The worker has to be parked when the reads start, so that they can only overlap
+            // if the run wakes it.
             let mut spins = 0u32;
             while !pool.shared.sleeping[0].load(Ordering::SeqCst) && spins < SPIN_LIMIT {
                 spins += 1;
@@ -637,23 +626,44 @@ mod tests {
                 spins < SPIN_LIMIT,
                 "the worker never parked between two runs"
             );
-            pool.run(&source, &jobs, &sink);
+            let source = InFlight {
+                bank: &bank,
+                entered: [AtomicBool::new(false), AtomicBool::new(false)],
+                checked: [AtomicBool::new(false), AtomicBool::new(false)],
+                overlapped: AtomicBool::new(true),
+                resident_too_early: AtomicUsize::new(0),
+            };
+            let failure = Failure::default();
+            read_fills(
+                ReadPlan {
+                    bank: &bank,
+                    group: 0,
+                    layer: 0,
+                    fills: &fills,
+                },
+                &mut region,
+                &mut pool,
+                &source,
+                &mut jobs,
+                &failure,
+            )?;
+            assert!(failure.take().is_none(), "round {round}: a read failed");
+            assert!(
+                source.overlapped.load(Ordering::SeqCst),
+                "round {round}: the two reads never overlapped"
+            );
+            assert_eq!(
+                source.resident_too_early.load(Ordering::SeqCst),
+                0,
+                "round {round}: a record was resident before its read returned"
+            );
+            for &expert in &ids {
+                assert!(
+                    bank.resident_slot(0, expert)?.is_some(),
+                    "round {round}: a landed record is resident"
+                );
+            }
         }
-        assert!(
-            source.overlapped.load(Ordering::SeqCst),
-            "the two reads never overlapped"
-        );
-        assert_eq!(source.filled_too_early.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            [
-                sink.reports[0].load(Ordering::SeqCst),
-                sink.reports[1].load(Ordering::SeqCst)
-            ],
-            [20, 20]
-        );
-        // Each job wrote its own slot.
-        assert_eq!(region.record(0, 0)?, Some(&[1u8; 8192][..]));
-        assert_eq!(region.record(0, 1)?, Some(&[2u8; 8192][..]));
         Ok(())
     }
 

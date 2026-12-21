@@ -24,7 +24,7 @@ const BANKS: u32 = 8;
 const FILLS: u64 = 10_000;
 /// The most one bank's region takes.
 const BANK_ROOM: u64 = 64 << 20;
-/// Fills between two checks of every slot of a bank.
+/// Fills between two checks of every resident record of a bank.
 const CHECK_EVERY: u64 = 625;
 const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -52,7 +52,7 @@ impl RecordSource for Flaky<'_> {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Outcome {
-    /// FNV-1a over each bank's final slots, filled or not, and their bytes.
+    /// FNV-1a over each bank's resident records at the end, in layer and expert order.
     contents: Vec<u64>,
     /// Fills whose reads all landed.
     landed: u64,
@@ -62,23 +62,19 @@ struct Outcome {
     refused: u64,
 }
 
-/// Every slot the bank assigned holds either nothing or exactly the record of the expert
-/// assigned to it.
-fn check_every_slot(
+/// Every record the bank holds is exactly the file's record of its expert.
+fn check_resident_records(
     store_bank: &StoreBank,
     reference: &ExpertStore,
     scratch: &mut [u8],
 ) -> TestResult {
     for layer in 0..LAYERS {
         for expert in 0..EXPERTS {
-            let Some(slot) = store_bank.expert_bank().resident_slot(layer, expert)? else {
-                continue;
-            };
-            if let Some(bytes) = store_bank.record(layer, slot)? {
+            if let Some(bytes) = store_bank.record(layer, expert)? {
                 reference.read_record(layer, expert, scratch)?;
                 if bytes != scratch {
                     return Err(format!(
-                        "layer {layer} expert {expert}: slot {slot} holds other bytes"
+                        "layer {layer} expert {expert}: the bank holds other bytes"
                     )
                     .into());
                 }
@@ -88,13 +84,12 @@ fn check_every_slot(
     Ok(())
 }
 
-/// FNV-1a over a bank's slots in order: whether each is filled, then its bytes.
+/// FNV-1a over what the bank holds resident, in layer and expert order.
 fn contents(store_bank: &StoreBank) -> Result<u64, Box<dyn std::error::Error>> {
     let mut digest = FNV_BASIS;
-    let region = store_bank.region();
-    for (group, plan) in region.layout().groups().iter().enumerate() {
-        for slot in 0..plan.n_slots() {
-            match region.record(group, slot)? {
+    for layer in 0..LAYERS {
+        for expert in 0..EXPERTS {
+            match store_bank.record(layer, expert)? {
                 None => digest = digest.wrapping_mul(FNV_PRIME),
                 Some(bytes) => {
                     digest = (digest ^ u64::from(u8::MAX)).wrapping_mul(FNV_PRIME);
@@ -201,39 +196,36 @@ fn drive(
                 }
                 Err(Error::Read { expert, .. }) => {
                     outcome.failed += 1;
-                    // The refused read's slot stayed unfilled.
-                    let slot = lookup
-                        .misses()
-                        .iter()
-                        .find(|miss| miss.expert == expert)
-                        .and_then(|miss| miss.slot)
-                        .ok_or("the failed record is not a slotted miss of this lookup")?;
+                    // The refused read's assignment is voided: nothing is resident, no slot is
+                    // held.
                     assert_eq!(
-                        store_bank.record(layer, slot)?,
+                        store_bank.expert_bank().assigned_slot(layer, expert)?,
                         None,
-                        "seed {seed}, bank {index}, fill {done}: a failed read left a slot filled"
+                        "seed {seed}, bank {index}, fill {done}: a failed read kept its assignment"
+                    );
+                    assert_eq!(
+                        store_bank.record(layer, expert)?,
+                        None,
+                        "seed {seed}, bank {index}, fill {done}: a failed read left a record resident"
                     );
                     false
                 }
                 Err(err) => return Err(err.into()),
             };
 
-            // Of the selected experts that have a slot, a filled one holds the file's bytes;
-            // after a fill that landed whole, every one of them is filled.
-            let mut selected: Vec<(u32, u32)> = lookup
-                .resident()
-                .iter()
-                .map(|resident| (resident.expert, resident.slot))
-                .collect();
+            // Every selected expert that has a slot: a resident one holds the file's bytes, and
+            // after a fill that landed whole all of them are resident.
+            let mut selected: Vec<u32> = lookup.resident().iter().map(|r| r.expert).collect();
             selected.extend(
                 lookup
                     .misses()
                     .iter()
-                    .filter_map(|miss| miss.slot.map(|slot| (miss.expert, slot))),
+                    .filter(|miss| miss.slot.is_some())
+                    .map(|miss| miss.expert),
             );
-            for (expert, slot) in selected {
+            for expert in selected {
                 reference.read_record(layer, expert, &mut scratch)?;
-                match store_bank.record(layer, slot)? {
+                match store_bank.record(layer, expert)? {
                     Some(bytes) if bytes != scratch => {
                         return Err(format!(
                             "seed {seed}, bank {index}, fill {done}: layer {layer} expert {expert} holds other bytes"
@@ -250,10 +242,10 @@ fn drive(
                 }
             }
             if done.is_multiple_of(CHECK_EVERY) {
-                check_every_slot(&store_bank, reference, &mut scratch)?;
+                check_resident_records(&store_bank, reference, &mut scratch)?;
             }
         }
-        check_every_slot(&store_bank, reference, &mut scratch)?;
+        check_resident_records(&store_bank, reference, &mut scratch)?;
         outcome.contents.push(contents(&store_bank)?);
     }
     Ok(outcome)
@@ -274,25 +266,26 @@ fn ten_thousand_random_fills_land_file_bytes_and_the_same_seed_gives_the_same_ba
     let reference = ExpertStore::open(&store.path)?;
 
     let seed = 0x5eed;
-    let first = drive(&store, &reference, 0x5eed)?;
-    let again = drive(&store, &reference, 0x5eed)?;
+    let first = drive(&store, &reference, seed)?;
+    let again = drive(&store, &reference, seed)?;
     assert_eq!(first, again, "the same seed must give the same banks");
+    assert_eq!(first.landed + first.failed, FILLS);
+    assert!(first.failed > 0, "the injected read failures never fired");
+    assert_eq!(first.contents.len(), BANKS as usize);
+
+    let other = drive(&store, &reference, seed + 1)?;
+    assert_ne!(first.contents, other.contents);
+
     let combined = first.contents.iter().fold(FNV_BASIS, |digest, &bank| {
         (digest ^ bank).wrapping_mul(FNV_PRIME)
     });
     eprintln!(
-        "seed {seed:#x}: {} fills, {} landed, {} failed, {} refused; the {} banks' final contents digest to {combined:016x}",
+        "seed {seed:#x}: {} fills, {} landed, {} failed, {} refused; the {} banks' resident records at the end digest to {combined:016x}",
         first.landed + first.failed,
         first.landed,
         first.failed,
         first.refused,
         first.contents.len()
     );
-    assert_eq!(first.landed + first.failed, FILLS);
-    assert!(first.failed > 0, "the injected read failures never fired");
-    assert_eq!(first.contents.len(), BANKS as usize);
-
-    let other = drive(&store, &reference, 0x5eee)?;
-    assert_ne!(first.contents, other.contents);
     Ok(())
 }

@@ -12,7 +12,7 @@ use fwe_expert_store::bank::StoreBank;
 use fwe_expert_store::error::Error;
 use fwe_expert_store::file::{IoMode, StoreFile};
 use fwe_expert_store::region::MemoryLock;
-use fwe_formats::expert_store::{StoreLayer, StoreLayout, write_store_file};
+use fwe_formats::expert_store::{ExpertStore, StoreLayer, StoreLayout, write_store_file};
 use fwe_formats::gguf::{GgmlType, ShardedGgufFile};
 use fwe_formats::gguf_writer::{GgufKv, GgufTensorData, write_gguf_file};
 
@@ -135,12 +135,10 @@ pub fn bank(
         .layers()
         .last()
         .map(StoreLayer::layer)
-        .ok_or("a store without layers")?;
-    let routing = Routing::new(
-        top.checked_add(1).ok_or("a layer count overflow")?,
-        layout.n_expert(),
-        n_used,
-    )?;
+        .ok_or("a store without layers")?
+        .checked_add(1)
+        .ok_or("a layer count overflow")?;
+    let routing = Routing::new(top, layout.n_expert(), n_used)?;
     let page = u64::try_from(page_size()?.bytes())?;
     let threads = NonZeroUsize::new(2).ok_or("two threads")?;
     Ok(StoreBank::open(
@@ -154,19 +152,18 @@ pub fn bank(
     )?)
 }
 
-/// Whether slot `slot` of `layer` holds exactly the file's record of `expert`.
-pub fn slot_equals_file(
-    bank: &StoreBank,
-    reference: &fwe_formats::expert_store::ExpertStore,
+/// Whether the bank holds exactly the file's record of `expert` of `layer`.
+pub fn record_equals_file(
+    store_bank: &StoreBank,
+    reference: &ExpertStore,
     layer: u32,
     expert: u32,
-    slot: u32,
     scratch: &mut Vec<u8>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     scratch.resize(
-        usize::try_from(bank.layout().record(layer, expert)?.bytes())?,
+        usize::try_from(store_bank.layout().record(layer, expert)?.bytes())?,
         0,
     );
     reference.read_record(layer, expert, scratch)?;
-    Ok(bank.record(layer, slot)? == Some(scratch.as_slice()))
+    Ok(store_bank.record(layer, expert)? == Some(scratch.as_slice()))
 }
