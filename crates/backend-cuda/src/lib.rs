@@ -1147,6 +1147,11 @@ impl CudaBackend {
     ) -> Result<f32, BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
+            eprintln!(
+                "DBG elapsed handles start={:p} end={:p}",
+                start.event.raw_debug(),
+                end.event.raw_debug()
+            );
             self.live.stream.synchronize()?;
             // SAFETY: both events are live and completed on the engine stream.
             unsafe { end.event.elapsed_ms(&start.event) }
