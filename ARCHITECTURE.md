@@ -28,9 +28,26 @@
                                 └─────────────┘
 ```
 
+The expert store sits beside that graph:
+
+```text
+   fwe-core ────────┐          the bank's decisions (`ExpertBank`)
+                    ▼
+   fwe-formats ─▶ fwe-expert-store ─▶ fwe-cli
+   the store's      bank region (mmap, mlock), O_DIRECT
+   format, plain    record reads, read workers
+   reader, writer
+```
+
 `fwe-glm5-fixture` sits outside this graph: a test-asset crate (depends on `fwe-core` and
 `fwe-formats` only) that generates the tiny GLM-5.3-Flash GGUF and carries the llama.cpp fork's
 golds for it. Engine crates use it only as a dev-dependency.
+
+`fwe-expert-store` sits between `fwe-core`, `fwe-formats` and the operating system: the expert
+store's one place for `unsafe` code and raw system calls (the page size, page-aligned and locked
+bank regions, `O_DIRECT` record reads, read workers). It decides nothing about which slot holds
+which record, or whether that record landed: that stays in `fwe_core::expert_bank`, and the
+store file's layout, its plain reader and its writer stay in `fwe_formats::expert_store`.
 
 ### Enforced Firewalls
 
@@ -43,6 +60,7 @@ golds for it. Engine crates use it only as a dev-dependency.
    - `fwe-backend-cuda`: safe Rust RAII wrappers over the CUDA driver API (`libcuda`) and `libnvrtc` compiling the shared GPU kernel bundle with the CUDA prelude for warp-striped 4-bit matmuls, GQA attention, KV cache, GDN recurrence, and `lm_head`.
    - `fwe-backend-hip`: zero-link-time-dependency `dlopen` facade and RAII wrappers over `libamdhip64.so.7` and `libhiprtc.so.7`, compiling the shared GPU kernel bundle with the HIP prelude and `-ffp-contract=off` / IEEE denormals for wave32 RDNA targets (`gfx1151`). Two HIP-only device units live beside the shared bundle: the arena streaming-read kernel (read-only ABI verification plus the coarse-grained weight-arena bandwidth bench) and the device contract probe compiled from `fwe-backend-gpu-kernels`' shared probe unit at backend initialization; neither has a CUDA consumer yet.
    - `fwe-backend-fpga`: pure Rust XDMA/BAR control, lock-free host-RAM descriptor/completion rings, and board-agnostic DDR4 memory management supporting burst-aligned IQ4_XS and dense CPTC trellis formats, using on-chip UltraRAM (URAM) for multi-column activation tiles and accumulators.
+5. **`fwe-expert-store` owns the expert store's system boundary:** every `unsafe` block and raw system call for the expert store (anonymous memory, `mlock`, `O_DIRECT`) lives there and nowhere else; the store file's plain reader and writer are edge persistence and stay in `fwe-formats`. It makes no decision of its own and keeps no state of its own: every plan is `ExpertBank::select`, a record is resident only once the store landed it (`ExpertBank::land`), and a read that failed voids its assignment (`ExpertBank::void`).
 
 ## Execution Model (Role-Split Default)
 

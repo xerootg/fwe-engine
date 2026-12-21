@@ -318,6 +318,12 @@ fn open_rejects_a_damaged_header_or_index() -> TestResult {
         patch(4096 + 3 * 64 + 5, &[1])?,
         StoreError::BadHeader(_)
     ));
+    // A records offset that does not follow the index: refused from the header alone, before
+    // a reader allocates for the head.
+    assert!(matches!(
+        patch(32, &4096u64.to_le_bytes())?,
+        StoreError::BadHeader(_)
+    ));
 
     let mut short = REFERENCE_STORE.to_vec();
     short.truncate(short.len() - 4096);

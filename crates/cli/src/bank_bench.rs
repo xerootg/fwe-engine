@@ -10,7 +10,7 @@ use fwe_formats::routing_trace::{TraceLimits, TraceReader, replay};
 
 const USAGE: &str =
     "usage: fwe bench-bank <trace> --bank-mib N --policy lfu:HALF_LIFE|lru:SECOND_CHANCE \
---group LAYERS:PAYLOAD_BYTES [--group ...] [--slot-align BYTES] [--n-expert N] [--n-used N] \
+--group LAYERS:PAYLOAD_BYTES [--group ...] [--slot-align BYTES (default: the page size)] [--n-expert N] [--n-used N] \
 [--n-layer N] [--max-ids N (default 1048576)]
   LAYERS is a comma list of layers and ranges (3-10,13-43); PAYLOAD_BYTES is one expert's \
 tensor bytes (its store record is that rounded up to 4096)";
@@ -49,7 +49,7 @@ fn parse_layers(s: &str) -> Result<Vec<u32>, String> {
     Ok(out)
 }
 
-fn parse_policy(s: &str) -> Result<EvictionPolicy, String> {
+pub(crate) fn parse_policy(s: &str) -> Result<EvictionPolicy, String> {
     let bad =
         || format!("bad policy `{s}`: lfu:HALF_LIFE (at least 1) or lru:SECOND_CHANCE (0 to 255)");
     match s.split_once(':') {
@@ -64,11 +64,18 @@ fn parse_policy(s: &str) -> Result<EvictionPolicy, String> {
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
+    // A slot starts on a page, whatever the kernel's page size is.
+    let page = u64::try_from(
+        fwe_expert_store::page_size()
+            .map_err(|err| format!("could not read the OS page size: {err}"))?
+            .bytes(),
+    )
+    .map_err(|_| "the OS page size does not fit")?;
     let mut trace = None;
     let mut bank_mib = None;
     let mut policy = None;
     let mut groups = Vec::new();
-    let mut slot_align = 4096;
+    let mut slot_align = page;
     let mut n_expert = 288;
     let mut n_used = 8;
     let mut n_layer = 46;

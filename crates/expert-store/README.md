@@ -1,0 +1,90 @@
+# fwe-expert-store
+
+The expert store on disk, served into a bank of host slots.
+
+GLM-5.3-Flash keeps most of its bytes in routed experts. A store file (K3XS v1,
+`fwe_formats::expert_store`) holds one record per expert; a bank keeps the records a routing is
+likely to need again in host memory. This crate is **the one place where the operating-system
+side of that lives**: the page size for the expert store and the CLI, page-aligned and optionally
+locked memory, direct I/O (`O_DIRECT`) and the read workers. Every `unsafe` block and every raw
+system call for the expert store is here and nowhere else; the format's plain reader and writer
+(`ExpertStore`, `write_store_file`) stay edge persistence in `fwe-formats`, which this crate
+builds on.
+
+It decides nothing and keeps no state of its own:
+
+- which slot holds which record, and whether that record landed, is `fwe_core::expert_bank`'s:
+  `ExpertBank::select` is the one operation that decides, `ExpertBank::land` makes a planned
+  record resident, `ExpertBank::void` frees the slot of a read that failed;
+- the store file's layout and validation are `fwe_formats::expert_store`'s.
+
+A read error is an error, never a stale slot: a short read, an I/O error or a record past the
+end of the file comes back as `Error::Read`, and the expert stays not resident with its slot
+free.
+
+## Parts
+
+| Module | What it holds |
+|---|---|
+| `aligned` | `page_size()`, the owner of the page size for the expert store and the CLI (never a constant: a 64 KiB page kernel is a supported target), and `AlignedBytes`, page-aligned anonymous memory |
+| `region` | `RegionLayout` (where each group's slots sit) and `BankRegion` (one page-aligned allocation; `MemoryLock::Locked` is validated by the allocation, not by the caller). Memory and nothing else |
+| `file` | `StoreFile`, opened read-only and read in whole records through the page cache (`IoMode::Buffered`) or with direct I/O (`IoMode::Direct`); `RecordSource`, the seam every read comes through |
+| `pool` | `ReadPool`, a fixed pool of read workers: no unbounded queue, no allocation and no lock on the way, every job reported exactly once |
+| `bank` | `StoreBank`: `lookup` turns a routing into resident slots and misses with their file offsets; `fill` reads the misses into their slots and lands each record in the core bank as its read completes |
+| `rng` | `SplitMix64` and `SyntheticRoutings`, for driving a bank when no routing trace is at hand |
+
+The crate needs Linux.
+
+## Direct I/O
+
+`StoreFile::open(path, IoMode::Direct)` opens the file with `O_DIRECT` and proves, before it
+returns, that the system reads one record of every record size this way. The kernel's refusals
+(`EINVAL`, `EOPNOTSUPP`, `ENOTTY`, `EPERM`) are `Error::DirectIoRefused`; the caller decides
+whether to open again through the page cache. Any other error, a failing disk's included, stays
+the error it is. A
+direct read's destination must start on a page boundary (`Error::UnalignedDestination`), which
+is why every slot of a bank region does: a group whose slot stride is not a multiple of the page
+size is refused when the region is planned.
+
+## `fwe bench-store`
+
+```
+fwe bench-store <store.k3xs> --bank-mib N --threads T [--steps N] [--seed N]
+    [--policy lfu:HALF_LIFE|lru:SECOND_CHANCE] [--slot-align BYTES] [--n-used N] [--n-layer N]
+    [--direct] (--steps times --n-used at most 4194304 timed reads)
+```
+
+Drives a seeded stream of decode routings (four ids in five from the first quarter of the
+experts) through a bank over the store and prints **one JSON line**:
+
+| Field | Meaning |
+|---|---|
+| `io` | `"buffered"` or `"direct"` |
+| `bank_mib` | the bank's byte budget, in MiB |
+| `slot_align` | slot alignment in bytes (default: the page size) |
+| `policy` | the eviction policy, as given (default `lfu:262144`) |
+| `threads` | threads that read, the calling thread included |
+| `steps` | lookups driven; `steps` times `n_used` is at most 4194304, the record reads a run times (32 MiB of timestamps), and more is refused |
+| `seed` | seed of the routing stream |
+| `layers` | MoE layers of the store |
+| `experts` | experts per layer |
+| `n_used` | experts a token selects |
+| `slots` | slots per group of the bank, in group order |
+| `selected` | distinct experts the lookups selected |
+| `hits` | of those, already resident |
+| `hit_rate` | `hits` over `selected` |
+| `records_read` | records read into slots |
+| `bytes_read` | bytes read into slots |
+| `seconds` | wall time of the lookups and their fills |
+| `records_per_second` | `records_read` over `seconds` |
+| `gigabytes_per_second` | `bytes_read` over `seconds`, in GB of 1e9 bytes |
+| `p50_read_us` | median latency of one record read, in microseconds |
+| `p99_read_us` | 99th percentile latency of one record read, in microseconds (nearest rank) |
+
+A read's latency is measured around the read itself, on the thread that performs it. A miss of
+an uncached group (no slots) lands outside the bank: it counts in `hit_rate` and is not read, so
+it is not in `records_read`.
+
+## Licence
+
+GPL-3.0-only, like the workspace: see `LICENSE` at the repository root.

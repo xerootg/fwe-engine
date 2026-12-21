@@ -13,7 +13,12 @@
 //!   stays free for kernels that read beyond the last expert. A group whose budget share fits
 //!   fewer than `n_used` slots gets `n_slots == 0` (uncached) and takes zero region bytes.
 //! - **Recency.** Every group keeps its slots in one list, least recently used first. A hit moves
-//!   its slot to the tail; a filled slot goes to the tail.
+//!   its slot to the tail; a planned slot goes to the tail.
+//! - **Landing.** A plan gives a miss a slot, and the expert is resident there only once its
+//!   record landed ([`ExpertBank::land`]). Until then the slot is the expert's to be read into: a
+//!   later plan that selects the expert reads it into the same slot again, and no other expert
+//!   takes the slot. A read that fails voids the assignment ([`ExpertBank::void`]): the slot is
+//!   free again and is the next one a plan uses.
 //! - **Eviction.** [`EvictionPolicy::Lru`] takes the head, and a hit buys a resident expert up to
 //!   `second_chance` reprieves (spent one at a time at the head: the count drops and the slot
 //!   moves to the tail). [`EvictionPolicy::Lfu`] takes the eligible slot with the lowest decayed
@@ -29,9 +34,10 @@
 //!
 //! Plans reuse buffers sized at construction; planning allocates nothing.
 //!
-//! The one public operation is [`ExpertBank::select`], which applies a selection the way the
-//! fork's cache does for the path that made it (protect, then plan or look up), so the order
-//! the protection window depends on cannot be skipped.
+//! The one operation that decides is [`ExpertBank::select`], which applies a selection the way
+//! the fork's cache does for the path that made it (protect, then plan or look up), so the order
+//! the protection window depends on cannot be skipped. Beside it stand the two transitions of a
+//! planned fill, [`ExpertBank::land`] and [`ExpertBank::void`], and the queries.
 //!
 //! Not part of the bank here, because the fork drives them from outside the planner and the
 //! store's I/O and memory work owns them: slots a speculative read holds busy (and the
@@ -44,6 +50,7 @@
 
 use core::fmt;
 use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 const NIL: u32 = u32::MAX;
 
@@ -287,7 +294,8 @@ impl BankGeometry {
     }
 }
 
-/// A miss given a slot: the caller reads `expert`'s record into `slot`.
+/// A miss given a slot: the caller reads `expert`'s record into `slot` and lands the fill with
+/// [`ExpertBank::land`], or voids it with [`ExpertBank::void`] when the read fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fill {
     pub expert: u32,
@@ -301,7 +309,7 @@ pub struct FillPlan<'a> {
     pub selected: usize,
     /// Of those, already resident.
     pub hits: usize,
-    /// Slot assignments of the misses, in ascending expert order.
+    /// Slot assignments of the misses, in ascending expert order: resident once landed.
     pub fills: &'a [Fill],
 }
 
@@ -336,6 +344,19 @@ pub enum BankError {
     /// LFU found fewer evictable slots than misses: every other slot is protected.
     NoEvictableSlot {
         layer: u32,
+    },
+    /// A fill no longer names the expert's assignment: the bank gave its slot away, or never
+    /// gave it.
+    StaleFill {
+        layer: u32,
+        expert: u32,
+        slot: u32,
+    },
+    /// A fill's record already landed in its slot: its assignment cannot be voided.
+    FillLanded {
+        layer: u32,
+        expert: u32,
+        slot: u32,
     },
 }
 
@@ -382,6 +403,22 @@ impl fmt::Display for BankError {
             Self::NoEvictableSlot { layer } => write!(
                 f,
                 "expert bank: layer {layer} needs more slots than are evictable (the rest are protected)"
+            ),
+            Self::StaleFill {
+                layer,
+                expert,
+                slot,
+            } => write!(
+                f,
+                "expert bank: layer {layer} expert {expert} is no longer assigned to slot {slot}"
+            ),
+            Self::FillLanded {
+                layer,
+                expert,
+                slot,
+            } => write!(
+                f,
+                "expert bank: layer {layer} expert {expert} already landed in slot {slot}"
             ),
         }
     }
@@ -442,15 +479,20 @@ impl ProtectedWindow {
 struct GroupBank {
     layers: Vec<u32>,
     n_slots: u32,
-    /// `[n_slots]` local layer * n_expert + expert, or NIL when empty.
+    /// `[n_slots]` local layer * n_expert + expert assigned to the slot, or NIL when the slot
+    /// is free.
     key_of: Vec<u32>,
+    /// `[n_slots]` whether the slot holds the whole record of the expert assigned to it. A plan
+    /// assigns; `land` makes the expert resident. Shared, because the threads that read a plan's
+    /// records land each one as it completes.
+    landed: Vec<AtomicBool>,
     /// `[layers * n_expert]` slot of each key, or NIL.
     slot_of: Vec<u32>,
     prev: Vec<u32>,
     next: Vec<u32>,
     head: u32,
     tail: u32,
-    /// Slots that have held an expert at least once; the group is full when this is `n_slots`.
+    /// Slots that hold an assignment; the group is full when this is `n_slots`.
     n_filled: u32,
     /// `[n_slots]` reprieves left (LRU with second chance).
     chance: Vec<u8>,
@@ -471,6 +513,7 @@ impl GroupBank {
             layers: geometry.layers.clone(),
             n_slots: n,
             key_of: vec![NIL; n as usize],
+            landed: (0..n).map(|_| AtomicBool::new(false)).collect(),
             slot_of: vec![NIL; keys],
             prev: (0..n).map(|s| if s == 0 { NIL } else { s - 1 }).collect(),
             next: (0..n)
@@ -646,20 +689,96 @@ impl ExpertBank {
         Ok(())
     }
 
-    /// The slot holding `(layer, expert)`, if resident. Always `Ok(None)` for an uncached group.
+    /// The slot holding the landed record of `(layer, expert)`, if the expert is resident. A
+    /// slot a plan assigned whose record did not land is not resident ([`ExpertBank::assigned_slot`]
+    /// names it). Always `Ok(None)` for an uncached group.
     pub fn resident_slot(&self, layer: u32, expert: u32) -> Result<Option<u32>, BankError> {
         let (g, local) = self.locate(layer)?;
         self.check_ids(layer, &[expert])?;
-        if self.groups[g].n_slots == 0 {
+        let Some(s) = self.assigned(g, local, expert) else {
             return Ok(None);
+        };
+        Ok(self.groups[g].landed[s as usize]
+            .load(Ordering::Acquire)
+            .then_some(s))
+    }
+
+    /// The slot the bank assigned to `expert` of `layer`, landed or not: `None` while the
+    /// expert has no slot.
+    pub fn assigned_slot(&self, layer: u32, expert: u32) -> Result<Option<u32>, BankError> {
+        let (g, local) = self.locate(layer)?;
+        self.check_ids(layer, &[expert])?;
+        Ok(self.assigned(g, local, expert))
+    }
+
+    fn assigned(&self, g: usize, local: usize, expert: u32) -> Option<u32> {
+        let group = &self.groups[g];
+        if group.n_slots == 0 {
+            return None;
         }
-        let s = self.groups[g].slot_of[local * self.n_expert as usize + expert as usize];
-        Ok((s != NIL).then_some(s))
+        let s = group.slot_of[local * self.n_expert as usize + expert as usize];
+        (s != NIL).then_some(s)
+    }
+
+    /// Marks the record of a planned fill landed: from now on the expert is resident in the
+    /// fill's slot, until the bank evicts it. The fill has to be the expert's current
+    /// assignment, else [`BankError::StaleFill`]. Landing a fill twice changes nothing the
+    /// second time.
+    ///
+    /// Takes a shared reference: the threads that read a plan's records land each one as it
+    /// completes, while the owner of the bank waits for them.
+    pub fn land(&self, layer: u32, fill: &Fill) -> Result<(), BankError> {
+        let (g, slot, _) = self.locate_fill(layer, fill)?;
+        self.groups[g].landed[slot].store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Voids the assignment of a planned fill whose read failed: the expert is not resident,
+    /// the slot is free again, and it is the next one a plan uses. The fill has to be the
+    /// expert's current assignment ([`BankError::StaleFill`]) whose record did not land
+    /// ([`BankError::FillLanded`]).
+    pub fn void(&mut self, layer: u32, fill: &Fill) -> Result<(), BankError> {
+        let (g, slot, key) = self.locate_fill(layer, fill)?;
+        let group = &mut self.groups[g];
+        if group.landed[slot].load(Ordering::Relaxed) {
+            return Err(BankError::FillLanded {
+                layer,
+                expert: fill.expert,
+                slot: fill.slot,
+            });
+        }
+        group.landed[slot].store(false, Ordering::Relaxed);
+        group.key_of[slot] = NIL;
+        group.slot_of[key] = NIL;
+        group.n_filled -= 1;
+        group.demote(fill.slot);
+        Ok(())
+    }
+
+    /// The group, the slot index and the key a fill names, if its slot is the expert's current
+    /// assignment.
+    fn locate_fill(&self, layer: u32, fill: &Fill) -> Result<(usize, usize, usize), BankError> {
+        let (g, local) = self.locate(layer)?;
+        self.check_ids(layer, &[fill.expert])?;
+        let stale = || BankError::StaleFill {
+            layer,
+            expert: fill.expert,
+            slot: fill.slot,
+        };
+        let slot = usize::try_from(fill.slot).map_err(|_| stale())?;
+        let group = &self.groups[g];
+        let key = local * self.n_expert as usize + fill.expert as usize;
+        // Below n_layer * n_expert, which Routing keeps below u32::MAX.
+        #[allow(clippy::cast_possible_truncation)]
+        if slot >= group.n_slots as usize || group.key_of[slot] != key as u32 {
+            return Err(stale());
+        }
+        Ok((g, slot, key))
     }
 
     /// Gives every expert `ids` select in `layer` a slot. Hits are promoted (unless this is a
-    /// scan, see the module docs); misses evict by the policy and are returned as fills, which
-    /// the caller must read before anything uses the slots. Every error is found before the
+    /// scan, see the module docs); misses get a slot from the policy and are returned as fills,
+    /// which the caller reads and lands before anything uses the slots. Every error is found before the
     /// bank changes, except a search that finds no victim after the up-front checks passed,
     /// which the checks make unreachable and which is reported rather than assumed.
     fn plan(&mut self, layer: u32, ids: &[u32], promote: bool) -> Result<FillPlan<'_>, BankError> {
@@ -728,7 +847,7 @@ impl ExpertBank {
         let mut hits = 0;
         for &e in &self.uniq {
             let s = g.slot_of[base + e as usize];
-            if s != NIL {
+            if s != NIL && g.landed[s as usize].load(Ordering::Relaxed) {
                 if !scan {
                     g.touch(s);
                     if g.chance[s as usize] < chance_max {
@@ -741,75 +860,86 @@ impl ExpertBank {
         // Misses in ascending expert order usually land in consecutive slots.
         self.uniq.sort_unstable();
         for &e in &self.uniq {
-            if g.slot_of[base + e as usize] != NIL {
+            // Below n_layer * n_expert, which Routing keeps below u32::MAX.
+            #[allow(clippy::cast_possible_truncation)]
+            let key = (base + e as usize) as u32;
+            let assigned = g.slot_of[base + e as usize];
+            if assigned != NIL && g.landed[assigned as usize].load(Ordering::Relaxed) {
                 continue;
             }
-            let s = match (self.policy, scan) {
-                (EvictionPolicy::Lfu { .. }, false) => {
-                    let mut victim = NIL;
-                    let mut least = 0.0;
-                    let mut c = g.head;
-                    while c != NIL {
-                        if eligible(g, c) {
-                            let key = g.key_of[c as usize];
-                            let score = if key == NIL {
-                                -1.0
-                            } else {
-                                g.frequency[key as usize]
-                            };
-                            if victim == NIL || score < least {
-                                victim = c;
-                                least = score;
-                                if key == NIL {
-                                    break;
+            // An expert whose record did not land yet reads into the slot it was assigned;
+            // every other miss takes a slot from the policy.
+            let s = if assigned != NIL {
+                assigned
+            } else {
+                match (self.policy, scan) {
+                    (EvictionPolicy::Lfu { .. }, false) => {
+                        let mut victim = NIL;
+                        let mut least = 0.0;
+                        let mut c = g.head;
+                        while c != NIL {
+                            if eligible(g, c) {
+                                let key = g.key_of[c as usize];
+                                let score = if key == NIL {
+                                    -1.0
+                                } else {
+                                    g.frequency[key as usize]
+                                };
+                                if victim == NIL || score < least {
+                                    victim = c;
+                                    least = score;
+                                    if key == NIL {
+                                        break;
+                                    }
                                 }
                             }
+                            c = g.next[c as usize];
                         }
-                        c = g.next[c as usize];
+                        victim
                     }
-                    victim
-                }
-                _ if scan || chance_max > 0 => {
-                    // Never evict an expert this plan selected, including a miss placed earlier
-                    // in this loop. A resident with a reprieve left spends it and moves to the
-                    // tail; the counts only fall, so the search ends.
-                    let mut s = g.head;
-                    while s != NIL {
-                        let key = g.key_of[s as usize];
-                        if key != NIL
-                            && g.layers[(key / n_expert_u32) as usize] == layer
-                            && self.seen[(key % n_expert_u32) as usize] == gen_
-                        {
-                            s = g.next[s as usize];
-                            continue;
+                    _ if scan || chance_max > 0 => {
+                        // Never evict an expert this plan selected, including a miss placed earlier
+                        // in this loop. A resident with a reprieve left spends it and moves to the
+                        // tail; the counts only fall, so the search ends.
+                        let mut s = g.head;
+                        while s != NIL {
+                            let key = g.key_of[s as usize];
+                            if key != NIL
+                                && g.layers[(key / n_expert_u32) as usize] == layer
+                                && self.seen[(key % n_expert_u32) as usize] == gen_
+                            {
+                                s = g.next[s as usize];
+                                continue;
+                            }
+                            if !scan && key != NIL && g.chance[s as usize] > 0 {
+                                g.chance[s as usize] -= 1;
+                                let after = g.next[s as usize];
+                                g.touch(s);
+                                s = if after == NIL { g.head } else { after };
+                                continue;
+                            }
+                            break;
                         }
-                        if !scan && key != NIL && g.chance[s as usize] > 0 {
-                            g.chance[s as usize] -= 1;
-                            let after = g.next[s as usize];
-                            g.touch(s);
-                            s = if after == NIL { g.head } else { after };
-                            continue;
-                        }
-                        break;
+                        s
                     }
-                    s
+                    _ => g.head,
                 }
-                _ => g.head,
             };
             if s == NIL {
                 return Err(BankError::NoEvictableSlot { layer });
             }
             let old = g.key_of[s as usize];
-            if old == NIL {
-                g.n_filled += 1;
-            } else {
-                g.slot_of[old as usize] = NIL;
+            if old != key {
+                if old == NIL {
+                    g.n_filled += 1;
+                } else {
+                    g.slot_of[old as usize] = NIL;
+                }
+                g.key_of[s as usize] = key;
+                g.slot_of[base + e as usize] = s;
             }
-            // Below n_layer * n_expert, which Routing keeps below u32::MAX.
-            #[allow(clippy::cast_possible_truncation)]
-            let key = (base + e as usize) as u32;
-            g.key_of[s as usize] = key;
-            g.slot_of[base + e as usize] = s;
+            // Whatever the slot held, it is not this expert's record until that lands.
+            g.landed[s as usize].store(false, Ordering::Relaxed);
             g.chance[s as usize] = 0;
             g.touch(s);
             self.fills.push(Fill { expert: e, slot: s });
@@ -846,7 +976,8 @@ pub enum RoutingKind {
 /// The effect of one selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection<'a> {
-    /// The bank planned the selection into slots of a cached group.
+    /// The bank planned the selection into slots of a cached group: the hits are resident, the
+    /// fills once landed.
     Planned(FillPlan<'a>),
     /// The selection only looked the bank up.
     Looked { selected: usize, hits: usize },
@@ -902,7 +1033,10 @@ impl ExpertBank {
             if self.seen[e as usize] != self.seen_gen {
                 self.seen[e as usize] = self.seen_gen;
                 selected += 1;
-                hits += usize::from(self.groups[g].slot_of[base + e as usize] != NIL);
+                let group = &self.groups[g];
+                let slot = group.slot_of[base + e as usize];
+                hits +=
+                    usize::from(slot != NIL && group.landed[slot as usize].load(Ordering::Acquire));
             }
         }
         Ok(Selection::Looked { selected, hits })
@@ -928,6 +1062,37 @@ mod tests {
         Ok(ExpertBank::new(&geometry, policy))
     }
 
+    /// Plans and lands, as a caller does that read the planned records; gives the fills.
+    fn plan_landed(
+        b: &mut ExpertBank,
+        layer: u32,
+        ids: &[u32],
+        promote: bool,
+    ) -> Result<Vec<Fill>, BankError> {
+        let fills = b.plan(layer, ids, promote)?.fills.to_vec();
+        for fill in &fills {
+            b.land(layer, fill)?;
+        }
+        Ok(fills)
+    }
+
+    /// Applies a selection and lands what it planned, as a caller does that read the records.
+    fn select_read(
+        b: &mut ExpertBank,
+        layer: u32,
+        kind: RoutingKind,
+        ids: &[u32],
+    ) -> Result<(), BankError> {
+        let fills = match b.select(layer, kind, ids)? {
+            Selection::Planned(plan) => plan.fills.to_vec(),
+            _ => Vec::new(),
+        };
+        for fill in &fills {
+            b.land(layer, fill)?;
+        }
+        Ok(())
+    }
+
     struct Lcg(u64);
     impl Lcg {
         fn below(&mut self, n: u32) -> u32 {
@@ -945,6 +1110,9 @@ mod tests {
             for (s, &key) in g.key_of.iter().enumerate() {
                 if key != NIL {
                     assert_eq!(g.slot_of[key as usize], s as u32);
+                }
+                if g.landed[s].load(Ordering::Relaxed) {
+                    assert_ne!(key, NIL, "a free slot holds no record");
                 }
             }
             for (key, &s) in g.slot_of.iter().enumerate() {
@@ -1014,6 +1182,9 @@ mod tests {
                 planned += 1;
                 let (selected, hits) = (plan.selected, plan.hits);
                 let fills = plan.fills.to_vec();
+                for fill in &fills {
+                    b.land(layer, fill)?;
+                }
                 assert_eq!(hits + fills.len(), selected);
                 for f in &fills {
                     assert_eq!(before[f.expert as usize], None, "a fill is a miss");
@@ -1049,7 +1220,13 @@ mod tests {
                 .filter_map(|&(l, e)| b.resident_slot(l, e).ok().flatten().map(|s| (l, e, s)))
                 .collect();
             match b.plan(layer, &ids, true) {
-                Ok(_) | Err(BankError::NoEvictableSlot { .. }) => {}
+                Ok(plan) => {
+                    let fills = plan.fills.to_vec();
+                    for fill in &fills {
+                        b.land(layer, fill)?;
+                    }
+                }
+                Err(BankError::NoEvictableSlot { .. }) => {}
                 Err(e) => return Err(e),
             }
             for (l, e, s) in held {
@@ -1066,7 +1243,7 @@ mod tests {
             (RoutingKind::PromptStaged, false),
         ] {
             let mut b = bank(6, 4, LFU)?;
-            b.select(1, RoutingKind::Decode, &[0, 1])?;
+            select_read(&mut b, 1, RoutingKind::Decode, &[0, 1])?;
             // Four other layers' prompt lookups move layer 1 out of the protection window.
             for layer in 2..6 {
                 b.select(layer, RoutingKind::PromptBank, &[7])?;
@@ -1096,10 +1273,10 @@ mod tests {
         // 32 tokens of 2 selections promote; one more selection is a prefill scan.
         for (n_ids, parked) in [(64, false), (65, true)] {
             let mut b = bank(1, 4, EvictionPolicy::Lru { second_chance: 0 })?;
-            b.select(0, RoutingKind::Decode, &[0, 1, 2, 3])?;
+            select_read(&mut b, 0, RoutingKind::Decode, &[0, 1, 2, 3])?;
             let mut ids = vec![4; n_ids];
             ids[0] = 3;
-            b.select(0, RoutingKind::DecodeColumns, &ids)?;
+            select_read(&mut b, 0, RoutingKind::DecodeColumns, &ids)?;
             let slot = b.resident_slot(0, 4)?;
             assert_eq!(slot == Some(b.groups[0].head), parked, "{n_ids} ids");
         }
@@ -1110,11 +1287,11 @@ mod tests {
     fn lfu_keeps_the_frequent_expert_and_evicts_the_rare_one() -> TestResult {
         let mut b = bank(1, 2, LFU)?;
         for _ in 0..5 {
-            b.plan(0, &[0], true)?;
+            plan_landed(&mut b, 0, &[0], true)?;
         }
-        b.plan(0, &[1], true)?;
+        plan_landed(&mut b, 0, &[1], true)?;
         // Expert 1 is the most recent, expert 0 the most frequent: LFU evicts 1.
-        let fills = b.plan(0, &[2], true)?.fills.to_vec();
+        let fills = plan_landed(&mut b, 0, &[2], true)?;
         assert_eq!(b.resident_slot(0, 0)?, Some(0));
         assert_eq!(b.resident_slot(0, 1)?, None);
         assert_eq!(fills, [Fill { expert: 2, slot: 1 }]);
@@ -1131,10 +1308,10 @@ mod tests {
                     second_chance: chance,
                 },
             )?;
-            b.plan(0, &[0], true)?;
-            b.plan(0, &[0], true)?; // a hit earns expert 0 a reprieve when chances are on
-            b.plan(0, &[1], true)?; // recency: 0 at the head, 1 at the tail
-            b.plan(0, &[2], true)?;
+            plan_landed(&mut b, 0, &[0], true)?;
+            plan_landed(&mut b, 0, &[0], true)?; // a hit earns expert 0 a reprieve when chances are on
+            plan_landed(&mut b, 0, &[1], true)?; // recency: 0 at the head, 1 at the tail
+            plan_landed(&mut b, 0, &[2], true)?;
             assert_eq!(b.resident_slot(0, 0)?, survivor);
         }
         Ok(())
@@ -1143,13 +1320,13 @@ mod tests {
     #[test]
     fn a_scan_into_a_full_group_parks_its_fills_at_the_head() -> TestResult {
         let mut b = bank(1, 4, EvictionPolicy::Lru { second_chance: 0 })?;
-        b.plan(0, &[0, 1, 2, 3], true)?;
+        plan_landed(&mut b, 0, &[0, 1, 2, 3], true)?;
         // Full: a prefill batch fills expert 4 and parks it, its hit (expert 3) keeps its place.
-        let scan = b.plan(0, &[3, 4], false)?.fills.to_vec();
+        let scan = plan_landed(&mut b, 0, &[3, 4], false)?;
         assert_eq!(scan, [Fill { expert: 4, slot: 0 }]);
         assert_eq!(b.groups[0].head, 0);
         // The next decode miss takes the parked slot, not the generation's working set.
-        let next = b.plan(0, &[5], true)?.fills.to_vec();
+        let next = plan_landed(&mut b, 0, &[5], true)?;
         assert_eq!(next, [Fill { expert: 5, slot: 0 }]);
         for e in 1..4 {
             assert!(b.resident_slot(0, e)?.is_some());
@@ -1160,7 +1337,7 @@ mod tests {
     #[test]
     fn a_scan_into_a_filling_group_is_an_ordinary_fill() -> TestResult {
         let mut b = bank(1, 4, EvictionPolicy::Lru { second_chance: 0 })?;
-        b.plan(0, &[0, 1], false)?;
+        plan_landed(&mut b, 0, &[0, 1], false)?;
         assert_eq!(b.groups[0].tail, 1);
         Ok(())
     }
@@ -1363,8 +1540,8 @@ mod tests {
         );
 
         // Fill and protect 4 of the 5 slots of group 0 across cached layers 2 and 3.
-        b.select(2, RoutingKind::Decode, &[0, 1])?;
-        b.select(3, RoutingKind::Decode, &[2, 3])?;
+        select_read(&mut b, 2, RoutingKind::Decode, &[0, 1])?;
+        select_read(&mut b, 3, RoutingKind::Decode, &[2, 3])?;
 
         // Run every `RoutingKind` across four distinct uncached layers `5..9` (enough distinct
         // layers to overwrite the entire `PROTECTED_LAYERS == 4` ring if uncached layers ever
@@ -1400,6 +1577,198 @@ mod tests {
             Err(BankError::NoEvictableSlot { layer: 0 })
         );
         check_invariants(&b);
+        Ok(())
+    }
+
+    type WideResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_planned_slot_is_resident_only_once_its_record_lands() -> WideResult {
+        let mut b = bank(1, 4, EvictionPolicy::Lru { second_chance: 0 })?;
+        let planned = b.select(0, RoutingKind::Decode, &[0, 1, 2, 3])?;
+        let Selection::Planned(plan) = &planned else {
+            return Err("a decode selection of a cached group is planned".into());
+        };
+        let fills = plan.fills.to_vec();
+        assert_eq!(plan.hits, 0);
+        // Planned, not landed: every expert has a slot and none is resident.
+        for fill in &fills {
+            assert_eq!(b.assigned_slot(0, fill.expert)?, Some(fill.slot));
+            assert_eq!(b.resident_slot(0, fill.expert)?, None);
+        }
+        assert_eq!(
+            b.select(0, RoutingKind::PromptBank, &[0, 1, 2, 3])?,
+            Selection::Looked {
+                selected: 4,
+                hits: 0
+            }
+        );
+        // A plan that selects one of them again reads it into the same slot, and nothing else.
+        assert_eq!(
+            b.select(0, RoutingKind::Decode, &[0])?,
+            Selection::Planned(FillPlan {
+                selected: 1,
+                hits: 0,
+                fills: &[fills[0]]
+            })
+        );
+        // One record lands: that expert is resident, in that slot, and only that one.
+        b.land(0, &fills[1])?;
+        assert_eq!(b.resident_slot(0, 1)?, Some(fills[1].slot));
+        assert_eq!(b.resident_slot(0, 0)?, None);
+        check_invariants(&b);
+        // A hit on the landed one, a re-read of the other into its own slot.
+        assert_eq!(
+            b.select(0, RoutingKind::Decode, &[0, 1])?,
+            Selection::Planned(FillPlan {
+                selected: 2,
+                hits: 1,
+                fills: &[fills[0]]
+            })
+        );
+        // Landing again changes nothing.
+        b.land(0, &fills[1])?;
+        assert_eq!(b.resident_slot(0, 1)?, Some(fills[1].slot));
+
+        // A fill that is not the expert's assignment is refused: another expert's slot, a slot
+        // the group does not have, an expert the routing does not have.
+        let slot = fills[1].slot;
+        assert_eq!(
+            b.land(0, &Fill { expert: 2, slot }).err(),
+            Some(BankError::StaleFill {
+                layer: 0,
+                expert: 2,
+                slot
+            })
+        );
+        assert_eq!(
+            b.land(0, &Fill { expert: 0, slot: 4 }).err(),
+            Some(BankError::StaleFill {
+                layer: 0,
+                expert: 0,
+                slot: 4
+            })
+        );
+        assert_eq!(
+            b.land(0, &Fill { expert: 8, slot: 0 }).err(),
+            Some(BankError::ExpertOutOfRange {
+                layer: 0,
+                expert: 8
+            })
+        );
+        // A landed record is not voided.
+        assert_eq!(
+            b.void(0, &fills[1]).err(),
+            Some(BankError::FillLanded {
+                layer: 0,
+                expert: 1,
+                slot
+            })
+        );
+        check_invariants(&b);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_read_voids_the_assignment_and_frees_the_slot_first() -> TestResult {
+        for policy in [
+            EvictionPolicy::Lru { second_chance: 0 },
+            EvictionPolicy::Lru { second_chance: 3 },
+            LFU,
+        ] {
+            let mut b = bank(1, 3, policy)?;
+            let kept = plan_landed(&mut b, 0, &[0, 1], true)?
+                .iter()
+                .map(|f| (f.expert, f.slot))
+                .collect::<Vec<_>>();
+            assert_eq!(b.groups[0].n_filled, 2);
+
+            // Expert 2's read fails: its slot was free before and is free again.
+            let failed = b.plan(0, &[2], true)?.fills.to_vec();
+            assert_eq!(failed.len(), 1);
+            let free = failed[0].slot;
+            b.void(0, &failed[0])?;
+            assert_eq!(
+                (b.assigned_slot(0, 2)?, b.resident_slot(0, 2)?),
+                (None, None)
+            );
+            assert_eq!(b.groups[0].n_filled, 2);
+            assert_eq!(b.groups[0].key_of[free as usize], NIL);
+            assert_eq!(b.groups[0].head, free, "a freed slot is the next one used");
+            check_invariants(&b);
+            // Voiding twice is refused.
+            assert_eq!(
+                b.void(0, &failed[0]).err(),
+                Some(BankError::StaleFill {
+                    layer: 0,
+                    expert: 2,
+                    slot: free
+                })
+            );
+            // The freed slot is the next one used: expert 3 lands in it, experts 0 and 1 keep
+            // theirs.
+            let next = plan_landed(&mut b, 0, &[3], true)?;
+            assert_eq!(
+                next,
+                [Fill {
+                    expert: 3,
+                    slot: free
+                }]
+            );
+            for (expert, slot) in &kept {
+                assert_eq!(b.resident_slot(0, *expert)?, Some(*slot));
+            }
+            assert_eq!(b.resident_slot(0, 3)?, Some(free));
+
+            // An eviction whose read fails gives the slot back empty, not to the expert it
+            // evicted.
+            let evicting = b.plan(0, &[4, 5, 6], true)?.fills.to_vec();
+            assert_eq!(evicting.len(), 3);
+            let refused = evicting[1];
+            b.void(0, &refused)?;
+            assert_eq!(b.resident_slot(0, refused.expert)?, None);
+            assert_eq!(b.assigned_slot(0, refused.expert)?, None);
+            for expert in 0..4u32 {
+                assert_eq!(b.resident_slot(0, expert)?, None);
+            }
+            assert_eq!(b.groups[0].n_filled, 2);
+            check_invariants(&b);
+            // The other two land, and the expert that failed lands in the freed slot when it is
+            // selected again.
+            b.land(0, &evicting[0])?;
+            b.land(0, &evicting[2])?;
+            let again = plan_landed(&mut b, 0, &[refused.expert], true)?;
+            assert_eq!(again, [refused]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lookups_count_only_landed_records() -> TestResult {
+        let mut b = bank(1, 4, LFU)?;
+        b.select(0, RoutingKind::Decode, &[0, 1])?;
+        assert_eq!(
+            b.select(0, RoutingKind::PromptBank, &[0, 1])?,
+            Selection::Looked {
+                selected: 2,
+                hits: 0
+            }
+        );
+        plan_landed(&mut b, 0, &[0, 1], true)?;
+        assert_eq!(
+            b.select(0, RoutingKind::PromptBank, &[0, 1])?,
+            Selection::Looked {
+                selected: 2,
+                hits: 2
+            }
+        );
+        assert_eq!(
+            b.select(0, RoutingKind::PromptStaged, &[])?,
+            Selection::Looked {
+                selected: 0,
+                hits: 0
+            }
+        );
         Ok(())
     }
 }

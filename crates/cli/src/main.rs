@@ -16,6 +16,7 @@ mod q8k_bench;
 mod qwen4_fpga;
 mod qwen4_model;
 mod serve;
+mod store_bench;
 mod verify_hip;
 mod verify_hip_rtc;
 mod verify_nvrtc;
@@ -91,6 +92,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "inspect-store" => expert_store_cmd::cmd_inspect_store(&args[1..]),
         "verify-store" => expert_store_cmd::cmd_verify_store(&args[1..]),
         "bench-bank" => bank_bench::cmd_bench_bank(&args[1..]),
+        "bench-store" => store_bench::cmd_bench_store(&args[1..]),
         "bench-cpu" => cmd_bench_cpu(&args[1..]),
         "bench-cuda" => cmd_bench_cuda(&args[1..]),
         "bench-gdn-mixer" => gdn_bench::cmd_bench_gdn_mixer(&args[1..]),
@@ -148,6 +150,9 @@ fn print_usage() {
     );
     println!(
         "  bench-bank <trace> --bank-mib N --policy P --group L:B ...  Replay a routing trace through an expert bank"
+    );
+    println!(
+        "  bench-store <store.k3xs> --bank-mib N --threads T [...]      Read a store through a bank (one JSON line)"
     );
     println!(
         "  plan [--u200] [--cptc]             Compute role-split placement across CPU/GPU/FPGA"
