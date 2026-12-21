@@ -153,22 +153,6 @@ impl CudaContext {
             },
             "cuDeviceGetAttribute(max_shared_memory_per_block) failed",
         )?;
-        let mut shared_optin_raw: c_int = shared_bytes_raw;
-        let optin_rc = unsafe {
-            (api.cu_device_get_attribute)(
-                &mut shared_optin_raw,
-                CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
-                device,
-            )
-        };
-        if optin_rc != CUDA_ERROR_INVALID_VALUE {
-            check_cu(optin_rc, "cuDeviceGetAttribute(shared_optin) failed")?;
-        }
-        let shared_optin_bytes_per_block = usize::try_from(shared_optin_raw)
-            .map_err(|_| {
-                BackendError::HardwareUnavailable("invalid opt-in shared memory reported")
-            })?
-            .max(shared_bytes_raw.max(0) as usize);
         check_cu(
             unsafe {
                 (api.cu_device_get_attribute)(
