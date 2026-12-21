@@ -813,6 +813,25 @@ impl CudaPinnedBuffer {
         // SAFETY: `&mut self` grants exclusive access to `n` bytes (`count_f32 <= self.len_f32`).
         Ok(unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<u8>(), n) })
     }
+
+    /// Mutable byte view of `[offset_f32, offset_f32 + count_f32)` within the pinned staging.
+    pub fn as_mut_bytes_at(
+        &mut self,
+        offset_f32: usize,
+        count_f32: usize,
+    ) -> Result<&mut [u8], BackendError> {
+        if offset_f32.saturating_add(count_f32) > self.len_f32 {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: self.len_f32,
+                actual: offset_f32.saturating_add(count_f32),
+            });
+        }
+        let start = offset_f32 * core::mem::size_of::<f32>();
+        let n = count_f32 * core::mem::size_of::<f32>();
+        // SAFETY: `&mut self` grants exclusive access to the bytes in
+        // `[offset_f32, offset_f32 + count_f32)` (`offset + count <= self.len_f32`).
+        Ok(unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<u8>().add(start), n) })
+    }
 }
 
 impl Drop for CudaPinnedBuffer {
