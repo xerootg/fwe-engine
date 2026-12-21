@@ -10,6 +10,7 @@ use core::ffi::CStr;
 
 use fwe_backend_hip::arena_stream_read_kernel_unit;
 use fwe_backend_hip::code_object::{HipParamKind, parse_code_object_kernels};
+use fwe_backend_hip::device_probe::device_probe_kernel_unit;
 use fwe_backend_hip::hiprtc::{
     GfxArch, HipKernelBundle, HipTarget, HiprtcCompiler, KernelUnit, hiprtc_version,
 };
@@ -169,6 +170,46 @@ pub fn cmd_verify_hip_rtc(args: &[String]) -> Result<(), Box<dyn std::error::Err
                 println!(
                     "FAIL  {:<18} {:<16} engine    {err}",
                     arena_unit.name(),
+                    target.id()
+                );
+            }
+        }
+
+        // Compile the device probe unit and verify its entry point is exported; the probe itself
+        // runs at backend initialization on hardware.
+        let probe_unit = device_probe_kernel_unit()?;
+        match compiler.compile(&probe_unit, target.id(), &options) {
+            Ok(compiled) => match parse_code_object_kernels(compiled.as_bytes()) {
+                Ok(specs_map) if specs_map.contains_key("fwe_hip_device_probe") => {
+                    println!(
+                        "ok    {:<18} {:<16} engine    {} bytes ELF (probe entry exported)",
+                        probe_unit.name(),
+                        compiled.target(),
+                        compiled.as_bytes().len()
+                    );
+                }
+                Ok(_) => {
+                    failures += 1;
+                    println!(
+                        "FAIL  {:<18} {:<16} engine    probe entry `fwe_hip_device_probe` missing from ELF metadata",
+                        probe_unit.name(),
+                        target.id()
+                    );
+                }
+                Err(err) => {
+                    failures += 1;
+                    println!(
+                        "FAIL  {:<18} {:<16} engine    ELF metadata parse failed: {err}",
+                        probe_unit.name(),
+                        target.id()
+                    );
+                }
+            },
+            Err(err) => {
+                failures += 1;
+                println!(
+                    "FAIL  {:<18} {:<16} engine    {err}",
+                    probe_unit.name(),
                     target.id()
                 );
             }

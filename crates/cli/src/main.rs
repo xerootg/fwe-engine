@@ -15,6 +15,7 @@ mod q8k_bench;
 mod qwen4_fpga;
 mod qwen4_model;
 mod serve;
+mod verify_hip;
 mod verify_hip_rtc;
 mod verify_nvrtc;
 
@@ -107,6 +108,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         "verify-nvrtc" => verify_nvrtc::cmd_verify_nvrtc(&args[1..]),
         "verify-hip-rtc" => verify_hip_rtc::cmd_verify_hip_rtc(&args[1..]),
+        "verify-hip" => verify_hip::cmd_verify_hip(&args[1..]),
         "probe-node" => probe_node::cmd_probe_node(&args[1..]),
         "verify-fpga" => cmd_verify_fpga(&args[1..]),
         "bench-fpga-calls" => fpga_call_bench::cmd_bench_fpga_calls(&args[1..]),
@@ -178,6 +180,7 @@ fn print_usage() {
     println!(
         "  verify-nvrtc --arch 86,90,121      Compile every CUDA kernel unit with NVRTC (no GPU needed)\n\
            verify-hip-rtc --arch gfx1151      Compile every HIP kernel unit with hipRTC (no GPU needed)\n\
+           verify-hip [--expect-profile FILE] Initialize the HIP device, run its arithmetic probes, print the profile\n\
            probe-node [--sysfs-root DIR] [--bench-mib N | --no-bench]  Emit one-line JSON node capability probe"
     );
     println!(

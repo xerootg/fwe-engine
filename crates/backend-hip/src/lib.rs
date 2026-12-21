@@ -7,6 +7,8 @@
 
 #[forbid(unsafe_code)]
 pub mod code_object;
+#[forbid(unsafe_code)]
+pub mod device_probe;
 pub mod hiprtc;
 #[forbid(unsafe_code)]
 pub mod memory_plan;
@@ -287,6 +289,7 @@ struct LiveHipState {
     registered_regions: Vec<HipRegisteredRegion>,
     modules: Vec<LoadedHipModule>,
     functions: Vec<ResolvedHipFunction>,
+    probe: Option<device_probe::DeviceProbeResults>,
     stream_bench_fn: Option<FnHandle>,
     next_host_id: u64,
     ctx: Arc<HipContext>,
@@ -352,6 +355,11 @@ impl HipBackend {
                 ctx.shared_bytes_per_block(),
                 ctx.unified_memory(),
             )?;
+            if ctx.shared_bytes_per_block() < device_probe::REQUIRED_SHARED_BYTES_PER_BLOCK {
+                return Err(BackendError::HardwareUnavailable(
+                    "HIP device shared memory per block is below the kernel set's declaration",
+                ));
+            }
             let capabilities = DeviceCapabilities::new(
                 DeviceKind::Hip,
                 format!("{} ({})", ctx.device_name(), ctx.arch()),
@@ -366,7 +374,7 @@ impl HipBackend {
                 capabilities,
                 target,
             };
-            Ok(Self {
+            let mut backend = Self {
                 profile,
                 memory_plan,
                 live: LiveHipState {
@@ -379,9 +387,13 @@ impl HipBackend {
                     functions: Vec::new(),
                     stream_bench_fn: None,
                     next_host_id: 1,
+                    probe: None,
                     ctx,
                 },
-            })
+            };
+            let probe = backend.run_device_probes()?;
+            backend.live.probe = Some(probe);
+            Ok(backend)
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -401,6 +413,77 @@ impl HipBackend {
     #[must_use]
     pub const fn memory_plan(&self) -> &HipMemoryPlan {
         &self.memory_plan
+    }
+
+    /// Device profile and arithmetic probe results captured at initialization.
+    #[must_use]
+    pub fn device_probe(&self) -> Option<&device_probe::DeviceProbeResults> {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            self.live.probe.as_ref()
+        }
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            let _ = self;
+            None
+        }
+    }
+
+    /// Compiles and launches the device probe kernel once and verifies every result against the
+    /// host-computed expectation, so an out-of-contract device refuses initialization.
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    fn run_device_probes(&mut self) -> Result<device_probe::DeviceProbeResults, BackendError> {
+        let unit = device_probe::device_probe_kernel_unit()?;
+        let compiler = HiprtcCompiler::new();
+        let opts = CompileOptions::engine().with_prelude(HIP_PRELUDE);
+        let compiled = compiler.compile(&unit, self.profile.target().id(), &opts)?;
+        let module = self.load_module(&compiled)?;
+        let func = self.function(module, c"fwe_hip_device_probe")?;
+
+        let mut input_bytes = [0_u8; 32];
+        for (dst, word) in input_bytes
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(device_probe::PROBE_INPUTS)
+        {
+            *dst = word.to_le_bytes();
+        }
+        let host_inputs = self.alloc_host(32, HostKind::Coherent)?;
+        self.host_slice_mut(host_inputs)?
+            .copy_from_slice(&input_bytes);
+        let in_ptr = host_inputs
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "HIP device probe inputs require a device-mapped coherent host buffer",
+            ))?;
+        let d_out = self.alloc_device(32)?;
+
+        let mut out_bytes = [0_u8; 32];
+        let read_res = (|| -> Result<(), BackendError> {
+            self.launch(
+                func,
+                [1, 1, 1],
+                [32, 1, 1],
+                0,
+                &[KernelArg::DevPtr(in_ptr), KernelArg::DevPtr(d_out)],
+                StreamHandle::DEFAULT,
+            )?;
+            self.synchronize(StreamHandle::DEFAULT)?;
+            self.copy_device_to_host(d_out, &mut out_bytes)
+        })();
+        let free_host_res = self.free_host(host_inputs);
+        let free_dev_res = self.free_device(d_out);
+        match read_res {
+            Ok(()) => match free_host_res {
+                Ok(()) => {
+                    free_dev_res?;
+                    device_probe::DeviceProbeResults::verify(&out_bytes)
+                }
+                Err(free_err) => Err(rollback_error_or(free_err, free_dev_res)),
+            },
+            Err(read_err) => Err(rollback_error_or(read_err, free_host_res.and(free_dev_res))),
+        }
     }
 
     /// Driver-reported multiprocessor count (on RDNA 3 / 3.5 targets ROCm reports WGP count, e.g.
