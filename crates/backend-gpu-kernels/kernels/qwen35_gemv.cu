@@ -896,14 +896,15 @@ extern "C" __global__ void fwe_hc_grouped_rms_norm(
 ) {
     const u32 col = blockIdx.x / groups_per_col;
     const u32 g = blockIdx.x - col * groups_per_col;
-    const u64 group_base = (u64)col * ((u64)groups_per_col * (u64)group_dim)
+    const u64 col_base = (u64)col * ((u64)groups_per_col * (u64)group_dim)
         + (u64)g * (u64)group_dim;
+    const u64 weight_base = (u64)g * (u64)group_dim;
 
     __shared__ float inv_rms_s;
     if (threadIdx.x == 0u) {
         double mean_sq = 0.0;
         for (u32 i = 0u; i < group_dim; ++i) {
-            const double xd = (double)streams[group_base + (u64)i];
+            const double xd = (double)streams[col_base + (u64)i];
             mean_sq = fwe_ieee_add_f64(mean_sq, fwe_ieee_mul_f64(xd, xd));
         }
         mean_sq /= (double)group_dim;
@@ -911,9 +912,9 @@ extern "C" __global__ void fwe_hc_grouped_rms_norm(
     }
     __syncthreads();
     for (u32 i = threadIdx.x; i < group_dim; i += blockDim.x) {
-        const double x = (double)streams[group_base + (u64)i];
-        const float scale = weight_offset + weight[group_base + (u64)i];
-        streams[group_base + (u64)i] =
+        const double x = (double)streams[col_base + (u64)i];
+        const float scale = weight_offset + weight[weight_base + (u64)i];
+        streams[col_base + (u64)i] =
             (float)((double)x * (double)inv_rms_s * (double)scale);
     }
 }
