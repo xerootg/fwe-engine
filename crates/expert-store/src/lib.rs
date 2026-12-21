@@ -13,7 +13,7 @@
 //!   geometry plans them. Memory and nothing else: landing is the bank's.
 //! - `file`: the store file, opened read-only and read in whole records, through the page
 //!   cache or with direct I/O. [`file::RecordSource`] is the seam every read comes through.
-//! - [`pool`]: read workers that perform the reads of a fill plan, each reported exactly once.
+//! - `pool`: read workers that perform the reads of a fill plan, each reported exactly once.
 //! - [`bank`]: the store's bank. A lookup turns a routing into resident slots and misses with
 //!   their file offsets; a fill reads the misses into their slots and lands each record in the
 //!   core bank as its read completes.
@@ -30,7 +30,7 @@ pub mod aligned;
 pub mod bank;
 pub mod error;
 pub mod file;
-pub mod pool;
+pub(crate) mod pool;
 pub mod region;
 pub mod rng;
 

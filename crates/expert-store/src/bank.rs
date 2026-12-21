@@ -1,6 +1,6 @@
 //! The store's bank: [`fwe_core::expert_bank::ExpertBank`] decides which slot holds which
 //! record and says when a record is resident, [`BankRegion`] holds the records, and the reads
-//! that land them go through [`ReadPool`].
+//! that land them go through `ReadPool`.
 //!
 //! Two steps serve a routing. A [`StoreBank::lookup`] applies the selection to the bank the way
 //! [`ExpertBank::select`] does and says what came out: the selected experts whose records are

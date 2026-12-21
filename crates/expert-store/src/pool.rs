@@ -262,12 +262,6 @@ impl ReadPool {
         })
     }
 
-    /// Threads that read at once: the workers and the thread that calls `run`.
-    #[must_use]
-    pub const fn n_threads(&self) -> usize {
-        self.n_threads
-    }
-
     /// Performs every job of one fill plan from `source`, and nothing else until each one is
     /// reported to `sink`. Taking the pool by a mutable reference, a run is the only one at a
     /// time.
@@ -305,7 +299,10 @@ impl ReadPool {
         // the run's counter late ever gets.
         shared.run.store(slot.as_ptr(), Ordering::Release);
         shared.start_run();
-        // One job is the caller's own; only the others need a worker.
+        // One job is the caller's own; only the others need a worker. The run counter moved
+        // above; a worker about to park published its `sleeping` flag before it read the
+        // counter once more, and both sides of that are sequentially consistent, so a worker
+        // that just parked is seen here and woken.
         let woken = (jobs.len() - 1).min(self.threads.len());
         for (sleeping, thread) in shared.sleeping.iter().zip(&self.threads).take(woken) {
             if sleeping.load(Ordering::SeqCst) {
@@ -366,7 +363,13 @@ fn work(shared: &Shared, run: &Run<'_>) {
         .unwrap_or(Err(Error::WorkerPanicked));
         // A sink that panics must not strand the run: the job counts as reported either way.
         let _ = catch_unwind(AssertUnwindSafe(|| run.sink.report(index, result)));
-        let last = shared.remaining.fetch_sub(1, Ordering::AcqRel) == 1;
+        // The handshake with a caller about to park, sequentially consistent on both sides:
+        // this decrement of the count, the read of the caller's flag below, the caller's store
+        // of that flag and its second read of the count (`wait_for_jobs`). So the worker that
+        // reports the last job either sees the flag set and unparks the caller, or the
+        // caller's second read sees the count at zero. One of the two always happens, and the
+        // caller never parks with no run left to wake it.
+        let last = shared.remaining.fetch_sub(1, Ordering::SeqCst) == 1;
         if last && shared.caller_sleeping.load(Ordering::SeqCst) {
             run.caller.unpark();
         }
@@ -383,7 +386,9 @@ fn wait_for_jobs(shared: &Shared) {
             continue;
         }
         shared.caller_sleeping.store(true, Ordering::SeqCst);
-        // Published as asleep: look once more, so the last job cannot be missed.
+        // Published as asleep, then the count read once more: both sequentially consistent
+        // with the last job's decrement of the count and its read of this flag (the handshake
+        // in `work`), so the last job cannot be missed.
         if shared.remaining.load(Ordering::SeqCst) != 0 {
             thread::park();
         }
@@ -416,6 +421,11 @@ fn worker_loop(shared: &Shared, worker: usize) {
             // and current while this worker is inside. A pointer read after the withdrawal
             // names no run or the next one, and a load that sees the next run's publication
             // acquires that one.
+            //
+            // The two wake-up handshakes are sequentially consistent on both sides too, so no
+            // wake-up is missed: the last decrement of the job count and the worker's read of
+            // `caller_sleeping` against the caller's store of it and second read of the count;
+            // and the run counter against each worker's `sleeping` flag.
             if let Some(run) = unsafe { run.as_ref() } {
                 work(shared, run);
             }
@@ -428,7 +438,9 @@ fn worker_loop(shared: &Shared, worker: usize) {
             continue;
         }
         shared.sleeping[worker].store(true, Ordering::SeqCst);
-        // Published as asleep: look once more, so a run that just started is not slept through.
+        // Published as asleep, then the state read once more: both sequentially consistent with
+        // the caller's move of the run counter and its read of this flag (the handshake in
+        // `ReadPool::run`), so a run that just started is not slept through.
         let state = shared.state.load(Ordering::SeqCst);
         if Shared::run_counter(state) != seen || state & STATE_SHUTDOWN != 0 {
             shared.sleeping[worker].store(false, Ordering::SeqCst);
