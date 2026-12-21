@@ -1,6 +1,10 @@
 //! `fwe bench-hc-mix`: times one Qwen4-35B-A3B hyper-connection mix — the host-side
 //! per-column RMS norms plus the fused CUDA mix — across column counts, reporting the
-//! host/GPU split and an output digest.
+//! host/GPU split and an output digest. `--merged` times the merged down_inject variant;
+//! which layout production takes depends on whether the checkpoint ships the merged
+//! tensor. Production runs the FFN-sublayer mix at k <= MAX_DECODE_COLUMNS through the
+//! worker-pool prewake submit hook, so the plain fused wall times slightly overstate
+//! small-k decode latency (device times are unaffected).
 
 use std::time::Instant;
 
@@ -28,6 +32,7 @@ struct Args {
     iters: usize,
     warmup: usize,
     events: bool,
+    merged: bool,
 }
 
 fn parse_list(v: &str) -> Result<Vec<usize>, String> {
@@ -47,12 +52,18 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         iters: 200,
         warmup: 40,
         events: false,
+        merged: false,
     };
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
         if flag == "--events" {
             a.events = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--merged" {
+            a.merged = true;
             i += 1;
             continue;
         }
@@ -82,8 +93,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 struct HcWeights {
-    down: CudaMatrixHandle,
-    inject: CudaMatrixHandle,
+    down_inject: CudaHcDownInjectHandles,
     up: CudaMatrixHandle,
     norm_weight: Vec<f32>,
 }
@@ -94,6 +104,7 @@ struct HcWeights {
 fn upload_hc_weights(
     gpu: &mut CudaBackend,
     seed: u32,
+    merged: bool,
 ) -> Result<HcWeights, Box<dyn std::error::Error>> {
     let upload = |gpu: &mut CudaBackend,
                   in_dim: usize,
@@ -107,9 +118,16 @@ fn upload_hc_weights(
     let norm_weight: Vec<f32> = (0..HC_DIM)
         .map(|_| 1.0 + 0.01 * fill.next_activation())
         .collect();
+    let down_inject = if merged {
+        CudaHcDownInjectHandles::Merged(upload(gpu, HC_DIM, LOW_RANK + HC_COUNT, seed ^ 0x11)?)
+    } else {
+        CudaHcDownInjectHandles::Separate {
+            down: upload(gpu, HC_DIM, LOW_RANK, seed ^ 0x11)?,
+            inject: upload(gpu, HC_DIM, HC_COUNT, seed ^ 0x22)?,
+        }
+    };
     Ok(HcWeights {
-        down: upload(gpu, HC_DIM, LOW_RANK, seed ^ 0x11)?,
-        inject: upload(gpu, HC_DIM, HC_COUNT, seed ^ 0x22)?,
+        down_inject,
         up: upload(gpu, LOW_RANK, HC_DIM, seed ^ 0x33)?,
         norm_weight,
     })
@@ -120,8 +138,15 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let config = Qwen4Config::qwen4_35b_a3b()?;
     let eps = config.rms_norm_eps();
     let hc_count = config.hyper_connection().count();
-    let mut gpu =
-        CudaBackend::initialize_with_limits(a.device, 1024 * 1024 * 1024, HC_DIM, HC_DIM)?;
+    // `dev_out` must hold one tile's full per-column span (mixed + alpha + hc_dim-wide up
+    // input + inject), sized here like the model loader sizes it: generously above any single
+    // stage's own dimensions.
+    let mut gpu = CudaBackend::initialize_with_limits(
+        a.device,
+        1024 * 1024 * 1024,
+        HC_DIM,
+        HC_DIM + HC_COUNT + HC_DIM + LOW_RANK,
+    )?;
     println!(
         "bench-hc-mix on {} (Qwen4-35B-A3B HC sublayer: streams {}x{}, down {}x{}, \
          inject {}x{}, up {}x{}, Q8_0, norm convention Effective)",
@@ -135,7 +160,7 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
         LOW_RANK,
         HC_DIM,
     );
-    let weights = upload_hc_weights(&mut gpu, 0x9e37_79b9)?;
+    let weights = upload_hc_weights(&mut gpu, 0x9e37_79b9, a.merged)?;
     if a.events {
         println!(
             "   k tiles |  ms/norms (host) |  ms/fused (median)   p90 |  ms/dev fused | out digest fnv1a64"
@@ -174,10 +199,7 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
                      alpha: &mut [f32]|
          -> Result<(), Box<dyn std::error::Error>> {
             gpu.execute_qwen4_hc_mix_fused(
-                CudaHcDownInjectHandles::Separate {
-                    down: weights.down,
-                    inject: weights.inject,
-                },
+                weights.down_inject,
                 weights.up,
                 hc_count,
                 cols,
@@ -244,7 +266,7 @@ mod tests {
         assert_eq!(config.hidden_size(), HIDDEN);
         assert_eq!(config.hyper_connection().count(), HC_COUNT);
         assert_eq!(config.hyper_connection().low_rank(), LOW_RANK);
-        assert_eq!(HIDDEN * HC_COUNT, HC_DIM);
+        assert_eq!(config.hc_dim(), HC_DIM);
         Ok(())
     }
 
@@ -269,6 +291,8 @@ mod tests {
         assert!(parse_args(&["--ks".to_owned(), "0".to_owned()]).is_err());
         assert!(parse_args(&["--ks".to_owned(), "33".to_owned()]).is_err());
         assert!(parse_args(&["--iters".to_owned(), "0".to_owned()]).is_err());
+        assert!(parse_args(&["--warmup".to_owned(), "0".to_owned()]).is_err());
+        assert!(parse_args(&["--ks".to_owned()]).is_err());
         assert!(parse_args(&["--nope".to_owned(), "1".to_owned()]).is_err());
         Ok(())
     }

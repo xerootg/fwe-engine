@@ -4,7 +4,7 @@
 use fwe_core::ggml_quant::QuantType;
 
 /// Deterministic xorshift32 source for synthetic weight payloads and activations.
-pub struct XorShift(pub u32);
+pub struct XorShift(u32);
 
 impl XorShift {
     pub fn new(seed: u32) -> Self {
