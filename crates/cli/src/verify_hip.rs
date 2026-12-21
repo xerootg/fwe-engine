@@ -6,11 +6,16 @@
 //! `IeeeLane32` order. With `--expect-profile`, the reported profile is compared field by field
 //! against a recorded JSON fixture and any difference is an error, never a warning.
 
+use std::path::Path;
+
 use fwe_backend_hip::HipBackend;
 use fwe_backend_hip::device_probe::DeviceProbeResults;
 use fwe_core::backend::DeviceTarget;
 
 const USAGE: &str = "usage: fwe verify-hip [--expect-profile <fixture.json>]";
+
+/// Byte cap for a recorded profile fixture; a fixture is a few dozen lines.
+const PROFILE_FIXTURE_MAX_BYTES: u64 = 16 * 1024;
 
 /// The device facts `verify-hip` reports and a fixture can pin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,7 +116,11 @@ pub fn compare_profile(fixture_text: &str, actual: &ReportedProfile) -> Result<(
 
     let probes = match (&fixture.get("probes"), &actual.probes) {
         (Some(serde_json::Value::Object(expected)), Some(got)) => Some((expected, got)),
-        (None | Some(serde_json::Value::Null), _) => None,
+        (None | Some(serde_json::Value::Null), Some(_)) => {
+            diffs.push("probes: missing from fixture".to_owned());
+            None
+        }
+        (None | Some(serde_json::Value::Null), None) => None,
         (Some(_), None) => {
             diffs.push("probes: fixture records probes but the device reported none".to_owned());
             None
@@ -169,22 +178,22 @@ pub fn cmd_verify_hip(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let expect = parse_args(args)?;
     let backend = HipBackend::initialize()?;
     let actual = reported_profile(&backend);
-    let probe_lines = match &actual.probes {
-        Some(probes) => format!(
-            "probes: raw_mad_unfused={:08x} guarded_mad={:08x} explicit_fma={:08x} \
+    let probes = actual
+        .probes
+        .ok_or("backend initialized without device probe results")?;
+    let probe_lines = format!(
+        "probes: raw_mad_unfused={:08x} guarded_mad={:08x} explicit_fma={:08x} \
              subnormal_half={:08x} subnormal_min={:08x} subnormal_sum={:08x} \
              sudot4_edge={} wave_lanes={}",
-            probes.raw_mad_unfused,
-            probes.guarded_mad,
-            probes.explicit_fma,
-            probes.subnormal_half,
-            probes.subnormal_min,
-            probes.subnormal_sum,
-            probes.sudot4_edge,
-            probes.wave_lanes,
-        ),
-        None => "probes: not run (compiled without the `hip` feature)".to_owned(),
-    };
+        probes.raw_mad_unfused,
+        probes.guarded_mad,
+        probes.explicit_fma,
+        probes.subnormal_half,
+        probes.subnormal_min,
+        probes.subnormal_sum,
+        probes.sudot4_edge,
+        probes.wave_lanes,
+    );
     println!(
         "device: {} lane_width={} unified_memory={} topology={} \
          shared_per_block={} multiprocessors={} l2={} bytes pool_capacity={} bytes",
@@ -199,7 +208,10 @@ pub fn cmd_verify_hip(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     );
     println!("{probe_lines}");
     if let Some(path) = expect {
-        let fixture_text = std::fs::read_to_string(&path)?;
+        let fixture_bytes =
+            fwe_formats::io::read_bounded(Path::new(&path), PROFILE_FIXTURE_MAX_BYTES)?;
+        let fixture_text = String::from_utf8(fixture_bytes)
+            .map_err(|_| format!("profile fixture {path} is not valid UTF-8"))?;
         compare_profile(&fixture_text, &actual)?;
         println!("profile matches fixture {path}");
     }

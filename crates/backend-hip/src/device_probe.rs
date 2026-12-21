@@ -1,78 +1,113 @@
 //! Device profile and arithmetic probes run once at [`crate::HipBackend`] initialization.
 //!
-//! The probe kernel executes the exactness-relevant hardware behavior the `IeeeLane32` order is
-//! written against — unfused multiply-add, single-rounded explicit `fma`, IEEE subnormal
-//! preservation, the signed 4-byte dot, and the 32-lane wave — and every result is compared
-//! against the same expression computed on the host in Rust's strict floating-point semantics.
-//! A device that answers any probe differently is refused at initialization, never adapted to.
+//! The probe unit ([`fwe_backend_gpu_kernels::DEVICE_PROBE_UNIT`]) executes the exactness-relevant
+//! hardware behavior the `IeeeLane32` order is written against — unfused multiply-add,
+//! single-rounded explicit `fma`, IEEE subnormal preservation, the signed 4-byte dot, and the
+//! 32-lane wave — and every result is compared against the same expression computed on the host
+//! in Rust's strict floating-point semantics. A device that answers any probe differently is
+//! refused at initialization, never adapted to.
 
+use fwe_backend_gpu_kernels::{DEVICE_PROBE_INPUTS, REQUIRED_WARP_LANES};
+
+pub use fwe_backend_gpu_kernels::DEVICE_PROBE_UNIT;
 use fwe_core::backend::BackendError;
 
-use crate::hiprtc::KernelUnit;
-
-/// Largest per-block shared-memory declaration the GLM-5.3-Flash kernel set launches with.
-/// Devices reporting less per block are refused at initialization.
-pub const REQUIRED_SHARED_BYTES_PER_BLOCK: usize = 64 * 1024;
-
-/// Inputs fed to the probe kernel: `a`, `b`, `c` for the multiply-add probes (chosen so the
-/// single- and double-rounded results differ by exactly the `2^-46` tail), the subnormal
-/// operands, and the signed-dot edge case `[-128, 127, -1, 64] . [-128, 127, 127, -64] + (-17)`.
-pub const PROBE_INPUTS: [u32; 8] = [
-    0x3f80_0001,
-    0x3f80_0001,
-    0xbf80_0002,
-    0x0080_0000,
-    0x0000_0001,
-    0x40ff_7f80,
-    0xc07f_7f80,
-    0xffff_ffef,
-];
-
-const PROBE_KERNEL_SOURCE: &str = r#"
-extern "C" __global__ __launch_bounds__(32) void fwe_hip_device_probe(
-    const u32* __restrict__ in_u32,
-    u32* __restrict__ out_u32
-) {
-    const fwe_lane_mask_t active = fwe_ballot_sync(FWE_FULL_MASK, 1);
-    if (threadIdx.x == 0u) {
-        const float a = fwe_uint_as_float(in_u32[0]);
-        const float b = fwe_uint_as_float(in_u32[1]);
-        const float c = fwe_uint_as_float(in_u32[2]);
-        const float sub_in = fwe_uint_as_float(in_u32[3]);
-        const float min_sub = fwe_uint_as_float(in_u32[4]);
-        const int dp_a = (int)in_u32[5];
-        const int dp_b = (int)in_u32[6];
-        const int dp_c = (int)in_u32[7];
-
-        const float raw_mad = a * b + c;
-        const float guarded_mad = fwe_ieee_add_f32(fwe_ieee_mul_f32(a, b), c);
-        const float explicit_fma = fwe_fma_f32(a, b, c);
-        const float sub_half = sub_in * 0.5f;
-        const float sub_min = min_sub * 1.0f;
-        const float sub_sum = min_sub + min_sub;
-        const int dot = fwe_dp4a(dp_a, dp_b, dp_c);
-        const u32 lanes = fwe_popc32((u32)(active & 0xffffffffull))
-            + fwe_popc32((u32)(active >> 32));
-
-        out_u32[0] = fwe_float_as_uint(raw_mad);
-        out_u32[1] = fwe_float_as_uint(guarded_mad);
-        out_u32[2] = fwe_float_as_uint(explicit_fma);
-        out_u32[3] = fwe_float_as_uint(sub_half);
-        out_u32[4] = fwe_float_as_uint(sub_min);
-        out_u32[5] = fwe_float_as_uint(sub_sum);
-        out_u32[6] = (u32)dot;
-        out_u32[7] = lanes;
+/// Verifies a 32-byte readback of the probe kernels' outputs against the same expressions
+/// computed on the host, naming the failed probe with its expected and observed words in the
+/// error.
+pub fn verify_probe_readback(readback: &[u8]) -> Result<DeviceProbeResults, BackendError> {
+    if readback.len() != 32 {
+        return Err(BackendError::InvalidCapability(
+            "HIP device probe readback must be exactly 32 bytes of little-endian words",
+        ));
     }
-}
-"#;
-
-/// Builds the standalone probe kernel unit compiled for the target at initialization and by
-/// `fwe verify-hip-rtc` in CI.
-pub fn device_probe_kernel_unit() -> Result<KernelUnit, BackendError> {
-    Ok(KernelUnit::new(
-        "fwe_hip_device_probe.cu",
-        PROBE_KERNEL_SOURCE,
-    )?)
+    let words: [u32; 8] = readback
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| {
+            BackendError::InvalidCapability(
+                "HIP device probe readback must be exactly 32 bytes of little-endian words",
+            )
+        })?;
+    let results = DeviceProbeResults {
+        raw_mad_unfused: words[0],
+        guarded_mad: words[1],
+        explicit_fma: words[2],
+        subnormal_half: words[3],
+        subnormal_min: words[4],
+        subnormal_sum: words[5],
+        sudot4_edge: words[6],
+        wave_lanes: words[7],
+    };
+    let (a, b, c) = (
+        f32::from_bits(DEVICE_PROBE_INPUTS[0]),
+        f32::from_bits(DEVICE_PROBE_INPUTS[1]),
+        f32::from_bits(DEVICE_PROBE_INPUTS[2]),
+    );
+    let sub_in = f32::from_bits(DEVICE_PROBE_INPUTS[3]);
+    let min_sub = f32::from_bits(DEVICE_PROBE_INPUTS[4]);
+    // The guarded multiply-add must stay unfused, so its expectation is the same host-side
+    // unfused expression as the raw one.
+    let unfused = (a * b + c).to_bits();
+    let dot = DEVICE_PROBE_INPUTS[5]
+        .to_le_bytes()
+        .into_iter()
+        .zip(DEVICE_PROBE_INPUTS[6].to_le_bytes())
+        .map(|(x, y)| i32::from(x as i8) * i32::from(y as i8))
+        .sum::<i32>()
+        + i32::from(DEVICE_PROBE_INPUTS[7] as i8);
+    let probes = [
+        (
+            "raw multiply-add (contraction must be off)",
+            results.raw_mad_unfused,
+            unfused,
+        ),
+        (
+            "guarded ieee multiply-add (must stay unfused)",
+            results.guarded_mad,
+            unfused,
+        ),
+        (
+            "explicit fma (must be single-rounded)",
+            results.explicit_fma,
+            a.mul_add(b, c).to_bits(),
+        ),
+        (
+            "subnormal times one half (IEEE, not FTZ)",
+            results.subnormal_half,
+            (sub_in * 0.5).to_bits(),
+        ),
+        (
+            "minimum subnormal times one (IEEE, not FTZ)",
+            results.subnormal_min,
+            (min_sub * 1.0).to_bits(),
+        ),
+        (
+            "minimum subnormal addition (IEEE, not FTZ)",
+            results.subnormal_sum,
+            (min_sub + min_sub).to_bits(),
+        ),
+        (
+            "signed 4-byte dot edge case (sudot4)",
+            results.sudot4_edge,
+            dot as u32,
+        ),
+        ("wave lane count", results.wave_lanes, REQUIRED_WARP_LANES),
+    ];
+    for (probe, got, expected) in probes {
+        if got != expected {
+            return Err(BackendError::ProbeMismatch {
+                probe,
+                expected,
+                got,
+            });
+        }
+    }
+    Ok(results)
 }
 
 /// Probe results read back from the device, all verified against host-computed expectations.
@@ -96,109 +131,27 @@ pub struct DeviceProbeResults {
     pub wave_lanes: u32,
 }
 
-impl DeviceProbeResults {
-    /// Verifies a 32-byte readback of the probe kernel's outputs against the same expressions
-    /// computed on the host, naming the failed probe in the error.
-    pub fn verify(readback: &[u8]) -> Result<Self, BackendError> {
-        let words: [u32; 8] = readback
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|w| u32::from_le_bytes(*w))
-            .collect::<Vec<_>>()
-            .try_into()
-            .map_err(|_| {
-                BackendError::InvalidCapability(
-                    "HIP device probe readback must be 32 bytes of little-endian words",
-                )
-            })?;
-        let results = Self {
-            raw_mad_unfused: words[0],
-            guarded_mad: words[1],
-            explicit_fma: words[2],
-            subnormal_half: words[3],
-            subnormal_min: words[4],
-            subnormal_sum: words[5],
-            sudot4_edge: words[6],
-            wave_lanes: words[7],
-        };
-        let (a, b, c) = (
-            f32::from_bits(PROBE_INPUTS[0]),
-            f32::from_bits(PROBE_INPUTS[1]),
-            f32::from_bits(PROBE_INPUTS[2]),
-        );
-        let sub_in = f32::from_bits(PROBE_INPUTS[3]);
-        let min_sub = f32::from_bits(PROBE_INPUTS[4]);
-        // The guarded multiply-add must stay unfused, so its expectation is the same host-side
-        // unfused expression as the raw one.
-        let unfused = (a * b + c).to_bits();
-        let dot = PROBE_INPUTS[5]
-            .to_le_bytes()
-            .into_iter()
-            .zip(PROBE_INPUTS[6].to_le_bytes())
-            .map(|(x, y)| i32::from(x as i8) * i32::from(y as i8))
-            .sum::<i32>()
-            + i32::from(PROBE_INPUTS[7] as i8);
-        let got = [
-            results.raw_mad_unfused,
-            results.guarded_mad,
-            results.explicit_fma,
-            results.subnormal_half,
-            results.subnormal_min,
-            results.subnormal_sum,
-            results.sudot4_edge,
-            results.wave_lanes,
-        ];
-        let want = [
-            unfused,
-            unfused,
-            a.mul_add(b, c).to_bits(),
-            (sub_in * 0.5).to_bits(),
-            (min_sub * 1.0).to_bits(),
-            (min_sub + min_sub).to_bits(),
-            dot as u32,
-            32,
-        ];
-        let failed_by = [
-            "HIP device probe: raw multiply-add contracted (declared order is unfused)",
-            "HIP device probe: guarded ieee multiply-add fused",
-            "HIP device probe: explicit fma not single-rounded",
-            "HIP device probe: subnormal times one half flushed to zero (FTZ)",
-            "HIP device probe: minimum subnormal flushed to zero (FTZ)",
-            "HIP device probe: subnormal addition flushed to zero (FTZ)",
-            "HIP device probe: signed 4-byte dot edge case wrong (sudot4)",
-            "HIP device probe: wave lane count is not 32",
-        ];
-        for (idx, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
-            if g != w {
-                return Err(BackendError::InvalidCapability(failed_by[idx]));
-            }
-        }
-        Ok(results)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// The readback an in-contract device produces, computed from the same host-side expressions
-    /// [`DeviceProbeResults::verify`] checks against.
+    /// [`verify_probe_readback`] checks against.
     fn expected_readback() -> [u8; 32] {
         let (a, b, c) = (
-            f32::from_bits(PROBE_INPUTS[0]),
-            f32::from_bits(PROBE_INPUTS[1]),
-            f32::from_bits(PROBE_INPUTS[2]),
+            f32::from_bits(DEVICE_PROBE_INPUTS[0]),
+            f32::from_bits(DEVICE_PROBE_INPUTS[1]),
+            f32::from_bits(DEVICE_PROBE_INPUTS[2]),
         );
-        let sub_in = f32::from_bits(PROBE_INPUTS[3]);
-        let min_sub = f32::from_bits(PROBE_INPUTS[4]);
-        let dot = PROBE_INPUTS[5]
+        let sub_in = f32::from_bits(DEVICE_PROBE_INPUTS[3]);
+        let min_sub = f32::from_bits(DEVICE_PROBE_INPUTS[4]);
+        let dot = DEVICE_PROBE_INPUTS[5]
             .to_le_bytes()
             .into_iter()
-            .zip(PROBE_INPUTS[6].to_le_bytes())
+            .zip(DEVICE_PROBE_INPUTS[6].to_le_bytes())
             .map(|(x, y)| i32::from(x as i8) * i32::from(y as i8))
             .sum::<i32>()
-            + i32::from(PROBE_INPUTS[7] as i8);
+            + i32::from(DEVICE_PROBE_INPUTS[7] as i8);
         let words = [
             (a * b + c).to_bits(),
             (a * b + c).to_bits(),
@@ -207,7 +160,7 @@ mod tests {
             (min_sub * 1.0).to_bits(),
             (min_sub + min_sub).to_bits(),
             dot as u32,
-            32,
+            REQUIRED_WARP_LANES,
         ];
         let mut readback = [0_u8; 32];
         for (dst, word) in readback.as_chunks_mut::<4>().0.iter_mut().zip(words) {
@@ -218,8 +171,9 @@ mod tests {
 
     #[test]
     fn host_expectations_match_the_measured_window_values() -> Result<(), BackendError> {
-        let results = DeviceProbeResults::verify(&expected_readback())?;
-        // Gold values measured on the first on-device probe window.
+        let results = verify_probe_readback(&expected_readback())?;
+        // The first on-device arithmetic-profile window measured the same contract values:
+        // unfused `0x00000000`, fused `0x28800000`, subnormals preserved, `sudot4` 28273, wave32.
         assert_eq!(results.raw_mad_unfused, 0x0000_0000);
         assert_eq!(results.guarded_mad, 0x0000_0000);
         assert_eq!(results.explicit_fma, 0x2880_0000);
@@ -227,7 +181,7 @@ mod tests {
         assert_eq!(results.subnormal_min, 0x0000_0001);
         assert_eq!(results.subnormal_sum, 0x0000_0002);
         assert_eq!(results.sudot4_edge, 28273);
-        assert_eq!(results.wave_lanes, 32);
+        assert_eq!(results.wave_lanes, REQUIRED_WARP_LANES);
         Ok(())
     }
 
@@ -235,10 +189,10 @@ mod tests {
     fn verify_refuses_a_contracted_raw_mad() -> Result<(), Box<dyn std::error::Error>> {
         let mut readback = expected_readback();
         readback[0..4].copy_from_slice(&0x2880_0000_u32.to_le_bytes());
-        let Some(err) = DeviceProbeResults::verify(&readback).err() else {
+        let Some(err) = verify_probe_readback(&readback).err() else {
             return Err("contracted raw mad was unexpectedly accepted".into());
         };
-        assert!(err.to_string().contains("contracted"), "{err}");
+        assert!(err.to_string().contains("raw multiply-add"), "{err}");
         Ok(())
     }
 
@@ -246,7 +200,7 @@ mod tests {
     fn verify_refuses_a_wave64_lane_count() -> Result<(), Box<dyn std::error::Error>> {
         let mut readback = expected_readback();
         readback[28..32].copy_from_slice(&64_u32.to_le_bytes());
-        let Some(err) = DeviceProbeResults::verify(&readback).err() else {
+        let Some(err) = verify_probe_readback(&readback).err() else {
             return Err("wave64 lane count was unexpectedly accepted".into());
         };
         assert!(err.to_string().contains("wave lane count"), "{err}");
@@ -254,7 +208,8 @@ mod tests {
     }
 
     #[test]
-    fn verify_refuses_a_truncated_readback() {
-        assert!(DeviceProbeResults::verify(&[0_u8; 16]).is_err());
+    fn verify_refuses_a_truncated_or_overlong_readback() {
+        assert!(verify_probe_readback(&[0_u8; 16]).is_err());
+        assert!(verify_probe_readback(&[0_u8; 36]).is_err());
     }
 }

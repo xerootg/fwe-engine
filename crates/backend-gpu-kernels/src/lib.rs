@@ -58,6 +58,33 @@ pub const QSA_BENCH_UNIT: KernelUnit =
 /// Complete ordered list of shared device translation units.
 pub const SHARED_KERNEL_UNITS: [KernelUnit; 3] = [GEMV_UNIT, STATE_UNIT, QSA_BENCH_UNIT];
 
+/// Device contract probe unit: executes the exactness-relevant hardware behavior the
+/// `IeeeLane32` order is written against (unfused multiply-add, single-rounded explicit `fma`,
+/// IEEE subnormal preservation, the signed 4-byte dot, the 32-lane wave) and writes one 32-bit
+/// word per probe. Consumed by backends that run the probes at initialization; inputs are
+/// [`DEVICE_PROBE_INPUTS`].
+pub const DEVICE_PROBE_UNIT: KernelUnit = match KernelUnit::new(
+    "fwe_device_probe.cu",
+    include_str!("../kernels/fwe_device_probe.cu"),
+) {
+    Ok(unit) => unit,
+    Err(_) => panic!("embedded fwe_device_probe.cu unit must be non-empty"),
+};
+
+/// Inputs fed to [`DEVICE_PROBE_UNIT`]: `a`, `b`, `c` for the multiply-add probes (chosen so the
+/// single- and double-rounded results differ by exactly the `2^-46` tail), the subnormal
+/// operands, and the signed-dot edge case.
+pub const DEVICE_PROBE_INPUTS: [u32; 8] = [
+    0x3f80_0001,
+    0x3f80_0001,
+    0xbf80_0002,
+    0x0080_0000,
+    0x0000_0001,
+    0x40ff_7f80,
+    0xc07f_7f80,
+    0xffff_ffef,
+];
+
 /// Every `extern "C" __global__` entry point exported across [`SHARED_KERNEL_UNITS`].
 pub const SHARED_ENTRY_POINTS: [&CStr; 24] = [
     c"fwe_gemv_f32_k_col",

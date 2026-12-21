@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
-use fwe_backend_gpu_kernels::HIP_PRELUDE;
+use fwe_backend_gpu_kernels::{DEVICE_PROBE_UNIT, HIP_PRELUDE};
 use fwe_core::backend::{
     BackendError, CompiledModule, DeviceAllocator, DeviceCapabilities, DevicePtr, DigestHook,
     FnHandle, HostBuffer, HostKind, KernelArg, KernelUnit, Launch, MemoryTopology, ModuleHandle,
@@ -355,9 +355,9 @@ impl HipBackend {
                 ctx.shared_bytes_per_block(),
                 ctx.unified_memory(),
             )?;
-            if ctx.shared_bytes_per_block() < device_probe::REQUIRED_SHARED_BYTES_PER_BLOCK {
+            if ctx.shared_bytes_per_block() < DEFAULT_HIP_SHARED_BYTES {
                 return Err(BackendError::HardwareUnavailable(
-                    "HIP device shared memory per block is below the kernel set's declaration",
+                    "HIP device shared memory per block is below the engine's assumed per-block LDS capacity",
                 ));
             }
             let capabilities = DeviceCapabilities::new(
@@ -429,15 +429,15 @@ impl HipBackend {
         }
     }
 
-    /// Compiles and launches the device probe kernel once and verifies every result against the
+    /// Compiles and launches the device probe kernels once and verifies every result against the
     /// host-computed expectation, so an out-of-contract device refuses initialization.
     #[cfg(all(feature = "hip", target_os = "linux"))]
     fn run_device_probes(&mut self) -> Result<device_probe::DeviceProbeResults, BackendError> {
-        let unit = device_probe::device_probe_kernel_unit()?;
         let compiler = HiprtcCompiler::new();
         let opts = CompileOptions::engine().with_prelude(HIP_PRELUDE);
-        let compiled = compiler.compile(&unit, self.profile.target().id(), &opts)?;
+        let compiled = compiler.compile(&DEVICE_PROBE_UNIT, self.profile.target().id(), &opts)?;
         let module = self.load_module(&compiled)?;
+        let raw_func = self.function(module, c"fwe_hip_device_probe_raw_mad")?;
         let func = self.function(module, c"fwe_hip_device_probe")?;
 
         let mut input_bytes = [0_u8; 32];
@@ -445,7 +445,7 @@ impl HipBackend {
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(device_probe::PROBE_INPUTS)
+            .zip(fwe_backend_gpu_kernels::DEVICE_PROBE_INPUTS)
         {
             *dst = word.to_le_bytes();
         }
@@ -462,6 +462,14 @@ impl HipBackend {
         let mut out_bytes = [0_u8; 32];
         let read_res = (|| -> Result<(), BackendError> {
             self.launch(
+                raw_func,
+                [1, 1, 1],
+                [32, 1, 1],
+                0,
+                &[KernelArg::DevPtr(in_ptr), KernelArg::DevPtr(d_out)],
+                StreamHandle::DEFAULT,
+            )?;
+            self.launch(
                 func,
                 [1, 1, 1],
                 [32, 1, 1],
@@ -472,17 +480,20 @@ impl HipBackend {
             self.synchronize(StreamHandle::DEFAULT)?;
             self.copy_device_to_host(d_out, &mut out_bytes)
         })();
-        let free_host_res = self.free_host(host_inputs);
+        // Cleanup runs in reverse acquisition order; the first cleanup failure is reported and
+        // preferred over the probe error, matching the backend's rollback precedence.
         let free_dev_res = self.free_device(d_out);
+        let free_host_res = self.free_host(host_inputs);
+        let cleanup_res = match free_dev_res {
+            Ok(()) => free_host_res,
+            Err(err) => Err(rollback_error_or(err, free_host_res)),
+        };
         match read_res {
-            Ok(()) => match free_host_res {
-                Ok(()) => {
-                    free_dev_res?;
-                    device_probe::DeviceProbeResults::verify(&out_bytes)
-                }
-                Err(free_err) => Err(rollback_error_or(free_err, free_dev_res)),
-            },
-            Err(read_err) => Err(rollback_error_or(read_err, free_host_res.and(free_dev_res))),
+            Ok(()) => {
+                cleanup_res?;
+                device_probe::verify_probe_readback(&out_bytes)
+            }
+            Err(read_err) => Err(rollback_error_or(read_err, cleanup_res)),
         }
     }
 
