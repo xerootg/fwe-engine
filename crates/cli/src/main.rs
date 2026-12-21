@@ -10,6 +10,7 @@ mod fpga_moe_bench;
 mod fpga_queue_bench;
 mod gdn_bench;
 mod gguf_model;
+mod glm5_expert_store;
 mod glm5_model;
 mod probe_node;
 mod q8k_bench;
@@ -23,7 +24,8 @@ mod verify_nvrtc;
 
 use std::env;
 use std::io::{self, Write};
-use std::path::Path;
+use std::num::{NonZeroU32, NonZeroU64};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -173,7 +175,7 @@ fn print_usage() {
         "  bench-gdn-mixer [--ks 1,8,16,32] [--iters N] [--warmup N]  Benchmark the fused CUDA GDN mixer on Qwen4-35B-A3B shapes"
     );
     println!(
-        "  generate <path.gguf|bundle-dir> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use]"
+        "  generate <path.gguf|bundle-dir> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs [--expert-bank-mib N | --expert-bank-records N]]"
     );
     println!(
         "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
@@ -957,6 +959,9 @@ pub(crate) struct GenerateReport {
     pub(crate) argmax_ties: u64,
     pub(crate) router_ties: u64,
     pub(crate) indexer_cut_ties: u64,
+    /// What the run did through the expert store's bank, or `None` when the routed experts are
+    /// the GGUF's.
+    pub(crate) expert_store: Option<crate::glm5_expert_store::ExpertStoreStats>,
 }
 
 fn logits_have_argmax_tie(logits: &[f32], best: u32) -> bool {
@@ -1029,7 +1034,7 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
 
 pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use]".into());
+        return Err("usage: fwe generate <path.gguf> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs [--expert-bank-mib N | --expert-bank-records N]]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -1054,6 +1059,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut stage_digests = false;
     let mut profile = false;
     let mut mmap_release_after_use = false;
+    let mut expert_store: Option<String> = None;
+    let mut expert_bank_mib: Option<NonZeroU64> = None;
+    let mut expert_bank_records: Option<NonZeroU32> = None;
     let mut call_trace: Option<String> = None;
 
     let mut i = 1usize;
@@ -1171,6 +1179,36 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             "--mmap-release-after-use" => {
                 mmap_release_after_use = true;
             }
+            "--expert-store" => {
+                i += 1;
+                expert_store = Some(
+                    args.get(i)
+                        .ok_or("--expert-store requires a value")?
+                        .clone(),
+                );
+            }
+            "--expert-bank-mib" => {
+                i += 1;
+                expert_bank_mib = Some(
+                    args.get(i)
+                        .ok_or("--expert-bank-mib requires a value")?
+                        .parse()
+                        .map_err(|_| {
+                            "`--expert-bank-mib` takes a number of at least 1".to_owned()
+                        })?,
+                );
+            }
+            "--expert-bank-records" => {
+                i += 1;
+                expert_bank_records = Some(
+                    args.get(i)
+                        .ok_or("--expert-bank-records requires a value")?
+                        .parse()
+                        .map_err(|_| {
+                            "`--expert-bank-records` takes a number of at least 1".to_owned()
+                        })?,
+                );
+            }
             "--call-trace" => {
                 i += 1;
                 call_trace = Some(
@@ -1210,6 +1248,20 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     }
     let fpga_cfg =
         FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k, fpga_prefill)?;
+    if expert_store.is_none() && (expert_bank_mib.is_some() || expert_bank_records.is_some()) {
+        return Err(
+            "`--expert-bank-mib` and `--expert-bank-records` size the bank of `--expert-store`"
+                .into(),
+        );
+    }
+    let expert_store_options = match &expert_store {
+        Some(path) => Some(crate::glm5_expert_store::ExpertStoreOptions::new(
+            PathBuf::from(path),
+            expert_bank_mib,
+            expert_bank_records,
+        )?),
+        None => None,
+    };
     if prompt.is_some() && prompt_ids_raw.is_some() {
         return Err("specify either `--prompt <text>` or `--prompt-ids <id,...>`, not both".into());
     }
@@ -1238,6 +1290,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         use_speculative,
         !no_cuda_qsa,
         mmap_release_after_use,
+        expert_store_options.as_ref(),
     )?;
     let load_secs = t_load.elapsed().as_secs_f64();
     if call_trace.is_some() {
@@ -1773,7 +1826,12 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         eprint!("{summary}");
         eprintln!("{written_line}");
     }
+    let expert_store = engine.expert_store_stats();
+    if let Some(stats) = &expert_store {
+        eprintln!("{}", stats.describe());
+    }
     Ok(GenerateReport {
+        expert_store,
         generated_ids: generated,
         stage_digest_lines,
         logits_chain: stage_digests.then_some(logits_chain),

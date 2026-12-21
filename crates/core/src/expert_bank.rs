@@ -147,6 +147,18 @@ impl BankGroupLayout {
     pub fn layers(&self) -> &[u32] {
         &self.layers
     }
+
+    /// The expert's tensor bytes.
+    #[must_use]
+    pub const fn payload_bytes(&self) -> u64 {
+        self.payload_bytes
+    }
+
+    /// The store record that carries an expert's bytes.
+    #[must_use]
+    pub const fn record_bytes(&self) -> u64 {
+        self.record_bytes
+    }
 }
 
 /// One group as sized by [`BankGeometry::plan`].
