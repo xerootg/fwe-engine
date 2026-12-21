@@ -13,7 +13,8 @@ use fwe_core::digest::fork_fnv1a64_f32;
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
 use fwe_core::ggml_quant::QuantType;
 use fwe_core::ops::GdnOutputGateAct;
-use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS};
+use fwe_core::qwen4::Qwen4Config;
+use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
 const USAGE: &str = "usage: fwe bench-gdn-mixer [--device 0] [--ks 1,8,16,32] \
                      [--iters 200] [--warmup 40]";
@@ -67,7 +68,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     }
     if a.iters == 0 || a.warmup == 0 || a.ks.is_empty() {
         return Err(format!(
-            "`--iters`, `--warmup` and `--ks` must be non-empty ({USAGE})"
+            "`--iters` and `--warmup` must be non-zero and `--ks` non-empty ({USAGE})"
         ));
     }
     if let Some(&k) = a.ks.iter().find(|&&k| k == 0 || k > MAX_BATCH_COLUMNS) {
@@ -78,22 +79,23 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-/// Deterministic xorshift32 fill, mirroring `cmd_bench_cuda`'s pseudo-random weight entropy.
+/// Deterministic xorshift32 source for synthetic weight payloads and activations.
 struct XorShift(u32);
 
 impl XorShift {
-    fn next_byte(&mut self) -> u8 {
+    fn step(&mut self) -> u32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
-        (self.0 & 0xff) as u8
+        self.0
+    }
+
+    fn next_byte(&mut self) -> u8 {
+        (self.step() & 0xff) as u8
     }
 
     fn next_activation(&mut self) -> f32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-        ((self.0 & 0xffff) as f32 / 32768.0 - 1.0) * 0.01
+        ((self.step() & 0xffff) as f32 / 32768.0 - 1.0) * 0.01
     }
 }
 
@@ -152,7 +154,7 @@ fn upload_layer(
         .collect();
     let a_param: Vec<f32> = (0..NUM_VALUE_HEADS).map(|_| -0.5_f32).collect();
     let dt_bias: Vec<f32> = (0..NUM_VALUE_HEADS).map(|_| 0.1_f32).collect();
-    let norm_weight = vec![1.0_f32; val_dim];
+    let norm_weight = vec![1.0_f32; VALUE_HEAD_DIM];
     let gdn = gpu.alloc_gdn_layer(spec, &conv_weight, &a_param, &dt_bias, &norm_weight, true)?;
     let upload = |gpu: &mut CudaBackend,
                   in_dim: usize,
@@ -172,8 +174,9 @@ fn upload_layer(
     })
 }
 
-/// Median and 90th-percentile milliseconds over the timed calls.
+/// Median and 90th-percentile milliseconds of the non-empty timed calls.
 fn summarize_ms(samples_ms: &mut [f64]) -> (f64, f64) {
+    assert!(!samples_ms.is_empty());
     samples_ms.sort_by(|a, b| a.total_cmp(b));
     let median = samples_ms[samples_ms.len() / 2];
     let p90 = samples_ms[samples_ms.len() * 9 / 10];
@@ -181,7 +184,8 @@ fn summarize_ms(samples_ms: &mut [f64]) -> (f64, f64) {
 }
 
 pub fn cmd_bench_gdn_mixer(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let a = parse_args(args).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let a = parse_args(args)?;
+    let eps = Qwen4Config::qwen4_35b_a3b()?.rms_norm_eps();
     let mut gpu = CudaBackend::initialize_with_limits(
         a.device,
         1024 * 1024 * 1024,
@@ -231,7 +235,7 @@ pub fn cmd_bench_gdn_mixer(args: &[String]) -> Result<(), Box<dyn std::error::Er
                 GdnDecayConvention::NegExpA,
                 GdnHeadMapping::Cyclic,
                 GdnOutputGateAct::Sigmoid,
-                1e-5,
+                eps,
                 None,
                 &mut out,
             )?;
@@ -240,6 +244,7 @@ pub fn cmd_bench_gdn_mixer(args: &[String]) -> Result<(), Box<dyn std::error::Er
         for _ in 0..a.warmup {
             sample(&mut gpu)?;
         }
+        gpu.gdn_layer_reset(layer.gdn)?;
         let mut timings = Vec::with_capacity(a.iters);
         for _ in 0..a.iters {
             let start = Instant::now();
@@ -248,9 +253,9 @@ pub fn cmd_bench_gdn_mixer(args: &[String]) -> Result<(), Box<dyn std::error::Er
         }
         let digest = fork_fnv1a64_f32(&out);
         let (median, p90) = summarize_ms(&mut timings);
-        let tiles = k.div_ceil(8);
+        let tiles = k.div_ceil(MAX_DECODE_COLUMNS);
         println!(
-            "{k:>4} {tiles:>5} | {median:>10.3} {p90:>8.3} | {tile_ms:>8.3} | fnv1a64:{digest:016x}",
+            "{k:>4} {tiles:>5} | {median:>10.3} {p90:>8.3} | {tile_ms:>8.3} | {digest:016x}",
             tile_ms = median / tiles as f64,
         );
     }
@@ -260,6 +265,25 @@ pub fn cmd_bench_gdn_mixer(args: &[String]) -> Result<(), Box<dyn std::error::Er
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_shapes_match_the_canonical_qwen4_spec() -> Result<(), Box<dyn std::error::Error>> {
+        let config = Qwen4Config::qwen4_35b_a3b()?;
+        assert_eq!(config.hidden_size(), HIDDEN);
+        assert!(config.rms_norm_eps().is_finite() && config.rms_norm_eps() > 0.0);
+        let lin = config.linear_attention();
+        assert_eq!(lin.conv_kernel_dim(), CONV_KERNEL_DIM);
+        assert_eq!(
+            lin.num_key_heads() * lin.key_head_dim() * 2
+                + lin.num_value_heads() * lin.value_head_dim(),
+            NUM_KEY_HEADS * KEY_HEAD_DIM * 2 + NUM_VALUE_HEADS * VALUE_HEAD_DIM
+        );
+        assert_eq!(
+            lin.num_value_heads() * lin.value_head_dim(),
+            NUM_VALUE_HEADS * VALUE_HEAD_DIM
+        );
+        Ok(())
+    }
 
     #[test]
     fn defaults_and_flags_parse_and_validate() -> Result<(), Box<dyn std::error::Error>> {
