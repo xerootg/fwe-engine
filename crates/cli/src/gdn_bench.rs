@@ -251,6 +251,8 @@ pub fn cmd_bench_gdn_mixer(args: &[String]) -> Result<(), Box<dyn std::error::Er
             sample(&mut gpu)?;
             timings.push(start.elapsed().as_secs_f64() * 1000.0);
         }
+        // The digest covers the timed calls on one freshly reset state, so it is
+        // comparable only across identical `--ks`/`--iters`/`--warmup` flags.
         let digest = fork_fnv1a64_f32(&out);
         let (median, p90) = summarize_ms(&mut timings);
         let tiles = k.div_ceil(MAX_DECODE_COLUMNS);
@@ -273,10 +275,14 @@ mod tests {
         assert!(config.rms_norm_eps().is_finite() && config.rms_norm_eps() > 0.0);
         let lin = config.linear_attention();
         assert_eq!(lin.conv_kernel_dim(), CONV_KERNEL_DIM);
+        assert_eq!(lin.num_key_heads(), NUM_KEY_HEADS);
+        assert_eq!(lin.key_head_dim(), KEY_HEAD_DIM);
+        assert_eq!(lin.num_value_heads(), NUM_VALUE_HEADS);
+        assert_eq!(lin.value_head_dim(), VALUE_HEAD_DIM);
         assert_eq!(
             lin.num_key_heads() * lin.key_head_dim() * 2
                 + lin.num_value_heads() * lin.value_head_dim(),
-            NUM_KEY_HEADS * KEY_HEAD_DIM * 2 + NUM_VALUE_HEADS * VALUE_HEAD_DIM
+            (NUM_KEY_HEADS * KEY_HEAD_DIM) * 2 + NUM_VALUE_HEADS * VALUE_HEAD_DIM
         );
         assert_eq!(
             lin.num_value_heads() * lin.value_head_dim(),
