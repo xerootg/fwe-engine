@@ -32,6 +32,7 @@ struct Args {
     ks: Vec<usize>,
     iters: usize,
     warmup: usize,
+    events: bool,
 }
 
 fn parse_list(v: &str) -> Result<Vec<usize>, String> {
@@ -50,10 +51,16 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         ks: vec![1, 8, 16, 32],
         iters: 200,
         warmup: 40,
+        events: false,
     };
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
+        if flag == "--events" {
+            a.events = true;
+            i += 1;
+            continue;
+        }
         let value = args
             .get(i + 1)
             .ok_or_else(|| format!("missing value for `{flag}` ({USAGE})"))?;
@@ -206,7 +213,16 @@ pub fn cmd_bench_gdn_mixer(args: &[String]) -> Result<(), Box<dyn std::error::Er
         HIDDEN,
     );
     let layer = upload_layer(&mut gpu, 0x9e37_79b9)?;
-    println!("   k tiles |   ms/call (median)   p90 |  ms/tile | out digest fnv1a64");
+    if a.events {
+        println!(
+            "   k tiles |   ms/call (median)   p90 | ms/dev (median)   p90 |  ms/tile* | out digest fnv1a64"
+        );
+        println!(
+            "          |                                 | (*device time per tile) |           |"
+        );
+    } else {
+        println!("   k tiles |   ms/call (median)   p90 |  ms/tile | out digest fnv1a64");
+    }
     for &k in &a.ks {
         let cols = ColumnBatch::new(k)?;
         let elems = k * HIDDEN;
@@ -246,20 +262,40 @@ pub fn cmd_bench_gdn_mixer(args: &[String]) -> Result<(), Box<dyn std::error::Er
         }
         gpu.gdn_layer_reset(layer.gdn)?;
         let mut timings = Vec::with_capacity(a.iters);
+        let mut device_timings = Vec::with_capacity(a.iters);
+        let ev_start = a.events.then(|| gpu.create_timing_event()).transpose()?;
+        let ev_end = a.events.then(|| gpu.create_timing_event()).transpose()?;
         for _ in 0..a.iters {
             let start = Instant::now();
+            if let Some(s) = &ev_start {
+                gpu.record_timing_event(s)?;
+            }
             sample(&mut gpu)?;
+            if let Some(e) = &ev_end {
+                gpu.record_timing_event(e)?;
+            }
             timings.push(start.elapsed().as_secs_f64() * 1000.0);
+            if let (Some(s), Some(e)) = (&ev_start, &ev_end) {
+                device_timings.push(gpu.timing_elapsed_ms(s, e)? as f64);
+            }
         }
         // The digest covers the timed calls on one freshly reset state, so it is
         // comparable only across identical `--ks`/`--iters`/`--warmup` flags.
         let digest = fork_fnv1a64_f32(&out);
         let (median, p90) = summarize_ms(&mut timings);
         let tiles = k.div_ceil(MAX_DECODE_COLUMNS);
-        println!(
-            "{k:>4} {tiles:>5} | {median:>10.3} {p90:>8.3} | {tile_ms:>8.3} | {digest:016x}",
-            tile_ms = median / tiles as f64,
-        );
+        if a.events {
+            let (dev_median, dev_p90) = summarize_ms(&mut device_timings);
+            println!(
+                "{k:>4} {tiles:>5} | {median:>10.3} {p90:>8.3} | {dev_median:>10.3} {dev_p90:>8.3} | {tile_ms:>8.3} | {digest:016x}",
+                tile_ms = dev_median / tiles as f64,
+            );
+        } else {
+            println!(
+                "{k:>4} {tiles:>5} | {median:>10.3} {p90:>8.3} | {tile_ms:>8.3} | {digest:016x}",
+                tile_ms = median / tiles as f64,
+            );
+        }
     }
     Ok(())
 }

@@ -641,20 +641,31 @@ extern "C" __global__ void fwe_gdn_conv1d_silu(
     win[conv_k - 1u] = x;
 }
 
-// Launch with grid=(nv, 1, 1), block=(dv, 1, 1), 32 <= dv <= 256, dv % 32 == 0, dk <= 256.
+// Launch with grid=(nv, 1, 1), block=(dv, 1, 1), 32 <= dv <= 256, dv % 32 == 0, dk <= 256,
+// dynamic shared memory = dk * dv * 4 bytes (one value head's recurrent state).
 // decay_mode: 0 = LogA (-exp(a_param)), 1 = NegExpA (a_param).
 // head_map:   0 = Grouped (vh / (nv / nk)), 1 = Cyclic (vh % nk).
 // gate_mode:  0 = Silu (z * sigmoid(z)), 1 = Sigmoid (sigmoid(z)).
-extern "C" __global__ void fwe_gdn_recurrent_step(
+// The whole column tile runs inside one launch: the head's state is loaded into shared memory
+// once and every column updates it in place, so the per-column math and its order are exactly
+// the sequential per-column kernel's while the state crosses global memory once per tile
+// instead of once per column. When `snap_col < k_cols` the state as of column `snap_col` is
+// also written to `snap_state` (same per-head slice layout as `recurrent_state`).
+extern "C" __global__ void fwe_gdn_recurrent_tile(
     float* __restrict__ recurrent_state,
     const float* __restrict__ mixed_conv,
+    u32 conv_stride,
     const float* __restrict__ z,
+    u32 z_stride,
     const float* __restrict__ a,
+    u32 a_stride,
     const float* __restrict__ b,
+    u32 b_stride,
     const float* __restrict__ a_param,
     const float* __restrict__ dt_bias,
     const float* __restrict__ norm_weight,
     float* __restrict__ output,
+    u32 out_stride,
     u32 nk,
     u32 dk,
     u32 nv,
@@ -662,7 +673,10 @@ extern "C" __global__ void fwe_gdn_recurrent_step(
     u32 decay_mode,
     u32 head_map,
     u32 gate_mode,
-    float rms_norm_eps
+    float rms_norm_eps,
+    u32 k_cols,
+    u32 snap_col,
+    float* __restrict__ snap_state
 ) {
     u32 vh = blockIdx.x;
     u32 j = threadIdx.x;
@@ -672,62 +686,85 @@ extern "C" __global__ void fwe_gdn_recurrent_step(
     __shared__ float k_s[256];
     __shared__ double warp_sums[8];
 
+    extern __shared__ float tile_s[];
+
     u32 group = nv / nk;
     u32 kh = (head_map == 0u) ? (vh / group) : (vh % nk);
     u64 key_dim = (u64)nk * (u64)dk;
-    const float* q_raw = mixed_conv + (u64)kh * (u64)dk;
-    const float* k_raw = mixed_conv + key_dim + (u64)kh * (u64)dk;
-    const float* v_vec = mixed_conv + 2ull * key_dim + (u64)vh * (u64)dv;
+    u64 state_base = (u64)vh * (u64)dk * (u64)dv;
 
-    double q_sq_local = 0.0;
-    double k_sq_local = 0.0;
-    for (u32 i = j; i < dk; i += dv) {
-        double qv = (double)q_raw[i];
-        double kv = (double)k_raw[i];
-        q_sq_local = fwe_fma_f64(qv, qv, q_sq_local);
-        k_sq_local = fwe_fma_f64(kv, kv, k_sq_local);
-    }
-    float q_inv = (float)(1.0 / sqrt(block_reduce_sum_f64(q_sq_local, j, dv, warp_sums) + (double)QK_L2_NORM_EPS));
-    float k_inv = (float)(1.0 / sqrt(block_reduce_sum_f64(k_sq_local, j, dv, warp_sums) + (double)QK_L2_NORM_EPS));
-    float q_scale = 1.0f / sqrtf((float)dk);
-
-    for (u32 i = j; i < dk; i += dv) {
-        q_s[i] = (q_raw[i] * q_inv) * q_scale;
-        k_s[i] = k_raw[i] * k_inv;
+    for (u32 i = 0u; i < dk; ++i) {
+        tile_s[(u64)i * (u64)dv + (u64)j] = recurrent_state[state_base + (u64)i * (u64)dv + (u64)j];
     }
     __syncthreads();
 
-    // Discretize (decay, beta) in double precision matching `fwe_core::gdn::discretize_head`.
-    double sp_in = (double)a[vh] + (double)dt_bias[vh];
-    double sp = (sp_in > 40.0) ? sp_in : ((sp_in < -40.0) ? exp(sp_in) : log1p(exp(sp_in)));
-    double g = (sp == 0.0)
-        ? 0.0
-        : (((decay_mode == 0u) ? -exp((double)a_param[vh]) : (double)a_param[vh]) * sp);
-    float decay = (float)exp(g);
-    float beta = (float)(1.0 / (1.0 + exp(-(double)b[vh])));
+    for (u32 c = 0u; c < k_cols; ++c) {
+        const float* mixed_c = mixed_conv + (u64)c * (u64)conv_stride;
+        const float* q_raw = mixed_c + (u64)kh * (u64)dk;
+        const float* k_raw = mixed_c + key_dim + (u64)kh * (u64)dk;
+        const float* v_vec = mixed_c + 2ull * key_dim + (u64)vh * (u64)dv;
 
-    float* S = recurrent_state + (u64)vh * (u64)dk * (u64)dv;
-    float kv_mem = 0.0f;
-    for (u32 i = 0u; i < dk; ++i) {
-        float s = S[(u64)i * (u64)dv + (u64)j] * decay;
-        S[(u64)i * (u64)dv + (u64)j] = s;
-        kv_mem = fwe_fma_f32(s, k_s[i], kv_mem);
+        double q_sq_local = 0.0;
+        double k_sq_local = 0.0;
+        for (u32 i = j; i < dk; i += dv) {
+            double qv = (double)q_raw[i];
+            double kv = (double)k_raw[i];
+            q_sq_local = fwe_fma_f64(qv, qv, q_sq_local);
+            k_sq_local = fwe_fma_f64(kv, kv, k_sq_local);
+        }
+        float q_inv = (float)(1.0 / sqrt(block_reduce_sum_f64(q_sq_local, j, dv, warp_sums) + (double)QK_L2_NORM_EPS));
+        float k_inv = (float)(1.0 / sqrt(block_reduce_sum_f64(k_sq_local, j, dv, warp_sums) + (double)QK_L2_NORM_EPS));
+        float q_scale = 1.0f / sqrtf((float)dk);
+
+        for (u32 i = j; i < dk; i += dv) {
+            q_s[i] = (q_raw[i] * q_inv) * q_scale;
+            k_s[i] = k_raw[i] * k_inv;
+        }
+        __syncthreads();
+
+        // Discretize (decay, beta) in double precision matching `fwe_core::gdn::discretize_head`.
+        double sp_in = (double)a[(u64)c * (u64)a_stride + (u64)vh] + (double)dt_bias[vh];
+        double sp = (sp_in > 40.0) ? sp_in : ((sp_in < -40.0) ? exp(sp_in) : log1p(exp(sp_in)));
+        double g = (sp == 0.0)
+            ? 0.0
+            : (((decay_mode == 0u) ? -exp((double)a_param[vh]) : (double)a_param[vh]) * sp);
+        float decay = (float)exp(g);
+        float beta = (float)(1.0 / (1.0 + exp(-(double)b[(u64)c * (u64)b_stride + (u64)vh])));
+
+        float kv_mem = 0.0f;
+        for (u32 i = 0u; i < dk; ++i) {
+            float s = tile_s[(u64)i * (u64)dv + (u64)j] * decay;
+            tile_s[(u64)i * (u64)dv + (u64)j] = s;
+            kv_mem = fwe_fma_f32(s, k_s[i], kv_mem);
+        }
+
+        float delta = (v_vec[j] - kv_mem) * beta;
+        float out_j = 0.0f;
+        for (u32 i = 0u; i < dk; ++i) {
+            float s = fwe_fma_f32(k_s[i], delta, tile_s[(u64)i * (u64)dv + (u64)j]);
+            tile_s[(u64)i * (u64)dv + (u64)j] = s;
+            out_j = fwe_fma_f32(s, q_s[i], out_j);
+        }
+
+        if (c == snap_col) {
+            for (u32 i = 0u; i < dk; ++i) {
+                snap_state[state_base + (u64)i * (u64)dv + (u64)j] =
+                    tile_s[(u64)i * (u64)dv + (u64)j];
+            }
+        }
+
+        // Fused gated RMSNorm matching `fwe_core::ops::rms_norm_gated` (SiLU or Sigmoid output gate).
+        double out_d = (double)out_j;
+        double sum_sq = block_reduce_sum_f64(out_d * out_d, j, dv, warp_sums);
+        float inv_rms = (float)(1.0 / sqrt(sum_sq / (double)dv + (double)rms_norm_eps));
+        float z_j = z[(u64)c * (u64)z_stride + (u64)vh * (u64)dv + (u64)j];
+        float sig_z = 1.0f / (1.0f + expf(-z_j));
+        float gate_z = (gate_mode == 0u) ? (z_j * sig_z) : sig_z;
+        output[(u64)c * (u64)out_stride + (u64)vh * (u64)dv + (u64)j] =
+            (out_j * inv_rms) * norm_weight[j] * gate_z;
     }
 
-    float delta = (v_vec[j] - kv_mem) * beta;
-    float out_j = 0.0f;
     for (u32 i = 0u; i < dk; ++i) {
-        float s = fwe_fma_f32(k_s[i], delta, S[(u64)i * (u64)dv + (u64)j]);
-        S[(u64)i * (u64)dv + (u64)j] = s;
-        out_j = fwe_fma_f32(s, q_s[i], out_j);
+        recurrent_state[state_base + (u64)i * (u64)dv + (u64)j] = tile_s[(u64)i * (u64)dv + (u64)j];
     }
-
-    // Fused gated RMSNorm matching `fwe_core::ops::rms_norm_gated` (SiLU or Sigmoid output gate).
-    double out_d = (double)out_j;
-    double sum_sq = block_reduce_sum_f64(out_d * out_d, j, dv, warp_sums);
-    float inv_rms = (float)(1.0 / sqrt(sum_sq / (double)dv + (double)rms_norm_eps));
-    float z_j = z[(u64)vh * (u64)dv + (u64)j];
-    float sig_z = 1.0f / (1.0f + expf(-z_j));
-    float gate_z = (gate_mode == 0u) ? (z_j * sig_z) : sig_z;
-    output[(u64)vh * (u64)dv + (u64)j] = (out_j * inv_rms) * norm_weight[j] * gate_z;
 }
