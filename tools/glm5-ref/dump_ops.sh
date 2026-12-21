@@ -14,9 +14,9 @@
 # share each batch (opdump --seqs), so a tensor's last dimension or its token columns run over the
 # sequences.
 set -euo pipefail
-FORK_COMMIT=028082ef8
 fork=$(cd "$1" && pwd); mkdir -p "$2"; out=$(cd "$2" && pwd); names=$3; seqs=${4:-1}; tokens=${5:-3}
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/fork_commit.sh"
 [[ $seqs =~ ^[1-9][0-9]*$ && $tokens =~ ^[1-9][0-9]*$ ]] ||
     { echo "SEQS and TOKENS must be positive integers" >&2; exit 1; }
 (( tokens == 3 || seqs == 1 )) || { echo "TOKENS other than 3 needs one sequence" >&2; exit 1; }

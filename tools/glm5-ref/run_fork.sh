@@ -9,9 +9,9 @@
 # Fails unless the fork is at FORK_COMMIT, unless the golds at 1 and THREADS threads, and with the eval
 # callback on, are byte-identical, and unless the tie detector found no ties.
 set -euo pipefail
-FORK_COMMIT=028082ef8
 fork=$(cd "$1" && pwd); mkdir -p "$2"; out=$(cd "$2" && pwd); threads=${3:-16}
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/fork_commit.sh"
 head=$(git -C "$fork" rev-parse HEAD)
 [[ $head == "$FORK_COMMIT"* ]] || { echo "fork is at $head, the golds need $FORK_COMMIT" >&2; exit 1; }
 git -C "$fork" diff --quiet HEAD || { echo "fork tree has uncommitted changes" >&2; exit 1; }

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Real-weight parity of GLM-5.3-Flash: the fork's CPU build against fwe on one GGUF.
 #
-# usage: tools/glm5-ref/real_weights.sh [--golden GOLDEN_JSON] FORK_DIR FWE_BIN MODEL OUTDIR THREADS
-#          [FIXTURE ...]
-#   FORK_DIR    a fork checkout at FORK_COMMIT below, built with build_fork.sh into
+# usage: tools/glm5-ref/real_weights.sh [--golden GOLDEN_JSON] [--side fork|fwe]
+#          FORK_DIR FWE_BIN MODEL OUTDIR THREADS [FIXTURE ...]
+#   FORK_DIR    a fork checkout at the commit fork_commit.sh names, built with build_fork.sh into
 #               FORK_DIR/build-cpu
 #   FWE_BIN     the fwe binary
 #   MODEL       a glm5-next GGUF: one file, or the first shard of a split model; both sides map it
@@ -15,6 +15,10 @@
 #               comment); default: real_weights_256.txt and real_weights_2k.txt beside this script
 #   --golden    every opdump document must equal GOLDEN_JSON without its "fork" block
 #               (crates/glm5-fixture/data/golden.json): the proof of this harness on the tiny GGUF
+#   --side      fork runs opdump alone and ends each summary line with the fork's chain
+#               (result=FORK); fwe runs fwe alone against the newest fork document of each fixture
+#               in OUTDIR. Beside a serving instance each side is its own job (guarded_job.sh), so
+#               the file pages one side read are dropped before the other starts.
 # Per fixture, N_GEN = --max-tokens = 64 and THREADS threads on both sides:
 #   opdump MODEL FIXTURE 64 THREADS --observe
 #   fwe generate MODEL --prompt-ids <prompt> --max-tokens 64 --threads THREADS
@@ -23,19 +27,25 @@
 # context 16 cells past the last generated token, fwe the same room). compare_logits.py compares
 # every fwe log with the opdump document; its report is kept and its verdict ends the summary line.
 # Exit status 0 when every prompt passes and the goldens equal, 1 otherwise. A failing opdump or
-# fwe process stops the run. On a real model a run takes long: start it detached, output in a file.
+# fwe process stops the run. On a real model a run takes long: start it detached, one side a job.
 set -euo pipefail
-FORK_COMMIT=028082ef8
 n_gen=64
 here=$(cd "$(dirname "$0")" && pwd)
-usage="usage: $0 [--golden GOLDEN_JSON] FORK_DIR FWE_BIN MODEL OUTDIR THREADS [FIXTURE ...]"
+. "$here/fork_commit.sh"
+usage="usage: $0 [--golden GOLDEN_JSON] [--side fork|fwe] FORK_DIR FWE_BIN MODEL OUTDIR THREADS [FIXTURE ...]"
 
 golden=
-if [[ ${1:-} == --golden ]]; then
+side=both
+while [[ ${1:-} == --* ]]; do
     (( $# >= 2 )) || { echo "$usage" >&2; exit 2; }
-    golden=$2
+    case $1 in
+        --golden) golden=$2 ;;
+        --side) side=$2 ;;
+        *) echo "$usage" >&2; exit 2 ;;
+    esac
     shift 2
-fi
+done
+[[ $side == both || $side == fork || $side == fwe ]] || { echo "$usage" >&2; exit 2; }
 (( $# >= 5 )) || { echo "$usage" >&2; exit 2; }
 threads=$5
 [[ $threads =~ ^[1-9][0-9]*$ ]] || { echo "THREADS must be a positive integer" >&2; exit 2; }
@@ -56,18 +66,21 @@ golden=${golden:+$(abspath "$golden")}
 [[ -f $model ]] || { echo "no model $3" >&2; exit 1; }
 [[ ! $golden || -f $golden ]] || { echo "no golden $golden" >&2; exit 1; }
 
-commit=$(git -C "$fork" rev-parse HEAD)
-[[ $commit == "$FORK_COMMIT"* ]] || {
-    echo "fork is at $commit, the parity target is $FORK_COMMIT" >&2
-    exit 1
-}
-git -C "$fork" diff --quiet HEAD || { echo "fork tree has uncommitted changes" >&2; exit 1; }
-[[ -d $fork/build-cpu/bin ]] || {
-    echo "no CPU build in $fork/build-cpu; run build_fork.sh" >&2
-    exit 1
-}
+commit=-
+if [[ $side != fwe ]]; then
+    commit=$(git -C "$fork" rev-parse HEAD)
+    [[ $commit == "$FORK_COMMIT"* ]] || {
+        echo "fork is at $commit, the parity target is $FORK_COMMIT" >&2
+        exit 1
+    }
+    git -C "$fork" diff --quiet HEAD || { echo "fork tree has uncommitted changes" >&2; exit 1; }
+    [[ -d $fork/build-cpu/bin ]] || {
+        echo "no CPU build in $fork/build-cpu; run build_fork.sh" >&2
+        exit 1
+    }
+fi
 
-if [[ ! -x $out/opdump ]]; then
+if [[ $side != fwe && ! -x $out/opdump ]]; then
     g++ -O2 -std=c++17 -Wno-deprecated-declarations -I "$fork/include" -I "$fork/ggml/include" \
         "$here/opdump.cpp" -o "$out/opdump" -L "$fork/build-cpu/bin" \
         -Wl,-rpath,"$fork/build-cpu/bin" -lllama -lggml -lggml-base
@@ -75,11 +88,12 @@ fi
 
 # one directory per run: an earlier run's outputs are never overwritten
 run=$out/$(date -u +%Y%m%dT%H%M%SZ)-t$threads
+[[ $side == both ]] || run+="-$side"
 mkdir -- "$run"
 
 seconds() { awk -v ns=$(( $2 - $1 )) 'BEGIN { printf "%.2f", ns / 1e9 }'; }
 summary() { echo "$*" | tee -a "$out/summary.txt"; }
-summary "# $(date -u +%FT%TZ) fork=$commit arch=$(uname -m) model=$model fwe=$fwe dir=$run"
+summary "# $(date -u +%FT%TZ) fork=$commit arch=$(uname -m) model=$model fwe=$fwe side=$side dir=$run"
 
 failed=0
 for fixture in "${fixtures[@]}"; do
@@ -88,16 +102,27 @@ for fixture in "${fixtures[@]}"; do
     mapfile -t prompts < <(grep -v -e '^$' -e '^#' -- "$fixture")
     [[ ${#prompts[@]} -gt 0 ]] || { echo "$fixture has no prompt" >&2; exit 1; }
     compare="$here/compare_logits.py"
+    fork_json=
+    fork_s=-
 
-    t0=$(date +%s%N)
-    "$out/opdump" "$model" "$fixture" "$n_gen" "$threads" --observe \
-        > "$run/$name.fork.json" 2> "$run/$name.fork.log"
-    fork_s=$(seconds "$t0" "$(date +%s%N)")
+    if [[ $side == fwe ]]; then
+        # the newest run that holds the fixture's fork document (run directories sort by time)
+        for f in "$out"/*/"$name.fork.json"; do
+            [[ -e $f ]] && fork_json=$f
+        done
+        [[ $fork_json ]] || { echo "no fork document of $name under $out: --side fork writes one" >&2; exit 1; }
+        golden_state=unchecked
+    else
+        t0=$(date +%s%N)
+        "$out/opdump" "$model" "$fixture" "$n_gen" "$threads" --observe \
+            > "$run/$name.fork.json" 2> "$run/$name.fork.log"
+        fork_s=$(seconds "$t0" "$(date +%s%N)")
+        fork_json=$run/$name.fork.json
 
-    golden_state=unchecked
-    if [[ $golden ]]; then
-        golden_state=DIFFER
-        if python3 - "$golden" "$run/$name.fork.json" <<'PY'
+        golden_state=unchecked
+        if [[ $golden ]]; then
+            golden_state=DIFFER
+            if python3 - "$golden" "$run/$name.fork.json" <<'PY'
 import json, sys
 gold, run = (json.load(open(p)) for p in sys.argv[1:])
 gold.pop("fork", None)
@@ -106,7 +131,20 @@ state = "equal" if not differ else "differs in " + ", ".join(differ)
 print(f"{sys.argv[2]} against {sys.argv[1]}: {state}")
 sys.exit(0 if not differ else 1)
 PY
-        then golden_state=EQUAL; fi
+            then golden_state=EQUAL; fi
+        fi
+
+        if [[ $side == fork ]]; then
+            mapfile -t chains < <(python3 -c 'import json, sys
+for p in json.load(open(sys.argv[1]))["prompts"]:
+    print(p["chain"])' "$fork_json")
+            for i in "${!prompts[@]}"; do
+                summary "fixture=$name prompt=$i threads=$threads golden=$golden_state" \
+                    "result=FORK chain=${chains[i]} fork_s=$fork_s fwe_s=- dir=$run"
+            done
+            [[ $golden_state != DIFFER ]] || failed=1
+            continue
+        fi
     fi
 
     for i in "${!prompts[@]}"; do
@@ -119,7 +157,7 @@ PY
         fwe_s=$(seconds "$t0" "$(date +%s%N)")
 
         status=0
-        python3 "$compare" "$run/$name.fork.json" "$base.fwe.log" > "$base.compare.txt" || status=$?
+        python3 "$compare" "$fork_json" "$base.fwe.log" > "$base.compare.txt" || status=$?
         cat -- "$base.compare.txt"
         verdict=$(tail -n 1 -- "$base.compare.txt")
         error="result=ERROR steps=0 fork_chain=- fwe_chain=-"

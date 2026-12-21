@@ -16,6 +16,9 @@ fork's CPU build at the commit and flags pinned in `docs/spec/glm-5.3-flash/READ
 | `real_weights_256.txt`, `real_weights_2k.txt` | The prompts of the real-weight check, as token ids (192 and 2,048): section "Real weights". |
 | `real_weights.sh` | Runs `opdump` and `fwe generate` on one GGUF and the prompts of token-id files, 64 greedy tokens each at one thread count, and compares them: section "Real weights". |
 | `compare_logits.py` | Compares one opdump document with the log of one `fwe generate --logits-fnv --print-ids` run: generated ids, one logit digest per step, the digest chain, the tie counts of both sides. Exit status 0 when equal, 1 when different, 2 on a parse error. |
+| `fork_commit.sh` | The fork commit the golds and the dumps come from; the scripts that check a fork checkout source it. |
+| `guarded_job.sh` | Runs one command in a tmux session, logs the machine's memory and a server's decode speed beside it, and stops the command when either runs short: how a real-weight command runs beside a serving instance. Its header lists the limits. |
+| `drop_file_pages.py FILE...` | Drops the file pages of each file (`posix_fadvise(DONTNEED)`): what a run mapped does not stay in the page cache. |
 | `inventory.py OUT SHARD...` | Metadata, per-role tensor types and the embedded chat template of a GGUF, from its headers only. Needs the fork's `gguf-py`. |
 
 The tiny GGUF and its description live in `crates/glm5-fixture`; its golds are
@@ -175,6 +178,26 @@ that could not be parsed. The comparison prints the tie counts of both sides: a 
 order to the fork's unspecified sort, so a prompt with a tie is no reference. `fork_s` and `fwe_s`
 are the wall-clock seconds of `opdump` over the fixture and of this prompt's `fwe generate`. Run
 each fixture at 1 and at 16 threads, twice; the exit status is 0 when every prompt passes.
+
+On a machine that serves at the same time, start each command of a run through
+`guarded_job.sh`, one small command per job. It holds a lock, waits until no job of ours ran
+for ten minutes, writes the server's decode median of those minutes into the log, refuses to
+start unless each watched NUMA node has the room asked for, logs the memory every ten seconds
+and the decode median every minute, and stops the command when a limit is reached. After the
+command it ends whatever it left running, runs `--after` and writes the memory state again:
+
+```sh
+tools/glm5-ref/guarded_job.sh --detach --dir /tmp/real-weights-jobs --lock /tmp/real-weights.lock \
+    --quiet-minutes 10 --under "nice -n 10 ionice -c3" --node 1:4 --free 0 80 30 --file-pages 1 0.5 2 \
+    --after "python3 tools/glm5-ref/drop_file_pages.py $MODEL" \
+    --decode-log "sudo -n tail -c 8000000 /var/log/<server log>" \
+    real-256-fork-t1 -- <directory of opdump> "$MODEL" tools/glm5-ref/real_weights_256.txt 64 1 --observe
+```
+
+A run on a real model leaves its file pages in the page cache, and they cannot be dropped while
+the process that mapped them lives: one command per job, and `--after` gives the pages back.
+`--side fork` and `--side fwe` split `real_weights.sh` into those two jobs: the first writes the
+fork's document of each fixture, the second runs fwe and compares with the newest one in `OUTDIR`.
 
 This is never a `cargo test`: tests do not read a model file. Its result is a `summary.txt` line
 per prompt, quoted in the run log and in the pull request, with the fork commit and the
