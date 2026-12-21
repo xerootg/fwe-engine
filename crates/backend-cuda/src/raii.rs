@@ -453,11 +453,16 @@ impl CudaEvent {
     pub unsafe fn elapsed_ms(&self, start: &CudaEvent) -> Result<f32, BackendError> {
         self.ctx.make_current()?;
         let mut ms = 0.0_f32;
-        // SAFETY: both handles are live completed events of the same context.
-        check_cu(
-            unsafe { (self.ctx.api().cu_event_elapsed_time)(&mut ms, start.raw, self.raw) },
-            "cuEventElapsedTime failed",
-        )?;
+        let res = unsafe { (self.ctx.api().cu_event_elapsed_time)(&mut ms, start.raw, self.raw) };
+        if res != CUDA_SUCCESS {
+            return Err(BackendError::HardwareUnavailable(match res {
+                1 => "cuEventElapsedTime failed: INVALID_VALUE",
+                400 => "cuEventElapsedTime failed: INVALID_HANDLE",
+                600 => "cuEventElapsedTime failed: NOT_READY",
+                201 => "cuEventElapsedTime failed: INVALID_CONTEXT",
+                _ => "cuEventElapsedTime failed: OTHER",
+            }));
+        }
         Ok(ms)
     }
 }
