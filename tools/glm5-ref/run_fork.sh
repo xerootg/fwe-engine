@@ -3,8 +3,9 @@
 #
 # usage: tools/glm5-ref/run_fork.sh FORK_DIR OUT_DIR [THREADS]
 #   FORK_DIR  a fork checkout at FORK_COMMIT below, built with build_fork.sh into FORK_DIR/build-cpu
-#   OUT_DIR   receives tiny.gguf, opdump, golden-1.json, golden-N.json, golden-observed.json, golden.json,
-#             quantdump and ggml_dots.txt (ggml_dots.<arch>.txt off aarch64)
+#   OUT_DIR   receives tiny.gguf, opdump, golden-{1,N,observed}.jsonl (opdump's documents, one per
+#             prompt a line), golden-{1,N,observed}.json (each gathered into one document) and
+#             golden.json, quantdump and ggml_dots.txt (ggml_dots.<arch>.txt off aarch64)
 #   THREADS   the second thread count (default 16)
 # Fails unless the fork is at FORK_COMMIT, unless the golds at 1 and THREADS threads, and with the eval
 # callback on, are byte-identical, and unless the tie detector found no ties.
@@ -37,9 +38,12 @@ g++ -O2 -std=c++17 -I "$fork/ggml/include" "$here/quantdump.cpp" -o "$out/quantd
     "$out/quantdump" "$out/tiny.gguf"
 } > "$out/$dots"
 run() { "$out/opdump" "$out/tiny.gguf" "$here/prompts.txt" 64 "$@" 2>>"$out/opdump.log"; }
-run 1 > "$out/golden-1.json"
-run "$threads" > "$out/golden-N.json"
-run "$threads" --observe > "$out/golden-observed.json"
+run 1 > "$out/golden-1.jsonl"
+run "$threads" > "$out/golden-N.jsonl"
+run "$threads" --observe > "$out/golden-observed.jsonl"
+for n in 1 N observed; do
+    python3 "$here/compare_logits.py" --aggregate "$out/golden-$n.jsonl" > "$out/golden-$n.json"
+done
 python3 - "$out" "$FORK_COMMIT" "$(uname -m)" "$flags" <<'PY'
 import json, sys
 out, commit, arch, flags = sys.argv[1:]

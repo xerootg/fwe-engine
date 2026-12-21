@@ -3,8 +3,9 @@
 #
 # usage: tools/glm5-ref/dump_ops.sh FORK_DIR OUT_DIR NAMES [SEQS [TOKENS]]
 #   FORK_DIR  a fork checkout at FORK_COMMIT, built with build_fork.sh into FORK_DIR/build-cpu
-#   OUT_DIR   receives tiny.gguf, opdump, prompt.txt and the dumps: p0-s<step>-<name>[.<k>].bin and
-#             manifest.tsv as opdump.cpp describes
+#   OUT_DIR   receives tiny.gguf, opdump, prompt.txt, golden.jsonl (opdump's documents, one per
+#             prompt a line) and the dumps: p0-s<step>-<name>[.<k>].bin and manifest.tsv as
+#             opdump.cpp describes
 #   NAMES     comma-separated graph tensor names, for example hc_mixes-0,hc_comb-0
 #   SEQS      parallel sequences (default 1)
 #   TOKENS    prompt length of sequence 0 (default 3; more than 3 only with one sequence)
@@ -34,4 +35,4 @@ grep -v "^#" "$here/prompts.txt" | awk -v n="$seqs" -v t="$tokens" '
 [[ $(wc -l < "$out/prompt.txt") == "$seqs" ]] || { echo "cannot make $seqs sequences" >&2; exit 1; }
 flags=(--observe); (( seqs > 1 )) && flags+=(--seqs)
 "$out/opdump" "$out/tiny.gguf" "$out/prompt.txt" 2 1 "${flags[@]}" --dump "$names" --out "$out" \
-    > "$out/golden.json" 2> "$out/opdump.log"
+    > "$out/golden.jsonl" 2> "$out/opdump.log"

@@ -4,14 +4,17 @@
 // prompt as one batch, then N_GEN greedy tokens one at a time (argmax, lowest id on equal logits).
 // With --seqs all prompts (of one length) are sequences 0, 1, ... of one context instead: one batch
 // holds every prompt, then each step one batch holds every sequence's next token.
-// Prints one JSON document on stdout:
-//   {"gguf_fnv1a64": hex, "prompts": [{"prompt": [ids], "generated": [ids],
-//     "logits_fnv": [hex per step], "chain": hex}], "ties": {...}}
+// Prints one JSON document per prompt on stdout, as a line, the moment that prompt is done and
+// flushed, so a run that is stopped keeps the prompts it finished:
+//   {"gguf_fnv1a64": hex, "prompt": [ids], "generated": [ids], "logits_fnv": [hex per step],
+//    "chain": hex, "ties": {"router_columns_checked": n, "indexer_columns_checked": m, "found": [...]}}
 // Step 0 is the prompt's last row, step s >= 1 the row after the s-th generated token's decode.
 // logits_fnv is FNV-1a 64 (with the fork's offset basis, see FNV_INIT) over the f32 bytes of the full
 // logits row; chain is the same digest over the concatenation of the prompt's rows in step order.
 // The fork's LLAMA_LOGITS_FNV prints the same per-row digests; its chain runs over the whole process,
-// so it equals this chain only for the first prompt.
+// so it equals this chain only for the first prompt. The ties are the prompt's own: the argmax ties,
+// then the tie detector's counts of the columns it examined and the ties it found (below).
+// gguf_fnv1a64 is the FNV-1a 64 of the model file, hashed while the prompts decode.
 //
 // --observe turns on the scheduler eval callback, which is needed for the tie detector and the dumps:
 //   ties     every ffn_moe_probs_biased-* column with two equal values among its n_expert_used + 1
@@ -61,6 +64,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 static uint64_t fnv_step(uint64_t h, const uint8_t * p, size_t n) {
@@ -83,8 +87,8 @@ struct Observer {
     std::string out;
     int prompt = 0, step = 0;
     uint32_t n_expert_used = 0, n_top_pool = 0;
-    uint64_t router_cols = 0, indexer_cols = 0;
-    std::vector<std::string> ties;
+    uint64_t router_cols = 0, indexer_cols = 0;   // of the prompt being decoded
+    std::vector<std::string> ties;                // the detector's, of the prompt being decoded
     std::ofstream manifest;
     std::string evaluation;            // p<prompt>-s<step> of the occurrences counted below
     std::map<std::string, int> occurrences;
@@ -273,6 +277,9 @@ int main(int argc, char ** argv) {
     if (!model) { fprintf(stderr, "load failed\n"); return 1; }
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int n_vocab = llama_vocab_n_tokens(vocab);
+    // the model file's digest is hashed while the prompts decode and joined before the first line
+    uint64_t gguf_hash = 0;
+    std::thread hasher([&] { gguf_hash = file_fnv(model_path); });
 
     {
         auto meta_u32 = [&](const char * key) {
@@ -303,7 +310,12 @@ int main(int argc, char ** argv) {
 
     struct Result { std::vector<llama_token> generated; std::string fnvs; uint64_t chain = FNV_INIT; };
     std::vector<Result> results(prompts.size());
-    std::vector<std::string> argmax_ties;
+    std::vector<std::vector<std::string>> argmax_ties(prompts.size());
+    auto ids = [](const std::vector<llama_token> & v) {
+        std::string s = "[";
+        for (size_t i = 0; i < v.size(); ++i) s += (i ? ", " : "") + std::to_string(v[i]);
+        return s + "]";
+    };
     for (const auto & group : groups) {
         const uint32_t n_seq = (uint32_t) group.size();
         llama_context_params cp = llama_context_default_params();
@@ -321,6 +333,8 @@ int main(int argc, char ** argv) {
         if (!ctx) { fprintf(stderr, "context failed\n"); return 1; }
 
         obs.prompt = (int) group[0];
+        obs.router_cols = obs.indexer_cols = 0;
+        obs.ties.clear();
         llama_batch b = llama_batch_init((int32_t) (n_seq * max_prompt), 0, 1);
         std::vector<int32_t> last(n_seq); // batch index of each sequence's logits row
         std::vector<llama_token> next(n_seq, 0);
@@ -356,7 +370,7 @@ int main(int argc, char ** argv) {
                 for (int i = 1; i < n_vocab; ++i) if (logits[i] > logits[best]) best = i;
                 for (int i = best + 1; i < n_vocab; ++i) {
                     if (logits[i] == logits[best]) {
-                        argmax_ties.push_back("argmax prompt " + std::to_string(pi) + " step " + std::to_string(step));
+                        argmax_ties[pi].push_back("argmax prompt " + std::to_string(pi) + " step " + std::to_string(step));
                         break;
                     }
                 }
@@ -366,32 +380,27 @@ int main(int argc, char ** argv) {
         }
         llama_batch_free(b);
         llama_free(ctx);
+        if (group[0] == 0 && hasher.joinable()) hasher.join();
+        // one line per prompt, flushed; with --seqs the detector's ties are all named after prompt 0
+        for (uint32_t s = 0; s < n_seq; ++s) {
+            const size_t pi = group[s];
+            const Result & r = results[pi];
+            std::vector<std::string> found = argmax_ties[pi];
+            if (n_seq == 1) found.insert(found.end(), obs.ties.begin(), obs.ties.end());
+            std::string line = "{\"gguf_fnv1a64\": \"" + hex(gguf_hash) + "\", \"prompt\": " + ids(prompts[pi]) +
+                    ", \"generated\": " + ids(r.generated) + ", \"logits_fnv\": [" + r.fnvs + "], \"chain\": \"" + hex(r.chain) + "\", \"ties\": {";
+            if (observe_on) {
+                line += "\"router_columns_checked\": " + std::to_string(obs.router_cols) +
+                        ", \"indexer_columns_checked\": " + std::to_string(obs.indexer_cols) + ", ";
+            }
+            line += "\"found\": [";
+            for (size_t i = 0; i < found.size(); ++i) line += (i ? ", \"" : "\"") + found[i] + "\"";
+            line += "]}}\n";
+            fputs(line.c_str(), stdout);
+            fflush(stdout);
+        }
     }
-
-    auto ids = [](const std::vector<llama_token> & v) {
-        std::string s = "[";
-        for (size_t i = 0; i < v.size(); ++i) s += (i ? ", " : "") + std::to_string(v[i]);
-        return s + "]";
-    };
-    std::string json = "{\"gguf_fnv1a64\": \"" + hex(file_fnv(model_path)) + "\", \"prompts\": [";
-    for (size_t pi = 0; pi < prompts.size(); ++pi) {
-        const Result & r = results[pi];
-        json += std::string(pi ? ", " : "") + "{\"prompt\": " + ids(prompts[pi]) + ", \"generated\": " + ids(r.generated) +
-                ", \"logits_fnv\": [" + r.fnvs + "], \"chain\": \"" + hex(r.chain) + "\"}";
-    }
-    json += "]";
-    std::vector<std::string> found = argmax_ties;
-    found.insert(found.end(), obs.ties.begin(), obs.ties.end());
-    json += ", \"ties\": {";
-    if (observe_on) {
-        json += "\"router_columns_checked\": " + std::to_string(obs.router_cols) +
-                ", \"indexer_columns_checked\": " + std::to_string(obs.indexer_cols) + ", ";
-    }
-    json += "\"found\": [";
-    for (size_t i = 0; i < found.size(); ++i) json += (i ? ", \"" : "\"") + found[i] + "\"";
-    json += "]}";
-    json += "}\n";
-    fputs(json.c_str(), stdout);
+    if (hasher.joinable()) hasher.join();
     llama_model_free(model);
     return 0;
 }

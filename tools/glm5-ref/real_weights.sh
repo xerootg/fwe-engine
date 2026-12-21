@@ -9,7 +9,8 @@
 #   MODEL       a glm5-next GGUF: one file, or the first shard of a split model; both sides map it
 #               where it lies, nothing is copied
 #   OUTDIR      receives opdump (built here when missing), one directory per run with the raw
-#               outputs, and summary.txt (appended to: one line per prompt per run)
+#               outputs (<fixture>.fork.jsonl among them), and summary.txt (appended to: one line
+#               per prompt per run)
 #   THREADS     thread count of both sides
 #   FIXTURE     a token-id file in opdump's PROMPTS format (one prompt per line, `#` starts a
 #               comment); default: real_weights_256.txt and real_weights_2k.txt beside this script
@@ -21,6 +22,8 @@
 #               the file pages one side read are dropped before the other starts.
 # Per fixture, N_GEN = --max-tokens = 64 and THREADS threads on both sides:
 #   opdump MODEL FIXTURE 64 THREADS --observe
+#     one JSON document per prompt, a line each, in OUTDIR/<run>/<fixture>.fork.jsonl, printed as
+#     that prompt is done: a run that is stopped keeps the prompts it finished
 #   fwe generate MODEL --prompt-ids <prompt> --max-tokens 64 --threads THREADS
 #       --max-seq-len <prompt + 80> --ignore-eos --logits-fnv --print-ids --mmap-release-after-use
 # (opdump once per fixture, each prompt in its own context; fwe once per prompt; opdump gives its
@@ -107,7 +110,7 @@ for fixture in "${fixtures[@]}"; do
 
     if [[ $side == fwe ]]; then
         # the newest run that holds the fixture's fork document (run directories sort by time)
-        for f in "$out"/*/"$name.fork.json"; do
+        for f in "$out"/*/"$name.fork.jsonl"; do
             [[ -e $f ]] && fork_json=$f
         done
         [[ $fork_json ]] || { echo "no fork document of $name under $out: --side fork writes one" >&2; exit 1; }
@@ -115,16 +118,19 @@ for fixture in "${fixtures[@]}"; do
     else
         t0=$(date +%s%N)
         "$out/opdump" "$model" "$fixture" "$n_gen" "$threads" --observe \
-            > "$run/$name.fork.json" 2> "$run/$name.fork.log"
+            > "$run/$name.fork.jsonl" 2> "$run/$name.fork.log"
         fork_s=$(seconds "$t0" "$(date +%s%N)")
-        fork_json=$run/$name.fork.json
+        fork_json=$run/$name.fork.jsonl
 
         golden_state=unchecked
         if [[ $golden ]]; then
             golden_state=DIFFER
-            if python3 - "$golden" "$run/$name.fork.json" <<'PY'
+            # the fork's documents, one per prompt, gathered into the golden file's form
+            if python3 - "$golden" "$run/$name.fork.jsonl" \
+                3< <(python3 "$compare" --aggregate "$run/$name.fork.jsonl") <<'PY'
 import json, sys
-gold, run = (json.load(open(p)) for p in sys.argv[1:])
+gold = json.load(open(sys.argv[1]))
+run = json.load(open("/dev/fd/3"))
 gold.pop("fork", None)
 differ = sorted(k for k in set(gold) | set(run) if gold.get(k) != run.get(k))
 state = "equal" if not differ else "differs in " + ", ".join(differ)
@@ -136,8 +142,9 @@ PY
 
         if [[ $side == fork ]]; then
             mapfile -t chains < <(python3 -c 'import json, sys
-for p in json.load(open(sys.argv[1]))["prompts"]:
-    print(p["chain"])' "$fork_json")
+for line in open(sys.argv[1]):
+    if line.strip():
+        print(json.loads(line)["chain"])' "$fork_json")
             for i in "${!prompts[@]}"; do
                 summary "fixture=$name prompt=$i threads=$threads golden=$golden_state" \
                     "result=FORK chain=${chains[i]} fork_s=$fork_s fwe_s=- dir=$run"
