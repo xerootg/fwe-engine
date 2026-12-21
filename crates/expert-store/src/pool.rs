@@ -255,11 +255,6 @@ impl ReadPool {
     /// When this returns no worker touches a job's destination any more.
     pub fn run(&mut self, source: &dyn RecordSource, jobs: &[ReadJob], sink: &dyn FillSink) {
         let shared = self.shared.as_ref();
-        debug_assert_eq!(
-            shared.workers_inside(),
-            0,
-            "a run is withdrawn only once every worker left it"
-        );
         if jobs.is_empty() {
             return;
         }
@@ -293,8 +288,9 @@ impl ReadPool {
         // SAFETY: the run in the slot is this call's, whole and unchanged.
         work(shared, unsafe { &*slot });
         wait_for_jobs(shared);
-        // Withdraw the run, then wait for every worker that saw it: one that wakes late finds
-        // no run and leaves without touching it.
+        // Withdraw the run, then wait for every worker that saw it. A worker that notices
+        // this run's counter only now finds no run, or the next one, and touches nothing of
+        // this one; it may still be on its way out when the next run starts.
         shared.run.store(ptr::null_mut(), Ordering::SeqCst);
         while shared.workers_inside() != 0 {
             hint::spin_loop();

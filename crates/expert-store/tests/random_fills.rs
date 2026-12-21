@@ -273,9 +273,21 @@ fn ten_thousand_random_fills_land_file_bytes_and_the_same_seed_gives_the_same_ba
     );
     let reference = ExpertStore::open(&store.path)?;
 
+    let seed = 0x5eed;
     let first = drive(&store, &reference, 0x5eed)?;
     let again = drive(&store, &reference, 0x5eed)?;
     assert_eq!(first, again, "the same seed must give the same banks");
+    let combined = first.contents.iter().fold(FNV_BASIS, |digest, &bank| {
+        (digest ^ bank).wrapping_mul(FNV_PRIME)
+    });
+    eprintln!(
+        "seed {seed:#x}: {} fills, {} landed, {} failed, {} refused; the {} banks' final contents digest to {combined:016x}",
+        first.landed + first.failed,
+        first.landed,
+        first.failed,
+        first.refused,
+        first.contents.len()
+    );
     assert_eq!(first.landed + first.failed, FILLS);
     assert!(first.failed > 0, "the injected read failures never fired");
     assert_eq!(first.contents.len(), BANKS as usize);

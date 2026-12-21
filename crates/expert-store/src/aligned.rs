@@ -243,3 +243,46 @@ impl std::ops::DerefMut for AlignedBytes {
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Error>;
+
+    #[test]
+    fn a_lock_the_system_will_not_give_fails_at_the_allocation() -> TestResult {
+        // SAFETY: `getrlimit` only writes the structure.
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0 {
+            return Err(Error::Io(io::Error::last_os_error()));
+        }
+        // One byte more than this process may lock. Unbounded, or more than a GiB: nothing to
+        // ask for that is refused.
+        let Some(cap) = limit.rlim_cur.checked_sub(1).filter(|&cap| cap <= 1 << 30) else {
+            return Ok(());
+        };
+        let page = page_size()?;
+        let asked = usize::try_from(cap)? + page.bytes();
+        // Resident already: the refusal is the lock's and not the memory's.
+        let mut memory = AlignedBytes::zeroed(asked, page.bytes())?;
+        let refused = memory.lock();
+        assert!(
+            matches!(
+                &refused,
+                Err(Error::MemoryLock(err)) if matches!(
+                    err.kind(),
+                    io::ErrorKind::OutOfMemory | io::ErrorKind::PermissionDenied
+                )
+            ),
+            "{refused:?}"
+        );
+        // A lock inside the limit is given.
+        let mut small = AlignedBytes::zeroed(page.bytes(), page.bytes())?;
+        small.lock()?;
+        Ok(())
+    }
+}
