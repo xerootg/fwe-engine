@@ -1089,7 +1089,7 @@ impl RunnerTelemetry<Qwen4GgufModel> for Qwen4Runner {
 
     fn format_prefill_profile(
         &self,
-        _model: &Qwen4GgufModel,
+        model: &Qwen4GgufModel,
         prompt_tokens: usize,
         prefill_secs: f64,
     ) -> Option<String> {
@@ -1102,7 +1102,7 @@ impl RunnerTelemetry<Qwen4GgufModel> for Qwen4Runner {
         Some(format!(
             "Prefill profile (ms/token over {prompt_tokens} tokens, total {prefill_secs:.2} s): \
              gdn={:.2} (step={:.2}) | moe_routed={:.2} | moe_shared={:.2} | moe_router={:.2} | \
-             hc={:.2} | qsa={:.2} | ple={:.2} | mtp={:.2} | lm_head={:.2}",
+             hc={:.2} | qsa={:.2} | ple={:.2} | mtp={:.2} | lm_head={:.2}\n  {}",
             ms(p.gdn_ns),
             ms(p.gdn_step_ns),
             ms(p.moe_routed_ns),
@@ -1113,6 +1113,7 @@ impl RunnerTelemetry<Qwen4GgufModel> for Qwen4Runner {
             ms(p.ple_ns),
             ms(p.mtp_ns),
             ms(p.lm_head_ns),
+            format_qwen4_moe_profile(model, prompt_tokens),
         ))
     }
 
