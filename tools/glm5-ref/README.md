@@ -13,6 +13,9 @@ fork's CPU build at the commit and flags pinned in `docs/spec/glm-5.3-flash/READ
 | `clampdump.cpp` | The fork's `ggml_swiglu_clamp` on a built row with values on, inside and past both limits, and layer 0's dense FFN on built inputs scaled until most gate and up values are clamped (the tiny GGUF's own activations never reach the limit). Built values and file names in its header. |
 | `fattndump.cpp` | The fork's CPU flash attention at the real latent width (512) on built inputs: one query at a time with 64 heads, the tiled path, queries that see no cell, the split-KV path of one query over 512 and 700 cells at several thread counts, and several queries over 700 cells (not split). Built values and file names in its header. |
 | `prompts.txt` | The three prompts of the golds, as token ids (5, 37 and 131 tokens). |
+| `real_weights_256.txt`, `real_weights_2k.txt` | The prompts of the real-weight check, as token ids (192 and 2,048): section "Real weights". |
+| `real_weights.sh` | Runs `opdump` and `fwe generate` on one GGUF and the prompts of token-id files, 64 greedy tokens each at one thread count, and compares them: section "Real weights". |
+| `compare_logits.py` | Compares one opdump document with the log of one `fwe generate --logits-fnv --print-ids` run: generated ids, one logit digest per step, the digest chain, the tie counts of both sides. Exit status 0 when equal, 1 when different, 2 on a parse error. |
 | `inventory.py OUT SHARD...` | Metadata, per-role tensor types and the embedded chat template of a GGUF, from its headers only. Needs the fork's `gguf-py`. |
 
 The tiny GGUF and its description live in `crates/glm5-fixture`; its golds are
@@ -138,3 +141,95 @@ cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny -- --tokenizer /tmp/glm4_tok.g
   -f crates/glm5-fixture/data/tokenizer/corpus.txt --no-parse-special --no-escape --ids \
   > crates/glm5-fixture/data/tokenizer/fixture_no_special_ids.txt
 ```
+
+## Real weights
+
+The tests in `crates/glm5-fixture/tests` check the components and the whole engine against the
+fork on the tiny GGUF, at small widths. The production file adds what the tiny one cannot: 45
+layers at full width, 288 routed experts, a prompt long enough for the sparse k-pool selection.
+`real_weights.sh` runs both engines on it:
+
+```sh
+tools/glm5-ref/real_weights.sh /path/to/llama-fork target/release/fwe \
+    /path/to/GLM-5.3-Flash-UD-Q4_K_XL-00001-of-00006.gguf /tmp/real-weights 16 \
+    tools/glm5-ref/real_weights_256.txt tools/glm5-ref/real_weights_2k.txt
+```
+
+`MODEL` is one GGUF or the first shard of a split one; both sides map it where it lies and copy
+nothing (fwe with `--mmap-release-after-use`). Per fixture, each prompt goes to both engines at
+`THREADS` threads for 64 greedy tokens: `opdump MODEL FIXTURE 64 THREADS --observe` over the whole
+fixture, each prompt in its own context, and once per prompt
+`fwe generate MODEL --prompt-ids <ids> --max-tokens 64 --threads THREADS --max-seq-len <ids + 80>
+--ignore-eos --logits-fnv --print-ids --mmap-release-after-use`. `compare_logits.py` compares
+every fwe log with the opdump document. `OUTDIR` receives `opdump`, one directory per run with
+every raw output and comparison, and `summary.txt`, one line per prompt per run:
+
+```
+fixture=real_weights_256.txt prompt=0 threads=16 golden=unchecked result=PASS steps=65 fork_chain=<hex> fwe_chain=<hex> fork_s=12.34 fwe_s=5.67 dir=<run directory>
+```
+
+`result=PASS` means the same 64 generated ids and the same FNV-1a digest of the full logits row
+at each of the 65 steps (the prompt's last row and one row per generated token), so every logit
+of every step is bit-equal. `FAIL` comes with the first differing id or step, `ERROR` with a log
+that could not be parsed. The comparison prints the tie counts of both sides: a tie leaves the
+order to the fork's unspecified sort, so a prompt with a tie is no reference. `fork_s` and `fwe_s`
+are the wall-clock seconds of `opdump` over the fixture and of this prompt's `fwe generate`. Run
+each fixture at 1 and at 16 threads, twice; the exit status is 0 when every prompt passes.
+
+This is never a `cargo test`: tests do not read a model file. Its result is a `summary.txt` line
+per prompt, quoted in the run log and in the pull request, with the fork commit and the
+architecture beside it (the first line of `summary.txt`).
+
+Before a real file, prove the harness on the tiny GGUF, whose golds exist (`golden.json` is
+opdump's document with the fork, the architecture and the flags added):
+
+```sh
+cargo run --release -p fwe-glm5-fixture --bin fwe-glm5-tiny -- /tmp/tiny.gguf
+tools/glm5-ref/real_weights.sh --golden crates/glm5-fixture/data/golden.json \
+    /path/to/llama-fork target/release/fwe /tmp/tiny.gguf /tmp/real-weights-tiny 16 \
+    tools/glm5-ref/prompts.txt
+tools/glm5-ref/real_weights.sh --golden crates/glm5-fixture/data/golden.json \
+    /path/to/llama-fork target/release/fwe /tmp/tiny.gguf /tmp/real-weights-tiny 1 \
+    tools/glm5-ref/prompts.txt
+```
+
+With `--golden` every opdump document must equal that file without its `fork` block
+(`golden=EQUAL`). That holds for the aarch64 fork build the golds come from. On x86_64 the
+fork's build gives other logits ("Reference order of the quantized dot products" in
+`docs/spec/glm-5.3-flash/README.md`), so the lines there read `golden=DIFFER` and `FAIL` at
+step 0, and the fwe side is checked against the golds directly:
+
+```sh
+for i in 0 1 2; do
+    python3 tools/glm5-ref/compare_logits.py crates/glm5-fixture/data/golden.json \
+        /tmp/real-weights-tiny/*/prompts.p$i.fwe.log
+done
+```
+
+### The real-weight fixtures
+
+| File | Prompt ids | Source, a byte range of a file of this repository | With 64 generated tokens |
+|---|---|---|---|
+| `real_weights_256.txt` | 192 | `docs/spec/glm-5.3-flash/README.md`, bytes `[0, 692)`: its first 13 lines | the context ends at 256 |
+| `real_weights_2k.txt` | 2,048 | `docs/spec/glm-5.3-flash/SPEC.md`, bytes `[0, 5980)`: through `### 3.3 K` on line 70 | the context passes 2,048, so the k-pool selection is sparse |
+
+Each is what the `glm4` pre-tokenizer's tokenizer makes of that range, special tokens parsed
+(neither range holds one). The ids come from `fwe tokenize` on a GGUF that holds the production
+vocabulary: the first shard of the production file (`fwe tokenize` reads its header only), or
+what the fork's `convert_hf_to_gguf.py --vocab-only` writes for the HF repository
+(zai-org/GLM-5.3-Flash at 46a050be: its `tokenizer.json` beside the other files kept in
+`docs/spec/glm-5.3-flash/`). `VOCAB` below is either.
+
+```sh
+head -c 692 docs/spec/glm-5.3-flash/README.md > /tmp/real_weights_256.txt
+head -c 5980 docs/spec/glm-5.3-flash/SPEC.md > /tmp/real_weights_2k.txt
+for n in 256 2k; do
+    fwe tokenize "$VOCAB" --file /tmp/real_weights_$n.txt --ids | tr -d '[]' | tr ',' ' ' \
+        > /tmp/real_weights_$n.ids
+done
+```
+
+The committed fixture is that id line under a first line that names its source; `opdump` skips
+the lines that start with `#`. Both ranges were chosen for their id count: the first cut before
+a whitespace that reaches it, except that no such cut gives 2,048 (the counts jump from 2,047 to
+2,049), so the 2k range ends after the first character of the next word.

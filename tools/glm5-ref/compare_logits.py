@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Compares the fork's opdump document with fwe's log of one of its prompts.
+
+usage: tools/glm5-ref/compare_logits.py FORK_JSON FWE_LOG
+
+FORK_JSON is what opdump.cpp prints (tools/glm5-ref/opdump.cpp): per prompt the greedy `generated`
+ids, one `logits_fnv` digest per step and their `chain`, and the tie detector's `ties`. FWE_LOG is
+the stderr of `fwe generate <model> --prompt-ids <ids> --logits-fnv --print-ids`: its
+`Prompt token IDs: [...]` line, one `gen[s] = id` per generated token, one
+`LOGITS_FNV s digest chain <running>` per step and the `LOGITS_FNV_SUMMARY` line. Step 0 is the
+prompt's last logits row; step s is the row after decoding generated[s - 1].
+
+The log is compared with the opdump prompt whose ids equal its `Prompt token IDs:` line; a log
+without that line needs a document of exactly one prompt.
+
+Prints, for that prompt: whether the generated ids are equal (else the first differing one), the
+number of steps compared, both chains, the first differing step with both digests and the ids
+decoded up to it, and the tie counts of both sides. The last line is the verdict:
+`result=PASS|FAIL|ERROR steps=N fork_chain=HEX fwe_chain=HEX`.
+
+Exit status: 0 when equal, 1 when different, 2 on a parse error.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from dataclasses import dataclass
+
+USAGE = "usage: tools/glm5-ref/compare_logits.py FORK_JSON FWE_LOG"
+
+HEX = re.compile(r"[0-9a-f]{16}")
+STEP_LINE = re.compile(r"LOGITS_FNV (\d+) ([0-9a-f]{16}) chain ([0-9a-f]{16})")
+SUMMARY_LINE = re.compile(
+    r"LOGITS_FNV_SUMMARY steps=(\d+) chain=([0-9a-f]{16})"
+    r" argmax_ties=(\d+) router_ties=(\d+) indexer_cut_ties=(\d+)"
+)
+PROMPT_LINE = re.compile(r"Prompt token IDs: \[([0-9, ]*)\]")
+GENERATED_LINE = re.compile(r"gen\[(\d+)\] = (\d+)")
+
+NO_CHAIN = "-"
+
+
+class ParseError(Exception):
+    """An input that is not what its name says it is."""
+
+
+@dataclass(frozen=True)
+class ForkPrompt:
+    generated: list[int]
+    digests: list[str]
+    chain: str
+
+
+@dataclass(frozen=True)
+class ForkDocument:
+    gguf_fnv: str
+    prompts: list[tuple[list[int], ForkPrompt]]
+    # The tie detector covers the whole document, not one prompt.
+    ties_found: list
+    # How many columns the tie detector examined; None when opdump ran without --observe.
+    router_columns: int | None
+    indexer_columns: int | None
+
+
+@dataclass(frozen=True)
+class FweRun:
+    # None when fwe ran without --print-ids.
+    prompt: list[int] | None
+    generated: list[int]
+    digests: list[str]
+    chains: list[str]
+    chain: str
+    argmax_ties: int
+    router_ties: int
+    indexer_ties: int
+
+
+def token_ids(values: object, what: str) -> list[int]:
+    if not isinstance(values, list) or any(type(v) is not int or v < 0 for v in values):
+        raise ParseError(f"{what} is not a list of token ids")
+    return values
+
+
+def listed(text: str, what: str) -> list[int]:
+    try:
+        return token_ids([int(x) for x in text.split(",")], what)
+    except ValueError as e:
+        raise ParseError(f"{what}: {e}") from e
+
+
+def digest(value: object, what: str) -> str:
+    if not isinstance(value, str) or not HEX.fullmatch(value):
+        raise ParseError(f"{what} is not a 16-hex-digit digest")
+    return value
+
+
+def digests(values: object, what: str) -> list[str]:
+    if not isinstance(values, list):
+        raise ParseError(f"{what} is not a list of digests")
+    return [digest(v, what) for v in values]
+
+
+def count(value: object, what: str) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or value < 0:
+        raise ParseError(f"{what} is not a count")
+    return value
+
+
+def read_fork(path: str) -> ForkDocument:
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ParseError(f"{path}: {e}") from e
+    if not isinstance(doc, dict):
+        raise ParseError(f"{path}: not a JSON object")
+    entries = doc.get("prompts")
+    if not isinstance(entries, list) or not entries:
+        raise ParseError(f"{path}: no prompts array")
+    prompts = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise ParseError(f"{path}: prompt {i} is not an object")
+        where = f"{path}: prompt {i}"
+        prompts.append(
+            (
+                token_ids(entry.get("prompt"), f"{where} prompt ids"),
+                ForkPrompt(
+                    token_ids(entry.get("generated"), f"{where} generated ids"),
+                    digests(entry.get("logits_fnv"), f"{where} logits_fnv"),
+                    digest(entry.get("chain"), f"{where} chain"),
+                ),
+            )
+        )
+    ties = doc.get("ties")
+    if not isinstance(ties, dict) or not isinstance(ties.get("found"), list):
+        raise ParseError(f"{path}: no ties.found")
+    return ForkDocument(
+        digest(doc.get("gguf_fnv1a64"), f"{path}: gguf_fnv1a64"),
+        prompts,
+        ties["found"],
+        count(ties.get("router_columns_checked"), f"{path}: ties.router_columns_checked"),
+        count(ties.get("indexer_columns_checked"), f"{path}: ties.indexer_columns_checked"),
+    )
+
+
+def read_fwe(path: str) -> FweRun:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        raise ParseError(f"{path}: {e}") from e
+    prompts = []
+    generated = []
+    steps = []
+    summaries = []
+    for line in lines:
+        if m := PROMPT_LINE.fullmatch(line):
+            prompts.append(listed(m[1], f"{path}: Prompt token IDs"))
+        elif m := GENERATED_LINE.fullmatch(line):
+            generated.append((int(m[1]), int(m[2])))
+        elif m := STEP_LINE.fullmatch(line):
+            steps.append((int(m[1]), m[2], m[3]))
+        elif m := SUMMARY_LINE.fullmatch(line):
+            summaries.append((int(m[1]), m[2], int(m[3]), int(m[4]), int(m[5])))
+    if len(summaries) != 1:
+        raise ParseError(f"{path}: {len(summaries)} LOGITS_FNV_SUMMARY lines, expected 1")
+    if len(prompts) > 1:
+        raise ParseError(f"{path}: {len(prompts)} Prompt token IDs lines")
+    if [s for s, _, _ in steps] != list(range(len(steps))):
+        raise ParseError(f"{path}: LOGITS_FNV steps are not 0, 1, 2, ...")
+    if [s for s, _ in generated] != list(range(len(generated))):
+        raise ParseError(f"{path}: gen indices are not 0, 1, 2, ...")
+    n_steps, chain, argmax_ties, router_ties, indexer_ties = summaries[0]
+    if n_steps != len(steps):
+        raise ParseError(
+            f"{path}: LOGITS_FNV_SUMMARY counts {n_steps} steps, the log has {len(steps)}"
+        )
+    if steps and steps[-1][2] != chain:
+        raise ParseError(f"{path}: LOGITS_FNV_SUMMARY chain is not the last step's chain")
+    return FweRun(
+        prompts[0] if prompts else None,
+        token_ids([tok for _, tok in generated], f"{path}: gen ids"),
+        [d for _, d, _ in steps],
+        [c for _, _, c in steps],
+        chain,
+        argmax_ties,
+        router_ties,
+        indexer_ties,
+    )
+
+
+def first_difference(a: list, b: list) -> int | None:
+    """Where `a` and `b` first disagree, or where only one continues; None when they are equal."""
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return i
+    return None if len(a) == len(b) else min(len(a), len(b))
+
+
+def compare(doc: ForkDocument, index: int, run: FweRun) -> tuple[list[str], str]:
+    ids, fork = doc.prompts[index]
+    out = [
+        f"prompt {index}: gguf_fnv1a64 {doc.gguf_fnv}, {len(ids)} prompt ids,"
+        f" fork generated {len(fork.generated)} ids, fwe {len(run.generated)}"
+    ]
+    equal = True
+
+    at = first_difference(fork.generated, run.generated)
+    if at is None:
+        out.append(f"ids: equal ({len(fork.generated)} generated)")
+    else:
+        equal = False
+        both = (
+            f"fork {fork.generated[at]}, fwe {run.generated[at]}"
+            if at < len(fork.generated) and at < len(run.generated)
+            else "one side generated no more ids"
+        )
+        out.append(f"ids: differ at generated[{at}]: {both}")
+
+    steps = min(len(fork.digests), len(run.digests))
+    counted = f" (fork {len(fork.digests)}, fwe {len(run.digests)})"
+    out.append(f"steps compared: {steps}{counted if len(fork.digests) != len(run.digests) else ''}")
+    out.append(f"chain: fork {fork.chain}, fwe {run.chain}")
+    if len(fork.digests) != len(run.digests) or fork.chain != run.chain:
+        equal = False
+
+    at = first_difference(fork.digests, run.digests)
+    if at is None:
+        out.append(f"digests: equal at all {steps} compared steps")
+    else:
+        equal = False
+        out.append(f"first differing step {at}: fork {fork.digests[at]}, fwe {run.digests[at]}")
+        # Step s is the row after decoding generated[s - 1]: these ids brought both sides there.
+        fork_ids, fwe_ids = fork.generated[:at], run.generated[:at]
+        if fork_ids == fwe_ids:
+            out.append(f"ids decoded up to it, the same on both sides: {fork_ids}")
+        else:
+            out.append(f"ids decoded up to it, fork: {fork_ids}")
+            out.append(f"ids decoded up to it, fwe: {fwe_ids}")
+
+    fork_ties = f"fork {len(doc.ties_found)} ties found"
+    if doc.router_columns is None or doc.indexer_columns is None:
+        fork_ties += " (router and indexer columns not examined: opdump without --observe)"
+    else:
+        fork_ties += (
+            f" ({doc.router_columns} router and {doc.indexer_columns} indexer columns examined)"
+        )
+    out.append(
+        f"ties: {fork_ties};"
+        f" fwe argmax {run.argmax_ties}, router {run.router_ties}, indexer {run.indexer_ties}"
+    )
+    if doc.ties_found or run.argmax_ties or run.router_ties or run.indexer_ties:
+        out.append(
+            "ties present: the fork's order between equal scores is unspecified,"
+            " so equality here does not pin it down"
+        )
+    out += [f"  fork tie: {tie}" for tie in doc.ties_found]
+
+    result = "PASS" if equal else "FAIL"
+    return out, f"result={result} steps={steps} fork_chain={fork.chain} fwe_chain={run.chain}"
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 3:
+        print(USAGE, file=sys.stderr)
+        return 2
+    try:
+        doc = read_fork(argv[1])
+        run = read_fwe(argv[2])
+        if run.prompt is not None:
+            index = next((i for i, (ids, _) in enumerate(doc.prompts) if ids == run.prompt), None)
+            if index is None:
+                raise ParseError(f"{argv[1]}: no prompt has the ids {argv[2]} was run with")
+        elif len(doc.prompts) == 1:
+            index = 0
+        else:
+            raise ParseError(
+                f"{argv[2]} has no Prompt token IDs line (run fwe with --print-ids)"
+                f" and {argv[1]} has {len(doc.prompts)} prompts"
+            )
+    except ParseError as e:
+        print(f"parse error: {e}", file=sys.stderr)
+        print(f"result=ERROR steps=0 fork_chain={NO_CHAIN} fwe_chain={NO_CHAIN}")
+        return 2
+    lines, verdict = compare(doc, index, run)
+    print("\n".join(lines))
+    print(verdict)
+    return 0 if verdict.startswith("result=PASS ") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
