@@ -81,6 +81,12 @@ __device__ __forceinline__ u32 fwe_popc32(u32 x) {
     return (u32)__popc(x);
 }
 
+__device__ __forceinline__ u8 fwe_iq_signs_parity(u8 idx7) {
+    const u8 v = idx7 & 0x7fu;
+    return v | (u8)((fwe_popc32(v) & 1u) << 7);
+}
+
+
 __device__ __forceinline__ u32 fwe_clz32(u32 x) {
     return (u32)__clz((int)x);
 }

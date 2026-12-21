@@ -646,6 +646,36 @@ fn dequantize_iq4_xs_block(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError
 }
 
 /// IQ2_XS lattice: 512 codewords of eight magnitudes in `{8, 25, 43}`, one byte each.
+/// Writes a quantized row's per-block scale (and minimum) header fields at the type's wire
+/// offsets. Fixture and verification helpers use it to place deterministic `f16` scales into
+/// synthetic rows; `F32` rows carry no per-block header.
+pub fn write_block_scale_headers(qtype: QuantType, blk: &mut [u8], scale_bits: u16, min_bits: u16) {
+    match qtype {
+        QuantType::F32 | QuantType::F16 | QuantType::Bf16 => {}
+        QuantType::Q8_0
+        | QuantType::Iq4Nl
+        | QuantType::Iq3S
+        | QuantType::Iq4Xs
+        | QuantType::Iq3Xxs => {
+            blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
+        }
+        QuantType::Q2K => {
+            blk[80..82].copy_from_slice(&scale_bits.to_le_bytes());
+            blk[82..84].copy_from_slice(&min_bits.to_le_bytes());
+        }
+        QuantType::Q3K => {
+            blk[108..110].copy_from_slice(&scale_bits.to_le_bytes());
+        }
+        QuantType::Q4K | QuantType::Q5K => {
+            blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
+            blk[2..4].copy_from_slice(&min_bits.to_le_bytes());
+        }
+        QuantType::Q6K => {
+            blk[208..210].copy_from_slice(&scale_bits.to_le_bytes());
+        }
+    }
+}
+
 pub const IQ2XS_GRID: [u64; 512] = [
     0x0808080808080808,
     0x080808080808082b,
