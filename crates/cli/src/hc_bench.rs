@@ -211,6 +211,9 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
         let ev_start = a.events.then(|| gpu.create_timing_event()).transpose()?;
         let ev_end = a.events.then(|| gpu.create_timing_event()).transpose()?;
         for _ in 0..a.iters {
+            if let Some(s) = &ev_start {
+                gpu.record_timing_event(s)?;
+            }
             let fused_start = Instant::now();
             fused(&mut gpu, &streams, &mut mixed, &mut alpha)?;
             let fused_elapsed = fused_start.elapsed().as_secs_f64() * 1000.0;
