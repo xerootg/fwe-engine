@@ -7,6 +7,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
+#[cfg(target_os = "linux")]
+use std::num::NonZeroUsize;
+#[cfg(target_os = "linux")]
+use std::ops::Range;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -979,7 +983,23 @@ impl GgufFile {
 /// Byte ranges of mapped shard pages are advised cold at this alignment so the advice stays
 /// page-aligned on every supported OS page size (4 KiB x86 and 64 KiB aarch64).
 #[cfg(target_os = "linux")]
-const RELEASE_PAGE_ALIGN: usize = 64 * 1024;
+const RELEASE_PAGE_ALIGN: NonZeroUsize = match NonZeroUsize::new(64 * 1024) {
+    Some(align) => align,
+    None => unreachable!(),
+};
+
+/// Window of a `map_len`-byte mapping to advise cold for the byte range `range`: both ends move
+/// outward to multiples of `align`, and the end stops at the end of the mapping. An empty range,
+/// or one that starts at or past the mapping's end, has no window (`0..0`).
+#[cfg(target_os = "linux")]
+fn cold_window(range: Range<usize>, map_len: usize, align: NonZeroUsize) -> Range<usize> {
+    let align = align.get();
+    let end = range.end.min(map_len);
+    if end <= range.start {
+        return 0..0;
+    }
+    range.start - (range.start % align)..end.next_multiple_of(align).min(map_len)
+}
 
 static NEXT_GGUF_MAP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1114,21 +1134,22 @@ impl GgufShardMap {
     /// Advises the OS that the clean page-cache pages backing `[start .. end)` inside this shard's
     /// mapping are no longer part of the hot working set.
     ///
-    /// The range is expanded outward to 64 KiB boundaries and marked cold with `madvise(MADV_COLD)`;
-    /// when that is unavailable, the clean pages are dropped from the page cache with
-    /// `posix_fadvise(POSIX_FADV_DONTNEED)` on the retained file descriptor. Purely a caching
-    /// hint: the mapping stays valid and every later read re-faults the identical on-disk bytes.
-    /// Issued on Linux, where `MADV_COLD` exists; on any other system the call does nothing.
+    /// The range is expanded outward to 64 KiB boundaries (`cold_window`) and marked cold with
+    /// `madvise(MADV_COLD)`; when that is unavailable, the clean pages are dropped from the page
+    /// cache with `posix_fadvise(POSIX_FADV_DONTNEED)` on the retained file descriptor. Purely a
+    /// caching hint: the mapping stays valid and every later read re-faults the identical on-disk
+    /// bytes. Issued on Linux, where `MADV_COLD` exists; on any other system the call does nothing.
     fn advise_cold(&self, start: usize, end: usize) -> Result<(), GgufError> {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
 
-            if end <= start || self.len == 0 {
+            let window = cold_window(start..end, self.len, RELEASE_PAGE_ALIGN);
+            if window.is_empty() {
                 return Ok(());
             }
-            let start_aligned = start - (start % RELEASE_PAGE_ALIGN);
-            let end_aligned = end.next_multiple_of(RELEASE_PAGE_ALIGN).min(self.len);
+            let start_aligned = window.start;
+            let end_aligned = window.end;
             // SAFETY: `self.ptr` is a live `PROT_READ, MAP_PRIVATE` mapping of `self.len` bytes,
             // `start_aligned` is a multiple of 64 KiB (hence page-aligned) and
             // `end_aligned <= self.len`.
@@ -3825,6 +3846,81 @@ mod tests {
             map.advise_cold_ranges(&[foreign_slice]),
             Err(GgufError::ForeignTensorSlice)
         ));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn alignment(bytes: usize) -> Result<NonZeroUsize, Box<dyn std::error::Error>> {
+        NonZeroUsize::new(bytes).ok_or_else(|| format!("test alignment {bytes} is zero").into())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_window_rounds_a_range_outward_to_alignment_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let align = alignment(64 * 1024)?;
+        let map_len = 5 * 64 * 1024;
+        // Starts and ends on 64 KiB boundaries: the window is the range itself.
+        assert_eq!(
+            cold_window(64 * 1024..3 * 64 * 1024, map_len, align),
+            64 * 1024..3 * 64 * 1024
+        );
+        // Inside one block: the window is that block.
+        assert_eq!(
+            cold_window(64 * 1024 + 100..64 * 1024 + 200, map_len, align),
+            64 * 1024..2 * 64 * 1024
+        );
+        // Straddling two blocks: the window covers both.
+        assert_eq!(
+            cold_window(2 * 64 * 1024 - 100..2 * 64 * 1024 + 100, map_len, align),
+            64 * 1024..3 * 64 * 1024
+        );
+        // Any non-zero alignment works the same way.
+        assert_eq!(
+            cold_window(1_234..5_678, 10_000, alignment(1_000)?),
+            1_000..6_000
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_window_of_an_empty_range_is_empty() -> Result<(), Box<dyn std::error::Error>> {
+        let align = alignment(4)?;
+        assert_eq!(cold_window(4_096..4_096, 8_192, align), 0..0);
+        assert_eq!(cold_window(8_192..4_096, 8_192, align), 0..0);
+        // An empty mapping, and a range that starts at the mapping's end.
+        assert_eq!(cold_window(0..16, 0, align), 0..0);
+        assert_eq!(cold_window(8_192..8_208, 8_192, align), 0..0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_window_of_the_last_bytes_ends_at_the_mapping_end()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let align = alignment(64 * 1024)?;
+        // The last tensor of a file whose length is not a multiple of the alignment.
+        let map_len = 3 * 64 * 1024 + 1_000;
+        assert_eq!(
+            cold_window(3 * 64 * 1024 + 100..map_len, map_len, align),
+            3 * 64 * 1024..map_len
+        );
+        // A range that overruns the mapping is clipped to it.
+        assert_eq!(
+            cold_window(3 * 64 * 1024..map_len + 5_000, map_len, align),
+            3 * 64 * 1024..map_len
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_window_with_an_alignment_larger_than_the_mapping_is_the_whole_mapping()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let align = alignment(64 * 1024)?;
+        assert_eq!(cold_window(100..200, 1_000, align), 0..1_000);
+        assert_eq!(cold_window(0..1, 1, align), 0..1);
         Ok(())
     }
 }

@@ -2122,6 +2122,41 @@ mod tests {
     }
 
     #[test]
+    fn loader_groups_mapped_slices_by_trunk_layer() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let gguf_path = dir.path().join("tiny_glm5.gguf");
+        std::fs::write(&gguf_path, tiny_glm5_gguf()?)?;
+        let model = Glm5GgufModel::from_sharded_gguf(ShardedGgufFile::open(&gguf_path)?, 1)?;
+
+        // Every trunk record names its own layer (`blk.<layer>.<tensor>`), so the record inventory
+        // says which slices a layer must hold whatever order the loader bound them in.
+        let num_layers = model.config().spec().layers();
+        for layer in 0..num_layers {
+            let prefix = format!("blk.{layer}.");
+            let expected: Vec<MappedTensorSlice> = model
+                .loaded_tensors()
+                .iter()
+                .filter(|record| record.name().starts_with(&prefix))
+                .map(LoadedGlm5Tensor::slice)
+                .collect();
+            assert!(!expected.is_empty(), "layer {layer} binds no tensor");
+            assert_eq!(
+                model.layer_slices(layer)?,
+                expected.as_slice(),
+                "layer {layer}: mapped slices are grouped under another layer or left out"
+            );
+        }
+        assert_eq!(
+            model.layer_slices(num_layers),
+            Err(Glm5RunnerError::LayerOutOfRange {
+                layer: num_layers,
+                num_layers,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
     fn fwe_generate_tiny_gguf_matches_golden_json_at_1_and_16_threads_and_ngram_speculation()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
