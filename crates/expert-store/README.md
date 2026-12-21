@@ -51,7 +51,7 @@ size is refused when the region is planned.
 ```
 fwe bench-store <store.k3xs> --bank-mib N --threads T [--steps N] [--seed N]
     [--policy lfu:HALF_LIFE|lru:SECOND_CHANCE] [--slot-align BYTES] [--n-used N] [--n-layer N]
-    [--direct]
+    [--direct] (--steps times --n-used at most 4194304 timed reads)
 ```
 
 Drives a seeded stream of decode routings (four ids in five from the first quarter of the
@@ -64,7 +64,7 @@ experts) through a bank over the store and prints **one JSON line**:
 | `slot_align` | slot alignment in bytes (default: the page size) |
 | `policy` | the eviction policy, as given (default `lfu:262144`) |
 | `threads` | threads that read, the calling thread included |
-| `steps` | lookups driven |
+| `steps` | lookups driven; `steps` times `n_used` is at most 4194304, the record reads a run times (32 MiB of timestamps), and more is refused |
 | `seed` | seed of the routing stream |
 | `layers` | MoE layers of the store |
 | `experts` | experts per layer |

@@ -19,9 +19,6 @@ use serde_json::json;
 
 use crate::bank_bench::parse_policy;
 
-const USAGE: &str = "usage: fwe bench-store <store.k3xs> --bank-mib N --threads T [--steps N] [--seed N] \
-[--policy lfu:HALF_LIFE|lru:SECOND_CHANCE] [--slot-align BYTES] [--n-used N] [--n-layer N] [--direct] \
-(--steps times --n-used at most 4194304 timed reads)";
 /// The most record reads a run times: each keeps one timestamp, 8 bytes, so the log is at
 /// most 32 MiB.
 const MAX_TIMED_READS: u64 = 1 << 22;
@@ -29,6 +26,15 @@ const MAX_TIMED_READS: u64 = 1 << 22;
 const DEFAULT_STEPS: u64 = 2048;
 /// The policy a run uses unless told otherwise.
 const DEFAULT_POLICY: &str = "lfu:262144";
+
+/// The usage, ending in the bound on timed reads, which is [`MAX_TIMED_READS`].
+fn usage() -> String {
+    format!(
+        "usage: fwe bench-store <store.k3xs> --bank-mib N --threads T [--steps N] [--seed N] \
+         [--policy lfu:HALF_LIFE|lru:SECOND_CHANCE] [--slot-align BYTES] [--n-used N] [--n-layer N] [--direct] \
+         (--steps times --n-used at most {MAX_TIMED_READS} timed reads)"
+    )
+}
 
 struct Args {
     store: String,
@@ -42,21 +48,23 @@ struct Args {
     n_used: u32,
     n_layer: Option<u32>,
     direct: bool,
-    /// The record reads the run times: `steps` lookups of `n_used` experts.
-    timed: usize,
+    /// The record reads the run times: `steps` lookups of `n_used` experts, at most
+    /// [`MAX_TIMED_READS`].
+    timed: u64,
 }
 
-/// The record reads a run times, one timestamp each: at most [`MAX_TIMED_READS`].
-fn timed_reads(steps: u64, n_used: u32) -> Result<usize, String> {
+/// The record reads a run times, one timestamp each: at most [`MAX_TIMED_READS`]. A product
+/// that overflows is over the bound too.
+fn timed_reads(steps: u64, n_used: u32) -> Result<u64, String> {
     steps
         .checked_mul(u64::from(n_used))
         .filter(|&reads| reads <= MAX_TIMED_READS)
         .ok_or_else(|| {
             format!(
-                "{steps} steps of {n_used} experts time more than {MAX_TIMED_READS} reads\n{USAGE}"
+                "{steps} steps of {n_used} experts time more than {MAX_TIMED_READS} reads\n{}",
+                usage()
             )
         })
-        .and_then(|reads| usize::try_from(reads).map_err(|_| "too many timed reads".to_owned()))
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -79,13 +87,13 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         }
         if !arg.starts_with("--") {
             if store.replace(arg.clone()).is_some() {
-                return Err(USAGE.into());
+                return Err(usage());
             }
             continue;
         }
         let value = it
             .next()
-            .ok_or_else(|| format!("{arg} needs a value\n{USAGE}"))?;
+            .ok_or_else(|| format!("{arg} needs a value\n{}", usage()))?;
         let num = |v: &str| {
             v.parse::<u64>()
                 .map_err(|_| format!("{arg} takes a number, not `{v}`"))
@@ -113,7 +121,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--slot-align" => slot_align = Some(num(value)?),
             "--n-used" => n_used = num32(value)?,
             "--n-layer" => n_layer = Some(num32(value)?),
-            _ => return Err(format!("unknown option {arg}\n{USAGE}")),
+            _ => return Err(format!("unknown option {arg}\n{}", usage())),
         }
     }
     let timed = timed_reads(steps, n_used)?;
@@ -132,7 +140,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             direct,
             timed,
         }),
-        _ => Err(USAGE.into()),
+        _ => Err(usage()),
     }
 }
 
@@ -308,26 +316,12 @@ mod tests {
         assert_eq!(a.policy, parse_policy(DEFAULT_POLICY)?);
         assert_eq!(a.policy_text, DEFAULT_POLICY);
         assert!(a.slot_align.is_none() && a.n_layer.is_none() && !a.direct);
-        assert_eq!(
-            u64::try_from(a.timed).map_err(|err| err.to_string())?,
-            DEFAULT_STEPS * 8
-        );
+        assert_eq!(a.timed, DEFAULT_STEPS * 8);
 
-        // The timing log is bounded: `--steps` times `--n-used` at most MAX_TIMED_READS.
-        let full = parse_args(&args([
-            "s",
-            "--bank-mib",
-            "1",
-            "--threads",
-            "1",
-            "--steps",
-            "524288",
-            "--n-used",
-            "8",
-        ]))?;
-        assert_eq!(full.timed, 1 << 22);
-        for (steps, n_used) in [("524289", "8"), ("1000000000000", "8"), ("2048", "4096")] {
-            let refused = parse_args(&args([
+        // The timing log is bounded: `--steps` times `--n-used` at most MAX_TIMED_READS. The
+        // refusal names the bound, and so does the usage it ends with.
+        let parse = |steps: &str, n_used: &str| {
+            parse_args(&args([
                 "s",
                 "--bank-mib",
                 "1",
@@ -337,9 +331,27 @@ mod tests {
                 steps,
                 "--n-used",
                 n_used,
-            ]));
-            assert!(
-                refused.err().is_some_and(|why| why.contains("timed reads")),
+            ]))
+        };
+        let at_limit = (MAX_TIMED_READS / 8).to_string();
+        assert_eq!(parse(&at_limit, "8")?.timed, MAX_TIMED_READS);
+        let over_limit = (MAX_TIMED_READS / 8 + 1).to_string();
+        let wraps_to_zero = (1_u64 << 61).to_string();
+        let most = u64::MAX.to_string();
+        for (steps, n_used) in [(&over_limit, "8"), (&wraps_to_zero, "8"), (&most, "8")] {
+            assert_eq!(
+                parse(steps, n_used).err(),
+                Some(format!(
+                    "{steps} steps of {n_used} experts time more than {MAX_TIMED_READS} reads\n{}",
+                    usage()
+                )),
+                "{steps} steps of {n_used}"
+            );
+        }
+        for (steps, n_used, timed) in [("0", "8", 0), ("1", "1", 1), ("1", "8", 8)] {
+            assert_eq!(
+                parse(steps, n_used)?.timed,
+                timed,
                 "{steps} steps of {n_used}"
             );
         }
