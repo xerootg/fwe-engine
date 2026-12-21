@@ -17,9 +17,11 @@ pub enum Error {
     Store(StoreError),
     /// The expert bank refused a routing or a layout.
     Bank(BankError),
-    /// The system will not serve this file with direct I/O: it refuses the open, or a read of
-    /// the file's head once open (`record_bytes` is `None`), or it insists on blocks larger
-    /// than the records fall on (`record_bytes` is the size it refused).
+    /// The kernel refuses to serve this file with direct I/O (`EINVAL`, `EOPNOTSUPP`, `ENOTTY`
+    /// or `EPERM`: see `file::DIRECT_REFUSALS`), at the open, at a read of its head, or at a
+    /// record. `record_bytes` is the size of the record it refused, or `None` when none was
+    /// being read. A failing disk is not a refusal: that stays [`Io`](Self::Io), or
+    /// [`Read`](Self::Read) on a record.
     DirectIoRefused {
         record_bytes: Option<u64>,
         source: io::Error,

@@ -38,8 +38,10 @@ The crate needs Linux.
 ## Direct I/O
 
 `StoreFile::open(path, IoMode::Direct)` opens the file with `O_DIRECT` and proves, before it
-returns, that the system reads one record of every record size this way. A refusal is
-`Error::DirectIoRefused`; the caller decides whether to open again through the page cache. A
+returns, that the system reads one record of every record size this way. The kernel's refusals
+(`EINVAL`, `EOPNOTSUPP`, `ENOTTY`, `EPERM`) are `Error::DirectIoRefused`; the caller decides
+whether to open again through the page cache. Any other error, a failing disk's included, stays
+the error it is. A
 direct read's destination must start on a page boundary (`Error::UnalignedDestination`), which
 is why every slot of a bank region does: a group whose slot stride is not a multiple of the page
 size is refused when the region is planned.

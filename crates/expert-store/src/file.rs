@@ -1,7 +1,7 @@
 //! The store file: opened read-only, read a whole record at a time.
 
 use std::fs::{File, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -54,9 +54,11 @@ impl StoreFile {
     /// file's length.
     ///
     /// With [`IoMode::Direct`] the file is opened with `O_DIRECT`, and one record of every record
-    /// size the store holds is read to prove the system serves them this way. A refusal, at the
-    /// open or at that read, is [`Error::DirectIoRefused`]; whether to open again through the
-    /// page cache is the caller's decision and never made here.
+    /// size the store holds is read to prove the system serves them this way. The kernel's
+    /// refusals ([`DIRECT_REFUSALS`]) at the open, at a read of the head or at that probe read
+    /// are [`Error::DirectIoRefused`]; any other error, a failing disk's included, is the error
+    /// it is. Whether to open again through the page cache is the caller's decision and never
+    /// made here.
     pub fn open(path: &Path, mode: IoMode) -> Result<Self, Error> {
         Self::open_on_pages(path, mode, page_size()?)
     }
@@ -70,7 +72,7 @@ impl StoreFile {
         let file = match options.open(path) {
             Ok(file) => file,
             // A system without direct I/O for this file refuses the open itself.
-            Err(err) if mode == IoMode::Direct && err.kind() == ErrorKind::InvalidInput => {
+            Err(err) if mode == IoMode::Direct && is_direct_refusal(&err) => {
                 // A directory is refused the same way: say what it is.
                 return Err(match std::fs::metadata(path) {
                     Ok(what) if what.is_dir() => Error::Io(ErrorKind::IsADirectory.into()),
@@ -130,23 +132,15 @@ impl StoreFile {
             }
             let mut dst =
                 AlignedBytes::zeroed(usize::try_from(record.bytes())?, self.page.bytes())?;
-            match read_whole(&self.file, &mut dst, record.offset()) {
-                Ok(()) => {}
-                // The records fall on 4 KiB units; a system that insists on larger blocks
-                // refuses the read.
-                Err(Error::Io(err)) if err.kind() == ErrorKind::InvalidInput => {
-                    return Err(Error::DirectIoRefused {
-                        record_bytes: Some(record.bytes()),
-                        source: err,
-                    });
-                }
-                Err(err) => {
-                    return Err(Error::Read {
+            if let Err(err) = read_whole(&self.file, &mut dst, record.offset()) {
+                return Err(match refusal(Some(record.bytes()), err) {
+                    refused @ Error::DirectIoRefused { .. } => refused,
+                    other => Error::Read {
                         layer: layer.layer(),
                         expert: 0,
-                        source: Box::new(err),
-                    });
-                }
+                        source: Box::new(other),
+                    },
+                });
             }
             probed.push(record.bytes());
         }
@@ -166,21 +160,34 @@ fn head_layout(file: &File, page: PageSize, mode: IoMode) -> Result<StoreLayout,
     let file_len = file.metadata()?.len();
     let block = usize::try_from(STORE_ALIGN)?;
     let mut first = AlignedBytes::zeroed(block, page.bytes())?;
-    read_whole(file, &mut first, 0).map_err(head_refusal)?;
+    read_whole(file, &mut first, 0).map_err(|err| refusal(None, err))?;
     let head_len = StoreLayout::head_len(&first)?;
     let mut head = AlignedBytes::zeroed(head_len, page.bytes())?;
-    read_whole(file, &mut head, 0).map_err(head_refusal)?;
+    read_whole(file, &mut head, 0).map_err(|err| refusal(None, err))?;
     Ok(StoreLayout::from_head(&head, file_len)?)
 }
 
-/// A read of the head of a file open for direct I/O, with a refusal named as one. The system
-/// can serve the open and still refuse the read (`ErrorKind::InvalidInput`); a caller that
-/// falls back to the page cache has to see that as [`Error::DirectIoRefused`] and not as an
-/// I/O error of the file. Every other outcome is returned as it is.
-fn head_refusal(err: Error) -> Error {
+/// The kernel's refusals of direct I/O: `O_DIRECT` not offered (`EOPNOTSUPP`, `ENOTTY` on
+/// some filesystems) or not allowed (`EPERM`), or a read that is not whole blocks or not
+/// block-aligned (`EINVAL`). Nothing else is a refusal: a failing disk's `EIO` is an error of
+/// the disk, and a caller that would fall back to the page cache on a refusal must not do so
+/// on it.
+pub const DIRECT_REFUSALS: [libc::c_int; 4] =
+    [libc::EINVAL, libc::EOPNOTSUPP, libc::ENOTTY, libc::EPERM];
+
+fn is_direct_refusal(err: &io::Error) -> bool {
+    err.raw_os_error()
+        .is_some_and(|errno| DIRECT_REFUSALS.contains(&errno))
+}
+
+/// An error of a file open for direct I/O, with a refusal named as one. The system can serve
+/// the open and still refuse a read; a caller that falls back to the page cache has to see
+/// that as [`Error::DirectIoRefused`] and not as an error of the file. `record_bytes` names
+/// the record that was being read, if one was. Every other outcome is returned as it is.
+fn refusal(record_bytes: Option<u64>, err: Error) -> Error {
     match err {
-        Error::Io(io) if io.kind() == ErrorKind::InvalidInput => Error::DirectIoRefused {
-            record_bytes: None,
+        Error::Io(io) if is_direct_refusal(&io) => Error::DirectIoRefused {
+            record_bytes,
             source: io,
         },
         other => other,
@@ -231,23 +238,56 @@ mod tests {
     type TestResult = Result<(), Error>;
 
     #[test]
-    fn a_refused_read_of_a_head_open_for_direct_io_is_a_refusal_of_direct_io() -> TestResult {
-        let refused = head_refusal(Error::Io(ErrorKind::InvalidInput.into()));
-        assert!(
-            matches!(
-                refused,
-                Error::DirectIoRefused {
-                    record_bytes: None,
-                    ..
-                }
-            ),
-            "{refused:?}"
+    fn kernel_refusals_are_named_and_a_failing_disk_is_not() -> TestResult {
+        // The list is written out here, so that a shortened `DIRECT_REFUSALS` cannot pass.
+        for errno in [libc::EINVAL, libc::EOPNOTSUPP, libc::ENOTTY, libc::EPERM] {
+            let refused = refusal(None, Error::Io(io::Error::from_raw_os_error(errno)));
+            assert!(
+                matches!(
+                    refused,
+                    Error::DirectIoRefused {
+                        record_bytes: None,
+                        ..
+                    }
+                ),
+                "errno {errno}"
+            );
+            let refused = refusal(Some(8192), Error::Io(io::Error::from_raw_os_error(errno)));
+            assert!(
+                matches!(
+                    refused,
+                    Error::DirectIoRefused {
+                        record_bytes: Some(8192),
+                        ..
+                    }
+                ),
+                "errno {errno}"
+            );
+        }
+        // A failing disk is not a refusal, at the head or on a record: a caller must not
+        // fall back to it.
+        let broken = Error::Io(io::Error::from_raw_os_error(libc::EIO));
+        assert!(matches!(
+            &broken,
+            Error::Io(err) if err.raw_os_error() == Some(libc::EIO)
+        ));
+        assert!(matches!(
+            refusal(None, broken),
+            Error::Io(ref err) if err.raw_os_error() == Some(libc::EIO)
+        ));
+        let broken = Error::Io(io::Error::from_raw_os_error(libc::EIO));
+        assert!(matches!(
+            refusal(Some(8192), broken),
+            Error::Io(ref err) if err.raw_os_error() == Some(libc::EIO)
+        ));
+        // Nor is anything else that is not one of the four.
+        let short = refusal(
+            None,
+            Error::ShortRead {
+                expected: 4096,
+                got: 0,
+            },
         );
-        // Any other outcome is returned as it is.
-        let short = head_refusal(Error::ShortRead {
-            expected: 4096,
-            got: 0,
-        });
         assert!(
             matches!(
                 short,
@@ -258,10 +298,10 @@ mod tests {
             ),
             "{short:?}"
         );
-        let broken = head_refusal(Error::Io(ErrorKind::Other.into()));
+        let other = refusal(None, Error::Io(ErrorKind::Other.into()));
         assert!(
-            matches!(&broken, Error::Io(err) if err.kind() == ErrorKind::Other),
-            "{broken:?}"
+            matches!(&other, Error::Io(err) if err.kind() == ErrorKind::Other),
+            "{other:?}"
         );
         Ok(())
     }
