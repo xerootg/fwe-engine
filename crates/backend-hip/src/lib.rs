@@ -1479,7 +1479,12 @@ mod tests {
 mod device_tests {
     use std::sync::Mutex;
 
+    use fwe_backend_gpu_kernels::GLM_MMVQ_UNIT;
     use fwe_core::digest::fork_fnv1a64_bytes;
+    use fwe_core::ggml_quant::QuantType as RowQuantType;
+    use fwe_core::ieee_lane32::{
+        IeeeDotWeight, q8_1_row_bytes, quantize_q8_1_row, vec_dot_ieee_lane32,
+    };
     use fwe_formats::gguf::{GgmlType, ShardedGgufFile};
     use fwe_formats::gguf_writer::{GgufKv, GgufTensorData, write_gguf_file};
 
@@ -1770,6 +1775,178 @@ mod device_tests {
             bench.xor_digest,
             bench.order_id
         );
+        Ok(())
+    }
+
+    #[test]
+    fn glm_mmvq_gemv_rows_match_ieee_lane32_bits_across_k_and_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hip = HipBackend::initialize()?;
+
+        let compiler = HiprtcCompiler::new();
+        let opts = CompileOptions::engine().with_prelude(HIP_PRELUDE);
+        let compiled = compiler.compile(&GLM_MMVQ_UNIT, hip.profile().target().id(), &opts)?;
+        let module = hip.load_module(&compiled)?;
+        let q8_0_fn = hip.function(module, c"fwe_glm_gemv_q8_0_k_col")?;
+        let q4_k_fn = hip.function(module, c"fwe_glm_gemv_q4_k_k_col")?;
+        let q5_k_fn = hip.function(module, c"fwe_glm_gemv_q5_k_k_col")?;
+        let q6_k_fn = hip.function(module, c"fwe_glm_gemv_q6_k_k_col")?;
+
+        const IN_DIM: usize = 512;
+        const OUT_DIM: usize = 7;
+        const MAX_K: usize = 8;
+        const ROWS_PER_BLOCK: u32 = 4;
+        let cases: [(IeeeDotWeight, FnHandle); 4] = [
+            (IeeeDotWeight::Q8_0, q8_0_fn),
+            (IeeeDotWeight::Q4K, q4_k_fn),
+            (IeeeDotWeight::Q5K, q5_k_fn),
+            (IeeeDotWeight::Q6K, q6_k_fn),
+        ];
+
+        let mut acts = vec![0.0_f32; MAX_K * IN_DIM];
+        for c in 0..MAX_K {
+            for i in 0..IN_DIM {
+                acts[c * IN_DIM + i] = (((i + c * 29) as f32) * 0.037).sin() * 0.5;
+            }
+        }
+        let y_row_bytes = q8_1_row_bytes(IN_DIM)?;
+        let mut y_q8_1 = vec![0_u8; MAX_K * y_row_bytes];
+        for c in 0..MAX_K {
+            quantize_q8_1_row(
+                &acts[c * IN_DIM..(c + 1) * IN_DIM],
+                &mut y_q8_1[c * y_row_bytes..(c + 1) * y_row_bytes],
+            )?;
+        }
+        let y_host = hip.alloc_host(y_q8_1.len(), HostKind::Coherent)?;
+        hip.host_slice_mut(y_host)?.copy_from_slice(&y_q8_1);
+        let y_ptr = y_host
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "GEMV activations require a device-mapped coherent host buffer",
+            ))?;
+
+        for (weight, func) in cases {
+            let qtype = weight.quant_type();
+            let row_bytes = qtype.row_bytes(IN_DIM)?;
+            let mut raw = vec![0_u8; OUT_DIM * row_bytes];
+            for r in 0..OUT_DIM {
+                let row = &mut raw[r * row_bytes..(r + 1) * row_bytes];
+                for (idx, b) in row.iter_mut().enumerate() {
+                    *b = ((r * 19 + idx * 37 + 7) & 0xff) as u8;
+                }
+                let scale_f16: u16 = match r % 3 {
+                    0 => 0x2c00,
+                    1 => 0xac00,
+                    _ => 0x0001,
+                };
+                match qtype {
+                    RowQuantType::Q8_0 => {
+                        for blk in row.as_chunks_mut::<34>().0 {
+                            blk[0..2].copy_from_slice(&scale_f16.to_le_bytes());
+                        }
+                    }
+                    RowQuantType::Q4K | RowQuantType::Q5K => {
+                        for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                            sb[0..2].copy_from_slice(&scale_f16.to_le_bytes());
+                            sb[2..4].copy_from_slice(&0x2800_u16.to_le_bytes());
+                        }
+                    }
+                    RowQuantType::Q6K => {
+                        for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                            sb[208..210].copy_from_slice(&scale_f16.to_le_bytes());
+                        }
+                    }
+                    _ => unreachable!("case table holds only Q8_0, Q4_K, Q5_K, Q6_K"),
+                }
+            }
+            let w_host = hip.alloc_host(raw.len(), HostKind::Coherent)?;
+            hip.host_slice_mut(w_host)?.copy_from_slice(&raw);
+            let w_ptr = w_host
+                .mapped_device_ptr()
+                .ok_or(BackendError::InvalidCapability(
+                    "GEMV weights require a device-mapped coherent host buffer",
+                ))?;
+            let d_out = hip.alloc_device(MAX_K * OUT_DIM * 4)?;
+
+            let mut single_row_out = [0_u32; OUT_DIM];
+            for (k_idx, &k) in [1_usize, 3, MAX_K].iter().enumerate() {
+                let out_bytes = k * OUT_DIM * 4;
+                hip.launch(
+                    func,
+                    [(OUT_DIM as u32).div_ceil(ROWS_PER_BLOCK), 1, 1],
+                    [32, ROWS_PER_BLOCK, 1],
+                    0,
+                    &[
+                        KernelArg::DevPtr(w_ptr),
+                        KernelArg::DevPtr(y_ptr),
+                        KernelArg::DevPtr(d_out),
+                        KernelArg::U32(IN_DIM as u32),
+                        KernelArg::U32(OUT_DIM as u32),
+                        KernelArg::U32(k as u32),
+                    ],
+                    StreamHandle::DEFAULT,
+                )?;
+                hip.synchronize(StreamHandle::DEFAULT)?;
+                let mut host_out = vec![0_u8; out_bytes];
+                hip.copy_device_to_host(d_out, &mut host_out)?;
+                let got: Vec<f32> = host_out
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|w| f32::from_le_bytes(*w))
+                    .collect();
+
+                for c in 0..k {
+                    let y_col = &y_q8_1[c * y_row_bytes..(c + 1) * y_row_bytes];
+                    for r in 0..OUT_DIM {
+                        let row_slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+                        let expected = vec_dot_ieee_lane32(weight, row_slice, y_col)?;
+                        let got_bits = got[c * OUT_DIM + r].to_bits();
+                        assert_eq!(
+                            got_bits,
+                            expected.to_bits(),
+                            "{qtype:?} k={k} column {c} row {r}: device bits differ from the IeeeLane32 row dot"
+                        );
+                        // Cross-launch invariance is asserted on column 0; every column's
+                        // batched bits already equal its own k-independent host dot above.
+                        if c == 0 {
+                            if k_idx == 0 {
+                                single_row_out[r] = got_bits;
+                            } else {
+                                assert_eq!(
+                                    got_bits, single_row_out[r],
+                                    "{qtype:?} k={k} row {r}: batch composition changed the row bits"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Negative control: comparing against a neighbouring column's activation rows must
+            // differ on some row, so the bit-equality gate cannot pass on swapped data.
+            let mut swapped_differs = false;
+            for r in 0..OUT_DIM {
+                let row_slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+                let wrong =
+                    vec_dot_ieee_lane32(weight, row_slice, &y_q8_1[y_row_bytes..2 * y_row_bytes])?;
+                if wrong.to_bits() != single_row_out[r] {
+                    swapped_differs = true;
+                }
+            }
+            assert!(
+                swapped_differs,
+                "{qtype:?}: swapped-column reference matched everywhere; the gate cannot fail"
+            );
+
+            hip.free_device(d_out)?;
+            hip.free_host(w_host)?;
+        }
+        hip.free_host(y_host)?;
+        assert_eq!(hip.memory_plan().registered_host_bytes(), 0);
         Ok(())
     }
 }
