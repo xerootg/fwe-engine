@@ -166,7 +166,7 @@ fn print_usage() {
         "  bench-gdn-mixer [--ks 1,8,16,32] [--iters N] [--warmup N]  Benchmark the fused CUDA GDN mixer on Qwen4-35B-A3B shapes"
     );
     println!(
-        "  generate <path.gguf|bundle-dir> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv]"
+        "  generate <path.gguf|bundle-dir> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use]"
     );
     println!(
         "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
@@ -1021,7 +1021,7 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
 
 pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv]".into());
+        return Err("usage: fwe generate <path.gguf> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -1045,6 +1045,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut logits_fnv = false;
     let mut stage_digests = false;
     let mut profile = false;
+    let mut mmap_release_after_use = false;
     let mut call_trace: Option<String> = None;
 
     let mut i = 1usize;
@@ -1159,6 +1160,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             "--profile" => {
                 profile = true;
             }
+            "--mmap-release-after-use" => {
+                mmap_release_after_use = true;
+            }
             "--call-trace" => {
                 i += 1;
                 call_trace = Some(
@@ -1225,6 +1229,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         fpga_cfg.as_ref(),
         use_speculative,
         !no_cuda_qsa,
+        mmap_release_after_use,
     )?;
     let load_secs = t_load.elapsed().as_secs_f64();
     if call_trace.is_some() {
