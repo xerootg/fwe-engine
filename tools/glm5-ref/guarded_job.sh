@@ -34,28 +34,33 @@
 #                         or more, stopped over B
 #   --decode-log CMD      a shell command that prints the log of the work that must not be slowed,
 #                         for example "sudo -n tail -c 8000000 /var/log/<file>". Read every minute.
-#                         Its "eval time =" lines (not "prompt eval time" ones) say how fast that
-#                         work decodes: each is stamped with a leading UTC timestamp,
-#                         YYYY-MM-DDTHH:MM:SS, as container logs are, and carries "id <slot>". The
-#                         aggregate of a window is, per minute of the window, the sum over its
-#                         lines of the line's tokens per second times the number of slots with a
-#                         line in the line's minute: more slots at a lower speed each is not a
-#                         fall. The per-request median and the slots a minute go to the log
-#                         beside it.
-#   --decode-drop PCT     the baseline is the aggregate of the ten minutes before the job. Once a
-#                         minute the window is the last ten minutes, or the time since the job
-#                         started when that is shorter. The job is stopped when the aggregate is
-#                         under 100 - PCT percent of the baseline, or the per-request median is
-#                         while the slots a minute are the same, on --decode-minutes samples in a
-#                         row, and never before three samples with a line. A job that ends with
-#                         fewer is logged as too short to judge (default 20)
-#   --decode-minutes N    (default 5)
+#                         Its lines are stamped with a leading UTC timestamp, YYYY-MM-DDTHH:MM:SS,
+#                         as container logs are, and carry "id <slot>". A decoding slot's progress
+#                         line ("n_gen = N ... tg_3s = T") gives that slot's tokens per second over
+#                         its last three seconds: a minute's sum is the sum over the slots that
+#                         reported of the slot's mean tg_3s, its mean the mean over its progress
+#                         lines. A completion line ("eval time = ...", not "prompt eval time")
+#                         gives a finished generation's tokens per second.
+#   --decode-drop PCT     the baseline holds the medians, over the minutes of the ten before the
+#                         job that have progress lines, of the sum and of the mean. Once a minute
+#                         the job is judged on the window that ends now: the last ten minutes, or
+#                         the time since the job started when that is shorter. It is stopped when
+#                         the window's median sum and its median mean are both under 100 - PCT
+#                         percent of their baselines (a load change moves one of them, a slowdown
+#                         both), or the completion median is while the slots a minute are the
+#                         same, on --decode-minutes samples in a row, and never before three
+#                         minutes with a progress line in the window. A job that ends with fewer
+#                         is logged as too short to judge (default 20)
+#   --decode-minutes N    (default 1)
 #   --detach              NAME is a new tmux session that runs the job, not this shell
 # NAME.log gets the state before and after, COMMAND's output and, every ten seconds, MemAvailable,
 # the memory pressure, each watched node's MemFree and FilePages and the scope's own accounting.
 # When COMMAND has ended, whatever it started and is still running is ended and counted in the
 # log, --after runs, and the state is written again. A NAME that has a log already is refused:
 # every job keeps its own. COMMAND runs in a session of its own where setsid(1) exists.
+# A blind spot of the decode rule: one deep-context generation that starts while the job runs
+# slows both the sum and the mean, because a slot decodes slower the deeper its context. The
+# minutes' n_gen_max shows it, and a report of such a stop says so.
 # Exit status: COMMAND's own, or 2 for a usage error, 3 for not started (a limit reached
 # already), 4 for a lock taken, 5 for a scope that could not be made, 149 for a COMMAND stopped
 # by a limit.
@@ -70,7 +75,7 @@ self=$0
 pass=("$self")
 dir=. lock= under= after= relief= decode_log= detach=
 quiet_minutes=0 start_gib=60 relief_gib=60 stop_gib=20 start_psi=5 stop_psi=5
-decode_drop=20 decode_minutes=5 memory_high=
+decode_drop=20 decode_minutes=1 memory_high=
 declare -A watched node_drop free_start free_run pages_start pages_run
 nodes=()
 # take VAR VALUE OPTION: set VAR and carry the option on to the session or the prefix
@@ -207,41 +212,93 @@ node_kb() { awk -v n="$1" -v c="$2" '$1 == "Node" && $2 == n && $3 == c ":" { pr
 gib() { awk -v kb="$1" 'BEGIN { printf "%.2f", kb / 1048576 }'; }
 # over A B: is A over B, as decimal numbers
 over() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a > b) }'; }
-# decode_stats SINCE UNTIL MINUTES: what the "eval time =" lines stamped in [SINCE, UNTIL) say
-# about the server's decode, per minute of the MINUTES the window lasts:
-#   AGGREGATE PER_REQUEST_MEDIAN SLOTS_A_MINUTE LINES, or "none 0 0 0" without a line.
-# The aggregate is the sum of each line's tokens per second times the number of slots with a
-# line in its minute; the slots a minute is the median over the minutes with a line.
+# decode_stats SINCE UNTIL MODE: what the server's log says of the time in [SINCE, UNTIL).
+#   minutes  one line per minute with a progress line: "HH:MM progress_lines=N sum=S mean=M
+#            n_gen_max=X completion_lines=C completion_median=CM slots=CS"
+#   summary  "progress_minutes=P sum=S mean=M n_gen_max=X completion_lines=CL
+#            completion_median=CM slots_a_minute=SL": the medians over the minutes with lines
+# A minute's sum is the sum over its slots of the slot's mean tg_3s, its mean the mean over its
+# progress lines; completion_median is the median tokens per second of the generations finished.
+# What is missing reads none.
 decode_stats() {
     bash -c "$decode_log" 2>/dev/null |
-        awk -v a="$1" -v b="$2" -v minutes="$3" '
-            / eval time = / && !/prompt eval time/ && substr($1, 1, 19) >= a && substr($1, 1, 19) < b {
+        awk -v a="$1" -v b="$2" -v mode="$3" '
+            function number(i) {
+                v = $(i + 2)
+                gsub(/[^0-9.]/, "", v)
+                return v + 0
+            }
+            function median(arr, n, i, j, x) {
+                for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++)
+                    if (arr[i] > arr[j]) { x = arr[i]; arr[i] = arr[j]; arr[j] = x }
+                return arr[int((n + 1) / 2)]
+            }
+            substr($1, 1, 19) >= a && substr($1, 1, 19) < b {
                 m = substr($1, 12, 5)
                 slot = ""
                 for (i = 1; i < NF; i++) if ($i == "id") { slot = $(i + 1); break }
-                n++
-                v[n] = $(NF - 3) + 0
-                at[n] = m
-                if (!((m, slot) in slot_seen)) {
-                    slot_seen[m, slot] = 1
-                    slots_in[m]++
-                }
-                if (!(m in minute_seen)) {
-                    minute_seen[m] = 1
-                    k++
-                    s[k] = m
+                if ($0 ~ /tg_3s/) {
+                    for (i = 1; i < NF; i++) {
+                        if ($i == "n_gen") ng = number(i)
+                        if ($i == "tg_3s") t3 = number(i)
+                    }
+                    pl[m]++
+                    lsum[m] += t3
+                    if (!((m, slot) in slot_seen)) {
+                        slot_seen[m, slot] = 1
+                        slot_of[m, ++ns[m]] = slot
+                    }
+                    slot_lines[m, slot]++
+                    slot_sum[m, slot] += t3
+                    if (ng > nmax[m]) nmax[m] = ng
+                    if (!(m in has_progress)) {
+                        has_progress[m] = 1
+                        progress_minutes[++npm] = m
+                    }
+                } else if ($0 ~ / eval time = / && $0 !~ /prompt eval time/) {
+                    cv[m, ++cl[m]] = $(NF - 3) + 0
+                    if (!((m, slot) in completion_slot_seen)) {
+                        completion_slot_seen[m, slot] = 1
+                        cs[m]++
+                    }
+                    if (!(m in has_completion)) {
+                        has_completion[m] = 1
+                        completion_minutes[++ncm] = m
+                    }
                 }
             }
             END {
-                if (!n) {
-                    print "none 0 0 0"
-                    exit
+                for (k = 1; k <= npm; k++) {
+                    m = progress_minutes[k]
+                    for (j = 1; j <= ns[m]; j++) {
+                        sl = slot_of[m, j]
+                        sum[m] += slot_sum[m, sl] / slot_lines[m, sl]
+                    }
+                    mean[m] = lsum[m] / pl[m]
+                    sums[k] = sum[m]
+                    means[k] = mean[m]
+                    if (nmax[m] > nmax_all) nmax_all = nmax[m]
                 }
-                for (i = 1; i <= n; i++) aggregate += v[i] * slots_in[at[i]]
-                for (i = 1; i <= k; i++) s[i] = slots_in[s[i]]
-                for (i = 1; i < n; i++) for (j = i + 1; j <= n; j++) if (v[i] > v[j]) { x = v[i]; v[i] = v[j]; v[j] = x }
-                for (i = 1; i <= k; i++) for (j = i + 1; j <= k; j++) if (s[i] > s[j]) { x = s[i]; s[i] = s[j]; s[j] = x }
-                printf "%.2f %.2f %d %d\n", aggregate / minutes, v[int((n + 1) / 2)], s[int((k + 1) / 2)], n
+                for (k = 1; k <= ncm; k++) {
+                    m = completion_minutes[k]
+                    for (j = 1; j <= cl[m]; j++) {
+                        one[j] = cv[m, j]
+                        all[++ncl] = cv[m, j]
+                    }
+                    cmed[m] = median(one, cl[m])
+                    slot_counts[k] = cs[m]
+                }
+                if (mode == "minutes") {
+                    for (k = 1; k <= npm; k++) {
+                        m = progress_minutes[k]
+                        printf "%s progress_lines=%d sum=%.2f mean=%.2f n_gen_max=%d completion_lines=%d completion_median=%s slots=%d\n", \
+                            m, pl[m], sum[m], mean[m], nmax[m], cl[m], (cl[m] ? sprintf("%.2f", cmed[m]) : "none"), cs[m]
+                    }
+                } else {
+                    printf "progress_minutes=%d sum=%s mean=%s n_gen_max=%d completion_lines=%d completion_median=%s slots_a_minute=%s\n", \
+                        npm, (npm ? sprintf("%.2f", median(sums, npm)) : "none"), (npm ? sprintf("%.2f", median(means, npm)) : "none"), \
+                        nmax_all, ncl, (ncl ? sprintf("%.2f", median(all, ncl)) : "none"), (ncm ? median(slot_counts, ncm) : "none")
+                }
             }'
 }
 # decode_window NOW: "SINCE MINUTES" of the window that ends at NOW: the last ten minutes, or the
@@ -252,6 +309,17 @@ decode_window() {
     since_epoch=$(( now_epoch - 600 ))
     (( since_epoch >= start_epoch )) || since_epoch=$start_epoch
     echo "$(date -u -d "@$since_epoch" +%FT%T) $(( (now_epoch - since_epoch + 59) / 60 ))"
+}
+# kv "key=value ..." KEY: the value, or none
+kv() {
+    local w
+    for w in $1; do
+        if [[ $w == "$2="* ]]; then
+            echo "${w#*=}"
+            return
+        fi
+    done
+    echo none
 }
 # drop_of BEFORE NOW: how many percent NOW is under BEFORE
 drop_of() { awk -v b="$1" -v x="$2" 'BEGIN { print 100 * (1 - x / b) }'; }
@@ -312,13 +380,17 @@ if [[ $refused ]]; then
 fi
 start_stamp=$(date -u +%FT%T)
 start_epoch=$(date -u -d "$start_stamp" +%s)
-base_agg=none base_req=none base_slots=0
+base_sum=none base_mean=none base_completion=none base_slots=none
 if [[ $decode_log ]]; then
-    read -r base_agg base_req base_slots base_lines <<< "$(decode_stats "$(date -u -d "$start_stamp 10 minutes ago" +%FT%T)" "$start_stamp" 10)"
-    if [[ $base_agg == none ]]; then
-        echo "decode of the ten minutes before: no timing line, so there is no baseline to judge by" | tee -a "$log" "$dec"
+    s=$(decode_stats "$(date -u -d "$start_stamp 10 minutes ago" +%FT%T)" "$start_stamp" summary)
+    base_sum=$(kv "$s" sum)
+    base_mean=$(kv "$s" mean)
+    base_completion=$(kv "$s" completion_median)
+    base_slots=$(kv "$s" slots_a_minute)
+    if [[ $base_sum == none ]]; then
+        echo "decode of the ten minutes before: no progress line, so there is no baseline to judge by" | tee -a "$log" "$dec"
     else
-        echo "decode aggregate of the ten minutes before: $base_agg tok/s a minute (per-request median $base_req, slots a minute $base_slots, $base_lines lines)" | tee -a "$log" "$dec"
+        echo "decode of the ten minutes before: sum of tg_3s $base_sum and mean tg_3s $base_mean (medians over $(kv "$s" progress_minutes) minutes with progress lines, n_gen at most $(kv "$s" n_gen_max)); completion median $base_completion tok/s over $(kv "$s" completion_lines) lines at $base_slots slots a minute" | tee -a "$log" "$dec"
     fi
 fi
 declare -A free_at_start
@@ -428,30 +500,44 @@ if [[ $decode_log ]]; then
     (
         low=0
         samples=0
+        logged_from=$start_epoch
         while :; do
             pause 60
-            now=$(date -u +%FT%T)
-            read -r since minutes <<< "$(decode_window "$now")"
-            read -r agg req slots lines <<< "$(decode_stats "$since" "$now" "$minutes")"
-            echo "$now decode_aggregate_tok_s=$agg per_request_median_tok_s=$req slots_a_minute=$slots lines=$lines window_minutes=$minutes" >> "$dec"
-            # a minute without a line tells nothing: it neither counts nor clears
-            if (( lines == 0 )); then
-                continue
-            fi
             samples=$((samples + 1))
+            now=$(date -u +%FT%T)
+            now_epoch=$(date -u -d "$now" +%s)
+            # the minutes that are over since the sample before, each as it was
+            minute_start=$(( now_epoch - now_epoch % 60 ))
+            if (( minute_start > logged_from )); then
+                passed=$(decode_stats "$(date -u -d "@$logged_from" +%FT%T)" "$(date -u -d "@$minute_start" +%FT%T)" minutes)
+                if [[ -n $passed ]]; then
+                    echo "$passed" | sed "s/^/$now minute /" >> "$dec"
+                fi
+                logged_from=$minute_start
+            fi
+            read -r since span <<< "$(decode_window "$now")"
+            s=$(decode_stats "$since" "$now" summary)
+            echo "$now window_of_${span}_minutes $s" >> "$dec"
             fallen=
-            if [[ $base_agg != none ]] && over "$(drop_of "$base_agg" "$agg")" "$decode_drop"; then
-                fallen="the decode aggregate $agg tok/s a minute against $base_agg before"
-            elif [[ $base_req != none && $slots == "$base_slots" ]] && over "$(drop_of "$base_req" "$req")" "$decode_drop"; then
-                fallen="the decode per-request median $req tok/s against $base_req before at the same $slots slots a minute"
+            # no verdict before three samples and three minutes with a progress line in the window
+            if (( samples >= 3 && $(kv "$s" progress_minutes) >= 3 )); then
+                if [[ $base_sum != none ]] &&
+                    over "$(drop_of "$base_sum" "$(kv "$s" sum)")" "$decode_drop" &&
+                    over "$(drop_of "$base_mean" "$(kv "$s" mean)")" "$decode_drop"; then
+                    fallen="the decoding slots slowed: sum of tg_3s $(kv "$s" sum) against $base_sum before and mean tg_3s $(kv "$s" mean) against $base_mean, over $(kv "$s" progress_minutes) minutes"
+                elif [[ $(kv "$s" completion_lines) -gt 0 && $base_completion != none ]] &&
+                    [[ $(kv "$s" slots_a_minute) == "$base_slots" ]] &&
+                    over "$(drop_of "$base_completion" "$(kv "$s" completion_median)")" "$decode_drop"; then
+                    fallen="the completion median $(kv "$s" completion_median) tok/s against $base_completion before at the same $base_slots slots a minute"
+                fi
             fi
             if [[ $fallen ]]; then
                 low=$((low + 1))
             else
                 low=0
             fi
-            if (( low >= decode_minutes && samples >= 3 )); then
-                stop "$fallen, over $decode_drop percent on $low samples in a row"
+            if (( low >= decode_minutes )); then
+                stop "$fallen, over $decode_drop percent"
             fi
         done
     ) 9>&- &
@@ -486,22 +572,16 @@ fi
 end_stamp=$(date -u +%FT%T)
 state "end $name, exit $status" >> "$log"
 if [[ $decode_log ]]; then
-    end_epoch=$(date -u -d "$end_stamp" +%s)
-    read -r agg req slots lines <<< "$(decode_stats "$start_stamp" "$end_stamp" "$(( (end_epoch - start_epoch + 59) / 60 ))")"
-    if [[ $lines == 0 ]]; then
-        echo "decode during the job: no timing line" | tee -a "$log" "$dec"
-    else
-        echo "decode aggregate during the job: $agg tok/s a minute (per-request median $req, slots a minute $slots, $lines lines)" | tee -a "$log" "$dec"
-        if [[ $base_agg != none ]]; then
-            echo "decode drop during the job: $(awk -v b="$base_agg" -v x="$agg" 'BEGIN { printf "%.0f", 100 * (1 - x / b) }') percent in the aggregate, $(awk -v b="$base_req" -v x="$req" 'BEGIN { printf "%.0f", 100 * (1 - x / b) }') percent in the per-request median (slots a minute $base_slots then $slots)" | tee -a "$log" "$dec"
-        fi
+    s=$(decode_stats "$start_stamp" "$(date -u +%FT%T)" summary)
+    echo "decode during the job: sum of tg_3s $(kv "$s" sum) and mean tg_3s $(kv "$s" mean) (medians over $(kv "$s" progress_minutes) minutes with progress lines, n_gen at most $(kv "$s" n_gen_max)); completion median $(kv "$s" completion_median) tok/s over $(kv "$s" completion_lines) lines at $(kv "$s" slots_a_minute) slots a minute" | tee -a "$log" "$dec"
+    if [[ $base_sum != none && $(kv "$s" progress_minutes) -gt 0 ]]; then
+        echo "decode drop during the job: $(awk -v b="$base_sum" -v x="$(kv "$s" sum)" 'BEGIN { printf "%.0f", 100 * (1 - x / b) }') percent in the sum, $(awk -v b="$base_mean" -v x="$(kv "$s" mean)" 'BEGIN { printf "%.0f", 100 * (1 - x / b) }') percent in the mean, $(awk -v b="$base_completion" -v x="$(kv "$s" completion_median)" 'BEGIN { printf "%.0f", (b == "none" || x == "none") ? 0 : 100 * (1 - x / b) }') percent in the completion median (slots a minute $base_slots then $(kv "$s" slots_a_minute))" | tee -a "$log" "$dec"
     fi
-    samples=$(grep -c ' decode_aggregate_tok_s=.* lines=[1-9]' "$dec")
-    if [[ $base_agg == none ]]; then
+    if [[ $base_sum == none ]]; then
         echo "decode verdict: not judged, there was no baseline" | tee -a "$log" "$dec"
-    elif (( samples < 3 )); then
-        echo "decode verdict: too short to judge, $samples samples with a line since the start, three needed" | tee -a "$log" "$dec"
-    elif [[ -e $stopped ]] && grep -q 'the decode ' "$stopped"; then
+    elif (( $(kv "$s" progress_minutes) < 3 )); then
+        echo "decode verdict: too short to judge, $(kv "$s" progress_minutes) minutes with a progress line, three needed" | tee -a "$log" "$dec"
+    elif [[ -e $stopped ]] && grep -q 'the decod' "$stopped"; then
         echo "decode verdict: stopped by the decode guard" | tee -a "$log" "$dec"
     else
         echo "decode verdict: within the limits" | tee -a "$log" "$dec"
