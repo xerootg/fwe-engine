@@ -59,8 +59,9 @@ impl GroupRegion {
 /// Where the groups of a bank geometry sit in one region.
 ///
 /// A cached group's slots must all start on pages, so its slot stride must be a multiple of the
-/// page size. Each group starts on its own stride's largest power-of-two divisor as well, so a
-/// group on 2 MiB slots starts on 2 MiB; an uncached group takes no bytes and shifts nothing.
+/// page size. Each cached group starts on its own stride's largest power-of-two divisor as
+/// well, so a group on 2 MiB slots starts on 2 MiB. An uncached group has no slot to align: it
+/// takes no bytes, moves no offset and raises no alignment, whatever its records are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegionLayout {
     page: PageSize,
@@ -87,9 +88,13 @@ impl RegionLayout {
                     page: page_bytes,
                 });
             }
-            let unit = alignment_unit(stride).max(page_bytes);
-            alignment = alignment.max(unit);
-            offset = round_up(offset, unit)?;
+            // A cached group starts on its own stride and on the page, and may raise the
+            // region's alignment up to its stride. An uncached group has no slot to align.
+            if group.is_cached() {
+                let unit = alignment_unit(stride).max(page_bytes);
+                alignment = alignment.max(unit);
+                offset = round_up(offset, unit)?;
+            }
             groups.push(GroupRegion {
                 offset,
                 stride,
@@ -308,6 +313,51 @@ mod tests {
                 assert!(start.is_multiple_of(page.bytes()), "{start}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_uncached_group_takes_no_bytes_moves_no_offset_and_raises_no_alignment() -> TestResult {
+        // Slots of 64 KiB. The first and last groups hold small records and get three slots each
+        // out of a 4 MiB budget; the middle group's records are 4 MiB, its share fits fewer slots
+        // than a token selects, so it is uncached. If an uncached group still aligned, its
+        // stride would start the last group at 4 MiB and make that the region's alignment.
+        let small = BankGroupLayout::new((0..40).collect(), 8160, 8192)?;
+        let huge = BankGroupLayout::new(vec![80], 4_194_204, 4_194_304)?;
+        let rest = BankGroupLayout::new((40..80).collect(), 8160, 8192)?;
+        let geometry = BankGeometry::plan(
+            4 << 20,
+            65_536,
+            Routing::new(81, 8, 2)?,
+            vec![small, huge, rest],
+        )?;
+        assert_eq!(
+            geometry
+                .groups()
+                .iter()
+                .map(|g| g.n_slots())
+                .collect::<Vec<_>>(),
+            [3, 0, 3]
+        );
+        assert_eq!(geometry.groups()[1].slot_stride(), 4 << 20);
+
+        let layout = RegionLayout::plan(&geometry, page_size()?)?;
+        let groups = layout.groups();
+        assert_eq!(groups[0].offset(), 0);
+        assert_eq!(
+            groups[1].offset(),
+            4 * 65_536,
+            "the uncached group takes no bytes"
+        );
+        assert_eq!(
+            groups[2].offset(),
+            4 * 65_536,
+            "and moves nothing: the last group starts where the first ended"
+        );
+        assert_eq!(groups[2].offset() % 65_536, 0, "on its own stride");
+        assert_eq!(layout.bytes(), 8 * 65_536);
+        assert_eq!(layout.alignment(), 65_536, "and raises no alignment");
+        assert_eq!(layout.slots(), 6);
         Ok(())
     }
 
