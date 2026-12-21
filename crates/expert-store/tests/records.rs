@@ -11,7 +11,7 @@ use common::{
 };
 use fwe_core::expert_bank::{BankGeometry, EvictionPolicy, Routing, RoutingKind};
 use fwe_expert_store::aligned::{AlignedBytes, page_size};
-use fwe_expert_store::bank::{Lookup, Miss, StoreBank, groups_of};
+use fwe_expert_store::bank::{Filled, Lookup, Miss, StoreBank, groups_of};
 use fwe_expert_store::error::Error;
 use fwe_expert_store::file::{IoMode, StoreFile};
 use fwe_expert_store::region::MemoryLock;
@@ -86,7 +86,15 @@ fn read_back_everything(
                     layer.layer()
                 );
             }
-            store_bank.fill(&file, &lookup)?;
+            let filled = store_bank.fill(&file, &lookup)?;
+            assert_eq!(
+                filled,
+                Filled {
+                    read: n_expert as usize,
+                    skipped: 0
+                },
+                "{mode:?}"
+            );
             for &(expert, _) in &planned {
                 assert!(
                     record_equals_file(
@@ -112,7 +120,15 @@ fn read_back_everything(
                 "{mode:?}: a landed record is a hit in the slot it landed in"
             );
             assert!(lookup.misses().is_empty());
-            store_bank.fill(&file, &lookup)?;
+            let filled = store_bank.fill(&file, &lookup)?;
+            assert_eq!(
+                filled,
+                Filled {
+                    read: 0,
+                    skipped: 0
+                },
+                "{mode:?}: a lookup of hits reads nothing"
+            );
         }
     }
     Ok(records)
@@ -269,7 +285,7 @@ fn a_direct_read_needs_a_destination_that_starts_on_a_page() -> TestResult {
         }
         // A destination one byte short of the record is refused before anything is read.
         assert!(matches!(
-            file.read_record(0, 4, &mut around[1..record]),
+            file.read_record(0, 4, &mut around[..record - 1]),
             Err(Error::Store(StoreError::BadRequest {
                 layer: 0,
                 expert: 4

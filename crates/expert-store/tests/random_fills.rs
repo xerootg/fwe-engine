@@ -190,8 +190,23 @@ fn drive(
                 .store(u64::from(index) * quota + done, Ordering::Relaxed);
 
             let whole = match store_bank.fill(&flaky, &lookup) {
-                Ok(()) => {
+                Ok(filled) => {
                     outcome.landed += 1;
+                    // What the fill says it read and skipped is the lookup's slotted misses.
+                    let slotted = lookup
+                        .misses()
+                        .iter()
+                        .filter(|miss| miss.slot.is_some())
+                        .count();
+                    assert_eq!(
+                        filled.read + filled.skipped,
+                        slotted,
+                        "seed {seed}, bank {index}, fill {done}: the fill's count"
+                    );
+                    assert_eq!(
+                        filled.skipped, 0,
+                        "seed {seed}, bank {index}, fill {done}: nothing landed since this lookup"
+                    );
                     true
                 }
                 Err(Error::Read { expert, .. }) => {

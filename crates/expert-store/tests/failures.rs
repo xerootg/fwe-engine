@@ -16,7 +16,7 @@ use common::{
 };
 use fwe_core::expert_bank::{EvictionPolicy, Routing, RoutingKind};
 use fwe_expert_store::aligned::{AlignedBytes, page_size};
-use fwe_expert_store::bank::{Lookup, Miss, StoreBank};
+use fwe_expert_store::bank::{Filled, Lookup, Miss, StoreBank};
 use fwe_expert_store::error::Error;
 use fwe_expert_store::file::{IoMode, RecordSource, StoreFile};
 use fwe_expert_store::region::MemoryLock;
@@ -450,7 +450,15 @@ fn a_fill_reads_only_what_has_not_landed_and_a_lookup_outlived_by_a_failed_read_
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        store_bank.fill(&refusing, &third)?;
+        let filled = store_bank.fill(&refusing, &third)?;
+        assert_eq!(
+            filled,
+            Filled {
+                read: 1,
+                skipped: 0
+            },
+            "{mode:?}: the miss is read, the hit is not"
+        );
         for expert in [2u32, 4] {
             assert!(record_equals_file(
                 &store_bank,

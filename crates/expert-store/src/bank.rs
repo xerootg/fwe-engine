@@ -117,6 +117,15 @@ impl Lookup {
     }
 }
 
+/// What a fill read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Filled {
+    /// Records read into their slots; when the fill returned `Ok`, all of them landed.
+    pub read: usize,
+    /// Misses that hold a slot but had landed since the lookup, so were not read again.
+    pub skipped: usize,
+}
+
 /// The store's bank: the core bank's decisions and its landing state, the region their records
 /// live in, and the reads that land them.
 #[derive(Debug)]
@@ -263,8 +272,8 @@ impl StoreBank {
     /// record is landed in the core bank as its read completes. A read that fails is an error
     /// naming the record of the first failed read; its assignment is voided, so its slot is
     /// free again, and the other reads of the same fill land as they may. A lookup whose slots
-    /// the bank gave away since is refused and reads nothing.
-    pub fn fill(&mut self, source: &dyn RecordSource, lookup: &Lookup) -> Result<(), Error> {
+    /// the bank gave away since is refused and reads nothing. Returns what it read.
+    pub fn fill(&mut self, source: &dyn RecordSource, lookup: &Lookup) -> Result<Filled, Error> {
         let layer = lookup.layer();
         let group = self.group_of(layer)?;
         let Self {
@@ -277,6 +286,7 @@ impl StoreBank {
             ..
         } = self;
         fills.clear();
+        let mut filled = Filled::default();
         for miss in lookup.misses() {
             let Some(slot) = miss.slot else {
                 continue;
@@ -294,6 +304,7 @@ impl StoreBank {
             }
             // A record that landed since the lookup (a fill tried again) is not read twice.
             if bank.resident_slot(layer, miss.expert)?.is_some() {
+                filled.skipped += 1;
                 continue;
             }
             fills.push(Fill {
@@ -301,6 +312,7 @@ impl StoreBank {
                 slot,
             });
         }
+        filled.read = fills.len();
         let failure = Failure::default();
         read_fills(
             ReadPlan {
@@ -328,7 +340,7 @@ impl StoreBank {
                 expert: fills[job].expert,
                 source: Box::new(source),
             }),
-            None => Ok(()),
+            None => Ok(filled),
         }
     }
 

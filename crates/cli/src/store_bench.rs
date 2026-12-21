@@ -215,21 +215,15 @@ pub(crate) fn cmd_bench_store(args: &[String]) -> Result<(), Box<dyn std::error:
         store_bank.lookup(&mut lookup, layer, RoutingKind::Decode, &ids)?;
         selected += u64::try_from(lookup.selected())?;
         hits += u64::try_from(lookup.resident().len())?;
-        // Only a miss with a slot is read: an uncached group's misses land outside the bank.
-        let read = lookup
-            .misses()
-            .iter()
-            .filter(|miss| miss.slot.is_some())
-            .count();
-        records += u64::try_from(read)?;
         let record = layout
             .layer(layer)
             .map(StoreLayer::record_size)
             .ok_or("a layer of the store")?;
-        bytes += u64::try_from(read)?
+        let filled = store_bank.fill(&timed, &lookup)?;
+        records += u64::try_from(filled.read)?;
+        bytes += u64::try_from(filled.read)?
             .checked_mul(record)
             .ok_or("a byte count overflow")?;
-        store_bank.fill(&timed, &lookup)?;
     }
     let seconds = started.elapsed().as_secs_f64();
 
