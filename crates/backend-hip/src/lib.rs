@@ -245,8 +245,14 @@ fn rollback_error_or(err: BackendError, cleanup: Result<(), BackendError>) -> Ba
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
 /// Reduces the per-workgroup partial XOR outputs read back from the streaming-read kernel into
-/// the full 64-bit digest.
+/// the full 64-bit digest. `partials.len()` must be a multiple of 8; a trailing sub-8-byte tail
+/// is rejected rather than silently dropped from the digest.
 fn reduce_partials_xor(partials: &[u8]) -> u64 {
+    debug_assert_eq!(
+        partials.len() % 8,
+        0,
+        "streaming-read partials buffer must hold whole 8-byte slots"
+    );
     let mut acc = 0_u64;
     for &chunk in partials.as_chunks::<8>().0 {
         acc ^= u64::from_le_bytes(chunk);

@@ -1186,7 +1186,7 @@ impl MappedTensorSlice {
 /// Dropping without calling [`unregister`](Self::unregister) leaves the host registrations and
 /// their memory-plan charges pinned for the allocator's lifetime — `unregister` is the only
 /// release path, so keep the value alive until every consumer of its pointers is done.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct RegisteredGgufShards {
     map_id: u64,
     shard_ptrs: Vec<DevicePtr>,

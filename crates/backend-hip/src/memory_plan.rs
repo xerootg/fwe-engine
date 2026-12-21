@@ -232,11 +232,6 @@ impl HipMemoryPlan {
             None => runtime_total_bytes,
         };
         let available_ceiling = runtime_free_bytes.min(pool_capacity_bytes);
-        if available_ceiling == 0 {
-            return Err(BackendError::HardwareUnavailable(
-                "HIP device pool has zero available bytes",
-            ));
-        }
         let budget_bytes = match explicit_budget_bytes {
             Some(0) => {
                 return Err(BackendError::InvalidCapability(

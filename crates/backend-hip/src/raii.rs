@@ -882,8 +882,10 @@ impl HipRegisteredRegion {
         }
         let raw_ptr = host_addr as *mut c_void;
         ctx.make_current()?;
-        // SAFETY: `[host_addr, host_addr + byte_len)` is backed by `region`, mapped read-only
-        // (`HIP_HOST_REGISTER_READ_ONLY`), and kept alive in `Self` until `hipHostUnregister`.
+        // SAFETY: `[host_addr, host_addr + byte_len)` is backed by `region`, which is mapped
+        // read-only (`PROT_READ`) and whose device access the backend gates through read-only
+        // `DevicePtr` handles; the registration keeps the range pinned in `Self` until
+        // `hipHostUnregister` (ROCm ignores `HIP_HOST_REGISTER_READ_ONLY` on AMD devices).
         check_hip(
             unsafe {
                 (ctx.api().hip_host_register)(
