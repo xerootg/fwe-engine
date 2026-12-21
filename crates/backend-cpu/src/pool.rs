@@ -2403,8 +2403,8 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
 }
 
 /// Hard cap on `k * top_k` slots in a single K-column expert-grouped MoE batch (covers up to
-/// `K = 32, top_k = 16` with zero heap allocations).
-pub const MAX_MOE_BATCH_SLOTS: usize = 512;
+/// `K = 64, top_k = 16` with zero heap allocations).
+pub const MAX_MOE_BATCH_SLOTS: usize = 1024;
 
 /// Fills intermediate rows `[0..rows)` of every slot in `slots` from gate and up rows computed
 /// elsewhere (the counterpart of [`RowWorkerPool::execute_moe_batch_gate_up_swiglu`] with
@@ -3987,10 +3987,12 @@ mod tests {
         let mut pool1 = RowWorkerPool::new(1)?;
         let mut pool4 = RowWorkerPool::new(4)?;
 
-        // (k, flat expert indices): one expert takes every slot, a partial chunk leaves an
-        // expert unrouted, and a single-column chunk degenerates to one slot per expert.
+        // (k, flat expert indices): one expert takes every slot of a 64-wide chunk (a group
+        // wider than one `MAX_BATCH_COLUMNS` tile, plus a multi-tile remainder), a partial
+        // chunk leaves an expert unrouted, and a single-column chunk degenerates to one slot
+        // per expert.
         let cases: [(usize, Vec<usize>); 3] = [
-            (17usize, vec![1usize; 17 * top_k]),
+            (40usize, vec![1usize; 40 * top_k]),
             (5usize, (0..5).flat_map(|c| [c % 3, (c + 1) % 3]).collect()),
             (1usize, vec![2usize, 0usize]),
         ];

@@ -9,9 +9,11 @@ use crate::quant::{IQ4_XS_BLOCK_BYTES, QK_K};
 pub const MAX_DECODE_COLUMNS: usize = 8;
 
 /// Maximum column batch width supported for prompt prefill (tiled in `MAX_DECODE_COLUMNS`
-/// micro-panels per weight row so DDR5 weight reads are amortized across 32 tokens with zero
-/// register spills or extra GPU staging VRAM).
-pub const MAX_BATCH_COLUMNS: usize = 32;
+/// micro-panels per weight row so DDR5 weight reads are amortized across 64 tokens with zero
+/// register spills or extra GPU staging VRAM). 64 also doubles the mean routed-expert group
+/// size of a MoE prefill chunk, which is what pushes the grouped kernels to their
+/// decode-once plateau.
+pub const MAX_BATCH_COLUMNS: usize = 64;
 
 /// Target execution device class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

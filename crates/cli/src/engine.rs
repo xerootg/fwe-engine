@@ -2311,8 +2311,8 @@ mod tests {
         let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4_with_geometry(
             &q4_dir, false, 32, 32, 32, 128,
         )?;
-        // 68-byte prompt spans three prefill chunks (`32 + 32 + 4`) and reaches `seq_len >= 68`,
-        // crossing the `seq_len >= 64` split-GQA boundary on Qwen3.8 during both prefill and decode.
+        // 68-byte prompt spans multiple prefill chunks and reaches `seq_len >= 68`, crossing
+        // the `seq_len >= 64` split-GQA boundary on Qwen3.8 during both prefill and decode.
         let long_prompt = "Stage digest stability check across multiple prefill chunks & splits";
         assert_eq!(long_prompt.len(), 68);
 
@@ -2361,24 +2361,40 @@ mod tests {
                     .iter()
                     .any(|l| l.contains(&format!("arch={arch} pass=prefill.0 stage=embed")))
             );
+            // The prompt spans multiple prefill passes and only the final one projects logits.
+            let prefill_pass = |l: &str| -> Option<usize> {
+                let idx = l.split("pass=prefill.").nth(1)?;
+                idx.split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse()
+                    .ok()
+            };
+            let prefill_last = rep_t1_a
+                .stage_digest_lines
+                .iter()
+                .filter_map(|l| prefill_pass(l))
+                .max()
+                .unwrap_or(0);
             assert!(
-                !rep_t1_a
-                    .stage_digest_lines
-                    .iter()
-                    .any(|l| l.contains(&format!("arch={arch} pass=prefill.0 stage=logits"))),
-                "{arch}: non-final prefill chunk must not emit stage=logits"
+                prefill_last >= 1,
+                "{arch}: prompt must span multiple prefill passes"
+            );
+            let logits_passes: Vec<usize> = rep_t1_a
+                .stage_digest_lines
+                .iter()
+                .filter(|l| l.contains("stage=logits"))
+                .filter_map(|l| prefill_pass(l))
+                .collect();
+            assert_eq!(
+                logits_passes,
+                vec![prefill_last],
+                "{arch}: only the final prefill pass may emit stage=logits"
             );
             assert!(
                 rep_t1_a
                     .stage_digest_lines
                     .iter()
                     .any(|l| l.contains(&format!("arch={arch} pass=prefill.1 stage=embed")))
-            );
-            assert!(
-                rep_t1_a
-                    .stage_digest_lines
-                    .iter()
-                    .any(|l| l.contains(&format!("arch={arch} pass=prefill.2 stage=logits")))
             );
             assert!(
                 rep_t1_a

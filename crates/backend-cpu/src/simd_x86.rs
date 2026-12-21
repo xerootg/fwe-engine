@@ -23,7 +23,7 @@ use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
 #[cfg(target_arch = "x86_64")]
 const _: () = {
-    assert!(MAX_DECODE_COLUMNS == 8 && MAX_BATCH_COLUMNS == 32);
+    assert!(MAX_DECODE_COLUMNS == 8 && MAX_BATCH_COLUMNS == 64);
     assert!(core::mem::size_of::<Iq4XsBlock>() >= 128);
 };
 

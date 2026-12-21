@@ -1771,11 +1771,12 @@ impl Glm5Runner {
                         },
                     ) => {
                         if k < FA_TILE {
-                            // For `< 64` columns (`MAX_BATCH_COLUMNS = 32`, partial speculative
-                            // replay, and single-token decode), step each query column at `n == 1`
-                            // over its exact causal `padded_view()` so `K`-column prefill and
-                            // partial verify replay are bit-identical to 1-token decode across
-                            // the `>= 512`-cell split-KV threshold at every thread count.
+                            // For sub-tile column counts (partial prefill chunks, partial
+                            // speculative replay, and single-token decode), step each query
+                            // column at `n == 1` over its exact causal `padded_view()` so
+                            // `K`-column prefill and partial verify replay are bit-identical
+                            // to 1-token decode across the `>= 512`-cell split-KV threshold
+                            // at every thread count.
                             for col in 0..k {
                                 let pos = start_pos + col;
                                 let x = &scratch.normed_cols[col * hidden..(col + 1) * hidden];
