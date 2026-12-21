@@ -46,6 +46,29 @@ direct read's destination must start on a page boundary (`Error::UnalignedDestin
 is why every slot of a bank region does: a group whose slot stride is not a multiple of the page
 size is refused when the region is planned.
 
+## `fwe generate --expert-store`
+
+```
+fwe generate <model.gguf> --expert-store <store.k3xs> [--expert-bank-mib N | --expert-bank-records N] ...
+```
+
+Runs GLM-5.3-Flash with its routed experts read from the store through a bank. The run is the
+model's own, token for token, whatever the bank's size: a layer's experts are made resident for
+a run of columns (one lookup, one fill for their union), then each is applied from its slot.
+
+Before any tensor loads, the store is proved against the GGUF: its layout is the GGUF's plan,
+and one record of every MoE layer is the GGUF's bytes. The record is `layer * 2654435761 mod
+experts per layer`, the same on every run. A difference is refused naming the layer and the
+expert, and the pages the proof read are released from the page cache. One record of a layer is
+a sample: a change in another record is not seen at load. `fwe verify-store` proves every record.
+
+The bank is sized by bytes (`--expert-bank-mib`), by records (`--expert-bank-records N`, at
+least N in every group, whatever they weigh), or, by default, to hold every record. A bank that
+gives a group fewer records than a token selects is refused. The bank uses the fork's LRU with
+no second chance: a plan never fails once it has no more distinct experts than the group has
+slots. The run ends with one line on what it did through the bank: runs made resident, records
+read, records evicted.
+
 ## `fwe bench-store`
 
 ```

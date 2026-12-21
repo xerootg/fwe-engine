@@ -49,6 +49,17 @@ bank regions, `O_DIRECT` record reads, read workers). It decides nothing about w
 which record, or whether that record landed: that stays in `fwe_core::expert_bank`, and the
 store file's layout, its plain reader and its writer stay in `fwe_formats::expert_store`.
 
+`fwe generate <gguf> --expert-store <store.k3xs>` serves GLM-5.3-Flash's routed experts from the
+store through a bank. `fwe-cli` wires it (`glm5_expert_store`): the loader binds a MoE layer's
+router and shared expert and no expert tensor, and the layer's experts are a
+`fwe_core::glm5_ffn::RoutedExpertSource`. The runner applies a pass's MoE columns in one call
+and sees no store: the source makes a run of columns resident, then hands each expert out as a
+`SwiGlu` over its slot. The CLI is the one place that knows what a record holds for the model.
+Before any loader runs, the registry proves the store against the GGUF (its layout is the
+GGUF's plan, and one record of every MoE layer is the GGUF's bytes) and releases the pages that
+proof read. The bank uses the fork's LRU, under which a plan never fails once it has no more
+distinct experts than the group has slots.
+
 ### Enforced Firewalls
 
 1. **`fwe-core` has zero external dependencies.** Every domain invariant (`ModelConfig`, `LayerIndex`, `ColumnBatch`, `RowRange`, `TensorShape`, `WeightFormat`) is enforced at construction time ("parse, don't validate").
@@ -60,7 +71,7 @@ store file's layout, its plain reader and its writer stay in `fwe_formats::exper
    - `fwe-backend-cuda`: safe Rust RAII wrappers over the CUDA driver API (`libcuda`) and `libnvrtc` compiling the shared GPU kernel bundle with the CUDA prelude for warp-striped 4-bit matmuls, GQA attention, KV cache, GDN recurrence, and `lm_head`.
    - `fwe-backend-hip`: zero-link-time-dependency `dlopen` facade and RAII wrappers over `libamdhip64.so.7` and `libhiprtc.so.7`, compiling the shared GPU kernel bundle with the HIP prelude and `-ffp-contract=off` / IEEE denormals for wave32 RDNA targets (`gfx1151`). Two HIP-only device units live beside the shared bundle: the arena streaming-read kernel (read-only ABI verification plus the coarse-grained weight-arena bandwidth bench) and the device contract probe compiled from `fwe-backend-gpu-kernels`' shared probe unit at backend initialization; neither has a CUDA consumer yet.
    - `fwe-backend-fpga`: pure Rust XDMA/BAR control, lock-free host-RAM descriptor/completion rings, and board-agnostic DDR4 memory management supporting burst-aligned IQ4_XS and dense CPTC trellis formats, using on-chip UltraRAM (URAM) for multi-column activation tiles and accumulators.
-5. **`fwe-expert-store` owns the expert store's system boundary:** every `unsafe` block and raw system call for the expert store (anonymous memory, `mlock`, `O_DIRECT`) lives there and nowhere else; the store file's plain reader and writer are edge persistence and stay in `fwe-formats`. It makes no decision of its own and keeps no state of its own: every plan is `ExpertBank::select`, a record is resident only once the store landed it (`ExpertBank::land`), and a read that failed voids its assignment (`ExpertBank::void`).
+5. **`fwe-expert-store` owns the expert store's system boundary:** every `unsafe` block and raw system call for the expert store (anonymous memory, `mlock`, `O_DIRECT`) lives there and nowhere else; the store file's plain reader and writer are edge persistence and stay in `fwe-formats`. It makes no decision of its own and keeps no state of its own: every plan is `ExpertBank::select`, a record is resident only once the store landed it (`ExpertBank::land`), and a read that failed voids its assignment (`ExpertBank::void`). A model's routed experts are served from the bank by the CLI, the one place that knows what a record holds for the model; the store crate knows records and slots.
 
 ## Execution Model (Role-Split Default)
 
