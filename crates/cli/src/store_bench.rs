@@ -20,7 +20,11 @@ use serde_json::json;
 use crate::bank_bench::parse_policy;
 
 const USAGE: &str = "usage: fwe bench-store <store.k3xs> --bank-mib N --threads T [--steps N] [--seed N] \
-[--policy lfu:HALF_LIFE|lru:SECOND_CHANCE] [--slot-align BYTES] [--n-used N] [--n-layer N] [--direct]";
+[--policy lfu:HALF_LIFE|lru:SECOND_CHANCE] [--slot-align BYTES] [--n-used N] [--n-layer N] [--direct] \
+(--steps times --n-used at most 4194304 timed reads)";
+/// The most record reads a run times: each keeps one timestamp, 8 bytes, so the log is at
+/// most 32 MiB.
+const MAX_TIMED_READS: u64 = 1 << 22;
 /// Lookups a run drives unless told otherwise.
 const DEFAULT_STEPS: u64 = 2048;
 /// The policy a run uses unless told otherwise.
@@ -38,6 +42,21 @@ struct Args {
     n_used: u32,
     n_layer: Option<u32>,
     direct: bool,
+    /// The record reads the run times: `steps` lookups of `n_used` experts.
+    timed: usize,
+}
+
+/// The record reads a run times, one timestamp each: at most [`MAX_TIMED_READS`].
+fn timed_reads(steps: u64, n_used: u32) -> Result<usize, String> {
+    steps
+        .checked_mul(u64::from(n_used))
+        .filter(|&reads| reads <= MAX_TIMED_READS)
+        .ok_or_else(|| {
+            format!(
+                "{steps} steps of {n_used} experts time more than {MAX_TIMED_READS} reads\n{USAGE}"
+            )
+        })
+        .and_then(|reads| usize::try_from(reads).map_err(|_| "too many timed reads".to_owned()))
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -97,6 +116,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             _ => return Err(format!("unknown option {arg}\n{USAGE}")),
         }
     }
+    let timed = timed_reads(steps, n_used)?;
     match (store, bank_mib, threads) {
         (Some(store), Some(bank_mib), Some(threads)) => Ok(Args {
             store,
@@ -110,6 +130,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             n_used,
             n_layer,
             direct,
+            timed,
         }),
         _ => Err(USAGE.into()),
     }
@@ -194,14 +215,9 @@ pub(crate) fn cmd_bench_store(args: &[String]) -> Result<(), Box<dyn std::error:
         .map(|group| group.n_slots())
         .collect();
     let mut routings = SyntheticRoutings::new(a.seed, &layers, n_expert, a.n_used)?;
-    let reads = usize::try_from(
-        a.steps
-            .checked_mul(u64::from(a.n_used))
-            .ok_or("--steps too large")?,
-    )?;
     let timed = TimedReads {
         file: &file,
-        nanos: (0..reads).map(|_| AtomicU64::new(0)).collect(),
+        nanos: (0..a.timed).map(|_| AtomicU64::new(0)).collect(),
         next: AtomicUsize::new(0),
     };
 
@@ -292,6 +308,41 @@ mod tests {
         assert_eq!(a.policy, parse_policy(DEFAULT_POLICY)?);
         assert_eq!(a.policy_text, DEFAULT_POLICY);
         assert!(a.slot_align.is_none() && a.n_layer.is_none() && !a.direct);
+        assert_eq!(
+            u64::try_from(a.timed).map_err(|err| err.to_string())?,
+            DEFAULT_STEPS * 8
+        );
+
+        // The timing log is bounded: `--steps` times `--n-used` at most MAX_TIMED_READS.
+        let full = parse_args(&args([
+            "s",
+            "--bank-mib",
+            "1",
+            "--threads",
+            "1",
+            "--steps",
+            "524288",
+            "--n-used",
+            "8",
+        ]))?;
+        assert_eq!(full.timed, 1 << 22);
+        for (steps, n_used) in [("524289", "8"), ("1000000000000", "8"), ("2048", "4096")] {
+            let refused = parse_args(&args([
+                "s",
+                "--bank-mib",
+                "1",
+                "--threads",
+                "1",
+                "--steps",
+                steps,
+                "--n-used",
+                n_used,
+            ]));
+            assert!(
+                refused.err().is_some_and(|why| why.contains("timed reads")),
+                "{steps} steps of {n_used}"
+            );
+        }
 
         let direct = parse_args(&args([
             "s",
