@@ -385,7 +385,15 @@ fn a_fill_reads_only_what_has_not_landed_and_a_lookup_outlived_by_a_failed_read_
             .refuse
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = vec![(0, 9)];
-        store_bank.fill(&refusing, &first)?;
+        let filled = store_bank.fill(&refusing, &first)?;
+        assert_eq!(
+            filled,
+            Filled {
+                read: 3,
+                skipped: 1
+            },
+            "{mode:?}: the landed record is skipped, the three others read"
+        );
         for &(expert, _) in &planned {
             assert!(record_equals_file(
                 &store_bank,
