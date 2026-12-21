@@ -22,7 +22,9 @@
 #define FWE_AMD_RDNA2 1
 #endif
 
-#if defined(__GFX11__) && !defined(__gfx1170__) && !defined(__gfx1171__)
+#if defined(__GFX11__) && !defined(__gfx1170__) && !defined(__gfx1171__) \
+    && !defined(__gfx1150__) && !defined(__gfx1151__) && !defined(__gfx1152__) \
+    && !defined(__gfx1153__)
 #define FWE_AMD_RDNA3 1
 #endif
 

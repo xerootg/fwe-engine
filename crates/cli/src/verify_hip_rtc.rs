@@ -10,7 +10,7 @@ use core::ffi::CStr;
 
 use fwe_backend_hip::arena_stream_read_kernel_unit;
 use fwe_backend_hip::code_object::{HipParamKind, HipParamSpec, parse_code_object_kernels};
-use fwe_backend_hip::device_probe::DEVICE_PROBE_UNIT;
+use fwe_backend_hip::device_probe::{DEVICE_PROBE_ENTRY_POINTS, DEVICE_PROBE_UNIT};
 use fwe_backend_hip::hiprtc::{
     GfxArch, HipKernelBundle, HipTarget, HiprtcCompiler, KernelUnit, hiprtc_version,
 };
@@ -181,22 +181,34 @@ pub fn cmd_verify_hip_rtc(args: &[String]) -> Result<(), Box<dyn std::error::Err
             );
         }
 
-        // Compile the device probe unit and verify both probe entries are exported; the probes
-        // themselves run at backend initialization on hardware.
+        // Compile the device probe unit and verify both probe entries export the probe kernarg
+        // ABI; the probes themselves run at backend initialization on hardware.
         if let Err(msg) = compile_and_check_unit(
             &DEVICE_PROBE_UNIT,
             &compiler,
             target.id(),
             &options,
-            " (probe entries exported)",
+            " (probe kernarg ABI verified)",
             |specs| {
-                if specs.contains_key("fwe_hip_device_probe")
-                    && specs.contains_key("fwe_hip_device_probe_raw_mad")
-                {
-                    Ok(())
-                } else {
-                    Err("probe entries `fwe_hip_device_probe` / `fwe_hip_device_probe_raw_mad` missing from ELF metadata".to_owned())
+                for entry in DEVICE_PROBE_ENTRY_POINTS {
+                    let name = entry
+                        .to_str()
+                        .map_err(|_| "non-UTF-8 probe entry name".to_owned())?;
+                    match specs.get(name) {
+                        Some(specs)
+                            if specs.len() == 2
+                                && specs[0].kind()
+                                    == HipParamKind::GlobalBuffer { writable: false }
+                                && specs[1].kind()
+                                    == HipParamKind::GlobalBuffer { writable: true } => {}
+                        other => {
+                            return Err(format!(
+                                "unexpected probe kernarg ABI for `{name}`: {other:?}"
+                            ));
+                        }
+                    }
                 }
+                Ok(())
             },
         ) {
             failures += 1;

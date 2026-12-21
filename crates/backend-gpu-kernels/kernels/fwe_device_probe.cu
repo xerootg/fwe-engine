@@ -11,9 +11,10 @@
 //   out_u32[4]: minimum subnormal `min_sub * 1.0f` (0x00000001 under IEEE, 0 under FTZ)
 //   out_u32[5]: subnormal addition `min_sub + min_sub` (0x00000002 under IEEE, 0 under FTZ)
 //   out_u32[6]: signed `fwe_dp4a` edge case (`[-128, 127, -1, 64] . [-128, 127, 127, -64] + (-17)`)
-//   out_u32[7]: active wave lane count via `fwe_ballot_sync` popcount across 32 threads
+//   out_u32[7]: lanes the `fwe_ballot_sync` + popcount machinery reports under the fixed
+//               32-thread launch (the wave width itself is refused at target construction)
 
-extern "C" __global__ __launch_bounds__(32) void fwe_hip_device_probe_raw_mad(
+extern "C" __global__ __launch_bounds__(32) void fwe_device_probe_raw_mad(
     const u32* __restrict__ in_u32,
     u32* __restrict__ out_u32
 ) {
@@ -25,7 +26,7 @@ extern "C" __global__ __launch_bounds__(32) void fwe_hip_device_probe_raw_mad(
     }
 }
 
-extern "C" __global__ __launch_bounds__(32) void fwe_hip_device_probe(
+extern "C" __global__ __launch_bounds__(32) void fwe_device_probe(
     const u32* __restrict__ in_u32,
     u32* __restrict__ out_u32
 ) {

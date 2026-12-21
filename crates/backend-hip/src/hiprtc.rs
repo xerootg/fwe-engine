@@ -173,9 +173,9 @@ impl HipTarget {
                 "HIP target lane_width must be 32 (wave64 and 16-lane devices are refused)",
             ));
         }
-        if shared_bytes == 0 {
+        if shared_bytes < DEFAULT_HIP_SHARED_BYTES {
             return Err(BackendError::InvalidCapability(
-                "HIP target shared_bytes must be > 0",
+                "HIP target shared_bytes is below the engine's assumed per-block LDS capacity (DEFAULT_HIP_SHARED_BYTES)",
             ));
         }
         Ok(Self {

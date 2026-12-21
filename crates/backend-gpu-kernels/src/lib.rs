@@ -71,6 +71,10 @@ pub const DEVICE_PROBE_UNIT: KernelUnit = match KernelUnit::new(
     Err(_) => panic!("embedded fwe_device_probe.cu unit must be non-empty"),
 };
 
+/// Every `extern "C" __global__` entry point exported by [`DEVICE_PROBE_UNIT`].
+pub const DEVICE_PROBE_ENTRY_POINTS: [&CStr; 2] =
+    [c"fwe_device_probe_raw_mad", c"fwe_device_probe"];
+
 /// Inputs fed to [`DEVICE_PROBE_UNIT`]: `a`, `b`, `c` for the multiply-add probes (chosen so the
 /// single- and double-rounded results differ by exactly the `2^-46` tail), the subnormal
 /// operands, and the signed-dot edge case.

@@ -10,6 +10,8 @@
 use fwe_backend_gpu_kernels::{DEVICE_PROBE_INPUTS, REQUIRED_WARP_LANES};
 
 pub use fwe_backend_gpu_kernels::DEVICE_PROBE_UNIT;
+
+pub use fwe_backend_gpu_kernels::DEVICE_PROBE_ENTRY_POINTS;
 use fwe_core::backend::BackendError;
 
 /// Verifies a 32-byte readback of the probe kernels' outputs against the same expressions
@@ -59,7 +61,7 @@ pub fn verify_probe_readback(readback: &[u8]) -> Result<DeviceProbeResults, Back
         .zip(DEVICE_PROBE_INPUTS[6].to_le_bytes())
         .map(|(x, y)| i32::from(x as i8) * i32::from(y as i8))
         .sum::<i32>()
-        + i32::from(DEVICE_PROBE_INPUTS[7] as i8);
+        + (DEVICE_PROBE_INPUTS[7] as i32);
     let probes = [
         (
             "raw multiply-add (contraction must be off)",
@@ -127,7 +129,8 @@ pub struct DeviceProbeResults {
     pub subnormal_sum: u32,
     /// Signed 4-byte dot edge case, `28273` when `sudot4` behaves.
     pub sudot4_edge: u32,
-    /// Active lanes in the wave: `32` on a wave32 device.
+    /// Active lanes the ballot machinery reports under the fixed 32-thread launch; the wave
+    /// width itself is refused upstream at target construction.
     pub wave_lanes: u32,
 }
 
@@ -151,7 +154,7 @@ mod tests {
             .zip(DEVICE_PROBE_INPUTS[6].to_le_bytes())
             .map(|(x, y)| i32::from(x as i8) * i32::from(y as i8))
             .sum::<i32>()
-            + i32::from(DEVICE_PROBE_INPUTS[7] as i8);
+            + (DEVICE_PROBE_INPUTS[7] as i32);
         let words = [
             (a * b + c).to_bits(),
             (a * b + c).to_bits(),
@@ -172,8 +175,8 @@ mod tests {
     #[test]
     fn host_expectations_match_the_measured_window_values() -> Result<(), BackendError> {
         let results = verify_probe_readback(&expected_readback())?;
-        // The first on-device arithmetic-profile window measured the same contract values:
-        // unfused `0x00000000`, fused `0x28800000`, subnormals preserved, `sudot4` 28273, wave32.
+        // These are the contract words for the `IeeeLane32` order: unfused `0x00000000`, fused
+        // `0x28800000` (the `2^-46` tail preserved), subnormals intact, `sudot4` edge 28273.
         assert_eq!(results.raw_mad_unfused, 0x0000_0000);
         assert_eq!(results.guarded_mad, 0x0000_0000);
         assert_eq!(results.explicit_fma, 0x2880_0000);

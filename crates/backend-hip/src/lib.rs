@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
-use fwe_backend_gpu_kernels::{DEVICE_PROBE_UNIT, HIP_PRELUDE};
+use fwe_backend_gpu_kernels::{DEVICE_PROBE_ENTRY_POINTS, DEVICE_PROBE_UNIT, HIP_PRELUDE};
 use fwe_core::backend::{
     BackendError, CompiledModule, DeviceAllocator, DeviceCapabilities, DevicePtr, DigestHook,
     FnHandle, HostBuffer, HostKind, KernelArg, KernelUnit, Launch, MemoryTopology, ModuleHandle,
@@ -355,11 +355,6 @@ impl HipBackend {
                 ctx.shared_bytes_per_block(),
                 ctx.unified_memory(),
             )?;
-            if ctx.shared_bytes_per_block() < DEFAULT_HIP_SHARED_BYTES {
-                return Err(BackendError::HardwareUnavailable(
-                    "HIP device shared memory per block is below the engine's assumed per-block LDS capacity",
-                ));
-            }
             let capabilities = DeviceCapabilities::new(
                 DeviceKind::Hip,
                 format!("{} ({})", ctx.device_name(), ctx.arch()),
@@ -437,8 +432,14 @@ impl HipBackend {
         let opts = CompileOptions::engine().with_prelude(HIP_PRELUDE);
         let compiled = compiler.compile(&DEVICE_PROBE_UNIT, self.profile.target().id(), &opts)?;
         let module = self.load_module(&compiled)?;
-        let raw_func = self.function(module, c"fwe_hip_device_probe_raw_mad")?;
-        let func = self.function(module, c"fwe_hip_device_probe")?;
+        // The probe module stays registered for the backend's lifetime: it is loaded once at
+        // initialization and its ELF residency is a few kilobytes.
+        let mut probe_funcs = DEVICE_PROBE_ENTRY_POINTS
+            .iter()
+            .map(|entry| self.function(module, entry))
+            .collect::<Result<Vec<_>, BackendError>>()?;
+        let raw_func = probe_funcs.swap_remove(0);
+        let func = probe_funcs.swap_remove(0);
 
         let mut input_bytes = [0_u8; 32];
         for (dst, word) in input_bytes
@@ -480,8 +481,8 @@ impl HipBackend {
             self.synchronize(StreamHandle::DEFAULT)?;
             self.copy_device_to_host(d_out, &mut out_bytes)
         })();
-        // Cleanup runs in reverse acquisition order; the first cleanup failure is reported and
-        // preferred over the probe error, matching the backend's rollback precedence.
+        // Cleanup runs in reverse acquisition order; a failed cleanup's own error wins over the
+        // probe error, matching the backend's rollback precedence.
         let free_dev_res = self.free_device(d_out);
         let free_host_res = self.free_host(host_inputs);
         let cleanup_res = match free_dev_res {
