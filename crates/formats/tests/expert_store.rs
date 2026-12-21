@@ -5,8 +5,8 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use fwe_formats::expert_store::{
-    ExpertMatrix, ExpertSample, ExpertStore, StoreError, StoreLayout, verify_store,
-    write_store_file,
+    ExpertMatrix, ExpertSample, ExpertStore, StoreError, StoreLayout, release_gguf_pages, sampled,
+    verify_store, write_store_file,
 };
 use fwe_formats::gguf::{GgmlType, ShardedGgufFile};
 use fwe_formats::gguf_writer::{GgufKv, GgufTensorData, write_gguf_file};
@@ -256,6 +256,59 @@ fn verify_names_the_first_corrupt_byte() -> TestResult {
         Err(StoreError::RecordMismatch { place, .. }) => assert_eq!(place, "padding"),
         other => return Err(format!("expected a padding mismatch, got {other:?}").into()),
     }
+    Ok(())
+}
+
+#[test]
+fn one_record_of_every_layer_is_compared_by_a_fixed_rule() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let gguf = ShardedGgufFile::open(&write_fixture(dir.path())?)?;
+    let layout = StoreLayout::plan(&gguf)?;
+    let store_path = dir.path().join("tiny.k3xs");
+    write_store_file(&gguf, &layout, &store_path)?;
+    // With three experts a layer, the rule names expert 1 of layer 1 and expert 2 of layers 3
+    // and 12: the product wraps at 2^32 before the remainder is taken.
+    let named: Vec<(u32, u32)> = sampled(&layout, ExpertSample::OnePerLayer)
+        .map(|(layer, expert)| (layer.layer(), expert))
+        .collect();
+    assert_eq!(named, [(1, 1), (3, 2), (12, 2)]);
+    let first = layout.layer(1).ok_or("layer 1")?;
+    let of = |expert: u64| first.base_offset() + first.record_size() * expert + 7;
+
+    // A changed byte in a record the rule names is refused, naming the layer and the expert.
+    let mut bytes = std::fs::read(&store_path)?;
+    let named_at = usize::try_from(of(1))?;
+    bytes[named_at] ^= 0x01;
+    std::fs::write(&store_path, &bytes)?;
+    let store = ExpertStore::open(&store_path)?;
+    match verify_store(&store, &gguf, ExpertSample::OnePerLayer) {
+        Err(StoreError::RecordMismatch {
+            layer: 1,
+            expert: 1,
+            ..
+        }) => {}
+        other => return Err(format!("expected a record mismatch, got {other:?}").into()),
+    }
+
+    // A changed byte in a record the rule does not name passes the sample, which is why
+    // nothing but the whole store's check proves every record; the sample's pages of the GGUF
+    // are told to be not needed either way.
+    bytes[named_at] ^= 0x01;
+    let other_at = usize::try_from(of(2))?;
+    bytes[other_at] ^= 0x01;
+    std::fs::write(&store_path, &bytes)?;
+    let store = ExpertStore::open(&store_path)?;
+    let report = verify_store(&store, &gguf, ExpertSample::OnePerLayer)?;
+    assert_eq!(report.records, 3);
+    release_gguf_pages(&store, &gguf, ExpertSample::OnePerLayer)?;
+    assert!(matches!(
+        verify_store(&store, &gguf, ExpertSample::All),
+        Err(StoreError::RecordMismatch {
+            layer: 1,
+            expert: 2,
+            ..
+        })
+    ));
     Ok(())
 }
 
