@@ -8,6 +8,7 @@ mod expert_store_cmd;
 mod fpga_call_bench;
 mod fpga_moe_bench;
 mod fpga_queue_bench;
+mod gdn_bench;
 mod gguf_model;
 mod glm5_model;
 mod probe_node;
@@ -91,6 +92,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "bench-bank" => bank_bench::cmd_bench_bank(&args[1..]),
         "bench-cpu" => cmd_bench_cpu(&args[1..]),
         "bench-cuda" => cmd_bench_cuda(&args[1..]),
+        "bench-gdn-mixer" => gdn_bench::cmd_bench_gdn_mixer(&args[1..]),
         "generate" => cmd_generate(&args[1..]),
         "serve" => serve::cmd_serve(&args[1..]),
         "verify-cuda" => {
@@ -159,6 +161,9 @@ fn print_usage() {
     );
     println!(
         "  bench-cuda                         Benchmark all CUDA GEMV kernels and launch overhead"
+    );
+    println!(
+        "  bench-gdn-mixer [--ks 1,8,16,32] [--iters N] [--warmup N]  Benchmark the fused CUDA GDN mixer on Qwen4-35B-A3B shapes"
     );
     println!(
         "  generate <path.gguf|bundle-dir> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use]"
