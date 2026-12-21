@@ -166,11 +166,25 @@ fn head_layout(file: &File, page: PageSize, mode: IoMode) -> Result<StoreLayout,
     let file_len = file.metadata()?.len();
     let block = usize::try_from(STORE_ALIGN)?;
     let mut first = AlignedBytes::zeroed(block, page.bytes())?;
-    read_whole(file, &mut first, 0)?;
+    read_whole(file, &mut first, 0).map_err(head_refusal)?;
     let head_len = StoreLayout::head_len(&first)?;
     let mut head = AlignedBytes::zeroed(head_len, page.bytes())?;
-    read_whole(file, &mut head, 0)?;
+    read_whole(file, &mut head, 0).map_err(head_refusal)?;
     Ok(StoreLayout::from_head(&head, file_len)?)
+}
+
+/// A read of the head of a file open for direct I/O, with a refusal named as one. The system
+/// can serve the open and still refuse the read (`ErrorKind::InvalidInput`); a caller that
+/// falls back to the page cache has to see that as [`Error::DirectIoRefused`] and not as an
+/// I/O error of the file. Every other outcome is returned as it is.
+fn head_refusal(err: Error) -> Error {
+    match err {
+        Error::Io(io) if io.kind() == ErrorKind::InvalidInput => Error::DirectIoRefused {
+            record_bytes: None,
+            source: io,
+        },
+        other => other,
+    }
 }
 
 /// Reads `dst.len()` bytes of `file` at `offset`, whole. A read that stops early, at the end of
@@ -215,6 +229,42 @@ mod tests {
     use fwe_formats::model_bundle::MODEL_BUNDLE_ALIGNMENT;
 
     type TestResult = Result<(), Error>;
+
+    #[test]
+    fn a_refused_read_of_a_head_open_for_direct_io_is_a_refusal_of_direct_io() -> TestResult {
+        let refused = head_refusal(Error::Io(ErrorKind::InvalidInput.into()));
+        assert!(
+            matches!(
+                refused,
+                Error::DirectIoRefused {
+                    record_bytes: None,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        // Any other outcome is returned as it is.
+        let short = head_refusal(Error::ShortRead {
+            expected: 4096,
+            got: 0,
+        });
+        assert!(
+            matches!(
+                short,
+                Error::ShortRead {
+                    expected: 4096,
+                    got: 0
+                }
+            ),
+            "{short:?}"
+        );
+        let broken = head_refusal(Error::Io(ErrorKind::Other.into()));
+        assert!(
+            matches!(&broken, Error::Io(err) if err.kind() == ErrorKind::Other),
+            "{broken:?}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_direct_destination_has_to_start_on_a_page() -> TestResult {

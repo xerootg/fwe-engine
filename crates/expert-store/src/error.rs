@@ -17,9 +17,9 @@ pub enum Error {
     Store(StoreError),
     /// The expert bank refused a routing or a layout.
     Bank(BankError),
-    /// The system will not read this file's records with direct I/O: it does not open the file
-    /// that way (`record_bytes` is `None`), or it insists on blocks larger than the records
-    /// fall on (`record_bytes` is the size it refused).
+    /// The system will not serve this file with direct I/O: it refuses the open, or a read of
+    /// the file's head once open (`record_bytes` is `None`), or it insists on blocks larger
+    /// than the records fall on (`record_bytes` is the size it refused).
     DirectIoRefused {
         record_bytes: Option<u64>,
         source: io::Error,
@@ -76,7 +76,7 @@ impl fmt::Display for Error {
                 ),
                 None => write!(
                     f,
-                    "the system refuses to open this file with direct I/O: {source}"
+                    "the system refuses to serve this file with direct I/O: {source}"
                 ),
             },
             Self::ShortRead { expected, got } => {

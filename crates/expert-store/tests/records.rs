@@ -267,7 +267,15 @@ fn a_direct_read_needs_a_destination_that_starts_on_a_page() -> TestResult {
                 assert_eq!(&around[1..1 + record], &want[..]);
             }
         }
-        // A destination of another length than the record is refused before anything is read.
+        // A destination one byte short of the record is refused before anything is read.
+        assert!(matches!(
+            file.read_record(0, 4, &mut around[1..record]),
+            Err(Error::Store(StoreError::BadRequest {
+                layer: 0,
+                expert: 4
+            }))
+        ));
+        // A destination one byte longer than the record is refused the same way.
         assert!(matches!(
             file.read_record(0, 4, &mut around[..record + 1]),
             Err(Error::Store(StoreError::BadRequest {
