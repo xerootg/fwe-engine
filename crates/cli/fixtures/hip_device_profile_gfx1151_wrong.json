@@ -1,0 +1,19 @@
+{
+  "target_id": "gfx1151",
+  "lane_width": 64,
+  "unified_memory": "true",
+  "shared_bytes_per_block": 65536,
+  "memory_topology": "UnifiedWithCarveOut",
+  "multiprocessor_count": 40,
+  "l2_cache_bytes": 2097152,
+  "probes": {
+    "raw_mad_unfused": "0x00000000",
+    "guarded_mad": "0x00000000",
+    "explicit_fma": "0x00000000",
+    "subnormal_half": "0x00400000",
+    "subnormal_min": "0x00000001",
+    "subnormal_sum": "0x00000002",
+    "sudot4_edge": 28273,
+    "wave_lanes": 64
+  }
+}

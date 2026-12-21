@@ -9,7 +9,8 @@
 use core::ffi::CStr;
 
 use fwe_backend_hip::arena_stream_read_kernel_unit;
-use fwe_backend_hip::code_object::{HipParamKind, parse_code_object_kernels};
+use fwe_backend_hip::code_object::{HipParamKind, HipParamSpec, parse_code_object_kernels};
+use fwe_backend_hip::device_probe::{DEVICE_PROBE_ENTRY_POINTS, DEVICE_PROBE_UNIT};
 use fwe_backend_hip::hiprtc::{
     GfxArch, HipKernelBundle, HipTarget, HiprtcCompiler, KernelUnit, hiprtc_version,
 };
@@ -67,6 +68,31 @@ fn verify_declared_entry_points(
             ));
         }
     }
+    Ok(())
+}
+
+/// Compiles one standalone unit, parses its AMDHSA ELF metadata, runs `check` over the exported
+/// kernel specs, and prints the ok line with `note`; returns the failure message otherwise.
+fn compile_and_check_unit(
+    unit: &KernelUnit,
+    compiler: &HiprtcCompiler,
+    target_id: &str,
+    options: &CompileOptions,
+    note: &str,
+    check: impl FnOnce(&std::collections::HashMap<String, Vec<HipParamSpec>>) -> Result<(), String>,
+) -> Result<(), String> {
+    let compiled = compiler
+        .compile(unit, target_id, options)
+        .map_err(|err| err.to_string())?;
+    let specs = parse_code_object_kernels(compiled.as_bytes())
+        .map_err(|err| format!("ELF metadata parse failed: {err}"))?;
+    check(&specs)?;
+    println!(
+        "ok    {:<18} {:<16} engine    {} bytes ELF{note}",
+        unit.name(),
+        compiled.target(),
+        compiled.as_bytes().len()
+    );
     Ok(())
 }
 
@@ -129,49 +155,68 @@ pub fn cmd_verify_hip_rtc(args: &[String]) -> Result<(), Box<dyn std::error::Err
         // Compile the coarse-grained weight-arena streaming-read unit and verify its AMDHSA ELF
         // metadata marks `src` read-only (`writable: false`) and `block_xor_out` writable.
         let arena_unit = arena_stream_read_kernel_unit()?;
-        match compiler.compile(&arena_unit, target.id(), &options) {
-            Ok(compiled) => match parse_code_object_kernels(compiled.as_bytes()) {
-                Ok(specs_map) => match specs_map.get("fwe_hip_arena_stream_read_u64x2") {
-                    Some(specs)
-                        if specs.len() == 3
-                            && specs[0].kind()
-                                == HipParamKind::GlobalBuffer { writable: false }
-                            && specs[1].kind() == HipParamKind::GlobalBuffer { writable: true }
-                            && specs[2].kind() == HipParamKind::ByValue =>
-                    {
-                        println!(
-                            "ok    {:<18} {:<16} engine    {} bytes ELF (read-only ABI verified)",
-                            arena_unit.name(),
-                            compiled.target(),
-                            compiled.as_bytes().len()
-                        );
-                    }
-                    other => {
-                        failures += 1;
-                        println!(
-                            "FAIL  {:<18} {:<16} engine    unexpected stream-read kernarg ABI: {other:?}",
-                            arena_unit.name(),
-                            target.id()
-                        );
-                    }
-                },
-                Err(err) => {
-                    failures += 1;
-                    println!(
-                        "FAIL  {:<18} {:<16} engine    ELF metadata parse failed: {err}",
-                        arena_unit.name(),
-                        target.id()
-                    );
+        if let Err(msg) = compile_and_check_unit(
+            &arena_unit,
+            &compiler,
+            target.id(),
+            &options,
+            " (read-only ABI verified)",
+            |specs| match specs.get("fwe_hip_arena_stream_read_u64x2") {
+                Some(specs)
+                    if specs.len() == 3
+                        && specs[0].kind() == HipParamKind::GlobalBuffer { writable: false }
+                        && specs[1].kind() == HipParamKind::GlobalBuffer { writable: true }
+                        && specs[2].kind() == HipParamKind::ByValue =>
+                {
+                    Ok(())
                 }
+                other => Err(format!("unexpected stream-read kernarg ABI: {other:?}")),
             },
-            Err(err) => {
-                failures += 1;
-                println!(
-                    "FAIL  {:<18} {:<16} engine    {err}",
-                    arena_unit.name(),
-                    target.id()
-                );
-            }
+        ) {
+            failures += 1;
+            println!(
+                "FAIL  {:<18} {:<16} engine    {msg}",
+                arena_unit.name(),
+                target.id()
+            );
+        }
+
+        // Compile the device probe unit and verify both probe entries export the probe kernarg
+        // ABI; the probes themselves run at backend initialization on hardware.
+        if let Err(msg) = compile_and_check_unit(
+            &DEVICE_PROBE_UNIT,
+            &compiler,
+            target.id(),
+            &options,
+            " (probe kernarg ABI verified)",
+            |specs| {
+                for entry in DEVICE_PROBE_ENTRY_POINTS {
+                    let name = entry
+                        .to_str()
+                        .map_err(|_| "non-UTF-8 probe entry name".to_owned())?;
+                    match specs.get(name) {
+                        Some(specs)
+                            if specs.len() == 2
+                                && specs[0].kind()
+                                    == HipParamKind::GlobalBuffer { writable: false }
+                                && specs[1].kind()
+                                    == HipParamKind::GlobalBuffer { writable: true } => {}
+                        other => {
+                            return Err(format!(
+                                "unexpected probe kernarg ABI for `{name}`: {other:?}"
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ) {
+            failures += 1;
+            println!(
+                "FAIL  {:<18} {:<16} engine    {msg}",
+                DEVICE_PROBE_UNIT.name(),
+                target.id()
+            );
         }
 
         // Verify that a syntax error returns `BackendError::DeviceCodeCompile` with a non-empty log.

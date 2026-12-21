@@ -7,6 +7,8 @@
 
 #[forbid(unsafe_code)]
 pub mod code_object;
+#[forbid(unsafe_code)]
+pub mod device_probe;
 pub mod hiprtc;
 #[forbid(unsafe_code)]
 pub mod memory_plan;
@@ -26,7 +28,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
-use fwe_backend_gpu_kernels::HIP_PRELUDE;
+use fwe_backend_gpu_kernels::{DEVICE_PROBE_ENTRY_POINTS, DEVICE_PROBE_UNIT, HIP_PRELUDE};
 use fwe_core::backend::{
     BackendError, CompiledModule, DeviceAllocator, DeviceCapabilities, DevicePtr, DigestHook,
     FnHandle, HostBuffer, HostKind, KernelArg, KernelUnit, Launch, MemoryTopology, ModuleHandle,
@@ -287,6 +289,7 @@ struct LiveHipState {
     registered_regions: Vec<HipRegisteredRegion>,
     modules: Vec<LoadedHipModule>,
     functions: Vec<ResolvedHipFunction>,
+    probe: Option<device_probe::DeviceProbeResults>,
     stream_bench_fn: Option<FnHandle>,
     next_host_id: u64,
     ctx: Arc<HipContext>,
@@ -366,7 +369,7 @@ impl HipBackend {
                 capabilities,
                 target,
             };
-            Ok(Self {
+            let mut backend = Self {
                 profile,
                 memory_plan,
                 live: LiveHipState {
@@ -379,9 +382,13 @@ impl HipBackend {
                     functions: Vec::new(),
                     stream_bench_fn: None,
                     next_host_id: 1,
+                    probe: None,
                     ctx,
                 },
-            })
+            };
+            let probe = backend.run_device_probes()?;
+            backend.live.probe = Some(probe);
+            Ok(backend)
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -401,6 +408,94 @@ impl HipBackend {
     #[must_use]
     pub const fn memory_plan(&self) -> &HipMemoryPlan {
         &self.memory_plan
+    }
+
+    /// Device profile and arithmetic probe results captured at initialization.
+    #[must_use]
+    pub fn device_probe(&self) -> Option<&device_probe::DeviceProbeResults> {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            self.live.probe.as_ref()
+        }
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            let _ = self;
+            None
+        }
+    }
+
+    /// Compiles and launches the device probe kernels once and verifies every result against the
+    /// host-computed expectation, so an out-of-contract device refuses initialization.
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    fn run_device_probes(&mut self) -> Result<device_probe::DeviceProbeResults, BackendError> {
+        let compiler = HiprtcCompiler::new();
+        let opts = CompileOptions::engine().with_prelude(HIP_PRELUDE);
+        let compiled = compiler.compile(&DEVICE_PROBE_UNIT, self.profile.target().id(), &opts)?;
+        let module = self.load_module(&compiled)?;
+        // The probe module stays registered for the backend's lifetime: it is loaded once at
+        // initialization and its ELF residency is a few kilobytes.
+        let mut probe_funcs = DEVICE_PROBE_ENTRY_POINTS
+            .iter()
+            .map(|entry| self.function(module, entry))
+            .collect::<Result<Vec<_>, BackendError>>()?;
+        let raw_func = probe_funcs.swap_remove(0);
+        let func = probe_funcs.swap_remove(0);
+
+        let mut input_bytes = [0_u8; 32];
+        for (dst, word) in input_bytes
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(fwe_backend_gpu_kernels::DEVICE_PROBE_INPUTS)
+        {
+            *dst = word.to_le_bytes();
+        }
+        let host_inputs = self.alloc_host(32, HostKind::Coherent)?;
+        self.host_slice_mut(host_inputs)?
+            .copy_from_slice(&input_bytes);
+        let in_ptr = host_inputs
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "HIP device probe inputs require a device-mapped coherent host buffer",
+            ))?;
+        let d_out = self.alloc_device(32)?;
+
+        let mut out_bytes = [0_u8; 32];
+        let read_res = (|| -> Result<(), BackendError> {
+            self.launch(
+                raw_func,
+                [1, 1, 1],
+                [32, 1, 1],
+                0,
+                &[KernelArg::DevPtr(in_ptr), KernelArg::DevPtr(d_out)],
+                StreamHandle::DEFAULT,
+            )?;
+            self.launch(
+                func,
+                [1, 1, 1],
+                [32, 1, 1],
+                0,
+                &[KernelArg::DevPtr(in_ptr), KernelArg::DevPtr(d_out)],
+                StreamHandle::DEFAULT,
+            )?;
+            self.synchronize(StreamHandle::DEFAULT)?;
+            self.copy_device_to_host(d_out, &mut out_bytes)
+        })();
+        // Cleanup runs in reverse acquisition order; a failed cleanup's own error wins over the
+        // probe error, matching the backend's rollback precedence.
+        let free_dev_res = self.free_device(d_out);
+        let free_host_res = self.free_host(host_inputs);
+        let cleanup_res = match free_dev_res {
+            Ok(()) => free_host_res,
+            Err(err) => Err(rollback_error_or(err, free_host_res)),
+        };
+        match read_res {
+            Ok(()) => {
+                cleanup_res?;
+                device_probe::verify_probe_readback(&out_bytes)
+            }
+            Err(read_err) => Err(rollback_error_or(read_err, cleanup_res)),
+        }
     }
 
     /// Driver-reported multiprocessor count (on RDNA 3 / 3.5 targets ROCm reports WGP count, e.g.
