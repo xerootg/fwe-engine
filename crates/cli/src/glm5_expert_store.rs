@@ -45,8 +45,6 @@ const POISONED: &str = "the expert bank's lock was poisoned by a panic";
 /// How the bank is sized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BankSize {
-    /// Every record of the store.
-    EveryRecord,
     /// `--expert-bank-mib`: the bank's byte budget, split over its groups.
     Bytes(NonZeroU64),
     /// `--expert-bank-records`: at least this many records in every group, whatever they weigh.
@@ -54,7 +52,8 @@ enum BankSize {
 }
 
 /// The expert store a run reads its routed experts from (`--expert-store`), and the size of its
-/// bank: every record unless a size is given.
+/// bank. The size is never implied: the bank is one region of memory that can be as large as the
+/// model's experts, so a store is opened with a size or not at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExpertStoreOptions {
     path: PathBuf,
@@ -69,14 +68,19 @@ impl CheckedExpertStore {
 }
 
 impl ExpertStoreOptions {
-    /// The bank is sized one way, by bytes or by records; neither says every record.
+    /// The bank is sized one way, by bytes or by records, and never by default.
     pub(crate) fn new(
         path: PathBuf,
         bank_mib: Option<NonZeroU64>,
         bank_records: Option<NonZeroU32>,
     ) -> Result<Self, String> {
         let size = match (bank_mib, bank_records) {
-            (None, None) => BankSize::EveryRecord,
+            (None, None) => {
+                return Err(
+                    "`--expert-store` needs the size of its bank: `--expert-bank-mib N` or `--expert-bank-records N`"
+                        .into(),
+                );
+            }
             (Some(mib), None) => BankSize::Bytes(
                 NonZeroU64::new(
                     mib.get()
@@ -100,7 +104,6 @@ impl ExpertStoreOptions {
     fn budget(&self, groups: &[BankGroupLayout], n_expert: u32, page: u64) -> Result<u64, String> {
         match self.size {
             BankSize::Bytes(bytes) => Ok(bytes.get()),
-            BankSize::EveryRecord => budget_for_records(groups, u32::MAX, n_expert, page),
             BankSize::Records(records) => budget_for_records(groups, records.get(), n_expert, page),
         }
     }
@@ -782,6 +785,11 @@ mod tests {
         Ok(())
     }
 
+    /// A size of the bank in records a group.
+    fn records(n: u32) -> Result<NonZeroU32, String> {
+        NonZeroU32::new(n).ok_or_else(|| "a bank holds at least one record".to_owned())
+    }
+
     /// The stats of a run through the store.
     fn stats(report: &GenerateReport) -> Result<ExpertStoreStats, String> {
         report
@@ -829,12 +837,13 @@ mod tests {
         // page, and a group keeps a slot past its last one.
         let twice_mib =
             (2 * std::fs::metadata(&fixture.store)?.len().div_ceil(1 << 20)).to_string();
-        // (threads, how the bank is asked for): the default, which holds every record, and by
-        // bytes.
+        // (threads, how the bank is asked for). By records, 144: more than any group of the tiny
+        // model's bank has experts, so every record; and by bytes, twice what the store weighs.
+        let every = ["--expert-bank-records", "144"];
         let banks = [
-            vec![],
-            vec![],
+            every.to_vec(),
             vec!["--expert-bank-mib", twice_mib.as_str()],
+            every.to_vec(),
         ];
         for ((threads, bank), gp) in [(1_usize, &banks[0]), (16, &banks[1]), (16, &banks[2])]
             .into_iter()
@@ -912,7 +921,8 @@ mod tests {
         // MoE layer of its pass; nine records a group take more than one for the layers whose
         // experts the prompt's columns select.
         let short = &golden[0];
-        let every = stats(&generate(&fixture, &short.prompt, 64, 16, Some(&[]), &[])?)?;
+        let all = ["--expert-bank-records", "144"];
+        let every = stats(&generate(&fixture, &short.prompt, 64, 16, Some(&all), &[])?)?;
         let nine = stats(&generate(
             &fixture,
             &short.prompt,
@@ -957,7 +967,9 @@ mod tests {
         registry.register(Box::new(StoreLoader("glm5-next")))?;
         // The loader's own failure says the check passed; a store's refusal comes first.
         let load = |path: &Path| -> Result<String, String> {
-            let options = ExpertStoreOptions::new(path.to_owned(), None, None)?;
+            // A size is part of the options; the check never opens the bank, so one record
+            // a group is enough here.
+            let options = ExpertStoreOptions::new(path.to_owned(), None, Some(records(1)?))?;
             Ok(
                 match registry.load_path(
                     &fixture.gguf,
@@ -1032,6 +1044,13 @@ mod tests {
                 "{records} records: {why}"
             );
         }
+        // The size is never implied: a bank can be as large as the model's experts.
+        let why = refused(&[])?;
+        assert!(
+            why.contains("`--expert-store` needs the size of its bank: `--expert-bank-mib N` or `--expert-bank-records N`")
+                && why.contains("usage: fwe generate"),
+            "{why}"
+        );
         let why = refused(&["--expert-bank-records", "8", "--expert-bank-mib", "1"])?;
         assert!(why.contains("each size the bank"), "{why}");
         let bare = run_generate(&[

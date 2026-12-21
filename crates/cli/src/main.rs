@@ -181,7 +181,7 @@ fn print_usage() {
         "  bench-hc-mix [--ks 1,8,16,32] [--iters N] [--warmup N] [--events] [--merged]  Benchmark the fused CUDA HC mix on Qwen4-35B-A3B shapes"
     );
     println!(
-        "  generate <path.gguf|bundle-dir> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs [--expert-bank-mib N | --expert-bank-records N]]"
+        "  generate <path.gguf|bundle-dir> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs (--expert-bank-mib N | --expert-bank-records N)]"
     );
     println!(
         "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
@@ -1038,9 +1038,12 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
     run_generate(args).map(|_| ())
 }
 
+/// How `fwe generate` is called, for the errors that refuse its arguments.
+const GENERATE_USAGE: &str = "usage: fwe generate <path.gguf> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs (--expert-bank-mib N | --expert-bank-records N)]";
+
 pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs [--expert-bank-mib N | --expert-bank-records N]]".into());
+        return Err(GENERATE_USAGE.into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -1260,12 +1263,17 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                 .into(),
         );
     }
+    // The size of the bank is never implied: an expert store comes with it or is refused here,
+    // before any loader runs.
     let expert_store_options = match &expert_store {
-        Some(path) => Some(crate::glm5_expert_store::ExpertStoreOptions::new(
-            PathBuf::from(path),
-            expert_bank_mib,
-            expert_bank_records,
-        )?),
+        Some(path) => Some(
+            crate::glm5_expert_store::ExpertStoreOptions::new(
+                PathBuf::from(path),
+                expert_bank_mib,
+                expert_bank_records,
+            )
+            .map_err(|why| format!("{why}\n{GENERATE_USAGE}"))?,
+        ),
         None => None,
     };
     if prompt.is_some() && prompt_ids_raw.is_some() {

@@ -49,7 +49,7 @@ size is refused when the region is planned.
 ## `fwe generate --expert-store`
 
 ```
-fwe generate <model.gguf> --expert-store <store.k3xs> [--expert-bank-mib N | --expert-bank-records N] ...
+fwe generate <model.gguf> [--expert-store <store.k3xs> (--expert-bank-mib N | --expert-bank-records N)] ...
 ```
 
 Runs GLM-5.3-Flash with its routed experts read from the store through a bank. The run is the
@@ -62,9 +62,11 @@ experts per layer`, the same on every run. A difference is refused naming the la
 expert, and the pages the proof read are released from the page cache. One record of a layer is
 a sample: a change in another record is not seen at load. `fwe verify-store` proves every record.
 
-The bank is sized by bytes (`--expert-bank-mib`), by records (`--expert-bank-records N`, at
-least N in every group, whatever they weigh), or, by default, to hold every record. A bank that
-gives a group fewer records than a token selects is refused. The bank uses the fork's LRU with
+The size of the bank is always said, by bytes (`--expert-bank-mib N`) or by records
+(`--expert-bank-records N`, at least N in every group, whatever they weigh): `--expert-store`
+without either is refused, naming both and the usage. The bank is one region of memory, and on
+the real model every record is about the model's own size. A bank that gives a group fewer
+records than a token selects is refused. The bank uses the fork's LRU with
 no second chance: a plan never fails once it has no more distinct experts than the group has
 slots. The run ends with one line on what it did through the bank: runs made resident, records
 read, records evicted.
