@@ -28,6 +28,17 @@
                                 └─────────────┘
 ```
 
+The expert store sits beside that graph:
+
+```text
+   fwe-core ────────┐          the bank's decisions (`ExpertBank`)
+                    ▼
+   fwe-formats ─▶ fwe-expert-store ─▶ fwe-cli
+   the store's      bank region (mmap, mlock), O_DIRECT
+   format, plain    record reads, read workers
+   reader, writer
+```
+
 `fwe-glm5-fixture` sits outside this graph: a test-asset crate (depends on `fwe-core` and
 `fwe-formats` only) that generates the tiny GLM-5.3-Flash GGUF and carries the llama.cpp fork's
 golds for it. Engine crates use it only as a dev-dependency.
