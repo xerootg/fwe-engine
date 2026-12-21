@@ -2096,7 +2096,19 @@ impl Qwen4Runner {
         let lr = self.dims.lr;
         let eps = self.config.rms_norm_eps();
         let norm_conv = weights.rms_norm_convention();
-
+        let is_ffn = matches!(sublayer, HcSublayer::Ffn);
+        // Accelerated path: the fused kernel norms the raw streams in place (reproducing the
+        // host norm order bit for bit) before the projections.
+        if weights.try_accel_hc_mix(
+            layer,
+            is_ffn,
+            k,
+            &self.scratch.streams[..k * hc_dim],
+            &mut self.scratch.mixed_x[..k * h],
+            &mut self.scratch.hc_alpha[..k * hc],
+        )? {
+            return Ok(());
+        }
         {
             let norm_w = match sublayer {
                 HcSublayer::Attention => weights.hc_attn_norm_weight(layer)?,
@@ -2112,17 +2124,6 @@ impl Qwen4Runner {
                     &mut self.scratch.normed_streams[col * hc_dim..(col + 1) * hc_dim],
                 )?;
             }
-        }
-        let is_ffn = matches!(sublayer, HcSublayer::Ffn);
-        if weights.try_accel_hc_mix(
-            layer,
-            is_ffn,
-            k,
-            &self.scratch.normed_streams[..k * hc_dim],
-            &mut self.scratch.mixed_x[..k * h],
-            &mut self.scratch.hc_alpha[..k * hc],
-        )? {
-            return Ok(());
         }
         match sublayer {
             HcSublayer::Attention => {
@@ -5795,12 +5796,33 @@ mod tests {
             layer: usize,
             is_ffn: bool,
             k: usize,
-            normed_streams: &[f32],
+            streams: &[f32],
             mixed_out: &mut [f32],
             alpha_out: &mut [f32],
         ) -> Result<bool, Qwen4RunnerError> {
             if !self.enabled {
                 return Ok(false);
+            }
+            // The fused kernel norms the raw streams in place; the mock reproduces that with
+            // the host norm so accel-vs-host comparisons stay valid.
+            let norm_w = if is_ffn {
+                self.inner.hc_ffn_norm_weight(layer)?
+            } else {
+                self.inner.hc_attn_norm_weight(layer)?
+            };
+            let norm_conv = self.inner.rms_norm_convention();
+            let eps = self.inner.cfg.rms_norm_eps();
+            let hc_dim = self.inner.cfg.hc_dim();
+            let mut normed_streams = streams.to_vec();
+            for col in 0..k {
+                grouped_rms_norm_with_convention(
+                    &streams[col * hc_dim..(col + 1) * hc_dim],
+                    self.inner.cfg.hyper_connection().count(),
+                    norm_w,
+                    norm_conv,
+                    eps,
+                    &mut normed_streams[col * hc_dim..(col + 1) * hc_dim],
+                )?;
             }
             let h = self.inner.cfg.hidden_size();
             let hc = self.inner.cfg.hyper_connection().count();
@@ -5812,7 +5834,7 @@ mod tests {
             if is_ffn {
                 self.inner.project_hc_ffn_down_inject(
                     layer,
-                    normed_streams,
+                    &normed_streams,
                     k,
                     &mut down,
                     &mut inject,
@@ -5822,7 +5844,7 @@ mod tests {
             } else {
                 self.inner.project_hc_attn_down_inject(
                     layer,
-                    normed_streams,
+                    &normed_streams,
                     k,
                     &mut down,
                     &mut inject,

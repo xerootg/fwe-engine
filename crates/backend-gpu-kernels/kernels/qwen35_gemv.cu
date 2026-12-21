@@ -880,3 +880,40 @@ extern "C" __global__ void fwe_hc_gates_mean_and_alpha(
         }
     }
 }
+
+// Grouped RMS norm over `k` hc-dim stream columns, in place, matching host
+// `grouped_rms_norm_with_convention` bit for bit: one thread per (column, group) accumulates
+// the sum of squares serially in f64 with explicit round-to-nearest mul/add (the host scalar
+// loop never contracts), then the whole block applies the same f64 scale chain per element.
+// `weight_offset` is 0 for effective weights and 1 for zero-centered ones.
+extern "C" __global__ void fwe_hc_grouped_rms_norm(
+    float* __restrict__ streams,
+    const float* __restrict__ weight,
+    u32 group_dim,
+    u32 groups_per_col,
+    float eps,
+    float weight_offset
+) {
+    const u32 col = blockIdx.x / groups_per_col;
+    const u32 g = blockIdx.x - col * groups_per_col;
+    const u64 group_base = (u64)col * ((u64)groups_per_col * (u64)group_dim)
+        + (u64)g * (u64)group_dim;
+
+    __shared__ float inv_rms_s;
+    if (threadIdx.x == 0u) {
+        double mean_sq = 0.0;
+        for (u32 i = 0u; i < group_dim; ++i) {
+            const double xd = (double)streams[group_base + (u64)i];
+            mean_sq = fwe_ieee_add_f64(mean_sq, fwe_ieee_mul_f64(xd, xd));
+        }
+        mean_sq /= (double)group_dim;
+        inv_rms_s = (float)(1.0 / sqrt(mean_sq + (double)eps));
+    }
+    __syncthreads();
+    for (u32 i = threadIdx.x; i < group_dim; i += blockDim.x) {
+        const double x = (double)streams[group_base + (u64)i];
+        const float scale = weight_offset + weight[group_base + (u64)i];
+        streams[group_base + (u64)i] =
+            (float)((double)x * (double)inv_rms_s * (double)scale);
+    }
+}

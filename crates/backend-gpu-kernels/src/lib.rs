@@ -99,7 +99,7 @@ pub const DEVICE_PROBE_INPUTS: [u32; 8] = [
 ];
 
 /// Every `extern "C" __global__` entry point exported across [`SHARED_KERNEL_UNITS`].
-pub const SHARED_ENTRY_POINTS: [&CStr; 28] = [
+pub const SHARED_ENTRY_POINTS: [&CStr; 29] = [
     c"fwe_gemv_f32_k_col",
     c"fwe_gemv_q8_0_k_col",
     c"fwe_gemv_iq4_nl_k_col",
@@ -114,6 +114,7 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 28] = [
     c"fwe_sigmoid_scale_cols_in_place",
     c"fwe_hc_extract_and_scale_silu",
     c"fwe_hc_gates_mean_and_alpha",
+    c"fwe_hc_grouped_rms_norm",
     c"fwe_kv_append_f32",
     c"fwe_kv_append_f16",
     c"fwe_kv_append_q8_0",

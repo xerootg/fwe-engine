@@ -419,6 +419,7 @@ impl HcDownInject {
 #[derive(Debug)]
 struct HcLayerWeights {
     norm: Vec<f32>,
+    norm_cuda: Option<CudaMatrixHandle>,
     down_inject: HcDownInject,
     up: Q4Matrix,
 }
@@ -806,6 +807,26 @@ fn read_f32_conv1d(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Uploads an f32 vector as a single-row F32 device "matrix", giving kernels a flat device
+/// copy (used for the HC per-channel norm weights).
+fn upload_f32_vector(
+    gpu: Option<&mut CudaBackend>,
+    values: &[f32],
+) -> Result<Option<CudaMatrixHandle>, Qwen4GgufError> {
+    let Some(gpu) = gpu else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let handle = gpu
+        .upload_matrix(QuantType::F32, &bytes, values.len(), 1)
+        .map_err(Qwen4GgufError::Backend)?;
+    Ok(Some(handle))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_hc_down_inject(
     gguf: &mut ShardedGgufFile,
     merged_name: &str,
@@ -845,6 +866,7 @@ fn load_block_weights(
 
     let hc_attn_norm =
         read_f32_grouped_norm(gguf, &format!("blk.{il}.hc_attn_norm.weight"), h, hc)?;
+    let hc_attn_norm_cuda = upload_f32_vector(cuda.as_deref_mut(), &hc_attn_norm)?;
     let hc_attn_down_inject = load_hc_down_inject(
         gguf,
         &format!("blk.{il}.hc_attn_down_inject.weight"),
@@ -1066,6 +1088,7 @@ fn load_block_weights(
     };
 
     let hc_ffn_norm = read_f32_grouped_norm(gguf, &format!("blk.{il}.hc_ffn_norm.weight"), h, hc)?;
+    let hc_ffn_norm_cuda = upload_f32_vector(cuda.as_deref_mut(), &hc_ffn_norm)?;
     let hc_ffn_down_inject = load_hc_down_inject(
         gguf,
         &format!("blk.{il}.hc_ffn_down_inject.weight"),
@@ -1201,12 +1224,14 @@ fn load_block_weights(
     Ok(Qwen4BlockWeights {
         hc_attn: HcLayerWeights {
             norm: hc_attn_norm,
+            norm_cuda: hc_attn_norm_cuda,
             down_inject: hc_attn_down_inject,
             up: hc_attn_up,
         },
         mixer,
         hc_ffn: HcLayerWeights {
             norm: hc_ffn_norm,
+            norm_cuda: hc_ffn_norm_cuda,
             down_inject: hc_ffn_down_inject,
             up: hc_ffn_up,
         },
@@ -3730,6 +3755,11 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         mixed_out: &mut [f32],
         alpha_out: &mut [f32],
     ) -> Result<bool, Qwen4RunnerError> {
+        let rms_eps = self.config.rms_norm_eps();
+        let weight_offset = match self.rms_norm_convention() {
+            RmsNormConvention::Effective => 0.0_f32,
+            RmsNormConvention::ZeroCentered => 1.0_f32,
+        };
         let Some(gpu) = self.cuda.as_mut() else {
             return Ok(false);
         };
@@ -3746,6 +3776,9 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             return Err(Qwen4RunnerError::LayerKindMismatch { layer });
         };
         let hc_w = if is_ffn { &blk.hc_ffn } else { &blk.hc_attn };
+        let Some(norm_weight) = hc_w.norm_cuda else {
+            return Ok(false);
+        };
         let di_handles = match &hc_w.down_inject {
             HcDownInject::Merged(Q4Matrix::Cuda { handle, .. }) => {
                 CudaHcDownInjectHandles::Merged(*handle)
@@ -3771,8 +3804,11 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             gpu.execute_qwen4_hc_mix_fused_with_on_submit(
                 di_handles,
                 *h_up,
+                norm_weight,
                 hc,
                 cols,
+                rms_eps,
+                weight_offset,
                 normed_streams,
                 mixed_out,
                 alpha_out,
@@ -3782,8 +3818,11 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             gpu.execute_qwen4_hc_mix_fused(
                 di_handles,
                 *h_up,
+                norm_weight,
                 hc,
                 cols,
+                rms_eps,
+                weight_offset,
                 normed_streams,
                 mixed_out,
                 alpha_out,

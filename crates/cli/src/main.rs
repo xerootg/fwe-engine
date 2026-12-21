@@ -3025,6 +3025,10 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                         inject: i_s_h,
                     }
                 };
+                let hc_norm_w = vec![1.0_f32; hc_dim];
+                let norm_bytes: Vec<u8> = hc_norm_w.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let norm_h = gpu.upload_matrix(QuantType::F32, &norm_bytes, hc_dim, 1)?;
+                const HC_VERIFY_EPS: f32 = 1e-6;
                 for k in [1usize, 3, 10] {
                     let x: Vec<f32> = (0..k * hc_dim)
                         .map(|i| (((k * 29 + i * 5) as f32) * 0.029).cos() * 0.5)
@@ -3034,8 +3038,11 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                     gpu.execute_qwen4_hc_mix_fused(
                         di_h,
                         up_h,
+                        norm_h,
                         hc,
                         ColumnBatch::new(k)?,
+                        HC_VERIFY_EPS,
+                        0.0,
                         &x,
                         &mut gpu_mixed,
                         &mut gpu_alpha,
@@ -3043,6 +3050,16 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                     let inv_hc = 1.0_f32 / (hc as f32);
                     for c in 0..k {
                         let xc = &x[c * hc_dim..(c + 1) * hc_dim];
+                        let mut normed_c = vec![0.0_f32; hc_dim];
+                        fwe_core::ops::grouped_rms_norm_with_convention(
+                            xc,
+                            hc,
+                            &hc_norm_w,
+                            fwe_core::ops::RmsNormConvention::Effective,
+                            HC_VERIFY_EPS,
+                            &mut normed_c,
+                        )?;
+                        let xc = &normed_c[..];
                         let mut down = vec![0.0_f32; lr];
                         for r in 0..lr {
                             let v: f32 = if merged {

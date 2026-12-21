@@ -11,7 +11,6 @@ use std::time::Instant;
 use fwe_backend_cuda::{CudaBackend, CudaHcDownInjectHandles, CudaMatrixHandle};
 use fwe_core::digest::fork_fnv1a64_f32;
 use fwe_core::ggml_quant::QuantType;
-use fwe_core::ops::{RmsNormConvention, grouped_rms_norm_with_convention};
 use fwe_core::qwen4::Qwen4Config;
 use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
@@ -95,7 +94,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 struct HcWeights {
     down_inject: CudaHcDownInjectHandles,
     up: CudaMatrixHandle,
-    norm_weight: Vec<f32>,
+    norm_weight: CudaMatrixHandle,
 }
 
 /// Uploads one production-shaped HC sublayer: separate down (hc_dim -> low rank) and inject
@@ -105,7 +104,7 @@ fn upload_hc_weights(
     gpu: &mut CudaBackend,
     seed: u32,
     merged: bool,
-) -> Result<HcWeights, Box<dyn std::error::Error>> {
+) -> Result<(HcWeights, Vec<f32>), Box<dyn std::error::Error>> {
     let upload = |gpu: &mut CudaBackend,
                   in_dim: usize,
                   out_dim: usize,
@@ -115,9 +114,14 @@ fn upload_hc_weights(
         Ok(gpu.upload_matrix(QuantType::Q8_0, &raw, in_dim, out_dim)?)
     };
     let mut fill = XorShift::new(seed ^ 0x77);
-    let norm_weight: Vec<f32> = (0..HC_DIM)
+    let norm_weight_host: Vec<f32> = (0..HC_DIM)
         .map(|_| 1.0 + 0.01 * fill.next_activation())
         .collect();
+    let norm_bytes: Vec<u8> = norm_weight_host
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let norm_weight = gpu.upload_matrix(QuantType::F32, &norm_bytes, HC_DIM, 1)?;
     let down_inject = if merged {
         CudaHcDownInjectHandles::Merged(upload(gpu, HC_DIM, LOW_RANK + HC_COUNT, seed ^ 0x11)?)
     } else {
@@ -126,11 +130,14 @@ fn upload_hc_weights(
             inject: upload(gpu, HC_DIM, HC_COUNT, seed ^ 0x22)?,
         }
     };
-    Ok(HcWeights {
-        down_inject,
-        up: upload(gpu, LOW_RANK, HC_DIM, seed ^ 0x33)?,
-        norm_weight,
-    })
+    Ok((
+        HcWeights {
+            down_inject,
+            up: upload(gpu, LOW_RANK, HC_DIM, seed ^ 0x33)?,
+            norm_weight,
+        },
+        norm_weight_host,
+    ))
 }
 
 pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -160,13 +167,11 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
         LOW_RANK,
         HC_DIM,
     );
-    let weights = upload_hc_weights(&mut gpu, 0x9e37_79b9, a.merged)?;
+    let (weights, _) = upload_hc_weights(&mut gpu, 0x9e37_79b9, a.merged)?;
     if a.events {
-        println!(
-            "   k tiles |  ms/norms (host) |  ms/fused (median)   p90 |  ms/dev fused | out digest fnv1a64"
-        );
+        println!("   k tiles |  ms/fused (median)   p90 |  ms/dev fused | out digest fnv1a64");
     } else {
-        println!("   k tiles |  ms/norms (host) |  ms/fused (median)   p90 | out digest fnv1a64");
+        println!("   k tiles |  ms/fused (median)   p90 | out digest fnv1a64");
     }
     for &k in &a.ks {
         let cols = ColumnBatch::new(k)?;
@@ -176,34 +181,22 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
         for v in &mut streams {
             *v = fill.next_activation();
         }
-        let mut normed = vec![0.0_f32; streams_len];
         let mut mixed = vec![0.0_f32; k * HIDDEN];
         let mut alpha = vec![0.0_f32; k * HC_COUNT];
-
-        let norm_columns = |normed: &mut [f32]| -> Result<(), Box<dyn std::error::Error>> {
-            for col in 0..k {
-                grouped_rms_norm_with_convention(
-                    &streams[col * HC_DIM..(col + 1) * HC_DIM],
-                    hc_count,
-                    &weights.norm_weight,
-                    RmsNormConvention::Effective,
-                    eps,
-                    &mut normed[col * HC_DIM..(col + 1) * HC_DIM],
-                )?;
-            }
-            Ok(())
-        };
         let fused = |gpu: &mut CudaBackend,
-                     normed: &[f32],
+                     streams: &[f32],
                      mixed: &mut [f32],
                      alpha: &mut [f32]|
          -> Result<(), Box<dyn std::error::Error>> {
             gpu.execute_qwen4_hc_mix_fused(
                 weights.down_inject,
                 weights.up,
+                weights.norm_weight,
                 hc_count,
                 cols,
-                normed,
+                eps,
+                0.0,
+                streams,
                 mixed,
                 alpha,
             )?;
@@ -211,24 +204,15 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
         };
 
         for _ in 0..a.warmup {
-            norm_columns(&mut normed)?;
-            fused(&mut gpu, &normed, &mut mixed, &mut alpha)?;
+            fused(&mut gpu, &streams, &mut mixed, &mut alpha)?;
         }
-        let mut norms_ms = Vec::with_capacity(a.iters);
         let mut fused_ms = Vec::with_capacity(a.iters);
         let mut device_ms = Vec::with_capacity(a.iters);
         let ev_start = a.events.then(|| gpu.create_timing_event()).transpose()?;
         let ev_end = a.events.then(|| gpu.create_timing_event()).transpose()?;
         for _ in 0..a.iters {
-            let start = Instant::now();
-            norm_columns(&mut normed)?;
-            let norms_elapsed = start.elapsed().as_secs_f64() * 1000.0;
-            norms_ms.push(norms_elapsed);
-            if let Some(s) = &ev_start {
-                gpu.record_timing_event(s)?;
-            }
             let fused_start = Instant::now();
-            fused(&mut gpu, &normed, &mut mixed, &mut alpha)?;
+            fused(&mut gpu, &streams, &mut mixed, &mut alpha)?;
             let fused_elapsed = fused_start.elapsed().as_secs_f64() * 1000.0;
             fused_ms.push(fused_elapsed);
             if let Some(e) = &ev_end {
@@ -239,18 +223,15 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
             }
         }
         let digest = fork_fnv1a64_f32(&mixed);
-        let (norm_median, _) = summarize_ms(&mut norms_ms);
         let (fused_median, fused_p90) = summarize_ms(&mut fused_ms);
         let tiles = k.div_ceil(MAX_DECODE_COLUMNS);
         if a.events {
             let (dev_median, _) = summarize_ms(&mut device_ms);
             println!(
-                "{k:>4} {tiles:>5} | {norm_median:>16.3} | {fused_median:>18.3} {fused_p90:>7.3} | {dev_median:>13.3} | {digest:016x}",
+                "{k:>4} {tiles:>5} | {fused_median:>18.3} {fused_p90:>7.3} | {dev_median:>13.3} | {digest:016x}",
             );
         } else {
-            println!(
-                "{k:>4} {tiles:>5} | {norm_median:>16.3} | {fused_median:>18.3} {fused_p90:>7.3} | {digest:016x}",
-            );
+            println!("{k:>4} {tiles:>5} | {fused_median:>18.3} {fused_p90:>7.3} | {digest:016x}",);
         }
     }
     Ok(())

@@ -325,6 +325,7 @@ struct GemvKernels {
     sigmoid_scale_cols_fn: CuFunction,
     hc_extract_scale_silu_fn: CuFunction,
     hc_gates_mean_alpha_fn: CuFunction,
+    hc_grouped_rms_norm_fn: CuFunction,
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -436,6 +437,7 @@ impl CudaBackend {
                 sigmoid_scale_cols_fn: module.get_function(c"fwe_sigmoid_scale_cols_in_place")?,
                 hc_extract_scale_silu_fn: module.get_function(c"fwe_hc_extract_and_scale_silu")?,
                 hc_gates_mean_alpha_fn: module.get_function(c"fwe_hc_gates_mean_and_alpha")?,
+                hc_grouped_rms_norm_fn: module.get_function(c"fwe_hc_grouped_rms_norm")?,
             };
 
             let in_elems = max_in_dim
@@ -2054,26 +2056,34 @@ impl CudaBackend {
         }
     }
 
-    /// Executes Qwen4 Hyper-Connection `down_inject` + `SiLU(down / hc_count)` + `up` +
-    /// `hc_apply_gates_and_mean` + `hc_compute_inject_alpha` back-to-back on the GPU with one H2D,
-    /// one 4x-smaller D2H (`[mixed_out | alpha_out]`), and one stream sync per tile.
+    /// Executes Qwen4 Hyper-Connection grouped RMS norm (in place, on the GPU, reproducing the
+    /// host `grouped_rms_norm_with_convention` reduction order) + `down_inject` +
+    /// `SiLU(down / hc_count)` + `up` + `hc_apply_gates_and_mean` + `hc_compute_inject_alpha`
+    /// back-to-back on the GPU with one H2D, one 4x-smaller D2H (`[mixed_out | alpha_out]`), and
+    /// one stream sync per tile.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_qwen4_hc_mix_fused(
         &mut self,
         down_inject: CudaHcDownInjectHandles,
         up: CudaMatrixHandle,
+        norm_weight: CudaMatrixHandle,
         hc_count: usize,
         columns: ColumnBatch,
-        normed_streams: &[f32],
+        rms_eps: f32,
+        weight_offset: f32,
+        streams: &[f32],
         mixed_out: &mut [f32],
         alpha_out: &mut [f32],
     ) -> Result<(), BackendError> {
         self.execute_qwen4_hc_mix_fused_impl(
             down_inject,
             up,
+            norm_weight,
             hc_count,
             columns,
-            normed_streams,
+            rms_eps,
+            weight_offset,
+            streams,
             mixed_out,
             alpha_out,
             None::<fn()>,
@@ -2087,9 +2097,12 @@ impl CudaBackend {
         &mut self,
         down_inject: CudaHcDownInjectHandles,
         up: CudaMatrixHandle,
+        norm_weight: CudaMatrixHandle,
         hc_count: usize,
         columns: ColumnBatch,
-        normed_streams: &[f32],
+        rms_eps: f32,
+        weight_offset: f32,
+        streams: &[f32],
         mixed_out: &mut [f32],
         alpha_out: &mut [f32],
         on_submit: F,
@@ -2097,9 +2110,12 @@ impl CudaBackend {
         self.execute_qwen4_hc_mix_fused_impl(
             down_inject,
             up,
+            norm_weight,
             hc_count,
             columns,
-            normed_streams,
+            rms_eps,
+            weight_offset,
+            streams,
             mixed_out,
             alpha_out,
             Some(on_submit),
@@ -2111,9 +2127,12 @@ impl CudaBackend {
         &mut self,
         down_inject: CudaHcDownInjectHandles,
         up: CudaMatrixHandle,
+        norm_weight: CudaMatrixHandle,
         hc_count: usize,
         columns: ColumnBatch,
-        normed_streams: &[f32],
+        rms_eps: f32,
+        weight_offset: f32,
+        streams: &[f32],
         mixed_out: &mut [f32],
         alpha_out: &mut [f32],
         on_submit: Option<F>,
@@ -2177,10 +2196,10 @@ impl CudaBackend {
             let k_hc = k
                 .checked_mul(hc_count)
                 .ok_or(BackendError::InvalidCapability("fused HC k*hc overflow"))?;
-            if normed_streams.len() != k_hcdim {
+            if streams.len() != k_hcdim {
                 return Err(BackendError::ActivationSliceLengthMismatch {
                     expected: k_hcdim,
-                    actual: normed_streams.len(),
+                    actual: streams.len(),
                 });
             }
             if mixed_out.len() != k_h {
@@ -2195,7 +2214,7 @@ impl CudaBackend {
                     actual: alpha_out.len(),
                 });
             }
-            if !normed_streams.iter().all(|v| v.is_finite()) {
+            if !streams.iter().all(|v| v.is_finite()) {
                 return Err(BackendError::InvalidCapability(
                     "non-finite activation passed to fused CUDA HC mix",
                 ));
@@ -2254,6 +2273,7 @@ impl CudaBackend {
 
             let mut in_ptr = self.live.dev_in.device_ptr();
             let out_base = self.live.dev_out.device_ptr();
+            let norm_weight_ptr = get_mat(norm_weight)?.buffer.device_ptr();
             let mut inv_hc_f32 = 1.0_f32 / (hc_count as f32);
             let mut h_u32 = h as u32;
             let mut lr_u32 = lr as u32;
@@ -2289,7 +2309,7 @@ impl CudaBackend {
                     .ok_or(BackendError::InvalidCapability("fused HC ptr overflow"))?;
 
                 self.live.pinned_in.as_mut_slice()[..tile_in]
-                    .copy_from_slice(&normed_streams[c0 * hc_dim..(c0 + tile_k) * hc_dim]);
+                    .copy_from_slice(&streams[c0 * hc_dim..(c0 + tile_k) * hc_dim]);
 
                 let mut tile_k_u32 = tile_k as u32;
                 let mut kernel_inject_ptr: CuDevicePtr = match down_inject {
@@ -2309,6 +2329,31 @@ impl CudaBackend {
                         self.live
                             .dev_in
                             .copy_from_host_async(in_bytes, &self.live.stream)?;
+                        let mut norm_streams_ptr = in_ptr;
+                        let mut norm_weight_ptr = norm_weight_ptr;
+                        let mut group_dim_u32 = h as u32;
+                        let mut groups_u32 = hc_count as u32;
+                        let mut norm_eps_f32 = rms_eps;
+                        let mut norm_offset_f32 = weight_offset;
+                        let mut norm_params: [*mut c_void; 6] = [
+                            core::ptr::from_mut(&mut norm_streams_ptr).cast::<c_void>(),
+                            core::ptr::from_mut(&mut norm_weight_ptr).cast::<c_void>(),
+                            core::ptr::from_mut(&mut group_dim_u32).cast::<c_void>(),
+                            core::ptr::from_mut(&mut groups_u32).cast::<c_void>(),
+                            core::ptr::from_mut(&mut norm_eps_f32).cast::<c_void>(),
+                            core::ptr::from_mut(&mut norm_offset_f32).cast::<c_void>(),
+                        ];
+                        // Norms in place on the staged streams: one block per (column, group),
+                        // the block's first thread reproduces the host serial f64 sum order and
+                        // the whole block then applies the identical f64 scale chain.
+                        self.live.module.launch_2d(
+                            self.live.kernels.hc_grouped_rms_norm_fn,
+                            tile_k_u32 * hc_u32,
+                            256,
+                            1,
+                            &self.live.stream,
+                            &mut norm_params,
+                        )?;
                         match down_inject {
                             CudaHcDownInjectHandles::Merged(di) => {
                                 self.enqueue_gemv_on_stream(di, in_ptr, di_raw_ptr, tile_cols)?;
@@ -2397,9 +2442,12 @@ impl CudaBackend {
             let _ = (
                 down_inject,
                 up,
+                norm_weight,
                 hc_count,
                 columns,
-                normed_streams,
+                rms_eps,
+                weight_offset,
+                streams,
                 mixed_out,
                 alpha_out,
                 on_submit,
