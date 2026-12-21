@@ -276,18 +276,29 @@ declare -A free pages
 # The command runs in a session of its own where setsid(1) exists, and writes its session id
 # (the session leader's pid) to session_file: so it is known even once it has ended.
 session_file=
+# The command and the guards start with the lock's descriptor closed: nothing of the job can
+# hold the lock past its end.
 if command -v setsid >/dev/null; then
     session_file=$(mktemp "$dir/.$name.session.XXXXXX")
     setsid --wait --fork sh -c 'echo "$$" > "$1"; shift; exec "$@"' sh "$session_file" "$@" \
-        >> "$log" 2>&1 &
+        >> "$log" 2>&1 9>&- &
     own_session=1
 else
-    "$@" >> "$log" 2>&1 &
+    "$@" >> "$log" 2>&1 9>&- &
     own_session=
 fi
 jobpid=$!
 # session: the command's own session, where it has one; end_command: that session, or the command
 session() { cat "$session_file" 2>/dev/null | head -n 1; }
+# pause SECONDS: a sleep that TERM reaches, so no sleep of a guard outlives the job
+pause() {
+    local sleeper
+    sleep "$1" &
+    sleeper=$!
+    trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM
+    wait "$sleeper"
+    trap - TERM
+}
 end_command() {
     local sid= i
     if [[ $own_session ]]; then
@@ -354,32 +365,33 @@ signal() {
                 stop "NUMA node $n MemFree fell by more than ${node_drop[$n]} GiB"
             fi
         done
-        sleep 10
+        pause 10
     done
-) &
+) 9>&- &
 guard=$!
 decoder=
 if [[ $decode_log ]]; then
     (
         low=0
         while :; do
-            sleep 60
+            pause 60
             now=$(date -u +%FT%T)
             read -r m n <<< "$(decode_median "$(date -u -d "$now 10 minutes ago" +%FT%T)" "$now")"
             echo "$now decode_median_tok_s=$m samples=$n" >> "$dec"
-            if [[ $base != none ]]; then
+            # a minute without a line tells nothing: it neither counts nor clears
+            if [[ $base != none && $m != none ]]; then
                 drop=$(awk -v x="$m" -v b="$base" 'BEGIN { print 100 * (1 - x / b) }')
-            fi
-            if [[ $base != none ]] && over "$drop" "$decode_drop"; then
-                low=$((low + 1))
-            else
-                low=0
+                if over "$drop" "$decode_drop"; then
+                    low=$((low + 1))
+                else
+                    low=0
+                fi
             fi
             if (( low >= decode_minutes )); then
                 stop "decode median $m tok/s over $decode_drop percent below $base for $decode_minutes minutes"
             fi
         done
-    ) &
+    ) 9>&- &
     decoder=$!
 fi
 trap signal HUP TERM INT
