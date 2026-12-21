@@ -412,3 +412,7 @@ workloads.
 | 2026-12-20 | 46ee053 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 35.27 ±0.2% | 20.44 ±0.0% | 48.9 | 51/66 | 4/5 | 17.17 | 3522 | `c79570c55077` | n=3 |
 | 2026-12-20 | 6442dc0 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 47.30 ±0.5% | 25.32 ±0.3% | 39.5 | 73/88 | 44/50 | 16.97 | 3522 | `950ac1a4eea5` | n=3, grouped MoE |
 | 2026-12-20 | 6442dc0 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 40.92 ±0.0% | 21.30 ±0.5% | 47.0 | 51/66 | 4/5 | 17.17 | 3522 | `c79570c55077` | n=3, grouped MoE |
+| 2026-12-21 | 17a6c5b | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 47.32 ±0.9% | 25.09 ±0.7% | 39.9 | 73/88 | 44/50 | 16.97 | 3522 | `950ac1a4eea5` | n=3, gdn-sync A/B side |
+| 2026-12-21 | 17a6c5b | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 40.99 ±0.1% | 21.07 ±0.7% | 47.5 | 51/66 | 4/5 | 17.17 | 3522 | `c79570c55077` | n=3, gdn-sync A/B side |
+| 2026-12-21 | 8157d40 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 47.76 ±0.5% | 25.32 ±0.9% | 39.5 | 73/88 | 44/50 | 16.99 | 3548 | `950ac1a4eea5` | n=3, one sync per GDN mixer call; prefill +0.9% = noise, gdn stage 6.70 -> 6.72 ms/tok unchanged — branch parked |
+| 2026-12-21 | 8157d40 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 40.98 ±0.1% | 21.24 ±1.2% | 47.1 | 51/66 | 4/5 | 17.19 | 3548 | `c79570c55077` | n=3, one sync per GDN mixer call; prefill 0.0%, ids identical |
