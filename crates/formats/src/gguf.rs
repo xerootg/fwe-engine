@@ -978,6 +978,7 @@ impl GgufFile {
 
 /// Byte ranges of mapped shard pages are advised cold at this alignment so the advice stays
 /// page-aligned on every supported OS page size (4 KiB x86 and 64 KiB aarch64).
+#[cfg(target_os = "linux")]
 const RELEASE_PAGE_ALIGN: usize = 64 * 1024;
 
 static NEXT_GGUF_MAP_ID: AtomicU64 = AtomicU64::new(1);
@@ -988,14 +989,14 @@ const MAX_FALLBACK_SHARD_MAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Read-only mapping of a single GGUF shard file (`PROT_READ, MAP_PRIVATE` on Unix).
 ///
-/// On Unix the shard's file descriptor is retained for the mapping's lifetime so page-cache
+/// On Linux the shard's file descriptor is retained for the mapping's lifetime so page-cache
 /// advice (`advise_cold`) can address the file directly.
 struct GgufShardMap {
     #[cfg(unix)]
     ptr: core::ptr::NonNull<u8>,
     #[cfg(unix)]
     len: usize,
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     file: File,
     #[cfg(not(unix))]
     bytes: Box<[u8]>,
@@ -1043,6 +1044,7 @@ impl GgufShardMap {
                 return Ok(Self {
                     ptr: core::ptr::NonNull::dangling(),
                     len: 0,
+                    #[cfg(target_os = "linux")]
                     file: gguf.file,
                 });
             }
@@ -1070,6 +1072,7 @@ impl GgufShardMap {
             Ok(Self {
                 ptr,
                 len,
+                #[cfg(target_os = "linux")]
                 file: gguf.file,
             })
         }
@@ -1115,8 +1118,9 @@ impl GgufShardMap {
     /// when that is unavailable, the clean pages are dropped from the page cache with
     /// `posix_fadvise(POSIX_FADV_DONTNEED)` on the retained file descriptor. Purely a caching
     /// hint: the mapping stays valid and every later read re-faults the identical on-disk bytes.
+    /// Issued on Linux, where `MADV_COLD` exists; on any other system the call does nothing.
     fn advise_cold(&self, start: usize, end: usize) -> Result<(), GgufError> {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
 
@@ -1154,7 +1158,7 @@ impl GgufShardMap {
             // `posix_fadvise` returns its error number directly without setting `errno`.
             Err(GgufError::Io(std::io::Error::from_raw_os_error(dropped)))
         }
-        #[cfg(not(unix))]
+        #[cfg(not(target_os = "linux"))]
         {
             let _ = (start, end);
             Ok(())
@@ -1290,6 +1294,8 @@ impl ShardedGgufMap {
     /// marked cold (`madvise(MADV_COLD)`), falling back to `posix_fadvise(POSIX_FADV_DONTNEED)`
     /// when `madvise` is unavailable. Purely a caching hint — the mapping stays valid and every
     /// later read observes the identical on-disk bytes — so results are unaffected either way.
+    /// Every slice's provenance is checked on every platform; the advice itself is issued on
+    /// Linux only.
     pub fn advise_cold_ranges(&self, slices: &[MappedTensorSlice]) -> Result<(), GgufError> {
         for slice in slices {
             if slice.map_id != self.map_id {
@@ -1563,8 +1569,8 @@ impl ShardedGgufFile {
     }
 
     /// Converts all shards into read-only virtual memory mappings ([`ShardedGgufMap`]), validating
-    /// every tensor's byte range against its owning shard mapping and retaining each shard's open
-    /// file descriptor for page-cache advice for the mapping's lifetime.
+    /// every tensor's byte range against its owning shard mapping. On Linux each shard's open file
+    /// descriptor is retained for page-cache advice for the mapping's lifetime.
     ///
     /// # Safety
     ///
