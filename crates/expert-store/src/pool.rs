@@ -1,7 +1,7 @@
 //! Read workers: a fixed pool of threads that perform the reads of a fill plan.
 //!
-//! [`ReadPool::run`] hands the jobs of one plan to the pool: the calling thread reads alongside
-//! the workers, each job exactly once, and every outcome reaches the [`FillSink`] exactly once,
+//! `ReadPool::run` hands the jobs of one plan to the pool: the calling thread reads alongside
+//! the workers, each job exactly once, and every outcome reaches the `FillSink` exactly once,
 //! on the thread that read it, before `run` returns. A run allocates nothing and takes no lock
 //! on its way. A worker spins before it parks, and a worker whose read or sink panics still
 //! reports its job, so a run is never stranded.
@@ -40,7 +40,8 @@ const MAX_EPOCH: u64 = STATE_EPOCH_MASK >> STATE_ACTIVE_BITS;
 const MAX_WORKERS: usize = (1 << STATE_ACTIVE_BITS) - 1;
 
 /// One record read of a fill plan: [`RecordSource::read_record`] of `(layer, expert)` into
-/// `len` bytes at `dst`.
+/// `len` bytes at `dst`. A job is shared read-only: a run's jobs are read by the caller and by
+/// the workers at once.
 #[derive(Debug, Clone, Copy)]
 pub struct ReadJob {
     layer: u32,
@@ -49,11 +50,22 @@ pub struct ReadJob {
     len: usize,
 }
 
+// SAFETY: a job is a description of where to write a record: a layer, an expert, a pointer and
+// a length. Sharing or moving the description touches no memory. The only thing that could go
+// wrong through it is a write to `dst`, and that carries `new`'s contract: one thread writes a
+// job's destination, the one that claimed the job, and no two jobs of a run overlap. So the
+// description may be read by any number of threads at once.
+unsafe impl Sync for ReadJob {}
+
+// SAFETY: as above. A job moved to another thread is a copy of the description; writing through
+// it is governed by `new`'s contract, not by the thread the description sits on.
+unsafe impl Send for ReadJob {}
+
 impl ReadJob {
     /// # Safety
     ///
     /// The pool reads the job's record straight into `dst`, on one of its threads, during every
-    /// [`ReadPool::run`] that receives the job. Until each such `run` has returned, the caller
+    /// `ReadPool::run` that receives the job. Until each such `run` has returned, the caller
     /// has to make all of this hold:
     ///
     /// - `len` bytes at `dst` are valid for writes (and so `dst` is not dangling for `len > 0`);
@@ -62,9 +74,9 @@ impl ReadJob {
     ///   writes through the pointer behind the borrow checker's back;
     /// - no other job of the same run names bytes that overlap these.
     ///
-    /// [`ReadPool::run`] keeps its side: it returns only after every read it started has ended,
+    /// `ReadPool::run` keeps its side: it returns only after every read it started has ended,
     /// so the caller may use the bytes freely afterwards.
-    pub unsafe fn new(layer: u32, expert: u32, dst: NonNull<u8>, len: usize) -> Self {
+    pub(crate) unsafe fn new(layer: u32, expert: u32, dst: NonNull<u8>, len: usize) -> Self {
         Self {
             layer,
             expert,
@@ -72,18 +84,12 @@ impl ReadJob {
             len,
         }
     }
-
-    /// The expert whose record the job reads.
-    #[must_use]
-    pub const fn expert(self) -> u32 {
-        self.expert
-    }
 }
 
 /// What a [`ReadPool`] reports for the jobs of a run.
-pub trait FillSink: Sync {
+pub(crate) trait FillSink: Sync {
     /// The outcome of job `job`, by its index among the run's jobs: called exactly once for
-    /// every job, on the thread that read it, before [`ReadPool::run`] returns.
+    /// every job, on the thread that read it, before `ReadPool::run` returns.
     fn report(&self, job: usize, result: Result<(), Error>);
 }
 
@@ -98,10 +104,9 @@ struct Run<'a> {
     caller: Thread,
 }
 
-// SAFETY: the references are only followed by the threads a run is handed to, between the
-// run's publication and its withdrawal: the source and the sink are shared there, and the
-// jobs' destinations are disjoint (`ReadJob::new`).
-unsafe impl Send for Run<'_> {}
+// A run is shared read-only between the caller and its workers, and the compiler checks that:
+// every field of `Run` is `Send` and `Sync` once `ReadJob` is (the references to the source
+// and the sink are by their traits), so no impl here claims it.
 
 struct Shared {
     /// `STATE_SHUTDOWN | run counter << STATE_ACTIVE_BITS | workers inside the run`.
@@ -180,9 +185,6 @@ impl Shared {
     }
 }
 
-// `Some(run)` has the run's address, so a pointer to the one is a pointer to the other.
-const _: () = assert!(size_of::<Option<Run<'static>>>() == size_of::<Run<'static>>());
-
 /// A fixed pool of read workers.
 pub struct ReadPool {
     n_threads: usize,
@@ -206,7 +208,7 @@ impl fmt::Debug for ReadPool {
 
 impl ReadPool {
     /// Starts `threads - 1` workers, for `threads` threads that read at once: the thread that
-    /// calls [`ReadPool::run`] reads alongside them.
+    /// calls `ReadPool::run` reads alongside them.
     pub fn new(threads: NonZeroUsize) -> io::Result<Self> {
         let n_threads = threads.get();
         let n_workers = n_threads - 1;
@@ -271,7 +273,7 @@ impl ReadPool {
     /// time.
     ///
     /// When this returns no worker touches a job's destination any more.
-    pub fn run(&mut self, source: &dyn RecordSource, jobs: &[ReadJob], sink: &dyn FillSink) {
+    pub(crate) fn run(&mut self, source: &dyn RecordSource, jobs: &[ReadJob], sink: &dyn FillSink) {
         let shared = self.shared.as_ref();
         if jobs.is_empty() {
             return;
@@ -286,17 +288,21 @@ impl ReadPool {
         // this call: the references are followed only between the publication below and the
         // withdrawal at the end, and this call's arguments outlive it.
         let run = unsafe { mem::transmute::<Run<'_>, Run<'static>>(this) };
-        // The slot holds the run from here until the `take` at the end of this call.
+        // The slot holds the run from here until the `take` at the end of this call. The
+        // pointer handed to the workers is taken from the run itself, so nothing is assumed
+        // about how `Option` is laid out. The run stays in the slot, whole and unchanged, until
+        // that `take`, which comes after every worker left it.
         let cell = self.run.get_mut();
         *cell = Some(run);
-        // SAFETY: the `Some` just stored in the slot is the run, and `Some(run)` has the
-        // run's address (the assertion beside `ReadPool`): the pointer names it. The run stays in the
-        // slot, whole and unchanged, until the `take` at the end of this call, which comes
-        // after every worker left it.
-        let slot = NonNull::from(cell).cast::<Run<'static>>();
+        let Some(slot) = cell.as_mut().map(NonNull::from) else {
+            return;
+        };
         shared.next_job.store(0, Ordering::Relaxed);
         shared.remaining.store(jobs.len(), Ordering::Relaxed);
         shared.caller_sleeping.store(false, Ordering::SeqCst);
+        // Released here: a worker's load of this pointer is what makes the run and the two
+        // counters above visible to it. It is the only synchronisation a worker that notices
+        // the run's counter late ever gets.
         shared.run.store(slot.as_ptr(), Ordering::Release);
         shared.start_run();
         // One job is the caller's own; only the others need a worker.
@@ -401,11 +407,15 @@ fn worker_loop(shared: &Shared, worker: usize) {
             spins = 0;
             shared.enter();
             let run = shared.run.load(Ordering::SeqCst);
-            // SAFETY: the pointer is the caller's, published before the run counter moved and
-            // withdrawn only after every worker that entered has left, which the count read
-            // after the withdrawal guarantees; so the run it names stays whole while this
-            // worker is inside, whether this load came before the withdrawal or names the next
-            // run.
+            // SAFETY: the pointer is the caller's, published with a release store and
+            // withdrawn only after every worker that entered has left (the count read after
+            // the withdrawal, `ReadPool::run`). This load acquires that store, and it is the
+            // only synchronisation this worker has if it noticed the run's counter late: its
+            // view of the slot, of `next_job` and of `remaining` comes through this load and
+            // through nothing else. So the run it names and the counters of that run are whole
+            // and current while this worker is inside. A pointer read after the withdrawal
+            // names no run or the next one, and a load that sees the next run's publication
+            // acquires that one.
             if let Some(run) = unsafe { run.as_ref() } {
                 work(shared, run);
             }
@@ -688,6 +698,17 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_run_is_shared_and_the_pool_moved_between_threads_as_the_compiler_sees_it() {
+        fn is_shared<T: Send + Sync>() {}
+        is_shared::<ReadJob>();
+        is_shared::<Run<'static>>();
+        // The pool is driven by one thread at a time (`run` takes it by a mutable reference),
+        // so it is movable and not shareable; the run it hands out is both.
+        fn is_movable<T: Send>() {}
+        is_movable::<ReadPool>();
     }
 
     #[test]
