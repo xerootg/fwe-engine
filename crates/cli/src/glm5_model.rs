@@ -125,8 +125,6 @@ pub enum Glm5GgufError {
     },
     NonFiniteTensor(String),
     DimensionOverflow,
-    /// A trunk tensor's name does not carry a valid `blk.<index>.` prefix.
-    UnexpectedTensorName(String),
 }
 
 impl fmt::Display for Glm5GgufError {
@@ -175,12 +173,6 @@ impl fmt::Display for Glm5GgufError {
                 write!(f, "non-finite float in GLM-5.3-Flash F32 tensor `{name}`")
             }
             Self::DimensionOverflow => f.write_str("GLM-5.3-Flash tensor dimension overflow"),
-            Self::UnexpectedTensorName(name) => {
-                write!(
-                    f,
-                    "GLM-5.3-Flash tensor `{name}` is not a valid `blk.<index>.<name>` trunk tensor"
-                )
-            }
         }
     }
 }
@@ -849,8 +841,11 @@ impl Glm5GgufModel {
             .checked_mul(hidden)
             .ok_or(Glm5GgufError::DimensionOverflow)?;
         let mut layers = Vec::with_capacity(num_layers);
+        let mut layer_slices: Vec<Vec<MappedTensorSlice>> = Vec::with_capacity(num_layers);
 
         for il in 0..num_layers {
+            // Every record the loader binds from here to the end of this iteration is layer `il`'s.
+            let first_layer_record = loader.records.len();
             let p = |suffix: &str| format!("blk.{il}.{suffix}");
             let attn_norm = loader.load_f32_island(&p("attn_norm.weight"), &[hidden as u64])?;
             let ffn_norm = loader.load_f32_island(&p("ffn_norm.weight"), &[hidden as u64])?;
@@ -1085,6 +1080,12 @@ impl Glm5GgufModel {
                 None => return Err(Glm5GgufError::DimensionOverflow),
             };
 
+            layer_slices.push(
+                loader.records[first_layer_record..]
+                    .iter()
+                    .map(LoadedGlm5Tensor::slice)
+                    .collect(),
+            );
             layers.push(MappedTrunkLayer {
                 hc_attn_fn,
                 hc_attn,
@@ -1099,23 +1100,6 @@ impl Glm5GgufModel {
 
         let f32_island_bytes = loader.f32_island_bytes;
         let loaded_tensors = loader.records;
-        let mut layer_slices: Vec<Vec<MappedTensorSlice>> = vec![Vec::new(); num_layers];
-        for record in &loaded_tensors {
-            let Some((index, _)) = record
-                .name()
-                .strip_prefix("blk.")
-                .and_then(|rest| rest.split_once('.'))
-            else {
-                continue;
-            };
-            let il: usize = index
-                .parse()
-                .map_err(|_| Glm5GgufError::UnexpectedTensorName(record.name().to_owned()))?;
-            let slot = layer_slices
-                .get_mut(il)
-                .ok_or_else(|| Glm5GgufError::UnexpectedTensorName(record.name().to_owned()))?;
-            slot.push(record.slice());
-        }
         // `CpuBackend` only sizes internal scratch for `max_rows`; `for_each_mut` operates directly
         // on caller-provided output slices, so a small scratch footprint (`hidden`) avoids wasting
         // host RAM while spawning the persistent `num_threads` worker pool.
@@ -1151,6 +1135,16 @@ impl Glm5GgufModel {
     /// either way, so this only trades re-fault latency for a smaller resident working set.
     pub fn enable_mmap_release_after_use(&mut self) {
         self.mmap_release_after_use = true;
+    }
+
+    /// Mapped byte ranges of every tensor bound into trunk layer `layer`, in load order.
+    fn layer_slices(&self, layer: usize) -> Result<&[MappedTensorSlice], Glm5RunnerError> {
+        self.store.layer_slices.get(layer).map(Vec::as_slice).ok_or(
+            Glm5RunnerError::LayerOutOfRange {
+                layer,
+                num_layers: self.store.layer_slices.len(),
+            },
+        )
     }
 
     #[must_use]
@@ -1267,12 +1261,7 @@ impl Glm5WeightProvider for Glm5GgufModel {
         if !self.mmap_release_after_use {
             return Ok(());
         }
-        let Some(slices) = self.store.layer_slices.get(layer) else {
-            return Err(Glm5RunnerError::LayerOutOfRange {
-                layer,
-                num_layers: self.store.layer_slices.len(),
-            });
-        };
+        let slices = self.layer_slices(layer)?;
         self.store
             .map
             .advise_cold_ranges(slices)
