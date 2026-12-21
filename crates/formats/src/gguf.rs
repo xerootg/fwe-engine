@@ -1182,6 +1182,10 @@ impl MappedTensorSlice {
 
 /// Provenance-stamped, move-only set of read-only [`DevicePtr`] registrations covering every shard
 /// of a [`ShardedGgufMap`] in a [`DeviceAllocator`]'s address space.
+///
+/// Dropping without calling [`unregister`](Self::unregister) leaves the host registrations and
+/// their memory-plan charges pinned for the allocator's lifetime — `unregister` is the only
+/// release path, so keep the value alive until every consumer of its pointers is done.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RegisteredGgufShards {
     map_id: u64,
@@ -1299,7 +1303,8 @@ impl ShardedGgufMap {
     ///
     /// Fails loudly without fallback if any shard registration fails or returns a writable /
     /// size-mismatched [`DevicePtr`], unregistering the rejected shard and any earlier shards
-    /// before returning; a failed unregister is reported in place of the original error.
+    /// before returning; the rollback continues past an unregister failure so no registration
+    /// is silently abandoned, and its first error is reported in place of the original error.
     pub fn register_shards<A: DeviceAllocator>(
         &self,
         allocator: &mut A,
@@ -1326,9 +1331,10 @@ impl ShardedGgufMap {
                 .into_iter()
                 .chain(core::mem::take(&mut shard_ptrs).into_iter().rev())
             {
-                if let Err(unregister_err) = allocator.unregister_host(ptr) {
+                if let Err(unregister_err) = allocator.unregister_host(ptr)
+                    && rollback_err.is_none()
+                {
                     rollback_err = Some(unregister_err);
-                    break;
                 }
             }
             return Err(rollback_err.unwrap_or(reported));
