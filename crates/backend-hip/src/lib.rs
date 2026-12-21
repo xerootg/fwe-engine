@@ -1799,17 +1799,11 @@ mod device_tests {
         const OUT_DIM: usize = 7;
         const MAX_K: usize = 8;
         const ROWS_PER_BLOCK: u32 = 4;
-        let nb256 = IN_DIM / 256;
-        let cases: [(RowQuantType, IeeeDotWeight, usize, FnHandle); 4] = [
-            (
-                RowQuantType::Q8_0,
-                IeeeDotWeight::Q8_0,
-                34 * (IN_DIM / 32),
-                q8_0_fn,
-            ),
-            (RowQuantType::Q4K, IeeeDotWeight::Q4K, 144 * nb256, q4_k_fn),
-            (RowQuantType::Q5K, IeeeDotWeight::Q5K, 176 * nb256, q5_k_fn),
-            (RowQuantType::Q6K, IeeeDotWeight::Q6K, 210 * nb256, q6_k_fn),
+        let cases: [(IeeeDotWeight, FnHandle); 4] = [
+            (IeeeDotWeight::Q8_0, q8_0_fn),
+            (IeeeDotWeight::Q4K, q4_k_fn),
+            (IeeeDotWeight::Q5K, q5_k_fn),
+            (IeeeDotWeight::Q6K, q6_k_fn),
         ];
 
         let mut acts = vec![0.0_f32; MAX_K * IN_DIM];
@@ -1834,7 +1828,9 @@ mod device_tests {
                 "GEMV activations require a device-mapped coherent host buffer",
             ))?;
 
-        for (qtype, weight, row_bytes, func) in cases {
+        for (weight, func) in cases {
+            let qtype = weight.quant_type();
+            let row_bytes = qtype.row_bytes(IN_DIM)?;
             let mut raw = vec![0_u8; OUT_DIM * row_bytes];
             for r in 0..OUT_DIM {
                 let row = &mut raw[r * row_bytes..(r + 1) * row_bytes];
@@ -1914,13 +1910,17 @@ mod device_tests {
                             expected.to_bits(),
                             "{qtype:?} k={k} column {c} row {r}: device bits differ from the IeeeLane32 row dot"
                         );
-                        if k_idx == 0 {
-                            single_row_out[r] = got_bits;
-                        } else {
-                            assert_eq!(
-                                got_bits, single_row_out[r],
-                                "{qtype:?} k={k} column {c} row {r}: batch composition changed the row bits"
-                            );
+                        // Cross-launch invariance is asserted on column 0; every column's
+                        // batched bits already equal its own k-independent host dot above.
+                        if c == 0 {
+                            if k_idx == 0 {
+                                single_row_out[r] = got_bits;
+                            } else {
+                                assert_eq!(
+                                    got_bits, single_row_out[r],
+                                    "{qtype:?} k={k} row {r}: batch composition changed the row bits"
+                                );
+                            }
                         }
                     }
                 }

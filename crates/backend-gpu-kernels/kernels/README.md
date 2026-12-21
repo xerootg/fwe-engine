@@ -3,7 +3,7 @@
 Device-side `.cu` translation units and per-vendor preludes live in this directory and obey one
 strict boundary:
 
-- Shared `.cu` files (`qwen35_gemv.cu`, `qwen35_state.cu`, `qsa_bench.cu`) contain only minimal
+- Shared `.cu` files (`qwen35_gemv.cu`, `qwen35_state.cu`, `qsa_bench.cu`, `glm_mmvq.cu`, `fwe_device_probe.cu`) contain only minimal
   `extern "C" __global__` compute loops and `__device__` helpers written against the portable
   `FWE_*` / `fwe_*` prelude contract.
 - Zero C++ host orchestration, zero external `#include` headers, zero inline vendor ISA assembly,

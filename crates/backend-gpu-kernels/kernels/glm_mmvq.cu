@@ -1,5 +1,6 @@
 // Dense GEMV in the `IeeeLane32` reference order over `Q8_1`-encoded activations for Q8_0,
-// Q4_K, Q5_K, and Q6_K weights, K output columns 1..=8.
+// Q4_K, Q5_K, and Q6_K weights, K output columns 1..=8. The remaining `IeeeDotWeight`
+// sequences (Q2_K, Q3_K, IQ2_XS, IQ3_XXS, IQ4_XS) have no device counterpart in this unit yet.
 //
 // Every lane reproduces its host sequence from `fwe_core::ieee_lane32` exactly: the same
 // lane-to-block mapping, the same integer dot products, the same `f16` scale reads, explicit
@@ -15,16 +16,6 @@ __device__ __forceinline__ u16 glm_load_u16_le(const u8* p) {
 
 __device__ __forceinline__ float glm_f16_le(const u8* p) {
     return fwe_f16_to_f32(glm_load_u16_le(p));
-}
-
-__device__ __forceinline__ void glm_get_scale_min_k4(int j, const u8* q, u8* d, u8* m) {
-    if (j < 4) {
-        *d = q[j] & 63u;
-        *m = q[j + 4] & 63u;
-    } else {
-        *d = (q[j + 4] & 0x0fu) | ((q[j - 4] >> 6) << 4);
-        *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
-    }
 }
 
 template <int K>
@@ -89,8 +80,8 @@ __device__ __forceinline__ void glm_gemv_q8_0_impl(
 
 // ------ Q4_K / Q5_K: 16 lanes per 256-element super-block (`t = lane % 16`, 4 quant groups) ------
 
-template <int K>
-__device__ __forceinline__ void glm_gemv_q4_k_impl(
+template <int K, u32 ROW_STRIDE, u32 QS_OFF, bool HAS_HIGH>
+__device__ __forceinline__ void glm_gemv_q45_k_impl(
     const u8* __restrict__ weights,
     const u8* __restrict__ y_q8_1,
     float* __restrict__ output,
@@ -101,7 +92,7 @@ __device__ __forceinline__ void glm_gemv_q4_k_impl(
 ) {
     const u32 nb = in_dim / 256u;
     const u64 y_row_bytes = (u64)nb * 8ull * 36ull;
-    const u8* row_ptr = weights + (u64)row * (u64)nb * 144ull;
+    const u8* row_ptr = weights + (u64)row * (u64)nb * ROW_STRIDE;
     const u32 kbx0 = lane / 16u;
     const u32 t = lane % 16u;
     const u32 q_group = t / 4u;
@@ -112,11 +103,12 @@ __device__ __forceinline__ void glm_gemv_q4_k_impl(
     for (int c = 0; c < K; ++c) acc[c] = 0.0f;
 
     for (u32 kbx = kbx0; kbx < nb; kbx += step) {
-        const u8* wb = row_ptr + (u64)kbx * 144ull;
+        const u8* wb = row_ptr + (u64)kbx * ROW_STRIDE;
         const float d = glm_f16_le(wb);
         const float dmin = glm_f16_le(wb + 2);
         const u8* scales = wb + 4;
-        const u8* qs_group = wb + 16u + 32u * q_group;
+        [[maybe_unused]] const u8* qh = wb + 16;
+        const u8* qs_group = wb + QS_OFF + 32u * q_group;
         #pragma unroll
         for (int c = 0; c < K; ++c) {
             const u8* y_base = y_q8_1 + (u64)c * y_row_bytes;
@@ -127,76 +119,7 @@ __device__ __forceinline__ void glm_gemv_q4_k_impl(
                 const u32 s = 2u * q_group + (u32)i;
                 u8 sc;
                 u8 m;
-                glm_get_scale_min_k4((int)s, scales, &sc, &m);
-                const u8* yb = y_base + (u64)(8u * kbx + s) * 36ull;
-                const float d8 = glm_f16_le(yb);
-                const u32 shift = 4u * (u32)i;
-                int dot1 = 0;
-                int dot2 = 0;
-                #pragma unroll
-                for (int half = 0; half < 2; ++half) {
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const u32 pos = 16u * (u32)half + sub + (u32)k;
-                        const int w_nib = (int)((qs_group[pos] >> shift) & 0x0fu);
-                        const int yq = (int)(i8)fwe_ldg(yb + 4u + pos);
-                        dot1 += w_nib * yq;
-                        dot2 += yq;
-                    }
-                }
-                const float xd = (float)(dot1 * (int)sc);
-                const float xm = (float)(dot2 * (int)m);
-                sumf_d = fwe_fma_f32(d8, xd, sumf_d);
-                sumf_m = fwe_fma_f32(d8, xm, sumf_m);
-            }
-            const float term_min = fwe_ieee_mul_f32(dmin, sumf_m);
-            const float block_val = fwe_fma_f32(d, sumf_d, -term_min);
-            acc[c] = fwe_ieee_add_f32(acc[c], block_val);
-        }
-    }
-    glm_store_columns(acc, lane, row, out_dim, output);
-}
-
-template <int K>
-__device__ __forceinline__ void glm_gemv_q5_k_impl(
-    const u8* __restrict__ weights,
-    const u8* __restrict__ y_q8_1,
-    float* __restrict__ output,
-    u32 in_dim,
-    u32 out_dim,
-    u32 row,
-    u32 lane
-) {
-    const u32 nb = in_dim / 256u;
-    const u64 y_row_bytes = (u64)nb * 8ull * 36ull;
-    const u8* row_ptr = weights + (u64)row * (u64)nb * 176ull;
-    const u32 kbx0 = lane / 16u;
-    const u32 t = lane % 16u;
-    const u32 q_group = t / 4u;
-    const u32 sub = 4u * (t % 4u);
-    const u32 step = 2u;
-    float acc[K];
-    #pragma unroll
-    for (int c = 0; c < K; ++c) acc[c] = 0.0f;
-
-    for (u32 kbx = kbx0; kbx < nb; kbx += step) {
-        const u8* wb = row_ptr + (u64)kbx * 176ull;
-        const float d = glm_f16_le(wb);
-        const float dmin = glm_f16_le(wb + 2);
-        const u8* scales = wb + 4;
-        const u8* qh = wb + 16;
-        const u8* qs_group = wb + 48u + 32u * q_group;
-        #pragma unroll
-        for (int c = 0; c < K; ++c) {
-            const u8* y_base = y_q8_1 + (u64)c * y_row_bytes;
-            float sumf_d = 0.0f;
-            float sumf_m = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const u32 s = 2u * q_group + (u32)i;
-                u8 sc;
-                u8 m;
-                glm_get_scale_min_k4((int)s, scales, &sc, &m);
+                fwe_get_scale_min_k4((int)s, scales, &sc, &m);
                 const u8* yb = y_base + (u64)(8u * kbx + s) * 36ull;
                 const float d8 = glm_f16_le(yb);
                 const u32 shift = 4u * (u32)i;
@@ -208,7 +131,9 @@ __device__ __forceinline__ void glm_gemv_q5_k_impl(
                     for (int k = 0; k < 4; ++k) {
                         const u32 pos = 16u * (u32)half + sub + (u32)k;
                         const int low = (int)((qs_group[pos] >> shift) & 0x0fu);
-                        const int high = (int)(((qh[pos] >> s) & 0x01u) << 4);
+                        const int high = HAS_HIGH
+                            ? (int)(((qh[pos] >> s) & 0x01u) << 4)
+                            : 0;
                         const int yq = (int)(i8)fwe_ldg(yb + 4u + pos);
                         dot1 += (low | high) * yq;
                         dot2 += yq;
@@ -289,6 +214,36 @@ __device__ __forceinline__ void glm_gemv_q6_k_impl(
         }
     }
     glm_store_columns(acc, lane, row, out_dim, output);
+}
+
+template <int K>
+__device__ __forceinline__ void glm_gemv_q4_k_impl(
+    const u8* __restrict__ weights,
+    const u8* __restrict__ y_q8_1,
+    float* __restrict__ output,
+    u32 in_dim,
+    u32 out_dim,
+    u32 row,
+    u32 lane
+) {
+    glm_gemv_q45_k_impl<K, 144u, 16u, false>(
+        weights, y_q8_1, output, in_dim, out_dim, row, lane
+    );
+}
+
+template <int K>
+__device__ __forceinline__ void glm_gemv_q5_k_impl(
+    const u8* __restrict__ weights,
+    const u8* __restrict__ y_q8_1,
+    float* __restrict__ output,
+    u32 in_dim,
+    u32 out_dim,
+    u32 row,
+    u32 lane
+) {
+    glm_gemv_q45_k_impl<K, 176u, 48u, true>(
+        weights, y_q8_1, output, in_dim, out_dim, row, lane
+    );
 }
 
 #define GLM_DISPATCH_K_COL(FN, ...) \
