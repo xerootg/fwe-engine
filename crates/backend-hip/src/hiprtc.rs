@@ -570,8 +570,8 @@ mod tests {
         assert!(HipTarget::new(arch, 32, 0, true).is_err());
 
         let bundle = HipKernelBundle;
-        assert_eq!(bundle.units().len(), 3);
-        assert_eq!(bundle.entry_points().len(), 24);
+        assert_eq!(bundle.units().len(), 4);
+        assert_eq!(bundle.entry_points().len(), 28);
         assert_eq!(bundle.prelude(&target), HIP_PRELUDE);
 
         let compiler = HiprtcCompiler::new();

@@ -567,9 +567,9 @@ mod tests {
         assert!(CudaTarget::new(ComputeArch::new(8, 6)?, 32, 0, false).is_err());
 
         let bundle = CudaKernelBundle;
-        assert_eq!(bundle.units().len(), 3);
+        assert_eq!(bundle.units().len(), 4);
         let entries = bundle.entry_points();
-        assert_eq!(entries.len(), 24);
+        assert_eq!(entries.len(), 28);
         for (i, &sym) in entries.iter().enumerate() {
             assert!(!sym.to_bytes().is_empty());
             assert!(
