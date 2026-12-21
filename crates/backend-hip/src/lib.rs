@@ -1845,19 +1845,21 @@ mod device_tests {
         let iq2_grid_host = hip.alloc_host(iq2_grid_bytes.len(), HostKind::Coherent)?;
         hip.host_slice_mut(iq2_grid_host)?
             .copy_from_slice(&iq2_grid_bytes);
-        let iq2_grid_ptr = iq2_grid_host
-            .mapped_device_ptr()
-            .ok_or(BackendError::InvalidCapability(
-                "the IQ2_XS grid requires a device-mapped coherent host buffer",
-            ))?;
+        let iq2_grid_ptr =
+            iq2_grid_host
+                .mapped_device_ptr()
+                .ok_or(BackendError::InvalidCapability(
+                    "the IQ2_XS grid requires a device-mapped coherent host buffer",
+                ))?;
         let iq3_grid_host = hip.alloc_host(iq3_grid_bytes.len(), HostKind::Coherent)?;
         hip.host_slice_mut(iq3_grid_host)?
             .copy_from_slice(&iq3_grid_bytes);
-        let iq3_grid_ptr = iq3_grid_host
-            .mapped_device_ptr()
-            .ok_or(BackendError::InvalidCapability(
-                "the IQ3_XXS grid requires a device-mapped coherent host buffer",
-            ))?;
+        let iq3_grid_ptr =
+            iq3_grid_host
+                .mapped_device_ptr()
+                .ok_or(BackendError::InvalidCapability(
+                    "the IQ3_XXS grid requires a device-mapped coherent host buffer",
+                ))?;
         let y_host = hip.alloc_host(y_q8_1.len(), HostKind::Coherent)?;
         hip.host_slice_mut(y_host)?.copy_from_slice(&y_q8_1);
         let y_ptr = y_host
@@ -1881,14 +1883,7 @@ mod device_tests {
                     _ => 0x0001,
                 };
                 for sb in row.chunks_exact_mut(qtype.block_bytes()) {
-                    fwe_core::ggml_quant::write_block_scale_headers(
-                        qtype,
-                        sb,
-                        scale_f16,
-                        0x2800,
-                    );
-                }
-                    _ => unreachable!("case table holds only the nine IeeeDotWeight types"),
+                    fwe_core::ggml_quant::write_block_scale_headers(qtype, sb, scale_f16, 0x2800);
                 }
             }
             let w_host = hip.alloc_host(raw.len(), HostKind::Coherent)?;

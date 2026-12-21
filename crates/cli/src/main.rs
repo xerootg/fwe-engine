@@ -1927,7 +1927,6 @@ fn cmd_verify_cuda() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                 }
-                _ => {}
             }
         }
 

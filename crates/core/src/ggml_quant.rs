@@ -653,6 +653,7 @@ pub fn write_block_scale_headers(qtype: QuantType, blk: &mut [u8], scale_bits: u
     match qtype {
         QuantType::F32 | QuantType::F16 | QuantType::Bf16 => {}
         QuantType::Q8_0
+        | QuantType::Iq2Xs
         | QuantType::Iq4Nl
         | QuantType::Iq3S
         | QuantType::Iq4Xs
