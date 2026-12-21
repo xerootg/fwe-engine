@@ -181,9 +181,10 @@ each fixture at 1 and at 16 threads, twice; the exit status is 0 when every prom
 
 On a machine that serves at the same time, start each command of a run through
 `guarded_job.sh`, one small command per job. It holds a lock, waits until no job of ours ran
-for ten minutes, writes the server's decode median of those minutes into the log, refuses to
+for ten minutes, writes what the server decoded in those minutes into the log, refuses to
 start unless each watched NUMA node has the room asked for, logs the memory every ten seconds
-and the decode median every minute, and stops the command when a limit is reached. After the
+and the server's decode every minute (its aggregate and per-request median, the slots a minute
+beside them), and stops the command when a limit is reached. After the
 command it ends whatever it left running, runs `--after` and writes the memory state again:
 
 ```sh

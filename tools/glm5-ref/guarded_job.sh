@@ -33,14 +33,22 @@
 #   --file-pages NODE A B node NODE (watched from here on): not started with A GiB of file pages
 #                         or more, stopped over B
 #   --decode-log CMD      a shell command that prints the log of the work that must not be slowed,
-#                         for example "sudo -n tail -c 8000000 /var/log/<file>". Read every minute:
-#                         the median of its lines' "tokens per second" (those of "eval time ="
-#                         lines, not "prompt eval time" ones) stamped in the ten minutes before
-#                         goes to decode-NAME.log, and the one before the job goes to NAME.log
-#                         before the job starts. A line is stamped with a leading UTC timestamp,
-#                         YYYY-MM-DDTHH:MM:SS, as container logs are.
-#   --decode-drop PCT     stopped when that median stays under 100 - PCT percent of the one before
-#                         the job for --decode-minutes minutes (default 20)
+#                         for example "sudo -n tail -c 8000000 /var/log/<file>". Read every minute.
+#                         Its "eval time =" lines (not "prompt eval time" ones) say how fast that
+#                         work decodes: each is stamped with a leading UTC timestamp,
+#                         YYYY-MM-DDTHH:MM:SS, as container logs are, and carries "id <slot>". The
+#                         aggregate of a window is, per minute of the window, the sum over its
+#                         lines of the line's tokens per second times the number of slots with a
+#                         line in the line's minute: more slots at a lower speed each is not a
+#                         fall. The per-request median and the slots a minute go to the log
+#                         beside it.
+#   --decode-drop PCT     the baseline is the aggregate of the ten minutes before the job. Once a
+#                         minute the window is the last ten minutes, or the time since the job
+#                         started when that is shorter. The job is stopped when the aggregate is
+#                         under 100 - PCT percent of the baseline, or the per-request median is
+#                         while the slots a minute are the same, on --decode-minutes samples in a
+#                         row, and never before three samples with a line. A job that ends with
+#                         fewer is logged as too short to judge (default 20)
 #   --decode-minutes N    (default 5)
 #   --detach              NAME is a new tmux session that runs the job, not this shell
 # NAME.log gets the state before and after, COMMAND's output and, every ten seconds, MemAvailable,
@@ -199,14 +207,54 @@ node_kb() { awk -v n="$1" -v c="$2" '$1 == "Node" && $2 == n && $3 == c ":" { pr
 gib() { awk -v kb="$1" 'BEGIN { printf "%.2f", kb / 1048576 }'; }
 # over A B: is A over B, as decimal numbers
 over() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a > b) }'; }
-# decode_median SINCE UNTIL: the median speed of the lines stamped in [SINCE, UNTIL), and how many
-decode_median() {
+# decode_stats SINCE UNTIL MINUTES: what the "eval time =" lines stamped in [SINCE, UNTIL) say
+# about the server's decode, per minute of the MINUTES the window lasts:
+#   AGGREGATE PER_REQUEST_MEDIAN SLOTS_A_MINUTE LINES, or "none 0 0 0" without a line.
+# The aggregate is the sum of each line's tokens per second times the number of slots with a
+# line in its minute; the slots a minute is the median over the minutes with a line.
+decode_stats() {
     bash -c "$decode_log" 2>/dev/null |
-        awk -v a="$1" -v b="$2" \
-            '/ eval time = / && !/prompt eval time/ && substr($1, 1, 19) >= a && substr($1, 1, 19) < b { print $(NF - 3) }' |
-        sort -g |
-        awk '{ v[NR] = $1 } END { if (NR) printf "%.2f %d\n", v[int((NR + 1) / 2)], NR; else print "none 0\n" }'
+        awk -v a="$1" -v b="$2" -v minutes="$3" '
+            / eval time = / && !/prompt eval time/ && substr($1, 1, 19) >= a && substr($1, 1, 19) < b {
+                m = substr($1, 12, 5)
+                slot = ""
+                for (i = 1; i < NF; i++) if ($i == "id") { slot = $(i + 1); break }
+                n++
+                v[n] = $(NF - 3) + 0
+                at[n] = m
+                if (!((m, slot) in slot_seen)) {
+                    slot_seen[m, slot] = 1
+                    slots_in[m]++
+                }
+                if (!(m in minute_seen)) {
+                    minute_seen[m] = 1
+                    k++
+                    s[k] = m
+                }
+            }
+            END {
+                if (!n) {
+                    print "none 0 0 0"
+                    exit
+                }
+                for (i = 1; i <= n; i++) aggregate += v[i] * slots_in[at[i]]
+                for (i = 1; i <= k; i++) s[i] = slots_in[s[i]]
+                for (i = 1; i < n; i++) for (j = i + 1; j <= n; j++) if (v[i] > v[j]) { x = v[i]; v[i] = v[j]; v[j] = x }
+                for (i = 1; i <= k; i++) for (j = i + 1; j <= k; j++) if (s[i] > s[j]) { x = s[i]; s[i] = s[j]; s[j] = x }
+                printf "%.2f %.2f %d %d\n", aggregate / minutes, v[int((n + 1) / 2)], s[int((k + 1) / 2)], n
+            }'
 }
+# decode_window NOW: "SINCE MINUTES" of the window that ends at NOW: the last ten minutes, or the
+# time since the job started when that is shorter
+decode_window() {
+    local now_epoch since_epoch
+    now_epoch=$(date -u -d "$1" +%s)
+    since_epoch=$(( now_epoch - 600 ))
+    (( since_epoch >= start_epoch )) || since_epoch=$start_epoch
+    echo "$(date -u -d "@$since_epoch" +%FT%T) $(( (now_epoch - since_epoch + 59) / 60 ))"
+}
+# drop_of BEFORE NOW: how many percent NOW is under BEFORE
+drop_of() { awk -v b="$1" -v x="$2" 'BEGIN { print 100 * (1 - x / b) }'; }
 # scope_line: the job's own scope as its cgroup tells it (file pages and memory in use from
 # memory.stat, the times over the high limit from memory.events), when it has a scope and the
 # files can be read
@@ -263,9 +311,15 @@ if [[ $refused ]]; then
     exit 3
 fi
 start_stamp=$(date -u +%FT%T)
+start_epoch=$(date -u -d "$start_stamp" +%s)
+base_agg=none base_req=none base_slots=0
 if [[ $decode_log ]]; then
-    read -r base base_n <<< "$(decode_median "$(date -u -d "$start_stamp 10 minutes ago" +%FT%T)" "$start_stamp")"
-    echo "decode median of the ten minutes before: $base tok/s over $base_n samples" | tee -a "$log" "$dec"
+    read -r base_agg base_req base_slots base_lines <<< "$(decode_stats "$(date -u -d "$start_stamp 10 minutes ago" +%FT%T)" "$start_stamp" 10)"
+    if [[ $base_agg == none ]]; then
+        echo "decode of the ten minutes before: no timing line, so there is no baseline to judge by" | tee -a "$log" "$dec"
+    else
+        echo "decode aggregate of the ten minutes before: $base_agg tok/s a minute (per-request median $base_req, slots a minute $base_slots, $base_lines lines)" | tee -a "$log" "$dec"
+    fi
 fi
 declare -A free_at_start
 for n in "${nodes[@]}"; do
@@ -373,22 +427,31 @@ decoder=
 if [[ $decode_log ]]; then
     (
         low=0
+        samples=0
         while :; do
             pause 60
             now=$(date -u +%FT%T)
-            read -r m n <<< "$(decode_median "$(date -u -d "$now 10 minutes ago" +%FT%T)" "$now")"
-            echo "$now decode_median_tok_s=$m samples=$n" >> "$dec"
+            read -r since minutes <<< "$(decode_window "$now")"
+            read -r agg req slots lines <<< "$(decode_stats "$since" "$now" "$minutes")"
+            echo "$now decode_aggregate_tok_s=$agg per_request_median_tok_s=$req slots_a_minute=$slots lines=$lines window_minutes=$minutes" >> "$dec"
             # a minute without a line tells nothing: it neither counts nor clears
-            if [[ $base != none && $m != none ]]; then
-                drop=$(awk -v x="$m" -v b="$base" 'BEGIN { print 100 * (1 - x / b) }')
-                if over "$drop" "$decode_drop"; then
-                    low=$((low + 1))
-                else
-                    low=0
-                fi
+            if (( lines == 0 )); then
+                continue
             fi
-            if (( low >= decode_minutes )); then
-                stop "decode median $m tok/s over $decode_drop percent below $base for $decode_minutes minutes"
+            samples=$((samples + 1))
+            fallen=
+            if [[ $base_agg != none ]] && over "$(drop_of "$base_agg" "$agg")" "$decode_drop"; then
+                fallen="the decode aggregate $agg tok/s a minute against $base_agg before"
+            elif [[ $base_req != none && $slots == "$base_slots" ]] && over "$(drop_of "$base_req" "$req")" "$decode_drop"; then
+                fallen="the decode per-request median $req tok/s against $base_req before at the same $slots slots a minute"
+            fi
+            if [[ $fallen ]]; then
+                low=$((low + 1))
+            else
+                low=0
+            fi
+            if (( low >= decode_minutes && samples >= 3 )); then
+                stop "$fallen, over $decode_drop percent on $low samples in a row"
             fi
         done
     ) 9>&- &
@@ -423,11 +486,25 @@ fi
 end_stamp=$(date -u +%FT%T)
 state "end $name, exit $status" >> "$log"
 if [[ $decode_log ]]; then
-    read -r during during_n <<< "$(decode_median "$start_stamp" "$end_stamp")"
-    echo "decode median during the job: $during tok/s over $during_n samples" | tee -a "$log" "$dec"
-    if [[ $base != none && $during != none ]]; then
-        drop=$(awk -v b="$base" -v d="$during" 'BEGIN { printf "%.0f", 100 * (1 - d / b) }')
-        echo "decode drop during the job: $drop percent" | tee -a "$log" "$dec"
+    end_epoch=$(date -u -d "$end_stamp" +%s)
+    read -r agg req slots lines <<< "$(decode_stats "$start_stamp" "$end_stamp" "$(( (end_epoch - start_epoch + 59) / 60 ))")"
+    if [[ $lines == 0 ]]; then
+        echo "decode during the job: no timing line" | tee -a "$log" "$dec"
+    else
+        echo "decode aggregate during the job: $agg tok/s a minute (per-request median $req, slots a minute $slots, $lines lines)" | tee -a "$log" "$dec"
+        if [[ $base_agg != none ]]; then
+            echo "decode drop during the job: $(awk -v b="$base_agg" -v x="$agg" 'BEGIN { printf "%.0f", 100 * (1 - x / b) }') percent in the aggregate, $(awk -v b="$base_req" -v x="$req" 'BEGIN { printf "%.0f", 100 * (1 - x / b) }') percent in the per-request median (slots a minute $base_slots then $slots)" | tee -a "$log" "$dec"
+        fi
+    fi
+    samples=$(grep -c ' decode_aggregate_tok_s=.* lines=[1-9]' "$dec")
+    if [[ $base_agg == none ]]; then
+        echo "decode verdict: not judged, there was no baseline" | tee -a "$log" "$dec"
+    elif (( samples < 3 )); then
+        echo "decode verdict: too short to judge, $samples samples with a line since the start, three needed" | tee -a "$log" "$dec"
+    elif [[ -e $stopped ]] && grep -q 'the decode ' "$stopped"; then
+        echo "decode verdict: stopped by the decode guard" | tee -a "$log" "$dec"
+    else
+        echo "decode verdict: within the limits" | tee -a "$log" "$dec"
     fi
 fi
 if [[ -e $stopped ]]; then
