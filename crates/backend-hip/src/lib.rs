@@ -1507,7 +1507,8 @@ mod device_tests {
         if let Ok(dir) = std::env::var("FWE_HIP_TEST_SCRATCH_DIR")
             && !dir.trim().is_empty()
         {
-            return Ok(tempfile::tempdir_in(dir)?);
+            std::fs::create_dir_all(dir.trim())?;
+            return Ok(tempfile::tempdir_in(dir.trim())?);
         }
         let shm = std::path::Path::new("/dev/shm");
         if shm.is_dir() && fs_available_bytes(shm).is_some_and(|free| free >= required_bytes) {
@@ -1794,16 +1795,26 @@ mod device_tests {
         let q4_k_fn = hip.function(module, c"fwe_glm_gemv_q4_k_k_col")?;
         let q5_k_fn = hip.function(module, c"fwe_glm_gemv_q5_k_k_col")?;
         let q6_k_fn = hip.function(module, c"fwe_glm_gemv_q6_k_k_col")?;
+        let q2_k_fn = hip.function(module, c"fwe_glm_gemv_q2_k_k_col")?;
+        let q3_k_fn = hip.function(module, c"fwe_glm_gemv_q3_k_k_col")?;
+        let iq2_xs_fn = hip.function(module, c"fwe_glm_gemv_iq2_xs_k_col")?;
+        let iq3_xxs_fn = hip.function(module, c"fwe_glm_gemv_iq3_xxs_k_col")?;
+        let iq4_xs_fn = hip.function(module, c"fwe_glm_gemv_iq4_xs_k_col")?;
 
         const IN_DIM: usize = 512;
         const OUT_DIM: usize = 7;
         const MAX_K: usize = 8;
         const ROWS_PER_BLOCK: u32 = 4;
-        let cases: [(IeeeDotWeight, FnHandle); 4] = [
+        let cases: [(IeeeDotWeight, FnHandle); 9] = [
             (IeeeDotWeight::Q8_0, q8_0_fn),
             (IeeeDotWeight::Q4K, q4_k_fn),
             (IeeeDotWeight::Q5K, q5_k_fn),
             (IeeeDotWeight::Q6K, q6_k_fn),
+            (IeeeDotWeight::Q2K, q2_k_fn),
+            (IeeeDotWeight::Q3K, q3_k_fn),
+            (IeeeDotWeight::Iq2Xs, iq2_xs_fn),
+            (IeeeDotWeight::Iq3Xxs, iq3_xxs_fn),
+            (IeeeDotWeight::Iq4Xs, iq4_xs_fn),
         ];
 
         let mut acts = vec![0.0_f32; MAX_K * IN_DIM];
@@ -1859,7 +1870,23 @@ mod device_tests {
                             sb[208..210].copy_from_slice(&scale_f16.to_le_bytes());
                         }
                     }
-                    _ => unreachable!("case table holds only Q8_0, Q4_K, Q5_K, Q6_K"),
+                    RowQuantType::Q2K => {
+                        for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                            sb[80..82].copy_from_slice(&scale_f16.to_le_bytes());
+                            sb[82..84].copy_from_slice(&0x2800_u16.to_le_bytes());
+                        }
+                    }
+                    RowQuantType::Q3K => {
+                        for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                            sb[108..110].copy_from_slice(&scale_f16.to_le_bytes());
+                        }
+                    }
+                    RowQuantType::Iq2Xs | RowQuantType::Iq3Xxs | RowQuantType::Iq4Xs => {
+                        for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                            sb[0..2].copy_from_slice(&scale_f16.to_le_bytes());
+                        }
+                    }
+                    _ => unreachable!("case table holds only the nine IeeeDotWeight types"),
                 }
             }
             let w_host = hip.alloc_host(raw.len(), HostKind::Coherent)?;
