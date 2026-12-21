@@ -20,9 +20,6 @@ pub type CuEvent = *mut c_void;
 /// shared-memory ceiling past the 48 KiB default.
 pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_uint = 8;
 
-/// `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`: the largest dynamic
-/// shared-memory request a single block can opt into on this device.
-pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
 pub type CuDevicePtr = u64;
 pub type NvrtcResult = c_int;
 pub type NvrtcProgram = *mut c_void;

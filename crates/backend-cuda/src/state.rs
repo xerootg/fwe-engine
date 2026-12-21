@@ -154,6 +154,7 @@ pub(crate) struct CudaStateArena {
     kv_layers: Vec<CudaKvLayer>,
     qsa_indexer_layers: Vec<CudaQsaIndexerLayer>,
     gdn_layers: Vec<CudaGdnLayer>,
+    tile_shared_ceiling: u32,
 }
 
 /// f32 capacities a new layer needs from the shared staging buffers.
@@ -183,6 +184,7 @@ impl CudaStateArena {
             kv_layers: Vec::new(),
             qsa_indexer_layers: Vec::new(),
             gdn_layers: Vec::new(),
+            tile_shared_ceiling: 0,
         }
     }
 
@@ -192,12 +194,6 @@ impl CudaStateArena {
         }
         let module = CudaModule::compile_and_load(Arc::clone(ctx), &STATE_UNIT)?;
         let kernels = StateKernels::load(&module)?;
-        // The tile kernel's dynamic shared memory holds one head's recurrent state, past the
-        // 48 KiB default ceiling: opt into the device's per-block opt-in limit.
-        module.set_function_max_dynamic_shared(
-            kernels.gdn_recurrent_tile,
-            ctx.shared_optin_bytes_per_block() as u32,
-        )?;
         self.module = Some(module);
         self.kernels = Some(kernels);
         Ok(())
@@ -1275,6 +1271,34 @@ impl CudaStateArena {
             layer_vram,
         )?;
         self.ensure_module(ctx)?;
+        // The tile kernel holds one head's recurrent state in dynamic shared memory: raise the
+        // function's ceiling to this layer's exact need (its ~2 KiB of static shared memory plus
+        // this ceiling must stay within the device's per-block opt-in limit).
+        let tile_state_bytes = dk.checked_mul(dv).and_then(|v| v.checked_mul(4)).ok_or(
+            BackendError::InvalidCapability("GDN tile state byte overflow"),
+        )?;
+        if tile_state_bytes > MAX_TILE_STATE_BYTES {
+            return Err(BackendError::InvalidCapability(
+                "GDN tile state exceeds fused shared-memory capacity",
+            ));
+        }
+        let need_ceiling = tile_state_bytes as u32;
+        if need_ceiling > self.tile_shared_ceiling {
+            let module = self
+                .module
+                .as_ref()
+                .ok_or(BackendError::HardwareUnavailable(
+                    "CUDA state module not loaded",
+                ))?;
+            let kernels = self
+                .kernels
+                .as_ref()
+                .ok_or(BackendError::HardwareUnavailable(
+                    "CUDA state kernels not loaded",
+                ))?;
+            module.set_function_max_dynamic_shared(kernels.gdn_recurrent_tile, need_ceiling)?;
+            self.tile_shared_ceiling = need_ceiling;
+        }
         Self::grow_staging_f32(
             ctx,
             vram_allocated,
