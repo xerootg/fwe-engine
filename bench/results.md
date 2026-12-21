@@ -397,3 +397,18 @@ Notes (9.86 GB/s M4 bitstream):
   ms/step). On the 1,768-token `prefill` prompt, `q38-gpu-fpga12` reaches **11.44 tok/s**
   (`fpga_split` 39.93 ms/tok, wait 0.19 ms/tok), **+5.5%** over `--no-fpga-prefill` (10.84
   tok/s) and **+6.3%** over `q38-gpu` (10.76 tok/s).
+
+## 2026-12-20 — Qwen4 grouped MoE prefill (decode-once expert rows)
+
+Baseline `46ee053` and grouped `6442dc0`, same box, interleaved sessions, 3 reps each.
+`moe_routed` (prefill profile, ms/token): 10.20 → 6.12 chat, 10.25 → 6.34 long, from
+evaluating each expert's rows once per routed-token group (column-mapped K-column
+kernels) instead of once per slot at K=1. Generated-token ids unchanged on both
+workloads.
+
+| date | engine | model | config | workload | prompt tok | prefill tok/s | decode tok/s | ms/step | MTP | n-gram | peak RSS GiB | peak GPU MiB | ids sha256 | notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-20 | 46ee053 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 40.09 ±0.5% | 24.65 ±0.9% | 40.6 | 73/88 | 44/50 | 16.97 | 3522 | `950ac1a4eea5` | n=3 |
+| 2026-12-20 | 46ee053 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 35.27 ±0.2% | 20.44 ±0.0% | 48.9 | 51/66 | 4/5 | 17.17 | 3522 | `c79570c55077` | n=3 |
+| 2026-12-20 | 6442dc0 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 47.30 ±0.5% | 25.32 ±0.3% | 39.5 | 73/88 | 44/50 | 16.97 | 3522 | `950ac1a4eea5` | n=3, grouped MoE |
+| 2026-12-20 | 6442dc0 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 40.92 ±0.0% | 21.30 ±0.5% | 47.0 | 51/66 | 4/5 | 17.17 | 3522 | `c79570c55077` | n=3, grouped MoE |
