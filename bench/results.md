@@ -412,3 +412,7 @@ workloads.
 | 2026-12-20 | 46ee053 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 35.27 ±0.2% | 20.44 ±0.0% | 48.9 | 51/66 | 4/5 | 17.17 | 3522 | `c79570c55077` | n=3 |
 | 2026-12-20 | 6442dc0 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 47.30 ±0.5% | 25.32 ±0.3% | 39.5 | 73/88 | 44/50 | 16.97 | 3522 | `950ac1a4eea5` | n=3, grouped MoE |
 | 2026-12-20 | 6442dc0 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 40.92 ±0.0% | 21.30 ±0.5% | 47.0 | 51/66 | 4/5 | 17.17 | 3522 | `c79570c55077` | n=3, grouped MoE |
+| 2026-12-21 | 17a6c5b | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 47.79 ±0.9% | 25.36 ±0.6% | 39.4 | 73/88 | 44/50 | 16.97 | 3522 | `950ac1a4eea5` | n=6, prefill-64 A/B side |
+| 2026-12-21 | 17a6c5b | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 40.93 ±0.3% | 21.17 ±0.2% | 47.2 | 51/66 | 4/5 | 17.17 | 3522 | `c79570c55077` | n=5, prefill-64 A/B side |
+| 2026-12-21 | 7d05dd4 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | chat | 293 | 48.81 ±0.2% | 25.23 ±0.3% | 39.6 | 73/88 | 44/50 | 16.98 | 3524 | `950ac1a4eea5` | n=6, 64-col chunks; prefill +2.1%, below the +3%-on-both gate — branch parked, no PR |
+| 2026-12-21 | 7d05dd4 | Qwen4-35B-A3B FWE-IQ4XS-HW | q4-hw | long | 30497 | 42.28 ±0.1% | 21.31 ±0.1% | 46.9 | 51/66 | 4/5 | 17.18 | 3524 | `c79570c55077` | n=5, 64-col chunks; prefill +3.3%, ids identical |
