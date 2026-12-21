@@ -25,7 +25,8 @@
 //!   use frequency, ties going to the least recently used. Frequencies grow by `2^(t / h)` per
 //!   planned use and are rescaled by `2^(-t / h)` whenever the clock `t` (unique ids planned since
 //!   the last rescale) reaches the half-life `h`. Under LFU the fork's second-chance counter is
-//!   kept but never read by the victim search, so LFU has no second-chance parameter here.
+//!   kept but never read by the victim search, so LFU has no second-chance parameter here. Every
+//!   slot the bank gives to another expert's record is counted ([`ExpertBank::evictions`]).
 //! - **Protection.** The experts selected in the last four distinct cached layers looked up may
 //!   still be read by the accelerator, so LFU never evicts them ([`ExpertBank::select`]).
 //! - **Scan resistance.** A plan with `promote == false` (a prefill batch) into a full group
@@ -494,6 +495,8 @@ struct GroupBank {
     tail: u32,
     /// Slots that hold an assignment; the group is full when this is `n_slots`.
     n_filled: u32,
+    /// Records whose slots the group gave to other experts since the bank was made.
+    evictions: u64,
     /// `[n_slots]` reprieves left (LRU with second chance).
     chance: Vec<u8>,
     /// `[layers * n_expert]` decayed use frequency (LFU).
@@ -522,6 +525,7 @@ impl GroupBank {
             head: if n == 0 { NIL } else { 0 },
             tail: if n == 0 { NIL } else { n - 1 },
             n_filled: 0,
+            evictions: 0,
             chance: vec![0; n as usize],
             frequency: vec![0.0; if lfu { keys } else { 0 }],
             clock: 0,
@@ -669,6 +673,19 @@ impl ExpertBank {
             }
         }
         selected
+    }
+
+    /// Records whose slots group `group` gave to other experts since the bank was made, or
+    /// `None` for a group the bank lacks.
+    #[must_use]
+    pub fn evictions(&self, group: usize) -> Option<u64> {
+        self.groups.get(group).map(|group| group.evictions)
+    }
+
+    /// Records whose slots the bank gave to other experts since it was made, every group.
+    #[must_use]
+    pub fn evicted(&self) -> u64 {
+        self.groups.iter().map(|group| group.evictions).sum()
     }
 
     /// Whether `layer`'s group holds bank slots (`n_slots > 0`).
@@ -934,6 +951,7 @@ impl ExpertBank {
                     g.n_filled += 1;
                 } else {
                     g.slot_of[old as usize] = NIL;
+                    g.evictions += 1;
                 }
                 g.key_of[s as usize] = key;
                 g.slot_of[base + e as usize] = s;
