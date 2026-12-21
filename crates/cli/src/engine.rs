@@ -1279,6 +1279,12 @@ pub(crate) trait ModelLoader: fmt::Debug + Send + Sync {
         KvPrecision::Q8_0
     }
 
+    /// Whether this architecture's weights implement the per-pass mapped-page release behind
+    /// `--mmap-release-after-use`. The registry refuses the flag for a loader that does not.
+    fn supports_mmap_release_after_use(&self) -> bool {
+        false
+    }
+
     /// Loads the tokenizer and initialized [`EngineHandle`] from `checkpoint`.
     fn load(
         &self,
@@ -1555,6 +1561,10 @@ impl ModelLoader for Glm5Loader {
         KvPrecision::F16
     }
 
+    fn supports_mmap_release_after_use(&self) -> bool {
+        true
+    }
+
     fn load(
         &self,
         checkpoint: ModelCheckpoint,
@@ -1665,8 +1675,9 @@ impl ModelLoaderRegistry {
         })
     }
 
-    /// Resolves `arch` against this registry, fills in [`ModelLoader::default_kv_precision`] when
-    /// `kv_precision` is `None`, and loads `checkpoint` into a [`LoadedEngine`].
+    /// Resolves `arch` against this registry, refuses `mmap_release_after_use` unless the resolved
+    /// loader implements it, fills in [`ModelLoader::default_kv_precision`] when `kv_precision` is
+    /// `None`, and loads `checkpoint` into a [`LoadedEngine`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_opened(
         &self,
@@ -1682,6 +1693,13 @@ impl ModelLoaderRegistry {
         mmap_release_after_use: bool,
     ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
         let loader = self.resolve(arch)?;
+        if mmap_release_after_use && !loader.supports_mmap_release_after_use() {
+            return Err(format!(
+                "`--mmap-release-after-use` is not supported for architecture `{}`",
+                loader.architecture()
+            )
+            .into());
+        }
         let resolved_kv = kv_precision.unwrap_or_else(|| loader.default_kv_precision());
         let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
             max_seq_len,
@@ -2337,9 +2355,9 @@ mod tests {
         ])
         .err()
         .ok_or("`--mmap-release-after-use` unexpectedly accepted for `qwen35`")?;
-        assert!(
-            err.to_string().contains("--mmap-release-after-use"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.to_string(),
+            "`--mmap-release-after-use` is not supported for architecture `qwen35`"
         );
         Ok(())
     }
@@ -2447,6 +2465,80 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    /// Loader whose `load` always fails with a fixed message, so a test can tell whether `load` ran.
+    #[derive(Debug)]
+    struct SyntheticLoader(&'static str);
+
+    impl ModelLoader for SyntheticLoader {
+        fn architecture(&self) -> &'static str {
+            self.0
+        }
+
+        fn load(
+            &self,
+            _checkpoint: ModelCheckpoint,
+            _args: &ModelLoadArgs<'_>,
+        ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+            Err("synthetic loader invoked".into())
+        }
+
+        fn inspect_gguf(
+            &self,
+            _model_name: &str,
+            _gguf: &ShardedGgufFile,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mmap_release_after_use_is_rejected_before_any_loader_without_the_hook_runs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Each GGUF names its architecture and carries nothing else. A loader that got into `load`
+        // would fail on the missing configuration, or on `load` itself for the synthetic loader,
+        // so the flag's own error is what shows the rejection comes first.
+        let dir = tempfile::tempdir()?;
+        let mut registry = ModelLoaderRegistry::builtin()?;
+        registry.register(Box::new(SyntheticLoader("custom_arch")))?;
+        for arch in ["qwen35", "qwen4exp", "custom_arch"] {
+            let path = dir.path().join(format!("{arch}.gguf"));
+            write_gguf(
+                &mut std::fs::File::create(&path)?,
+                &[GgufKv::Str("general.architecture", arch)],
+                &[],
+            )?;
+            let load =
+                |mmap_release_after_use: bool| -> Result<String, Box<dyn std::error::Error>> {
+                    match registry.load_path(
+                        &path,
+                        1,
+                        16,
+                        None,
+                        0,
+                        None,
+                        false,
+                        true,
+                        mmap_release_after_use,
+                    ) {
+                        Ok(_) => {
+                            Err(format!("`{arch}` unexpectedly loaded a header-only GGUF").into())
+                        }
+                        Err(err) => Ok(err.to_string()),
+                    }
+                };
+            let without_flag = load(false)?;
+            assert!(
+                !without_flag.contains("--mmap-release-after-use"),
+                "{arch}: {without_flag}"
+            );
+            assert_eq!(
+                load(true)?,
+                format!("`--mmap-release-after-use` is not supported for architecture `{arch}`")
+            );
+        }
         Ok(())
     }
 
@@ -2678,29 +2770,6 @@ mod tests {
 
         // 5. Registry enforces non-empty, whitespace-free, unique architecture keys and includes
         // newly registered loaders in unknown-architecture diagnostics and dispatch.
-        #[derive(Debug)]
-        struct SyntheticLoader(&'static str);
-        impl ModelLoader for SyntheticLoader {
-            fn architecture(&self) -> &'static str {
-                self.0
-            }
-            fn load(
-                &self,
-                _checkpoint: ModelCheckpoint,
-                _args: &ModelLoadArgs<'_>,
-            ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>>
-            {
-                Err("synthetic loader invoked".into())
-            }
-            fn inspect_gguf(
-                &self,
-                _model_name: &str,
-                _gguf: &ShardedGgufFile,
-            ) -> Result<(), Box<dyn std::error::Error>> {
-                Ok(())
-            }
-        }
-
         let mut custom_reg = ModelLoaderRegistry::builtin()?;
         assert_eq!(
             custom_reg.register(Box::new(SyntheticLoader(""))),
