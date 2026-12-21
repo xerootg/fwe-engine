@@ -414,3 +414,107 @@ fn a_slot_the_bank_gives_away_stops_being_filled_and_the_old_lookup_is_refused()
     }
     Ok(())
 }
+
+#[test]
+fn a_fill_tried_again_never_leaves_a_half_written_record_filled() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = small(dir.path())?;
+    let layout = &store.layout;
+    let reference = ExpertStore::open(&store.path)?;
+    let mut scratch = Vec::new();
+    let ids = [1, 5, 9, 3];
+
+    for mode in modes(&store.path)? {
+        let file = StoreFile::open(&store.path, mode)?;
+        let refusing = Refusing {
+            file: &file,
+            refuse: Mutex::new(vec![(0, 9)]),
+        };
+        let mut store_bank = bank(
+            layout,
+            layout.total_bytes() * 2,
+            4,
+            EvictionPolicy::Lru { second_chance: 0 },
+        )?;
+        let mut lookup = Lookup::with_capacity(store.n_expert);
+        store_bank.lookup(&mut lookup, 0, RoutingKind::Decode, &ids)?;
+        let slots: Vec<(u32, u32)> = lookup
+            .misses()
+            .iter()
+            .filter_map(|miss| miss.slot.map(|slot| (miss.expert, slot)))
+            .collect();
+        let refused = store_bank
+            .fill(&refusing, &lookup)
+            .err()
+            .ok_or("a fill with a refused read succeeded")?;
+        assert!(
+            matches!(
+                &refused,
+                Error::Read {
+                    layer: 0,
+                    expert: 9,
+                    ..
+                }
+            ),
+            "{mode:?}: {refused}"
+        );
+
+        // Tried again over the same lookup: the refused record reads now, and a record that had
+        // landed is refused halfway through being read a second time.
+        *refusing
+            .refuse
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = vec![(0, 3)];
+        let refused = store_bank
+            .fill(&refusing, &lookup)
+            .err()
+            .ok_or("the second fill succeeded")?;
+        assert!(
+            matches!(
+                &refused,
+                Error::Read {
+                    layer: 0,
+                    expert: 3,
+                    ..
+                }
+            ),
+            "{mode:?}: {refused}"
+        );
+        // The half-written record does not count as filled; the other three hold the file's
+        // bytes, the one refused before included.
+        assert_eq!(
+            store_bank.record(0, slot_of(&slots, 3)?)?,
+            None,
+            "{mode:?}: a half-written record counts as filled"
+        );
+        for expert in [1u32, 5, 9] {
+            assert!(slot_equals_file(
+                &store_bank,
+                &reference,
+                0,
+                expert,
+                slot_of(&slots, expert)?,
+                &mut scratch
+            )?);
+        }
+
+        // A third fill lands all four.
+        refusing
+            .refuse
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        store_bank.fill(&refusing, &lookup)?;
+        for &(expert, slot) in &slots {
+            assert!(slot_equals_file(
+                &store_bank,
+                &reference,
+                0,
+                expert,
+                slot,
+                &mut scratch
+            )?);
+        }
+    }
+    Ok(())
+}

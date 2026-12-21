@@ -10,7 +10,7 @@
 //! - [`aligned`]: the system's page size ([`page_size`]) and page-aligned anonymous memory.
 //! - [`region`]: the bank region, one page-aligned allocation sliced into slots as the bank
 //!   geometry plans them. A slot counts as filled only once a whole record landed in it.
-//! - [`file`]: the store file, opened read-only and read in whole records, through the page
+//! - `file`: the store file, opened read-only and read in whole records, through the page
 //!   cache or with direct I/O. [`file::RecordSource`] is the seam every read comes through.
 //! - [`pool`]: read workers that perform the reads of a fill plan, each reported exactly once.
 //! - [`bank`]: the store's bank. A lookup turns a routing into resident slots and misses with

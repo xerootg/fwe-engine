@@ -496,11 +496,28 @@ mod tests {
         assert_eq!(region.record(0, 0)?, None);
         let again = region.write_target(0, 0)?;
         region.land(again.filled);
+        assert_eq!(region.record(0, 0)?, Some(&[7u8; 8192][..]));
+
+        // Filled now: a second read into it takes that away the moment the slot is that
+        // read's target, before a byte is written, and gives it back only when the read lands.
+        let third = region.write_target(0, 0)?;
+        assert!(
+            !region.is_filled(0, 0)?,
+            "a filled slot stops reading as filled once a read targets it"
+        );
+        assert_eq!(region.record(0, 0)?, None);
+        // SAFETY: the target is the slot's own record bytes in the region, held alone here.
+        let bytes = unsafe { slice::from_raw_parts_mut(third.ptr.as_ptr(), third.len) };
+        bytes[..4].fill(9);
         assert_eq!(
             region.record(0, 0)?,
-            Some(&[7u8; 8192][..]),
-            "the bytes stay; only the right to read them went"
+            None,
+            "a half-written record does not read as filled"
         );
+        region.land(third.filled);
+        let mut landed = [7u8; 8192];
+        landed[..4].fill(9);
+        assert_eq!(region.record(0, 0)?, Some(&landed[..]));
         Ok(())
     }
 }
