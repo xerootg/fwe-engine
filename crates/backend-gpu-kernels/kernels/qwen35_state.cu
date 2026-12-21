@@ -693,7 +693,7 @@ extern "C" __global__ void fwe_gdn_recurrent_tile(
     u64 key_dim = (u64)nk * (u64)dk;
     u64 state_base = (u64)vh * (u64)dk * (u64)dv;
 
-    for (u32 i = j; i < dk; i += dv) {
+    for (u32 i = 0u; i < dk; ++i) {
         tile_s[(u64)i * (u64)dv + (u64)j] = recurrent_state[state_base + (u64)i * (u64)dv + (u64)j];
     }
     __syncthreads();
@@ -747,13 +747,19 @@ extern "C" __global__ void fwe_gdn_recurrent_tile(
         }
 
         if (c == snap_col) {
-            for (u32 i = j; i < dk; i += dv) {
+            for (u32 i = 0u; i < dk; ++i) {
                 snap_state[state_base + (u64)i * (u64)dv + (u64)j] =
                     tile_s[(u64)i * (u64)dv + (u64)j];
             }
         }
 
         // Fused gated RMSNorm matching `fwe_core::ops::rms_norm_gated` (SiLU or Sigmoid output gate).
+        if (vh == 0u) && (j == 0u) {
+            printf(
+                "DBG c=%u decay=%f beta=%f kv=%f delta=%f out=%f a0=%f b0=%f z0=%f q0=%f k0=%f s00=%f\n",
+                c, decay, beta, kv_mem, delta, out_j, a[(u64)c * (u64)a_stride], b[(u64)c * (u64)b_stride], z[(u64)c * (u64)z_stride], q_s[0], k_s[0], tile_s[0]
+            );
+        }
         double out_d = (double)out_j;
         double sum_sq = block_reduce_sum_f64(out_d * out_d, j, dv, warp_sums);
         float inv_rms = (float)(1.0 / sqrt(sum_sq / (double)dv + (double)rms_norm_eps));
@@ -764,7 +770,7 @@ extern "C" __global__ void fwe_gdn_recurrent_tile(
             (out_j * inv_rms) * norm_weight[j] * gate_z;
     }
 
-    for (u32 i = j; i < dk; i += dv) {
+    for (u32 i = 0u; i < dk; ++i) {
         recurrent_state[state_base + (u64)i * (u64)dv + (u64)j] = tile_s[(u64)i * (u64)dv + (u64)j];
     }
 }
