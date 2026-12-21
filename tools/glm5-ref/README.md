@@ -235,7 +235,7 @@ done
 
 | File | Prompt ids | Source, a byte range of a file of this repository | With 64 generated tokens |
 |---|---|---|---|
-| `real_weights_256.txt` | 192 | `docs/spec/glm-5.3-flash/README.md`, bytes `[0, 692)`: its first 13 lines | the context ends at 256 |
+| `real_weights_256.txt` | 192 | `docs/spec/glm-5.3-flash/SPEC.md`, bytes `[26534, 27251)` | the context ends at 256 |
 | `real_weights_2k.txt` | 2,048 | `docs/spec/glm-5.3-flash/SPEC.md`, bytes `[0, 5980)`: through `### 3.3 K` on line 70 | the context passes 2,048, so the k-pool selection is sparse |
 
 Each is what the `glm4` pre-tokenizer's tokenizer makes of that range, special tokens parsed
@@ -246,7 +246,7 @@ what the fork's `convert_hf_to_gguf.py --vocab-only` writes for the HF repositor
 `docs/spec/glm-5.3-flash/`). `VOCAB` below is either.
 
 ```sh
-head -c 692 docs/spec/glm-5.3-flash/README.md > /tmp/real_weights_256.txt
+tail -c +26535 docs/spec/glm-5.3-flash/SPEC.md | head -c 717 > /tmp/real_weights_256.txt
 head -c 5980 docs/spec/glm-5.3-flash/SPEC.md > /tmp/real_weights_2k.txt
 for n in 256 2k; do
     fwe tokenize "$VOCAB" --file /tmp/real_weights_$n.txt --ids | tr -d '[]' | tr ',' ' ' \
@@ -255,9 +255,21 @@ done
 ```
 
 The committed fixture is that id line under a first line that names its source; `opdump` skips
-the lines that start with `#`. Both ranges were chosen for their id count: the first cut before
-a whitespace that reaches it, except that no such cut gives 2,048 (the counts jump from 2,047 to
+the lines that start with `#`. Each range was chosen for its id count: the first cut before a
+whitespace that reaches it, except that no such cut gives 2,048 (the counts jump from 2,047 to
 2,049), so the 2k range ends after the first character of the next word. For both ranges the
-production shard's tokenizer and the vocabulary-only GGUF's give the same ids (sha256 of the id
-lines `5ef409fe93a0fde7b72ba0135842ac186f8aa623433bfd2ceae85fd7084e4d7c` for 256 and
-`092be5fcda37dcbd977286c844796794e8a03cd87ad9449ad327e111a8f33b20` for 2k).
+production shard's tokenizer and the vocabulary-only GGUF's give the same ids: sha256 of the id
+lines `d084fe01bd2e96a4b46fddff1bc89fc34cd4f0db61176edb4cb29c3ae1b0f9e1` (256) and
+`092be5fcda37dcbd977286c844796794e8a03cd87ad9449ad327e111a8f33b20` (2k).
+
+### Ties and the 256 fixture
+
+fwe orders equal router scores by expert id and the fork's CPU top-k by its own sort, and the
+selection order is the order the expert outputs are summed in. So a prompt in which two of its
+nine largest biased scores are equal is no reference: there the two may differ and both be right.
+The fork's tie detector finds twelve ties in five other ranges of 192 ids cut from these two
+files, one router column in about four and a half thousand. The 256 fixture is a range in which
+it finds none over the prompt and 64 generated tokens: 10752 router columns examined, no indexer
+column (the prompt never reaches 512 pools), aarch64 CPU build at one thread, chain
+4e6364231dccf918. The 2k fixture is not checked for ties; a comparison on it is read up to its
+first tie, which `compare_logits.py` prints.
