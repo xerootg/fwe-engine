@@ -1206,8 +1206,8 @@ pub(crate) struct ModelLoadArgs<'a> {
     pub(crate) cuda_state: Option<CudaStateConfig>,
     pub(crate) fpga_cfg: Option<&'a FpgaSplitConfig>,
     pub(crate) use_speculative: bool,
-    /// Opt-in streaming hint for mapped-checkpoint architectures: advise the OS after each trunk
-    /// layer's weights were last read in a step that its mapped pages are reclaimable.
+    /// Opt-in streaming hint for mapped-checkpoint architectures: advise the OS, after each trunk
+    /// layer's weights were last read in a pass, that its mapped pages are reclaimable.
     pub(crate) mmap_release_after_use: bool,
 }
 

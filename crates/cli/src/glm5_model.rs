@@ -320,7 +320,7 @@ struct Glm5WeightStore {
     f32_island_bytes: usize,
     loaded_tensors: Vec<LoadedGlm5Tensor>,
     /// Mapped byte ranges of every tensor belonging to each trunk layer, grouped so a streaming
-    /// load can advise the OS per layer once its weights were last read in a step.
+    /// load can advise the OS per layer once its weights were last read in a pass.
     layer_slices: Vec<Vec<MappedTensorSlice>>,
 }
 
@@ -1129,10 +1129,11 @@ impl Glm5GgufModel {
         })
     }
 
-    /// Opt-in streaming hint: after each trunk layer's weights were last read in a step, advise
-    /// the OS that the layer's mapped weight pages are reclaimable (`madvise(MADV_COLD)` with a
-    /// `posix_fadvise(DONTNEED)` fallback). Off by default; generation results are identical
-    /// either way, so this only trades re-fault latency for a smaller resident working set.
+    /// Opt-in streaming hint: after each trunk layer's weights were last read in a trunk pass,
+    /// advise the OS that the layer's mapped weight pages are reclaimable (`madvise(MADV_COLD)`
+    /// with a `posix_fadvise(DONTNEED)` fallback, on Linux). Off by default; generation results
+    /// are identical either way, so this only trades re-fault latency for a smaller resident
+    /// working set.
     pub fn enable_mmap_release_after_use(&mut self) {
         self.mmap_release_after_use = true;
     }
@@ -2288,23 +2289,30 @@ mod tests {
             .map(u32::to_string)
             .collect::<Vec<String>>()
             .join(",");
-        let rep_spec = crate::run_generate(&[
-            path_str.clone(),
-            "--prompt-ids".to_owned(),
-            gp2_ids,
-            "--max-tokens".to_owned(),
-            "64".to_owned(),
-            "--threads".to_owned(),
-            "4".to_owned(),
-            "--max-seq-len".to_owned(),
-            "256".to_owned(),
-            "--spec-ngram".to_owned(),
-            "1".to_owned(),
-            "--spec-draft-max".to_owned(),
-            "3".to_owned(),
-            "--ignore-eos".to_owned(),
-            "--logits-fnv".to_owned(),
-        ])?;
+        let spec_args = |release: bool| {
+            let mut run = vec![
+                path_str.clone(),
+                "--prompt-ids".to_owned(),
+                gp2_ids.clone(),
+                "--max-tokens".to_owned(),
+                "64".to_owned(),
+                "--threads".to_owned(),
+                "4".to_owned(),
+                "--max-seq-len".to_owned(),
+                "256".to_owned(),
+                "--spec-ngram".to_owned(),
+                "1".to_owned(),
+                "--spec-draft-max".to_owned(),
+                "3".to_owned(),
+                "--ignore-eos".to_owned(),
+                "--logits-fnv".to_owned(),
+            ];
+            if release {
+                run.push("--mmap-release-after-use".to_owned());
+            }
+            run
+        };
+        let rep_spec = crate::run_generate(&spec_args(false))?;
         assert_eq!(rep_spec.generated_ids, gp2.generated);
         let spec_fnv_hex: Vec<String> = rep_spec
             .logits_fnv
@@ -2316,6 +2324,39 @@ mod tests {
             format!(
                 "{:016x}",
                 rep_spec.logits_fnv_chain.ok_or("missing spec chain")?
+            ),
+            gp2.chain
+        );
+
+        // With `--mmap-release-after-use` on the speculative path, every trunk pass (one per
+        // verified column, plus the replay pass) advises each layer's mapped weight pages
+        // reclaimable after its last read. Purely a caching hint: token IDs, per-step logit
+        // digests, the running chain, and every tie counter are identical to the speculative run
+        // without the hint and to `golden.json`.
+        let rep_spec_release = crate::run_generate(&spec_args(true))?;
+        assert_eq!(
+            rep_spec_release, rep_spec,
+            "release-after-use speculative report mismatch"
+        );
+        assert_eq!(
+            rep_spec_release.generated_ids, gp2.generated,
+            "release-after-use speculative token IDs mismatch golden.json"
+        );
+        let spec_release_fnv_hex: Vec<String> = rep_spec_release
+            .logits_fnv
+            .iter()
+            .map(|h| format!("{h:016x}"))
+            .collect();
+        assert_eq!(
+            spec_release_fnv_hex, gp2.logits_fnv,
+            "release-after-use speculative per-step logits_fnv mismatch golden.json"
+        );
+        assert_eq!(
+            format!(
+                "{:016x}",
+                rep_spec_release
+                    .logits_fnv_chain
+                    .ok_or("missing release-after-use speculative chain")?
             ),
             gp2.chain
         );
@@ -2370,9 +2411,9 @@ mod tests {
         assert_eq!(rep_early_spec, rep_early_plain);
 
         // With `--mmap-release-after-use` the loader advises the OS that each trunk layer's mapped
-        // weight pages are reclaimable after its last read in a step. Purely a caching hint: token
-        // IDs, per-step logit digests, the running chain, and every tie counter are identical to
-        // the same run without the hint.
+        // weight pages are reclaimable after its last read in each trunk pass. Purely a caching
+        // hint: token IDs, per-step logit digests, the running chain, and every tie counter are
+        // identical to the same run without the hint.
         let gp0 = &golden[0];
         let gp0_ids = gp0
             .prompt

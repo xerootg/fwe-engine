@@ -135,12 +135,13 @@ pub trait Glm5WeightProvider {
     /// Trunk final RMSNorm weight (`output_norm.weight`, `[hidden]`).
     fn output_norm(&self) -> &[f32];
 
-    /// Caching hint delivered after trunk layer `layer`'s weights were last read in the current
+    /// Caching hint delivered after trunk layer `layer`'s weights were last read in a trunk
     /// pass: a streaming provider may advise the OS that the layer's mapped weight pages are no
-    /// longer hot. Speculative verify replays each column through its own pass, so the hint can
-    /// arrive several times per step for the same layer; it is purely advisory and idempotent —
-    /// every later read observes identical bytes — so generation results are unaffected whether
-    /// this is implemented or not; the default does nothing.
+    /// longer hot. A single-column step and a multi-column prefill chunk are one pass; speculative
+    /// verify runs one pass per column, so the hint arrives several times per step for the same
+    /// layer. It is purely advisory and idempotent — every later read observes identical bytes —
+    /// so generation results are unaffected whether this is implemented or not; the default does
+    /// nothing.
     fn release_layer_weights(&mut self, layer: usize) -> Result<(), Glm5RunnerError> {
         let _ = layer;
         Ok(())
