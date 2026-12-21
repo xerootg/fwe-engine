@@ -353,7 +353,7 @@ inline unsigned long long __ballot_sync(MaskT, int pred) {
         assert_eq!(hip.vendor(), GpuVendor::Hip);
         assert_eq!(cuda.units().len(), 4);
         assert_eq!(hip.units(), cuda.units());
-        assert_eq!(cuda.entry_points().len(), 28);
+        assert_eq!(cuda.entry_points().len(), 29);
         assert_eq!(hip.entry_points(), cuda.entry_points());
 
         let wave32 = MockTarget(32);

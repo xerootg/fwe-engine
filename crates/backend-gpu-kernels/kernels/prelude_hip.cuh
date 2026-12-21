@@ -152,16 +152,6 @@ __device__ __forceinline__ double fwe_fma_f64(double a, double b, double c) {
     return __builtin_fma(a, b, c);
 }
 
-__device__ __forceinline__ double fwe_ieee_add_f64(double a, double b) {
-    FWE_NO_FP_CONTRACT_STMT
-    return a + b;
-}
-
-__device__ __forceinline__ double fwe_ieee_mul_f64(double a, double b) {
-    FWE_NO_FP_CONTRACT_STMT
-    return a * b;
-}
-
 #if defined(__clang__)
 #define FWE_NO_FP_CONTRACT_ATTR
 #define FWE_NO_FP_CONTRACT_STMT _Pragma("clang fp contract(off)")
@@ -172,6 +162,16 @@ __device__ __forceinline__ double fwe_ieee_mul_f64(double a, double b) {
 #define FWE_NO_FP_CONTRACT_ATTR
 #define FWE_NO_FP_CONTRACT_STMT
 #endif
+
+__device__ __forceinline__ double fwe_ieee_add_f64(double a, double b) {
+    FWE_NO_FP_CONTRACT_STMT
+    return a + b;
+}
+
+__device__ __forceinline__ double fwe_ieee_mul_f64(double a, double b) {
+    FWE_NO_FP_CONTRACT_STMT
+    return a * b;
+}
 
 __device__ __forceinline__ FWE_NO_FP_CONTRACT_ATTR float fwe_ieee_add_f32(float a, float b) {
     FWE_NO_FP_CONTRACT_STMT

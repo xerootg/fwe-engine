@@ -110,11 +110,13 @@ __device__ __forceinline__ double fwe_fma_f64(double a, double b, double c) {
 }
 
 __device__ __forceinline__ double fwe_ieee_add_f64(double a, double b) {
-    return __dadd_rn(a, b);
+#pragma nv_fp_contract off
+    return a + b;
 }
 
 __device__ __forceinline__ double fwe_ieee_mul_f64(double a, double b) {
-    return __dmul_rn(a, b);
+#pragma nv_fp_contract off
+    return a * b;
 }
 
 __device__ __forceinline__ float fwe_ieee_add_f32(float a, float b) {
