@@ -144,7 +144,7 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut gpu = CudaBackend::initialize_with_limits(
         a.device,
         1024 * 1024 * 1024,
-        HC_DIM,
+        MAX_BATCH_COLUMNS * HC_DIM,
         MAX_BATCH_COLUMNS * (HC_DIM + HC_COUNT + HC_DIM + HC_COUNT + LOW_RANK),
     )?;
     println!(
