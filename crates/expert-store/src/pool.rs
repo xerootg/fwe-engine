@@ -626,6 +626,17 @@ mod tests {
             }
             region.unfill(0, 0)?;
             region.unfill(0, 1)?;
+            // The worker has to be parked when the run starts, so that the run has to wake
+            // it for the two reads to overlap.
+            let mut spins = 0u32;
+            while !pool.shared.sleeping[0].load(Ordering::SeqCst) && spins < SPIN_LIMIT {
+                spins += 1;
+                hint::spin_loop();
+            }
+            assert!(
+                spins < SPIN_LIMIT,
+                "the worker never parked between two runs"
+            );
             pool.run(&source, &jobs, &sink);
         }
         assert!(
