@@ -18,7 +18,7 @@ use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 use crate::bench_support::{XorShift, summarize_ms, synth_q8_0};
 
 const USAGE: &str = "usage: fwe bench-hc-mix [--device 0] [--ks 1,8,16,32] \
-                     [--iters 200] [--warmup 40] [--events]";
+                     [--iters 200] [--warmup 40] [--events] [--merged]";
 
 /// Qwen4-35B-A3B hyper-connection geometry, matching the production loader.
 const HIDDEN: usize = 2048;
@@ -285,9 +285,13 @@ mod tests {
             "--device".to_owned(),
             "1".to_owned(),
             "--events".to_owned(),
+            "--merged".to_owned(),
         ])?;
         assert_eq!(a.ks, vec![2, 16]);
-        assert_eq!((a.iters, a.warmup, a.device, a.events), (5, 1, 1, true));
+        assert_eq!(
+            (a.iters, a.warmup, a.device, a.events, a.merged),
+            (5, 1, 1, true, true)
+        );
         assert!(parse_args(&["--ks".to_owned(), "0".to_owned()]).is_err());
         assert!(parse_args(&["--ks".to_owned(), "33".to_owned()]).is_err());
         assert!(parse_args(&["--iters".to_owned(), "0".to_owned()]).is_err());
