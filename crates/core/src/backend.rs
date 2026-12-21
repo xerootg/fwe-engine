@@ -843,6 +843,13 @@ pub enum BackendError {
         context: &'static str,
         message: String,
     },
+    /// A device probe answered outside the declared order. `probe` names the probe, and
+    /// `expected` and `got` are the 32-bit probe words so the operator sees the numbers.
+    ProbeMismatch {
+        probe: &'static str,
+        expected: u32,
+        got: u32,
+    },
     /// A backend's device-code compiler rejected a kernel unit. `log` is the compiler's own
     /// diagnostic text, kept whole so the failing line and message reach the operator.
     DeviceCodeCompile {
@@ -898,6 +905,14 @@ impl fmt::Display for BackendError {
             ),
             Self::HardwareUnavailable(msg) => write!(f, "hardware backend unavailable: {msg}"),
             Self::Io { context, message } => write!(f, "io error while {context}: {message}"),
+            Self::ProbeMismatch {
+                probe,
+                expected,
+                got,
+            } => write!(
+                f,
+                "device probe `{probe}` mismatch: expected {expected:#010x}, got {got:#010x}"
+            ),
             Self::DeviceCodeCompile {
                 unit,
                 target,

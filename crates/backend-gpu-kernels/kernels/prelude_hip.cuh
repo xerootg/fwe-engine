@@ -22,7 +22,9 @@
 #define FWE_AMD_RDNA2 1
 #endif
 
-#if defined(__GFX11__) && !defined(__gfx1170__) && !defined(__gfx1171__)
+#if defined(__GFX11__) && !defined(__gfx1170__) && !defined(__gfx1171__) \
+    && !defined(__gfx1150__) && !defined(__gfx1151__) && !defined(__gfx1152__) \
+    && !defined(__gfx1153__)
 #define FWE_AMD_RDNA3 1
 #endif
 
@@ -116,7 +118,7 @@ __device__ __forceinline__ float fwe_f16_to_f32(u16 bits) {
 }
 
 __device__ __forceinline__ int fwe_dp4a(int a, int b, int c) {
-#if defined(FWE_AMD_RDNA3) || defined(FWE_AMD_RDNA4)
+#if defined(FWE_AMD_RDNA3) || defined(FWE_AMD_RDNA3_5) || defined(FWE_AMD_RDNA4)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #elif defined(FWE_AMD_RDNA2)
     return __builtin_amdgcn_sdot4(a, b, c, false);
