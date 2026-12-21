@@ -465,12 +465,14 @@ pub struct WeightArenaLayout {
     /// populate-once (GPU-cached lines are not invalidated by later CPU writes), so unified
     /// arenas refuse reservations below this mark.
     populated_high_water: usize,
+    /// Whether reservations over populated bytes are refused (unified coarse-grain arenas).
+    populate_once: bool,
 }
 
 /// Move-only top-of-arena reservation returned by [`WeightArenaLayout::reserve`], carrying the
 /// byte offset, read-only sub-slice [`DevicePtr`], arena provenance, and cursor bounds for exact
 /// LIFO rollback on load failure.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ArenaSliceReservation {
     arena_base_raw: u64,
     offset_bytes: usize,
@@ -493,7 +495,9 @@ impl ArenaSliceReservation {
 
 impl WeightArenaLayout {
     /// Creates an empty bump layout over a read-only coarse-grained weight arena `base_ptr`.
-    pub fn new(base_ptr: DevicePtr) -> Result<Self, BackendError> {
+    /// `populate_once` enforces the unified coarse-grain populate-once contract (see
+    /// [`Self::reserve`]).
+    pub fn new(base_ptr: DevicePtr, populate_once: bool) -> Result<Self, BackendError> {
         if !base_ptr.is_read_only() {
             return Err(BackendError::InvalidCapability(
                 "HIP coarse-grained weight arena base DevicePtr must be read-only",
@@ -503,6 +507,7 @@ impl WeightArenaLayout {
             base_ptr,
             cursor_bytes: 0,
             populated_high_water: 0,
+            populate_once,
         })
     }
 
@@ -527,7 +532,8 @@ impl WeightArenaLayout {
     }
 
     /// Reserves an `align`-byte-aligned sub-slice of `byte_len` bytes within the arena, returning
-    /// its move-only reservation token and read-only [`DevicePtr`].
+    /// its move-only reservation token and read-only [`DevicePtr`]. On populate-once arenas,
+    /// reservations reaching into already-populated bytes are refused before any state changes.
     pub fn reserve(
         &mut self,
         byte_len: usize,
@@ -551,6 +557,11 @@ impl WeightArenaLayout {
             .ok_or(BackendError::InvalidCapability(
                 "HIP weight arena alignment overflow",
             ))?;
+        if self.populate_once && aligned_offset < self.populated_high_water {
+            return Err(BackendError::InvalidCapability(
+                "HIP unified coarse-grained weight-arena bytes are populate-once; free the arena and initialize a new one instead of repopulating",
+            ));
+        }
         let next_cursor =
             aligned_offset
                 .checked_add(byte_len)
@@ -574,12 +585,6 @@ impl WeightArenaLayout {
             end_cursor_bytes: next_cursor,
             device_ptr: slice_ptr,
         })
-    }
-
-    /// Highest arena byte offset ever successfully populated.
-    #[must_use]
-    pub const fn populated_high_water(&self) -> usize {
-        self.populated_high_water
     }
 
     /// Records `reservation`'s byte range as populated after its in-place population succeeded.
@@ -849,10 +854,10 @@ mod tests {
     fn weight_arena_layout_enforces_lifo_rollback_and_populated_prefix_bounds()
     -> Result<(), BackendError> {
         let writable = DevicePtr::new(0x10_0000, 4096)?;
-        assert!(WeightArenaLayout::new(writable).is_err());
+        assert!(WeightArenaLayout::new(writable, false).is_err());
 
         let base = DevicePtr::new_read_only(0x10_0000, 1024)?;
-        let mut arena = WeightArenaLayout::new(base)?;
+        let mut arena = WeightArenaLayout::new(base, true)?;
         assert_eq!(arena.capacity_bytes(), 1024);
         assert_eq!(arena.used_bytes(), 0);
         // Empty arena (`used_bytes == 0`) refuses every pointer in `[0..capacity_bytes)`.
@@ -892,7 +897,7 @@ mod tests {
 
         // Foreign-arena reservation is rejected even if cursor offsets happen to match.
         let foreign_base = DevicePtr::new_read_only(0x20_0000, 1024)?;
-        let mut foreign_arena = WeightArenaLayout::new(foreign_base)?;
+        let mut foreign_arena = WeightArenaLayout::new(foreign_base, true)?;
         let _ = foreign_arena.reserve(100, DEFAULT_WEIGHT_ARENA_ALIGN)?;
         let foreign_r2 = foreign_arena.reserve(300, DEFAULT_WEIGHT_ARENA_ALIGN)?;
         assert!(arena.rollback(foreign_r2).is_err());

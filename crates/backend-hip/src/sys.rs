@@ -337,7 +337,7 @@ pub fn host_page_size_bytes() -> Result<u64, BackendError> {
     };
     if bytes < MIN_HOST_PAGE_BYTES || !bytes.is_power_of_two() {
         return Err(BackendError::HardwareUnavailable(
-            "sysconf(_SC_PAGESIZE) returned non-power-of-two page size",
+            "sysconf(_SC_PAGESIZE) returned a page size below 4 KiB or not a power of two",
         ));
     }
     Ok(bytes)

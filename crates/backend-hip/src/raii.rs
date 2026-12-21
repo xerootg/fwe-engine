@@ -217,6 +217,11 @@ impl HipContext {
                 "invalid HIP shared memory attribute reported",
             ));
         }
+        if l2_raw <= 0 {
+            return Err(BackendError::HardwareUnavailable(
+                "invalid HIP l2CacheSize attribute reported",
+            ));
+        }
         let l2_cache_bytes = usize::try_from(l2_raw).map_err(|_| {
             BackendError::HardwareUnavailable("invalid HIP l2CacheSize attribute reported")
         })?;

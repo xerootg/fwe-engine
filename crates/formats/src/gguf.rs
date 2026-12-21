@@ -1359,7 +1359,10 @@ impl ShardedGgufMap {
     }
 
     /// Resolves a read-only sub-sliced [`DevicePtr`] for `slice` within `registered`, rejecting
-    /// handles from any other [`ShardedGgufMap`].
+    /// handles from any other [`ShardedGgufMap`]. `registered` must have been produced against
+    /// the same allocator instance it is resolved through: a registration from another allocator
+    /// resolves here but fails later at launch or readback with that allocator's
+    /// unknown-allocation error.
     pub fn registered_tensor_ptr(
         &self,
         registered: &RegisteredGgufShards,

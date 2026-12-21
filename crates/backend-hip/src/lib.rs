@@ -78,9 +78,11 @@ pub const HIP_SUPPORTED_QUANTS: [QuantType; 10] = [
     QuantType::Iq4Xs,
 ];
 
-/// Streaming-read bandwidth in GB/s used when the driver reports none for the device; same
-/// first on-device measurement window as the device-test baseline `BASELINE_ARENA_STREAM_GBPS`.
-const DEFAULT_HIP_BANDWIDTH_GBPS: f64 = 241.27;
+/// Median measured 4 GiB coarse-grained weight-arena streaming-read bandwidth from the first
+/// on-device measurement window. It is both the bandwidth advertised for a HIP device and the
+/// device-test baseline; the device-test gate refuses a read more than five percent below it
+/// unless `FWE_HIP_ARENA_BASELINE_GBPS` overrides the baseline for the window being run.
+const BASELINE_ARENA_STREAM_GBPS: f64 = 241.40;
 #[cfg(all(feature = "hip", target_os = "linux"))]
 const MAX_TTM_SYSFS_BYTES: u64 = 64;
 
@@ -178,7 +180,7 @@ impl HipDeviceProfile {
             "40-CU RDNA 3.5 APU (gfx1151)",
             MemoryTopology::UnifiedWithCarveOut,
             192 * 1024 * 1024 * 1024,
-            DEFAULT_HIP_BANDWIDTH_GBPS,
+            BASELINE_ARENA_STREAM_GBPS,
             DEFAULT_HIP_SHARED_BYTES,
             vec![WeightFormat::GpuWarpIq4Xs],
             HIP_SUPPORTED_QUANTS.to_vec(),
@@ -349,7 +351,7 @@ impl HipBackend {
                 format!("{} ({})", ctx.device_name(), ctx.arch()),
                 topology,
                 memory_plan.pool_capacity_bytes(),
-                DEFAULT_HIP_BANDWIDTH_GBPS,
+                BASELINE_ARENA_STREAM_GBPS,
                 target.shared_bytes(),
                 vec![WeightFormat::GpuWarpIq4Xs],
                 HIP_SUPPORTED_QUANTS.to_vec(),
@@ -417,7 +419,7 @@ impl HipBackend {
         self.multiprocessor_count().max(40).saturating_mul(16)
     }
 
-    /// Device L2 cache capacity in bytes reported by the HIP runtime (`0` when unreported).
+    /// Device L2 cache capacity in bytes reported by the HIP runtime.
     #[must_use]
     pub fn l2_cache_bytes(&self) -> usize {
         #[cfg(all(feature = "hip", target_os = "linux"))]
@@ -463,7 +465,7 @@ impl HipBackend {
                 };
             debug_assert_eq!(arena.capacity_bytes(), capacity_bytes);
             let base_ptr = arena.base_device_ptr();
-            let layout = match WeightArenaLayout::new(base_ptr) {
+            let layout = match WeightArenaLayout::new(base_ptr, arena.is_direct_host_writable()) {
                 Ok(l) => l,
                 Err(err) => {
                     drop(arena);
@@ -558,13 +560,6 @@ impl HipBackend {
                         "HIP coarse-grained weight arena has not been initialized",
                     ))?;
             let reservation = layout.reserve(bytes.len(), align)?;
-            if arena.is_direct_host_writable()
-                && reservation.offset_bytes() < layout.populated_high_water()
-            {
-                return Err(BackendError::InvalidCapability(
-                    "HIP unified coarse-grained weight-arena bytes are populate-once; free the arena and initialize a new one instead of repopulating",
-                ));
-            }
             let slice_ptr = reservation.device_ptr();
             if let Err(err) =
                 arena.write_slice(reservation.offset_bytes(), bytes, &self.live.stream)
@@ -605,13 +600,6 @@ impl HipBackend {
                         "HIP coarse-grained weight arena has not been initialized",
                     ))?;
             let reservation = layout.reserve(byte_len, align)?;
-            if arena.is_direct_host_writable()
-                && reservation.offset_bytes() < layout.populated_high_water()
-            {
-                return Err(BackendError::InvalidCapability(
-                    "HIP unified coarse-grained weight-arena bytes are populate-once; free the arena and initialize a new one instead of repopulating",
-                ));
-            }
             let slice_ptr = reservation.device_ptr();
             if let Err(err) = arena.populate_slice_with(
                 reservation.offset_bytes(),
@@ -1402,10 +1390,6 @@ mod device_tests {
     const FOUR_GIB: usize = 4 * ONE_GIB;
     const MIN_SHM_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
     const EXPECTED_4GIB_XOR_DIGEST: u64 = 0xb6f0_d179_4000_0000;
-    /// Median measured 4 GiB coarse-grained weight-arena streaming-read bandwidth from the first
-    /// on-device measurement window; the gate refuses a read more than five percent below it
-    /// unless `FWE_HIP_ARENA_BASELINE_GBPS` overrides the baseline for the window being run.
-    const BASELINE_ARENA_STREAM_GBPS: f64 = 241.40;
 
     /// Process-wide lock serializing multi-GiB GPU tests on device 0 so timed streaming-read
     /// benchmarks never contend with concurrent DMA or kernel sweeps.
