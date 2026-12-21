@@ -232,4 +232,7 @@ done
 The committed fixture is that id line under a first line that names its source; `opdump` skips
 the lines that start with `#`. Both ranges were chosen for their id count: the first cut before
 a whitespace that reaches it, except that no such cut gives 2,048 (the counts jump from 2,047 to
-2,049), so the 2k range ends after the first character of the next word.
+2,049), so the 2k range ends after the first character of the next word. For both ranges the
+production shard's tokenizer and the vocabulary-only GGUF's give the same ids (sha256 of the id
+lines `5ef409fe93a0fde7b72ba0135842ac186f8aa623433bfd2ceae85fd7084e4d7c` for 256 and
+`092be5fcda37dcbd977286c844796794e8a03cd87ad9449ad327e111a8f33b20` for 2k).
