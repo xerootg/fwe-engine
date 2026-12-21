@@ -697,6 +697,12 @@ pub struct Qwen4GgufModel {
     moe_group_offsets: Vec<usize>,
     moe_group_cursors: Vec<usize>,
     moe_group_slots: Vec<usize>,
+    /// CSR-aligned token column of each slot (`slot / top_k`), the activation-column map the
+    /// grouped MoE gate/up kernels use to read scattered token activations.
+    moe_slot_cols: Vec<u32>,
+    /// CSR-aligned slot id of each slot, the activation-column map the grouped MoE down
+    /// kernels use to read per-slot hidden activations.
+    moe_slot_ids: Vec<u32>,
     shexp_gate_buf: Vec<f32>,
     shexp_up_buf: Vec<f32>,
     shexp_down_buf: Vec<f32>,
@@ -1761,6 +1767,8 @@ impl Qwen4GgufModel {
             moe_group_offsets: vec![0usize; max_batch_slots + 1],
             moe_group_cursors: vec![0usize; max_batch_slots],
             moe_group_slots: vec![0usize; max_batch_slots],
+            moe_slot_cols: vec![0u32; max_batch_slots],
+            moe_slot_ids: vec![0u32; max_batch_slots],
             shexp_gate_buf: vec![0.0_f32; shexp_buf_len],
             shexp_up_buf: vec![0.0_f32; shexp_buf_len],
             shexp_down_buf: vec![0.0_f32; shexp_down_len],
@@ -3177,6 +3185,8 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             let g = self.moe_exp_map[exp];
             let dst = self.moe_group_cursors[g];
             self.moe_group_slots[dst] = slot;
+            self.moe_slot_cols[dst] = (slot / top_k) as u32;
+            self.moe_slot_ids[dst] = slot as u32;
             self.moe_group_cursors[g] = dst + 1;
         }
         for &exp in &self.moe_uniq_exps[..n_uniq] {
@@ -3256,6 +3266,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 &self.moe_uniq_exps[..n_uniq],
                 &self.moe_group_offsets[..=n_uniq],
                 &self.moe_group_slots[..total_slots],
+                &self.moe_slot_cols[..total_slots],
                 x,
                 x_q8k,
                 &mut self.moe_hidden_buf[..hidden_len],
@@ -3313,6 +3324,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 &self.moe_uniq_exps[..n_uniq],
                 &self.moe_group_offsets[..=n_uniq],
                 &self.moe_group_slots[..total_slots],
+                &self.moe_slot_ids[..total_slots],
                 expert_weights,
                 &self.moe_hidden_buf[..hidden_len],
                 hidden_q8k,
