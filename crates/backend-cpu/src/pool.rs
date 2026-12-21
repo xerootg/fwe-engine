@@ -4154,6 +4154,184 @@ mod tests {
         Ok(())
     }
 
+    /// A slot map that disagrees with the validated slot CSR must error at the dispatch
+    /// boundary instead of reading the wrong activation column silently.
+    #[test]
+    fn moe_batch_rejects_slot_maps_that_disagree_with_the_csr()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let in_dim = 256usize;
+        let ff = 256usize;
+        let sb = in_dim / QK_K;
+        let num_experts = 3usize;
+        let top_k = 2usize;
+        let k = 2usize;
+        let total_slots = k * top_k;
+        let block = |seed: usize| {
+            let mut qs = [0u8; 128];
+            for (i, b) in qs.iter_mut().enumerate() {
+                *b = ((seed * 19 + i * 7) & 0xff) as u8;
+            }
+            Iq4XsBlock::from_parts(0x2c00, 0x3800, [0x55; 4], qs)
+        };
+        let merged: Vec<Iq4XsBlock> = (0..num_experts * 2 * ff * sb)
+            .map(|i| block(i + 1))
+            .collect();
+        let down: Vec<Iq4XsBlock> = (0..num_experts * in_dim * sb)
+            .map(|i| block(70_000 + i))
+            .collect();
+        let mut pool = RowWorkerPool::new(2)?;
+
+        let flat_indices = [0usize, 1, 1, 2];
+        let mut unique = Vec::new();
+        let mut offsets = vec![0usize];
+        let mut slots = Vec::with_capacity(total_slots);
+        for e in 0..num_experts {
+            let start = slots.len();
+            slots.extend(
+                flat_indices
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &x)| x == e)
+                    .map(|(s, _)| s),
+            );
+            if slots.len() > start {
+                unique.push(e);
+                offsets.push(slots.len());
+            }
+        }
+        let slot_cols: Vec<u32> = slots.iter().map(|&s| (s / top_k) as u32).collect();
+        let mut slot_ids: Vec<u32> = slots.iter().map(|&s| s as u32).collect();
+        let flat_weights: Vec<f32> = (0..total_slots).map(|s| 0.3 + 0.01 * s as f32).collect();
+        let x: Vec<f32> = (0..k * in_dim)
+            .map(|i| ((i as f32) * 0.013).sin())
+            .collect();
+        let x_q8k = x
+            .as_chunks::<{ QK_K }>()
+            .0
+            .iter()
+            .map(|c| Q8KBlock::quantize(c))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut hidden = vec![0.0_f32; total_slots * ff];
+        let mut out = vec![0.0_f32; k * in_dim];
+
+        // The honest maps run clean.
+        pool.execute_moe_batch_gate_up_swiglu(
+            MoeExpertMatrix::Iq4Xs {
+                blocks: &merged,
+                sb_per_row: sb,
+            },
+            2 * ff,
+            0,
+            MoeExpertMatrix::Iq4Xs {
+                blocks: &merged,
+                sb_per_row: sb,
+            },
+            2 * ff,
+            ff,
+            in_dim,
+            ff,
+            0,
+            num_experts,
+            k,
+            top_k,
+            &unique,
+            &offsets,
+            &slots,
+            &slot_cols,
+            &x,
+            Some(&x_q8k),
+            false,
+            &mut hidden,
+        )?;
+        let hidden_q8k: Vec<Q8KBlock> = hidden
+            .as_chunks::<{ QK_K }>()
+            .0
+            .iter()
+            .map(|blk| Q8KBlock::quantize(blk))
+            .collect::<Result<_, _>>()?;
+        pool.execute_moe_batch_down_weighted_sum(
+            MoeExpertMatrix::Iq4Xs {
+                blocks: &down,
+                sb_per_row: sb,
+            },
+            ff,
+            in_dim,
+            num_experts,
+            k,
+            top_k,
+            &unique,
+            &offsets,
+            &slots,
+            &slot_ids,
+            &flat_weights,
+            &hidden,
+            Some(&hidden_q8k),
+            false,
+            &mut out,
+        )?;
+
+        // A token-column map built for a different top_k (or swapped with slot_ids) must be
+        // rejected, as must a slot-id map that does not mirror the CSR.
+        let stale_cols = [0u32; 4];
+        assert!(
+            pool.execute_moe_batch_gate_up_swiglu(
+                MoeExpertMatrix::Iq4Xs {
+                    blocks: &merged,
+                    sb_per_row: sb,
+                },
+                2 * ff,
+                0,
+                MoeExpertMatrix::Iq4Xs {
+                    blocks: &merged,
+                    sb_per_row: sb,
+                },
+                2 * ff,
+                ff,
+                in_dim,
+                ff,
+                0,
+                num_experts,
+                k,
+                top_k,
+                &unique,
+                &offsets,
+                &slots,
+                &stale_cols,
+                &x,
+                Some(&x_q8k),
+                false,
+                &mut hidden,
+            )
+            .is_err()
+        );
+        let last = slot_ids.len() - 1;
+        slot_ids[last] += 1;
+        assert!(
+            pool.execute_moe_batch_down_weighted_sum(
+                MoeExpertMatrix::Iq4Xs {
+                    blocks: &down,
+                    sb_per_row: sb,
+                },
+                ff,
+                in_dim,
+                num_experts,
+                k,
+                top_k,
+                &unique,
+                &offsets,
+                &slots,
+                &slot_ids,
+                &flat_weights,
+                &hidden,
+                Some(&hidden_q8k),
+                false,
+                &mut out,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     fn wait_until_all_workers_park(pool: &RowWorkerPool) -> Result<(), &'static str> {
         let want = pool.num_threads().saturating_sub(1);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
