@@ -63,6 +63,7 @@ pub struct LoadedGlm5Tensor {
     ggml_type: GgmlType,
     role: Glm5TensorRole,
     byte_len: usize,
+    slice: MappedTensorSlice,
 }
 
 impl LoadedGlm5Tensor {
@@ -84,6 +85,12 @@ impl LoadedGlm5Tensor {
     #[must_use]
     pub const fn byte_len(&self) -> usize {
         self.byte_len
+    }
+
+    /// Validated mapped byte range backing this tensor inside the model's [`ShardedGgufMap`].
+    #[must_use]
+    pub const fn slice(&self) -> MappedTensorSlice {
+        self.slice
     }
 }
 
@@ -312,6 +319,9 @@ struct Glm5WeightStore {
     layers: Vec<MappedTrunkLayer>,
     f32_island_bytes: usize,
     loaded_tensors: Vec<LoadedGlm5Tensor>,
+    /// Mapped byte ranges of every tensor belonging to each trunk layer, grouped so a streaming
+    /// load can advise the OS per layer once its weights were last read in a pass.
+    layer_slices: Vec<Vec<MappedTensorSlice>>,
 }
 
 impl Glm5WeightStore {
@@ -570,6 +580,7 @@ impl Glm5MatrixOps for Glm5CpuExec {
 pub struct Glm5GgufModel {
     store: Glm5WeightStore,
     exec: Glm5CpuExec,
+    mmap_release_after_use: bool,
 }
 
 struct TensorLoader<'a> {
@@ -653,11 +664,13 @@ impl<'a> TensorLoader<'a> {
             .f32_island_bytes
             .checked_add(expected_bytes)
             .ok_or(Glm5GgufError::DimensionOverflow)?;
+        let slice = self.map.tensor_slice(name)?;
         self.records.push(LoadedGlm5Tensor {
             name: name.to_owned(),
             ggml_type: GgmlType::F32,
             role: Glm5TensorRole::F32Island,
             byte_len: expected_bytes,
+            slice,
         });
         Ok(out.into_boxed_slice())
     }
@@ -727,6 +740,7 @@ impl<'a> TensorLoader<'a> {
             ggml_type,
             role: Glm5TensorRole::QuantizedMatrix,
             byte_len: bytes.len(),
+            slice,
         });
         Ok(MappedDot { weight, slice })
     }
@@ -782,6 +796,7 @@ impl<'a> TensorLoader<'a> {
             ggml_type,
             role: Glm5TensorRole::QuantizedExperts,
             byte_len: bytes.len(),
+            slice,
         });
         Ok(MappedDot { weight, slice })
     }
@@ -826,8 +841,11 @@ impl Glm5GgufModel {
             .checked_mul(hidden)
             .ok_or(Glm5GgufError::DimensionOverflow)?;
         let mut layers = Vec::with_capacity(num_layers);
+        let mut layer_slices: Vec<Vec<MappedTensorSlice>> = Vec::with_capacity(num_layers);
 
         for il in 0..num_layers {
+            // Every record the loader binds from here to the end of this iteration is layer `il`'s.
+            let first_layer_record = loader.records.len();
             let p = |suffix: &str| format!("blk.{il}.{suffix}");
             let attn_norm = loader.load_f32_island(&p("attn_norm.weight"), &[hidden as u64])?;
             let ffn_norm = loader.load_f32_island(&p("ffn_norm.weight"), &[hidden as u64])?;
@@ -1062,6 +1080,12 @@ impl Glm5GgufModel {
                 None => return Err(Glm5GgufError::DimensionOverflow),
             };
 
+            layer_slices.push(
+                loader.records[first_layer_record..]
+                    .iter()
+                    .map(LoadedGlm5Tensor::slice)
+                    .collect(),
+            );
             layers.push(MappedTrunkLayer {
                 hc_attn_fn,
                 hc_attn,
@@ -1093,6 +1117,7 @@ impl Glm5GgufModel {
                 layers,
                 f32_island_bytes,
                 loaded_tensors,
+                layer_slices,
             },
             exec: Glm5CpuExec {
                 cpu,
@@ -1100,7 +1125,27 @@ impl Glm5GgufModel {
                 profile_enabled: false,
                 profile: Glm5CpuProfile::default(),
             },
+            mmap_release_after_use: false,
         })
+    }
+
+    /// Opt-in streaming hint: after each trunk layer's weights were last read in a trunk pass,
+    /// advise the OS that the layer's mapped weight pages are reclaimable (`madvise(MADV_COLD)`
+    /// with a `posix_fadvise(DONTNEED)` fallback, on Linux). Off by default; generation results
+    /// are identical either way, so this only trades re-fault latency for a smaller resident
+    /// working set.
+    pub fn enable_mmap_release_after_use(&mut self) {
+        self.mmap_release_after_use = true;
+    }
+
+    /// Mapped byte ranges of every tensor bound into trunk layer `layer`, in load order.
+    fn layer_slices(&self, layer: usize) -> Result<&[MappedTensorSlice], Glm5RunnerError> {
+        self.store.layer_slices.get(layer).map(Vec::as_slice).ok_or(
+            Glm5RunnerError::LayerOutOfRange {
+                layer,
+                num_layers: self.store.layer_slices.len(),
+            },
+        )
     }
 
     #[must_use]
@@ -1211,6 +1256,20 @@ impl Glm5WeightProvider for Glm5GgufModel {
 
     fn output_norm(&self) -> &[f32] {
         &self.store.output_norm
+    }
+
+    fn release_layer_weights(&mut self, layer: usize) -> Result<(), Glm5RunnerError> {
+        if !self.mmap_release_after_use {
+            return Ok(());
+        }
+        let slices = self.layer_slices(layer)?;
+        self.store
+            .map
+            .advise_cold_ranges(slices)
+            .map_err(|err| Glm5RunnerError::WeightRelease {
+                layer,
+                reason: err.to_string(),
+            })
     }
 
     fn project_lm_head(
@@ -2064,6 +2123,41 @@ mod tests {
     }
 
     #[test]
+    fn loader_groups_mapped_slices_by_trunk_layer() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let gguf_path = dir.path().join("tiny_glm5.gguf");
+        std::fs::write(&gguf_path, tiny_glm5_gguf()?)?;
+        let model = Glm5GgufModel::from_sharded_gguf(ShardedGgufFile::open(&gguf_path)?, 1)?;
+
+        // Every trunk record names its own layer (`blk.<layer>.<tensor>`), so the record inventory
+        // says which slices a layer must hold whatever order the loader bound them in.
+        let num_layers = model.config().spec().layers();
+        for layer in 0..num_layers {
+            let prefix = format!("blk.{layer}.");
+            let expected: Vec<MappedTensorSlice> = model
+                .loaded_tensors()
+                .iter()
+                .filter(|record| record.name().starts_with(&prefix))
+                .map(LoadedGlm5Tensor::slice)
+                .collect();
+            assert!(!expected.is_empty(), "layer {layer} binds no tensor");
+            assert_eq!(
+                model.layer_slices(layer)?,
+                expected.as_slice(),
+                "layer {layer}: mapped slices are grouped under another layer or left out"
+            );
+        }
+        assert_eq!(
+            model.layer_slices(num_layers),
+            Err(Glm5RunnerError::LayerOutOfRange {
+                layer: num_layers,
+                num_layers,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
     fn fwe_generate_tiny_gguf_matches_golden_json_at_1_and_16_threads_and_ngram_speculation()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
@@ -2195,23 +2289,30 @@ mod tests {
             .map(u32::to_string)
             .collect::<Vec<String>>()
             .join(",");
-        let rep_spec = crate::run_generate(&[
-            path_str.clone(),
-            "--prompt-ids".to_owned(),
-            gp2_ids,
-            "--max-tokens".to_owned(),
-            "64".to_owned(),
-            "--threads".to_owned(),
-            "4".to_owned(),
-            "--max-seq-len".to_owned(),
-            "256".to_owned(),
-            "--spec-ngram".to_owned(),
-            "1".to_owned(),
-            "--spec-draft-max".to_owned(),
-            "3".to_owned(),
-            "--ignore-eos".to_owned(),
-            "--logits-fnv".to_owned(),
-        ])?;
+        let spec_args = |release: bool| {
+            let mut run = vec![
+                path_str.clone(),
+                "--prompt-ids".to_owned(),
+                gp2_ids.clone(),
+                "--max-tokens".to_owned(),
+                "64".to_owned(),
+                "--threads".to_owned(),
+                "4".to_owned(),
+                "--max-seq-len".to_owned(),
+                "256".to_owned(),
+                "--spec-ngram".to_owned(),
+                "1".to_owned(),
+                "--spec-draft-max".to_owned(),
+                "3".to_owned(),
+                "--ignore-eos".to_owned(),
+                "--logits-fnv".to_owned(),
+            ];
+            if release {
+                run.push("--mmap-release-after-use".to_owned());
+            }
+            run
+        };
+        let rep_spec = crate::run_generate(&spec_args(false))?;
         assert_eq!(rep_spec.generated_ids, gp2.generated);
         let spec_fnv_hex: Vec<String> = rep_spec
             .logits_fnv
@@ -2223,6 +2324,39 @@ mod tests {
             format!(
                 "{:016x}",
                 rep_spec.logits_fnv_chain.ok_or("missing spec chain")?
+            ),
+            gp2.chain
+        );
+
+        // With `--mmap-release-after-use` on the speculative path, every trunk pass (one per
+        // verified column, plus the replay pass) advises each layer's mapped weight pages
+        // reclaimable after its last read. Purely a caching hint: token IDs, per-step logit
+        // digests, the running chain, and every tie counter are identical to the speculative run
+        // without the hint and to `golden.json`.
+        let rep_spec_release = crate::run_generate(&spec_args(true))?;
+        assert_eq!(
+            rep_spec_release, rep_spec,
+            "release-after-use speculative report mismatch"
+        );
+        assert_eq!(
+            rep_spec_release.generated_ids, gp2.generated,
+            "release-after-use speculative token IDs mismatch golden.json"
+        );
+        let spec_release_fnv_hex: Vec<String> = rep_spec_release
+            .logits_fnv
+            .iter()
+            .map(|h| format!("{h:016x}"))
+            .collect();
+        assert_eq!(
+            spec_release_fnv_hex, gp2.logits_fnv,
+            "release-after-use speculative per-step logits_fnv mismatch golden.json"
+        );
+        assert_eq!(
+            format!(
+                "{:016x}",
+                rep_spec_release
+                    .logits_fnv_chain
+                    .ok_or("missing release-after-use speculative chain")?
             ),
             gp2.chain
         );
@@ -2275,6 +2409,60 @@ mod tests {
             .collect();
         assert_eq!(early_fnv_hex, &gp2.logits_fnv[..16]);
         assert_eq!(rep_early_spec, rep_early_plain);
+
+        // With `--mmap-release-after-use` the loader advises the OS that each trunk layer's mapped
+        // weight pages are reclaimable after its last read in each trunk pass. Purely a caching
+        // hint: token IDs, per-step logit digests, the running chain, and every tie counter are
+        // identical to the same run without the hint.
+        let gp0 = &golden[0];
+        let gp0_ids = gp0
+            .prompt
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<String>>()
+            .join(" ");
+        let release_args = |enabled: bool| {
+            let mut run = vec![
+                path_str.clone(),
+                "--prompt-ids".to_owned(),
+                gp0_ids.clone(),
+                "--max-tokens".to_owned(),
+                "64".to_owned(),
+                "--threads".to_owned(),
+                "1".to_owned(),
+                "--max-seq-len".to_owned(),
+                "256".to_owned(),
+                "--ignore-eos".to_owned(),
+                "--logits-fnv".to_owned(),
+            ];
+            if enabled {
+                run.push("--mmap-release-after-use".to_owned());
+            }
+            run
+        };
+        let rep_release = crate::run_generate(&release_args(true))?;
+        let rep_plain = crate::run_generate(&release_args(false))?;
+        assert_eq!(
+            rep_release.generated_ids, gp0.generated,
+            "release-after-use generated token IDs mismatch golden.json"
+        );
+        assert_eq!(rep_release, rep_plain, "release-after-use report mismatch");
+        assert_eq!(rep_release.logits_fnv.len(), 65);
+        let release_fnv_hex: Vec<String> = rep_release
+            .logits_fnv
+            .iter()
+            .map(|h| format!("{h:016x}"))
+            .collect();
+        assert_eq!(release_fnv_hex, gp0.logits_fnv);
+        assert_eq!(
+            format!(
+                "{:016x}",
+                rep_release
+                    .logits_fnv_chain
+                    .ok_or("missing release-after-use chain")?
+            ),
+            gp0.chain
+        );
 
         // `--prompt-ids` CLI validation rejects missing prompt flags, `--prompt` + `--prompt-ids`
         // together, empty ID lists, non-integers, out-of-vocabulary token IDs (`>= 512`), and

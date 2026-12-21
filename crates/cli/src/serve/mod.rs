@@ -328,6 +328,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         fpga_cfg.as_ref(),
         use_speculative,
         !no_cuda_qsa,
+        false,
     )?;
     let load_secs = t_load.elapsed().as_secs_f64();
 

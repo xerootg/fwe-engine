@@ -449,6 +449,7 @@ fn qwen4_slot(
         None,
         speculative,
         true,
+        false,
     )?;
     let vocab = engine.vocab_size();
     Ok(ModelSlot::new(
