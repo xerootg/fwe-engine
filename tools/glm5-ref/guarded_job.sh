@@ -6,6 +6,13 @@
 #   --lock FILE           held while COMMAND runs; taken already: the job is not started
 #   --quiet-minutes N     the job starts only once no job logged in --dir started, ended or was
 #                         stopped less than N minutes before (default 0)
+#   --memory-high SIZE    the job runs in a transient scope with this memory high limit (for
+#                         example 50G): above it the kernel reclaims this job's own cold file
+#                         pages, so a run that maps a big model fills no one's node. The scope
+#                         is made with sudo -n systemd-run --scope and the job runs in it as the
+#                         user who asked; when the scope cannot be made the job is not started,
+#                         never run without the cap. The scope's memory.stat (file pages, memory
+#                         in use, times over the limit) is logged with the memory lines.
 #   --under COMMAND       COMMAND runs under this prefix, for example "nice -n 10 ionice -c3"
 #   --after COMMAND       a shell command that runs once COMMAND and every process it started
 #                         are gone, however it ended. A page drop belongs here: it cannot reach
@@ -36,12 +43,13 @@
 #   --decode-minutes N    (default 5)
 #   --detach              NAME is a new tmux session that runs the job, not this shell
 # NAME.log gets the state before and after, COMMAND's output and, every ten seconds, MemAvailable,
-# the memory pressure and each watched node's MemFree and FilePages. When COMMAND has ended,
-# whatever it started and is still running is ended and counted in the log, --after runs, and the
-# state is written again. A NAME that has a log already is refused: every job keeps its own.
-# COMMAND runs in a session of its own where setsid(1) exists.
+# the memory pressure, each watched node's MemFree and FilePages and the scope's own accounting.
+# When COMMAND has ended, whatever it started and is still running is ended and counted in the
+# log, --after runs, and the state is written again. A NAME that has a log already is refused:
+# every job keeps its own. COMMAND runs in a session of its own where setsid(1) exists.
 # Exit status: COMMAND's own, or 2 for a usage error, 3 for not started (a limit reached
-# already), 4 for a lock taken, 149 for a COMMAND stopped by a limit.
+# already), 4 for a lock taken, 5 for a scope that could not be made, 149 for a COMMAND stopped
+# by a limit.
 set -uo pipefail
 
 usage() { sed -n '/^# usage:/,/^# Exit status/p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -53,7 +61,7 @@ self=$0
 pass=("$self")
 dir=. lock= under= after= relief= decode_log= detach=
 quiet_minutes=0 start_gib=60 relief_gib=60 stop_gib=20 start_psi=5 stop_psi=5
-decode_drop=20 decode_minutes=5
+decode_drop=20 decode_minutes=5 memory_high=
 declare -A watched node_drop free_start free_run pages_start pages_run
 nodes=()
 # take VAR VALUE OPTION: set VAR and carry the option on to the session or the prefix
@@ -108,6 +116,7 @@ while (($#)); do
         --decode-drop) take decode_drop "${2-}" "$1"; whole "$1" "$decode_drop"; shift 2 ;;
         --decode-minutes) take decode_minutes "${2-}" "$1"; whole "$1" "$decode_minutes"; shift 2 ;;
         --detach) detach=1; shift ;;
+        --memory-high) take memory_high "${2-}" "$1"; shift 2 ;;
         --help) usage; exit 0 ;;
         -*) echo "unknown option $1" >&2; usage >&2; exit 2 ;;
         *) break ;;
@@ -132,23 +141,47 @@ refuse_taken() {
     fi
 }
 
-# The prefix is applied once, by a re-execution; the session gets the options as they came.
+mkdir -p -- "$dir"
+dir=$(cd -- "$dir" && pwd -P)
+log=$dir/$name.log
+dec=$dir/decode-$name.log
+stopped=$dir/$name.stopped
+
+# The job runs where it was asked to, each step a re-execution that carries the options on:
+# in a tmux session of its own, then in a transient scope with a memory high limit, then under
+# the prefix (so the guards run there too).
+if [[ $detach && -z ${TMUX:-} ]]; then
+    refuse_taken
+    exec tmux new-session -d -s "$name" "$(printf '%q ' "${pass[@]}")"
+fi
+# scope_stat: the job's own scope's memory.stat, when it has a scope
+scope_stat=
+if [[ $memory_high ]]; then
+    own_cgroup=$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup)
+    if [[ $own_cgroup != */"fwe-$name.scope" ]]; then
+        refuse_taken
+        user=$(id -un)
+        if ! sudo -n systemd-run --scope --quiet --unit="fwe-$name-probe" \
+                -p "MemoryHigh=$memory_high" -p MemorySwapMax=0 -- true; then
+            echo "NOT STARTED: no scope could be made with MemoryHigh=$memory_high (sudo -n systemd-run); a job that asked for a cap is never run without it" \
+                >> "$log"
+            exit 5
+        fi
+        # systemd-run --scope keeps the user it was started as: the job goes back to who asked
+        exec sudo -n systemd-run --scope --quiet --unit="fwe-$name" \
+            -p "MemoryHigh=$memory_high" -p MemorySwapMax=0 -- sudo -n -u "$user" -- "${pass[@]}"
+    fi
+    scope_stat=/sys/fs/cgroup$own_cgroup/memory.stat
+fi
+# The prefix is applied once, by a re-execution; the session and the scope get the options as
+# they came.
 if [[ $under && -z ${GUARDED_JOB_INNER:-} ]]; then
     refuse_taken
     export GUARDED_JOB_INNER=1
     # shellcheck disable=SC2086
     exec $under "${pass[@]}"
 fi
-if [[ $detach && -z ${TMUX:-} ]]; then
-    refuse_taken
-    exec tmux new-session -d -s "$name" "$(printf '%q ' "${pass[@]}")"
-fi
 
-mkdir -p -- "$dir"
-dir=$(cd -- "$dir" && pwd -P)
-log=$dir/$name.log
-dec=$dir/decode-$name.log
-stopped=$dir/$name.stopped
 if [[ -e $log || -e $stopped ]]; then
     echo "$name has a log in $dir already: every job keeps its own, choose another name" >&2
     exit 2
@@ -173,11 +206,21 @@ decode_median() {
         sort -g |
         awk '{ v[NR] = $1 } END { if (NR) printf "%.2f %d\n", v[int((NR + 1) / 2)], NR; else print "none 0\n" }'
 }
+# scope_line: the job's own scope as its memory.stat tells it (file pages, memory in use, how
+# many times over the high limit), when it has a scope and the file can be read
+scope_line() {
+    [[ -n $scope_stat && -r $scope_stat ]] || return 0
+    awk -v cur="$(cat "${scope_stat%/*}/memory.current" 2>/dev/null)" '
+        $1 == "file" { file = $2 } $1 == "high" { high = $2 }
+        END { printf " scope_file_GiB=%.2f scope_mem_GiB=%.2f scope_high=%s", file / 1073741824, cur / 1073741824, high }' \
+        "$scope_stat"
+}
 state() {
     local n
     echo "--- $1 $(date -u +%FT%TZ)"
     free -g | sed -n 1,2p
     echo "memory pressure some: $(grep '^some' /proc/pressure/memory)"
+    [[ $scope_stat ]] && echo "scope$(scope_line)"
     for n in "${nodes[@]}"; do
         echo "NUMA node $n: $(grep -E 'MemFree|FilePages' "/sys/devices/system/node/node$n/meminfo" | awk '{ print $3, $4, $5 }' | tr '\n' ' ')"
     done
@@ -283,6 +326,7 @@ signal() {
             pages[$n]=$(node_kb "$n" FilePages)
             line+=" node${n}_MemFree_GiB=$(gib "${free[$n]}") node${n}_FilePages_GiB=$(gib "${pages[$n]}")"
         done
+        line+=$(scope_line)
         echo "$line" >> "$log"
         if [[ $relief ]] && (( a < relief_gib )); then
             echo "$now MemAvailable under $relief_gib GiB: $relief" >> "$log"
