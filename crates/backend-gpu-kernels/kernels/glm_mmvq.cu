@@ -72,11 +72,11 @@ __device__ __forceinline__ void glm_gemv_q8_0_impl(
         #pragma unroll
         for (int c = 0; c < K; ++c) {
             const u8* yb = y_q8_1 + (u64)c * y_row_bytes + (u64)kbx * 36ull;
-            i32 sumi = 0;
+            int sumi = 0;
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                const i32 wq = (i32)(i8)fwe_ldg(wb + 2u + elem_off + (u32)k);
-                const i32 yq = (i32)(i8)fwe_ldg(yb + 4u + elem_off + (u32)k);
+                const int wq = (int)(i8)fwe_ldg(wb + 2u + elem_off + (u32)k);
+                const int yq = (int)(i8)fwe_ldg(yb + 4u + elem_off + (u32)k);
                 sumi += wq * yq;
             }
             const float scale =
@@ -131,21 +131,21 @@ __device__ __forceinline__ void glm_gemv_q4_k_impl(
                 const u8* yb = y_base + (u64)(8u * kbx + s) * 36ull;
                 const float d8 = glm_f16_le(yb);
                 const u32 shift = 4u * (u32)i;
-                i32 dot1 = 0;
-                i32 dot2 = 0;
+                int dot1 = 0;
+                int dot2 = 0;
                 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     #pragma unroll
                     for (int k = 0; k < 4; ++k) {
                         const u32 pos = 16u * (u32)half + sub + (u32)k;
-                        const i32 w_nib = (i32)((qs_group[pos] >> shift) & 0x0fu);
-                        const i32 yq = (i32)(i8)fwe_ldg(yb + 4u + pos);
+                        const int w_nib = (int)((qs_group[pos] >> shift) & 0x0fu);
+                        const int yq = (int)(i8)fwe_ldg(yb + 4u + pos);
                         dot1 += w_nib * yq;
                         dot2 += yq;
                     }
                 }
-                const float xd = (float)(dot1 * (i32)sc);
-                const float xm = (float)(dot2 * (i32)m);
+                const float xd = (float)(dot1 * (int)sc);
+                const float xm = (float)(dot2 * (int)m);
                 sumf_d = fwe_fma_f32(d8, xd, sumf_d);
                 sumf_m = fwe_fma_f32(d8, xm, sumf_m);
             }
@@ -200,22 +200,22 @@ __device__ __forceinline__ void glm_gemv_q5_k_impl(
                 const u8* yb = y_base + (u64)(8u * kbx + s) * 36ull;
                 const float d8 = glm_f16_le(yb);
                 const u32 shift = 4u * (u32)i;
-                i32 dot1 = 0;
-                i32 dot2 = 0;
+                int dot1 = 0;
+                int dot2 = 0;
                 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     #pragma unroll
                     for (int k = 0; k < 4; ++k) {
                         const u32 pos = 16u * (u32)half + sub + (u32)k;
-                        const i32 low = (i32)((qs_group[pos] >> shift) & 0x0fu);
-                        const i32 high = (i32)(((qh[pos] >> s) & 0x01u) << 4);
-                        const i32 yq = (i32)(i8)fwe_ldg(yb + 4u + pos);
+                        const int low = (int)((qs_group[pos] >> shift) & 0x0fu);
+                        const int high = (int)(((qh[pos] >> s) & 0x01u) << 4);
+                        const int yq = (int)(i8)fwe_ldg(yb + 4u + pos);
                         dot1 += (low | high) * yq;
                         dot2 += yq;
                     }
                 }
-                const float xd = (float)(dot1 * (i32)sc);
-                const float xm = (float)(dot2 * (i32)m);
+                const float xd = (float)(dot1 * (int)sc);
+                const float xm = (float)(dot2 * (int)m);
                 sumf_d = fwe_fma_f32(d8, xd, sumf_d);
                 sumf_m = fwe_fma_f32(d8, xm, sumf_m);
             }
@@ -266,21 +266,21 @@ __device__ __forceinline__ void glm_gemv_q6_k_impl(
             float sumf = 0.0f;
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                const i32 sc = (i32)(i8)scales[scale_offset + 4u * (u32)i];
+                const int sc = (int)(i8)scales[scale_offset + 4u * (u32)i];
                 const u8* yb =
                     y_base + (u64)(8u * kbx + bq8_offset + 2u * (u32)i) * 36ull;
                 const float d8 = glm_f16_le(yb);
                 const u32 ql_shift = 4u * (u32)i;
                 const u32 qh_shift = 2u * (2u * (u32)i + q_pair);
-                i32 sumi = 0;
+                int sumi = 0;
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
                     const u32 pos = sub8 + (u32)k;
                     const u32 low =
                         (ql[64u * half_128 + 32u * q_pair + pos] >> ql_shift) & 0x0fu;
                     const u32 high = (qh[32u * half_128 + pos] >> qh_shift) & 0x03u;
-                    const i32 wq = (i32)(low | (high << 4)) - 32;
-                    const i32 yq = (i32)(i8)fwe_ldg(yb + 4u + pos);
+                    const int wq = (int)(low | (high << 4)) - 32;
+                    const int yq = (int)(i8)fwe_ldg(yb + 4u + pos);
                     sumi += wq * yq;
                 }
                 sumf = fwe_fma_f32(d8, (float)(sumi * sc), sumf);
