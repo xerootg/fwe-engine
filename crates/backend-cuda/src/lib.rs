@@ -57,6 +57,8 @@ use std::sync::Arc;
 
 use crate::nvrtc::{ComputeArch, CudaTarget};
 #[cfg(all(feature = "cuda", target_os = "linux"))]
+use crate::raii::CudaEvent;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
 use crate::raii::{
     CudaBuffer, CudaContext, CudaHostAllocation, CudaModule, CudaPinnedBuffer,
     CudaRegisteredRegion, CudaStream,
@@ -86,6 +88,13 @@ const DEFAULT_DEVICE_L2_BYTES: usize = 2 * 1024 * 1024;
 /// Opaque handle to a quantized weight matrix resident in CUDA device VRAM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CudaMatrixHandle(usize);
+
+/// A recorded device timing event; pairs with `CudaBackend::timing_elapsed_ms`.
+#[derive(Debug)]
+pub struct CudaTimingEvent {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    event: CudaEvent,
+}
 
 impl CudaMatrixHandle {
     #[must_use]
@@ -1084,6 +1093,63 @@ impl CudaBackend {
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
             let _ = (handles, columns, normed_in, q_out, k_out, v_out);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Creates a timing event for `record_timing_event` / `timing_elapsed_ms`.
+    pub fn create_timing_event(&self) -> Result<CudaTimingEvent, BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            Ok(CudaTimingEvent {
+                event: CudaEvent::new(Arc::clone(&self.live.ctx))?,
+            })
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Records a timing event on the engine stream so callers can measure device wall time
+    /// of the enqueued work (`timing_elapsed_ms`) without host-side timing.
+    pub fn record_timing_event(&self, event: &CudaTimingEvent) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            // SAFETY: the event and the engine stream belong to the same live context.
+            unsafe {
+                event.event.record(&self.live.stream)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = event;
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Device milliseconds between two recorded timing events. Both must have completed:
+    /// every fused executor call synchronizes the engine stream before returning.
+    pub fn timing_elapsed_ms(
+        &self,
+        start: &CudaTimingEvent,
+        end: &CudaTimingEvent,
+    ) -> Result<f32, BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            // SAFETY: both events are live and completed on the engine stream.
+            unsafe { end.event.elapsed_ms(&start.event) }
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (start, end);
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
             ))

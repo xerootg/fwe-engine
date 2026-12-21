@@ -14,6 +14,7 @@ pub type CuContext = *mut c_void;
 pub type CuModule = *mut c_void;
 pub type CuFunction = *mut c_void;
 pub type CuStream = *mut c_void;
+pub type CuEvent = *mut c_void;
 pub type CuDevicePtr = u64;
 pub type NvrtcResult = c_int;
 pub type NvrtcProgram = *mut c_void;
@@ -90,6 +91,10 @@ pub struct CudaDriverApi {
     pub cu_stream_destroy: unsafe extern "C" fn(CuStream) -> CuResult,
     pub cu_stream_query: unsafe extern "C" fn(CuStream) -> CuResult,
     pub cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> CuResult,
+    pub cu_event_create: unsafe extern "C" fn(*mut CuEvent, c_uint) -> CuResult,
+    pub cu_event_destroy: unsafe extern "C" fn(CuEvent) -> CuResult,
+    pub cu_event_record: unsafe extern "C" fn(CuEvent, CuStream) -> CuResult,
+    pub cu_event_elapsed_time: unsafe extern "C" fn(*mut f32, CuEvent, CuEvent) -> CuResult,
     pub cu_module_load_data: unsafe extern "C" fn(*mut CuModule, *const c_void) -> CuResult,
     pub cu_module_unload: unsafe extern "C" fn(CuModule) -> CuResult,
     pub cu_module_get_function:
@@ -257,6 +262,10 @@ impl CudaDriverApi {
                 cu_stream_destroy: load_sym(raw_handle, c"cuStreamDestroy_v2")?,
                 cu_stream_query: load_sym(raw_handle, c"cuStreamQuery")?,
                 cu_stream_synchronize: load_sym(raw_handle, c"cuStreamSynchronize")?,
+                cu_event_create: load_sym(raw_handle, c"cuEventCreate")?,
+                cu_event_destroy: load_sym(raw_handle, c"cuEventDestroy_v2")?,
+                cu_event_record: load_sym(raw_handle, c"cuEventRecord")?,
+                cu_event_elapsed_time: load_sym(raw_handle, c"cuEventElapsedTime")?,
                 cu_module_load_data: load_sym(raw_handle, c"cuModuleLoadData")?,
                 cu_module_unload: load_sym(raw_handle, c"cuModuleUnload")?,
                 cu_module_get_function: load_sym(raw_handle, c"cuModuleGetFunction")?,

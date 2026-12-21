@@ -21,7 +21,8 @@ use crate::sys::{
     CU_LAUNCH_PARAM_END, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE,
     CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_READ_ONLY,
     CU_STREAM_NON_BLOCKING, CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NOT_READY, CUDA_SUCCESS,
-    CuContext, CuDevice, CuDevicePtr, CuFunction, CuModule, CuResult, CuStream, CudaDriverApi,
+    CuContext, CuDevice, CuDevicePtr, CuEvent, CuFunction, CuModule, CuResult, CuStream,
+    CudaDriverApi,
 };
 
 fn check_cu(res: CuResult, msg: &'static str) -> Result<(), BackendError> {
@@ -403,6 +404,70 @@ impl Drop for CudaStream {
         unsafe {
             let _ = (self.ctx.api().cu_stream_synchronize)(self.raw);
             let _ = (self.ctx.api().cu_stream_destroy)(self.raw);
+        }
+    }
+}
+
+/// RAII CUDA event (`cuEventCreate` / `cuEventDestroy_v2`) with default flags, so recorded
+/// elapsed time is device wall time in milliseconds.
+#[derive(Debug)]
+pub struct CudaEvent {
+    ctx: Arc<CudaContext>,
+    raw: CuEvent,
+}
+
+// SAFETY: Owned event handle recorded and read under `&self` callers.
+unsafe impl Send for CudaEvent {}
+
+impl CudaEvent {
+    pub fn new(ctx: Arc<CudaContext>) -> Result<Self, BackendError> {
+        ctx.make_current()?;
+        let mut raw: CuEvent = core::ptr::null_mut();
+        // SAFETY: valid out pointer with active CUDA context.
+        check_cu(
+            unsafe { (ctx.api().cu_event_create)(&mut raw, 0) },
+            "cuEventCreate failed",
+        )?;
+        Ok(Self { ctx, raw })
+    }
+
+    /// Records the event on `stream` (async: completes when everything earlier on the stream
+    /// has completed).
+    ///
+    /// # Safety
+    /// `stream` must be a live stream of `self.ctx`.
+    pub unsafe fn record(&self, stream: &CudaStream) -> Result<(), BackendError> {
+        self.ctx.make_current()?;
+        // SAFETY: `self.raw` is a live event, `stream.raw()` a live stream of the same context.
+        check_cu(
+            unsafe { (self.ctx.api().cu_event_record)(self.raw, stream.raw()) },
+            "cuEventRecord failed",
+        )
+    }
+
+    /// Device milliseconds between `start`'s completion and `self`'s completion. Both events
+    /// must have completed (synchronize the stream first).
+    ///
+    /// # Safety
+    /// Both events are live events of `self.ctx` that have completed.
+    pub unsafe fn elapsed_ms(&self, start: &CudaEvent) -> Result<f32, BackendError> {
+        self.ctx.make_current()?;
+        let mut ms = 0.0_f32;
+        // SAFETY: both handles are live completed events of the same context.
+        check_cu(
+            unsafe { (self.ctx.api().cu_event_elapsed_time)(&mut ms, start.raw, self.raw) },
+            "cuEventElapsedTime failed",
+        )?;
+        Ok(ms)
+    }
+}
+
+impl Drop for CudaEvent {
+    fn drop(&mut self) {
+        let _ = self.ctx.make_current();
+        // SAFETY: `self.raw` is a live CUDA event owned by `self`.
+        unsafe {
+            let _ = (self.ctx.api().cu_event_destroy)(self.raw);
         }
     }
 }
