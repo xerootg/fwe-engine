@@ -15,6 +15,7 @@ use crate::nvrtc::{ComputeArch, CudaKernelBundle, CudaTarget, KernelUnit, NvrtcC
 use crate::sys::{
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+    CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
     CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS,
     CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
     CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
@@ -43,6 +44,7 @@ pub struct CudaContext {
     compute_capability: (u32, u32),
     warp_size: u32,
     shared_bytes_per_block: usize,
+    shared_optin_bytes_per_block: usize,
     memory_topology: MemoryTopology,
     unified_memory: bool,
 }
@@ -153,6 +155,22 @@ impl CudaContext {
             },
             "cuDeviceGetAttribute(max_shared_memory_per_block) failed",
         )?;
+        let mut shared_optin_raw: c_int = shared_bytes_raw;
+        let optin_rc = unsafe {
+            (api.cu_device_get_attribute)(
+                &mut shared_optin_raw,
+                CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+                device,
+            )
+        };
+        if optin_rc != CUDA_ERROR_INVALID_VALUE {
+            check_cu(optin_rc, "cuDeviceGetAttribute(shared_optin) failed")?;
+        }
+        let shared_optin_bytes_per_block = usize::try_from(shared_optin_raw)
+            .map_err(|_| {
+                BackendError::HardwareUnavailable("invalid opt-in shared memory reported")
+            })?
+            .max(shared_bytes_raw.max(0) as usize);
         check_cu(
             unsafe {
                 (api.cu_device_get_attribute)(
@@ -221,6 +239,7 @@ impl CudaContext {
             compute_capability: (major as u32, minor as u32),
             warp_size: warp_size_raw as u32,
             shared_bytes_per_block: shared_bytes_raw as usize,
+            shared_optin_bytes_per_block,
             memory_topology,
             unified_memory,
         });
@@ -259,6 +278,13 @@ impl CudaContext {
     #[must_use]
     pub const fn shared_bytes_per_block(&self) -> usize {
         self.shared_bytes_per_block
+    }
+
+    /// The largest dynamic shared-memory request a single block can opt into
+    /// (`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`).
+    #[must_use]
+    pub const fn shared_optin_bytes_per_block(&self) -> usize {
+        self.shared_optin_bytes_per_block
     }
 
     #[must_use]
