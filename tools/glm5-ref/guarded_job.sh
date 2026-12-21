@@ -11,8 +11,9 @@
 #                         pages, so a run that maps a big model fills no one's node. The scope
 #                         is made with sudo -n systemd-run --scope and the job runs in it as the
 #                         user who asked; when the scope cannot be made the job is not started,
-#                         never run without the cap. The scope's memory.stat (file pages, memory
-#                         in use, times over the limit) is logged with the memory lines.
+#                         never run without the cap. The scope's own accounting (memory.stat's
+#                         file pages, memory.current, memory.events' high) is logged with the
+#                         memory lines.
 #   --under COMMAND       COMMAND runs under this prefix, for example "nice -n 10 ionice -c3"
 #   --after COMMAND       a shell command that runs once COMMAND and every process it started
 #                         are gone, however it ended. A page drop belongs here: it cannot reach
@@ -206,13 +207,15 @@ decode_median() {
         sort -g |
         awk '{ v[NR] = $1 } END { if (NR) printf "%.2f %d\n", v[int((NR + 1) / 2)], NR; else print "none 0\n" }'
 }
-# scope_line: the job's own scope as its memory.stat tells it (file pages, memory in use, how
-# many times over the high limit), when it has a scope and the file can be read
+# scope_line: the job's own scope as its cgroup tells it (file pages and memory in use from
+# memory.stat, the times over the high limit from memory.events), when it has a scope and the
+# files can be read
 scope_line() {
     [[ -n $scope_stat && -r $scope_stat ]] || return 0
-    awk -v cur="$(cat "${scope_stat%/*}/memory.current" 2>/dev/null)" '
-        $1 == "file" { file = $2 } $1 == "high" { high = $2 }
-        END { printf " scope_file_GiB=%.2f scope_mem_GiB=%.2f scope_high=%s", file / 1073741824, cur / 1073741824, high }' \
+    awk -v cur="$(cat "${scope_stat%/*}/memory.current" 2>/dev/null)" \
+        -v over="$(awk '$1 == "high" { print $2 }' "${scope_stat%/*}/memory.events" 2>/dev/null)" '
+        $1 == "file" { file = $2 }
+        END { printf " scope_file_GiB=%.2f scope_mem_GiB=%.2f scope_high=%s", file / 1073741824, cur / 1073741824, over }' \
         "$scope_stat"
 }
 state() {
@@ -286,9 +289,9 @@ jobpid=$!
 # session: the command's own session, where it has one; end_command: that session, or the command
 session() { cat "$session_file" 2>/dev/null | head -n 1; }
 end_command() {
-    local sid=
+    local sid= i
     if [[ $own_session ]]; then
-        for _ in {1..20}; do
+        for i in {1..20}; do
             sid=$(session)
             [[ $sid ]] && break
             sleep 0.1
@@ -296,6 +299,10 @@ end_command() {
     fi
     if [[ $sid ]]; then
         kill -KILL -- "-$sid" 2>/dev/null
+        for i in {1..50}; do
+            (( $(pgrep -s "$sid" | wc -l) == 0 )) && break
+            sleep 0.1
+        done
     else
         kill -KILL "$jobpid" 2>/dev/null
     fi
