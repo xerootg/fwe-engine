@@ -51,7 +51,7 @@ pub const REFERENCE_ORDER: ReferenceOrder = ReferenceOrder::CudaMmvq {
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use core::ffi::c_void;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-use fwe_core::tensor::MAX_DECODE_COLUMNS;
+use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use std::sync::Arc;
 
@@ -430,10 +430,10 @@ impl CudaBackend {
             };
 
             let in_elems = max_in_dim
-                .checked_mul(MAX_DECODE_COLUMNS)
+                .checked_mul(MAX_BATCH_COLUMNS)
                 .ok_or(BackendError::InvalidCapability("CUDA max_in_dim overflow"))?;
             let out_elems = max_out_dim
-                .checked_mul(MAX_DECODE_COLUMNS)
+                .checked_mul(MAX_BATCH_COLUMNS)
                 .ok_or(BackendError::InvalidCapability("CUDA max_out_dim overflow"))?;
             let in_bytes = in_elems
                 .checked_mul(4)
@@ -1092,8 +1092,10 @@ impl CudaBackend {
 
     /// Executes an entire K-column linear-attention (GDN) mixer (`qkv`, `z`, `alpha`, `beta`,
     /// `Conv1d+SiLU`, `GDN recurrent + fused SiLU-gated RMSNorm`, optional D2D snapshot at
-    /// `snap_col`, and `ssm_out`) back-to-back on the GPU with one H2D, one D2H, and one sync per
-    /// `MAX_DECODE_COLUMNS` tile.
+    /// `snap_col`, and `ssm_out`) back-to-back on the GPU with one H2D, one D2H, and one sync for
+    /// the whole call. Projections stay in `MAX_DECODE_COLUMNS` tiles as a kernel-grid bound, not
+    /// a host round trip: one stream serializes each tile's reads of the shared scratch behind the
+    /// previous tile's writes, and the GDN conv/recurrent state lives on device across tiles.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_gdn_mixer_fused(
         &mut self,
@@ -1239,41 +1241,45 @@ impl CudaBackend {
 
             let in_ptr = self.live.dev_in.device_ptr();
             let out_ptr = self.live.dev_out.device_ptr();
-            let mut c0 = 0usize;
-            while c0 < k {
-                let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
-                let tile_cols = ColumnBatch::new(tile_k)
-                    .map_err(|_| BackendError::InvalidCapability("invalid fused GDN tile width"))?;
-                let tile_snap = snap_col.and_then(|sc| {
-                    if sc >= c0 && sc < c0 + tile_k {
-                        Some(sc - c0)
-                    } else {
-                        None
-                    }
-                });
-                let (_, _, _, qkv_ptr, z_ptr, a_ptr, b_ptr, gdn_out_ptr) =
-                    self.live.state.prepare_fused_gdn_ptrs(
-                        handles.gdn.0,
-                        tile_cols,
-                        decay_convention,
-                        rms_norm_eps,
-                        tile_snap,
-                    )?;
-                let tile_elems = tile_k * hidden;
-                self.live.pinned_in.as_mut_slice()[..tile_elems]
-                    .copy_from_slice(&normed_in[c0 * hidden..(c0 + tile_k) * hidden]);
+            self.live.pinned_in.as_mut_slice()[..elems].copy_from_slice(normed_in);
 
-                let run_res = (|| -> Result<(), BackendError> {
-                    let in_bytes = self.live.pinned_in.as_bytes(tile_elems)?;
-                    // SAFETY: `pinned_in`, `pinned_out`, and all staging/layer buffers stay alive and
-                    // exclusively borrowed until `self.live.stream.synchronize()` completes below.
-                    unsafe {
-                        self.live
-                            .dev_in
-                            .copy_from_host_async(in_bytes, &self.live.stream)?;
+            let stage_res = (|| -> Result<(), BackendError> {
+                let in_bytes = self.live.pinned_in.as_bytes(elems)?;
+                // SAFETY: `pinned_in`, `pinned_out`, and all staging/layer buffers stay alive and
+                // exclusively borrowed until `self.live.stream.synchronize()` completes below.
+                // Per-tile GDN scratch is reused across tiles: the single stream orders each
+                // tile's projections, scan, and output projection behind the previous tile's
+                // reads, so no tile needs its own buffers or a host round trip.
+                unsafe {
+                    self.live
+                        .dev_in
+                        .copy_from_host_async(in_bytes, &self.live.stream)?;
+                    let mut c0 = 0usize;
+                    while c0 < k {
+                        let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
+                        let tile_cols = ColumnBatch::new(tile_k).map_err(|_| {
+                            BackendError::InvalidCapability("invalid fused GDN tile width")
+                        })?;
+                        let tile_snap = snap_col.and_then(|sc| {
+                            if sc >= c0 && sc < c0 + tile_k {
+                                Some(sc - c0)
+                            } else {
+                                None
+                            }
+                        });
+                        let (_, _, _, qkv_ptr, z_ptr, a_ptr, b_ptr, gdn_out_ptr) =
+                            self.live.state.prepare_fused_gdn_ptrs(
+                                handles.gdn.0,
+                                tile_cols,
+                                decay_convention,
+                                rms_norm_eps,
+                                tile_snap,
+                            )?;
+                        let col_in_ptr = in_ptr + ((c0 * hidden) as u64) * 4;
+                        let col_out_ptr = out_ptr + ((c0 * hidden) as u64) * 4;
                         let (qkv_base, qkv_stride, z_base, z_stride) = match handles.qkv_z {
                             CudaGdnQkvHandles::Merged(h) => {
-                                self.enqueue_gemv_on_stream(h, in_ptr, qkv_ptr, tile_cols)?;
+                                self.enqueue_gemv_on_stream(h, col_in_ptr, qkv_ptr, tile_cols)?;
                                 (
                                     qkv_ptr,
                                     qkv_merged_dim,
@@ -1282,19 +1288,19 @@ impl CudaBackend {
                                 )
                             }
                             CudaGdnQkvHandles::Separate { qkv, z } => {
-                                self.enqueue_gemv_on_stream(qkv, in_ptr, qkv_ptr, tile_cols)?;
-                                self.enqueue_gemv_on_stream(z, in_ptr, z_ptr, tile_cols)?;
+                                self.enqueue_gemv_on_stream(qkv, col_in_ptr, qkv_ptr, tile_cols)?;
+                                self.enqueue_gemv_on_stream(z, col_in_ptr, z_ptr, tile_cols)?;
                                 (qkv_ptr, conv_dim, z_ptr, val_dim)
                             }
                         };
                         let (a_base, a_stride, b_base, b_stride) = match handles.beta_alpha {
                             CudaGdnBetaAlphaHandles::MergedBetaFirst(h) => {
-                                self.enqueue_gemv_on_stream(h, in_ptr, a_ptr, tile_cols)?;
+                                self.enqueue_gemv_on_stream(h, col_in_ptr, a_ptr, tile_cols)?;
                                 (a_ptr + (nv as u64) * 4, ba_merged_dim, a_ptr, ba_merged_dim)
                             }
                             CudaGdnBetaAlphaHandles::Separate { alpha, beta } => {
-                                self.enqueue_gemv_on_stream(alpha, in_ptr, a_ptr, tile_cols)?;
-                                self.enqueue_gemv_on_stream(beta, in_ptr, b_ptr, tile_cols)?;
+                                self.enqueue_gemv_on_stream(alpha, col_in_ptr, a_ptr, tile_cols)?;
+                                self.enqueue_gemv_on_stream(beta, col_in_ptr, b_ptr, tile_cols)?;
                                 (a_ptr, nv, b_ptr, nv)
                             }
                         };
@@ -1317,30 +1323,32 @@ impl CudaBackend {
                             rms_norm_eps,
                             tile_snap,
                         )?;
-                        self.enqueue_gemv_on_stream(handles.out, gdn_out_ptr, out_ptr, tile_cols)?;
+                        self.enqueue_gemv_on_stream(
+                            handles.out,
+                            gdn_out_ptr,
+                            col_out_ptr,
+                            tile_cols,
+                        )?;
+                        c0 += tile_k;
                     }
-                    let out_bytes = self.live.pinned_out.as_mut_bytes(tile_elems)?;
-                    // SAFETY: `pinned_out` stays alive and unread until `stream.synchronize()` below.
-                    unsafe {
-                        self.live
-                            .dev_out
-                            .copy_to_host_async(out_bytes, &self.live.stream)?;
-                    }
-                    Ok(())
-                })();
-                let sync_res = self.live.stream.synchronize();
-                run_res?;
-                sync_res?;
-
-                let host_out = &self.live.pinned_out.as_slice()[..tile_elems];
-                if !host_out.iter().all(|v| v.is_finite()) {
-                    return Err(BackendError::InvalidCapability(
-                        "fused CUDA GDN mixer produced non-finite output",
-                    ));
+                    let out_bytes = self.live.pinned_out.as_mut_bytes(elems)?;
+                    self.live
+                        .dev_out
+                        .copy_to_host_async(out_bytes, &self.live.stream)?;
                 }
-                mixer_out[c0 * hidden..(c0 + tile_k) * hidden].copy_from_slice(host_out);
-                c0 += tile_k;
+                Ok(())
+            })();
+            let sync_res = self.live.stream.synchronize();
+            stage_res?;
+            sync_res?;
+
+            let host_out = &self.live.pinned_out.as_slice()[..elems];
+            if !host_out.iter().all(|v| v.is_finite()) {
+                return Err(BackendError::InvalidCapability(
+                    "fused CUDA GDN mixer produced non-finite output",
+                ));
             }
+            mixer_out[..elems].copy_from_slice(host_out);
             if snap_col.is_some() {
                 self.live.state.gdn_mark_snapshot_valid(handles.gdn.0);
             }
