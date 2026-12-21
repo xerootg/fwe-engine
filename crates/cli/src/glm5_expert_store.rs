@@ -9,18 +9,17 @@
 //! while its record is landed.
 //!
 //! The bank uses the fork's LRU: a plan of no more distinct experts than the group has slots
-//! always succeeds under it, where LFU can find every other slot protected and refuse.
-//!
-//! The protection window is for a consumer that goes on reading a plan's slots after it plans
-//! the next layer: it keeps a layer's experts against other layers' plans, never against the
-//! layer's own. These experts are read by a synchronous source, which the order of its plans
-//! protects: it applies a plan before anyone plans again.
+//! always succeeds under it. LFU can refuse such a plan when the protection window leaves no
+//! slot to evict; LRU never reads that window. The window is for a consumer that goes on reading
+//! a plan's slots after it plans the next layer, and it keeps a layer's experts against other
+//! layers' plans, never against the layer's own. A synchronous source is protected by order
+//! instead: it applies a plan before anyone plans again.
 
 use std::fs::File;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use fwe_core::expert_bank::{BankGroupLayout, EvictionPolicy, Routing, RoutingKind};
 use fwe_core::ggml_dot::{DotMatrix, DotWeight};
@@ -32,8 +31,8 @@ use fwe_expert_store::file::{IoMode, StoreFile, release_pages};
 use fwe_expert_store::page_size;
 use fwe_expert_store::region::MemoryLock;
 use fwe_formats::expert_store::{
-    ExpertMatrix, ExpertSample, ExpertStore, StoreLayer, StoreLayout, release_gguf_pages, sampled,
-    verify_store,
+    ExpertMatrix, ExpertSample, ExpertStore, StoreError, StoreLayer, StoreLayout,
+    release_gguf_pages, sampled, verify_store,
 };
 use fwe_formats::gguf::ShardedGgufFile;
 
@@ -41,6 +40,7 @@ use fwe_formats::gguf::ShardedGgufFile;
 const SAMPLE: ExpertSample = ExpertSample::OnePerLayer;
 
 const POISONED: &str = "the expert bank's lock was poisoned by a panic";
+const HELD: &str = "the layer's experts were asked for while one of them was being handed out";
 
 /// How the bank is sized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,13 +58,6 @@ enum BankSize {
 pub(crate) struct ExpertStoreOptions {
     path: PathBuf,
     size: BankSize,
-}
-
-impl CheckedExpertStore {
-    /// The store's layout, which is the GGUF's plan.
-    pub(crate) fn layout(&self) -> &StoreLayout {
-        &self.layout
-    }
 }
 
 impl ExpertStoreOptions {
@@ -167,6 +160,10 @@ pub(crate) struct CheckedExpertStore {
 /// the GGUF's plan, and one record of every MoE layer is the GGUF's bytes. The pages the proof
 /// reads are then told to the OS to be not needed, so a run that reads its experts from the
 /// store keeps neither file's expert pages in the page cache.
+///
+/// A refusal says whose it is: the GGUF's, when its routed experts cannot go into a store or
+/// could not be read to compare; the store's, when its layout or its records differ, or when it
+/// could not be opened or read.
 pub(crate) fn check(
     options: &ExpertStoreOptions,
     gguf: &ShardedGgufFile,
@@ -174,9 +171,21 @@ pub(crate) fn check(
     let path = options.path.display();
     let store = ExpertStore::open(&options.path)
         .map_err(|err| format!("`--expert-store {path}`: {err}"))?;
-    let report = verify_store(&store, gguf, SAMPLE).map_err(|err| {
-        format!("`--expert-store {path}` does not hold this GGUF's routed experts: {err}")
-    })?;
+    StoreLayout::plan(gguf)
+        .map_err(|err| format!("this GGUF's routed experts cannot go into a store: {err}"))?;
+    let report = match verify_store(&store, gguf, SAMPLE) {
+        Ok(report) => report,
+        Err(StoreError::Gguf(err)) => {
+            return Err(format!(
+                "this GGUF's routed experts could not be read to compare them with `--expert-store {path}`: {err}"
+            ));
+        }
+        Err(err) => {
+            return Err(format!(
+                "`--expert-store {path}` does not hold this GGUF's routed experts: {err}"
+            ));
+        }
+    };
     let release = || format!("`--expert-store {path}`: releasing the pages its check read");
     release_gguf_pages(&store, gguf, SAMPLE).map_err(|err| format!("{}: {err}", release()))?;
     let file =
@@ -209,7 +218,7 @@ pub(crate) struct ExpertStoreStats {
     pub(crate) compared: u64,
     /// Runs of columns the bank made resident: one for a column, more for a pass wider than the
     /// bank.
-    pub(crate) waves: u64,
+    pub(crate) runs: u64,
     /// Records read into the bank.
     pub(crate) records_read: u64,
     /// Records whose slots the bank gave to other experts.
@@ -219,6 +228,21 @@ pub(crate) struct ExpertStoreStats {
 impl ExpertStoreStats {
     /// The bank as it was opened, for the load summary.
     pub(crate) fn describe_bank(&self) -> String {
+        self.bank()
+    }
+
+    /// The bank and what the run did through it.
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "{}, {} runs made resident, {} records read, {} evicted",
+            self.bank(),
+            self.runs,
+            self.records_read,
+            self.evictions
+        )
+    }
+
+    fn bank(&self) -> String {
         format!(
             "expert store: {} layers from the bank ({} records in {} group{}, {:.1} MiB), {} records compared with the GGUF",
             self.layers,
@@ -227,21 +251,6 @@ impl ExpertStoreStats {
             if self.slots.len() == 1 { "" } else { "s" },
             self.bytes as f64 / f64::from(1 << 20),
             self.compared
-        )
-    }
-
-    /// The bank and what the run did through it.
-    pub(crate) fn describe(&self) -> String {
-        format!(
-            "expert store: {} layers from the bank ({} records in {} groups, {:.1} MiB), {} records compared with the GGUF, {} runs made resident, {} records read, {} evicted",
-            self.layers,
-            self.slots.iter().sum::<u32>(),
-            self.slots.len(),
-            self.bytes as f64 / f64::from(1 << 20),
-            self.compared,
-            self.waves,
-            self.records_read,
-            self.evictions
         )
     }
 }
@@ -256,17 +265,27 @@ struct BankState {
     /// `[experts]`: the stamp of an id's last visit, so the union holds an id once.
     seen: Vec<u32>,
     stamp: u32,
-    waves: u64,
+    runs: u64,
     records_read: u64,
 }
 
-/// The bank of one model and the file its fills read. The bank is behind a lock because a layer
-/// hands its experts out through a shared reference: a plan with its fill is one step under the
-/// lock, and an expert is handed out under it.
+/// The bank of one model, the file its fills read, and the bank as it was opened.
+///
+/// The bank is behind a lock because a layer hands its experts out through a shared reference:
+/// a plan with its fill is one step under the lock, and an expert is handed out under it. One
+/// thread runs the model, so a lock that is held when a source asks for it is held by that
+/// source's own caller, and the ask fails instead of waiting for it.
 #[derive(Debug)]
 struct Bank {
     state: Mutex<BankState>,
     file: StoreFile,
+    /// MoE layers the bank serves.
+    layers: usize,
+    /// The group of the bank whose slots hold each model layer's records.
+    group_of: Vec<Option<usize>>,
+    slots: Vec<u32>,
+    bytes: u64,
+    compared: u64,
 }
 
 impl Bank {
@@ -327,6 +346,33 @@ impl Bank {
                 ));
             }
         }
+        let geometry = bank.geometry();
+        let slots: Vec<u32> = geometry
+            .groups()
+            .iter()
+            .map(|group| group.n_slots())
+            .collect();
+        let bytes = geometry
+            .groups()
+            .iter()
+            .map(|group| group.region_bytes())
+            .sum();
+        let mut group_of = vec![None; layers as usize];
+        for (group, plan) in geometry.groups().iter().enumerate() {
+            for &layer in plan.layers() {
+                group_of[layer as usize] = Some(group);
+            }
+        }
+        let routed = |layer: &StoreLayer| {
+            let at = layer.layer() as usize;
+            at < config.spec().layers() && config.spec().ffn(at) == Some(Glm5Ffn::Moe)
+        };
+        let served = checked
+            .layout
+            .layers()
+            .iter()
+            .filter(|layer| routed(layer))
+            .count();
         let experts = config.num_experts();
         Ok(Self {
             state: Mutex::new(BankState {
@@ -335,10 +381,15 @@ impl Bank {
                 union: Vec::with_capacity(experts),
                 seen: vec![0; experts],
                 stamp: 0,
-                waves: 0,
+                runs: 0,
                 records_read: 0,
             }),
             file,
+            layers: served,
+            group_of,
+            slots,
+            bytes,
+            compared: checked.compared,
         })
     }
 }
@@ -358,31 +409,33 @@ impl Part {
         rows: usize,
         cols: usize,
     ) -> Result<Self, String> {
-        let at = || format!("layer {}: {matrix}", layer.layer());
-        let part = layer
-            .part(matrix)
-            .ok_or_else(|| format!("{}: the store's records have no such matrix", at()))?;
+        let at = format!("layer {}: {matrix}", layer.layer());
+        let part = layer.part(matrix).ok_or_else(|| {
+            format!(
+                "layer {}: the store's records have no {matrix}",
+                layer.layer()
+            )
+        })?;
         let qtype = part
             .ggml_type()
             .to_core_quant_type()
-            .map_err(|err| format!("{}: {err}", at()))?;
-        let weight = DotWeight::try_from(qtype).map_err(|err| format!("{}: {err}", at()))?;
+            .map_err(|err| format!("{at}: {err}"))?;
+        let weight = DotWeight::try_from(qtype).map_err(|err| format!("{at}: {err}"))?;
         let row = weight
             .quant_type()
             .row_bytes(cols)
-            .map_err(|err| format!("{}: {err}", at()))?;
-        let bytes = usize::try_from(part.bytes()).map_err(|_| format!("{}: too large", at()))?;
+            .map_err(|err| format!("{at}: {err}"))?;
+        let bytes = usize::try_from(part.bytes()).map_err(|_| format!("{at}: too large"))?;
         if row.checked_mul(rows) != Some(bytes) {
             return Err(format!(
-                "{}: an expert's holds {bytes} bytes, and the model needs {rows} rows of {cols}",
-                at()
+                "{at}: an expert's {matrix} holds {bytes} bytes, and the model needs {rows} rows of {cols}"
             ));
         }
         let range = layer
             .part_range(matrix)
-            .ok_or_else(|| format!("{}: absent", at()))?;
-        let start = usize::try_from(range.start).map_err(|_| format!("{}: too large", at()))?;
-        let end = usize::try_from(range.end).map_err(|_| format!("{}: too large", at()))?;
+            .ok_or_else(|| format!("{at}: absent from the records"))?;
+        let start = usize::try_from(range.start).map_err(|_| format!("{at}: too large"))?;
+        let end = usize::try_from(range.end).map_err(|_| format!("{at}: too large"))?;
         Ok(Self {
             weight,
             range: start..end,
@@ -402,9 +455,10 @@ impl Part {
     }
 }
 
-/// The routed experts of one MoE layer, served from the store's bank.
-#[derive(Debug)]
-struct BankedLayer {
+/// The routed experts of one MoE layer, served from the store's bank. A layer's weights hold
+/// their own, so handing a layer out needs no lookup and can meet no absence.
+#[derive(Debug, Clone)]
+pub(crate) struct BankedLayer {
     bank: Arc<Bank>,
     layer: u32,
     /// The group of the bank whose slots hold the layer's records.
@@ -419,13 +473,14 @@ struct BankedLayer {
 }
 
 impl BankedLayer {
-    fn new(
-        bank: &Arc<Bank>,
-        layer: &StoreLayer,
-        config: &Glm5Config,
-        group: usize,
-    ) -> Result<Self, String> {
+    fn new(bank: &Arc<Bank>, layer: &StoreLayer, config: &Glm5Config) -> Result<Self, String> {
         let at = layer.layer();
+        let group = bank
+            .group_of
+            .get(at as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| format!("layer {at}: no group of the bank holds its records"))?;
         let limit = config
             .swiglu_clamp_exp(at as usize)
             .ok_or_else(|| format!("layer {at}: the model gives no clamp limit for its experts"))?;
@@ -445,11 +500,32 @@ impl BankedLayer {
         })
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, BankState>, FfnError> {
-        self.bank
+    /// What the run did through the bank so far.
+    pub(crate) fn stats(&self) -> ExpertStoreStats {
+        let state = self
+            .bank
             .state
             .lock()
-            .map_err(|_| FfnError::Source(POISONED.to_owned()))
+            .unwrap_or_else(PoisonError::into_inner);
+        ExpertStoreStats {
+            layers: self.bank.layers,
+            slots: self.bank.slots.clone(),
+            bytes: self.bank.bytes,
+            compared: self.bank.compared,
+            runs: state.runs,
+            records_read: state.records_read,
+            evictions: state.bank.evictions(),
+        }
+    }
+
+    /// The bank, or why it cannot be had: a lock that is held belongs to this source's own
+    /// caller, since one thread runs the model, so the source is asked from inside the expert it
+    /// is handing out, and that is an error rather than a wait that never ends.
+    fn lock(&self) -> Result<MutexGuard<'_, BankState>, FfnError> {
+        self.bank.state.try_lock().map_err(|held| match held {
+            TryLockError::Poisoned(_) => FfnError::Source(POISONED.to_owned()),
+            TryLockError::WouldBlock => FfnError::Source(HELD.to_owned()),
+        })
     }
 
     fn unserved(&self, err: &BankError) -> FfnError {
@@ -478,7 +554,7 @@ impl RoutedExpertSource for BankedLayer {
             union,
             seen,
             stamp,
-            waves,
+            runs,
             records_read,
         } = &mut *state;
         let columns = ids.len() / top_k;
@@ -545,7 +621,7 @@ impl RoutedExpertSource for BankedLayer {
         let filled = bank
             .fill(&self.bank.file, lookup)
             .map_err(|err| self.unserved(&err))?;
-        *waves += 1;
+        *runs += 1;
         *records_read += u64::try_from(filled.read).unwrap_or(u64::MAX);
         Ok(served)
     }
@@ -576,117 +652,48 @@ impl RoutedExpertSource for BankedLayer {
     }
 }
 
-/// GLM-5.3-Flash's routed experts, every MoE layer served from the expert store's bank.
+/// The bank over a checked store with the source of every MoE layer's experts. A loader takes
+/// each layer's source from it, to hold in the layer's weights.
 #[derive(Debug)]
 pub(crate) struct BankedExperts {
-    bank: Arc<Bank>,
-    /// The experts of every MoE layer the store holds, in layer order.
-    layers: Vec<BankedLayer>,
-    /// Where the experts of each model layer are, or `None` for a layer without routed experts.
-    of_layer: Vec<Option<usize>>,
-    slots: Vec<u32>,
-    bytes: u64,
-    compared: u64,
+    /// Each model layer's source, in layer order: `None` for a layer without routed experts.
+    sources: Vec<Option<BankedLayer>>,
 }
 
 impl BankedExperts {
-    /// Opens the bank over the checked store for the model `config` describes. The store has to
-    /// hold exactly the model's MoE layers.
+    /// Opens the bank over the checked store for the model `config` describes. A store can hold
+    /// the layers past the trunk (the NextN layer's experts), which nothing runs here: they get
+    /// no source.
     pub(crate) fn open(
         checked: &CheckedExpertStore,
         config: &Glm5Config,
         threads: NonZeroUsize,
     ) -> Result<Self, String> {
         let bank = Arc::new(Bank::open(checked, config, threads)?);
-        let (slots, bytes, group_of) = {
-            let state = bank.state.lock().map_err(|_| POISONED.to_owned())?;
-            let geometry = state.bank.geometry();
-            let slots: Vec<u32> = geometry
-                .groups()
-                .iter()
-                .map(|group| group.n_slots())
-                .collect();
-            let bytes = geometry
-                .groups()
-                .iter()
-                .map(|group| group.region_bytes())
-                .sum();
-            let mut group_of = vec![None; geometry.routing().n_layer() as usize];
-            for (group, plan) in geometry.groups().iter().enumerate() {
-                for &layer in plan.layers() {
-                    group_of[layer as usize] = Some(group);
-                }
-            }
-            (slots, bytes, group_of)
-        };
-        let mut layers = Vec::with_capacity(checked.layout.layers().len());
-        let mut of_layer = vec![None; group_of.len()];
+        let mut sources = vec![None; bank.group_of.len()];
         for layer in checked.layout.layers() {
-            // A store can hold the layers past the trunk (the NextN layer's experts), which
-            // nothing runs here: they get no source.
             let at = layer.layer() as usize;
             if at >= config.spec().layers() {
                 continue;
             }
             if config.spec().ffn(at) != Some(Glm5Ffn::Moe) {
                 return Err(format!(
-                    "the store holds experts for layer {}, whose FFN the model does not route",
-                    layer.layer()
+                    "the store holds experts for layer {at}, whose FFN the model does not route"
                 ));
             }
-            let group = group_of[at].ok_or_else(|| {
-                format!(
-                    "layer {}: no group of the bank holds its records",
-                    layer.layer()
-                )
-            })?;
-            of_layer[at] = Some(layers.len());
-            layers.push(BankedLayer::new(&bank, layer, config, group)?);
+            sources[at] = Some(BankedLayer::new(&bank, layer, config)?);
         }
-        let routed = (0..config.spec().layers())
-            .filter(|&il| config.spec().ffn(il) == Some(Glm5Ffn::Moe))
-            .count();
-        if routed != layers.len() {
-            return Err(format!(
-                "the model routes {routed} layers and the store holds {}",
-                layers.len()
-            ));
-        }
-        Ok(Self {
-            bank,
-            layers,
-            of_layer,
-            slots,
-            bytes,
-            compared: checked.compared,
-        })
+        Ok(Self { sources })
     }
 
-    /// The source of the routed experts of model layer `layer`, served from the bank.
-    pub(crate) fn source(&self, layer: usize) -> Option<&dyn RoutedExpertSource> {
-        self.of_layer
+    /// The source of the routed experts of model layer `layer`, for the layer's weights to
+    /// hold. A layer the store holds no experts for is an error.
+    pub(crate) fn take(&self, layer: usize) -> Result<BankedLayer, String> {
+        self.sources
             .get(layer)
-            .copied()
-            .flatten()
-            .map(|at| &self.layers[at] as &dyn RoutedExpertSource)
-    }
-
-    /// What the run did through the bank so far.
-    pub(crate) fn stats(&self) -> ExpertStoreStats {
-        let state = self
-            .bank
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        ExpertStoreStats {
-            layers: self.layers.len(),
-            slots: self.slots.clone(),
-            bytes: self.bytes,
-            compared: self.compared,
-            waves: state.waves,
-            records_read: state.records_read,
-            evictions: state.bank.evictions(),
-        }
+            .and_then(Option::as_ref)
+            .cloned()
+            .ok_or_else(|| format!("the store holds no experts for layer {layer}"))
     }
 }
 
@@ -826,6 +833,14 @@ mod tests {
             .map(|hash| format!("{hash:016x}"))
             .collect();
         assert_eq!(digests, &golden[0].logits_fnv[..5]);
+        // The run went through the bank: nine records a group cannot serve the prompt without
+        // giving slots away.
+        let stats = stats(&through)?;
+        assert_eq!(
+            (stats.layers, stats.evictions > 0),
+            (MOE_LAYERS, true),
+            "{stats:?}"
+        );
         Ok(())
     }
 
@@ -868,7 +883,7 @@ mod tests {
             assert_eq!(stats.evictions, 0, "nothing is ever given away");
             // One run made resident for every MoE layer of the prompt's pass and of each of the
             // 64 decode steps.
-            assert_eq!(stats.waves, u64::try_from(MOE_LAYERS * 65)?);
+            assert_eq!(stats.runs, u64::try_from(MOE_LAYERS * 65)?);
         }
         Ok(())
     }
@@ -901,7 +916,8 @@ mod tests {
     }
 
     #[test]
-    fn a_bank_too_small_for_one_pass_runs_in_waves_and_still_gives_the_golden_runs() -> TestResult {
+    fn a_bank_too_small_for_one_pass_takes_more_runs_and_still_gives_the_golden_runs() -> TestResult
+    {
         let fixture = fixture()?;
         let golden = parse_golden_prompts()?;
         let small = ["--expert-bank-records", "9"];
@@ -931,9 +947,9 @@ mod tests {
             Some(&small),
             &[],
         )?)?;
-        assert_eq!(every.waves, u64::try_from(MOE_LAYERS * 65)?);
+        assert_eq!(every.runs, u64::try_from(MOE_LAYERS * 65)?);
         assert!(
-            nine.waves >= every.waves + u64::try_from(MOE_LAYERS)?,
+            nine.runs >= every.runs + u64::try_from(MOE_LAYERS)?,
             "at least one more run for every MoE layer: {nine:?}"
         );
         assert!(nine.records_read > every.records_read, "{nine:?}");
@@ -954,6 +970,13 @@ mod tests {
         assert_eq!(
             same, own,
             "speculation through the store against the GGUF's tensors"
+        );
+        // The speculation went through the bank.
+        let stats = stats(&through)?;
+        assert_eq!(
+            (stats.layers, stats.evictions > 0),
+            (MOE_LAYERS, true),
+            "{stats:?}"
         );
         Ok(())
     }
@@ -1024,6 +1047,124 @@ mod tests {
         let at = usize::try_from(layout.record(3, 2)?.offset())?;
         unseen[at] ^= 0x01;
         assert_eq!(refused("unseen.k3xs", &unseen)?, reached);
+        // A GGUF without routed experts a store can carry is refused for its own reason, before
+        // the store is compared with anything.
+        let qwen = fixture.dir.path().join("tiny_qwen35.gguf");
+        crate::gguf_model::tests::write_tiny_qwen35_gguf(&qwen)?;
+        let mut other = ModelLoaderRegistry::new();
+        other.register(Box::new(StoreLoader("qwen35")))?;
+        let options = ExpertStoreOptions::new(fixture.store.clone(), None, Some(records(9)?))?;
+        let why = match other.load_path(
+            &qwen,
+            1,
+            16,
+            None,
+            0,
+            None,
+            false,
+            true,
+            false,
+            Some(&options),
+        ) {
+            Ok(_) => "loaded".to_owned(),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            why.starts_with("this GGUF's routed experts cannot go into a store: "),
+            "{why}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn asking_a_layer_for_its_experts_while_it_hands_one_out_is_an_error_and_not_a_wait()
+    -> TestResult {
+        let fixture = fixture()?;
+        let open = ShardedGgufFile::open(&fixture.gguf)?;
+        let config = open.extract_glm5_config()?;
+        let options = ExpertStoreOptions::new(fixture.store.clone(), None, Some(records(9)?))?;
+        let banked = BankedExperts::open(&check(&options, &open)?, &config, NonZeroUsize::MIN)?;
+        let source = banked.take(3)?;
+        let column = [0, 1, 2, 3, 4, 5, 6, 7];
+        assert_eq!(source.retain(&column, column.len(), 0)?, 1);
+        // From inside the expert it is handing out, the layer is asked again: each ask fails
+        // at once with its own reason, and the expert it was handing out is still applied.
+        let mut asked = Vec::new();
+        let handed = source.expert(0, &mut |_expert| {
+            asked.push(source.expert(1, &mut |_| true).err());
+            asked.push(source.retain(&column, column.len(), 0).err());
+            true
+        });
+        assert_eq!(handed, Ok(()));
+        let reasons: Vec<String> = asked
+            .into_iter()
+            .map(|asked| match asked {
+                Some(FfnError::Source(why)) => why,
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(reasons, [HELD, HELD]);
+        // Outside it, the layer answers again.
+        assert_eq!(source.expert(1, &mut |_| true), Ok(()));
+        Ok(())
+    }
+
+    /// The tiny GGUF with the gate of layer 5's experts declared as 128 rows of 512 instead of
+    /// 256 of 256: as many bytes, since the type's block divides 512, and another shape. The
+    /// mapped path refuses it; the store's path has to refuse it too, or it would serve bytes
+    /// that are laid out another way.
+    fn gguf_with_another_expert_shape(path: &std::path::Path) -> TestResult {
+        let mut bytes = tiny_glm5_gguf()?;
+        let name = b"blk.5.ffn_gate_exps.weight";
+        let at: Vec<usize> = bytes
+            .windows(name.len())
+            .enumerate()
+            .filter(|&(_, window)| window == name)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(at.len(), 1, "the tensor's name is written once");
+        // Past the name and the count of dimensions lie the three dimensions.
+        let dims = at[0] + name.len() + 4;
+        let was: Vec<u64> = bytes[dims..dims + 24]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|eight| u64::from_le_bytes(*eight))
+            .collect();
+        assert_eq!(was, [256, 256, 16]);
+        bytes[dims..dims + 8].copy_from_slice(&512_u64.to_le_bytes());
+        bytes[dims + 8..dims + 16].copy_from_slice(&128_u64.to_le_bytes());
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_gguf_whose_expert_tensors_have_another_shape_is_refused_through_the_store_as_well()
+    -> TestResult {
+        let fixture = fixture()?;
+        let other = fixture.dir.path().join("another_shape.gguf");
+        gguf_with_another_expert_shape(&other)?;
+        let expected = "shape mismatch for GLM-5.3-Flash tensor `blk.5.ffn_gate_exps.weight`";
+        let head = [
+            other.display().to_string(),
+            "--prompt-ids".to_owned(),
+            "7 104 201 298 395".to_owned(),
+            "--max-tokens".to_owned(),
+            "1".to_owned(),
+        ];
+        for bank in [None, Some(["--expert-bank-records", "144"])] {
+            let mut args: Vec<String> = head.to_vec();
+            if let Some(bank) = bank {
+                args.push("--expert-store".to_owned());
+                args.push(fixture.store.display().to_string());
+                args.extend(bank.map(str::to_owned));
+            }
+            let why = run_generate(&args).map_err(|err| err.to_string());
+            assert!(
+                matches!(&why, Err(why) if why.contains(expected)),
+                "{why:?}"
+            );
+        }
         Ok(())
     }
 
