@@ -1449,7 +1449,13 @@ impl Glm5Scratch {
             mla_proj: MlaProjectScratch::new(&mla),
             mla_attend: MlaAttendScratch::new(&mla),
             idx: IndexerRunnerScratch::new(&config.indexer(), max_seq_len)?,
-            ffn: Glm5FfnScratch::new(hidden, max_inter, num_experts, top_k),
+            ffn: Glm5FfnScratch::with_columns(
+                hidden,
+                max_inter,
+                num_experts,
+                top_k,
+                max_batch_cols,
+            ),
             logits: vec![0.0; vocab_len].into_boxed_slice(),
         })
     }
@@ -2102,20 +2108,20 @@ impl Glm5Runner {
                             }
                             .into());
                         }
-                        for col in 0..k {
-                            let x = &scratch.normed_cols[col * hidden..(col + 1) * hidden];
-                            let y = &mut scratch.sublayer_cols[col * hidden..(col + 1) * hidden];
-                            let tied = moe.forward_with_ops::<_, Glm5RunnerError, _>(
-                                x,
-                                &mut scratch.xq,
-                                &mut scratch.ffn,
-                                y,
-                                |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
-                            )?;
-                            if tied {
-                                cache.router_ties = cache.router_ties.saturating_add(1);
-                            }
-                        }
+                        // Every column is routed first. The experts then come from the stacks, or
+                        // from a source, which makes a run of columns resident before the run
+                        // is applied; the runner only sees one call.
+                        let tied = moe.forward_columns_with_ops::<_, Glm5RunnerError, _>(
+                            &scratch.normed_cols[..k * hidden],
+                            k,
+                            &mut scratch.xq,
+                            &mut scratch.ffn,
+                            &mut scratch.sublayer_cols[..k * hidden],
+                            |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
+                        )?;
+                        cache.router_ties = cache
+                            .router_ties
+                            .saturating_add(u64::try_from(tied).unwrap_or(u64::MAX));
                     }
                     _ => return Err(Glm5RunnerError::LayerKindMismatch { layer: il }),
                 }
