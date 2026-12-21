@@ -4705,10 +4705,30 @@ pub(crate) mod tests {
             assert!(mtp_logits.iter().all(|v| v.is_finite()));
 
             // Verify EngineHandle auto-detection and speculative verify/commit exactness vs K=1!
-            let mut plain_eng =
-                load_engine(&shard1, 2, 48, Some(KvPrecision::F32), 0, None, false, true)?.engine;
-            let mut spec_eng =
-                load_engine(&shard1, 2, 48, Some(KvPrecision::F32), 0, None, true, true)?.engine;
+            let mut plain_eng = load_engine(
+                &shard1,
+                2,
+                48,
+                Some(KvPrecision::F32),
+                0,
+                None,
+                false,
+                true,
+                false,
+            )?
+            .engine;
+            let mut spec_eng = load_engine(
+                &shard1,
+                2,
+                48,
+                Some(KvPrecision::F32),
+                0,
+                None,
+                true,
+                true,
+                false,
+            )?
+            .engine;
             assert_eq!(plain_eng.arch_label(), "qwen4exp");
 
             let plain_first = argmax_token(
@@ -5524,6 +5544,7 @@ pub(crate) mod tests {
                 Some(&cfg),
                 false,
                 true,
+                false,
             )?
             .engine;
             assert!(

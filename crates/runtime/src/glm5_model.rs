@@ -135,6 +135,18 @@ pub trait Glm5WeightProvider {
     /// Trunk final RMSNorm weight (`output_norm.weight`, `[hidden]`).
     fn output_norm(&self) -> &[f32];
 
+    /// Caching hint delivered after trunk layer `layer`'s weights were last read in a trunk
+    /// pass: a streaming provider may advise the OS that the layer's mapped weight pages are no
+    /// longer hot. A single-column step and a multi-column prefill chunk are one pass; speculative
+    /// verify runs one pass per column, so the hint arrives several times per step for the same
+    /// layer. It is purely advisory and idempotent — every later read observes identical bytes —
+    /// so generation results are unaffected whether this is implemented or not; the default does
+    /// nothing.
+    fn release_layer_weights(&mut self, layer: usize) -> Result<(), Glm5RunnerError> {
+        let _ = layer;
+        Ok(())
+    }
+
     /// Projects `[hidden]` post-`output_norm` hidden state into `[vocab_size]` `logits_out`.
     fn project_lm_head(
         &mut self,
@@ -166,14 +178,33 @@ pub enum Glm5RunnerError {
     Ffn(FfnError),
     Quant(QuantError),
     Op(OpError),
-    UnsupportedKvPrecision { got: KvPrecision },
+    UnsupportedKvPrecision {
+        got: KvPrecision,
+    },
     EmptyTokenBatch,
-    BatchTooLarge { got: usize, max: usize },
-    VerifyBatchOutOfRange { got: usize, max: usize },
-    TokenOutOfVocabulary { token_id: u32, vocab_size: usize },
-    LayerOutOfRange { layer: usize, num_layers: usize },
-    LayerKindMismatch { layer: usize },
-    InvalidTrunkColumn { col: usize, valid_cols: usize },
+    BatchTooLarge {
+        got: usize,
+        max: usize,
+    },
+    VerifyBatchOutOfRange {
+        got: usize,
+        max: usize,
+    },
+    TokenOutOfVocabulary {
+        token_id: u32,
+        vocab_size: usize,
+    },
+    LayerOutOfRange {
+        layer: usize,
+        num_layers: usize,
+    },
+    LayerKindMismatch {
+        layer: usize,
+    },
+    InvalidTrunkColumn {
+        col: usize,
+        valid_cols: usize,
+    },
     SequenceFamilyMismatch,
     SequenceSwapUnsupportedWithAccelState,
     AccelRollbackUnsupported,
@@ -182,6 +213,11 @@ pub enum Glm5RunnerError {
     CachePoisoned,
     InvalidSnapshot,
     MtpNotConfigured,
+    /// Advising the OS to release a trunk layer's mapped weight pages failed.
+    WeightRelease {
+        layer: usize,
+        reason: String,
+    },
 }
 
 impl fmt::Display for Glm5RunnerError {
@@ -252,6 +288,9 @@ impl fmt::Display for Glm5RunnerError {
                 f.write_str("snapshot is uncaptured, stale, or mismatched with cache geometry")
             }
             Self::MtpNotConfigured => f.write_str("NextN draft block is not configured"),
+            Self::WeightRelease { layer, reason } => {
+                write!(f, "releasing trunk layer {layer} weight pages failed: {reason}")
+            }
         }
     }
 }
@@ -2100,6 +2139,7 @@ impl Glm5Runner {
                         &scratch.streams[..k * hc_dim],
                     );
                 }
+                weights.release_layer_weights(il)?;
             }
 
             // 3. Trunk exit: 4-stream mean (`hc_head`) -> `output_norm` (`result_norm` / `h_nextn`).
@@ -2569,6 +2609,15 @@ mod tests {
         }
     }
 
+    /// One access to a trunk layer's weights, in call order.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WeightEvent {
+        /// [`Glm5WeightProvider::trunk_layer_and_ops`] handed out the layer's weights.
+        Read(usize),
+        /// [`Glm5WeightProvider::release_layer_weights`] was called for the layer.
+        Release(usize),
+    }
+
     struct SyntheticGlm5Weights {
         config: Glm5Config,
         threads: NonZeroUsize,
@@ -2580,6 +2629,7 @@ mod tests {
         fail_on_lm_head: bool,
         fail_on_layer: Option<usize>,
         override_dense_ffn: Option<DenseOverride>,
+        weight_events: Vec<WeightEvent>,
         embed: Box<[f32]>,
         output_norm: Box<[f32]>,
         lm_head: Box<[u8]>,
@@ -2717,6 +2767,7 @@ mod tests {
                 fail_on_lm_head: false,
                 fail_on_layer: None,
                 override_dense_ffn: None,
+                weight_events: Vec::new(),
             })
         }
     }
@@ -2762,6 +2813,7 @@ mod tests {
             if self.fail_on_layer == Some(layer) {
                 return Err(Glm5RunnerError::LayerKindMismatch { layer });
             }
+            self.weight_events.push(WeightEvent::Read(layer));
             let mixer = match self.config.spec().mixers()[layer] {
                 Glm5Mixer::Kda => Glm5MixerWeights::Kda(KdaWeights {
                     q: q8(&self.kda_q),
@@ -2881,6 +2933,11 @@ mod tests {
 
         fn output_norm(&self) -> &[f32] {
             &self.output_norm
+        }
+
+        fn release_layer_weights(&mut self, layer: usize) -> Result<(), Glm5RunnerError> {
+            self.weight_events.push(WeightEvent::Release(layer));
+            Ok(())
         }
 
         fn project_lm_head(
@@ -3631,6 +3688,47 @@ mod tests {
 
         spec_runner.reset(&mut weights)?;
         assert_eq!(spec_runner.selection_ties(), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_release_layer_weights_hint_follows_each_trunk_pass_in_layer_order() -> TestResult {
+        // 4 layers (3 KDA + 1 DSA), `dense_lead = 1` so layer 0 is dense and the rest are MoE. A
+        // trunk pass reads every layer once, in order, and delivers the release hint right after
+        // that layer's read. A single-column step and a multi-column prefill chunk are one pass
+        // each; a speculative verify batch runs one pass per column.
+        let cfg = tiny_test_config(4, 1, 0)?;
+        let num_layers = cfg.spec().layers();
+        let mut weights = SyntheticGlm5Weights::new(cfg.clone())?;
+        let mut runner = Glm5Runner::new_boxed(cfg, 64, KvPrecision::F16)?;
+        let passes = |count: usize| -> Vec<WeightEvent> {
+            (0..count)
+                .flat_map(|_| {
+                    (0..num_layers)
+                        .flat_map(|layer| [WeightEvent::Read(layer), WeightEvent::Release(layer)])
+                })
+                .collect()
+        };
+
+        let _ = runner.forward_columns(&mut weights, &[3])?;
+        assert_eq!(weights.weight_events, passes(1), "single-column step");
+
+        weights.weight_events.clear();
+        let _ = runner.forward_prefill_chunk(&mut weights, &[5, 6, 7], false)?;
+        assert_eq!(
+            weights.weight_events,
+            passes(1),
+            "multi-column prefill chunk"
+        );
+
+        weights.weight_events.clear();
+        let mut snapshot = runner.allocate_trunk_snapshot()?;
+        runner.forward_verify_batch(&mut weights, &[9, 10, 11, 12], &mut snapshot)?;
+        assert_eq!(
+            weights.weight_events,
+            passes(4),
+            "speculative verify batch runs one pass per column"
+        );
         Ok(())
     }
 }
