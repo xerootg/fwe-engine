@@ -3888,7 +3888,12 @@ mod tests {
     fn cold_window_of_an_empty_range_is_empty() -> Result<(), Box<dyn std::error::Error>> {
         let align = alignment(4)?;
         assert_eq!(cold_window(4_096..4_096, 8_192, align), 0..0);
-        assert_eq!(cold_window(8_192..4_096, 8_192, align), 0..0);
+        // An inverted range.
+        let inverted = std::ops::Range {
+            start: 8_192,
+            end: 4_096,
+        };
+        assert_eq!(cold_window(inverted, 8_192, align), 0..0);
         // An empty mapping, and a range that starts at the mapping's end.
         assert_eq!(cold_window(0..16, 0, align), 0..0);
         assert_eq!(cold_window(8_192..8_208, 8_192, align), 0..0);
