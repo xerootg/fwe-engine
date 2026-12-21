@@ -1135,8 +1135,8 @@ impl CudaBackend {
         }
     }
 
-    /// Device milliseconds between two recorded timing events. Both must have completed:
-    /// every fused executor call synchronizes the engine stream before returning.
+    /// Device milliseconds between two recorded timing events. The engine stream is
+    /// synchronized first so both events are guaranteed complete.
     pub fn timing_elapsed_ms(
         &self,
         start: &CudaTimingEvent,
@@ -1144,6 +1144,7 @@ impl CudaBackend {
     ) -> Result<f32, BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
+            self.live.stream.synchronize()?;
             // SAFETY: both events are live and completed on the engine stream.
             unsafe { end.event.elapsed_ms(&start.event) }
         }
