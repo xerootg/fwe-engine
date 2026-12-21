@@ -1105,9 +1105,9 @@ impl CudaBackend {
     pub fn create_timing_event(&self) -> Result<CudaTimingEvent, BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
-            Ok(CudaTimingEvent {
-                event: CudaEvent::new(Arc::clone(&self.live.ctx))?,
-            })
+            let ev = CudaEvent::new(Arc::clone(&self.live.ctx))?;
+            eprintln!("DBG create event handle={:p}", ev.raw_debug());
+            Ok(CudaTimingEvent { event: ev })
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
@@ -1122,6 +1122,7 @@ impl CudaBackend {
     pub fn record_timing_event(&self, event: &CudaTimingEvent) -> Result<(), BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
+            eprintln!("DBG record event handle={:p}", event.event.raw_debug());
             // SAFETY: the event and the engine stream belong to the same live context.
             unsafe {
                 event.event.record(&self.live.stream)?;
