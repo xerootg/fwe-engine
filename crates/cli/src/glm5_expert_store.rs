@@ -694,7 +694,7 @@ mod tests {
     use crate::engine::tests::StoreLoader;
     use crate::glm5_model::tests::{GoldenPrompt, parse_golden_prompts};
     use crate::{GenerateReport, run_generate};
-    use fwe_formats::expert_store::{StoreLayout, sampled, write_store_file};
+    use fwe_formats::expert_store::{StoreLayout, write_store_file};
     use fwe_glm5_fixture::tiny_glm5_gguf;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -965,17 +965,21 @@ mod tests {
         other[fwe_formats::expert_store::STORE_ALIGN as usize] ^= 0x02;
         let why = refused("other.k3xs", &other)?;
         assert!(why.contains("does not hold this GGUF"), "{why}");
-        // A stale pack: the layout of this GGUF, and other bytes in a record the sample names.
+        // A stale pack: the layout of this GGUF and other bytes. The rule names expert 3 of
+        // layer 3 (3 * 2654435761 is 3 modulo the 16 experts), so a change there is refused,
+        // naming the layer and the expert.
         let layout = StoreLayout::plan(&ShardedGgufFile::open(&fixture.gguf)?)?;
-        let (layer, expert) = sampled(&layout, SAMPLE).next().ok_or("a sampled record")?;
         let mut stale = whole.clone();
-        let at = usize::try_from(layout.record(layer.layer(), expert)?.offset())?;
-        stale[at] ^= 0x01;
+        let named = usize::try_from(layout.record(3, 3)?.offset())?;
+        stale[named] ^= 0x01;
         let why = refused("stale.k3xs", &stale)?;
-        assert!(
-            why.contains(&format!("layer {} expert {}", layer.layer(), expert)),
-            "{why}"
-        );
+        assert!(why.contains("layer 3 expert 3"), "{why}");
+        // The sample sees one record of a layer. A change in another record of the same layer is
+        // not seen at load, and the loader runs: the whole store is proved by `fwe verify-store`.
+        let mut unseen = whole.clone();
+        let at = usize::try_from(layout.record(3, 2)?.offset())?;
+        unseen[at] ^= 0x01;
+        assert_eq!(refused("unseen.k3xs", &unseen)?, reached);
         Ok(())
     }
 
