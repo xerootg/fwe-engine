@@ -720,6 +720,12 @@ pub struct MoeCallCounters {
     pub grouped_calls: u64,
     /// Unique experts summed over those calls (mean U = this / `grouped_calls`).
     pub unique_experts: u64,
+    /// Wall time of the grouped gate+up+SwiGLU dispatches, including the input Q8_K
+    /// quantize and any FPGA submit/finish, summed over those calls.
+    pub gate_up_ns: u64,
+    /// Wall time of the grouped down dispatches, including the hidden Q8_K quantize,
+    /// summed over those calls.
+    pub down_ns: u64,
 }
 
 fn read_f32_validated(
@@ -3209,6 +3215,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                     gate.is_iq4_xs() || up.is_iq4_xs(),
                 ),
             };
+        let t_gate_up = std::time::Instant::now();
         let x_q8k = if needs_x_q8k {
             if !h.is_multiple_of(QK_K) {
                 return Err(Qwen4RunnerError::Backend(
@@ -3294,7 +3301,12 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         };
         cpu_res
             .map_err(|err| Qwen4RunnerError::Backend(format!("MoE batch gate+up SwiGLU: {err}")))?;
+        self.moe_counters.gate_up_ns = self
+            .moe_counters
+            .gate_up_ns
+            .saturating_add(t_gate_up.elapsed().as_nanos() as u64);
 
+        let t_down = std::time::Instant::now();
         let down_mat = blk.moe.down_exps.as_moe_matrix();
         let hidden_q8k = if blk.moe.down_exps.is_iq4_xs() {
             if !ff.is_multiple_of(QK_K) {
@@ -3330,7 +3342,12 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 hidden_q8k,
                 out,
             )
-            .map_err(|err| Qwen4RunnerError::Backend(format!("MoE batch down sum: {err}")))
+            .map_err(|err| Qwen4RunnerError::Backend(format!("MoE batch down sum: {err}")))?;
+        self.moe_counters.down_ns = self
+            .moe_counters
+            .down_ns
+            .saturating_add(t_down.elapsed().as_nanos() as u64);
+        Ok(())
     }
 
     fn add_moe_shared_expert(

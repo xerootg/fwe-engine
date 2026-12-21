@@ -1167,8 +1167,10 @@ fn format_qwen4_moe_profile(model: &Qwen4GgufModel, steps: usize) -> String {
     let d = steps.max(1) as f64;
     let mean_u = c.unique_experts as f64 / c.grouped_calls.max(1) as f64;
     let mut line = format!(
-        "moe_grouped_calls={} (U={mean_u:.1} unique experts/call)",
-        c.grouped_calls
+        "moe_grouped_calls={} (U={mean_u:.1} unique experts/call, gate_up={:.2}, down={:.2})",
+        c.grouped_calls,
+        c.gate_up_ns as f64 / 1e6 / d,
+        c.down_ns as f64 / 1e6 / d,
     );
     if let Some(f) = model.fpga_moe_stats() {
         let weight_bytes =
