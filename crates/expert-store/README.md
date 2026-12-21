@@ -64,9 +64,9 @@ a sample: a change in another record is not seen at load. `fwe verify-store` pro
 
 The size of the bank is always said, by bytes (`--expert-bank-mib N`) or by records
 (`--expert-bank-records N`, at least N in every group, whatever they weigh): `--expert-store`
-without either is refused, naming both and the usage. The bank is one region of memory, and on
-the real model every record is about the model's own size. A bank that gives a group fewer
-records than a token selects is refused. The bank uses the fork's LRU with
+without either is refused, naming both and the usage. The bank is one region of memory: on
+the real model a bank that holds every record weighs about the model's routed experts. A bank
+that gives a group fewer records than a token selects is refused. The bank uses the fork's LRU with
 no second chance: a plan never fails once it has no more distinct experts than the group has
 slots. The run ends with one line on what it did through the bank: runs made resident, records
 read, records evicted.

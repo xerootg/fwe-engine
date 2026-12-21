@@ -652,7 +652,8 @@ impl GgufFile {
     /// `tensor_name`, which a read brought into the page cache, are not needed again
     /// (`posix_fadvise(POSIX_FADV_DONTNEED)`), so a check that read a few records leaves them
     /// out of the cache. Validated like a read; the hint is advisory and never fails the caller.
-    /// A page is dropped whole, so bytes that share a page with the range leave the cache too.
+    /// Pages that lie inside the range are dropped whole; a page the range only partly covers
+    /// stays.
     pub fn advise_tensor_slice_dontneed(
         &self,
         tensor_name: &str,

@@ -635,6 +635,10 @@ pub trait RoutedExpertSource: fmt::Debug {
     /// Hands expert `id`, resident since the last `retain`, to `apply` for as long as it can be
     /// read. `apply` says whether the expert went through; when it did not, the reason is
     /// `apply`'s to keep.
+    ///
+    /// `apply` must not ask this source for anything while it runs: the source holds what lends
+    /// the expert until `apply` returns, hands out nothing meanwhile, and answers such a call
+    /// with an error instead of waiting.
     fn expert(&self, id: usize, apply: &mut dyn FnMut(SwiGlu<'_>) -> bool) -> Result<(), FfnError>;
 }
 
@@ -853,7 +857,7 @@ impl<'a> Glm5Moe<'a> {
 
     /// The routed part (`ffn_moe_out`): each selected expert's output times its weight, rounded
     /// (`ggml_mul`), then added up in selection order (a chain of `ggml_add`). The experts come
-    /// from a stack, or from a source as far as it resident them.
+    /// from a stack, or from a source once it made them resident.
     pub fn routed(&self, routing: &Routing, x: &[f32], out: &mut [f32]) -> Result<(), FfnError> {
         check_len("routed output", self.router.hidden, out.len())?;
         let mut y = vec![0.0_f32; self.router.hidden];
