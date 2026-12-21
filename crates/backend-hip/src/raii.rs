@@ -217,7 +217,9 @@ impl HipContext {
                 "invalid HIP shared memory attribute reported",
             ));
         }
-        let l2_cache_bytes = usize::try_from(l2_raw).unwrap_or(0);
+        let l2_cache_bytes = usize::try_from(l2_raw).map_err(|_| {
+            BackendError::HardwareUnavailable("invalid HIP l2CacheSize attribute reported")
+        })?;
 
         let mut ctx: RawHipContext = core::ptr::null_mut();
         // SAFETY: retains the device primary context; matched by `hipDevicePrimaryCtxRelease` on Drop.

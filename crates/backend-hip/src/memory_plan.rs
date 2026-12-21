@@ -27,7 +27,9 @@ pub const HIP_HOST_MALLOC_COHERENT: u32 = 0x4000_0000;
 pub const HIP_HOST_MALLOC_NON_COHERENT: u32 = 0x8000_0000;
 
 /// Maps [`HostKind`] to explicit `hipHostMalloc` coherence and address-mapping flags
-/// (never `hipHostMallocDefault`).
+/// (never `hipHostMallocDefault`). `Coherent` is fine-grained coherent and device-mapped;
+/// `Mapped` is device-mapped without a coherence guarantee, so CPU writes reach device reads
+/// only through explicit synchronization; `Pinned` is host-only staging.
 #[must_use]
 pub const fn host_malloc_flags(kind: HostKind) -> u32 {
     match kind {
@@ -174,7 +176,7 @@ pub fn weight_arena_range_matches(
 /// page limit, so every pool counts against `budget_bytes`. On discrete GPUs (`Discrete`),
 /// `budget_bytes` governs device VRAM (`device_bytes + weight_arena_bytes`) while pinned and
 /// registered host bytes are tracked independently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct HipMemoryPlan {
     topology: MemoryTopology,
     pool_capacity_bytes: u64,
@@ -455,10 +457,14 @@ impl HipMemoryPlan {
 
 /// Pure bump sub-allocator tracking aligned, read-only tensor slices inside a single coarse-grained
 /// weight arena.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct WeightArenaLayout {
     base_ptr: DevicePtr,
     cursor_bytes: usize,
+    /// Highest arena byte offset ever successfully populated. Unified coarse-grain memory is
+    /// populate-once (GPU-cached lines are not invalidated by later CPU writes), so unified
+    /// arenas refuse reservations below this mark.
+    populated_high_water: usize,
 }
 
 /// Move-only top-of-arena reservation returned by [`WeightArenaLayout::reserve`], carrying the
@@ -496,6 +502,7 @@ impl WeightArenaLayout {
         Ok(Self {
             base_ptr,
             cursor_bytes: 0,
+            populated_high_water: 0,
         })
     }
 
@@ -569,6 +576,17 @@ impl WeightArenaLayout {
         })
     }
 
+    /// Highest arena byte offset ever successfully populated.
+    #[must_use]
+    pub const fn populated_high_water(&self) -> usize {
+        self.populated_high_water
+    }
+
+    /// Records `reservation`'s byte range as populated after its in-place population succeeded.
+    pub fn commit_populated(&mut self, reservation: &ArenaSliceReservation) {
+        self.populated_high_water = self.populated_high_water.max(reservation.end_cursor_bytes);
+    }
+
     /// Rolls the bump cursor back to the position prior to `reservation`, requiring `reservation`
     /// to belong to `self` and to represent the most recent active top-of-stack reservation.
     pub fn rollback(&mut self, reservation: ArenaSliceReservation) -> Result<(), BackendError> {
@@ -584,7 +602,8 @@ impl WeightArenaLayout {
         Ok(())
     }
 
-    /// Resets the bump cursor to offset `0` while keeping the underlying coarse-grained allocation.
+    /// Resets the bump cursor to offset `0` while keeping the underlying coarse-grained allocation
+    /// and the populate-once high-water mark.
     pub fn reset(&mut self) {
         self.cursor_bytes = 0;
     }

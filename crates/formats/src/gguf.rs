@@ -1201,20 +1201,28 @@ impl RegisteredGgufShards {
 
     /// Unregisters every shard from `allocator` in reverse registration order.
     pub fn unregister<A: DeviceAllocator>(self, allocator: &mut A) -> Result<(), BackendError> {
-        let mut first_err: Option<BackendError> = None;
-        for ptr in self.shard_ptrs.into_iter().rev() {
-            if let Err(err) = allocator.unregister_host(ptr)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-        }
-        if let Some(err) = first_err {
-            Err(err)
-        } else {
-            Ok(())
+        match unregister_shard_ptrs(allocator, self.shard_ptrs.into_iter().rev()) {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
+}
+
+/// Unregisters shard pointers in order, continuing past failures, and returns the first
+/// unregister error so a leaked registration is never reported as success.
+fn unregister_shard_ptrs<A: DeviceAllocator, I: IntoIterator<Item = DevicePtr>>(
+    allocator: &mut A,
+    ptrs: I,
+) -> Option<BackendError> {
+    let mut first_err = None;
+    for ptr in ptrs {
+        if let Err(err) = allocator.unregister_host(ptr)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    first_err
 }
 
 /// Zero-copy read-only virtual memory mapping across all shards of a [`ShardedGgufFile`].
@@ -1301,18 +1309,28 @@ impl ShardedGgufMap {
 
     /// Registers every mapped shard read-only into `allocator` via [`DeviceAllocator::register_host`].
     ///
-    /// Fails loudly without fallback if any shard registration fails or returns a writable /
-    /// size-mismatched [`DevicePtr`], unregistering the rejected shard and any earlier shards
-    /// before returning; the rollback continues past an unregister failure so no registration
-    /// is silently abandoned, and its first error is reported in place of the original error.
+    /// Fails loudly without fallback if any shard region resolution or registration fails, or a
+    /// registration returns a writable / size-mismatched [`DevicePtr`], unregistering the
+    /// rejected shard and any earlier shards before returning; the rollback continues past an
+    /// unregister failure so no registration is silently abandoned, and its first error is
+    /// reported in place of the original error.
     pub fn register_shards<A: DeviceAllocator>(
         &self,
         allocator: &mut A,
     ) -> Result<RegisteredGgufShards, BackendError> {
         let mut shard_ptrs = Vec::with_capacity(self.shards.len());
         for (idx, shard) in self.shards.iter().enumerate() {
-            let region = self.shard_region(idx)?;
             let expected_len = shard.as_bytes().len();
+            let region = match self.shard_region(idx) {
+                Ok(region) => region,
+                Err(err) => {
+                    return Err(unregister_shard_ptrs(
+                        allocator,
+                        core::mem::take(&mut shard_ptrs).into_iter().rev(),
+                    )
+                    .unwrap_or(err));
+                }
+            };
             let (rejected_ptr, reported) = match allocator.register_host(region) {
                 Ok(ptr) if ptr.is_read_only() && ptr.byte_len() == expected_len => {
                     shard_ptrs.push(ptr);
@@ -1326,18 +1344,13 @@ impl ShardedGgufMap {
                 ),
                 Err(err) => (None, err),
             };
-            let mut rollback_err = None;
-            for ptr in rejected_ptr
-                .into_iter()
-                .chain(core::mem::take(&mut shard_ptrs).into_iter().rev())
-            {
-                if let Err(unregister_err) = allocator.unregister_host(ptr)
-                    && rollback_err.is_none()
-                {
-                    rollback_err = Some(unregister_err);
-                }
-            }
-            return Err(rollback_err.unwrap_or(reported));
+            return Err(unregister_shard_ptrs(
+                allocator,
+                rejected_ptr
+                    .into_iter()
+                    .chain(core::mem::take(&mut shard_ptrs).into_iter().rev()),
+            )
+            .unwrap_or(reported));
         }
         Ok(RegisteredGgufShards {
             map_id: self.map_id,

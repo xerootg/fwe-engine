@@ -426,6 +426,12 @@ pub trait DeviceCodeCompiler: fmt::Debug + Send + Sync {
 }
 
 /// Explicit host-memory coherence and mapping policy for [`DeviceAllocator::alloc_host`].
+///
+/// `Coherent` is fine-grained: device access observes CPU writes without explicit cache
+/// maintenance. `Mapped` guarantees a device address mapping but no automatic coherence — CPU
+/// writes reach device reads only through explicit synchronization. Whether `Coherent` also
+/// carries a device mapping is backend policy (the HIP backend maps it, the CUDA backend keeps
+/// it host-only); `Mapped` always does and `Pinned` never does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HostKind {
     /// Page-locked host staging memory for explicit asynchronous DMA transfers.

@@ -558,12 +558,20 @@ impl HipBackend {
                         "HIP coarse-grained weight arena has not been initialized",
                     ))?;
             let reservation = layout.reserve(bytes.len(), align)?;
+            if arena.is_direct_host_writable()
+                && reservation.offset_bytes() < layout.populated_high_water()
+            {
+                return Err(BackendError::InvalidCapability(
+                    "HIP unified coarse-grained weight-arena bytes are populate-once; free the arena and initialize a new one instead of repopulating",
+                ));
+            }
             let slice_ptr = reservation.device_ptr();
             if let Err(err) =
                 arena.write_slice(reservation.offset_bytes(), bytes, &self.live.stream)
             {
                 return Err(rollback_error_or(err, layout.rollback(reservation)));
             }
+            layout.commit_populated(&reservation);
             Ok(slice_ptr)
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
@@ -597,6 +605,13 @@ impl HipBackend {
                         "HIP coarse-grained weight arena has not been initialized",
                     ))?;
             let reservation = layout.reserve(byte_len, align)?;
+            if arena.is_direct_host_writable()
+                && reservation.offset_bytes() < layout.populated_high_water()
+            {
+                return Err(BackendError::InvalidCapability(
+                    "HIP unified coarse-grained weight-arena bytes are populate-once; free the arena and initialize a new one instead of repopulating",
+                ));
+            }
             let slice_ptr = reservation.device_ptr();
             if let Err(err) = arena.populate_slice_with(
                 reservation.offset_bytes(),
@@ -606,6 +621,7 @@ impl HipBackend {
             ) {
                 return Err(rollback_error_or(err, layout.rollback(reservation)));
             }
+            layout.commit_populated(&reservation);
             Ok(slice_ptr)
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
@@ -618,7 +634,10 @@ impl HipBackend {
     }
 
     /// Drains active stream work and resets the coarse-grained weight arena cursor to offset `0`
-    /// (invalidating any pre-reset arena [`DevicePtr`] slices).
+    /// (invalidating any pre-reset arena [`DevicePtr`] slices). The arena's bytes stay
+    /// populate-once: on unified APUs, where coarse-grain coherence does not invalidate
+    /// GPU-cached lines on CPU writes, any later allocation over populated bytes is rejected, so
+    /// reuse requires freeing the arena and initializing a new one.
     pub fn reset_weight_arena(&mut self) -> Result<(), BackendError> {
         #[cfg(all(feature = "hip", target_os = "linux"))]
         {
@@ -655,8 +674,10 @@ impl HipBackend {
             let cap_u64 = arena.capacity_bytes() as u64;
             drop(arena);
             let release_res = self.memory_plan.release_weight_arena(cap_u64);
-            sync_res?;
-            release_res
+            match sync_res {
+                Ok(()) => release_res,
+                Err(err) => Err(rollback_error_or(err, release_res)),
+            }
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -1072,8 +1093,10 @@ impl DeviceAllocator for HipBackend {
             let sync_res = self.live.stream.synchronize();
             let removed = self.live.device_buffers.swap_remove(pos);
             let release_res = self.memory_plan.release_device(removed.byte_len() as u64);
-            sync_res?;
-            release_res
+            match sync_res {
+                Ok(()) => release_res,
+                Err(err) => Err(rollback_error_or(err, release_res)),
+            }
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -1100,8 +1123,10 @@ impl DeviceAllocator for HipBackend {
             let release_res = self
                 .memory_plan
                 .release_host_pinned(removed.byte_len() as u64);
-            sync_res?;
-            release_res
+            match sync_res {
+                Ok(()) => release_res,
+                Err(err) => Err(rollback_error_or(err, release_res)),
+            }
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -1128,8 +1153,10 @@ impl DeviceAllocator for HipBackend {
             let release_res = self
                 .memory_plan
                 .release_registered_host(removed.byte_len() as u64);
-            sync_res?;
-            release_res
+            match sync_res {
+                Ok(()) => release_res,
+                Err(err) => Err(rollback_error_or(err, release_res)),
+            }
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -1607,6 +1634,11 @@ mod device_tests {
         // `reset_weight_arena()` invalidates pre-reset slice `p1`.
         hip.reset_weight_arena()?;
         assert!(hip.readback_digest(p1, s1.len()).is_err());
+        // Unified coarse-grain bytes are populate-once, so a post-reset allocation over the
+        // populated prefix is rejected instead of serving GPU-stale lines.
+        if hip.profile().target().unified_memory() {
+            assert!(hip.alloc_weight_slice(&s1).is_err());
+        }
         hip.free_weight_arena()?;
         assert_eq!(hip.memory_plan().weight_arena_bytes(), 0);
 
