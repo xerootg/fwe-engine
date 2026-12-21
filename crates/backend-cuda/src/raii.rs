@@ -436,6 +436,11 @@ impl CudaEvent {
     ///
     /// # Safety
     /// `stream` must be a live stream of `self.ctx`.
+    #[must_use]
+    pub fn raw_debug(&self) -> CuEvent {
+        self.raw
+    }
+
     pub unsafe fn record(&self, stream: &CudaStream) -> Result<(), BackendError> {
         eprintln!("DBG raii record handle={:p}", self.raw);
         self.ctx.make_current()?;
