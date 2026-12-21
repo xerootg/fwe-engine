@@ -158,13 +158,14 @@ pub fn dot_mixed_row_k_columns_mapped(
             .checked_mul(in_dim)
             .is_none_or(|e| e > activations.len())
     }) {
+        let required = col_map
+            .iter()
+            .copied()
+            .max()
+            .map_or(0, |c| (c as usize + 1) * in_dim);
         return Err(QuantError::InvalidActivationLength {
-            expected: activations.len(),
-            actual: col_map
-                .iter()
-                .copied()
-                .max()
-                .map_or(0, |c| (c as usize + 1) * in_dim),
+            expected: required,
+            actual: activations.len(),
         });
     }
 
@@ -568,16 +569,14 @@ unsafe fn dot_mixed_row_avx2_const<const K: usize>(
             }
         }
         QuantType::F16 | QuantType::Bf16 => {
-            // Sequential-order kernel; both public entries route half types to
-            // `dot_half_rows_k_columns` before dispatching here, so this arm only keeps the
-            // kernel total. Every column pointer admits `in_dim` readable floats (verified by
-            // the caller), so the per-column `k = 1` calls reproduce the reference order.
-            for c in 0..K {
-                // SAFETY: caller validation guarantees `in_dim` readable floats at `act_ptrs[c]`.
-                let acts = unsafe { core::slice::from_raw_parts(act_ptrs[c], in_dim) };
-                dot_row_k_columns(qtype, row_bytes, in_dim, 1, acts, &mut out_cols[c..c + 1])?;
-            }
-            return Ok(());
+            // Half types keep the reference's sequential reduction order and are routed to
+            // `dot_half_rows_k_columns` by both public entries before this AVX2 kernel, which
+            // has no per-column-pointer form of that kernel.
+            let _ = (act_ptrs, out_cols);
+            return Err(QuantError::InvalidActivationLength {
+                expected: MAX_DECODE_COLUMNS,
+                actual: K,
+            });
         }
         QuantType::Q2K
         | QuantType::Q3K
@@ -800,7 +799,7 @@ mod tests {
     fn mapped_mixed_columns_match_k1_reference_bit_for_bit()
     -> Result<(), Box<dyn std::error::Error>> {
         let in_dim = 256usize;
-        let n_acts = 12usize;
+        let n_acts = MAX_BATCH_COLUMNS;
         let acts: Vec<f32> = (0..n_acts * in_dim)
             .map(|i| ((i as f32) * 0.03 + (i / in_dim) as f32 * 0.7).cos() * 0.6)
             .collect();

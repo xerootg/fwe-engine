@@ -119,6 +119,7 @@ impl Routing {
         let mut cols = Vec::with_capacity(indices.len());
         for j in 0..u {
             let exp = (base + j) % EXPERTS;
+            let start = slots.len();
             slots.extend(
                 indices
                     .iter()
@@ -126,13 +127,7 @@ impl Routing {
                     .filter(|&(_, &e)| e == exp)
                     .map(|(s, _)| s),
             );
-            cols.extend(
-                indices
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &e)| e == exp)
-                    .map(|(s, _)| (s / TOP_K) as u32),
-            );
+            cols.extend(slots[start..].iter().map(|&s| (s / TOP_K) as u32));
             unique.push(exp);
             offsets.push(slots.len());
         }

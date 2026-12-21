@@ -1182,6 +1182,17 @@ impl RowWorkerPool {
                 actual: slot_cols.len(),
             });
         }
+        // The activation-column map must agree with the validated slot CSR entry for entry:
+        // a stale or misbuilt map would otherwise read the wrong token column silently.
+        if slot_cols[..total_slots]
+            .iter()
+            .zip(group_slots)
+            .any(|(&c, &s)| c as usize != s / top_k)
+        {
+            return Err(BackendError::InvalidCapability(
+                "MoE batch slot_cols map disagrees with the slot CSR",
+            ));
+        }
         let expected_x = k
             .checked_mul(in_dim)
             .ok_or(BackendError::InvalidCapability("MoE batch x overflow"))?;
@@ -1328,6 +1339,17 @@ impl RowWorkerPool {
                 expected: total_slots,
                 actual: slot_ids.len(),
             });
+        }
+        // The activation-column map must agree with the validated slot CSR entry for entry:
+        // a stale or misbuilt map would otherwise read the wrong slot's hidden state silently.
+        if slot_ids[..total_slots]
+            .iter()
+            .zip(group_slots)
+            .any(|(&c, &s)| c as usize != s)
+        {
+            return Err(BackendError::InvalidCapability(
+                "MoE batch slot_ids map disagrees with the slot CSR",
+            ));
         }
         if expert_weights.len() != total_slots {
             return Err(BackendError::ActivationSliceLengthMismatch {
@@ -2115,9 +2137,9 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                 // The group's activation columns (token columns, one per slot), addressed
                 // through the caller's CSR-aligned `slot_cols` map.
                 let cols = &slot_cols[off..off + slots.len()];
-                // Each expert row is decoded once per column tile of the group and multiplied
-                // across all its routed tokens, instead of once per slot. Per-column outputs
-                // stay bit-identical to the `k = 1` evaluation of that slot.
+                // Each expert row decodes once per column tile of the group and multiplies
+                // across every routed token of that tile. Per-column outputs are bit-identical
+                // to a `k = 1` evaluation of the slot.
                 let mut gate_tile = [0.0_f32; MAX_BATCH_COLUMNS];
                 let mut up_tile = [0.0_f32; MAX_BATCH_COLUMNS];
                 let mut item_ok = true;
@@ -2216,8 +2238,8 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                     }
                     for (cs, &slot) in slots[c0..c0 + tile_k].iter().enumerate() {
                         if !item_ok {
-                            // A failed tile leaves its columns unwritten, matching the
-                            // per-slot path that skips a slot whose evaluation failed.
+                            // A failed evaluation leaves its columns unwritten; the dispatch
+                            // reports the failure to the caller.
                             all_ok = false;
                             break;
                         }
@@ -2280,9 +2302,9 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                     let off = group_offsets[g];
                     let slots = &group_slots[off..group_offsets[g + 1]];
                     // The group's activation columns (per-slot hidden vectors), addressed
-                    // through the caller's CSR-aligned `slot_ids` map. Each down row is
-                    // decoded once per column tile instead of once per slot; per-column dots
-                    // stay bit-identical to the `k = 1` evaluation of that slot.
+                    // through the caller's CSR-aligned `slot_ids` map. Each down row decodes
+                    // once per column tile; per-column dots are bit-identical to a `k = 1`
+                    // evaluation of the slot.
                     let cols = &slot_ids[off..off + slots.len()];
                     for c0 in (0..slots.len()).step_by(MAX_BATCH_COLUMNS) {
                         let tile_k = (slots.len() - c0).min(MAX_BATCH_COLUMNS);
