@@ -30,6 +30,13 @@ pub(super) struct TimingsOut {
     pub(super) predicted_per_second: f64,
 }
 
+/// One piece of a streamed answer, with the request's timings as of that piece.
+pub(super) struct StreamDelta {
+    pub(super) reasoning: String,
+    pub(super) content: String,
+    pub(super) timings: TimingsOut,
+}
+
 pub(super) struct GenerationOutcome {
     pub(super) generated_tokens: usize,
     pub(super) hit_stop_or_eos: bool,
@@ -60,7 +67,7 @@ pub(super) enum StepStatus {
 ///
 /// The lifecycle of a request is `admit`, then `step` until it returns
 /// [`StepStatus::Finished`] or an error, then `retire`. A step is one prefill chunk or one decode
-/// pass. `on_delta(reasoning, content)` receives text already split by the request's
+/// pass. `on_delta` receives text already split by the request's
 /// [`StreamContentSplitter`]. `cancel` is set by the HTTP side or the worker once the client is
 /// gone, and the conversation then finishes at its next token. The worker thread owns the
 /// engine, so an implementation may hold thread-bound accelerator state.
@@ -76,7 +83,7 @@ pub(super) trait SlotEngine {
         &mut self,
         seq: SeqId,
         cancel: &AtomicBool,
-        on_delta: &mut dyn FnMut(String, String),
+        on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepStatus, String>;
 
     /// Frees conversation `seq` for the next request and returns how its request ended.
@@ -285,7 +292,7 @@ impl SlotEngine for ModelSlot {
         &mut self,
         seq: SeqId,
         cancel: &AtomicBool,
-        on_delta: &mut dyn FnMut(String, String),
+        on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepStatus, String> {
         if self
             .conversations
@@ -346,7 +353,7 @@ impl StepContext<'_> {
         self,
         engine: &mut dyn EngineHandle,
         conv: &mut Conversation,
-        on_delta: &mut dyn FnMut(String, String),
+        on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepStatus, String> {
         let Some(generation) = conv.generation.as_mut() else {
             return Err("conversation has no request".to_owned());
@@ -399,7 +406,7 @@ impl StepContext<'_> {
         &self,
         engine: &mut dyn EngineHandle,
         conv: &mut Conversation,
-        on_delta: &mut dyn FnMut(String, String),
+        on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepStatus, String> {
         let max_seq_len = self.settings.max_seq_len;
         let use_mtp = self.settings.use_mtp;
@@ -475,7 +482,7 @@ impl StepContext<'_> {
         engine: &mut dyn EngineHandle,
         conv: &mut Conversation,
         tok: u32,
-        on_delta: &mut dyn FnMut(String, String),
+        on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepStatus, String> {
         let generation = conv.generation.as_ref().ok_or("no request")?;
         let use_speculative = (self.settings.use_mtp || self.settings.spec_ngram > 0)
@@ -503,7 +510,7 @@ impl StepContext<'_> {
         engine: &mut dyn EngineHandle,
         conv: &mut Conversation,
         next_tok: u32,
-        on_delta: &mut dyn FnMut(String, String),
+        on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<Option<u32>, String> {
         let max_seq_len = self.settings.max_seq_len;
         let use_mtp = self.settings.use_mtp;
@@ -543,7 +550,7 @@ impl StepContext<'_> {
         engine: &mut dyn EngineHandle,
         conv: &mut Conversation,
         cur_tok: u32,
-        on_delta: &mut dyn FnMut(String, String),
+        on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<Option<u32>, String> {
         let cfg = self.settings;
         let max_seq_len = cfg.max_seq_len;
@@ -722,7 +729,7 @@ impl StepContext<'_> {
         &self,
         generation: &mut Generation,
         tok: u32,
-        on_delta: &mut dyn FnMut(String, String),
+        on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<bool, String> {
         if self.cancel.load(Ordering::Acquire) {
             generation.client_cancelled = true;
@@ -749,7 +756,11 @@ impl StepContext<'_> {
             if !generation.piece_buf.is_empty() {
                 let d = generation.splitter.push_text(generation.piece_buf.as_str());
                 if !d.reasoning.is_empty() || !d.content.is_empty() {
-                    on_delta(d.reasoning, d.content);
+                    on_delta(StreamDelta {
+                        reasoning: d.reasoning,
+                        content: d.content,
+                        timings: generation.timings(),
+                    });
                 }
                 if d.hit_stop {
                     generation.hit_stop_or_eos = true;
@@ -764,7 +775,7 @@ impl StepContext<'_> {
     fn finish(
         &self,
         conv: &mut Conversation,
-        on_delta: &mut dyn FnMut(String, String),
+        on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepStatus, String> {
         let generation = conv.generation.as_mut().ok_or("no request")?;
         // Flush any incomplete trailing UTF-8 sequence on normal completion or EOS (skipping
@@ -779,7 +790,11 @@ impl StepContext<'_> {
             if !generation.piece_buf.is_empty() {
                 let d = generation.splitter.push_text(generation.piece_buf.as_str());
                 if !d.reasoning.is_empty() || !d.content.is_empty() {
-                    on_delta(d.reasoning, d.content);
+                    on_delta(StreamDelta {
+                        reasoning: d.reasoning,
+                        content: d.content,
+                        timings: generation.timings(),
+                    });
                 }
                 if d.hit_stop {
                     generation.hit_stop_or_eos = true;
@@ -790,7 +805,11 @@ impl StepContext<'_> {
         if !generation.client_cancelled {
             let (tail, calls) = generation.splitter.finish();
             if !tail.reasoning.is_empty() || !tail.content.is_empty() {
-                on_delta(tail.reasoning, tail.content);
+                on_delta(StreamDelta {
+                    reasoning: tail.reasoning,
+                    content: tail.content,
+                    timings: generation.timings(),
+                });
             }
             if tail.hit_stop {
                 generation.hit_stop_or_eos = true;
@@ -807,7 +826,9 @@ impl StepContext<'_> {
 }
 
 impl Generation {
-    fn outcome(self) -> GenerationOutcome {
+    /// The request's timings so far: prompt figures once prefill is done, decode figures from
+    /// the first decoded token to now.
+    fn timings(&self) -> TimingsOut {
         let predicted_ms = self
             .t_decode
             .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
@@ -821,19 +842,24 @@ impl Generation {
         } else {
             0.0
         };
+        TimingsOut {
+            cache_n: self.cache_n,
+            prompt_n: self.prefilled_n,
+            prompt_ms: self.prompt_ms,
+            prompt_per_second,
+            predicted_n: self.generated_tokens,
+            predicted_ms,
+            predicted_per_second,
+        }
+    }
+
+    fn outcome(self) -> GenerationOutcome {
+        let timings = self.timings();
         GenerationOutcome {
             generated_tokens: self.generated_tokens,
             hit_stop_or_eos: self.hit_stop_or_eos,
             tool_calls: self.tool_calls,
-            timings: TimingsOut {
-                cache_n: self.cache_n,
-                prompt_n: self.prefilled_n,
-                prompt_ms: self.prompt_ms,
-                prompt_per_second,
-                predicted_n: self.generated_tokens,
-                predicted_ms,
-                predicted_per_second,
-            },
+            timings,
         }
     }
 }

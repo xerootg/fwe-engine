@@ -426,6 +426,12 @@ pub trait DeviceCodeCompiler: fmt::Debug + Send + Sync {
 }
 
 /// Explicit host-memory coherence and mapping policy for [`DeviceAllocator::alloc_host`].
+///
+/// `Coherent` is fine-grained: device access observes CPU writes without explicit cache
+/// maintenance. `Mapped` guarantees a device address mapping but no automatic coherence — CPU
+/// writes reach device reads only through explicit synchronization. Whether `Coherent` also
+/// carries a device mapping is backend policy (the HIP backend maps it, the CUDA backend keeps
+/// it host-only); `Mapped` always does and `Pinned` never does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HostKind {
     /// Page-locked host staging memory for explicit asynchronous DMA transfers.
@@ -830,6 +836,13 @@ pub enum BackendError {
         len: usize,
     },
     HardwareUnavailable(&'static str),
+    /// An OS I/O operation failed while servicing a backend request. `context` names the
+    /// operation; `message` is the OS error's own text, kept whole so the real cause reaches
+    /// the operator.
+    Io {
+        context: &'static str,
+        message: String,
+    },
     /// A backend's device-code compiler rejected a kernel unit. `log` is the compiler's own
     /// diagnostic text, kept whole so the failing line and message reach the operator.
     DeviceCodeCompile {
@@ -884,6 +897,7 @@ impl fmt::Display for BackendError {
                 offset.saturating_add(*len),
             ),
             Self::HardwareUnavailable(msg) => write!(f, "hardware backend unavailable: {msg}"),
+            Self::Io { context, message } => write!(f, "io error while {context}: {message}"),
             Self::DeviceCodeCompile {
                 unit,
                 target,

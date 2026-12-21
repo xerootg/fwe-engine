@@ -9,6 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use super::READ_TIMEOUT;
+use super::slot::TimingsOut;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
@@ -633,8 +634,9 @@ pub(super) fn write_sse_chunk(
     model: &str,
     delta: Value,
     finish_reason: Option<&str>,
+    timings: Option<&TimingsOut>,
 ) -> io::Result<()> {
-    let payload = json!({
+    let mut payload = json!({
         "id": id,
         "object": "chat.completion.chunk",
         "created": created,
@@ -645,6 +647,9 @@ pub(super) fn write_sse_chunk(
             "finish_reason": finish_reason,
         }],
     });
+    if let Some(timings) = timings {
+        payload["timings"] = json!(timings);
+    }
     write_sse_json(stream, &payload)
 }
 

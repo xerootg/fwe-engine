@@ -7,13 +7,19 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
+#[cfg(target_os = "linux")]
+use std::num::NonZeroUsize;
+#[cfg(target_os = "linux")]
+use std::ops::Range;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 #[cfg(not(unix))]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use fwe_core::backend::{BackendError, DeviceAllocator, DevicePtr, SharedHostRegion};
 use fwe_core::config::{
     AttentionSpec, ConfigError, LayerKind, LinearAttentionSpec, ModelConfig, MtpSpec, RopeSpec,
 };
@@ -978,7 +984,24 @@ impl GgufFile {
 
 /// Byte ranges of mapped shard pages are advised cold at this alignment so the advice stays
 /// page-aligned on every supported OS page size (4 KiB x86 and 64 KiB aarch64).
-const RELEASE_PAGE_ALIGN: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+const RELEASE_PAGE_ALIGN: NonZeroUsize = match NonZeroUsize::new(64 * 1024) {
+    Some(align) => align,
+    None => unreachable!(),
+};
+
+/// Window of a `map_len`-byte mapping to advise cold for the byte range `range`: both ends move
+/// outward to multiples of `align`, and the end stops at the end of the mapping. An empty range,
+/// or one that starts at or past the mapping's end, has no window (`0..0`).
+#[cfg(target_os = "linux")]
+fn cold_window(range: Range<usize>, map_len: usize, align: NonZeroUsize) -> Range<usize> {
+    let align = align.get();
+    let end = range.end.min(map_len);
+    if end <= range.start {
+        return 0..0;
+    }
+    range.start - (range.start % align)..end.next_multiple_of(align).min(map_len)
+}
 
 static NEXT_GGUF_MAP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -988,14 +1011,14 @@ const MAX_FALLBACK_SHARD_MAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Read-only mapping of a single GGUF shard file (`PROT_READ, MAP_PRIVATE` on Unix).
 ///
-/// On Unix the shard's file descriptor is retained for the mapping's lifetime so page-cache
+/// On Linux the shard's file descriptor is retained for the mapping's lifetime so page-cache
 /// advice (`advise_cold`) can address the file directly.
 struct GgufShardMap {
     #[cfg(unix)]
     ptr: core::ptr::NonNull<u8>,
     #[cfg(unix)]
     len: usize,
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     file: File,
     #[cfg(not(unix))]
     bytes: Box<[u8]>,
@@ -1043,6 +1066,7 @@ impl GgufShardMap {
                 return Ok(Self {
                     ptr: core::ptr::NonNull::dangling(),
                     len: 0,
+                    #[cfg(target_os = "linux")]
                     file: gguf.file,
                 });
             }
@@ -1070,6 +1094,7 @@ impl GgufShardMap {
             Ok(Self {
                 ptr,
                 len,
+                #[cfg(target_os = "linux")]
                 file: gguf.file,
             })
         }
@@ -1111,20 +1136,22 @@ impl GgufShardMap {
     /// Advises the OS that the clean page-cache pages backing `[start .. end)` inside this shard's
     /// mapping are no longer part of the hot working set.
     ///
-    /// The range is expanded outward to 64 KiB boundaries and marked cold with `madvise(MADV_COLD)`;
-    /// when that is unavailable, the clean pages are dropped from the page cache with
-    /// `posix_fadvise(POSIX_FADV_DONTNEED)` on the retained file descriptor. Purely a caching
-    /// hint: the mapping stays valid and every later read re-faults the identical on-disk bytes.
+    /// The range is expanded outward to 64 KiB boundaries (`cold_window`) and marked cold with
+    /// `madvise(MADV_COLD)`; when that is unavailable, the clean pages are dropped from the page
+    /// cache with `posix_fadvise(POSIX_FADV_DONTNEED)` on the retained file descriptor. Purely a
+    /// caching hint: the mapping stays valid and every later read re-faults the identical on-disk
+    /// bytes. Issued on Linux, where `MADV_COLD` exists; on any other system the call does nothing.
     fn advise_cold(&self, start: usize, end: usize) -> Result<(), GgufError> {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
 
-            if end <= start || self.len == 0 {
+            let window = cold_window(start..end, self.len, RELEASE_PAGE_ALIGN);
+            if window.is_empty() {
                 return Ok(());
             }
-            let start_aligned = start - (start % RELEASE_PAGE_ALIGN);
-            let end_aligned = end.next_multiple_of(RELEASE_PAGE_ALIGN).min(self.len);
+            let start_aligned = window.start;
+            let end_aligned = window.end;
             // SAFETY: `self.ptr` is a live `PROT_READ, MAP_PRIVATE` mapping of `self.len` bytes,
             // `start_aligned` is a multiple of 64 KiB (hence page-aligned) and
             // `end_aligned <= self.len`.
@@ -1154,7 +1181,7 @@ impl GgufShardMap {
             // `posix_fadvise` returns its error number directly without setting `errno`.
             Err(GgufError::Io(std::io::Error::from_raw_os_error(dropped)))
         }
-        #[cfg(not(unix))]
+        #[cfg(not(target_os = "linux"))]
         {
             let _ = (start, end);
             Ok(())
@@ -1179,6 +1206,12 @@ impl GgufShardMap {
         {
             &self.bytes
         }
+    }
+}
+
+impl AsRef<[u8]> for GgufShardMap {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
     }
 }
 
@@ -1207,6 +1240,16 @@ pub struct MappedTensorSlice {
 
 impl MappedTensorSlice {
     #[must_use]
+    pub const fn shard_index(self) -> usize {
+        self.shard_idx
+    }
+
+    #[must_use]
+    pub const fn byte_offset(self) -> usize {
+        self.start
+    }
+
+    #[must_use]
     pub const fn ggml_type(self) -> GgmlType {
         self.ggml_type
     }
@@ -1217,6 +1260,51 @@ impl MappedTensorSlice {
     }
 }
 
+/// Provenance-stamped, move-only set of read-only [`DevicePtr`] registrations covering every shard
+/// of a [`ShardedGgufMap`] in a [`DeviceAllocator`]'s address space.
+///
+/// Dropping without calling [`unregister`](Self::unregister) leaves the host registrations and
+/// their memory-plan charges pinned for the allocator's lifetime — `unregister` is the only
+/// release path, so keep the value alive until every consumer of its pointers is done.
+#[derive(Debug)]
+pub struct RegisteredGgufShards {
+    map_id: u64,
+    shard_ptrs: Vec<DevicePtr>,
+}
+
+impl RegisteredGgufShards {
+    /// Registered read-only [`DevicePtr`] for each mapped shard in shard order.
+    #[must_use]
+    pub fn shard_ptrs(&self) -> &[DevicePtr] {
+        &self.shard_ptrs
+    }
+
+    /// Unregisters every shard from `allocator` in reverse registration order.
+    pub fn unregister<A: DeviceAllocator>(self, allocator: &mut A) -> Result<(), BackendError> {
+        match unregister_shard_ptrs(allocator, self.shard_ptrs.into_iter().rev()) {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Unregisters shard pointers in order, continuing past failures, and returns the first
+/// unregister error so a leaked registration is never reported as success.
+fn unregister_shard_ptrs<A: DeviceAllocator, I: IntoIterator<Item = DevicePtr>>(
+    allocator: &mut A,
+    ptrs: I,
+) -> Option<BackendError> {
+    let mut first_err = None;
+    for ptr in ptrs {
+        if let Err(err) = allocator.unregister_host(ptr)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    first_err
+}
+
 /// Zero-copy read-only virtual memory mapping across all shards of a [`ShardedGgufFile`].
 ///
 /// Tensor payloads remain backed directly by the OS page cache (`MAP_PRIVATE, PROT_READ`) with
@@ -1225,7 +1313,7 @@ impl MappedTensorSlice {
 #[derive(Debug)]
 pub struct ShardedGgufMap {
     map_id: u64,
-    shards: Vec<GgufShardMap>,
+    shards: Vec<Arc<GgufShardMap>>,
     tensors: Vec<GgufTensorInfo>,
     /// Maps tensor name -> `(MappedTensorSlice, unified_tensor_index)`.
     tensor_map: HashMap<String, (MappedTensorSlice, usize)>,
@@ -1285,11 +1373,103 @@ impl ShardedGgufMap {
         self.bytes(loc)
     }
 
+    /// Wraps mapped shard `shard_idx` as a reference-counted [`SharedHostRegion`] suitable for
+    /// zero-copy [`DeviceAllocator::register_host`] pinning without copying bytes.
+    pub fn shard_region(&self, shard_idx: usize) -> Result<SharedHostRegion, BackendError> {
+        let shard = self
+            .shards
+            .get(shard_idx)
+            .ok_or(BackendError::InvalidCapability(
+                "GGUF shard index out of bounds",
+            ))?;
+        let cloned: Arc<GgufShardMap> = Arc::clone(shard);
+        let dyn_owner: Arc<dyn AsRef<[u8]> + Send + Sync> = cloned;
+        SharedHostRegion::from_arc(dyn_owner)
+    }
+
+    /// Registers every mapped shard read-only into `allocator` via [`DeviceAllocator::register_host`].
+    ///
+    /// Fails loudly without fallback if any shard region resolution or registration fails, or a
+    /// registration returns a writable / size-mismatched [`DevicePtr`], unregistering the
+    /// rejected shard and any earlier shards before returning; the rollback continues past an
+    /// unregister failure so no registration is silently abandoned, and its first error is
+    /// reported in place of the original error.
+    pub fn register_shards<A: DeviceAllocator>(
+        &self,
+        allocator: &mut A,
+    ) -> Result<RegisteredGgufShards, BackendError> {
+        let mut shard_ptrs = Vec::with_capacity(self.shards.len());
+        for (idx, shard) in self.shards.iter().enumerate() {
+            let expected_len = shard.as_bytes().len();
+            let region = match self.shard_region(idx) {
+                Ok(region) => region,
+                Err(err) => {
+                    return Err(unregister_shard_ptrs(
+                        allocator,
+                        core::mem::take(&mut shard_ptrs).into_iter().rev(),
+                    )
+                    .unwrap_or(err));
+                }
+            };
+            let (rejected_ptr, reported) = match allocator.register_host(region) {
+                Ok(ptr) if ptr.is_read_only() && ptr.byte_len() == expected_len => {
+                    shard_ptrs.push(ptr);
+                    continue;
+                }
+                Ok(ptr) => (
+                    Some(ptr),
+                    BackendError::InvalidCapability(
+                        "register_host on GGUF shard must return a read-only DevicePtr of exact shard length",
+                    ),
+                ),
+                Err(err) => (None, err),
+            };
+            return Err(unregister_shard_ptrs(
+                allocator,
+                rejected_ptr
+                    .into_iter()
+                    .chain(core::mem::take(&mut shard_ptrs).into_iter().rev()),
+            )
+            .unwrap_or(reported));
+        }
+        Ok(RegisteredGgufShards {
+            map_id: self.map_id,
+            shard_ptrs,
+        })
+    }
+
+    /// Resolves a read-only sub-sliced [`DevicePtr`] for `slice` within `registered`, rejecting
+    /// handles from any other [`ShardedGgufMap`]. `registered` must have been produced against
+    /// the same allocator instance it is resolved through: a registration from another allocator
+    /// resolves here but fails later at launch or readback with that allocator's
+    /// unknown-allocation error.
+    pub fn registered_tensor_ptr(
+        &self,
+        registered: &RegisteredGgufShards,
+        slice: MappedTensorSlice,
+    ) -> Result<DevicePtr, BackendError> {
+        if registered.map_id != self.map_id || slice.map_id != self.map_id {
+            return Err(BackendError::InvalidCapability(
+                "foreign MappedTensorSlice or RegisteredGgufShards passed to ShardedGgufMap",
+            ));
+        }
+        let shard_ptr =
+            *registered
+                .shard_ptrs
+                .get(slice.shard_idx)
+                .ok_or(BackendError::InvalidCapability(
+                    "registered GGUF shard index out of bounds",
+                ))?;
+        shard_ptr.slice(slice.start, slice.byte_len())
+    }
+
     /// Advises the OS that the clean page-cache pages backing `slices` are no longer part of the
     /// hot working set: each slice's byte range is expanded outward to 64 KiB boundaries and
     /// marked cold (`madvise(MADV_COLD)`), falling back to `posix_fadvise(POSIX_FADV_DONTNEED)`
     /// when `madvise` is unavailable. Purely a caching hint — the mapping stays valid and every
     /// later read observes the identical on-disk bytes — so results are unaffected either way.
+    /// Every slice's provenance is checked on every platform; the advice itself is issued on
+    /// Linux only.
     pub fn advise_cold_ranges(&self, slices: &[MappedTensorSlice]) -> Result<(), GgufError> {
         for slice in slices {
             if slice.map_id != self.map_id {
@@ -1563,8 +1743,8 @@ impl ShardedGgufFile {
     }
 
     /// Converts all shards into read-only virtual memory mappings ([`ShardedGgufMap`]), validating
-    /// every tensor's byte range against its owning shard mapping and retaining each shard's open
-    /// file descriptor for page-cache advice for the mapping's lifetime.
+    /// every tensor's byte range against its owning shard mapping. On Linux each shard's open file
+    /// descriptor is retained for page-cache advice for the mapping's lifetime.
     ///
     /// # Safety
     ///
@@ -1585,7 +1765,7 @@ impl ShardedGgufFile {
         let mut mapped_shards = Vec::with_capacity(self.shards.len());
         for shard in core::mem::take(&mut self.shards) {
             // SAFETY: Upheld by caller of `into_read_only_map`.
-            mapped_shards.push(unsafe { GgufShardMap::from_gguf_file(shard) }?);
+            mapped_shards.push(Arc::new(unsafe { GgufShardMap::from_gguf_file(shard) }?));
         }
 
         let mut resolved_map = HashMap::with_capacity(self.tensor_map.len());
@@ -3819,6 +3999,283 @@ mod tests {
             map.advise_cold_ranges(&[foreign_slice]),
             Err(GgufError::ForeignTensorSlice)
         ));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn alignment(bytes: usize) -> Result<NonZeroUsize, Box<dyn std::error::Error>> {
+        NonZeroUsize::new(bytes).ok_or_else(|| format!("test alignment {bytes} is zero").into())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_window_rounds_a_range_outward_to_alignment_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let align = alignment(64 * 1024)?;
+        let map_len = 5 * 64 * 1024;
+        // Starts and ends on 64 KiB boundaries: the window is the range itself.
+        assert_eq!(
+            cold_window(64 * 1024..3 * 64 * 1024, map_len, align),
+            64 * 1024..3 * 64 * 1024
+        );
+        // Inside one block: the window is that block.
+        assert_eq!(
+            cold_window(64 * 1024 + 100..64 * 1024 + 200, map_len, align),
+            64 * 1024..2 * 64 * 1024
+        );
+        // Straddling two blocks: the window covers both.
+        assert_eq!(
+            cold_window(2 * 64 * 1024 - 100..2 * 64 * 1024 + 100, map_len, align),
+            64 * 1024..3 * 64 * 1024
+        );
+        // Any non-zero alignment works the same way.
+        assert_eq!(
+            cold_window(1_234..5_678, 10_000, alignment(1_000)?),
+            1_000..6_000
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_window_of_an_empty_range_is_empty() -> Result<(), Box<dyn std::error::Error>> {
+        let align = alignment(4)?;
+        assert_eq!(cold_window(4_096..4_096, 8_192, align), 0..0);
+        // An inverted range.
+        let inverted = std::ops::Range {
+            start: 8_192,
+            end: 4_096,
+        };
+        assert_eq!(cold_window(inverted, 8_192, align), 0..0);
+        // An empty mapping, and a range that starts at the mapping's end.
+        assert_eq!(cold_window(0..16, 0, align), 0..0);
+        assert_eq!(cold_window(8_192..8_208, 8_192, align), 0..0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_window_of_the_last_bytes_ends_at_the_mapping_end()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let align = alignment(64 * 1024)?;
+        // The last tensor of a file whose length is not a multiple of the alignment.
+        let map_len = 3 * 64 * 1024 + 1_000;
+        assert_eq!(
+            cold_window(3 * 64 * 1024 + 100..map_len, map_len, align),
+            3 * 64 * 1024..map_len
+        );
+        // A range that overruns the mapping is clipped to it.
+        assert_eq!(
+            cold_window(3 * 64 * 1024..map_len + 5_000, map_len, align),
+            3 * 64 * 1024..map_len
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_window_with_an_alignment_larger_than_the_mapping_is_the_whole_mapping()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let align = alignment(64 * 1024)?;
+        assert_eq!(cold_window(100..200, 1_000, align), 0..1_000);
+        assert_eq!(cold_window(0..1, 1, align), 0..1);
+        Ok(())
+    }
+
+    #[test]
+    fn sharded_gguf_map_registers_shards_resolves_read_only_slices_and_rolls_back_loudly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use fwe_core::backend::{HostBuffer, HostKind};
+
+        struct MockRegisterAllocator {
+            next_base: u64,
+            fail_on_call: Option<usize>,
+            calls: usize,
+            alloc_device_calls: usize,
+            live_registered: Vec<(DevicePtr, SharedHostRegion)>,
+        }
+
+        impl DeviceAllocator for MockRegisterAllocator {
+            fn alloc_device(&mut self, _bytes: usize) -> Result<DevicePtr, BackendError> {
+                self.alloc_device_calls += 1;
+                Err(BackendError::HardwareUnavailable(
+                    "alloc_device fallback must never be called by register_shards",
+                ))
+            }
+
+            fn alloc_host(
+                &mut self,
+                _bytes: usize,
+                _kind: HostKind,
+            ) -> Result<HostBuffer, BackendError> {
+                Err(BackendError::HardwareUnavailable("unused"))
+            }
+
+            fn register_host(
+                &mut self,
+                region: SharedHostRegion,
+            ) -> Result<DevicePtr, BackendError> {
+                let call_idx = self.calls;
+                self.calls += 1;
+                if self.fail_on_call == Some(call_idx) {
+                    return Err(BackendError::HardwareUnavailable(
+                        "simulated hipHostRegister failure",
+                    ));
+                }
+                let base = self.next_base;
+                self.next_base += 0x10_0000;
+                let ptr = DevicePtr::new_read_only(base, region.byte_len())?;
+                self.live_registered.push((ptr, region));
+                Ok(ptr)
+            }
+
+            fn host_slice(&self, _buf: HostBuffer) -> Result<&[u8], BackendError> {
+                Err(BackendError::HardwareUnavailable("unused"))
+            }
+
+            fn host_slice_mut(&mut self, _buf: HostBuffer) -> Result<&mut [u8], BackendError> {
+                Err(BackendError::HardwareUnavailable("unused"))
+            }
+
+            fn free_device(&mut self, _ptr: DevicePtr) -> Result<(), BackendError> {
+                Err(BackendError::HardwareUnavailable("unused"))
+            }
+
+            fn free_host(&mut self, _buf: HostBuffer) -> Result<(), BackendError> {
+                Err(BackendError::HardwareUnavailable("unused"))
+            }
+
+            fn unregister_host(&mut self, ptr: DevicePtr) -> Result<(), BackendError> {
+                let pos = self
+                    .live_registered
+                    .iter()
+                    .position(|(p, _)| *p == ptr)
+                    .ok_or(BackendError::InvalidCapability(
+                        "unknown registered pointer",
+                    ))?;
+                let _ = self.live_registered.swap_remove(pos);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let shard1 = dir.path().join("reg-00001-of-00002.gguf");
+        let shard2 = dir.path().join("reg-00002-of-00002.gguf");
+        let other = dir.path().join("other-reg.gguf");
+        let t1_bytes = [0x11_u8; 64];
+        let t2_bytes = [0x22_u8; 68];
+
+        write_gguf_file(
+            &shard1,
+            &[
+                GgufKv::Str("general.architecture", "glm5-next"),
+                GgufKv::U32("split.no", 0),
+                GgufKv::U32("split.count", 2),
+                GgufKv::U32("split.tensors.count", 2),
+            ],
+            &[GgufTensorData {
+                name: "blk.0.attn_norm.weight",
+                dims: &[16],
+                ggml_type: GgmlType::F32,
+                payload: &t1_bytes,
+            }],
+        )?;
+        write_gguf_file(
+            &shard2,
+            &[
+                GgufKv::Str("general.architecture", "glm5-next"),
+                GgufKv::U32("split.no", 1),
+                GgufKv::U32("split.count", 2),
+                GgufKv::U32("split.tensors.count", 2),
+            ],
+            &[GgufTensorData {
+                name: "blk.0.attn_q.weight",
+                dims: &[64, 1],
+                ggml_type: GgmlType::Q8_0,
+                payload: &t2_bytes,
+            }],
+        )?;
+        write_gguf_file(
+            &other,
+            &[GgufKv::Str("general.architecture", "glm5-next")],
+            &[GgufTensorData {
+                name: "blk.0.attn_norm.weight",
+                dims: &[16],
+                ggml_type: GgmlType::F32,
+                payload: &t1_bytes,
+            }],
+        )?;
+
+        // SAFETY: Private `tempdir` files are immutable for the duration of the test.
+        let map = unsafe { ShardedGgufFile::open(&shard1)?.into_read_only_map() }?;
+        let other_map = unsafe { ShardedGgufFile::open(&other)?.into_read_only_map() }?;
+
+        // Loud failure on shard 1 rolls back shard 0 and never invokes `alloc_device`.
+        let mut failing_alloc = MockRegisterAllocator {
+            next_base: 0x1000_0000,
+            fail_on_call: Some(1),
+            calls: 0,
+            alloc_device_calls: 0,
+            live_registered: Vec::new(),
+        };
+        assert!(matches!(
+            map.register_shards(&mut failing_alloc),
+            Err(BackendError::HardwareUnavailable(_))
+        ));
+        assert_eq!(failing_alloc.live_registered.len(), 0);
+        assert_eq!(failing_alloc.alloc_device_calls, 0);
+
+        // Two full register -> resolve -> unregister cycles yield consistent read-only sub-slices.
+        let mut alloc = MockRegisterAllocator {
+            next_base: 0x2000_0000,
+            fail_on_call: None,
+            calls: 0,
+            alloc_device_calls: 0,
+            live_registered: Vec::new(),
+        };
+        let loc1 = map.tensor_slice("blk.0.attn_norm.weight")?;
+        let loc2 = map.tensor_slice("blk.0.attn_q.weight")?;
+        assert_eq!(loc1.shard_index(), 0);
+        assert_eq!(loc2.shard_index(), 1);
+
+        let reg_first = map.register_shards(&mut alloc)?;
+        assert_eq!(alloc.live_registered.len(), 2);
+        let ptr1_a = map.registered_tensor_ptr(&reg_first, loc1)?;
+        let ptr2_a = map.registered_tensor_ptr(&reg_first, loc2)?;
+        assert!(ptr1_a.is_read_only());
+        assert!(ptr2_a.is_read_only());
+        assert_eq!(ptr1_a.byte_len(), t1_bytes.len());
+        assert_eq!(ptr2_a.byte_len(), t2_bytes.len());
+        assert_eq!(
+            ptr1_a.raw(),
+            reg_first.shard_ptrs()[0].raw() + loc1.byte_offset() as u64
+        );
+        assert_eq!(
+            ptr2_a.raw(),
+            reg_first.shard_ptrs()[1].raw() + loc2.byte_offset() as u64
+        );
+
+        // Foreign handles are rejected.
+        let foreign_loc = other_map.tensor_slice("blk.0.attn_norm.weight")?;
+        assert!(map.registered_tensor_ptr(&reg_first, foreign_loc).is_err());
+        assert!(
+            other_map
+                .registered_tensor_ptr(&reg_first, foreign_loc)
+                .is_err()
+        );
+
+        reg_first.unregister(&mut alloc)?;
+        assert_eq!(alloc.live_registered.len(), 0);
+
+        let reg_second = map.register_shards(&mut alloc)?;
+        let ptr1_b = map.registered_tensor_ptr(&reg_second, loc1)?;
+        let ptr2_b = map.registered_tensor_ptr(&reg_second, loc2)?;
+        assert_eq!(ptr1_b.byte_len(), ptr1_a.byte_len());
+        assert_eq!(ptr2_b.byte_len(), ptr2_a.byte_len());
+        assert!(ptr1_b.is_read_only() && ptr2_b.is_read_only());
+        reg_second.unregister(&mut alloc)?;
+        assert_eq!(alloc.live_registered.len(), 0);
+        assert_eq!(alloc.alloc_device_calls, 0);
         Ok(())
     }
 }

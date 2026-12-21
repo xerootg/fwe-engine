@@ -65,6 +65,9 @@ version = "0.1.0"
 dependencies = [
  "fwe-backend-gpu-kernels",
  "fwe-core",
+ "fwe-formats",
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

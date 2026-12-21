@@ -8,7 +8,8 @@
 
 use core::ffi::CStr;
 
-use fwe_backend_hip::code_object::parse_code_object_kernels;
+use fwe_backend_hip::arena_stream_read_kernel_unit;
+use fwe_backend_hip::code_object::{HipParamKind, parse_code_object_kernels};
 use fwe_backend_hip::hiprtc::{
     GfxArch, HipKernelBundle, HipTarget, HiprtcCompiler, KernelUnit, hiprtc_version,
 };
@@ -123,6 +124,54 @@ pub fn cmd_verify_hip_rtc(args: &[String]) -> Result<(), Box<dyn std::error::Err
                 "<entries>",
                 target.id()
             );
+        }
+
+        // Compile the coarse-grained weight-arena streaming-read unit and verify its AMDHSA ELF
+        // metadata marks `src` read-only (`writable: false`) and `block_xor_out` writable.
+        let arena_unit = arena_stream_read_kernel_unit()?;
+        match compiler.compile(&arena_unit, target.id(), &options) {
+            Ok(compiled) => match parse_code_object_kernels(compiled.as_bytes()) {
+                Ok(specs_map) => match specs_map.get("fwe_hip_arena_stream_read_u64x2") {
+                    Some(specs)
+                        if specs.len() == 3
+                            && specs[0].kind()
+                                == HipParamKind::GlobalBuffer { writable: false }
+                            && specs[1].kind() == HipParamKind::GlobalBuffer { writable: true }
+                            && specs[2].kind() == HipParamKind::ByValue =>
+                    {
+                        println!(
+                            "ok    {:<18} {:<16} engine    {} bytes ELF (read-only ABI verified)",
+                            arena_unit.name(),
+                            compiled.target(),
+                            compiled.as_bytes().len()
+                        );
+                    }
+                    other => {
+                        failures += 1;
+                        println!(
+                            "FAIL  {:<18} {:<16} engine    unexpected stream-read kernarg ABI: {other:?}",
+                            arena_unit.name(),
+                            target.id()
+                        );
+                    }
+                },
+                Err(err) => {
+                    failures += 1;
+                    println!(
+                        "FAIL  {:<18} {:<16} engine    ELF metadata parse failed: {err}",
+                        arena_unit.name(),
+                        target.id()
+                    );
+                }
+            },
+            Err(err) => {
+                failures += 1;
+                println!(
+                    "FAIL  {:<18} {:<16} engine    {err}",
+                    arena_unit.name(),
+                    target.id()
+                );
+            }
         }
 
         // Verify that a syntax error returns `BackendError::DeviceCodeCompile` with a non-empty log.

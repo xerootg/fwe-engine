@@ -13,7 +13,16 @@ workspace = true
 default = []
 # Enables live HIP runtime (`libamdhip64.so`) and hipRTC (`libhiprtc.so`) dynamic loading.
 hip = []
+# Enables live-GPU hardware tests (`cargo test -p fwe-backend-hip --features hip-device-tests`).
+hip-device-tests = ["hip"]
 
 [dependencies]
 fwe-backend-gpu-kernels.workspace = true
 fwe-core.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+fwe-formats.workspace = true
+tempfile.workspace = true
