@@ -1329,6 +1329,27 @@ mod tests {
     }
 
     #[test]
+    fn a_group_counts_the_records_whose_slots_it_gives_away() -> TestResult {
+        let mut b = bank(2, 2, EvictionPolicy::Lru { second_chance: 0 })?;
+        assert_eq!(
+            (b.evictions(0), b.evictions(1), b.evicted()),
+            (Some(0), None, 0)
+        );
+        // Free slots are taken; no record is given away.
+        plan_landed(&mut b, 0, &[0], true)?;
+        plan_landed(&mut b, 0, &[1], true)?;
+        assert_eq!(b.evictions(0), Some(0));
+        // Both slots hold a record, so each further fill gives one away.
+        plan_landed(&mut b, 0, &[2], true)?;
+        plan_landed(&mut b, 1, &[3], true)?;
+        assert_eq!(
+            (b.evictions(0), b.evictions(1), b.evicted()),
+            (Some(2), None, 2)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_second_chance_spares_a_hit_expert_at_the_head() -> TestResult {
         for (chance, survivor) in [(1, Some(0)), (0, None)] {
             let mut b = bank(

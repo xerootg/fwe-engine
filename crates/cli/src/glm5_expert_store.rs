@@ -716,11 +716,12 @@ mod tests {
         Ok(Fixture { dir, gguf, store })
     }
 
-    /// `fwe generate` for 64 tokens of `prompt`. With `store` the routed experts come from the
-    /// expert store, sized by its flags; `speculation` is appended as it stands.
+    /// `fwe generate` for `tokens` tokens of `prompt`. With `store` the routed experts come
+    /// from the expert store, sized by its flags; `speculation` is appended as it stands.
     fn generate(
         fixture: &Fixture,
         prompt: &[u32],
+        tokens: usize,
         threads: usize,
         store: Option<&[&str]>,
         speculation: &[&str],
@@ -735,7 +736,7 @@ mod tests {
             "--prompt-ids".to_owned(),
             ids,
             "--max-tokens".to_owned(),
-            "64".to_owned(),
+            tokens.to_string(),
             "--threads".to_owned(),
             threads.to_string(),
             "--max-seq-len".to_owned(),
@@ -797,6 +798,30 @@ mod tests {
     const STORE_LAYERS: usize = MOE_LAYERS + 1;
 
     #[test]
+    fn a_short_run_through_a_small_bank_equals_the_run_on_the_gguf() -> TestResult {
+        let fixture = fixture()?;
+        let golden = parse_golden_prompts()?;
+        let small = ["--expert-bank-records", "9"];
+        let through = generate(&fixture, &golden[0].prompt, 4, 16, Some(&small), &[])?;
+        let mut same = through.clone();
+        same.expert_store = None;
+        assert_eq!(
+            same,
+            generate(&fixture, &golden[0].prompt, 4, 16, None, &[])?,
+            "through the store against the GGUF's tensors"
+        );
+        // The first four tokens of the golden run, with their five logit digests.
+        assert_eq!(through.generated_ids, &golden[0].generated[..4]);
+        let digests: Vec<String> = through
+            .logits_fnv
+            .iter()
+            .map(|hash| format!("{hash:016x}"))
+            .collect();
+        assert_eq!(digests, &golden[0].logits_fnv[..5]);
+        Ok(())
+    }
+
+    #[test]
     fn a_bank_that_holds_every_expert_gives_the_golden_runs() -> TestResult {
         let fixture = fixture()?;
         let golden = parse_golden_prompts()?;
@@ -815,13 +840,13 @@ mod tests {
             .into_iter()
             .zip(&golden)
         {
-            let through = generate(&fixture, &gp.prompt, threads, Some(bank), &[])?;
+            let through = generate(&fixture, &gp.prompt, 64, threads, Some(bank), &[])?;
             holds_golden(&through, gp, "through the store, every expert resident")?;
             // The same bytes as the GGUF's own tensors give: every field of the report but the
             // store's.
             let mut same = through.clone();
             same.expert_store = None;
-            let own = generate(&fixture, &gp.prompt, threads, None, &[])?;
+            let own = generate(&fixture, &gp.prompt, 64, threads, None, &[])?;
             assert_eq!(same, own, "through the store against the GGUF's tensors");
             let stats = stats(&through)?;
             assert_eq!(stats.layers, MOE_LAYERS);
@@ -845,7 +870,7 @@ mod tests {
         let golden = parse_golden_prompts()?;
         let half = ["--expert-bank-records", "72"];
         for (threads, gp) in [(16_usize, &golden[0]), (1, &golden[1]), (16, &golden[2])] {
-            let through = generate(&fixture, &gp.prompt, threads, Some(&half), &[])?;
+            let through = generate(&fixture, &gp.prompt, 64, threads, Some(&half), &[])?;
             holds_golden(
                 &through,
                 gp,
@@ -872,7 +897,7 @@ mod tests {
         let golden = parse_golden_prompts()?;
         let small = ["--expert-bank-records", "9"];
         for (threads, gp) in [(16_usize, &golden[0]), (16, &golden[1]), (1, &golden[2])] {
-            let through = generate(&fixture, &gp.prompt, threads, Some(&small), &[])?;
+            let through = generate(&fixture, &gp.prompt, 64, threads, Some(&small), &[])?;
             holds_golden(&through, gp, "through the store, nine records a group")?;
             let stats = stats(&through)?;
             // Nine or ten records in every group: a token's eight fit, one layer's sixteen do not.
@@ -887,8 +912,15 @@ mod tests {
         // MoE layer of its pass; nine records a group take more than one for the layers whose
         // experts the prompt's columns select.
         let short = &golden[0];
-        let every = stats(&generate(&fixture, &short.prompt, 16, Some(&[]), &[])?)?;
-        let nine = stats(&generate(&fixture, &short.prompt, 16, Some(&small), &[])?)?;
+        let every = stats(&generate(&fixture, &short.prompt, 64, 16, Some(&[]), &[])?)?;
+        let nine = stats(&generate(
+            &fixture,
+            &short.prompt,
+            64,
+            16,
+            Some(&small),
+            &[],
+        )?)?;
         assert_eq!(every.waves, u64::try_from(MOE_LAYERS * 65)?);
         assert!(
             nine.waves >= every.waves + u64::try_from(MOE_LAYERS)?,
@@ -904,11 +936,11 @@ mod tests {
         let golden = parse_golden_prompts()?;
         let draft = ["--spec-ngram", "1", "--spec-draft-max", "3"];
         let small = ["--expert-bank-records", "9"];
-        let through = generate(&fixture, &golden[2].prompt, 4, Some(&small), &draft)?;
+        let through = generate(&fixture, &golden[2].prompt, 64, 4, Some(&small), &draft)?;
         holds_golden(&through, &golden[2], "speculation through the store")?;
         let mut same = through.clone();
         same.expert_store = None;
-        let own = generate(&fixture, &golden[2].prompt, 4, None, &draft)?;
+        let own = generate(&fixture, &golden[2].prompt, 64, 4, None, &draft)?;
         assert_eq!(
             same, own,
             "speculation through the store against the GGUF's tensors"
@@ -988,7 +1020,7 @@ mod tests {
         let fixture = fixture()?;
         let prompt = [7, 104, 201, 298, 395];
         let refused = |bank: &[&str]| -> Result<String, String> {
-            Ok(match generate(&fixture, &prompt, 16, Some(bank), &[]) {
+            Ok(match generate(&fixture, &prompt, 64, 16, Some(bank), &[]) {
                 Ok(report) => format!("loaded: {:?}", report.expert_store),
                 Err(err) => err.to_string(),
             })

@@ -1356,6 +1356,39 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn the_columns_that_tie_in_the_router_are_counted() -> TestResult {
+        let zeros = vec![0.0; EXPERTS * H];
+        let (gate, up, down) = (
+            q8_rows(EXPERTS * I, 51),
+            q8_rows(EXPERTS * I, 52),
+            q8_rows(EXPERTS * H, 53),
+        );
+        let (shared_gate, shared_up, shared_down) =
+            (q8_rows(I, 54), q8_rows(I, 55), q8_rows(H, 56));
+        let shared = shared_expert(&shared_gate, &shared_up, &shared_down)?;
+        let inputs = values(3 * H, 57);
+        let run = |bias: &[f32]| -> Result<usize, FfnError> {
+            let router = Glm5Router::new(&zeros, bias, H, TOP_K, 2.5)?;
+            let moe = Glm5Moe::new(router, stacks(&gate, &up, &down)?, shared)?;
+            let mut xq = vec![0_u8; scratch_bytes()];
+            let mut scratch = Glm5FfnScratch::with_columns(H, I, EXPERTS, TOP_K, 3);
+            let mut outs = vec![0.0; 3 * H];
+            moe.forward_columns_with_ops::<_, FfnError, _>(
+                &inputs,
+                3,
+                &mut xq,
+                &mut scratch,
+                &mut outs,
+                |m, xin, xq, dst| m.mat_vec_with_scratch(xin, xq, dst),
+            )
+        };
+        // With no logits, the bias alone scores: experts 0 and 1 tie at the cut of every column.
+        assert_eq!(run(&[0.25, 0.25, 0.0, 0.0])?, 3);
+        assert_eq!(run(&[0.4, 0.3, 0.2, 0.1])?, 0);
+        Ok(())
+    }
+
     /// A source over stacks that serves at most `run` columns at a time and writes down what
     /// it is asked, so a test reads the order the MoE block works in.
     #[derive(Debug)]
