@@ -173,9 +173,9 @@ impl HipTarget {
                 "HIP target lane_width must be 32 (wave64 and 16-lane devices are refused)",
             ));
         }
-        if shared_bytes == 0 {
+        if shared_bytes < DEFAULT_HIP_SHARED_BYTES {
             return Err(BackendError::InvalidCapability(
-                "HIP target shared_bytes must be > 0",
+                "HIP target shared_bytes is below the engine's assumed per-block LDS capacity (DEFAULT_HIP_SHARED_BYTES)",
             ));
         }
         Ok(Self {
@@ -570,8 +570,8 @@ mod tests {
         assert!(HipTarget::new(arch, 32, 0, true).is_err());
 
         let bundle = HipKernelBundle;
-        assert_eq!(bundle.units().len(), 3);
-        assert_eq!(bundle.entry_points().len(), 24);
+        assert_eq!(bundle.units().len(), 4);
+        assert_eq!(bundle.entry_points().len(), 28);
         assert_eq!(bundle.prelude(&target), HIP_PRELUDE);
 
         let compiler = HiprtcCompiler::new();

@@ -63,6 +63,16 @@ __device__ __forceinline__ float fwe_f16_to_f32(u16 bits) {
     return res;
 }
 
+__device__ __forceinline__ void fwe_get_scale_min_k4(int j, const u8* q, u8* d, u8* m) {
+    if (j < 4) {
+        *d = q[j] & 63u;
+        *m = q[j + 4] & 63u;
+    } else {
+        *d = (q[j + 4] & 0x0fu) | ((q[j - 4] >> 6) << 4);
+        *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
 __device__ __forceinline__ int fwe_dp4a(int a, int b, int c) {
     return __dp4a(a, b, c);
 }

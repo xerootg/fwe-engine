@@ -26,16 +26,6 @@ __device__ __forceinline__ u32 load_u32_le(const u8* p) {
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
 }
 
-__device__ __forceinline__ void get_scale_min_k4(int j, const u8* q, u8* d, u8* m) {
-    if (j < 4) {
-        *d = q[j] & 63u;
-        *m = q[j + 4] & 63u;
-    } else {
-        *d = (q[j + 4] & 0x0fu) | ((q[j - 4] >> 6) << 4);
-        *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
-    }
-}
-
 template <int K>
 __device__ __forceinline__ void warp_reduce_store(
     float (&acc)[K],
@@ -397,8 +387,8 @@ __device__ __forceinline__ void gemv_q4_k_impl(
         const u8* scales = sb + 4u;
 
         u8 sc1, m1_q, sc2, m2_q;
-        get_scale_min_k4((int)(chunk * 2u), scales, &sc1, &m1_q);
-        get_scale_min_k4((int)(chunk * 2u + 1u), scales, &sc2, &m2_q);
+        fwe_get_scale_min_k4((int)(chunk * 2u), scales, &sc1, &m1_q);
+        fwe_get_scale_min_k4((int)(chunk * 2u + 1u), scales, &sc2, &m2_q);
         const float d1 = d * (float)sc1;
         const float m1 = dmin * (float)m1_q;
         const float d2 = d * (float)sc2;
@@ -482,8 +472,8 @@ __device__ __forceinline__ void gemv_q5_k_impl(
         const u8* scales = sb + 4u;
 
         u8 sc1, m1_q, sc2, m2_q;
-        get_scale_min_k4((int)(chunk * 2u), scales, &sc1, &m1_q);
-        get_scale_min_k4((int)(chunk * 2u + 1u), scales, &sc2, &m2_q);
+        fwe_get_scale_min_k4((int)(chunk * 2u), scales, &sc1, &m1_q);
+        fwe_get_scale_min_k4((int)(chunk * 2u + 1u), scales, &sc2, &m2_q);
         const float d1 = d * (float)sc1;
         const float m1 = dmin * (float)m1_q;
         const float d2 = d * (float)sc2;

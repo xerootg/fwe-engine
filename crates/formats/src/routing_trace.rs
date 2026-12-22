@@ -17,7 +17,7 @@
 
 use core::fmt;
 
-use fwe_core::expert_bank::{BankError, ExpertBank, RoutingKind, Selection};
+use fwe_core::expert_bank::{BankError, ExpertBank, Fill, RoutingKind, Selection};
 
 const HEADER_BYTES: usize = 12;
 
@@ -247,7 +247,8 @@ impl std::error::Error for ReplayError {}
 /// The digest folds, per record, little-endian `u32`s: layer, kind (0 to 3), then for a plan
 /// the hit count, the fill count and each fill's expert and slot; for a lookup the selected
 /// and hit counts; for an uncached group (`0` slots) `u32::MAX` and the selected count. Two
-/// banks that make the same decisions give the same digest.
+/// banks that make the same decisions give the same digest. Every fill is landed before the
+/// next record is read, as the fork's cache reads it before it goes on.
 pub fn replay(
     reader: &mut TraceReader<'_>,
     bank: &mut ExpertBank,
@@ -257,8 +258,10 @@ pub fn replay(
         ..ReplayReport::default()
     };
     let mut ids: Vec<u32> = Vec::new();
+    let mut fills: Vec<Fill> = Vec::new();
     for record in reader {
         ids.clear();
+        fills.clear();
         ids.extend(record.ids());
         let kind_index = match record.kind {
             RoutingKind::Decode => 0,
@@ -286,6 +289,7 @@ pub fn replay(
                 for f in plan.fills {
                     h = fnv_u32(fnv_u32(h, f.expert), f.slot);
                 }
+                fills.extend_from_slice(plan.fills);
             }
             Selection::Looked { selected, hits } => {
                 report.prompt_selected += selected as u64;
@@ -307,6 +311,14 @@ pub fn replay(
                     u32::try_from(selected).unwrap_or(u32::MAX),
                 );
             }
+        }
+        // The fork's cache reads every fill before it is looked up again; so does the replay.
+        for fill in &fills {
+            bank.land(record.layer, fill)
+                .map_err(|source| ReplayError {
+                    record: index,
+                    source,
+                })?;
         }
         report.digest = h;
     }

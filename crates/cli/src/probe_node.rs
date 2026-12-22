@@ -9,8 +9,8 @@
 
 use std::env;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -38,7 +38,6 @@ const USAGE: &str = "usage: fwe probe-node [--sysfs-root <dir>] [--proc-meminfo 
 
 const DEFAULT_SYSFS_ROOT: &str = "/sys";
 const DEFAULT_PROC_MEMINFO: &str = "/proc/meminfo";
-const DEFAULT_PROC_SMAPS: &str = "/proc/self/smaps";
 const ENV_SYSFS_ROOT: &str = "FWE_PROBE_SYSFS_ROOT";
 
 const DEFAULT_BENCH_MIB: u64 = 1024;
@@ -47,7 +46,6 @@ const MIB: u64 = 1024 * 1024;
 
 const MAX_SYSFS_TEXT_BYTES: u64 = 64 * 1024;
 const MAX_MEMINFO_BYTES: u64 = 256 * 1024;
-const MAX_SMAPS_PREFIX_BYTES: u64 = 8 * 1024;
 
 const DEFAULT_AMD_LDS_BYTES: u64 = 64 * 1024;
 const DEFAULT_INTEL_SLM_BYTES: u64 = 128 * 1024;
@@ -271,12 +269,19 @@ impl From<QuantTypeWire> for QuantType {
 pub enum ProbeError {
     CliUsage(String),
     UnsupportedArch(String),
-    Io { path: PathBuf, detail: String },
+    Io {
+        path: PathBuf,
+        detail: String,
+    },
     InvalidPageSize(u64),
+    /// The running kernel's page size could not be read.
+    PageSize(String),
     InvalidMeminfo(String),
     InvalidPciId(String),
     InvalidSysfs(String),
-    NoSupportedAccelerator { sysfs_root: PathBuf },
+    NoSupportedAccelerator {
+        sysfs_root: PathBuf,
+    },
     InvalidReport(String),
     Backend(BackendError),
     Json(serde_json::Error),
@@ -298,6 +303,9 @@ impl fmt::Display for ProbeError {
                     f,
                     "invalid page_size_bytes {bytes} (expected power of two >= 4096)"
                 )
+            }
+            Self::PageSize(detail) => {
+                write!(f, "could not read the OS page size: {detail}")
             }
             Self::InvalidMeminfo(msg) => write!(f, "invalid /proc/meminfo: {msg}"),
             Self::InvalidPciId(raw) => write!(f, "invalid PCI identifier `{raw}`"),
@@ -869,57 +877,15 @@ fn validate_page_size(page_size: u64) -> Result<(), ProbeError> {
     Ok(())
 }
 
-fn parse_smaps_kernel_page_size(smaps_prefix: &str) -> Option<u64> {
-    for line in smaps_prefix.lines() {
-        if let Some(rest) = line.strip_prefix("KernelPageSize:") {
-            let mut parts = rest.split_whitespace();
-            let kb: u64 = parts.next()?.parse().ok()?;
-            let unit = parts.next()?;
-            if unit.eq_ignore_ascii_case("kb") && parts.next().is_none() {
-                let bytes = kb.checked_mul(1024)?;
-                validate_page_size(bytes).ok()?;
-                return Some(bytes);
-            }
-        }
-    }
-    None
-}
-
-fn detect_host_page_size_bytes(smaps_path: &Path) -> Result<u64, ProbeError> {
-    if let Ok(file) = File::open(smaps_path) {
-        let mut buf = Vec::with_capacity(MAX_SMAPS_PREFIX_BYTES as usize);
-        if file
-            .take(MAX_SMAPS_PREFIX_BYTES)
-            .read_to_end(&mut buf)
-            .is_ok()
-        {
-            let text = String::from_utf8_lossy(&buf);
-            if let Some(bytes) = parse_smaps_kernel_page_size(&text) {
-                return Ok(bytes);
-            }
-        }
-    }
-
-    let out = Command::new("getconf")
-        .arg("PAGESIZE")
-        .output()
-        .map_err(|err| ProbeError::Io {
-            path: smaps_path.to_path_buf(),
-            detail: format!("could not determine OS page size from smaps or getconf: {err}"),
-        })?;
-    if !out.status.success() {
-        return Err(ProbeError::Io {
-            path: smaps_path.to_path_buf(),
-            detail: format!("getconf PAGESIZE exited with {}", out.status),
-        });
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let parsed: u64 = raw
-        .trim()
-        .parse()
-        .map_err(|_| ProbeError::InvalidPageSize(0))?;
-    validate_page_size(parsed)?;
-    Ok(parsed)
+/// The page size of the running kernel, from the one owner of it, checked like any value
+/// that goes into the report.
+fn detect_host_page_size_bytes() -> Result<u64, ProbeError> {
+    let page =
+        fwe_expert_store::page_size().map_err(|err| ProbeError::PageSize(err.to_string()))?;
+    let bytes = u64::try_from(page.bytes())
+        .map_err(|_| ProbeError::PageSize("larger than a u64".to_owned()))?;
+    validate_page_size(bytes)?;
+    Ok(bytes)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2621,7 +2587,7 @@ pub fn cmd_probe_node(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let env_sysfs = env::var_os(ENV_SYSFS_ROOT).map(PathBuf::from);
     let cfg = parse_cli_args(args, env_sysfs)?;
     let arch = ProbeArch::detect_host()?;
-    let page_size_bytes = detect_host_page_size_bytes(Path::new(DEFAULT_PROC_SMAPS))?;
+    let page_size_bytes = detect_host_page_size_bytes()?;
     let report = probe_node_with(&cfg, arch, page_size_bytes, &LiveRuntimeProbe)?;
     let json_line = report.to_json_line()?;
     let _ = NodeProbeReport::parse_json(&json_line)?;
@@ -2855,13 +2821,8 @@ mod tests {
             &meminfo_path,
             "MemTotal:       462422016 kB\nMemAvailable:   448200000 kB\n",
         )?;
-        let smaps_path = dir.path().join("smaps");
-        fs::write(
-            &smaps_path,
-            "ffffa0000000-ffffa0010000 r-xp 00000000 00:00 0\nSize:                 64 kB\nKernelPageSize:       64 kB\nMMUPageSize:          64 kB\n",
-        )?;
-        let page_size = detect_host_page_size_bytes(&smaps_path)?;
-        assert_eq!(page_size, 65_536);
+        // A report made for 64 KiB pages, as a 64 KiB page kernel would ask for one.
+        let page_size = 65_536;
 
         let nv_query = parse_nvidia_smi_csv_line("0x234210DE, NVIDIA Hopper HBM3, 98304")?;
         assert_eq!(nv_query.pci_id, "10de:2342");

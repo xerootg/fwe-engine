@@ -1,6 +1,7 @@
 //! Host CLI binary for `fwe-engine`: spec inspection, GGUF packing, planning, and exactness checks.
 
 mod bank_bench;
+mod bench_support;
 mod call_trace;
 mod chat;
 mod engine;
@@ -8,13 +9,17 @@ mod expert_store_cmd;
 mod fpga_call_bench;
 mod fpga_moe_bench;
 mod fpga_queue_bench;
+mod gdn_bench;
 mod gguf_model;
 mod glm5_model;
+mod hc_bench;
 mod probe_node;
 mod q8k_bench;
 mod qwen4_fpga;
 mod qwen4_model;
 mod serve;
+mod store_bench;
+mod verify_hip;
 mod verify_hip_rtc;
 mod verify_nvrtc;
 
@@ -89,8 +94,11 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "inspect-store" => expert_store_cmd::cmd_inspect_store(&args[1..]),
         "verify-store" => expert_store_cmd::cmd_verify_store(&args[1..]),
         "bench-bank" => bank_bench::cmd_bench_bank(&args[1..]),
+        "bench-store" => store_bench::cmd_bench_store(&args[1..]),
         "bench-cpu" => cmd_bench_cpu(&args[1..]),
         "bench-cuda" => cmd_bench_cuda(&args[1..]),
+        "bench-gdn-mixer" => gdn_bench::cmd_bench_gdn_mixer(&args[1..]),
+        "bench-hc-mix" => hc_bench::cmd_bench_hc_mix(&args[1..]),
         "generate" => cmd_generate(&args[1..]),
         "serve" => serve::cmd_serve(&args[1..]),
         "verify-cuda" => {
@@ -107,6 +115,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         "verify-nvrtc" => verify_nvrtc::cmd_verify_nvrtc(&args[1..]),
         "verify-hip-rtc" => verify_hip_rtc::cmd_verify_hip_rtc(&args[1..]),
+        "verify-hip" => verify_hip::cmd_verify_hip(&args[1..]),
         "probe-node" => probe_node::cmd_probe_node(&args[1..]),
         "verify-fpga" => cmd_verify_fpga(&args[1..]),
         "bench-fpga-calls" => fpga_call_bench::cmd_bench_fpga_calls(&args[1..]),
@@ -146,6 +155,9 @@ fn print_usage() {
         "  bench-bank <trace> --bank-mib N --policy P --group L:B ...  Replay a routing trace through an expert bank"
     );
     println!(
+        "  bench-store <store.k3xs> --bank-mib N --threads T [...]      Read a store through a bank (one JSON line)"
+    );
+    println!(
         "  plan [--u200] [--cptc]             Compute role-split placement across CPU/GPU/FPGA"
     );
     println!(
@@ -159,6 +171,12 @@ fn print_usage() {
     );
     println!(
         "  bench-cuda                         Benchmark all CUDA GEMV kernels and launch overhead"
+    );
+    println!(
+        "  bench-gdn-mixer [--ks 1,8,16,32] [--iters N] [--warmup N]  Benchmark the fused CUDA GDN mixer on Qwen4-35B-A3B shapes"
+    );
+    println!(
+        "  bench-hc-mix [--ks 1,8,16,32] [--iters N] [--warmup N] [--events] [--merged]  Benchmark the fused CUDA HC mix on Qwen4-35B-A3B shapes"
     );
     println!(
         "  generate <path.gguf|bundle-dir> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use]"
@@ -178,6 +196,7 @@ fn print_usage() {
     println!(
         "  verify-nvrtc --arch 86,90,121      Compile every CUDA kernel unit with NVRTC (no GPU needed)\n\
            verify-hip-rtc --arch gfx1151      Compile every HIP kernel unit with hipRTC (no GPU needed)\n\
+           verify-hip [--expect-profile FILE] Initialize the HIP device, run its arithmetic probes, print the profile\n\
            probe-node [--sysfs-root DIR] [--bench-mib N | --no-bench]  Emit one-line JSON node capability probe"
     );
     println!(

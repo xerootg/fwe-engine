@@ -24,6 +24,7 @@ fwe-backend-cuda.workspace = true
 fwe-backend-fpga.workspace = true
 fwe-backend-hip.workspace = true
 fwe-core.workspace = true
+fwe-expert-store.workspace = true
 fwe-formats.workspace = true
 fwe-runtime.workspace = true
 serde.workspace = true

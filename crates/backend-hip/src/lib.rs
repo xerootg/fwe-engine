@@ -7,6 +7,8 @@
 
 #[forbid(unsafe_code)]
 pub mod code_object;
+#[forbid(unsafe_code)]
+pub mod device_probe;
 pub mod hiprtc;
 #[forbid(unsafe_code)]
 pub mod memory_plan;
@@ -26,7 +28,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
-use fwe_backend_gpu_kernels::HIP_PRELUDE;
+use fwe_backend_gpu_kernels::{DEVICE_PROBE_ENTRY_POINTS, DEVICE_PROBE_UNIT, HIP_PRELUDE};
 use fwe_core::backend::{
     BackendError, CompiledModule, DeviceAllocator, DeviceCapabilities, DevicePtr, DigestHook,
     FnHandle, HostBuffer, HostKind, KernelArg, KernelUnit, Launch, MemoryTopology, ModuleHandle,
@@ -287,6 +289,7 @@ struct LiveHipState {
     registered_regions: Vec<HipRegisteredRegion>,
     modules: Vec<LoadedHipModule>,
     functions: Vec<ResolvedHipFunction>,
+    probe: Option<device_probe::DeviceProbeResults>,
     stream_bench_fn: Option<FnHandle>,
     next_host_id: u64,
     ctx: Arc<HipContext>,
@@ -366,7 +369,7 @@ impl HipBackend {
                 capabilities,
                 target,
             };
-            Ok(Self {
+            let mut backend = Self {
                 profile,
                 memory_plan,
                 live: LiveHipState {
@@ -379,9 +382,13 @@ impl HipBackend {
                     functions: Vec::new(),
                     stream_bench_fn: None,
                     next_host_id: 1,
+                    probe: None,
                     ctx,
                 },
-            })
+            };
+            let probe = backend.run_device_probes()?;
+            backend.live.probe = Some(probe);
+            Ok(backend)
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -401,6 +408,94 @@ impl HipBackend {
     #[must_use]
     pub const fn memory_plan(&self) -> &HipMemoryPlan {
         &self.memory_plan
+    }
+
+    /// Device profile and arithmetic probe results captured at initialization.
+    #[must_use]
+    pub fn device_probe(&self) -> Option<&device_probe::DeviceProbeResults> {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            self.live.probe.as_ref()
+        }
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            let _ = self;
+            None
+        }
+    }
+
+    /// Compiles and launches the device probe kernels once and verifies every result against the
+    /// host-computed expectation, so an out-of-contract device refuses initialization.
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    fn run_device_probes(&mut self) -> Result<device_probe::DeviceProbeResults, BackendError> {
+        let compiler = HiprtcCompiler::new();
+        let opts = CompileOptions::engine().with_prelude(HIP_PRELUDE);
+        let compiled = compiler.compile(&DEVICE_PROBE_UNIT, self.profile.target().id(), &opts)?;
+        let module = self.load_module(&compiled)?;
+        // The probe module stays registered for the backend's lifetime: it is loaded once at
+        // initialization and its ELF residency is a few kilobytes.
+        let mut probe_funcs = DEVICE_PROBE_ENTRY_POINTS
+            .iter()
+            .map(|entry| self.function(module, entry))
+            .collect::<Result<Vec<_>, BackendError>>()?;
+        let raw_func = probe_funcs.swap_remove(0);
+        let func = probe_funcs.swap_remove(0);
+
+        let mut input_bytes = [0_u8; 32];
+        for (dst, word) in input_bytes
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(fwe_backend_gpu_kernels::DEVICE_PROBE_INPUTS)
+        {
+            *dst = word.to_le_bytes();
+        }
+        let host_inputs = self.alloc_host(32, HostKind::Coherent)?;
+        self.host_slice_mut(host_inputs)?
+            .copy_from_slice(&input_bytes);
+        let in_ptr = host_inputs
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "HIP device probe inputs require a device-mapped coherent host buffer",
+            ))?;
+        let d_out = self.alloc_device(32)?;
+
+        let mut out_bytes = [0_u8; 32];
+        let read_res = (|| -> Result<(), BackendError> {
+            self.launch(
+                raw_func,
+                [1, 1, 1],
+                [32, 1, 1],
+                0,
+                &[KernelArg::DevPtr(in_ptr), KernelArg::DevPtr(d_out)],
+                StreamHandle::DEFAULT,
+            )?;
+            self.launch(
+                func,
+                [1, 1, 1],
+                [32, 1, 1],
+                0,
+                &[KernelArg::DevPtr(in_ptr), KernelArg::DevPtr(d_out)],
+                StreamHandle::DEFAULT,
+            )?;
+            self.synchronize(StreamHandle::DEFAULT)?;
+            self.copy_device_to_host(d_out, &mut out_bytes)
+        })();
+        // Cleanup runs in reverse acquisition order; a failed cleanup's own error wins over the
+        // probe error, matching the backend's rollback precedence.
+        let free_dev_res = self.free_device(d_out);
+        let free_host_res = self.free_host(host_inputs);
+        let cleanup_res = match free_dev_res {
+            Ok(()) => free_host_res,
+            Err(err) => Err(rollback_error_or(err, free_host_res)),
+        };
+        match read_res {
+            Ok(()) => {
+                cleanup_res?;
+                device_probe::verify_probe_readback(&out_bytes)
+            }
+            Err(read_err) => Err(rollback_error_or(read_err, cleanup_res)),
+        }
     }
 
     /// Driver-reported multiprocessor count (on RDNA 3 / 3.5 targets ROCm reports WGP count, e.g.
@@ -1384,7 +1479,12 @@ mod tests {
 mod device_tests {
     use std::sync::Mutex;
 
+    use fwe_backend_gpu_kernels::GLM_MMVQ_UNIT;
     use fwe_core::digest::fork_fnv1a64_bytes;
+    use fwe_core::ggml_quant::QuantType as RowQuantType;
+    use fwe_core::ieee_lane32::{
+        IeeeDotWeight, q8_1_row_bytes, quantize_q8_1_row, vec_dot_ieee_lane32,
+    };
     use fwe_formats::gguf::{GgmlType, ShardedGgufFile};
     use fwe_formats::gguf_writer::{GgufKv, GgufTensorData, write_gguf_file};
 
@@ -1675,6 +1775,178 @@ mod device_tests {
             bench.xor_digest,
             bench.order_id
         );
+        Ok(())
+    }
+
+    #[test]
+    fn glm_mmvq_gemv_rows_match_ieee_lane32_bits_across_k_and_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hip = HipBackend::initialize()?;
+
+        let compiler = HiprtcCompiler::new();
+        let opts = CompileOptions::engine().with_prelude(HIP_PRELUDE);
+        let compiled = compiler.compile(&GLM_MMVQ_UNIT, hip.profile().target().id(), &opts)?;
+        let module = hip.load_module(&compiled)?;
+        let q8_0_fn = hip.function(module, c"fwe_glm_gemv_q8_0_k_col")?;
+        let q4_k_fn = hip.function(module, c"fwe_glm_gemv_q4_k_k_col")?;
+        let q5_k_fn = hip.function(module, c"fwe_glm_gemv_q5_k_k_col")?;
+        let q6_k_fn = hip.function(module, c"fwe_glm_gemv_q6_k_k_col")?;
+
+        const IN_DIM: usize = 512;
+        const OUT_DIM: usize = 7;
+        const MAX_K: usize = 8;
+        const ROWS_PER_BLOCK: u32 = 4;
+        let cases: [(IeeeDotWeight, FnHandle); 4] = [
+            (IeeeDotWeight::Q8_0, q8_0_fn),
+            (IeeeDotWeight::Q4K, q4_k_fn),
+            (IeeeDotWeight::Q5K, q5_k_fn),
+            (IeeeDotWeight::Q6K, q6_k_fn),
+        ];
+
+        let mut acts = vec![0.0_f32; MAX_K * IN_DIM];
+        for c in 0..MAX_K {
+            for i in 0..IN_DIM {
+                acts[c * IN_DIM + i] = (((i + c * 29) as f32) * 0.037).sin() * 0.5;
+            }
+        }
+        let y_row_bytes = q8_1_row_bytes(IN_DIM)?;
+        let mut y_q8_1 = vec![0_u8; MAX_K * y_row_bytes];
+        for c in 0..MAX_K {
+            quantize_q8_1_row(
+                &acts[c * IN_DIM..(c + 1) * IN_DIM],
+                &mut y_q8_1[c * y_row_bytes..(c + 1) * y_row_bytes],
+            )?;
+        }
+        let y_host = hip.alloc_host(y_q8_1.len(), HostKind::Coherent)?;
+        hip.host_slice_mut(y_host)?.copy_from_slice(&y_q8_1);
+        let y_ptr = y_host
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "GEMV activations require a device-mapped coherent host buffer",
+            ))?;
+
+        for (weight, func) in cases {
+            let qtype = weight.quant_type();
+            let row_bytes = qtype.row_bytes(IN_DIM)?;
+            let mut raw = vec![0_u8; OUT_DIM * row_bytes];
+            for r in 0..OUT_DIM {
+                let row = &mut raw[r * row_bytes..(r + 1) * row_bytes];
+                for (idx, b) in row.iter_mut().enumerate() {
+                    *b = ((r * 19 + idx * 37 + 7) & 0xff) as u8;
+                }
+                let scale_f16: u16 = match r % 3 {
+                    0 => 0x2c00,
+                    1 => 0xac00,
+                    _ => 0x0001,
+                };
+                match qtype {
+                    RowQuantType::Q8_0 => {
+                        for blk in row.as_chunks_mut::<34>().0 {
+                            blk[0..2].copy_from_slice(&scale_f16.to_le_bytes());
+                        }
+                    }
+                    RowQuantType::Q4K | RowQuantType::Q5K => {
+                        for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                            sb[0..2].copy_from_slice(&scale_f16.to_le_bytes());
+                            sb[2..4].copy_from_slice(&0x2800_u16.to_le_bytes());
+                        }
+                    }
+                    RowQuantType::Q6K => {
+                        for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                            sb[208..210].copy_from_slice(&scale_f16.to_le_bytes());
+                        }
+                    }
+                    _ => unreachable!("case table holds only Q8_0, Q4_K, Q5_K, Q6_K"),
+                }
+            }
+            let w_host = hip.alloc_host(raw.len(), HostKind::Coherent)?;
+            hip.host_slice_mut(w_host)?.copy_from_slice(&raw);
+            let w_ptr = w_host
+                .mapped_device_ptr()
+                .ok_or(BackendError::InvalidCapability(
+                    "GEMV weights require a device-mapped coherent host buffer",
+                ))?;
+            let d_out = hip.alloc_device(MAX_K * OUT_DIM * 4)?;
+
+            let mut single_row_out = [0_u32; OUT_DIM];
+            for (k_idx, &k) in [1_usize, 3, MAX_K].iter().enumerate() {
+                let out_bytes = k * OUT_DIM * 4;
+                hip.launch(
+                    func,
+                    [(OUT_DIM as u32).div_ceil(ROWS_PER_BLOCK), 1, 1],
+                    [32, ROWS_PER_BLOCK, 1],
+                    0,
+                    &[
+                        KernelArg::DevPtr(w_ptr),
+                        KernelArg::DevPtr(y_ptr),
+                        KernelArg::DevPtr(d_out),
+                        KernelArg::U32(IN_DIM as u32),
+                        KernelArg::U32(OUT_DIM as u32),
+                        KernelArg::U32(k as u32),
+                    ],
+                    StreamHandle::DEFAULT,
+                )?;
+                hip.synchronize(StreamHandle::DEFAULT)?;
+                let mut host_out = vec![0_u8; out_bytes];
+                hip.copy_device_to_host(d_out, &mut host_out)?;
+                let got: Vec<f32> = host_out
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|w| f32::from_le_bytes(*w))
+                    .collect();
+
+                for c in 0..k {
+                    let y_col = &y_q8_1[c * y_row_bytes..(c + 1) * y_row_bytes];
+                    for r in 0..OUT_DIM {
+                        let row_slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+                        let expected = vec_dot_ieee_lane32(weight, row_slice, y_col)?;
+                        let got_bits = got[c * OUT_DIM + r].to_bits();
+                        assert_eq!(
+                            got_bits,
+                            expected.to_bits(),
+                            "{qtype:?} k={k} column {c} row {r}: device bits differ from the IeeeLane32 row dot"
+                        );
+                        // Cross-launch invariance is asserted on column 0; every column's
+                        // batched bits already equal its own k-independent host dot above.
+                        if c == 0 {
+                            if k_idx == 0 {
+                                single_row_out[r] = got_bits;
+                            } else {
+                                assert_eq!(
+                                    got_bits, single_row_out[r],
+                                    "{qtype:?} k={k} row {r}: batch composition changed the row bits"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Negative control: comparing against a neighbouring column's activation rows must
+            // differ on some row, so the bit-equality gate cannot pass on swapped data.
+            let mut swapped_differs = false;
+            for r in 0..OUT_DIM {
+                let row_slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+                let wrong =
+                    vec_dot_ieee_lane32(weight, row_slice, &y_q8_1[y_row_bytes..2 * y_row_bytes])?;
+                if wrong.to_bits() != single_row_out[r] {
+                    swapped_differs = true;
+                }
+            }
+            assert!(
+                swapped_differs,
+                "{qtype:?}: swapped-column reference matched everywhere; the gate cannot fail"
+            );
+
+            hip.free_device(d_out)?;
+            hip.free_host(w_host)?;
+        }
+        hip.free_host(y_host)?;
+        assert_eq!(hip.memory_plan().registered_host_bytes(), 0);
         Ok(())
     }
 }

@@ -12,6 +12,10 @@ fork's code, not a port of it.
 | `make_synthetic_trace.py OUT` | The deterministic synthetic trace the replay test uses (decode, columns, prompt batches, scans, torn records). |
 | `make_golds.sh FORK_DIR` | Regenerates `crates/formats/tests/data/synthetic.trace` and `bank-replay.gold`. |
 
+`fwe bench-bank` lands every planned fill in the bank before it reads the next record, as the
+fork's cache reads it before it goes on; the fork's own cache needs no such step, so the
+reference does not either. The digest folds what each plan decided, before anything is read.
+
 A trace from a real server (`LLAMA_EXPERT_STORE_TRACE`) is compared the same way: run
 `fwe bench-bank` and `run_fork_bank.sh` with the same groups and policy (the slot counts for the
 script are the ones `fwe bench-bank` prints) and compare the digest lines. Real traces are
