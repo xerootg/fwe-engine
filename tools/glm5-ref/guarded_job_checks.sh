@@ -22,6 +22,9 @@ cleanup() {
 }
 trap cleanup EXIT
 failed=0
+# a prefix's nice adds to the nice of whoever runs these checks, and nice ends at 19
+own_nice=$(nice)
+nice_after() { local n=$(( own_nice + $1 )); (( n > 19 )) && n=19; echo "$n"; }
 # check NAME SHELL-TEST
 check() {
     if eval "$2"; then
@@ -57,7 +60,7 @@ $G --dir "$T" --lock "$T/lock" --under 'nice -n 10' --after 'echo cleaned; nice'
     --free 0 1 0 --file-pages 0 100000 200000 \
     t-basic -- sh -c 'echo hello; nice; sleep 2; echo bye' > "$T/basic.out" 2>&1; s=$?
 check "basic job exit 0" "[[ $s == 0 ]]"
-check "under: command ran at nice 10" "grep -A1 '^hello' '$T/t-basic.log' | grep -qx '10'"
+check "under: the command ran 10 nicer than these checks" "grep -A1 '^hello' '$T/t-basic.log' | grep -qx \"$(nice_after 10)\""
 check "ten-second lines carry the node's MemFree and FilePages" \
     "grep -q 'MemAvailable_GiB=.*PSI_some_avg10=.*node0_MemFree_GiB=[0-9.]* node0_FilePages_GiB=[0-9.]*' '$T/t-basic.log'"
 check "state before and after with the node's counters" \
@@ -196,7 +199,7 @@ if sudo -n true 2>/dev/null && command -v systemd-run >/dev/null; then
     $G --dir "$T" --memory-high 50G --pressure-of 'echo /proc/pressure/memory' --under 'nice -n 5' --node 0 t-cap -- \
         sh -c 'echo "cap-run $(id -un) $(nice) $(cut -d: -f3 /proc/self/cgroup)"; sleep 12' > "$T/cap.out" 2>&1; s=$?
     check "cap: job exit 0 inside its scope, as this user, under the prefix" \
-        "[[ $s == 0 ]] && grep -q \"^cap-run $(id -un) 5 /system.slice/fwe-t-cap.scope\" '$T/t-cap.log'"
+        "[[ $s == 0 ]] && grep -q \"^cap-run $(id -un) $(nice_after 5) /system.slice/fwe-t-cap.scope\" '$T/t-cap.log'"
     check "cap: the scope's own accounting is in the state and the ten-second lines" \
         "grep -q '^scope scope_file_GiB=' '$T/t-cap.log' && grep -q 'MemAvailable_GiB=.*scope_file_GiB=.*scope_mem_GiB=.*scope_high=' '$T/t-cap.log'"
     $G --dir "$T" --memory-high 900G --pressure-of 'echo /proc/pressure/memory' --cap-room 0 15 t-cap-room-big -- true > "$T/cap-room-big.out" 2>&1; s=$?
@@ -222,7 +225,7 @@ if command -v tmux >/dev/null; then
     done
     check "detach returns at once (exit 0)" "[[ $s == 0 ]]"
     check "detach: the job ran in tmux, under the prefix" \
-        "grep -q '^in-tmux' '$T/t-detach.log' && grep -A1 '^in-tmux' '$T/t-detach.log' | grep -qx '5' && grep -q '^JOB t-detach exit 0' '$T/t-detach.log'"
+        "grep -q '^in-tmux' '$T/t-detach.log' && grep -A1 '^in-tmux' '$T/t-detach.log' | grep -qx \"$(nice_after 5)\" && grep -q '^JOB t-detach exit 0' '$T/t-detach.log'"
 else
     echo "SKIP detach (no tmux here)"
 fi
