@@ -24,6 +24,7 @@ use fwe_runtime::stage_digest::{StageDigest, StageId};
 
 use crate::call_trace::CallTrace;
 use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
+use crate::glm5_expert_store::{CheckedExpertStore, ExpertStoreOptions, ExpertStoreStats};
 use crate::glm5_model::{Glm5GgufModel, Glm5TensorRole};
 use crate::qwen4_model::Qwen4GgufModel;
 
@@ -54,6 +55,12 @@ pub(crate) trait LoadedModel<W: ?Sized> {
     fn format_load_summary(&self, load_secs: f64, kv_precision: KvPrecision, extra: &str)
     -> String;
     fn format_accel_summary(&self) -> Option<String>;
+
+    /// What the run did through the expert store's bank so far, or `None` when the routed
+    /// experts are the checkpoint's own.
+    fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
+        None
+    }
 }
 
 /// Runner-side prefill and decode profiling hooks paired with a specific [`LoadedModel`].
@@ -320,6 +327,12 @@ pub(crate) trait EngineHandle {
     -> String;
     fn format_prefill_profile(&self, prompt_tokens: usize, prefill_secs: f64) -> Option<String>;
     fn format_accel_summary(&self) -> Option<String>;
+
+    /// What the run did through the expert store's bank so far, or `None` when the routed
+    /// experts are the checkpoint's own.
+    fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
+        None
+    }
     fn format_decode_profile(&self, decode_steps: usize, decode_secs: f64) -> Option<String>;
 
     fn forward_prefill_chunk(
@@ -528,6 +541,10 @@ where
 
     fn format_accel_summary(&self) -> Option<String> {
         self.model.format_accel_summary()
+    }
+
+    fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
+        self.model.expert_store_stats()
     }
 
     fn format_decode_profile(&self, decode_steps: usize, decode_secs: f64) -> Option<String> {
@@ -1209,6 +1226,9 @@ pub(crate) struct ModelLoadArgs<'a> {
     /// Opt-in streaming hint for mapped-checkpoint architectures: advise the OS, after each trunk
     /// layer's weights were last read in a pass, that its mapped pages are reclaimable.
     pub(crate) mmap_release_after_use: bool,
+    /// The expert store the routed experts come from, checked against the checkpoint, for a
+    /// loader that serves them ([`ModelLoader::supports_expert_store`]).
+    pub(crate) expert_store: Option<&'a CheckedExpertStore>,
 }
 
 /// Opened checkpoint payload resolved once before dispatching to a registered [`ModelLoader`].
@@ -1282,6 +1302,12 @@ pub(crate) trait ModelLoader: fmt::Debug + Send + Sync {
     /// Whether this architecture's weights implement the per-pass mapped-page release behind
     /// `--mmap-release-after-use`. The registry refuses the flag for a loader that does not.
     fn supports_mmap_release_after_use(&self) -> bool {
+        false
+    }
+
+    /// Whether this architecture reads its routed experts from an expert store's bank
+    /// (`--expert-store`). The registry refuses the flag for a loader that does not.
+    fn supports_expert_store(&self) -> bool {
         false
     }
 
@@ -1477,8 +1503,11 @@ impl LoadedModel<dyn Glm5WeightProvider> for Glm5GgufModel {
                 quant_payload_bytes = quant_payload_bytes.saturating_add(t.byte_len() as u64);
             }
         }
+        let bank = self
+            .bank_summary()
+            .map_or_else(String::new, |bank| format!(", {bank}"));
         format!(
-            "Loaded {:.2} GiB mapped ({} shard(s), {} tensors [{:.2} GiB quant + {} F32 islands = {:.1} MiB]) in {:.2}s (arch=glm5-next, threads={}, kv={:?}, {extra})",
+            "Loaded {:.2} GiB mapped ({} shard(s), {} tensors [{:.2} GiB quant + {} F32 islands = {:.1} MiB]) in {:.2}s (arch=glm5-next, threads={}, kv={:?}, {extra}{bank})",
             self.mapped_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             self.shard_count(),
             tensors.len(),
@@ -1493,6 +1522,9 @@ impl LoadedModel<dyn Glm5WeightProvider> for Glm5GgufModel {
 
     fn format_accel_summary(&self) -> Option<String> {
         None
+    }
+    fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
+        self.bank_stats()
     }
 }
 
@@ -1557,6 +1589,10 @@ impl ModelLoader for Glm5Loader {
         "glm5-next"
     }
 
+    fn supports_expert_store(&self) -> bool {
+        true
+    }
+
     fn default_kv_precision(&self) -> KvPrecision {
         KvPrecision::F16
     }
@@ -1596,7 +1632,14 @@ impl ModelLoader for Glm5Loader {
         match checkpoint {
             ModelCheckpoint::Gguf(mut sharded) => {
                 let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
-                let mut model = Glm5GgufModel::from_sharded_gguf(sharded, args.threads)?;
+                let mut model = match args.expert_store {
+                    None => Glm5GgufModel::from_sharded_gguf(sharded, args.threads)?,
+                    Some(store) => Glm5GgufModel::from_sharded_gguf_with_expert_store(
+                        sharded,
+                        args.threads,
+                        store,
+                    )?,
+                };
                 if args.mmap_release_after_use {
                     model.enable_mmap_release_after_use();
                 }
@@ -1691,6 +1734,7 @@ impl ModelLoaderRegistry {
         use_speculative: bool,
         accel_qsa: bool,
         mmap_release_after_use: bool,
+        expert_store: Option<&ExpertStoreOptions>,
     ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
         let loader = self.resolve(arch)?;
         if mmap_release_after_use && !loader.supports_mmap_release_after_use() {
@@ -1700,6 +1744,26 @@ impl ModelLoaderRegistry {
             )
             .into());
         }
+        // The store is proved against the checkpoint here, before any loader runs: its layout
+        // is the GGUF's plan and a record of every MoE layer is the GGUF's bytes.
+        let checked = match expert_store {
+            Some(options) => {
+                if !loader.supports_expert_store() {
+                    return Err(format!(
+                        "`--expert-store` is not supported for architecture `{}`",
+                        loader.architecture()
+                    )
+                    .into());
+                }
+                let ModelCheckpoint::Gguf(gguf) = &checkpoint else {
+                    return Err(
+                        "`--expert-store` takes a GGUF checkpoint, not a model bundle".into(),
+                    );
+                };
+                Some(crate::glm5_expert_store::check(options, gguf)?)
+            }
+            None => None,
+        };
         let resolved_kv = kv_precision.unwrap_or_else(|| loader.default_kv_precision());
         let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
             max_seq_len,
@@ -1716,6 +1780,7 @@ impl ModelLoaderRegistry {
             fpga_cfg,
             use_speculative,
             mmap_release_after_use,
+            expert_store: checked.as_ref(),
         };
         let (tokenizer, engine) = loader.load(checkpoint, &args)?;
         Ok(LoadedEngine {
@@ -1740,6 +1805,7 @@ impl ModelLoaderRegistry {
         use_speculative: bool,
         accel_qsa: bool,
         mmap_release_after_use: bool,
+        expert_store: Option<&ExpertStoreOptions>,
     ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
         let (arch, checkpoint) = ModelCheckpoint::open(model_path)?;
         self.load_opened(
@@ -1753,6 +1819,7 @@ impl ModelLoaderRegistry {
             use_speculative,
             accel_qsa,
             mmap_release_after_use,
+            expert_store,
         )
     }
 
@@ -1781,6 +1848,7 @@ pub(crate) fn load_engine(
     use_speculative: bool,
     accel_qsa: bool,
     mmap_release_after_use: bool,
+    expert_store: Option<&ExpertStoreOptions>,
 ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
     ModelLoaderRegistry::builtin()?.load_path(
         model_path,
@@ -1792,11 +1860,12 @@ pub(crate) fn load_engine(
         use_speculative,
         accel_qsa,
         mmap_release_after_use,
+        expert_store,
     )
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use fwe_formats::gguf::{GgufError, GgufFile};
     use fwe_formats::gguf_writer::{GgufKv, write_gguf};
     use fwe_formats::model_bundle::pack_qwen35_model_bundle;
@@ -2119,6 +2188,7 @@ mod tests {
             false,
             true,
             false,
+            None,
         )?
         .engine;
         let mut q35_spec = load_engine(
@@ -2131,6 +2201,7 @@ mod tests {
             true,
             true,
             false,
+            None,
         )?
         .engine;
         assert_eq!(q35_plain.arch_label(), "qwen35");
@@ -2266,6 +2337,7 @@ mod tests {
             false,
             true,
             false,
+            None,
         )?
         .engine;
         assert_eq!(q4_eng.arch_label(), "qwen4exp");
@@ -2470,7 +2542,38 @@ mod tests {
 
     /// Loader whose `load` always fails with a fixed message, so a test can tell whether `load` ran.
     #[derive(Debug)]
-    struct SyntheticLoader(&'static str);
+    pub(crate) struct SyntheticLoader(pub(crate) &'static str);
+
+    /// Like [`SyntheticLoader`], for an architecture that reads its routed experts from an
+    /// expert store, so a test can tell whether the store's check came before `load`.
+    #[derive(Debug)]
+    pub(crate) struct StoreLoader(pub(crate) &'static str);
+
+    impl ModelLoader for StoreLoader {
+        fn architecture(&self) -> &'static str {
+            self.0
+        }
+
+        fn supports_expert_store(&self) -> bool {
+            true
+        }
+
+        fn load(
+            &self,
+            checkpoint: ModelCheckpoint,
+            args: &ModelLoadArgs<'_>,
+        ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+            SyntheticLoader(self.0).load(checkpoint, args)
+        }
+
+        fn inspect_gguf(
+            &self,
+            model_name: &str,
+            gguf: &ShardedGgufFile,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            SyntheticLoader(self.0).inspect_gguf(model_name, gguf)
+        }
+    }
 
     impl ModelLoader for SyntheticLoader {
         fn architecture(&self) -> &'static str {
@@ -2492,6 +2595,66 @@ mod tests {
         ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn an_expert_store_is_refused_for_an_architecture_without_it_and_for_a_bundle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        // Never opened: both refusals come before the store is looked at.
+        let options = crate::glm5_expert_store::ExpertStoreOptions::new(
+            dir.path().join("unused.k3xs"),
+            None,
+            std::num::NonZeroU32::new(1),
+        )?;
+        let q35_path = dir.path().join("store_refused_q35.gguf");
+        crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
+        let refused = |registry: &ModelLoaderRegistry,
+                       path: &std::path::Path|
+         -> Result<String, Box<dyn std::error::Error>> {
+            Ok(
+                match registry.load_path(
+                    path,
+                    1,
+                    16,
+                    None,
+                    0,
+                    None,
+                    false,
+                    true,
+                    false,
+                    Some(&options),
+                ) {
+                    Ok(_) => "loaded".to_owned(),
+                    Err(err) => err.to_string(),
+                },
+            )
+        };
+        assert_eq!(
+            refused(&ModelLoaderRegistry::builtin()?, &q35_path)?,
+            "`--expert-store` is not supported for architecture `qwen35`"
+        );
+        // A bundle is refused for an architecture that serves stores too.
+        let bundle_dir = dir.path().join("store_refused.fwe");
+        {
+            let mut src_gguf = GgufFile::open(&q35_path)?;
+            let src_tok = BpeTokenizer::from_gguf(&mut src_gguf)?;
+            pack_qwen35_model_bundle(
+                &mut src_gguf,
+                &src_tok,
+                "tiny-qwen35".to_owned(),
+                &bundle_dir,
+                false,
+                2,
+            )?;
+        }
+        let mut serving = ModelLoaderRegistry::new();
+        serving.register(Box::new(StoreLoader("qwen35")))?;
+        assert_eq!(
+            refused(&serving, &bundle_dir)?,
+            "`--expert-store` takes a GGUF checkpoint, not a model bundle"
+        );
+        Ok(())
     }
 
     #[test]
@@ -2522,6 +2685,7 @@ mod tests {
                         false,
                         true,
                         mmap_release_after_use,
+                        None,
                     ) {
                         Ok(_) => {
                             Err(format!("`{arch}` unexpectedly loaded a header-only GGUF").into())
@@ -2550,7 +2714,7 @@ mod tests {
         // 1. Auto-detect `qwen35` single-file GGUF, packed `.fwe` bundle, and `qwen4exp` sharded GGUF.
         let q35_path = dir.path().join("auto_qwen35.gguf");
         crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
-        let q35_loaded = load_engine(&q35_path, 2, 32, None, 0, None, false, true, false)?;
+        let q35_loaded = load_engine(&q35_path, 2, 32, None, 0, None, false, true, false, None)?;
         assert_eq!(q35_loaded.engine.arch_label(), "qwen35");
         assert_eq!(q35_loaded.kv_precision, KvPrecision::Q8_0);
 
@@ -2577,6 +2741,7 @@ mod tests {
             false,
             true,
             false,
+            None,
         )?
         .engine;
         assert_eq!(bundle_eng.arch_label(), "qwen35");
@@ -2596,6 +2761,7 @@ mod tests {
             false,
             true,
             false,
+            None,
         )?;
         assert_eq!(q4_loaded.engine.arch_label(), "qwen4exp");
         assert_eq!(q4_loaded.kv_precision, KvPrecision::F32);
@@ -2608,7 +2774,7 @@ mod tests {
 
         let glm5_path = dir.path().join("auto_glm5.gguf");
         std::fs::write(&glm5_path, fwe_glm5_fixture::tiny_glm5_gguf()?)?;
-        let glm5_loaded = load_engine(&glm5_path, 2, 32, None, 0, None, false, true, false)?;
+        let glm5_loaded = load_engine(&glm5_path, 2, 32, None, 0, None, false, true, false, None)?;
         assert_eq!(glm5_loaded.engine.arch_label(), "glm5-next");
         assert_eq!(glm5_loaded.kv_precision, KvPrecision::F16);
         let glm5_sharded = ShardedGgufFile::open(&glm5_path)?;
@@ -2636,6 +2802,7 @@ mod tests {
                 false,
                 true,
                 false,
+                None,
             ) {
                 Ok(_) => return Err("unknown architecture unexpectedly loaded".into()),
                 Err(err) => err.to_string(),
@@ -2674,6 +2841,7 @@ mod tests {
             false,
             true,
             false,
+            None,
         ) {
             Ok(_) => return Err("missing architecture unexpectedly loaded".into()),
             Err(err) => err,
@@ -2711,6 +2879,7 @@ mod tests {
                 false,
                 true,
                 false,
+                None,
             ) {
                 Ok(_) => return Err("invalid architecture metadata unexpectedly loaded".into()),
                 Err(err) => err,
@@ -2748,6 +2917,7 @@ mod tests {
             fpga_cfg: None,
             use_speculative: false,
             mmap_release_after_use: false,
+            expert_store: None,
         };
         let q35_multi_err = match Qwen35Loader.load(ModelCheckpoint::Gguf(multi), &default_args) {
             Ok(_) => return Err("Qwen35Loader unexpectedly accepted multi-shard GGUF".into()),
@@ -2802,11 +2972,21 @@ mod tests {
                 &[],
             )?;
         }
-        let dispatched_err =
-            match custom_reg.load_path(&custom_path, 1, 16, None, 0, None, false, true, false) {
-                Ok(_) => return Err("synthetic loader unexpectedly returned Ok".into()),
-                Err(err) => err.to_string(),
-            };
+        let dispatched_err = match custom_reg.load_path(
+            &custom_path,
+            1,
+            16,
+            None,
+            0,
+            None,
+            false,
+            true,
+            false,
+            None,
+        ) {
+            Ok(_) => return Err("synthetic loader unexpectedly returned Ok".into()),
+            Err(err) => err.to_string(),
+        };
         assert_eq!(dispatched_err, "synthetic loader invoked");
         Ok(())
     }

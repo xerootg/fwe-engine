@@ -4715,6 +4715,7 @@ pub(crate) mod tests {
                 false,
                 true,
                 false,
+                None,
             )?
             .engine;
             let mut spec_eng = load_engine(
@@ -4727,6 +4728,7 @@ pub(crate) mod tests {
                 true,
                 true,
                 false,
+                None,
             )?
             .engine;
             assert_eq!(plain_eng.arch_label(), "qwen4exp");
@@ -5545,6 +5547,7 @@ pub(crate) mod tests {
                 false,
                 true,
                 false,
+                None,
             )?
             .engine;
             assert!(

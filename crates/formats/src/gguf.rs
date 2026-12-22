@@ -645,6 +645,31 @@ impl GgufFile {
         rel_byte_offset: u64,
         len: u64,
     ) -> Result<(), GgufError> {
+        self.advise_tensor_slice(tensor_name, rel_byte_offset, len, PageAdvice::WillNeed)
+    }
+
+    /// Tells the kernel that the pages of `[rel_byte_offset .. rel_byte_offset + len)` of
+    /// `tensor_name`, which a read brought into the page cache, are not needed again
+    /// (`posix_fadvise(POSIX_FADV_DONTNEED)`), so a check that read a few records leaves them
+    /// out of the cache. Validated like a read; the hint is advisory and never fails the caller.
+    /// Pages that lie inside the range are dropped whole; a page the range only partly covers
+    /// stays.
+    pub fn advise_tensor_slice_dontneed(
+        &self,
+        tensor_name: &str,
+        rel_byte_offset: u64,
+        len: u64,
+    ) -> Result<(), GgufError> {
+        self.advise_tensor_slice(tensor_name, rel_byte_offset, len, PageAdvice::NotNeeded)
+    }
+
+    fn advise_tensor_slice(
+        &self,
+        tensor_name: &str,
+        rel_byte_offset: u64,
+        len: u64,
+        advice: PageAdvice,
+    ) -> Result<(), GgufError> {
         let abs_offset = self.tensor_slice_abs_offset(tensor_name, rel_byte_offset, len)?;
         if len == 0 {
             return Ok(());
@@ -652,23 +677,22 @@ impl GgufFile {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
+            let advice = match advice {
+                PageAdvice::WillNeed => libc::POSIX_FADV_WILLNEED,
+                PageAdvice::NotNeeded => libc::POSIX_FADV_DONTNEED,
+            };
             let offset = libc::off_t::try_from(abs_offset).map_err(|_| GgufError::SizeOverflow)?;
             let len = libc::off_t::try_from(len).map_err(|_| GgufError::SizeOverflow)?;
             // SAFETY: `posix_fadvise` only reads its scalar arguments; the descriptor belongs to
             // the open `File` borrowed through `self` for the duration of the call. The return
             // value is deliberately ignored: the hint must never fail the read that follows.
             unsafe {
-                libc::posix_fadvise(
-                    self.file.as_raw_fd(),
-                    offset,
-                    len,
-                    libc::POSIX_FADV_WILLNEED,
-                );
+                libc::posix_fadvise(self.file.as_raw_fd(), offset, len, advice);
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = abs_offset;
+            let _ = (abs_offset, advice);
         }
         Ok(())
     }
@@ -1022,6 +1046,13 @@ struct GgufShardMap {
     file: File,
     #[cfg(not(unix))]
     bytes: Box<[u8]>,
+}
+
+/// What the kernel is told about the pages of a tensor byte range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageAdvice {
+    WillNeed,
+    NotNeeded,
 }
 
 // SAFETY: `GgufShardMap` represents an immutable `PROT_READ, MAP_PRIVATE` file mapping with no
@@ -1686,6 +1717,18 @@ impl ShardedGgufFile {
     ) -> Result<(), GgufError> {
         self.owning_shard(tensor_name)?
             .advise_tensor_slice_willneed(tensor_name, rel_byte_offset, len)
+    }
+
+    /// Tells the kernel the pages of a tensor byte range that a read brought into the page
+    /// cache are not needed again (`GgufFile::advise_tensor_slice_dontneed`).
+    pub fn advise_tensor_slice_dontneed(
+        &self,
+        tensor_name: &str,
+        rel_byte_offset: u64,
+        len: u64,
+    ) -> Result<(), GgufError> {
+        self.owning_shard(tensor_name)?
+            .advise_tensor_slice_dontneed(tensor_name, rel_byte_offset, len)
     }
 
     fn owning_shard(&self, tensor_name: &str) -> Result<&GgufFile, GgufError> {
