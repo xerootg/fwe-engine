@@ -178,7 +178,9 @@ fixture=real_weights_256.txt prompt=0 threads=16 golden=unchecked result=PASS st
 at each of the 65 steps (the prompt's last row and one row per generated token), so every logit
 of every step is bit-equal. `FAIL` comes with the first differing id or step, `ERROR` with a log
 that could not be parsed. The comparison prints the tie counts of both sides: a tie leaves the
-order to the fork's unspecified sort, so a prompt with a tie is no reference. `fork_s` and `fwe_s`
+order to the fork's unspecified sort, so a prompt with a tie is no reference. A tie is an accepted
+divergence by the owner's decision: fwe keeps the lower expert number, the fork's sort is not
+ported, and a first difference is looked for only where no tie is. `fork_s` and `fwe_s`
 are the wall-clock seconds of `opdump` over the fixture and of this prompt's `fwe generate`. Run
 each fixture at 1 and at 16 threads, twice; the exit status is 0 when every prompt passes.
 
@@ -282,5 +284,12 @@ The fork's tie detector finds twelve ties in five other ranges of 192 ids cut fr
 files, one router column in about four and a half thousand. The 256 fixture is a range in which
 it finds none over the prompt and 64 generated tokens: 10752 router columns examined, no indexer
 column (the prompt never reaches 512 pools), aarch64 CPU build at one thread, chain
-4e6364231dccf918. The 2k fixture is not checked for ties; a comparison on it is read up to its
-first tie, which `compare_logits.py` prints.
+4e6364231dccf918. Every tie found on the real file so far is a rounding tie: bias plus probability
+differ by less than half a 32-bit step and round to the same score; none is exact.
+
+The 2k fixture is open. On the real file the fork's detector finds 26 ties in its prompt, 8 across
+the expert cut, the first at column 36 of layer 7, and the two sides differ at the last prompt
+row. So the fixture shows nothing past its first tied column, and the sparse k-pool selection,
+which only the tokens past 2,048 reach, has no controlled evidence yet. A shorter prompt cannot
+stand in for it: run alone, the first 37 ids of the fixture hold no tie, so the fork's scores of
+a column are not the same in a short prefill as in the long one.
