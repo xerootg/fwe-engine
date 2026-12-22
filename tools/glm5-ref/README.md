@@ -160,7 +160,9 @@ tools/glm5-ref/real_weights.sh /path/to/llama-fork target/release/fwe \
 ```
 
 `MODEL` is one GGUF or the first shard of a split one; both sides map it where it lies and copy
-nothing (fwe with `--mmap-release-after-use`). Per fixture, each prompt goes to both engines at
+nothing (fwe with `--mmap-release-after-use`). `FWE_BIN` is built from the tree the script is in: a
+binary older than any file a build of fwe reads there is refused, because its results would say
+nothing about that tree. Per fixture, each prompt goes to both engines at
 `THREADS` threads for 64 greedy tokens: `opdump MODEL FIXTURE 64 THREADS --observe` over the whole
 fixture, each prompt in its own context, and once per prompt
 `fwe generate MODEL --prompt-ids <ids> --max-tokens 64 --threads THREADS --max-seq-len <ids + 80>
@@ -205,8 +207,9 @@ the stop limit and a margin of 10 GiB, so the job can fill its cap and still lea
 fork's document of each fixture, the second runs fwe and compares with the newest one in `OUTDIR`.
 
 This is never a `cargo test`: tests do not read a model file. Its result is a `summary.txt` line
-per prompt, quoted in the run log and in the pull request, with the fork commit and the
-architecture beside it (the first line of `summary.txt`).
+per prompt, quoted in the run log and in the pull request, with the fork commit, the architecture
+and the `crates` digest beside it, all from the first line of `summary.txt`: that line names the
+`fwe` binary next to a digest of the crate sources of the tree it has to be built from.
 
 Before a real file, prove the harness on the tiny GGUF, whose golds exist (`golden.json` is
 opdump's document with the fork, the architecture and the flags added):

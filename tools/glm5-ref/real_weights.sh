@@ -5,7 +5,11 @@
 #          FORK_DIR FWE_BIN MODEL OUTDIR THREADS [FIXTURE ...]
 #   FORK_DIR    a fork checkout at the commit fork_commit.sh names, built with build_fork.sh into
 #               FORK_DIR/build-cpu
-#   FWE_BIN     the fwe binary
+#   FWE_BIN     the fwe binary, built from the tree this script is in. The run refuses a binary
+#               older than a file a build of fwe reads there (everything under crates/ and the
+#               workspace's Cargo files), and the summary's first line carries a digest of those
+#               files (crates=) beside the binary's path: a result of an older binary would say
+#               nothing about that tree
 #   MODEL       a glm5-next GGUF: one file, or the first shard of a split model; both sides map it
 #               where it lies, nothing is copied
 #   OUTDIR      receives opdump (built here when missing), one directory per run with the raw
@@ -69,6 +73,27 @@ golden=${golden:+$(abspath "$golden")}
 [[ -f $model ]] || { echo "no model $3" >&2; exit 1; }
 [[ ! $golden || -f $golden ]] || { echo "no golden $golden" >&2; exit 1; }
 
+# root: the tree this script is in, the one the fwe binary must be built from
+root=$(cd -- "$here/../.." && pwd -P)
+# build_inputs [FIND_EXPRESSION...]: the files a build of fwe reads in that tree, sorted, one a line
+build_inputs() {
+    (cd -- "$root" && {
+        find crates -type f "$@"
+        find . -maxdepth 1 -type f \( -name Cargo.toml -o -name Cargo.lock \) "$@"
+    } | LC_ALL=C sort)
+}
+if [[ $side != fork ]]; then
+    # a binary older than a file a build reads was not built from this tree as it is
+    newer=$(build_inputs -newer "$fwe" | sed -n '1,3p')
+    [[ -z $newer ]] || {
+        echo "the fwe binary $fwe is older than files of the tree $root, so it was not built from it as it is; build it again. The first:" >&2
+        echo "$newer" | sed 's/^/  /' >&2
+        exit 1
+    }
+fi
+# crates: a digest of the build inputs, the sorted sha256 list of their contents hashed again
+crates=$(build_inputs | xargs -d '\n' -r sha256sum | sha256sum | cut -c1-16)
+
 commit=-
 if [[ $side != fwe ]]; then
     commit=$(git -C "$fork" rev-parse HEAD)
@@ -96,7 +121,7 @@ mkdir -- "$run"
 
 seconds() { awk -v ns=$(( $2 - $1 )) 'BEGIN { printf "%.2f", ns / 1e9 }'; }
 summary() { echo "$*" | tee -a "$out/summary.txt"; }
-summary "# $(date -u +%FT%TZ) fork=$commit arch=$(uname -m) model=$model fwe=$fwe side=$side dir=$run"
+summary "# $(date -u +%FT%TZ) fork=$commit arch=$(uname -m) model=$model fwe=$fwe crates=$crates side=$side dir=$run"
 
 failed=0
 for fixture in "${fixtures[@]}"; do
