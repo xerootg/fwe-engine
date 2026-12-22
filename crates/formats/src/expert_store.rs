@@ -711,11 +711,15 @@ pub enum ExpertSample {
     All,
     /// `n` experts per layer spread evenly from expert 0 to the last expert.
     PerLayer(NonZeroU32),
+    /// One expert of every MoE layer, `layer * 2654435761 mod experts per layer`: spread over
+    /// the experts, and the same on every run.
+    OnePerLayer,
 }
 
 impl ExpertSample {
-    fn experts(self, n_expert: u32) -> Vec<u32> {
+    fn experts(self, layer: u32, n_expert: u32) -> Vec<u32> {
         match self {
+            Self::OnePerLayer => vec![layer.wrapping_mul(2654435761) % n_expert],
             Self::All => (0..n_expert).collect(),
             Self::PerLayer(n) if n.get() >= n_expert => (0..n_expert).collect(),
             Self::PerLayer(n) if n.get() == 1 => vec![0],
@@ -755,32 +759,67 @@ pub fn verify_store(
     };
     let mut want = Vec::new();
     let mut got = Vec::new();
-    for layer in &expected.layers {
+    for (layer, expert) in sampled(&expected, sample) {
         let size = usize::try_from(layer.record_size).map_err(|_| StoreError::SizeOverflow)?;
-        for expert in sample.experts(expected.n_expert) {
-            want.clear();
-            want.resize(size, 0);
-            got.resize(size, 0);
-            read_gguf_record(gguf, layer, u64::from(expert), &mut want)?;
-            store.read_record(layer.layer, expert, &mut got)?;
-            if let Some(at) = want.iter().zip(&got).position(|(a, b)| a != b) {
-                let at = at as u64;
-                let place = ExpertMatrix::ALL
-                    .into_iter()
-                    .find(|&m| layer.part_range(m).is_some_and(|r| r.contains(&at)))
-                    .map_or_else(|| "padding".to_owned(), |m| m.to_string());
-                return Err(StoreError::RecordMismatch {
-                    layer: layer.layer,
-                    expert,
-                    place,
-                    byte: at,
-                });
-            }
-            report.records += 1;
-            report.bytes += layer.record_size;
+        want.clear();
+        want.resize(size, 0);
+        got.resize(size, 0);
+        read_gguf_record(gguf, layer, u64::from(expert), &mut want)?;
+        store.read_record(layer.layer, expert, &mut got)?;
+        if let Some(at) = want.iter().zip(&got).position(|(a, b)| a != b) {
+            let at = u64::try_from(at).map_err(|_| StoreError::SizeOverflow)?;
+            let place = ExpertMatrix::ALL
+                .into_iter()
+                .find(|&m| layer.part_range(m).is_some_and(|r| r.contains(&at)))
+                .map_or_else(|| "padding".to_owned(), |m| m.to_string());
+            return Err(StoreError::RecordMismatch {
+                layer: layer.layer,
+                expert,
+                place,
+                byte: at,
+            });
         }
+        report.records += 1;
+        report.bytes += layer.record_size;
     }
     Ok(report)
+}
+
+/// The records of `layout` that `sample` names, each with its layer.
+pub fn sampled<'a>(
+    layout: &'a StoreLayout,
+    sample: ExpertSample,
+) -> impl Iterator<Item = (&'a StoreLayer, u32)> + 'a {
+    layout.layers().iter().flat_map(move |layer| {
+        sample
+            .experts(layer.layer, layout.n_expert)
+            .into_iter()
+            .map(move |expert| (layer, expert))
+    })
+}
+
+/// After a check read the records `sample` names of `gguf` ([`verify_store`]), tells the kernel
+/// that the pages they came from are not needed again, so they leave the page cache: a run that
+/// reads its experts from the store keeps none of the GGUF's expert pages in memory.
+pub fn release_gguf_pages(
+    store: &ExpertStore,
+    gguf: &ShardedGgufFile,
+    sample: ExpertSample,
+) -> Result<(), StoreError> {
+    for (layer, expert) in sampled(store.layout(), sample) {
+        for matrix in ExpertMatrix::ALL {
+            let Some(part) = layer.part(matrix) else {
+                continue;
+            };
+            let at = part
+                .bytes
+                .checked_mul(u64::from(expert))
+                .ok_or(StoreError::SizeOverflow)?;
+            gguf.advise_tensor_slice_dontneed(&layer.tensor_name(matrix), at, part.bytes)
+                .map_err(StoreError::Gguf)?;
+        }
+    }
+    Ok(())
 }
 
 fn first_layout_difference(expected: &StoreLayout, actual: &StoreLayout) -> Result<(), StoreError> {

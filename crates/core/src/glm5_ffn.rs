@@ -1,7 +1,9 @@
 //! GLM-5.3-Flash FFN blocks in the llama.cpp fork's CPU rounding: the clamped SwiGLU of the dense
 //! layers, the shared expert and every routed expert ([`SwiGlu`]), the sigmoid router with its
 //! selection bias ([`Glm5Router`]), and the MoE block that sums the routed experts and adds the
-//! shared one ([`Glm5Moe`]). `docs/spec/glm-5.3-flash/SPEC.md` §8 has the formulas and their
+//! shared one ([`Glm5Moe`]). A layer's routed experts are a GGUF's stacks or come from a
+//! [`RoutedExpertSource`] that makes them resident first; the MoE block routes every column of
+//! a pass before it applies the columns, in runs the source names. `docs/spec/glm-5.3-flash/SPEC.md` §8 has the formulas and their
 //! sources.
 //!
 //! This is the GLM reference contract (ggml's aarch64 NEON order, [`crate::ggml_dot`] and
@@ -42,6 +44,9 @@ pub enum FfnError {
     NonFinite(&'static str),
     /// An expert id past the bank.
     NoExpert { id: usize, experts: usize },
+    /// A source of routed experts could not make an expert resident or hand it out, or named
+    /// a run of columns it cannot serve. The text says which, and why.
+    Source(String),
     /// A weight matrix's size does not fit its shape.
     Quant(QuantError),
     /// A ggml op refused its input.
@@ -76,6 +81,7 @@ impl fmt::Display for FfnError {
             }
             Self::Quant(e) => write!(f, "{e}"),
             Self::Op(e) => write!(f, "{e}"),
+            Self::Source(why) => write!(f, "routed experts not served: {why}"),
         }
     }
 }
@@ -291,9 +297,25 @@ pub struct Glm5FfnScratch {
 
 impl Glm5FfnScratch {
     /// Pre-allocates scratch buffers covering dense FFN (`dense_inter`), routed/shared MoE FFN
-    /// (`expert_inter`, `shared_inter`), `num_experts`, and `top_k` active experts.
+    /// (`expert_inter`, `shared_inter`), `num_experts`, and `top_k` active experts, for one
+    /// column at a time.
     #[must_use]
     pub fn new(hidden: usize, max_inter: usize, num_experts: usize, top_k: usize) -> Self {
+        Self::with_columns(hidden, max_inter, num_experts, top_k, 1)
+    }
+
+    /// As [`Self::new`], with room for the routings of `columns` columns at once:
+    /// [`Glm5Moe::forward_columns_with_ops`] routes every column of a pass before it applies
+    /// the first.
+    #[must_use]
+    pub fn with_columns(
+        hidden: usize,
+        max_inter: usize,
+        num_experts: usize,
+        top_k: usize,
+        columns: usize,
+    ) -> Self {
+        let routings = columns.saturating_mul(top_k);
         Self {
             gate: vec![0.0; max_inter],
             up: vec![0.0; max_inter],
@@ -302,8 +324,8 @@ impl Glm5FfnScratch {
             probs: vec![0.0; num_experts],
             scores: vec![0.0; num_experts],
             order: vec![0; num_experts],
-            picked_experts: vec![0; top_k],
-            picked_weights: vec![0.0; top_k],
+            picked_experts: vec![0; routings],
+            picked_weights: vec![0.0; routings],
             expert_out: vec![0.0; hidden],
         }
     }
@@ -592,15 +614,67 @@ impl<'a> ExpertStack<'a> {
     }
 }
 
-/// The routed experts of one MoE layer, all with the same widths and clamp limit.
+/// The routed experts of one MoE layer for a consumer that has to make an expert resident
+/// before it uses it. [`RoutedExperts::Sourced`] holds one.
+pub trait RoutedExpertSource: fmt::Debug {
+    /// Experts in the layer.
+    fn experts(&self) -> usize;
+
+    /// Hidden width.
+    fn hidden(&self) -> usize;
+
+    /// Routed intermediate width.
+    fn inter(&self) -> usize;
+
+    /// Makes resident the experts of the longest run of columns from `from` whose union it can
+    /// hold, and says how many columns that is: at least one. Column `c` selects
+    /// `ids[c * top_k..(c + 1) * top_k]`. What it made resident can be read until its next
+    /// `retain`.
+    fn retain(&self, ids: &[usize], top_k: usize, from: usize) -> Result<usize, FfnError>;
+
+    /// Hands expert `id`, resident since the last `retain`, to `apply` for as long as it can be
+    /// read. `apply` says whether the expert went through; when it did not, the reason is
+    /// `apply`'s to keep.
+    ///
+    /// `apply` must not ask a source that shares this one's bank for anything while it runs:
+    /// every source over a bank holds it, and what lends the expert, until `apply` returns, hands
+    /// out nothing meanwhile, and answers such a call with an error instead of waiting.
+    fn expert(&self, id: usize, apply: &mut dyn FnMut(SwiGlu<'_>) -> bool) -> Result<(), FfnError>;
+}
+
+/// The routed experts of one MoE layer, all with the same widths and clamp limit: as a GGUF
+/// stacks them, or through a source that makes them resident first.
 #[derive(Debug, Clone, Copy)]
-pub struct RoutedExperts<'a> {
-    gate: ExpertStack<'a>,
-    up: ExpertStack<'a>,
-    down: ExpertStack<'a>,
+pub enum RoutedExperts<'a> {
+    /// One matrix per expert in each of `gate`, `up` and `down`.
+    Stacked {
+        gate: ExpertStack<'a>,
+        up: ExpertStack<'a>,
+        down: ExpertStack<'a>,
+        hidden: usize,
+        inter: usize,
+        limit: f32,
+    },
+    /// The experts of a [`RoutedExpertSource`].
+    Sourced(&'a dyn RoutedExpertSource),
+}
+
+/// Expert `id` of three stacks, as a clamped SwiGLU block.
+fn stacked_expert<'a>(
+    gate: &ExpertStack<'a>,
+    up: &ExpertStack<'a>,
+    down: &ExpertStack<'a>,
     hidden: usize,
     inter: usize,
     limit: f32,
+    id: usize,
+) -> Result<SwiGlu<'a>, FfnError> {
+    let no_expert = FfnError::NoExpert {
+        id,
+        experts: gate.experts(),
+    };
+    let pick = |s: &ExpertStack<'a>| s.matrix(id).ok_or(no_expert.clone());
+    SwiGlu::new(pick(gate)?, pick(up)?, pick(down)?, hidden, inter, limit)
 }
 
 impl<'a> RoutedExperts<'a> {
@@ -616,48 +690,102 @@ impl<'a> RoutedExperts<'a> {
         let experts = gate.experts();
         check_len("up experts", experts, up.experts())?;
         check_len("down experts", experts, down.experts())?;
-        let this = Self {
+        for e in 0..experts {
+            stacked_expert(&gate, &up, &down, hidden, inter, limit, e)?;
+        }
+        Ok(Self::Stacked {
             gate,
             up,
             down,
             hidden,
             inter,
             limit,
-        };
-        for e in 0..experts {
-            this.expert(e)?;
-        }
-        Ok(this)
+        })
     }
 
-    /// Experts in the bank.
+    /// The experts of `source`.
     #[must_use]
-    pub const fn experts(&self) -> usize {
-        self.gate.experts()
+    pub const fn sourced(source: &'a dyn RoutedExpertSource) -> Self {
+        Self::Sourced(source)
+    }
+
+    /// Experts in the layer.
+    #[must_use]
+    pub fn experts(&self) -> usize {
+        match self {
+            Self::Stacked { gate, .. } => gate.experts(),
+            Self::Sourced(source) => source.experts(),
+        }
+    }
+
+    /// Hidden width.
+    #[must_use]
+    pub fn hidden(&self) -> usize {
+        match self {
+            Self::Stacked { hidden, .. } => *hidden,
+            Self::Sourced(source) => source.hidden(),
+        }
     }
 
     /// Routed intermediate width (`inter`).
     #[must_use]
-    pub const fn inter(&self) -> usize {
-        self.inter
+    pub fn inter(&self) -> usize {
+        match self {
+            Self::Stacked { inter, .. } => *inter,
+            Self::Sourced(source) => source.inter(),
+        }
     }
 
-    /// Expert `id` as a clamped SwiGLU block.
-    pub fn expert(&self, id: usize) -> Result<SwiGlu<'a>, FfnError> {
-        let no_expert = FfnError::NoExpert {
-            id,
-            experts: self.experts(),
-        };
-        let pick = |s: &ExpertStack<'a>| s.matrix(id).ok_or(no_expert.clone());
-        SwiGlu::new(
-            pick(&self.gate)?,
-            pick(&self.up)?,
-            pick(&self.down)?,
-            self.hidden,
-            self.inter,
-            self.limit,
-        )
+    /// Hands expert `id` to `apply`: from a stack for as long as the stack lives, from a source
+    /// for as long as the source can read it.
+    fn hand_out(
+        &self,
+        id: usize,
+        apply: &mut dyn FnMut(SwiGlu<'_>) -> bool,
+    ) -> Result<(), FfnError> {
+        match self {
+            Self::Stacked {
+                gate,
+                up,
+                down,
+                hidden,
+                inter,
+                limit,
+            } => {
+                apply(stacked_expert(gate, up, down, *hidden, *inter, *limit, id)?);
+            }
+            Self::Sourced(source) => source.expert(id, apply)?,
+        }
+        Ok(())
     }
+}
+
+/// One column's selected experts and their weights, in the router's order.
+struct RoutingOf<'a> {
+    ids: &'a [usize],
+    weights: &'a [f32],
+}
+
+/// The intermediate buffers one column of a MoE layer is applied with.
+struct ColumnWork<'a> {
+    gate: &'a mut [f32],
+    up: &'a mut [f32],
+    act: &'a mut [f32],
+    expert_out: &'a mut [f32],
+}
+
+/// The first `needed` values of `slice`, or why `slice` is too short.
+fn room<'a, T>(
+    name: &'static str,
+    slice: &'a mut [T],
+    needed: usize,
+) -> Result<&'a mut [T], FfnError> {
+    let actual = slice.len();
+    slice.get_mut(..needed).ok_or(FfnError::Length {
+        name,
+        expected: needed,
+        actual,
+    })
 }
 
 /// A MoE FFN layer: the routed experts' weighted sum plus the shared expert.
@@ -676,7 +804,7 @@ impl<'a> Glm5Moe<'a> {
         shared: SwiGlu<'a>,
     ) -> Result<Self, FfnError> {
         check_len("routed experts", router.experts(), experts.experts())?;
-        check_len("routed expert width", router.hidden, experts.hidden)?;
+        check_len("routed expert width", router.hidden, experts.hidden())?;
         check_len("shared expert width", router.hidden, shared.hidden())?;
         Ok(Self {
             router,
@@ -717,7 +845,7 @@ impl<'a> Glm5Moe<'a> {
 
     /// Routed-expert intermediate width.
     #[must_use]
-    pub const fn expert_inter(&self) -> usize {
+    pub fn expert_inter(&self) -> usize {
         self.experts.inter()
     }
 
@@ -728,12 +856,24 @@ impl<'a> Glm5Moe<'a> {
     }
 
     /// The routed part (`ffn_moe_out`): each selected expert's output times its weight, rounded
-    /// (`ggml_mul`), then added up in selection order (a chain of `ggml_add`).
+    /// (`ggml_mul`), then added up in selection order (a chain of `ggml_add`). The experts come
+    /// from a stack, or from a source once it made them resident.
     pub fn routed(&self, routing: &Routing, x: &[f32], out: &mut [f32]) -> Result<(), FfnError> {
         check_len("routed output", self.router.hidden, out.len())?;
         let mut y = vec![0.0_f32; self.router.hidden];
         for (i, (&id, &w)) in routing.experts().iter().zip(routing.weights()).enumerate() {
-            self.experts.expert(id)?.forward(x, &mut y)?;
+            let mut failure = None;
+            self.experts
+                .hand_out(id, &mut |expert| match expert.forward(x, &mut y) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        failure = Some(err);
+                        false
+                    }
+                })?;
+            if let Some(err) = failure {
+                return Err(err);
+            }
             for (o, &v) in out.iter_mut().zip(&y) {
                 let weighted = v * w;
                 *o = if i == 0 { weighted } else { *o + weighted };
@@ -742,16 +882,41 @@ impl<'a> Glm5Moe<'a> {
         Ok(())
     }
 
-    /// Zero-allocation variant of [`Self::forward`] using [`Glm5FfnScratch`], `xq_scratch`, and
-    /// customizable `mat_vec_fn` dispatch, returning `router_tied`.
+    /// Zero-allocation variant of [`Self::forward`] for one column, with [`Glm5FfnScratch`],
+    /// `xq_scratch` and the `mat_vec_fn` dispatch: [`Self::forward_columns_with_ops`] with one
+    /// column. Returns `router_tied`.
     pub fn forward_with_ops<M, E, F>(
         &self,
         x: &[f32],
         xq_scratch: &mut [u8],
         scratch: &mut Glm5FfnScratch,
         out: &mut [f32],
-        mut mat_vec_fn: F,
+        mat_vec_fn: F,
     ) -> Result<bool, E>
+    where
+        E: From<FfnError> + From<M>,
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), M>,
+    {
+        self.forward_columns_with_ops(x, 1, xq_scratch, scratch, out, mat_vec_fn)
+            .map(|tied| tied != 0)
+    }
+
+    /// Zero-allocation variant of [`Self::forward`] for the `columns` columns of one pass, whose
+    /// inputs `inputs` and outputs `outs` hold `hidden` values each. Every column is routed
+    /// first; then the columns are applied in runs whose length a source of experts names when
+    /// it makes the run resident ([`RoutedExpertSource::retain`]), all at once from a stack. A
+    /// column's experts are summed in selection order and the shared expert is added, exactly as
+    /// [`Self::forward_with_ops`] does for one column. Returns how many columns tied in the
+    /// router.
+    pub fn forward_columns_with_ops<M, E, F>(
+        &self,
+        inputs: &[f32],
+        columns: usize,
+        xq_scratch: &mut [u8],
+        scratch: &mut Glm5FfnScratch,
+        outs: &mut [f32],
+        mut mat_vec_fn: F,
+    ) -> Result<usize, E>
     where
         E: From<FfnError> + From<M>,
         F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), M>,
@@ -759,101 +924,147 @@ impl<'a> Glm5Moe<'a> {
         let n_exp = self.router.experts();
         let top_k = self.router.top_k();
         let hidden = self.router.hidden;
-        let e_inter = self.experts.inter;
+        let e_inter = self.experts.inter();
         let s_inter = self.shared.inter();
         let need_inter = e_inter.max(s_inter);
-        check_len("MoE output", hidden, out.len())?;
+        let row = columns
+            .checked_mul(hidden)
+            .ok_or(FfnError::InvalidShape("MoE column count overflows"))?;
+        let routings = columns
+            .checked_mul(top_k)
+            .ok_or(FfnError::InvalidShape("MoE routing count overflows"))?;
+        if columns == 0 {
+            return Err(FfnError::InvalidShape("zero MoE columns").into());
+        }
+        check_len("MoE input columns", row, inputs.len())?;
+        check_len("MoE output columns", row, outs.len())?;
         check_len("MoE expert_out scratch", hidden, scratch.expert_out.len())?;
 
-        let actual_logits = scratch.logits.len();
-        let logits = scratch.logits.get_mut(..n_exp).ok_or(FfnError::Length {
-            name: "MoE router logits scratch",
-            expected: n_exp,
-            actual: actual_logits,
-        })?;
-        let actual_probs = scratch.probs.len();
-        let probs = scratch.probs.get_mut(..n_exp).ok_or(FfnError::Length {
-            name: "MoE router probs scratch",
-            expected: n_exp,
-            actual: actual_probs,
-        })?;
-        let actual_scores = scratch.scores.len();
-        let scores = scratch.scores.get_mut(..n_exp).ok_or(FfnError::Length {
-            name: "MoE router scores scratch",
-            expected: n_exp,
-            actual: actual_scores,
-        })?;
-        let actual_order = scratch.order.len();
-        let order = scratch.order.get_mut(..n_exp).ok_or(FfnError::Length {
-            name: "MoE router order scratch",
-            expected: n_exp,
-            actual: actual_order,
-        })?;
-        let actual_pe = scratch.picked_experts.len();
-        let picked_experts = scratch
-            .picked_experts
-            .get_mut(..top_k)
-            .ok_or(FfnError::Length {
-                name: "MoE picked_experts scratch",
-                expected: top_k,
-                actual: actual_pe,
-            })?;
-        let actual_pw = scratch.picked_weights.len();
-        let picked_weights = scratch
-            .picked_weights
-            .get_mut(..top_k)
-            .ok_or(FfnError::Length {
-                name: "MoE picked_weights scratch",
-                expected: top_k,
-                actual: actual_pw,
-            })?;
-        if scratch.gate.len() < need_inter {
-            return Err(FfnError::Length {
-                name: "MoE gate scratch",
-                expected: need_inter,
-                actual: scratch.gate.len(),
-            }
-            .into());
-        }
-        if scratch.up.len() < need_inter {
-            return Err(FfnError::Length {
-                name: "MoE up scratch",
-                expected: need_inter,
-                actual: scratch.up.len(),
-            }
-            .into());
-        }
-        if scratch.act.len() < need_inter {
-            return Err(FfnError::Length {
-                name: "MoE act scratch",
-                expected: need_inter,
-                actual: scratch.act.len(),
-            }
-            .into());
-        }
-
-        self.router.logits(x, logits)?;
-        let (_divisor, router_tied) = self.router.select_into(
+        let Glm5FfnScratch {
+            gate,
+            up,
+            act,
             logits,
             probs,
             scores,
             order,
             picked_experts,
             picked_weights,
-        )?;
+            expert_out,
+        } = scratch;
+        let logits = room("MoE router logits scratch", logits, n_exp)?;
+        let probs = room("MoE router probs scratch", probs, n_exp)?;
+        let scores = room("MoE router scores scratch", scores, n_exp)?;
+        let order = room("MoE router order scratch", order, n_exp)?;
+        let picked_experts = room("MoE picked_experts scratch", picked_experts, routings)?;
+        let picked_weights = room("MoE picked_weights scratch", picked_weights, routings)?;
+        let gate = room("MoE gate scratch", gate, need_inter)?;
+        let up = room("MoE up scratch", up, need_inter)?;
+        let act = room("MoE act scratch", act, need_inter)?;
 
-        for (i, (&id, &w)) in picked_experts.iter().zip(picked_weights.iter()).enumerate() {
-            let exp = self.experts.expert(id)?;
-            exp.forward_with_ops::<M, E, _>(
-                x,
-                xq_scratch,
-                &mut scratch.gate[..e_inter],
-                &mut scratch.up[..e_inter],
-                &mut scratch.act[..e_inter],
-                &mut scratch.expert_out,
-                &mut mat_vec_fn,
+        let mut tied_columns = 0;
+        for (c, x) in inputs.chunks_exact(hidden).enumerate() {
+            self.router.logits(x, logits)?;
+            let (_, tied) = self.router.select_into(
+                logits,
+                probs,
+                scores,
+                order,
+                &mut picked_experts[c * top_k..(c + 1) * top_k],
+                &mut picked_weights[c * top_k..(c + 1) * top_k],
             )?;
-            for (o, &v) in out.iter_mut().zip(&scratch.expert_out) {
+            tied_columns += usize::from(tied);
+        }
+
+        let ids: &[usize] = picked_experts;
+        let weights: &[f32] = picked_weights;
+        let mut work = ColumnWork {
+            gate,
+            up,
+            act,
+            expert_out,
+        };
+        let mut done = 0;
+        while done < columns {
+            let left = columns - done;
+            let served = match self.experts {
+                RoutedExperts::Sourced(source) => source.retain(ids, top_k, done)?,
+                RoutedExperts::Stacked { .. } => left,
+            };
+            if served == 0 || served > left {
+                return Err(FfnError::Source(format!(
+                    "the source serves {served} of the {left} columns left"
+                ))
+                .into());
+            }
+            let until = done + served;
+            let run_ids = &ids[done * top_k..until * top_k];
+            let run_weights = &weights[done * top_k..until * top_k];
+            let run_inputs = &inputs[done * hidden..until * hidden];
+            let run_outs = &mut outs[done * hidden..until * hidden];
+            let columns_of = run_inputs
+                .chunks_exact(hidden)
+                .zip(run_outs.chunks_exact_mut(hidden))
+                .zip(
+                    run_ids
+                        .chunks_exact(top_k)
+                        .zip(run_weights.chunks_exact(top_k)),
+                );
+            for ((x, out), (ids, weights)) in columns_of {
+                let routing = RoutingOf { ids, weights };
+                self.column_with_ops::<M, E, _>(
+                    x,
+                    routing,
+                    xq_scratch,
+                    &mut work,
+                    out,
+                    &mut mat_vec_fn,
+                )?;
+            }
+            done = until;
+        }
+        Ok(tied_columns)
+    }
+
+    /// One column: its routed experts in selection order, then the shared expert added.
+    fn column_with_ops<M, E, F>(
+        &self,
+        x: &[f32],
+        routing: RoutingOf<'_>,
+        xq_scratch: &mut [u8],
+        work: &mut ColumnWork<'_>,
+        out: &mut [f32],
+        mat_vec_fn: &mut F,
+    ) -> Result<(), E>
+    where
+        E: From<FfnError> + From<M>,
+        F: FnMut(DotMatrix<'_>, &[f32], &mut [u8], &mut [f32]) -> Result<(), M>,
+    {
+        let e_inter = self.experts.inter();
+        let s_inter = self.shared.inter();
+        for (i, (&id, &w)) in routing.ids.iter().zip(routing.weights).enumerate() {
+            // The expert's error is the caller's type `E`; the source only passes a yes or no.
+            let mut failure: Option<E> = None;
+            self.experts
+                .hand_out(id, &mut |expert| match expert.forward_with_ops::<M, E, _>(
+                    x,
+                    xq_scratch,
+                    &mut work.gate[..e_inter],
+                    &mut work.up[..e_inter],
+                    &mut work.act[..e_inter],
+                    work.expert_out,
+                    &mut *mat_vec_fn,
+                ) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        failure = Some(err);
+                        false
+                    }
+                })?;
+            if let Some(err) = failure {
+                return Err(err);
+            }
+            for (o, &v) in out.iter_mut().zip(work.expert_out.iter()) {
                 let weighted = v * w;
                 *o = if i == 0 { weighted } else { *o + weighted };
             }
@@ -861,21 +1072,21 @@ impl<'a> Glm5Moe<'a> {
         self.shared.forward_with_ops::<M, E, _>(
             x,
             xq_scratch,
-            &mut scratch.gate[..s_inter],
-            &mut scratch.up[..s_inter],
-            &mut scratch.act[..s_inter],
-            &mut scratch.expert_out,
-            &mut mat_vec_fn,
+            &mut work.gate[..s_inter],
+            &mut work.up[..s_inter],
+            &mut work.act[..s_inter],
+            work.expert_out,
+            mat_vec_fn,
         )?;
-        for (o, &s) in out.iter_mut().zip(&scratch.expert_out) {
+        for (o, &s) in out.iter_mut().zip(work.expert_out.iter()) {
             *o += s;
         }
-        Ok(router_tied)
+        Ok(())
     }
 
     /// The layer's output for one token (`ffn_out`): routed part plus shared expert.
     pub fn forward(&self, x: &[f32], out: &mut [f32]) -> Result<(), FfnError> {
-        let max_inter = self.experts.inter.max(self.shared.inter());
+        let max_inter = self.experts.inter().max(self.shared.inter());
         let max_cols = self.router.hidden.max(max_inter);
         let xq_len = crate::ggml_dot::max_activation_scratch_bytes(max_cols).unwrap_or(0);
         let mut xq_scratch = vec![0_u8; xq_len];
@@ -1006,6 +1217,487 @@ mod tests {
         let big_router = Glm5Router::new(&big_w, &big_bias, 16, 3, 2.5)?;
         let big_routing = big_router.select(&vec![0.0; big_n])?;
         assert_eq!(big_routing.experts(), &[12, 513, 599]);
+        Ok(())
+    }
+
+    // -- routed experts from a source, and the columns of a pass
+
+    const H: usize = 32;
+    const I: usize = 32;
+    const EXPERTS: usize = 4;
+    const TOP_K: usize = 2;
+
+    /// `len` bytes of a deterministic generator, so no two rows are alike.
+    fn stream(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                u8::try_from(state >> 56).unwrap_or(u8::MAX)
+            })
+            .collect()
+    }
+
+    /// `rows` Q8_0 rows of 32 values (a scale in f16, then the quants), their scales between
+    /// a quarter and four, so every dot is an ordinary number.
+    fn q8_rows(rows: usize, seed: u64) -> Vec<u8> {
+        let mut out = stream(rows * 34, seed);
+        for block in out.as_chunks_mut::<34>().0 {
+            block[1] = 0x38 | (block[1] & 0x07);
+        }
+        out
+    }
+
+    /// `len` values between -2 and 2.
+    fn values(len: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                f32::from(u16::try_from(state >> 48).unwrap_or(u16::MAX) % 1001) / 250.0 - 2.0
+            })
+            .collect()
+    }
+
+    type TestResult = Result<(), FfnError>;
+
+    fn bits(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|value| value.to_bits()).collect()
+    }
+
+    fn stacks<'a>(
+        gate: &'a [u8],
+        up: &'a [u8],
+        down: &'a [u8],
+    ) -> Result<RoutedExperts<'a>, FfnError> {
+        RoutedExperts::new(
+            ExpertStack::new(DotWeight::Q8_0, gate, EXPERTS)?,
+            ExpertStack::new(DotWeight::Q8_0, up, EXPERTS)?,
+            ExpertStack::new(DotWeight::Q8_0, down, EXPERTS)?,
+            H,
+            I,
+            7.0,
+        )
+    }
+
+    fn shared_expert<'a>(
+        gate: &'a [u8],
+        up: &'a [u8],
+        down: &'a [u8],
+    ) -> Result<SwiGlu<'a>, FfnError> {
+        SwiGlu::new(
+            DotMatrix::new(DotWeight::Q8_0, gate),
+            DotMatrix::new(DotWeight::Q8_0, up),
+            DotMatrix::new(DotWeight::Q8_0, down),
+            H,
+            I,
+            7.0,
+        )
+    }
+
+    fn scratch_bytes() -> usize {
+        crate::ggml_dot::max_activation_scratch_bytes(H.max(I)).unwrap_or(0)
+    }
+
+    #[test]
+    fn one_column_through_the_columns_of_a_pass_equals_the_single_column_forward() -> TestResult {
+        let router_w = values(EXPERTS * H, 1);
+        let router_b = values(EXPERTS, 2);
+        let gate = q8_rows(EXPERTS * I, 3);
+        let up = q8_rows(EXPERTS * I, 4);
+        let down = q8_rows(EXPERTS * H, 5);
+        let (sh1_gate, sh1_up, sh1_down) = (q8_rows(I, 6), q8_rows(I, 7), q8_rows(H, 8));
+        let shared = shared_expert(&sh1_gate, &sh1_up, &sh1_down)?;
+        let router = Glm5Router::new(&router_w, &router_b, H, TOP_K, 2.5)?;
+        let moe = Glm5Moe::new(router, stacks(&gate, &up, &down)?, shared)?;
+        let inputs = values(5 * H, 9);
+        let mut xq = vec![0_u8; scratch_bytes()];
+
+        // One column at a time, as the single-column forward does it.
+        let mut one = Glm5FfnScratch::new(H, I, EXPERTS, TOP_K);
+        let mut column = vec![0.0; H];
+        let mut alone = Vec::new();
+        let mut tied = 0;
+        for x in inputs.as_chunks::<H>().0 {
+            tied += usize::from(moe.forward_with_ops::<_, FfnError, _>(
+                x,
+                &mut xq,
+                &mut one,
+                &mut column,
+                |m, xin, xq, dst| m.mat_vec_with_scratch(xin, xq, dst),
+            )?);
+            alone.extend(bits(&column));
+        }
+        // The same columns in one call: every one routed first, then applied.
+        let mut batch = Glm5FfnScratch::with_columns(H, I, EXPERTS, TOP_K, 5);
+        let mut outs = vec![0.0; 5 * H];
+        let tied_columns = moe.forward_columns_with_ops::<_, FfnError, _>(
+            &inputs,
+            5,
+            &mut xq,
+            &mut batch,
+            &mut outs,
+            |m, xin, xq, dst| m.mat_vec_with_scratch(xin, xq, dst),
+        )?;
+        assert_eq!(tied_columns, tied);
+        assert_eq!(bits(&outs), alone);
+        // And the allocating reference agrees, column by column.
+        assert!(outs.iter().any(|value| *value != 0.0));
+        for (x, out) in inputs
+            .as_chunks::<H>()
+            .0
+            .iter()
+            .zip(outs.as_chunks::<H>().0)
+        {
+            let mut reference = vec![0.0; H];
+            moe.forward(x, &mut reference)?;
+            assert_eq!(bits(out), bits(&reference));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_columns_that_tie_in_the_router_are_counted() -> TestResult {
+        let zeros = vec![0.0; EXPERTS * H];
+        let (gate, up, down) = (
+            q8_rows(EXPERTS * I, 51),
+            q8_rows(EXPERTS * I, 52),
+            q8_rows(EXPERTS * H, 53),
+        );
+        let (shared_gate, shared_up, shared_down) =
+            (q8_rows(I, 54), q8_rows(I, 55), q8_rows(H, 56));
+        let shared = shared_expert(&shared_gate, &shared_up, &shared_down)?;
+        let inputs = values(3 * H, 57);
+        let run = |bias: &[f32]| -> Result<usize, FfnError> {
+            let router = Glm5Router::new(&zeros, bias, H, TOP_K, 2.5)?;
+            let moe = Glm5Moe::new(router, stacks(&gate, &up, &down)?, shared)?;
+            let mut xq = vec![0_u8; scratch_bytes()];
+            let mut scratch = Glm5FfnScratch::with_columns(H, I, EXPERTS, TOP_K, 3);
+            let mut outs = vec![0.0; 3 * H];
+            moe.forward_columns_with_ops::<_, FfnError, _>(
+                &inputs,
+                3,
+                &mut xq,
+                &mut scratch,
+                &mut outs,
+                |m, xin, xq, dst| m.mat_vec_with_scratch(xin, xq, dst),
+            )
+        };
+        // With no logits, the bias alone scores: experts 0 and 1 tie at the cut of every column.
+        assert_eq!(run(&[0.25, 0.25, 0.0, 0.0])?, 3);
+        assert_eq!(run(&[0.4, 0.3, 0.2, 0.1])?, 0);
+        Ok(())
+    }
+
+    /// A source over stacks that serves at most `run` columns at a time and writes down what
+    /// it is asked, so a test reads the order the MoE block works in.
+    #[derive(Debug)]
+    struct Recording<'a> {
+        gate: ExpertStack<'a>,
+        up: ExpertStack<'a>,
+        down: ExpertStack<'a>,
+        run: usize,
+        log: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl<'a> Recording<'a> {
+        fn new(gate: &'a [u8], up: &'a [u8], down: &'a [u8], run: usize) -> Result<Self, FfnError> {
+            Ok(Self {
+                gate: ExpertStack::new(DotWeight::Q8_0, gate, EXPERTS)?,
+                up: ExpertStack::new(DotWeight::Q8_0, up, EXPERTS)?,
+                down: ExpertStack::new(DotWeight::Q8_0, down, EXPERTS)?,
+                run,
+                log: std::cell::RefCell::new(Vec::new()),
+            })
+        }
+    }
+
+    impl RoutedExpertSource for Recording<'_> {
+        fn experts(&self) -> usize {
+            EXPERTS
+        }
+
+        fn hidden(&self) -> usize {
+            H
+        }
+
+        fn inter(&self) -> usize {
+            I
+        }
+
+        fn retain(&self, ids: &[usize], top_k: usize, from: usize) -> Result<usize, FfnError> {
+            let columns = ids.len() / top_k;
+            let served = self.run.min(columns - from);
+            self.log
+                .borrow_mut()
+                .push(format!("retain {from}..{}", from + served));
+            Ok(served)
+        }
+
+        fn expert(
+            &self,
+            id: usize,
+            apply: &mut dyn FnMut(SwiGlu<'_>) -> bool,
+        ) -> Result<(), FfnError> {
+            self.log.borrow_mut().push(format!("expert {id}"));
+            apply(stacked_expert(
+                &self.gate, &self.up, &self.down, H, I, 7.0, id,
+            )?);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_source_names_the_runs_and_every_column_keeps_its_routers_order() -> TestResult {
+        let router_w = values(EXPERTS * H, 11);
+        let router_b = values(EXPERTS, 12);
+        let router = Glm5Router::new(&router_w, &router_b, H, TOP_K, 2.5)?;
+        let gate = q8_rows(EXPERTS * I, 13);
+        let up = q8_rows(EXPERTS * I, 14);
+        let down = q8_rows(EXPERTS * H, 15);
+        let (sh2_gate, sh2_up, sh2_down) = (q8_rows(I, 16), q8_rows(I, 17), q8_rows(H, 18));
+        let shared = shared_expert(&sh2_gate, &sh2_up, &sh2_down)?;
+        let stacked = Glm5Moe::new(router, stacks(&gate, &up, &down)?, shared)?;
+        let source = Recording::new(&gate, &up, &down, 2)?;
+        let moe = Glm5Moe::new(router, RoutedExperts::sourced(&source), shared)?;
+        let inputs = values(5 * H, 19);
+        let mut xq = vec![0_u8; scratch_bytes()];
+
+        // What the block must do: retain two columns, apply each in its router's order, and so
+        // on until the five are applied.
+        let mut expected = Vec::new();
+        let mut routings = Vec::new();
+        for x in inputs.as_chunks::<H>().0 {
+            routings.push(moe.router().route(x)?);
+        }
+        for (r, run) in routings.chunks(2).enumerate() {
+            let from = 2 * r;
+            expected.push(format!("retain {from}..{}", from + run.len()));
+            for routing in run {
+                for &id in routing.experts() {
+                    expected.push(format!("expert {id}"));
+                }
+            }
+        }
+
+        let mut batch = Glm5FfnScratch::with_columns(H, I, EXPERTS, TOP_K, 5);
+        let mut outs = vec![0.0; 5 * H];
+        moe.forward_columns_with_ops::<_, FfnError, _>(
+            &inputs,
+            5,
+            &mut xq,
+            &mut batch,
+            &mut outs,
+            |m, xin, xq, dst| m.mat_vec_with_scratch(xin, xq, dst),
+        )?;
+        assert_eq!(*source.log.borrow(), expected);
+
+        // The same bytes through the source: the stacked block gives the same columns, in one
+        // call and one column at a time.
+        let mut from_stacks = vec![0.0; 5 * H];
+        stacked.forward_columns_with_ops::<_, FfnError, _>(
+            &inputs,
+            5,
+            &mut xq,
+            &mut batch,
+            &mut from_stacks,
+            |m, xin, xq, dst| m.mat_vec_with_scratch(xin, xq, dst),
+        )?;
+        assert_eq!(bits(&outs), bits(&from_stacks));
+        let mut one = Glm5FfnScratch::new(H, I, EXPERTS, TOP_K);
+        for (x, out) in inputs
+            .as_chunks::<H>()
+            .0
+            .iter()
+            .zip(outs.as_chunks::<H>().0)
+        {
+            let mut column = vec![0.0; H];
+            stacked.forward_with_ops::<_, FfnError, _>(
+                x,
+                &mut xq,
+                &mut one,
+                &mut column,
+                |m, xin, xq, dst| m.mat_vec_with_scratch(xin, xq, dst),
+            )?;
+            assert_eq!(bits(out), bits(&column));
+        }
+        // The routed part alone comes through the source too.
+        let mut routed = vec![0.0; H];
+        let mut from_stacks_only = vec![0.0; H];
+        moe.routed(&routings[3], &inputs[3 * H..4 * H], &mut routed)?;
+        stacked.routed(&routings[3], &inputs[3 * H..4 * H], &mut from_stacks_only)?;
+        assert_eq!(bits(&routed), bits(&from_stacks_only));
+        Ok(())
+    }
+
+    /// A source that serves `served` columns at a time and has nothing resident.
+    #[derive(Debug)]
+    struct Serving(usize);
+
+    impl RoutedExpertSource for Serving {
+        fn experts(&self) -> usize {
+            EXPERTS
+        }
+
+        fn hidden(&self) -> usize {
+            H
+        }
+
+        fn inter(&self) -> usize {
+            I
+        }
+
+        fn retain(&self, _ids: &[usize], _top_k: usize, _from: usize) -> Result<usize, FfnError> {
+            Ok(self.0)
+        }
+
+        fn expert(
+            &self,
+            _id: usize,
+            _apply: &mut dyn FnMut(SwiGlu<'_>) -> bool,
+        ) -> Result<(), FfnError> {
+            Err(FfnError::Source("nothing is resident".to_owned()))
+        }
+    }
+
+    #[test]
+    fn a_source_that_serves_no_column_or_more_than_are_left_is_an_error() -> TestResult {
+        let router_w = values(EXPERTS * H, 21);
+        let router_b = values(EXPERTS, 22);
+        let router = Glm5Router::new(&router_w, &router_b, H, TOP_K, 2.5)?;
+        let (sh3_gate, sh3_up, sh3_down) = (q8_rows(I, 23), q8_rows(I, 24), q8_rows(H, 25));
+        let shared = shared_expert(&sh3_gate, &sh3_up, &sh3_down)?;
+        let inputs = values(2 * H, 26);
+        let mut xq = vec![0_u8; scratch_bytes()];
+        for (served, why) in [(0, "serves 0 of the 2"), (3, "serves 3 of the 2")] {
+            let source = Serving(served);
+            let moe = Glm5Moe::new(router, RoutedExperts::sourced(&source), shared)?;
+            let mut scratch = Glm5FfnScratch::with_columns(H, I, EXPERTS, TOP_K, 2);
+            let mut outs = vec![0.0; 2 * H];
+            let refused = moe.forward_columns_with_ops::<_, FfnError, _>(
+                &inputs,
+                2,
+                &mut xq,
+                &mut scratch,
+                &mut outs,
+                |m, xin, xq, dst| m.mat_vec_with_scratch(xin, xq, dst),
+            );
+            assert!(
+                matches!(&refused, Err(FfnError::Source(text)) if text.contains(why)),
+                "{refused:?}"
+            );
+        }
+        // One column retained, none to hand out: the source's own reason comes back.
+        let source = Serving(1);
+        let moe = Glm5Moe::new(router, RoutedExperts::sourced(&source), shared)?;
+        let mut scratch = Glm5FfnScratch::new(H, I, EXPERTS, TOP_K);
+        let mut out = vec![0.0; H];
+        let refused = moe.forward_with_ops::<_, FfnError, _>(
+            &inputs[..H],
+            &mut xq,
+            &mut scratch,
+            &mut out,
+            |m, xin, xq, dst| m.mat_vec_with_scratch(xin, xq, dst),
+        );
+        assert_eq!(
+            refused,
+            Err(FfnError::Source("nothing is resident".to_owned()))
+        );
+        let mut outs = vec![0.0; 2 * H];
+        // A layer's scratch sized for one column does not hold two columns' routings.
+        let source = Serving(2);
+        let moe = Glm5Moe::new(router, RoutedExperts::sourced(&source), shared)?;
+        let refused = moe.forward_columns_with_ops::<_, FfnError, _>(
+            &inputs,
+            2,
+            &mut xq,
+            &mut scratch,
+            &mut outs,
+            |m, xin, xq, dst| m.mat_vec_with_scratch(xin, xq, dst),
+        );
+        assert_eq!(
+            refused,
+            Err(FfnError::Length {
+                name: "MoE picked_experts scratch",
+                expected: 2 * TOP_K,
+                actual: TOP_K,
+            })
+        );
+        Ok(())
+    }
+
+    /// A source with the widths it is given.
+    #[derive(Debug)]
+    struct Shaped(usize, usize);
+
+    impl RoutedExpertSource for Shaped {
+        fn experts(&self) -> usize {
+            self.0
+        }
+
+        fn hidden(&self) -> usize {
+            self.1
+        }
+
+        fn inter(&self) -> usize {
+            I
+        }
+
+        fn retain(&self, _ids: &[usize], _top_k: usize, _from: usize) -> Result<usize, FfnError> {
+            Ok(1)
+        }
+
+        fn expert(
+            &self,
+            _id: usize,
+            _apply: &mut dyn FnMut(SwiGlu<'_>) -> bool,
+        ) -> Result<(), FfnError> {
+            Err(FfnError::Source("nothing is resident".to_owned()))
+        }
+    }
+
+    #[test]
+    fn a_source_has_to_agree_with_the_router_on_its_experts_and_width() -> TestResult {
+        let router_w = values(EXPERTS * H, 31);
+        let router_b = values(EXPERTS, 32);
+        let router = Glm5Router::new(&router_w, &router_b, H, TOP_K, 2.5)?;
+        let (sh4_gate, sh4_up, sh4_down) = (q8_rows(I, 33), q8_rows(I, 34), q8_rows(H, 35));
+        let shared = shared_expert(&sh4_gate, &sh4_up, &sh4_down)?;
+        let few = Glm5Moe::new(
+            router,
+            RoutedExperts::sourced(&Shaped(EXPERTS - 1, H)),
+            shared,
+        )
+        .err();
+        assert_eq!(
+            few,
+            Some(FfnError::Length {
+                name: "routed experts",
+                expected: EXPERTS,
+                actual: EXPERTS - 1,
+            })
+        );
+        let narrow = Glm5Moe::new(
+            router,
+            RoutedExperts::sourced(&Shaped(EXPERTS, H - 1)),
+            shared,
+        )
+        .err();
+        assert_eq!(
+            narrow,
+            Some(FfnError::Length {
+                name: "routed expert width",
+                expected: H,
+                actual: H - 1,
+            })
+        );
+        let moe = Glm5Moe::new(router, RoutedExperts::sourced(&Shaped(EXPERTS, H)), shared)?;
+        assert_eq!(moe.num_experts(), EXPERTS);
+        assert_eq!(moe.expert_inter(), I);
         Ok(())
     }
 }

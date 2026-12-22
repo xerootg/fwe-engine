@@ -25,7 +25,8 @@
 //!   use frequency, ties going to the least recently used. Frequencies grow by `2^(t / h)` per
 //!   planned use and are rescaled by `2^(-t / h)` whenever the clock `t` (unique ids planned since
 //!   the last rescale) reaches the half-life `h`. Under LFU the fork's second-chance counter is
-//!   kept but never read by the victim search, so LFU has no second-chance parameter here.
+//!   kept but never read by the victim search, so LFU has no second-chance parameter here. Every
+//!   slot the bank gives to another expert's record is counted ([`ExpertBank::evictions`]).
 //! - **Protection.** The experts selected in the last four distinct cached layers looked up may
 //!   still be read by the accelerator, so LFU never evicts them ([`ExpertBank::select`]).
 //! - **Scan resistance.** A plan with `promote == false` (a prefill batch) into a full group
@@ -145,6 +146,18 @@ impl BankGroupLayout {
     #[must_use]
     pub fn layers(&self) -> &[u32] {
         &self.layers
+    }
+
+    /// The expert's tensor bytes.
+    #[must_use]
+    pub const fn payload_bytes(&self) -> u64 {
+        self.payload_bytes
+    }
+
+    /// The store record that carries an expert's bytes.
+    #[must_use]
+    pub const fn record_bytes(&self) -> u64 {
+        self.record_bytes
     }
 }
 
@@ -494,6 +507,8 @@ struct GroupBank {
     tail: u32,
     /// Slots that hold an assignment; the group is full when this is `n_slots`.
     n_filled: u32,
+    /// Records whose slots the group gave to other experts since the bank was made.
+    evictions: u64,
     /// `[n_slots]` reprieves left (LRU with second chance).
     chance: Vec<u8>,
     /// `[layers * n_expert]` decayed use frequency (LFU).
@@ -522,6 +537,7 @@ impl GroupBank {
             head: if n == 0 { NIL } else { 0 },
             tail: if n == 0 { NIL } else { n - 1 },
             n_filled: 0,
+            evictions: 0,
             chance: vec![0; n as usize],
             frequency: vec![0.0; if lfu { keys } else { 0 }],
             clock: 0,
@@ -669,6 +685,19 @@ impl ExpertBank {
             }
         }
         selected
+    }
+
+    /// Records whose slots group `group` gave to other experts since the bank was made, or
+    /// `None` for a group the bank lacks.
+    #[must_use]
+    pub fn evictions(&self, group: usize) -> Option<u64> {
+        self.groups.get(group).map(|group| group.evictions)
+    }
+
+    /// Records whose slots the bank gave to other experts since it was made, every group.
+    #[must_use]
+    pub fn evicted(&self) -> u64 {
+        self.groups.iter().map(|group| group.evictions).sum()
     }
 
     /// Whether `layer`'s group holds bank slots (`n_slots > 0`).
@@ -934,6 +963,7 @@ impl ExpertBank {
                     g.n_filled += 1;
                 } else {
                     g.slot_of[old as usize] = NIL;
+                    g.evictions += 1;
                 }
                 g.key_of[s as usize] = key;
                 g.slot_of[base + e as usize] = s;
@@ -1295,6 +1325,27 @@ mod tests {
         assert_eq!(b.resident_slot(0, 0)?, Some(0));
         assert_eq!(b.resident_slot(0, 1)?, None);
         assert_eq!(fills, [Fill { expert: 2, slot: 1 }]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_group_counts_the_records_whose_slots_it_gives_away() -> TestResult {
+        let mut b = bank(2, 2, EvictionPolicy::Lru { second_chance: 0 })?;
+        assert_eq!(
+            (b.evictions(0), b.evictions(1), b.evicted()),
+            (Some(0), None, 0)
+        );
+        // Free slots are taken; no record is given away.
+        plan_landed(&mut b, 0, &[0], true)?;
+        plan_landed(&mut b, 0, &[1], true)?;
+        assert_eq!(b.evictions(0), Some(0));
+        // Both slots hold a record, so each further fill gives one away.
+        plan_landed(&mut b, 0, &[2], true)?;
+        plan_landed(&mut b, 1, &[3], true)?;
+        assert_eq!(
+            (b.evictions(0), b.evictions(1), b.evicted()),
+            (Some(2), None, 2)
+        );
         Ok(())
     }
 

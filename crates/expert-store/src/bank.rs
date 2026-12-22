@@ -211,6 +211,12 @@ impl StoreBank {
         &self.bank
     }
 
+    /// Records whose slots the bank gave to other experts since it was opened, every group.
+    #[must_use]
+    pub fn evictions(&self) -> u64 {
+        self.bank.evicted()
+    }
+
     /// The region the records live in.
     #[must_use]
     pub fn region(&self) -> &BankRegion {

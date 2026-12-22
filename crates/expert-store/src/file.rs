@@ -37,6 +37,27 @@ impl IoMode {
     }
 }
 
+/// Tells the kernel that the pages of `[offset, offset + len)` of an open store file, which a
+/// read brought into the page cache, are not needed again (`posix_fadvise(POSIX_FADV_DONTNEED)`),
+/// so a check that read a few records leaves them out of the cache. The hint is advisory and
+/// never fails the caller; nothing happens for an empty range.
+pub fn release_pages(file: &File, offset: u64, len: u64) -> Result<(), Error> {
+    use std::os::fd::AsRawFd;
+
+    let offset = libc::off_t::try_from(offset).map_err(|_| Error::SizeOverflow)?;
+    let len = libc::off_t::try_from(len).map_err(|_| Error::SizeOverflow)?;
+    if len == 0 {
+        return Ok(());
+    }
+    // SAFETY: `posix_fadvise` only reads its scalar arguments; the descriptor belongs to the
+    // open `File` borrowed for the duration of the call. The return value is deliberately
+    // ignored: the hint must never fail the check that precedes it.
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_DONTNEED);
+    }
+    Ok(())
+}
+
 /// An open, validated K3XS v1 store file, read a whole record at a time.
 ///
 /// A short read, an I/O error or a record past the end of the file is an error; nothing partial

@@ -406,3 +406,18 @@ fn a_bank_without_slots_serves_every_lookup_outside_the_bank() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn releasing_the_pages_of_a_range_never_fails_and_a_range_past_any_file_is_refused() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("pages.bin");
+    std::fs::write(&path, [7_u8; 8192])?;
+    let file = std::fs::File::open(&path)?;
+    fwe_expert_store::file::release_pages(&file, 4096, 4096)?;
+    fwe_expert_store::file::release_pages(&file, 0, 0)?;
+    assert!(matches!(
+        fwe_expert_store::file::release_pages(&file, u64::MAX, 1),
+        Err(fwe_expert_store::Error::SizeOverflow)
+    ));
+    Ok(())
+}
