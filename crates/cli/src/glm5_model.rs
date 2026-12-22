@@ -772,12 +772,8 @@ impl<'a> TensorLoader<'a> {
         expected_out: usize,
         num_experts: usize,
     ) -> Result<MappedDot, Glm5GgufError> {
-        let mapped = self.check_experts_3d(name, expected_in, expected_out, num_experts)?;
-        let ggml_type = self
-            .map
-            .tensor(name)
-            .ok_or_else(|| Glm5GgufError::MissingTensor(name.to_owned()))?
-            .ggml_type();
+        let (mapped, ggml_type) =
+            self.check_experts_3d(name, expected_in, expected_out, num_experts)?;
         let bytes = self.map.bytes(mapped.slice)?.len();
         self.records.push(LoadedGlm5Tensor {
             name: name.to_owned(),
@@ -791,14 +787,14 @@ impl<'a> TensorLoader<'a> {
 
     /// Checks that the expert tensor `name` is what a layer's matrix has to be: `num_experts`
     /// matrices of `expected_out` rows and `expected_in` columns, in a type a dot can read, with
-    /// exactly those bytes. Binds nothing.
+    /// exactly those bytes, and the type it is stored in. Binds nothing.
     fn check_experts_3d(
         &self,
         name: &str,
         expected_in: usize,
         expected_out: usize,
         num_experts: usize,
-    ) -> Result<MappedDot, Glm5GgufError> {
+    ) -> Result<(MappedDot, GgmlType), Glm5GgufError> {
         let expected_dims = [expected_in as u64, expected_out as u64, num_experts as u64];
         let info = self
             .map
@@ -838,7 +834,7 @@ impl<'a> TensorLoader<'a> {
                 actual: bytes.len(),
             });
         }
-        Ok(MappedDot { weight, slice })
+        Ok((MappedDot { weight, slice }, ggml_type))
     }
 }
 
@@ -898,7 +894,7 @@ impl Glm5GgufModel {
         let hc_in = HC_STREAMS
             .checked_mul(hidden)
             .ok_or(Glm5GgufError::DimensionOverflow)?;
-        let from_store = match store {
+        let mut from_store = match store {
             Some(store) => Some(
                 BankedExperts::open(store, &config, threads).map_err(Glm5GgufError::ExpertStore)?,
             ),
@@ -1084,7 +1080,7 @@ impl Glm5GgufModel {
                     // bank, which was checked against this GGUF before anything loaded: none of
                     // their bytes is bound here. Their shapes are checked all the same, since a
                     // tensor laid out another way would be served with wrong bytes.
-                    let experts = match &from_store {
+                    let experts = match &mut from_store {
                         None => MoeExperts::Stacked {
                             gate: loader.load_experts_3d(
                                 &p("ffn_gate_exps.weight"),

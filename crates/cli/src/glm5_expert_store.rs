@@ -40,7 +40,7 @@ use fwe_formats::gguf::ShardedGgufFile;
 const SAMPLE: ExpertSample = ExpertSample::OnePerLayer;
 
 const POISONED: &str = "the expert bank's lock was poisoned by a panic";
-const HELD: &str = "the layer's experts were asked for while one of them was being handed out";
+const HELD: &str = "the bank was asked while one of its layers was handing out an expert";
 
 /// How the bank is sized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,21 +171,20 @@ pub(crate) fn check(
     let path = options.path.display();
     let store = ExpertStore::open(&options.path)
         .map_err(|err| format!("`--expert-store {path}`: {err}"))?;
-    StoreLayout::plan(gguf)
-        .map_err(|err| format!("this GGUF's routed experts cannot go into a store: {err}"))?;
-    let report = match verify_store(&store, gguf, SAMPLE) {
-        Ok(report) => report,
-        Err(StoreError::Gguf(err)) => {
-            return Err(format!(
-                "this GGUF's routed experts could not be read to compare them with `--expert-store {path}`: {err}"
-            ));
+    // The comparison plans the GGUF first, and its error says whose it is: the plan's and the
+    // GGUF's read errors are the GGUF's, the rest the store's.
+    let report = verify_store(&store, gguf, SAMPLE).map_err(|err| match err {
+        StoreError::NoExperts
+        | StoreError::BadExpertTensor { .. }
+        | StoreError::IncompleteLayer { .. }
+        | StoreError::ExpertCountMismatch { .. } => {
+            format!("this GGUF's routed experts cannot go into a store: {err}")
         }
-        Err(err) => {
-            return Err(format!(
-                "`--expert-store {path}` does not hold this GGUF's routed experts: {err}"
-            ));
+        StoreError::Gguf(err) => {
+            format!("this GGUF's routed experts could not be read to compare them with `--expert-store {path}`: {err}")
         }
-    };
+        err => format!("`--expert-store {path}` does not hold this GGUF's routed experts: {err}"),
+    })?;
     let release = || format!("`--expert-store {path}`: releasing the pages its check read");
     release_gguf_pages(&store, gguf, SAMPLE).map_err(|err| format!("{}: {err}", release()))?;
     let file =
@@ -271,10 +270,10 @@ struct BankState {
 
 /// The bank of one model, the file its fills read, and the bank as it was opened.
 ///
-/// The bank is behind a lock because a layer hands its experts out through a shared reference:
-/// a plan with its fill is one step under the lock, and an expert is handed out under it. One
-/// thread runs the model, so a lock that is held when a source asks for it is held by that
-/// source's own caller, and the ask fails instead of waiting for it.
+/// Every layer's source shares this one lock: a plan with its fill is one step under it, and an
+/// expert is handed out under it. One thread runs the model, so a lock that is held when a
+/// source asks for it is held by a hand-out the ask is inside, this layer's or another layer's,
+/// and the ask fails instead of waiting for it.
 #[derive(Debug)]
 struct Bank {
     state: Mutex<BankState>,
@@ -395,7 +394,7 @@ impl Bank {
 }
 
 /// One matrix of a record: how it is quantized and where it lies in the record.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Part {
     weight: DotWeight,
     range: Range<usize>,
@@ -457,7 +456,7 @@ impl Part {
 
 /// The routed experts of one MoE layer, served from the store's bank. A layer's weights hold
 /// their own, so handing a layer out needs no lookup and can meet no absence.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct BankedLayer {
     bank: Arc<Bank>,
     layer: u32,
@@ -500,7 +499,9 @@ impl BankedLayer {
         })
     }
 
-    /// What the run did through the bank so far.
+    /// What the run did through the bank so far. It waits for the lock instead of failing, so
+    /// it must not be asked for from inside a hand-out: the load summary asks, after the load,
+    /// and the end of the run asks, and nothing else does.
     pub(crate) fn stats(&self) -> ExpertStoreStats {
         let state = self
             .bank
@@ -518,9 +519,10 @@ impl BankedLayer {
         }
     }
 
-    /// The bank, or why it cannot be had: a lock that is held belongs to this source's own
-    /// caller, since one thread runs the model, so the source is asked from inside the expert it
-    /// is handing out, and that is an error rather than a wait that never ends.
+    /// The bank, or why it cannot be had. The lock is taken without waiting: one thread runs
+    /// the model, so a lock that is held is held by a hand-out this ask is inside, this layer's
+    /// or another layer's over the same bank, and that is an error rather than a wait that never
+    /// ends. A lock a panic left behind is named too.
     fn lock(&self) -> Result<MutexGuard<'_, BankState>, FfnError> {
         self.bank.state.try_lock().map_err(|held| match held {
             TryLockError::Poisoned(_) => FfnError::Source(POISONED.to_owned()),
@@ -670,7 +672,8 @@ impl BankedExperts {
         threads: NonZeroUsize,
     ) -> Result<Self, String> {
         let bank = Arc::new(Bank::open(checked, config, threads)?);
-        let mut sources = vec![None; bank.group_of.len()];
+        let mut sources: Vec<Option<BankedLayer>> =
+            (0..bank.group_of.len()).map(|_| None).collect();
         for layer in checked.layout.layers() {
             let at = layer.layer() as usize;
             if at >= config.spec().layers() {
@@ -687,13 +690,15 @@ impl BankedExperts {
     }
 
     /// The source of the routed experts of model layer `layer`, for the layer's weights to
-    /// hold. A layer the store holds no experts for is an error.
-    pub(crate) fn take(&self, layer: usize) -> Result<BankedLayer, String> {
+    /// hold. Handing a layer out moves its source, so a layer is handed out once; a layer that
+    /// has no source is an error.
+    pub(crate) fn take(&mut self, layer: usize) -> Result<BankedLayer, String> {
         self.sources
-            .get(layer)
-            .and_then(Option::as_ref)
-            .cloned()
-            .ok_or_else(|| format!("the store holds no experts for layer {layer}"))
+            .get_mut(layer)
+            .and_then(Option::take)
+            .ok_or_else(|| {
+                format!("layer {layer} has no source in this store: the store holds no experts for it, or they were handed out already")
+            })
     }
 }
 
@@ -1076,36 +1081,74 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn asking_a_layer_for_its_experts_while_it_hands_one_out_is_an_error_and_not_a_wait()
-    -> TestResult {
-        let fixture = fixture()?;
-        let open = ShardedGgufFile::open(&fixture.gguf)?;
+    /// The banked experts of the tiny model over a bank of nine records a group, and the
+    /// directory that keeps their files.
+    fn banked() -> Result<(tempfile::TempDir, BankedExperts), Box<dyn std::error::Error>> {
+        let Fixture { dir, gguf, store } = fixture()?;
+        let open = ShardedGgufFile::open(&gguf)?;
         let config = open.extract_glm5_config()?;
-        let options = ExpertStoreOptions::new(fixture.store.clone(), None, Some(records(9)?))?;
+        let options = ExpertStoreOptions::new(store, None, Some(records(9)?))?;
         let banked = BankedExperts::open(&check(&options, &open)?, &config, NonZeroUsize::MIN)?;
-        let source = banked.take(3)?;
-        let column = [0, 1, 2, 3, 4, 5, 6, 7];
-        assert_eq!(source.retain(&column, column.len(), 0)?, 1);
-        // From inside the expert it is handing out, the layer is asked again: each ask fails
-        // at once with its own reason, and the expert it was handing out is still applied.
-        let mut asked = Vec::new();
-        let handed = source.expert(0, &mut |_expert| {
-            asked.push(source.expert(1, &mut |_| true).err());
-            asked.push(source.retain(&column, column.len(), 0).err());
-            true
-        });
-        assert_eq!(handed, Ok(()));
-        let reasons: Vec<String> = asked
+        Ok((dir, banked))
+    }
+
+    fn reasons(asked: Vec<Option<FfnError>>) -> Vec<String> {
+        asked
             .into_iter()
             .map(|asked| match asked {
                 Some(FfnError::Source(why)) => why,
                 other => format!("{other:?}"),
             })
-            .collect();
-        assert_eq!(reasons, [HELD, HELD]);
-        // Outside it, the layer answers again.
+            .collect()
+    }
+
+    #[test]
+    fn asking_the_bank_for_its_experts_while_a_layer_hands_one_out_is_an_error_and_not_a_wait()
+    -> TestResult {
+        let (_dir, mut banked) = banked()?;
+        let source = banked.take(3)?;
+        let other = banked.take(4)?;
+        let column = [0, 1, 2, 3, 4, 5, 6, 7];
+        assert_eq!(source.retain(&column, column.len(), 0)?, 1);
+        // From inside the expert it is handing out, the bank is asked again: for the same
+        // layer, for another, and for a run of columns. Each ask fails at once with the one
+        // reason that is true, and the expert it was handing out is still applied.
+        let mut asked = Vec::new();
+        let handed = source.expert(0, &mut |_expert| {
+            asked.push(source.expert(1, &mut |_| true).err());
+            asked.push(source.retain(&column, column.len(), 0).err());
+            asked.push(other.expert(1, &mut |_| true).err());
+            true
+        });
+        assert_eq!(handed, Ok(()));
+        assert_eq!(reasons(asked), [HELD, HELD, HELD]);
+        // Outside it, both layers answer again.
         assert_eq!(source.expert(1, &mut |_| true), Ok(()));
+        assert_eq!(other.retain(&column, column.len(), 0)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_panic_inside_a_hand_out_poisons_the_bank_and_the_next_ask_names_it() -> TestResult {
+        let (_dir, mut banked) = banked()?;
+        let source = banked.take(3)?;
+        let column = [0, 1, 2, 3, 4, 5, 6, 7];
+        assert_eq!(source.retain(&column, column.len(), 0)?, 1);
+        // The closure panics while the layer holds the bank. The panic is caught here, and its
+        // message is printed by the test thread all the same.
+        let empty: Vec<u8> = Vec::new();
+        let panicking = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            source.expert(0, &mut |_| {
+                let _ = empty[0];
+                true
+            })
+        }));
+        assert!(panicking.is_err());
+        // The next asks name the panic, not an expert being handed out.
+        let why = source.expert(0, &mut |_| true).err();
+        assert_eq!(why, Some(FfnError::Source(POISONED.to_owned())));
+        let why = source.retain(&column, column.len(), 0).err();
+        assert_eq!(why, Some(FfnError::Source(POISONED.to_owned())));
         Ok(())
     }
 

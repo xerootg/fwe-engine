@@ -2598,6 +2598,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_expert_store_is_refused_for_an_architecture_without_it_and_for_a_bundle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        // Never opened: both refusals come before the store is looked at.
+        let options = crate::glm5_expert_store::ExpertStoreOptions::new(
+            dir.path().join("unused.k3xs"),
+            None,
+            std::num::NonZeroU32::new(1),
+        )?;
+        let q35_path = dir.path().join("store_refused_q35.gguf");
+        crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
+        let refused = |registry: &ModelLoaderRegistry,
+                       path: &std::path::Path|
+         -> Result<String, Box<dyn std::error::Error>> {
+            Ok(
+                match registry.load_path(
+                    path,
+                    1,
+                    16,
+                    None,
+                    0,
+                    None,
+                    false,
+                    true,
+                    false,
+                    Some(&options),
+                ) {
+                    Ok(_) => "loaded".to_owned(),
+                    Err(err) => err.to_string(),
+                },
+            )
+        };
+        assert_eq!(
+            refused(&ModelLoaderRegistry::builtin()?, &q35_path)?,
+            "`--expert-store` is not supported for architecture `qwen35`"
+        );
+        // A bundle is refused for an architecture that serves stores too.
+        let bundle_dir = dir.path().join("store_refused.fwe");
+        {
+            let mut src_gguf = GgufFile::open(&q35_path)?;
+            let src_tok = BpeTokenizer::from_gguf(&mut src_gguf)?;
+            pack_qwen35_model_bundle(
+                &mut src_gguf,
+                &src_tok,
+                "tiny-qwen35".to_owned(),
+                &bundle_dir,
+                false,
+                2,
+            )?;
+        }
+        let mut serving = ModelLoaderRegistry::new();
+        serving.register(Box::new(StoreLoader("qwen35")))?;
+        assert_eq!(
+            refused(&serving, &bundle_dir)?,
+            "`--expert-store` takes a GGUF checkpoint, not a model bundle"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn mmap_release_after_use_is_rejected_before_any_loader_without_the_hook_runs()
     -> Result<(), Box<dyn std::error::Error>> {
         // Each GGUF names its architecture and carries nothing else. A loader that got into `load`

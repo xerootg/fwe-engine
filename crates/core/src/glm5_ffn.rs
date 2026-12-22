@@ -636,9 +636,9 @@ pub trait RoutedExpertSource: fmt::Debug {
     /// read. `apply` says whether the expert went through; when it did not, the reason is
     /// `apply`'s to keep.
     ///
-    /// `apply` must not ask this source for anything while it runs: the source holds what lends
-    /// the expert until `apply` returns, hands out nothing meanwhile, and answers such a call
-    /// with an error instead of waiting.
+    /// `apply` must not ask a source that shares this one's bank for anything while it runs:
+    /// every source over a bank holds it, and what lends the expert, until `apply` returns, hands
+    /// out nothing meanwhile, and answers such a call with an error instead of waiting.
     fn expert(&self, id: usize, apply: &mut dyn FnMut(SwiGlu<'_>) -> bool) -> Result<(), FfnError>;
 }
 
