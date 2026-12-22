@@ -182,6 +182,11 @@ order to the fork's unspecified sort, so a prompt with a tie is no reference. `f
 are the wall-clock seconds of `opdump` over the fixture and of this prompt's `fwe generate`. Run
 each fixture at 1 and at 16 threads, twice; the exit status is 0 when every prompt passes.
 
+On the real file the thread counts are a stated limit of the run, never a hidden one: the gate asks
+for one thread and for N, and beside work that must not be slowed they are one and four. N is four
+in such a run, and its summary lines and its report say so; more threads need a machine that serves
+nothing.
+
 On a machine that serves at the same time, start each command of a run through
 `guarded_job.sh`, one small command per job. It holds a lock, waits until no job of ours ran
 for ten minutes, writes what the server decoded in those minutes into the log, refuses to
