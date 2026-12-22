@@ -13,7 +13,8 @@
 #                         user who asked; when the scope cannot be made the job is not started,
 #                         never run without the cap. The scope's own accounting (memory.stat's
 #                         file pages, memory.current, memory.events' high) is logged with the
-#                         memory lines.
+#                         memory lines. A capped job names a node's stop limit with --cap-room,
+#                         not with --free.
 #   --under COMMAND       COMMAND runs under this prefix, for example "nice -n 10 ionice -c3"
 #   --after COMMAND       a shell command that runs once COMMAND and every process it started
 #                         are gone, however it ended. A page drop belongs here: it cannot reach
@@ -35,7 +36,12 @@
 #                         with GIB, stopped when its MemFree has fallen by more than GIB GiB
 #                         since the start
 #   --free NODE A B       node NODE (watched from here on): not started under A GiB of MemFree,
-#                         stopped under B
+#                         stopped under B. For a job without a memory cap
+#   --cap-room NODE B     node NODE (watched from here on), for a job with a memory cap: stopped
+#                         under B GiB of MemFree, and started only when its MemFree is at least
+#                         the cap plus B plus a margin of 10 GiB, so the job can fill its cap and
+#                         still leave the stop limit and the margin. Another cap or stop limit
+#                         moves the start limit with it
 #   --file-pages NODE A B node NODE (watched from here on): not started with A GiB of file pages
 #                         or more, stopped over B
 #   --decode-log CMD      a shell command that prints the log of the work that must not be slowed,
@@ -82,7 +88,9 @@ pass=("$self")
 dir=. lock= under= after= relief= decode_log= pressure_of= detach=
 quiet_minutes=0 start_gib=60 relief_gib=60 stop_gib=20 start_psi=5 stop_psi=5
 decode_drop=20 decode_minutes=1 memory_high=
-declare -A watched node_drop free_start free_run pages_start pages_run
+margin_gib=10
+declare -A watched node_drop free_start free_run free_capped pages_start pages_run
+free_given=()
 nodes=()
 # take VAR VALUE OPTION: set VAR and carry the option on to the session or the prefix
 take() {
@@ -110,6 +118,16 @@ limit() {
     printf -v "${1}_run[$2]" '%s' "$4"
     pass+=("$5" "$2" "$3" "$4")
 }
+# cap_room NODE B OPTION: node NODE (watched from here on): under a memory cap, stopped under B GiB
+# of MemFree; the start limit is derived where the start is judged
+cap_room() {
+    [[ -n ${2:-} && $1 =~ ^[0-9]+$ ]] || { echo "$3 needs a node and a number of GiB" >&2; exit 2; }
+    amount "$3" "$2"
+    watch "$1"
+    printf -v "free_run[$1]" '%s' "$2"
+    free_capped[$1]=1
+    pass+=("$3" "$1" "$2")
+}
 watch() {
     if [[ -z ${watched[$1]:-} ]]; then
         watched[$1]=1
@@ -132,7 +150,8 @@ while (($#)); do
         --start-psi) take start_psi "${2-}" "$1"; amount "$1" "$start_psi"; shift 2 ;;
         --stop-psi) take stop_psi "${2-}" "$1"; amount "$1" "$stop_psi"; shift 2 ;;
         --node) node "${2-}" "$1"; shift 2 ;;
-        --free) limit free "${2-}" "${3-}" "${4-}" "$1"; shift 4 ;;
+        --free) limit free "${2-}" "${3-}" "${4-}" "$1"; free_given+=("${2-}"); shift 4 ;;
+        --cap-room) cap_room "${2-}" "${3-}" "$1"; shift 3 ;;
         --file-pages) limit pages "${2-}" "${3-}" "${4-}" "$1"; shift 4 ;;
         --decode-drop) take decode_drop "${2-}" "$1"; whole "$1" "$decode_drop"; shift 2 ;;
         --decode-minutes) take decode_minutes "${2-}" "$1"; whole "$1" "$decode_minutes"; shift 2 ;;
@@ -146,6 +165,25 @@ done
 if [[ ! ${1:-} || ${2:-} != -- || $# -lt 3 || ! $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     usage >&2
     exit 2
+fi
+# the start limit of a capped job follows from its cap: --cap-room, never --free
+if [[ $memory_high ]]; then
+    if [[ ! $memory_high =~ ^[0-9]+([.][0-9]+)?[KMGT]?B?$ ]]; then
+        echo "--memory-high takes a size like 512M or 50G, not $memory_high" >&2
+        exit 2
+    fi
+    if ((${#free_given[@]})); then
+        echo "under a memory cap the start limit follows from the cap: --cap-room NODE STOP, not --free" >&2
+        exit 2
+    fi
+    capped_nodes=1
+else
+    for n in "${nodes[@]}"; do
+        if [[ -n ${free_capped[$n]:-} ]]; then
+            echo "--cap-room is for a job with a memory cap (--memory-high)" >&2
+            exit 2
+        fi
+    done
 fi
 name=$1
 shift 2
@@ -238,6 +276,31 @@ judged_psi() {
 # node_kb N COUNTER: a counter of a NUMA node's meminfo, in kB; gib KIB: the same in GiB
 node_kb() { awk -v n="$1" -v c="$2" '$1 == "Node" && $2 == n && $3 == c ":" { print $4 }' "/sys/devices/system/node/node$1/meminfo"; }
 gib() { awk -v kb="$1" 'BEGIN { printf "%.2f", kb / 1048576 }'; }
+# gib_of SIZE: a size as systemd takes it (a number, then K, M, G or T as powers of 1024, an
+# optional B) in GiB
+gib_of() {
+    awk -v s="$1" 'BEGIN {
+        u = toupper(substr(s, length(s)))
+        if (u == "B") { s = substr(s, 1, length(s) - 1); u = toupper(substr(s, length(s))) }
+        n = s
+        if (u ~ /^[KMGT]$/) n = substr(s, 1, length(s) - 1)
+        else u = ""
+        v = n + 0
+        if (u == "K") v /= 1048576
+        else if (u == "M") v /= 1024
+        else if (u == "T") v *= 1024
+        printf "%.4g", v
+    }'
+}
+# start_limit NODE: the MemFree a node needs for the job to start: the cap, the node's stop limit
+# and the margin for a capped job, the number given with --free otherwise
+start_limit() {
+    if [[ -n ${free_capped[$1]:-} ]]; then
+        awk -v cap="$(gib_of "$memory_high")" -v stop="${free_run[$1]}" -v margin="$margin_gib" 'BEGIN { printf "%.4g", cap + stop + margin }'
+    else
+        echo "${free_start[$1]}"
+    fi
+}
 # over A B: is A over B, as decimal numbers
 over() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a > b) }'; }
 # decode_stats SINCE UNTIL MODE: what the server's log says of the time in [SINCE, UNTIL).
@@ -392,6 +455,9 @@ fi
     state "start $name"
     [[ $under ]] && echo "under: $under"
     [[ $decode_log ]] && echo "decode log: $decode_log"
+    [[ $memory_high ]] && for n in "${nodes[@]}"; do
+        [[ -n ${free_capped[$n]:-} ]] && echo "room on node $n: stops under ${free_run[$n]} GiB of MemFree; needed $(start_limit "$n") GiB to start (the cap $memory_high, the stop limit, a margin of $margin_gib GiB)"
+    done
     echo "command: $*"
 } >> "$log" 2>&1
 refused=
@@ -403,8 +469,9 @@ elif over "$judged" "$start_psi"; then
     refused+=" memory pressure some avg10 over $start_psi;"
 fi
 for n in "${nodes[@]}"; do
-    if [[ -n ${free_start[$n]:-} ]] && over "${free_start[$n]}" "$(gib "$(node_kb "$n" MemFree)")"; then
-        refused+=" NUMA node $n MemFree under ${free_start[$n]} GiB;"
+    if [[ -n ${free_start[$n]:-} || -n ${free_capped[$n]:-} ]] &&
+        over "$(start_limit "$n")" "$(gib "$(node_kb "$n" MemFree)")"; then
+        refused+=" NUMA node $n MemFree under $(start_limit "$n") GiB;"
     fi
     if [[ -n ${pages_start[$n]:-} ]] && ! over "${pages_start[$n]}" "$(gib "$(node_kb "$n" FilePages)")"; then
         refused+=" NUMA node $n file pages at ${pages_start[$n]} GiB or more;"

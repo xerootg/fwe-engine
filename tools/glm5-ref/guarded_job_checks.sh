@@ -38,6 +38,14 @@ $G --help > "$T/help.txt" 2>&1
 check "help prints the usage and the blind spot" \
     "grep -q 'usage: tools/glm5-ref/guarded_job.sh' '$T/help.txt' && grep -q -- '--file-pages NODE A B' '$T/help.txt' && grep -q 'A blind spot of the decode rule' '$T/help.txt'"
 
+$G --dir "$T" --memory-high 50G --pressure-of 'echo /proc/pressure/memory' --free 0 1 0 t-free-capped -- true > "$T/free-capped.out" 2>&1; s=$?
+check "room: a capped job takes --cap-room, not --free (exit 2)" \
+    "[[ $s == 2 ]] && grep -q 'under a memory cap the start limit follows from the cap' '$T/free-capped.out'"
+$G --dir "$T" --cap-room 0 15 t-room-uncapped -- true > "$T/room-uncapped.out" 2>&1; s=$?
+check "room: --cap-room needs a memory cap (exit 2)" \
+    "[[ $s == 2 ]] && grep -q -- '--cap-room is for a job with a memory cap' '$T/room-uncapped.out'"
+$G --dir "$T" --memory-high 50x --pressure-of 'echo /proc/pressure/memory' --cap-room 0 15 t-cap-size -- true > "$T/cap-size.out" 2>&1; s=$?
+check "room: a cap that is not a size is refused (exit 2)" "[[ $s == 2 ]] && grep -q 'takes a size like 512M or 50G' '$T/cap-size.out'"
 $G --dir "$T" --free 0 999999 0 t-notstarted -- true > "$T/notstarted.out" 2>&1; s=$?
 check "not started without a node's room (exit 3)" \
     "[[ $s == 3 ]] && grep -q 'NOT STARTED: NUMA node 0 MemFree under 999999 GiB' '$T/t-notstarted.log'"
@@ -191,6 +199,9 @@ if sudo -n true 2>/dev/null && command -v systemd-run >/dev/null; then
         "[[ $s == 0 ]] && grep -q \"^cap-run $(id -un) 5 /system.slice/fwe-t-cap.scope\" '$T/t-cap.log'"
     check "cap: the scope's own accounting is in the state and the ten-second lines" \
         "grep -q '^scope scope_file_GiB=' '$T/t-cap.log' && grep -q 'MemAvailable_GiB=.*scope_file_GiB=.*scope_mem_GiB=.*scope_high=' '$T/t-cap.log'"
+    $G --dir "$T" --memory-high 900G --pressure-of 'echo /proc/pressure/memory' --cap-room 0 15 t-cap-room-big -- true > "$T/cap-room-big.out" 2>&1; s=$?
+    check "room: a capped job is not started without the cap, the stop limit and the margin free (exit 3)" \
+        "[[ $s == 3 ]] && grep -q 'NOT STARTED: NUMA node 0 MemFree under 925 GiB' '$T/t-cap-room-big.log'"
     $G --dir "$T" --memory-high 50G --pressure-of 'echo /proc/pressure/memory' t-cap -- true > "$T/captwice.out" 2>&1; s=$?
     check "cap: a name with a log is still refused (exit 2)" "[[ $s == 2 ]]"
     printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' > "$T/pressure-cap"

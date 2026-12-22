@@ -198,6 +198,9 @@ tools/glm5-ref/guarded_job.sh --detach --dir /tmp/real-weights-jobs --lock /tmp/
 
 A run on a real model leaves its file pages in the page cache, and they cannot be dropped while
 the process that mapped them lives: one command per job, and `--after` gives the pages back.
+A job that maps a big model runs under a memory cap (`--memory-high 50G`) and names its node's
+stop limit with `--cap-room NODE STOP`, not with `--free`: its start limit follows from the cap,
+the stop limit and a margin of 10 GiB, so the job can fill its cap and still leave both.
 `--side fork` and `--side fwe` split `real_weights.sh` into those two jobs: the first writes the
 fork's document of each fixture, the second runs fwe and compares with the newest one in `OUTDIR`.
 
