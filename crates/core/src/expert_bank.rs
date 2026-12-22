@@ -28,7 +28,9 @@
 //!   kept but never read by the victim search, so LFU has no second-chance parameter here. Every
 //!   slot the bank gives to another expert's record is counted ([`ExpertBank::evictions`]).
 //! - **Protection.** The experts selected in the last four distinct cached layers looked up may
-//!   still be read by the accelerator, so LFU never evicts them ([`ExpertBank::select`]).
+//!   still be read by the accelerator, so LFU never evicts them ([`ExpertBank::select`]). A
+//!   consumer that applies its plan before it plans again ([`RoutingKind::Applied`]) protects
+//!   nothing, and no plan of its own is refused once it fits the group's slots.
 //! - **Scan resistance.** A plan with `promote == false` (a prefill batch) into a full group
 //!   leaves the hits where they are and parks its fills at the head, so a long prompt does not
 //!   evict the working set of the generation that follows.
@@ -807,10 +809,18 @@ impl ExpertBank {
 
     /// Gives every expert `ids` select in `layer` a slot. Hits are promoted (unless this is a
     /// scan, see the module docs); misses get a slot from the policy and are returned as fills,
-    /// which the caller reads and lands before anything uses the slots. Every error is found before the
-    /// bank changes, except a search that finds no victim after the up-front checks passed,
-    /// which the checks make unreachable and which is reported rather than assumed.
-    fn plan(&mut self, layer: u32, ids: &[u32], promote: bool) -> Result<FillPlan<'_>, BankError> {
+    /// which the caller reads and lands before anything uses the slots. `protect` says whether
+    /// the protection window keeps the other layers' experts out of the victim search. Every
+    /// error is found before the bank changes, except a search that finds no victim after the
+    /// up-front checks passed, which the checks make unreachable and which is reported rather
+    /// than assumed.
+    fn plan(
+        &mut self,
+        layer: u32,
+        ids: &[u32],
+        promote: bool,
+        protect: bool,
+    ) -> Result<FillPlan<'_>, BankError> {
         let (gi, local) = self.locate(layer)?;
         self.check_ids(layer, ids)?;
         let n_expert = self.n_expert as usize;
@@ -846,7 +856,9 @@ impl ExpertBank {
             }
             let (kl, ke) = (key / n_expert_u32, key % n_expert_u32);
             let key_layer = g.layers[kl as usize];
-            !window.holds(key_layer, ke, layer)
+            // A slot this plan selected is never a victim, whoever's it is; another layer's
+            // record is one unless the window keeps it and this plan is one the window is for.
+            (!protect || !window.holds(key_layer, ke, layer))
                 && !(key_layer == layer && seen[ke as usize] == gen_)
         };
 
@@ -1001,6 +1013,12 @@ pub enum RoutingKind {
     PromptBank,
     /// A prompt batch staged outside the bank (the set of used experts, no multiplicity).
     PromptStaged,
+    /// A selection of a consumer that applies its plan before it plans again. The plan protects
+    /// nothing, since nothing reads a plan's slots once the next plan is made, and its victim
+    /// search may take any slot outside the plan: under LFU as under LRU, a plan of no more
+    /// distinct experts than the group has slots always lands. Recency and use counts move as
+    /// they do for a decode plan.
+    Applied,
 }
 
 /// The effect of one selection.
@@ -1039,7 +1057,12 @@ impl ExpertBank {
             RoutingKind::Decode | RoutingKind::DecodeColumns => {
                 self.protect(layer, ids)?;
                 let promote = ids.len() <= 32 * self.n_used as usize;
-                self.plan(layer, ids, promote).map(Selection::Planned)
+                self.plan(layer, ids, promote, true).map(Selection::Planned)
+            }
+            RoutingKind::Applied => {
+                let promote = ids.len() <= 32 * self.n_used as usize;
+                self.plan(layer, ids, promote, false)
+                    .map(Selection::Planned)
             }
             RoutingKind::PromptBank => {
                 self.protect(layer, ids)?;
@@ -1099,7 +1122,7 @@ mod tests {
         ids: &[u32],
         promote: bool,
     ) -> Result<Vec<Fill>, BankError> {
-        let fills = b.plan(layer, ids, promote)?.fills.to_vec();
+        let fills = b.plan(layer, ids, promote, true)?.fills.to_vec();
         for fill in &fills {
             b.land(layer, fill)?;
         }
@@ -1121,6 +1144,23 @@ mod tests {
             b.land(layer, fill)?;
         }
         Ok(())
+    }
+
+    /// Applies a selection, lands what it planned and gives the fills.
+    fn select_landed(
+        b: &mut ExpertBank,
+        layer: u32,
+        kind: RoutingKind,
+        ids: &[u32],
+    ) -> Result<Vec<Fill>, BankError> {
+        let fills = match b.select(layer, kind, ids)? {
+            Selection::Planned(plan) => plan.fills.to_vec(),
+            _ => Vec::new(),
+        };
+        for fill in &fills {
+            b.land(layer, fill)?;
+        }
+        Ok(fills)
     }
 
     struct Lcg(u64);
@@ -1200,7 +1240,7 @@ mod tests {
                     )
                 };
                 let unchanged = snapshot(&b);
-                let plan = match b.plan(layer, &ids, promote) {
+                let plan = match b.plan(layer, &ids, promote, true) {
                     Err(BankError::NoEvictableSlot { .. }) => {
                         // Only LFU protects, and a refused plan leaves the bank as it was.
                         assert_eq!(policy, LFU);
@@ -1231,6 +1271,113 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_applied_before_the_next_one_lands_where_a_decode_plan_is_refused() -> TestResult {
+        // Under LFU, one group of four layers with two slots, two experts a token.
+        let mut b = bank(4, 2, LFU)?;
+        // Layer 1 holds both slots, and the window keeps them.
+        select_read(&mut b, 1, RoutingKind::Decode, &[0, 1])?;
+        assert_eq!(
+            b.select(2, RoutingKind::Decode, &[2, 3]),
+            Err(BankError::NoEvictableSlot { layer: 2 })
+        );
+        // The consumer that applies its plan before it plans again needs no protection: the
+        // same selection lands, taking the slots the window kept.
+        let fills = select_landed(&mut b, 2, RoutingKind::Applied, &[2, 3])?;
+        assert_eq!(
+            fills,
+            [Fill { expert: 2, slot: 0 }, Fill { expert: 3, slot: 1 }]
+        );
+        assert_eq!(b.resident_slot(2, 2)?, Some(0));
+        assert_eq!(b.resident_slot(2, 3)?, Some(1));
+        assert_eq!(b.resident_slot(1, 0)?, None);
+        check_invariants(&b);
+        // It protected nothing. (The refused decode plan above protected its own layer before
+        // it was refused, as a decode plan does, so this starts with another bank.) A decode
+        // plan on another layer takes the slots it filled.
+        let mut b = bank(4, 2, LFU)?;
+        let fills = select_landed(&mut b, 2, RoutingKind::Applied, &[2, 3])?;
+        assert_eq!(fills.len(), 2);
+        let fills = select_landed(&mut b, 3, RoutingKind::Decode, &[4, 5])?;
+        assert_eq!(fills.len(), 2);
+        assert_eq!(b.resident_slot(2, 2)?, None);
+        check_invariants(&b);
+
+        // Under LRU the window plays no part: both kinds decide the same.
+        for chance in [0, 1] {
+            let lru = EvictionPolicy::Lru {
+                second_chance: chance,
+            };
+            let (mut applied, mut decode) = (bank(4, 2, lru)?, bank(4, 2, lru)?);
+            for step in 0..24 {
+                let layer = (step % 4) as u32;
+                let ids = [step as u32 % 8, (step * 5 + 3) as u32 % 8];
+                let ids = if ids[0] == ids[1] {
+                    [ids[0], (ids[0] + 1) % 8]
+                } else {
+                    ids
+                };
+                let (mut a, mut d) = (Vec::new(), Vec::new());
+                if let Selection::Planned(plan) =
+                    applied.select(layer, RoutingKind::Applied, &ids)?
+                {
+                    a.extend_from_slice(plan.fills);
+                }
+                if let Selection::Planned(plan) = decode.select(layer, RoutingKind::Decode, &ids)? {
+                    d.extend_from_slice(plan.fills);
+                }
+                assert_eq!(a, d, "step {step}, second chance {chance}");
+                for fill in a {
+                    applied.land(layer, &fill)?;
+                    decode.land(layer, &fill)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn random_plans_applied_before_the_next_one_always_land_and_leave_their_experts_resident()
+    -> TestResult {
+        const EXPERTS: u32 = 8;
+        const LAYERS: u32 = 3;
+        let lru = |chance| EvictionPolicy::Lru {
+            second_chance: chance,
+        };
+        for policy in [LFU, lru(0), lru(3)] {
+            // From the two slots a token needs to a slot for every record of the group.
+            for n_slots in 2..=EXPERTS * LAYERS {
+                for seed in 0_u64..16 {
+                    let mut rng = Lcg(seed * 7919 + u64::from(n_slots));
+                    let mut b = bank(LAYERS, n_slots, policy)?;
+                    for _ in 0..120 {
+                        // Now and then another layer is looked up the way the fork looks a
+                        // prompt batch up: its resident experts join the window.
+                        if rng.below(3) == 0 {
+                            let other = rng.below(LAYERS);
+                            let kept = [rng.below(EXPERTS), rng.below(EXPERTS)];
+                            select_read(&mut b, other, RoutingKind::PromptBank, &kept)?;
+                        }
+                        let layer = rng.below(LAYERS);
+                        let wanted = 2 + rng.below(n_slots.min(5) - 1);
+                        let mut ids: Vec<u32> = (0..wanted).map(|_| rng.below(EXPERTS)).collect();
+                        ids.sort_unstable();
+                        ids.dedup();
+                        // Never a refusal, whatever the window holds.
+                        select_landed(&mut b, layer, RoutingKind::Applied, &ids)?;
+                        // Every requested expert is resident after the fill, in the slot the
+                        // plan said.
+                        for &expert in &ids {
+                            assert!(b.resident_slot(layer, expert)?.is_some());
+                        }
+                        check_invariants(&b);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lfu_never_evicts_the_protected_experts_of_other_layers() -> TestResult {
         let mut b = bank(5, 10, LFU)?;
         let mut rng = Lcg(11);
@@ -1249,7 +1396,7 @@ mod tests {
                 .iter()
                 .filter_map(|&(l, e)| b.resident_slot(l, e).ok().flatten().map(|s| (l, e, s)))
                 .collect();
-            match b.plan(layer, &ids, true) {
+            match b.plan(layer, &ids, true, true) {
                 Ok(plan) => {
                     let fills = plan.fills.to_vec();
                     for fill in &fills {
@@ -1420,18 +1567,18 @@ mod tests {
     fn plans_reject_what_the_bank_cannot_hold() -> TestResult {
         let mut b = bank(2, 3, LFU)?;
         assert_eq!(
-            b.plan(2, &[0], true).err(),
+            b.plan(2, &[0], true, true).err(),
             Some(BankError::UnknownLayer(2))
         );
         assert_eq!(
-            b.plan(0, &[8], true).err(),
+            b.plan(0, &[8], true, true).err(),
             Some(BankError::ExpertOutOfRange {
                 layer: 0,
                 expert: 8
             })
         );
         assert_eq!(
-            b.plan(0, &[0, 1, 2, 3], true).err(),
+            b.plan(0, &[0, 1, 2, 3], true, true).err(),
             Some(BankError::TooManyExperts {
                 layer: 0,
                 selected: 4,
@@ -1440,10 +1587,10 @@ mod tests {
         );
         // Layer 1's three experts fill the group and stay protected while layer 0 plans.
         b.protect(1, &[0, 1, 2])?;
-        b.plan(1, &[0, 1, 2], true)?;
+        b.plan(1, &[0, 1, 2], true, true)?;
         b.protect(0, &[5])?;
         assert_eq!(
-            b.plan(0, &[5], true).err(),
+            b.plan(0, &[5], true, true).err(),
             Some(BankError::NoEvictableSlot { layer: 0 })
         );
         check_invariants(&b);
@@ -1735,7 +1882,7 @@ mod tests {
             assert_eq!(b.groups[0].n_filled, 2);
 
             // Expert 2's read fails: its slot was free before and is free again.
-            let failed = b.plan(0, &[2], true)?.fills.to_vec();
+            let failed = b.plan(0, &[2], true, true)?.fills.to_vec();
             assert_eq!(failed.len(), 1);
             let free = failed[0].slot;
             b.void(0, &failed[0])?;
@@ -1773,7 +1920,7 @@ mod tests {
 
             // An eviction whose read fails gives the slot back empty, not to the expert it
             // evicted.
-            let evicting = b.plan(0, &[4, 5, 6], true)?.fills.to_vec();
+            let evicting = b.plan(0, &[4, 5, 6], true, true)?.fills.to_vec();
             assert_eq!(evicting.len(), 3);
             let refused = evicting[1];
             b.void(0, &refused)?;
