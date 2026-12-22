@@ -91,8 +91,9 @@ if [[ $side != fork ]]; then
         exit 1
     }
 fi
-# crates: a digest of the build inputs, the sorted sha256 list of their contents hashed again
-crates=$(build_inputs | xargs -d '\n' -r sha256sum | sha256sum | cut -c1-16)
+# crates: a digest of the build inputs, the sorted sha256 list of their contents hashed again (the
+# list holds paths of the tree, so the hashing runs there)
+crates=$(cd -- "$root" && build_inputs | xargs -d '\n' -r sha256sum | sha256sum | cut -c1-16)
 
 commit=-
 if [[ $side != fwe ]]; then
