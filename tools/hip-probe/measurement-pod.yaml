@@ -2206,6 +2206,21 @@ data:
     #define FWE_NO_FP_CONTRACT_STMT
     #endif
 
+    __device__ __forceinline__ FWE_NO_FP_CONTRACT_ATTR double fwe_ieee_add_f64(double a, double b) {
+        FWE_NO_FP_CONTRACT_STMT
+        return a + b;
+    }
+
+    __device__ __forceinline__ FWE_NO_FP_CONTRACT_ATTR double fwe_ieee_mul_f64(double a, double b) {
+        FWE_NO_FP_CONTRACT_STMT
+        return a * b;
+    }
+
+    __device__ __forceinline__ FWE_NO_FP_CONTRACT_ATTR double fwe_ieee_div_f64(double a, double b) {
+        FWE_NO_FP_CONTRACT_STMT
+        return a / b;
+    }
+
     __device__ __forceinline__ FWE_NO_FP_CONTRACT_ATTR float fwe_ieee_add_f32(float a, float b) {
         FWE_NO_FP_CONTRACT_STMT
         return a + b;
