@@ -99,7 +99,7 @@ pub const DEVICE_PROBE_INPUTS: [u32; 8] = [
 ];
 
 /// Every `extern "C" __global__` entry point exported across [`SHARED_KERNEL_UNITS`].
-pub const SHARED_ENTRY_POINTS: [&CStr; 28] = [
+pub const SHARED_ENTRY_POINTS: [&CStr; 29] = [
     c"fwe_gemv_f32_k_col",
     c"fwe_gemv_q8_0_k_col",
     c"fwe_gemv_iq4_nl_k_col",
@@ -112,6 +112,7 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 28] = [
     c"fwe_gemv_iq3_s_k_col",
     c"fwe_swiglu_mul_in_place",
     c"fwe_sigmoid_scale_cols_in_place",
+    c"fwe_hc_streams_grouped_norm",
     c"fwe_hc_extract_and_scale_silu",
     c"fwe_hc_gates_mean_and_alpha",
     c"fwe_kv_append_f32",
@@ -352,7 +353,7 @@ inline unsigned long long __ballot_sync(MaskT, int pred) {
         assert_eq!(hip.vendor(), GpuVendor::Hip);
         assert_eq!(cuda.units().len(), 4);
         assert_eq!(hip.units(), cuda.units());
-        assert_eq!(cuda.entry_points().len(), 28);
+        assert_eq!(cuda.entry_points().len(), 29);
         assert_eq!(hip.entry_points(), cuda.entry_points());
 
         let wave32 = MockTarget(32);
@@ -600,6 +601,9 @@ inline float __int_as_float(int bits) { return __builtin_bit_cast(float, bits); 
 [[gnu::noinline]] float __fsub_rn(float a, float b) { return a - b; }
 [[gnu::noinline]] float __fmul_rn(float a, float b) { return a * b; }
 inline float __fmaf_rn(float a, float b, float c) { return fmaf(a, b, c); }
+[[gnu::noinline]] double __dadd_rn(double a, double b) { return a + b; }
+[[gnu::noinline]] double __dmul_rn(double a, double b) { return a * b; }
+[[gnu::noinline]] double __ddiv_rn(double a, double b) { return a / b; }
 "#;
 
     #[test]

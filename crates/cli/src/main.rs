@@ -3012,6 +3012,10 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
             let lr = 32usize;
             let hc = 4usize;
             let hc_h = hc_dim / hc;
+            let hc_eps = 1e-6_f32;
+            let hc_norm_w: Vec<f32> = (0..hc_dim)
+                .map(|i| 1.0 + 0.02 * (((i * 13) % 17) as f32 - 8.0))
+                .collect();
             let (di_raw, di_dense) = make_q8(lr + hc, hc_dim, 20);
             let (d_sep_raw, d_sep_dense) = make_q8(lr, hc_dim, 21);
             let (i_sep_raw, i_sep_dense) = make_q8(hc, hc_dim, 22);
@@ -3020,6 +3024,46 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
             let d_s_h = gpu.upload_matrix(QuantType::Q8_0, &d_sep_raw, hc_dim, lr)?;
             let i_s_h = gpu.upload_matrix(QuantType::Q8_0, &i_sep_raw, hc_dim, hc)?;
             let up_h = gpu.upload_matrix(QuantType::Q8_0, &up_raw, lr, hc_dim)?;
+
+            // The fused mix computes the per-column grouped RMS norm on the device; the
+            // norm kernel must reproduce the CPU reference bit for bit.
+            {
+                let mut gpu_normed: Vec<f32> = (0..3 * hc_dim)
+                    .map(|i| (((i * 11) as f32) * 0.037).sin() * 0.6)
+                    .collect();
+                let cpu_normed = gpu_normed.clone();
+                let mut cpu_out = cpu_normed.clone();
+                for col in 0..3 {
+                    fwe_core::ops::grouped_rms_norm_with_convention(
+                        &cpu_normed[col * hc_dim..(col + 1) * hc_dim],
+                        hc,
+                        &hc_norm_w,
+                        fwe_core::ops::RmsNormConvention::Effective,
+                        hc_eps,
+                        &mut cpu_out[col * hc_dim..(col + 1) * hc_dim],
+                    )?;
+                }
+                gpu.execute_hc_streams_grouped_norm(
+                    &mut gpu_normed,
+                    &hc_norm_w,
+                    hc,
+                    ColumnBatch::new(3)?,
+                    hc_eps,
+                    false,
+                )?;
+                let mismatch =
+                    (0..3 * hc_dim).find(|&i| gpu_normed[i].to_bits() != cpu_out[i].to_bits());
+                if let Some(i) = mismatch {
+                    return Err(format!(
+                        "CUDA HC grouped RMS norm not bit-exact at [{i}]: \
+                         gpu={:e} cpu={:e}",
+                        gpu_normed[i], cpu_out[i]
+                    )
+                    .into());
+                }
+                println!("  HC grouped RMS norm (k=3): bit-exact vs CPU reference");
+            }
+
             let mut max_hc_err = 0.0_f32;
             for merged in [true, false] {
                 let di_h = if merged {
@@ -3042,12 +3086,25 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                         hc,
                         ColumnBatch::new(k)?,
                         &x,
+                        &hc_norm_w,
+                        hc_eps,
+                        false,
                         &mut gpu_mixed,
                         &mut gpu_alpha,
                     )?;
                     let inv_hc = 1.0_f32 / (hc as f32);
                     for c in 0..k {
                         let xc = &x[c * hc_dim..(c + 1) * hc_dim];
+                        let mut normed = vec![0.0_f32; hc_dim];
+                        fwe_core::ops::grouped_rms_norm_with_convention(
+                            xc,
+                            hc,
+                            &hc_norm_w,
+                            fwe_core::ops::RmsNormConvention::Effective,
+                            hc_eps,
+                            &mut normed,
+                        )?;
+                        let xc = &normed;
                         let mut down = vec![0.0_f32; lr];
                         for r in 0..lr {
                             let v: f32 = if merged {

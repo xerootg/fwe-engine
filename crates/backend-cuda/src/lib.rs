@@ -323,6 +323,7 @@ struct GemvKernels {
     iq3_s_fn: CuFunction,
     swiglu_mul_fn: CuFunction,
     sigmoid_scale_cols_fn: CuFunction,
+    hc_streams_grouped_norm_fn: CuFunction,
     hc_extract_scale_silu_fn: CuFunction,
     hc_gates_mean_alpha_fn: CuFunction,
 }
@@ -434,6 +435,7 @@ impl CudaBackend {
                 iq3_s_fn: module.get_function(c"fwe_gemv_iq3_s_k_col")?,
                 swiglu_mul_fn: module.get_function(c"fwe_swiglu_mul_in_place")?,
                 sigmoid_scale_cols_fn: module.get_function(c"fwe_sigmoid_scale_cols_in_place")?,
+                hc_streams_grouped_norm_fn: module.get_function(c"fwe_hc_streams_grouped_norm")?,
                 hc_extract_scale_silu_fn: module.get_function(c"fwe_hc_extract_and_scale_silu")?,
                 hc_gates_mean_alpha_fn: module.get_function(c"fwe_hc_gates_mean_and_alpha")?,
             };
@@ -2064,7 +2066,10 @@ impl CudaBackend {
         up: CudaMatrixHandle,
         hc_count: usize,
         columns: ColumnBatch,
-        normed_streams: &[f32],
+        streams: &[f32],
+        norm_weight: &[f32],
+        eps: f32,
+        zero_centered: bool,
         mixed_out: &mut [f32],
         alpha_out: &mut [f32],
     ) -> Result<(), BackendError> {
@@ -2073,7 +2078,10 @@ impl CudaBackend {
             up,
             hc_count,
             columns,
-            normed_streams,
+            streams,
+            norm_weight,
+            eps,
+            zero_centered,
             mixed_out,
             alpha_out,
             None::<fn()>,
@@ -2089,7 +2097,10 @@ impl CudaBackend {
         up: CudaMatrixHandle,
         hc_count: usize,
         columns: ColumnBatch,
-        normed_streams: &[f32],
+        streams: &[f32],
+        norm_weight: &[f32],
+        eps: f32,
+        zero_centered: bool,
         mixed_out: &mut [f32],
         alpha_out: &mut [f32],
         on_submit: F,
@@ -2099,7 +2110,10 @@ impl CudaBackend {
             up,
             hc_count,
             columns,
-            normed_streams,
+            streams,
+            norm_weight,
+            eps,
+            zero_centered,
             mixed_out,
             alpha_out,
             Some(on_submit),
@@ -2113,7 +2127,10 @@ impl CudaBackend {
         up: CudaMatrixHandle,
         hc_count: usize,
         columns: ColumnBatch,
-        normed_streams: &[f32],
+        streams: &[f32],
+        norm_weight: &[f32],
+        eps: f32,
+        zero_centered: bool,
         mixed_out: &mut [f32],
         alpha_out: &mut [f32],
         on_submit: Option<F>,
@@ -2177,10 +2194,10 @@ impl CudaBackend {
             let k_hc = k
                 .checked_mul(hc_count)
                 .ok_or(BackendError::InvalidCapability("fused HC k*hc overflow"))?;
-            if normed_streams.len() != k_hcdim {
+            if streams.len() != k_hcdim {
                 return Err(BackendError::ActivationSliceLengthMismatch {
                     expected: k_hcdim,
-                    actual: normed_streams.len(),
+                    actual: streams.len(),
                 });
             }
             if mixed_out.len() != k_h {
@@ -2194,11 +2211,6 @@ impl CudaBackend {
                     expected: k_hc,
                     actual: alpha_out.len(),
                 });
-            }
-            if !normed_streams.iter().all(|v| v.is_finite()) {
-                return Err(BackendError::InvalidCapability(
-                    "non-finite activation passed to fused CUDA HC mix",
-                ));
             }
 
             let di_stride = match down_inject {
@@ -2229,9 +2241,6 @@ impl CudaBackend {
             // region A packs every tile's [mixed | alpha] D2H span contiguously; region B
             // gives every tile a uniform slot for the device-only intermediates (up, inject,
             // di_raw, down_silu).
-            let total_in = k
-                .checked_mul(hc_dim)
-                .ok_or(BackendError::InvalidCapability("fused HC chunk overflow"))?;
             let tile_slots = k.div_ceil(MAX_DECODE_COLUMNS);
             let total_d2h = k
                 .checked_mul(per_col_d2h)
@@ -2247,8 +2256,7 @@ impl CudaBackend {
             let total_dev_elems = total_d2h
                 .checked_add(total_int)
                 .ok_or(BackendError::InvalidCapability("fused HC byte overflow"))?;
-            if total_in > self.live.pinned_in.as_slice().len()
-                || total_d2h > self.live.pinned_out.as_slice().len()
+            if total_d2h > self.live.pinned_out.as_slice().len()
                 || total_dev_elems > self.live.dev_out.byte_len() / 4
             {
                 return Err(BackendError::HardwareUnavailable(
@@ -2256,7 +2264,6 @@ impl CudaBackend {
                 ));
             }
 
-            let in_ptr = self.live.dev_in.device_ptr();
             let out_base = self.live.dev_out.device_ptr();
             let mut inv_hc_f32 = 1.0_f32 / (hc_count as f32);
             let mut h_u32 = h as u32;
@@ -2264,22 +2271,22 @@ impl CudaBackend {
             let mut hc_u32 = hc_count as u32;
             let mut di_stride_u32 = di_stride as u32;
 
-            // Stage the whole chunk's normed streams once; tiles only bound the per-launch
-            // grids below, not the host round trips.
-            self.live.pinned_in.as_mut_slice()[..total_in]
-                .copy_from_slice(&normed_streams[..total_in]);
-            let in_bytes = self.live.pinned_in.as_bytes(total_in)?;
-            // SAFETY: `pinned_in` stays alive and unmodified until `stream.synchronize()` below.
-            unsafe {
-                self.live
-                    .dev_in
-                    .copy_from_host_async(in_bytes, &self.live.stream)?;
-            }
-
             let mut c0 = 0usize;
             let mut d2h_off = 0usize;
-            let mut run_res: Result<(), BackendError> = Ok(());
+            // Stage the whole chunk's raw streams plus the norm weight with one H2D and
+            // normalize the streams in place on the device; tiles only bound the per-launch
+            // grids below, not the host round trips. An error here still falls through to
+            // the synchronize below, so no DMA is left in flight on the failure path.
+            let mut run_res = self.stage_and_norm_hc_streams(
+                streams,
+                norm_weight,
+                hc_count,
+                columns,
+                eps,
+                zero_centered,
+            );
             let mut d2h_res: Result<(), BackendError> = Ok(());
+            let in_ptr = self.live.dev_in.device_ptr();
             while c0 < k {
                 let tile = c0 / MAX_DECODE_COLUMNS;
                 let tile_k = (k - c0).min(MAX_DECODE_COLUMNS);
@@ -2294,7 +2301,7 @@ impl CudaBackend {
                 // are disjoint (A occupies [0, total_d2h), B starts at total_d2h), and within
                 // a slot every span base stays 16-byte aligned, so the per-launch reads and
                 // writes never alias across tiles or regions.
-                let mixed_ptr = out_base
+                let mut mixed_ptr = out_base
                     .checked_add((c0 * per_col_d2h) as u64 * 4)
                     .ok_or(BackendError::InvalidCapability("fused HC ptr overflow"))?;
                 let mut alpha_ptr = mixed_ptr
@@ -2409,12 +2416,13 @@ impl CudaBackend {
                 let span = self.live.pinned_out.as_mut_bytes_at(d2h_off, tile_d2h)?;
                 // SAFETY: `pinned_out` stays alive and unread until `stream.synchronize()` below.
                 let mixed_byte_off = (c0 * per_col_d2h) * 4;
-                unsafe {
-                    self.live.dev_out.copy_to_host_async_at(
-                        span,
-                        mixed_byte_off,
-                        &self.live.stream,
-                    )?;
+                let enqueue = unsafe {
+                    self.live
+                        .dev_out
+                        .copy_to_host_async_at(span, mixed_byte_off, &self.live.stream)
+                };
+                if enqueue.is_err() {
+                    d2h_res = enqueue;
                 }
                 d2h_off += tile_d2h;
                 c0 += tile_k;
@@ -2461,7 +2469,10 @@ impl CudaBackend {
                 up,
                 hc_count,
                 columns,
-                normed_streams,
+                streams,
+                norm_weight,
+                eps,
+                zero_centered,
                 mixed_out,
                 alpha_out,
                 on_submit,
@@ -2469,6 +2480,171 @@ impl CudaBackend {
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
             ))
+        }
+    }
+
+    /// Normalizes `streams` (one chunk of `k * hc_dim` raw Hyper-Connection stream values) in
+    /// place on the device with the shared grouped-RMS kernel, bit for bit matching
+    /// [`fwe_core::ops::grouped_rms_norm_with_convention`] over `hc_count` groups per column.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_hc_streams_grouped_norm(
+        &mut self,
+        streams: &mut [f32],
+        norm_weight: &[f32],
+        hc_count: usize,
+        columns: ColumnBatch,
+        eps: f32,
+        zero_centered: bool,
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.stage_and_norm_hc_streams(
+                streams,
+                norm_weight,
+                hc_count,
+                columns,
+                eps,
+                zero_centered,
+            )?;
+            let k = columns.get();
+            let k_hcdim = k
+                .checked_mul(norm_weight.len())
+                .ok_or(BackendError::InvalidCapability("HC norm chunk overflow"))?;
+            if k_hcdim > self.live.pinned_out.as_slice().len() {
+                return Err(BackendError::HardwareUnavailable(
+                    "CUDA staging buffers under-allocated for the HC norm result",
+                ));
+            }
+            // SAFETY: `pinned_out` stays alive and unread until `stream.synchronize()` below.
+            let out_bytes = self.live.pinned_out.as_mut_bytes(k_hcdim)?;
+            unsafe {
+                self.live
+                    .dev_in
+                    .copy_to_host_async(out_bytes, &self.live.stream)?;
+            }
+            let sync = self.live.stream.synchronize();
+            let host = &self.live.pinned_out.as_slice()[..k_hcdim];
+            let finite = host.iter().all(|v| v.is_finite());
+            streams[..k_hcdim].copy_from_slice(host);
+            sync?;
+            if !finite {
+                return Err(BackendError::InvalidCapability(
+                    "CUDA HC norm produced non-finite output",
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (streams, norm_weight, hc_count, columns, eps, zero_centered);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    /// Stages `streams` (k * hc_dim raw values) followed by `norm_weight` (hc_dim) into
+    /// `dev_in` with one H2D, then normalizes the streams in place on the device with the
+    /// shared grouped-RMS kernel. The caller owns stream-order guarantees: the normalize
+    /// launch lands after the H2D and before every consumer of `dev_in`, and any error must
+    /// still be followed by a `stream.synchronize()` so no DMA is left in flight.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn stage_and_norm_hc_streams(
+        &mut self,
+        streams: &[f32],
+        norm_weight: &[f32],
+        hc_count: usize,
+        columns: ColumnBatch,
+        eps: f32,
+        zero_centered: bool,
+    ) -> Result<(), BackendError> {
+        let k = columns.get();
+        let hc_dim = norm_weight.len();
+        if hc_count < 2 || hc_dim == 0 || !hc_dim.is_multiple_of(hc_count) {
+            return Err(BackendError::InvalidCapability(
+                "HC norm requires hc_count >= 2 and hc_dim a positive multiple of hc_count",
+            ));
+        }
+        if !eps.is_finite() || eps <= 0.0 {
+            return Err(BackendError::InvalidCapability(
+                "HC norm eps must be finite and > 0",
+            ));
+        }
+        if !norm_weight.iter().all(|v| v.is_finite()) {
+            return Err(BackendError::InvalidCapability(
+                "non-finite norm weight passed to the CUDA HC norm",
+            ));
+        }
+        let k_hcdim = k
+            .checked_mul(hc_dim)
+            .ok_or(BackendError::InvalidCapability("HC norm chunk overflow"))?;
+        if streams.len() != k_hcdim {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: k_hcdim,
+                actual: streams.len(),
+            });
+        }
+        if !streams.iter().all(|v| v.is_finite()) {
+            return Err(BackendError::InvalidCapability(
+                "non-finite activation passed to the CUDA HC norm",
+            ));
+        }
+        let total_staged = k_hcdim
+            .checked_add(hc_dim)
+            .ok_or(BackendError::InvalidCapability("HC norm staging overflow"))?;
+        if total_staged > self.live.pinned_in.as_slice().len() {
+            return Err(BackendError::HardwareUnavailable(
+                "CUDA staging buffers under-allocated for the HC norm input",
+            ));
+        }
+        {
+            let pinned = self.live.pinned_in.as_mut_slice();
+            pinned[..k_hcdim].copy_from_slice(streams);
+            pinned[k_hcdim..total_staged].copy_from_slice(norm_weight);
+        }
+        let in_bytes = self.live.pinned_in.as_bytes(total_staged)?;
+        // SAFETY: `pinned_in` stays alive and unmodified until the caller's
+        // `stream.synchronize()`, which also orders every consumer of `dev_in` after it.
+        unsafe {
+            self.live
+                .dev_in
+                .copy_from_host_async(in_bytes, &self.live.stream)?;
+        }
+
+        let h = hc_dim / hc_count;
+        let mut streams_ptr = self.live.dev_in.device_ptr();
+        let mut weight_ptr = streams_ptr
+            .checked_add(k_hcdim as u64 * 4)
+            .ok_or(BackendError::InvalidCapability("HC norm ptr overflow"))?;
+        let mut k_u32 = k as u32;
+        let mut h_u32 = h as u32;
+        let mut hc_u32 = hc_count as u32;
+        let mut eps_f32 = eps;
+        let mut zero_centered_u32 = u32::from(zero_centered);
+        let norm_threads = u32::try_from(k * hc_count)
+            .map_err(|_| BackendError::InvalidCapability("HC norm grid overflow"))?;
+        let mut norm_params: [*mut c_void; 7] = [
+            core::ptr::from_mut(&mut streams_ptr).cast::<c_void>(),
+            core::ptr::from_mut(&mut weight_ptr).cast::<c_void>(),
+            core::ptr::from_mut(&mut k_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut h_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut hc_u32).cast::<c_void>(),
+            core::ptr::from_mut(&mut eps_f32).cast::<c_void>(),
+            core::ptr::from_mut(&mut zero_centered_u32).cast::<c_void>(),
+        ];
+        // SAFETY: `streams_ptr` and `weight_ptr` reference `dev_in`, which stays alive and
+        // unmodified by the host until the caller's `stream.synchronize()` orders every
+        // consumer after the in-place normalize launch.
+        unsafe {
+            self.live.module.launch_2d(
+                self.live.kernels.hc_streams_grouped_norm_fn,
+                norm_threads.div_ceil(256),
+                256,
+                1,
+                &self.live.stream,
+                &mut norm_params,
+            )
         }
     }
 

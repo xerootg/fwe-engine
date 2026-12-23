@@ -916,9 +916,11 @@ pub trait Qwen4WeightProvider {
 
     // --- Optional accelerator QSA + Hyper-Connection fusion hooks ---
 
-    /// Optional fused accelerator hook executing Hyper-Connection `down_inject`,
-    /// `SiLU(down/hc)`, `up`, `hc_apply_gates_and_mean`, and `hc_compute_inject_alpha`
-    /// back-to-back on the accelerator.
+    /// Optional fused accelerator hook executing the per-column grouped RMS norm of the raw
+    /// `streams`, Hyper-Connection `down_inject`, `SiLU(down/hc)`, `up`,
+    /// `hc_apply_gates_and_mean`, and `hc_compute_inject_alpha` back-to-back on the
+    /// accelerator. The norm must reproduce
+    /// `fwe_core::ops::grouped_rms_norm_with_convention` bit for bit under `convention`.
     ///
     /// Writes `mixed_out` (`k * h`) and `alpha_out` (`k * hc`) directly.
     #[allow(clippy::too_many_arguments)]
@@ -927,7 +929,9 @@ pub trait Qwen4WeightProvider {
         _layer: usize,
         _is_ffn: bool,
         _k: usize,
-        _normed_streams: &[f32],
+        _streams: &[f32],
+        _eps: f32,
+        _convention: RmsNormConvention,
         _mixed_out: &mut [f32],
         _alpha_out: &mut [f32],
     ) -> Result<bool, Qwen4RunnerError> {
@@ -2097,6 +2101,19 @@ impl Qwen4Runner {
         let eps = self.config.rms_norm_eps();
         let norm_conv = weights.rms_norm_convention();
 
+        let is_ffn = matches!(sublayer, HcSublayer::Ffn);
+        if weights.try_accel_hc_mix(
+            layer,
+            is_ffn,
+            k,
+            &self.scratch.streams[..k * hc_dim],
+            eps,
+            norm_conv,
+            &mut self.scratch.mixed_x[..k * h],
+            &mut self.scratch.hc_alpha[..k * hc],
+        )? {
+            return Ok(());
+        }
         {
             let norm_w = match sublayer {
                 HcSublayer::Attention => weights.hc_attn_norm_weight(layer)?,
@@ -2112,17 +2129,6 @@ impl Qwen4Runner {
                     &mut self.scratch.normed_streams[col * hc_dim..(col + 1) * hc_dim],
                 )?;
             }
-        }
-        let is_ffn = matches!(sublayer, HcSublayer::Ffn);
-        if weights.try_accel_hc_mix(
-            layer,
-            is_ffn,
-            k,
-            &self.scratch.normed_streams[..k * hc_dim],
-            &mut self.scratch.mixed_x[..k * h],
-            &mut self.scratch.hc_alpha[..k * hc],
-        )? {
-            return Ok(());
         }
         match sublayer {
             HcSublayer::Attention => {
@@ -5795,7 +5801,9 @@ mod tests {
             layer: usize,
             is_ffn: bool,
             k: usize,
-            normed_streams: &[f32],
+            streams: &[f32],
+            eps: f32,
+            convention: RmsNormConvention,
             mixed_out: &mut [f32],
             alpha_out: &mut [f32],
         ) -> Result<bool, Qwen4RunnerError> {
@@ -5806,13 +5814,29 @@ mod tests {
             let hc = self.inner.cfg.hyper_connection().count();
             let hc_dim = self.inner.cfg.hc_dim();
             let lr = self.inner.cfg.hyper_connection().low_rank();
+            let norm_w = if is_ffn {
+                self.inner.hc_ffn_norm_weight(layer)?
+            } else {
+                self.inner.hc_attn_norm_weight(layer)?
+            };
+            let mut normed_streams = vec![0.0_f32; k * hc_dim];
+            for col in 0..k {
+                grouped_rms_norm_with_convention(
+                    &streams[col * hc_dim..(col + 1) * hc_dim],
+                    hc,
+                    norm_w,
+                    convention,
+                    eps,
+                    &mut normed_streams[col * hc_dim..(col + 1) * hc_dim],
+                )?;
+            }
             let mut down = vec![0.0_f32; k * lr];
             let mut up = vec![0.0_f32; k * hc_dim];
             let mut inject = vec![0.0_f32; k * hc];
             if is_ffn {
                 self.inner.project_hc_ffn_down_inject(
                     layer,
-                    normed_streams,
+                    &normed_streams,
                     k,
                     &mut down,
                     &mut inject,
@@ -5822,7 +5846,7 @@ mod tests {
             } else {
                 self.inner.project_hc_attn_down_inject(
                     layer,
-                    normed_streams,
+                    &normed_streams,
                     k,
                     &mut down,
                     &mut inject,

@@ -806,6 +806,47 @@ extern "C" __global__ void fwe_sigmoid_scale_cols_in_place(
     y_io[idx] *= scale;
 }
 
+// In-place grouped RMS norm of every column's `hc` Hyper-Connection streams, bit for bit
+// matching `fwe_core::ops::grouped_rms_norm_with_convention`: one thread owns one
+// (column, stream) group and accumulates the sum of squares sequentially in f64 in element
+// order, exactly as the CPU reference does, with separately rounded f64 ops throughout.
+// Callers must pre-check that every `streams` value and `weight` value is finite, mirroring
+// the CPU reference's error behavior.
+extern "C" __global__ void fwe_hc_streams_grouped_norm(
+    float* __restrict__ streams,
+    const float* __restrict__ weight,
+    u32 k,
+    u32 h,
+    u32 hc,
+    float eps,
+    u32 zero_centered
+) {
+    const u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= k * hc) {
+        return;
+    }
+    const u32 col = idx / hc;
+    const u32 g = idx - col * hc;
+    const u64 base = (u64)col * (u64)hc * (u64)h + (u64)g * (u64)h;
+    double acc = 0.0;
+    for (u32 d = 0u; d < h; ++d) {
+        const double xd = (double)streams[base + (u64)d];
+        acc = fwe_ieee_add_f64(acc, fwe_ieee_mul_f64(xd, xd));
+    }
+    const double mean_sq = fwe_ieee_div_f64(acc, (double)h);
+    const double inv_rms =
+        fwe_ieee_div_f64(1.0, sqrt(fwe_ieee_add_f64(mean_sq, (double)eps)));
+    const float inv_rms_f32 = (float)inv_rms;
+    const float offset = zero_centered ? 1.0f : 0.0f;
+    for (u32 d = 0u; d < h; ++d) {
+        const u64 off = base + (u64)d;
+        const float x = streams[off];
+        const float scale = fwe_ieee_add_f32(offset, weight[(u64)g * (u64)h + (u64)d]);
+        streams[off] = (float)fwe_ieee_mul_f64(
+            fwe_ieee_mul_f64((double)x, (double)inv_rms_f32), (double)scale);
+    }
+}
+
 // Extracts and activates Hyper-Connection low-rank vectors from `src`:
 //   `down_out[c * lr + i] = silu(src[c * src_col_stride + i] * inv_hc)`
 // When `inject_out != 0` (merged layout where `src_col_stride == lr + hc`), also copies

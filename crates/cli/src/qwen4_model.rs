@@ -3729,7 +3729,9 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         layer: usize,
         is_ffn: bool,
         k: usize,
-        normed_streams: &[f32],
+        streams: &[f32],
+        eps: f32,
+        convention: RmsNormConvention,
         mixed_out: &mut [f32],
         alpha_out: &mut [f32],
     ) -> Result<bool, Qwen4RunnerError> {
@@ -3737,6 +3739,7 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
             return Ok(false);
         };
         let hc = self.config.hyper_connection().count();
+        let zero_centered = convention == RmsNormConvention::ZeroCentered;
         let blk = if layer < self.layers.len() {
             &self.layers[layer]
         } else if layer == self.layers.len() {
@@ -3776,7 +3779,10 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 *h_up,
                 hc,
                 cols,
-                normed_streams,
+                streams,
+                &hc_w.norm,
+                eps,
+                zero_centered,
                 mixed_out,
                 alpha_out,
                 || cpu.prewake_all(),
@@ -3787,7 +3793,10 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 *h_up,
                 hc,
                 cols,
-                normed_streams,
+                streams,
+                &hc_w.norm,
+                eps,
+                zero_centered,
                 mixed_out,
                 alpha_out,
             )
