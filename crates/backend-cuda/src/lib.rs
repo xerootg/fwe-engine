@@ -2453,11 +2453,13 @@ impl CudaBackend {
                 let tile_h = tile_k * h;
                 let tile_inj = tile_k * hc_count;
                 let tile_d2h = tile_h + tile_inj;
+                // The tile's packed region-A span starts at its column offset; the enqueue
+                // loop's `d2h_off` cursor has already accumulated to `total_d2h`.
+                let span0 = c0 * per_col_d2h;
                 mixed_out[c0 * h..(c0 + tile_k) * h]
-                    .copy_from_slice(&host_out[d2h_off..d2h_off + tile_h]);
+                    .copy_from_slice(&host_out[span0..span0 + tile_h]);
                 alpha_out[c0 * hc_count..(c0 + tile_k) * hc_count]
-                    .copy_from_slice(&host_out[d2h_off + tile_h..d2h_off + tile_d2h]);
-                d2h_off += tile_d2h;
+                    .copy_from_slice(&host_out[span0 + tile_h..span0 + tile_d2h]);
                 c0 += tile_k;
             }
             Ok(())
