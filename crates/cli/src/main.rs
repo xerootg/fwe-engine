@@ -42,6 +42,7 @@ use fwe_core::ggml_quant::{QuantType, dot_row_k_columns};
 use fwe_core::glm5::{Glm5Config, HC_STREAMS};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
 use fwe_core::qwen4::Qwen4Config;
+use fwe_core::splitmix64::SplitMix64;
 use fwe_core::tensor::{
     ColumnBatch, MAX_DECODE_COLUMNS, MatrixShape, RowRange, TensorRole, WeightFormat,
 };
@@ -2126,21 +2127,15 @@ fn cmd_bench_cuda(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let row_bytes = qtype.row_bytes(in_dim)?;
         let mut raw = vec![0x34u8; out_dim * row_bytes];
         // Populate pseudo-random nibbles/bytes (with valid f16 scales or finite f32s) to reflect real weight entropy.
-        let mut x = 0x9e37_79b9u32;
+        let mut rng = SplitMix64::new(0x9e37_79b9);
         if qtype == QuantType::F32 {
             for chunk in raw.as_chunks_mut::<4>().0.iter_mut() {
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                let v = (((x & 0xffff) as f32) / 32768.0 - 1.0) * 0.25;
+                let v = ((rng.next_u64() >> 48) as f32 / 32768.0 - 1.0) * 0.25;
                 *chunk = v.to_le_bytes();
             }
         } else {
             for b in &mut raw {
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                *b = (x & 0xff) as u8;
+                *b = (rng.next_u64() >> 56) as u8;
             }
             let scale_le = 0x2c00u16.to_le_bytes();
             for row in raw.chunks_exact_mut(row_bytes) {

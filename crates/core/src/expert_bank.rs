@@ -1076,6 +1076,7 @@ impl ExpertBank {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::splitmix64::SplitMix64;
 
     type TestResult = Result<(), BankError>;
 
@@ -1123,17 +1124,6 @@ mod tests {
         Ok(())
     }
 
-    struct Lcg(u64);
-    impl Lcg {
-        fn below(&mut self, n: u32) -> u32 {
-            self.0 = self
-                .0
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            ((self.0 >> 33) % u64::from(n)) as u32
-        }
-    }
-
     /// The slot map and the key map are inverse, and the recency list holds every slot once.
     fn check_invariants(b: &ExpertBank) {
         for g in &b.groups {
@@ -1179,7 +1169,7 @@ mod tests {
             EvictionPolicy::Lru { second_chance: 0 },
         ] {
             let mut b = bank(4, 20, policy)?;
-            let mut rng = Lcg(7);
+            let mut rng = SplitMix64::new(7);
             let mut planned = 0;
             for step in 0..3000 {
                 let layer = step % 4;
@@ -1233,7 +1223,7 @@ mod tests {
     #[test]
     fn lfu_never_evicts_the_protected_experts_of_other_layers() -> TestResult {
         let mut b = bank(5, 10, LFU)?;
-        let mut rng = Lcg(11);
+        let mut rng = SplitMix64::new(11);
         for step in 0..2000u32 {
             let layer = step % 5;
             let ids: Vec<u32> = (0..2).map(|_| rng.below(8)).collect();

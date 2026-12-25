@@ -7,6 +7,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 
 use fwe_core::expert_bank::{EvictionPolicy, Routing};
+use fwe_core::splitmix64::SplitMix64;
 use fwe_expert_store::aligned::page_size;
 use fwe_expert_store::bank::StoreBank;
 use fwe_expert_store::error::Error;
@@ -57,15 +58,11 @@ pub fn pack(
         for (matrix, part) in ["gate", "up", "down"].iter().enumerate() {
             let shape = [ROW_ELEMENTS, u64::from(spec.rows), u64::from(n_expert)];
             let len = usize::try_from(GgmlType::Q8_0.tensor_byte_len(&shape)?)?;
-            let mut state = (u64::from(spec.layer) << 3 | u64::try_from(matrix)?)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                | 1;
+            let seed = u64::from(spec.layer) << 3 | u64::try_from(matrix)?;
+            let mut rng = SplitMix64::new(seed);
             let mut payload = Vec::with_capacity(len);
             for _ in 0..len {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                payload.push(u8::try_from(state >> 56)?);
+                payload.push((rng.next_u64() >> 56) as u8);
             }
             names.push(format!("blk.{}.ffn_{part}_exps.weight", spec.layer));
             dims.push(shape);

@@ -20,6 +20,7 @@ use crate::ops::{
     sigmoid, silu,
 };
 use crate::rope::{MropePosition, RopeError, RopeTable};
+use crate::splitmix64::{GAMMA, mix};
 
 /// Minimum probability sum floor when renormalizing MoE top-k router weights (`2^-14`, F16 min normal).
 pub const MOE_NORM_EPS_F32: f32 = 1.0 / 16_384.0;
@@ -680,21 +681,15 @@ pub fn ple_reference_multipliers(
     ngram_size: usize,
     vocab_size: usize,
 ) -> Vec<u64> {
-    const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
-    const M1: u64 = 0xBF58_476D_1CE4_E5B9;
-    const M2: u64 = 0x94D0_49BB_1331_11EB;
     const PRIME_1: u64 = 10_007;
     let half_bound = (((i64::MAX as u64) / (vocab_size.max(1) as u64)) / 2).max(1);
     let mut out = Vec::with_capacity(ngram_size);
     for j in 0..ngram_size {
         // Matches HF `_build_layer_multipliers`: adds GAMMA*(j+1) then `_splitmix64` adds GAMMA again.
-        let mut z = seed
+        let z = seed
             .wrapping_add(PRIME_1.wrapping_mul(ple_idx))
             .wrapping_add(GAMMA.wrapping_mul((j as u64) + 2));
-        z = (z ^ (z >> 30)).wrapping_mul(M1);
-        z = (z ^ (z >> 27)).wrapping_mul(M2);
-        z ^= z >> 31;
-        out.push(2u64.wrapping_mul(z % half_bound).wrapping_add(1));
+        out.push(2u64.wrapping_mul(mix(z) % half_bound).wrapping_add(1));
     }
     out
 }

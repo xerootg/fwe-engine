@@ -467,6 +467,7 @@ mod tests {
     use fwe_core::expert_bank::{
         BankGeometry, BankGroupLayout, EvictionPolicy, ExpertBank, Routing, RoutingKind, Selection,
     };
+    use fwe_core::splitmix64::SplitMix64;
 
     type TestResult = Result<(), Error>;
 
@@ -523,14 +524,11 @@ mod tests {
             reports: (0..MAX_JOBS).map(|_| AtomicUsize::new(0)).collect(),
             failures: (0..MAX_JOBS).map(|_| AtomicUsize::new(0)).collect(),
         };
-        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut rng = SplitMix64::new(0x1234_5678_9abc_def0);
         let mut failures = 0usize;
         let mut panics = 0usize;
         for run in 0..RUNS {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            let n = 1 + usize::try_from((state >> 33) % MAX_JOBS as u64)?;
+            let n = 1 + rng.below(MAX_JOBS as u32) as usize;
             arena.fill(0xFF);
             let jobs: Vec<ReadJob> = arena
                 .as_chunks_mut::<BYTES>()

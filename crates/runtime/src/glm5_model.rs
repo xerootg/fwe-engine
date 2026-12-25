@@ -2508,21 +2508,19 @@ mod tests {
     use fwe_core::glm5_ffn::{ExpertStack, Glm5Router, RoutedExperts};
     use fwe_core::kda::{GateForm, KDA_CONV_KERNEL, KdaSpec};
     use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0, quantize_q8_0_block};
+    use fwe_core::splitmix64::SplitMix64;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn make_q8_matrix(rows: usize, cols: usize, seed: u64) -> Result<Box<[u8]>, QuantError> {
         let blocks_per_row = cols / QK8_0;
         let mut out = vec![0_u8; rows * blocks_per_row * Q8_0_BLOCK_BYTES];
-        let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut rng = SplitMix64::new(seed ^ 0x9e37_79b9_7f4a_7c15);
         let mut block = [0.0_f32; QK8_0];
         let scale = 1.0 / (cols as f32).sqrt();
         for b in 0..(rows * blocks_per_row) {
             for val in &mut block {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1);
-                let unit = ((state >> 40) as f32) / ((1_u32 << 24) as f32) - 0.5;
+                let unit = ((rng.next_u64() >> 40) as f32) / ((1_u32 << 24) as f32) - 0.5;
                 *val = unit * scale;
             }
             quantize_q8_0_block(
@@ -2534,13 +2532,10 @@ mod tests {
     }
 
     fn make_f32_vec(len: usize, seed: u64, lo: f32, hi: f32) -> Box<[f32]> {
-        let mut state = seed ^ 0xd1b5_4a32_d192_ed03;
+        let mut rng = SplitMix64::new(seed ^ 0xd1b5_4a32_d192_ed03);
         let mut v = Vec::with_capacity(len);
         for _ in 0..len {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            let t = ((state >> 40) as f32) / ((1_u32 << 24) as f32);
+            let t = ((rng.next_u64() >> 40) as f32) / ((1_u32 << 24) as f32);
             v.push(lo + (hi - lo) * t);
         }
         v.into_boxed_slice()

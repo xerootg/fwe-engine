@@ -503,7 +503,7 @@ mod tests {
             .allocate((free - keep) / 4096 * 4096)
             .ok_or("pre-allocation failed")?;
         let mut split = MoeFpgaSplit::new(dev, 0.25, ff, 3, 4, 8)?;
-        let w = Rng(9).iq4_xs_blocks(experts * ff * sb);
+        let w = Rng::new(9).iq4_xs_blocks(experts * ff * sb);
         let view = ExpertRows {
             blocks: &w,
             sb_per_row: sb,
