@@ -8,6 +8,9 @@
 pub const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// SplitMix64: tiny, seedable and the same on every platform.
+///
+/// A golden-ratio counter: every draw advances the state by [`GAMMA`] and runs it through
+/// [`mix`], so two streams differ from their first word whenever their seeds do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitMix64(u64);
 
@@ -22,18 +25,20 @@ pub const fn mix(z: u64) -> u64 {
 }
 
 impl SplitMix64 {
+    /// Creates the stream from any seed, including zero.
     #[must_use]
     pub const fn new(seed: u64) -> Self {
         Self(seed)
     }
 
+    /// Draws the next uniform 64-bit word.
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(GAMMA);
         mix(self.0)
     }
 
-    /// A value below `n`, which must not be zero.
+    /// Draws a uniform value in `0..n`, which must not be zero.
     #[inline]
     pub fn below(&mut self, n: u32) -> u32 {
         debug_assert_ne!(n, 0, "an empty range has no value below it");
