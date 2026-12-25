@@ -1106,6 +1106,7 @@ impl<'a> Glm5Moe<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::splitmix64::SplitMix64;
 
     fn router<'a>(weight: &'a [f32], bias: &'a [f32]) -> Result<Glm5Router<'a>, FfnError> {
         Glm5Router::new(weight, bias, 16, 2, 2.5)
@@ -1229,15 +1230,8 @@ mod tests {
 
     /// `len` bytes of a deterministic generator, so no two rows are alike.
     fn stream(len: usize, seed: u64) -> Vec<u8> {
-        let mut state = seed | 1;
-        (0..len)
-            .map(|_| {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                u8::try_from(state >> 56).unwrap_or(u8::MAX)
-            })
-            .collect()
+        let mut rng = SplitMix64::new(seed | 1);
+        (0..len).map(|_| (rng.next_u64() >> 56) as u8).collect()
     }
 
     /// `rows` Q8_0 rows of 32 values (a scale in f16, then the quants), their scales between
@@ -1252,14 +1246,9 @@ mod tests {
 
     /// `len` values between -2 and 2.
     fn values(len: usize, seed: u64) -> Vec<f32> {
-        let mut state = seed | 1;
+        let mut rng = SplitMix64::new(seed | 1);
         (0..len)
-            .map(|_| {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                f32::from(u16::try_from(state >> 48).unwrap_or(u16::MAX) % 1001) / 250.0 - 2.0
-            })
+            .map(|_| f32::from((rng.next_u64() >> 48) as u16 % 1001) / 250.0 - 2.0)
             .collect()
     }
 

@@ -21,6 +21,7 @@
 //! tokens instead of 2047, 2048, 2049 and 8192 + {0..3}.
 
 use fwe_core::quant::f32_to_f16;
+use fwe_core::splitmix64::SplitMix64;
 use fwe_formats::gguf::{GgmlType, GgufError};
 use fwe_formats::gguf_writer::{GgufKv, GgufTensorData, write_gguf};
 
@@ -550,27 +551,21 @@ const fn block_scale(ty: GgmlType) -> Option<BlockScale> {
     })
 }
 
-/// SplitMix64: tiny, seedable and the same on every platform.
+/// The fixture's deterministic generator: a seeded [`SplitMix64`] driving role-specific fills.
 struct Generator {
-    state: u64,
+    rng: SplitMix64,
 }
 
 impl Generator {
     const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        Self {
+            rng: SplitMix64::new(seed),
+        }
     }
 
     /// Uniform in `[0, 1)` with 24 random bits, exact in f32.
     fn unit(&mut self) -> f32 {
-        (self.next_u64() >> 40) as f32 * (1.0 / 16_777_216.0)
+        (self.rng.next_u64() >> 40) as f32 * (1.0 / 16_777_216.0)
     }
 
     fn f32_tensor(&mut self, name: String, dims: &[u64], fill: F32Fill) -> OwnedTensor {
@@ -621,7 +616,7 @@ impl Generator {
         let dmin = f32_to_f16(rms / scale.code_rms * scale.dmin_ratio).to_le_bytes();
         let mut payload = vec![0u8; len];
         for chunk in payload.chunks_mut(8) {
-            let bits = self.next_u64().to_le_bytes();
+            let bits = self.rng.next_u64().to_le_bytes();
             chunk.copy_from_slice(&bits[..chunk.len()]);
         }
         for block in payload.chunks_exact_mut(block_bytes) {

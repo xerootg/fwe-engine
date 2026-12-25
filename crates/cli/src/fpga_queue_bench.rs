@@ -156,7 +156,7 @@ pub fn cmd_bench_fpga_queue(args: &[String]) -> Result<(), Box<dyn std::error::E
         return Err("the FPGA bitstream has no descriptor queue (Q_PARAMS reads 0)".into());
     };
     let k_max = fpga.job_columns();
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut rng = Rng::new(0x9E37_79B9_7F4A_7C15);
 
     let nb_in = HIDDEN / QK_K;
     let nb_mid = EXPERT_INTER / QK_K;

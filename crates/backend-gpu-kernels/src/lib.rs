@@ -197,6 +197,7 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use super::*;
+    use fwe_core::splitmix64::SplitMix64;
 
     /// Minimal host C++ stub supplying only `<math.h>`, CUDA/HIP execution-space qualifiers,
     /// built-in thread coordinates, `__syncthreads`, and the four 64-bit-mask HIP warp-sync
@@ -652,19 +653,17 @@ inline float __fmaf_rn(float a, float b, float c) { return fmaf(a, b, c); }
             }
         }
 
-        let mut lcg = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rng = SplitMix64::new(0x9e37_79b9_7f4a_7c15);
         let mut next_f32_bits = || -> u32 {
-            lcg = lcg
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let sign = ((lcg >> 63) as u32) << 31;
-            let exp_choice = ((lcg >> 55) & 0x3f) as u32;
+            let r = rng.next_u64();
+            let sign = ((r >> 63) as u32) << 31;
+            let exp_choice = ((r >> 55) & 0x3f) as u32;
             let exp = if exp_choice == 0 {
                 0u32
             } else {
                 96 + (exp_choice % 48)
             };
-            let frac = ((lcg >> 24) as u32) & 0x007f_ffff;
+            let frac = ((r >> 24) as u32) & 0x007f_ffff;
             sign | (exp << 23) | frac
         };
         for _ in 0..24 {

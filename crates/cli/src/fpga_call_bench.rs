@@ -14,6 +14,7 @@ use fwe_backend_cpu::{CpuBackend, DEFAULT_CPU_THREADS};
 use fwe_backend_fpga::{FpgaBackend, FpgaBoardProfile};
 use fwe_core::config::ModelConfig;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock, QK_K};
+use fwe_core::splitmix64::SplitMix64;
 use fwe_core::tensor::ColumnBatch;
 use fwe_runtime::model::ProjectionOp;
 
@@ -46,15 +47,16 @@ fn probe_cost_ns() -> u64 {
     deltas[PAIRS / 2]
 }
 
-/// Deterministic xorshift64* stream for synthetic weights and activations.
-pub(crate) struct Rng(pub(crate) u64);
+/// Deterministic SplitMix64 stream for synthetic weights and activations.
+pub(crate) struct Rng(SplitMix64);
 
 impl Rng {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(SplitMix64::new(seed))
+    }
+
     fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        self.0.next_u64()
     }
 
     /// Uniform in `[-1, 1)`.
@@ -198,7 +200,7 @@ pub(crate) fn cmd_bench_fpga_calls(args: &[String]) -> Result<(), Box<dyn std::e
         },
     ];
     let max_k = a.ks.iter().copied().max().unwrap_or(1);
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut rng = Rng::new(0x9E37_79B9_7F4A_7C15);
     let weights: Vec<Vec<Iq4XsBlock>> = shapes
         .iter()
         .map(|s| rng.iq4_xs_blocks(s.out_dim * (s.in_dim / QK_K)))
@@ -411,7 +413,7 @@ mod tests {
     {
         let (in_dim, out_dim, k) = (QK_K, 64usize, 2usize);
         let sb = in_dim / QK_K;
-        let mut rng = Rng(0x1234_5678_9ABC_DEF0);
+        let mut rng = Rng::new(0x1234_5678_9ABC_DEF0);
         let blocks = rng.iq4_xs_blocks(out_dim * sb);
         let mut cpu = CpuBackend::host_ddr5_profile_with_threads(1, 2)?;
         let profile = FpgaBoardProfile::kintex_ku5p(false)?;

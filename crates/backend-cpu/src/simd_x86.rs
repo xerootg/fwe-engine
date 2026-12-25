@@ -589,6 +589,7 @@ unsafe fn hsum_float_8_avx2(x: __m256) -> f32 {
 mod tests {
     use super::*;
     use fwe_core::quant::QK_K;
+    use fwe_core::splitmix64::SplitMix64;
 
     #[test]
     fn avx2_decode_once_matches_portable_reference_bit_for_bit_across_k_1_to_8()
@@ -597,13 +598,7 @@ mod tests {
         let sb_per_row = 6usize;
 
         let mut weights = Vec::with_capacity(rows * sb_per_row);
-        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
-        let mut next_u64 = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            state
-        };
+        let mut rng = SplitMix64::new(0x9e37_79b9_7f4a_7c15);
 
         // Include +0.0, -0.0 (0x8000), smallest subnormal (0x0001), and negative/positive scales.
         let f16_pool: [u16; 8] = [
@@ -630,9 +625,9 @@ mod tests {
                 ));
                 continue;
             }
-            let d_f16 = f16_pool[(next_u64() as usize) & 7];
-            let scales_h = (next_u64() & 0xffff) as u16;
-            let s_raw = next_u64();
+            let d_f16 = f16_pool[rng.below(8) as usize];
+            let scales_h = (rng.next_u64() >> 48) as u16;
+            let s_raw = rng.next_u64();
             let scales_l = [
                 (s_raw & 0xff) as u8,
                 ((s_raw >> 8) & 0xff) as u8,
@@ -642,7 +637,7 @@ mod tests {
             let mut qs = [0u8; 128];
             let (chunks, _) = qs.as_chunks_mut::<8>();
             for chunk in chunks {
-                *chunk = next_u64().to_le_bytes();
+                *chunk = rng.next_u64().to_le_bytes();
             }
             weights.push(Iq4XsBlock::from_parts(d_f16, scales_h, scales_l, qs));
         }
@@ -659,7 +654,7 @@ mod tests {
             }
             let mut raw = [0.0_f32; QK_K];
             for v in &mut raw {
-                let bits = (next_u64() & 0xffff) as i32 - 32768;
+                let bits = (rng.next_u64() >> 48) as i32 - 32768;
                 *v = (bits as f32) * 0.0005;
             }
             activations.push(Q8KBlock::quantize(&raw)?);
@@ -719,13 +714,7 @@ mod tests {
         sb_per_row: usize,
     ) -> Result<(Vec<Iq4XsBlock>, Vec<Q8KBlock>), Box<dyn std::error::Error>> {
         let mut weights = Vec::with_capacity(rows * sb_per_row);
-        let mut state: u64 = 0x0ddb_a115_f00d_5eed;
-        let mut next_u64 = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            state
-        };
+        let mut rng = SplitMix64::new(0x0ddb_a115_f00d_5eed);
         for idx in 0..(rows * sb_per_row) {
             if idx == 0 {
                 weights.push(Iq4XsBlock::from_parts(
@@ -745,9 +734,9 @@ mod tests {
                 ));
                 continue;
             }
-            let d_f16 = [0x3c00u16, 0xbc00, 0x2c00, 0x4200][(next_u64() as usize) & 3];
-            let scales_h = (next_u64() & 0xffff) as u16;
-            let s_raw = next_u64();
+            let d_f16 = [0x3c00u16, 0xbc00, 0x2c00, 0x4200][rng.below(4) as usize];
+            let scales_h = (rng.next_u64() >> 48) as u16;
+            let s_raw = rng.next_u64();
             let scales_l = [
                 (s_raw & 0xff) as u8,
                 ((s_raw >> 8) & 0xff) as u8,
@@ -757,7 +746,7 @@ mod tests {
             let mut qs = [0u8; 128];
             let (chunks, _) = qs.as_chunks_mut::<8>();
             for chunk in chunks {
-                *chunk = next_u64().to_le_bytes();
+                *chunk = rng.next_u64().to_le_bytes();
             }
             weights.push(Iq4XsBlock::from_parts(d_f16, scales_h, scales_l, qs));
         }
@@ -773,7 +762,7 @@ mod tests {
             }
             let mut raw = [0.0_f32; QK_K];
             for v in &mut raw {
-                let bits = (next_u64() & 0xffff) as i32 - 32768;
+                let bits = (rng.next_u64() >> 48) as i32 - 32768;
                 *v = (bits as f32) * 0.0005;
             }
             activations.push(Q8KBlock::quantize(&raw)?);

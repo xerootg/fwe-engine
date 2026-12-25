@@ -2,6 +2,7 @@
 //! nucleus top-p, and temperature scaling) for `Qwen35Runner`.
 
 use fwe_core::ops::MathError;
+use fwe_core::splitmix64::SplitMix64;
 
 use crate::model::{ModelError, argmax_token};
 
@@ -67,7 +68,7 @@ impl SamplingParams {
 /// Reusable, pre-allocated token sampler with deterministic SplitMix64 PRNG.
 #[derive(Debug)]
 pub struct TokenSampler {
-    rng_state: u64,
+    rng: SplitMix64,
     candidates: Vec<(u32, f64)>,
     unique_window: Vec<u32>,
 }
@@ -77,7 +78,7 @@ impl TokenSampler {
     #[must_use]
     pub fn new(vocab_size: usize) -> Self {
         Self {
-            rng_state: 0,
+            rng: SplitMix64::new(0),
             candidates: Vec::with_capacity(vocab_size),
             unique_window: Vec::with_capacity(64),
         }
@@ -85,22 +86,13 @@ impl TokenSampler {
 
     /// Reseeds the deterministic PRNG for a new request.
     pub fn reseed(&mut self, seed: u64) {
-        self.rng_state = seed;
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.rng_state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        self.rng = SplitMix64::new(seed);
     }
 
     /// Returns a uniform `f64` in `[0.0, 1.0)`.
     #[inline]
     fn next_unit_f64(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11;
+        let bits = self.rng.next_u64() >> 11;
         (bits as f64) * (1.0 / ((1u64 << 53) as f64))
     }
 

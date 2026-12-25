@@ -15,7 +15,7 @@ use fwe_core::ops::{RmsNormConvention, grouped_rms_norm_with_convention};
 use fwe_core::qwen4::Qwen4Config;
 use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
-use crate::bench_support::{XorShift, summarize_ms, synth_q8_0};
+use crate::bench_support::{Fill, summarize_ms, synth_q8_0};
 
 const USAGE: &str = "usage: fwe bench-hc-mix [--device 0] [--ks 1,8,16,32] \
                      [--iters 200] [--warmup 40] [--events] [--merged]";
@@ -114,7 +114,7 @@ fn upload_hc_weights(
         let raw = synth_q8_0(in_dim, out_dim, seed)?;
         Ok(gpu.upload_matrix(QuantType::Q8_0, &raw, in_dim, out_dim)?)
     };
-    let mut fill = XorShift::new(seed ^ 0x77);
+    let mut fill = Fill::new(seed ^ 0x77);
     let norm_weight: Vec<f32> = (0..HC_DIM)
         .map(|_| 1.0 + 0.01 * fill.next_activation())
         .collect();
@@ -172,7 +172,7 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
         let cols = ColumnBatch::new(k)?;
         let streams_len = k * HC_DIM;
         let mut streams = vec![0.0_f32; streams_len];
-        let mut fill = XorShift::new(0x1234_5678 ^ k as u32);
+        let mut fill = Fill::new(0x1234_5678 ^ k as u32);
         for v in &mut streams {
             *v = fill.next_activation();
         }

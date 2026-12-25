@@ -385,15 +385,13 @@ pub fn dot_cptc_row_k_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::splitmix64::SplitMix64;
 
-    fn next_gaussian(state: &mut u64) -> f32 {
+    fn next_gaussian(rng: &mut SplitMix64) -> f32 {
         // Deterministic Box-Muller-free Irwin-Hall sum of 12 uniforms (unit variance Gaussian).
         let mut s = 0.0_f64;
         for _ in 0..12 {
-            *state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            s += ((*state >> 11) as f64) / ((1u64 << 53) as f64);
+            s += ((rng.next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
         }
         (s - 6.0) as f32
     }
@@ -405,7 +403,7 @@ mod tests {
         let row_bytes = cptc_row_bytes(cols)?;
         assert_eq!(row_bytes, ((cols / 4) + 4).next_multiple_of(32));
 
-        let mut rng = 0x1234_5678_9abc_def0_u64;
+        let mut rng = SplitMix64::new(0x1234_5678_9abc_def0);
         let weights: Vec<f32> = (0..cols).map(|_| next_gaussian(&mut rng) * 0.04).collect();
         let mut encoded = vec![0u8; row_bytes];
         let scale = quantize_cptc_row(&weights, &mut encoded)?;

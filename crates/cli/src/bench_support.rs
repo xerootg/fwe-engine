@@ -2,32 +2,26 @@
 //! synthesis plus nearest-rank percentile timing.
 
 use fwe_core::ggml_quant::QuantType;
+use fwe_core::splitmix64::SplitMix64;
 
-/// Deterministic xorshift32 source for synthetic weight payloads and activations.
-pub struct XorShift(u32);
+/// Deterministic SplitMix64 source for synthetic weight payloads and activations.
+pub struct Fill(SplitMix64);
 
-impl XorShift {
+impl Fill {
     pub fn new(seed: u32) -> Self {
-        Self(seed)
-    }
-
-    fn step(&mut self) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-        self.0
+        Self(SplitMix64::new(u64::from(seed)))
     }
 
     pub fn next_byte(&mut self) -> u8 {
-        (self.step() & 0xff) as u8
+        (self.0.next_u64() >> 56) as u8
     }
 
     pub fn next_activation(&mut self) -> f32 {
-        ((self.step() & 0xffff) as f32 / 32768.0 - 1.0) * 0.01
+        ((self.0.next_u64() >> 48) as f32 / 32768.0 - 1.0) * 0.01
     }
 }
 
-/// Builds raw Q8_0 payload bytes for one matrix: xorshift quantized bytes with a valid f16
+/// Builds raw Q8_0 payload bytes for one matrix: SplitMix64 quantized bytes with a valid f16
 /// scale of 0.5 in every 32-element block.
 pub fn synth_q8_0(
     in_dim: usize,
@@ -39,7 +33,7 @@ pub fn synth_q8_0(
         .map_err(|e| format!("q8_0 row_bytes({in_dim}): {e:?}"))?;
     let block_bytes = QuantType::Q8_0.block_bytes();
     let mut raw = vec![0u8; out_dim * row_bytes];
-    let mut fill = XorShift::new(seed);
+    let mut fill = Fill::new(seed);
     for row in raw.chunks_exact_mut(row_bytes) {
         for block in row.chunks_exact_mut(block_bytes) {
             for b in &mut block[2..] {

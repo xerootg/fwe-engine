@@ -2,35 +2,9 @@
 
 use fwe_core::expert_bank::Routing;
 
+pub use fwe_core::splitmix64::SplitMix64;
+
 use crate::error::Error;
-
-/// SplitMix64: tiny, seedable and the same on every platform, as the token sampler's.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SplitMix64(u64);
-
-impl SplitMix64 {
-    #[must_use]
-    pub const fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    /// A value below `n`, which must not be zero.
-    pub fn below(&mut self, n: u32) -> u32 {
-        debug_assert_ne!(n, 0, "an empty range has no value below it");
-        // Lemire's multiply-shift: the high half of the 64-bit product, unbiased up to a bias
-        // far below what 32 bits resolve.
-        let product = u128::from(self.next_u64()) * u128::from(n);
-        u32::try_from(product >> 64).unwrap_or(u32::MAX)
-    }
-}
 
 /// A seeded stream of decode routings with a working set: the layers in order, wrapping, and
 /// four ids in five drawn from the first quarter of the experts, so that a bank has something
