@@ -7,8 +7,9 @@
 //!   Python case it ports in its doc comment.
 //! - **Derived** from the fork's C++ (the Python test does not cover them): the free-slot order,
 //!   requested slot, class table, context need, turn order, time shares and piece pick. Each
-//!   such test names the fork function the expected values were worked out from in a comment;
-//!   no line numbers, the functions live in `server-slot-sched.cpp` and `server-context.cpp`.
+//!   such test names the fork function the expected values were worked out from in a comment,
+//!   with its file (`server-slot-sched.cpp` or `server-context.cpp`) and, for some, the line it
+//!   starts at in the fork revision the port was read from.
 
 use super::*;
 
@@ -1223,7 +1224,7 @@ fn the_lower_decode_join_gate() -> TestResult {
     Ok(())
 }
 
-/// Derived from the fork's keep-for-top rule (`server-slot-sched.cpp` :2430): a slot is kept
+/// Derived from the fork's keep-for-top rule (`server-context.cpp` :2429-2430): a slot is kept
 /// for the top class only while it still holds tokens; two empty slots tie, and the least
 /// recently used goes first.
 #[test]
@@ -2287,5 +2288,25 @@ fn the_lower_turn_holds_a_lower_piece() -> TestResult {
     assert!(accounts.lower_prompt_turn(&slots, &no_decode_share, 0));
     let no_same_share = ShareLimits::new(0.12, 0.0, 0, true)?;
     assert!(accounts.lower_prompt_turn(&slots, &no_same_share, 0));
+    Ok(())
+}
+
+/// Derived from the fork's `pp_regime`, which the decode side and `pp_step` call even when no
+/// class is generating: the top class's answer ends while a lower prompt waits, a step runs with
+/// nothing generating, and when a class generates again the accounts start from zero.
+#[test]
+fn a_step_with_nothing_generating_restarts_the_regime() -> TestResult {
+    let limits = share_limits()?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let prompt_slot = turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 0, &none);
+    let contending = [gen_slot(0, 1), prompt_slot];
+    accounts.record_step(&contending, &limits, decode(100_000));
+    accounts.record_step(&contending, &limits, whole(10_000, 1));
+    assert_eq!(accounts_of(&accounts), (10_000, 100_000, 10_000, 0));
+    let nothing_generating = [SlotInfo::default(), prompt_slot];
+    accounts.record_step(&nothing_generating, &limits, whole(10_000, 1));
+    accounts.record_step(&contending, &limits, whole(10_000, 1));
+    assert_eq!(accounts_of(&accounts), (10_000, 0, 10_000, 0));
     Ok(())
 }

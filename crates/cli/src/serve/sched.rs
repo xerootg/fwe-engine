@@ -531,8 +531,11 @@ impl ShareAccounts {
     ///
     /// `slots` is the snapshot the step's admission decisions read: for a decode step or a
     /// whole or first-piece prompt ubatch, the state after the caller's releases and before the
-    /// batch build; for a later piece, the state before it ran. `step.work` carries the two
-    /// changes the fork sees by the time it accounts and the snapshot does not:
+    /// batch build; for a later piece, the state before it ran. The caller's releases include
+    /// every slot the fork's `pre_decode` releases before it picks the prompt: a generating
+    /// slot whose context cannot shift, and a slot whose elastic KV growth is refused.
+    /// `step.work` carries the two changes the fork sees by the time it accounts and the
+    /// snapshot does not:
     ///
     /// - The batch build marks a slot whose whole rest of the prompt is in the batch as done,
     ///   so the fork's reset check (taken after the decode) no longer counts it as a waiting
@@ -540,11 +543,13 @@ impl ShareAccounts {
     /// - A split ubatch skips the reset ([`PromptChunk::FirstPiece`]), and so does a later piece
     ///   ([`PromptChunk::NextPiece`]): the fork's `pp_step` never resets.
     ///
-    /// Nothing else differs: the batch build changes no generating slot, so the top class is
-    /// the snapshot's, and no task is admitted or cancelled while the engine runs a step (the
-    /// fork turns every such task down while it yields to the queue). A batch the engine runs
-    /// in several decodes (a smaller batch size after a failed decode) is recorded once per
-    /// decode, each with the batch's chunk.
+    /// Within one decode nothing else differs: the batch build changes no generating slot, and
+    /// no task is admitted or cancelled while the engine runs a step (the fork turns every such
+    /// task down while it yields to the queue). A batch the engine decodes in several parts (a
+    /// smaller batch size after a failed decode) is recorded once per part, each with the
+    /// batch's chunk; the fork runs `post_decode` for each part before decoding the next and
+    /// takes the top class again, so the snapshot for a later part is the state after the
+    /// earlier parts' sampling, not the snapshot the batch was built from.
     pub(super) fn record_step(
         &mut self,
         slots: &[SlotInfo<'_>],
