@@ -1,6 +1,6 @@
 # Scheduler signals contract
 
-Version 1 — `schema_version: 1`.
+Version 2 — `schema_version: 2`.
 
 `fwe serve` exposes one GET endpoint that reports the scheduling signals an external
 router needs to place requests across a fleet of inference servers: per-slot KV-cache
@@ -25,7 +25,7 @@ endpoint is open. The response is `application/json`.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "model": {
     "id": "qwen3.8-27b",
     "weights": "9f34c8d21b7e0a55",
@@ -40,7 +40,7 @@ endpoint is open. The response is `application/json`.
       "n_ctx": 32768,
       "cached_tokens": 8421,
       "prefix": {
-        "hashes": [7103028104395193265, 13390813779809553654],
+        "hashes": ["a4c93f1b0d5e8726", "8b1e4d02c9f7a635"],
         "tokens": [128, 640]
       }
     },
@@ -66,6 +66,7 @@ endpoint is open. The response is `application/json`.
 | `slots[].n_ctx` | integer | The slot's context window in tokens. |
 | `slots[].cached_tokens` | integer | Tokens resident in the slot's KV cache: the exact sequence the engine would extend if the next prompt continued it (prompt and generated tokens of the request that produced the resident state). 0 for a slot that holds nothing reusable. |
 | `slots[].prefix` | object or null | The message-boundary identity of the resident KV prefix; null when the slot holds nothing reusable or the resident request had no message structure (raw completion prompts). See [Prefix chain](#prefix-chain). |
+| `slots[].prefix.hashes` | array of strings | One 16-lower-case-hex-character chain hash per [chain element](#prefix-chain). |
 | `rates.prefill_tok_s` | number or null | Measured prompt-processing throughput in tokens per second, `null` until the first request finished. |
 | `rates.decode_tok_s` | array of number or null | Element `i` is the aggregate decode throughput in tokens per second observed with `i+1` requests decoding concurrently; `null` until a request finished at that concurrency. The array is as long as measurements exist, at most the conversation count. |
 
@@ -80,58 +81,89 @@ computes over that request's messages. The chain identifies *which part of an
 incoming prompt a slot's KV cache already holds*, exactly, without a tokenizer on the
 router side.
 
+### Chain elements
+
+The chat template groups a request's messages into chain elements: consecutive
+leading `system`/`developer` messages are merged by the template into one rendered
+block and form **one element** (element 0); every later message is its own element,
+numbered in request order. A request with messages `[system, system, user,
+assistant, user]` has four elements: the merged system group, then one element per
+remaining message.
+
+### Seed record
+
+The chain is seeded with a hash over everything but the messages that changes how a
+request renders. The seed record is this JSON object:
+
+```json
+{
+  "enable_thinking": true,
+  "preserve_thinking": true,
+  "reasoning_effort": "xhigh",
+  "template": "chatml",
+  "tools": null
+}
+```
+
+- `template`: the chat template's canonical identifier (for the reference engine,
+  `chatml`).
+- `tools`: the request's `tools` array verbatim when the request carried tools,
+  `null` otherwise.
+- `enable_thinking`, `preserve_thinking`, `reasoning_effort`: the thinking controls
+  as the renderer resolved them, defaults included (the reference engine resolves
+  `enable_thinking: true`, `preserve_thinking: true`, `reasoning_effort: "xhigh"`
+  when the request says nothing).
+
 ### Chain definition
 
-Given a request's messages `m_0 … m_{n-1}` in request order (leading `system` /
-`developer` messages first, as the client sent them):
+`JCS(x)` is the canonical JSON form of `x` per RFC 8785 (sorted object keys in
+UTF-16 code-unit order, ECMAScript number format, minimal escaping). `BLAKE3_64(x)`
+is the first 8 bytes of the BLAKE3 digest of `x`, read as a little-endian 64-bit
+integer. A chain hash is emitted as that value in 16 lower-case hex characters.
 
 ```
-h_-1 = 0
-h_i  = FNV1a64( h_{i-1} as 8 little-endian bytes
-             || role_utf8(m_i) || 0x00
-             || canonical_content(m_i) )
+h_-1 = BLAKE3_64( JCS(seed_record) )
+h_e  = BLAKE3_64( h_{e-1} as 8 little-endian bytes || JCS(element_e) )
 ```
 
-`FNV1a64` is the standard 64-bit FNV-1a: offset basis `0xcbf29ce484222325`, prime
-`0x100000001b3`, per byte `h = (h XOR byte) * prime`, all modulo 2^64.
+Element 0 (the merged system group) hashes the JCS form of the JSON **array** of its
+member message objects; every other element hashes the JCS form of its single
+message object. A message object is the whole object the client sent — `role`,
+`content`, `reasoning_content`, `tool_calls`, and every field beyond the ones this
+contract names (`name`, `tool_call_id`, extension keys), exactly as received. Two
+clients that send the same message with different key order produce the same hash;
+two clients that send semantically different objects never do.
 
-### Canonical content
+A hash mismatch across implementations only loses a cache hit (the router
+under-counts reuse); it can never misroute, so implementations that differ on exotic
+JSON degrade gracefully.
 
-The canonical content bytes of a message are the concatenation, in this order, of
-every field it carries:
+### Fleet salt
 
-| field | bytes |
-|---|---|
-| text content | the content string, UTF-8 |
-| a content parts array | for each part in order: `0x01 \|\| part.text UTF-8` (text parts; the only part type this engine serves) |
-| `reasoning_content`, when present | `0x03 \|\| the string, UTF-8` |
-| each tool call, in order | `0x04 \|\| function name UTF-8 \|\| 0x00 \|\| arguments JSON` |
+`fwe serve --signals-salt-env VAR` reads a fleet salt from the environment. The
+BLAKE3 key is `BLAKE3(salt string)` (32 bytes), and every digest above then runs as
+keyed BLAKE3. Servers configured with the same salt compute identical chains;
+salted and unsalted hashes are never comparable, so a router must not mix fleets.
 
-Arguments JSON is compact (no whitespace), object keys sorted lexicographically,
-integers without a fractional part, and floats in shortest round-trip form. A
-hash mismatch across implementations only loses a cache hit (the router
-under-counts reuse); it can never misroute, so implementations that differ on
-exotic JSON degrade gracefully.
+The salt does not hide prompt metadata: `tokens[]` is plain text, so a signals
+response still reveals prompt lengths to anyone who can read it. The salt prevents
+cross-fleet chain comparison and dictionary precomputation of hashes, nothing more.
 
 ### Cumulative token counts
 
-Alongside the hashes the server reports, for every message `i`, `tokens[i]`: the
+Alongside the hashes the server reports, for every element `e`, `tokens[e]`: the
 number of prompt tokens its own tokenizer produces for the rendered prompt up to the
-end of message `i`'s rendered block. These counts are the server's own tokenization:
-the router never tokenizes.
-
-Consecutive leading `system`/`developer` messages are merged by the chat template
-into one rendered block; every message of that group reports the token count of the
-whole merged block. A boundary count is therefore exact for matching the group's
-end, and each entry of a group repeats it.
+end of element `e`'s rendered block. For the merged system group that is the merged
+block's end. These counts are the server's own tokenization: the router never
+tokenizes.
 
 ### Matching
 
 The router computes the incoming request's chain, then for each slot walks the
 slot's `hashes` from the start and finds the longest position `k` where the hash
-sequences agree. If `k >= 0`, a request whose first `k+1` messages match the slot's
+sequences agree. If `k >= 0`, a request whose first `k+1` elements match the slot's
 resident prefix gets approximately `tokens[k]` prompt tokens served from that slot's
-cache. The count is exact at message boundaries; tokenization inside a message is
+cache. The count is exact at element boundaries; tokenization inside a message is
 deterministic for identical message content, so a match at `k` implies the same
 rendered prefix.
 

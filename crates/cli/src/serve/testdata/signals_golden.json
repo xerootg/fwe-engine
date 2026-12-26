@@ -10,7 +10,7 @@
     "decode_tok_s": [],
     "prefill_tok_s": null
   },
-  "schema_version": 1,
+  "schema_version": 2,
   "slots": [
     {
       "cached_tokens": 88,
@@ -18,10 +18,10 @@
       "n_ctx": 32768,
       "prefix": {
         "hashes": [
-          10587036409897751839,
-          2929201674245318745,
-          14968644015810827120,
-          4464779520548640083
+          "72fd9bc7984dbbb7",
+          "fd40e3ac73961183",
+          "93c258afc16a31a0",
+          "7ca3c92d3c21ae3a"
         ],
         "tokens": [
           16,

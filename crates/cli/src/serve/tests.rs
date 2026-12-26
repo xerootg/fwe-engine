@@ -58,6 +58,7 @@ fn start_shared(
         parallel: engine.capacity(),
         default_max_tokens: 64,
         api_key: Some(API_KEY.to_owned()),
+        signals_salt: None,
         static_dir: None,
         created_unix: 0,
     };
@@ -161,7 +162,7 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     let (status, body) = split_response(&response)?;
     assert_eq!(status, 200, "{body}");
     let parsed: Value = serde_json::from_str(body)?;
-    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["schema_version"], 2);
     assert_eq!(parsed["model"]["id"], "fake");
     assert_eq!(parsed["model"]["weights"], "0123456789abcdef");
     assert_eq!(parsed["model"]["order_id"], "ggml-cpu-neon@028082ef8");
@@ -203,17 +204,23 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     let hashes = prefix["hashes"]
         .as_array()
         .ok_or("hashes is not an array")?;
-    assert_eq!(hashes.len(), 3, "one chain hash per message");
+    assert_eq!(
+        hashes.len(),
+        2,
+        "one chain hash per element: the merged system group, then the user message"
+    );
+    assert!(
+        hashes
+            .iter()
+            .all(|h| h.as_str().is_some_and(|s| s.len() == 16)),
+        "each hash is a 16-hex-character string"
+    );
     let tokens = prefix["tokens"]
         .as_array()
         .ok_or("tokens is not an array")?;
-    assert_eq!(tokens.len(), 3);
-    assert_eq!(
-        tokens[0], tokens[1],
-        "both leading system messages report the merged block's boundary"
-    );
-    let merged_end = tokens[1].as_u64().ok_or("token counts must be numbers")?;
-    let user_end = tokens[2].as_u64().ok_or("token counts must be numbers")?;
+    assert_eq!(tokens.len(), 2);
+    let merged_end = tokens[0].as_u64().ok_or("token counts must be numbers")?;
+    let user_end = tokens[1].as_u64().ok_or("token counts must be numbers")?;
     assert!(
         user_end > merged_end,
         "the user message's boundary sits past the merged system block"
@@ -793,6 +800,12 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
                     },
                 ],
                 message_end_segments: vec![3],
+                chain_element_of: vec![0],
+                render_flags: crate::chat::RenderFlags {
+                    enable_thinking: true,
+                    preserve_thinking: true,
+                    reasoning_effort: "xhigh".to_owned(),
+                },
                 started_in_think: true,
                 has_tools,
                 tool_schemas: schemas,
@@ -864,6 +877,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         parallel: 1,
         default_max_tokens: 64,
         api_key: Some(API_KEY.to_owned()),
+        signals_salt: None,
         static_dir: None,
         created_unix: 0,
     };

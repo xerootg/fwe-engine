@@ -63,6 +63,9 @@ struct ServerConfig {
     parallel: usize,
     default_max_tokens: usize,
     api_key: Option<String>,
+    /// Optional fleet salt for the prefix-chain digest (`§Prefix chain`): keyed BLAKE3
+    /// when set, so one deployment's chain hashes are not comparable across fleets.
+    signals_salt: Option<[u8; 32]>,
     static_dir: Option<PathBuf>,
     created_unix: u64,
 }
@@ -119,7 +122,7 @@ impl Drop for ConnGuard<'_> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key-env VAR] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -139,6 +142,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut spec_ngram: usize = 0;
     let mut spec_draft_max: Option<usize> = None;
     let mut api_key_env: Option<String> = None;
+    let mut signals_salt_env: Option<String> = None;
     let mut static_dir: Option<PathBuf> = None;
     let mut default_max_tokens: usize = 4096;
     let mut parallel: usize = 1;
@@ -245,6 +249,14 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                 i += 1;
                 api_key_env = Some(args.get(i).ok_or("--api-key-env requires a value")?.clone());
             }
+            "--signals-salt-env" => {
+                i += 1;
+                signals_salt_env = Some(
+                    args.get(i)
+                        .ok_or("--signals-salt-env requires a value")?
+                        .clone(),
+                );
+            }
             "--static-dir" => {
                 i += 1;
                 static_dir = Some(PathBuf::from(
@@ -310,6 +322,25 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             .ok()
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty()),
+    };
+    let signals_salt = match signals_salt_env {
+        Some(var_name) => {
+            let val = std::env::var(&var_name).map_err(|_| {
+                format!(
+                    "environment variable `{var_name}` required by --signals-salt-env is not set"
+                )
+            })?;
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(format!("environment variable `{var_name}` is empty").into());
+            }
+            // The salt string keys BLAKE3 through its own digest, so any passphrase
+            // length works and the key never appears in the emitted hashes.
+            let mut key = [0u8; 32];
+            key.copy_from_slice(blake3::hash(trimmed.as_bytes()).as_bytes());
+            Some(key)
+        }
+        None => None,
     };
     let canonical_static = match static_dir {
         Some(dir) => {
@@ -408,6 +439,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         parallel,
         default_max_tokens,
         api_key,
+        signals_salt,
         static_dir: canonical_static,
         created_unix,
     };

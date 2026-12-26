@@ -16,7 +16,7 @@ use super::http::{
     write_bytes_response, write_empty_cors, write_json_response, write_sse_chunk,
     write_sse_headers, write_sse_json,
 };
-use super::signals::{ModelIdentity, PrefixChain, signals_body};
+use super::signals::{ChainSeed, ModelIdentity, PrefixChain, signals_body};
 use super::slot::{GenerationOutcome, GenerationRequest, StreamDelta};
 use super::{EnqueuedJob, InferenceJob, READ_TIMEOUT, SharedState, StreamEvent, WRITE_TIMEOUT};
 
@@ -326,7 +326,29 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
     };
 
     let (prompt_tokens, message_tokens) = rendered.encode_with_message_boundaries(&state.tokenizer);
-    let chain = PrefixChain::compute(&parsed.messages, &message_tokens);
+    let chain_seed = ChainSeed {
+        template: state.dialect.id(),
+        tools: parsed.tools.as_deref(),
+        flags: &rendered.render_flags,
+    };
+    let chain = match PrefixChain::compute(
+        &chain_seed,
+        &parsed.messages,
+        &rendered.chain_element_of,
+        &message_tokens,
+        state.cfg.signals_salt.as_ref(),
+    ) {
+        Ok(chain) => chain,
+        Err(msg) => {
+            let _ = write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
+            );
+            return;
+        }
+    };
     let stops = parsed
         .stop
         .map(crate::chat::StopParam::into_vec)

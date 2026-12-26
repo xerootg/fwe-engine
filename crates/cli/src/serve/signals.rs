@@ -4,15 +4,13 @@
 
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
+use blake3::Hasher;
 use fwe_core::digest::FNV_PRIME_64;
 use serde_json::{Value, json};
 
-use crate::chat::{ChatMessage, IncomingToolCall, MessageContent};
+use crate::chat::{ChatMessage, RenderFlags};
 use crate::engine::ModelCheckpoint;
-
-/// Standard 64-bit FNV-1a offset basis (`0xcbf29ce484222325`). The chain digest uses the
-/// standard basis, not the fork's, so a router computes the same chain with any FNV-1a
-/// implementation (`§Prefix chain` of the spec).
+/// Standard 64-bit FNV-1a offset basis (`0xcbf29ce484222325`).
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// Folds `bytes` into a standard 64-bit FNV-1a accumulator. The prime is the reference
@@ -27,9 +25,56 @@ const fn fnv1a64(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
+/// The chain digest: BLAKE3 (keyed when a fleet salt is configured) truncated to its
+/// first 8 bytes, read little-endian (`§Prefix chain` of `docs/spec/scheduler-signals.md`).
+fn blake3_64(salt: Option<&[u8; 32]>, data: &[u8]) -> u64 {
+    let mut hasher = match salt {
+        Some(key) => Hasher::new_keyed(key),
+        None => Hasher::new(),
+    };
+    hasher.update(data);
+    let out = hasher.finalize();
+    let mut le = [0u8; 8];
+    le.copy_from_slice(&out.as_bytes()[..8]);
+    u64::from_le_bytes(le)
+}
+
+/// Formats one chain hash the way the contract emits it: 16 lower-case hex characters.
+fn chain_hash_hex(h: u64) -> String {
+    format!("{h:016x}")
+}
+
+/// Canonicalizes a JSON value to its RFC 8785 (JCS) form. Serialization of the whole
+/// message object goes through this, so both ends of the contract hash identical bytes.
+fn jcs(value: &Value) -> Result<Vec<u8>, String> {
+    serde_jcs::to_string(value)
+        .map(String::into_bytes)
+        .map_err(|err| format!("JCS canonicalization failed: {err}"))
+}
+
+/// The chain's seed record (`§Prefix chain`): everything but the messages that changes
+/// how a request renders. `tools` is the request's tool-definition array verbatim.
+pub(super) struct ChainSeed<'a> {
+    pub(super) template: &'a str,
+    pub(super) tools: Option<&'a [Value]>,
+    pub(super) flags: &'a RenderFlags,
+}
+
+impl ChainSeed<'_> {
+    fn record(&self) -> Value {
+        json!({
+            "enable_thinking": self.flags.enable_thinking,
+            "preserve_thinking": self.flags.preserve_thinking,
+            "reasoning_effort": self.flags.reasoning_effort,
+            "template": self.template,
+            "tools": self.tools,
+        })
+    }
+}
+
 /// The message-boundary identity of one slot's resident KV prefix: `hashes[i]` identifies
-/// the request messages `0..=i` (`§Prefix chain`), `tokens[i]` is the prompt-token count
-/// the server's own tokenizer produces up to message `i`'s rendered block.
+/// chain element `0..=i` (`§Prefix chain`), `tokens[i]` is the prompt-token count the
+/// server's own tokenizer produces up to that element's rendered block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct PrefixChain {
     hashes: Vec<u64>,
@@ -37,81 +82,65 @@ pub(super) struct PrefixChain {
 }
 
 impl PrefixChain {
-    /// Computes the chain over `messages`, with the cumulative token counts
-    /// `boundary_tokens` produced by the renderer. The two slices are parallel; a
-    /// mismatch truncates to the shorter (cannot happen: both come from one request).
-    pub(super) fn compute(messages: &[ChatMessage], boundary_tokens: &[usize]) -> Self {
-        let n = messages.len().min(boundary_tokens.len());
-        let mut hashes = Vec::with_capacity(n);
-        let mut h = FNV_OFFSET_BASIS;
-        for msg in &messages[..n] {
-            let mut buf = Vec::new();
-            buf.extend_from_slice(&h.to_le_bytes());
-            buf.extend_from_slice(msg.role.as_bytes());
-            buf.push(0x00);
-            buf.extend_from_slice(&canonical_content(msg));
-            h = fnv1a64(FNV_OFFSET_BASIS, &buf);
+    /// Computes the chain over `messages` grouped into chain elements by
+    /// `chain_element_of` (parallel to `messages`; the merged leading system group is
+    /// element 0), with the cumulative token counts `boundary_tokens` produced by the
+    /// renderer. All slices come from one request, so length mismatches truncate to the
+    /// shortest (which cannot happen). The error case is unreachable for values that
+    /// came out of a JSON parse; it surfaces instead of hashing a degraded form.
+    pub(super) fn compute(
+        seed: &ChainSeed<'_>,
+        messages: &[ChatMessage],
+        chain_element_of: &[usize],
+        boundary_tokens: &[usize],
+        salt: Option<&[u8; 32]>,
+    ) -> Result<Self, String> {
+        let n = messages
+            .len()
+            .min(chain_element_of.len())
+            .min(boundary_tokens.len());
+        // Group message indices by element, in request order: consecutive messages that
+        // share an element id belong to one element (the leading merged system group).
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for idx in 0..n {
+            match groups.last_mut() {
+                Some(group) if chain_element_of[group[0]] == chain_element_of[idx] => {
+                    group.push(idx)
+                }
+                _ => groups.push(vec![idx]),
+            }
+        }
+
+        let mut h = blake3_64(salt, &jcs(&seed.record())?);
+        let mut hashes = Vec::with_capacity(groups.len());
+        let mut tokens = Vec::with_capacity(groups.len());
+        for element in &groups {
+            let value: Value = if element.len() == 1 {
+                serde_json::to_value(&messages[element[0]])
+                    .map_err(|err| format!("message does not serialize to JSON: {err}"))?
+            } else {
+                let group: Vec<Value> = element
+                    .iter()
+                    .map(|&idx| serde_json::to_value(&messages[idx]))
+                    .collect::<Result<_, _>>()
+                    .map_err(|err| format!("message does not serialize to JSON: {err}"))?;
+                Value::Array(group)
+            };
+            let mut data = Vec::with_capacity(8 + 64);
+            data.extend_from_slice(&h.to_le_bytes());
+            data.extend_from_slice(&jcs(&value)?);
+            h = blake3_64(salt, &data);
             hashes.push(h);
+            tokens.push(boundary_tokens[element[element.len() - 1]]);
         }
-        Self {
-            hashes,
-            tokens: boundary_tokens[..n].to_vec(),
-        }
+        Ok(Self { hashes, tokens })
     }
 
     fn to_json(&self) -> Value {
         json!({
-            "hashes": self.hashes,
+            "hashes": self.hashes.iter().copied().map(chain_hash_hex).collect::<Vec<_>>(),
             "tokens": self.tokens,
         })
-    }
-}
-
-/// The canonical content bytes of one chat message (`§Canonical content`): content text
-/// or text parts, then `reasoning_content`, then tool calls, each field tagged.
-fn canonical_content(msg: &ChatMessage) -> Vec<u8> {
-    let mut out = Vec::new();
-    match msg.content.as_ref() {
-        None => {}
-        Some(MessageContent::Text(s)) => out.extend_from_slice(s.as_bytes()),
-        Some(MessageContent::Parts(parts)) => {
-            for part in parts {
-                out.push(0x01);
-                out.extend_from_slice(part.text.as_deref().unwrap_or("").as_bytes());
-            }
-        }
-    }
-    if let Some(reasoning) = msg.reasoning_content.as_deref() {
-        out.push(0x03);
-        out.extend_from_slice(reasoning.as_bytes());
-    }
-    if let Some(calls) = msg.tool_calls.as_ref() {
-        for call in calls {
-            out.push(0x04);
-            let (name, arguments) = tool_call_parts(call);
-            out.extend_from_slice(name.as_bytes());
-            out.push(0x00);
-            if let Some(value) = arguments {
-                // serde_json objects are BTreeMaps here (no `preserve_order`), so the
-                // compact serialization has lexicographically sorted keys.
-                if let Ok(encoded) = serde_json::to_vec(value) {
-                    out.extend_from_slice(&encoded);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// A tool call's function name and arguments, accepting the `function` object form and
-/// the bare `name`/`arguments` form. Arguments that are JSON strings are parsed so both
-/// client shapes hash alike; unparseable ones hash as absent (the renderer rejects them
-/// before a chain is computed, so this only guards the hashing itself).
-fn tool_call_parts(call: &IncomingToolCall) -> (&str, Option<&serde_json::Value>) {
-    match (call.function.as_ref(), call.name.as_deref()) {
-        (Some(function), _) => (function.name.as_str(), function.arguments.as_ref()),
-        (None, Some(name)) => (name, call.arguments.as_ref()),
-        (None, None) => ("", None),
     }
 }
 
@@ -322,7 +351,7 @@ pub(super) fn signals_body(
         })
         .collect();
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "model": { "id": identity.id, "weights": identity.weights, "order_id": identity.order_id },
         "draining": false,
         "queue_depth": queue_depth,
@@ -334,7 +363,8 @@ pub(super) fn signals_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::{ChatMessage, IncomingFunctionCall};
+    use crate::chat::{ContentPart, IncomingFunctionCall, IncomingToolCall, MessageContent};
+    use serde_json::Map;
 
     fn msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
@@ -342,46 +372,194 @@ mod tests {
             content: Some(MessageContent::Text(content.to_owned())),
             reasoning_content: None,
             tool_calls: None,
+            extra: Map::new(),
         }
     }
 
-    /// FNV-1a 64 test vectors from the reference specification.
-    #[test]
-    fn fnv1a64_matches_reference_vectors() {
-        assert_eq!(fnv1a64(FNV_OFFSET_BASIS, b""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(fnv1a64(FNV_OFFSET_BASIS, b"a"), 0xaf63_dc4c_8601_ec8c);
-        assert_eq!(fnv1a64(FNV_OFFSET_BASIS, b"foobar"), 0x85944171f73967e8);
+    fn flags() -> RenderFlags {
+        RenderFlags {
+            enable_thinking: true,
+            preserve_thinking: true,
+            reasoning_effort: "xhigh".to_owned(),
+        }
     }
 
-    #[test]
-    fn chain_hashes_role_and_content_in_order() {
-        // h_i = FNV1a64(h_{i-1} LE || role || 0x00 || content), recomputed by hand here
-        // from the same rule the spec pins, so a drift in the helper cannot pass silently.
-        let messages = [msg("system", "be brief"), msg("user", "hello")];
-        let chain = PrefixChain::compute(&messages, &[16, 32]);
-        assert_eq!(chain.hashes.len(), 2);
-        assert_eq!(chain.tokens, vec![16, 32]);
+    fn seed<'a>(f: &'a RenderFlags, tools: Option<&'a Value>) -> ChainSeed<'a> {
+        ChainSeed {
+            template: "chatml",
+            tools: tools.map(std::slice::from_ref),
+            flags: f,
+        }
+    }
 
-        let expect = |prev: u64, role: &str, content: &str| -> u64 {
-            let mut buf = Vec::new();
-            buf.extend_from_slice(&prev.to_le_bytes());
-            buf.extend_from_slice(role.as_bytes());
-            buf.push(0x00);
-            buf.extend_from_slice(content.as_bytes());
-            fnv1a64(FNV_OFFSET_BASIS, &buf)
+    /// Computes a one-element-per-message chain (no leading system merge).
+    fn compute_simple(messages: &[ChatMessage], tokens: &[usize]) -> Result<PrefixChain, String> {
+        let f = flags();
+        PrefixChain::compute(
+            &seed(&f, None),
+            messages,
+            &(0..messages.len()).collect::<Vec<_>>(),
+            tokens,
+            None,
+        )
+    }
+
+    /// The pinned digest: BLAKE3 (keyed with `salt` when set) truncated to the first
+    /// 8 output bytes, little-endian. Recomputed here from the rule the spec pins, so a
+    /// drift in the helper cannot pass silently.
+    fn expect_hash(salt: Option<&[u8; 32]>, prev: u64, data: &[u8]) -> u64 {
+        let mut hasher = match salt {
+            Some(key) => Hasher::new_keyed(key),
+            None => Hasher::new(),
         };
-        let h0 = expect(FNV_OFFSET_BASIS, "system", "be brief");
-        let h1 = expect(h0, "user", "hello");
-        assert_eq!(chain.hashes, vec![h0, h1]);
+        hasher.update(&prev.to_le_bytes());
+        hasher.update(data);
+        let out = hasher.finalize();
+        let mut le = [0u8; 8];
+        le.copy_from_slice(&out.as_bytes()[..8]);
+        u64::from_le_bytes(le)
     }
 
     #[test]
-    fn chain_distinguishes_reasoning_tool_calls_and_content_forms() {
+    fn chain_hash_matches_pinned_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        // The seed record and the message object, written out as their exact JCS forms
+        // by hand (keys in UTF-16 code-unit order). Both expected hashes come from
+        // hashing those bytes with blake3 directly, independent of `PrefixChain`.
+        let f = flags();
+        let s = seed(&f, None);
+        let seed_jcs = r#"{"enable_thinking":true,"preserve_thinking":true,"reasoning_effort":"xhigh","template":"chatml","tools":null}"#;
+        let message_jcs = r#"{"content":"hello","role":"user"}"#;
+        // The hand-written form must be the record's canonical form, byte for byte.
+        assert_eq!(jcs(&s.record())?, seed_jcs.as_bytes());
+        let messages = [msg("user", "hello")];
+        assert_eq!(
+            jcs(&serde_json::to_value(&messages[0])?)?,
+            message_jcs.as_bytes()
+        );
+
+        // The seed hash digests the record alone; h_0 then chains the message object
+        // over it (previous hash as 8 little-endian bytes).
+        let mut hasher = Hasher::new();
+        hasher.update(seed_jcs.as_bytes());
+        let out = hasher.finalize();
+        let mut le = [0u8; 8];
+        le.copy_from_slice(&out.as_bytes()[..8]);
+        let h_seed = u64::from_le_bytes(le);
+        let h0 = expect_hash(None, h_seed, message_jcs.as_bytes());
+
+        let chain = compute_simple(&messages, &[16])?;
+        assert_eq!(chain.tokens, vec![16]);
+        assert_eq!(chain.hashes, vec![h0]);
+        Ok(())
+    }
+
+    #[test]
+    fn chain_seed_captures_render_context() -> Result<(), Box<dyn std::error::Error>> {
+        let f = flags();
+        let messages = [msg("user", "hello")];
+        let base = compute_simple(&messages, &[16])?;
+
+        let mut alt_flags = flags();
+        alt_flags.reasoning_effort = "low".to_owned();
+        let alt = PrefixChain::compute(&seed(&alt_flags, None), &messages, &[0], &[16], None)?;
+        assert_ne!(base.hashes, alt.hashes, "reasoning_effort must seed h_-1");
+
+        let tools = serde_json::json!([{"type": "function"}]);
+        let alt2 = PrefixChain::compute(&seed(&f, Some(&tools)), &messages, &[0], &[16], None)?;
+        assert_ne!(base.hashes, alt2.hashes, "tools must seed h_-1");
+
+        let mut disabled = flags();
+        disabled.enable_thinking = false;
+        let alt3 = PrefixChain::compute(&seed(&disabled, None), &messages, &[0], &[16], None)?;
+        assert_ne!(base.hashes, alt3.hashes, "enable_thinking must seed h_-1");
+        Ok(())
+    }
+
+    #[test]
+    fn chain_hashes_whole_message_object() -> Result<(), Box<dyn std::error::Error>> {
+        // A field the fork does not model (assistant `name`, user `tool_call_id`) must
+        // reach the digest; key order must not.
+        let mut named = msg("user", "hello");
+        named
+            .extra
+            .insert("name".to_owned(), Value::String("sam".to_owned()));
+        let plain = compute_simple(&[msg("user", "hello")], &[16])?;
+        let with_extra = compute_simple(std::slice::from_ref(&named), &[16])?;
+        assert_ne!(plain.hashes, with_extra.hashes);
+
+        // Same extra field under a different insertion order hashes identically (JCS).
+        let mut reordered = msg("user", "hello");
+        reordered
+            .extra
+            .insert("name".to_owned(), Value::String("sam".to_owned()));
+        reordered
+            .extra
+            .insert("tool_call_id".to_owned(), Value::String("t1".to_owned()));
+        let mut other_order = msg("user", "hello");
+        other_order
+            .extra
+            .insert("tool_call_id".to_owned(), Value::String("t1".to_owned()));
+        other_order
+            .extra
+            .insert("name".to_owned(), Value::String("sam".to_owned()));
+        let a = compute_simple(std::slice::from_ref(&reordered), &[16])?;
+        let b = compute_simple(std::slice::from_ref(&other_order), &[16])?;
+        assert_eq!(a.hashes, b.hashes);
+        Ok(())
+    }
+
+    #[test]
+    fn merged_system_group_is_one_element() -> Result<(), Box<dyn std::error::Error>> {
+        let messages = [msg("system", "a"), msg("system", "b"), msg("user", "hi")];
+        let f = flags();
+        let s = seed(&f, None);
+        let chain = PrefixChain::compute(&s, &messages, &[0, 0, 1], &[16, 16, 40], None)?;
+        assert_eq!(
+            chain.hashes.len(),
+            2,
+            "two system messages hash as one element"
+        );
+        assert_eq!(
+            chain.tokens,
+            vec![16, 40],
+            "group tokens are the merged block's"
+        );
+
+        // The group element hashes the JCS array of the member objects, chained once.
+        let group: Vec<Value> = messages[..2]
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()?;
+        let h_seed = blake3_64(None, &jcs(&s.record())?);
+        let h0 = expect_hash(None, h_seed, &jcs(&Value::Array(group))?);
+        let h1 = expect_hash(None, h0, &jcs(&serde_json::to_value(&messages[2])?)?);
+        assert_eq!(chain.hashes, vec![h0, h1]);
+        Ok(())
+    }
+
+    #[test]
+    fn salt_changes_hashes() -> Result<(), Box<dyn std::error::Error>> {
+        let messages = [msg("user", "hello")];
+        let f = flags();
+        let s = seed(&f, None);
+        let unsalted = PrefixChain::compute(&s, &messages, &[0], &[16], None)?;
+        let mut salt = [0u8; 32];
+        salt[0] = 7;
+        let salted = PrefixChain::compute(&s, &messages, &[0], &[16], Some(&salt))?;
+        let salted_again = PrefixChain::compute(&s, &messages, &[0], &[16], Some(&salt))?;
+        assert_ne!(unsalted.hashes, salted.hashes);
+        assert_eq!(salted.hashes, salted_again.hashes);
+        Ok(())
+    }
+
+    #[test]
+    fn chain_distinguishes_reasoning_tool_calls_and_content_forms()
+    -> Result<(), Box<dyn std::error::Error>> {
         let assistant_plain = msg("assistant", "answer");
         let mut assistant_reasoning = msg("assistant", "answer");
         assistant_reasoning.reasoning_content = Some("think".to_owned());
-        let plain = PrefixChain::compute(std::slice::from_ref(&assistant_plain), &[1]);
-        let reasoned = PrefixChain::compute(std::slice::from_ref(&assistant_reasoning), &[1]);
+        let plain = compute_simple(std::slice::from_ref(&assistant_plain), &[1])?;
+        let reasoned = compute_simple(std::slice::from_ref(&assistant_reasoning), &[1])?;
         assert_ne!(plain.hashes, reasoned.hashes);
 
         let mut with_call = msg("assistant", "");
@@ -389,24 +567,27 @@ mod tests {
             function: Some(IncomingFunctionCall {
                 name: "f".to_owned(),
                 arguments: Some(serde_json::json!({"b": 1, "a": "x"})),
+                extra: Map::new(),
             }),
             name: None,
             arguments: None,
+            extra: Map::new(),
         }]);
-        let called = PrefixChain::compute(&[with_call], &[1]);
+        let called = compute_simple(&[with_call], &[1])?;
         assert_ne!(plain.hashes, called.hashes);
 
-        // A parts-array text message hashes like its concatenated text: the part tag
-        // bytes differ from raw concatenation, so the two forms are distinct chains.
+        // A parts-array text message and its plain-text twin are distinct objects.
         let mut parts = msg("user", "");
-        parts.content = Some(MessageContent::Parts(vec![crate::chat::ContentPart {
+        parts.content = Some(MessageContent::Parts(vec![ContentPart {
             kind: Some("text".to_owned()),
             text: Some("hello".to_owned()),
+            extra: Map::new(),
         }]));
-        let as_parts = PrefixChain::compute(&[parts], &[1]);
-        let as_text = PrefixChain::compute(&[msg("user", "hello")], &[1]);
+        let as_parts = compute_simple(&[parts], &[1])?;
+        let as_text = compute_simple(&[msg("user", "hello")], &[1])?;
         assert_ne!(as_parts.hashes, as_text.hashes);
         assert_eq!(as_parts.tokens, as_text.tokens);
+        Ok(())
     }
 
     #[test]
@@ -450,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn signals_body_reports_slots_and_null_rates() {
+    fn signals_body_reports_slots_and_null_rates() -> Result<(), Box<dyn std::error::Error>> {
         let slots = SlotSignals::new(2);
         slots.phase[0].store(SLOT_DECODE, Ordering::Relaxed);
         slots.cached_tokens[0].store(8421, Ordering::Relaxed);
@@ -472,7 +653,7 @@ mod tests {
             &rates,
             2,
         );
-        assert_eq!(body["schema_version"], 1);
+        assert_eq!(body["schema_version"], 2);
         assert_eq!(body["model"]["id"], "qwen3.8-27b");
         assert_eq!(body["model"]["weights"], "9f34c8d21b7e0a55");
         assert_eq!(body["model"]["order_id"], "ggml-cpu-neon@028082ef8");
@@ -481,6 +662,15 @@ mod tests {
         assert_eq!(body["slots"][0]["state"], "decode");
         assert_eq!(body["slots"][0]["cached_tokens"], 8421);
         assert_eq!(body["slots"][0]["prefix"]["tokens"][0], 128);
+        let hash = body["slots"][0]["prefix"]["hashes"][0]
+            .as_str()
+            .ok_or("prefix hash must be a string")?;
+        assert_eq!(hash.len(), 16, "64-bit hash renders as 16 hex characters");
+        assert!(
+            hash.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "hash is lower-case hex: {hash}"
+        );
         assert_eq!(body["slots"][1]["state"], "idle");
         assert!(body["slots"][1]["prefix"].is_null());
         assert!(body["rates"]["prefill_tok_s"].is_null());
@@ -499,6 +689,7 @@ mod tests {
             0,
         );
         assert!(orderless["model"]["order_id"].is_null());
+        Ok(())
     }
 
     /// Golden fixture: the chain and signals body for a fixed two-turn request, checked
@@ -512,7 +703,11 @@ mod tests {
             msg("user", "Which is larger?"),
         ];
         let tokens = [16, 40, 88, 124];
-        let chain = PrefixChain::compute(&messages, &tokens);
+        // The leading system message is element 0; the later messages are their own
+        // elements, exactly as the renderer groups them.
+        let grouping = [0, 1, 2, 3];
+        let f = flags();
+        let chain = PrefixChain::compute(&seed(&f, None), &messages, &grouping, &tokens, None)?;
         let slots = SlotSignals::new(1);
         slots.cached_tokens[0].store(88, Ordering::Relaxed);
         let body = signals_body(

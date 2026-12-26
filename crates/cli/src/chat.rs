@@ -83,47 +83,59 @@ impl StopParam {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// One chat message as the client sent it. Fields the fork does not model (`name`,
+/// `tool_call_id`, extension keys) are kept verbatim in `extra` so the signals prefix
+/// chain hashes the whole request object (`§Prefix chain` of
+/// `docs/spec/scheduler-signals.md`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ChatMessage {
     pub(crate) role: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) content: Option<MessageContent>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tool_calls: Option<Vec<IncomingToolCall>>,
+    #[serde(flatten, skip_serializing_if = "Map::is_empty")]
+    pub(crate) extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum MessageContent {
     Text(String),
     Parts(Vec<ContentPart>),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ContentPart {
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub(crate) kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) text: Option<String>,
+    #[serde(flatten, skip_serializing_if = "Map::is_empty")]
+    pub(crate) extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct IncomingToolCall {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) function: Option<IncomingFunctionCall>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) arguments: Option<Value>,
+    #[serde(flatten, skip_serializing_if = "Map::is_empty")]
+    pub(crate) extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct IncomingFunctionCall {
     pub(crate) name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) arguments: Option<Value>,
+    #[serde(flatten, skip_serializing_if = "Map::is_empty")]
+    pub(crate) extra: Map<String, Value>,
 }
 
 /// Structured OpenAI tool call emitted in assistant responses.
@@ -165,9 +177,25 @@ pub(crate) struct RenderedChatPrompt {
     /// exact except for a few template tokens at each boundary (they never overcount). The
     /// merged leading system/developer group reports one shared boundary — the merged block's.
     pub(crate) message_end_segments: Vec<usize>,
+    /// Per request message: the index of the prefix-chain element (`§Prefix chain`) it
+    /// belongs to. The merged leading system/developer group is one element (index 0);
+    /// every later message is its own element, numbered in request order.
+    pub(crate) chain_element_of: Vec<usize>,
+    /// The render-context flags resolved while rendering; they seed the prefix chain.
+    pub(crate) render_flags: RenderFlags,
     pub(crate) started_in_think: bool,
     pub(crate) has_tools: bool,
     pub(crate) tool_schemas: ToolParamSchemas,
+}
+
+/// The render-context fields the prefix-chain seed record carries (`§Prefix chain`):
+/// the resolved thinking controls. The template id and the tool definitions join them
+/// in the seed record; they live with the dialect and the request, not here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RenderFlags {
+    pub(crate) enable_thinking: bool,
+    pub(crate) preserve_thinking: bool,
+    pub(crate) reasoning_effort: String,
 }
 
 impl RenderedChatPrompt {
@@ -393,6 +421,11 @@ pub(crate) fn render_qwen38_chat_prompt(
     // that follows them.
     let mut message_ends: Vec<usize> = vec![0; req.messages.len()];
     let mut pending_system: Vec<usize> = (0..num_sys).collect();
+    // Chain element membership (`chain_element_of` in the result): the merged leading
+    // system/developer group is element 0, every later message its own element.
+    let chain_element_of: Vec<usize> = (0..req.messages.len())
+        .map(|idx| if idx < num_sys { 0 } else { idx - num_sys + 1 })
+        .collect();
     let tools_slice = req.tools.as_deref().unwrap_or(&[]);
     let has_tools = !tools_slice.is_empty();
     let tool_schemas = extract_tool_schemas(tools_slice);
@@ -609,6 +642,12 @@ pub(crate) fn render_qwen38_chat_prompt(
     Ok(RenderedChatPrompt {
         segments: segs,
         message_end_segments: message_ends,
+        chain_element_of,
+        render_flags: RenderFlags {
+            enable_thinking,
+            preserve_thinking,
+            reasoning_effort: reasoning_effort_raw.to_owned(),
+        },
         started_in_think: enable_thinking,
         has_tools,
         tool_schemas,
