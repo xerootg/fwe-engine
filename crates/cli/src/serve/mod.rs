@@ -363,7 +363,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let (arch, checkpoint) = ModelCheckpoint::open(gguf_path)?;
     let _ = registry.resolve(&arch)?;
     let dialect = select_chat_dialect(&arch)?;
-    let model_weights = signals::weights_identity(&checkpoint, &arch);
+    let model_weights = signals::weights_identity(&checkpoint)?;
     let order_id = serve_order_id(gpu_vram_bytes > 0, fpga_cfg.is_some());
     let LoadedEngine {
         tokenizer,

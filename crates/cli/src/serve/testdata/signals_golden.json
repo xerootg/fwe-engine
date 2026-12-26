@@ -3,7 +3,7 @@
   "model": {
     "id": "qwen3.8-27b",
     "order_id": "ggml-cpu-neon@028082ef8",
-    "weights": "0123456789abcdef"
+    "weights": "0123456789abcdef0123456789abcdef"
   },
   "queue_depth": 0,
   "rates": {

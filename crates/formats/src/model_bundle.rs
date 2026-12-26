@@ -483,6 +483,111 @@ impl ModelBundleReader {
         Ok(())
     }
 
+    /// Reads `[rel_offset .. rel_offset + dst.len())` of `info`'s payload into `dst`
+    /// (thread-safe positional read), validating the range against the tensor's byte
+    /// length. Used by callers that sample a few windows of a large tensor instead of
+    /// reading it whole.
+    pub fn read_tensor_slice_bytes_into(
+        &self,
+        info: &ModelBundleTensor,
+        rel_offset: u64,
+        dst: &mut [u8],
+    ) -> Result<(), ModelBundleError> {
+        let rel_end = rel_offset
+            .checked_add(dst.len() as u64)
+            .ok_or(ModelBundleError::SizeOverflow)?;
+        if rel_end > info.byte_len {
+            return Err(ModelBundleError::Bundle(BundleError::SliceOutOfBounds {
+                tensor: info.name.clone(),
+                requested_end: rel_end,
+                tensor_bytes: info.byte_len,
+            }));
+        }
+        let (blob, file_len) = self
+            .blobs
+            .get(&info.blob_file)
+            .ok_or_else(|| ModelBundleError::MissingTensor(info.name.clone()))?;
+        let blob_end = info
+            .byte_offset
+            .checked_add(rel_end)
+            .ok_or(ModelBundleError::SizeOverflow)?;
+        if blob_end > *file_len {
+            return Err(ModelBundleError::Bundle(BundleError::BlobTooShort {
+                blob: PathBuf::from(&info.blob_file),
+                required_end: blob_end,
+                actual_len: *file_len,
+            }));
+        }
+        let abs = info.byte_offset + rel_offset;
+        #[cfg(unix)]
+        {
+            blob.read_exact_at(dst, abs).map_err(ModelBundleError::Io)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut guard = blob.lock().map_err(|_| {
+                ModelBundleError::Io(std::io::Error::other("bundle blob lock poisoned"))
+            })?;
+            guard
+                .seek(SeekFrom::Start(abs))
+                .map_err(ModelBundleError::Io)?;
+            guard.read_exact(dst).map_err(ModelBundleError::Io)?;
+        }
+        Ok(())
+    }
+
+    /// Tells the kernel that the pages of `[rel_offset .. rel_offset + len)` of `info`'s
+    /// payload, which a sampling read brought into the page cache, are not needed again
+    /// (`posix_fadvise(POSIX_FADV_DONTNEED)`), mirroring
+    /// `GgufFile::advise_tensor_slice_dontneed`. Validated like a read; the hint is
+    /// advisory and never fails the caller.
+    pub fn advise_tensor_slice_dontneed(
+        &self,
+        info: &ModelBundleTensor,
+        rel_offset: u64,
+        len: u64,
+    ) -> Result<(), ModelBundleError> {
+        let rel_end = rel_offset
+            .checked_add(len)
+            .ok_or(ModelBundleError::SizeOverflow)?;
+        if len == 0 {
+            return Ok(());
+        }
+        if rel_end > info.byte_len {
+            return Err(ModelBundleError::Bundle(BundleError::SliceOutOfBounds {
+                tensor: info.name.clone(),
+                requested_end: rel_end,
+                tensor_bytes: info.byte_len,
+            }));
+        }
+        let (blob, _) = self
+            .blobs
+            .get(&info.blob_file)
+            .ok_or_else(|| ModelBundleError::MissingTensor(info.name.clone()))?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let abs = info
+                .byte_offset
+                .checked_add(rel_offset)
+                .ok_or(ModelBundleError::SizeOverflow)?;
+            let offset = libc::off_t::try_from(abs).map_err(|_| ModelBundleError::SizeOverflow)?;
+            let length = libc::off_t::try_from(len).map_err(|_| ModelBundleError::SizeOverflow)?;
+            // SAFETY: `posix_fadvise` only reads its scalar arguments; the descriptor
+            // belongs to the open `File` borrowed through `self` for the duration of the
+            // call. The return value is deliberately ignored: the hint must never fail
+            // the caller.
+            unsafe {
+                libc::posix_fadvise(blob.as_raw_fd(), offset, length, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = blob;
+        }
+        Ok(())
+    }
+
     /// Reads a 1D/2D `F32` tensor and validates its dimensions match `expected_dims`.
     pub fn read_tensor_f32(
         &self,

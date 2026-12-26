@@ -5,26 +5,10 @@
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use blake3::Hasher;
-use fwe_core::digest::FNV_PRIME_64;
 use serde_json::{Value, json};
 
 use crate::chat::{ChatMessage, RenderFlags};
 use crate::engine::ModelCheckpoint;
-/// Standard 64-bit FNV-1a offset basis (`0xcbf29ce484222325`).
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-
-/// Folds `bytes` into a standard 64-bit FNV-1a accumulator. The prime is the reference
-/// fork's, which is the standard FNV-1a 64 prime.
-const fn fnv1a64(mut h: u64, bytes: &[u8]) -> u64 {
-    let mut i = 0usize;
-    while i < bytes.len() {
-        h ^= bytes[i] as u64;
-        h = h.wrapping_mul(FNV_PRIME_64);
-        i += 1;
-    }
-    h
-}
-
 /// The chain digest: BLAKE3 (keyed when a fleet salt is configured) truncated to its
 /// first 8 bytes, read little-endian (`§Prefix chain` of `docs/spec/scheduler-signals.md`).
 fn blake3_64(salt: Option<&[u8; 32]>, data: &[u8]) -> u64 {
@@ -144,84 +128,178 @@ impl PrefixChain {
     }
 }
 
-/// Accumulates the weights-identity digest (`§Weights identity and arithmetic order`):
-/// FNV-1a 64 over the architecture label and every tensor's directory entry.
-pub(super) struct WeightsIdentity {
-    h: u64,
+/// The weights digest: BLAKE3 truncated to its first 16 bytes, emitted as 32
+/// lower-case hex characters (`§Weights identity` of `docs/spec/scheduler-signals.md`).
+fn weights_digest_hex(digest: &blake3::Hash) -> String {
+    digest.as_bytes()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
-impl WeightsIdentity {
-    /// Starts the digest over `arch`.
-    pub(super) fn new(arch: &str) -> Self {
-        Self {
-            h: fnv1a64(FNV_OFFSET_BASIS, arch.as_bytes()),
-        }
-    }
-
-    /// Folds one tensor's directory entry: name, dimensions, storage type and byte length.
-    pub(super) fn tensor(&mut self, name: &str, dims: &[u64], storage: u32, byte_len: u64) {
-        let h = &mut self.h;
-        *h = fnv1a64(*h, name.as_bytes());
-        *h = fnv1a64(*h, &[0x00]);
-        for d in dims {
-            *h = fnv1a64(*h, &d.to_le_bytes());
-        }
-        *h = fnv1a64(*h, &storage.to_le_bytes());
-        *h = fnv1a64(*h, &byte_len.to_le_bytes());
-    }
-
-    /// Finishes the digest as the 16-hex-character weights string.
-    pub(super) fn finish(self) -> String {
-        format!("{:016x}", self.h)
+/// Stable quantization-format name folded into the weights digest (`§Weights
+/// identity`): the name string, never a numeric discriminant, enters the digest so
+/// reordering an enum cannot silently change a running fleet's identity.
+fn quant_type_name(qtype: fwe_core::ggml_quant::QuantType) -> &'static str {
+    use fwe_core::ggml_quant::QuantType as Q;
+    match qtype {
+        Q::F32 => "f32",
+        Q::F16 => "f16",
+        Q::Bf16 => "bf16",
+        Q::Q8_0 => "q8_0",
+        Q::Q2K => "q2_k",
+        Q::Q3K => "q3_k",
+        Q::Q4K => "q4_k",
+        Q::Q5K => "q5_k",
+        Q::Q6K => "q6_k",
+        Q::Iq2Xs => "iq2_xs",
+        Q::Iq3Xxs => "iq3_xxs",
+        Q::Iq4Nl => "iq4_nl",
+        Q::Iq3S => "iq3_s",
+        Q::Iq4Xs => "iq4_xs",
     }
 }
 
-/// A stable numeric identity for a bundle tensor's storage layout (`§Weights identity
-/// and arithmetic order`): the enum order is fixed, so the mapping never changes under
-/// an existing server.
-pub(super) fn bundle_storage_identity(
-    storage: fwe_formats::model_bundle::ModelTensorStorage,
-) -> u32 {
-    use fwe_core::ggml_quant::QuantType;
-    use fwe_formats::model_bundle::ModelTensorStorage;
+/// Stable storage name for a bundle tensor (`§Weights identity`).
+fn bundle_storage_name(storage: fwe_formats::model_bundle::ModelTensorStorage) -> &'static str {
+    use fwe_formats::model_bundle::ModelTensorStorage as S;
     match storage {
-        ModelTensorStorage::F32 => 0,
-        ModelTensorStorage::Iq4Xs => 1,
-        ModelTensorStorage::GgmlRaw { qtype } => {
-            2 + QuantType::ALL.iter().position(|&q| q == qtype).unwrap_or(0) as u32
-        }
-        ModelTensorStorage::CptcTrellis => 2 + QuantType::ALL.len() as u32,
+        S::F32 => "f32",
+        S::Iq4Xs => "iq4_xs",
+        S::GgmlRaw { qtype } => quant_type_name(qtype),
+        S::CptcTrellis => "cptc_trellis",
     }
 }
 
-/// The server's `model.weights` identity (`§Weights identity and arithmetic order`):
-/// the FNV-1a 64 digest over the architecture label and every tensor's directory
-/// entry, taken from the checkpoint header only.
-pub(super) fn weights_identity(checkpoint: &ModelCheckpoint, arch: &str) -> String {
-    let mut id = WeightsIdentity::new(arch);
+/// Size of one sampled content block (`§Weights identity`).
+const SAMPLE_BLOCK_BYTES: u64 = 4096;
+/// Sampled content blocks between the first and the last (`§Weights identity`).
+const SAMPLE_MIDDLE_COUNT: u64 = 4;
+
+/// The sampled-content windows for a tensor of `byte_len`, in digest order: the first
+/// 4 KiB, four 4 KiB blocks starting at `⌊byte_len·k/5⌋` for `k` in `1..=4`, then the
+/// last 4 KiB. Windows are clamped to the tensor and may overlap or repeat on small
+/// tensors; the order and the formula are part of the contract.
+fn sample_ranges(byte_len: u64) -> Vec<(u64, u64)> {
+    let mut ranges = Vec::with_capacity(2 + SAMPLE_MIDDLE_COUNT as usize);
+    ranges.push((0, byte_len.min(SAMPLE_BLOCK_BYTES)));
+    for k in 1..=SAMPLE_MIDDLE_COUNT {
+        if let Some(rel) = byte_len
+            .checked_mul(k)
+            .map(|v| v / (SAMPLE_MIDDLE_COUNT + 1))
+            && rel < byte_len
+        {
+            ranges.push((rel, SAMPLE_BLOCK_BYTES.min(byte_len - rel)));
+        }
+    }
+    let last_rel = byte_len.saturating_sub(SAMPLE_BLOCK_BYTES);
+    let last_len = byte_len - last_rel;
+    if last_len > 0 {
+        ranges.push((last_rel, last_len));
+    }
+    ranges
+}
+
+/// Folds one tensor's directory entry into the weights digest: length-prefixed name,
+/// dimension list and quantization name, then the data offset and byte length as
+/// little-endian `u64`s (`§Weights identity`).
+fn fold_tensor_header(
+    hasher: &mut Hasher,
+    name: &str,
+    dims: &[u64],
+    quant: &str,
+    data_offset: u64,
+    byte_len: u64,
+) {
+    hasher.update(&(name.len() as u64).to_le_bytes());
+    hasher.update(name.as_bytes());
+    hasher.update(&(dims.len() as u64).to_le_bytes());
+    for dim in dims {
+        hasher.update(&dim.to_le_bytes());
+    }
+    hasher.update(&(quant.len() as u64).to_le_bytes());
+    hasher.update(quant.as_bytes());
+    hasher.update(&data_offset.to_le_bytes());
+    hasher.update(&byte_len.to_le_bytes());
+}
+
+/// Folds one sampled content window into the weights digest: its relative offset and
+/// byte count as little-endian `u64`s, then the raw bytes (`§Weights identity`).
+fn fold_sample(hasher: &mut Hasher, rel_offset: u64, bytes: &[u8]) {
+    hasher.update(&rel_offset.to_le_bytes());
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// The server's `model.weights` identity (`§Weights identity`): a BLAKE3-128 digest
+/// over every tensor's directory entry plus sampled weight content, in file order. It
+/// is a sampled digest, not an integrity check: a weight byte outside the sampled
+/// windows can change without changing the identity. A checkpoint that stores tensors
+/// in a quantization format the engine cannot compute in is an error, never a
+/// placeholder value.
+pub(super) fn weights_identity(checkpoint: &ModelCheckpoint) -> Result<String, String> {
+    let mut hasher = Hasher::new();
     match checkpoint {
         ModelCheckpoint::Gguf(sharded) => {
             for tensor in sharded.tensors() {
-                id.tensor(
+                let quant = tensor
+                    .ggml_type()
+                    .to_core_quant_type()
+                    .map_err(|err| format!("tensor `{}`: {err}", tensor.name()))
+                    .map(quant_type_name)?;
+                fold_tensor_header(
+                    &mut hasher,
                     tensor.name(),
                     tensor.dims(),
-                    tensor.ggml_type().raw(),
+                    quant,
+                    tensor.data_rel_offset(),
                     tensor.byte_len(),
                 );
+                let ranges = sample_ranges(tensor.byte_len());
+                let mut block = [0u8; SAMPLE_BLOCK_BYTES as usize];
+                for &(rel, len) in &ranges {
+                    // `len` never exceeds `SAMPLE_BLOCK_BYTES` by construction.
+                    let dst = &mut block[..len as usize];
+                    sharded
+                        .read_tensor_slice_at(tensor.name(), rel, dst)
+                        .map_err(|err| format!("sampling tensor `{}`: {err}", tensor.name()))?;
+                    fold_sample(&mut hasher, rel, dst);
+                }
+                for &(rel, len) in &ranges {
+                    sharded
+                        .advise_tensor_slice_dontneed(tensor.name(), rel, len)
+                        .map_err(|err| format!("sampling tensor `{}`: {err}", tensor.name()))?;
+                }
             }
         }
         ModelCheckpoint::Bundle(reader) => {
             for tensor in reader.manifest().tensors() {
-                id.tensor(
+                fold_tensor_header(
+                    &mut hasher,
                     tensor.name(),
                     tensor.dims(),
-                    bundle_storage_identity(tensor.storage()),
+                    bundle_storage_name(tensor.storage()),
+                    tensor.byte_offset(),
                     tensor.byte_len(),
                 );
+                let ranges = sample_ranges(tensor.byte_len());
+                let mut block = [0u8; SAMPLE_BLOCK_BYTES as usize];
+                for &(rel, len) in &ranges {
+                    let dst = &mut block[..len as usize];
+                    reader
+                        .read_tensor_slice_bytes_into(tensor, rel, dst)
+                        .map_err(|err| format!("sampling tensor `{}`: {err}", tensor.name()))?;
+                    fold_sample(&mut hasher, rel, dst);
+                }
+                for &(rel, len) in &ranges {
+                    reader
+                        .advise_tensor_slice_dontneed(tensor, rel, len)
+                        .map_err(|err| format!("sampling tensor `{}`: {err}", tensor.name()))?;
+                }
             }
         }
     }
-    id.finish()
+    Ok(weights_digest_hex(&hasher.finalize()))
 }
 
 /// Measured throughput rates (`§Rate semantics`): one prefill figure and one aggregate
@@ -609,25 +687,247 @@ mod tests {
         assert_eq!(rates.decode[0], Some(100.0));
     }
 
-    #[test]
-    fn weights_identity_folds_arch_and_tensor_directory() {
-        let mut a = WeightsIdentity::new("qwen35");
-        a.tensor("blk.0.attn_q", &[4096, 4096], 8, 4_194_304);
-        let weights_a = a.finish();
-        let mut b = WeightsIdentity::new("qwen35");
-        b.tensor("blk.0.attn_q", &[4096, 4096], 8, 4_194_304);
-        assert_eq!(weights_a, b.finish());
-        assert_eq!(weights_a.len(), 16);
+    /// Deterministic payload bytes so two checkpoints differ only where a test flips them.
+    fn pattern_payload(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+            .collect()
+    }
 
-        let mut c = WeightsIdentity::new("qwen35");
-        c.tensor("blk.0.attn_q", &[4096, 4096], 8, 4_194_303);
-        assert_ne!(weights_a, c.finish(), "byte length must enter the digest");
-        let mut d = WeightsIdentity::new("qwen35");
-        d.tensor("blk.0.attn_k", &[4096, 4096], 8, 4_194_304);
-        assert_ne!(weights_a, d.finish(), "tensor name must enter the digest");
-        let mut e = WeightsIdentity::new("glm5");
-        e.tensor("blk.0.attn_q", &[4096, 4096], 8, 4_194_304);
-        assert_ne!(weights_a, e.finish(), "architecture must enter the digest");
+    struct TestGgufTensor {
+        name: &'static str,
+        dims: &'static [u64],
+        ggml_type: fwe_formats::gguf::GgmlType,
+        payload: Vec<u8>,
+    }
+
+    /// Writes a single-file GGUF checkpoint with the given tensors and opens it the way
+    /// `cmd_serve` does, so the weights identity is exercised against real file reads.
+    fn open_test_checkpoint(
+        dir: &tempfile::TempDir,
+        tensors: &[TestGgufTensor],
+    ) -> Result<ModelCheckpoint, Box<dyn std::error::Error>> {
+        use fwe_formats::gguf_writer::{GgufKv, GgufTensorData, write_gguf};
+        let path = dir.path().join("model.gguf");
+        let mut file = std::fs::File::create(&path)?;
+        let data: Vec<GgufTensorData<'_>> = tensors
+            .iter()
+            .map(|t| GgufTensorData {
+                name: t.name,
+                dims: t.dims,
+                ggml_type: t.ggml_type,
+                payload: &t.payload,
+            })
+            .collect();
+        write_gguf(
+            &mut file,
+            &[GgufKv::Str("general.architecture", "qwen38")],
+            &data,
+        )?;
+        drop(file);
+        let (_, checkpoint) = ModelCheckpoint::open(&path)?;
+        Ok(checkpoint)
+    }
+
+    #[test]
+    fn weights_string_is_32_lowercase_hex_characters() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let checkpoint = open_test_checkpoint(
+            &dir,
+            &[TestGgufTensor {
+                name: "blk.0.attn_q",
+                dims: &[1024],
+                ggml_type: fwe_formats::gguf::GgmlType::F32,
+                payload: pattern_payload(4096, 0),
+            }],
+        )?;
+        let weights = weights_identity(&checkpoint)?;
+        assert_eq!(
+            weights.len(),
+            32,
+            "128-bit digest renders as 32 hex characters: {weights}"
+        );
+        assert!(
+            weights
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "weights is lower-case hex: {weights}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn weights_differ_when_a_sampled_weight_byte_differs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // 65536 bytes: the sampled blocks are the first 4 KiB, four 4 KiB blocks at
+        // byte_len·k/5 (13107, 26214, 39321, 52428) and the last 4 KiB. Offset 14000
+        // lies inside the first middle block.
+        let payload_a = pattern_payload(65536, 0);
+        let mut payload_b = payload_a.clone();
+        payload_b[14_000] ^= 0xff;
+        let dir = tempfile::tempdir()?;
+        let checkpoint_a = open_test_checkpoint(
+            &dir,
+            &[TestGgufTensor {
+                name: "blk.0.attn_q",
+                dims: &[16384],
+                ggml_type: fwe_formats::gguf::GgmlType::F32,
+                payload: payload_a,
+            }],
+        )?;
+        let dir_b = tempfile::tempdir()?;
+        let checkpoint_b = open_test_checkpoint(
+            &dir_b,
+            &[TestGgufTensor {
+                name: "blk.0.attn_q",
+                dims: &[16384],
+                ggml_type: fwe_formats::gguf::GgmlType::F32,
+                payload: payload_b,
+            }],
+        )?;
+        assert_ne!(
+            weights_identity(&checkpoint_a)?,
+            weights_identity(&checkpoint_b)?,
+            "a weight byte inside a sampled block must change the digest"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn weights_ignore_change_outside_sampled_blocks() -> Result<(), Box<dyn std::error::Error>> {
+        // Offset 20000 lies in the gap between the sampled blocks of a 65536-byte tensor;
+        // the identity is a sampled digest, so this flip must not change it.
+        let payload_a = pattern_payload(65536, 0);
+        let mut payload_b = payload_a.clone();
+        payload_b[20_000] ^= 0xff;
+        let dir = tempfile::tempdir()?;
+        let checkpoint_a = open_test_checkpoint(
+            &dir,
+            &[TestGgufTensor {
+                name: "blk.0.attn_q",
+                dims: &[16384],
+                ggml_type: fwe_formats::gguf::GgmlType::F32,
+                payload: payload_a,
+            }],
+        )?;
+        let dir_b = tempfile::tempdir()?;
+        let checkpoint_b = open_test_checkpoint(
+            &dir_b,
+            &[TestGgufTensor {
+                name: "blk.0.attn_q",
+                dims: &[16384],
+                ggml_type: fwe_formats::gguf::GgmlType::F32,
+                payload: payload_b,
+            }],
+        )?;
+        assert_eq!(
+            weights_identity(&checkpoint_a)?,
+            weights_identity(&checkpoint_b)?,
+            "changes outside the sampled blocks must not change the digest"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn weights_unsupported_ggml_quant_type_is_an_error() -> Result<(), Box<dyn std::error::Error>> {
+        // `Q4_0` is a valid GGUF tensor type but has no fwe-core `QuantType`; the identity
+        // must refuse it instead of silently folding a placeholder value.
+        let dir = tempfile::tempdir()?;
+        let checkpoint = open_test_checkpoint(
+            &dir,
+            &[TestGgufTensor {
+                name: "blk.0.attn_q",
+                dims: &[32],
+                ggml_type: fwe_formats::gguf::GgmlType::Q4_0,
+                payload: vec![0u8; 18],
+            }],
+        )?;
+        match weights_identity(&checkpoint) {
+            Ok(weights) => {
+                Err(format!("unsupported quant type must error, got weights {weights}").into())
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("blk.0.attn_q"),
+                    "error names the offending tensor: {err}"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn weights_matches_independent_blake3_reference() -> Result<(), Box<dyn std::error::Error>> {
+        // The expected digest is built here from the contract framing by hand, without
+        // `weights_identity`, so the fixture pins the exact folded byte layout.
+        let payload_a = pattern_payload(65536, 0);
+        let payload_b = pattern_payload(4096, 7);
+        let dir = tempfile::tempdir()?;
+        let checkpoint = open_test_checkpoint(
+            &dir,
+            &[
+                TestGgufTensor {
+                    name: "blk.0.attn_q",
+                    dims: &[16384],
+                    ggml_type: fwe_formats::gguf::GgmlType::F32,
+                    payload: payload_a.clone(),
+                },
+                TestGgufTensor {
+                    name: "blk.0.ffn",
+                    dims: &[2048],
+                    ggml_type: fwe_formats::gguf::GgmlType::F16,
+                    payload: payload_b.clone(),
+                },
+            ],
+        )?;
+        let mut h = blake3::Hasher::new();
+        h.update(&12u64.to_le_bytes());
+        h.update(b"blk.0.attn_q");
+        h.update(&1u64.to_le_bytes());
+        h.update(&16384u64.to_le_bytes());
+        h.update(&3u64.to_le_bytes());
+        h.update(b"f32");
+        h.update(&0u64.to_le_bytes());
+        h.update(&65536u64.to_le_bytes());
+        for (rel, len) in [
+            (0u64, 4096u64),
+            (13107, 4096),
+            (26214, 4096),
+            (39321, 4096),
+            (52428, 4096),
+            (61440, 4096),
+        ] {
+            h.update(&rel.to_le_bytes());
+            h.update(&len.to_le_bytes());
+            h.update(&payload_a[rel as usize..(rel + len) as usize]);
+        }
+        h.update(&9u64.to_le_bytes());
+        h.update(b"blk.0.ffn");
+        h.update(&1u64.to_le_bytes());
+        h.update(&2048u64.to_le_bytes());
+        h.update(&3u64.to_le_bytes());
+        h.update(b"f16");
+        h.update(&65536u64.to_le_bytes());
+        h.update(&4096u64.to_le_bytes());
+        for (rel, len) in [
+            (0u64, 4096u64),
+            (819, 3277),
+            (1638, 2458),
+            (2457, 1639),
+            (3276, 820),
+            (0, 4096),
+        ] {
+            h.update(&rel.to_le_bytes());
+            h.update(&len.to_le_bytes());
+            h.update(&payload_b[rel as usize..(rel + len) as usize]);
+        }
+        let out = h.finalize();
+        let expected: String = out.as_bytes()[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(weights_identity(&checkpoint)?, expected);
+        Ok(())
     }
 
     #[test]
@@ -642,7 +942,7 @@ mod tests {
         };
         let identity = ModelIdentity {
             id: "qwen3.8-27b",
-            weights: "9f34c8d21b7e0a55",
+            weights: "9f34c8d21b7e0a559f34c8d21b7e0a55",
             order_id: Some("ggml-cpu-neon@028082ef8"),
         };
         let body = signals_body(
@@ -655,7 +955,7 @@ mod tests {
         );
         assert_eq!(body["schema_version"], 2);
         assert_eq!(body["model"]["id"], "qwen3.8-27b");
-        assert_eq!(body["model"]["weights"], "9f34c8d21b7e0a55");
+        assert_eq!(body["model"]["weights"], "9f34c8d21b7e0a559f34c8d21b7e0a55");
         assert_eq!(body["model"]["order_id"], "ggml-cpu-neon@028082ef8");
         assert_eq!(body["draining"], false);
         assert_eq!(body["queue_depth"], 2);
@@ -679,7 +979,7 @@ mod tests {
         let orderless = signals_body(
             &ModelIdentity {
                 id: "qwen3.8-27b",
-                weights: "9f34c8d21b7e0a55",
+                weights: "9f34c8d21b7e0a559f34c8d21b7e0a55",
                 order_id: None,
             },
             32_768,
@@ -713,7 +1013,7 @@ mod tests {
         let body = signals_body(
             &ModelIdentity {
                 id: "qwen3.8-27b",
-                weights: "0123456789abcdef",
+                weights: "0123456789abcdef0123456789abcdef",
                 order_id: Some("ggml-cpu-neon@028082ef8"),
             },
             32_768,

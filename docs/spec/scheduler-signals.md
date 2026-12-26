@@ -57,7 +57,7 @@ endpoint is open. The response is `application/json`.
 |---|---|---|
 | `schema_version` | integer | Contract version of this document. Bumped on any breaking field change. |
 | `model.id` | string | The model identifier the server answers with (its served alias). |
-| `model.weights` | string | Opaque weights-identity digest, equal exactly when two servers load the same weight files. See [Weights identity and arithmetic order](#weights-identity-and-arithmetic-order). |
+| `model.weights` | string | Opaque weights-identity digest: the same weight files produce the same value. It is a sampled digest, not an integrity check. See [Weights identity and arithmetic order](#weights-identity-and-arithmetic-order). |
 | `model.order_id` | string or null | The canonical arithmetic-order identifier the server computes in, or `null` when it cannot name one. See the same section. |
 | `draining` | boolean | True while the server is shutting down or otherwise refusing new work but still serving running requests. |
 | `queue_depth` | integer | Requests admitted by the HTTP layer that wait for a free conversation slot. |
@@ -180,21 +180,41 @@ Two servers produce the same continuation bits only when they load the same weig
 and compute in the same arithmetic order. The contract reports the two as separate
 fields so a router can grade its choices.
 
-`model.weights` is a 16-hex-character string, the FNV-1a 64 digest (standard basis
-and prime, as above) over the server's weight-set identity:
+`model.weights` is a 32-lower-case-hex-character string: BLAKE3 truncated to its
+first 16 bytes, rendered as hex. The digest folds every tensor in file order —
+directory order for a GGUF checkpoint, manifest order for a model bundle — as this
+byte sequence:
 
-- for a GGUF checkpoint: `general.architecture` UTF-8, then for every tensor in
-  directory order: its name UTF-8, `0x00`, each dimension as 8 little-endian bytes,
-  the quantization type as 4 little-endian bytes, and the tensor's byte length as 8
-  little-endian bytes;
-- for a model bundle: `general.architecture`, then the same fields taken from the
-  bundle's tensor directory.
+- the tensor name as UTF-8, preceded by its byte count as 8 little-endian bytes;
+- the dimension count as 8 little-endian bytes, then each dimension as 8
+  little-endian bytes (`ne0` first);
+- the quantization type as a stable name string (below), preceded by its byte count
+  as 8 little-endian bytes;
+- the tensor's data offset as 8 little-endian bytes (GGUF: relative to the start of
+  the tensor-data section; bundle: relative to the start of its weight blob);
+- the tensor's byte length as 8 little-endian bytes;
+- six sampled content windows, each as the window's relative offset and byte count
+  as 8 little-endian bytes followed by the raw bytes read there.
 
-The digest covers the tensor directory (names, shapes, quantization types, sizes),
-which fully determines the weight layout. It does not read tensor data, so two files
-with an identical directory but different tensor bytes would share an identity;
-servers built from the same completed weight file always match. Quantized
-differently or re-sharded weights produce different identities.
+The sampled windows are, in this order: the first 4 KiB of the tensor, four 4 KiB
+windows starting at `⌊byte_len·k/5⌋` for `k` = 1, 2, 3, 4, then the last 4 KiB.
+Windows are clamped to the tensor and may overlap or coincide on small tensors;
+zero-length windows are skipped. After the reads the server advises the kernel with
+`posix_fadvise(POSIX_FADV_DONTNEED)` over each window, so computing the identity
+leaves no page-cache footprint.
+
+The quantization name strings are `f32`, `f16`, `bf16`, `q8_0`, `q2_k`, `q3_k`,
+`q4_k`, `q5_k`, `q6_k`, `iq2_xs`, `iq3_xxs`, `iq4_nl`, `iq3_s`, `iq4_xs`, and, for
+model bundles only, `cptc_trellis`. A checkpoint that stores a tensor in a format
+the engine cannot compute in (for example GGUF `Q4_0`) makes identity computation
+fail and the server refuse to start; a placeholder value is never folded.
+
+`model.weights` is a **sampled digest, not an integrity check**: it reads a few
+kilobytes per tensor, so a weight byte outside the sampled windows can change
+without changing the identity. Two servers built from the same completed weight
+files always match; servers from files with different directories, quantization or
+sampled bytes produce different values. A router must not treat equality as proof
+the weights are uncorrupted — only as evidence they come from the same build.
 
 `model.order_id` is the canonical arithmetic-order identifier the server's execution
 backend declares, reused verbatim from the engine's own reference-order registry
