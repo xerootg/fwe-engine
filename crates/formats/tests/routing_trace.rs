@@ -67,6 +67,15 @@ fn a_trace_the_recorded_kinds_refuse_replays_for_a_consumer_that_applies_its_pla
         let records = TraceReader::new(TRACE, LIMITS).count();
         let mut bank = ExpertBank::new(&geometry, policy);
         let mut reader = TraceReader::new(TRACE, LIMITS);
+        // The premise, asserted here and not taken from the gold table: the recorded kinds
+        // do refuse this bank.
+        assert!(
+            replay(
+                &mut TraceReader::new(TRACE, LIMITS),
+                &mut ExpertBank::new(&geometry, policy)
+            )
+            .is_err()
+        );
         let report = replay_as(&mut reader, &mut bank, Consumer::Synchronous)?;
         assert_eq!(report.records.iter().sum::<u64>(), records as u64);
         assert!(report.decode_fills > 0);
