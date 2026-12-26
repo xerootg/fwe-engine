@@ -8,12 +8,12 @@
 //! as a [`SwiGlu`] over its slot for as long as the bank is held, so an expert is read only
 //! while its record is landed.
 //!
-//! The bank uses the fork's LRU: a plan of no more distinct experts than the group has slots
-//! always succeeds under it. LFU can refuse such a plan when the protection window leaves no
-//! slot to evict; LRU never reads that window. The window is for a consumer that goes on reading
-//! a plan's slots after it plans the next layer, and it keeps a layer's experts against other
-//! layers' plans, never against the layer's own. A synchronous source is protected by order
-//! instead: it applies a plan before anyone plans again.
+//! The bank uses the fork's policy, decaying LFU. Its victim search steps over the experts the
+//! protection window keeps for layers whose slots something may still be reading, which can
+//! leave no slot to evict and refuse a plan. This source applies its plan before it plans again,
+//! so nothing reads a plan's slots that long: it selects with [`RoutingKind::Applied`], which
+//! protects nothing and is never refused a plan that fits the group's slots. LRU is asked for by
+//! a flag.
 
 use std::fs::File;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -40,6 +40,9 @@ use fwe_formats::gguf::ShardedGgufFile;
 const SAMPLE: ExpertSample = ExpertSample::OnePerLayer;
 
 const POISONED: &str = "the expert bank's lock was poisoned by a panic";
+/// The fork's LFU half-life, in planned ids: what its cache uses unless its environment says
+/// another. (Its second chance only counts under LFU and never picks a victim there.)
+const FORK_HALF_LIFE: u32 = 262_144;
 const HELD: &str = "the bank was asked while one of its layers was handing out an expert";
 
 /// How the bank is sized.
@@ -51,13 +54,16 @@ enum BankSize {
     Records(NonZeroU32),
 }
 
-/// The expert store a run reads its routed experts from (`--expert-store`), and the size of its
-/// bank. The size is never implied: the bank is one region of memory that can be as large as the
-/// model's experts, so a store is opened with a size or not at all.
+/// The expert store a run reads its routed experts from (`--expert-store`), the size of its
+/// bank and whether the bank uses LRU. The size is never implied: the bank is one region of
+/// memory that can be as large as the model's experts, so a store is opened with a size or not
+/// at all. The policy is the fork's LFU unless LRU is asked for by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExpertStoreOptions {
     path: PathBuf,
     size: BankSize,
+    /// `--expert-bank-lru`.
+    lru: bool,
 }
 
 impl ExpertStoreOptions {
@@ -66,6 +72,7 @@ impl ExpertStoreOptions {
         path: PathBuf,
         bank_mib: Option<NonZeroU64>,
         bank_records: Option<NonZeroU32>,
+        lru: bool,
     ) -> Result<Self, String> {
         let size = match (bank_mib, bank_records) {
             (None, None) => {
@@ -90,7 +97,19 @@ impl ExpertStoreOptions {
                 );
             }
         };
-        Ok(Self { path, size })
+        Ok(Self { path, size, lru })
+    }
+
+    /// The bank's policy: the fork's decaying LFU, or LRU with no second chance when
+    /// `--expert-bank-lru` is given.
+    pub(crate) fn policy(&self) -> EvictionPolicy {
+        if self.lru {
+            EvictionPolicy::Lru { second_chance: 0 }
+        } else {
+            EvictionPolicy::Lfu {
+                half_life: NonZeroU32::new(FORK_HALF_LIFE).unwrap_or(NonZeroU32::MIN),
+            }
+        }
     }
 
     /// The bank's byte budget.
@@ -288,9 +307,9 @@ struct Bank {
 }
 
 impl Bank {
-    /// Opens the checked store again for the bank and sizes the bank over its layout. Every
-    /// group has to hold at least the experts one token selects: a group that holds fewer is
-    /// uncached, and nothing would serve its layers from the bank.
+    /// Opens the checked store again for the bank, with the store's policy, and sizes the bank
+    /// over its layout. Every group has to hold at least the experts one token selects: a group
+    /// that holds fewer is uncached, and nothing would serve its layers from the bank.
     fn open(
         checked: &CheckedExpertStore,
         config: &Glm5Config,
@@ -331,7 +350,7 @@ impl Bank {
             routing,
             budget,
             page,
-            EvictionPolicy::Lru { second_chance: 0 },
+            checked.options.policy(),
             MemoryLock::Unlocked,
             threads,
         )
@@ -613,12 +632,9 @@ impl RoutedExpertSource for BankedLayer {
                 self.layer
             )));
         }
-        let kind = if served == 1 {
-            RoutingKind::Decode
-        } else {
-            RoutingKind::DecodeColumns
-        };
-        bank.lookup(lookup, self.layer, kind, union)
+        // Applied before anything plans again: nothing protects these experts, and the plan
+        // is never refused once it fits the group's slots.
+        bank.lookup(lookup, self.layer, RoutingKind::Applied, union)
             .map_err(|err| self.unserved(&err))?;
         let filled = bank
             .fill(&self.bank.file, lookup)
@@ -926,6 +942,9 @@ mod tests {
         let fixture = fixture()?;
         let golden = parse_golden_prompts()?;
         let small = ["--expert-bank-records", "9"];
+        // The smallest bank that serves a token, one record above what a token selects, under
+        // the fork's LFU: all three gold prompts and 64 decode steps, and not one plan refused
+        // (a refusal is an error and fails the run), with records read and evicted.
         for (threads, gp) in [(16_usize, &golden[0]), (16, &golden[1]), (1, &golden[2])] {
             let through = generate(&fixture, &gp.prompt, 64, threads, Some(&small), &[])?;
             holds_golden(&through, gp, "through the store, nine records a group")?;
@@ -937,6 +956,7 @@ mod tests {
             );
             assert!(stats.evictions > 0, "evictions happen: {stats:?}");
             assert!(stats.records_read > 0, "{stats:?}");
+            assert_eq!(stats.layers, MOE_LAYERS, "{stats:?}");
         }
         // The same prompt through a bank that holds everything makes one run resident for every
         // MoE layer of its pass; nine records a group take more than one for the layers whose
@@ -997,7 +1017,7 @@ mod tests {
         let load = |path: &Path| -> Result<String, String> {
             // A size is part of the options; the check never opens the bank, so one record
             // a group is enough here.
-            let options = ExpertStoreOptions::new(path.to_owned(), None, Some(records(1)?))?;
+            let options = ExpertStoreOptions::new(path.to_owned(), None, Some(records(1)?), false)?;
             Ok(
                 match registry.load_path(
                     &fixture.gguf,
@@ -1058,7 +1078,8 @@ mod tests {
         crate::gguf_model::tests::write_tiny_qwen35_gguf(&qwen)?;
         let mut other = ModelLoaderRegistry::new();
         other.register(Box::new(StoreLoader("qwen35")))?;
-        let options = ExpertStoreOptions::new(fixture.store.clone(), None, Some(records(9)?))?;
+        let options =
+            ExpertStoreOptions::new(fixture.store.clone(), None, Some(records(9)?), false)?;
         let why = match other.load_path(
             &qwen,
             1,
@@ -1087,7 +1108,7 @@ mod tests {
         let Fixture { dir, gguf, store } = fixture()?;
         let open = ShardedGgufFile::open(&gguf)?;
         let config = open.extract_glm5_config()?;
-        let options = ExpertStoreOptions::new(store, None, Some(records(9)?))?;
+        let options = ExpertStoreOptions::new(store, None, Some(records(9)?), false)?;
         let banked = BankedExperts::open(&check(&options, &open)?, &config, NonZeroUsize::MIN)?;
         Ok((dir, banked))
     }
@@ -1212,6 +1233,39 @@ mod tests {
     }
 
     #[test]
+    fn the_forks_policy_is_the_default_and_lru_is_asked_for_by_name() -> TestResult {
+        let store = PathBuf::from("never-opened.k3xs");
+        let policy = |lru| {
+            ExpertStoreOptions::new(store.clone(), None, Some(records(9)?), lru)
+                .map(|options| options.policy())
+        };
+        assert_eq!(
+            policy(false)?,
+            EvictionPolicy::Lfu {
+                half_life: NonZeroU32::new(262_144).ok_or("the fork's half-life")?
+            }
+        );
+        assert_eq!(policy(true)?, EvictionPolicy::Lru { second_chance: 0 });
+        Ok(())
+    }
+
+    #[test]
+    fn a_bank_asked_to_use_lru_still_gives_the_golden_run() -> TestResult {
+        let fixture = fixture()?;
+        let golden = parse_golden_prompts()?;
+        let lru = ["--expert-bank-records", "9", "--expert-bank-lru"];
+        let through = generate(&fixture, &golden[0].prompt, 64, 16, Some(&lru), &[])?;
+        holds_golden(
+            &through,
+            &golden[0],
+            "through the store, LRU, nine records a group",
+        )?;
+        let stats = stats(&through)?;
+        assert!(stats.evictions > 0, "{stats:?}");
+        Ok(())
+    }
+
+    #[test]
     fn a_bank_too_small_to_serve_a_token_and_misgiven_sizes_are_refused() -> TestResult {
         let fixture = fixture()?;
         let prompt = [7, 104, 201, 298, 395];
@@ -1237,18 +1291,29 @@ mod tests {
         );
         let why = refused(&["--expert-bank-records", "8", "--expert-bank-mib", "1"])?;
         assert!(why.contains("each size the bank"), "{why}");
-        let bare = run_generate(&[
-            fixture.gguf.display().to_string(),
-            "--prompt-ids".to_owned(),
-            "7 104 201 298 395".to_owned(),
-            "--expert-bank-records".to_owned(),
-            "8".to_owned(),
-        ])
-        .map_err(|err| err.to_string());
-        assert!(
-            matches!(&bare, Err(why) if why.contains("size the bank of `--expert-store`")),
-            "{bare:?}"
-        );
+        let bare = |bank: &[&str]| -> Result<String, String> {
+            let mut args = vec![
+                fixture.gguf.display().to_string(),
+                "--prompt-ids".to_owned(),
+                "7 104 201 298 395".to_owned(),
+            ];
+            args.extend(bank.iter().map(|flag| (*flag).to_owned()));
+            Ok(match run_generate(&args) {
+                Ok(_) => "loaded".to_owned(),
+                Err(err) => err.to_string(),
+            })
+        };
+        for bank in [
+            &["--expert-bank-records", "8"][..],
+            &["--expert-bank-mib", "8"],
+            &["--expert-bank-lru"],
+        ] {
+            let why = bare(bank)?;
+            assert!(
+                why.contains("the bank of `--expert-store`"),
+                "{bank:?}: {why}"
+            );
+        }
         Ok(())
     }
 }

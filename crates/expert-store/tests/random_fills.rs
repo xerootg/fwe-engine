@@ -167,7 +167,7 @@ fn drive(
                 _ => RoutingKind::PromptStaged,
             };
             let n = match kind {
-                RoutingKind::Decode => n_used,
+                RoutingKind::Decode | RoutingKind::Applied => n_used,
                 RoutingKind::DecodeColumns => n_used * (1 + rng.below(4)),
                 RoutingKind::PromptBank => n_used * (1 + rng.below(6)),
                 RoutingKind::PromptStaged => rng.below(2 * n_used),
