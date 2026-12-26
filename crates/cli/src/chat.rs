@@ -175,8 +175,9 @@ impl RenderedChatPrompt {
         out
     }
 
-    #[cfg(test)]
-    fn joined_text(&self) -> String {
+    /// All segment texts concatenated: the rendered prompt as it reads before
+    /// tokenization, with special tokens as text (what `/apply-template` returns).
+    pub(crate) fn joined_text(&self) -> String {
         let mut s = String::new();
         for seg in &self.segments {
             s.push_str(&seg.text);

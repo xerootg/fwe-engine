@@ -589,15 +589,32 @@ pub(super) fn write_bytes_response(
     body: &[u8],
     head_only: bool,
 ) -> io::Result<()> {
-    let header = format!(
+    write_bytes_response_with_headers(stream, status, reason, content_type, body, head_only, &[])
+}
+
+/// [`write_bytes_response`] with extra response headers (name, value) after the standard ones.
+pub(super) fn write_bytes_response_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+    extra_headers: &[(&str, String)],
+) -> io::Result<()> {
+    let mut header = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          X-Content-Type-Options: nosniff\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
+         Access-Control-Allow-Origin: *\r\n"
     );
+    for (name, value) in extra_headers {
+        header.push_str(&format!("{name}: {value}\r\n"));
+    }
+    header.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
     stream.write_all(header.as_bytes())?;
     if !head_only {
         stream.write_all(body)?;

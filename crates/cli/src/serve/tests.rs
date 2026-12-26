@@ -30,6 +30,43 @@ fn tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error>> {
     )?)
 }
 
+/// The GPT-2 byte-to-unicode table (`bytes_to_unicode`): printable bytes map to themselves,
+/// the rest to code points from U+0100 up, in byte order.
+fn gpt2_byte_chars() -> [char; 256] {
+    let mut next = 256u32;
+    let mut chars = [0u32; 256];
+    for (byte, slot) in chars.iter_mut().enumerate() {
+        let b = byte as u32;
+        *slot = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+            b
+        } else {
+            let mapped = next;
+            next += 1;
+            mapped
+        };
+    }
+    chars.map(|c| char::from_u32(c).unwrap_or('\0'))
+}
+
+/// A byte-level tokenizer like [`tokenizer`], plus a BOS token (id 256) so the `add_special`
+/// behaviour has something to prepend. The two control tokens sit at ids 256 and 257.
+fn bos_tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error>> {
+    let mut vocab: Vec<String> = gpt2_byte_chars().iter().map(char::to_string).collect();
+    let mut kinds = vec![0i32; 256];
+    for name in ["<|s|>", "<|e|>"] {
+        vocab.push(name.to_owned());
+        kinds.push(2); // control
+    }
+    Ok(BpeTokenizer::from_parts(
+        vocab,
+        &[],
+        Some(&kinds),
+        Some(256),
+        Some(257),
+        None,
+    )?)
+}
+
 /// Starts a server on an ephemeral loopback port with `engine` on its own worker thread.
 ///
 /// The acceptor and worker threads live until the test binary exits: the shared state keeps the
@@ -41,6 +78,23 @@ fn start(engine: FakeEngine) -> Result<SocketAddr, Box<dyn std::error::Error>> {
 /// [`start`], also returning the shared state so a test can queue jobs directly.
 fn start_shared(
     engine: FakeEngine,
+) -> Result<(SocketAddr, Arc<SharedState>), Box<dyn std::error::Error>> {
+    start_shared_metrics(engine, false)
+}
+
+/// [`start_shared`], with the `--metrics` flag state under test.
+fn start_shared_metrics(
+    engine: FakeEngine,
+    endpoint_metrics: bool,
+) -> Result<(SocketAddr, Arc<SharedState>), Box<dyn std::error::Error>> {
+    start_shared_tokenizer(engine, tokenizer()?, endpoint_metrics)
+}
+
+/// [`start_shared_metrics`], with a caller-supplied tokenizer (e.g. one that has a BOS token).
+fn start_shared_tokenizer(
+    engine: FakeEngine,
+    tokenizer: BpeTokenizer,
+    endpoint_metrics: bool,
 ) -> Result<(SocketAddr, Arc<SharedState>), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
@@ -58,11 +112,12 @@ fn start_shared(
         api_key: Some(API_KEY.to_owned()),
         static_dir: None,
         created_unix: 0,
+        endpoint_metrics,
     };
     let (shared, jobs) = start_http(
         listener,
         cfg,
-        Arc::new(tokenizer()?),
+        Arc::new(tokenizer),
         Arc::new(crate::chat::ChatMl),
     )?;
     let worker_state = Arc::clone(&shared);
@@ -472,6 +527,156 @@ fn greedy_request(prompt: &[u32], max_tokens: usize) -> GenerationRequest {
     }
 }
 
+/// Renders `metrics` and parses one `llamacpp:<name>` counter sample out of it.
+fn counter_sample(
+    metrics: &mut super::MetricsState,
+    name: &str,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let text = metrics.render_and_reset_bucket(0, 0);
+    let prefix = format!("llamacpp:{name} ");
+    let line = text
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .ok_or_else(|| format!("{name} missing from:\n{text}"))?;
+    Ok(line.parse::<u64>()?)
+}
+
+/// Runs one greedy request to completion on `slot` and returns its generated token count.
+fn run_one(
+    slot: &mut ModelSlot,
+    prompt: &[u32],
+    max_tokens: usize,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let seq = slot.admit(greedy_request(prompt, max_tokens))?;
+    let cancel = AtomicBool::new(false);
+    loop {
+        let status = slot.step(seq, &cancel, &mut |_delta| {})?;
+        if status == StepStatus::Finished {
+            let outcome = slot.retire(seq)?;
+            return Ok(outcome.generated_tokens);
+        }
+    }
+}
+
+#[test]
+fn slot_metrics_account_forwards_prompt_flush_and_prediction() -> TestResult {
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
+    let generated = run_one(&mut slot, &prompt, 3)?;
+    assert!(generated > 0, "the request generated tokens");
+
+    let mut metrics = slot.take_metrics();
+    assert!(counter_sample(&mut metrics, "n_decode_total")? > 0);
+    let text = metrics.render_and_reset_bucket(0, 0);
+    assert!(
+        text.contains("llamacpp:n_busy_slots_per_decode 1\n"),
+        "one conversation was busy at every forward:\n{text}"
+    );
+    // Fresh state: every prompt token was either prefilled or reused from the cache.
+    assert_eq!(
+        counter_sample(&mut metrics, "prompt_tokens_total")?
+            + counter_sample(&mut metrics, "prompt_tokens_cached_total")?,
+        6
+    );
+    assert_eq!(
+        counter_sample(&mut metrics, "tokens_predicted_total")?,
+        generated as u64
+    );
+    assert_eq!(
+        counter_sample(&mut metrics, "n_tokens_max")?,
+        6 + generated as u64
+    );
+    assert_eq!(
+        counter_sample(&mut metrics, "spec_decode_num_drafts_total")?,
+        0
+    );
+    assert!(
+        !text.contains("_per_pos_total{"),
+        "no per-position series without speculative rounds:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn slot_metrics_account_speculative_drafts_per_position() -> TestResult {
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: true,
+        spec_ngram: 0,
+        spec_draft_max: Some(1),
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
+    let generated = run_one(&mut slot, &prompt, 4)?;
+    assert!(generated > 0);
+
+    let mut metrics = slot.take_metrics();
+    assert!(counter_sample(&mut metrics, "spec_decode_num_drafts_total")? > 0);
+    assert!(counter_sample(&mut metrics, "spec_decode_num_draft_tokens_total")? > 0);
+    assert!(counter_sample(&mut metrics, "spec_decode_num_accepted_tokens_total")? > 0);
+    let text = metrics.render_and_reset_bucket(0, 0);
+    let prefix = "spec_decode_num_accepted_tokens_per_pos_total{position=\"0\"} ";
+    let value = text
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("llamacpp:{prefix}")))
+        .ok_or_else(|| format!("per-position series missing:\n{text}"))?;
+    assert_ne!(
+        value.parse::<u64>()?,
+        0,
+        "accepted drafts land on their draft position:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn slot_metrics_skip_prediction_accounting_for_zero_generated_tokens() -> TestResult {
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
+    // The model's own first greedy token, used as a stop token so the request ends before
+    // any generated token counts.
+    run_one(&mut slot, &prompt, 2)?;
+    let first_token = slot
+        .committed_tokens(0)
+        .ok_or("no conversation after the probe run")?
+        .get(prompt.len())
+        .copied()
+        .ok_or("no generated token after the probe run")?;
+    let mut slot = qwen4_slot(&shard, settings, &[first_token], 1)?;
+    let generated = run_one(&mut slot, &prompt, 4)?;
+    assert_eq!(generated, 0, "a first-token stop generates nothing");
+
+    let mut metrics = slot.take_metrics();
+    // The prompt accounting still happened.
+    assert_eq!(
+        counter_sample(&mut metrics, "prompt_tokens_total")?
+            + counter_sample(&mut metrics, "prompt_tokens_cached_total")?,
+        6
+    );
+    // ...but no prediction tokens or prediction time without generated tokens.
+    assert_eq!(counter_sample(&mut metrics, "tokens_predicted_total")?, 0);
+    let text = metrics.render_and_reset_bucket(0, 0);
+    assert!(
+        text.contains("llamacpp:tokens_predicted_seconds_total 0\n"),
+        "no prediction time without generated tokens:\n{text}"
+    );
+    Ok(())
+}
+
 /// One configuration of the interleaving gate.
 struct InterleaveCase {
     use_mtp: bool,
@@ -766,6 +971,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         api_key: Some(API_KEY.to_owned()),
         static_dir: None,
         created_unix: 0,
+        endpoint_metrics: false,
     };
     let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tok), dialect)?;
     let worker_state = Arc::clone(&shared);
@@ -853,6 +1059,337 @@ fn cmd_serve_rejects_unsupported_chat_dialect_before_loading_weights_or_tokenize
     assert!(
         err.contains("unsupported chat dialect for model architecture `glm5-next`"),
         "expected fast chat-dialect rejection, got: {err}"
+    );
+    Ok(())
+}
+
+fn get(addr: SocketAddr, path: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {API_KEY}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+fn header_value<'a>(response: &'a str, name: &str) -> Option<&'a str> {
+    response.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// The rendered value of one `llamacpp:<name>` sample in a Prometheus body.
+fn metric_value<'a>(body: &'a str, name: &str) -> Option<&'a str> {
+    let prefix = format!("llamacpp:{name} ");
+    body.lines().find_map(|line| line.strip_prefix(&prefix))
+}
+
+/// Scrapes `/metrics` until `check` holds (the worker merges each round's accounting
+/// asynchronously), returning the winning body.
+fn wait_for_metrics(
+    addr: SocketAddr,
+    check: impl Fn(&str) -> bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let response = get(addr, "/metrics")?;
+        let (_, body) = split_response(&response)?;
+        if check(body) {
+            return Ok(body.to_owned());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("metrics never satisfied the check: {body}").into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The 15 series the fork's `/metrics` renders, in its order.
+const METRIC_NAMES: &[&str] = &[
+    "prompt_tokens_total",
+    "prompt_tokens_cached_total",
+    "prompt_seconds_total",
+    "tokens_predicted_total",
+    "tokens_predicted_seconds_total",
+    "n_decode_total",
+    "n_tokens_max",
+    "spec_decode_num_draft_tokens_total",
+    "spec_decode_num_accepted_tokens_total",
+    "spec_decode_num_drafts_total",
+    "prompt_tokens_seconds",
+    "predicted_tokens_seconds",
+    "requests_processing",
+    "requests_deferred",
+    "n_busy_slots_per_decode",
+];
+
+#[test]
+fn metrics_without_the_flag_answers_the_forks_501() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec![], Duration::ZERO, 1);
+    let addr = start(engine)?;
+    let response = get(addr, "/metrics")?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 501, "{response}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(
+        parsed["error"]["message"],
+        json!("This server does not support metrics endpoint. Start it with `--metrics`")
+    );
+    assert_eq!(parsed["error"]["type"], json!("not_supported_error"));
+    Ok(())
+}
+
+#[test]
+fn metrics_with_the_flag_renders_the_forks_prometheus_shape() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec![], Duration::ZERO, 1);
+    let (addr, _shared) = start_shared_metrics(engine, true)?;
+    let response = get(addr, "/metrics")?;
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert_eq!(
+        header_value(&response, "content-type"),
+        Some("text/plain; version=0.0.4")
+    );
+    let start = header_value(&response, "process-start-time-unix")
+        .ok_or("missing Process-Start-Time-Unix header")?;
+    assert!(
+        !start.is_empty() && start.chars().all(|c| c.is_ascii_digit()),
+        "Process-Start-Time-Unix must be an integer, got: {start}"
+    );
+    let (_, body) = split_response(&response)?;
+    for name in METRIC_NAMES {
+        assert!(
+            body.contains(&format!("# TYPE llamacpp:{name} ")),
+            "{name} missing from:\n{body}"
+        );
+    }
+    assert!(
+        !body.contains("_per_pos_total{"),
+        "no per-position series before a speculative round:\n{body}"
+    );
+    Ok(())
+}
+
+#[test]
+fn metrics_counters_move_after_a_chat_completion() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["a", "b", "c"], Duration::ZERO, 1);
+    let (addr, _shared) = start_shared_metrics(engine, true)?;
+    let response = exchange(
+        addr,
+        &post("/v1/chat/completions", &chat_body(false, 16), Some(API_KEY)),
+    )?;
+    let status_line = response
+        .lines()
+        .next()
+        .ok_or("chat completion returned no status line")?;
+    assert_eq!(status_line, "HTTP/1.1 200 OK", "{response}");
+
+    let body = wait_for_metrics(addr, |body| {
+        metric_value(body, "n_decode_total").is_some_and(|v| v != "0")
+    })?;
+    assert_eq!(metric_value(&body, "n_busy_slots_per_decode"), Some("1"));
+    let decode = metric_value(&body, "n_decode_total").ok_or("n_decode_total vanished")?;
+
+    // The cumulative counter survives the scrape; only the rate buckets reset.
+    let second = get(addr, "/metrics")?;
+    let (_, second_body) = split_response(&second)?;
+    assert_eq!(metric_value(second_body, "n_decode_total"), Some(decode));
+    Ok(())
+}
+
+#[test]
+fn tokenize_defaults_match_the_fork() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec![], Duration::ZERO, 1);
+    let addr = start(engine)?;
+    let response = exchange(
+        addr,
+        &post("/tokenize", &json!({"content": "hi"}), Some(API_KEY)),
+    )?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{response}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["tokens"], json!([104, 105]));
+    Ok(())
+}
+
+#[test]
+fn tokenize_parses_special_tokens_by_default_and_skips_on_request() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec![], Duration::ZERO, 1);
+    let addr = start(engine)?;
+    let default = exchange(
+        addr,
+        &post(
+            "/tokenize",
+            &json!({"content": "<|im_start|>"}),
+            Some(API_KEY),
+        ),
+    )?;
+    let (_, body) = split_response(&default)?;
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["tokens"], json!([256]));
+
+    let raw = exchange(
+        addr,
+        &post(
+            "/tokenize",
+            &json!({"content": "<|im_start|>", "parse_special": false}),
+            Some(API_KEY),
+        ),
+    )?;
+    let (_, body) = split_response(&raw)?;
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(
+        parsed["tokens"],
+        json!([60, 124, 105, 109, 95, 115, 116, 97, 114, 116, 124, 62])
+    );
+    Ok(())
+}
+
+#[test]
+fn tokenize_add_special_prepends_the_bos_token() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec![], Duration::ZERO, 1);
+    let addr = start_shared_tokenizer(engine, bos_tokenizer()?, false)?.0;
+    let plain = exchange(
+        addr,
+        &post("/tokenize", &json!({"content": "hi"}), Some(API_KEY)),
+    )?;
+    let (_, body) = split_response(&plain)?;
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["tokens"], json!([104, 105]));
+
+    let with_bos = exchange(
+        addr,
+        &post(
+            "/tokenize",
+            &json!({"content": "hi", "add_special": true}),
+            Some(API_KEY),
+        ),
+    )?;
+    let (_, body) = split_response(&with_bos)?;
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["tokens"], json!([256, 104, 105]));
+    Ok(())
+}
+
+#[test]
+fn tokenize_mixed_array_gives_add_special_to_the_first_element_only() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec![], Duration::ZERO, 1);
+    let addr = start_shared_tokenizer(engine, bos_tokenizer()?, false)?.0;
+
+    let strings = exchange(
+        addr,
+        &post(
+            "/tokenize",
+            &json!({"content": ["a", "b"], "add_special": true}),
+            Some(API_KEY),
+        ),
+    )?;
+    let (_, body) = split_response(&strings)?;
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["tokens"], json!([256, 97, 98]));
+
+    // An integer first element consumes `add_special` too, so the later string gets no BOS.
+    let int_first = exchange(
+        addr,
+        &post(
+            "/tokenize",
+            &json!({"content": [7, "a"], "add_special": true}),
+            Some(API_KEY),
+        ),
+    )?;
+    let (_, body) = split_response(&int_first)?;
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["tokens"], json!([7, 97]));
+
+    let rejected = exchange(
+        addr,
+        &post("/tokenize", &json!({"content": [1.5]}), Some(API_KEY)),
+    )?;
+    let (status, body) = split_response(&rejected)?;
+    assert_eq!(status, 400, "{rejected}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["error"]["type"], json!("invalid_request_error"));
+    Ok(())
+}
+
+#[test]
+fn tokenize_with_pieces_renders_strings_and_byte_arrays() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec![], Duration::ZERO, 1);
+    let addr = start(engine)?;
+    let response = exchange(
+        addr,
+        &post(
+            "/tokenize",
+            &json!({"content": "<|im_start|>é", "with_pieces": true}),
+            Some(API_KEY),
+        ),
+    )?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{response}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(
+        parsed["tokens"],
+        json!([
+            {"id": 256, "piece": "<|im_start|>"},
+            {"id": 195, "piece": [195]},
+            {"id": 169, "piece": [169]},
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn detokenize_joins_pieces_skips_unknown_ids_and_defaults_to_empty() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec![], Duration::ZERO, 1);
+    let addr = start(engine)?;
+
+    let response = exchange(
+        addr,
+        &post(
+            "/detokenize",
+            &json!({"tokens": [104, 105, 999_999]}),
+            Some(API_KEY),
+        ),
+    )?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{response}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["content"], json!("hi"));
+
+    // Specials render as text.
+    let special = exchange(
+        addr,
+        &post("/detokenize", &json!({"tokens": [256]}), Some(API_KEY)),
+    )?;
+    let (_, body) = split_response(&special)?;
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["content"], json!("<|im_start|>"));
+
+    let empty = exchange(addr, &post("/detokenize", &json!({}), Some(API_KEY)))?;
+    let (_, body) = split_response(&empty)?;
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["content"], json!(""));
+    Ok(())
+}
+
+#[test]
+fn apply_template_returns_the_rendered_prompt() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec![], Duration::ZERO, 1);
+    let addr = start(engine)?;
+    let response = exchange(
+        addr,
+        &post("/apply-template", &chat_body(false, 16), Some(API_KEY)),
+    )?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{response}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(
+        parsed["prompt"],
+        json!("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
     );
     Ok(())
 }

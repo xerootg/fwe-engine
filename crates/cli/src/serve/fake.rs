@@ -2,12 +2,15 @@
 //!
 //! It replays a fixed script of text pieces, one piece per generated token, through the
 //! request's [`StreamContentSplitter`](crate::chat::StreamContentSplitter), so streaming, stop
-//! strings and tool-call parsing behave exactly as they do behind a real model.
+//! strings and tool-call parsing behave exactly as they do behind a real model. Its metrics
+//! report one decode step per [`SlotEngine::step`] call, so the worker's drain-and-merge
+//! accounting is observable from `/metrics`.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::metrics::MetricsState;
 use super::slot::{
     GenerationOutcome, GenerationRequest, SeqId, SlotEngine, StepStatus, StreamDelta, TimingsOut,
 };
@@ -49,6 +52,7 @@ pub(super) struct FakeEngine {
     script: Vec<&'static str>,
     step: Duration,
     log: Arc<FakeLog>,
+    steps_since_drain: u64,
     conversations: Vec<Option<FakeConversation>>,
 }
 
@@ -90,6 +94,7 @@ impl FakeEngine {
                 script,
                 step,
                 log: Arc::clone(&log),
+                steps_since_drain: 0,
                 conversations: (0..capacity).map(|_| None).collect(),
             },
             log,
@@ -135,6 +140,7 @@ impl SlotEngine for FakeEngine {
             .get_mut(seq)
             .and_then(Option::as_mut)
             .ok_or("no such conversation")?;
+        self.steps_since_drain += 1;
         let piece = self
             .script
             .get(conv.next_piece)
@@ -203,5 +209,15 @@ impl SlotEngine for FakeEngine {
             tool_calls: conv.tool_calls,
             timings,
         })
+    }
+
+    fn take_metrics(&mut self) -> MetricsState {
+        let mut metrics = MetricsState::default();
+        let steps = std::mem::take(&mut self.steps_since_drain);
+        if steps > 0 {
+            // One busy conversation per step: the fake runs one conversation at a time.
+            metrics.record_ubatch(steps, 1, 0);
+        }
+        metrics
     }
 }

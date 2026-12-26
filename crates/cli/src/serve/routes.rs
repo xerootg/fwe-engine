@@ -5,6 +5,7 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
+use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::sampling::SamplingParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,8 +14,8 @@ use crate::chat::{ChatCompletionRequest, StreamContentSplitter};
 
 use super::http::{
     HttpRequest, is_authorized, read_http_request, serve_static_file, unix_now,
-    write_bytes_response, write_empty_cors, write_json_response, write_sse_chunk,
-    write_sse_headers, write_sse_json,
+    write_bytes_response, write_bytes_response_with_headers, write_empty_cors, write_json_response,
+    write_sse_chunk, write_sse_headers, write_sse_json,
 };
 use super::slot::{GenerationOutcome, GenerationRequest, StreamDelta};
 use super::{EnqueuedJob, InferenceJob, READ_TIMEOUT, SharedState, StreamEvent, WRITE_TIMEOUT};
@@ -90,7 +91,16 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
 
     let is_api_route = matches!(
         route,
-        "/v1/models" | "/models" | "/props" | "/slots" | "/v1/chat/completions" | "/v1/completions"
+        "/v1/models"
+            | "/models"
+            | "/props"
+            | "/slots"
+            | "/v1/chat/completions"
+            | "/v1/completions"
+            | "/metrics"
+            | "/tokenize"
+            | "/detokenize"
+            | "/apply-template"
     );
 
     if is_api_route && !is_authorized(&req, state.cfg.api_key.as_deref()) {
@@ -152,6 +162,18 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         }
         ("POST", "/v1/completions") => {
             handle_legacy_completions(state, &req, &mut stream);
+        }
+        ("GET", "/metrics") => {
+            handle_metrics(state, &mut stream);
+        }
+        ("POST", "/tokenize") => {
+            handle_tokenize(state, &req, &mut stream);
+        }
+        ("POST", "/detokenize") => {
+            handle_detokenize(state, &req, &mut stream);
+        }
+        ("POST", "/apply-template") => {
+            handle_apply_template(state, &req, &mut stream);
         }
         ("GET" | "HEAD", _) if state.cfg.static_dir.is_some() => {
             if let Some(ref root) = state.cfg.static_dir {
@@ -236,6 +258,236 @@ fn validate_common_params(
     };
     sampling.validate()?;
     Ok(sampling)
+}
+
+/// Writes the shared `invalid_request_error` body shape.
+fn write_invalid_request(stream: &mut TcpStream, message: impl std::fmt::Display) {
+    let _ = write_json_response(
+        stream,
+        400,
+        "Bad Request",
+        &json!({"error": {"message": message.to_string(), "type": "invalid_request_error"}}),
+    );
+}
+
+fn handle_metrics(state: &SharedState, stream: &mut TcpStream) {
+    if !state.cfg.endpoint_metrics {
+        let _ = write_json_response(
+            stream,
+            501,
+            "Not Implemented",
+            &json!({"error": {"message": "This server does not support metrics endpoint. Start it with `--metrics`", "type": "not_supported_error"}}),
+        );
+        return;
+    }
+    let n_processing = state
+        .slot_busy
+        .iter()
+        .filter(|busy| busy.load(Ordering::Acquire))
+        .count() as u64;
+    let (start_header, body) = match state.metrics.lock() {
+        Ok(mut metrics) => {
+            let start = metrics.process_start_unix_us();
+            (start, metrics.render_and_reset_bucket(n_processing, 0))
+        }
+        Err(_) => {
+            let _ = write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({"error": {"message": "metrics mutex poisoned", "type": "server_error"}}),
+            );
+            return;
+        }
+    };
+    let _ = write_bytes_response_with_headers(
+        stream,
+        200,
+        "OK",
+        "text/plain; version=0.0.4",
+        body.as_bytes(),
+        false,
+        &[("Process-Start-Time-Unix", start_header.to_string())],
+    );
+}
+
+/// A `/tokenize` content entry: a string, or a mixed array of strings and token ids.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum TokenizeContent {
+    Text(String),
+    Mixed(Vec<Value>),
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenizeBody {
+    #[serde(default)]
+    content: Option<TokenizeContent>,
+    #[serde(default)]
+    add_special: bool,
+    #[serde(default = "default_true")]
+    parse_special: bool,
+    #[serde(default)]
+    with_pieces: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Tokenizes like the fork's `tokenize_mixed`: a string gets `add_special`; in an array the
+/// first element of any type consumes `add_special`, later strings never get it, and
+/// integers pass through as token ids.
+fn tokenize_mixed(
+    tokenizer: &BpeTokenizer,
+    content: TokenizeContent,
+    add_special: bool,
+    parse_special: bool,
+) -> Result<Vec<u32>, String> {
+    fn encode(
+        tokenizer: &BpeTokenizer,
+        text: &str,
+        add_special: bool,
+        parse_special: bool,
+    ) -> Vec<u32> {
+        let mut tokens = tokenizer.encode(text, parse_special);
+        if add_special && let Some(bos) = tokenizer.bos_token_id() {
+            tokens.insert(0, bos);
+        }
+        tokens
+    }
+
+    match content {
+        TokenizeContent::Text(text) => Ok(encode(tokenizer, &text, add_special, parse_special)),
+        TokenizeContent::Mixed(parts) => {
+            let mut out = Vec::new();
+            let mut first = true;
+            for part in parts {
+                match part {
+                    Value::String(text) => {
+                        let with_special = std::mem::take(&mut first) && add_special;
+                        out.extend(encode(tokenizer, &text, with_special, parse_special));
+                    }
+                    Value::Number(n) => {
+                        first = false;
+                        let id = n
+                            .as_u64()
+                            .filter(|v| *v <= u32::MAX as u64)
+                            .ok_or("token array elements must be strings or token ids")?;
+                        out.push(id as u32);
+                    }
+                    _ => return Err("token array elements must be strings or token ids".into()),
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn handle_tokenize(state: &SharedState, req: &HttpRequest, stream: &mut TcpStream) {
+    let parsed: TokenizeBody = match serde_json::from_slice(req.body()) {
+        Ok(b) => b,
+        Err(err) => {
+            write_invalid_request(stream, format!("invalid JSON request: {err}"));
+            return;
+        }
+    };
+    let tokens = match parsed.content {
+        None => Vec::new(),
+        Some(content) => {
+            match tokenize_mixed(
+                &state.tokenizer,
+                content,
+                parsed.add_special,
+                parsed.parse_special,
+            ) {
+                Ok(t) => t,
+                Err(msg) => {
+                    write_invalid_request(stream, msg);
+                    return;
+                }
+            }
+        }
+    };
+    let body = if parsed.with_pieces {
+        let pieces: Vec<Value> = tokens
+            .iter()
+            .map(|&id| {
+                let raw = state
+                    .tokenizer
+                    .decode_token_bytes(id, false)
+                    .unwrap_or_default();
+                let piece = match String::from_utf8(raw) {
+                    Ok(text) => json!(text),
+                    Err(err) => json!(err.into_bytes()),
+                };
+                json!({"id": id, "piece": piece})
+            })
+            .collect();
+        json!({ "tokens": pieces })
+    } else {
+        json!({ "tokens": tokens })
+    };
+    let _ = write_json_response(stream, 200, "OK", &body);
+}
+
+#[derive(Debug, Deserialize)]
+struct DetokenizeBody {
+    #[serde(default)]
+    tokens: Option<Vec<u32>>,
+}
+
+fn handle_detokenize(state: &SharedState, req: &HttpRequest, stream: &mut TcpStream) {
+    let parsed: DetokenizeBody = match serde_json::from_slice(req.body()) {
+        Ok(b) => b,
+        Err(err) => {
+            write_invalid_request(stream, format!("invalid JSON request: {err}"));
+            return;
+        }
+    };
+    let mut raw = Vec::new();
+    for id in parsed.tokens.unwrap_or_default() {
+        // Ids outside the vocabulary contribute nothing.
+        if let Ok(bytes) = state.tokenizer.decode_token_bytes(id, false) {
+            raw.extend_from_slice(&bytes);
+        }
+    }
+    let content = match String::from_utf8(raw) {
+        Ok(text) => text,
+        Err(_) => {
+            let _ = write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({"error": {"message": "detokenized content is not valid UTF-8", "type": "server_error"}}),
+            );
+            return;
+        }
+    };
+    let _ = write_json_response(stream, 200, "OK", &json!({ "content": content }));
+}
+
+fn handle_apply_template(state: &SharedState, req: &HttpRequest, stream: &mut TcpStream) {
+    let parsed: ChatCompletionRequest = match serde_json::from_slice(req.body()) {
+        Ok(r) => r,
+        Err(err) => {
+            write_invalid_request(stream, format!("invalid JSON request: {err}"));
+            return;
+        }
+    };
+    let rendered = match state.dialect.render(&parsed) {
+        Ok(r) => r,
+        Err(msg) => {
+            write_invalid_request(stream, msg);
+            return;
+        }
+    };
+    let _ = write_json_response(
+        stream,
+        200,
+        "OK",
+        &json!({ "prompt": rendered.joined_text() }),
+    );
 }
 
 fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut TcpStream) {
