@@ -885,6 +885,8 @@ fn step(dt_us: u64, piece: Option<i32>) -> StepRecord {
         dt_us,
         piece,
         pended: false,
+        resumed: false,
+        leftover: false,
         joint_lower: false,
         n_lower: 0,
         n_all: 0,
@@ -968,6 +970,7 @@ fn a_pending_piece_alone_is_not_contention() -> TestResult {
         gen_slot(0, 1),
         SlotInfo {
             id: 1,
+            run: SlotRun::PromptRunning,
             piece_pending: true,
             task_priority: 1,
             prompt_tokens: &none,
@@ -998,6 +1001,419 @@ fn a_pending_piece_alone_is_not_contention() -> TestResult {
     assert!(
         !accounts.prompt_budget_ok(&burst, &limits, &lower),
         "one piece, not a burst"
+    );
+    Ok(())
+}
+
+/// Derived from the fork's `pp_step`: a piece whose task is gone (its slot is idle — the request
+/// was released while its prompt ubatch was pending in pieces) runs at once (`must`), never
+/// counts as a waiting prompt, and is never accounted.
+#[test]
+fn a_leftover_piece_runs_at_once_and_holds_nothing() -> TestResult {
+    let limits = share_limits()?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let sharing = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 0, &none),
+    ];
+    accounts.record_step(&sharing, &limits, step(2_000_000, Some(0)));
+    accounts.record_step(&sharing, &limits, step(1_000_000, None));
+    let leftover = SlotInfo {
+        id: 2,
+        piece_pending: true,
+        ..SlotInfo::default()
+    };
+    let slots = [gen_slot(0, 1), leftover];
+    assert!(
+        !lower_prompt_waiting(&slots, &limits, 1),
+        "an idle slot's pending piece is not a waiting prompt"
+    );
+    assert!(
+        !lower_class_prompt(&slots, 1),
+        "an idle slot's pending piece is not a lower-class prompt"
+    );
+    assert!(
+        accounts.piece_may_run(&slots, &limits, &leftover),
+        "the fork runs a taskless piece at once"
+    );
+    Ok(())
+}
+
+/// Derived from the reset in the fork's decode accounting: a whole prompt ubatch that shares
+/// nothing with the generating class also restarts the accounts, so a lower prompt arriving
+/// after it starts fresh instead of inheriting the decode credit of the class decoding before.
+#[test]
+fn a_prompt_step_that_shares_nothing_restarts_the_accounts() -> TestResult {
+    let limits = share_limits()?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let busy = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 0, &none),
+    ];
+    accounts.record_step(&busy, &limits, step(10_000, Some(0)));
+    accounts.record_step(&busy, &limits, step(10_000_000, None));
+    let same_class = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 1, &none),
+    ];
+    accounts.record_step(&same_class, &limits, step(10_000, Some(1)));
+    let arrived = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 1, &none),
+        turn_slot(2, SlotRun::PromptQueued, 1, 0, 1_000_000, 0, &none),
+    ];
+    accounts.record_step(&arrived, &limits, step(10_000, Some(0)));
+    assert!(
+        !accounts.prompt_budget_ok(&arrived, &limits, &arrived[2]),
+        "the accounts restarted: the first piece already used the fresh budget"
+    );
+    Ok(())
+}
+
+/// Derived from the reset in the fork's decode accounting: the first chunk of a split prompt
+/// ubatch (`pended`) is itself the contention — it is accounted as a piece and does not reset,
+/// so the budget it spent stays spent.
+#[test]
+fn a_split_prompts_first_piece_does_not_restart_the_accounts() -> TestResult {
+    let limits = share_limits()?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let busy = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 0, &none),
+    ];
+    accounts.record_step(&busy, &limits, step(1_000_000, Some(0)));
+    accounts.record_step(&busy, &limits, step(1_000_000, None));
+    let split = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 1, &none),
+    ];
+    accounts.record_step(
+        &split,
+        &limits,
+        StepRecord {
+            dt_us: 10_000,
+            piece: Some(1),
+            pended: true,
+            resumed: false,
+            leftover: false,
+            joint_lower: false,
+            n_lower: 0,
+            n_all: 0,
+        },
+    );
+    let arrived = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 1, &none),
+        turn_slot(2, SlotRun::PromptQueued, 1, 0, 1_000_000, 0, &none),
+    ];
+    assert!(
+        !accounts.prompt_budget_ok(&arrived, &limits, &arrived[2]),
+        "the split ubatch was the contention: its budget stays spent"
+    );
+    Ok(())
+}
+
+/// Derived from `pp_step` in the fork: a continuation piece of a split prompt ubatch never
+/// resets the accounts (the reset lives in the decode loop, which a continuation skips).
+#[test]
+fn a_continuation_piece_does_not_restart_the_accounts() -> TestResult {
+    let limits = share_limits()?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let busy = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 0, &none),
+    ];
+    accounts.record_step(&busy, &limits, step(1_000_000, Some(0)));
+    accounts.record_step(&busy, &limits, step(1_000_000, None));
+    let split = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 1, &none),
+    ];
+    accounts.record_step(
+        &split,
+        &limits,
+        StepRecord {
+            dt_us: 10_000,
+            piece: Some(1),
+            pended: false,
+            resumed: true,
+            leftover: false,
+            joint_lower: false,
+            n_lower: 0,
+            n_all: 0,
+        },
+    );
+    let arrived = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 1, &none),
+        turn_slot(2, SlotRun::PromptQueued, 1, 0, 1_000_000, 0, &none),
+    ];
+    assert!(
+        !accounts.prompt_budget_ok(&arrived, &limits, &arrived[2]),
+        "the continuation piece did not restart the accounts"
+    );
+    Ok(())
+}
+
+/// Derived from `pp_step` in the fork: a leftover piece is never accounted and never resets
+/// (`pp_contends(INT_MAX, hi)` is false, and `pp_step` never touches the reset).
+#[test]
+fn a_leftover_piece_is_never_accounted() -> TestResult {
+    let limits = share_limits()?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let busy = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 0, &none),
+    ];
+    accounts.record_step(&busy, &limits, step(2_000_000, Some(0)));
+    accounts.record_step(&busy, &limits, step(1_000_000, None));
+    let quiet = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 1, &none),
+    ];
+    accounts.record_step(
+        &quiet,
+        &limits,
+        StepRecord {
+            dt_us: 5_000,
+            piece: None,
+            pended: false,
+            resumed: false,
+            leftover: true,
+            joint_lower: false,
+            n_lower: 0,
+            n_all: 0,
+        },
+    );
+    let arrived = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 1, &none),
+        turn_slot(2, SlotRun::PromptQueued, 1, 0, 1_000_000, 0, &none),
+    ];
+    assert!(
+        !accounts.prompt_budget_ok(&arrived, &limits, &arrived[2]),
+        "the leftover piece neither accounts nor restarts"
+    );
+    Ok(())
+}
+
+/// Derived from the fork's join gate (`server-context.cpp` :4836): the lower classes' decode
+/// steps may join a higher class's step when the decode share is on, the share is not used up,
+/// and a solo step of the higher class is timed.
+#[test]
+fn the_lower_decode_join_gate() -> TestResult {
+    let limits = ShareLimits::new(0.12, 0.5, 0, true)?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let slots = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptQueued, 1, 0, 1_000_000, 0, &none),
+    ];
+    assert!(
+        !accounts.lower_decode_may_join(&slots, &limits),
+        "no solo step timed yet: a joint step cannot be split"
+    );
+    accounts.record_step(&slots, &limits, step(10_000, None));
+    assert!(
+        accounts.lower_decode_may_join(&slots, &limits),
+        "a solo step timed and nothing is used up"
+    );
+    let mut spent = ShareAccounts::default();
+    spent.record_step(&slots, &limits, step(2_000_000, Some(0)));
+    spent.record_step(&slots, &limits, step(1_000_000, None));
+    assert!(
+        !spent.lower_decode_may_join(&slots, &limits),
+        "the share is used up"
+    );
+    let off = ShareLimits::new(0.12, 0.5, 0, false)?;
+    assert!(
+        !accounts.lower_decode_may_join(&slots, &off),
+        "the decode share is off"
+    );
+    Ok(())
+}
+
+/// Derived from the fork's keep-for-top rule (`server-slot-sched.cpp` :2430): a slot is kept
+/// for the top class only while it still holds tokens; two empty slots tie, and the least
+/// recently used goes first.
+#[test]
+fn only_slots_holding_tokens_are_kept_for_the_top_class() -> TestResult {
+    let cls = classes("key-top 1 top\nkey-low 0 low\n")?;
+    let none: Vec<u32> = Vec::new();
+    let held = SlotInfo {
+        id: 0,
+        n_ctx: 256,
+        prompt_tokens: &none,
+        last_priority: 1,
+        t_last_used: 1,
+        ..SlotInfo::default()
+    };
+    let other = SlotInfo {
+        id: 1,
+        n_ctx: 256,
+        prompt_tokens: &none,
+        last_priority: 0,
+        t_last_used: 2,
+        ..SlotInfo::default()
+    };
+    assert_eq!(
+        free_slots(&[held, other], 2, None, 8, &cls, 0),
+        vec![0, 1],
+        "neither slot holds tokens: neither is kept, the least recently used goes first"
+    );
+    Ok(())
+}
+
+/// Derived from the fork's short-rest exemption (`server-context.cpp` :4264): the boundary is
+/// inclusive — a rest of exactly `same_free` tokens is read at once.
+#[test]
+fn a_short_rest_at_the_boundary_is_exempt() -> TestResult {
+    let limits = ShareLimits::new(0.12, 0.5, 64, true)?;
+    let mut accounts = ShareAccounts::default();
+    let resident = tokens(36, 1);
+    let slots = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptRunning, 1, 0, 100, 1, &resident),
+    ];
+    accounts.record_step(&slots, &limits, step(10_000, None));
+    accounts.record_step(&slots, &limits, step(30_000, Some(1)));
+    assert!(
+        accounts.prompt_budget_ok(&slots, &limits, &slots[1]),
+        "the rest is exactly same_free: read at once"
+    );
+    Ok(())
+}
+
+/// Derived from the fork's similarity loop (`server-slot-sched.cpp` :1620): a too-small slot
+/// becomes the copy source only when its similarity also beats the threshold, not merely the
+/// other candidates.
+#[test]
+fn a_source_slot_below_the_similarity_threshold_is_not_used() -> TestResult {
+    let none: Vec<u32> = Vec::new();
+    let shared = tokens(4, 1);
+    let small = SlotInfo {
+        id: 0,
+        n_ctx: 256,
+        prompt_tokens: &shared,
+        ..SlotInfo::default()
+    };
+    let large = SlotInfo {
+        id: 1,
+        n_ctx: 512,
+        prompt_tokens: &none,
+        ..SlotInfo::default()
+    };
+    let prompt = tokens(100, 1);
+    let task = TaskFit {
+        id_slot: None,
+        prompt_tokens: &prompt,
+        n_predict: Some(200),
+    };
+    let choice = fit(&[small, large], &task, &no_classes());
+    assert!(
+        matches!(
+            choice,
+            SlotChoice::Run(SlotPlan {
+                id_slot: 1,
+                id_slot_src: None,
+                ..
+            })
+        ),
+        "the small slot is 4/100 similar, under the threshold: nothing to copy"
+    );
+    Ok(())
+}
+
+/// Derived from the fork's regime reset (`server-context.cpp` :4209): a change of the top
+/// generating class zeroes the solo yardstick too, so a joint step right after it banks
+/// nothing.
+#[test]
+fn a_regime_change_also_restarts_the_solo_yardstick() -> TestResult {
+    let limits = share_limits()?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let solo = [
+        gen_slot(0, 1),
+        turn_slot(1, SlotRun::PromptQueued, 1, 0, 1_000_000, 0, &none),
+    ];
+    accounts.record_step(&solo, &limits, step(10_000, None));
+    let regime = [
+        gen_slot(0, 2),
+        turn_slot(1, SlotRun::PromptQueued, 1, 0, 1_000_000, 0, &none),
+    ];
+    let joint = |dt_us: u64| StepRecord {
+        dt_us,
+        piece: None,
+        pended: false,
+        resumed: false,
+        leftover: false,
+        joint_lower: true,
+        n_lower: 1,
+        n_all: 2,
+    };
+    accounts.record_step(&regime, &limits, joint(20_000));
+    assert!(
+        accounts.prompt_budget_ok(&regime, &limits, &regime[1]),
+        "the regime change restarted the accounts: the old solo step is no yardstick"
+    );
+    Ok(())
+}
+
+/// Derived from the fork's piece accounting (`server-context.cpp` :4305): only a piece of a
+/// lower class adds to the lower classes' prompt account; a same-class piece adds nothing.
+#[test]
+fn same_class_pieces_do_not_credit_the_lower_classes() -> TestResult {
+    let limits = ShareLimits::new(0.12, 0.5, 0, true)?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let slots = [
+        gen_slot(0, 1),
+        gen_slot(1, 0),
+        turn_slot(2, SlotRun::PromptRunning, 1, 0, 1_000_000, 1, &none),
+    ];
+    accounts.record_step(&slots, &limits, step(10_000, None));
+    accounts.record_step(&slots, &limits, step(40_000, Some(1)));
+    assert!(
+        accounts.lower_prompt_turn(&slots, &limits, 0),
+        "a same-class piece adds nothing to the lower classes' prompt account"
+    );
+    Ok(())
+}
+
+/// Derived from the fork's `pp_lower_prompt_turn` (`server-context.cpp` :4237): a prompt of the
+/// generating class itself goes next without the lower-turn check.
+#[test]
+fn the_same_class_prompt_goes_next_without_the_turn_check() -> TestResult {
+    let limits = ShareLimits::new(0.12, 0.5, 0, true)?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let slots = [
+        gen_slot(0, 1),
+        gen_slot(1, 0),
+        turn_slot(2, SlotRun::PromptQueued, 1, 0, 1_000_000, 0, &none),
+        turn_slot(3, SlotRun::PromptRunning, 1, 0, 1_000_000, 1, &none),
+    ];
+    accounts.record_step(&slots, &limits, step(10_000, None));
+    let joint = |dt_us: u64| StepRecord {
+        dt_us,
+        piece: None,
+        pended: false,
+        resumed: false,
+        leftover: false,
+        joint_lower: true,
+        n_lower: 1,
+        n_all: 2,
+    };
+    accounts.record_step(&slots, &limits, joint(20_000));
+    accounts.record_step(&slots, &limits, step(20_000, Some(0)));
+    assert!(
+        accounts.lower_prompt_turn(&slots, &limits, 1),
+        "a prompt of the generating class itself goes next"
     );
     Ok(())
 }
@@ -1066,6 +1482,8 @@ fn joint_step_splits_the_others_time() -> TestResult {
         dt_us,
         piece: None,
         pended: false,
+        resumed: false,
+        leftover: false,
         joint_lower: true,
         n_lower,
         n_all,
@@ -1114,6 +1532,8 @@ fn joint_steps_without_a_lower_prompt_bank_nothing() -> TestResult {
         dt_us,
         piece: None,
         pended: false,
+        resumed: false,
+        leftover: false,
         joint_lower: true,
         n_lower: 1,
         n_all: 2,
@@ -1154,6 +1574,8 @@ fn the_solo_yardstick_is_a_moving_average_of_solo_steps() -> TestResult {
         dt_us,
         piece: None,
         pended: false,
+        resumed: false,
+        leftover: false,
         joint_lower: true,
         n_lower: 1,
         n_all: 100,
@@ -1191,6 +1613,8 @@ fn the_solo_yardstick_starts_at_the_first_solo_step() -> TestResult {
         dt_us,
         piece: None,
         pended: false,
+        resumed: false,
+        leftover: false,
         joint_lower: true,
         n_lower: 1,
         n_all: 2,
@@ -1303,6 +1727,8 @@ fn lower_class_turn_between_prompts_and_decode() -> TestResult {
         dt_us,
         piece: None,
         pended: false,
+        resumed: false,
+        leftover: false,
         joint_lower: true,
         n_lower: 1,
         n_all: 2,
@@ -1359,6 +1785,8 @@ fn the_lower_turn_restarts_without_a_lower_class() -> TestResult {
         dt_us,
         piece: None,
         pended: false,
+        resumed: false,
+        leftover: false,
         joint_lower: true,
         n_lower: 1,
         n_all: 2,

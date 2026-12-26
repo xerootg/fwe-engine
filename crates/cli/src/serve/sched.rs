@@ -9,6 +9,35 @@
 //! blocks, queues or touches the engine.
 //!
 //! A slot is described by [`SlotInfo`], a snapshot the caller builds from its live state.
+//!
+//! Share accounting, field by field against the fork (`tools/server/server-context.cpp`): every
+//! place the fork reads or writes each account, its condition, and the Rust counterpart. A row
+//! without a counterpart is a bug or a declared delta; the one delta is marked.
+//!
+//! | Fork field | Fork site (condition) | Rust counterpart |
+//! |---|---|---|
+//! | `pp_hi_last` | `pp_regime` :4209: `hi != pp_hi_last` zeroes every account | `ShareAccounts::regime` |
+//! | `pp_t_pp_us` | `pp_step` :4304: a piece ran and `pp_contends(prio, hi)` | `record_step` `Some(prio)` arm |
+//! | | decode side :4463: the step's own prompt ubatch contends with `hi_gen` | same arm |
+//! | | decode side :4474: a joint decode step, `others` | same arm, joint branch |
+//! | | zeroed: `pp_regime` :4212; reset :4456: `hi_gen != INT_MIN && !pp_lower_prompt(hi_gen) && !pp_pended` | `regime`; `record_step` reset |
+//! | | read: `pp_budget_ok` :4268, the share ratio | `under_share` |
+//! | `pp_t_dec_us` | decode side :4475: joint step, `dt - others`; :4482: a decode step | `record_step` `None` arm |
+//! | | zeroed/read: as `pp_t_pp_us` | same |
+//! | `pp_lo_pp_us` | `pp_step` :4306: a piece with `prio < hi` | `record_step` `Some` arm, `prio < hi` |
+//! | | decode side :4465: the step's own prompt with `prio < hi_gen` | same arm |
+//! | | zeroed: `pp_regime`; `pp_lower_prompt_turn` :4248 (no lower class generating); decode side :4479 (joint step, no lower-class prompt) | `regime`; `lower_prompt_turn`; `record_step` joint else |
+//! | | read: `pp_lower_prompt_turn` :4251, the ratio | `lower_prompt_turn` |
+//! | `pp_lo_dec_us` | decode side :4477: a joint step when `pp_lower_class_prompt(hi_gen)` | `record_step` joint, `lower_class_prompt` branch |
+//! | | zeroed/read: as `pp_lo_pp_us` | same |
+//! | `pp_solo_us` | decode side :4484: a decode step of the top class alone (`!pp_step_lower`), moving average | `record_step` `None` solo branch |
+//! | | zeroed: `pp_regime` :4214 | `regime` |
+//! | | read: joint split :4473, joint pre-condition :4468, join gate :4836 | `record_step` joint; `lower_decode_may_join` |
+//! | taskless piece | `pp_step` :4289-4290: a piece whose task is gone runs with priority `INT_MAX` and `must = true`; `pp_contends(INT_MAX, hi)` is false, so it is never accounted and never resets | `StepRecord::leftover`, `record_step` early return |
+//!
+//! Delta: the fork takes `hi` for a `pp_step` piece *after* the piece ran (:4300); here
+//! `record_step` uses the snapshot the admission decision used (before the step). They differ
+//! only when a cancellation during `yield_to_queue` changes the top class, by one piece.
 
 #![expect(
     dead_code,
@@ -144,7 +173,9 @@ pub(super) struct SlotInfo<'a> {
     pub(super) prompt_tokens: &'a [u32],
     /// Prompt tokens of the request in flight (0 when idle).
     pub(super) task_tokens: usize,
-    /// Class of the request in flight (0 when idle).
+    /// Class of the request in flight. Meaningful only while the slot has a task: an idle
+    /// slot's pending piece is a released request's leftover, and the fork gives a taskless
+    /// piece priority `INT_MAX` (it runs at once and is never accounted).
     pub(super) task_priority: ClassPriority,
     /// Admission order of the request in flight (ties between prompt turns).
     pub(super) task_seq: u64,
@@ -454,6 +485,12 @@ pub(super) struct StepRecord {
     pub(super) piece: Option<ClassPriority>,
     /// The step split a prompt ubatch into pieces.
     pub(super) pended: bool,
+    /// The step continued a prompt ubatch that was split earlier (a `pp_step` piece).
+    pub(super) resumed: bool,
+    /// The step ran a leftover piece: its request was released while its prompt ubatch was
+    /// pending, so it has no task and no class (the caller records `piece: None`). The fork
+    /// runs such a piece at once, never accounts it and never resets on it.
+    pub(super) leftover: bool,
     /// The decode step carried lower-class sequences next to a higher class's.
     pub(super) joint_lower: bool,
     /// Lower-class sequences and all sequences of the decode step (for the joint-step split).
@@ -478,8 +515,10 @@ impl ShareAccounts {
     /// follow it.
     ///
     /// `slots` is the state *before* the step — the same snapshot the admission decision used —
-    /// not the state after it. The reset applies to decode steps only: a step that split a
-    /// prompt ubatch (`pended`) is itself the contention and is accounted without a reset.
+    /// not the state after it. The reset applies to any step that is not itself contention: a
+    /// step that split a prompt ubatch (`pended`), a continuation piece of one (`resumed`), and
+    /// a leftover piece (`leftover`) are accounted — or dropped, for a leftover — without a
+    /// reset; a whole prompt ubatch that shares nothing with the generating class also resets.
     pub(super) fn record_step(
         &mut self,
         slots: &[SlotInfo<'_>],
@@ -488,11 +527,14 @@ impl ShareAccounts {
     ) {
         let hi = top_generating(slots);
         self.regime(hi);
+        if step.leftover {
+            return;
+        }
         let Some(hi) = hi else {
             return;
         };
         let contends = |prio: ClassPriority| prio < hi || (prio == hi && limits.share_same > 0.0);
-        if step.piece.is_none() && !step.pended && !lower_prompt_waiting(slots, limits, hi) {
+        if !step.pended && !step.resumed && !lower_prompt_waiting(slots, limits, hi) {
             self.prompt_us = 0;
             self.decode_us = 0;
             return;
@@ -553,16 +595,31 @@ impl ShareAccounts {
         limits: &ShareLimits,
         slot: &SlotInfo<'_>,
     ) -> bool {
+        self.budget_ok(slots, limits, slot.task_priority, Some(slot))
+    }
+
+    /// The fork's `pp_budget_ok` (`server-context.cpp` :4258): the share check for a class
+    /// `prio`, with `slot` only feeding the short-rest exemption. `None` (no slot) skips it.
+    fn budget_ok(
+        &mut self,
+        slots: &[SlotInfo<'_>],
+        limits: &ShareLimits,
+        prio: ClassPriority,
+        slot: Option<&SlotInfo<'_>>,
+    ) -> bool {
         let hi = top_generating(slots);
         self.regime(hi);
         let Some(hi) = hi else {
             return true;
         };
-        let prio = slot.task_priority;
         if prio > hi || (prio == hi && limits.share_same <= 0.0) {
             return true;
         }
-        if prio == hi && limits.same_free > 0 && slot.prompt_left() <= limits.same_free {
+        if let Some(slot) = slot
+            && prio == hi
+            && limits.same_free > 0
+            && slot.prompt_left() <= limits.same_free
+        {
             return true;
         }
         self.under_share(if prio < hi {
@@ -570,6 +627,20 @@ impl ShareAccounts {
         } else {
             limits.share_same
         })
+    }
+
+    /// May the lower classes' decode steps join the higher class's next step? The fork's join
+    /// gate (`server-context.cpp` :4836): the decode share on, the share not used up by a class
+    /// lower than every class, and a solo step of the higher class timed — without a solo
+    /// yardstick a joint step cannot be split.
+    pub(super) fn lower_decode_may_join(
+        &mut self,
+        slots: &[SlotInfo<'_>],
+        limits: &ShareLimits,
+    ) -> bool {
+        limits.decode_share
+            && self.budget_ok(slots, limits, ClassPriority::MIN + 1, None)
+            && self.solo_us > 0.0
     }
 
     /// While the top class generates with the decode share on, the lower classes' share of the
@@ -601,8 +672,9 @@ impl ShareAccounts {
     }
 
     /// May the pending prompt piece of `slot` run, or does a generating class keep the engine?
-    /// A piece runs when nothing generates, or when a prompt of a higher class waits (it then
-    /// gets the next prompt turn).
+    /// A piece runs when nothing generates, when its slot is idle (a leftover piece of a
+    /// released task — the fork gives a taskless piece `must`), or when a prompt of a higher
+    /// class waits (it then gets the next prompt turn).
     pub(super) fn piece_may_run(
         &mut self,
         slots: &[SlotInfo<'_>],
@@ -610,7 +682,9 @@ impl ShareAccounts {
         slot: &SlotInfo<'_>,
     ) -> bool {
         let hi = top_generating(slots);
-        let must = hi.is_none() || higher_prompt_waiting(slots, slot.task_priority);
+        let must = hi.is_none()
+            || slot.run == SlotRun::Idle
+            || higher_prompt_waiting(slots, slot.task_priority);
         must || (self.prompt_budget_ok(slots, limits, slot)
             && self.lower_prompt_turn(slots, limits, slot.task_priority))
     }
@@ -636,13 +710,17 @@ pub(super) fn higher_prompt_waiting(slots: &[SlotInfo<'_>], prio: ClassPriority)
 }
 
 /// Is a prompt that shares the engine with `hi` waiting or pending (a lower class's; with
-/// `share_same` also the same class's), or, with the decode share, a lower class generating?
+/// `share_same` also the same class's), or, with the decode share, a lower class generating? An
+/// idle slot's pending piece is a released request's leftover, not a prompt: it holds nothing.
 pub(super) fn lower_prompt_waiting(
     slots: &[SlotInfo<'_>],
     limits: &ShareLimits,
     hi: ClassPriority,
 ) -> bool {
     for slot in slots {
+        if slot.run == SlotRun::Idle {
+            continue;
+        }
         let waiting = slot.piece_pending
             || matches!(slot.run, SlotRun::PromptQueued | SlotRun::PromptRunning);
         if waiting && slot.task_priority < hi {
@@ -658,10 +736,12 @@ pub(super) fn lower_prompt_waiting(
     false
 }
 
-/// Is a prompt of a class lower than `hi` waiting or pending?
+/// Is a prompt of a class lower than `hi` waiting or pending? An idle slot's pending piece is
+/// not (it has no task to have a class).
 fn lower_class_prompt(slots: &[SlotInfo<'_>], hi: ClassPriority) -> bool {
     slots.iter().any(|s| {
-        (s.piece_pending || matches!(s.run, SlotRun::PromptQueued | SlotRun::PromptRunning))
+        s.run != SlotRun::Idle
+            && (s.piece_pending || matches!(s.run, SlotRun::PromptQueued | SlotRun::PromptRunning))
             && s.task_priority < hi
     })
 }
