@@ -1,6 +1,6 @@
-//! `fwe bench-hc-mix`: times one Qwen4-35B-A3B hyper-connection mix — the host-side
-//! per-column RMS norms plus the fused CUDA mix — across column counts, reporting the
-//! host/GPU split and an output digest. `--merged` times the merged down_inject variant;
+//! `fwe bench-hc-mix`: times one Qwen4-35B-A3B hyper-connection mix — the fused CUDA mix
+//! with the per-column grouped RMS norm folded in — across column counts, reporting wall
+//! and device times plus an output digest. `--merged` times the merged down_inject variant;
 //! which layout production takes depends on whether the checkpoint ships the merged
 //! tensor. Production runs the FFN-sublayer mix at k <= MAX_DECODE_COLUMNS through the
 //! worker-pool prewake submit hook, so the plain fused wall times slightly overstate
@@ -11,7 +11,6 @@ use std::time::Instant;
 use fwe_backend_cuda::{CudaBackend, CudaHcDownInjectHandles, CudaMatrixHandle};
 use fwe_core::digest::fork_fnv1a64_f32;
 use fwe_core::ggml_quant::QuantType;
-use fwe_core::ops::{RmsNormConvention, grouped_rms_norm_with_convention};
 use fwe_core::qwen4::Qwen4Config;
 use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
@@ -138,18 +137,18 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let config = Qwen4Config::qwen4_35b_a3b()?;
     let eps = config.rms_norm_eps();
     let hc_count = config.hyper_connection().count();
-    // `dev_out` must hold one tile's full per-column span (mixed + alpha + hc_dim-wide up
-    // input + inject), sized here like the model loader sizes it: generously above any single
-    // stage's own dimensions.
+    // `dev_out` must hold one full-width slot per tile (MAX_DECODE_COLUMNS * per-column
+    // span) now that the whole chunk is processed in one pass, matching the model loader's
+    // hc_fused_out sizing.
     let mut gpu = CudaBackend::initialize_with_limits(
         a.device,
         1024 * 1024 * 1024,
-        HC_DIM,
-        HC_DIM + HC_COUNT + HC_DIM + LOW_RANK,
+        MAX_BATCH_COLUMNS * HC_DIM + HC_DIM,
+        MAX_BATCH_COLUMNS * (HC_DIM + HC_COUNT + HC_DIM + HC_COUNT + LOW_RANK),
     )?;
     println!(
         "bench-hc-mix on {} (Qwen4-35B-A3B HC sublayer: streams {}x{}, down {}x{}, \
-         inject {}x{}, up {}x{}, Q8_0, norm convention Effective)",
+         inject {}x{}, up {}x{}, Q8_0, norm convention Effective, norm fused on device)",
         gpu.profile().capabilities().name(),
         HC_COUNT,
         HC_DIM,
@@ -162,11 +161,9 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
     );
     let weights = upload_hc_weights(&mut gpu, 0x9e37_79b9, a.merged)?;
     if a.events {
-        println!(
-            "   k tiles |  ms/norms (host) |  ms/fused (median)   p90 |  ms/dev fused | out digest fnv1a64"
-        );
+        println!("   k tiles |  ms/fused (median)   p90 |  ms/dev fused | out digest fnv1a64");
     } else {
-        println!("   k tiles |  ms/norms (host) |  ms/fused (median)   p90 | out digest fnv1a64");
+        println!("   k tiles |  ms/fused (median)   p90 | out digest fnv1a64");
     }
     for &k in &a.ks {
         let cols = ColumnBatch::new(k)?;
@@ -176,25 +173,11 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
         for v in &mut streams {
             *v = fill.next_activation();
         }
-        let mut normed = vec![0.0_f32; streams_len];
         let mut mixed = vec![0.0_f32; k * HIDDEN];
         let mut alpha = vec![0.0_f32; k * HC_COUNT];
 
-        let norm_columns = |normed: &mut [f32]| -> Result<(), Box<dyn std::error::Error>> {
-            for col in 0..k {
-                grouped_rms_norm_with_convention(
-                    &streams[col * HC_DIM..(col + 1) * HC_DIM],
-                    hc_count,
-                    &weights.norm_weight,
-                    RmsNormConvention::Effective,
-                    eps,
-                    &mut normed[col * HC_DIM..(col + 1) * HC_DIM],
-                )?;
-            }
-            Ok(())
-        };
         let fused = |gpu: &mut CudaBackend,
-                     normed: &[f32],
+                     streams: &[f32],
                      mixed: &mut [f32],
                      alpha: &mut [f32]|
          -> Result<(), Box<dyn std::error::Error>> {
@@ -203,7 +186,10 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
                 weights.up,
                 hc_count,
                 cols,
-                normed,
+                streams,
+                &weights.norm_weight,
+                eps,
+                false,
                 mixed,
                 alpha,
             )?;
@@ -211,24 +197,18 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
         };
 
         for _ in 0..a.warmup {
-            norm_columns(&mut normed)?;
-            fused(&mut gpu, &normed, &mut mixed, &mut alpha)?;
+            fused(&mut gpu, &streams, &mut mixed, &mut alpha)?;
         }
-        let mut norms_ms = Vec::with_capacity(a.iters);
         let mut fused_ms = Vec::with_capacity(a.iters);
         let mut device_ms = Vec::with_capacity(a.iters);
         let ev_start = a.events.then(|| gpu.create_timing_event()).transpose()?;
         let ev_end = a.events.then(|| gpu.create_timing_event()).transpose()?;
         for _ in 0..a.iters {
-            let start = Instant::now();
-            norm_columns(&mut normed)?;
-            let norms_elapsed = start.elapsed().as_secs_f64() * 1000.0;
-            norms_ms.push(norms_elapsed);
             if let Some(s) = &ev_start {
                 gpu.record_timing_event(s)?;
             }
             let fused_start = Instant::now();
-            fused(&mut gpu, &normed, &mut mixed, &mut alpha)?;
+            fused(&mut gpu, &streams, &mut mixed, &mut alpha)?;
             let fused_elapsed = fused_start.elapsed().as_secs_f64() * 1000.0;
             fused_ms.push(fused_elapsed);
             if let Some(e) = &ev_end {
@@ -239,18 +219,15 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
             }
         }
         let digest = fork_fnv1a64_f32(&mixed);
-        let (norm_median, _) = summarize_ms(&mut norms_ms);
         let (fused_median, fused_p90) = summarize_ms(&mut fused_ms);
         let tiles = k.div_ceil(MAX_DECODE_COLUMNS);
         if a.events {
             let (dev_median, _) = summarize_ms(&mut device_ms);
             println!(
-                "{k:>4} {tiles:>5} | {norm_median:>16.3} | {fused_median:>18.3} {fused_p90:>7.3} | {dev_median:>13.3} | {digest:016x}",
+                "{k:>4} {tiles:>5} | {fused_median:>18.3} {fused_p90:>7.3} | {dev_median:>13.3} | {digest:016x}",
             );
         } else {
-            println!(
-                "{k:>4} {tiles:>5} | {norm_median:>16.3} | {fused_median:>18.3} {fused_p90:>7.3} | {digest:016x}",
-            );
+            println!("{k:>4} {tiles:>5} | {fused_median:>18.3} {fused_p90:>7.3} | {digest:016x}",);
         }
     }
     Ok(())

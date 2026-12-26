@@ -569,7 +569,7 @@ mod tests {
         let bundle = CudaKernelBundle;
         assert_eq!(bundle.units().len(), 4);
         let entries = bundle.entry_points();
-        assert_eq!(entries.len(), 28);
+        assert_eq!(entries.len(), 29);
         for (i, &sym) in entries.iter().enumerate() {
             assert!(!sym.to_bytes().is_empty());
             assert!(

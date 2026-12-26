@@ -509,6 +509,43 @@ impl CudaBuffer {
         self.byte_len
     }
 
+    /// Async D2H of `dst.len()` bytes starting at `byte_offset` in this buffer.
+    ///
+    /// # Safety
+    /// Caller guarantees `dst` outlives the async transfer on `stream`; bounds checked.
+    pub unsafe fn copy_to_host_async_at(
+        &self,
+        dst: &mut [u8],
+        byte_offset: usize,
+        stream: &CudaStream,
+    ) -> Result<(), BackendError> {
+        if byte_offset
+            .checked_add(dst.len())
+            .is_none_or(|end| end > self.byte_len)
+        {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: self.byte_len,
+                actual: byte_offset.saturating_add(dst.len()),
+            });
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        self.ctx.make_current()?;
+        // SAFETY: Caller guarantees `dst` outlives the async transfer on `stream`; bounds checked above.
+        check_cu(
+            unsafe {
+                (self.ctx.api().cu_memcpy_d_to_h_async)(
+                    dst.as_mut_ptr().cast::<c_void>(),
+                    self.ptr + byte_offset as u64,
+                    dst.len(),
+                    stream.raw(),
+                )
+            },
+            "cuMemcpyDtoHAsync failed",
+        )
+    }
+
     /// Zeroes all bytes in this device buffer asynchronously on `stream`.
     ///
     /// # Safety
@@ -775,6 +812,25 @@ impl CudaPinnedBuffer {
         let n = count_f32 * core::mem::size_of::<f32>();
         // SAFETY: `&mut self` grants exclusive access to `n` bytes (`count_f32 <= self.len_f32`).
         Ok(unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<u8>(), n) })
+    }
+
+    /// Mutable byte view of `[offset_f32, offset_f32 + count_f32)` within the pinned staging.
+    pub fn as_mut_bytes_at(
+        &mut self,
+        offset_f32: usize,
+        count_f32: usize,
+    ) -> Result<&mut [u8], BackendError> {
+        if offset_f32.saturating_add(count_f32) > self.len_f32 {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: self.len_f32,
+                actual: offset_f32.saturating_add(count_f32),
+            });
+        }
+        let start = offset_f32 * core::mem::size_of::<f32>();
+        let n = count_f32 * core::mem::size_of::<f32>();
+        // SAFETY: `&mut self` grants exclusive access to the bytes in
+        // `[offset_f32, offset_f32 + count_f32)` (`offset + count <= self.len_f32`).
+        Ok(unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<u8>().add(start), n) })
     }
 }
 
