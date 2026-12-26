@@ -1100,6 +1100,15 @@ fn joint_steps_without_a_lower_prompt_bank_nothing() -> TestResult {
     let limits = ShareLimits::new(0.12, 0.5, 0, true)?;
     let mut accounts = ShareAccounts::default();
     let none: Vec<u32> = Vec::new();
+    let queued = SlotInfo {
+        id: 2,
+        run: SlotRun::PromptQueued,
+        task_priority: 0,
+        task_tokens: 100,
+        prompt_tokens: &none,
+        ..SlotInfo::default()
+    };
+    let with_prompt = [gen_slot(0, 1), gen_slot(1, 0), queued];
     let no_prompt = [gen_slot(0, 1), gen_slot(1, 0)];
     let joint = |dt_us: u64| StepRecord {
         dt_us,
@@ -1109,24 +1118,13 @@ fn joint_steps_without_a_lower_prompt_bank_nothing() -> TestResult {
         n_lower: 1,
         n_all: 2,
     };
-    accounts.record_step(&no_prompt, &limits, step(10_000, None));
+    accounts.record_step(&with_prompt, &limits, step(10_000, None));
+    accounts.record_step(&with_prompt, &limits, joint(20_000));
     accounts.record_step(&no_prompt, &limits, joint(20_000));
-    let with_prompt = [
-        gen_slot(0, 1),
-        gen_slot(1, 0),
-        SlotInfo {
-            id: 2,
-            run: SlotRun::PromptQueued,
-            task_priority: 0,
-            task_tokens: 100,
-            prompt_tokens: &none,
-            ..SlotInfo::default()
-        },
-    ];
     accounts.record_step(&with_prompt, &limits, step(10_000, Some(0)));
     assert!(
         !accounts.lower_prompt_turn(&with_prompt, &limits, 0),
-        "no lower decode time was shared while a prompt was waiting"
+        "the joint step without a lower prompt restarted the lower accounts"
     );
     Ok(())
 }
@@ -1169,6 +1167,39 @@ fn the_solo_yardstick_is_a_moving_average_of_solo_steps() -> TestResult {
     assert!(
         !accounts.prompt_budget_ok(&slots, &limits, &lower),
         "the joint steps spent the others' time beyond the solo average"
+    );
+    Ok(())
+}
+
+/// Derived from the solo-step accounting: the solo yardstick starts at the first solo decode
+/// step, so joint steps before one have no yardstick and bank nothing for the others.
+#[test]
+fn the_solo_yardstick_starts_at_the_first_solo_step() -> TestResult {
+    let limits = share_limits()?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let queued = SlotInfo {
+        id: 1,
+        run: SlotRun::PromptQueued,
+        task_priority: 0,
+        task_tokens: 100,
+        prompt_tokens: &none,
+        ..SlotInfo::default()
+    };
+    let slots = [gen_slot(0, 1), queued];
+    let joint = |dt_us: u64| StepRecord {
+        dt_us,
+        piece: None,
+        pended: false,
+        joint_lower: true,
+        n_lower: 1,
+        n_all: 2,
+    };
+    accounts.record_step(&slots, &limits, joint(20_000));
+    accounts.record_step(&slots, &limits, joint(30_000));
+    assert!(
+        accounts.prompt_budget_ok(&slots, &limits, &slots[1]),
+        "no solo step has run: the joint steps cannot say what the others took"
     );
     Ok(())
 }
