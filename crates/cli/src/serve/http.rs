@@ -582,7 +582,7 @@ fn write_plain_response(
 }
 
 pub(super) fn write_bytes_response(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: u16,
     reason: &str,
     content_type: &str,
@@ -594,7 +594,7 @@ pub(super) fn write_bytes_response(
 
 /// [`write_bytes_response`] with extra response headers (name, value) after the standard ones.
 pub(super) fn write_bytes_response_with_headers(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: u16,
     reason: &str,
     content_type: &str,
@@ -623,7 +623,7 @@ pub(super) fn write_bytes_response_with_headers(
 }
 
 pub(super) fn write_json_response(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: u16,
     reason: &str,
     body: &Value,

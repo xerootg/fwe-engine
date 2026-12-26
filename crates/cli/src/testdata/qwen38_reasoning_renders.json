@@ -1,0 +1,306 @@
+[
+  {
+    "name": "no newlines",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny.",
+          "reasoning_content": "Check the forecast."
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        }
+      ]
+    },
+    "render": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\n<think>\nCheck the forecast.\n</think>\n\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "name": "one trailing newline",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny.",
+          "reasoning_content": "Check the forecast.\n"
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        }
+      ]
+    },
+    "render": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\n<think>\nCheck the forecast.\n</think>\n\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "name": "several trailing newlines",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny.",
+          "reasoning_content": "Check the forecast.\n\n\n"
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        }
+      ]
+    },
+    "render": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\n<think>\nCheck the forecast.\n</think>\n\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "name": "one leading newline",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny.",
+          "reasoning_content": "\nCheck the forecast."
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        }
+      ]
+    },
+    "render": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\n<think>\nCheck the forecast.\n</think>\n\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "name": "several leading newlines",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny.",
+          "reasoning_content": "\n\n\nCheck the forecast."
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        }
+      ]
+    },
+    "render": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\n<think>\nCheck the forecast.\n</think>\n\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "name": "leading and trailing newlines",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny.",
+          "reasoning_content": "\n\nCheck the forecast.\n\n"
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        }
+      ]
+    },
+    "render": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\n<think>\nCheck the forecast.\n</think>\n\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "name": "spaces and tabs at the edges",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny.",
+          "reasoning_content": " \t Check the forecast. \t\n"
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        }
+      ]
+    },
+    "render": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\n<think>\nCheck the forecast.\n</think>\n\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "name": "separator controls and Unicode spaces at the edges",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny.",
+          "reasoning_content": "\u001c　Check the forecast. \u001f\n"
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        }
+      ]
+    },
+    "render": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\n<think>\nCheck the forecast.\n</think>\n\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "name": "inner blank line kept",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny.",
+          "reasoning_content": "Check.\n\nThe forecast.\n"
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        }
+      ]
+    },
+    "render": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\n<think>\nCheck.\n\nThe forecast.\n</think>\n\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "name": "whitespace only",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny.",
+          "reasoning_content": "\n\n"
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        }
+      ]
+    },
+    "render": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "name": "empty",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny.",
+          "reasoning_content": ""
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        }
+      ]
+    },
+    "render": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "name": "assistant without reasoning",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny."
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        }
+      ]
+    },
+    "render": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "name": "thinking off, trailing newline",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny.",
+          "reasoning_content": "Check the forecast.\n"
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        }
+      ],
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    },
+    "render": "<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\n<think>\nCheck the forecast.\n</think>\n\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+    "name": "preserve off, trailing newline in the last turn",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Sunny.",
+          "reasoning_content": "Old.\n"
+        },
+        {
+          "role": "user",
+          "content": "And tomorrow?"
+        },
+        {
+          "role": "assistant",
+          "content": "Rain.",
+          "reasoning_content": "\nCheck the forecast.\n"
+        }
+      ],
+      "chat_template_kwargs": {
+        "preserve_thinking": false
+      }
+    },
+    "render": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is the weather?<|im_end|>\n<|im_start|>assistant\nSunny.<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>\nCheck the forecast.\n</think>\n\nRain.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  }
+]

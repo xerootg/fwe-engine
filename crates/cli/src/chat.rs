@@ -153,26 +153,98 @@ pub(crate) struct PromptSegment {
     pub(crate) parse_special: bool,
 }
 
-/// Rendered Qwen3.8 ChatML prompt segments plus metadata needed by the output splitter.
+/// Rendered Qwen3.8 ChatML prompt segments plus metadata needed by the output splitter and
+/// the signals prefix chain.
 #[derive(Debug, Clone)]
 pub(crate) struct RenderedChatPrompt {
     pub(crate) segments: Vec<PromptSegment>,
+    /// Per request message: the number of segments that lie wholly within that message's
+    /// rendered block and everything before it. Consecutive template segments merge in the
+    /// renderer, so a message's closing template can share a segment with the next message's
+    /// opener; that shared segment is counted with the later message, so a boundary stops a
+    /// few template tokens short of the block's end and is a lower bound, never past it. The
+    /// merged leading system/developer group reports one shared boundary — the merged block's.
+    pub(crate) message_end_segments: Vec<usize>,
+    /// Per request message: the index of the prefix-chain element (`§Prefix chain`) it
+    /// belongs to. The merged leading system/developer group is one element (index 0);
+    /// every later message is its own element, numbered in request order.
+    pub(crate) chain_element_of: Vec<usize>,
+    /// The render-context flags resolved while rendering; they seed the prefix chain.
+    pub(crate) render_flags: RenderFlags,
     pub(crate) started_in_think: bool,
     pub(crate) has_tools: bool,
     pub(crate) tool_schemas: ToolParamSchemas,
 }
 
+/// The render-context fields the prefix-chain seed record carries (`§Prefix chain`):
+/// the resolved thinking controls. The template id and the tool definitions join them
+/// in the seed record; they live with the dialect and the request, not here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RenderFlags {
+    pub(crate) enable_thinking: bool,
+    pub(crate) preserve_thinking: bool,
+    /// The effort the render used; `None` when thinking is off, where no effort renders.
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// A reasoning effort as the template renders it: `high` renders exactly as `xhigh`, so
+/// both resolve to [`ReasoningEffort::Xhigh`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReasoningEffort {
+    Xhigh,
+    Medium,
+    Low,
+}
+
+impl ReasoningEffort {
+    /// Parses a request's effort string.
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "xhigh" | "high" => Ok(Self::Xhigh),
+            "medium" => Ok(Self::Medium),
+            "low" => Ok(Self::Low),
+            other => Err(format!(
+                "unsupported reasoning_effort `{other}` (expected xhigh, high, medium, or low)"
+            )),
+        }
+    }
+
+    /// The resolved name the prefix-chain seed record carries.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Xhigh => "xhigh",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
 impl RenderedChatPrompt {
     /// Encodes all segments into token IDs, enabling special-token parsing strictly for trusted
-    /// template syntax and disabling it for untrusted user/tool/assistant text payloads.
-    pub(crate) fn encode(&self, tokenizer: &BpeTokenizer) -> Vec<u32> {
+    /// template syntax and disabling it for untrusted user/tool/assistant text payloads, and
+    /// returns the cumulative token count at each request message's boundary in the same pass
+    /// (`message_end_segments` order).
+    pub(crate) fn encode_with_message_boundaries(
+        &self,
+        tokenizer: &BpeTokenizer,
+    ) -> (Vec<u32>, Vec<usize>) {
         let mut out = Vec::new();
-        for seg in &self.segments {
-            if !seg.text.is_empty() {
-                out.extend(tokenizer.encode(&seg.text, seg.parse_special));
+        let mut counts = Vec::with_capacity(self.message_end_segments.len());
+        let mut next_end = 0usize;
+        for (seg_idx, seg) in self.segments.iter().enumerate() {
+            while next_end < self.message_end_segments.len()
+                && self.message_end_segments[next_end] == seg_idx
+            {
+                counts.push(out.len());
+                next_end += 1;
             }
+            encode_segment(seg, tokenizer, &mut out);
         }
-        out
+        while next_end < self.message_end_segments.len() {
+            counts.push(out.len());
+            next_end += 1;
+        }
+        (out, counts)
     }
 
     /// All segment texts concatenated: the rendered prompt as it reads before
@@ -184,6 +256,24 @@ impl RenderedChatPrompt {
         }
         s
     }
+}
+
+/// Appends the tokens of one rendered segment: template syntax with special-token parsing,
+/// payload text without it. Every tokenization of rendered segments goes through here, so a
+/// prefix of the segments always tokenizes to a prefix of the tokens.
+fn encode_segment(seg: &PromptSegment, tokenizer: &BpeTokenizer, out: &mut Vec<u32>) {
+    if !seg.text.is_empty() {
+        out.extend(tokenizer.encode(&seg.text, seg.parse_special));
+    }
+}
+
+/// The tokens of `segments` in order (see [`encode_segment`]).
+pub(crate) fn encode_segments(segments: &[PromptSegment], tokenizer: &BpeTokenizer) -> Vec<u32> {
+    let mut out = Vec::new();
+    for seg in segments {
+        encode_segment(seg, tokenizer, &mut out);
+    }
+    out
 }
 
 fn push_template(segs: &mut Vec<PromptSegment>, text: &str) {
@@ -295,6 +385,13 @@ fn split_inline_think(content: &str) -> (Option<&str>, &str) {
     (Some(reasoning), rest)
 }
 
+/// The chat template's `trim` filter (Python `str.strip()`): removes leading and trailing
+/// characters Python counts as whitespace, which are Unicode `White_Space` plus the four
+/// ASCII separator controls U+001C..=U+001F.
+fn template_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+}
+
 /// Renders an OpenAI chat request into Qwen3.8's native ChatML format using control-token-safe
 /// segments (template tags parsed as special tokens; untrusted payloads encoded literally).
 pub(crate) fn render_qwen38_chat_prompt(
@@ -322,26 +419,22 @@ pub(crate) fn render_qwen38_chat_prompt(
         .or(req.reasoning_effort.as_deref())
         .unwrap_or("xhigh");
 
-    let reasoning_instructions = if enable_thinking {
-        match reasoning_effort_raw {
-            "xhigh" | "high" => {
-                "Reasoning effort is set to xhigh. Please think carefully through the task, \
-                 validate key assumptions, consider plausible alternatives, and prioritize \
-                 correctness, consistency, and clarity in the final answer."
-            }
-            "low" => {
-                "Reasoning effort is set to low. Keep your thinking brief and focused, moving \
-                 directly to the conclusion without unnecessary elaboration."
-            }
-            "medium" => "",
-            other => {
-                return Err(format!(
-                    "unsupported reasoning_effort `{other}` (expected xhigh, high, medium, or low)"
-                ));
-            }
-        }
+    let reasoning_effort = if enable_thinking {
+        Some(ReasoningEffort::parse(reasoning_effort_raw)?)
     } else {
-        ""
+        None
+    };
+    let reasoning_instructions = match reasoning_effort {
+        Some(ReasoningEffort::Xhigh) => {
+            "Reasoning effort is set to xhigh. Please think carefully through the task, \
+             validate key assumptions, consider plausible alternatives, and prioritize \
+             correctness, consistency, and clarity in the final answer."
+        }
+        Some(ReasoningEffort::Low) => {
+            "Reasoning effort is set to low. Keep your thinking brief and focused, moving \
+             directly to the conclusion without unnecessary elaboration."
+        }
+        Some(ReasoningEffort::Medium) | None => "",
     };
 
     // Merge consecutive leading `system` / `developer` messages.
@@ -364,6 +457,16 @@ pub(crate) fn render_qwen38_chat_prompt(
     }
 
     let mut segs: Vec<PromptSegment> = Vec::with_capacity(req.messages.len() * 4 + 8);
+    // Per-message boundary bookkeeping (`message_end_segments` in the result): leading
+    // system messages share the merged block's boundary, closed out by the first push
+    // that follows them.
+    let mut message_ends: Vec<usize> = vec![0; req.messages.len()];
+    let mut pending_system: Vec<usize> = (0..num_sys).collect();
+    // Chain element membership (`chain_element_of` in the result): the merged leading
+    // system/developer group is element 0, every later message its own element.
+    let chain_element_of: Vec<usize> = (0..req.messages.len())
+        .map(|idx| if idx < num_sys { 0 } else { idx - num_sys + 1 })
+        .collect();
     let tools_slice = req.tools.as_deref().unwrap_or(&[]);
     let has_tools = !tools_slice.is_empty();
     let tool_schemas = extract_tool_schemas(tools_slice);
@@ -430,6 +533,21 @@ pub(crate) fn render_qwen38_chat_prompt(
 
     for (idx, msg) in req.messages.iter().enumerate().skip(num_sys) {
         let content_raw = render_content(msg.content.as_ref())?;
+        // The renderer merges consecutive template segments, so the previous message's
+        // closing template can share a segment with this message's opener. That shared
+        // segment lies beyond the previous message's exact boundary: retract it, and close
+        // out any leading system messages, which all report the merged block's boundary.
+        let prev_boundary = if segs.last().is_some_and(|s| s.parse_special) {
+            segs.len() - 1
+        } else {
+            segs.len()
+        };
+        for sys_idx in pending_system.drain(..) {
+            message_ends[sys_idx] = prev_boundary;
+        }
+        if idx > num_sys {
+            message_ends[idx - 1] = prev_boundary;
+        }
         match msg.role.as_str() {
             "system" | "developer" => {
                 return Err("system/developer messages must appear at the beginning".to_owned());
@@ -441,7 +559,7 @@ pub(crate) fn render_qwen38_chat_prompt(
             }
             "assistant" => {
                 let (reasoning_opt, content_body) = match msg.reasoning_content.as_deref() {
-                    Some(rc) => (Some(rc), content_raw.as_str()),
+                    Some(rc) => (Some(template_trim(rc)), content_raw.as_str()),
                     None => split_inline_think(&content_raw),
                 };
                 let reasoning = reasoning_opt.unwrap_or("");
@@ -537,6 +655,22 @@ pub(crate) fn render_qwen38_chat_prompt(
                 return Err(format!("unsupported message role `{other}`"));
             }
         }
+        message_ends[idx] = segs.len();
+    }
+
+    // Close out the final message (and any leading system group when every message is a
+    // system message) against the generation template, which can also share its opener
+    // segment with the last message's closing template.
+    let last_boundary = if segs.last().is_some_and(|s| s.parse_special) {
+        segs.len() - 1
+    } else {
+        segs.len()
+    };
+    for sys_idx in pending_system.drain(..) {
+        message_ends[sys_idx] = last_boundary;
+    }
+    if req.messages.len() > num_sys {
+        message_ends[req.messages.len() - 1] = last_boundary;
     }
 
     push_template(&mut segs, "<|im_start|>assistant\n");
@@ -548,6 +682,13 @@ pub(crate) fn render_qwen38_chat_prompt(
 
     Ok(RenderedChatPrompt {
         segments: segs,
+        message_end_segments: message_ends,
+        chain_element_of,
+        render_flags: RenderFlags {
+            enable_thinking,
+            preserve_thinking,
+            reasoning_effort,
+        },
         started_in_think: enable_thinking,
         has_tools,
         tool_schemas,
@@ -1259,6 +1400,34 @@ fn coerce_param_value(raw: &str, declared_type: Option<&str>) -> Value {
 mod tests {
     use super::*;
 
+    /// Assistant turns whose `reasoning_content` carries zero, one or several leading and
+    /// trailing newlines (and other edge whitespace) render as the model's published chat
+    /// template renders them. The expected strings in the fixture were produced by rendering
+    /// that template with jinja2 (`trim_blocks`, `lstrip_blocks`, `add_generation_prompt`),
+    /// the way transformers' `apply_chat_template` does.
+    #[test]
+    fn reasoning_renders_as_the_reference_template_does() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("testdata/qwen38_reasoning_renders.json"))?;
+        assert!(!cases.is_empty());
+        for case in cases {
+            let req: ChatCompletionRequest = serde_json::from_value(case["request"].clone())?;
+            let rendered: String = render_qwen38_chat_prompt(&req)?
+                .segments
+                .iter()
+                .map(|seg| seg.text.as_str())
+                .collect();
+            assert_eq!(
+                Some(rendered.as_str()),
+                case["render"].as_str(),
+                "case `{}`",
+                case["name"]
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn renders_qwen38_chatml_safely_preserving_indentation_and_preventing_injection()
     -> Result<(), String> {
@@ -1459,6 +1628,38 @@ mod tests {
         assert_eq!(parsed_args["count"], Value::from(5));
         assert_eq!(calls[1].function.name, "noop");
         assert_eq!(calls[1].function.arguments, "{}");
+        Ok(())
+    }
+}
+
+/// Chat rendering stays byte-identical to the renders captured from the mainline renderer for
+/// a fixed set of requests, including long and non-canonical float literals in tool schemas and
+/// tool-call arguments (`testdata/chat_render_requests.json` in, `chat_render_origin.json` out).
+#[cfg(test)]
+mod render_fixture_tests {
+    use serde_json::{Value, json};
+
+    #[test]
+    fn renders_match_the_captured_mainline_renders() -> Result<(), Box<dyn std::error::Error>> {
+        let bodies: Vec<String> =
+            serde_json::from_str(include_str!("testdata/chat_render_requests.json"))?;
+        let expected: Vec<Value> =
+            serde_json::from_str(include_str!("testdata/chat_render_origin.json"))?;
+        assert_eq!(bodies.len(), expected.len());
+        for (body, want) in bodies.iter().zip(&expected) {
+            let got = match serde_json::from_str::<super::ChatCompletionRequest>(body) {
+                Err(err) => json!({"parse_error": err.to_string()}),
+                Ok(req) => match super::render_qwen38_chat_prompt(&req) {
+                    Err(err) => json!({"render_error": err}),
+                    Ok(rendered) => json!({"segments": rendered
+                        .segments
+                        .iter()
+                        .map(|s| json!([s.parse_special, s.text]))
+                        .collect::<Vec<_>>()}),
+                },
+            };
+            assert_eq!(&got, want, "render drifted for request {body}");
+        }
         Ok(())
     }
 }

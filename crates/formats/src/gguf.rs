@@ -697,6 +697,67 @@ impl GgufFile {
         Ok(())
     }
 
+    /// Tells the kernel how the file is about to be read (`posix_fadvise` over the whole file):
+    /// [`ReadPattern::Random`] turns readahead off, so a few small sampling reads bring in only
+    /// the pages they touch; [`ReadPattern::Normal`] restores the default readahead for the
+    /// loads that follow. Advisory only, issued on Linux; never fails the caller.
+    pub fn advise_read_pattern(&self, pattern: ReadPattern) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `posix_fadvise` only reads its scalar arguments; the descriptor belongs to
+            // the open `File` borrowed through `self` for the duration of the call. The return
+            // value is deliberately ignored: the hint is advisory.
+            unsafe {
+                libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, pattern.fadvise_flag());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pattern;
+        }
+    }
+
+    /// Tells the kernel that every page touching `[rel_byte_offset .. rel_byte_offset + len)` of
+    /// `tensor_name` is not needed again (`posix_fadvise(POSIX_FADV_DONTNEED)`). Unlike
+    /// [`Self::advise_tensor_slice_dontneed`], which drops only the pages a range covers whole,
+    /// the range is widened outward to `page_bytes` boundaries (clamped to the file), so a read
+    /// smaller than a page leaves nothing behind. The window is validated like a read; the hint
+    /// is advisory and never fails the caller. `page_bytes` must be a power of two.
+    pub fn advise_tensor_pages_dontneed(
+        &self,
+        tensor_name: &str,
+        rel_byte_offset: u64,
+        len: u64,
+        page_bytes: u64,
+    ) -> Result<(), GgufError> {
+        let abs_offset = self.tensor_slice_abs_offset(tensor_name, rel_byte_offset, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let (start, end) = page_span(abs_offset, len, page_bytes, self.file_len)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let offset = libc::off_t::try_from(start).map_err(|_| GgufError::SizeOverflow)?;
+            let span = libc::off_t::try_from(end - start).map_err(|_| GgufError::SizeOverflow)?;
+            // SAFETY: as in `advise_read_pattern`.
+            unsafe {
+                libc::posix_fadvise(
+                    self.file.as_raw_fd(),
+                    offset,
+                    span,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (start, end);
+        }
+        Ok(())
+    }
+
     /// Thread-safe, zero-seek positional read of `[rel_byte_offset .. rel_byte_offset + dst.len())`
     /// directly from disk via `pread` on Unix (ideal for parallel loading and lazy Engram lookups).
     pub fn read_tensor_slice_at(
@@ -1046,6 +1107,46 @@ struct GgufShardMap {
     file: File,
     #[cfg(not(unix))]
     bytes: Box<[u8]>,
+}
+
+/// How a file is about to be read, for [`GgufFile::advise_read_pattern`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadPattern {
+    /// A few scattered reads: no readahead.
+    Random,
+    /// The kernel's default readahead.
+    Normal,
+}
+
+impl ReadPattern {
+    #[cfg(target_os = "linux")]
+    fn fadvise_flag(self) -> libc::c_int {
+        match self {
+            Self::Random => libc::POSIX_FADV_RANDOM,
+            Self::Normal => libc::POSIX_FADV_NORMAL,
+        }
+    }
+}
+
+/// The byte range `[start, end)` of whole `page_bytes` pages enclosing
+/// `[offset, offset + len)`, clamped to `file_len`. `page_bytes` must be a power of two.
+pub fn page_span(
+    offset: u64,
+    len: u64,
+    page_bytes: u64,
+    file_len: u64,
+) -> Result<(u64, u64), GgufError> {
+    if !page_bytes.is_power_of_two() {
+        return Err(GgufError::SizeOverflow);
+    }
+    let end = offset.checked_add(len).ok_or(GgufError::SizeOverflow)?;
+    let start = offset & !(page_bytes - 1);
+    let end = end
+        .checked_add(page_bytes - 1)
+        .map(|v| v & !(page_bytes - 1))
+        .ok_or(GgufError::SizeOverflow)?
+        .min(file_len.max(end));
+    Ok((start, end))
 }
 
 /// What the kernel is told about the pages of a tensor byte range.
@@ -1717,6 +1818,26 @@ impl ShardedGgufFile {
     ) -> Result<(), GgufError> {
         self.owning_shard(tensor_name)?
             .advise_tensor_slice_willneed(tensor_name, rel_byte_offset, len)
+    }
+
+    /// Read-pattern advice for every shard (`GgufFile::advise_read_pattern`).
+    pub fn advise_read_pattern(&self, pattern: ReadPattern) {
+        for shard in &self.shards {
+            shard.advise_read_pattern(pattern);
+        }
+    }
+
+    /// Page-widened drop advice for a tensor byte range, routed to the shard owning
+    /// `tensor_name` (`GgufFile::advise_tensor_pages_dontneed`).
+    pub fn advise_tensor_pages_dontneed(
+        &self,
+        tensor_name: &str,
+        rel_byte_offset: u64,
+        len: u64,
+        page_bytes: u64,
+    ) -> Result<(), GgufError> {
+        self.owning_shard(tensor_name)?
+            .advise_tensor_pages_dontneed(tensor_name, rel_byte_offset, len, page_bytes)
     }
 
     /// Tells the kernel the pages of a tensor byte range that a read brought into the page
@@ -4319,6 +4440,24 @@ mod tests {
         reg_second.unregister(&mut alloc)?;
         assert_eq!(alloc.live_registered.len(), 0);
         assert_eq!(alloc.alloc_device_calls, 0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod page_span_tests {
+    use super::page_span;
+
+    #[test]
+    fn page_span_widens_to_whole_pages_and_clamps_to_the_file() -> Result<(), super::GgufError> {
+        // A 4 KiB window inside one 64 KiB page covers that whole page.
+        assert_eq!(page_span(4097, 4096, 65_536, 1 << 20)?, (0, 65_536));
+        // A window straddling a page boundary covers both pages.
+        assert_eq!(page_span(70_000, 4096, 4096, 1 << 20)?, (69_632, 77_824));
+        // The last page stops at the end of the file.
+        assert_eq!(page_span(0, 10, 65_536, 100)?, (0, 100));
+        // A page size that is not a power of two is refused.
+        assert!(page_span(0, 10, 3000, 100).is_err());
         Ok(())
     }
 }
