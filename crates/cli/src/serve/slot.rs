@@ -852,6 +852,18 @@ impl StepContext<'_> {
     }
 }
 
+/// Decode throughput over a request's decode window (`§Rate semantics` of
+/// `docs/spec/scheduler-signals.md`): the window starts just before the first token is
+/// sampled, so it covers the tokens after the first — `generated_tokens - 1` of them —
+/// and a generation that produced at most one token has no decode window to measure.
+pub(super) fn decode_tok_per_s(generated_tokens: usize, predicted_ms: f64) -> f64 {
+    if predicted_ms > 0.0 && generated_tokens > 1 {
+        (generated_tokens - 1) as f64 / (predicted_ms / 1000.0)
+    } else {
+        0.0
+    }
+}
+
 impl Generation {
     /// The request's timings so far: prompt figures once prefill is done, decode figures from
     /// the first decoded token to now.
@@ -864,11 +876,7 @@ impl Generation {
         } else {
             0.0
         };
-        let predicted_per_second = if predicted_ms > 0.0 {
-            (self.generated_tokens as f64) / (predicted_ms / 1000.0)
-        } else {
-            0.0
-        };
+        let predicted_per_second = decode_tok_per_s(self.generated_tokens, predicted_ms);
         TimingsOut {
             cache_n: self.cache_n,
             prompt_n: self.prefilled_n,
@@ -888,5 +896,17 @@ impl Generation {
             tool_calls: self.tool_calls,
             timings,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn decode_rate_counts_the_tokens_after_the_first() {
+        // Ten tokens produced after the first, over two seconds of decode window.
+        assert_eq!(super::decode_tok_per_s(11, 2_000.0), 5.0);
+        // A single-token generation has no decode window.
+        assert_eq!(super::decode_tok_per_s(1, 2_000.0), 0.0);
+        assert_eq!(super::decode_tok_per_s(0, 0.0), 0.0);
     }
 }

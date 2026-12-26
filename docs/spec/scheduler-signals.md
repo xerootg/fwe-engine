@@ -70,7 +70,7 @@ endpoint is open. The response is `application/json`.
 | `model.id` | string | The model identifier the server answers with (its served alias). |
 | `model.weights` | string | Opaque weights-identity digest: the same weight files produce the same value. It is a sampled digest, not an integrity check. See [Weights identity and arithmetic order](#weights-identity-and-arithmetic-order). |
 | `model.order_id` | string or null | The canonical arithmetic-order identifier of the backend that holds every matrix after load, or `null` when the compute spans backends or has no reference-order variant. See the same section. |
-| `draining` | boolean | True while the server is shutting down or otherwise refusing new work but still serving running requests. |
+| `draining` | boolean | True once the server's job queue is lost (`§Lifecycle`): the slot worker stopped. The server still serves its running requests but accepts no new work. |
 | `queue_depth` | integer | Requests admitted by the HTTP layer that wait for a free conversation slot. |
 | `slots[].id` | integer | Conversation index, stable while the server runs. |
 | `slots[].state` | string | `idle` (no request), `prefill` (reading a prompt), `decode` (generating, including its final steps). |
@@ -291,16 +291,35 @@ A router matching servers uses this ladder, cheapest first:
 
 ## Rate semantics
 
-All rates are measured on finished requests and smoothed with an EWMA (factor 1/4
-toward each new sample), clamped to at least 0.1 and at most 100 000 tokens per
-second so a single outlier sample cannot swing routing.
+All rates are measured on finished requests. Each stored figure is an average
+over that figure's samples — the decode figures with an EWMA (factor 1/4
+toward each new sample), the prefill figure weighted by prompt tokens — and
+every stored average is clamped to at least 0.1 and at most 100 000 tokens
+per second, so a single outlier sample cannot swing routing and later
+normal samples can pull the average back.
 
 - `prefill_tok_s`: uncached prompt tokens divided by the request's prefill wall
   time. Wall time includes contention from other conversations, so the figure is
   the prefill throughput a request actually sees at typical load, not the
-  hardware peak.
-- `decode_tok_s[i]`: for a request that decoded with `n` conversations busy on
-  average, its generated tokens divided by its decode wall time (its per-stream
-  rate, contention included), multiplied by `n`, accumulated in bucket `n-1`. The
-  value is the fleet answer to "if this server runs `n` streams, how many tokens per
-  second come out in total"; a router divides by `n` for the per-stream rate.
+  hardware peak. Samples are averaged weighted by prompt tokens: a large
+  prefill says more about the server than a small one.
+- `decode_tok_s[i]`: a request's decode window starts just before its first
+  token is sampled, so it covers the tokens after the first; its per-stream
+  rate is those tokens divided by the window's wall time (contention
+  included), and a generation that produced at most one token has no window
+  and records nothing. For a request that decoded with `n` conversations in
+  the decode phase on average, that rate multiplied by `n` is accumulated in
+  bucket `n-1`. `n` has one definition: the number of conversations in the
+  decode phase in the same scheduling round, averaged over the request's
+  decode rounds; a request that decoded only in its final round uses that
+  round's count, at least one. The value is the fleet answer to "if this
+  server runs `n` streams, how many tokens per second come out in total"; a
+  router divides by `n` for the per-stream rate.
+
+## Lifecycle
+
+`draining` is true once the server's job queue is lost: the slot worker
+stopped (every job sender was dropped, or the worker thread is gone). A
+server in that state still serves its running requests but accepts no new
+work — a completion request returns `503 Service Unavailable` — and the
+signals endpoint keeps reporting until the process exits.

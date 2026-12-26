@@ -140,13 +140,15 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         }
         ("GET", "/slots") => {
             let slots: Vec<Value> = state
-                .slot_busy
+                .slots
                 .iter()
                 .enumerate()
-                .map(|(id, busy)| {
+                .map(|(id, slot)| {
+                    // A poisoned mutex still carries the last written snapshot.
+                    let snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     json!({
                         "id": id,
-                        "is_processing": busy.load(Ordering::Acquire),
+                        "is_processing": snapshot.busy,
                         "n_ctx": state.cfg.slot.max_seq_len
                     })
                 })
@@ -156,10 +158,6 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         }
         ("GET", "/fwe/v1/signals") => {
             // A poisoned lock still carries usable data; neither guard has a panic path.
-            let chains = state
-                .slot_chains
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let rates = state
                 .rates
                 .lock()
@@ -172,10 +170,10 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
             let body = signals_body(
                 &identity,
                 state.cfg.slot.max_seq_len,
-                &state.slot_signals,
-                |i| chains.get(i).cloned().flatten(),
+                &state.slots,
                 &rates,
                 state.queue_depth.load(Ordering::Acquire),
+                state.draining.load(Ordering::Acquire),
             );
             let _ = write_json_response(&mut stream, 200, "OK", &body);
         }
@@ -832,6 +830,48 @@ fn execute_completion_http(
     }
 }
 
+/// Why a job could not be queued.
+#[derive(Debug)]
+pub(super) enum QueueError {
+    /// The worker's queue is full.
+    Full,
+    /// The job queue is lost: the server is draining.
+    WorkerGone,
+}
+
+/// Sends `job` to the slot worker's queue, keeping `queue_depth` in step: the count
+/// rises before the send (a worker can receive and take its count the moment the send
+/// lands, so counting afterwards could let the counter wrap) and falls back on a
+/// failed send. A queue known to be lost — the server is draining — refuses the job
+/// outright, and a send that comes back disconnected marks the server draining (the
+/// worker dropped its receiver, or the worker thread is gone).
+pub(super) fn try_send_inference_job(
+    state: &SharedState,
+    job: InferenceJob,
+) -> Result<(), QueueError> {
+    if state.draining.load(Ordering::Acquire) {
+        return Err(QueueError::WorkerGone);
+    }
+    state.queue_depth.fetch_add(1, Ordering::AcqRel);
+    match state
+        .job_tx
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .try_send(job)
+    {
+        Ok(()) => Ok(()),
+        Err(mpsc::TrySendError::Full(_)) => {
+            state.queue_depth.fetch_sub(1, Ordering::AcqRel);
+            Err(QueueError::Full)
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            state.queue_depth.fetch_sub(1, Ordering::AcqRel);
+            state.draining.store(true, Ordering::Release);
+            Err(QueueError::WorkerGone)
+        }
+    }
+}
+
 fn enqueue_inference_job(
     state: &SharedState,
     spec: CompletionJobSpec,
@@ -849,26 +889,18 @@ fn enqueue_inference_job(
         cancel: Arc::clone(&cancel),
         event_tx,
     };
-    let guard = state.job_tx.lock().map_err(|_| {
-        (
-            500,
-            "Internal Server Error",
-            "inference queue mutex poisoned",
-        )
-    })?;
-    guard.try_send(job).map_err(|err| match err {
-        mpsc::TrySendError::Full(_) => (
+    try_send_inference_job(state, job).map_err(|err| match err {
+        QueueError::Full => (
             503,
             "Service Unavailable",
             "inference queue is full; retry shortly",
         ),
-        mpsc::TrySendError::Disconnected(_) => (
+        QueueError::WorkerGone => (
             503,
             "Service Unavailable",
             "inference worker is shutting down",
         ),
     })?;
-    state.queue_depth.fetch_add(1, Ordering::AcqRel);
     Ok(EnqueuedJob { events, cancel })
 }
 

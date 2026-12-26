@@ -2,7 +2,7 @@
 //! measured throughput rates, the weights identity and the arithmetic order that say
 //! which servers can continue each other's text.
 
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use blake3::Hasher;
 use serde_json::{Value, json};
@@ -336,37 +336,54 @@ pub(super) fn weights_identity(checkpoint: &ModelCheckpoint) -> Result<String, S
 }
 
 /// Measured throughput rates (`§Rate semantics`): one prefill figure and one aggregate
-/// decode figure per observed concurrency. Every figure is `None` until measured.
+/// decode figure per observed concurrency. Every figure is `None` until measured. The
+/// prefill figure averages its samples weighted by prompt tokens; the decode figures
+/// are EWMA-smoothed per concurrency bucket; every stored average is clamped so one
+/// outlier request cannot swing routing.
 #[derive(Debug, Default)]
 pub(super) struct RateTracker {
-    prefill: Option<f64>,
+    /// Stored prefill average and the prompt tokens it already weighs.
+    prefill: Option<(f64, f64)>,
     decode: Vec<Option<f64>>,
 }
 
 impl RateTracker {
-    /// Weight of each new sample in the EWMA.
+    /// Weight of each new sample in the decode EWMA.
     const ALPHA: f64 = 0.25;
-    /// Sample clamp: one outlier request cannot swing routing.
+    /// Clamp on every stored average: one outlier request cannot swing routing.
     const CLAMP_MIN: f64 = 0.1;
     const CLAMP_MAX: f64 = 100_000.0;
 
-    fn ewma(current: Option<f64>, sample: f64) -> f64 {
-        let s = sample.clamp(Self::CLAMP_MIN, Self::CLAMP_MAX);
-        match current {
-            None => s,
-            Some(c) => c + Self::ALPHA * (s - c),
-        }
+    fn clamp(average: f64) -> f64 {
+        average.clamp(Self::CLAMP_MIN, Self::CLAMP_MAX)
     }
 
-    /// Records one finished request's prefill throughput (prompt tokens over prefill
-    /// wall time, contention included).
-    pub(super) fn record_prefill(&mut self, tok_per_s: f64) {
-        self.prefill = Some(Self::ewma(self.prefill, tok_per_s));
+    fn decode_ewma(current: Option<f64>, sample: f64) -> f64 {
+        let next = match current {
+            None => sample,
+            Some(c) => c + Self::ALPHA * (sample - c),
+        };
+        Self::clamp(next)
     }
 
-    /// Records one finished request's decode: it ran with `busy` conversations busy on
-    /// average and saw `per_stream_tok_per_s`. The bucket stores the aggregate rate the
-    /// spec defines (`per-stream rate * busy`).
+    /// Records one finished request's prefill throughput (`prompt_tokens` over prefill
+    /// wall time, contention included), weighted by its prompt tokens so a large
+    /// prefill moves the average more than a small one.
+    pub(super) fn record_prefill(&mut self, prompt_tokens: usize, tok_per_s: f64) {
+        let weight = prompt_tokens as f64;
+        let next = match self.prefill {
+            None => (tok_per_s, weight),
+            Some((average, seen)) => (
+                (average * seen + tok_per_s * weight) / (seen + weight),
+                seen + weight,
+            ),
+        };
+        self.prefill = Some((Self::clamp(next.0), next.1));
+    }
+
+    /// Records one finished request's decode: it ran with `busy` conversations in the
+    /// decode phase and saw `per_stream_tok_per_s`. The bucket stores the aggregate
+    /// rate the spec defines (`per-stream rate * busy`).
     pub(super) fn record_decode(&mut self, busy: usize, per_stream_tok_per_s: f64) {
         if busy == 0 {
             return;
@@ -375,45 +392,53 @@ impl RateTracker {
         if idx >= self.decode.len() {
             self.decode.resize(idx + 1, None);
         }
-        self.decode[idx] = Some(Self::ewma(
+        self.decode[idx] = Some(Self::decode_ewma(
             self.decode[idx],
             per_stream_tok_per_s * busy as f64,
         ));
     }
 
-    fn to_json(&self) -> Value {
+    pub(super) fn to_json(&self) -> Value {
         json!({
-            "prefill_tok_s": self.prefill,
+            "prefill_tok_s": self.prefill.as_ref().map(|(rate, _)| rate),
             "decode_tok_s": self.decode,
         })
     }
 }
 
-/// Per-slot live state the slot worker publishes for the signals endpoint. The worker
-/// owns the engine, so the HTTP side reads these atomics instead of the conversations.
-pub(super) struct SlotSignals {
-    /// `SLOT_IDLE` / `SLOT_PREFILL` / `SLOT_DECODE` per conversation.
-    pub(super) phase: Box<[AtomicU8]>,
-    /// Tokens resident in each conversation's KV cache.
-    pub(super) cached_tokens: Box<[AtomicUsize]>,
+/// What phase of a request one conversation is in, as the contract names it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlotPhase {
+    #[default]
+    Idle,
+    Prefill,
+    Decode,
 }
 
-impl SlotSignals {
-    /// Zeroed state for `conversations` conversations.
-    pub(super) fn new(conversations: usize) -> Self {
-        Self {
-            phase: (0..conversations)
-                .map(|_| AtomicU8::new(SLOT_IDLE))
-                .collect(),
-            cached_tokens: (0..conversations).map(|_| AtomicUsize::new(0)).collect(),
+impl SlotPhase {
+    fn name(self) -> &'static str {
+        match self {
+            SlotPhase::Idle => "idle",
+            SlotPhase::Prefill => "prefill",
+            SlotPhase::Decode => "decode",
         }
     }
 }
 
-/// Slot state names as the contract defines them.
-pub(super) const SLOT_IDLE: u8 = 0;
-pub(super) const SLOT_PREFILL: u8 = 1;
-pub(super) const SLOT_DECODE: u8 = 2;
+/// One conversation's published live state: its phase, its resident token count, its
+/// resident prefix chain, and whether it is serving a request. The slot worker writes
+/// it and the HTTP side reads it behind one mutex per conversation, so a reader never
+/// sees a new chain with an old token count (`§Matching`: the count is only credited
+/// when it identifies the chain's last element).
+#[derive(Debug, Default)]
+pub(super) struct SlotSnapshot {
+    pub(super) phase: SlotPhase,
+    /// Tokens resident in the conversation's KV cache.
+    pub(super) cached_tokens: usize,
+    pub(super) chain: Option<PrefixChain>,
+    /// Whether the conversation is currently serving a request (`/slots`).
+    pub(super) busy: bool,
+}
 
 /// The `model` block of the signals response: which weights the server holds and the
 /// arithmetic order it computes in (§Weights identity and arithmetic order).
@@ -424,50 +449,41 @@ pub(super) struct ModelIdentity<'a> {
 }
 
 /// Builds the `GET /fwe/v1/signals` response body from the shared state's published
-/// values. `slots` carries the per-slot published state and sizes the slot list;
-/// `chain(slot)` returns the slot's resident prefix chain; `rates` and `queue_depth`
-/// are the measured figures; `draining` is always false for this server (it has no
-/// drain state). Every slot reports `reuse: "full_resident_prefix"`: its chain covers
-/// the whole resident prefix, so the router may count `cached_tokens` only when the
-/// slot's whole chain is a prefix of the request's chain (`§Matching`).
+/// values. `slots` carries one mutex-guarded snapshot per conversation and sizes the
+/// slot list; `rates` and `queue_depth` are the measured figures; `draining` is true
+/// once the slot worker is gone (every job sender dropped), after which the server
+/// accepts no new work. Every slot reports `reuse: "full_resident_prefix"`: its chain
+/// covers the whole resident prefix, so the router may count `cached_tokens` only when
+/// the slot's whole chain is a prefix of the request's chain (`§Matching`).
 pub(super) fn signals_body(
     identity: &ModelIdentity<'_>,
     n_ctx: usize,
-    slots: &SlotSignals,
-    chain: impl Fn(usize) -> Option<PrefixChain>,
+    slots: &[Mutex<SlotSnapshot>],
     rates: &RateTracker,
     queue_depth: usize,
+    draining: bool,
 ) -> Value {
-    let slot_list: Vec<Value> = (0..slots.phase.len())
-        .map(|i| {
-            let state = slots
-                .phase
-                .get(i)
-                .map_or(SLOT_IDLE, |p| p.load(Ordering::Acquire));
-            let state_name = match state {
-                SLOT_PREFILL => "prefill",
-                SLOT_DECODE => "decode",
-                _ => "idle",
-            };
-            let cached = slots
-                .cached_tokens
-                .get(i)
-                .map_or(0, |c| c.load(Ordering::Acquire));
-            let prefix = chain(i).map_or(Value::Null, |c| c.to_json());
+    let slot_list: Vec<Value> = slots
+        .iter()
+        .enumerate()
+        .map(|(i, slot)| {
+            // A poisoned mutex still carries the last written snapshot; no writer of
+            // this lock can panic while holding it.
+            let snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             json!({
                 "id": i,
-                "state": state_name,
+                "state": snapshot.phase.name(),
                 "n_ctx": n_ctx,
-                "cached_tokens": cached,
+                "cached_tokens": snapshot.cached_tokens,
                 "reuse": "full_resident_prefix",
-                "prefix": prefix,
+                "prefix": snapshot.chain.as_ref().map_or(Value::Null, |c| c.to_json()),
             })
         })
         .collect();
     json!({
         "schema_version": 2,
         "model": { "id": identity.id, "weights": identity.weights, "order_id": identity.order_id },
-        "draining": false,
+        "draining": draining,
         "queue_depth": queue_depth,
         "slots": slot_list,
         "rates": rates.to_json(),
@@ -735,22 +751,23 @@ mod tests {
     }
 
     #[test]
-    fn rate_tracker_ewma_clamps_and_buckets_by_concurrency() {
+    fn rate_tracker_ewma_clamps_and_buckets_by_concurrency()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut rates = RateTracker::default();
         assert!(rates.to_json()["prefill_tok_s"].is_null());
-        rates.record_prefill(1000.0);
-        rates.record_prefill(1000.0);
-        rates.record_prefill(1_000_000.0); // clamped to 100 000
-        assert!(rates.prefill.is_some(), "prefill should be measured");
-        let p = rates.prefill.unwrap_or_default();
-        assert!((p - 25_750.0).abs() < 1e-9, "ewma drift: {p}");
+        rates.record_prefill(1, 1000.0);
+        rates.record_prefill(1, 1000.0);
+        rates.record_prefill(1, 1_000_000.0);
+        let (p, _) = rates.prefill.ok_or("prefill should be measured")?;
+        assert!((p - 100_000.0).abs() < 1e-9, "stored average clamped: {p}");
 
-        rates.record_decode(0, 5.0); // ignored: no conversation busy
+        rates.record_decode(0, 5.0); // ignored: no conversation in the decode phase
         rates.record_decode(2, 10.0);
         rates.record_decode(1, 100.0);
         assert_eq!(rates.decode.len(), 2);
         assert_eq!(rates.decode[1], Some(20.0)); // 10 tok/s per stream * 2 busy
         assert_eq!(rates.decode[0], Some(100.0));
+        Ok(())
     }
 
     /// Deterministic payload bytes so two checkpoints differ only where a test flips them.
@@ -998,27 +1015,26 @@ mod tests {
 
     #[test]
     fn signals_body_reports_slots_and_null_rates() -> Result<(), Box<dyn std::error::Error>> {
-        let slots = SlotSignals::new(2);
-        slots.phase[0].store(SLOT_DECODE, Ordering::Relaxed);
-        slots.cached_tokens[0].store(8421, Ordering::Relaxed);
-        let rates = RateTracker::default();
         let chain = PrefixChain {
             hashes: vec![7_103_028_104_395_193_265],
             tokens: vec![128],
         };
+        let slots = vec![
+            Mutex::new(SlotSnapshot {
+                phase: SlotPhase::Decode,
+                cached_tokens: 8421,
+                chain: Some(chain),
+                busy: true,
+            }),
+            Mutex::new(SlotSnapshot::default()),
+        ];
+        let rates = RateTracker::default();
         let identity = ModelIdentity {
             id: "qwen3.8-27b",
             weights: "9f34c8d21b7e0a559f34c8d21b7e0a55",
             order_id: Some("ggml-cpu-neon@028082ef8"),
         };
-        let body = signals_body(
-            &identity,
-            32_768,
-            &slots,
-            |i| (i == 0).then_some(chain.clone()),
-            &rates,
-            2,
-        );
+        let body = signals_body(&identity, 32_768, &slots, &rates, 2, false);
         assert_eq!(body["schema_version"], 2);
         assert_eq!(body["model"]["id"], "qwen3.8-27b");
         assert_eq!(body["model"]["weights"], "9f34c8d21b7e0a559f34c8d21b7e0a55");
@@ -1049,10 +1065,10 @@ mod tests {
                 order_id: None,
             },
             32_768,
-            &SlotSignals::new(1),
-            |_| None,
+            &[Mutex::new(SlotSnapshot::default())],
             &rates,
             0,
+            false,
         );
         assert!(orderless["model"]["order_id"].is_null());
         Ok(())
@@ -1074,8 +1090,11 @@ mod tests {
         let grouping = [0, 1, 2, 3];
         let f = flags();
         let chain = PrefixChain::compute(&seed(&f, None), &messages, &grouping, &tokens, None)?;
-        let slots = SlotSignals::new(1);
-        slots.cached_tokens[0].store(88, Ordering::Relaxed);
+        let slots = [Mutex::new(SlotSnapshot {
+            cached_tokens: 88,
+            chain: Some(chain),
+            ..SlotSnapshot::default()
+        })];
         let body = signals_body(
             &ModelIdentity {
                 id: "qwen3.8-27b",
@@ -1084,15 +1103,43 @@ mod tests {
             },
             32_768,
             &slots,
-            |_| Some(chain.clone()),
             &RateTracker::default(),
             0,
+            false,
         );
         let golden = include_str!("testdata/signals_golden.json");
         assert_eq!(
             serde_json::to_string_pretty(&body)?,
             golden.trim_end(),
             "body diverged from the fixture"
+        );
+        Ok(())
+    }
+
+    /// The stored decode average is clamped, not the sample: an outlier pulls the
+    /// average to the clamp ceiling but no further, and later normal samples can still
+    /// pull it back down (`§Rate semantics`).
+    #[test]
+    fn decode_ewma_clamps_the_stored_average() {
+        let mut rates = RateTracker::default();
+        rates.record_decode(1, 50_000.0);
+        rates.record_decode(1, 1_000_000.0);
+        assert_eq!(rates.decode[0], Some(100_000.0));
+    }
+
+    /// Prefill samples average weighted by their prompt tokens: a large prefill says
+    /// more about the server's prefill throughput than a small one (`§Rate
+    /// semantics`).
+    #[test]
+    fn prefill_ewma_weights_by_prompt_tokens() -> Result<(), Box<dyn std::error::Error>> {
+        let mut rates = RateTracker::default();
+        rates.record_prefill(100, 1_000.0);
+        rates.record_prefill(10, 2_000.0);
+        let weighted = (1_000.0 * 100.0 + 2_000.0 * 10.0) / 110.0;
+        let (stored, _) = rates.prefill.ok_or("a prefill figure was recorded")?;
+        assert!(
+            (stored - weighted).abs() < 1e-9,
+            "token-weighted average {stored}, expected {weighted}"
         );
         Ok(())
     }

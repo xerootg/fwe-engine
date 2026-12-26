@@ -3,9 +3,9 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fwe_core::attention::KvPrecision;
@@ -14,6 +14,7 @@ use fwe_runtime::sampling::SamplingParams;
 use serde_json::{Value, json};
 
 use super::fake::FakeEngine;
+use super::signals::{RateTracker, SlotSnapshot};
 use super::slot::{GenerationRequest, ModelSlot, SeqId, SlotEngine, SlotSettings, StepStatus};
 use super::{InferenceJob, ServerConfig, SharedState, StreamEvent, run_slot_worker, start_http};
 use crate::chat::StreamContentSplitter;
@@ -38,13 +39,9 @@ fn start(engine: FakeEngine) -> Result<SocketAddr, Box<dyn std::error::Error>> {
     Ok(start_shared(engine)?.0)
 }
 
-/// [`start`], also returning the shared state so a test can queue jobs directly.
-fn start_shared(
-    engine: FakeEngine,
-) -> Result<(SocketAddr, Arc<SharedState>), Box<dyn std::error::Error>> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?;
-    let cfg = ServerConfig {
+/// The server config every loopback test runs with.
+fn test_config(parallel: usize) -> ServerConfig {
+    ServerConfig {
         model_alias: "fake".to_owned(),
         model_path_label: "fake.gguf".to_owned(),
         model_weights: "0123456789abcdef0123456789abcdef".to_owned(),
@@ -55,16 +52,24 @@ fn start_shared(
             spec_ngram: 0,
             spec_draft_max: None,
         },
-        parallel: engine.capacity(),
+        parallel,
         default_max_tokens: 64,
         api_key: Some(API_KEY.to_owned()),
         signals_salt: None,
         static_dir: None,
         created_unix: 0,
-    };
+    }
+}
+
+/// [`start`], also returning the shared state so a test can queue jobs directly.
+fn start_shared(
+    engine: FakeEngine,
+) -> Result<(SocketAddr, Arc<SharedState>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
     let (shared, jobs) = start_http(
         listener,
-        cfg,
+        test_config(engine.capacity()),
         Arc::new(tokenizer()?),
         Arc::new(crate::chat::ChatMl),
     )?;
@@ -74,6 +79,48 @@ fn start_shared(
         run_slot_worker(&mut engine, &worker_state, &jobs);
     });
     Ok((addr, shared))
+}
+
+/// Starts the acceptor without a slot worker: jobs sit in the queue and the signals
+/// endpoint can be read while nothing consumes them. The job receiver comes back so
+/// the queue stays open until the test drops it.
+/// What `start_without_worker` hands back: the address, the shared state, and the job
+/// receiver a test holds to keep the queue open.
+type StartedServer = (SocketAddr, Arc<SharedState>, mpsc::Receiver<InferenceJob>);
+
+fn start_without_worker(parallel: usize) -> Result<StartedServer, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (shared, jobs) = start_http(
+        listener,
+        test_config(parallel),
+        Arc::new(tokenizer()?),
+        Arc::new(crate::chat::ChatMl),
+    )?;
+    Ok((addr, shared, jobs))
+}
+
+/// A [`SharedState`] with no acceptor and no worker: a test drives the worker or the
+/// send path itself and reads the published state afterwards.
+fn bare_shared(
+    parallel: usize,
+) -> Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>), Box<dyn std::error::Error>> {
+    let (job_tx, job_rx) = mpsc::sync_channel(8);
+    let shared = Arc::new(SharedState {
+        cfg: test_config(parallel),
+        tokenizer: Arc::new(tokenizer()?),
+        dialect: Arc::new(crate::chat::ChatMl),
+        job_tx: Mutex::new(job_tx),
+        slots: (0..parallel)
+            .map(|_| Mutex::new(SlotSnapshot::default()))
+            .collect(),
+        rates: Mutex::new(RateTracker::default()),
+        queue_depth: AtomicUsize::new(0),
+        draining: AtomicBool::new(false),
+        active_conns: AtomicUsize::new(0),
+        request_counter: AtomicU64::new(1),
+    });
+    Ok((shared, job_rx))
 }
 
 fn post(path: &str, body: &Value, key: Option<&str>) -> String {
@@ -739,13 +786,128 @@ fn queue_job(
         cancel: Arc::clone(&cancel),
         event_tx,
     };
-    shared
-        .job_tx
-        .lock()
-        .map_err(|_| "job queue poisoned")?
-        .try_send(job)
-        .map_err(|_| "job queue full")?;
+    super::routes::try_send_inference_job(shared, job).map_err(|_| "job queue refused the job")?;
     Ok((events, cancel))
+}
+
+/// Queued jobs count in `queue_depth` from the send path itself, before any worker
+/// takes them (`docs/spec/scheduler-signals.md`, `§Queue depth`): a reader between the
+/// send and the count must never see the counter miss a queued job.
+#[test]
+fn queue_depth_counts_jobs_the_send_path_queued() -> TestResult {
+    let (addr, shared, _jobs) = start_without_worker(1)?;
+    let (_events, _cancel) = queue_job(&shared, 4, 4)?;
+    let (_events, _cancel) = queue_job(&shared, 4, 4)?;
+    let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{body}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["queue_depth"], 2, "both queued jobs are counted");
+    Ok(())
+}
+
+/// A lost job queue (the worker dropped its receiver, or the worker thread is gone)
+/// marks the server draining: the send path refuses new work and the signals endpoint
+/// reports `draining` (`docs/spec/scheduler-signals.md`, `§Lifecycle`).
+#[test]
+fn a_lost_job_queue_marks_the_server_draining() -> TestResult {
+    let (shared, jobs) = bare_shared(1)?;
+    drop(jobs);
+    assert!(
+        queue_job(&shared, 4, 4).is_err(),
+        "a closed queue refuses work"
+    );
+    assert!(
+        shared.draining.load(Ordering::Acquire),
+        "the lost queue is reported as draining"
+    );
+    let rates = shared
+        .rates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let body = super::signals::signals_body(
+        &super::signals::ModelIdentity {
+            id: "fake",
+            weights: "0123456789abcdef0123456789abcdef",
+            order_id: None,
+        },
+        4096,
+        &shared.slots,
+        &rates,
+        shared.queue_depth.load(Ordering::Acquire),
+        shared.draining.load(Ordering::Acquire),
+    );
+    assert_eq!(body["draining"], true, "the endpoint reports draining");
+    Ok(())
+}
+
+/// Finished requests leave measured rates behind (`docs/spec/scheduler-signals.md`,
+/// `§Rate semantics`): the prefill figure from the request's own timings, and the
+/// decode figure in the bucket for the conversations that decoded alongside it —
+/// recorded by the full worker, not a stub.
+#[test]
+fn finished_requests_record_rates() -> TestResult {
+    let (mut engine, _log) = FakeEngine::new(vec!["x"; 8], Duration::ZERO, 2);
+    engine.set_timings(50.0);
+    let (shared, jobs) = bare_shared(2)?;
+    // Both jobs are queued before the worker starts, so both conversations decode
+    // together and record the same concurrency.
+    let (events_a, _cancel) = queue_job(&shared, 8, 4)?;
+    let (events_b, _cancel) = queue_job(&shared, 8, 4)?;
+    {
+        let worker_state = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let mut engine = engine;
+            run_slot_worker(&mut engine, &worker_state, &jobs);
+        });
+    }
+    for events in [events_a, events_b] {
+        loop {
+            match events.recv_timeout(Duration::from_secs(10))? {
+                StreamEvent::Delta(_) => {}
+                StreamEvent::Finished(outcome) => {
+                    outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+                    break;
+                }
+            }
+        }
+    }
+    let rates = shared
+        .rates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let json = rates.to_json();
+    assert_eq!(json["prefill_tok_s"], json!(50.0));
+    // Two conversations decoded together: bucket for concurrency 2 (array position 1)
+    // holds the aggregate 2 * 50 tokens per second, and the single-stream bucket
+    // stayed unmeasured.
+    assert!(json["decode_tok_s"][0].is_null());
+    assert_eq!(json["decode_tok_s"][1], json!(100.0));
+    Ok(())
+}
+
+/// A conversation whose cache the engine dropped (the request marked the cache dirty)
+/// reports no cached tokens and no chain: an empty cache has no prefix to identify
+/// (`docs/spec/scheduler-signals.md`, `§Matching`).
+#[test]
+fn a_dropped_cache_reports_no_cached_tokens_and_no_chain() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1);
+    log.drop_cache_on_finish(true);
+    let addr = start(engine)?;
+    let completion = exchange(
+        addr,
+        &post("/v1/chat/completions", &chat_body(false, 4), Some(API_KEY)),
+    )?;
+    let (status, _) = split_response(&completion)?;
+    assert_eq!(status, 200);
+    let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{body}");
+    let parsed: Value = serde_json::from_str(body)?;
+    let slot = &parsed["slots"][0];
+    assert_eq!(slot["cached_tokens"], 0);
+    assert!(slot["prefix"].is_null(), "a dropped cache keeps no chain");
+    Ok(())
 }
 
 /// A client that stops reading holds back only its own conversation: the other one runs to the
@@ -774,17 +936,21 @@ fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
 
     drop(stalled);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while shared.slot_busy.iter().any(|b| b.load(Ordering::Acquire)) && Instant::now() < deadline {
+    let any_busy = |shared: &SharedState| {
+        shared.slots.iter().any(|slot| {
+            slot.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .busy
+        })
+    };
+    while any_busy(&shared) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
         log.stopped_by_client(),
         "the abandoned conversation was cancelled"
     );
-    assert!(
-        !shared.slot_busy.iter().any(|b| b.load(Ordering::Acquire)),
-        "both conversations were freed"
-    );
+    assert!(!any_busy(&shared), "both conversations were freed");
     Ok(())
 }
 

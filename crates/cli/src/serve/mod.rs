@@ -36,7 +36,7 @@ mod tests;
 
 use http::write_json_response;
 use routes::handle_connection;
-use signals::{PrefixChain, RateTracker, SLOT_DECODE, SLOT_IDLE, SLOT_PREFILL, SlotSignals};
+use signals::{PrefixChain, RateTracker, SlotPhase, SlotSnapshot};
 use slot::{
     GenerationOutcome, GenerationRequest, ModelSlot, SeqId, SlotEngine, SlotSettings, StepStatus,
     StreamDelta,
@@ -94,17 +94,17 @@ struct SharedState {
     tokenizer: Arc<BpeTokenizer>,
     dialect: Arc<dyn ChatDialect>,
     job_tx: Mutex<mpsc::SyncSender<InferenceJob>>,
-    /// Whether each conversation (`0..parallel`) is serving a request.
-    slot_busy: Box<[AtomicBool]>,
-    /// Live per-conversation signals the slot worker publishes for the signals endpoint.
-    slot_signals: SlotSignals,
-    /// Each conversation's resident prefix chain, replaced at admission and cleared when
-    /// the conversation's cache is dropped.
-    slot_chains: Mutex<Vec<Option<PrefixChain>>>,
+    /// One snapshot per conversation (`0..parallel`): the slot worker writes it, the
+    /// HTTP side reads it, and the per-slot mutex keeps the phase, token count and
+    /// chain consistent with each other.
+    slots: Box<[Mutex<SlotSnapshot>]>,
     /// Measured throughput rates (`§Rate semantics`).
     rates: Mutex<RateTracker>,
     /// Requests admitted by the HTTP layer that wait for a free conversation slot.
     queue_depth: AtomicUsize,
+    /// True once the slot worker is gone (every job sender dropped): the server takes
+    /// no new work and the signals endpoint reports `draining`.
+    draining: AtomicBool,
     active_conns: AtomicUsize,
     request_counter: AtomicU64,
 }
@@ -468,19 +468,18 @@ fn start_http(
     dialect: Arc<dyn ChatDialect>,
 ) -> io::Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>)> {
     let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_QUEUED_JOBS);
-    let slot_busy = (0..cfg.parallel).map(|_| AtomicBool::new(false)).collect();
-    let slot_signals = SlotSignals::new(cfg.parallel);
-    let slot_chains = Mutex::new((0..cfg.parallel).map(|_| None).collect::<Vec<_>>());
+    let slots = (0..cfg.parallel)
+        .map(|_| Mutex::new(SlotSnapshot::default()))
+        .collect();
     let shared = Arc::new(SharedState {
         cfg,
         tokenizer,
         dialect,
         job_tx: Mutex::new(job_tx),
-        slot_busy,
-        slot_signals,
-        slot_chains,
+        slots,
         rates: Mutex::new(RateTracker::default()),
         queue_depth: AtomicUsize::new(0),
+        draining: AtomicBool::new(false),
         active_conns: AtomicUsize::new(0),
         request_counter: AtomicU64::new(1),
     });
@@ -602,6 +601,9 @@ fn run_slot_worker(
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    // Every job sender is gone: the server takes no new work, and the
+                    // signals endpoint reports draining until shutdown.
+                    shared.draining.store(true, Ordering::Release);
                     open = false;
                     break;
                 }
@@ -643,7 +645,20 @@ fn run_slot_worker(
             }
             return;
         }
-        let round_busy = active.iter().filter(|job| job.seq.is_some()).count();
+        // The contention figure every request decoding in this round records
+        // (`§Rate semantics`): the conversations in the decode phase at the start of
+        // the round. One definition serves both the multi-round average and a request
+        // that decoded only in its final step.
+        let round_decoding = active
+            .iter()
+            .filter(|job| {
+                job.seq.is_some_and(|seq| {
+                    engine
+                        .conversation_state(seq)
+                        .is_some_and(|state| state.busy && !state.prefilling)
+                })
+            })
+            .count();
         let mut moved = false;
         active.retain_mut(|job| {
             if !job.flush() {
@@ -669,7 +684,7 @@ fn run_slot_worker(
                         && state.busy
                         && !state.prefilling
                     {
-                        job.busy_sum += round_busy as u64;
+                        job.busy_sum += round_decoding as u64;
                         job.busy_rounds += 1;
                     }
                     publish_slot_state(shared, engine, seq);
@@ -695,7 +710,7 @@ fn run_slot_worker(
                         &job.reasoning,
                         resident,
                     );
-                    record_rates(shared, out, round_busy, job.busy_rounds, job.busy_sum);
+                    record_rates(shared, out, round_decoding, job.busy_rounds, job.busy_sum);
                 }
                 Err(_) => clear_slot_signals(shared, seq),
             }
@@ -709,40 +724,43 @@ fn run_slot_worker(
 }
 
 fn set_busy(shared: &SharedState, seq: SeqId, busy: bool) {
-    if let Some(flag) = shared.slot_busy.get(seq) {
-        flag.store(busy, Ordering::Release);
-    }
+    let Some(slot) = shared.slots.get(seq) else {
+        return;
+    };
+    let mut snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    snapshot.busy = busy;
 }
 
 /// Stores the incoming request's prefix chain as conversation `seq`'s resident chain
 /// (`§Prefix chain`: the chain is replaced when a request is admitted).
 fn set_slot_chain(shared: &SharedState, seq: SeqId, chain: Option<PrefixChain>) {
-    if let Ok(mut chains) = shared.slot_chains.lock()
-        && let Some(slot) = chains.get_mut(seq)
-    {
-        *slot = chain;
-    }
+    let Some(slot) = shared.slots.get(seq) else {
+        return;
+    };
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .chain = chain;
 }
 
 /// Publishes conversation `seq`'s live state (phase and resident token count) from the
-/// engine to the atomics the HTTP side reads.
+/// engine to the snapshot the HTTP side reads.
 fn publish_slot_state(shared: &SharedState, engine: &dyn SlotEngine, seq: SeqId) {
     let Some(state) = engine.conversation_state(seq) else {
         return;
     };
     let phase = if !state.busy {
-        SLOT_IDLE
+        SlotPhase::Idle
     } else if state.prefilling {
-        SLOT_PREFILL
+        SlotPhase::Prefill
     } else {
-        SLOT_DECODE
+        SlotPhase::Decode
     };
-    if let Some(p) = shared.slot_signals.phase.get(seq) {
-        p.store(phase, Ordering::Release);
-    }
-    if let Some(c) = shared.slot_signals.cached_tokens.get(seq) {
-        c.store(state.resident_tokens, Ordering::Release);
-    }
+    let Some(slot) = shared.slots.get(seq) else {
+        return;
+    };
+    let mut snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    snapshot.phase = phase;
+    snapshot.cached_tokens = state.resident_tokens;
 }
 
 /// Marks conversation `seq` idle after its request retired. Its KV stays resident for
@@ -750,23 +768,24 @@ fn publish_slot_state(shared: &SharedState, engine: &dyn SlotEngine, seq: SeqId)
 /// engine that dropped the conversation's state entirely). Returns that resident token
 /// count.
 fn publish_retired_slot(shared: &SharedState, engine: &dyn SlotEngine, seq: SeqId) -> usize {
-    if let Some(p) = shared.slot_signals.phase.get(seq) {
-        p.store(SLOT_IDLE, Ordering::Release);
-    }
     let resident = engine
         .conversation_state(seq)
         .map_or(0, |state| state.resident_tokens);
-    if let Some(c) = shared.slot_signals.cached_tokens.get(seq) {
-        c.store(resident, Ordering::Release);
-    }
+    let Some(slot) = shared.slots.get(seq) else {
+        return resident;
+    };
+    let mut snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    snapshot.phase = SlotPhase::Idle;
+    snapshot.cached_tokens = resident;
     resident
 }
 
 /// Extends conversation `seq`'s resident chain with the generated assistant turn
 /// (`§Prefix chain`): the new element identifies the whole resident prefix including
 /// the turn, so a follow-up request whose chain contains it can reuse the slot's cache
-/// in full. A slot with an empty cache (resident 0) keeps no chain; a chain that
-/// cannot be extended is dropped rather than kept stale.
+/// in full. A slot whose cache was dropped (resident 0, as when the engine marked the
+/// cache dirty) keeps no chain; a chain that cannot be extended is dropped rather
+/// than kept stale.
 fn extend_slot_chain(
     shared: &SharedState,
     seq: SeqId,
@@ -775,30 +794,32 @@ fn extend_slot_chain(
     reasoning: &str,
     resident: usize,
 ) {
+    let Some(slot) = shared.slots.get(seq) else {
+        return;
+    };
+    let mut snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if resident == 0 {
-        set_slot_chain(shared, seq, None);
+        snapshot.chain = None;
         return;
     }
-    if let Ok(mut chains) = shared.slot_chains.lock()
-        && let Some(slot) = chains.get_mut(seq)
-        && let Some(chain) = slot.take()
+    // An append error leaves the chain taken and never stored: a stale chain is never
+    // reported.
+    if let Some(chain) = snapshot.chain.take()
         && let Ok(extended) = chain.append(salt, content, reasoning, resident)
     {
-        // An append error leaves the chain taken and never stored: a stale chain is
-        // never reported.
-        *slot = Some(extended);
+        snapshot.chain = Some(extended);
     }
 }
 
 /// Clears a conversation's signals after its cache was dropped (a failed request).
 fn clear_slot_signals(shared: &SharedState, seq: SeqId) {
-    if let Some(p) = shared.slot_signals.phase.get(seq) {
-        p.store(SLOT_IDLE, Ordering::Release);
-    }
-    if let Some(c) = shared.slot_signals.cached_tokens.get(seq) {
-        c.store(0, Ordering::Release);
-    }
-    set_slot_chain(shared, seq, None);
+    let Some(slot) = shared.slots.get(seq) else {
+        return;
+    };
+    let mut snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    snapshot.phase = SlotPhase::Idle;
+    snapshot.cached_tokens = 0;
+    snapshot.chain = None;
 }
 
 /// Records one finished request's measured rates (`§Rate semantics`). `fallback_busy` is
@@ -818,7 +839,7 @@ fn record_rates(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if timings.prompt_n > 0 && timings.prompt_ms > 0.0 {
-        rates.record_prefill(timings.prompt_per_second);
+        rates.record_prefill(timings.prompt_n, timings.prompt_per_second);
     }
     if timings.predicted_n > 0 && timings.predicted_ms > 0.0 {
         let busy = if busy_rounds > 0 {

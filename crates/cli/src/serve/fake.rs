@@ -22,12 +22,17 @@ pub(super) struct FakeLog {
     stopped_by_client: AtomicBool,
     admitted: AtomicUsize,
     peak_admitted: AtomicUsize,
+    drop_cache_on_finish: AtomicBool,
 }
 
 impl FakeLog {
     /// Prompt token ids of every request the engine ran, in order.
     pub(super) fn prompts(&self) -> Vec<Vec<u32>> {
-        self.prompts.lock().map(|p| p.clone()).unwrap_or_default()
+        // A poisoned mutex still carries the recorded prompts; nothing here panics.
+        self.prompts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Script pieces handed to the splitter across all requests.
@@ -44,6 +49,12 @@ impl FakeLog {
     pub(super) fn stopped_by_client(&self) -> bool {
         self.stopped_by_client.load(Ordering::Acquire)
     }
+
+    /// Makes every conversation drop its (pretend) KV when its request finishes, the
+    /// way the real engine drops a cache the request marked dirty.
+    pub(super) fn drop_cache_on_finish(&self, drop: bool) {
+        self.drop_cache_on_finish.store(drop, Ordering::Relaxed);
+    }
 }
 
 pub(super) struct FakeEngine {
@@ -51,6 +62,9 @@ pub(super) struct FakeEngine {
     step: Duration,
     log: Arc<FakeLog>,
     conversations: Vec<Option<FakeConversation>>,
+    /// Wall-clock throughput every conversation reports; zero means no wall-clock
+    /// figures at all.
+    timings_per_second: f64,
 }
 
 /// One admitted request: where it is in the script and how it is going.
@@ -61,19 +75,23 @@ struct FakeConversation {
     stopped: bool,
     finished: bool,
     tool_calls: Vec<ToolCallOut>,
+    timings_per_second: f64,
 }
 
 impl FakeConversation {
-    /// Script timings: one predicted token per replayed piece, no wall-clock figures.
+    /// Script timings: one predicted token per replayed piece. Wall-clock figures
+    /// appear only when the test configured them, so a test can drive the rate
+    /// recorder (`§Rate semantics`) through the full worker.
     fn timings(&self) -> TimingsOut {
+        let measured = self.timings_per_second > 0.0;
         TimingsOut {
             cache_n: 0,
             prompt_n: self.request.prompt_tokens.len(),
-            prompt_ms: 0.0,
-            prompt_per_second: 0.0,
+            prompt_ms: if measured { 1000.0 } else { 0.0 },
+            prompt_per_second: self.timings_per_second,
             predicted_n: self.next_piece,
-            predicted_ms: 0.0,
-            predicted_per_second: 0.0,
+            predicted_ms: if measured { 1000.0 } else { 0.0 },
+            predicted_per_second: self.timings_per_second,
         }
     }
 }
@@ -92,9 +110,16 @@ impl FakeEngine {
                 step,
                 log: Arc::clone(&log),
                 conversations: (0..capacity).map(|_| None).collect(),
+                timings_per_second: 0.0,
             },
             log,
         )
+    }
+
+    /// Sets the wall-clock throughput every conversation reports, so a test can drive
+    /// the rate recorder (`§Rate semantics`) through the full worker.
+    pub(super) fn set_timings(&mut self, tok_per_s: f64) {
+        self.timings_per_second = tok_per_s;
     }
 }
 
@@ -111,9 +136,11 @@ impl SlotEngine for FakeEngine {
             .iter()
             .position(|conv| conv.as_ref().is_none_or(|conv| conv.finished))
             .ok_or("every conversation is busy")?;
-        if let Ok(mut prompts) = self.log.prompts.lock() {
-            prompts.push(request.prompt_tokens.clone());
-        }
+        self.log
+            .prompts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(request.prompt_tokens.clone());
         let now = self.log.admitted.fetch_add(1, Ordering::AcqRel) + 1;
         self.log.peak_admitted.fetch_max(now, Ordering::AcqRel);
         self.conversations[seq] = Some(FakeConversation {
@@ -123,6 +150,7 @@ impl SlotEngine for FakeEngine {
             stopped: false,
             finished: false,
             tool_calls: Vec::new(),
+            timings_per_second: self.timings_per_second,
         });
         Ok(seq)
     }
@@ -212,10 +240,17 @@ impl SlotEngine for FakeEngine {
 
     fn conversation_state(&self, seq: SeqId) -> Option<SlotConversationState> {
         let conv = self.conversations.get(seq).and_then(Option::as_ref)?;
+        // A finished conversation whose cache the test dropped reports no resident
+        // tokens, like the real engine after a request marked the cache dirty.
+        let resident = if conv.finished && self.log.drop_cache_on_finish.load(Ordering::Acquire) {
+            0
+        } else {
+            conv.request.prompt_tokens.len()
+        };
         Some(SlotConversationState {
             busy: !conv.finished,
             prefilling: false,
-            resident_tokens: conv.request.prompt_tokens.len(),
+            resident_tokens: resident,
         })
     }
 }
