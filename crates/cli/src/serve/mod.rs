@@ -30,6 +30,7 @@ mod fake;
 mod http;
 mod jcs;
 mod routes;
+mod sched;
 mod signals;
 mod slot;
 #[cfg(test)]
