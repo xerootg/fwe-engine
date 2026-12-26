@@ -10,7 +10,7 @@
 //!
 //! A slot is described by [`SlotInfo`], a snapshot the caller builds from its live state.
 
-#![allow(dead_code)]
+#![expect(dead_code, reason = "no caller until the admission loop consumes the decisions")]
 
 use std::collections::HashMap;
 
@@ -34,9 +34,10 @@ pub(super) struct ClientClasses {
 
 impl ClientClasses {
     /// Parses the class table: one entry per line, `key priority [name]`, `#` starts a comment.
+    /// The top class is the highest priority read, or 0 for an empty table.
     pub(super) fn parse(text: &str) -> Result<Self, String> {
         let mut by_key: HashMap<String, ClientClass> = HashMap::new();
-        let mut top = 0;
+        let mut top: Option<ClassPriority> = None;
         for line in text.lines() {
             let line = match line.split_once('#') {
                 Some((head, _)) => head,
@@ -52,10 +53,13 @@ impl ClientClasses {
             let name = fields
                 .next()
                 .map_or_else(|| format!("class{priority}"), str::to_owned);
-            top = top.max(priority);
+            top = Some(match top {
+                Some(t) => t.max(priority),
+                None => priority,
+            });
             by_key.insert(key.to_owned(), ClientClass { priority, name });
         }
-        Ok(Self { by_key, top })
+        Ok(Self { by_key, top: top.unwrap_or(0) })
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -77,14 +81,34 @@ impl ClientClasses {
 
 /// The last `reserve` free slots stay for the top client class, so its request joins the running
 /// batch at the next step instead of waiting for a slot. True when a task of `task_priority` must
-/// not take a free slot.
+/// not take a free slot. A task that asked for a slot by id is never held: it waits for that slot
+/// either way.
 pub(super) fn reserve_defers(
+    id_slot: Option<usize>,
     n_free: usize,
     reserve: usize,
     task_priority: ClassPriority,
     classes: &ClientClasses,
 ) -> bool {
-    reserve > 0 && classes.enabled() && task_priority < classes.top() && n_free <= reserve
+    id_slot.is_none()
+        && reserve > 0
+        && classes.enabled()
+        && task_priority < classes.top()
+        && n_free <= reserve
+}
+
+/// Whether a slot holding a conversation of a class at least `classes.top()` stays free for the
+/// top class when a task of `task_priority` below it is being placed. The slot must hold tokens
+/// of that conversation; an empty slot serves anyone.
+fn keeps_for_top(
+    classes: &ClientClasses,
+    task_priority: ClassPriority,
+    slot: &SlotInfo<'_>,
+) -> bool {
+    classes.enabled()
+        && task_priority < classes.top()
+        && slot.last_priority >= classes.top()
+        && !slot.prompt_tokens.is_empty()
 }
 
 /// How a slot is occupied.
@@ -124,8 +148,6 @@ pub(super) struct SlotInfo<'a> {
     pub(super) last_priority: ClassPriority,
     /// The slot's own context size (`--ctx-per-slot`).
     pub(super) n_ctx: usize,
-    /// Set by the caller for a slot holding a top-class conversation.
-    pub(super) keep_for_top: bool,
 }
 
 impl SlotInfo<'_> {
@@ -145,10 +167,11 @@ impl SlotInfo<'_> {
     }
 }
 
-/// Context a request needs: its prompt and what it generates (its token limit, else the
-/// headroom).
+/// Context a request needs: its prompt and what it generates (its token limit when positive, else
+/// the headroom). Saturating: a token limit cannot make the need overflow past what any slot
+/// holds.
 pub(super) fn n_ctx_need(n_tokens: usize, n_predict: Option<usize>, headroom: usize) -> usize {
-    n_tokens + n_predict.unwrap_or(headroom)
+    n_tokens.saturating_add(n_predict.filter(|&n| n > 0).unwrap_or(headroom))
 }
 
 /// A slot fits a request that needs `n_need` tokens; the largest slots always do, so that a
@@ -168,6 +191,8 @@ pub(super) fn free_slots(
     n_needed: usize,
     exclude_id: Option<usize>,
     n_need: usize,
+    classes: &ClientClasses,
+    task_priority: ClassPriority,
 ) -> Vec<usize> {
     let mut free: Vec<&SlotInfo<'_>> = slots
         .iter()
@@ -177,13 +202,13 @@ pub(super) fn free_slots(
         .collect();
     free.sort_by(|a, b| {
         (
-            a.keep_for_top,
+            keeps_for_top(classes, task_priority, a),
             a.n_ctx,
             !a.prompt_tokens.is_empty(),
             a.t_last_used,
         )
             .cmp(&(
-                b.keep_for_top,
+                keeps_for_top(classes, task_priority, b),
                 b.n_ctx,
                 !b.prompt_tokens.is_empty(),
                 b.t_last_used,
@@ -238,6 +263,8 @@ pub(super) fn select(
     task: &TaskFit<'_>,
     similarity: f32,
     headroom: usize,
+    classes: &ClientClasses,
+    task_priority: ClassPriority,
 ) -> SlotChoice {
     let n_need = n_ctx_need(task.prompt_tokens.len(), task.n_predict, headroom);
 
@@ -287,7 +314,7 @@ pub(super) fn select(
         });
     }
 
-    match free_slots(slots, 1, None, n_need).first() {
+    match free_slots(slots, 1, None, n_need, classes, task_priority).first() {
         Some(&id) => SlotChoice::Run(SlotPlan {
             id_slot: id,
             id_slot_src: best_src.map(|(i, _)| slots[i].id),
@@ -317,25 +344,19 @@ pub(super) fn larger_free_slot(
         return None;
     }
     let n_free = slots.iter().filter(|s| s.run == SlotRun::Idle).count();
-    if reserve_defers(n_free, reserve, slot.task_priority, classes) {
+    if reserve_defers(None, n_free, reserve, slot.task_priority, classes) {
         return None;
     }
-    let keep_for_top = |s: &SlotInfo<'_>| {
-        classes.enabled()
-            && slot.task_priority < classes.top()
-            && s.last_priority >= classes.top()
-            && !s.prompt_tokens.is_empty()
-    };
     let mut best: Option<&SlotInfo<'_>> = None;
     for other in slots {
         if other.run != SlotRun::Idle || other.piece_pending || other.n_ctx <= slot.n_ctx {
             continue;
         }
-        let keep_other = keep_for_top(other);
+        let keep_other = keeps_for_top(classes, slot.task_priority, other);
         best = Some(match best {
             None => other,
             Some(res) => {
-                let keep_res = keep_for_top(res);
+                let keep_res = keeps_for_top(classes, slot.task_priority, res);
                 if keep_other != keep_res {
                     if keep_other { res } else { other }
                 } else if other.n_ctx < res.n_ctx
@@ -351,22 +372,26 @@ pub(super) fn larger_free_slot(
     best.map(|s| s.id)
 }
 
-/// How much of the engine's time prompt pieces may take while another class generates.
+/// How much of the engine's time prompt pieces may take while another class generates. Build with
+/// [`ShareLimits::new`]; the fields are private so a limit outside the accepted range cannot be
+/// constructed. Unlike the reference server, which clamps a share into 0.01..=0.9, `new` rejects
+/// one: the caller sees the mistake instead of a silently different share.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ShareLimits {
     /// Share against a higher generating class.
-    pub(super) share: f64,
+    share: f64,
     /// Share against a generating class of the same class; 0.0 holds the prompt until that
     /// class's answers are done.
-    pub(super) share_same: f64,
+    share_same: f64,
     /// A prompt with at most this many tokens left is not held to `share_same`.
-    pub(super) same_free: usize,
+    same_free: usize,
     /// Lower classes' decode steps also stay within the share while a higher class generates.
-    pub(super) decode_share: bool,
+    decode_share: bool,
 }
 
 impl ShareLimits {
-    /// `share` and a non-zero `share_same` must be in 0.01..=0.9.
+    /// `share` and a non-zero `share_same` must be in 0.01..=0.9; `share_same` of 0.0 or less
+    /// turns the same-class share off.
     pub(super) fn new(
         share: f64,
         share_same: f64,
@@ -395,7 +420,7 @@ impl ShareLimits {
 
 /// Time accounts of one contention regime: what prompt pieces and decode steps used while the
 /// top class generates. The regime resets when the top generating class changes, so a share
-/// never piles up across regimes.
+/// never piles up across regimes. [`ShareAccounts::record_step`] is the one way time enters.
 #[derive(Debug, Default)]
 pub(super) struct ShareAccounts {
     hi_last: Option<ClassPriority>,
@@ -403,15 +428,31 @@ pub(super) struct ShareAccounts {
     prompt_us: u64,
     /// Time decode steps spent while contending.
     decode_us: u64,
+    /// Moving average of a decode step of the top class alone; the yardstick for how much of a
+    /// joint step is the other classes' time.
+    solo_us: f64,
     /// The lower classes' part of the prompt time.
     lower_prompt_us: u64,
     /// The lower classes' part of the decode time.
     lower_decode_us: u64,
 }
 
+/// One engine step, as [`ShareAccounts::record_step`] accounts it.
+pub(super) struct StepRecord {
+    /// Wall time of the step.
+    pub(super) dt_us: u64,
+    /// The step ran a prompt piece of this class (`None`: it was a decode step).
+    pub(super) piece: Option<ClassPriority>,
+    /// The decode step carried lower-class sequences next to a higher class's.
+    pub(super) joint_lower: bool,
+    /// Lower-class sequences and all sequences of the decode step (for the joint-step split).
+    pub(super) n_lower: u32,
+    pub(super) n_all: u32,
+}
+
 impl ShareAccounts {
     /// Starts the accounts over when `hi` differs from the regime's class.
-    pub(super) fn regime(&mut self, hi: Option<ClassPriority>) {
+    fn regime(&mut self, hi: Option<ClassPriority>) {
         if self.hi_last != hi {
             *self = Self {
                 hi_last: hi,
@@ -420,17 +461,65 @@ impl ShareAccounts {
         }
     }
 
-    pub(super) fn record_prompt(&mut self, dt_us: u64, lower_class: bool) {
-        self.prompt_us += dt_us;
-        if lower_class {
-            self.lower_prompt_us += dt_us;
+    /// Accounts one engine step against the classes it shared the engine with. The regime
+    /// restarts when the top generating class changes; with nothing contending the accounts
+    /// start from zero, so a class decoding alone never earns a debt for the prompts that
+    /// follow it.
+    pub(super) fn record_step(
+        &mut self,
+        slots: &[SlotInfo<'_>],
+        limits: &ShareLimits,
+        step: StepRecord,
+    ) {
+        let hi = top_generating(slots);
+        self.regime(hi);
+        let Some(hi) = hi else {
+            return;
+        };
+        let contends = |prio: ClassPriority| prio < hi || (prio == hi && limits.share_same > 0.0);
+        let any_pending = slots.iter().any(|s| s.piece_pending);
+        if !any_pending && !lower_prompt_waiting(slots, limits, hi) {
+            self.prompt_us = 0;
+            self.decode_us = 0;
+            return;
         }
-    }
-
-    pub(super) fn record_decode(&mut self, dt_us: u64, lower_class: bool) {
-        self.decode_us += dt_us;
-        if lower_class {
-            self.lower_decode_us += dt_us;
+        match step.piece {
+            Some(prio) if contends(prio) => {
+                self.prompt_us += step.dt_us;
+                if prio < hi {
+                    self.lower_prompt_us += step.dt_us;
+                }
+            }
+            None => {
+                if step.joint_lower && self.solo_us > 0.0 {
+                    // a joint step: what it took beyond the higher class's own step is the
+                    // others' time (at least half their sequences' part of it, so an
+                    // overestimated solo step cannot let them join for free)
+                    let sequences =
+                        if step.n_all > 0 { step.dt_us * u64::from(step.n_lower) / (2 * u64::from(step.n_all)) } else { 0 };
+                    let beyond = (step.dt_us as f64 - self.solo_us) as i64;
+                    let others = sequences.max(beyond.max(0) as u64).min(step.dt_us);
+                    self.prompt_us += others;
+                    self.decode_us += step.dt_us - others;
+                    if lower_class_prompt(slots, hi) {
+                        self.lower_decode_us += others;
+                    } else {
+                        self.lower_prompt_us = 0;
+                        self.lower_decode_us = 0;
+                    }
+                } else {
+                    self.decode_us += step.dt_us;
+                    if !step.joint_lower {
+                        self.solo_us = if self.solo_us > 0.0 {
+                            0.9 * self.solo_us + 0.1 * step.dt_us as f64
+                        } else {
+                            step.dt_us as f64
+                        };
+                    }
+                }
+            }
+            // a piece of a class that does not share the engine with `hi` is not contention
+            Some(_) => {}
         }
     }
 
@@ -552,6 +641,14 @@ pub(super) fn lower_prompt_waiting(
     false
 }
 
+/// Is a prompt of a class lower than `hi` waiting or pending?
+fn lower_class_prompt(slots: &[SlotInfo<'_>], hi: ClassPriority) -> bool {
+    slots.iter().any(|s| {
+        (s.piece_pending || matches!(s.run, SlotRun::PromptQueued | SlotRun::PromptRunning))
+            && s.task_priority < hi
+    })
+}
+
 /// Does slot `a`'s prompt go before slot `b`'s, of the same class? A prompt whose rest fits in
 /// one piece goes first (fewest tokens left first), then a prompt that has not started, then the
 /// one whose last piece is oldest; ties: the older request. `piece_cap` is the token capacity of
@@ -589,10 +686,14 @@ pub(super) fn prompt_turn_before(
 
 /// Picks the slot whose prompt piece runs next among the slots with a prompt in progress.
 ///
-/// The top class's prompt goes first, even between the pieces of another prompt (each piece is
-/// computed the same way whenever it runs). With `hold_prompts` a lower class's prompt also waits
-/// while a higher class generates, so that class's decode is never paused by it. Ties: a prompt
-/// of a higher class, then [`prompt_turn_before`].
+/// With client classes: the top class's prompt goes first, even between the pieces of another
+/// prompt (each piece is computed the same way whenever it runs); ties between prompts of one
+/// class go to turn order with `turns`, else to a prompt already being read, then the older
+/// request. With `hold_prompts` a lower class's prompt also waits while a higher class generates,
+/// so that class's decode is never paused by it.
+///
+/// Without classes: with `turns`, the turn order alone; without, the first prompt already being
+/// read by slot index, else the first waiting one.
 pub(super) fn pick_prompt_piece(
     slots: &[SlotInfo<'_>],
     classes: &ClientClasses,
@@ -601,35 +702,51 @@ pub(super) fn pick_prompt_piece(
     short_first: bool,
     piece_cap: usize,
 ) -> Option<usize> {
-    let top_gen = if hold_prompts && classes.enabled() {
-        top_generating(slots)
-    } else {
-        None
+    let candidates = || {
+        slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s.run, SlotRun::PromptQueued | SlotRun::PromptRunning))
     };
-    let mut best: Option<usize> = None;
-    for (i, slot) in slots.iter().enumerate() {
-        if !matches!(slot.run, SlotRun::PromptQueued | SlotRun::PromptRunning) {
-            continue;
+    if classes.enabled() {
+        let top_gen = if hold_prompts { top_generating(slots) } else { None };
+        let mut best: Option<usize> = None;
+        for (i, slot) in candidates() {
+            if top_gen.is_some_and(|hi| slot.task_priority < hi) {
+                continue;
+            }
+            let takes = best.is_none_or(|cur| {
+                let c = &slots[cur];
+                slot.task_priority > c.task_priority
+                    || (slot.task_priority == c.task_priority
+                        && if turns {
+                            prompt_turn_before(short_first, slot, c, piece_cap)
+                        } else {
+                            (slot.run == SlotRun::PromptRunning && c.run != SlotRun::PromptRunning)
+                                || (slot.run == c.run && slot.task_seq < c.task_seq)
+                        })
+            });
+            if takes {
+                best = Some(i);
+            }
         }
-        if top_gen.is_some_and(|hi| slot.task_priority < hi) {
-            continue;
-        }
-        let takes = best.is_none_or(|cur| {
-            let c = &slots[cur];
-            slot.task_priority > c.task_priority
-                || (slot.task_priority == c.task_priority
-                    && if turns {
-                        prompt_turn_before(short_first, slot, c, piece_cap)
-                    } else {
-                        (slot.piece_pending && !c.piece_pending)
-                            || (slot.piece_pending == c.piece_pending && slot.task_seq < c.task_seq)
-                    })
-        });
-        if takes {
-            best = Some(i);
-        }
+        best
+    } else if turns {
+        candidates()
+            .reduce(|best, cur| {
+                if prompt_turn_before(short_first, cur.1, best.1, piece_cap) {
+                    cur
+                } else {
+                    best
+                }
+            })
+            .map(|(i, _)| i)
+    } else {
+        candidates()
+            .find(|(_, s)| s.run == SlotRun::PromptRunning)
+            .or_else(|| candidates().find(|(_, s)| s.run == SlotRun::PromptQueued))
+            .map(|(i, _)| i)
     }
-    best
 }
 
 #[cfg(test)]
