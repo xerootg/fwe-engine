@@ -182,7 +182,7 @@ fn print_usage() {
         "  bench-hc-mix [--ks 1,8,16,32] [--iters N] [--warmup N] [--events] [--merged]  Benchmark the fused CUDA HC mix on Qwen4-35B-A3B shapes"
     );
     println!(
-        "  generate <path.gguf|bundle-dir> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs (--expert-bank-mib N | --expert-bank-records N)]"
+        "  generate <path.gguf|bundle-dir> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]"
     );
     println!(
         "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
@@ -1040,7 +1040,7 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
 }
 
 /// How `fwe generate` is called, for the errors that refuse its arguments.
-const GENERATE_USAGE: &str = "usage: fwe generate <path.gguf> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs (--expert-bank-mib N | --expert-bank-records N)]";
+const GENERATE_USAGE: &str = "usage: fwe generate <path.gguf> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]";
 
 pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn std::error::Error>> {
     if args.is_empty() {
@@ -1072,6 +1072,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut expert_store: Option<String> = None;
     let mut expert_bank_mib: Option<NonZeroU64> = None;
     let mut expert_bank_records: Option<NonZeroU32> = None;
+    let mut expert_bank_lru = false;
     let mut call_trace: Option<String> = None;
 
     let mut i = 1usize;
@@ -1208,6 +1209,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                         })?,
                 );
             }
+            "--expert-bank-lru" => expert_bank_lru = true,
             "--expert-bank-records" => {
                 i += 1;
                 expert_bank_records = Some(
@@ -1258,9 +1260,11 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     }
     let fpga_cfg =
         FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k, fpga_prefill)?;
-    if expert_store.is_none() && (expert_bank_mib.is_some() || expert_bank_records.is_some()) {
+    if expert_store.is_none()
+        && (expert_bank_mib.is_some() || expert_bank_records.is_some() || expert_bank_lru)
+    {
         return Err(
-            "`--expert-bank-mib` and `--expert-bank-records` size the bank of `--expert-store`"
+            "`--expert-bank-mib` and `--expert-bank-records` size, and `--expert-bank-lru` chooses, the bank of `--expert-store`"
                 .into(),
         );
     }
@@ -1272,6 +1276,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                 PathBuf::from(path),
                 expert_bank_mib,
                 expert_bank_records,
+                expert_bank_lru,
             )
             .map_err(|why| format!("{why}\n{GENERATE_USAGE}"))?,
         ),

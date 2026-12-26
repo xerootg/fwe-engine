@@ -2606,6 +2606,7 @@ pub(crate) mod tests {
             dir.path().join("unused.k3xs"),
             None,
             std::num::NonZeroU32::new(1),
+            false,
         )?;
         let q35_path = dir.path().join("store_refused_q35.gguf");
         crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
