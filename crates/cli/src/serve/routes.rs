@@ -16,6 +16,7 @@ use super::http::{
     write_bytes_response, write_empty_cors, write_json_response, write_sse_chunk,
     write_sse_headers, write_sse_json,
 };
+use super::signals::{ModelIdentity, PrefixChain, signals_body};
 use super::slot::{GenerationOutcome, GenerationRequest, StreamDelta};
 use super::{EnqueuedJob, InferenceJob, READ_TIMEOUT, SharedState, StreamEvent, WRITE_TIMEOUT};
 
@@ -90,7 +91,13 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
 
     let is_api_route = matches!(
         route,
-        "/v1/models" | "/models" | "/props" | "/slots" | "/v1/chat/completions" | "/v1/completions"
+        "/v1/models"
+            | "/models"
+            | "/props"
+            | "/slots"
+            | "/fwe/v1/signals"
+            | "/v1/chat/completions"
+            | "/v1/completions"
     );
 
     if is_api_route && !is_authorized(&req, state.cfg.api_key.as_deref()) {
@@ -147,6 +154,31 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
             let body = Value::Array(slots);
             let _ = write_json_response(&mut stream, 200, "OK", &body);
         }
+        ("GET", "/fwe/v1/signals") => {
+            // A poisoned lock still carries usable data; neither guard has a panic path.
+            let chains = state
+                .slot_chains
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let rates = state
+                .rates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let identity = ModelIdentity {
+                id: &state.cfg.model_alias,
+                weights: &state.cfg.model_weights,
+                order_id: state.cfg.order_id.as_deref(),
+            };
+            let body = signals_body(
+                &identity,
+                state.cfg.slot.max_seq_len,
+                &state.slot_signals,
+                |i| chains.get(i).cloned().flatten(),
+                &rates,
+                state.queue_depth.load(Ordering::Acquire),
+            );
+            let _ = write_json_response(&mut stream, 200, "OK", &body);
+        }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(state, &req, &mut stream);
         }
@@ -171,6 +203,8 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
 
 struct CompletionJobSpec {
     prompt_tokens: Vec<u32>,
+    /// The chat request's message-boundary prefix chain; `None` for raw completions.
+    chain: Option<PrefixChain>,
     max_tokens: usize,
     sampling: SamplingParams,
     splitter: StreamContentSplitter,
@@ -291,7 +325,8 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         }
     };
 
-    let prompt_tokens = rendered.encode(&state.tokenizer);
+    let (prompt_tokens, message_tokens) = rendered.encode_with_message_boundaries(&state.tokenizer);
+    let chain = PrefixChain::compute(&parsed.messages, &message_tokens);
     let stops = parsed
         .stop
         .map(crate::chat::StopParam::into_vec)
@@ -313,6 +348,7 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         stream,
         CompletionJobSpec {
             prompt_tokens,
+            chain: Some(chain),
             max_tokens,
             sampling,
             splitter,
@@ -383,6 +419,7 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
         stream,
         CompletionJobSpec {
             prompt_tokens,
+            chain: None,
             max_tokens,
             sampling,
             splitter,
@@ -779,6 +816,7 @@ fn enqueue_inference_job(
             sampling: spec.sampling,
             splitter: spec.splitter,
         },
+        chain: spec.chain,
         cancel: Arc::clone(&cancel),
         event_tx,
     };
@@ -801,5 +839,6 @@ fn enqueue_inference_job(
             "inference worker is shutting down",
         ),
     })?;
+    state.queue_depth.fetch_add(1, Ordering::AcqRel);
     Ok(EnqueuedJob { events, cancel })
 }

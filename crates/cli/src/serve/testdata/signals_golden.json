@@ -1,0 +1,36 @@
+{
+  "draining": false,
+  "model": {
+    "id": "qwen3.8-27b",
+    "order_id": "ggml-cpu-neon@028082ef8",
+    "weights": "0123456789abcdef"
+  },
+  "queue_depth": 0,
+  "rates": {
+    "decode_tok_s": [],
+    "prefill_tok_s": null
+  },
+  "schema_version": 1,
+  "slots": [
+    {
+      "cached_tokens": 88,
+      "id": 0,
+      "n_ctx": 32768,
+      "prefix": {
+        "hashes": [
+          10587036409897751839,
+          2929201674245318745,
+          14968644015810827120,
+          4464779520548640083
+        ],
+        "tokens": [
+          16,
+          40,
+          88,
+          124
+        ]
+      },
+      "state": "idle"
+    }
+  ]
+}

@@ -29,12 +29,14 @@ use crate::gguf_model::FpgaSplitConfig;
 mod fake;
 mod http;
 mod routes;
+mod signals;
 mod slot;
 #[cfg(test)]
 mod tests;
 
 use http::write_json_response;
 use routes::handle_connection;
+use signals::{PrefixChain, RateTracker, SLOT_DECODE, SLOT_IDLE, SLOT_PREFILL, SlotSignals};
 use slot::{
     GenerationOutcome, GenerationRequest, ModelSlot, SeqId, SlotEngine, SlotSettings, StepStatus,
     StreamDelta,
@@ -51,6 +53,10 @@ const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 struct ServerConfig {
     model_alias: String,
     model_path_label: String,
+    /// The weights-identity digest and arithmetic-order id the signals endpoint reports
+    /// (`§Weights identity and arithmetic order` of `docs/spec/scheduler-signals.md`).
+    model_weights: String,
+    order_id: Option<String>,
     /// Decode settings; the slot gets its copy from here, the HTTP side reads the context size.
     slot: SlotSettings,
     /// Conversations decoded at once (`--parallel`).
@@ -68,6 +74,9 @@ enum StreamEvent {
 
 struct InferenceJob {
     request: GenerationRequest,
+    /// The request's message-boundary prefix chain, `None` when the prompt had no message
+    /// structure (raw completions).
+    chain: Option<PrefixChain>,
     cancel: Arc<AtomicBool>,
     event_tx: mpsc::SyncSender<StreamEvent>,
 }
@@ -84,6 +93,15 @@ struct SharedState {
     job_tx: Mutex<mpsc::SyncSender<InferenceJob>>,
     /// Whether each conversation (`0..parallel`) is serving a request.
     slot_busy: Box<[AtomicBool]>,
+    /// Live per-conversation signals the slot worker publishes for the signals endpoint.
+    slot_signals: SlotSignals,
+    /// Each conversation's resident prefix chain, replaced at admission and cleared when
+    /// the conversation's cache is dropped.
+    slot_chains: Mutex<Vec<Option<PrefixChain>>>,
+    /// Measured throughput rates (`§Rate semantics`).
+    rates: Mutex<RateTracker>,
+    /// Requests admitted by the HTTP layer that wait for a free conversation slot.
+    queue_depth: AtomicUsize,
     active_conns: AtomicUsize,
     request_counter: AtomicU64,
 }
@@ -314,6 +332,8 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let (arch, checkpoint) = ModelCheckpoint::open(gguf_path)?;
     let _ = registry.resolve(&arch)?;
     let dialect = select_chat_dialect(&arch)?;
+    let model_weights = signals::weights_identity(&checkpoint, &arch);
+    let order_id = serve_order_id(gpu_vram_bytes > 0, fpga_cfg.is_some());
     let LoadedEngine {
         tokenizer,
         engine,
@@ -377,6 +397,8 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let cfg = ServerConfig {
         model_alias,
         model_path_label,
+        model_weights,
+        order_id,
         slot: SlotSettings {
             max_seq_len,
             use_mtp,
@@ -414,12 +436,18 @@ fn start_http(
 ) -> io::Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>)> {
     let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_QUEUED_JOBS);
     let slot_busy = (0..cfg.parallel).map(|_| AtomicBool::new(false)).collect();
+    let slot_signals = SlotSignals::new(cfg.parallel);
+    let slot_chains = Mutex::new((0..cfg.parallel).map(|_| None).collect::<Vec<_>>());
     let shared = Arc::new(SharedState {
         cfg,
         tokenizer,
         dialect,
         job_tx: Mutex::new(job_tx),
         slot_busy,
+        slot_signals,
+        slot_chains,
+        rates: Mutex::new(RateTracker::default()),
+        queue_depth: AtomicUsize::new(0),
         active_conns: AtomicUsize::new(0),
         request_counter: AtomicU64::new(1),
     });
@@ -475,6 +503,10 @@ struct ActiveJob {
     event_tx: mpsc::SyncSender<StreamEvent>,
     /// Events the client's channel had no room for yet, oldest first.
     backlog: VecDeque<StreamEvent>,
+    /// Rounds the request spent decoding and the sum of active-conversation counts over
+    /// them, for the average-concurrency figure the decode rate is recorded under.
+    busy_rounds: u64,
+    busy_sum: u64,
 }
 
 impl ActiveJob {
@@ -526,29 +558,42 @@ fn run_slot_worker(
                 jobs.try_recv()
             };
             let job = match next {
-                Ok(job) => job,
+                Ok(job) => {
+                    shared.queue_depth.fetch_sub(1, Ordering::AcqRel);
+                    job
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     open = false;
                     break;
                 }
             };
-            if job.cancel.load(Ordering::Acquire) {
+            let InferenceJob {
+                request,
+                chain,
+                cancel,
+                event_tx,
+            } = job;
+            if cancel.load(Ordering::Acquire) {
                 continue;
             }
-            match engine.admit(job.request) {
+            match engine.admit(request) {
                 Ok(seq) => {
                     set_busy(shared, seq, true);
+                    set_slot_chain(shared, seq, chain);
+                    publish_slot_state(shared, engine, seq);
                     free -= 1;
                     active.push(ActiveJob {
                         seq: Some(seq),
-                        cancel: job.cancel,
-                        event_tx: job.event_tx,
+                        cancel,
+                        event_tx,
                         backlog: VecDeque::new(),
+                        busy_rounds: 0,
+                        busy_sum: 0,
                     });
                 }
                 Err(err) => {
-                    let _ = job.event_tx.send(StreamEvent::Finished(Err(err)));
+                    let _ = event_tx.send(StreamEvent::Finished(Err(err)));
                 }
             }
         }
@@ -558,6 +603,7 @@ fn run_slot_worker(
             }
             return;
         }
+        let round_busy = active.iter().filter(|job| job.seq.is_some()).count();
         let mut moved = false;
         active.retain_mut(|job| {
             if !job.flush() {
@@ -573,6 +619,14 @@ fn run_slot_worker(
             });
             let outcome = match status {
                 Ok(StepStatus::Running) => {
+                    if let Some(state) = engine.conversation_state(seq)
+                        && state.busy
+                        && !state.prefilling
+                    {
+                        job.busy_sum += round_busy as u64;
+                        job.busy_rounds += 1;
+                    }
+                    publish_slot_state(shared, engine, seq);
                     job.flush();
                     return true;
                 }
@@ -584,6 +638,13 @@ fn run_slot_worker(
             };
             set_busy(shared, seq, false);
             job.seq = None;
+            match &outcome {
+                Ok(out) => {
+                    publish_retired_slot(shared, engine, seq);
+                    record_rates(shared, out, round_busy, job.busy_rounds, job.busy_sum);
+                }
+                Err(_) => clear_slot_signals(shared, seq),
+            }
             job.backlog.push_back(StreamEvent::Finished(outcome));
             !job.flush()
         });
@@ -597,4 +658,112 @@ fn set_busy(shared: &SharedState, seq: SeqId, busy: bool) {
     if let Some(flag) = shared.slot_busy.get(seq) {
         flag.store(busy, Ordering::Release);
     }
+}
+
+/// Stores the incoming request's prefix chain as conversation `seq`'s resident chain
+/// (`§Prefix chain`: the chain is replaced when a request is admitted).
+fn set_slot_chain(shared: &SharedState, seq: SeqId, chain: Option<PrefixChain>) {
+    if let Ok(mut chains) = shared.slot_chains.lock()
+        && let Some(slot) = chains.get_mut(seq)
+    {
+        *slot = chain;
+    }
+}
+
+/// Publishes conversation `seq`'s live state (phase and resident token count) from the
+/// engine to the atomics the HTTP side reads.
+fn publish_slot_state(shared: &SharedState, engine: &dyn SlotEngine, seq: SeqId) {
+    let Some(state) = engine.conversation_state(seq) else {
+        return;
+    };
+    let phase = if !state.busy {
+        SLOT_IDLE
+    } else if state.prefilling {
+        SLOT_PREFILL
+    } else {
+        SLOT_DECODE
+    };
+    if let Some(p) = shared.slot_signals.phase.get(seq) {
+        p.store(phase, Ordering::Release);
+    }
+    if let Some(c) = shared.slot_signals.cached_tokens.get(seq) {
+        c.store(state.resident_tokens, Ordering::Release);
+    }
+}
+
+/// Marks conversation `seq` idle after its request retired. Its KV stays resident for
+/// prefix reuse, so the token count is whatever the engine still reports (0 for an
+/// engine that dropped the conversation's state entirely).
+fn publish_retired_slot(shared: &SharedState, engine: &dyn SlotEngine, seq: SeqId) {
+    if let Some(p) = shared.slot_signals.phase.get(seq) {
+        p.store(SLOT_IDLE, Ordering::Release);
+    }
+    let resident = engine
+        .conversation_state(seq)
+        .map_or(0, |state| state.resident_tokens);
+    if let Some(c) = shared.slot_signals.cached_tokens.get(seq) {
+        c.store(resident, Ordering::Release);
+    }
+}
+
+/// Clears a conversation's signals after its cache was dropped (a failed request).
+fn clear_slot_signals(shared: &SharedState, seq: SeqId) {
+    if let Some(p) = shared.slot_signals.phase.get(seq) {
+        p.store(SLOT_IDLE, Ordering::Release);
+    }
+    if let Some(c) = shared.slot_signals.cached_tokens.get(seq) {
+        c.store(0, Ordering::Release);
+    }
+    set_slot_chain(shared, seq, None);
+}
+
+/// Records one finished request's measured rates (`§Rate semantics`). `fallback_busy` is
+/// the conversation count when the request never observed a decode round (it decoded in
+/// its final step); otherwise the average over its decode rounds is used.
+fn record_rates(
+    shared: &SharedState,
+    outcome: &GenerationOutcome,
+    fallback_busy: usize,
+    busy_rounds: u64,
+    busy_sum: u64,
+) {
+    let timings = &outcome.timings;
+    // A poisoned mutex still carries usable data; the tracker has no panic path.
+    let mut rates = shared
+        .rates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if timings.prompt_n > 0 && timings.prompt_ms > 0.0 {
+        rates.record_prefill(timings.prompt_per_second);
+    }
+    if timings.predicted_n > 0 && timings.predicted_ms > 0.0 {
+        let busy = if busy_rounds > 0 {
+            ((busy_sum as f64 / busy_rounds as f64).round() as usize).max(1)
+        } else {
+            fallback_busy.max(1)
+        };
+        rates.record_decode(busy, timings.predicted_per_second);
+    }
+}
+
+/// The canonical arithmetic-order id the server computes in (`§Weights identity and
+/// arithmetic order`): the execution backend's own reference-order identifier, or `None`
+/// when the server cannot name a single order for its compute. GPU placement and the
+/// CPU fallback follow the same backend-to-order mapping the probe command reports;
+/// the FPGA row-split mixes CPU and FPGA compute without one declared order.
+fn serve_order_id(gpu_vram: bool, fpga_split: bool) -> Option<String> {
+    if fpga_split {
+        return None;
+    }
+    if gpu_vram {
+        #[cfg(feature = "cuda")]
+        {
+            return Some(fwe_backend_cuda::REFERENCE_ORDER.order_id().to_owned());
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            return None;
+        }
+    }
+    Some(fwe_backend_cpu::REFERENCE_ORDER.order_id().to_owned())
 }

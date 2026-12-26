@@ -153,10 +153,18 @@ pub(crate) struct PromptSegment {
     pub(crate) parse_special: bool,
 }
 
-/// Rendered Qwen3.8 ChatML prompt segments plus metadata needed by the output splitter.
+/// Rendered Qwen3.8 ChatML prompt segments plus metadata needed by the output splitter and
+/// the signals prefix chain.
 #[derive(Debug, Clone)]
 pub(crate) struct RenderedChatPrompt {
     pub(crate) segments: Vec<PromptSegment>,
+    /// Per request message: the number of segments that lie wholly within that message's
+    /// rendered block and everything before it. Consecutive template segments merge in the
+    /// renderer, so a message's closing template can share a segment with the next message's
+    /// opener; that shared segment is counted with the later message, which makes the counts
+    /// exact except for a few template tokens at each boundary (they never overcount). The
+    /// merged leading system/developer group reports one shared boundary — the merged block's.
+    pub(crate) message_end_segments: Vec<usize>,
     pub(crate) started_in_think: bool,
     pub(crate) has_tools: bool,
     pub(crate) tool_schemas: ToolParamSchemas,
@@ -164,15 +172,32 @@ pub(crate) struct RenderedChatPrompt {
 
 impl RenderedChatPrompt {
     /// Encodes all segments into token IDs, enabling special-token parsing strictly for trusted
-    /// template syntax and disabling it for untrusted user/tool/assistant text payloads.
-    pub(crate) fn encode(&self, tokenizer: &BpeTokenizer) -> Vec<u32> {
+    /// template syntax and disabling it for untrusted user/tool/assistant text payloads, and
+    /// returns the cumulative token count at each request message's boundary in the same pass
+    /// (`message_end_segments` order).
+    pub(crate) fn encode_with_message_boundaries(
+        &self,
+        tokenizer: &BpeTokenizer,
+    ) -> (Vec<u32>, Vec<usize>) {
         let mut out = Vec::new();
-        for seg in &self.segments {
+        let mut counts = Vec::with_capacity(self.message_end_segments.len());
+        let mut next_end = 0usize;
+        for (seg_idx, seg) in self.segments.iter().enumerate() {
+            while next_end < self.message_end_segments.len()
+                && self.message_end_segments[next_end] == seg_idx
+            {
+                counts.push(out.len());
+                next_end += 1;
+            }
             if !seg.text.is_empty() {
                 out.extend(tokenizer.encode(&seg.text, seg.parse_special));
             }
         }
-        out
+        while next_end < self.message_end_segments.len() {
+            counts.push(out.len());
+            next_end += 1;
+        }
+        (out, counts)
     }
 
     #[cfg(test)]
@@ -363,6 +388,11 @@ pub(crate) fn render_qwen38_chat_prompt(
     }
 
     let mut segs: Vec<PromptSegment> = Vec::with_capacity(req.messages.len() * 4 + 8);
+    // Per-message boundary bookkeeping (`message_end_segments` in the result): leading
+    // system messages share the merged block's boundary, closed out by the first push
+    // that follows them.
+    let mut message_ends: Vec<usize> = vec![0; req.messages.len()];
+    let mut pending_system: Vec<usize> = (0..num_sys).collect();
     let tools_slice = req.tools.as_deref().unwrap_or(&[]);
     let has_tools = !tools_slice.is_empty();
     let tool_schemas = extract_tool_schemas(tools_slice);
@@ -429,6 +459,21 @@ pub(crate) fn render_qwen38_chat_prompt(
 
     for (idx, msg) in req.messages.iter().enumerate().skip(num_sys) {
         let content_raw = render_content(msg.content.as_ref())?;
+        // The renderer merges consecutive template segments, so the previous message's
+        // closing template can share a segment with this message's opener. That shared
+        // segment lies beyond the previous message's exact boundary: retract it, and close
+        // out any leading system messages, which all report the merged block's boundary.
+        let prev_boundary = if segs.last().is_some_and(|s| s.parse_special) {
+            segs.len() - 1
+        } else {
+            segs.len()
+        };
+        for sys_idx in pending_system.drain(..) {
+            message_ends[sys_idx] = prev_boundary;
+        }
+        if idx > num_sys {
+            message_ends[idx - 1] = prev_boundary;
+        }
         match msg.role.as_str() {
             "system" | "developer" => {
                 return Err("system/developer messages must appear at the beginning".to_owned());
@@ -536,6 +581,22 @@ pub(crate) fn render_qwen38_chat_prompt(
                 return Err(format!("unsupported message role `{other}`"));
             }
         }
+        message_ends[idx] = segs.len();
+    }
+
+    // Close out the final message (and any leading system group when every message is a
+    // system message) against the generation template, which can also share its opener
+    // segment with the last message's closing template.
+    let last_boundary = if segs.last().is_some_and(|s| s.parse_special) {
+        segs.len() - 1
+    } else {
+        segs.len()
+    };
+    for sys_idx in pending_system.drain(..) {
+        message_ends[sys_idx] = last_boundary;
+    }
+    if req.messages.len() > num_sys {
+        message_ends[req.messages.len() - 1] = last_boundary;
     }
 
     push_template(&mut segs, "<|im_start|>assistant\n");
@@ -547,6 +608,7 @@ pub(crate) fn render_qwen38_chat_prompt(
 
     Ok(RenderedChatPrompt {
         segments: segs,
+        message_end_segments: message_ends,
         started_in_think: enable_thinking,
         has_tools,
         tool_schemas,

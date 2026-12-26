@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::slot::{
-    GenerationOutcome, GenerationRequest, SeqId, SlotEngine, StepStatus, StreamDelta, TimingsOut,
+    GenerationOutcome, GenerationRequest, SeqId, SlotConversationState, SlotEngine, StepStatus,
+    StreamDelta, TimingsOut,
 };
 use crate::chat::ToolCallOut;
 
@@ -202,6 +203,15 @@ impl SlotEngine for FakeEngine {
             hit_stop_or_eos: conv.hit_stop,
             tool_calls: conv.tool_calls,
             timings,
+        })
+    }
+
+    fn conversation_state(&self, seq: SeqId) -> Option<SlotConversationState> {
+        let conv = self.conversations.get(seq).and_then(Option::as_ref)?;
+        Some(SlotConversationState {
+            busy: true,
+            prefilling: false,
+            resident_tokens: conv.request.prompt_tokens.len(),
         })
     }
 }

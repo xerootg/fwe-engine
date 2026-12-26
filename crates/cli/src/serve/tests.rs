@@ -47,6 +47,8 @@ fn start_shared(
     let cfg = ServerConfig {
         model_alias: "fake".to_owned(),
         model_path_label: "fake.gguf".to_owned(),
+        model_weights: "0123456789abcdef".to_owned(),
+        order_id: Some("ggml-cpu-neon@028082ef8".to_owned()),
         slot: SlotSettings {
             max_seq_len: 4096,
             use_mtp: false,
@@ -115,6 +117,11 @@ fn chat_body(stream: bool, max_tokens: usize) -> Value {
     })
 }
 
+fn get(path: &str, key: Option<&str>) -> String {
+    let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n")
+}
+
 #[test]
 fn chat_completion_returns_the_scripted_text() -> TestResult {
     let (engine, log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO, 1);
@@ -138,6 +145,95 @@ fn chat_completion_returns_the_scripted_text() -> TestResult {
         json!(prompts[0].len()),
         "usage reports the prompt the slot received"
     );
+    Ok(())
+}
+
+#[test]
+fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 2);
+    let addr = start(engine)?;
+
+    // Authentication is identical to /slots: closed when the server runs with a key.
+    let (status, _) = split_response(&exchange(addr, &get("/fwe/v1/signals", None))?)?;
+    assert_eq!(status, 401);
+
+    let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{body}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["model"]["id"], "fake");
+    assert_eq!(parsed["model"]["weights"], "0123456789abcdef");
+    assert_eq!(parsed["model"]["order_id"], "ggml-cpu-neon@028082ef8");
+    assert_eq!(parsed["queue_depth"], 0);
+    assert!(parsed["rates"]["prefill_tok_s"].is_null());
+    let slots = parsed["slots"].as_array().ok_or("slots is not an array")?;
+    assert_eq!(slots.len(), 2);
+    assert!(
+        slots
+            .iter()
+            .all(|s| s["state"] == "idle" && s["prefix"].is_null())
+    );
+
+    // A chat completion leaves its conversation's message-boundary chain resident.
+    let two_turn = json!({
+        "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "system", "content": "stay short"},
+            {"role": "user", "content": "hello"}
+        ],
+        "max_tokens": 1,
+        "stream": false,
+        "chat_template_kwargs": {"enable_thinking": false},
+    });
+    let (status, _) = split_response(&exchange(
+        addr,
+        &post("/v1/chat/completions", &two_turn, Some(API_KEY)),
+    )?)?;
+    assert_eq!(status, 200);
+    let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{body}");
+    let parsed: Value = serde_json::from_str(body)?;
+    let slot0 = &parsed["slots"][0];
+    assert_eq!(slot0["state"], "idle");
+    let prefix = slot0["prefix"]
+        .as_object()
+        .ok_or("expected a resident prefix")?;
+    let hashes = prefix["hashes"]
+        .as_array()
+        .ok_or("hashes is not an array")?;
+    assert_eq!(hashes.len(), 3, "one chain hash per message");
+    let tokens = prefix["tokens"]
+        .as_array()
+        .ok_or("tokens is not an array")?;
+    assert_eq!(tokens.len(), 3);
+    assert_eq!(
+        tokens[0], tokens[1],
+        "both leading system messages report the merged block's boundary"
+    );
+    let merged_end = tokens[1].as_u64().ok_or("token counts must be numbers")?;
+    let user_end = tokens[2].as_u64().ok_or("token counts must be numbers")?;
+    assert!(
+        user_end > merged_end,
+        "the user message's boundary sits past the merged system block"
+    );
+
+    // A raw completion has no message structure: its admission clears the chain.
+    let (status, _) = split_response(&exchange(
+        addr,
+        &post(
+            "/v1/completions",
+            &json!({"prompt": "hello", "max_tokens": 1}),
+            Some(API_KEY),
+        ),
+    )?)?;
+    assert_eq!(status, 200);
+    let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{body}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert!(parsed["slots"][0]["prefix"].is_null());
     Ok(())
 }
 
@@ -585,6 +681,7 @@ fn queue_job(
     let cancel = Arc::new(AtomicBool::new(false));
     let job = InferenceJob {
         request: greedy_request(&[1, 2, 3], max_tokens),
+        chain: None,
         cancel: Arc::clone(&cancel),
         event_tx,
     };
@@ -695,6 +792,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
                         parse_special: true,
                     },
                 ],
+                message_end_segments: vec![3],
                 started_in_think: true,
                 has_tools,
                 tool_schemas: schemas,
@@ -755,6 +853,8 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
     let cfg = ServerConfig {
         model_alias: "bracket".to_owned(),
         model_path_label: "bracket.gguf".to_owned(),
+        model_weights: "0123456789abcdef".to_owned(),
+        order_id: Some("ggml-cpu-neon@028082ef8".to_owned()),
         slot: SlotSettings {
             max_seq_len: 4096,
             use_mtp: false,

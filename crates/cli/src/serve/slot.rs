@@ -91,6 +91,23 @@ pub(super) trait SlotEngine {
     /// Retiring a conversation that did not finish (a step failed) returns an error and drops
     /// its prompt-prefix cache.
     fn retire(&mut self, seq: SeqId) -> Result<GenerationOutcome, String>;
+
+    /// The conversation's live state for the signals endpoint: whether a request is in
+    /// flight and reading its prompt, and how many tokens are resident in the KV cache.
+    fn conversation_state(&self, seq: SeqId) -> Option<SlotConversationState>;
+}
+
+/// Live per-conversation state as [`SlotEngine::conversation_state`] reports it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SlotConversationState {
+    /// A request is in flight on the conversation.
+    pub(super) busy: bool,
+    /// The in-flight request is reading its prompt (not yet decoding).
+    pub(super) prefilling: bool,
+    /// Tokens resident in the conversation's KV cache: the exact sequence the engine
+    /// would extend if the next prompt continued it (prompt and generated tokens of the
+    /// request that produced the resident state).
+    pub(super) resident_tokens: usize,
 }
 
 /// Decode settings fixed at server start.
@@ -337,6 +354,16 @@ impl SlotEngine for ModelSlot {
             return Err("request did not finish".to_owned());
         }
         Ok(generation.outcome())
+    }
+
+    fn conversation_state(&self, seq: SeqId) -> Option<SlotConversationState> {
+        let conv = self.conversations.get(seq)?;
+        let phase = conv.generation.as_ref().map(|g| g.phase);
+        Some(SlotConversationState {
+            busy: phase.is_some(),
+            prefilling: matches!(phase, Some(Phase::Admitted) | Some(Phase::Prefill)),
+            resident_tokens: conv.committed_tokens.len(),
+        })
     }
 }
 
