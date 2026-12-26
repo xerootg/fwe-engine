@@ -29,6 +29,7 @@ use crate::gguf_model::FpgaSplitConfig;
 mod fake;
 mod http;
 mod routes;
+mod sched;
 mod slot;
 #[cfg(test)]
 mod tests;
