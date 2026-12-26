@@ -55,8 +55,8 @@ pub const QSA_BENCH_UNIT: KernelUnit =
         Err(_) => panic!("embedded qsa_bench.cu unit must be non-empty"),
     };
 
-/// Dense `IeeeLane32` GEMV over `Q8_1`-encoded activations for Q8_0, Q4_K, Q5_K, and Q6_K
-/// weights, K columns 1..=8.
+/// Dense `IeeeLane32` GEMV over `Q8_1`-encoded activations for all nine `IeeeDotWeight` weight
+/// types, K columns 1..=8.
 pub const GLM_MMVQ_UNIT: KernelUnit =
     match KernelUnit::new("glm_mmvq.cu", include_str!("../kernels/glm_mmvq.cu")) {
         Ok(unit) => unit,
@@ -99,7 +99,7 @@ pub const DEVICE_PROBE_INPUTS: [u32; 8] = [
 ];
 
 /// Every `extern "C" __global__` entry point exported across [`SHARED_KERNEL_UNITS`].
-pub const SHARED_ENTRY_POINTS: [&CStr; 28] = [
+pub const SHARED_ENTRY_POINTS: [&CStr; 33] = [
     c"fwe_gemv_f32_k_col",
     c"fwe_gemv_q8_0_k_col",
     c"fwe_gemv_iq4_nl_k_col",
@@ -128,6 +128,11 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 28] = [
     c"fwe_glm_gemv_q4_k_k_col",
     c"fwe_glm_gemv_q5_k_k_col",
     c"fwe_glm_gemv_q6_k_k_col",
+    c"fwe_glm_gemv_q2_k_k_col",
+    c"fwe_glm_gemv_q3_k_k_col",
+    c"fwe_glm_gemv_iq2_xs_k_col",
+    c"fwe_glm_gemv_iq3_xxs_k_col",
+    c"fwe_glm_gemv_iq4_xs_k_col",
 ];
 
 /// Required hardware lane width for every shared kernel unit in [`SHARED_KERNEL_UNITS`].
@@ -353,7 +358,7 @@ inline unsigned long long __ballot_sync(MaskT, int pred) {
         assert_eq!(hip.vendor(), GpuVendor::Hip);
         assert_eq!(cuda.units().len(), 4);
         assert_eq!(hip.units(), cuda.units());
-        assert_eq!(cuda.entry_points().len(), 28);
+        assert_eq!(cuda.entry_points().len(), 33);
         assert_eq!(hip.entry_points(), cuda.entry_points());
 
         let wave32 = MockTarget(32);

@@ -67,13 +67,15 @@ use crate::raii::{
 use crate::sys::{HipFunction, host_page_size_bytes};
 
 /// Native GGML quantization formats compiled in the shared GPU kernel bundle for HIP execution.
-pub const HIP_SUPPORTED_QUANTS: [QuantType; 10] = [
+pub const HIP_SUPPORTED_QUANTS: [QuantType; 12] = [
     QuantType::F32,
     QuantType::Q8_0,
     QuantType::Q2K,
+    QuantType::Q3K,
     QuantType::Q4K,
     QuantType::Q5K,
     QuantType::Q6K,
+    QuantType::Iq2Xs,
     QuantType::Iq3Xxs,
     QuantType::Iq3S,
     QuantType::Iq4Nl,
@@ -1481,7 +1483,6 @@ mod device_tests {
 
     use fwe_backend_gpu_kernels::GLM_MMVQ_UNIT;
     use fwe_core::digest::fork_fnv1a64_bytes;
-    use fwe_core::ggml_quant::QuantType as RowQuantType;
     use fwe_core::ieee_lane32::{
         IeeeDotWeight, q8_1_row_bytes, quantize_q8_1_row, vec_dot_ieee_lane32,
     };
@@ -1504,10 +1505,13 @@ mod device_tests {
     fn device_test_scratch_dir(
         required_bytes: u64,
     ) -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
+        // The env override deliberately bypasses the `required_bytes` capacity check: a window
+        // runner that pins a scratch filesystem has already sized it for the suite.
         if let Ok(dir) = std::env::var("FWE_HIP_TEST_SCRATCH_DIR")
             && !dir.trim().is_empty()
         {
-            return Ok(tempfile::tempdir_in(dir)?);
+            std::fs::create_dir_all(dir.trim())?;
+            return Ok(tempfile::tempdir_in(dir.trim())?);
         }
         let shm = std::path::Path::new("/dev/shm");
         if shm.is_dir() && fs_available_bytes(shm).is_some_and(|free| free >= required_bytes) {
@@ -1794,16 +1798,26 @@ mod device_tests {
         let q4_k_fn = hip.function(module, c"fwe_glm_gemv_q4_k_k_col")?;
         let q5_k_fn = hip.function(module, c"fwe_glm_gemv_q5_k_k_col")?;
         let q6_k_fn = hip.function(module, c"fwe_glm_gemv_q6_k_k_col")?;
+        let q2_k_fn = hip.function(module, c"fwe_glm_gemv_q2_k_k_col")?;
+        let q3_k_fn = hip.function(module, c"fwe_glm_gemv_q3_k_k_col")?;
+        let iq2_xs_fn = hip.function(module, c"fwe_glm_gemv_iq2_xs_k_col")?;
+        let iq3_xxs_fn = hip.function(module, c"fwe_glm_gemv_iq3_xxs_k_col")?;
+        let iq4_xs_fn = hip.function(module, c"fwe_glm_gemv_iq4_xs_k_col")?;
 
         const IN_DIM: usize = 512;
         const OUT_DIM: usize = 7;
         const MAX_K: usize = 8;
         const ROWS_PER_BLOCK: u32 = 4;
-        let cases: [(IeeeDotWeight, FnHandle); 4] = [
+        let cases: [(IeeeDotWeight, FnHandle); 9] = [
             (IeeeDotWeight::Q8_0, q8_0_fn),
             (IeeeDotWeight::Q4K, q4_k_fn),
             (IeeeDotWeight::Q5K, q5_k_fn),
             (IeeeDotWeight::Q6K, q6_k_fn),
+            (IeeeDotWeight::Q2K, q2_k_fn),
+            (IeeeDotWeight::Q3K, q3_k_fn),
+            (IeeeDotWeight::Iq2Xs, iq2_xs_fn),
+            (IeeeDotWeight::Iq3Xxs, iq3_xxs_fn),
+            (IeeeDotWeight::Iq4Xs, iq4_xs_fn),
         ];
 
         let mut acts = vec![0.0_f32; MAX_K * IN_DIM];
@@ -1820,6 +1834,32 @@ mod device_tests {
                 &mut y_q8_1[c * y_row_bytes..(c + 1) * y_row_bytes],
             )?;
         }
+        let iq2_grid_bytes: Vec<u8> = fwe_core::ggml_quant::IQ2XS_GRID
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let iq3_grid_bytes: Vec<u8> = fwe_core::ggml_quant::IQ3XXS_GRID
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let iq2_grid_host = hip.alloc_host(iq2_grid_bytes.len(), HostKind::Coherent)?;
+        hip.host_slice_mut(iq2_grid_host)?
+            .copy_from_slice(&iq2_grid_bytes);
+        let iq2_grid_ptr =
+            iq2_grid_host
+                .mapped_device_ptr()
+                .ok_or(BackendError::InvalidCapability(
+                    "the IQ2_XS grid requires a device-mapped coherent host buffer",
+                ))?;
+        let iq3_grid_host = hip.alloc_host(iq3_grid_bytes.len(), HostKind::Coherent)?;
+        hip.host_slice_mut(iq3_grid_host)?
+            .copy_from_slice(&iq3_grid_bytes);
+        let iq3_grid_ptr =
+            iq3_grid_host
+                .mapped_device_ptr()
+                .ok_or(BackendError::InvalidCapability(
+                    "the IQ3_XXS grid requires a device-mapped coherent host buffer",
+                ))?;
         let y_host = hip.alloc_host(y_q8_1.len(), HostKind::Coherent)?;
         hip.host_slice_mut(y_host)?.copy_from_slice(&y_q8_1);
         let y_ptr = y_host
@@ -1842,24 +1882,8 @@ mod device_tests {
                     1 => 0xac00,
                     _ => 0x0001,
                 };
-                match qtype {
-                    RowQuantType::Q8_0 => {
-                        for blk in row.as_chunks_mut::<34>().0 {
-                            blk[0..2].copy_from_slice(&scale_f16.to_le_bytes());
-                        }
-                    }
-                    RowQuantType::Q4K | RowQuantType::Q5K => {
-                        for sb in row.chunks_exact_mut(qtype.block_bytes()) {
-                            sb[0..2].copy_from_slice(&scale_f16.to_le_bytes());
-                            sb[2..4].copy_from_slice(&0x2800_u16.to_le_bytes());
-                        }
-                    }
-                    RowQuantType::Q6K => {
-                        for sb in row.chunks_exact_mut(qtype.block_bytes()) {
-                            sb[208..210].copy_from_slice(&scale_f16.to_le_bytes());
-                        }
-                    }
-                    _ => unreachable!("case table holds only Q8_0, Q4_K, Q5_K, Q6_K"),
+                for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                    fwe_core::ggml_quant::write_block_scale_headers(qtype, sb, scale_f16, 0x2800);
                 }
             }
             let w_host = hip.alloc_host(raw.len(), HostKind::Coherent)?;
@@ -1874,19 +1898,25 @@ mod device_tests {
             let mut single_row_out = [0_u32; OUT_DIM];
             for (k_idx, &k) in [1_usize, 3, MAX_K].iter().enumerate() {
                 let out_bytes = k * OUT_DIM * 4;
+                let mut args = vec![
+                    KernelArg::DevPtr(w_ptr),
+                    KernelArg::DevPtr(y_ptr),
+                    KernelArg::DevPtr(d_out),
+                    KernelArg::U32(IN_DIM as u32),
+                    KernelArg::U32(OUT_DIM as u32),
+                    KernelArg::U32(k as u32),
+                ];
+                if weight == IeeeDotWeight::Iq2Xs {
+                    args.insert(1, KernelArg::DevPtr(iq2_grid_ptr));
+                } else if weight == IeeeDotWeight::Iq3Xxs {
+                    args.insert(1, KernelArg::DevPtr(iq3_grid_ptr));
+                }
                 hip.launch(
                     func,
                     [(OUT_DIM as u32).div_ceil(ROWS_PER_BLOCK), 1, 1],
                     [32, ROWS_PER_BLOCK, 1],
                     0,
-                    &[
-                        KernelArg::DevPtr(w_ptr),
-                        KernelArg::DevPtr(y_ptr),
-                        KernelArg::DevPtr(d_out),
-                        KernelArg::U32(IN_DIM as u32),
-                        KernelArg::U32(OUT_DIM as u32),
-                        KernelArg::U32(k as u32),
-                    ],
+                    &args,
                     StreamHandle::DEFAULT,
                 )?;
                 hip.synchronize(StreamHandle::DEFAULT)?;
@@ -1946,6 +1976,8 @@ mod device_tests {
             hip.free_host(w_host)?;
         }
         hip.free_host(y_host)?;
+        hip.free_host(iq2_grid_host)?;
+        hip.free_host(iq3_grid_host)?;
         assert_eq!(hip.memory_plan().registered_host_bytes(), 0);
         Ok(())
     }

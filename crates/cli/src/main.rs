@@ -1998,34 +1998,13 @@ fn cmd_verify_cuda() -> Result<(), Box<dyn std::error::Error>> {
                         *chunk = ((((r + i) as f32) * 0.05).cos() * 0.25).to_le_bytes();
                     }
                 }
-                QuantType::Q8_0 | QuantType::Iq4Nl => {
-                    for blk in row.chunks_exact_mut(qtype.block_bytes()) {
-                        blk[0..2].copy_from_slice(&scale_f16.to_le_bytes());
-                    }
-                }
-                QuantType::Iq4Xs | QuantType::Iq3Xxs | QuantType::Iq3S => {
+                _ => {
                     for sb in row.chunks_exact_mut(qtype.block_bytes()) {
-                        sb[0..2].copy_from_slice(&scale_f16.to_le_bytes());
+                        fwe_core::ggml_quant::write_block_scale_headers(
+                            qtype, sb, scale_f16, 0x2800,
+                        );
                     }
                 }
-                QuantType::Q2K => {
-                    for sb in row.chunks_exact_mut(qtype.block_bytes()) {
-                        sb[80..82].copy_from_slice(&scale_f16.to_le_bytes());
-                        sb[82..84].copy_from_slice(&0x2800u16.to_le_bytes());
-                    }
-                }
-                QuantType::Q4K | QuantType::Q5K => {
-                    for sb in row.chunks_exact_mut(qtype.block_bytes()) {
-                        sb[0..2].copy_from_slice(&scale_f16.to_le_bytes());
-                        sb[2..4].copy_from_slice(&0x2800u16.to_le_bytes());
-                    }
-                }
-                QuantType::Q6K => {
-                    for sb in row.chunks_exact_mut(qtype.block_bytes()) {
-                        sb[208..210].copy_from_slice(&scale_f16.to_le_bytes());
-                    }
-                }
-                _ => {}
             }
         }
 
