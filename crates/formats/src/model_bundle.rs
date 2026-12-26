@@ -26,7 +26,7 @@ use fwe_core::tensor::WeightFormat;
 use serde::{Deserialize, Serialize};
 
 use crate::bundle::{BundleError, MAX_MANIFEST_BYTES, ModelConfigDto, validate_relative_blob_name};
-use crate::gguf::{GgmlType, GgufError, GgufFile};
+use crate::gguf::{GgmlType, GgufError, GgufFile, ReadPattern, page_span};
 use crate::io::{BoundedIoError, read_bounded, write_atomic};
 use crate::tokenizer::{BpeTokenizer, TokenizerError};
 
@@ -536,23 +536,47 @@ impl ModelBundleReader {
         Ok(())
     }
 
-    /// Tells the kernel that the pages of `[rel_offset .. rel_offset + len)` of `info`'s
-    /// payload, which a sampling read brought into the page cache, are not needed again
-    /// (`posix_fadvise(POSIX_FADV_DONTNEED)`), mirroring
-    /// `GgufFile::advise_tensor_slice_dontneed`. Validated like a read; the hint is
-    /// advisory and never fails the caller.
-    pub fn advise_tensor_slice_dontneed(
+    /// Read-pattern advice for every weight blob of the bundle
+    /// (`GgufFile::advise_read_pattern`): `Random` turns readahead off before a few sampling
+    /// reads, `Normal` restores it. Advisory only, issued on Linux; never fails the caller.
+    pub fn advise_read_pattern(&self, pattern: ReadPattern) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let flag = match pattern {
+                ReadPattern::Random => libc::POSIX_FADV_RANDOM,
+                ReadPattern::Normal => libc::POSIX_FADV_NORMAL,
+            };
+            for (blob, _) in self.blobs.values() {
+                // SAFETY: `posix_fadvise` only reads its scalar arguments; the descriptor
+                // belongs to the open `File` borrowed through `self` for the duration of the
+                // call. The return value is deliberately ignored: the hint is advisory.
+                unsafe {
+                    libc::posix_fadvise(blob.as_raw_fd(), 0, 0, flag);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pattern;
+        }
+    }
+
+    /// Tells the kernel that every page touching `[rel_offset .. rel_offset + len)` of
+    /// `info`'s payload is not needed again (`posix_fadvise(POSIX_FADV_DONTNEED)` over the
+    /// range widened outward to `page_bytes` boundaries, clamped to the blob), mirroring
+    /// `GgufFile::advise_tensor_pages_dontneed`. Validated like a read; the hint is advisory
+    /// and never fails the caller. `page_bytes` must be a power of two.
+    pub fn advise_tensor_pages_dontneed(
         &self,
         info: &ModelBundleTensor,
         rel_offset: u64,
         len: u64,
+        page_bytes: u64,
     ) -> Result<(), ModelBundleError> {
         let rel_end = rel_offset
             .checked_add(len)
             .ok_or(ModelBundleError::SizeOverflow)?;
-        if len == 0 {
-            return Ok(());
-        }
         if rel_end > info.byte_len {
             return Err(ModelBundleError::Bundle(BundleError::SliceOutOfBounds {
                 tensor: info.name.clone(),
@@ -560,30 +584,34 @@ impl ModelBundleReader {
                 tensor_bytes: info.byte_len,
             }));
         }
-        let (blob, _) = self
+        if len == 0 {
+            return Ok(());
+        }
+        let (blob, file_len) = self
             .blobs
             .get(&info.blob_file)
             .ok_or_else(|| ModelBundleError::MissingTensor(info.name.clone()))?;
+        let abs = info
+            .byte_offset
+            .checked_add(rel_offset)
+            .ok_or(ModelBundleError::SizeOverflow)?;
+        let (start, end) = page_span(abs, len, page_bytes, *file_len)
+            .map_err(|_| ModelBundleError::SizeOverflow)?;
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
-            let abs = info
-                .byte_offset
-                .checked_add(rel_offset)
-                .ok_or(ModelBundleError::SizeOverflow)?;
-            let offset = libc::off_t::try_from(abs).map_err(|_| ModelBundleError::SizeOverflow)?;
-            let length = libc::off_t::try_from(len).map_err(|_| ModelBundleError::SizeOverflow)?;
-            // SAFETY: `posix_fadvise` only reads its scalar arguments; the descriptor
-            // belongs to the open `File` borrowed through `self` for the duration of the
-            // call. The return value is deliberately ignored: the hint must never fail
-            // the caller.
+            let offset =
+                libc::off_t::try_from(start).map_err(|_| ModelBundleError::SizeOverflow)?;
+            let span =
+                libc::off_t::try_from(end - start).map_err(|_| ModelBundleError::SizeOverflow)?;
+            // SAFETY: as in `advise_read_pattern`.
             unsafe {
-                libc::posix_fadvise(blob.as_raw_fd(), offset, length, libc::POSIX_FADV_DONTNEED);
+                libc::posix_fadvise(blob.as_raw_fd(), offset, span, libc::POSIX_FADV_DONTNEED);
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = blob;
+            let _ = (blob, start, end);
         }
         Ok(())
     }

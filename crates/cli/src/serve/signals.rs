@@ -5,12 +5,22 @@
 use std::sync::Mutex;
 
 use blake3::Hasher;
+use fwe_formats::tokenizer::BpeTokenizer;
 use serde_json::{Value, json};
 
-use crate::chat::{ChatMessage, RenderFlags};
+use super::jcs;
+use crate::chat::{
+    ChatCompletionRequest, ChatDialect, ChatMessage, PromptSegment, RenderedChatPrompt,
+    encode_segments,
+};
 use crate::engine::ModelCheckpoint;
+use fwe_formats::gguf::ReadPattern;
+
+/// Contract version of the signals body (`schema_version`).
+pub(super) const SCHEMA_VERSION: u64 = 3;
+
 /// The chain digest: BLAKE3 (keyed when a fleet salt is configured) truncated to its
-/// first 8 bytes, read little-endian (`§Prefix chain` of `docs/spec/scheduler-signals.md`).
+/// first 8 bytes, read little-endian (`§Chain definition` of `docs/spec/scheduler-signals.md`).
 fn blake3_64(salt: Option<&[u8; 32]>, data: &[u8]) -> u64 {
     let mut hasher = match salt {
         Some(key) => Hasher::new_keyed(key),
@@ -23,141 +33,252 @@ fn blake3_64(salt: Option<&[u8; 32]>, data: &[u8]) -> u64 {
     u64::from_le_bytes(le)
 }
 
+/// One chain step: `BLAKE3_64(prev as 8 little-endian bytes || chain form of element)`.
+fn chain_step(
+    salt: Option<&[u8; 32]>,
+    prev: u64,
+    element: &Value,
+) -> Result<u64, jcs::CanonicalError> {
+    let form = jcs::chain_form(element)?;
+    let mut data = Vec::with_capacity(8 + form.len());
+    data.extend_from_slice(&prev.to_le_bytes());
+    data.extend_from_slice(form.as_bytes());
+    Ok(blake3_64(salt, &data))
+}
+
 /// Formats one chain hash the way the contract emits it: 16 lower-case hex characters.
 fn chain_hash_hex(h: u64) -> String {
     format!("{h:016x}")
 }
 
-/// Canonicalizes a JSON value to its RFC 8785 (JCS) form. Serialization of the whole
-/// message object goes through this, so both ends of the contract hash identical bytes.
-fn jcs(value: &Value) -> Result<Vec<u8>, String> {
-    serde_jcs::to_string(value)
-        .map(String::into_bytes)
-        .map_err(|err| format!("JCS canonicalization failed: {err}"))
-}
-
-/// The chain's seed record (`§Prefix chain`): everything but the messages that changes
+/// The chain's seed record (`§Seed record`): everything but the messages that changes
 /// how a request renders. `tools` is the request's tool-definition array verbatim.
-pub(super) struct ChainSeed<'a> {
-    pub(super) template: &'a str,
-    pub(super) tools: Option<&'a [Value]>,
-    pub(super) flags: &'a RenderFlags,
+fn seed_record(
+    template: &str,
+    request: &ChatCompletionRequest,
+    rendered: &RenderedChatPrompt,
+) -> Value {
+    json!({
+        "enable_thinking": rendered.render_flags.enable_thinking,
+        "preserve_thinking": rendered.render_flags.preserve_thinking,
+        "reasoning_effort": rendered.render_flags.reasoning_effort,
+        "template": template,
+        "tools": request.tools,
+    })
 }
 
-impl ChainSeed<'_> {
-    fn record(&self) -> Value {
-        json!({
-            "enable_thinking": self.flags.enable_thinking,
-            "preserve_thinking": self.flags.preserve_thinking,
-            "reasoning_effort": self.flags.reasoning_effort,
-            "template": self.template,
-            "tools": self.tools,
-        })
-    }
-}
-
-/// The message-boundary identity of one slot's resident KV prefix: `hashes[i]` identifies
-/// chain element `0..=i` (`§Prefix chain`), `tokens[i]` is the prompt-token count the
-/// server's own tokenizer produces up to that element's rendered block.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct PrefixChain {
+/// A message-boundary identity: `hashes[i]` identifies chain elements `0..=i`
+/// (`§Prefix chain`), `tokens[i]` is a lower bound on the prompt tokens the server's own
+/// tokenizer produces through element `i`'s rendered block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrefixChain {
     hashes: Vec<u64>,
     tokens: Vec<usize>,
 }
 
 impl PrefixChain {
-    /// Extends the chain with the generated assistant turn (`§Prefix chain`): the new
-    /// element hashes the canonical form of the assistant message the way a follow-up
-    /// request will carry it (content, then reasoning content when non-empty, then the
-    /// role), chained from the current last hash, with the resident token count after
-    /// this turn as its boundary. An empty chain has no hash to continue from, which
-    /// cannot happen for a slot that actually generated a turn.
-    pub(super) fn append(
-        &self,
-        salt: Option<&[u8; 32]>,
-        content: &str,
-        reasoning: &str,
-        cumulative_tokens: usize,
-    ) -> Result<PrefixChain, String> {
-        let Some(&prev) = self.hashes.last() else {
-            return Err("cannot append the generated turn to an empty chain".to_owned());
-        };
-        let mut value = json!({
-            "content": content,
-            "role": "assistant",
-        });
-        if !reasoning.is_empty() {
-            value["reasoning_content"] = Value::String(reasoning.to_owned());
-        }
-        let mut data = Vec::with_capacity(8 + 64);
-        data.extend_from_slice(&prev.to_le_bytes());
-        data.extend_from_slice(&jcs(&value)?);
-        let mut hashes = self.hashes.clone();
-        let mut tokens = self.tokens.clone();
-        hashes.push(blake3_64(salt, &data));
-        tokens.push(cumulative_tokens);
-        Ok(Self { hashes, tokens })
-    }
-
-    /// Computes the chain over `messages` grouped into chain elements by
-    /// `chain_element_of` (parallel to `messages`; the merged leading system group is
-    /// element 0), with the cumulative token counts `boundary_tokens` produced by the
-    /// renderer. All slices come from one request, so length mismatches truncate to the
-    /// shortest (which cannot happen). The error case is unreachable for values that
-    /// came out of a JSON parse; it surfaces instead of hashing a degraded form.
-    pub(super) fn compute(
-        seed: &ChainSeed<'_>,
-        messages: &[ChatMessage],
-        chain_element_of: &[usize],
-        boundary_tokens: &[usize],
-        salt: Option<&[u8; 32]>,
-    ) -> Result<Self, String> {
-        let n = messages
-            .len()
-            .min(chain_element_of.len())
-            .min(boundary_tokens.len());
-        // Group message indices by element, in request order: consecutive messages that
-        // share an element id belong to one element (the leading merged system group).
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        for idx in 0..n {
-            match groups.last_mut() {
-                Some(group) if chain_element_of[group[0]] == chain_element_of[idx] => {
-                    group.push(idx)
-                }
-                _ => groups.push(vec![idx]),
-            }
-        }
-
-        let mut h = blake3_64(salt, &jcs(&seed.record())?);
-        let mut hashes = Vec::with_capacity(groups.len());
-        let mut tokens = Vec::with_capacity(groups.len());
-        for element in &groups {
-            let value: Value = if element.len() == 1 {
-                serde_json::to_value(&messages[element[0]])
-                    .map_err(|err| format!("message does not serialize to JSON: {err}"))?
-            } else {
-                let group: Vec<Value> = element
-                    .iter()
-                    .map(|&idx| serde_json::to_value(&messages[idx]))
-                    .collect::<Result<_, _>>()
-                    .map_err(|err| format!("message does not serialize to JSON: {err}"))?;
-                Value::Array(group)
-            };
-            let mut data = Vec::with_capacity(8 + 64);
-            data.extend_from_slice(&h.to_le_bytes());
-            data.extend_from_slice(&jcs(&value)?);
-            h = blake3_64(salt, &data);
-            hashes.push(h);
-            tokens.push(boundary_tokens[element[element.len() - 1]]);
-        }
-        Ok(Self { hashes, tokens })
-    }
-
     fn to_json(&self) -> Value {
         json!({
             "hashes": self.hashes.iter().copied().map(chain_hash_hex).collect::<Vec<_>>(),
             "tokens": self.tokens,
         })
+    }
+}
+
+/// A chat request whose messages can identify a slot's resident cache once the request
+/// has run (`§Generated assistant turn`). It exists only for a request whose render is
+/// prefix-stable (`preserve_thinking: true`) and whose seed record and messages all have
+/// a chain form; every other request leaves its slot with no chain.
+///
+/// It keeps what the slot worker needs at retire to derive the resident chain from what
+/// is verified resident: the typed request (to render the conversation again with the
+/// generated turn appended), the request's own render and chain, and the prompt tokens
+/// up to the end of the last request message.
+pub(super) struct ChainRequest {
+    request: ChatCompletionRequest,
+    segments: Vec<PromptSegment>,
+    chain: PrefixChain,
+    /// Segments wholly within the request's messages: `segments[..boundary_segments]`.
+    boundary_segments: usize,
+    /// The prompt tokens of `segments[..boundary_segments]`.
+    boundary_prompt: Vec<u32>,
+}
+
+impl ChainRequest {
+    /// The chain context of `request`, or `None` when the request cannot carry a chain:
+    /// the render is not prefix-stable, or the seed record or a message has no chain
+    /// form (`jcs::chain_form`). `raw_messages` are the request's message objects exactly
+    /// as parsed from the body, explicit nulls and unmodelled keys included; `rendered`,
+    /// `prompt_tokens` and `boundary_tokens` are the request's render, its tokens and the
+    /// per-message boundary counts from one encoding pass.
+    pub(super) fn new(
+        template: &str,
+        request: ChatCompletionRequest,
+        raw_messages: &[Value],
+        rendered: &RenderedChatPrompt,
+        prompt_tokens: &[u32],
+        boundary_tokens: &[usize],
+        salt: Option<&[u8; 32]>,
+    ) -> Option<Self> {
+        if !rendered.render_flags.preserve_thinking {
+            return None;
+        }
+        let n = request.messages.len();
+        if n == 0
+            || raw_messages.len() != n
+            || rendered.chain_element_of.len() != n
+            || rendered.message_end_segments.len() != n
+            || boundary_tokens.len() != n
+        {
+            return None;
+        }
+        // Group message indices by element, in request order: consecutive messages that
+        // share an element id form one element (the leading merged system group, id 0).
+        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+        for idx in 0..n {
+            match groups.last_mut() {
+                Some(group)
+                    if rendered.chain_element_of[group.start] == rendered.chain_element_of[idx] =>
+                {
+                    group.end = idx + 1;
+                }
+                _ => groups.push(idx..idx + 1),
+            }
+        }
+        let mut h = blake3_64(
+            salt,
+            jcs::chain_form(&seed_record(template, &request, rendered))
+                .ok()?
+                .as_bytes(),
+        );
+        let mut hashes = Vec::with_capacity(groups.len());
+        let mut tokens = Vec::with_capacity(groups.len());
+        for group in groups {
+            let element = if rendered.chain_element_of[group.start] == 0 {
+                Value::Array(raw_messages[group.clone()].to_vec())
+            } else {
+                raw_messages[group.start].clone()
+            };
+            h = chain_step(salt, h, &element).ok()?;
+            hashes.push(h);
+            tokens.push(boundary_tokens[group.end - 1]);
+        }
+        let boundary_segments = rendered.message_end_segments[n - 1];
+        let boundary_prompt = prompt_tokens.get(..boundary_tokens[n - 1])?.to_vec();
+        Some(Self {
+            request,
+            segments: rendered.segments.clone(),
+            chain: PrefixChain { hashes, tokens },
+            boundary_segments,
+            boundary_prompt,
+        })
+    }
+
+    /// The slot's resident prefix after this request generated `turn` (the assistant
+    /// message the server answers with) and the engine kept `committed` resident and
+    /// reusable — or `None` unless every resident token is verified.
+    ///
+    /// The conversation is rendered again with `turn` appended, exactly as a follow-up
+    /// request that echoes the turn renders it. The appended element is published only
+    /// when `committed` is a prefix of that render's tokens through the end of the turn's
+    /// block; then any request whose chain starts with the published chain renders to
+    /// tokens that start with `committed`, and the engine reuses all of it. Re-tokenized
+    /// text that differs from the sampled tokens, text the stream splitter held back or
+    /// dropped (a cancelled request, a stop string), or a turn whose rendering differs from
+    /// the generated text all leave the slot with no chain.
+    pub(super) fn resident(
+        &self,
+        dialect: &dyn ChatDialect,
+        tokenizer: &BpeTokenizer,
+        salt: Option<&[u8; 32]>,
+        turn: &Value,
+        committed: &[u32],
+    ) -> Option<ResidentPrefix> {
+        if committed.is_empty() {
+            return None;
+        }
+        let message: ChatMessage = serde_json::from_value(turn.clone()).ok()?;
+        let mut follow_up = self.request.clone();
+        follow_up.messages.push(message);
+        let rendered = dialect.render(&follow_up).ok()?;
+        let k = self.boundary_segments;
+        if rendered.segments.get(..k)? != self.segments.get(..k)? {
+            return None;
+        }
+        // The turn's block runs through `segments[..turn_end]`, then into a template segment
+        // its closing text shares with whatever follows. The tokenizer splits template text
+        // at control tokens before merging (`BpeTokenizer::encode`), so the tokens of that
+        // segment before its first control token are the same in every follow-up.
+        let turn_end = *rendered.message_end_segments.last()?;
+        let mut tail = encode_segments(rendered.segments.get(k..turn_end)?, tokenizer);
+        if let Some(closing) = rendered.segments.get(turn_end) {
+            tail.extend(
+                tokenizer
+                    .encode(&closing.text, closing.parse_special)
+                    .into_iter()
+                    .take_while(|&id| !tokenizer.is_special_token(id)),
+            );
+        }
+        let generated = committed.strip_prefix(self.boundary_prompt.as_slice())?;
+        if tail.get(..generated.len())? != generated {
+            return None;
+        }
+        let hash = chain_step(salt, *self.chain.hashes.last()?, turn).ok()?;
+        let mut chain = self.chain.clone();
+        chain.hashes.push(hash);
+        chain.tokens.push(self.boundary_prompt.len() + tail.len());
+        Some(ResidentPrefix {
+            chain,
+            cached_tokens: committed.len(),
+        })
+    }
+}
+
+/// A slot's verified resident prefix: the chain that identifies it and the tokens the
+/// engine reuses for a request whose chain starts with it. Only
+/// [`ChainRequest::resident`] builds one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResidentPrefix {
+    chain: PrefixChain,
+    cached_tokens: usize,
+}
+
+/// One conversation's published state (`slots[]` of the signals body). A slot serving a
+/// request publishes no chain and no cached tokens: its resident cache is changing and
+/// will be replaced at retire. An idle slot publishes its verified resident prefix, or
+/// nothing reusable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SlotState {
+    Idle(Option<ResidentPrefix>),
+    Prefill,
+    Decode,
+}
+
+impl Default for SlotState {
+    fn default() -> Self {
+        Self::Idle(None)
+    }
+}
+
+impl SlotState {
+    /// Whether the slot is serving a request (`/slots`' `is_processing`).
+    pub(super) fn is_busy(&self) -> bool {
+        !matches!(self, Self::Idle(_))
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Idle(_) => "idle",
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+        }
+    }
+
+    fn resident(&self) -> Option<&ResidentPrefix> {
+        match self {
+            Self::Idle(resident) => resident.as_ref(),
+            Self::Prefill | Self::Decode => None,
+        }
     }
 }
 
@@ -212,9 +333,13 @@ const SAMPLE_MIDDLE_COUNT: u64 = 4;
 /// The sampled-content windows for a tensor of `byte_len`, in digest order: the first
 /// 4 KiB, four 4 KiB blocks starting at `⌊byte_len·k/5⌋` for `k` in `1..=4`, then the
 /// last 4 KiB. Windows are clamped to the tensor and may overlap or repeat on small
-/// tensors; the order and the formula are part of the contract.
+/// tensors; a window that would be empty is skipped, so a zero-length tensor has none.
+/// The order and the formula are part of the contract.
 fn sample_ranges(byte_len: u64) -> Vec<(u64, u64)> {
     let mut ranges = Vec::with_capacity(2 + SAMPLE_MIDDLE_COUNT as usize);
+    if byte_len == 0 {
+        return ranges;
+    }
     ranges.push((0, byte_len.min(SAMPLE_BLOCK_BYTES)));
     for k in 1..=SAMPLE_MIDDLE_COUNT {
         if let Some(rel) = byte_len
@@ -226,10 +351,7 @@ fn sample_ranges(byte_len: u64) -> Vec<(u64, u64)> {
         }
     }
     let last_rel = byte_len.saturating_sub(SAMPLE_BLOCK_BYTES);
-    let last_len = byte_len - last_rel;
-    if last_len > 0 {
-        ranges.push((last_rel, last_len));
-    }
+    ranges.push((last_rel, byte_len - last_rel));
     ranges
 }
 
@@ -270,7 +392,28 @@ fn fold_sample(hasher: &mut Hasher, rel_offset: u64, bytes: &[u8]) {
 /// windows can change without changing the identity. A checkpoint that stores tensors
 /// in a quantization format the engine cannot compute in is an error, never a
 /// placeholder value.
-pub(super) fn weights_identity(checkpoint: &ModelCheckpoint) -> Result<String, String> {
+///
+/// The reads run with readahead off (`ReadPattern::Random`) and every window's pages,
+/// widened to whole `page_bytes` pages, are dropped from the page cache afterwards, so the
+/// identity leaves no page cache behind for the loader to trip over on unified-memory
+/// machines; normal readahead is restored before the loader runs.
+pub(super) fn weights_identity(
+    checkpoint: &ModelCheckpoint,
+    page_bytes: u64,
+) -> Result<String, String> {
+    match checkpoint {
+        ModelCheckpoint::Gguf(sharded) => sharded.advise_read_pattern(ReadPattern::Random),
+        ModelCheckpoint::Bundle(reader) => reader.advise_read_pattern(ReadPattern::Random),
+    }
+    let digest = sampled_digest(checkpoint, page_bytes);
+    match checkpoint {
+        ModelCheckpoint::Gguf(sharded) => sharded.advise_read_pattern(ReadPattern::Normal),
+        ModelCheckpoint::Bundle(reader) => reader.advise_read_pattern(ReadPattern::Normal),
+    }
+    digest
+}
+
+fn sampled_digest(checkpoint: &ModelCheckpoint, page_bytes: u64) -> Result<String, String> {
     let mut hasher = Hasher::new();
     match checkpoint {
         ModelCheckpoint::Gguf(sharded) => {
@@ -300,7 +443,7 @@ pub(super) fn weights_identity(checkpoint: &ModelCheckpoint) -> Result<String, S
                 }
                 for &(rel, len) in &ranges {
                     sharded
-                        .advise_tensor_slice_dontneed(tensor.name(), rel, len)
+                        .advise_tensor_pages_dontneed(tensor.name(), rel, len, page_bytes)
                         .map_err(|err| format!("sampling tensor `{}`: {err}", tensor.name()))?;
                 }
             }
@@ -326,7 +469,7 @@ pub(super) fn weights_identity(checkpoint: &ModelCheckpoint) -> Result<String, S
                 }
                 for &(rel, len) in &ranges {
                     reader
-                        .advise_tensor_slice_dontneed(tensor, rel, len)
+                        .advise_tensor_pages_dontneed(tensor, rel, len, page_bytes)
                         .map_err(|err| format!("sampling tensor `{}`: {err}", tensor.name()))?;
                 }
             }
@@ -337,12 +480,12 @@ pub(super) fn weights_identity(checkpoint: &ModelCheckpoint) -> Result<String, S
 
 /// Measured throughput rates (`§Rate semantics`): one prefill figure and one aggregate
 /// decode figure per observed concurrency. Every figure is `None` until measured. The
-/// prefill figure averages its samples weighted by prompt tokens; the decode figures
-/// are EWMA-smoothed per concurrency bucket; every stored average is clamped so one
-/// outlier request cannot swing routing.
-#[derive(Debug, Default)]
+/// prefill figure is a token-weighted running average whose history weight is capped,
+/// so old samples fade; the decode figures are EWMA-smoothed per concurrency bucket;
+/// every stored average is clamped so one outlier request cannot swing routing.
+#[derive(Debug, Default, Clone)]
 pub(super) struct RateTracker {
-    /// Stored prefill average and the prompt tokens it already weighs.
+    /// Stored prefill average and the prompt tokens of history it weighs (capped).
     prefill: Option<(f64, f64)>,
     decode: Vec<Option<f64>>,
 }
@@ -350,6 +493,8 @@ pub(super) struct RateTracker {
 impl RateTracker {
     /// Weight of each new sample in the decode EWMA.
     const ALPHA: f64 = 0.25;
+    /// Cap on the prompt tokens of history the prefill average weighs.
+    const PREFILL_HISTORY_TOKENS: f64 = 1_048_576.0;
     /// Clamp on every stored average: one outlier request cannot swing routing.
     const CLAMP_MIN: f64 = 0.1;
     const CLAMP_MAX: f64 = 100_000.0;
@@ -368,7 +513,8 @@ impl RateTracker {
 
     /// Records one finished request's prefill throughput (`prompt_tokens` over prefill
     /// wall time, contention included), weighted by its prompt tokens so a large
-    /// prefill moves the average more than a small one.
+    /// prefill moves the average more than a small one; the history it is averaged
+    /// against weighs at most [`Self::PREFILL_HISTORY_TOKENS`].
     pub(super) fn record_prefill(&mut self, prompt_tokens: usize, tok_per_s: f64) {
         let weight = prompt_tokens as f64;
         let next = match self.prefill {
@@ -378,7 +524,10 @@ impl RateTracker {
                 seen + weight,
             ),
         };
-        self.prefill = Some((Self::clamp(next.0), next.1));
+        self.prefill = Some((
+            Self::clamp(next.0),
+            next.1.min(Self::PREFILL_HISTORY_TOKENS),
+        ));
     }
 
     /// Records one finished request's decode: it ran with `busy` conversations in the
@@ -406,40 +555,6 @@ impl RateTracker {
     }
 }
 
-/// What phase of a request one conversation is in, as the contract names it.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SlotPhase {
-    #[default]
-    Idle,
-    Prefill,
-    Decode,
-}
-
-impl SlotPhase {
-    fn name(self) -> &'static str {
-        match self {
-            SlotPhase::Idle => "idle",
-            SlotPhase::Prefill => "prefill",
-            SlotPhase::Decode => "decode",
-        }
-    }
-}
-
-/// One conversation's published live state: its phase, its resident token count, its
-/// resident prefix chain, and whether it is serving a request. The slot worker writes
-/// it and the HTTP side reads it behind one mutex per conversation, so a reader never
-/// sees a new chain with an old token count (`§Matching`: the count is only credited
-/// when it identifies the chain's last element).
-#[derive(Debug, Default)]
-pub(super) struct SlotSnapshot {
-    pub(super) phase: SlotPhase,
-    /// Tokens resident in the conversation's KV cache.
-    pub(super) cached_tokens: usize,
-    pub(super) chain: Option<PrefixChain>,
-    /// Whether the conversation is currently serving a request (`/slots`).
-    pub(super) busy: bool,
-}
-
 /// The `model` block of the signals response: which weights the server holds and the
 /// arithmetic order it computes in (§Weights identity and arithmetic order).
 pub(super) struct ModelIdentity<'a> {
@@ -448,17 +563,16 @@ pub(super) struct ModelIdentity<'a> {
     pub(super) order_id: Option<&'a str>,
 }
 
-/// Builds the `GET /fwe/v1/signals` response body from the shared state's published
-/// values. `slots` carries one mutex-guarded snapshot per conversation and sizes the
-/// slot list; `rates` and `queue_depth` are the measured figures; `draining` is true
-/// once the slot worker is gone (every job sender dropped), after which the server
-/// accepts no new work. Every slot reports `reuse: "full_resident_prefix"`: its chain
-/// covers the whole resident prefix, so the router may count `cached_tokens` only when
-/// the slot's whole chain is a prefix of the request's chain (`§Matching`).
+/// Builds the `GET /fwe/v1/signals` response body. `slots` carries one mutex-guarded
+/// state per conversation and sizes the slot list; `rates` is a copy of the measured
+/// figures, so no lock is held while the body is written; `draining` is true once the
+/// slot worker is gone. Every slot reports `reuse: "full_resident_prefix"`: its chain
+/// covers the whole resident prefix, so a router may count `cached_tokens` only when the
+/// slot's whole chain is a prefix of the request's chain (`§Matching`).
 pub(super) fn signals_body(
     identity: &ModelIdentity<'_>,
     n_ctx: usize,
-    slots: &[Mutex<SlotSnapshot>],
+    slots: &[Mutex<SlotState>],
     rates: &RateTracker,
     queue_depth: usize,
     draining: bool,
@@ -467,21 +581,22 @@ pub(super) fn signals_body(
         .iter()
         .enumerate()
         .map(|(i, slot)| {
-            // A poisoned mutex still carries the last written snapshot; no writer of
-            // this lock can panic while holding it.
-            let snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A poisoned mutex still carries the last written state; no writer of this
+            // lock can panic while holding it.
+            let state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let resident = state.resident();
             json!({
                 "id": i,
-                "state": snapshot.phase.name(),
+                "state": state.name(),
                 "n_ctx": n_ctx,
-                "cached_tokens": snapshot.cached_tokens,
+                "cached_tokens": resident.map_or(0, |r| r.cached_tokens),
                 "reuse": "full_resident_prefix",
-                "prefix": snapshot.chain.as_ref().map_or(Value::Null, |c| c.to_json()),
+                "prefix": resident.map_or(Value::Null, |r| r.chain.to_json()),
             })
         })
         .collect();
     json!({
-        "schema_version": 2,
+        "schema_version": SCHEMA_VERSION,
         "model": { "id": identity.id, "weights": identity.weights, "order_id": identity.order_id },
         "draining": draining,
         "queue_depth": queue_depth,
@@ -493,266 +608,315 @@ pub(super) fn signals_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::{ContentPart, IncomingFunctionCall, IncomingToolCall, MessageContent};
-    use serde_json::Map;
+    use crate::chat::ChatMl;
 
-    fn msg(role: &str, content: &str) -> ChatMessage {
-        ChatMessage {
-            role: role.to_owned(),
-            content: Some(MessageContent::Text(content.to_owned())),
-            reasoning_content: None,
-            tool_calls: None,
-            extra: Map::new(),
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error>> {
+        Ok(BpeTokenizer::byte_level(
+            &["<|im_start|>", "<|im_end|>", "<think>", "</think>"],
+            Some("<|im_end|>"),
+        )?)
+    }
+
+    /// A parsed chat request plus everything [`ChainRequest::new`] takes, built the way
+    /// the chat route builds it.
+    struct Prepared {
+        request: ChatCompletionRequest,
+        raw_messages: Vec<Value>,
+        rendered: RenderedChatPrompt,
+        prompt: Vec<u32>,
+        boundaries: Vec<usize>,
+    }
+
+    fn prepare(body: &str) -> Result<Prepared, Box<dyn std::error::Error>> {
+        let request: ChatCompletionRequest = serde_json::from_str(body)?;
+        let raw: Value = serde_json::from_str(body)?;
+        let raw_messages = raw["messages"].as_array().ok_or("messages")?.clone();
+        let rendered = ChatMl.render(&request)?;
+        let (prompt, boundaries) = rendered.encode_with_message_boundaries(&tokenizer()?);
+        Ok(Prepared {
+            request,
+            raw_messages,
+            rendered,
+            prompt,
+            boundaries,
+        })
+    }
+
+    fn chain_request(
+        body: &str,
+        salt: Option<&[u8; 32]>,
+    ) -> Result<Option<ChainRequest>, Box<dyn std::error::Error>> {
+        let p = prepare(body)?;
+        Ok(ChainRequest::new(
+            "chatml",
+            p.request,
+            &p.raw_messages,
+            &p.rendered,
+            &p.prompt,
+            &p.boundaries,
+            salt,
+        ))
+    }
+
+    fn hashes(body: &str) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
+        Ok(chain_request(body, None)?
+            .ok_or("request carries a chain")?
+            .chain
+            .hashes)
+    }
+
+    /// BLAKE3 truncated to 8 bytes, little-endian, over `parts` — recomputed here from
+    /// the rule the spec pins, independent of the helpers under test.
+    fn pinned(parts: &[&[u8]]) -> u64 {
+        let mut hasher = Hasher::new();
+        for part in parts {
+            hasher.update(part);
         }
-    }
-
-    fn flags() -> RenderFlags {
-        RenderFlags {
-            enable_thinking: true,
-            preserve_thinking: true,
-            reasoning_effort: "xhigh".to_owned(),
-        }
-    }
-
-    fn seed<'a>(f: &'a RenderFlags, tools: Option<&'a Value>) -> ChainSeed<'a> {
-        ChainSeed {
-            template: "chatml",
-            tools: tools.map(std::slice::from_ref),
-            flags: f,
-        }
-    }
-
-    /// Computes a one-element-per-message chain (no leading system merge).
-    fn compute_simple(messages: &[ChatMessage], tokens: &[usize]) -> Result<PrefixChain, String> {
-        let f = flags();
-        PrefixChain::compute(
-            &seed(&f, None),
-            messages,
-            &(0..messages.len()).collect::<Vec<_>>(),
-            tokens,
-            None,
-        )
-    }
-
-    /// The pinned digest: BLAKE3 (keyed with `salt` when set) truncated to the first
-    /// 8 output bytes, little-endian. Recomputed here from the rule the spec pins, so a
-    /// drift in the helper cannot pass silently.
-    fn expect_hash(salt: Option<&[u8; 32]>, prev: u64, data: &[u8]) -> u64 {
-        let mut hasher = match salt {
-            Some(key) => Hasher::new_keyed(key),
-            None => Hasher::new(),
-        };
-        hasher.update(&prev.to_le_bytes());
-        hasher.update(data);
-        let out = hasher.finalize();
         let mut le = [0u8; 8];
-        le.copy_from_slice(&out.as_bytes()[..8]);
+        le.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
         u64::from_le_bytes(le)
     }
 
     #[test]
-    fn chain_append_adds_the_generated_turn_element() -> Result<(), Box<dyn std::error::Error>> {
-        let messages = [msg("user", "hello")];
-        let chain = compute_simple(&messages, &[40])?;
-        assert_eq!(chain.hashes.len(), 1);
-
-        // Content-only turn: the element hashes exactly {"content","role"} in JCS form,
-        // chained from the previous hash; the cumulative count is the resident total.
-        let extended = chain.append(None, "ok", "", 200)?;
-        assert_eq!(extended.hashes.len(), 2);
-        assert_eq!(extended.tokens, vec![40, 200]);
-        let turn_jcs = r#"{"content":"ok","role":"assistant"}"#;
-        let expected = expect_hash(None, chain.hashes[0], turn_jcs.as_bytes());
-        assert_eq!(extended.hashes[1], expected);
-
-        // A turn that streamed reasoning folds the reasoning_content field too.
-        let with_reasoning = chain.append(None, "ok", "thinking", 200)?;
-        let reasoning_jcs = r#"{"content":"ok","reasoning_content":"thinking","role":"assistant"}"#;
-        let expected_r = expect_hash(None, chain.hashes[0], reasoning_jcs.as_bytes());
-        assert_eq!(with_reasoning.hashes[1], expected_r);
-
-        // A chain with no elements has nothing to continue.
-        let empty = PrefixChain {
-            hashes: Vec::new(),
-            tokens: Vec::new(),
-        };
-        assert!(empty.append(None, "ok", "", 1).is_err());
+    fn chain_hash_matches_pinned_bytes() -> TestResult {
+        let chain = chain_request(r#"{"messages":[{"role":"user","content":"hello"}]}"#, None)?
+            .ok_or("chain")?;
+        let seed = pinned(&[br#"{"enable_thinking":true,"preserve_thinking":true,"reasoning_effort":"xhigh","template":"chatml","tools":null}"#]);
+        let h0 = pinned(&[&seed.to_le_bytes(), br#"{"content":"hello","role":"user"}"#]);
+        assert_eq!(chain.chain.hashes, vec![h0]);
         Ok(())
     }
 
     #[test]
-    fn chain_hash_matches_pinned_bytes() -> Result<(), Box<dyn std::error::Error>> {
-        // The seed record and the message object, written out as their exact JCS forms
-        // by hand (keys in UTF-16 code-unit order). Both expected hashes come from
-        // hashing those bytes with blake3 directly, independent of `PrefixChain`.
-        let f = flags();
-        let s = seed(&f, None);
-        let seed_jcs = r#"{"enable_thinking":true,"preserve_thinking":true,"reasoning_effort":"xhigh","template":"chatml","tools":null}"#;
-        let message_jcs = r#"{"content":"hello","role":"user"}"#;
-        // The hand-written form must be the record's canonical form, byte for byte.
-        assert_eq!(jcs(&s.record())?, seed_jcs.as_bytes());
-        let messages = [msg("user", "hello")];
-        assert_eq!(
-            jcs(&serde_json::to_value(&messages[0])?)?,
-            message_jcs.as_bytes()
+    fn chain_seed_captures_render_context() -> TestResult {
+        let base = hashes(r#"{"messages":[{"role":"user","content":"hello"}]}"#)?;
+        for variant in [
+            r#"{"messages":[{"role":"user","content":"hello"}],"reasoning_effort":"low"}"#,
+            r#"{"messages":[{"role":"user","content":"hello"}],"enable_thinking":false}"#,
+            r#"{"messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"f"}}]}"#,
+        ] {
+            assert_ne!(hashes(variant)?, base, "{variant} must seed differently");
+        }
+        Ok(())
+    }
+
+    /// The hashed value is the message object as received: an explicit `null` differs
+    /// from an absent key, an unmodelled key reaches the digest, and key order does not.
+    #[test]
+    fn chain_hashes_the_raw_message_object() -> TestResult {
+        let call = r#""tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]"#;
+        let with_null = hashes(&format!(
+            r#"{{"messages":[{{"role":"user","content":"q"}},{{"role":"assistant","content":null,{call}}}]}}"#
+        ))?;
+        let without = hashes(&format!(
+            r#"{{"messages":[{{"role":"user","content":"q"}},{{"role":"assistant",{call}}}]}}"#
+        ))?;
+        assert_eq!(with_null[0], without[0]);
+        assert_ne!(
+            with_null[1], without[1],
+            "explicit null is part of the object"
         );
 
-        // The seed hash digests the record alone; h_0 then chains the message object
-        // over it (previous hash as 8 little-endian bytes).
-        let mut hasher = Hasher::new();
-        hasher.update(seed_jcs.as_bytes());
-        let out = hasher.finalize();
-        let mut le = [0u8; 8];
-        le.copy_from_slice(&out.as_bytes()[..8]);
-        let h_seed = u64::from_le_bytes(le);
-        let h0 = expect_hash(None, h_seed, message_jcs.as_bytes());
-
-        let chain = compute_simple(&messages, &[16])?;
-        assert_eq!(chain.tokens, vec![16]);
-        assert_eq!(chain.hashes, vec![h0]);
+        let named = hashes(r#"{"messages":[{"role":"user","content":"q","name":"sam"}]}"#)?;
+        let plain = hashes(r#"{"messages":[{"role":"user","content":"q"}]}"#)?;
+        assert_ne!(named, plain, "an unmodelled key reaches the digest");
+        let reordered = hashes(r#"{"messages":[{"name":"sam","content":"q","role":"user"}]}"#)?;
+        assert_eq!(named, reordered, "key order does not");
         Ok(())
     }
 
+    /// The leading system/developer group is one element hashing the array of its member
+    /// objects, even with a single member; its token count is the merged block's end.
     #[test]
-    fn chain_seed_captures_render_context() -> Result<(), Box<dyn std::error::Error>> {
-        let f = flags();
-        let messages = [msg("user", "hello")];
-        let base = compute_simple(&messages, &[16])?;
-
-        let mut alt_flags = flags();
-        alt_flags.reasoning_effort = "low".to_owned();
-        let alt = PrefixChain::compute(&seed(&alt_flags, None), &messages, &[0], &[16], None)?;
-        assert_ne!(base.hashes, alt.hashes, "reasoning_effort must seed h_-1");
-
-        let tools = serde_json::json!([{"type": "function"}]);
-        let alt2 = PrefixChain::compute(&seed(&f, Some(&tools)), &messages, &[0], &[16], None)?;
-        assert_ne!(base.hashes, alt2.hashes, "tools must seed h_-1");
-
-        let mut disabled = flags();
-        disabled.enable_thinking = false;
-        let alt3 = PrefixChain::compute(&seed(&disabled, None), &messages, &[0], &[16], None)?;
-        assert_ne!(base.hashes, alt3.hashes, "enable_thinking must seed h_-1");
-        Ok(())
-    }
-
-    #[test]
-    fn chain_hashes_whole_message_object() -> Result<(), Box<dyn std::error::Error>> {
-        // A field the fork does not model (assistant `name`, user `tool_call_id`) must
-        // reach the digest; key order must not.
-        let mut named = msg("user", "hello");
-        named
-            .extra
-            .insert("name".to_owned(), Value::String("sam".to_owned()));
-        let plain = compute_simple(&[msg("user", "hello")], &[16])?;
-        let with_extra = compute_simple(std::slice::from_ref(&named), &[16])?;
-        assert_ne!(plain.hashes, with_extra.hashes);
-
-        // Same extra field under a different insertion order hashes identically (JCS).
-        let mut reordered = msg("user", "hello");
-        reordered
-            .extra
-            .insert("name".to_owned(), Value::String("sam".to_owned()));
-        reordered
-            .extra
-            .insert("tool_call_id".to_owned(), Value::String("t1".to_owned()));
-        let mut other_order = msg("user", "hello");
-        other_order
-            .extra
-            .insert("tool_call_id".to_owned(), Value::String("t1".to_owned()));
-        other_order
-            .extra
-            .insert("name".to_owned(), Value::String("sam".to_owned()));
-        let a = compute_simple(std::slice::from_ref(&reordered), &[16])?;
-        let b = compute_simple(std::slice::from_ref(&other_order), &[16])?;
-        assert_eq!(a.hashes, b.hashes);
-        Ok(())
-    }
-
-    #[test]
-    fn merged_system_group_is_one_element() -> Result<(), Box<dyn std::error::Error>> {
-        let messages = [msg("system", "a"), msg("system", "b"), msg("user", "hi")];
-        let f = flags();
-        let s = seed(&f, None);
-        let chain = PrefixChain::compute(&s, &messages, &[0, 0, 1], &[16, 16, 40], None)?;
+    fn system_group_is_one_array_element() -> TestResult {
+        let body = r#"{"messages":[{"role":"system","content":"a"},{"role":"developer","content":"b"},{"role":"user","content":"hi"}]}"#;
+        let chain = chain_request(body, None)?.ok_or("chain")?;
+        assert_eq!(chain.chain.hashes.len(), 2);
+        let p = prepare(body)?;
+        assert_eq!(chain.chain.tokens, vec![p.boundaries[1], p.boundaries[2]]);
         assert_eq!(
-            chain.hashes.len(),
-            2,
-            "two system messages hash as one element"
+            p.boundaries[0], p.boundaries[1],
+            "members share the merged boundary"
+        );
+        let seed = blake3_64(
+            None,
+            jcs::chain_form(&seed_record("chatml", &p.request, &p.rendered))?.as_bytes(),
+        );
+        let group = br#"[{"content":"a","role":"system"},{"content":"b","role":"developer"}]"#;
+        assert_eq!(chain.chain.hashes[0], pinned(&[&seed.to_le_bytes(), group]));
+
+        let single = chain_request(
+            r#"{"messages":[{"role":"system","content":"a"},{"role":"user","content":"hi"}]}"#,
+            None,
+        )?
+        .ok_or("chain")?;
+        let p = prepare(
+            r#"{"messages":[{"role":"system","content":"a"},{"role":"user","content":"hi"}]}"#,
+        )?;
+        let seed = blake3_64(
+            None,
+            jcs::chain_form(&seed_record("chatml", &p.request, &p.rendered))?.as_bytes(),
         );
         assert_eq!(
-            chain.tokens,
-            vec![16, 40],
-            "group tokens are the merged block's"
+            single.chain.hashes[0],
+            pinned(&[&seed.to_le_bytes(), br#"[{"content":"a","role":"system"}]"#])
         );
-
-        // The group element hashes the JCS array of the member objects, chained once.
-        let group: Vec<Value> = messages[..2]
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<Result<_, _>>()?;
-        let h_seed = blake3_64(None, &jcs(&s.record())?);
-        let h0 = expect_hash(None, h_seed, &jcs(&Value::Array(group))?);
-        let h1 = expect_hash(None, h0, &jcs(&serde_json::to_value(&messages[2])?)?);
-        assert_eq!(chain.hashes, vec![h0, h1]);
         Ok(())
     }
 
     #[test]
-    fn salt_changes_hashes() -> Result<(), Box<dyn std::error::Error>> {
-        let messages = [msg("user", "hello")];
-        let f = flags();
-        let s = seed(&f, None);
-        let unsalted = PrefixChain::compute(&s, &messages, &[0], &[16], None)?;
+    fn salt_changes_hashes() -> TestResult {
+        let body = r#"{"messages":[{"role":"user","content":"hello"}]}"#;
         let mut salt = [0u8; 32];
         salt[0] = 7;
-        let salted = PrefixChain::compute(&s, &messages, &[0], &[16], Some(&salt))?;
-        let salted_again = PrefixChain::compute(&s, &messages, &[0], &[16], Some(&salt))?;
-        assert_ne!(unsalted.hashes, salted.hashes);
-        assert_eq!(salted.hashes, salted_again.hashes);
+        let unsalted = chain_request(body, None)?.ok_or("chain")?.chain.hashes;
+        let salted = chain_request(body, Some(&salt))?
+            .ok_or("chain")?
+            .chain
+            .hashes;
+        let again = chain_request(body, Some(&salt))?
+            .ok_or("chain")?
+            .chain
+            .hashes;
+        assert_ne!(unsalted, salted);
+        assert_eq!(salted, again);
+        Ok(())
+    }
+
+    /// A render that is not prefix-stable carries no chain: with `preserve_thinking:
+    /// false` an assistant turn renders differently once a later query follows it.
+    #[test]
+    fn unpreserved_thinking_carries_no_chain() -> TestResult {
+        for body in [
+            r#"{"messages":[{"role":"user","content":"q"}],"chat_template_kwargs":{"preserve_thinking":false}}"#,
+            r#"{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"a"},{"role":"user","content":"q2"}],"chat_template_kwargs":{"preserve_thinking":false}}"#,
+        ] {
+            assert!(chain_request(body, None)?.is_none(), "{body}");
+        }
+        Ok(())
+    }
+
+    /// A number whose rendered text differs from its canonical text gives the request no
+    /// chain: `0.0` and `0` hash alike under JCS but render differently.
+    #[test]
+    fn ambiguous_numbers_carry_no_chain() -> TestResult {
+        let tool = |min: &str| {
+            format!(
+                r#"{{"tools":[{{"type":"function","function":{{"name":"f","parameters":{{"type":"object","properties":{{"x":{{"type":"number","minimum":{min}}}}}}}}}}}],"messages":[{{"role":"user","content":"q"}}]}}"#
+            )
+        };
+        assert!(chain_request(&tool("0"), None)?.is_some());
+        assert!(chain_request(&tool("0.5"), None)?.is_some());
+        assert!(chain_request(&tool("0.0"), None)?.is_none());
+        assert!(chain_request(&tool("1e2"), None)?.is_none());
+        let args = |v: &str| {
+            format!(
+                r#"{{"messages":[{{"role":"user","content":"q"}},{{"role":"assistant","content":"","tool_calls":[{{"function":{{"name":"f","arguments":{{"x":{v}}}}}}}]}}]}}"#
+            )
+        };
+        assert!(chain_request(&args("3"), None)?.is_some());
+        assert!(chain_request(&args("-0.0"), None)?.is_none());
+        assert!(chain_request(&args("9007199254740993"), None)?.is_none());
+        Ok(())
+    }
+
+    fn turn(content: Option<&str>, reasoning: Option<&str>) -> Value {
+        let mut m = serde_json::Map::new();
+        m.insert("role".to_owned(), json!("assistant"));
+        m.insert(
+            "content".to_owned(),
+            content.map_or(Value::Null, |c| json!(c)),
+        );
+        if let Some(r) = reasoning {
+            m.insert("reasoning_content".to_owned(), json!(r));
+        }
+        Value::Object(m)
+    }
+
+    /// The resident chain appends the generated turn only when the committed tokens are
+    /// verified to be a prefix of the follow-up render.
+    #[test]
+    fn resident_chain_appends_only_verified_turns() -> TestResult {
+        let tok = tokenizer()?;
+        let body = r#"{"messages":[{"role":"user","content":"q"}],"chat_template_kwargs":{"enable_thinking":false}}"#;
+        let p = prepare(body)?;
+        let chain = chain_request(body, None)?.ok_or("chain")?;
+        // The engine committed the prompt plus the answer's tokens (the final stop token is
+        // sampled, not fed).
+        let mut committed = p.prompt.clone();
+        committed.extend(tok.encode("answer", false));
+        let resident = chain
+            .resident(&ChatMl, &tok, None, &turn(Some("answer"), None), &committed)
+            .ok_or("a verified turn is published")?;
+        assert_eq!(resident.cached_tokens, committed.len());
+        assert_eq!(resident.chain.hashes.len(), 2);
+        assert_eq!(resident.chain.hashes[0], chain.chain.hashes[0]);
+        let expect = pinned(&[
+            &chain.chain.hashes[0].to_le_bytes(),
+            br#"{"content":"answer","role":"assistant"}"#,
+        ]);
+        assert_eq!(resident.chain.hashes[1], expect);
+        assert!(resident.chain.tokens[1] >= resident.cached_tokens);
+
+        // A turn that stopped short of what was streamed (the last emitted token is not
+        // fed) is still a prefix of the render.
+        let short = &committed[..committed.len() - 1];
+        assert!(
+            chain
+                .resident(&ChatMl, &tok, None, &turn(Some("answer"), None), short)
+                .is_some()
+        );
+
+        // Tokens the stream never showed (held back by the splitter, or text the turn
+        // does not render) are not verified: no chain.
+        let mut extra = committed.clone();
+        extra.extend(tok.encode(" more", false));
+        assert!(
+            chain
+                .resident(&ChatMl, &tok, None, &turn(Some("answer"), None), &extra)
+                .is_none()
+        );
+
+        // Sampled tokens that differ from the re-tokenized text are not verified either.
+        let mut special = p.prompt.clone();
+        special.extend(tok.encode("<think>", true));
+        assert!(
+            chain
+                .resident(&ChatMl, &tok, None, &turn(Some("<think>"), None), &special)
+                .is_none()
+        );
+        Ok(())
+    }
+
+    /// A thinking turn whose reasoning ends in the model's own newline renders an extra
+    /// newline before the closing think tag, so the committed tokens are not a prefix of
+    /// the follow-up render and the slot publishes no chain.
+    #[test]
+    fn thinking_turn_with_trailing_newline_is_not_published() -> TestResult {
+        let tok = tokenizer()?;
+        let body = r#"{"messages":[{"role":"user","content":"q"}]}"#;
+        let p = prepare(body)?;
+        let chain = chain_request(body, None)?.ok_or("chain")?;
+        let mut committed = p.prompt.clone();
+        committed.extend(tok.encode("abc\n</think>\n\nanswer", true));
+        assert!(
+            chain
+                .resident(
+                    &ChatMl,
+                    &tok,
+                    None,
+                    &turn(Some("answer"), Some("abc\n")),
+                    &committed
+                )
+                .is_none()
+        );
         Ok(())
     }
 
     #[test]
-    fn chain_distinguishes_reasoning_tool_calls_and_content_forms()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let assistant_plain = msg("assistant", "answer");
-        let mut assistant_reasoning = msg("assistant", "answer");
-        assistant_reasoning.reasoning_content = Some("think".to_owned());
-        let plain = compute_simple(std::slice::from_ref(&assistant_plain), &[1])?;
-        let reasoned = compute_simple(std::slice::from_ref(&assistant_reasoning), &[1])?;
-        assert_ne!(plain.hashes, reasoned.hashes);
-
-        let mut with_call = msg("assistant", "");
-        with_call.tool_calls = Some(vec![IncomingToolCall {
-            function: Some(IncomingFunctionCall {
-                name: "f".to_owned(),
-                arguments: Some(serde_json::json!({"b": 1, "a": "x"})),
-                extra: Map::new(),
-            }),
-            name: None,
-            arguments: None,
-            extra: Map::new(),
-        }]);
-        let called = compute_simple(&[with_call], &[1])?;
-        assert_ne!(plain.hashes, called.hashes);
-
-        // A parts-array text message and its plain-text twin are distinct objects.
-        let mut parts = msg("user", "");
-        parts.content = Some(MessageContent::Parts(vec![ContentPart {
-            kind: Some("text".to_owned()),
-            text: Some("hello".to_owned()),
-            extra: Map::new(),
-        }]));
-        let as_parts = compute_simple(&[parts], &[1])?;
-        let as_text = compute_simple(&[msg("user", "hello")], &[1])?;
-        assert_ne!(as_parts.hashes, as_text.hashes);
-        assert_eq!(as_parts.tokens, as_text.tokens);
-        Ok(())
-    }
-
-    #[test]
-    fn rate_tracker_ewma_clamps_and_buckets_by_concurrency()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn rate_tracker_ewma_clamps_and_buckets_by_concurrency() -> TestResult {
         let mut rates = RateTracker::default();
         assert!(rates.to_json()["prefill_tok_s"].is_null());
         rates.record_prefill(1, 1000.0);
@@ -768,6 +932,31 @@ mod tests {
         assert_eq!(rates.decode[1], Some(20.0)); // 10 tok/s per stream * 2 busy
         assert_eq!(rates.decode[0], Some(100.0));
         Ok(())
+    }
+
+    /// The prefill average weighs at most a capped history, so a lasting change in the
+    /// server's prefill speed moves the figure (`§Rate semantics`).
+    #[test]
+    fn prefill_average_forgets_old_samples() -> TestResult {
+        let mut rates = RateTracker::default();
+        for _ in 0..64 {
+            rates.record_prefill(1_000_000, 1_000.0);
+        }
+        rates.record_prefill(1_048_576, 3_000.0);
+        let (stored, seen) = rates.prefill.ok_or("measured")?;
+        assert!(
+            (stored - 2_000.0).abs() < 1e-6,
+            "history and the new sample weigh alike: {stored}"
+        );
+        assert_eq!(seen, RateTracker::PREFILL_HISTORY_TOKENS);
+        Ok(())
+    }
+
+    /// A zero-length tensor has no sampled windows (`§Weights identity`).
+    #[test]
+    fn zero_length_tensor_has_no_windows() {
+        assert!(sample_ranges(0).is_empty());
+        assert_eq!(sample_ranges(1), vec![(0, 1); 6]);
     }
 
     /// Deterministic payload bytes so two checkpoints differ only where a test flips them.
@@ -824,7 +1013,7 @@ mod tests {
                 payload: pattern_payload(4096, 0),
             }],
         )?;
-        let weights = weights_identity(&checkpoint)?;
+        let weights = weights_identity(&checkpoint, 4096)?;
         assert_eq!(
             weights.len(),
             32,
@@ -869,8 +1058,8 @@ mod tests {
             }],
         )?;
         assert_ne!(
-            weights_identity(&checkpoint_a)?,
-            weights_identity(&checkpoint_b)?,
+            weights_identity(&checkpoint_a, 4096)?,
+            weights_identity(&checkpoint_b, 4096)?,
             "a weight byte inside a sampled block must change the digest"
         );
         Ok(())
@@ -904,8 +1093,8 @@ mod tests {
             }],
         )?;
         assert_eq!(
-            weights_identity(&checkpoint_a)?,
-            weights_identity(&checkpoint_b)?,
+            weights_identity(&checkpoint_a, 4096)?,
+            weights_identity(&checkpoint_b, 4096)?,
             "changes outside the sampled blocks must not change the digest"
         );
         Ok(())
@@ -925,7 +1114,7 @@ mod tests {
                 payload: vec![0u8; 18],
             }],
         )?;
-        match weights_identity(&checkpoint) {
+        match weights_identity(&checkpoint, 4096) {
             Ok(weights) => {
                 Err(format!("unsupported quant type must error, got weights {weights}").into())
             }
@@ -1009,24 +1198,23 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        assert_eq!(weights_identity(&checkpoint)?, expected);
+        assert_eq!(weights_identity(&checkpoint, 4096)?, expected);
         Ok(())
     }
 
     #[test]
-    fn signals_body_reports_slots_and_null_rates() -> Result<(), Box<dyn std::error::Error>> {
-        let chain = PrefixChain {
-            hashes: vec![7_103_028_104_395_193_265],
-            tokens: vec![128],
-        };
+    fn signals_body_reports_slots_and_null_rates() -> TestResult {
+        let tok = tokenizer()?;
+        let body = r#"{"messages":[{"role":"user","content":"q"}],"chat_template_kwargs":{"enable_thinking":false}}"#;
+        let p = prepare(body)?;
+        let resident = chain_request(body, None)?
+            .ok_or("chain")?
+            .resident(&ChatMl, &tok, None, &turn(Some("a"), None), &p.prompt)
+            .ok_or("resident")?;
         let slots = vec![
-            Mutex::new(SlotSnapshot {
-                phase: SlotPhase::Decode,
-                cached_tokens: 8421,
-                chain: Some(chain),
-                busy: true,
-            }),
-            Mutex::new(SlotSnapshot::default()),
+            Mutex::new(SlotState::Decode),
+            Mutex::new(SlotState::Idle(Some(resident))),
+            Mutex::new(SlotState::default()),
         ];
         let rates = RateTracker::default();
         let identity = ModelIdentity {
@@ -1035,66 +1223,51 @@ mod tests {
             order_id: Some("ggml-cpu-neon@028082ef8"),
         };
         let body = signals_body(&identity, 32_768, &slots, &rates, 2, false);
-        assert_eq!(body["schema_version"], 2);
-        assert_eq!(body["model"]["id"], "qwen3.8-27b");
-        assert_eq!(body["model"]["weights"], "9f34c8d21b7e0a559f34c8d21b7e0a55");
+        assert_eq!(body["schema_version"], SCHEMA_VERSION);
         assert_eq!(body["model"]["order_id"], "ggml-cpu-neon@028082ef8");
-        assert_eq!(body["draining"], false);
         assert_eq!(body["queue_depth"], 2);
+        // A busy slot publishes no chain and no cached tokens.
         assert_eq!(body["slots"][0]["state"], "decode");
-        assert_eq!(body["slots"][0]["cached_tokens"], 8421);
-        assert_eq!(body["slots"][0]["prefix"]["tokens"][0], 128);
-        let hash = body["slots"][0]["prefix"]["hashes"][0]
+        assert_eq!(body["slots"][0]["cached_tokens"], 0);
+        assert!(body["slots"][0]["prefix"].is_null());
+        // An idle slot publishes its verified resident prefix.
+        assert_eq!(body["slots"][1]["state"], "idle");
+        assert_eq!(body["slots"][1]["cached_tokens"], p.prompt.len());
+        let hash = body["slots"][1]["prefix"]["hashes"][1]
             .as_str()
             .ok_or("prefix hash must be a string")?;
-        assert_eq!(hash.len(), 16, "64-bit hash renders as 16 hex characters");
+        assert_eq!(hash.len(), 16);
         assert!(
             hash.bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-            "hash is lower-case hex: {hash}"
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
-        assert_eq!(body["slots"][1]["state"], "idle");
-        assert!(body["slots"][1]["prefix"].is_null());
+        assert_eq!(body["slots"][2]["cached_tokens"], 0);
+        assert!(body["slots"][2]["prefix"].is_null());
         assert!(body["rates"]["prefill_tok_s"].is_null());
         assert_eq!(body["rates"]["decode_tok_s"], Value::Array(vec![]));
-
-        let orderless = signals_body(
-            &ModelIdentity {
-                id: "qwen3.8-27b",
-                weights: "9f34c8d21b7e0a559f34c8d21b7e0a55",
-                order_id: None,
-            },
-            32_768,
-            &[Mutex::new(SlotSnapshot::default())],
-            &rates,
-            0,
-            false,
-        );
-        assert!(orderless["model"]["order_id"].is_null());
         Ok(())
     }
 
-    /// Golden fixture: the chain and signals body for a fixed two-turn request, checked
-    /// against `testdata/signals_golden.json` so wire-format changes are explicit.
+    /// Golden fixture: the signals body for a fixed resident conversation, checked against
+    /// `testdata/signals_golden.json` so wire-format changes are explicit.
     #[test]
-    fn golden_body_matches_fixture() -> Result<(), Box<dyn std::error::Error>> {
-        let messages = [
-            msg("system", "You are terse."),
-            msg("user", "Name the moons of Mars."),
-            msg("assistant", "Phobos and Deimos."),
-            msg("user", "Which is larger?"),
-        ];
-        let tokens = [16, 40, 88, 124];
-        // The leading system message is element 0; the later messages are their own
-        // elements, exactly as the renderer groups them.
-        let grouping = [0, 1, 2, 3];
-        let f = flags();
-        let chain = PrefixChain::compute(&seed(&f, None), &messages, &grouping, &tokens, None)?;
-        let slots = [Mutex::new(SlotSnapshot {
-            cached_tokens: 88,
-            chain: Some(chain),
-            ..SlotSnapshot::default()
-        })];
+    fn golden_body_matches_fixture() -> TestResult {
+        let tok = tokenizer()?;
+        let body = r#"{"messages":[{"role":"system","content":"You are terse."},{"role":"user","content":"Name the moons of Mars."},{"role":"assistant","content":"Phobos and Deimos."},{"role":"user","content":"Which is larger?"}],"chat_template_kwargs":{"enable_thinking":false}}"#;
+        let p = prepare(body)?;
+        let mut committed = p.prompt.clone();
+        committed.extend(tok.encode("Phobos.", false));
+        let resident = chain_request(body, None)?
+            .ok_or("chain")?
+            .resident(
+                &ChatMl,
+                &tok,
+                None,
+                &turn(Some("Phobos."), None),
+                &committed,
+            )
+            .ok_or("resident")?;
+        let slots = [Mutex::new(SlotState::Idle(Some(resident)))];
         let body = signals_body(
             &ModelIdentity {
                 id: "qwen3.8-27b",
@@ -1117,8 +1290,7 @@ mod tests {
     }
 
     /// The stored decode average is clamped, not the sample: an outlier pulls the
-    /// average to the clamp ceiling but no further, and later normal samples can still
-    /// pull it back down (`§Rate semantics`).
+    /// average to the clamp ceiling but no further (`§Rate semantics`).
     #[test]
     fn decode_ewma_clamps_the_stored_average() {
         let mut rates = RateTracker::default();
@@ -1127,11 +1299,9 @@ mod tests {
         assert_eq!(rates.decode[0], Some(100_000.0));
     }
 
-    /// Prefill samples average weighted by their prompt tokens: a large prefill says
-    /// more about the server's prefill throughput than a small one (`§Rate
-    /// semantics`).
+    /// Prefill samples average weighted by their prompt tokens (`§Rate semantics`).
     #[test]
-    fn prefill_ewma_weights_by_prompt_tokens() -> Result<(), Box<dyn std::error::Error>> {
+    fn prefill_average_weights_by_prompt_tokens() -> TestResult {
         let mut rates = RateTracker::default();
         rates.record_prefill(100, 1_000.0);
         rates.record_prefill(10, 2_000.0);

@@ -39,6 +39,7 @@ pub(crate) type LoadedParts = (BpeTokenizer, Box<dyn EngineHandle>, ComputePlace
 /// weights: every matrix on the host CPU, every matrix on the CUDA device, or split
 /// across backends (CPU+GPU row splits, CPU/FPGA splits). The signals endpoint's
 /// `model.order_id` derives from this, not from the pre-load flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ComputePlacement {
     SingleCpu,
     SingleCuda,

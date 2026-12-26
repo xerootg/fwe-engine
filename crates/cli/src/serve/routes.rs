@@ -9,16 +9,18 @@ use fwe_runtime::sampling::SamplingParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::chat::{ChatCompletionRequest, StreamContentSplitter};
+use crate::chat::{ChatCompletionRequest, StreamContentSplitter, ToolCallOut};
 
 use super::http::{
     HttpRequest, is_authorized, read_http_request, serve_static_file, unix_now,
     write_bytes_response, write_empty_cors, write_json_response, write_sse_chunk,
     write_sse_headers, write_sse_json,
 };
-use super::signals::{ChainSeed, ModelIdentity, PrefixChain, signals_body};
+use super::signals::{ChainRequest, ModelIdentity, signals_body};
 use super::slot::{GenerationOutcome, GenerationRequest, StreamDelta};
-use super::{EnqueuedJob, InferenceJob, READ_TIMEOUT, SharedState, StreamEvent, WRITE_TIMEOUT};
+use super::{
+    EnqueuedJob, InferenceJob, QueueTicket, READ_TIMEOUT, SharedState, StreamEvent, WRITE_TIMEOUT,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 struct LegacyCompletionRequest {
@@ -145,10 +147,10 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
                 .enumerate()
                 .map(|(id, slot)| {
                     // A poisoned mutex still carries the last written snapshot.
-                    let snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let slot_state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     json!({
                         "id": id,
-                        "is_processing": snapshot.busy,
+                        "is_processing": slot_state.is_busy(),
                         "n_ctx": state.cfg.slot.max_seq_len
                     })
                 })
@@ -157,25 +159,7 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
             let _ = write_json_response(&mut stream, 200, "OK", &body);
         }
         ("GET", "/fwe/v1/signals") => {
-            // A poisoned lock still carries usable data; neither guard has a panic path.
-            let rates = state
-                .rates
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let identity = ModelIdentity {
-                id: &state.cfg.model_alias,
-                weights: &state.cfg.model_weights,
-                order_id: state.cfg.order_id.as_deref(),
-            };
-            let body = signals_body(
-                &identity,
-                state.cfg.slot.max_seq_len,
-                &state.slots,
-                &rates,
-                state.queue_depth.load(Ordering::Acquire),
-                state.draining.load(Ordering::Acquire),
-            );
-            let _ = write_json_response(&mut stream, 200, "OK", &body);
+            let _ = write_signals(state, &mut stream);
         }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(state, &req, &mut stream);
@@ -199,10 +183,67 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
     }
 }
 
+/// Writes the `GET /fwe/v1/signals` response. The rates are copied out under their lock
+/// and the lock is released before anything is written, so a client that reads slowly
+/// never holds back the slot worker recording rates.
+pub(super) fn write_signals(state: &SharedState, out: &mut impl Write) -> std::io::Result<()> {
+    // A poisoned lock still carries usable data; the tracker has no panic path.
+    let rates = state
+        .rates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let identity = ModelIdentity {
+        id: &state.cfg.model_alias,
+        weights: &state.cfg.model_weights,
+        order_id: state.cfg.order_id.as_deref(),
+    };
+    let body = signals_body(
+        &identity,
+        state.cfg.slot.max_seq_len,
+        &state.slots,
+        &rates,
+        state.queue_depth.load(Ordering::Acquire),
+        state.draining.load(Ordering::Acquire),
+    );
+    write_json_response(out, 200, "OK", &body)
+}
+
+/// The assistant message a non-streamed chat completion answers with
+/// (`choices[0].message`), built from the request's streamed text and its tool calls. The
+/// slot worker derives a slot's resident chain from the same message, so a client that
+/// echoes the answer back hashes exactly what the slot publishes.
+pub(super) fn assistant_message(
+    content: &str,
+    reasoning: &str,
+    tool_calls: &[ToolCallOut],
+) -> Value {
+    let mut msg = serde_json::Map::new();
+    msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
+    if content.is_empty() && !tool_calls.is_empty() {
+        msg.insert("content".to_owned(), Value::Null);
+    } else {
+        msg.insert("content".to_owned(), Value::String(content.to_owned()));
+    }
+    if !reasoning.is_empty() {
+        msg.insert(
+            "reasoning_content".to_owned(),
+            Value::String(reasoning.to_owned()),
+        );
+    }
+    if !tool_calls.is_empty()
+        && let Ok(tc_val) = serde_json::to_value(tool_calls)
+    {
+        msg.insert("tool_calls".to_owned(), tc_val);
+    }
+    Value::Object(msg)
+}
+
 struct CompletionJobSpec {
     prompt_tokens: Vec<u32>,
-    /// The chat request's message-boundary prefix chain; `None` for raw completions.
-    chain: Option<PrefixChain>,
+    /// The chat request's prefix-chain context; `None` for raw completions and requests
+    /// that cannot carry a chain.
+    chain: Option<ChainRequest>,
     max_tokens: usize,
     sampling: SamplingParams,
     splitter: StreamContentSplitter,
@@ -324,36 +365,28 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
     };
 
     let (prompt_tokens, message_tokens) = rendered.encode_with_message_boundaries(&state.tokenizer);
-    let chain_seed = ChainSeed {
-        template: state.dialect.id(),
-        tools: parsed.tools.as_deref(),
-        flags: &rendered.render_flags,
-    };
-    // When rendering is not prefix-stable the chain stops at the last query
-    // (`chain_cut`): a later element's token count could only be wrong.
-    let cut = chain_cut(
-        &rendered.render_flags,
-        rendered.last_query_index,
-        parsed.messages.len(),
-    );
-    let chain = match PrefixChain::compute(
-        &chain_seed,
-        &parsed.messages[..cut],
-        &rendered.chain_element_of[..cut],
-        &message_tokens[..cut],
+    // The chain hashes each message object exactly as the client sent it (explicit nulls
+    // and unmodelled keys included), so the body is read once more as plain JSON; the
+    // typed parse above already proved it well-formed.
+    let raw_messages: Vec<Value> = serde_json::from_slice::<Value>(req.body())
+        .ok()
+        .and_then(|body| match body {
+            Value::Object(mut map) => match map.remove("messages") {
+                Some(Value::Array(messages)) => Some(messages),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_default();
+    let chain = ChainRequest::new(
+        state.dialect.id(),
+        parsed.clone(),
+        &raw_messages,
+        &rendered,
+        &prompt_tokens,
+        &message_tokens,
         state.cfg.signals_salt.as_ref(),
-    ) {
-        Ok(chain) => chain,
-        Err(msg) => {
-            let _ = write_json_response(
-                stream,
-                400,
-                "Bad Request",
-                &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
-            );
-            return;
-        }
-    };
+    );
     let stops = parsed
         .stop
         .map(crate::chat::StopParam::into_vec)
@@ -375,7 +408,7 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         stream,
         CompletionJobSpec {
             prompt_tokens,
-            chain: Some(chain),
+            chain,
             max_tokens,
             sampling,
             splitter,
@@ -744,21 +777,7 @@ fn execute_completion_http(
             } else {
                 "length"
             };
-            let mut msg = serde_json::Map::new();
-            msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
-            if content_acc.is_empty() && !outcome.tool_calls.is_empty() {
-                msg.insert("content".to_owned(), Value::Null);
-            } else {
-                msg.insert("content".to_owned(), Value::String(content_acc));
-            }
-            if !reasoning_acc.is_empty() {
-                msg.insert("reasoning_content".to_owned(), Value::String(reasoning_acc));
-            }
-            if !outcome.tool_calls.is_empty()
-                && let Ok(tc_val) = serde_json::to_value(&outcome.tool_calls)
-            {
-                msg.insert("tool_calls".to_owned(), tc_val);
-            }
+            let msg = assistant_message(&content_acc, &reasoning_acc, &outcome.tool_calls);
             let body = json!({
                 "id": completion_id,
                 "object": "chat.completion",
@@ -766,7 +785,7 @@ fn execute_completion_http(
                 "model": model,
                 "choices": [{
                     "index": 0,
-                    "message": Value::Object(msg),
+                    "message": msg,
                     "finish_reason": finish_reason
                 }],
                 "usage": usage,
@@ -839,12 +858,11 @@ pub(super) enum QueueError {
     WorkerGone,
 }
 
-/// Sends `job` to the slot worker's queue, keeping `queue_depth` in step: the count
-/// rises before the send (a worker can receive and take its count the moment the send
-/// lands, so counting afterwards could let the counter wrap) and falls back on a
-/// failed send. A queue known to be lost — the server is draining — refuses the job
-/// outright, and a send that comes back disconnected marks the server draining (the
-/// worker dropped its receiver, or the worker thread is gone).
+/// Sends `job` to the slot worker's queue. The job already counts in `queue_depth`
+/// through its [`QueueTicket`]; a send that fails drops the job and so its count. A queue
+/// known to be lost — the server is draining — refuses the job outright, and a send that
+/// comes back disconnected marks the server draining (the worker dropped its receiver, or
+/// the worker thread is gone).
 pub(super) fn try_send_inference_job(
     state: &SharedState,
     job: InferenceJob,
@@ -852,7 +870,6 @@ pub(super) fn try_send_inference_job(
     if state.draining.load(Ordering::Acquire) {
         return Err(QueueError::WorkerGone);
     }
-    state.queue_depth.fetch_add(1, Ordering::AcqRel);
     match state
         .job_tx
         .lock()
@@ -860,12 +877,8 @@ pub(super) fn try_send_inference_job(
         .try_send(job)
     {
         Ok(()) => Ok(()),
-        Err(mpsc::TrySendError::Full(_)) => {
-            state.queue_depth.fetch_sub(1, Ordering::AcqRel);
-            Err(QueueError::Full)
-        }
+        Err(mpsc::TrySendError::Full(_)) => Err(QueueError::Full),
         Err(mpsc::TrySendError::Disconnected(_)) => {
-            state.queue_depth.fetch_sub(1, Ordering::AcqRel);
             state.draining.store(true, Ordering::Release);
             Err(QueueError::WorkerGone)
         }
@@ -888,6 +901,7 @@ fn enqueue_inference_job(
         chain: spec.chain,
         cancel: Arc::clone(&cancel),
         event_tx,
+        ticket: QueueTicket::take(&state.queue_depth),
     };
     try_send_inference_job(state, job).map_err(|err| match err {
         QueueError::Full => (
@@ -902,55 +916,4 @@ fn enqueue_inference_job(
         ),
     })?;
     Ok(EnqueuedJob { events, cancel })
-}
-
-/// Messages the request's prefix chain covers (`§Prefix chain`): all of them when the
-/// render is prefix-stable; otherwise only up to the last query message. When thinking
-/// is not preserved, a message after the last query renders differently in a follow-up
-/// request (the query boundary moves), so its element's token count could be wrong.
-/// Omitting such an element is an undercount, which the contract allows; emitting one
-/// never happens.
-fn chain_cut(
-    render_flags: &crate::chat::RenderFlags,
-    last_query_index: usize,
-    message_count: usize,
-) -> usize {
-    if render_flags.preserve_thinking {
-        return message_count;
-    }
-    last_query_index + 1
-}
-
-#[cfg(test)]
-mod tests {
-    use super::chain_cut;
-    use crate::chat::RenderFlags;
-
-    fn flags(preserve: bool) -> RenderFlags {
-        RenderFlags {
-            enable_thinking: true,
-            preserve_thinking: preserve,
-            reasoning_effort: "xhigh".to_owned(),
-        }
-    }
-
-    #[test]
-    fn chain_cuts_at_the_last_query_when_thinking_is_not_preserved() {
-        let count = 6;
-        assert_eq!(
-            chain_cut(&flags(true), 4, count),
-            count,
-            "a prefix-stable render covers every message"
-        );
-        assert_eq!(
-            chain_cut(&flags(false), 4, count),
-            5,
-            "elements after the last query are omitted"
-        );
-        assert_eq!(
-            chain_cut(&flags(false), count - 1, count),
-            count,
-            "a trailing query cuts nothing"
-        );
-    }
 }

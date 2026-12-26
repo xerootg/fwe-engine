@@ -2,27 +2,43 @@
 //!
 //! It replays a fixed script of text pieces, one piece per generated token, through the
 //! request's [`StreamContentSplitter`](crate::chat::StreamContentSplitter), so streaming, stop
-//! strings and tool-call parsing behave exactly as they do behind a real model.
+//! strings and tool-call parsing behave exactly as they do behind a real model. It keeps each
+//! conversation's resident tokens the way the model-backed engine does — the prompt, then every
+//! generated token that was fed back, which is every emitted token but the last unless the
+//! request ended on its stop token — and reuses them only whole, logging how many prompt
+//! tokens each request reused.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use fwe_formats::tokenizer::BpeTokenizer;
+
 use super::slot::{
-    GenerationOutcome, GenerationRequest, SeqId, SlotConversationState, SlotEngine, StepStatus,
-    StreamDelta, TimingsOut,
+    GenerationOutcome, GenerationRequest, RequestPhase, SeqId, SlotEngine, StepStatus, StreamDelta,
+    TimingsOut,
 };
 use crate::chat::ToolCallOut;
+
+/// The tokenizer every fake-engine test serves with: byte-level, with the ChatML controls.
+pub(super) fn test_tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error>> {
+    Ok(BpeTokenizer::byte_level(
+        &["<|im_start|>", "<|im_end|>", "<think>", "</think>"],
+        Some("<|im_end|>"),
+    )?)
+}
 
 /// What a [`FakeEngine`] observed, shared with the test that owns it.
 #[derive(Debug, Default)]
 pub(super) struct FakeLog {
     prompts: Mutex<Vec<Vec<u32>>>,
+    reused: Mutex<Vec<usize>>,
     emitted: AtomicUsize,
     stopped_by_client: AtomicBool,
     admitted: AtomicUsize,
     peak_admitted: AtomicUsize,
     drop_cache_on_finish: AtomicBool,
+    panic_on_step: AtomicBool,
 }
 
 impl FakeLog {
@@ -30,6 +46,15 @@ impl FakeLog {
     pub(super) fn prompts(&self) -> Vec<Vec<u32>> {
         // A poisoned mutex still carries the recorded prompts; nothing here panics.
         self.prompts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Prompt tokens each request reused from its conversation's resident cache, in
+    /// admission order.
+    pub(super) fn reused(&self) -> Vec<usize> {
+        self.reused
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -50,27 +75,45 @@ impl FakeLog {
         self.stopped_by_client.load(Ordering::Acquire)
     }
 
-    /// Makes every conversation drop its (pretend) KV when its request finishes, the
+    /// Makes every conversation drop its resident tokens when its request finishes, the
     /// way the real engine drops a cache the request marked dirty.
     pub(super) fn drop_cache_on_finish(&self, drop: bool) {
         self.drop_cache_on_finish.store(drop, Ordering::Relaxed);
+    }
+
+    /// Makes the next step panic, the way a worker thread dies on an engine bug.
+    pub(super) fn panic_on_step(&self, panic: bool) {
+        self.panic_on_step.store(panic, Ordering::Relaxed);
     }
 }
 
 pub(super) struct FakeEngine {
     script: Vec<&'static str>,
     step: Duration,
+    tokenizer: BpeTokenizer,
     log: Arc<FakeLog>,
-    conversations: Vec<Option<FakeConversation>>,
+    conversations: Vec<FakeConversation>,
+    /// Admission counter for least-recently-used tie-breaking, as the real engine does.
+    admissions: u64,
     /// Wall-clock throughput every conversation reports; zero means no wall-clock
     /// figures at all.
     timings_per_second: f64,
 }
 
-/// One admitted request: where it is in the script and how it is going.
+/// One conversation: its resident tokens and the request in flight, if any.
+#[derive(Default)]
 struct FakeConversation {
+    committed: Vec<u32>,
+    last_admitted: u64,
+    request: Option<FakeRequest>,
+}
+
+/// One admitted request: where it is in the script and how it is going.
+struct FakeRequest {
     request: GenerationRequest,
     next_piece: usize,
+    /// Tokens of the last emitted piece, fed back (committed) by the next step.
+    unfed: Vec<u32>,
     hit_stop: bool,
     stopped: bool,
     finished: bool,
@@ -78,7 +121,7 @@ struct FakeConversation {
     timings_per_second: f64,
 }
 
-impl FakeConversation {
+impl FakeRequest {
     /// Script timings: one predicted token per replayed piece. Wall-clock figures
     /// appear only when the test configured them, so a test can drive the rate
     /// recorder (`§Rate semantics`) through the full worker.
@@ -102,18 +145,21 @@ impl FakeEngine {
         script: Vec<&'static str>,
         step: Duration,
         capacity: usize,
-    ) -> (Self, Arc<FakeLog>) {
+    ) -> Result<(Self, Arc<FakeLog>), Box<dyn std::error::Error>> {
         let log = Arc::new(FakeLog::default());
-        (
+        let tokenizer = test_tokenizer()?;
+        Ok((
             Self {
                 script,
                 step,
+                tokenizer,
                 log: Arc::clone(&log),
-                conversations: (0..capacity).map(|_| None).collect(),
+                conversations: (0..capacity).map(|_| FakeConversation::default()).collect(),
+                admissions: 0,
                 timings_per_second: 0.0,
             },
             log,
-        )
+        ))
     }
 
     /// Sets the wall-clock throughput every conversation reports, so a test can drive
@@ -129,23 +175,48 @@ impl SlotEngine for FakeEngine {
     }
 
     fn admit(&mut self, request: GenerationRequest) -> Result<SeqId, String> {
-        // A retired conversation keeps its (pretend) KV resident, so its slot is free
-        // for a new request exactly like the real engine's.
-        let seq = self
+        // The free conversation holding the longest whole resident prefix of the prompt,
+        // then the one admitted longest ago — the real engine's choice.
+        let prompt = &request.prompt_tokens;
+        let (seq, reuse) = self
             .conversations
             .iter()
-            .position(|conv| conv.as_ref().is_none_or(|conv| conv.finished))
+            .enumerate()
+            .filter(|(_, conv)| conv.request.is_none())
+            .map(|(i, conv)| {
+                let reuse = if !conv.committed.is_empty() && prompt.starts_with(&conv.committed) {
+                    conv.committed.len()
+                } else {
+                    0
+                };
+                (i, reuse, conv.last_admitted)
+            })
+            .max_by_key(|&(i, reuse, last)| (reuse, std::cmp::Reverse(last), std::cmp::Reverse(i)))
+            .map(|(i, reuse, _)| (i, reuse))
             .ok_or("every conversation is busy")?;
         self.log
             .prompts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(request.prompt_tokens.clone());
+        self.log
+            .reused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(reuse);
         let now = self.log.admitted.fetch_add(1, Ordering::AcqRel) + 1;
         self.log.peak_admitted.fetch_max(now, Ordering::AcqRel);
-        self.conversations[seq] = Some(FakeConversation {
+        self.admissions += 1;
+        let conv = &mut self.conversations[seq];
+        conv.last_admitted = self.admissions;
+        // Prefill: keep the reused prefix (or reset), then commit the rest of the prompt.
+        conv.committed.truncate(reuse);
+        conv.committed
+            .extend_from_slice(&request.prompt_tokens[reuse..]);
+        conv.request = Some(FakeRequest {
             request,
             next_piece: 0,
+            unfed: Vec::new(),
             hit_stop: false,
             stopped: false,
             finished: false,
@@ -161,34 +232,48 @@ impl SlotEngine for FakeEngine {
         cancel: &AtomicBool,
         on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepStatus, String> {
+        assert!(
+            !self.log.panic_on_step.load(Ordering::Acquire),
+            "fake engine step panicked on request"
+        );
         let conv = self
             .conversations
             .get_mut(seq)
-            .and_then(Option::as_mut)
             .ok_or("no such conversation")?;
+        let req = conv.request.as_mut().ok_or("no request")?;
         let piece = self
             .script
-            .get(conv.next_piece)
-            .filter(|_| conv.next_piece < conv.request.max_tokens);
+            .get(req.next_piece)
+            .filter(|_| req.next_piece < req.request.max_tokens);
         let done = match piece {
-            None => true,
+            // The script ran out: the model samples its stop token after feeding the
+            // last emitted piece.
+            None => {
+                conv.committed.append(&mut req.unfed);
+                true
+            }
+            // A cancelled request stops before feeding the last emitted piece.
             Some(_) if cancel.load(Ordering::Acquire) => {
-                conv.stopped = true;
+                req.stopped = true;
                 true
             }
             Some(piece) => {
-                conv.next_piece += 1;
+                conv.committed.append(&mut req.unfed);
+                req.unfed = self.tokenizer.encode(piece, true);
+                req.next_piece += 1;
                 self.log.emitted.fetch_add(1, Ordering::AcqRel);
-                let delta = conv.request.splitter.push_text(piece);
+                let delta = req.request.splitter.push_text(piece);
                 if !delta.reasoning.is_empty() || !delta.content.is_empty() {
                     on_delta(StreamDelta {
                         reasoning: delta.reasoning,
                         content: delta.content,
-                        timings: conv.timings(),
+                        timings: req.timings(),
                     });
                 }
-                if delta.hit_stop {
-                    conv.hit_stop = true;
+                if delta.hit_stop || req.next_piece >= req.request.max_tokens {
+                    // A stop string or `max_tokens` ends the request on this piece, which
+                    // is never fed back.
+                    req.hit_stop = delta.hit_stop;
                     true
                 } else {
                     std::thread::sleep(self.step);
@@ -199,58 +284,58 @@ impl SlotEngine for FakeEngine {
         if !done {
             return Ok(StepStatus::Running);
         }
-        if conv.stopped {
+        if req.stopped {
             self.log.stopped_by_client.store(true, Ordering::Release);
         } else {
-            let (tail, calls) = conv.request.splitter.finish();
+            let (tail, calls) = req.request.splitter.finish();
             if !tail.reasoning.is_empty() || !tail.content.is_empty() {
                 on_delta(StreamDelta {
                     reasoning: tail.reasoning,
                     content: tail.content,
-                    timings: conv.timings(),
+                    timings: req.timings(),
                 });
             }
-            conv.hit_stop |= tail.hit_stop;
-            conv.tool_calls = calls;
+            req.hit_stop |= tail.hit_stop;
+            req.tool_calls = calls;
         }
-        conv.finished = true;
+        req.finished = true;
+        if self.log.drop_cache_on_finish.load(Ordering::Acquire) {
+            conv.committed.clear();
+        }
         Ok(StepStatus::Finished)
     }
 
     fn retire(&mut self, seq: SeqId) -> Result<GenerationOutcome, String> {
-        // The conversation stays: its KV remains resident for prefix reuse, which the
-        // signals endpoint reports after the request is gone (like the real engine).
         let conv = self
             .conversations
             .get_mut(seq)
-            .and_then(Option::as_mut)
             .ok_or("no such conversation")?;
+        let mut req = conv.request.take().ok_or("no request")?;
         self.log.admitted.fetch_sub(1, Ordering::AcqRel);
-        if !conv.finished {
+        if !req.finished {
+            conv.committed.clear();
             return Err("request did not finish".to_owned());
         }
-        let timings = conv.timings();
+        let timings = req.timings();
         Ok(GenerationOutcome {
-            generated_tokens: conv.next_piece,
-            hit_stop_or_eos: conv.hit_stop,
-            tool_calls: std::mem::take(&mut conv.tool_calls),
+            generated_tokens: req.next_piece,
+            hit_stop_or_eos: req.hit_stop,
+            tool_calls: std::mem::take(&mut req.tool_calls),
             timings,
         })
     }
 
-    fn conversation_state(&self, seq: SeqId) -> Option<SlotConversationState> {
-        let conv = self.conversations.get(seq).and_then(Option::as_ref)?;
-        // A finished conversation whose cache the test dropped reports no resident
-        // tokens, like the real engine after a request marked the cache dirty.
-        let resident = if conv.finished && self.log.drop_cache_on_finish.load(Ordering::Acquire) {
-            0
-        } else {
-            conv.request.prompt_tokens.len()
-        };
-        Some(SlotConversationState {
-            busy: !conv.finished,
-            prefilling: false,
-            resident_tokens: resident,
-        })
+    fn request_phase(&self, seq: SeqId) -> Option<RequestPhase> {
+        // Prefill happens at admission, so a request in flight is always decoding.
+        self.conversations
+            .get(seq)?
+            .request
+            .as_ref()
+            .map(|_| RequestPhase::Decode)
+    }
+
+    fn reusable_prefix(&mut self, seq: SeqId) -> Option<&[u32]> {
+        let conv = self.conversations.get(seq)?;
+        (conv.request.is_none() && !conv.committed.is_empty()).then_some(conv.committed.as_slice())
     }
 }

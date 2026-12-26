@@ -28,6 +28,7 @@ use crate::gguf_model::FpgaSplitConfig;
 #[cfg(test)]
 mod fake;
 mod http;
+mod jcs;
 mod routes;
 mod signals;
 mod slot;
@@ -36,10 +37,10 @@ mod tests;
 
 use http::write_json_response;
 use routes::handle_connection;
-use signals::{PrefixChain, RateTracker, SlotPhase, SlotSnapshot};
+use signals::{ChainRequest, RateTracker, SlotState};
 use slot::{
-    GenerationOutcome, GenerationRequest, ModelSlot, SeqId, SlotEngine, SlotSettings, StepStatus,
-    StreamDelta,
+    GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotEngine, SlotSettings,
+    StepStatus, StreamDelta,
 };
 
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -77,11 +78,43 @@ enum StreamEvent {
 
 struct InferenceJob {
     request: GenerationRequest,
-    /// The request's message-boundary prefix chain, `None` when the prompt had no message
-    /// structure (raw completions).
-    chain: Option<PrefixChain>,
+    /// The request's prefix-chain context, `None` when the request cannot identify a
+    /// resident cache (raw completions, renders that are not prefix-stable, ambiguous
+    /// numbers).
+    chain: Option<ChainRequest>,
     cancel: Arc<AtomicBool>,
     event_tx: mpsc::SyncSender<StreamEvent>,
+    /// The job's place in `queue_depth`, released when the worker takes the job.
+    ticket: QueueTicket,
+}
+
+/// A queued job's count in `queue_depth` (`§Response` of `docs/spec/scheduler-signals.md`):
+/// taking the ticket counts the job and dropping it uncounts it — when the worker takes the
+/// job, or when a send fails and the job is dropped. The job carries its own count, so the
+/// count rises before the job can be sent and falls exactly once.
+struct QueueTicket(Arc<AtomicUsize>);
+
+impl QueueTicket {
+    fn take(depth: &Arc<AtomicUsize>) -> Self {
+        depth.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(depth))
+    }
+}
+
+impl Drop for QueueTicket {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Marks the server draining when the slot worker exits, however it exits: every job
+/// sender dropped, or a panic unwinding the worker thread (`§Lifecycle`).
+struct DrainOnExit<'a>(&'a AtomicBool);
+
+impl Drop for DrainOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 struct EnqueuedJob {
@@ -94,16 +127,16 @@ struct SharedState {
     tokenizer: Arc<BpeTokenizer>,
     dialect: Arc<dyn ChatDialect>,
     job_tx: Mutex<mpsc::SyncSender<InferenceJob>>,
-    /// One snapshot per conversation (`0..parallel`): the slot worker writes it, the
-    /// HTTP side reads it, and the per-slot mutex keeps the phase, token count and
-    /// chain consistent with each other.
-    slots: Box<[Mutex<SlotSnapshot>]>,
+    /// One published state per conversation (`0..parallel`): the slot worker replaces it
+    /// with one lock write per state change, the HTTP side reads it.
+    slots: Box<[Mutex<SlotState>]>,
     /// Measured throughput rates (`§Rate semantics`).
     rates: Mutex<RateTracker>,
-    /// Requests admitted by the HTTP layer that wait for a free conversation slot.
-    queue_depth: AtomicUsize,
-    /// True once the slot worker is gone (every job sender dropped): the server takes
-    /// no new work and the signals endpoint reports `draining`.
+    /// Requests admitted by the HTTP layer that wait for a free conversation slot, counted
+    /// by the [`QueueTicket`] each queued job carries.
+    queue_depth: Arc<AtomicUsize>,
+    /// True once the slot worker is gone (every job sender dropped, or the worker thread
+    /// exited): the server takes no new work and the signals endpoint reports `draining`.
     draining: AtomicBool,
     active_conns: AtomicUsize,
     request_counter: AtomicU64,
@@ -363,7 +396,8 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let (arch, checkpoint) = ModelCheckpoint::open(gguf_path)?;
     let _ = registry.resolve(&arch)?;
     let dialect = select_chat_dialect(&arch)?;
-    let model_weights = signals::weights_identity(&checkpoint)?;
+    let page_bytes = u64::try_from(fwe_expert_store::page_size()?.bytes())?;
+    let model_weights = signals::weights_identity(&checkpoint, page_bytes)?;
     let LoadedEngine {
         tokenizer,
         engine,
@@ -469,7 +503,7 @@ fn start_http(
 ) -> io::Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>)> {
     let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_QUEUED_JOBS);
     let slots = (0..cfg.parallel)
-        .map(|_| Mutex::new(SlotSnapshot::default()))
+        .map(|_| Mutex::new(SlotState::default()))
         .collect();
     let shared = Arc::new(SharedState {
         cfg,
@@ -478,7 +512,7 @@ fn start_http(
         job_tx: Mutex::new(job_tx),
         slots,
         rates: Mutex::new(RateTracker::default()),
-        queue_depth: AtomicUsize::new(0),
+        queue_depth: Arc::new(AtomicUsize::new(0)),
         draining: AtomicBool::new(false),
         active_conns: AtomicUsize::new(0),
         request_counter: AtomicU64::new(1),
@@ -539,9 +573,14 @@ struct ActiveJob {
     /// them, for the average-concurrency figure the decode rate is recorded under.
     busy_rounds: u64,
     busy_sum: u64,
-    /// The generated answer accumulated from every delta of this request (`§Prefix
-    /// chain`): at retire it becomes the assistant turn's chain element, exactly as a
-    /// follow-up request will carry the message.
+    /// The request's prefix-chain context (`§Generated assistant turn`).
+    chain: Option<ChainRequest>,
+    /// The state last published for the request's conversation, so a step that leaves it
+    /// unchanged writes nothing.
+    published: RequestPhase,
+    /// The generated answer accumulated from every delta of this request: at retire it
+    /// becomes the assistant message the server answers with, which the slot's resident
+    /// chain is derived from.
     content: String,
     reasoning: String,
 }
@@ -577,12 +616,13 @@ const STALLED_ROUND_PAUSE: Duration = Duration::from_millis(1);
 /// conversation one step per round, so up to `capacity()` requests decode interleaved. Waits
 /// for a job only when nothing is admitted. A client that reads slowly holds back only its own
 /// conversation: its events queue in the job, and the conversation is not stepped until they
-/// are delivered.
+/// are delivered. However the worker exits, the server is marked draining.
 fn run_slot_worker(
     engine: &mut dyn SlotEngine,
     shared: &SharedState,
     jobs: &mpsc::Receiver<InferenceJob>,
 ) {
+    let _drain = DrainOnExit(&shared.draining);
     let mut active: Vec<ActiveJob> = Vec::with_capacity(engine.capacity());
     let mut open = true;
     loop {
@@ -595,15 +635,9 @@ fn run_slot_worker(
                 jobs.try_recv()
             };
             let job = match next {
-                Ok(job) => {
-                    shared.queue_depth.fetch_sub(1, Ordering::AcqRel);
-                    job
-                }
+                Ok(job) => job,
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    // Every job sender is gone: the server takes no new work, and the
-                    // signals endpoint reports draining until shutdown.
-                    shared.draining.store(true, Ordering::Release);
                     open = false;
                     break;
                 }
@@ -613,15 +647,16 @@ fn run_slot_worker(
                 chain,
                 cancel,
                 event_tx,
+                ticket,
             } = job;
+            // Taken off the queue: the job no longer counts as waiting.
+            drop(ticket);
             if cancel.load(Ordering::Acquire) {
                 continue;
             }
             match engine.admit(request) {
                 Ok(seq) => {
-                    set_busy(shared, seq, true);
-                    set_slot_chain(shared, seq, chain);
-                    publish_slot_state(shared, engine, seq);
+                    publish_slot_state(shared, seq, SlotState::Prefill);
                     free -= 1;
                     active.push(ActiveJob {
                         seq: Some(seq),
@@ -630,6 +665,8 @@ fn run_slot_worker(
                         backlog: VecDeque::new(),
                         busy_rounds: 0,
                         busy_sum: 0,
+                        chain,
+                        published: RequestPhase::Prefill,
                         content: String::new(),
                         reasoning: String::new(),
                     });
@@ -652,11 +689,8 @@ fn run_slot_worker(
         let round_decoding = active
             .iter()
             .filter(|job| {
-                job.seq.is_some_and(|seq| {
-                    engine
-                        .conversation_state(seq)
-                        .is_some_and(|state| state.busy && !state.prefilling)
-                })
+                job.seq
+                    .is_some_and(|seq| engine.request_phase(seq) == Some(RequestPhase::Decode))
             })
             .count();
         let mut moved = false;
@@ -680,14 +714,16 @@ fn run_slot_worker(
             job.reasoning.push_str(&reasoning);
             let outcome = match status {
                 Ok(StepStatus::Running) => {
-                    if let Some(state) = engine.conversation_state(seq)
-                        && state.busy
-                        && !state.prefilling
-                    {
-                        job.busy_sum += round_decoding as u64;
-                        job.busy_rounds += 1;
+                    if let Some(phase) = engine.request_phase(seq) {
+                        if phase == RequestPhase::Decode {
+                            job.busy_sum += round_decoding as u64;
+                            job.busy_rounds += 1;
+                        }
+                        if phase != job.published {
+                            job.published = phase;
+                            publish_slot_state(shared, seq, busy_state(phase));
+                        }
                     }
-                    publish_slot_state(shared, engine, seq);
                     job.flush();
                     return true;
                 }
@@ -697,22 +733,25 @@ fn run_slot_worker(
                     Err(err)
                 }
             };
-            set_busy(shared, seq, false);
             job.seq = None;
-            match &outcome {
-                Ok(out) => {
-                    let resident = publish_retired_slot(shared, engine, seq);
-                    extend_slot_chain(
-                        shared,
-                        seq,
+            let resident = match &outcome {
+                Ok(out) => job.chain.as_ref().and_then(|chain| {
+                    let turn =
+                        routes::assistant_message(&job.content, &job.reasoning, &out.tool_calls);
+                    let committed = engine.reusable_prefix(seq)?;
+                    chain.resident(
+                        &*shared.dialect,
+                        &shared.tokenizer,
                         shared.cfg.signals_salt.as_ref(),
-                        &job.content,
-                        &job.reasoning,
-                        resident,
-                    );
-                    record_rates(shared, out, round_decoding, job.busy_rounds, job.busy_sum);
-                }
-                Err(_) => clear_slot_signals(shared, seq),
+                        &turn,
+                        committed,
+                    )
+                }),
+                Err(_) => None,
+            };
+            publish_slot_state(shared, seq, SlotState::Idle(resident));
+            if let Ok(out) = &outcome {
+                record_rates(shared, out, round_decoding, job.busy_rounds, job.busy_sum);
             }
             job.backlog.push_back(StreamEvent::Finished(outcome));
             !job.flush()
@@ -723,103 +762,19 @@ fn run_slot_worker(
     }
 }
 
-fn set_busy(shared: &SharedState, seq: SeqId, busy: bool) {
-    let Some(slot) = shared.slots.get(seq) else {
-        return;
-    };
-    let mut snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    snapshot.busy = busy;
-}
-
-/// Stores the incoming request's prefix chain as conversation `seq`'s resident chain
-/// (`§Prefix chain`: the chain is replaced when a request is admitted).
-fn set_slot_chain(shared: &SharedState, seq: SeqId, chain: Option<PrefixChain>) {
-    let Some(slot) = shared.slots.get(seq) else {
-        return;
-    };
-    slot.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .chain = chain;
-}
-
-/// Publishes conversation `seq`'s live state (phase and resident token count) from the
-/// engine to the snapshot the HTTP side reads.
-fn publish_slot_state(shared: &SharedState, engine: &dyn SlotEngine, seq: SeqId) {
-    let Some(state) = engine.conversation_state(seq) else {
-        return;
-    };
-    let phase = if !state.busy {
-        SlotPhase::Idle
-    } else if state.prefilling {
-        SlotPhase::Prefill
-    } else {
-        SlotPhase::Decode
-    };
-    let Some(slot) = shared.slots.get(seq) else {
-        return;
-    };
-    let mut snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    snapshot.phase = phase;
-    snapshot.cached_tokens = state.resident_tokens;
-}
-
-/// Marks conversation `seq` idle after its request retired. Its KV stays resident for
-/// prefix reuse, so the token count is whatever the engine still reports (0 for an
-/// engine that dropped the conversation's state entirely). Returns that resident token
-/// count.
-fn publish_retired_slot(shared: &SharedState, engine: &dyn SlotEngine, seq: SeqId) -> usize {
-    let resident = engine
-        .conversation_state(seq)
-        .map_or(0, |state| state.resident_tokens);
-    let Some(slot) = shared.slots.get(seq) else {
-        return resident;
-    };
-    let mut snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    snapshot.phase = SlotPhase::Idle;
-    snapshot.cached_tokens = resident;
-    resident
-}
-
-/// Extends conversation `seq`'s resident chain with the generated assistant turn
-/// (`§Prefix chain`): the new element identifies the whole resident prefix including
-/// the turn, so a follow-up request whose chain contains it can reuse the slot's cache
-/// in full. A slot whose cache was dropped (resident 0, as when the engine marked the
-/// cache dirty) keeps no chain; a chain that cannot be extended is dropped rather
-/// than kept stale.
-fn extend_slot_chain(
-    shared: &SharedState,
-    seq: SeqId,
-    salt: Option<&[u8; 32]>,
-    content: &str,
-    reasoning: &str,
-    resident: usize,
-) {
-    let Some(slot) = shared.slots.get(seq) else {
-        return;
-    };
-    let mut snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if resident == 0 {
-        snapshot.chain = None;
-        return;
-    }
-    // An append error leaves the chain taken and never stored: a stale chain is never
-    // reported.
-    if let Some(chain) = snapshot.chain.take()
-        && let Ok(extended) = chain.append(salt, content, reasoning, resident)
-    {
-        snapshot.chain = Some(extended);
+/// The published state of a conversation serving a request in `phase`.
+fn busy_state(phase: RequestPhase) -> SlotState {
+    match phase {
+        RequestPhase::Prefill => SlotState::Prefill,
+        RequestPhase::Decode => SlotState::Decode,
     }
 }
 
-/// Clears a conversation's signals after its cache was dropped (a failed request).
-fn clear_slot_signals(shared: &SharedState, seq: SeqId) {
-    let Some(slot) = shared.slots.get(seq) else {
-        return;
-    };
-    let mut snapshot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    snapshot.phase = SlotPhase::Idle;
-    snapshot.cached_tokens = 0;
-    snapshot.chain = None;
+/// Replaces conversation `seq`'s published state: the one lock write of each state change.
+fn publish_slot_state(shared: &SharedState, seq: SeqId, state: SlotState) {
+    if let Some(slot) = shared.slots.get(seq) {
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+    }
 }
 
 /// Records one finished request's measured rates (`§Rate semantics`). `fallback_busy` is
@@ -841,14 +796,24 @@ fn record_rates(
     if timings.prompt_n > 0 && timings.prompt_ms > 0.0 {
         rates.record_prefill(timings.prompt_n, timings.prompt_per_second);
     }
-    if timings.predicted_n > 0 && timings.predicted_ms > 0.0 {
+    if let Some(per_stream) = decode_tok_per_s(timings.predicted_n, timings.predicted_ms) {
         let busy = if busy_rounds > 0 {
             ((busy_sum as f64 / busy_rounds as f64).round() as usize).max(1)
         } else {
             fallback_busy.max(1)
         };
-        rates.record_decode(busy, timings.predicted_per_second);
+        rates.record_decode(busy, per_stream);
     }
+}
+
+/// A request's decode throughput for the signals rates (`§Rate semantics`): its decode
+/// window starts just before the first token is sampled, so it covers the
+/// `generated_tokens - 1` tokens after the first; a generation of at most one token has
+/// no window and yields nothing. (The API's `timings.predicted_per_second` keeps its own
+/// definition.)
+fn decode_tok_per_s(generated_tokens: usize, predicted_ms: f64) -> Option<f64> {
+    (generated_tokens > 1 && predicted_ms > 0.0)
+        .then(|| (generated_tokens - 1) as f64 / (predicted_ms / 1000.0))
 }
 
 /// The signals endpoint's `model.order_id` (`docs/spec/scheduler-signals.md`,

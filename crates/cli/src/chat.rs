@@ -83,59 +83,47 @@ impl StopParam {
     }
 }
 
-/// One chat message as the client sent it. Fields the fork does not model (`name`,
-/// `tool_call_id`, extension keys) are kept verbatim in `extra` so the signals prefix
-/// chain hashes the whole request object (`§Prefix chain` of
-/// `docs/spec/scheduler-signals.md`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ChatMessage {
     pub(crate) role: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(crate) content: Option<MessageContent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(crate) reasoning_content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(crate) tool_calls: Option<Vec<IncomingToolCall>>,
-    #[serde(flatten, skip_serializing_if = "Map::is_empty")]
-    pub(crate) extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum MessageContent {
     Text(String),
     Parts(Vec<ContentPart>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ContentPart {
-    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "type", default)]
     pub(crate) kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(crate) text: Option<String>,
-    #[serde(flatten, skip_serializing_if = "Map::is_empty")]
-    pub(crate) extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct IncomingToolCall {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(crate) function: Option<IncomingFunctionCall>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(crate) name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(crate) arguments: Option<Value>,
-    #[serde(flatten, skip_serializing_if = "Map::is_empty")]
-    pub(crate) extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct IncomingFunctionCall {
     pub(crate) name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(crate) arguments: Option<Value>,
-    #[serde(flatten, skip_serializing_if = "Map::is_empty")]
-    pub(crate) extra: Map<String, Value>,
 }
 
 /// Structured OpenAI tool call emitted in assistant responses.
@@ -173,8 +161,8 @@ pub(crate) struct RenderedChatPrompt {
     /// Per request message: the number of segments that lie wholly within that message's
     /// rendered block and everything before it. Consecutive template segments merge in the
     /// renderer, so a message's closing template can share a segment with the next message's
-    /// opener; that shared segment is counted with the later message, which makes the counts
-    /// exact except for a few template tokens at each boundary (they never overcount). The
+    /// opener; that shared segment is counted with the later message, so a boundary stops a
+    /// few template tokens short of the block's end and is a lower bound, never past it. The
     /// merged leading system/developer group reports one shared boundary — the merged block's.
     pub(crate) message_end_segments: Vec<usize>,
     /// Per request message: the index of the prefix-chain element (`§Prefix chain`) it
@@ -183,10 +171,6 @@ pub(crate) struct RenderedChatPrompt {
     pub(crate) chain_element_of: Vec<usize>,
     /// The render-context flags resolved while rendering; they seed the prefix chain.
     pub(crate) render_flags: RenderFlags,
-    /// Index of the last non-tool-response user message (`§Prefix chain`): when the
-    /// thinking controls make rendering depend on it, the prefix chain may only cover
-    /// messages up to here.
-    pub(crate) last_query_index: usize,
     pub(crate) started_in_think: bool,
     pub(crate) has_tools: bool,
     pub(crate) tool_schemas: ToolParamSchemas,
@@ -221,9 +205,7 @@ impl RenderedChatPrompt {
                 counts.push(out.len());
                 next_end += 1;
             }
-            if !seg.text.is_empty() {
-                out.extend(tokenizer.encode(&seg.text, seg.parse_special));
-            }
+            encode_segment(seg, tokenizer, &mut out);
         }
         while next_end < self.message_end_segments.len() {
             counts.push(out.len());
@@ -240,6 +222,24 @@ impl RenderedChatPrompt {
         }
         s
     }
+}
+
+/// Appends the tokens of one rendered segment: template syntax with special-token parsing,
+/// payload text without it. Every tokenization of rendered segments goes through here, so a
+/// prefix of the segments always tokenizes to a prefix of the tokens.
+fn encode_segment(seg: &PromptSegment, tokenizer: &BpeTokenizer, out: &mut Vec<u32>) {
+    if !seg.text.is_empty() {
+        out.extend(tokenizer.encode(&seg.text, seg.parse_special));
+    }
+}
+
+/// The tokens of `segments` in order (see [`encode_segment`]).
+pub(crate) fn encode_segments(segments: &[PromptSegment], tokenizer: &BpeTokenizer) -> Vec<u32> {
+    let mut out = Vec::new();
+    for seg in segments {
+        encode_segment(seg, tokenizer, &mut out);
+    }
+    out
 }
 
 fn push_template(segs: &mut Vec<PromptSegment>, text: &str) {
@@ -487,10 +487,6 @@ pub(crate) fn render_qwen38_chat_prompt(
         if msg.role == "user" {
             let text = render_content(msg.content.as_ref())?;
             let trimmed = text.trim();
-            if trimmed.starts_with("<tool_response>") && trimmed.ends_with("</tool_response>") {
-                // A tool response wrapped for the template is not the query.
-                continue;
-            }
             if !(trimmed.starts_with("<tool_response>") && trimmed.ends_with("</tool_response>")) {
                 last_query_index = idx;
                 break;
@@ -656,7 +652,6 @@ pub(crate) fn render_qwen38_chat_prompt(
             preserve_thinking,
             reasoning_effort: reasoning_effort_raw.to_owned(),
         },
-        last_query_index,
         started_in_think: enable_thinking,
         has_tools,
         tool_schemas,
@@ -1369,43 +1364,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_reports_the_last_query_index() -> Result<(), String> {
-        let req: ChatCompletionRequest = serde_json::from_str(
-            r#"{
-                "messages": [
-                    {"role": "system", "content": "Be concise."},
-                    {"role": "user", "content": "first"},
-                    {"role": "assistant", "content": "answer"},
-                    {"role": "user", "content": "second"}
-                ]
-            }"#,
-        )
-        .map_err(|e| e.to_string())?;
-        let rendered = render_qwen38_chat_prompt(&req)?;
-        assert_eq!(
-            rendered.last_query_index, 3,
-            "the last user message's index"
-        );
-
-        // A trailing tool response (wrapped for the template) is not the query.
-        let req_tool: ChatCompletionRequest = serde_json::from_str(
-            r#"{
-                "messages": [
-                    {"role": "user", "content": "first"},
-                    {"role": "user", "content": "<tool_response>data</tool_response>"}
-                ]
-            }"#,
-        )
-        .map_err(|e| e.to_string())?;
-        let rendered = render_qwen38_chat_prompt(&req_tool)?;
-        assert_eq!(
-            rendered.last_query_index, 0,
-            "a tool response does not count as the query"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn renders_qwen38_chatml_safely_preserving_indentation_and_preventing_injection()
     -> Result<(), String> {
         let req: ChatCompletionRequest = serde_json::from_str(
@@ -1605,6 +1563,38 @@ mod tests {
         assert_eq!(parsed_args["count"], Value::from(5));
         assert_eq!(calls[1].function.name, "noop");
         assert_eq!(calls[1].function.arguments, "{}");
+        Ok(())
+    }
+}
+
+/// Chat rendering stays byte-identical to the renders captured from the mainline renderer for
+/// a fixed set of requests, including long and non-canonical float literals in tool schemas and
+/// tool-call arguments (`testdata/chat_render_requests.json` in, `chat_render_origin.json` out).
+#[cfg(test)]
+mod render_fixture_tests {
+    use serde_json::{Value, json};
+
+    #[test]
+    fn renders_match_the_captured_mainline_renders() -> Result<(), Box<dyn std::error::Error>> {
+        let bodies: Vec<String> =
+            serde_json::from_str(include_str!("testdata/chat_render_requests.json"))?;
+        let expected: Vec<Value> =
+            serde_json::from_str(include_str!("testdata/chat_render_origin.json"))?;
+        assert_eq!(bodies.len(), expected.len());
+        for (body, want) in bodies.iter().zip(&expected) {
+            let got = match serde_json::from_str::<super::ChatCompletionRequest>(body) {
+                Err(err) => json!({"parse_error": err.to_string()}),
+                Ok(req) => match super::render_qwen38_chat_prompt(&req) {
+                    Err(err) => json!({"render_error": err}),
+                    Ok(rendered) => json!({"segments": rendered
+                        .segments
+                        .iter()
+                        .map(|s| json!([s.parse_special, s.text]))
+                        .collect::<Vec<_>>()}),
+                },
+            };
+            assert_eq!(&got, want, "render drifted for request {body}");
+        }
         Ok(())
     }
 }

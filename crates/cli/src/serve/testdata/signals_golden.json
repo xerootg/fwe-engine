@@ -10,24 +10,26 @@
     "decode_tok_s": [],
     "prefill_tok_s": null
   },
-  "schema_version": 2,
+  "schema_version": 3,
   "slots": [
     {
-      "cached_tokens": 88,
+      "cached_tokens": 140,
       "id": 0,
       "n_ctx": 32768,
       "prefix": {
         "hashes": [
-          "72fd9bc7984dbbb7",
-          "fd40e3ac73961183",
-          "93c258afc16a31a0",
-          "7ca3c92d3c21ae3a"
+          "848c019b27fadf1f",
+          "bed62436bbd6d4e2",
+          "e3c3e1bed055790d",
+          "32b2fcc1c22a6f12",
+          "d01d255497b8d352"
         ],
         "tokens": [
-          16,
-          40,
-          88,
-          124
+          22,
+          53,
+          90,
+          114,
+          140
         ]
       },
       "reuse": "full_resident_prefix",
