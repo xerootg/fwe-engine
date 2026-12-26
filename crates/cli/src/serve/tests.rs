@@ -1747,7 +1747,7 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             first_turn_edit: None,
         },
         RuleCase {
-            name: "thinking on, preserve on (reasoning keeps the model's newline)",
+            name: "thinking on, preserve on",
             script: vec!["Check", " the", " forecast.", "\n</think>\n\n", "Sunny."],
             extra: json!({}),
             second_extra: json!({}),
@@ -1755,7 +1755,7 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             cancel_first: false,
             between: Between::Nothing,
             follow_up: user_next.clone(),
-            expect_credit: false,
+            expect_credit: true,
             history: Vec::new(),
             first_turn_edit: None,
         },
@@ -2234,5 +2234,48 @@ fn repeated_typed_fields_are_rejected_and_other_keys_take_the_last() -> TestResu
         r#"{{"messages":[{{"role":"user","content":"a","x_note":"first","x_note":"last"}}],{kwargs}}}"#
     );
     assert_eq!(send(&body)?, 200, "{body}");
+    Ok(())
+}
+
+/// With thinking on (the default), a client that sends the returned assistant message back
+/// unchanged gets a prompt that starts with every token the first request left in the slot,
+/// so the engine reuses the whole first turn.
+#[test]
+fn an_echoed_thinking_turn_reuses_the_whole_first_turn() -> TestResult {
+    // What the model writes after the prompt's `<think>\n`, ending on end-of-sequence.
+    let script = vec![
+        "Check",
+        " the",
+        " forecast.",
+        "\n",
+        "</think>",
+        "\n\n",
+        "Sunny",
+        " and",
+        " mild.",
+    ];
+    let generated = tokenizer()?.encode(&script.concat(), true).len();
+    let (engine, log) = FakeEngine::new(script, Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let user = json!({"role": "user", "content": "What is the weather in Paris?"});
+    let first = json!({"messages": [user.clone()], "max_tokens": 64});
+    let response = exchange(addr, &post("/v1/chat/completions", &first, Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{response}");
+    let echoed = serde_json::from_str::<Value>(body)?["choices"][0]["message"].clone();
+    assert_eq!(echoed["content"], "Sunny and mild.");
+    let second = json!({
+        "messages": [user, echoed, {"role": "user", "content": "And tomorrow?"}],
+        "max_tokens": 64,
+    });
+    let response = exchange(addr, &post("/v1/chat/completions", &second, Some(API_KEY)))?;
+    assert_eq!(split_response(&response)?.0, 200, "{response}");
+    let prompts = log.prompts();
+    let resident = prompts[0].len() + generated;
+    assert_eq!(
+        log.reused(),
+        vec![0, resident],
+        "the second request reuses the first prompt and every generated token"
+    );
     Ok(())
 }

@@ -249,13 +249,8 @@ The hash is over the parsed value, so an echo that writes characters as escapes,
 whitespace or reorders keys hashes the same. An echo whose parsed value differs hashes
 differently and earns no credit: an extra or missing key, `""` where the server sent
 `null`, a parts array where it sent a string, tool arguments as an object where it sent
-a string. A client that reassembles a streamed answer
-earns credit only when the object it builds equals the non-streamed message.
-
-With the reference template, a thinking turn's `reasoning_content` keeps the model's
-newline before the closing think tag, and echoing it renders one more newline than
-the slot holds; such turns publish no chain (the engine would not reuse the cache
-for that follow-up either).
+a string. A client that reassembles a streamed answer earns credit only when the
+object it builds equals the non-streamed message.
 
 ### When a slot has no chain
 

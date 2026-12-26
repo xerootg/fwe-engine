@@ -384,6 +384,13 @@ fn split_inline_think(content: &str) -> (Option<&str>, &str) {
     (Some(reasoning), rest)
 }
 
+/// The chat template's `trim` filter (Python `str.strip()`): removes leading and trailing
+/// characters Python counts as whitespace, which are Unicode `White_Space` plus the four
+/// ASCII separator controls U+001C..=U+001F.
+fn template_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+}
+
 /// Renders an OpenAI chat request into Qwen3.8's native ChatML format using control-token-safe
 /// segments (template tags parsed as special tokens; untrusted payloads encoded literally).
 pub(crate) fn render_qwen38_chat_prompt(
@@ -551,7 +558,7 @@ pub(crate) fn render_qwen38_chat_prompt(
             }
             "assistant" => {
                 let (reasoning_opt, content_body) = match msg.reasoning_content.as_deref() {
-                    Some(rc) => (Some(rc), content_raw.as_str()),
+                    Some(rc) => (Some(template_trim(rc)), content_raw.as_str()),
                     None => split_inline_think(&content_raw),
                 };
                 let reasoning = reasoning_opt.unwrap_or("");
@@ -1391,6 +1398,34 @@ fn coerce_param_value(raw: &str, declared_type: Option<&str>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Assistant turns whose `reasoning_content` carries zero, one or several leading and
+    /// trailing newlines (and other edge whitespace) render as the model's published chat
+    /// template renders them. The expected strings in the fixture were produced by rendering
+    /// that template with jinja2 (`trim_blocks`, `lstrip_blocks`, `add_generation_prompt`),
+    /// the way transformers' `apply_chat_template` does.
+    #[test]
+    fn reasoning_renders_as_the_reference_template_does() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("testdata/qwen38_reasoning_renders.json"))?;
+        assert!(!cases.is_empty());
+        for case in cases {
+            let req: ChatCompletionRequest = serde_json::from_value(case["request"].clone())?;
+            let rendered: String = render_qwen38_chat_prompt(&req)?
+                .segments
+                .iter()
+                .map(|seg| seg.text.as_str())
+                .collect();
+            assert_eq!(
+                Some(rendered.as_str()),
+                case["render"].as_str(),
+                "case `{}`",
+                case["name"]
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn renders_qwen38_chatml_safely_preserving_indentation_and_preventing_injection()

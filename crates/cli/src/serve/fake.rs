@@ -119,6 +119,8 @@ struct FakeRequest {
     finished: bool,
     tool_calls: Vec<ToolCallOut>,
     timings_per_second: f64,
+    /// Prompt tokens reused from the conversation's resident cache at admission.
+    reused: usize,
 }
 
 impl FakeRequest {
@@ -128,7 +130,7 @@ impl FakeRequest {
     fn timings(&self) -> TimingsOut {
         let measured = self.timings_per_second > 0.0;
         TimingsOut {
-            cache_n: 0,
+            cache_n: self.reused,
             prompt_n: self.request.prompt_tokens.len(),
             prompt_ms: if measured { 1000.0 } else { 0.0 },
             prompt_per_second: self.timings_per_second,
@@ -222,6 +224,7 @@ impl SlotEngine for FakeEngine {
             finished: false,
             tool_calls: Vec::new(),
             timings_per_second: self.timings_per_second,
+            reused: reuse,
         });
         Ok(seq)
     }

@@ -928,28 +928,31 @@ mod tests {
         Ok(())
     }
 
-    /// A thinking turn whose reasoning ends in the model's own newline renders an extra
-    /// newline before the closing think tag, so the committed tokens are not a prefix of
-    /// the follow-up render and the slot publishes no chain.
+    /// A thinking turn whose reasoning keeps the model's own newline before the closing
+    /// tag renders back to exactly the generated tokens (the template trims the
+    /// reasoning), so the slot publishes the turn with every committed token.
     #[test]
-    fn thinking_turn_with_trailing_newline_is_not_published() -> TestResult {
+    fn thinking_turn_with_trailing_newline_is_published() -> TestResult {
         let tok = tokenizer()?;
         let body = r#"{"messages":[{"role":"user","content":"q"}]}"#;
         let p = prepare(body)?;
         let chain = chain_request(body, None)?.ok_or("chain")?;
+        let close_think = ["</", "think>"].concat();
         let mut committed = p.prompt.clone();
-        committed.extend(tok.encode("abc\n</think>\n\nanswer", true));
-        assert!(
-            chain
-                .resident(
-                    &ChatMl,
-                    &tok,
-                    None,
-                    &turn(Some("answer"), Some("abc\n")),
-                    &committed
-                )
-                .is_none()
-        );
+        committed.extend(tok.encode(&format!("abc\n{close_think}\n\nanswer"), true));
+        let resident = chain
+            .resident(
+                &ChatMl,
+                &tok,
+                None,
+                &turn(Some("answer"), Some("abc\n")),
+                &committed,
+            )
+            .ok_or("the turn is published")?;
+        assert_eq!(resident.cached_tokens, committed.len());
+        assert_eq!(resident.chain.hashes.len(), 2);
+        assert_eq!(resident.chain.hashes[0], chain.chain.hashes[0]);
+        assert!(resident.chain.tokens[1] >= committed.len());
         Ok(())
     }
 
