@@ -129,9 +129,22 @@ request renders. The seed record is this JSON object:
 - `tools`: the request's `tools` value exactly as received when the request carried
   one, an empty array included; `null` when the request had no `tools` or sent `null`.
 - `enable_thinking`, `preserve_thinking`, `reasoning_effort`: the thinking controls
-  as the renderer resolved them, defaults included (the reference engine resolves
-  `enable_thinking: true`, `preserve_thinking: true`, `reasoning_effort: "xhigh"`
-  when the request says nothing).
+  resolved as in `§Thinking controls`.
+
+### Thinking controls
+
+The reference engine reads the thinking controls from these request fields. Where two
+fields carry a control, the first one present wins. A field whose value is `null` counts
+as absent, and so does a `chat_template_kwargs` that is `null`.
+
+| control | fields, in precedence order | default | seed value |
+|---|---|---|---|
+| `enable_thinking` | `chat_template_kwargs.enable_thinking`, then top-level `enable_thinking` | `true` | the resolved boolean |
+| `preserve_thinking` | `chat_template_kwargs.preserve_thinking` only | `true` | the resolved boolean; when `false` the request has no chain at all |
+| `reasoning_effort` | `chat_template_kwargs.reasoning_effort`, then top-level `reasoning_effort` | `"xhigh"` | with thinking on: `"xhigh"` for `"xhigh"` or `"high"` (they render identically), `"medium"`, or `"low"`; with thinking off: `null`, whatever the request sent, because no effort renders |
+
+With thinking on, any other effort string makes the server reject the request (400),
+and a router gives it no chain. With thinking off the effort is not read.
 
 ### Chain definition
 
@@ -153,9 +166,24 @@ as parsed: every key, including keys this contract does not name and keys whose 
 is an explicit `null`. An explicit `"content": null` and an absent `content` hash
 differently. Key order does not matter.
 
-When a JSON object repeats a key, the server's request parse rejects a repeated field
-it models (`role`, `content`, …) and the request fails; for any other key the last
-occurrence wins, and a router must parse the same way.
+When a JSON object repeats a key, the server's request parse rejects the request (400)
+if the key is a field of its typed request:
+
+- at the top level: `model`, `messages`, `tools`, `temperature`, `top_p`, `top_k`,
+  `repeat_penalty`, `max_tokens`, `max_completion_tokens`, `stream`, `stream_options`,
+  `timings_per_token`, `stop`, `seed`, `reasoning_effort`, `enable_thinking`,
+  `chat_template_kwargs`;
+- in `stream_options`: `include_usage`;
+- in `chat_template_kwargs`: `enable_thinking`, `preserve_thinking`,
+  `reasoning_effort`;
+- in a message: `role`, `content`, `reasoning_content`, `tool_calls`;
+- in a content part: `type`, `text`;
+- in a tool call: `function`, `name`, `arguments`; in its `function`: `name`,
+  `arguments`.
+
+For any other key (for example a message's `tool_call_id`, or any key inside `tools` or
+inside an `arguments` object) the last occurrence wins, and a router must parse the same
+way.
 
 A hash mismatch across implementations only loses a cache hit (the router
 under-counts reuse); it can never misroute.
@@ -171,9 +199,12 @@ chain and render to different tokens. So:
   inside its `messages` or `tools` value is not written exactly in its canonical
   form (`0.0`, `1.50`, `1e2` and `-0` are not; `0`, `1.5`, `100` and `1e-7` are).
   Number literals elsewhere in the body (`temperature`, `max_tokens`) do not matter.
-- **Server:** it publishes no chain for a request when any number in the hashed
-  values renders differently from its canonical form, or when the canonical text
-  would parse back to a different value (integers beyond 2^53).
+- **Server:** it reads the parsed values, not the request text. It publishes no chain
+  for a request when any number in the hashed values renders differently from its
+  canonical form, or when the canonical text would parse back to a different value
+  (integers beyond 2^53). A literal the parser normalises (`0.10` parses to the value
+  that renders `0.1`) still gets a chain; the router's text rule refuses it, which only
+  under-counts.
 
 ### Fleet salt
 
@@ -214,8 +245,11 @@ the answer back will hit the slot's cache, and publishes a chain only if it will
 Only when every check holds does the slot's chain gain one element for the turn,
 hashed from that message object, with `cached_tokens` the tokens the slot holds and
 the element's `tokens` entry a lower bound on the tokens through the end of the turn.
-A client that echoes the message with other keys, other values or another spelling
-hashes differently and earns no credit. A client that reassembles a streamed answer
+The hash is over the parsed value, so an echo that writes characters as escapes, adds
+whitespace or reorders keys hashes the same. An echo whose parsed value differs hashes
+differently and earns no credit: an extra or missing key, `""` where the server sent
+`null`, a parts array where it sent a string, tool arguments as an object where it sent
+a string. A client that reassembles a streamed answer
 earns credit only when the object it builds equals the non-streamed message.
 
 With the reference template, a thinking turn's `reasoning_content` keeps the model's
@@ -249,8 +283,11 @@ continues past the agreed elements into text the request does not contain, and t
 version's engine can only reuse a resident cache whole.
 
 The router credits a request with the largest `cached_tokens` among matching slots,
-and 0 when none matches. The credit is what the request reuses when it is admitted
-to that slot before the slot serves anything else.
+and 0 when none matches. The credit is what the request reuses when the server accepts
+it and admits it to that slot before the slot serves anything else. It applies only to
+requests the server accepts: a request the server rejects (a repeated typed field, an
+unknown effort, a prompt longer than the context window, any other 400) reuses
+nothing, and a router that sends it anyway has spent the credit on an error.
 
 ## Weights identity and arithmetic order
 
@@ -281,8 +318,8 @@ zero-length tensor has no windows.
 
 While sampling, the server advises the kernel that the weight files are read at
 random (`POSIX_FADV_RANDOM`), so reads do not pull readahead into the page cache.
-After each window it advises `POSIX_FADV_DONTNEED` over the window widened to whole
-pages, then restores normal readahead. The kernel then drops the pages the sampling
+After reading a tensor's windows it advises `POSIX_FADV_DONTNEED` over each of them,
+widened to whole pages, and after the last tensor it restores normal readahead. The kernel then drops the pages the sampling
 read, except pages that are mapped or locked elsewhere, for example by a loader that
 maps the same file.
 

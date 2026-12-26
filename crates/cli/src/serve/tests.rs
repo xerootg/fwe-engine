@@ -2208,3 +2208,31 @@ fn a_job_counts_in_queue_depth_before_it_is_sent() -> TestResult {
     );
     Ok(())
 }
+
+/// A repeated key that is a field of the typed request makes the server reject the request;
+/// any other repeated key is accepted with its last occurrence (`§Chain definition`).
+#[test]
+fn repeated_typed_fields_are_rejected_and_other_keys_take_the_last() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["Sunny."], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let send = |body: &str| -> Result<u16, Box<dyn std::error::Error>> {
+        let response = exchange(
+            addr,
+            &post_text("/v1/chat/completions", body, Some(API_KEY)),
+        )?;
+        Ok(split_response(&response)?.0)
+    };
+    let kwargs = r#""chat_template_kwargs":{"enable_thinking":false}"#;
+    for repeated in [
+        r#"{"role":"user","content":"a","content":"b"}"#,
+        r#"{"role":"user","role":"user","content":"a"}"#,
+    ] {
+        let body = format!(r#"{{"messages":[{repeated}],{kwargs}}}"#);
+        assert_eq!(send(&body)?, 400, "{body}");
+    }
+    let body = format!(
+        r#"{{"messages":[{{"role":"user","content":"a","x_note":"first","x_note":"last"}}],{kwargs}}}"#
+    );
+    assert_eq!(send(&body)?, 200, "{body}");
+    Ok(())
+}
