@@ -3,9 +3,9 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fwe_core::attention::KvPrecision;
@@ -14,8 +14,11 @@ use fwe_runtime::sampling::SamplingParams;
 use serde_json::{Value, json};
 
 use super::fake::FakeEngine;
+use super::signals::{RateTracker, SlotState};
 use super::slot::{GenerationRequest, ModelSlot, SeqId, SlotEngine, SlotSettings, StepStatus};
-use super::{InferenceJob, ServerConfig, SharedState, StreamEvent, run_slot_worker, start_http};
+use super::{
+    InferenceJob, QueueTicket, ServerConfig, SharedState, StreamEvent, run_slot_worker, start_http,
+};
 use crate::chat::StreamContentSplitter;
 use crate::engine::load_engine;
 
@@ -24,7 +27,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const API_KEY: &str = "loopback-key";
 
 fn tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error>> {
-    Ok(super::fake::test_tokenizer()?)
+    super::fake::test_tokenizer()
 }
 
 /// Starts a server on an ephemeral loopback port with `engine` on its own worker thread.
@@ -35,30 +38,37 @@ fn start(engine: FakeEngine) -> Result<SocketAddr, Box<dyn std::error::Error>> {
     Ok(start_shared(engine)?.0)
 }
 
-/// [`start`], also returning the shared state so a test can queue jobs directly.
-fn start_shared(
-    engine: FakeEngine,
-) -> Result<(SocketAddr, Arc<SharedState>), Box<dyn std::error::Error>> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?;
-    let cfg = ServerConfig {
+/// The server config every loopback test runs with.
+fn test_config(parallel: usize) -> ServerConfig {
+    ServerConfig {
         model_alias: "fake".to_owned(),
         model_path_label: "fake.gguf".to_owned(),
+        model_weights: "0123456789abcdef0123456789abcdef".to_owned(),
+        order_id: Some("ggml-cpu-neon@028082ef8".to_owned()),
         slot: SlotSettings {
             max_seq_len: 4096,
             use_mtp: false,
             spec_ngram: 0,
             spec_draft_max: None,
         },
-        parallel: engine.capacity(),
+        parallel,
         default_max_tokens: 64,
         api_key: Some(API_KEY.to_owned()),
+        signals_salt: None,
         static_dir: None,
         created_unix: 0,
-    };
+    }
+}
+
+/// [`start`], also returning the shared state so a test can queue jobs directly.
+fn start_shared(
+    engine: FakeEngine,
+) -> Result<(SocketAddr, Arc<SharedState>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
     let (shared, jobs) = start_http(
         listener,
-        cfg,
+        test_config(engine.capacity()),
         Arc::new(tokenizer()?),
         Arc::new(crate::chat::ChatMl),
     )?;
@@ -70,14 +80,50 @@ fn start_shared(
     Ok((addr, shared))
 }
 
+/// Starts the acceptor without a slot worker: jobs sit in the queue and the signals
+/// endpoint can be read while nothing consumes them. The job receiver comes back so
+/// the queue stays open until the test drops it.
+/// What `start_without_worker` hands back: the address, the shared state, and the job
+/// receiver a test holds to keep the queue open.
+type StartedServer = (SocketAddr, Arc<SharedState>, mpsc::Receiver<InferenceJob>);
+
+fn start_without_worker(parallel: usize) -> Result<StartedServer, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (shared, jobs) = start_http(
+        listener,
+        test_config(parallel),
+        Arc::new(tokenizer()?),
+        Arc::new(crate::chat::ChatMl),
+    )?;
+    Ok((addr, shared, jobs))
+}
+
+/// A [`SharedState`] with no acceptor and no worker: a test drives the worker or the
+/// send path itself and reads the published state afterwards.
+fn bare_shared(
+    parallel: usize,
+) -> Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>), Box<dyn std::error::Error>> {
+    let (job_tx, job_rx) = mpsc::sync_channel(8);
+    let shared = Arc::new(SharedState {
+        cfg: test_config(parallel),
+        tokenizer: Arc::new(tokenizer()?),
+        dialect: Arc::new(crate::chat::ChatMl),
+        job_tx: Mutex::new(job_tx),
+        slots: (0..parallel)
+            .map(|_| Mutex::new(SlotState::default()))
+            .collect(),
+        rates: Mutex::new(RateTracker::default()),
+        queue_depth: Arc::new(AtomicUsize::new(0)),
+        draining: AtomicBool::new(false),
+        active_conns: AtomicUsize::new(0),
+        request_counter: AtomicU64::new(1),
+    });
+    Ok((shared, job_rx))
+}
+
 fn post(path: &str, body: &Value, key: Option<&str>) -> String {
-    let body = body.to_string();
-    let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
-    format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{auth}\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
+    post_text(path, &body.to_string(), key)
 }
 
 /// Sends `request` and reads the whole response (the server closes every connection).
@@ -112,6 +158,11 @@ fn chat_body(stream: bool, max_tokens: usize) -> Value {
     })
 }
 
+fn get(path: &str, key: Option<&str>) -> String {
+    let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n")
+}
+
 #[test]
 fn chat_completion_returns_the_scripted_text() -> TestResult {
     let (engine, log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO, 1)?;
@@ -136,6 +187,156 @@ fn chat_completion_returns_the_scripted_text() -> TestResult {
         "usage reports the prompt the slot received"
     );
     Ok(())
+}
+
+#[test]
+fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 2)?;
+    let addr = start(engine)?;
+
+    // Authentication is identical to /slots: closed when the server runs with a key.
+    let (status, _) = split_response(&exchange(addr, &get("/fwe/v1/signals", None))?)?;
+    assert_eq!(status, 401);
+
+    let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{body}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["schema_version"], super::signals::SCHEMA_VERSION);
+    assert_eq!(parsed["model"]["id"], "fake");
+    assert_eq!(
+        parsed["model"]["weights"],
+        "0123456789abcdef0123456789abcdef"
+    );
+    assert_eq!(parsed["model"]["order_id"], "ggml-cpu-neon@028082ef8");
+    assert_eq!(parsed["queue_depth"], 0);
+    assert!(parsed["rates"]["prefill_tok_s"].is_null());
+    let slots = parsed["slots"].as_array().ok_or("slots is not an array")?;
+    assert_eq!(slots.len(), 2);
+    assert!(
+        slots
+            .iter()
+            .all(|s| s["state"] == "idle" && s["prefix"].is_null())
+    );
+
+    // A chat completion leaves its conversation's message-boundary chain resident.
+    let two_turn = json!({
+        "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "system", "content": "stay short"},
+            {"role": "user", "content": "hello"}
+        ],
+        "max_tokens": 1,
+        "stream": false,
+        "chat_template_kwargs": {"enable_thinking": false},
+    });
+    let (status, _) = split_response(&exchange(
+        addr,
+        &post("/v1/chat/completions", &two_turn, Some(API_KEY)),
+    )?)?;
+    assert_eq!(status, 200);
+    let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{body}");
+    let parsed: Value = serde_json::from_str(body)?;
+    let slot0 = &parsed["slots"][0];
+    assert_eq!(slot0["state"], "idle");
+    assert_eq!(
+        slot0["reuse"], "full_resident_prefix",
+        "the engine reuses a slot's cache only whole"
+    );
+    let prefix = slot0["prefix"]
+        .as_object()
+        .ok_or("expected a resident prefix")?;
+    let hashes = prefix["hashes"]
+        .as_array()
+        .ok_or("hashes is not an array")?;
+    assert_eq!(
+        hashes.len(),
+        3,
+        "one hash per element: merged system group, user message, generated assistant turn"
+    );
+    assert!(
+        hashes
+            .iter()
+            .all(|h| h.as_str().is_some_and(|s| s.len() == 16)),
+        "each hash is a 16-hex-character string"
+    );
+    let tokens = prefix["tokens"]
+        .as_array()
+        .ok_or("tokens is not an array")?;
+    assert_eq!(tokens.len(), 3);
+    let merged_end = tokens[0].as_u64().ok_or("token counts must be numbers")?;
+    let user_end = tokens[1].as_u64().ok_or("token counts must be numbers")?;
+    let generated_end = tokens[2].as_u64().ok_or("token counts must be numbers")?;
+    assert!(
+        user_end > merged_end,
+        "the user message's boundary sits past the merged system block"
+    );
+    let cached = slot0["cached_tokens"]
+        .as_u64()
+        .ok_or("cached is a number")?;
+    assert_eq!(
+        cached,
+        log.prompts()[0].len() as u64,
+        "the request ended on max_tokens, so its one emitted token was never fed back"
+    );
+    assert!(
+        generated_end >= cached,
+        "the generated turn's boundary bounds the resident token count ({cached})"
+    );
+
+    // A raw completion has no message structure: the slot that serves it (the least
+    // recently used one) publishes no chain, and the other keeps its own.
+    let (status, _) = split_response(&exchange(
+        addr,
+        &post(
+            "/v1/completions",
+            &json!({"prompt": "hello", "max_tokens": 1}),
+            Some(API_KEY),
+        ),
+    )?)?;
+    assert_eq!(status, 200);
+    let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{body}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert!(parsed["slots"][1]["prefix"].is_null());
+    assert_eq!(parsed["slots"][1]["cached_tokens"], 0);
+    assert!(parsed["slots"][0]["prefix"].is_object());
+    Ok(())
+}
+
+#[test]
+fn signals_order_follows_the_loaded_placement() {
+    use crate::engine::ComputePlacement;
+    // Split compute (CPU+GPU rows, CPU/FPGA splits) names no single arithmetic order.
+    assert_eq!(
+        super::serve_order_id(ComputePlacement::Split),
+        None,
+        "compute spanning backends reports no order"
+    );
+    // The CUDA reference order only when every matrix computes on the CUDA device.
+    #[cfg(feature = "cuda")]
+    assert_eq!(
+        super::serve_order_id(ComputePlacement::SingleCuda).as_deref(),
+        Some(fwe_backend_cuda::REFERENCE_ORDER.order_id()),
+        "an all-CUDA load reports the CUDA reference order"
+    );
+    // The CPU reference order only where the CPU backend computes in it (NEON); a CPU
+    // order without a reference variant (x86 AVX2) reports none.
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(
+        super::serve_order_id(ComputePlacement::SingleCpu).as_deref(),
+        Some(fwe_backend_cpu::REFERENCE_ORDER.order_id()),
+        "an aarch64 CPU load reports the NEON reference order"
+    );
+    #[cfg(not(target_arch = "aarch64"))]
+    assert_eq!(
+        super::serve_order_id(ComputePlacement::SingleCpu),
+        None,
+        "a CPU path without a reference-order variant reports none"
+    );
 }
 
 #[test]
@@ -582,16 +783,134 @@ fn queue_job(
     let cancel = Arc::new(AtomicBool::new(false));
     let job = InferenceJob {
         request: greedy_request(&[1, 2, 3], max_tokens),
+        chain: None,
         cancel: Arc::clone(&cancel),
         event_tx,
+        ticket: QueueTicket::take(&shared.queue_depth),
     };
-    shared
-        .job_tx
-        .lock()
-        .map_err(|_| "job queue poisoned")?
-        .try_send(job)
-        .map_err(|_| "job queue full")?;
+    super::routes::try_send_inference_job(shared, job).map_err(|_| "job queue refused the job")?;
     Ok((events, cancel))
+}
+
+/// Queued jobs count in `queue_depth` from the send path itself, before any worker
+/// takes them (`docs/spec/scheduler-signals.md`, `§Response`): a reader between the
+/// send and the count must never see the counter miss a queued job.
+#[test]
+fn queue_depth_counts_jobs_the_send_path_queued() -> TestResult {
+    let (addr, shared, _jobs) = start_without_worker(1)?;
+    let (_events, _cancel) = queue_job(&shared, 4, 4)?;
+    let (_events, _cancel) = queue_job(&shared, 4, 4)?;
+    let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{body}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["queue_depth"], 2, "both queued jobs are counted");
+    Ok(())
+}
+
+/// A lost job queue (the worker dropped its receiver, or the worker thread is gone)
+/// marks the server draining: the send path refuses new work and the signals endpoint
+/// reports `draining` (`docs/spec/scheduler-signals.md`, `§Lifecycle`).
+#[test]
+fn a_lost_job_queue_marks_the_server_draining() -> TestResult {
+    let (shared, jobs) = bare_shared(1)?;
+    drop(jobs);
+    assert!(
+        queue_job(&shared, 4, 4).is_err(),
+        "a closed queue refuses work"
+    );
+    assert!(
+        shared.draining.load(Ordering::Acquire),
+        "the lost queue is reported as draining"
+    );
+    let rates = shared
+        .rates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let body = super::signals::signals_body(
+        &super::signals::ModelIdentity {
+            id: "fake",
+            weights: "0123456789abcdef0123456789abcdef",
+            order_id: None,
+        },
+        4096,
+        &shared.slots,
+        &rates,
+        shared.queue_depth.load(Ordering::Acquire),
+        shared.draining.load(Ordering::Acquire),
+    );
+    assert_eq!(body["draining"], true, "the endpoint reports draining");
+    Ok(())
+}
+
+/// Finished requests leave measured rates behind (`docs/spec/scheduler-signals.md`,
+/// `§Rate semantics`): the prefill figure from the request's own timings, and the
+/// decode figure in the bucket for the conversations that decoded alongside it —
+/// recorded by the full worker, not a stub.
+#[test]
+fn finished_requests_record_rates() -> TestResult {
+    let (mut engine, _log) = FakeEngine::new(vec!["x"; 8], Duration::ZERO, 2)?;
+    engine.set_timings(50.0);
+    let (shared, jobs) = bare_shared(2)?;
+    // Both jobs are queued before the worker starts, so both conversations decode
+    // together and record the same concurrency.
+    let (events_a, _cancel) = queue_job(&shared, 8, 4)?;
+    let (events_b, _cancel) = queue_job(&shared, 8, 4)?;
+    {
+        let worker_state = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let mut engine = engine;
+            run_slot_worker(&mut engine, &worker_state, &jobs);
+        });
+    }
+    for events in [events_a, events_b] {
+        loop {
+            match events.recv_timeout(Duration::from_secs(10))? {
+                StreamEvent::Delta(_) => {}
+                StreamEvent::Finished(outcome) => {
+                    outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+                    break;
+                }
+            }
+        }
+    }
+    let rates = shared
+        .rates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let json = rates.to_json();
+    assert_eq!(json["prefill_tok_s"], json!(50.0));
+    // Two conversations decoded together: the bucket for concurrency 2 (array position
+    // 1) holds the aggregate rate, and the single-stream bucket stayed unmeasured.
+    // Each request's decode window covers its 7 tokens after the first in 1 s: 7 tok/s per
+    // stream, 14 in aggregate across the two streams.
+    assert!(json["decode_tok_s"][0].is_null());
+    assert_eq!(json["decode_tok_s"][1], json!(14.0));
+    Ok(())
+}
+
+/// A conversation whose cache the engine dropped (the request marked the cache dirty)
+/// reports no cached tokens and no chain: an empty cache has no prefix to identify
+/// (`docs/spec/scheduler-signals.md`, `§Matching`).
+#[test]
+fn a_dropped_cache_reports_no_cached_tokens_and_no_chain() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    log.drop_cache_on_finish(true);
+    let addr = start(engine)?;
+    let completion = exchange(
+        addr,
+        &post("/v1/chat/completions", &chat_body(false, 4), Some(API_KEY)),
+    )?;
+    let (status, _) = split_response(&completion)?;
+    assert_eq!(status, 200);
+    let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{body}");
+    let parsed: Value = serde_json::from_str(body)?;
+    let slot = &parsed["slots"][0];
+    assert_eq!(slot["cached_tokens"], 0);
+    assert!(slot["prefix"].is_null(), "a dropped cache keeps no chain");
+    Ok(())
 }
 
 /// A client that stops reading holds back only its own conversation: the other one runs to the
@@ -620,17 +939,21 @@ fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
 
     drop(stalled);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while shared.slot_busy.iter().any(|b| b.load(Ordering::Acquire)) && Instant::now() < deadline {
+    let any_busy = |shared: &SharedState| {
+        shared.slots.iter().any(|slot| {
+            slot.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_busy()
+        })
+    };
+    while any_busy(&shared) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
         log.stopped_by_client(),
         "the abandoned conversation was cancelled"
     );
-    assert!(
-        !shared.slot_busy.iter().any(|b| b.load(Ordering::Acquire)),
-        "both conversations were freed"
-    );
+    assert!(!any_busy(&shared), "both conversations were freed");
     Ok(())
 }
 
@@ -692,6 +1015,13 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
                         parse_special: true,
                     },
                 ],
+                message_end_segments: vec![3],
+                chain_element_of: vec![1],
+                render_flags: crate::chat::RenderFlags {
+                    enable_thinking: true,
+                    preserve_thinking: true,
+                    reasoning_effort: Some(crate::chat::ReasoningEffort::Xhigh),
+                },
                 started_in_think: true,
                 has_tools,
                 tool_schemas: schemas,
@@ -752,6 +1082,8 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
     let cfg = ServerConfig {
         model_alias: "bracket".to_owned(),
         model_path_label: "bracket.gguf".to_owned(),
+        model_weights: "0123456789abcdef0123456789abcdef".to_owned(),
+        order_id: Some("ggml-cpu-neon@028082ef8".to_owned()),
         slot: SlotSettings {
             max_seq_len: 4096,
             use_mtp: false,
@@ -761,6 +1093,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         parallel: 1,
         default_max_tokens: 64,
         api_key: Some(API_KEY.to_owned()),
+        signals_salt: None,
         static_dir: None,
         created_unix: 0,
     };
@@ -851,6 +1184,1056 @@ fn cmd_serve_rejects_unsupported_chat_dialect_before_loading_weights_or_tokenize
         err.contains("unsupported chat dialect for model architecture `glm5-next`"),
         "expected fast chat-dialect rejection, got: {err}"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// The governing rule of the signals contract (`docs/spec/scheduler-signals.md`): a router
+// that follows the spec is never told more is cached than the engine reuses.
+// ---------------------------------------------------------------------------------------
+
+/// The number literals of a JSON text, in order (the text outside strings).
+fn number_literals(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
+                    i += 1;
+                }
+                out.push(&text[start..i]);
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// BLAKE3 truncated to its first 8 bytes, little-endian (`§Chain definition`).
+fn router_blake3_64(data: &[u8]) -> u64 {
+    let mut le = [0u8; 8];
+    le.copy_from_slice(&blake3::hash(data).as_bytes()[..8]);
+    u64::from_le_bytes(le)
+}
+
+/// The text of a top-level member's value in a JSON object body, as sent.
+fn top_level_member<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = body.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let mut value_start: Option<usize> = None;
+    let mut want_value = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                if depth == 1 && value_start.is_none() {
+                    let name: Option<String> = serde_json::from_str(body.get(start..i)?).ok();
+                    want_value = name.as_deref() == Some(key);
+                }
+                continue;
+            }
+            b':' if depth == 1 && want_value => value_start = Some(i + 1),
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                if depth == 1
+                    && let Some(start) = value_start
+                {
+                    return Some(&body[start..i]);
+                }
+                depth = depth.checked_sub(1)?;
+            }
+            b',' if depth == 1 => {
+                if let Some(start) = value_start {
+                    return Some(&body[start..i]);
+                }
+                want_value = false;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A number in ECMAScript `Number.prototype.toString` form (RFC 8785 section 3.2.2.3),
+/// written for the router from the ECMAScript rules: the shortest round-trip digits `s`
+/// (`k` of them) with the value `s * 10^(n - k)`, laid out by the position of `n`. Exact
+/// for inputs whose shortest digits are unique; the table's numbers are.
+fn router_number(x: f64) -> String {
+    if x == 0.0 {
+        return "0".to_owned();
+    }
+    if x < 0.0 {
+        return format!("-{}", router_number(-x));
+    }
+    let sci = format!("{x:e}");
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let k = digits.len() as i64;
+    let n = exp.parse::<i64>().unwrap_or(0) + 1;
+    if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let e = n - 1;
+        let sign = if e < 0 { '-' } else { '+' };
+        let (first, rest) = digits.split_at(1);
+        let body = if rest.is_empty() {
+            first.to_owned()
+        } else {
+            format!("{first}.{rest}")
+        };
+        format!("{body}e{sign}{}", e.abs())
+    }
+}
+
+/// A JSON string with RFC 8785's escaping: `"` and `\`, the five short control escapes,
+/// other C0 controls as lower-case `\u00xx`, everything else literal.
+fn router_string(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// RFC 8785 canonical JSON, written for the router (object keys sorted by UTF-16 code
+/// units, no whitespace).
+fn router_jcs(value: &Value, out: &mut String) -> Result<(), Box<dyn std::error::Error>> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&router_number(n.as_f64().ok_or("number")?)),
+        Value::String(text) => router_string(text, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                router_jcs(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_by_key(|k| k.encode_utf16().collect::<Vec<u16>>());
+            out.push('{');
+            for (i, key) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                router_string(key, out);
+                out.push(':');
+                router_jcs(&map[key], out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+fn router_canonical(value: &Value) -> Result<String, Box<dyn std::error::Error>> {
+    let mut out = String::new();
+    router_jcs(value, &mut out)?;
+    Ok(out)
+}
+
+/// The prefix chain a spec-following router computes for a chat request body, written from
+/// the spec alone with its own canonical JSON: `None` when the request has no chain
+/// (`preserve_thinking: false`, an effort the template does not know, or a number literal
+/// in `messages` or `tools` not written in its canonical form), otherwise one hex hash per
+/// chain element.
+fn router_chain(body: &str) -> Result<Option<Vec<String>>, Box<dyn std::error::Error>> {
+    let hashed_text = ["messages", "tools"]
+        .into_iter()
+        .filter_map(|key| top_level_member(body, key));
+    for literal in hashed_text.flat_map(number_literals) {
+        let x: f64 = literal.parse()?;
+        if router_number(x) != literal {
+            return Ok(None);
+        }
+    }
+    let req: Value = serde_json::from_str(body)?;
+    // `§Thinking controls`: the kwargs field wins over the top-level one; null is absent.
+    let kwargs = &req["chat_template_kwargs"];
+    let enable_thinking = kwargs["enable_thinking"]
+        .as_bool()
+        .or(req["enable_thinking"].as_bool())
+        .unwrap_or(true);
+    let preserve_thinking = kwargs["preserve_thinking"].as_bool().unwrap_or(true);
+    if !preserve_thinking {
+        return Ok(None);
+    }
+    let effort = kwargs["reasoning_effort"]
+        .as_str()
+        .or(req["reasoning_effort"].as_str())
+        .unwrap_or("xhigh");
+    let reasoning_effort = match (enable_thinking, effort) {
+        (false, _) => Value::Null,
+        (true, "xhigh" | "high") => json!("xhigh"),
+        (true, "medium" | "low") => json!(effort),
+        (true, _) => return Ok(None),
+    };
+    let seed = json!({
+        "enable_thinking": enable_thinking,
+        "preserve_thinking": preserve_thinking,
+        "reasoning_effort": reasoning_effort,
+        "template": "chatml",
+        "tools": req.get("tools").cloned().unwrap_or(Value::Null),
+    });
+    let messages = req["messages"].as_array().ok_or("messages")?;
+    let system_len = messages
+        .iter()
+        .take_while(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+        .count();
+    let mut elements: Vec<Value> = Vec::new();
+    if system_len > 0 {
+        elements.push(Value::Array(messages[..system_len].to_vec()));
+    }
+    elements.extend(messages[system_len..].iter().cloned());
+    let mut h = router_blake3_64(router_canonical(&seed)?.as_bytes());
+    let mut out = Vec::new();
+    for element in &elements {
+        let mut data = h.to_le_bytes().to_vec();
+        data.extend_from_slice(router_canonical(element)?.as_bytes());
+        h = router_blake3_64(&data);
+        out.push(format!("{h:016x}"));
+    }
+    Ok(Some(out))
+}
+
+/// The cached-token credit a spec-following router gives `body` from a signals body
+/// (`§Matching`): 0 for a schema version it does not know; otherwise the largest
+/// `cached_tokens` of a `full_resident_prefix` slot whose whole chain is a prefix of the
+/// request's chain.
+fn router_credit(signals: &Value, body: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    if signals["schema_version"] != json!(3) {
+        return Ok(0);
+    }
+    let Some(chain) = router_chain(body)? else {
+        return Ok(0);
+    };
+    let mut best = 0u64;
+    for slot in signals["slots"].as_array().ok_or("slots")? {
+        if slot["reuse"] != "full_resident_prefix" {
+            continue;
+        }
+        let Some(hashes) = slot["prefix"]["hashes"].as_array() else {
+            continue;
+        };
+        let matches = hashes.len() <= chain.len()
+            && hashes
+                .iter()
+                .zip(&chain)
+                .all(|(h, c)| h.as_str() == Some(c.as_str()));
+        if matches {
+            best = best.max(slot["cached_tokens"].as_u64().ok_or("cached_tokens")?);
+        }
+    }
+    Ok(best)
+}
+
+/// The router's canonical JSON agrees with RFC 8785's own examples (the Appendix B finite
+/// numbers whose shortest digits are unique, the section 3.2.2 string sample, the section
+/// 3.2.3 key order), so the acceptance test does not lean on the server's serializer.
+/// Appendix B's `1424953923781206.2` is left out: two 17-digit forms round-trip there and
+/// ECMAScript picks the closer one, which the router does not implement. A router that
+/// prints another form only refuses a literal the server accepts, which under-counts.
+#[test]
+fn the_test_router_canonicalises_like_rfc_8785() -> TestResult {
+    for (bits, want) in [
+        (0x0000_0000_0000_0000_u64, "0"),
+        (0x8000_0000_0000_0000, "0"),
+        (0x0000_0000_0000_0001, "5e-324"),
+        (0x8000_0000_0000_0001, "-5e-324"),
+        (0x7fef_ffff_ffff_ffff, "1.7976931348623157e+308"),
+        (0xffef_ffff_ffff_ffff, "-1.7976931348623157e+308"),
+        (0x4340_0000_0000_0000, "9007199254740992"),
+        (0xc340_0000_0000_0000, "-9007199254740992"),
+        (0x4430_0000_0000_0000, "295147905179352830000"),
+        (0x44b5_2d02_c7e1_4af5, "9.999999999999997e+22"),
+        (0x44b5_2d02_c7e1_4af6, "1e+23"),
+        (0x44b5_2d02_c7e1_4af7, "1.0000000000000001e+23"),
+        (0x444b_1ae4_d6e2_ef4e, "999999999999999700000"),
+        (0x444b_1ae4_d6e2_ef4f, "999999999999999900000"),
+        (0x444b_1ae4_d6e2_ef50, "1e+21"),
+        (0x3eb0_c6f7_a0b5_ed8c, "9.999999999999997e-7"),
+        (0x3eb0_c6f7_a0b5_ed8d, "0.000001"),
+        (0x41b3_de43_5555_5553, "333333333.3333332"),
+        (0x41b3_de43_5555_5554, "333333333.33333325"),
+        (0x41b3_de43_5555_5555, "333333333.3333333"),
+        (0x41b3_de43_5555_5556, "333333333.3333334"),
+        (0x41b3_de43_5555_5557, "333333333.33333343"),
+        (0xbecb_f647_612f_3696, "-0.0000033333333333333333"),
+    ] {
+        assert_eq!(router_number(f64::from_bits(bits)), want, "{bits:#x}");
+    }
+    let sample: Value = serde_json::from_str(
+        r#"{"string":"\u20ac$\u000F\u000aA'\u0042\u0022\u005c\\\"\/","literals":[null,true,false]}"#,
+    )?;
+    assert_eq!(
+        router_canonical(&sample)?,
+        "{\"literals\":[null,true,false],\"string\":\"\u{20ac}$\\u000f\\nA'B\\\"\\\\\\\\\\\"/\"}"
+    );
+    let order: Value = serde_json::from_str(
+        r#"{"\u20ac":"Euro Sign","\r":"Carriage Return","\ufb33":"Hebrew Letter Dalet With Dagesh","1":"One","\ud83d\ude00":"Emoji: Grinning Face","\u0080":"Control","\u00f6":"Latin Small Letter O With Diaeresis"}"#,
+    )?;
+    assert_eq!(
+        router_canonical(&order)?,
+        "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\u{80}\":\"Control\",\
+         \"\u{f6}\":\"Latin Small Letter O With Diaeresis\",\"\u{20ac}\":\"Euro Sign\",\
+         \"\u{1f600}\":\"Emoji: Grinning Face\",\"\u{fb33}\":\"Hebrew Letter Dalet With Dagesh\"}"
+    );
+    Ok(())
+}
+
+fn signals_now(addr: SocketAddr) -> Result<Value, Box<dyn std::error::Error>> {
+    let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{body}");
+    Ok(serde_json::from_str(body)?)
+}
+
+/// Waits until no slot serves a request.
+fn wait_idle(addr: SocketAddr) -> TestResult {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let signals = signals_now(addr)?;
+        let all_idle = signals["slots"]
+            .as_array()
+            .ok_or("slots")?
+            .iter()
+            .all(|s| s["state"] == "idle");
+        if all_idle {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err("slots never went idle".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Posts a non-streamed chat completion and returns the assistant message it answered with.
+fn chat(addr: SocketAddr, body: &Value) -> Result<Value, Box<dyn std::error::Error>> {
+    let response = exchange(addr, &post("/v1/chat/completions", body, Some(API_KEY)))?;
+    let (status, text) = split_response(&response)?;
+    assert_eq!(status, 200, "{text}");
+    let parsed: Value = serde_json::from_str(text)?;
+    Ok(parsed["choices"][0]["message"].clone())
+}
+
+/// Starts a streamed chat completion, reads until the first content chunk, and hangs up.
+/// Returns the content the client saw.
+fn chat_cancelled(addr: SocketAddr, body: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.write_all(post_text("/v1/chat/completions", body, Some(API_KEY)).as_bytes())?;
+    let mut seen = String::new();
+    let mut buf = [0u8; 4096];
+    let mut content = String::new();
+    while content.is_empty() {
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+        for line in seen.lines() {
+            if let Some(data) = line.strip_prefix("data: ")
+                && let Ok(chunk) = serde_json::from_str::<Value>(data)
+                && let Some(text) = chunk["choices"][0]["delta"]["content"].as_str()
+            {
+                content.push_str(text);
+            }
+        }
+    }
+    Ok(content)
+}
+
+/// What happens to a conversation between its first and second request.
+#[derive(Clone, Copy)]
+enum Between {
+    Nothing,
+    RawCompletion,
+    OtherConversation,
+}
+
+/// One row of the governing-rule table.
+struct RuleCase {
+    name: &'static str,
+    script: Vec<&'static str>,
+    /// Request fields beyond `messages` for both turns.
+    extra: Value,
+    /// Request fields of the second turn only, overriding `extra`.
+    second_extra: Value,
+    max_tokens: usize,
+    cancel_first: bool,
+    between: Between,
+    /// The message the client sends after the echoed assistant turn.
+    follow_up: Value,
+    /// Whether this row must earn a positive credit (so the table exercises real reuse).
+    expect_credit: bool,
+    /// Earlier messages both turns start with.
+    history: Vec<Value>,
+    /// A text replacement applied once to the first turn's body as sent, for number
+    /// spellings a `Value` cannot carry (`1e2`, `-0`).
+    first_turn_edit: Option<(&'static str, &'static str)>,
+}
+
+impl RuleCase {
+    /// The first turn's body text as sent.
+    fn first_turn_text(&self, body: &Value) -> Result<String, Box<dyn std::error::Error>> {
+        let text = body.to_string();
+        let Some((from, to)) = self.first_turn_edit else {
+            return Ok(text);
+        };
+        if text.matches(from).count() != 1 {
+            return Err(format!("{}: `{from}` must occur once in {text}", self.name).into());
+        }
+        Ok(text.replacen(from, to, 1))
+    }
+}
+
+/// A POST request carrying `body` exactly as given.
+fn post_text(path: &str, body: &str, key: Option<&str>) -> String {
+    let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{auth}\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn merge(base: &Value, over: &Value) -> Value {
+    let mut out = base.clone();
+    if let (Some(o), Some(extra)) = (out.as_object_mut(), over.as_object()) {
+        for (k, v) in extra {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// Runs one row: the first turn, whatever happens in between, then the router's credit for
+/// the second turn against the engine's actual reuse. Returns `(credit, reused)`.
+fn run_rule_case(case: &RuleCase) -> Result<(u64, usize), Box<dyn std::error::Error>> {
+    let step = if case.cancel_first {
+        Duration::from_millis(20)
+    } else {
+        Duration::ZERO
+    };
+    let (engine, log) = FakeEngine::new(case.script.clone(), step, 1)?;
+    let addr = start(engine)?;
+    let user = json!({"role": "user", "content": "What is the weather in Paris?"});
+    let mut first_messages = case.history.clone();
+    first_messages.push(user.clone());
+    let first = merge(
+        &json!({"messages": first_messages, "max_tokens": case.max_tokens, "stream": case.cancel_first}),
+        &case.extra,
+    );
+    let first_text = case.first_turn_text(&first)?;
+    let echoed = if case.cancel_first {
+        let seen = chat_cancelled(addr, &first_text)?;
+        json!({"role": "assistant", "content": seen})
+    } else {
+        let response = exchange(
+            addr,
+            &post_text("/v1/chat/completions", &first_text, Some(API_KEY)),
+        )?;
+        let (status, text) = split_response(&response)?;
+        assert_eq!(status, 200, "{text}");
+        serde_json::from_str::<Value>(text)?["choices"][0]["message"].clone()
+    };
+    wait_idle(addr)?;
+    match case.between {
+        Between::Nothing => {}
+        Between::RawCompletion => {
+            let response = exchange(
+                addr,
+                &post(
+                    "/v1/completions",
+                    &json!({"prompt": "unrelated text", "max_tokens": 2}),
+                    Some(API_KEY),
+                ),
+            )?;
+            assert_eq!(split_response(&response)?.0, 200);
+        }
+        Between::OtherConversation => {
+            chat(
+                addr,
+                &merge(
+                    &json!({"messages": [{"role": "user", "content": "Something else entirely."}], "max_tokens": case.max_tokens}),
+                    &case.extra,
+                ),
+            )?;
+        }
+    }
+    wait_idle(addr)?;
+    let mut second_messages = case.history.clone();
+    second_messages.extend([user, echoed, case.follow_up.clone()]);
+    let second = merge(
+        &merge(
+            &json!({"messages": second_messages, "max_tokens": case.max_tokens}),
+            &case.extra,
+        ),
+        &case.second_extra,
+    );
+    let second_text = second.to_string();
+    let credit = router_credit(&signals_now(addr)?, &second_text)?;
+    let response = exchange(addr, &post("/v1/chat/completions", &second, Some(API_KEY)))?;
+    assert_eq!(split_response(&response)?.0, 200, "{response}");
+    let reused = *log.reused().last().ok_or("the second turn was admitted")?;
+    Ok((credit, reused))
+}
+
+/// The acceptance test of the signals contract: for a table of two-turn conversations, the
+/// cached-token credit a spec-following router computes from the signals body never exceeds
+/// the prompt tokens the engine actually reused for the second turn.
+#[test]
+fn a_router_following_the_spec_never_overcounts() -> TestResult {
+    let user_next = json!({"role": "user", "content": "And tomorrow?"});
+    let weather_tool = |minimum: Value| {
+        json!([{"type": "function", "function": {"name": "get_weather", "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}, "days": {"type": "number", "minimum": minimum}},
+        }}}])
+    };
+    let no_think = json!({"chat_template_kwargs": {"enable_thinking": false}});
+    let tool_call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    let cases = vec![
+        RuleCase {
+            name: "thinking off, preserve on, plain answer, temperature 1.0",
+            script: vec!["Sunny", " and", " mild."],
+            extra: merge(&no_think, &json!({"temperature": 1.0})),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: true,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "thinking on, preserve on",
+            script: vec!["Check", " the", " forecast.", "\n</think>\n\n", "Sunny."],
+            extra: json!({}),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: true,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "thinking off, preserve off",
+            script: vec!["Sunny."],
+            extra: json!({"chat_template_kwargs": {"enable_thinking": false, "preserve_thinking": false}}),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "thinking on, preserve off",
+            script: vec!["Check.", "\n</think>\n\n", "Sunny."],
+            extra: json!({"chat_template_kwargs": {"preserve_thinking": false}}),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "tool call with null content, integer schema",
+            script: vec![tool_call],
+            extra: merge(&no_think, &json!({"tools": weather_tool(json!(1))})),
+            second_extra: json!({}),
+            max_tokens: 64,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: json!({"role": "tool", "tool_call_id": "x", "content": "Sunny, 21 C"}),
+            expect_credit: true,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "tool schema with a float literal (0.0)",
+            script: vec!["Sunny."],
+            extra: merge(&no_think, &json!({"tools": weather_tool(json!(0.0))})),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "schema 0 in the first turn, 0.0 in the second",
+            script: vec!["Sunny."],
+            extra: merge(&no_think, &json!({"tools": weather_tool(json!(0))})),
+            second_extra: json!({"tools": weather_tool(json!(0.0))}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "tool schema with a canonical float (0.5)",
+            script: vec!["Sunny."],
+            extra: merge(&no_think, &json!({"tools": weather_tool(json!(0.5))})),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: true,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "cancelled first turn",
+            script: vec!["Sun", "ny", " and", " mild", " all", " day", " long."],
+            extra: no_think.clone(),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: true,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "stop string cuts the answer",
+            script: vec!["Sunny", " and", " mild END", " ignored"],
+            extra: merge(&no_think, &json!({"stop": ["END"]})),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: true,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "max_tokens cuts the answer",
+            script: vec!["Sunny", " and", " mild."],
+            extra: no_think.clone(),
+            second_extra: json!({}),
+            max_tokens: 2,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: true,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "generated control text the render escapes",
+            script: vec!["Use", " <think>", " tags."],
+            extra: no_think.clone(),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "raw completion in between",
+            script: vec!["Sunny."],
+            extra: no_think.clone(),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::RawCompletion,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "slot taken by another conversation",
+            script: vec!["Sunny."],
+            extra: no_think.clone(),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::OtherConversation,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "tool schema 0.0 in the first turn, 0 in the second",
+            script: vec!["Sunny."],
+            extra: merge(&no_think, &json!({"tools": weather_tool(json!(0))})),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: Some(("\"minimum\":0", "\"minimum\":0.0")),
+        },
+        RuleCase {
+            name: "tool schema 1e2 in the first turn, 100 in the second",
+            script: vec!["Sunny."],
+            extra: merge(&no_think, &json!({"tools": weather_tool(json!(100))})),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: Some(("\"minimum\":100", "\"minimum\":1e2")),
+        },
+        RuleCase {
+            name: "tool schema -0 in the first turn, 0 in the second",
+            script: vec!["Sunny."],
+            extra: merge(&no_think, &json!({"tools": weather_tool(json!(0))})),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: Some(("\"minimum\":0", "\"minimum\":-0")),
+        },
+        RuleCase {
+            name: "history tool arguments 1.0 in the first turn, 1 in the second",
+            script: vec!["Sunny."],
+            extra: no_think.clone(),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: vec![
+                json!({"role": "user", "content": "Look something up."}),
+                json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "lookup", "arguments": {"x": 1}}}]}),
+                json!({"role": "tool", "tool_call_id": "c0", "content": "ok"}),
+            ],
+            first_turn_edit: Some(("\"x\":1}", "\"x\":1.0}")),
+        },
+    ];
+    let mut failures = Vec::new();
+    for case in &cases {
+        let (credit, reused) = run_rule_case(case)?;
+        eprintln!(
+            "governing rule | {:<62} | credit {credit:>4} | reused {reused:>4}",
+            case.name
+        );
+        if credit > reused as u64 {
+            failures.push(format!("{}: credit {credit} > reused {reused}", case.name));
+        }
+        if case.expect_credit && credit == 0 {
+            failures.push(format!("{}: expected a positive credit", case.name));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
+/// On the model-backed engine, the tokens `reusable_prefix` reports after a request are
+/// exactly what the next prompt that starts with them reuses, with and without MTP
+/// speculation; and the API's `timings.predicted_per_second` keeps its definition
+/// (generated tokens over the decode wall time).
+#[test]
+fn the_reusable_prefix_is_what_the_next_prompt_reuses() -> TestResult {
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let prompt: Vec<u32> = (0..20u32).map(|i| 97 + (i * 5) % 26).collect();
+    for (use_mtp, spec_ngram, draft) in [(false, 0, None), (true, 0, Some(1)), (false, 1, Some(1))]
+    {
+        let settings = SlotSettings {
+            max_seq_len: 64,
+            use_mtp,
+            spec_ngram,
+            spec_draft_max: draft,
+        };
+        let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+        let cancel = AtomicBool::new(false);
+        let seq = slot.admit(greedy_request(&prompt, 8))?;
+        while slot.step(seq, &cancel, &mut |_| {})? == StepStatus::Running {}
+        let outcome = slot.retire(seq)?;
+        let t = &outcome.timings;
+        assert!(t.predicted_ms > 0.0);
+        let api_rate = t.predicted_n as f64 / (t.predicted_ms / 1000.0);
+        assert!(
+            (t.predicted_per_second - api_rate).abs() <= 1e-9 * api_rate.max(1.0),
+            "API decode rate keeps its definition: {} vs {api_rate}",
+            t.predicted_per_second
+        );
+        let reusable = slot
+            .reusable_prefix(seq)
+            .ok_or("a finished conversation keeps a reusable prefix")?
+            .to_vec();
+        assert!(reusable.starts_with(&prompt));
+        let mut follow_up = reusable.clone();
+        follow_up.extend_from_slice(&[32, 98]);
+        let seq = slot.admit(greedy_request(&follow_up, 2))?;
+        assert!(
+            slot.reusable_prefix(seq).is_none(),
+            "a busy conversation reports none"
+        );
+        while slot.step(seq, &cancel, &mut |_| {})? == StepStatus::Running {}
+        let outcome = slot.retire(seq)?;
+        assert_eq!(
+            outcome.timings.cache_n,
+            reusable.len(),
+            "mtp={use_mtp} ngram={spec_ngram}: the next prompt reused the whole reported prefix"
+        );
+    }
+    Ok(())
+}
+
+/// A conversation serving a request publishes no chain and no cached tokens: its resident
+/// cache is changing, and a chain published then would pair with a count it does not cover
+/// (`§Matching`).
+#[test]
+fn a_busy_slot_publishes_no_chain_and_no_credit() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["tick "; 400], Duration::from_millis(5), 1)?;
+    let addr = start(engine)?;
+    let body = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 4,
+        "chat_template_kwargs": {"enable_thinking": false},
+    });
+    chat(addr, &body)?;
+    assert!(signals_now(addr)?["slots"][0]["prefix"].is_object());
+    // A follow-up that runs long: read the signals while it decodes.
+    let mut stream = TcpStream::connect(addr)?;
+    let long = json!({
+        "messages": [{"role": "user", "content": "again"}],
+        "max_tokens": 400,
+        "stream": true,
+        "chat_template_kwargs": {"enable_thinking": false},
+    });
+    stream.write_all(post("/v1/chat/completions", &long, Some(API_KEY)).as_bytes())?;
+    let mut first = [0u8; 64];
+    let _ = stream.read(&mut first)?;
+    let busy = signals_now(addr)?;
+    let slot = &busy["slots"][0];
+    assert_eq!(slot["state"], "decode");
+    assert_eq!(slot["cached_tokens"], 0);
+    assert!(slot["prefix"].is_null());
+    Ok(())
+}
+
+/// A one-token generation has no decode window: it records no decode rate, so health checks
+/// with `max_tokens: 1` cannot drag the figure down (`§Rate semantics`).
+#[test]
+fn one_token_generations_record_no_decode_rate() -> TestResult {
+    let (shared, _jobs) = bare_shared(1)?;
+    let outcome = super::slot::GenerationOutcome {
+        generated_tokens: 1,
+        hit_stop_or_eos: false,
+        tool_calls: Vec::new(),
+        timings: super::slot::TimingsOut {
+            cache_n: 0,
+            prompt_n: 10,
+            prompt_ms: 100.0,
+            prompt_per_second: 100.0,
+            predicted_n: 1,
+            predicted_ms: 50.0,
+            predicted_per_second: 20.0,
+        },
+    };
+    super::record_rates(&shared, &outcome, 1, 0, 0);
+    let rates = shared
+        .rates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .to_json();
+    assert_eq!(rates["prefill_tok_s"], json!(100.0));
+    assert_eq!(
+        rates["decode_tok_s"],
+        json!([]),
+        "no decode window, no sample"
+    );
+    Ok(())
+}
+
+/// A writer that, on every write, records whether the rate tracker's lock was free.
+struct LockProbe<'a> {
+    shared: &'a SharedState,
+    held_during_write: bool,
+    written: Vec<u8>,
+}
+
+impl Write for LockProbe<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.shared.rates.try_lock().is_err() {
+            self.held_during_write = true;
+        }
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The signals response is written with no lock held, so a client that reads slowly never
+/// blocks the slot worker recording rates.
+#[test]
+fn the_signals_response_holds_no_lock_while_writing() -> TestResult {
+    let (shared, _jobs) = bare_shared(1)?;
+    let mut probe = LockProbe {
+        shared: &shared,
+        held_during_write: false,
+        written: Vec::new(),
+    };
+    super::routes::write_signals(&shared, &mut probe)?;
+    assert!(!probe.written.is_empty());
+    assert!(
+        !probe.held_during_write,
+        "the rates lock was held while writing"
+    );
+    Ok(())
+}
+
+/// A worker thread that dies (an engine panic) marks the server draining as it unwinds, so
+/// the signals endpoint and the send path stop offering the server new work at once
+/// (`§Lifecycle`).
+#[test]
+fn a_dead_worker_marks_the_server_draining() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["x"], Duration::ZERO, 1)?;
+    log.panic_on_step(true);
+    let (shared, jobs) = bare_shared(1)?;
+    let (_events, _cancel) = queue_job(&shared, 4, 4)?;
+    let worker_state = Arc::clone(&shared);
+    let worker = std::thread::spawn(move || {
+        let mut engine = engine;
+        run_slot_worker(&mut engine, &worker_state, &jobs);
+    });
+    assert!(worker.join().is_err(), "the worker panicked");
+    assert!(shared.draining.load(Ordering::Acquire));
+    assert!(
+        queue_job(&shared, 4, 4).is_err(),
+        "a draining server refuses work"
+    );
+    Ok(())
+}
+
+/// A job counts in `queue_depth` from the moment it exists, before it is sent, and stops
+/// counting when the worker takes it; a refused send uncounts it.
+#[test]
+fn a_job_counts_in_queue_depth_before_it_is_sent() -> TestResult {
+    let (shared, jobs) = bare_shared(1)?;
+    let (event_tx, _events) = mpsc::sync_channel(4);
+    let job = InferenceJob {
+        request: greedy_request(&[1, 2, 3], 4),
+        chain: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+        event_tx,
+        ticket: QueueTicket::take(&shared.queue_depth),
+    };
+    assert_eq!(
+        shared.queue_depth.load(Ordering::Acquire),
+        1,
+        "counted before the send"
+    );
+    super::routes::try_send_inference_job(&shared, job).map_err(|_| "send refused")?;
+    assert_eq!(shared.queue_depth.load(Ordering::Acquire), 1);
+    let taken = jobs.recv()?;
+    drop(taken);
+    assert_eq!(
+        shared.queue_depth.load(Ordering::Acquire),
+        0,
+        "uncounted once taken"
+    );
+    drop(jobs);
+    assert!(queue_job(&shared, 4, 4).is_err());
+    assert_eq!(
+        shared.queue_depth.load(Ordering::Acquire),
+        0,
+        "a refused send uncounts its job"
+    );
+    Ok(())
+}
+
+/// A repeated key that is a field of the typed request makes the server reject the request;
+/// any other repeated key is accepted with its last occurrence (`§Chain definition`).
+#[test]
+fn repeated_typed_fields_are_rejected_and_other_keys_take_the_last() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["Sunny."], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let send = |body: &str| -> Result<u16, Box<dyn std::error::Error>> {
+        let response = exchange(
+            addr,
+            &post_text("/v1/chat/completions", body, Some(API_KEY)),
+        )?;
+        Ok(split_response(&response)?.0)
+    };
+    let kwargs = r#""chat_template_kwargs":{"enable_thinking":false}"#;
+    for repeated in [
+        r#"{"role":"user","content":"a","content":"b"}"#,
+        r#"{"role":"user","role":"user","content":"a"}"#,
+    ] {
+        let body = format!(r#"{{"messages":[{repeated}],{kwargs}}}"#);
+        assert_eq!(send(&body)?, 400, "{body}");
+    }
+    let body = format!(
+        r#"{{"messages":[{{"role":"user","content":"a","x_note":"first","x_note":"last"}}],{kwargs}}}"#
+    );
+    assert_eq!(send(&body)?, 200, "{body}");
     Ok(())
 }
 

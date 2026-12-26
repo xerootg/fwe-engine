@@ -91,6 +91,25 @@ pub(super) trait SlotEngine {
     /// Retiring a conversation that did not finish (a step failed) returns an error and drops
     /// its prompt-prefix cache.
     fn retire(&mut self, seq: SeqId) -> Result<GenerationOutcome, String>;
+
+    /// Which phase the request in flight on conversation `seq` is in, `None` when the
+    /// conversation serves no request.
+    fn request_phase(&self, seq: SeqId) -> Option<RequestPhase>;
+
+    /// The tokens resident in retired conversation `seq` that the engine would reuse whole
+    /// for a next prompt that starts with them (`docs/spec/scheduler-signals.md`,
+    /// `§Generated assistant turn`), or `None` when the conversation serves a request or
+    /// would reset its state instead.
+    fn reusable_prefix(&mut self, seq: SeqId) -> Option<&[u32]>;
+}
+
+/// The phase of a request in flight, as [`SlotEngine::request_phase`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestPhase {
+    /// Reading the prompt.
+    Prefill,
+    /// Generating, including the request's final steps.
+    Decode,
 }
 
 /// Decode settings fixed at server start.
@@ -338,6 +357,40 @@ impl SlotEngine for ModelSlot {
         }
         Ok(generation.outcome())
     }
+
+    fn request_phase(&self, seq: SeqId) -> Option<RequestPhase> {
+        let generation = self.conversations.get(seq)?.generation.as_ref()?;
+        Some(match generation.phase {
+            Phase::Admitted | Phase::Prefill => RequestPhase::Prefill,
+            Phase::Decode { .. } | Phase::Finished | Phase::Failed => RequestPhase::Decode,
+        })
+    }
+
+    fn reusable_prefix(&mut self, seq: SeqId) -> Option<&[u32]> {
+        let conv = self.conversations.get(seq)?;
+        if conv.generation.is_some() {
+            return None;
+        }
+        self.engine.bind_conversation(seq).ok()?;
+        let conv = &self.conversations[seq];
+        resident_state_is_reusable(&*self.engine, conv, self.settings.use_mtp)
+            .then_some(conv.committed_tokens.as_slice())
+    }
+}
+
+/// Whether the engine state bound for `conv` still matches its committed tokens, so a prompt
+/// that starts with them can continue the state instead of resetting it: the one condition
+/// [`StepContext::reuse_prefix`] and [`SlotEngine::reusable_prefix`] share.
+fn resident_state_is_reusable(
+    engine: &dyn EngineHandle,
+    conv: &Conversation,
+    use_mtp: bool,
+) -> bool {
+    let n = conv.committed_tokens.len();
+    n > 0
+        && n == engine.trunk_position()
+        && (!use_mtp || engine.mtp_position() == Some(n - 1))
+        && engine.has_last_hidden(conv.last_h_col)
 }
 
 /// Borrowed engine-wide inputs of one step.
@@ -378,18 +431,12 @@ impl StepContext<'_> {
         engine: &mut dyn EngineHandle,
         conv: &mut Conversation,
     ) -> Result<(), String> {
-        let use_mtp = self.settings.use_mtp;
+        let reusable = resident_state_is_reusable(engine, conv, self.settings.use_mtp);
         let generation = conv.generation.as_mut().ok_or("no request")?;
         generation.t_prefill = Some(Instant::now());
         let prompt = &generation.prompt_tokens;
         let n = conv.committed_tokens.len();
-        generation.cache_n = if n > 0
-            && n == engine.trunk_position()
-            && (!use_mtp || engine.mtp_position() == Some(n - 1))
-            && engine.has_last_hidden(conv.last_h_col)
-            && prompt.len() >= n
-            && prompt[..n] == conv.committed_tokens[..]
-        {
+        generation.cache_n = if reusable && prompt.starts_with(&conv.committed_tokens) {
             n
         } else {
             engine.reset()?;

@@ -16,6 +16,7 @@
 
 use std::fmt;
 
+use crate::engine::ComputePlacement;
 use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig};
 use crate::qwen4_fpga::{
     DEFAULT_MOE_FPGA_SHARE, ExpertRows, MoeFpgaError, MoeFpgaPlacement, MoeFpgaSplit, MoeFpgaStats,
@@ -1327,6 +1328,20 @@ fn cpu_only_without_queue(
 }
 
 impl Qwen4GgufModel {
+    /// Where this model's matrix-vector compute lives after load (`docs/spec/
+    /// scheduler-signals.md`, arithmetic order). Every `qwen4exp` keeps its 3D routed
+    /// experts on the host CPU (`MoeLayerWeights::down_exps` is unconditional), so CUDA
+    /// VRAM offload for the non-expert projections always splits the compute, and so does
+    /// an FPGA share of the expert rows; with neither, the whole model computes on the host
+    /// CPU.
+    pub(crate) fn compute_placement(&self) -> ComputePlacement {
+        if self.cuda.is_some() || self.fpga.is_some() {
+            ComputePlacement::Split
+        } else {
+            ComputePlacement::SingleCpu
+        }
+    }
+
     /// Loads a `qwen4exp` single- or multi-shard GGUF checkpoint.
     ///
     /// Keeps `per_layer_token_embd.weight` lazy on disk (`pread`) and places non-expert
@@ -5460,6 +5475,12 @@ pub(crate) mod tests {
                 None,
                 Some(&cfg),
             )?;
+            assert_eq!(cpu.compute_placement(), ComputePlacement::SingleCpu);
+            assert_eq!(
+                split.compute_placement(),
+                ComputePlacement::Split,
+                "expert rows on the FPGA are a second arithmetic order"
+            );
             let fpga = split.fpga_split().ok_or("FPGA split missing")?;
             assert_eq!(fpga.rows(), 64);
             assert_eq!(fpga.placed_layers(), 2);

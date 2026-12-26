@@ -663,6 +663,11 @@ pub enum BundleError {
         byte_len: u64,
         limit: u64,
     },
+    SliceOutOfBounds {
+        tensor: String,
+        requested_end: u64,
+        tensor_bytes: u64,
+    },
     BlobTooShort {
         blob: PathBuf,
         required_end: u64,
@@ -739,6 +744,14 @@ impl fmt::Display for BundleError {
             } => write!(
                 f,
                 "tensor `{tensor}` size ({byte_len} bytes) exceeds read cap ({limit} bytes)"
+            ),
+            Self::SliceOutOfBounds {
+                tensor,
+                requested_end,
+                tensor_bytes,
+            } => write!(
+                f,
+                "tensor `{tensor}` slice end ({requested_end} bytes) is past the payload end ({tensor_bytes} bytes)"
             ),
             Self::BlobTooShort {
                 blob,

@@ -1295,6 +1295,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         tokenizer,
         mut engine,
         kv_precision: resolved_kv,
+        compute_placement: _,
     } = load_engine(
         gguf_path,
         threads,

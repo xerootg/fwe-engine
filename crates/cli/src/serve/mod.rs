@@ -22,23 +22,26 @@ use fwe_formats::tokenizer::BpeTokenizer;
 use serde_json::json;
 
 use crate::chat::{ChatDialect, select_chat_dialect};
-use crate::engine::{LoadedEngine, ModelCheckpoint, ModelLoaderRegistry};
+use crate::engine::{ComputePlacement, LoadedEngine, ModelCheckpoint, ModelLoaderRegistry};
 use crate::gguf_model::FpgaSplitConfig;
 
 #[cfg(test)]
 mod fake;
 mod http;
+mod jcs;
 mod routes;
 mod sched;
+mod signals;
 mod slot;
 #[cfg(test)]
 mod tests;
 
 use http::write_json_response;
 use routes::handle_connection;
+use signals::{ChainRequest, RateTracker, SlotState};
 use slot::{
-    GenerationOutcome, GenerationRequest, ModelSlot, SeqId, SlotEngine, SlotSettings, StepStatus,
-    StreamDelta,
+    GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotEngine, SlotSettings,
+    StepStatus, StreamDelta,
 };
 
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -52,12 +55,19 @@ const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 struct ServerConfig {
     model_alias: String,
     model_path_label: String,
+    /// The weights-identity digest and arithmetic-order id the signals endpoint reports
+    /// (`§Weights identity and arithmetic order` of `docs/spec/scheduler-signals.md`).
+    model_weights: String,
+    order_id: Option<String>,
     /// Decode settings; the slot gets its copy from here, the HTTP side reads the context size.
     slot: SlotSettings,
     /// Conversations decoded at once (`--parallel`).
     parallel: usize,
     default_max_tokens: usize,
     api_key: Option<String>,
+    /// Optional fleet salt for the prefix-chain digest (`§Prefix chain`): keyed BLAKE3
+    /// when set, so one deployment's chain hashes are not comparable across fleets.
+    signals_salt: Option<[u8; 32]>,
     static_dir: Option<PathBuf>,
     created_unix: u64,
 }
@@ -69,8 +79,43 @@ enum StreamEvent {
 
 struct InferenceJob {
     request: GenerationRequest,
+    /// The request's prefix-chain context, `None` when the request cannot identify a
+    /// resident cache (raw completions, renders that are not prefix-stable, ambiguous
+    /// numbers).
+    chain: Option<ChainRequest>,
     cancel: Arc<AtomicBool>,
     event_tx: mpsc::SyncSender<StreamEvent>,
+    /// The job's place in `queue_depth`, released when the worker takes the job.
+    ticket: QueueTicket,
+}
+
+/// A queued job's count in `queue_depth` (`§Response` of `docs/spec/scheduler-signals.md`):
+/// taking the ticket counts the job and dropping it uncounts it — when the worker takes the
+/// job, or when a send fails and the job is dropped. The job carries its own count, so the
+/// count rises before the job can be sent and falls exactly once.
+struct QueueTicket(Arc<AtomicUsize>);
+
+impl QueueTicket {
+    fn take(depth: &Arc<AtomicUsize>) -> Self {
+        depth.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(depth))
+    }
+}
+
+impl Drop for QueueTicket {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Marks the server draining when the slot worker exits, however it exits: every job
+/// sender dropped, or a panic unwinding the worker thread (`§Lifecycle`).
+struct DrainOnExit<'a>(&'a AtomicBool);
+
+impl Drop for DrainOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 struct EnqueuedJob {
@@ -83,8 +128,17 @@ struct SharedState {
     tokenizer: Arc<BpeTokenizer>,
     dialect: Arc<dyn ChatDialect>,
     job_tx: Mutex<mpsc::SyncSender<InferenceJob>>,
-    /// Whether each conversation (`0..parallel`) is serving a request.
-    slot_busy: Box<[AtomicBool]>,
+    /// One published state per conversation (`0..parallel`): the slot worker replaces it
+    /// with one lock write per state change, the HTTP side reads it.
+    slots: Box<[Mutex<SlotState>]>,
+    /// Measured throughput rates (`§Rate semantics`).
+    rates: Mutex<RateTracker>,
+    /// Requests admitted by the HTTP layer that wait for a free conversation slot, counted
+    /// by the [`QueueTicket`] each queued job carries.
+    queue_depth: Arc<AtomicUsize>,
+    /// True once the slot worker is gone (every job sender dropped, or the worker thread
+    /// exited): the server takes no new work and the signals endpoint reports `draining`.
+    draining: AtomicBool,
     active_conns: AtomicUsize,
     request_counter: AtomicU64,
 }
@@ -102,7 +156,7 @@ impl Drop for ConnGuard<'_> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key-env VAR] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -122,6 +176,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut spec_ngram: usize = 0;
     let mut spec_draft_max: Option<usize> = None;
     let mut api_key_env: Option<String> = None;
+    let mut signals_salt_env: Option<String> = None;
     let mut static_dir: Option<PathBuf> = None;
     let mut default_max_tokens: usize = 4096;
     let mut parallel: usize = 1;
@@ -228,6 +283,14 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                 i += 1;
                 api_key_env = Some(args.get(i).ok_or("--api-key-env requires a value")?.clone());
             }
+            "--signals-salt-env" => {
+                i += 1;
+                signals_salt_env = Some(
+                    args.get(i)
+                        .ok_or("--signals-salt-env requires a value")?
+                        .clone(),
+                );
+            }
             "--static-dir" => {
                 i += 1;
                 static_dir = Some(PathBuf::from(
@@ -294,6 +357,25 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty()),
     };
+    let signals_salt = match signals_salt_env {
+        Some(var_name) => {
+            let val = std::env::var(&var_name).map_err(|_| {
+                format!(
+                    "environment variable `{var_name}` required by --signals-salt-env is not set"
+                )
+            })?;
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(format!("environment variable `{var_name}` is empty").into());
+            }
+            // The salt string keys BLAKE3 through its own digest, so any passphrase
+            // length works and the key never appears in the emitted hashes.
+            let mut key = [0u8; 32];
+            key.copy_from_slice(blake3::hash(trimmed.as_bytes()).as_bytes());
+            Some(key)
+        }
+        None => None,
+    };
     let canonical_static = match static_dir {
         Some(dir) => {
             let canon = fs::canonicalize(&dir)
@@ -315,10 +397,13 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let (arch, checkpoint) = ModelCheckpoint::open(gguf_path)?;
     let _ = registry.resolve(&arch)?;
     let dialect = select_chat_dialect(&arch)?;
+    let page_bytes = u64::try_from(fwe_expert_store::page_size()?.bytes())?;
+    let model_weights = signals::weights_identity(&checkpoint, page_bytes)?;
     let LoadedEngine {
         tokenizer,
         engine,
         kv_precision: resolved_kv,
+        compute_placement,
     } = registry.load_opened(
         &arch,
         checkpoint,
@@ -332,6 +417,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         false,
         None,
     )?;
+    let order_id = serve_order_id(compute_placement);
     let load_secs = t_load.elapsed().as_secs_f64();
 
     if use_mtp && !engine.has_mtp() {
@@ -378,6 +464,8 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let cfg = ServerConfig {
         model_alias,
         model_path_label,
+        model_weights,
+        order_id,
         slot: SlotSettings {
             max_seq_len,
             use_mtp,
@@ -387,6 +475,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         parallel,
         default_max_tokens,
         api_key,
+        signals_salt,
         static_dir: canonical_static,
         created_unix,
     };
@@ -414,13 +503,18 @@ fn start_http(
     dialect: Arc<dyn ChatDialect>,
 ) -> io::Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>)> {
     let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_QUEUED_JOBS);
-    let slot_busy = (0..cfg.parallel).map(|_| AtomicBool::new(false)).collect();
+    let slots = (0..cfg.parallel)
+        .map(|_| Mutex::new(SlotState::default()))
+        .collect();
     let shared = Arc::new(SharedState {
         cfg,
         tokenizer,
         dialect,
         job_tx: Mutex::new(job_tx),
-        slot_busy,
+        slots,
+        rates: Mutex::new(RateTracker::default()),
+        queue_depth: Arc::new(AtomicUsize::new(0)),
+        draining: AtomicBool::new(false),
         active_conns: AtomicUsize::new(0),
         request_counter: AtomicU64::new(1),
     });
@@ -476,6 +570,20 @@ struct ActiveJob {
     event_tx: mpsc::SyncSender<StreamEvent>,
     /// Events the client's channel had no room for yet, oldest first.
     backlog: VecDeque<StreamEvent>,
+    /// Rounds the request spent decoding and the sum of active-conversation counts over
+    /// them, for the average-concurrency figure the decode rate is recorded under.
+    busy_rounds: u64,
+    busy_sum: u64,
+    /// The request's prefix-chain context (`§Generated assistant turn`).
+    chain: Option<ChainRequest>,
+    /// The state last published for the request's conversation, so a step that leaves it
+    /// unchanged writes nothing.
+    published: RequestPhase,
+    /// The generated answer accumulated from every delta of this request: at retire it
+    /// becomes the assistant message the server answers with, which the slot's resident
+    /// chain is derived from.
+    content: String,
+    reasoning: String,
 }
 
 impl ActiveJob {
@@ -509,12 +617,13 @@ const STALLED_ROUND_PAUSE: Duration = Duration::from_millis(1);
 /// conversation one step per round, so up to `capacity()` requests decode interleaved. Waits
 /// for a job only when nothing is admitted. A client that reads slowly holds back only its own
 /// conversation: its events queue in the job, and the conversation is not stepped until they
-/// are delivered.
+/// are delivered. However the worker exits, the server is marked draining.
 fn run_slot_worker(
     engine: &mut dyn SlotEngine,
     shared: &SharedState,
     jobs: &mpsc::Receiver<InferenceJob>,
 ) {
+    let _drain = DrainOnExit(&shared.draining);
     let mut active: Vec<ActiveJob> = Vec::with_capacity(engine.capacity());
     let mut open = true;
     loop {
@@ -534,22 +643,37 @@ fn run_slot_worker(
                     break;
                 }
             };
-            if job.cancel.load(Ordering::Acquire) {
+            let InferenceJob {
+                request,
+                chain,
+                cancel,
+                event_tx,
+                ticket,
+            } = job;
+            // Taken off the queue: the job no longer counts as waiting.
+            drop(ticket);
+            if cancel.load(Ordering::Acquire) {
                 continue;
             }
-            match engine.admit(job.request) {
+            match engine.admit(request) {
                 Ok(seq) => {
-                    set_busy(shared, seq, true);
+                    publish_slot_state(shared, seq, SlotState::Prefill);
                     free -= 1;
                     active.push(ActiveJob {
                         seq: Some(seq),
-                        cancel: job.cancel,
-                        event_tx: job.event_tx,
+                        cancel,
+                        event_tx,
                         backlog: VecDeque::new(),
+                        busy_rounds: 0,
+                        busy_sum: 0,
+                        chain,
+                        published: RequestPhase::Prefill,
+                        content: String::new(),
+                        reasoning: String::new(),
                     });
                 }
                 Err(err) => {
-                    let _ = job.event_tx.send(StreamEvent::Finished(Err(err)));
+                    let _ = event_tx.send(StreamEvent::Finished(Err(err)));
                 }
             }
         }
@@ -559,6 +683,17 @@ fn run_slot_worker(
             }
             return;
         }
+        // The contention figure every request decoding in this round records
+        // (`§Rate semantics`): the conversations in the decode phase at the start of
+        // the round. One definition serves both the multi-round average and a request
+        // that decoded only in its final step.
+        let round_decoding = active
+            .iter()
+            .filter(|job| {
+                job.seq
+                    .is_some_and(|seq| engine.request_phase(seq) == Some(RequestPhase::Decode))
+            })
+            .count();
         let mut moved = false;
         active.retain_mut(|job| {
             if !job.flush() {
@@ -569,11 +704,27 @@ fn run_slot_worker(
             };
             moved = true;
             let backlog = &mut job.backlog;
+            let mut content = String::new();
+            let mut reasoning = String::new();
             let status = engine.step(seq, &job.cancel, &mut |delta| {
+                content.push_str(&delta.content);
+                reasoning.push_str(&delta.reasoning);
                 backlog.push_back(StreamEvent::Delta(delta));
             });
+            job.content.push_str(&content);
+            job.reasoning.push_str(&reasoning);
             let outcome = match status {
                 Ok(StepStatus::Running) => {
+                    if let Some(phase) = engine.request_phase(seq) {
+                        if phase == RequestPhase::Decode {
+                            job.busy_sum += round_decoding as u64;
+                            job.busy_rounds += 1;
+                        }
+                        if phase != job.published {
+                            job.published = phase;
+                            publish_slot_state(shared, seq, busy_state(phase));
+                        }
+                    }
                     job.flush();
                     return true;
                 }
@@ -583,8 +734,26 @@ fn run_slot_worker(
                     Err(err)
                 }
             };
-            set_busy(shared, seq, false);
             job.seq = None;
+            let resident = match &outcome {
+                Ok(out) => job.chain.as_ref().and_then(|chain| {
+                    let turn =
+                        routes::assistant_message(&job.content, &job.reasoning, &out.tool_calls);
+                    let committed = engine.reusable_prefix(seq)?;
+                    chain.resident(
+                        &*shared.dialect,
+                        &shared.tokenizer,
+                        shared.cfg.signals_salt.as_ref(),
+                        &turn,
+                        committed,
+                    )
+                }),
+                Err(_) => None,
+            };
+            publish_slot_state(shared, seq, SlotState::Idle(resident));
+            if let Ok(out) = &outcome {
+                record_rates(shared, out, round_decoding, job.busy_rounds, job.busy_sum);
+            }
             job.backlog.push_back(StreamEvent::Finished(outcome));
             !job.flush()
         });
@@ -594,8 +763,79 @@ fn run_slot_worker(
     }
 }
 
-fn set_busy(shared: &SharedState, seq: SeqId, busy: bool) {
-    if let Some(flag) = shared.slot_busy.get(seq) {
-        flag.store(busy, Ordering::Release);
+/// The published state of a conversation serving a request in `phase`.
+fn busy_state(phase: RequestPhase) -> SlotState {
+    match phase {
+        RequestPhase::Prefill => SlotState::Prefill,
+        RequestPhase::Decode => SlotState::Decode,
+    }
+}
+
+/// Replaces conversation `seq`'s published state: the one lock write of each state change.
+fn publish_slot_state(shared: &SharedState, seq: SeqId, state: SlotState) {
+    if let Some(slot) = shared.slots.get(seq) {
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+    }
+}
+
+/// Records one finished request's measured rates (`§Rate semantics`). `fallback_busy` is
+/// the conversation count when the request never observed a decode round (it decoded in
+/// its final step); otherwise the average over its decode rounds is used.
+fn record_rates(
+    shared: &SharedState,
+    outcome: &GenerationOutcome,
+    fallback_busy: usize,
+    busy_rounds: u64,
+    busy_sum: u64,
+) {
+    let timings = &outcome.timings;
+    // A poisoned mutex still carries usable data; the tracker has no panic path.
+    let mut rates = shared
+        .rates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if timings.prompt_n > 0 && timings.prompt_ms > 0.0 {
+        rates.record_prefill(timings.prompt_n, timings.prompt_per_second);
+    }
+    if let Some(per_stream) = decode_tok_per_s(timings.predicted_n, timings.predicted_ms) {
+        let busy = if busy_rounds > 0 {
+            ((busy_sum as f64 / busy_rounds as f64).round() as usize).max(1)
+        } else {
+            fallback_busy.max(1)
+        };
+        rates.record_decode(busy, per_stream);
+    }
+}
+
+/// A request's decode throughput for the signals rates (`§Rate semantics`): its decode
+/// window starts just before the first token is sampled, so it covers the
+/// `generated_tokens - 1` tokens after the first; a generation of at most one token has
+/// no window and yields nothing. (The API's `timings.predicted_per_second` keeps its own
+/// definition.)
+fn decode_tok_per_s(generated_tokens: usize, predicted_ms: f64) -> Option<f64> {
+    (generated_tokens > 1 && predicted_ms > 0.0)
+        .then(|| (generated_tokens - 1) as f64 / (predicted_ms / 1000.0))
+}
+
+/// The signals endpoint's `model.order_id` (`docs/spec/scheduler-signals.md`,
+/// arithmetic order): the reference-order identifier of the backend that holds every
+/// matrix after load, or `None` when the compute spans backends (CPU+GPU rows,
+/// CPU/FPGA splits) or the CPU path has no reference-order variant (x86 AVX2; the
+/// reference registry only names the NEON order).
+fn serve_order_id(placement: ComputePlacement) -> Option<String> {
+    match placement {
+        ComputePlacement::Split => None,
+        ComputePlacement::SingleCuda => {
+            #[cfg(feature = "cuda")]
+            {
+                Some(fwe_backend_cuda::REFERENCE_ORDER.order_id().to_owned())
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                None
+            }
+        }
+        ComputePlacement::SingleCpu => cfg!(target_arch = "aarch64")
+            .then(|| fwe_backend_cpu::REFERENCE_ORDER.order_id().to_owned()),
     }
 }

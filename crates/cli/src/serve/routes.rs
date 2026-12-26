@@ -9,15 +9,18 @@ use fwe_runtime::sampling::SamplingParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::chat::{ChatCompletionRequest, StreamContentSplitter};
+use crate::chat::{ChatCompletionRequest, StreamContentSplitter, ToolCallOut};
 
 use super::http::{
     HttpRequest, is_authorized, read_http_request, serve_static_file, unix_now,
     write_bytes_response, write_empty_cors, write_json_response, write_sse_chunk,
     write_sse_headers, write_sse_json,
 };
+use super::signals::{ChainRequest, ModelIdentity, signals_body};
 use super::slot::{GenerationOutcome, GenerationRequest, StreamDelta};
-use super::{EnqueuedJob, InferenceJob, READ_TIMEOUT, SharedState, StreamEvent, WRITE_TIMEOUT};
+use super::{
+    EnqueuedJob, InferenceJob, QueueTicket, READ_TIMEOUT, SharedState, StreamEvent, WRITE_TIMEOUT,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 struct LegacyCompletionRequest {
@@ -90,7 +93,13 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
 
     let is_api_route = matches!(
         route,
-        "/v1/models" | "/models" | "/props" | "/slots" | "/v1/chat/completions" | "/v1/completions"
+        "/v1/models"
+            | "/models"
+            | "/props"
+            | "/slots"
+            | "/fwe/v1/signals"
+            | "/v1/chat/completions"
+            | "/v1/completions"
     );
 
     if is_api_route && !is_authorized(&req, state.cfg.api_key.as_deref()) {
@@ -133,19 +142,24 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         }
         ("GET", "/slots") => {
             let slots: Vec<Value> = state
-                .slot_busy
+                .slots
                 .iter()
                 .enumerate()
-                .map(|(id, busy)| {
+                .map(|(id, slot)| {
+                    // A poisoned mutex still carries the last written snapshot.
+                    let slot_state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     json!({
                         "id": id,
-                        "is_processing": busy.load(Ordering::Acquire),
+                        "is_processing": slot_state.is_busy(),
                         "n_ctx": state.cfg.slot.max_seq_len
                     })
                 })
                 .collect();
             let body = Value::Array(slots);
             let _ = write_json_response(&mut stream, 200, "OK", &body);
+        }
+        ("GET", "/fwe/v1/signals") => {
+            let _ = write_signals(state, &mut stream);
         }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(state, &req, &mut stream);
@@ -169,8 +183,67 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
     }
 }
 
+/// Writes the `GET /fwe/v1/signals` response. The rates are copied out under their lock
+/// and the lock is released before anything is written, so a client that reads slowly
+/// never holds back the slot worker recording rates.
+pub(super) fn write_signals(state: &SharedState, out: &mut impl Write) -> std::io::Result<()> {
+    // A poisoned lock still carries usable data; the tracker has no panic path.
+    let rates = state
+        .rates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let identity = ModelIdentity {
+        id: &state.cfg.model_alias,
+        weights: &state.cfg.model_weights,
+        order_id: state.cfg.order_id.as_deref(),
+    };
+    let body = signals_body(
+        &identity,
+        state.cfg.slot.max_seq_len,
+        &state.slots,
+        &rates,
+        state.queue_depth.load(Ordering::Acquire),
+        state.draining.load(Ordering::Acquire),
+    );
+    write_json_response(out, 200, "OK", &body)
+}
+
+/// The assistant message a non-streamed chat completion answers with
+/// (`choices[0].message`), built from the request's streamed text and its tool calls. The
+/// slot worker derives a slot's resident chain from the same message, so a client that
+/// echoes the answer back hashes exactly what the slot publishes.
+pub(super) fn assistant_message(
+    content: &str,
+    reasoning: &str,
+    tool_calls: &[ToolCallOut],
+) -> Value {
+    let mut msg = serde_json::Map::new();
+    msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
+    if content.is_empty() && !tool_calls.is_empty() {
+        msg.insert("content".to_owned(), Value::Null);
+    } else {
+        msg.insert("content".to_owned(), Value::String(content.to_owned()));
+    }
+    if !reasoning.is_empty() {
+        msg.insert(
+            "reasoning_content".to_owned(),
+            Value::String(reasoning.to_owned()),
+        );
+    }
+    if !tool_calls.is_empty()
+        && let Ok(tc_val) = serde_json::to_value(tool_calls)
+    {
+        msg.insert("tool_calls".to_owned(), tc_val);
+    }
+    Value::Object(msg)
+}
+
 struct CompletionJobSpec {
     prompt_tokens: Vec<u32>,
+    /// The chat request's prefix-chain context; `None` for raw completions and requests
+    /// that cannot carry a chain.
+    chain: Option<ChainRequest>,
     max_tokens: usize,
     sampling: SamplingParams,
     splitter: StreamContentSplitter,
@@ -291,7 +364,29 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         }
     };
 
-    let prompt_tokens = rendered.encode(&state.tokenizer);
+    let (prompt_tokens, message_tokens) = rendered.encode_with_message_boundaries(&state.tokenizer);
+    // The chain hashes each message object exactly as the client sent it (explicit nulls
+    // and unmodelled keys included), so the body is read once more as plain JSON; the
+    // typed parse above already proved it well-formed.
+    let raw_messages: Vec<Value> = serde_json::from_slice::<Value>(req.body())
+        .ok()
+        .and_then(|body| match body {
+            Value::Object(mut map) => match map.remove("messages") {
+                Some(Value::Array(messages)) => Some(messages),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_default();
+    let chain = ChainRequest::new(
+        state.dialect.id(),
+        parsed.clone(),
+        &raw_messages,
+        &rendered,
+        &prompt_tokens,
+        &message_tokens,
+        state.cfg.signals_salt.as_ref(),
+    );
     let stops = parsed
         .stop
         .map(crate::chat::StopParam::into_vec)
@@ -313,6 +408,7 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         stream,
         CompletionJobSpec {
             prompt_tokens,
+            chain,
             max_tokens,
             sampling,
             splitter,
@@ -383,6 +479,7 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
         stream,
         CompletionJobSpec {
             prompt_tokens,
+            chain: None,
             max_tokens,
             sampling,
             splitter,
@@ -680,21 +777,7 @@ fn execute_completion_http(
             } else {
                 "length"
             };
-            let mut msg = serde_json::Map::new();
-            msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
-            if content_acc.is_empty() && !outcome.tool_calls.is_empty() {
-                msg.insert("content".to_owned(), Value::Null);
-            } else {
-                msg.insert("content".to_owned(), Value::String(content_acc));
-            }
-            if !reasoning_acc.is_empty() {
-                msg.insert("reasoning_content".to_owned(), Value::String(reasoning_acc));
-            }
-            if !outcome.tool_calls.is_empty()
-                && let Ok(tc_val) = serde_json::to_value(&outcome.tool_calls)
-            {
-                msg.insert("tool_calls".to_owned(), tc_val);
-            }
+            let msg = assistant_message(&content_acc, &reasoning_acc, &outcome.tool_calls);
             let body = json!({
                 "id": completion_id,
                 "object": "chat.completion",
@@ -702,7 +785,7 @@ fn execute_completion_http(
                 "model": model,
                 "choices": [{
                     "index": 0,
-                    "message": Value::Object(msg),
+                    "message": msg,
                     "finish_reason": finish_reason
                 }],
                 "usage": usage,
@@ -766,6 +849,42 @@ fn execute_completion_http(
     }
 }
 
+/// Why a job could not be queued.
+#[derive(Debug)]
+pub(super) enum QueueError {
+    /// The worker's queue is full.
+    Full,
+    /// The job queue is lost: the server is draining.
+    WorkerGone,
+}
+
+/// Sends `job` to the slot worker's queue. The job already counts in `queue_depth`
+/// through its [`QueueTicket`]; a send that fails drops the job and so its count. A queue
+/// known to be lost — the server is draining — refuses the job outright, and a send that
+/// comes back disconnected marks the server draining (the worker dropped its receiver, or
+/// the worker thread is gone).
+pub(super) fn try_send_inference_job(
+    state: &SharedState,
+    job: InferenceJob,
+) -> Result<(), QueueError> {
+    if state.draining.load(Ordering::Acquire) {
+        return Err(QueueError::WorkerGone);
+    }
+    match state
+        .job_tx
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .try_send(job)
+    {
+        Ok(()) => Ok(()),
+        Err(mpsc::TrySendError::Full(_)) => Err(QueueError::Full),
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            state.draining.store(true, Ordering::Release);
+            Err(QueueError::WorkerGone)
+        }
+    }
+}
+
 fn enqueue_inference_job(
     state: &SharedState,
     spec: CompletionJobSpec,
@@ -779,23 +898,18 @@ fn enqueue_inference_job(
             sampling: spec.sampling,
             splitter: spec.splitter,
         },
+        chain: spec.chain,
         cancel: Arc::clone(&cancel),
         event_tx,
+        ticket: QueueTicket::take(&state.queue_depth),
     };
-    let guard = state.job_tx.lock().map_err(|_| {
-        (
-            500,
-            "Internal Server Error",
-            "inference queue mutex poisoned",
-        )
-    })?;
-    guard.try_send(job).map_err(|err| match err {
-        mpsc::TrySendError::Full(_) => (
+    try_send_inference_job(state, job).map_err(|err| match err {
+        QueueError::Full => (
             503,
             "Service Unavailable",
             "inference queue is full; retry shortly",
         ),
-        mpsc::TrySendError::Disconnected(_) => (
+        QueueError::WorkerGone => (
             503,
             "Service Unavailable",
             "inference worker is shutting down",
