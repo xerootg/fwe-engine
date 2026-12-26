@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 
 use super::jcs;
 use crate::chat::{
-    ChatCompletionRequest, ChatDialect, ChatMessage, PromptSegment, RenderedChatPrompt,
-    encode_segments,
+    ChatCompletionRequest, ChatDialect, ChatMessage, PromptSegment, ReasoningEffort,
+    RenderedChatPrompt, encode_segments,
 };
 use crate::engine::ModelCheckpoint;
 use fwe_formats::gguf::ReadPattern;
@@ -61,7 +61,7 @@ fn seed_record(
     json!({
         "enable_thinking": rendered.render_flags.enable_thinking,
         "preserve_thinking": rendered.render_flags.preserve_thinking,
-        "reasoning_effort": rendered.render_flags.reasoning_effort,
+        "reasoning_effort": rendered.render_flags.reasoning_effort.map(ReasoningEffort::as_str),
         "template": template,
         "tools": request.tools,
     })
@@ -699,6 +699,44 @@ mod tests {
         ] {
             assert_ne!(hashes(variant)?, base, "{variant} must seed differently");
         }
+        Ok(())
+    }
+
+    /// The seed carries the controls as resolved: spellings that render identically seed
+    /// identically.
+    #[test]
+    fn chain_seed_carries_resolved_controls() -> TestResult {
+        let same = |a: &str, b: &str| -> TestResult {
+            let user = r#""messages":[{"role":"user","content":"hello"}]"#;
+            assert_eq!(
+                hashes(&format!("{{{user},{a}}}"))?,
+                hashes(&format!("{{{user},{b}}}"))?,
+                "{a} and {b} render identically"
+            );
+            Ok(())
+        };
+        same(
+            r#""reasoning_effort":"high""#,
+            r#""reasoning_effort":"xhigh""#,
+        )?;
+        same(
+            r#""chat_template_kwargs":{"reasoning_effort":"high"}"#,
+            r#""reasoning_effort":"xhigh""#,
+        )?;
+        // With thinking off no effort renders, so none is seeded.
+        same(
+            r#""enable_thinking":false,"reasoning_effort":"low""#,
+            r#""enable_thinking":false"#,
+        )?;
+        // Explicit nulls count as absent; the kwargs take precedence over the top level.
+        same(
+            r#""chat_template_kwargs":{"enable_thinking":null},"enable_thinking":false"#,
+            r#""enable_thinking":false"#,
+        )?;
+        same(
+            r#""chat_template_kwargs":{"enable_thinking":true},"enable_thinking":false"#,
+            r#""enable_thinking":true"#,
+        )?;
         Ok(())
     }
 

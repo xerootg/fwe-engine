@@ -183,7 +183,40 @@ pub(crate) struct RenderedChatPrompt {
 pub(crate) struct RenderFlags {
     pub(crate) enable_thinking: bool,
     pub(crate) preserve_thinking: bool,
-    pub(crate) reasoning_effort: String,
+    /// The effort the render used; `None` when thinking is off, where no effort renders.
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// A reasoning effort as the template renders it: `high` renders exactly as `xhigh`, so
+/// both resolve to [`ReasoningEffort::Xhigh`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReasoningEffort {
+    Xhigh,
+    Medium,
+    Low,
+}
+
+impl ReasoningEffort {
+    /// Parses a request's effort string.
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "xhigh" | "high" => Ok(Self::Xhigh),
+            "medium" => Ok(Self::Medium),
+            "low" => Ok(Self::Low),
+            other => Err(format!(
+                "unsupported reasoning_effort `{other}` (expected xhigh, high, medium, or low)"
+            )),
+        }
+    }
+
+    /// The resolved name the prefix-chain seed record carries.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Xhigh => "xhigh",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
 }
 
 impl RenderedChatPrompt {
@@ -378,26 +411,22 @@ pub(crate) fn render_qwen38_chat_prompt(
         .or(req.reasoning_effort.as_deref())
         .unwrap_or("xhigh");
 
-    let reasoning_instructions = if enable_thinking {
-        match reasoning_effort_raw {
-            "xhigh" | "high" => {
-                "Reasoning effort is set to xhigh. Please think carefully through the task, \
-                 validate key assumptions, consider plausible alternatives, and prioritize \
-                 correctness, consistency, and clarity in the final answer."
-            }
-            "low" => {
-                "Reasoning effort is set to low. Keep your thinking brief and focused, moving \
-                 directly to the conclusion without unnecessary elaboration."
-            }
-            "medium" => "",
-            other => {
-                return Err(format!(
-                    "unsupported reasoning_effort `{other}` (expected xhigh, high, medium, or low)"
-                ));
-            }
-        }
+    let reasoning_effort = if enable_thinking {
+        Some(ReasoningEffort::parse(reasoning_effort_raw)?)
     } else {
-        ""
+        None
+    };
+    let reasoning_instructions = match reasoning_effort {
+        Some(ReasoningEffort::Xhigh) => {
+            "Reasoning effort is set to xhigh. Please think carefully through the task, \
+             validate key assumptions, consider plausible alternatives, and prioritize \
+             correctness, consistency, and clarity in the final answer."
+        }
+        Some(ReasoningEffort::Low) => {
+            "Reasoning effort is set to low. Keep your thinking brief and focused, moving \
+             directly to the conclusion without unnecessary elaboration."
+        }
+        Some(ReasoningEffort::Medium) | None => "",
     };
 
     // Merge consecutive leading `system` / `developer` messages.
@@ -650,7 +679,7 @@ pub(crate) fn render_qwen38_chat_prompt(
         render_flags: RenderFlags {
             enable_thinking,
             preserve_thinking,
-            reasoning_effort: reasoning_effort_raw.to_owned(),
+            reasoning_effort,
         },
         started_in_think: enable_thinking,
         has_tools,

@@ -123,13 +123,7 @@ fn bare_shared(
 }
 
 fn post(path: &str, body: &Value, key: Option<&str>) -> String {
-    let body = body.to_string();
-    let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
-    format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{auth}\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
+    post_text(path, &body.to_string(), key)
 }
 
 /// Sends `request` and reads the whole response (the server closes every connection).
@@ -1026,7 +1020,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
                 render_flags: crate::chat::RenderFlags {
                     enable_thinking: true,
                     preserve_thinking: true,
-                    reasoning_effort: "xhigh".to_owned(),
+                    reasoning_effort: Some(crate::chat::ReasoningEffort::Xhigh),
                 },
                 started_in_think: true,
                 has_tools,
@@ -1279,25 +1273,143 @@ fn top_level_member<'a>(body: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+/// A number in ECMAScript `Number.prototype.toString` form (RFC 8785 section 3.2.2.3),
+/// written for the router from the ECMAScript rules: the shortest round-trip digits `s`
+/// (`k` of them) with the value `s * 10^(n - k)`, laid out by the position of `n`. Exact
+/// for inputs whose shortest digits are unique; the table's numbers are.
+fn router_number(x: f64) -> String {
+    if x == 0.0 {
+        return "0".to_owned();
+    }
+    if x < 0.0 {
+        return format!("-{}", router_number(-x));
+    }
+    let sci = format!("{x:e}");
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let k = digits.len() as i64;
+    let n = exp.parse::<i64>().unwrap_or(0) + 1;
+    if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let e = n - 1;
+        let sign = if e < 0 { '-' } else { '+' };
+        let (first, rest) = digits.split_at(1);
+        let body = if rest.is_empty() {
+            first.to_owned()
+        } else {
+            format!("{first}.{rest}")
+        };
+        format!("{body}e{sign}{}", e.abs())
+    }
+}
+
+/// A JSON string with RFC 8785's escaping: `"` and `\`, the five short control escapes,
+/// other C0 controls as lower-case `\u00xx`, everything else literal.
+fn router_string(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// RFC 8785 canonical JSON, written for the router (object keys sorted by UTF-16 code
+/// units, no whitespace).
+fn router_jcs(value: &Value, out: &mut String) -> Result<(), Box<dyn std::error::Error>> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&router_number(n.as_f64().ok_or("number")?)),
+        Value::String(text) => router_string(text, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                router_jcs(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_by_key(|k| k.encode_utf16().collect::<Vec<u16>>());
+            out.push('{');
+            for (i, key) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                router_string(key, out);
+                out.push(':');
+                router_jcs(&map[key], out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+fn router_canonical(value: &Value) -> Result<String, Box<dyn std::error::Error>> {
+    let mut out = String::new();
+    router_jcs(value, &mut out)?;
+    Ok(out)
+}
+
 /// The prefix chain a spec-following router computes for a chat request body, written from
-/// the spec alone: `None` when a number literal in `messages` or `tools` is not written in
-/// its canonical form (`§Numbers`), otherwise one hex hash per chain element.
+/// the spec alone with its own canonical JSON: `None` when the request has no chain
+/// (`preserve_thinking: false`, an effort the template does not know, or a number literal
+/// in `messages` or `tools` not written in its canonical form), otherwise one hex hash per
+/// chain element.
 fn router_chain(body: &str) -> Result<Option<Vec<String>>, Box<dyn std::error::Error>> {
     let hashed_text = ["messages", "tools"]
         .into_iter()
         .filter_map(|key| top_level_member(body, key));
     for literal in hashed_text.flat_map(number_literals) {
         let x: f64 = literal.parse()?;
-        if super::jcs::es_number(x).as_deref() != Some(literal) {
+        if router_number(x) != literal {
             return Ok(None);
         }
     }
     let req: Value = serde_json::from_str(body)?;
+    // `§Thinking controls`: the kwargs field wins over the top-level one; null is absent.
     let kwargs = &req["chat_template_kwargs"];
+    let enable_thinking = kwargs["enable_thinking"]
+        .as_bool()
+        .or(req["enable_thinking"].as_bool())
+        .unwrap_or(true);
+    let preserve_thinking = kwargs["preserve_thinking"].as_bool().unwrap_or(true);
+    if !preserve_thinking {
+        return Ok(None);
+    }
+    let effort = kwargs["reasoning_effort"]
+        .as_str()
+        .or(req["reasoning_effort"].as_str())
+        .unwrap_or("xhigh");
+    let reasoning_effort = match (enable_thinking, effort) {
+        (false, _) => Value::Null,
+        (true, "xhigh" | "high") => json!("xhigh"),
+        (true, "medium" | "low") => json!(effort),
+        (true, _) => return Ok(None),
+    };
     let seed = json!({
-        "enable_thinking": kwargs["enable_thinking"].as_bool().or(req["enable_thinking"].as_bool()).unwrap_or(true),
-        "preserve_thinking": kwargs["preserve_thinking"].as_bool().unwrap_or(true),
-        "reasoning_effort": kwargs["reasoning_effort"].as_str().or(req["reasoning_effort"].as_str()).unwrap_or("xhigh"),
+        "enable_thinking": enable_thinking,
+        "preserve_thinking": preserve_thinking,
+        "reasoning_effort": reasoning_effort,
         "template": "chatml",
         "tools": req.get("tools").cloned().unwrap_or(Value::Null),
     });
@@ -1311,11 +1423,11 @@ fn router_chain(body: &str) -> Result<Option<Vec<String>>, Box<dyn std::error::E
         elements.push(Value::Array(messages[..system_len].to_vec()));
     }
     elements.extend(messages[system_len..].iter().cloned());
-    let mut h = router_blake3_64(super::jcs::canonical(&seed)?.as_bytes());
+    let mut h = router_blake3_64(router_canonical(&seed)?.as_bytes());
     let mut out = Vec::new();
     for element in &elements {
         let mut data = h.to_le_bytes().to_vec();
-        data.extend_from_slice(super::jcs::canonical(element)?.as_bytes());
+        data.extend_from_slice(router_canonical(element)?.as_bytes());
         h = router_blake3_64(&data);
         out.push(format!("{h:016x}"));
     }
@@ -1323,14 +1435,21 @@ fn router_chain(body: &str) -> Result<Option<Vec<String>>, Box<dyn std::error::E
 }
 
 /// The cached-token credit a spec-following router gives `body` from a signals body
-/// (`§Matching`): the largest `cached_tokens` of a slot whose whole chain is a prefix of the
+/// (`§Matching`): 0 for a schema version it does not know; otherwise the largest
+/// `cached_tokens` of a `full_resident_prefix` slot whose whole chain is a prefix of the
 /// request's chain.
 fn router_credit(signals: &Value, body: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    if signals["schema_version"] != json!(3) {
+        return Ok(0);
+    }
     let Some(chain) = router_chain(body)? else {
         return Ok(0);
     };
     let mut best = 0u64;
     for slot in signals["slots"].as_array().ok_or("slots")? {
+        if slot["reuse"] != "full_resident_prefix" {
+            continue;
+        }
         let Some(hashes) = slot["prefix"]["hashes"].as_array() else {
             continue;
         };
@@ -1344,6 +1463,60 @@ fn router_credit(signals: &Value, body: &str) -> Result<u64, Box<dyn std::error:
         }
     }
     Ok(best)
+}
+
+/// The router's canonical JSON agrees with RFC 8785's own examples (the Appendix B finite
+/// numbers whose shortest digits are unique, the section 3.2.2 string sample, the section
+/// 3.2.3 key order), so the acceptance test does not lean on the server's serializer.
+/// Appendix B's `1424953923781206.2` is left out: two 17-digit forms round-trip there and
+/// ECMAScript picks the closer one, which the router does not implement. A router that
+/// prints another form only refuses a literal the server accepts, which under-counts.
+#[test]
+fn the_test_router_canonicalises_like_rfc_8785() -> TestResult {
+    for (bits, want) in [
+        (0x0000_0000_0000_0000_u64, "0"),
+        (0x8000_0000_0000_0000, "0"),
+        (0x0000_0000_0000_0001, "5e-324"),
+        (0x8000_0000_0000_0001, "-5e-324"),
+        (0x7fef_ffff_ffff_ffff, "1.7976931348623157e+308"),
+        (0xffef_ffff_ffff_ffff, "-1.7976931348623157e+308"),
+        (0x4340_0000_0000_0000, "9007199254740992"),
+        (0xc340_0000_0000_0000, "-9007199254740992"),
+        (0x4430_0000_0000_0000, "295147905179352830000"),
+        (0x44b5_2d02_c7e1_4af5, "9.999999999999997e+22"),
+        (0x44b5_2d02_c7e1_4af6, "1e+23"),
+        (0x44b5_2d02_c7e1_4af7, "1.0000000000000001e+23"),
+        (0x444b_1ae4_d6e2_ef4e, "999999999999999700000"),
+        (0x444b_1ae4_d6e2_ef4f, "999999999999999900000"),
+        (0x444b_1ae4_d6e2_ef50, "1e+21"),
+        (0x3eb0_c6f7_a0b5_ed8c, "9.999999999999997e-7"),
+        (0x3eb0_c6f7_a0b5_ed8d, "0.000001"),
+        (0x41b3_de43_5555_5553, "333333333.3333332"),
+        (0x41b3_de43_5555_5554, "333333333.33333325"),
+        (0x41b3_de43_5555_5555, "333333333.3333333"),
+        (0x41b3_de43_5555_5556, "333333333.3333334"),
+        (0x41b3_de43_5555_5557, "333333333.33333343"),
+        (0xbecb_f647_612f_3696, "-0.0000033333333333333333"),
+    ] {
+        assert_eq!(router_number(f64::from_bits(bits)), want, "{bits:#x}");
+    }
+    let sample: Value = serde_json::from_str(
+        r#"{"string":"\u20ac$\u000F\u000aA'\u0042\u0022\u005c\\\"\/","literals":[null,true,false]}"#,
+    )?;
+    assert_eq!(
+        router_canonical(&sample)?,
+        "{\"literals\":[null,true,false],\"string\":\"\u{20ac}$\\u000f\\nA'B\\\"\\\\\\\\\\\"/\"}"
+    );
+    let order: Value = serde_json::from_str(
+        r#"{"\u20ac":"Euro Sign","\r":"Carriage Return","\ufb33":"Hebrew Letter Dalet With Dagesh","1":"One","\ud83d\ude00":"Emoji: Grinning Face","\u0080":"Control","\u00f6":"Latin Small Letter O With Diaeresis"}"#,
+    )?;
+    assert_eq!(
+        router_canonical(&order)?,
+        "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\u{80}\":\"Control\",\
+         \"\u{f6}\":\"Latin Small Letter O With Diaeresis\",\"\u{20ac}\":\"Euro Sign\",\
+         \"\u{1f600}\":\"Emoji: Grinning Face\",\"\u{fb33}\":\"Hebrew Letter Dalet With Dagesh\"}"
+    );
+    Ok(())
 }
 
 fn signals_now(addr: SocketAddr) -> Result<Value, Box<dyn std::error::Error>> {
@@ -1384,10 +1557,10 @@ fn chat(addr: SocketAddr, body: &Value) -> Result<Value, Box<dyn std::error::Err
 
 /// Starts a streamed chat completion, reads until the first content chunk, and hangs up.
 /// Returns the content the client saw.
-fn chat_cancelled(addr: SocketAddr, body: &Value) -> Result<String, Box<dyn std::error::Error>> {
+fn chat_cancelled(addr: SocketAddr, body: &str) -> Result<String, Box<dyn std::error::Error>> {
     let mut stream = TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.write_all(post("/v1/chat/completions", body, Some(API_KEY)).as_bytes())?;
+    stream.write_all(post_text("/v1/chat/completions", body, Some(API_KEY)).as_bytes())?;
     let mut seen = String::new();
     let mut buf = [0u8; 4096];
     let mut content = String::new();
@@ -1432,6 +1605,35 @@ struct RuleCase {
     follow_up: Value,
     /// Whether this row must earn a positive credit (so the table exercises real reuse).
     expect_credit: bool,
+    /// Earlier messages both turns start with.
+    history: Vec<Value>,
+    /// A text replacement applied once to the first turn's body as sent, for number
+    /// spellings a `Value` cannot carry (`1e2`, `-0`).
+    first_turn_edit: Option<(&'static str, &'static str)>,
+}
+
+impl RuleCase {
+    /// The first turn's body text as sent.
+    fn first_turn_text(&self, body: &Value) -> Result<String, Box<dyn std::error::Error>> {
+        let text = body.to_string();
+        let Some((from, to)) = self.first_turn_edit else {
+            return Ok(text);
+        };
+        if text.matches(from).count() != 1 {
+            return Err(format!("{}: `{from}` must occur once in {text}", self.name).into());
+        }
+        Ok(text.replacen(from, to, 1))
+    }
+}
+
+/// A POST request carrying `body` exactly as given.
+fn post_text(path: &str, body: &str, key: Option<&str>) -> String {
+    let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{auth}\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 fn merge(base: &Value, over: &Value) -> Value {
@@ -1455,15 +1657,24 @@ fn run_rule_case(case: &RuleCase) -> Result<(u64, usize), Box<dyn std::error::Er
     let (engine, log) = FakeEngine::new(case.script.clone(), step, 1)?;
     let addr = start(engine)?;
     let user = json!({"role": "user", "content": "What is the weather in Paris?"});
+    let mut first_messages = case.history.clone();
+    first_messages.push(user.clone());
     let first = merge(
-        &json!({"messages": [user.clone()], "max_tokens": case.max_tokens, "stream": case.cancel_first}),
+        &json!({"messages": first_messages, "max_tokens": case.max_tokens, "stream": case.cancel_first}),
         &case.extra,
     );
+    let first_text = case.first_turn_text(&first)?;
     let echoed = if case.cancel_first {
-        let seen = chat_cancelled(addr, &first)?;
+        let seen = chat_cancelled(addr, &first_text)?;
         json!({"role": "assistant", "content": seen})
     } else {
-        chat(addr, &first)?
+        let response = exchange(
+            addr,
+            &post_text("/v1/chat/completions", &first_text, Some(API_KEY)),
+        )?;
+        let (status, text) = split_response(&response)?;
+        assert_eq!(status, 200, "{text}");
+        serde_json::from_str::<Value>(text)?["choices"][0]["message"].clone()
     };
     wait_idle(addr)?;
     match case.between {
@@ -1490,9 +1701,11 @@ fn run_rule_case(case: &RuleCase) -> Result<(u64, usize), Box<dyn std::error::Er
         }
     }
     wait_idle(addr)?;
+    let mut second_messages = case.history.clone();
+    second_messages.extend([user, echoed, case.follow_up.clone()]);
     let second = merge(
         &merge(
-            &json!({"messages": [user, echoed, case.follow_up.clone()], "max_tokens": case.max_tokens}),
+            &json!({"messages": second_messages, "max_tokens": case.max_tokens}),
             &case.extra,
         ),
         &case.second_extra,
@@ -1530,6 +1743,8 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::Nothing,
             follow_up: user_next.clone(),
             expect_credit: true,
+            history: Vec::new(),
+            first_turn_edit: None,
         },
         RuleCase {
             name: "thinking on, preserve on (reasoning keeps the model's newline)",
@@ -1541,6 +1756,8 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::Nothing,
             follow_up: user_next.clone(),
             expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
         },
         RuleCase {
             name: "thinking off, preserve off",
@@ -1552,6 +1769,8 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::Nothing,
             follow_up: user_next.clone(),
             expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
         },
         RuleCase {
             name: "thinking on, preserve off",
@@ -1563,6 +1782,8 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::Nothing,
             follow_up: user_next.clone(),
             expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
         },
         RuleCase {
             name: "tool call with null content, integer schema",
@@ -1574,6 +1795,8 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::Nothing,
             follow_up: json!({"role": "tool", "tool_call_id": "x", "content": "Sunny, 21 C"}),
             expect_credit: true,
+            history: Vec::new(),
+            first_turn_edit: None,
         },
         RuleCase {
             name: "tool schema with a float literal (0.0)",
@@ -1585,6 +1808,8 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::Nothing,
             follow_up: user_next.clone(),
             expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
         },
         RuleCase {
             name: "schema 0 in the first turn, 0.0 in the second",
@@ -1596,6 +1821,8 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::Nothing,
             follow_up: user_next.clone(),
             expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
         },
         RuleCase {
             name: "tool schema with a canonical float (0.5)",
@@ -1607,6 +1834,8 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::Nothing,
             follow_up: user_next.clone(),
             expect_credit: true,
+            history: Vec::new(),
+            first_turn_edit: None,
         },
         RuleCase {
             name: "cancelled first turn",
@@ -1618,6 +1847,8 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::Nothing,
             follow_up: user_next.clone(),
             expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
         },
         RuleCase {
             name: "stop string cuts the answer",
@@ -1629,6 +1860,8 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::Nothing,
             follow_up: user_next.clone(),
             expect_credit: true,
+            history: Vec::new(),
+            first_turn_edit: None,
         },
         RuleCase {
             name: "max_tokens cuts the answer",
@@ -1640,6 +1873,8 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::Nothing,
             follow_up: user_next.clone(),
             expect_credit: true,
+            history: Vec::new(),
+            first_turn_edit: None,
         },
         RuleCase {
             name: "generated control text the render escapes",
@@ -1651,6 +1886,8 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::Nothing,
             follow_up: user_next.clone(),
             expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
         },
         RuleCase {
             name: "raw completion in between",
@@ -1662,6 +1899,8 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::RawCompletion,
             follow_up: user_next.clone(),
             expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
         },
         RuleCase {
             name: "slot taken by another conversation",
@@ -1673,6 +1912,64 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             between: Between::OtherConversation,
             follow_up: user_next.clone(),
             expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "tool schema 0.0 in the first turn, 0 in the second",
+            script: vec!["Sunny."],
+            extra: merge(&no_think, &json!({"tools": weather_tool(json!(0))})),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: Some(("\"minimum\":0", "\"minimum\":0.0")),
+        },
+        RuleCase {
+            name: "tool schema 1e2 in the first turn, 100 in the second",
+            script: vec!["Sunny."],
+            extra: merge(&no_think, &json!({"tools": weather_tool(json!(100))})),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: Some(("\"minimum\":100", "\"minimum\":1e2")),
+        },
+        RuleCase {
+            name: "tool schema -0 in the first turn, 0 in the second",
+            script: vec!["Sunny."],
+            extra: merge(&no_think, &json!({"tools": weather_tool(json!(0))})),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: Some(("\"minimum\":0", "\"minimum\":-0")),
+        },
+        RuleCase {
+            name: "history tool arguments 1.0 in the first turn, 1 in the second",
+            script: vec!["Sunny."],
+            extra: no_think.clone(),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: vec![
+                json!({"role": "user", "content": "Look something up."}),
+                json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "lookup", "arguments": {"x": 1}}}]}),
+                json!({"role": "tool", "tool_call_id": "c0", "content": "ok"}),
+            ],
+            first_turn_edit: Some(("\"x\":1}", "\"x\":1.0}")),
         },
     ];
     let mut failures = Vec::new();
