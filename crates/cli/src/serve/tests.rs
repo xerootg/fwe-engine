@@ -24,10 +24,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const API_KEY: &str = "loopback-key";
 
 fn tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error>> {
-    Ok(BpeTokenizer::byte_level(
-        &["<|im_start|>", "<|im_end|>", "<think>", "</think>"],
-        Some("<|im_end|>"),
-    )?)
+    Ok(super::fake::test_tokenizer()?)
 }
 
 /// Starts a server on an ephemeral loopback port with `engine` on its own worker thread.
@@ -117,7 +114,7 @@ fn chat_body(stream: bool, max_tokens: usize) -> Value {
 
 #[test]
 fn chat_completion_returns_the_scripted_text() -> TestResult {
-    let (engine, log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO, 1);
+    let (engine, log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO, 1)?;
     let addr = start(engine)?;
     let response = exchange(
         addr,
@@ -143,7 +140,7 @@ fn chat_completion_returns_the_scripted_text() -> TestResult {
 
 #[test]
 fn max_tokens_caps_the_generation() -> TestResult {
-    let (engine, _log) = FakeEngine::new(vec!["a", "b", "c", "d"], Duration::ZERO, 1);
+    let (engine, _log) = FakeEngine::new(vec!["a", "b", "c", "d"], Duration::ZERO, 1)?;
     let addr = start(engine)?;
     let response = exchange(
         addr,
@@ -159,7 +156,7 @@ fn max_tokens_caps_the_generation() -> TestResult {
 
 #[test]
 fn streamed_chat_sends_each_piece_then_done() -> TestResult {
-    let (engine, _log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO, 1);
+    let (engine, _log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO, 1)?;
     let addr = start(engine)?;
     let response = exchange(
         addr,
@@ -193,7 +190,7 @@ fn streamed_chat_sends_each_piece_then_done() -> TestResult {
 fn stream_with_timings_flag(
     timings_per_token: Option<bool>,
 ) -> Result<Vec<(Value, bool)>, Box<dyn std::error::Error>> {
-    let (engine, _log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO, 1);
+    let (engine, _log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO, 1)?;
     let addr = start(engine)?;
     let mut body = chat_body(true, 16);
     if let Some(flag) = timings_per_token {
@@ -270,7 +267,7 @@ fn timings_per_token_true_puts_running_timings_on_every_piece() -> TestResult {
 
 #[test]
 fn requests_without_the_api_key_are_rejected() -> TestResult {
-    let (engine, log) = FakeEngine::new(vec!["x"], Duration::ZERO, 1);
+    let (engine, log) = FakeEngine::new(vec!["x"], Duration::ZERO, 1)?;
     let addr = start(engine)?;
     for key in [None, Some("wrong-key")] {
         let response = exchange(
@@ -289,7 +286,7 @@ fn requests_without_the_api_key_are_rejected() -> TestResult {
 
 #[test]
 fn health_needs_no_key() -> TestResult {
-    let (engine, _log) = FakeEngine::new(Vec::new(), Duration::ZERO, 1);
+    let (engine, _log) = FakeEngine::new(Vec::new(), Duration::ZERO, 1)?;
     let addr = start(engine)?;
     let response = exchange(
         addr,
@@ -304,7 +301,7 @@ fn health_needs_no_key() -> TestResult {
 #[test]
 fn a_disconnected_stream_stops_the_slot() -> TestResult {
     let script = vec!["tick "; 2000];
-    let (engine, log) = FakeEngine::new(script, Duration::from_millis(2), 1);
+    let (engine, log) = FakeEngine::new(script, Duration::from_millis(2), 1)?;
     let addr = start(engine)?;
     {
         let mut stream = TcpStream::connect(addr)?;
@@ -335,7 +332,7 @@ fn a_disconnected_stream_stops_the_slot() -> TestResult {
 
 #[test]
 fn concurrent_requests_share_the_engine() -> TestResult {
-    let (engine, log) = FakeEngine::new(vec!["a"; 40], Duration::from_millis(5), 2);
+    let (engine, log) = FakeEngine::new(vec!["a"; 40], Duration::from_millis(5), 2)?;
     let addr = start(engine)?;
     let clients: Vec<_> = (0..2)
         .map(|_| {
@@ -601,7 +598,7 @@ fn queue_job(
 /// end, and once the stalled client goes away its conversation is cancelled and freed.
 #[test]
 fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
-    let (engine, log) = FakeEngine::new(vec!["x"; 200], Duration::ZERO, 2);
+    let (engine, log) = FakeEngine::new(vec!["x"; 200], Duration::ZERO, 2)?;
     let (_addr, shared) = start_shared(engine)?;
     let (stalled, _) = queue_job(&shared, 200, 1)?;
     let (reader, _) = queue_job(&shared, 200, 4)?;
@@ -743,7 +740,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         ],
         Duration::ZERO,
         1,
-    );
+    )?;
     let tok = Arc::new(tokenizer()?);
     let dialect: Arc<dyn crate::chat::ChatDialect> = Arc::new(BracketDialect);
     assert_eq!(dialect.id(), "bracket-test");
@@ -853,6 +850,49 @@ fn cmd_serve_rejects_unsupported_chat_dialect_before_loading_weights_or_tokenize
     assert!(
         err.contains("unsupported chat dialect for model architecture `glm5-next`"),
         "expected fast chat-dialect rejection, got: {err}"
+    );
+    Ok(())
+}
+
+/// With thinking on (the default), a client that sends the returned assistant message back
+/// unchanged gets a prompt that starts with every token the first request left in the slot,
+/// so the engine reuses the whole first turn.
+#[test]
+fn an_echoed_thinking_turn_reuses_the_whole_first_turn() -> TestResult {
+    // What the model writes after the prompt's `<think>\n`, ending on end-of-sequence.
+    let script = vec![
+        "Check",
+        " the",
+        " forecast.",
+        "\n",
+        "</think>",
+        "\n\n",
+        "Sunny",
+        " and",
+        " mild.",
+    ];
+    let generated = tokenizer()?.encode(&script.concat(), true).len();
+    let (engine, log) = FakeEngine::new(script, Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let user = json!({"role": "user", "content": "What is the weather in Paris?"});
+    let first = json!({"messages": [user.clone()], "max_tokens": 64});
+    let response = exchange(addr, &post("/v1/chat/completions", &first, Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{response}");
+    let echoed = serde_json::from_str::<Value>(body)?["choices"][0]["message"].clone();
+    assert_eq!(echoed["content"], "Sunny and mild.");
+    let second = json!({
+        "messages": [user, echoed, {"role": "user", "content": "And tomorrow?"}],
+        "max_tokens": 64,
+    });
+    let response = exchange(addr, &post("/v1/chat/completions", &second, Some(API_KEY)))?;
+    assert_eq!(split_response(&response)?.0, 200, "{response}");
+    let prompts = log.prompts();
+    let resident = prompts[0].len() + generated;
+    assert_eq!(
+        log.reused(),
+        vec![0, resident],
+        "the second request reuses the first prompt and every generated token"
     );
     Ok(())
 }
