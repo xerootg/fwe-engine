@@ -799,7 +799,7 @@ fn queue_job(
 }
 
 /// Queued jobs count in `queue_depth` from the send path itself, before any worker
-/// takes them (`docs/spec/scheduler-signals.md`, `§Queue depth`): a reader between the
+/// takes them (`docs/spec/scheduler-signals.md`, `§Response`): a reader between the
 /// send and the count must never see the counter miss a queued job.
 #[test]
 fn queue_depth_counts_jobs_the_send_path_queued() -> TestResult {
@@ -1234,11 +1234,59 @@ fn router_blake3_64(data: &[u8]) -> u64 {
     u64::from_le_bytes(le)
 }
 
+/// The text of a top-level member's value in a JSON object body, as sent.
+fn top_level_member<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = body.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let mut value_start: Option<usize> = None;
+    let mut want_value = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                if depth == 1 && value_start.is_none() {
+                    let name: Option<String> = serde_json::from_str(body.get(start..i)?).ok();
+                    want_value = name.as_deref() == Some(key);
+                }
+                continue;
+            }
+            b':' if depth == 1 && want_value => value_start = Some(i + 1),
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                if depth == 1
+                    && let Some(start) = value_start
+                {
+                    return Some(&body[start..i]);
+                }
+                depth = depth.checked_sub(1)?;
+            }
+            b',' if depth == 1 => {
+                if let Some(start) = value_start {
+                    return Some(&body[start..i]);
+                }
+                want_value = false;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// The prefix chain a spec-following router computes for a chat request body, written from
-/// the spec alone: `None` when a number literal's text is not its canonical form
-/// (`§Chain definition`), otherwise one hex hash per chain element.
+/// the spec alone: `None` when a number literal in `messages` or `tools` is not written in
+/// its canonical form (`§Numbers`), otherwise one hex hash per chain element.
 fn router_chain(body: &str) -> Result<Option<Vec<String>>, Box<dyn std::error::Error>> {
-    for literal in number_literals(body) {
+    let hashed_text = ["messages", "tools"]
+        .into_iter()
+        .filter_map(|key| top_level_member(body, key));
+    for literal in hashed_text.flat_map(number_literals) {
         let x: f64 = literal.parse()?;
         if super::jcs::es_number(x).as_deref() != Some(literal) {
             return Ok(None);
@@ -1473,9 +1521,9 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
     let tool_call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
     let cases = vec![
         RuleCase {
-            name: "thinking off, preserve on, plain answer",
+            name: "thinking off, preserve on, plain answer, temperature 1.0",
             script: vec!["Sunny", " and", " mild."],
-            extra: no_think.clone(),
+            extra: merge(&no_think, &json!({"temperature": 1.0})),
             second_extra: json!({}),
             max_tokens: 16,
             cancel_first: false,

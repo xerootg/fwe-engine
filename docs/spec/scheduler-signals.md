@@ -1,6 +1,6 @@
 # Scheduler signals contract
 
-Version 2 — `schema_version: 2`.
+Version 3 — `schema_version: 3`.
 
 `fwe serve` exposes one GET endpoint that reports the scheduling signals an external
 router needs to place requests across a fleet of inference servers: per-slot KV-cache
@@ -12,6 +12,12 @@ The contract is engine-neutral. Nothing in it is shaped around a particular serv
 internals: a router consumes `schema_version` and the fields below, and each server
 implementation reports what it can measure and `null` for what it cannot. A server
 must never invent a value.
+
+**Governing rule.** A router that follows this document never credits a request with
+more cached tokens than the server then reuses. Every rule below that makes the server
+report less than it holds (no chain, a zero count, a lower bound) exists to keep that
+promise; an under-count costs a routing opportunity, an over-count would cost a full
+recompute the router did not plan for.
 
 ## Endpoint
 
@@ -25,11 +31,11 @@ endpoint is open. The response is `application/json`.
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "model": {
     "id": "qwen3.8-27b",
-    "weights": "9f34c8d21b7e0a55",
-    "order_id": "cuda-mmvq-fourwarp-fastmath@028082ef8"
+    "weights": "9f34c8d21b7e0a559f34c8d21b7e0a55",
+    "order_id": "ggml-cpu-neon@028082ef8"
   },
   "draining": false,
   "queue_depth": 2,
@@ -38,18 +44,15 @@ endpoint is open. The response is `application/json`.
       "id": 0,
       "state": "decode",
       "n_ctx": 32768,
-      "cached_tokens": 8421,
+      "cached_tokens": 0,
       "reuse": "full_resident_prefix",
-      "prefix": {
-        "hashes": ["a4c93f1b0d5e8726", "8b1e4d02c9f7a635"],
-        "tokens": [128, 640]
-      }
+      "prefix": null
     },
     {
       "id": 1,
       "state": "idle",
       "n_ctx": 32768,
-      "cached_tokens": 768,
+      "cached_tokens": 760,
       "reuse": "full_resident_prefix",
       "prefix": {
         "hashes": ["a4c93f1b0d5e8726", "8b1e4d02c9f7a635", "5d9e2c41a8b73f06"],
@@ -69,16 +72,17 @@ endpoint is open. The response is `application/json`.
 | `schema_version` | integer | Contract version of this document. Bumped on any breaking field change. |
 | `model.id` | string | The model identifier the server answers with (its served alias). |
 | `model.weights` | string | Opaque weights-identity digest: the same weight files produce the same value. It is a sampled digest, not an integrity check. See [Weights identity and arithmetic order](#weights-identity-and-arithmetic-order). |
-| `model.order_id` | string or null | The canonical arithmetic-order identifier of the backend that holds every matrix after load, or `null` when the compute spans backends or has no reference-order variant. See the same section. |
-| `draining` | boolean | True once the server's job queue is lost (`§Lifecycle`): the slot worker stopped. The server still serves its running requests but accepts no new work. |
-| `queue_depth` | integer | Requests admitted by the HTTP layer that wait for a free conversation slot. |
+| `model.order_id` | string or null | The arithmetic-order identifier of the one backend that holds all compute and state after load, or `null` otherwise. See the same section. |
+| `draining` | boolean | True once the server's slot worker is gone (`§Lifecycle`). The server accepts no new work. |
+| `queue_depth` | integer | Requests the HTTP layer has accepted that the slot worker has not yet taken. A request counts from the moment its job exists, before it is sent to the worker, and stops counting when the worker receives it or the send is refused. |
 | `slots[].id` | integer | Conversation index, stable while the server runs. |
-| `slots[].state` | string | `idle` (no request), `prefill` (reading a prompt), `decode` (generating, including its final steps). |
+| `slots[].state` | string | One value per slot: `idle` (no request), `prefill` (reading a prompt), `decode` (generating, including its final steps). |
 | `slots[].n_ctx` | integer | The slot's context window in tokens. |
-| `slots[].cached_tokens` | integer | Tokens resident in the slot's KV cache: the exact sequence the engine would extend if the next prompt continued it (prompt and generated tokens of the request that produced the resident state). 0 for a slot that holds nothing reusable. |
-| `slots[].reuse` | string | What the slot's `prefix` claims. `full_resident_prefix`: the chain covers the whole resident prefix, so `cached_tokens` may be counted only when the slot's whole chain is a prefix of the request's chain. `longest_common_prefix`: reserved for a later version, not emitted by this one. See [Matching](#matching). |
-| `slots[].prefix` | object or null | The message-boundary identity of the resident KV prefix; null when the slot holds nothing reusable or the resident request had no message structure (raw completion prompts). See [Prefix chain](#prefix-chain). |
-| `slots[].prefix.hashes` | array of strings | One 16-lower-case-hex-character chain hash per [chain element](#prefix-chain). |
+| `slots[].cached_tokens` | integer | The prompt tokens a request reuses from this slot when the slot's whole chain is a prefix of the request's chain (`§Matching`). It is 0 whenever `prefix` is null. |
+| `slots[].reuse` | string | What the slot's `prefix` claims. `full_resident_prefix`: the engine reuses a slot's resident cache only whole, so `cached_tokens` may be counted only when the slot's whole chain is a prefix of the request's chain. `longest_common_prefix`: reserved for a later version, not emitted by this one. |
+| `slots[].prefix` | object or null | The message-boundary identity of the slot's verified resident cache, or null (`§When a slot has no chain`). |
+| `slots[].prefix.hashes` | array of strings | One 16-lower-case-hex-character chain hash per [chain element](#chain-elements). |
+| `slots[].prefix.tokens` | array of integers | `tokens[e]` is a lower bound on the prompt tokens through element `e` (`§Token counts`). |
 | `rates.prefill_tok_s` | number or null | Measured prompt-processing throughput in tokens per second, `null` until the first request finished. |
 | `rates.decode_tok_s` | array of number or null | Element `i` is the aggregate decode throughput in tokens per second observed with `i+1` requests decoding concurrently; `null` until a request finished at that concurrency. The array is as long as measurements exist, at most the conversation count. |
 
@@ -89,31 +93,21 @@ field meanings.
 ## Prefix chain
 
 The router computes, for every incoming chat request, the same chain the server
-computes over that request's messages. The chain identifies *which part of an
-incoming prompt a slot's KV cache already holds*, exactly, without a tokenizer on the
-router side.
+computes over that request's messages. The chain identifies which part of an incoming
+prompt a slot's KV cache already holds, without a tokenizer on the router side.
 
 ### Chain elements
 
-The chat template groups a request's messages into chain elements: consecutive
-leading `system`/`developer` messages are merged by the template into one rendered
-block and form **one element** (element 0); every later message is its own element,
-numbered in request order. A request with messages `[system, system, user,
-assistant, user]` has four elements: the merged system group, then one element per
-remaining message.
+When a request starts with `system` or `developer` messages, the chat template merges
+those leading messages into one rendered block, and they form **element 0**. Every
+later message is its own element, in request order. A request with messages `[system,
+system, user, assistant, user]` has four elements: the system group, then one element
+per remaining message. A request that starts with a `user` message has no system
+group; its first element is that message.
 
-### Chain coverage
-
-The chain covers a prefix of the request's messages, never all of them blindly: when
-the thinking controls make rendering depend on the request's tail
-(`preserve_thinking: false`), the chain covers only the messages up to and including
-the last `user` message that is not a tool response (the **last query**). A message
-after the last query renders differently once a follow-up request moves that query
-boundary, so its element's token count could only be wrong; omitting it is an
-under-count, which this contract allows, while emitting a wrong count never happens.
-When `preserve_thinking: true` the render is prefix-stable and the chain covers every
-message. A request with no user message has no last query; when rendering is not
-prefix-stable such a request reports no chain at all.
+The chain covers every message of the request. A request whose thinking controls make
+rendering depend on the request's tail (`preserve_thinking: false`) has no chain at
+all: the server publishes none for it and a router credits none.
 
 ### Seed record
 
@@ -132,8 +126,8 @@ request renders. The seed record is this JSON object:
 
 - `template`: the chat template's canonical identifier (for the reference engine,
   `chatml`).
-- `tools`: the request's `tools` array verbatim when the request carried tools,
-  `null` otherwise.
+- `tools`: the request's `tools` value exactly as received when the request carried
+  one, an empty array included; `null` when the request had no `tools` or sent `null`.
 - `enable_thinking`, `preserve_thinking`, `reasoning_effort`: the thinking controls
   as the renderer resolved them, defaults included (the reference engine resolves
   `enable_thinking: true`, `preserve_thinking: true`, `reasoning_effort: "xhigh"`
@@ -141,89 +135,122 @@ request renders. The seed record is this JSON object:
 
 ### Chain definition
 
-`JCS(x)` is the canonical JSON form of `x` per RFC 8785 (sorted object keys in
-UTF-16 code-unit order, ECMAScript number format, minimal escaping). `BLAKE3_64(x)`
-is the first 8 bytes of the BLAKE3 digest of `x`, read as a little-endian 64-bit
-integer. A chain hash is emitted as that value in 16 lower-case hex characters.
+`JCS(x)` is the canonical JSON form of `x` per RFC 8785: object keys sorted by UTF-16
+code units, numbers in the ECMAScript `Number.prototype.toString` form, strings with
+minimal escaping. `BLAKE3_64(x)` is the first 8 bytes of the BLAKE3 digest of `x`,
+read as a little-endian 64-bit integer. A chain hash is emitted as that value in 16
+lower-case hex characters.
 
 ```
 h_-1 = BLAKE3_64( JCS(seed_record) )
 h_e  = BLAKE3_64( h_{e-1} as 8 little-endian bytes || JCS(element_e) )
 ```
 
-Element 0 (the merged system group) hashes the JCS form of the JSON **array** of its
-member message objects; every other element hashes the JCS form of its single
-message object. A message object is the whole object the client sent — `role`,
-`content`, `reasoning_content`, `tool_calls`, and every field beyond the ones this
-contract names (`name`, `tool_call_id`, extension keys), exactly as received. Two
-clients that send the same message with different key order produce the same hash;
-two clients that send semantically different objects never do.
+The system group (element 0) hashes the JCS form of the JSON **array** of its member
+message objects, also when it has one member. Every other element hashes the JCS form
+of its single message object. A message object is the whole object the client sent,
+as parsed: every key, including keys this contract does not name and keys whose value
+is an explicit `null`. An explicit `"content": null` and an absent `content` hash
+differently. Key order does not matter.
+
+When a JSON object repeats a key, the server's request parse rejects a repeated field
+it models (`role`, `content`, …) and the request fails; for any other key the last
+occurrence wins, and a router must parse the same way.
 
 A hash mismatch across implementations only loses a cache hit (the router
-under-counts reuse); it can never misroute, so implementations that differ on exotic
-JSON degrade gracefully.
+under-counts reuse); it can never misroute.
+
+### Numbers
+
+RFC 8785 maps several JSON spellings of one number to one canonical form (`0` and
+`0.0` both become `0`), but the chat template renders the spelling the client sent.
+Two requests whose messages or tools differ only in such a spelling would share a
+chain and render to different tokens. So:
+
+- **Router:** a request has no chain, and earns no credit, when any number literal
+  inside its `messages` or `tools` value is not written exactly in its canonical
+  form (`0.0`, `1.50`, `1e2` and `-0` are not; `0`, `1.5`, `100` and `1e-7` are).
+  Number literals elsewhere in the body (`temperature`, `max_tokens`) do not matter.
+- **Server:** it publishes no chain for a request when any number in the hashed
+  values renders differently from its canonical form, or when the canonical text
+  would parse back to a different value (integers beyond 2^53).
 
 ### Fleet salt
 
 `fwe serve --signals-salt-env VAR` reads a fleet salt from the environment. The
-BLAKE3 key is `BLAKE3(salt string)` (32 bytes), and every digest above then runs as
-keyed BLAKE3. Servers configured with the same salt compute identical chains;
-salted and unsalted hashes are never comparable, so a router must not mix fleets.
+server trims leading and trailing whitespace from the variable's value and refuses
+to start when nothing is left. The BLAKE3 key is `BLAKE3(trimmed salt)` (32 bytes),
+and every digest above then runs as keyed BLAKE3. Servers configured with the same
+salt compute identical chains; salted and unsalted hashes are never comparable, so a
+router must not mix fleets.
 
 The salt does not hide prompt metadata: `tokens[]` is plain text, so a signals
 response still reveals prompt lengths to anyone who can read it. The salt prevents
 cross-fleet chain comparison and dictionary precomputation of hashes, nothing more.
 
-### Cumulative token counts
+### Token counts
 
-Alongside the hashes the server reports, for every element `e`, `tokens[e]`: the
-number of prompt tokens its own tokenizer produces for the rendered prompt up to the
-end of element `e`'s rendered block. For the merged system group that is the merged
-block's end. These counts are the server's own tokenization: the router never
-tokenizes.
+`tokens[e]` is a lower bound on the number of prompt tokens the server's own
+tokenizer produces for the rendered prompt through the end of element `e`'s rendered
+block (for the system group, the merged block's end). It may be smaller than the
+exact count where the tokenizer would merge text across the boundary. The router
+never tokenizes, and never credits `tokens[]`.
 
 ### Generated assistant turn
 
-When a request finishes on a slot, the server appends one element for the generated
-assistant turn, so a follow-up request that carries that turn as a message can match
-the slot's whole resident cache. The appended element hashes the JCS form of
+When a request finishes on a slot, the server derives whether a client that echoes
+the answer back will hit the slot's cache, and publishes a chain only if it will:
 
-```json
-{ "content": "...", "reasoning_content": "...", "role": "assistant" }
-```
+1. It builds the assistant message it answered with, the object a non-streamed
+   completion returns as `choices[0].message`: `role`, `content` (`null` when the
+   turn produced only tool calls), `reasoning_content` when the turn produced
+   reasoning text, and `tool_calls` when it called tools.
+2. It renders the request's messages followed by that message, checks that the
+   request's own messages render unchanged, and tokenizes the rendered turn.
+3. It checks that the tokens the slot holds — the request's prompt followed by every
+   generated token the engine fed back — are the prompt up to the request's last
+   message followed by a prefix of those turn tokens.
 
-with `reasoning_content` present only when the turn produced reasoning text, chained
-from the request's last hash, and its cumulative token count is the slot's resident
-token count after the turn. Because the element hashes exactly these keys, a
-follow-up whose assistant message carries additional keys (`name`, tool calls,
-extension fields) hashes differently and loses the cache hit — an under-count, never
-a wrong count. The appended element exists only when the slot still holds the turn's
-cache; a slot whose cache was dropped reports no chain.
+Only when every check holds does the slot's chain gain one element for the turn,
+hashed from that message object, with `cached_tokens` the tokens the slot holds and
+the element's `tokens` entry a lower bound on the tokens through the end of the turn.
+A client that echoes the message with other keys, other values or another spelling
+hashes differently and earns no credit. A client that reassembles a streamed answer
+earns credit only when the object it builds equals the non-streamed message.
+
+With the reference template, a thinking turn's `reasoning_content` keeps the model's
+newline before the closing think tag, and echoing it renders one more newline than
+the slot holds; such turns publish no chain (the engine would not reuse the cache
+for that follow-up either).
+
+### When a slot has no chain
+
+`prefix` is null, and `cached_tokens` 0, when:
+
+- the slot serves a request (`state` is `prefill` or `decode`): its cache is
+  changing, and the next routing decision cannot count on any part of it;
+- the slot never served a chat request, or its last request was a raw completion
+  (no message structure);
+- the last request had no chain (`preserve_thinking: false`, or a number rule in
+  `§Numbers`);
+- the generated turn failed the derivation in `§Generated assistant turn` (for
+  example a cancelled request, or generated text the template renders differently);
+- the engine no longer holds a reusable cache for the slot (a failed request).
 
 ### Matching
 
 The router computes the incoming request's chain, then for each slot checks whether
 the slot's **whole** `hashes` sequence is a prefix of the request's. With
 `reuse: "full_resident_prefix"`, a matching slot's `cached_tokens` is the prompt
-token count that request reuses from the slot's cache; a slot whose chain does not
+token count the request reuses from the slot's cache; a slot whose chain does not
 fully prefix the request's chain counts as holding nothing reusable, even when some
 leading hashes agree. A partial match is never credited: the slot's resident cache
 continues past the agreed elements into text the request does not contain, and this
-version's engine can only reuse a resident cache whole. The `tokens` array lets a
-router reason about prefix sizes without crediting them; a later
-`longest_common_prefix` reuse mode will credit `tokens[k]` for the agreed prefix
-instead.
+version's engine can only reuse a resident cache whole.
 
-The count is exact at element boundaries; tokenization inside a message is
-deterministic for identical message content, so a full-chain match implies the same
-rendered prefix.
-
-A slot's `prefix` describes the conversation resident at admission time of the
-request that produced the KV: the chain is replaced when a new request is admitted
-on the slot and cleared when the slot's cache is dropped (a failed request). Between
-admission and the prefill completing, the reported chain is the incoming request's —
-the slot is busy, so this is the state the next routing decision should reason
-about.
+The router credits a request with the largest `cached_tokens` among matching slots,
+and 0 when none matches. The credit is what the request reuses when it is admitted
+to that slot before the slot serves anything else.
 
 ## Weights identity and arithmetic order
 
@@ -244,15 +271,20 @@ byte sequence:
 - the tensor's data offset as 8 little-endian bytes (GGUF: relative to the start of
   the tensor-data section; bundle: relative to the start of its weight blob);
 - the tensor's byte length as 8 little-endian bytes;
-- six sampled content windows, each as the window's relative offset and byte count
-  as 8 little-endian bytes followed by the raw bytes read there.
+- the tensor's sampled content windows, each as the window's relative offset and
+  byte count as 8 little-endian bytes followed by the raw bytes read there.
 
 The sampled windows are, in this order: the first 4 KiB of the tensor, four 4 KiB
 windows starting at `⌊byte_len·k/5⌋` for `k` = 1, 2, 3, 4, then the last 4 KiB.
-Windows are clamped to the tensor and may overlap or coincide on small tensors;
-zero-length windows are skipped. After the reads the server advises the kernel with
-`posix_fadvise(POSIX_FADV_DONTNEED)` over each window, so computing the identity
-leaves no page-cache footprint.
+Windows are clamped to the tensor and may overlap or coincide on small tensors; a
+zero-length tensor has no windows.
+
+While sampling, the server advises the kernel that the weight files are read at
+random (`POSIX_FADV_RANDOM`), so reads do not pull readahead into the page cache.
+After each window it advises `POSIX_FADV_DONTNEED` over the window widened to whole
+pages, then restores normal readahead. The kernel then drops the pages the sampling
+read, except pages that are mapped or locked elsewhere, for example by a loader that
+maps the same file.
 
 The quantization name strings are `f32`, `f16`, `bf16`, `q8_0`, `q2_k`, `q3_k`,
 `q4_k`, `q5_k`, `q6_k`, `iq2_xs`, `iq3_xxs`, `iq4_nl`, `iq3_s`, `iq4_xs`, and, for
@@ -267,18 +299,20 @@ files always match; servers from files with different directories, quantization 
 sampled bytes produce different values. A router must not treat equality as proof
 the weights are uncorrupted — only as evidence they come from the same build.
 
-`model.order_id` is the canonical arithmetic-order identifier of the backend that
-holds **every** matrix after the model loads, reused verbatim from the engine's own
-reference-order registry (for the reference engine the identifiers look like
-`ggml-cpu-neon@028082ef8`, `cuda-mmvq-fourwarp-fastmath@028082ef8`, or
-`ieee-lane32@v1`). The server derives the field from where the loader actually
-placed the compute, not from configuration flags: it is `null` when the compute
-spans backends without one declared order — a GPU offload that left matrices on the
-host CPU, a CPU/FPGA row split, or a MoE model whose routed experts always compute
-on the CPU beside CUDA projections — and also when the server computes on a CPU
-path its reference-order registry has no variant for (x86 AVX2; the registry only
-names the NEON order). A server that does not track the concept (the llama-server
-adapter) reports `null` as well.
+`model.order_id` is the arithmetic-order identifier, reused verbatim from the
+engine's reference-order registry (identifiers look like `ggml-cpu-neon@028082ef8`
+or `cuda-mmvq-fourwarp-fastmath@028082ef8`), of the one backend that holds all of
+the model's compute and state after load. It is `null` whenever any compute or state
+is on a different backend than the matrices, or the matrices themselves span
+backends: a GPU offload that left matrices on the host CPU, a CPU/FPGA expert split,
+a MoE model whose routed experts compute on the CPU beside GPU projections, or a
+model whose matrices are on the GPU while its token embedding, recurrent state or KV
+cache is on the host. The current loaders keep the token embedding on the host CPU,
+so every server that uses a GPU reports `null`. It is also `null` when the server
+computes on a CPU path the registry has no variant for (x86 AVX2; the registry only
+names the NEON order). The server derives the field from where the loader actually
+placed the compute, not from configuration flags. A server that does not track the
+concept (the llama-server adapter) reports `null` as well.
 
 A router matching servers uses this ladder, cheapest first:
 
@@ -292,34 +326,36 @@ A router matching servers uses this ladder, cheapest first:
 ## Rate semantics
 
 All rates are measured on finished requests. Each stored figure is an average
-over that figure's samples — the decode figures with an EWMA (factor 1/4
-toward each new sample), the prefill figure weighted by prompt tokens — and
-every stored average is clamped to at least 0.1 and at most 100 000 tokens
-per second, so a single outlier sample cannot swing routing and later
-normal samples can pull the average back.
+over that figure's samples, and every stored average is clamped to at least 0.1
+and at most 100 000 tokens per second, so a single outlier sample cannot swing
+routing and later normal samples can pull the average back.
 
 - `prefill_tok_s`: uncached prompt tokens divided by the request's prefill wall
   time. Wall time includes contention from other conversations, so the figure is
   the prefill throughput a request actually sees at typical load, not the
-  hardware peak. Samples are averaged weighted by prompt tokens: a large
-  prefill says more about the server than a small one.
+  hardware peak. Samples are averaged weighted by prompt tokens, and the history
+  a new sample is averaged against weighs at most 1 048 576 prompt tokens, so
+  the figure follows a server whose speed changes.
 - `decode_tok_s[i]`: a request's decode window starts just before its first
   token is sampled, so it covers the tokens after the first; its per-stream
   rate is those tokens divided by the window's wall time (contention
   included), and a generation that produced at most one token has no window
   and records nothing. For a request that decoded with `n` conversations in
-  the decode phase on average, that rate multiplied by `n` is accumulated in
-  bucket `n-1`. `n` has one definition: the number of conversations in the
-  decode phase in the same scheduling round, averaged over the request's
-  decode rounds; a request that decoded only in its final round uses that
-  round's count, at least one. The value is the fleet answer to "if this
-  server runs `n` streams, how many tokens per second come out in total"; a
-  router divides by `n` for the per-stream rate.
+  the decode phase on average, that rate multiplied by `n` is averaged into
+  bucket `n-1` with an exponentially weighted moving average (factor 1/4
+  toward each new sample). `n` has one definition: the number of
+  conversations in the decode phase in the same scheduling round, averaged
+  over the request's decode rounds; a request that decoded only in its final
+  round uses that round's count, at least one. The value is the fleet answer
+  to "if this server runs `n` streams, how many tokens per second come out in
+  total"; a router divides by `n` for the per-stream rate.
+
+These rates are the signals endpoint's own. The `timings` object of a completion
+response keeps its own definitions and is not derived from them.
 
 ## Lifecycle
 
-`draining` is true once the server's job queue is lost: the slot worker
-stopped (every job sender was dropped, or the worker thread is gone). A
-server in that state still serves its running requests but accepts no new
-work — a completion request returns `503 Service Unavailable` — and the
-signals endpoint keeps reporting until the process exits.
+`draining` becomes true when the slot worker exits for any reason — every job sender
+was dropped, or the worker thread panicked — at the moment it exits, and also when a
+send to the worker finds it gone. A server in that state accepts no new work — a completion request returns `503 Service Unavailable` — and
+the signals endpoint keeps reporting until the process exits.
