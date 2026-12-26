@@ -47,7 +47,7 @@ fn start_shared(
     let cfg = ServerConfig {
         model_alias: "fake".to_owned(),
         model_path_label: "fake.gguf".to_owned(),
-        model_weights: "0123456789abcdef".to_owned(),
+        model_weights: "0123456789abcdef0123456789abcdef".to_owned(),
         order_id: Some("ggml-cpu-neon@028082ef8".to_owned()),
         slot: SlotSettings {
             max_seq_len: 4096,
@@ -164,7 +164,10 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     let parsed: Value = serde_json::from_str(body)?;
     assert_eq!(parsed["schema_version"], 2);
     assert_eq!(parsed["model"]["id"], "fake");
-    assert_eq!(parsed["model"]["weights"], "0123456789abcdef");
+    assert_eq!(
+        parsed["model"]["weights"],
+        "0123456789abcdef0123456789abcdef"
+    );
     assert_eq!(parsed["model"]["order_id"], "ggml-cpu-neon@028082ef8");
     assert_eq!(parsed["queue_depth"], 0);
     assert!(parsed["rates"]["prefill_tok_s"].is_null());
@@ -198,6 +201,10 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     let parsed: Value = serde_json::from_str(body)?;
     let slot0 = &parsed["slots"][0];
     assert_eq!(slot0["state"], "idle");
+    assert_eq!(
+        slot0["reuse"], "full_resident_prefix",
+        "the engine reuses a slot's cache only whole"
+    );
     let prefix = slot0["prefix"]
         .as_object()
         .ok_or("expected a resident prefix")?;
@@ -206,8 +213,8 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
         .ok_or("hashes is not an array")?;
     assert_eq!(
         hashes.len(),
-        2,
-        "one chain hash per element: the merged system group, then the user message"
+        3,
+        "one hash per element: merged system group, user message, generated assistant turn"
     );
     assert!(
         hashes
@@ -218,12 +225,20 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     let tokens = prefix["tokens"]
         .as_array()
         .ok_or("tokens is not an array")?;
-    assert_eq!(tokens.len(), 2);
+    assert_eq!(tokens.len(), 3);
     let merged_end = tokens[0].as_u64().ok_or("token counts must be numbers")?;
     let user_end = tokens[1].as_u64().ok_or("token counts must be numbers")?;
+    let generated_end = tokens[2].as_u64().ok_or("token counts must be numbers")?;
     assert!(
         user_end > merged_end,
         "the user message's boundary sits past the merged system block"
+    );
+    let cached = slot0["cached_tokens"]
+        .as_u64()
+        .ok_or("cached is a number")?;
+    assert!(
+        cached > 0 && generated_end == cached,
+        "the generated turn's boundary is the resident token count ({cached})"
     );
 
     // A raw completion has no message structure: its admission clears the chain.
@@ -242,6 +257,38 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     let parsed: Value = serde_json::from_str(body)?;
     assert!(parsed["slots"][0]["prefix"].is_null());
     Ok(())
+}
+
+#[test]
+fn signals_order_follows_the_loaded_placement() {
+    use crate::engine::ComputePlacement;
+    // Split compute (CPU+GPU rows, CPU/FPGA splits) names no single arithmetic order.
+    assert_eq!(
+        super::serve_order_id(ComputePlacement::Split),
+        None,
+        "compute spanning backends reports no order"
+    );
+    // The CUDA reference order only when every matrix computes on the CUDA device.
+    #[cfg(feature = "cuda")]
+    assert_eq!(
+        super::serve_order_id(ComputePlacement::SingleCuda).as_deref(),
+        Some(fwe_backend_cuda::REFERENCE_ORDER.order_id()),
+        "an all-CUDA load reports the CUDA reference order"
+    );
+    // The CPU reference order only where the CPU backend computes in it (NEON); a CPU
+    // order without a reference variant (x86 AVX2) reports none.
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(
+        super::serve_order_id(ComputePlacement::SingleCpu).as_deref(),
+        Some(fwe_backend_cpu::REFERENCE_ORDER.order_id()),
+        "an aarch64 CPU load reports the NEON reference order"
+    );
+    #[cfg(not(target_arch = "aarch64"))]
+    assert_eq!(
+        super::serve_order_id(ComputePlacement::SingleCpu),
+        None,
+        "a CPU path without a reference-order variant reports none"
+    );
 }
 
 #[test]
@@ -801,6 +848,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
                 ],
                 message_end_segments: vec![3],
                 chain_element_of: vec![0],
+                last_query_index: 0,
                 render_flags: crate::chat::RenderFlags {
                     enable_thinking: true,
                     preserve_thinking: true,
@@ -866,7 +914,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
     let cfg = ServerConfig {
         model_alias: "bracket".to_owned(),
         model_path_label: "bracket.gguf".to_owned(),
-        model_weights: "0123456789abcdef".to_owned(),
+        model_weights: "0123456789abcdef0123456789abcdef".to_owned(),
         order_id: Some("ggml-cpu-neon@028082ef8".to_owned()),
         slot: SlotSettings {
             max_seq_len: 4096,

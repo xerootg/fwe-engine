@@ -331,11 +331,18 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         tools: parsed.tools.as_deref(),
         flags: &rendered.render_flags,
     };
+    // When rendering is not prefix-stable the chain stops at the last query
+    // (`chain_cut`): a later element's token count could only be wrong.
+    let cut = chain_cut(
+        &rendered.render_flags,
+        rendered.last_query_index,
+        parsed.messages.len(),
+    );
     let chain = match PrefixChain::compute(
         &chain_seed,
-        &parsed.messages,
-        &rendered.chain_element_of,
-        &message_tokens,
+        &parsed.messages[..cut],
+        &rendered.chain_element_of[..cut],
+        &message_tokens[..cut],
         state.cfg.signals_salt.as_ref(),
     ) {
         Ok(chain) => chain,
@@ -863,4 +870,55 @@ fn enqueue_inference_job(
     })?;
     state.queue_depth.fetch_add(1, Ordering::AcqRel);
     Ok(EnqueuedJob { events, cancel })
+}
+
+/// Messages the request's prefix chain covers (`§Prefix chain`): all of them when the
+/// render is prefix-stable; otherwise only up to the last query message. When thinking
+/// is not preserved, a message after the last query renders differently in a follow-up
+/// request (the query boundary moves), so its element's token count could be wrong.
+/// Omitting such an element is an undercount, which the contract allows; emitting one
+/// never happens.
+fn chain_cut(
+    render_flags: &crate::chat::RenderFlags,
+    last_query_index: usize,
+    message_count: usize,
+) -> usize {
+    if render_flags.preserve_thinking {
+        return message_count;
+    }
+    last_query_index + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chain_cut;
+    use crate::chat::RenderFlags;
+
+    fn flags(preserve: bool) -> RenderFlags {
+        RenderFlags {
+            enable_thinking: true,
+            preserve_thinking: preserve,
+            reasoning_effort: "xhigh".to_owned(),
+        }
+    }
+
+    #[test]
+    fn chain_cuts_at_the_last_query_when_thinking_is_not_preserved() {
+        let count = 6;
+        assert_eq!(
+            chain_cut(&flags(true), 4, count),
+            count,
+            "a prefix-stable render covers every message"
+        );
+        assert_eq!(
+            chain_cut(&flags(false), 4, count),
+            5,
+            "elements after the last query are omitted"
+        );
+        assert_eq!(
+            chain_cut(&flags(false), count - 1, count),
+            count,
+            "a trailing query cuts nothing"
+        );
+    }
 }

@@ -39,12 +39,23 @@ endpoint is open. The response is `application/json`.
       "state": "decode",
       "n_ctx": 32768,
       "cached_tokens": 8421,
+      "reuse": "full_resident_prefix",
       "prefix": {
         "hashes": ["a4c93f1b0d5e8726", "8b1e4d02c9f7a635"],
         "tokens": [128, 640]
       }
     },
-    { "id": 1, "state": "idle", "n_ctx": 32768, "cached_tokens": 0, "prefix": null }
+    {
+      "id": 1,
+      "state": "idle",
+      "n_ctx": 32768,
+      "cached_tokens": 768,
+      "reuse": "full_resident_prefix",
+      "prefix": {
+        "hashes": ["a4c93f1b0d5e8726", "8b1e4d02c9f7a635", "5d9e2c41a8b73f06"],
+        "tokens": [128, 640, 768]
+      }
+    }
   ],
   "rates": {
     "prefill_tok_s": 912.4,
@@ -58,13 +69,14 @@ endpoint is open. The response is `application/json`.
 | `schema_version` | integer | Contract version of this document. Bumped on any breaking field change. |
 | `model.id` | string | The model identifier the server answers with (its served alias). |
 | `model.weights` | string | Opaque weights-identity digest: the same weight files produce the same value. It is a sampled digest, not an integrity check. See [Weights identity and arithmetic order](#weights-identity-and-arithmetic-order). |
-| `model.order_id` | string or null | The canonical arithmetic-order identifier the server computes in, or `null` when it cannot name one. See the same section. |
+| `model.order_id` | string or null | The canonical arithmetic-order identifier of the backend that holds every matrix after load, or `null` when the compute spans backends or has no reference-order variant. See the same section. |
 | `draining` | boolean | True while the server is shutting down or otherwise refusing new work but still serving running requests. |
 | `queue_depth` | integer | Requests admitted by the HTTP layer that wait for a free conversation slot. |
 | `slots[].id` | integer | Conversation index, stable while the server runs. |
 | `slots[].state` | string | `idle` (no request), `prefill` (reading a prompt), `decode` (generating, including its final steps). |
 | `slots[].n_ctx` | integer | The slot's context window in tokens. |
 | `slots[].cached_tokens` | integer | Tokens resident in the slot's KV cache: the exact sequence the engine would extend if the next prompt continued it (prompt and generated tokens of the request that produced the resident state). 0 for a slot that holds nothing reusable. |
+| `slots[].reuse` | string | What the slot's `prefix` claims. `full_resident_prefix`: the chain covers the whole resident prefix, so `cached_tokens` may be counted only when the slot's whole chain is a prefix of the request's chain. `longest_common_prefix`: reserved for a later version, not emitted by this one. See [Matching](#matching). |
 | `slots[].prefix` | object or null | The message-boundary identity of the resident KV prefix; null when the slot holds nothing reusable or the resident request had no message structure (raw completion prompts). See [Prefix chain](#prefix-chain). |
 | `slots[].prefix.hashes` | array of strings | One 16-lower-case-hex-character chain hash per [chain element](#prefix-chain). |
 | `rates.prefill_tok_s` | number or null | Measured prompt-processing throughput in tokens per second, `null` until the first request finished. |
@@ -89,6 +101,19 @@ block and form **one element** (element 0); every later message is its own eleme
 numbered in request order. A request with messages `[system, system, user,
 assistant, user]` has four elements: the merged system group, then one element per
 remaining message.
+
+### Chain coverage
+
+The chain covers a prefix of the request's messages, never all of them blindly: when
+the thinking controls make rendering depend on the request's tail
+(`preserve_thinking: false`), the chain covers only the messages up to and including
+the last `user` message that is not a tool response (the **last query**). A message
+after the last query renders differently once a follow-up request moves that query
+boundary, so its element's token count could only be wrong; omitting it is an
+under-count, which this contract allows, while emitting a wrong count never happens.
+When `preserve_thinking: true` the render is prefix-stable and the chain covers every
+message. A request with no user message has no last query; when rendering is not
+prefix-stable such a request reports no chain at all.
 
 ### Seed record
 
@@ -157,14 +182,40 @@ end of element `e`'s rendered block. For the merged system group that is the mer
 block's end. These counts are the server's own tokenization: the router never
 tokenizes.
 
+### Generated assistant turn
+
+When a request finishes on a slot, the server appends one element for the generated
+assistant turn, so a follow-up request that carries that turn as a message can match
+the slot's whole resident cache. The appended element hashes the JCS form of
+
+```json
+{ "content": "...", "reasoning_content": "...", "role": "assistant" }
+```
+
+with `reasoning_content` present only when the turn produced reasoning text, chained
+from the request's last hash, and its cumulative token count is the slot's resident
+token count after the turn. Because the element hashes exactly these keys, a
+follow-up whose assistant message carries additional keys (`name`, tool calls,
+extension fields) hashes differently and loses the cache hit — an under-count, never
+a wrong count. The appended element exists only when the slot still holds the turn's
+cache; a slot whose cache was dropped reports no chain.
+
 ### Matching
 
-The router computes the incoming request's chain, then for each slot walks the
-slot's `hashes` from the start and finds the longest position `k` where the hash
-sequences agree. If `k >= 0`, a request whose first `k+1` elements match the slot's
-resident prefix gets approximately `tokens[k]` prompt tokens served from that slot's
-cache. The count is exact at element boundaries; tokenization inside a message is
-deterministic for identical message content, so a match at `k` implies the same
+The router computes the incoming request's chain, then for each slot checks whether
+the slot's **whole** `hashes` sequence is a prefix of the request's. With
+`reuse: "full_resident_prefix"`, a matching slot's `cached_tokens` is the prompt
+token count that request reuses from the slot's cache; a slot whose chain does not
+fully prefix the request's chain counts as holding nothing reusable, even when some
+leading hashes agree. A partial match is never credited: the slot's resident cache
+continues past the agreed elements into text the request does not contain, and this
+version's engine can only reuse a resident cache whole. The `tokens` array lets a
+router reason about prefix sizes without crediting them; a later
+`longest_common_prefix` reuse mode will credit `tokens[k]` for the agreed prefix
+instead.
+
+The count is exact at element boundaries; tokenization inside a message is
+deterministic for identical message content, so a full-chain match implies the same
 rendered prefix.
 
 A slot's `prefix` describes the conversation resident at admission time of the
@@ -216,13 +267,18 @@ files always match; servers from files with different directories, quantization 
 sampled bytes produce different values. A router must not treat equality as proof
 the weights are uncorrupted — only as evidence they come from the same build.
 
-`model.order_id` is the canonical arithmetic-order identifier the server's execution
-backend declares, reused verbatim from the engine's own reference-order registry
-(for the reference engine the identifiers look like `ggml-cpu-neon@028082ef8`,
-`cuda-mmvq-fourwarp-fastmath@028082ef8`, or `ieee-lane32@v1`). It is `null` when the
-server cannot name a single order for its compute: a server that does not track the
-concept (the llama-server adapter) or one whose work is split across backends
-without one declared order.
+`model.order_id` is the canonical arithmetic-order identifier of the backend that
+holds **every** matrix after the model loads, reused verbatim from the engine's own
+reference-order registry (for the reference engine the identifiers look like
+`ggml-cpu-neon@028082ef8`, `cuda-mmvq-fourwarp-fastmath@028082ef8`, or
+`ieee-lane32@v1`). The server derives the field from where the loader actually
+placed the compute, not from configuration flags: it is `null` when the compute
+spans backends without one declared order — a GPU offload that left matrices on the
+host CPU, a CPU/FPGA row split, or a MoE model whose routed experts always compute
+on the CPU beside CUDA projections — and also when the server computes on a CPU
+path its reference-order registry has no variant for (x86 AVX2; the registry only
+names the NEON order). A server that does not track the concept (the llama-server
+adapter) reports `null` as well.
 
 A router matching servers uses this ladder, cheapest first:
 

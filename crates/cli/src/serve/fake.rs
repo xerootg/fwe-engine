@@ -104,10 +104,12 @@ impl SlotEngine for FakeEngine {
     }
 
     fn admit(&mut self, request: GenerationRequest) -> Result<SeqId, String> {
+        // A retired conversation keeps its (pretend) KV resident, so its slot is free
+        // for a new request exactly like the real engine's.
         let seq = self
             .conversations
             .iter()
-            .position(Option::is_none)
+            .position(|conv| conv.as_ref().is_none_or(|conv| conv.finished))
             .ok_or("every conversation is busy")?;
         if let Ok(mut prompts) = self.log.prompts.lock() {
             prompts.push(request.prompt_tokens.clone());
@@ -188,10 +190,12 @@ impl SlotEngine for FakeEngine {
     }
 
     fn retire(&mut self, seq: SeqId) -> Result<GenerationOutcome, String> {
+        // The conversation stays: its KV remains resident for prefix reuse, which the
+        // signals endpoint reports after the request is gone (like the real engine).
         let conv = self
             .conversations
             .get_mut(seq)
-            .and_then(Option::take)
+            .and_then(Option::as_mut)
             .ok_or("no such conversation")?;
         self.log.admitted.fetch_sub(1, Ordering::AcqRel);
         if !conv.finished {
@@ -201,7 +205,7 @@ impl SlotEngine for FakeEngine {
         Ok(GenerationOutcome {
             generated_tokens: conv.next_piece,
             hit_stop_or_eos: conv.hit_stop,
-            tool_calls: conv.tool_calls,
+            tool_calls: std::mem::take(&mut conv.tool_calls),
             timings,
         })
     }
@@ -209,7 +213,7 @@ impl SlotEngine for FakeEngine {
     fn conversation_state(&self, seq: SeqId) -> Option<SlotConversationState> {
         let conv = self.conversations.get(seq).and_then(Option::as_ref)?;
         Some(SlotConversationState {
-            busy: true,
+            busy: !conv.finished,
             prefilling: false,
             resident_tokens: conv.request.prompt_tokens.len(),
         })

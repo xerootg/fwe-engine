@@ -30,6 +30,7 @@
           124
         ]
       },
+      "reuse": "full_resident_prefix",
       "state": "idle"
     }
   ]

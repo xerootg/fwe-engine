@@ -183,6 +183,10 @@ pub(crate) struct RenderedChatPrompt {
     pub(crate) chain_element_of: Vec<usize>,
     /// The render-context flags resolved while rendering; they seed the prefix chain.
     pub(crate) render_flags: RenderFlags,
+    /// Index of the last non-tool-response user message (`§Prefix chain`): when the
+    /// thinking controls make rendering depend on it, the prefix chain may only cover
+    /// messages up to here.
+    pub(crate) last_query_index: usize,
     pub(crate) started_in_think: bool,
     pub(crate) has_tools: bool,
     pub(crate) tool_schemas: ToolParamSchemas,
@@ -483,6 +487,10 @@ pub(crate) fn render_qwen38_chat_prompt(
         if msg.role == "user" {
             let text = render_content(msg.content.as_ref())?;
             let trimmed = text.trim();
+            if trimmed.starts_with("<tool_response>") && trimmed.ends_with("</tool_response>") {
+                // A tool response wrapped for the template is not the query.
+                continue;
+            }
             if !(trimmed.starts_with("<tool_response>") && trimmed.ends_with("</tool_response>")) {
                 last_query_index = idx;
                 break;
@@ -648,6 +656,7 @@ pub(crate) fn render_qwen38_chat_prompt(
             preserve_thinking,
             reasoning_effort: reasoning_effort_raw.to_owned(),
         },
+        last_query_index,
         started_in_think: enable_thinking,
         has_tools,
         tool_schemas,
@@ -1358,6 +1367,43 @@ fn coerce_param_value(raw: &str, declared_type: Option<&str>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_reports_the_last_query_index() -> Result<(), String> {
+        let req: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "messages": [
+                    {"role": "system", "content": "Be concise."},
+                    {"role": "user", "content": "first"},
+                    {"role": "assistant", "content": "answer"},
+                    {"role": "user", "content": "second"}
+                ]
+            }"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let rendered = render_qwen38_chat_prompt(&req)?;
+        assert_eq!(
+            rendered.last_query_index, 3,
+            "the last user message's index"
+        );
+
+        // A trailing tool response (wrapped for the template) is not the query.
+        let req_tool: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "messages": [
+                    {"role": "user", "content": "first"},
+                    {"role": "user", "content": "<tool_response>data</tool_response>"}
+                ]
+            }"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let rendered = render_qwen38_chat_prompt(&req_tool)?;
+        assert_eq!(
+            rendered.last_query_index, 0,
+            "a tool response does not count as the query"
+        );
+        Ok(())
+    }
 
     #[test]
     fn renders_qwen38_chatml_safely_preserving_indentation_and_preventing_injection()

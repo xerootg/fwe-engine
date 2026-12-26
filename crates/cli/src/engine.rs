@@ -31,11 +31,26 @@ use crate::qwen4_model::Qwen4GgufModel;
 /// Per-column committed-logits observer callback used during speculative batch verification.
 pub(crate) type CommittedLogitsObserver<'a> = &'a mut dyn FnMut(&[f32], u32);
 
+/// What a model loader hands back: the tokenizer, the runtime engine, and where the
+/// loader placed the compute.
+pub(crate) type LoadedParts = (BpeTokenizer, Box<dyn EngineHandle>, ComputePlacement);
+
+/// Where a loaded model's matrix-vector compute lives after its loader placed the
+/// weights: every matrix on the host CPU, every matrix on the CUDA device, or split
+/// across backends (CPU+GPU row splits, CPU/FPGA splits). The signals endpoint's
+/// `model.order_id` derives from this, not from the pre-load flags.
+pub(crate) enum ComputePlacement {
+    SingleCpu,
+    SingleCuda,
+    Split,
+}
+
 /// Loaded tokenizer, runtime [`EngineHandle`], and resolved cache [`KvPrecision`].
 pub(crate) struct LoadedEngine {
     pub(crate) tokenizer: BpeTokenizer,
     pub(crate) engine: Box<dyn EngineHandle>,
     pub(crate) kv_precision: KvPrecision,
+    pub(crate) compute_placement: ComputePlacement,
 }
 
 /// Model-side metadata, weight access, and optional capability hooks paired with a [`ModelRunner`].
@@ -1311,12 +1326,13 @@ pub(crate) trait ModelLoader: fmt::Debug + Send + Sync {
         false
     }
 
-    /// Loads the tokenizer and initialized [`EngineHandle`] from `checkpoint`.
+    /// Loads the tokenizer and initialized [`EngineHandle`] from `checkpoint`, plus
+    /// where the loader placed the compute ([`ComputePlacement`]).
     fn load(
         &self,
         checkpoint: ModelCheckpoint,
         args: &ModelLoadArgs<'_>,
-    ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>>;
+    ) -> Result<LoadedParts, Box<dyn std::error::Error>>;
 
     /// Extracts and prints GGUF configuration summary for `fwe inspect-gguf`.
     fn inspect_gguf(
@@ -1339,7 +1355,7 @@ impl ModelLoader for Qwen35Loader {
         &self,
         checkpoint: ModelCheckpoint,
         args: &ModelLoadArgs<'_>,
-    ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+    ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
         match checkpoint {
             ModelCheckpoint::Bundle(reader) => {
                 let tokenizer = reader.load_tokenizer()?;
@@ -1350,13 +1366,14 @@ impl ModelLoader for Qwen35Loader {
                     args.cuda_state,
                     args.fpga_cfg,
                 )?;
+                let compute_placement = model.compute_placement();
                 let runner = Qwen35Runner::new_boxed(
                     model.config().clone(),
                     args.max_seq_len,
                     args.kv_precision,
                 )?;
                 let engine = Engine::new(model, runner, args.use_speculative)?;
-                Ok((tokenizer, Box::new(engine)))
+                Ok((tokenizer, Box::new(engine), compute_placement))
             }
             ModelCheckpoint::Gguf(sharded) => {
                 let mut gguf = sharded.into_single_shard().map_err(|multi| {
@@ -1373,13 +1390,14 @@ impl ModelLoader for Qwen35Loader {
                     args.cuda_state,
                     args.fpga_cfg,
                 )?;
+                let compute_placement = model.compute_placement();
                 let runner = Qwen35Runner::new_boxed(
                     model.config().clone(),
                     args.max_seq_len,
                     args.kv_precision,
                 )?;
                 let engine = Engine::new(model, runner, args.use_speculative)?;
-                Ok((tokenizer, Box::new(engine)))
+                Ok((tokenizer, Box::new(engine), compute_placement))
             }
         }
     }
@@ -1408,7 +1426,7 @@ impl ModelLoader for Qwen4Loader {
         &self,
         checkpoint: ModelCheckpoint,
         args: &ModelLoadArgs<'_>,
-    ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+    ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
         match checkpoint {
             ModelCheckpoint::Gguf(mut sharded) => {
                 let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
@@ -1419,13 +1437,14 @@ impl ModelLoader for Qwen4Loader {
                     args.cuda_state,
                     args.fpga_cfg,
                 )?;
+                let compute_placement = model.compute_placement();
                 let runner = Qwen4Runner::new_boxed(
                     model.config().clone(),
                     args.max_seq_len,
                     args.kv_precision,
                 )?;
                 let engine = Engine::new(model, runner, args.use_speculative)?;
-                Ok((tokenizer, Box::new(engine)))
+                Ok((tokenizer, Box::new(engine), compute_placement))
             }
             ModelCheckpoint::Bundle(_) => {
                 Err("model bundle loading is not supported for architecture `qwen4exp`".into())
@@ -1605,7 +1624,7 @@ impl ModelLoader for Glm5Loader {
         &self,
         checkpoint: ModelCheckpoint,
         args: &ModelLoadArgs<'_>,
-    ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+    ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
         if args.kv_precision != KvPrecision::F16 {
             return Err(
                 fwe_runtime::glm5_model::Glm5RunnerError::UnsupportedKvPrecision {
@@ -1649,7 +1668,9 @@ impl ModelLoader for Glm5Loader {
                     args.kv_precision,
                 )?;
                 let engine = Engine::without_draft_head(model, runner, args.use_speculative)?;
-                Ok((tokenizer, Box::new(engine)))
+                // This loader refuses GPU VRAM and FPGA split above, so the compute is
+                // the host CPU's alone.
+                Ok((tokenizer, Box::new(engine), ComputePlacement::SingleCpu))
             }
             ModelCheckpoint::Bundle(_) => {
                 Err("model bundle loading is not supported for architecture `glm5-next`".into())
@@ -1782,11 +1803,12 @@ impl ModelLoaderRegistry {
             mmap_release_after_use,
             expert_store: checked.as_ref(),
         };
-        let (tokenizer, engine) = loader.load(checkpoint, &args)?;
+        let (tokenizer, engine, compute_placement) = loader.load(checkpoint, &args)?;
         Ok(LoadedEngine {
             tokenizer,
             engine,
             kv_precision: resolved_kv,
+            compute_placement,
         })
     }
 
@@ -2562,7 +2584,7 @@ pub(crate) mod tests {
             &self,
             checkpoint: ModelCheckpoint,
             args: &ModelLoadArgs<'_>,
-        ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+        ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
             SyntheticLoader(self.0).load(checkpoint, args)
         }
 
@@ -2584,7 +2606,7 @@ pub(crate) mod tests {
             &self,
             _checkpoint: ModelCheckpoint,
             _args: &ModelLoadArgs<'_>,
-        ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+        ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
             Err("synthetic loader invoked".into())
         }
 

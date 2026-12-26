@@ -22,7 +22,7 @@ use fwe_formats::tokenizer::BpeTokenizer;
 use serde_json::json;
 
 use crate::chat::{ChatDialect, select_chat_dialect};
-use crate::engine::{LoadedEngine, ModelCheckpoint, ModelLoaderRegistry};
+use crate::engine::{ComputePlacement, LoadedEngine, ModelCheckpoint, ModelLoaderRegistry};
 use crate::gguf_model::FpgaSplitConfig;
 
 #[cfg(test)]
@@ -364,11 +364,11 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let _ = registry.resolve(&arch)?;
     let dialect = select_chat_dialect(&arch)?;
     let model_weights = signals::weights_identity(&checkpoint)?;
-    let order_id = serve_order_id(gpu_vram_bytes > 0, fpga_cfg.is_some());
     let LoadedEngine {
         tokenizer,
         engine,
         kv_precision: resolved_kv,
+        compute_placement,
     } = registry.load_opened(
         &arch,
         checkpoint,
@@ -382,6 +382,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         false,
         None,
     )?;
+    let order_id = serve_order_id(compute_placement);
     let load_secs = t_load.elapsed().as_secs_f64();
 
     if use_mtp && !engine.has_mtp() {
@@ -539,6 +540,11 @@ struct ActiveJob {
     /// them, for the average-concurrency figure the decode rate is recorded under.
     busy_rounds: u64,
     busy_sum: u64,
+    /// The generated answer accumulated from every delta of this request (`§Prefix
+    /// chain`): at retire it becomes the assistant turn's chain element, exactly as a
+    /// follow-up request will carry the message.
+    content: String,
+    reasoning: String,
 }
 
 impl ActiveJob {
@@ -622,6 +628,8 @@ fn run_slot_worker(
                         backlog: VecDeque::new(),
                         busy_rounds: 0,
                         busy_sum: 0,
+                        content: String::new(),
+                        reasoning: String::new(),
                     });
                 }
                 Err(err) => {
@@ -646,9 +654,15 @@ fn run_slot_worker(
             };
             moved = true;
             let backlog = &mut job.backlog;
+            let mut content = String::new();
+            let mut reasoning = String::new();
             let status = engine.step(seq, &job.cancel, &mut |delta| {
+                content.push_str(&delta.content);
+                reasoning.push_str(&delta.reasoning);
                 backlog.push_back(StreamEvent::Delta(delta));
             });
+            job.content.push_str(&content);
+            job.reasoning.push_str(&reasoning);
             let outcome = match status {
                 Ok(StepStatus::Running) => {
                     if let Some(state) = engine.conversation_state(seq)
@@ -672,7 +686,15 @@ fn run_slot_worker(
             job.seq = None;
             match &outcome {
                 Ok(out) => {
-                    publish_retired_slot(shared, engine, seq);
+                    let resident = publish_retired_slot(shared, engine, seq);
+                    extend_slot_chain(
+                        shared,
+                        seq,
+                        shared.cfg.signals_salt.as_ref(),
+                        &job.content,
+                        &job.reasoning,
+                        resident,
+                    );
                     record_rates(shared, out, round_busy, job.busy_rounds, job.busy_sum);
                 }
                 Err(_) => clear_slot_signals(shared, seq),
@@ -725,8 +747,9 @@ fn publish_slot_state(shared: &SharedState, engine: &dyn SlotEngine, seq: SeqId)
 
 /// Marks conversation `seq` idle after its request retired. Its KV stays resident for
 /// prefix reuse, so the token count is whatever the engine still reports (0 for an
-/// engine that dropped the conversation's state entirely).
-fn publish_retired_slot(shared: &SharedState, engine: &dyn SlotEngine, seq: SeqId) {
+/// engine that dropped the conversation's state entirely). Returns that resident token
+/// count.
+fn publish_retired_slot(shared: &SharedState, engine: &dyn SlotEngine, seq: SeqId) -> usize {
     if let Some(p) = shared.slot_signals.phase.get(seq) {
         p.store(SLOT_IDLE, Ordering::Release);
     }
@@ -735,6 +758,35 @@ fn publish_retired_slot(shared: &SharedState, engine: &dyn SlotEngine, seq: SeqI
         .map_or(0, |state| state.resident_tokens);
     if let Some(c) = shared.slot_signals.cached_tokens.get(seq) {
         c.store(resident, Ordering::Release);
+    }
+    resident
+}
+
+/// Extends conversation `seq`'s resident chain with the generated assistant turn
+/// (`§Prefix chain`): the new element identifies the whole resident prefix including
+/// the turn, so a follow-up request whose chain contains it can reuse the slot's cache
+/// in full. A slot with an empty cache (resident 0) keeps no chain; a chain that
+/// cannot be extended is dropped rather than kept stale.
+fn extend_slot_chain(
+    shared: &SharedState,
+    seq: SeqId,
+    salt: Option<&[u8; 32]>,
+    content: &str,
+    reasoning: &str,
+    resident: usize,
+) {
+    if resident == 0 {
+        set_slot_chain(shared, seq, None);
+        return;
+    }
+    if let Ok(mut chains) = shared.slot_chains.lock()
+        && let Some(slot) = chains.get_mut(seq)
+        && let Some(chain) = slot.take()
+        && let Ok(extended) = chain.append(salt, content, reasoning, resident)
+    {
+        // An append error leaves the chain taken and never stored: a stale chain is
+        // never reported.
+        *slot = Some(extended);
     }
 }
 
@@ -778,24 +830,25 @@ fn record_rates(
     }
 }
 
-/// The canonical arithmetic-order id the server computes in (`§Weights identity and
-/// arithmetic order`): the execution backend's own reference-order identifier, or `None`
-/// when the server cannot name a single order for its compute. GPU placement and the
-/// CPU fallback follow the same backend-to-order mapping the probe command reports;
-/// the FPGA row-split mixes CPU and FPGA compute without one declared order.
-fn serve_order_id(gpu_vram: bool, fpga_split: bool) -> Option<String> {
-    if fpga_split {
-        return None;
-    }
-    if gpu_vram {
-        #[cfg(feature = "cuda")]
-        {
-            return Some(fwe_backend_cuda::REFERENCE_ORDER.order_id().to_owned());
+/// The signals endpoint's `model.order_id` (`docs/spec/scheduler-signals.md`,
+/// arithmetic order): the reference-order identifier of the backend that holds every
+/// matrix after load, or `None` when the compute spans backends (CPU+GPU rows,
+/// CPU/FPGA splits) or the CPU path has no reference-order variant (x86 AVX2; the
+/// reference registry only names the NEON order).
+fn serve_order_id(placement: ComputePlacement) -> Option<String> {
+    match placement {
+        ComputePlacement::Split => None,
+        ComputePlacement::SingleCuda => {
+            #[cfg(feature = "cuda")]
+            {
+                Some(fwe_backend_cuda::REFERENCE_ORDER.order_id().to_owned())
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                None
+            }
         }
-        #[cfg(not(feature = "cuda"))]
-        {
-            return None;
-        }
+        ComputePlacement::SingleCpu => cfg!(target_arch = "aarch64")
+            .then(|| fwe_backend_cpu::REFERENCE_ORDER.order_id().to_owned()),
     }
-    Some(fwe_backend_cpu::REFERENCE_ORDER.order_id().to_owned())
 }

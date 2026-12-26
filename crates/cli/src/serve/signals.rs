@@ -66,6 +66,39 @@ pub(super) struct PrefixChain {
 }
 
 impl PrefixChain {
+    /// Extends the chain with the generated assistant turn (`§Prefix chain`): the new
+    /// element hashes the canonical form of the assistant message the way a follow-up
+    /// request will carry it (content, then reasoning content when non-empty, then the
+    /// role), chained from the current last hash, with the resident token count after
+    /// this turn as its boundary. An empty chain has no hash to continue from, which
+    /// cannot happen for a slot that actually generated a turn.
+    pub(super) fn append(
+        &self,
+        salt: Option<&[u8; 32]>,
+        content: &str,
+        reasoning: &str,
+        cumulative_tokens: usize,
+    ) -> Result<PrefixChain, String> {
+        let Some(&prev) = self.hashes.last() else {
+            return Err("cannot append the generated turn to an empty chain".to_owned());
+        };
+        let mut value = json!({
+            "content": content,
+            "role": "assistant",
+        });
+        if !reasoning.is_empty() {
+            value["reasoning_content"] = Value::String(reasoning.to_owned());
+        }
+        let mut data = Vec::with_capacity(8 + 64);
+        data.extend_from_slice(&prev.to_le_bytes());
+        data.extend_from_slice(&jcs(&value)?);
+        let mut hashes = self.hashes.clone();
+        let mut tokens = self.tokens.clone();
+        hashes.push(blake3_64(salt, &data));
+        tokens.push(cumulative_tokens);
+        Ok(Self { hashes, tokens })
+    }
+
     /// Computes the chain over `messages` grouped into chain elements by
     /// `chain_element_of` (parallel to `messages`; the merged leading system group is
     /// element 0), with the cumulative token counts `boundary_tokens` produced by the
@@ -394,7 +427,9 @@ pub(super) struct ModelIdentity<'a> {
 /// values. `slots` carries the per-slot published state and sizes the slot list;
 /// `chain(slot)` returns the slot's resident prefix chain; `rates` and `queue_depth`
 /// are the measured figures; `draining` is always false for this server (it has no
-/// drain state).
+/// drain state). Every slot reports `reuse: "full_resident_prefix"`: its chain covers
+/// the whole resident prefix, so the router may count `cached_tokens` only when the
+/// slot's whole chain is a prefix of the request's chain (`§Matching`).
 pub(super) fn signals_body(
     identity: &ModelIdentity<'_>,
     n_ctx: usize,
@@ -424,6 +459,7 @@ pub(super) fn signals_body(
                 "state": state_name,
                 "n_ctx": n_ctx,
                 "cached_tokens": cached,
+                "reuse": "full_resident_prefix",
                 "prefix": prefix,
             })
         })
@@ -496,6 +532,36 @@ mod tests {
         let mut le = [0u8; 8];
         le.copy_from_slice(&out.as_bytes()[..8]);
         u64::from_le_bytes(le)
+    }
+
+    #[test]
+    fn chain_append_adds_the_generated_turn_element() -> Result<(), Box<dyn std::error::Error>> {
+        let messages = [msg("user", "hello")];
+        let chain = compute_simple(&messages, &[40])?;
+        assert_eq!(chain.hashes.len(), 1);
+
+        // Content-only turn: the element hashes exactly {"content","role"} in JCS form,
+        // chained from the previous hash; the cumulative count is the resident total.
+        let extended = chain.append(None, "ok", "", 200)?;
+        assert_eq!(extended.hashes.len(), 2);
+        assert_eq!(extended.tokens, vec![40, 200]);
+        let turn_jcs = r#"{"content":"ok","role":"assistant"}"#;
+        let expected = expect_hash(None, chain.hashes[0], turn_jcs.as_bytes());
+        assert_eq!(extended.hashes[1], expected);
+
+        // A turn that streamed reasoning folds the reasoning_content field too.
+        let with_reasoning = chain.append(None, "ok", "thinking", 200)?;
+        let reasoning_jcs = r#"{"content":"ok","reasoning_content":"thinking","role":"assistant"}"#;
+        let expected_r = expect_hash(None, chain.hashes[0], reasoning_jcs.as_bytes());
+        assert_eq!(with_reasoning.hashes[1], expected_r);
+
+        // A chain with no elements has nothing to continue.
+        let empty = PrefixChain {
+            hashes: Vec::new(),
+            tokens: Vec::new(),
+        };
+        assert!(empty.append(None, "ok", "", 1).is_err());
+        Ok(())
     }
 
     #[test]
