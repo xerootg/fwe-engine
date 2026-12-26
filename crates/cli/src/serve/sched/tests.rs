@@ -29,11 +29,7 @@ fn tokens(n: usize, first: u32) -> Vec<u32> {
     (first..first + n as u32).collect()
 }
 
-fn fit(
-    slots: &[SlotInfo<'_>],
-    task: &TaskFit<'_>,
-    classes: &ClientClasses,
-) -> SlotChoice {
+fn fit(slots: &[SlotInfo<'_>], task: &TaskFit<'_>, classes: &ClientClasses) -> SlotChoice {
     select(slots, task, SIMILARITY, HEADROOM, classes, 0)
 }
 
@@ -41,14 +37,34 @@ fn fit(
 type FitCase = (&'static str, &'static [usize], usize, Option<usize>, usize);
 
 /// Ported from `test_smallest_slot_that_fits`: with `--ctx-per-slot` a request takes the
-/// smallest slot whose context fits it, and one larger than every slot still gets one.
+/// smallest slot whose context fits it. The last two rows are derived from the fork's
+/// `slot_fits`: equal slots never filter anything, and a request larger than every slot is
+/// placed anyway on the largest.
 #[test]
 fn smallest_slot_that_fits() -> TestResult {
     let cases: &[FitCase] = &[
-        ("short prompt fits the small slot", &[256, 512], 8, Some(32), 0),
-        ("long prompt needs the large slot", &[256, 512], 226, Some(64), 1),
+        (
+            "short prompt fits the small slot",
+            &[256, 512],
+            8,
+            Some(32),
+            0,
+        ),
+        (
+            "long prompt needs the large slot",
+            &[256, 512],
+            226,
+            Some(64),
+            1,
+        ),
         ("equal slots never filter", &[256, 256], 226, Some(64), 0),
-        ("larger than every slot still gets one", &[256, 512], 600, Some(64), 1),
+        (
+            "larger than every slot still gets one",
+            &[256, 512],
+            600,
+            Some(64),
+            1,
+        ),
     ];
     for (name, ctxs, n_prompt, n_predict, want) in cases {
         let prompts: Vec<Vec<u32>> = ctxs.iter().map(|&c| tokens(c, 1)).collect();
@@ -65,7 +81,11 @@ fn smallest_slot_that_fits() -> TestResult {
         let task = tokens(*n_prompt, 1000);
         let choice = fit(
             &slots,
-            &TaskFit { id_slot: None, prompt_tokens: &task, n_predict: *n_predict },
+            &TaskFit {
+                id_slot: None,
+                prompt_tokens: &task,
+                n_predict: *n_predict,
+            },
             &no_classes(),
         );
         let got = match choice {
@@ -78,20 +98,56 @@ fn smallest_slot_that_fits() -> TestResult {
 }
 
 /// `(name, slot n_ctx values, t_last_used per slot, busy slot ids, expected destination)`.
-type MoveCase = (&'static str, &'static [usize], &'static [u64], &'static [usize], Option<usize>);
+type MoveCase = (
+    &'static str,
+    &'static [usize],
+    &'static [u64],
+    &'static [usize],
+    Option<usize>,
+);
 
 /// Ported from `test_move_on_outgrow` and `test_no_larger_slot_free`: a generating conversation
 /// that fills its slot continues in the smallest larger free slot, or stops when none is free.
 #[test]
 fn outgrown_conversation_moves_to_the_smallest_larger_free_slot() -> TestResult {
     let cases: &[MoveCase] = &[
-        ("moves to the one larger slot", &[256, 512], &[0, 0], &[], Some(1)),
-        ("skips smaller and equal slots", &[256, 256, 512], &[0, 0, 0], &[], Some(2)),
+        (
+            "moves to the one larger slot",
+            &[256, 512],
+            &[0, 0],
+            &[],
+            Some(1),
+        ),
+        (
+            "skips smaller and equal slots",
+            &[256, 256, 512],
+            &[0, 0, 0],
+            &[],
+            Some(2),
+        ),
         // the 384 slot is the more recent one: only the smallest-larger rule picks it
-        ("smallest larger wins over recency", &[256, 384, 512], &[0, 9, 3], &[], Some(1)),
+        (
+            "smallest larger wins over recency",
+            &[256, 384, 512],
+            &[0, 9, 3],
+            &[],
+            Some(1),
+        ),
         // both larger slots have the same size: the less recently used one goes
-        ("recency breaks a size tie", &[256, 384, 384], &[0, 9, 3], &[], Some(2)),
-        ("no larger slot free stops the conversation", &[256, 512], &[0, 0], &[1], None),
+        (
+            "recency breaks a size tie",
+            &[256, 384, 384],
+            &[0, 9, 3],
+            &[],
+            Some(2),
+        ),
+        (
+            "no larger slot free stops the conversation",
+            &[256, 512],
+            &[0, 0],
+            &[1],
+            None,
+        ),
     ];
     for (name, ctxs, t_last, busy, want) in cases {
         let prompts: Vec<Vec<u32>> = ctxs.iter().map(|&c| tokens(c - 1, 1)).collect();
@@ -101,7 +157,11 @@ fn outgrown_conversation_moves_to_the_smallest_larger_free_slot() -> TestResult 
             .map(|(i, &c)| {
                 // Slot 0 is the conversation that outgrew its slot; the busy ids mark the other
                 // slots a candidate must not come from.
-                let run = if i == 0 || busy.contains(&i) { SlotRun::Generating } else { SlotRun::Idle };
+                let run = if i == 0 || busy.contains(&i) {
+                    SlotRun::Generating
+                } else {
+                    SlotRun::Idle
+                };
                 SlotInfo {
                     id: i,
                     n_ctx: c,
@@ -112,7 +172,10 @@ fn outgrown_conversation_moves_to_the_smallest_larger_free_slot() -> TestResult 
                 }
             })
             .collect();
-        assert!(outgrows_slot(&slots[0]), "{name}: slot 0 should be outgrown");
+        assert!(
+            outgrows_slot(&slots[0]),
+            "{name}: slot 0 should be outgrown"
+        );
         assert_eq!(
             larger_free_slot(&slots, 0, 0, &no_classes()),
             *want,
@@ -122,29 +185,46 @@ fn outgrown_conversation_moves_to_the_smallest_larger_free_slot() -> TestResult 
     Ok(())
 }
 
-/// Ported from `test_move_on_outgrow`, second step: after the move the small slot still holds the
-/// conversation's earlier tokens, and the same prompt re-submitted is placed in the large slot
-/// with the small one as its prefix source.
+/// Ported from `test_move_on_outgrow`, second step: after the move the small slot still holds a
+/// copy of the conversation and the large slot holds it at full length; re-sending the
+/// conversation's short prefix lands back in the small slot, chosen by similarity — the first of
+/// two equally similar slots wins. (The Python test further asserts the cache kept all but one
+/// token of the prompt; fwe has no prompt cache yet, so only the choice is asserted.)
 #[test]
 fn outgrown_conversation_prefix_is_reused_from_the_old_slot() -> TestResult {
-    let old_prefix = tokens(255, 1);
-    let task = tokens(255, 1);
-    let empty: Vec<u32> = Vec::new();
+    let copy = tokens(255, 1);
+    let full = tokens(300, 1);
+    let mut task = tokens(100, 1);
+    task.extend(9001..9009);
     let slots = [
-        SlotInfo { id: 0, n_ctx: 256, prompt_tokens: &old_prefix, ..SlotInfo::default() },
-        SlotInfo { id: 1, n_ctx: 512, prompt_tokens: &empty, ..SlotInfo::default() },
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &copy,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 512,
+            prompt_tokens: &full,
+            ..SlotInfo::default()
+        },
     ];
     let choice = fit(
         &slots,
-        &TaskFit { id_slot: None, prompt_tokens: &task, n_predict: Some(8) },
+        &TaskFit {
+            id_slot: None,
+            prompt_tokens: &task,
+            n_predict: Some(8),
+        },
         &no_classes(),
     );
     match choice {
         SlotChoice::Run(plan) => {
-            assert_eq!(plan.id_slot, 1);
-            assert_eq!(plan.id_slot_src, Some(0));
+            assert_eq!(plan.id_slot, 0);
+            assert_eq!(plan.id_slot_src, None);
         }
-        other => return Err(format!("expected the move plan, got {other:?}").into()),
+        other => return Err(format!("expected the small slot, got {other:?}").into()),
     }
     Ok(())
 }
@@ -190,10 +270,56 @@ fn the_outgrown_move_waits_for_a_slot_taken_by_id() -> TestResult {
         },
     ];
     assert_eq!(larger_free_slot(&slots, 0, 0, &no_classes()), None);
+    // Derived from the fork's `server_slot_sched::select`: in the Python test the id-1 request
+    // finds its slot free; here it is busy, and the request waits for it.
     assert_eq!(
-        fit(&slots, &TaskFit { id_slot: Some(1), prompt_tokens: &prompts[1], n_predict: None }, &no_classes()),
+        fit(
+            &slots,
+            &TaskFit {
+                id_slot: Some(1),
+                prompt_tokens: &prompts[1],
+                n_predict: None
+            },
+            &no_classes()
+        ),
         SlotChoice::RequestedBusy(1)
     );
+    Ok(())
+}
+
+/// Derived from `larger_free_slot` in the fork: among the larger free slots, a slot kept for the
+/// top class loses to a bigger free one, even though it is the smaller of the two.
+#[test]
+fn the_move_skips_a_slot_kept_for_the_top_class() -> TestResult {
+    let cls = classes("key-top 1 top\nkey-low 0 low\n")?;
+    let held = tokens(10, 1);
+    let conversation = tokens(255, 1);
+    let empty: Vec<u32> = Vec::new();
+    let slots = [
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            run: SlotRun::Generating,
+            prompt_tokens: &conversation,
+            task_priority: 0,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 384,
+            prompt_tokens: &held,
+            last_priority: 1,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 2,
+            n_ctx: 512,
+            prompt_tokens: &empty,
+            ..SlotInfo::default()
+        },
+    ];
+    assert!(outgrows_slot(&slots[0]));
+    assert_eq!(larger_free_slot(&slots, 0, 0, &cls), Some(2));
     Ok(())
 }
 
@@ -206,12 +332,26 @@ fn prefix_moves_to_the_larger_slot() -> TestResult {
     let task = tokens(226, 1);
     let empty: Vec<u32> = Vec::new();
     let slots = [
-        SlotInfo { id: 0, n_ctx: 256, prompt_tokens: &small_prompt, ..SlotInfo::default() },
-        SlotInfo { id: 1, n_ctx: 512, prompt_tokens: &empty, ..SlotInfo::default() },
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &small_prompt,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 512,
+            prompt_tokens: &empty,
+            ..SlotInfo::default()
+        },
     ];
     let choice = fit(
         &slots,
-        &TaskFit { id_slot: None, prompt_tokens: &task, n_predict: Some(64) },
+        &TaskFit {
+            id_slot: None,
+            prompt_tokens: &task,
+            n_predict: Some(64),
+        },
         &no_classes(),
     );
     match choice {
@@ -226,12 +366,26 @@ fn prefix_moves_to_the_larger_slot() -> TestResult {
     let large_prompt = tokens(113, 1);
     let fitting = tokens(100, 1);
     let slots = [
-        SlotInfo { id: 0, n_ctx: 512, prompt_tokens: &large_prompt, ..SlotInfo::default() },
-        SlotInfo { id: 1, n_ctx: 256, prompt_tokens: &empty, ..SlotInfo::default() },
+        SlotInfo {
+            id: 0,
+            n_ctx: 512,
+            prompt_tokens: &large_prompt,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 256,
+            prompt_tokens: &empty,
+            ..SlotInfo::default()
+        },
     ];
     let choice = fit(
         &slots,
-        &TaskFit { id_slot: None, prompt_tokens: &fitting, n_predict: Some(8) },
+        &TaskFit {
+            id_slot: None,
+            prompt_tokens: &fitting,
+            n_predict: Some(8),
+        },
         &no_classes(),
     );
     match choice {
@@ -263,7 +417,12 @@ fn reserve_keeps_the_last_free_slot_for_the_top_class() -> TestResult {
                 task_priority,
                 ..SlotInfo::default()
             },
-            SlotInfo { id: 1, n_ctx: 512, prompt_tokens: &empty, ..SlotInfo::default() },
+            SlotInfo {
+                id: 1,
+                n_ctx: 512,
+                prompt_tokens: &empty,
+                ..SlotInfo::default()
+            },
         ]
     };
     let low = mk(0);
@@ -274,7 +433,11 @@ fn reserve_keeps_the_last_free_slot_for_the_top_class() -> TestResult {
         None,
         "the reserve holds the last free slot against the lower class"
     );
-    assert_eq!(larger_free_slot(&top, 0, 1, &cls), Some(1), "the top class moves");
+    assert_eq!(
+        larger_free_slot(&top, 0, 1, &cls),
+        Some(1),
+        "the top class moves"
+    );
 
     let defer_cases: &[(Option<usize>, usize, usize, i32, bool)] = &[
         (None, 1, 1, 0, true),
@@ -286,7 +449,10 @@ fn reserve_keeps_the_last_free_slot_for_the_top_class() -> TestResult {
         (Some(0), 1, 1, 0, false),
     ];
     for (id_slot, n_free, reserve, prio, want) in defer_cases {
-        assert_eq!(reserve_defers(*id_slot, *n_free, *reserve, *prio, &cls), *want);
+        assert_eq!(
+            reserve_defers(*id_slot, *n_free, *reserve, *prio, &cls),
+            *want
+        );
     }
     assert!(
         !reserve_defers(None, 1, 1, 0, &no_classes()),
@@ -312,7 +478,12 @@ fn top_class_slot_goes_last() -> TestResult {
             last_priority: 1,
             ..SlotInfo::default()
         },
-        SlotInfo { id: 1, n_ctx: 512, prompt_tokens: &empty, ..SlotInfo::default() },
+        SlotInfo {
+            id: 1,
+            n_ctx: 512,
+            prompt_tokens: &empty,
+            ..SlotInfo::default()
+        },
     ];
     let free = free_slots(
         &slots,
@@ -323,7 +494,15 @@ fn top_class_slot_goes_last() -> TestResult {
         0,
     );
     assert_eq!(free, vec![1, 0], "the kept slot goes last");
-    let choice = fit(&slots, &TaskFit { id_slot: None, prompt_tokens: &task, n_predict: Some(8) }, &cls);
+    let choice = fit(
+        &slots,
+        &TaskFit {
+            id_slot: None,
+            prompt_tokens: &task,
+            n_predict: Some(8),
+        },
+        &cls,
+    );
     match choice {
         SlotChoice::Run(plan) => assert_eq!(plan.id_slot, 1),
         other => return Err(format!("expected the empty slot, got {other:?}").into()),
@@ -343,32 +522,79 @@ fn free_slot_order() -> TestResult {
         (
             "empty slot first",
             &[
-                SlotInfo { id: 0, n_ctx: 256, prompt_tokens: &held, t_last_used: 9, ..SlotInfo::default() },
-                SlotInfo { id: 1, n_ctx: 256, prompt_tokens: &empty, t_last_used: 3, ..SlotInfo::default() },
+                SlotInfo {
+                    id: 0,
+                    n_ctx: 256,
+                    prompt_tokens: &held,
+                    t_last_used: 9,
+                    ..SlotInfo::default()
+                },
+                SlotInfo {
+                    id: 1,
+                    n_ctx: 256,
+                    prompt_tokens: &empty,
+                    t_last_used: 3,
+                    ..SlotInfo::default()
+                },
             ],
             &[1, 0],
         ),
         (
             "least recently used first",
             &[
-                SlotInfo { id: 0, n_ctx: 256, prompt_tokens: &held, t_last_used: 9, ..SlotInfo::default() },
-                SlotInfo { id: 1, n_ctx: 256, prompt_tokens: &held, t_last_used: 3, ..SlotInfo::default() },
+                SlotInfo {
+                    id: 0,
+                    n_ctx: 256,
+                    prompt_tokens: &held,
+                    t_last_used: 9,
+                    ..SlotInfo::default()
+                },
+                SlotInfo {
+                    id: 1,
+                    n_ctx: 256,
+                    prompt_tokens: &held,
+                    t_last_used: 3,
+                    ..SlotInfo::default()
+                },
             ],
             &[1, 0],
         ),
         (
             "the smallest slot that fits first",
             &[
-                SlotInfo { id: 0, n_ctx: 512, prompt_tokens: &empty, t_last_used: 3, ..SlotInfo::default() },
-                SlotInfo { id: 1, n_ctx: 256, prompt_tokens: &empty, t_last_used: 9, ..SlotInfo::default() },
+                SlotInfo {
+                    id: 0,
+                    n_ctx: 512,
+                    prompt_tokens: &empty,
+                    t_last_used: 3,
+                    ..SlotInfo::default()
+                },
+                SlotInfo {
+                    id: 1,
+                    n_ctx: 256,
+                    prompt_tokens: &empty,
+                    t_last_used: 9,
+                    ..SlotInfo::default()
+                },
             ],
             &[1, 0],
         ),
         (
             "the slot kept for the top class goes last",
             &[
-                SlotInfo { id: 0, n_ctx: 256, prompt_tokens: &held, last_priority: 1, ..SlotInfo::default() },
-                SlotInfo { id: 1, n_ctx: 512, prompt_tokens: &empty, ..SlotInfo::default() },
+                SlotInfo {
+                    id: 0,
+                    n_ctx: 256,
+                    prompt_tokens: &held,
+                    last_priority: 1,
+                    ..SlotInfo::default()
+                },
+                SlotInfo {
+                    id: 1,
+                    n_ctx: 512,
+                    prompt_tokens: &empty,
+                    ..SlotInfo::default()
+                },
             ],
             &[1, 0],
         ),
@@ -378,8 +604,18 @@ fn free_slot_order() -> TestResult {
         assert_eq!(&free, want, "{name}");
     }
     let slots = &[
-        SlotInfo { id: 0, n_ctx: 256, prompt_tokens: &empty, ..SlotInfo::default() },
-        SlotInfo { id: 1, n_ctx: 256, prompt_tokens: &empty, ..SlotInfo::default() },
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &empty,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 256,
+            prompt_tokens: &empty,
+            ..SlotInfo::default()
+        },
     ];
     let free = free_slots(slots, 2, Some(0), 32, &no_classes(), 0);
     assert_eq!(free, vec![1], "the excluded slot is not a candidate");
@@ -393,8 +629,20 @@ fn free_slot_order() -> TestResult {
 fn requested_slot() -> TestResult {
     let empty: Vec<u32> = Vec::new();
     let slots = [
-        SlotInfo { id: 0, n_ctx: 256, prompt_tokens: &empty, t_last_used: 9, ..SlotInfo::default() },
-        SlotInfo { id: 1, n_ctx: 256, prompt_tokens: &empty, t_last_used: 3, ..SlotInfo::default() },
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &empty,
+            t_last_used: 9,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 256,
+            prompt_tokens: &empty,
+            t_last_used: 3,
+            ..SlotInfo::default()
+        },
         SlotInfo {
             id: 2,
             n_ctx: 256,
@@ -405,18 +653,84 @@ fn requested_slot() -> TestResult {
         },
     ];
     let cases: &[(usize, SlotChoice)] = &[
-        (0, SlotChoice::Run(SlotPlan { id_slot: 0, id_slot_src: None })),
+        (
+            0,
+            SlotChoice::Run(SlotPlan {
+                id_slot: 0,
+                id_slot_src: None,
+            }),
+        ),
         (2, SlotChoice::RequestedBusy(2)),
-        (3, SlotChoice::Run(SlotPlan { id_slot: 0, id_slot_src: None })),
+        (
+            3,
+            SlotChoice::Run(SlotPlan {
+                id_slot: 0,
+                id_slot_src: None,
+            }),
+        ),
     ];
     for (requested, want) in cases {
         let got = fit(
             &slots,
-            &TaskFit { id_slot: Some(*requested), prompt_tokens: &empty, n_predict: Some(8) },
+            &TaskFit {
+                id_slot: Some(*requested),
+                prompt_tokens: &empty,
+                n_predict: Some(8),
+            },
             &no_classes(),
         );
         assert_eq!(&got, want, "requested slot {requested}");
     }
+    Ok(())
+}
+
+/// Derived from the fork's `get_slot_infos` and `release`: a slot whose prompt piece is still
+/// pending is busy even though no request occupies it any more (a request cancelled mid-piece
+/// leaves the piece pending), so a new request waits for it — placed freely or asked for by id.
+#[test]
+fn a_slot_with_a_pending_piece_is_not_free() -> TestResult {
+    let empty: Vec<u32> = Vec::new();
+    let slots = [
+        SlotInfo {
+            id: 0,
+            piece_pending: true,
+            prompt_tokens: &empty,
+            t_last_used: 9,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            run: SlotRun::Generating,
+            prompt_tokens: &empty,
+            task_tokens: 10,
+            ..SlotInfo::default()
+        },
+    ];
+    let task = tokens(8, 500);
+    assert_eq!(
+        fit(
+            &slots,
+            &TaskFit {
+                id_slot: None,
+                prompt_tokens: &task,
+                n_predict: Some(8)
+            },
+            &no_classes()
+        ),
+        SlotChoice::Wait
+    );
+    assert_eq!(
+        fit(
+            &slots,
+            &TaskFit {
+                id_slot: Some(0),
+                prompt_tokens: &task,
+                n_predict: Some(8)
+            },
+            &no_classes()
+        ),
+        SlotChoice::RequestedBusy(0)
+    );
     Ok(())
 }
 
@@ -432,12 +746,23 @@ fn client_class_table() -> TestResult {
     assert_eq!(cls.priority(Some("key-mid")), 2);
     assert_eq!(cls.priority(Some("no-such-key")), 0);
     assert_eq!(cls.priority(None), 0);
-    assert_eq!(classes("k 3\n")?.priority(Some("k")), 3, "a class without a name gets the default");
+    assert_eq!(
+        classes("k 3\n")?.priority(Some("k")),
+        3,
+        "a class without a name gets the default"
+    );
     assert!(ClientClasses::parse("key without a priority").is_err());
     assert!(!ClientClasses::parse("# only comments\n")?.enabled());
     let negative = classes("k -5\n")?;
-    assert_eq!(negative.top(), -5, "the top class is the first priority read, then the max");
-    assert!(!reserve_defers(None, 1, 1, -5, &negative), "the top class itself is never held");
+    assert_eq!(
+        negative.top(),
+        -5,
+        "the top class is the first priority read, then the max"
+    );
+    assert!(
+        !reserve_defers(None, 1, 1, -5, &negative),
+        "the top class itself is never held"
+    );
     assert!(reserve_defers(None, 1, 1, -6, &negative));
     Ok(())
 }
@@ -493,7 +818,10 @@ fn prompt_turn_order() -> TestResult {
     assert!(!prompt_turn_before(false, &a, &b, 64));
     let a2 = turn_slot(0, SlotRun::PromptQueued, 4, 0, 100, 0, &none);
     let b2 = turn_slot(1, SlotRun::PromptQueued, 9, 0, 100, 0, &none);
-    assert!(prompt_turn_before(false, &a2, &b2, 64), "ties: the older request");
+    assert!(
+        prompt_turn_before(false, &a2, &b2, 64),
+        "ties: the older request"
+    );
     let short_resident = tokens(90, 1);
     let shorter_resident = tokens(95, 1);
     let short = turn_slot(0, SlotRun::PromptRunning, 10, 5, 100, 0, &short_resident);
@@ -501,10 +829,23 @@ fn prompt_turn_order() -> TestResult {
     assert!(prompt_turn_before(true, &short, &long, 64));
     assert!(!prompt_turn_before(true, &long, &short, 64));
     let shorter = turn_slot(1, SlotRun::PromptRunning, 11, 9, 100, 0, &shorter_resident);
-    assert!(prompt_turn_before(true, &shorter, &short, 64), "fewest tokens left first");
+    assert!(
+        prompt_turn_before(true, &shorter, &short, 64),
+        "fewest tokens left first"
+    );
     // Both short with the same rest, or both long: the turn order decides.
     let short_late = turn_slot(1, SlotRun::PromptRunning, 1, 7, 100, 0, &short_resident);
     assert!(prompt_turn_before(true, &short, &short_late, 64));
+    // A prompt that has not started is not short: its resident tokens are not known yet, so its
+    // rest is the whole prompt.
+    let resident90 = tokens(90, 1);
+    let resident50 = tokens(50, 1);
+    let queued_resident = turn_slot(0, SlotRun::PromptQueued, 1, 0, 100, 0, &resident90);
+    let running_half = turn_slot(1, SlotRun::PromptRunning, 2, 1, 100, 0, &resident50);
+    assert!(
+        !prompt_turn_before(true, &queued_resident, &running_half, 64),
+        "the whole unstarted prompt is not a short rest"
+    );
     Ok(())
 }
 
@@ -530,11 +871,24 @@ fn share_limits() -> Result<ShareLimits, String> {
 }
 
 fn gen_slot(id: usize, prio: i32) -> SlotInfo<'static> {
-    SlotInfo { id, run: SlotRun::Generating, task_priority: prio, task_tokens: 10, ..SlotInfo::default() }
+    SlotInfo {
+        id,
+        run: SlotRun::Generating,
+        task_priority: prio,
+        task_tokens: 10,
+        ..SlotInfo::default()
+    }
 }
 
 fn step(dt_us: u64, piece: Option<i32>) -> StepRecord {
-    StepRecord { dt_us, piece, joint_lower: false, n_lower: 0, n_all: 0 }
+    StepRecord {
+        dt_us,
+        piece,
+        pended: false,
+        joint_lower: false,
+        n_lower: 0,
+        n_all: 0,
+    }
 }
 
 /// Derived from the fork's `pp_budget_ok` and the step accounting in `update_slots`: a lower
@@ -582,19 +936,109 @@ fn decoding_alone_earns_no_debt() -> TestResult {
     let none: Vec<u32> = Vec::new();
     let alone = [gen_slot(0, 1)];
     accounts.record_step(&alone, &limits, step(10_000_000, None));
-    let burst = [gen_slot(0, 1), SlotInfo {
-        id: 1,
-        run: SlotRun::PromptRunning,
-        task_priority: 0,
-        task_tokens: 1_000_000,
-        prompt_tokens: &none,
-        ..SlotInfo::default()
-    }];
+    let burst = [
+        gen_slot(0, 1),
+        SlotInfo {
+            id: 1,
+            run: SlotRun::PromptRunning,
+            task_priority: 0,
+            task_tokens: 1_000_000,
+            prompt_tokens: &none,
+            ..SlotInfo::default()
+        },
+    ];
     let lower = turn_slot(1, SlotRun::PromptRunning, 1, 0, 1_000_000, 0, &none);
     accounts.record_step(&burst, &limits, step(1_000_000, Some(0)));
     assert!(
         !accounts.prompt_budget_ok(&burst, &limits, &lower),
         "no decode time was shared, so the burst has no budget"
+    );
+    Ok(())
+}
+
+/// Derived from the decode-step accounting in the fork's `update_slots` (`pp_pended`): a piece
+/// pending in a slot is not contention on its own — while the top class decodes, the accounts
+/// stay at zero, so a prompt that arrives later gets one piece, not a burst.
+#[test]
+fn a_pending_piece_alone_is_not_contention() -> TestResult {
+    let limits = share_limits()?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let waiting = [
+        gen_slot(0, 1),
+        SlotInfo {
+            id: 1,
+            piece_pending: true,
+            task_priority: 1,
+            prompt_tokens: &none,
+            ..SlotInfo::default()
+        },
+    ];
+    for _ in 0..100 {
+        accounts.record_step(&waiting, &limits, step(100_000, None));
+    }
+    let lower = turn_slot(1, SlotRun::PromptQueued, 1, 0, 1_000_000, 0, &none);
+    let burst = [
+        waiting[0],
+        waiting[1],
+        SlotInfo {
+            id: 2,
+            run: SlotRun::PromptRunning,
+            task_priority: 0,
+            task_tokens: 1_000_000,
+            prompt_tokens: &none,
+            ..SlotInfo::default()
+        },
+    ];
+    assert!(
+        accounts.prompt_budget_ok(&burst, &limits, &lower),
+        "the first piece fits: nothing was shared yet"
+    );
+    accounts.record_step(&burst, &limits, step(1_000_000, Some(0)));
+    assert!(
+        !accounts.prompt_budget_ok(&burst, &limits, &lower),
+        "one piece, not a burst"
+    );
+    Ok(())
+}
+
+/// Derived from the reset in the fork's `update_slots`: after contention ends, the top class
+/// decoding alone zeroes the accounts, so a lower prompt that arrives then starts fresh instead
+/// of paying for the earlier contention.
+#[test]
+fn decoding_alone_after_contention_earns_no_debt() -> TestResult {
+    let limits = share_limits()?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let contending = [
+        gen_slot(0, 1),
+        SlotInfo {
+            id: 1,
+            run: SlotRun::PromptRunning,
+            task_priority: 0,
+            task_tokens: 100,
+            prompt_tokens: &none,
+            ..SlotInfo::default()
+        },
+    ];
+    accounts.record_step(&contending, &limits, step(20_000, Some(0)));
+    let solo = [gen_slot(0, 1)];
+    accounts.record_step(&solo, &limits, step(30_000, None));
+    let lower = turn_slot(1, SlotRun::PromptQueued, 1, 0, 100, 0, &none);
+    let again = [
+        gen_slot(0, 1),
+        SlotInfo {
+            id: 1,
+            run: SlotRun::PromptQueued,
+            task_priority: 0,
+            task_tokens: 100,
+            prompt_tokens: &none,
+            ..SlotInfo::default()
+        },
+    ];
+    assert!(
+        accounts.prompt_budget_ok(&again, &limits, &lower),
+        "the solo decode earned no debt for the new prompt"
     );
     Ok(())
 }
@@ -608,12 +1052,20 @@ fn joint_step_splits_the_others_time() -> TestResult {
     let none: Vec<u32> = Vec::new();
     let slots = [
         gen_slot(0, 1),
-        SlotInfo { id: 1, run: SlotRun::PromptQueued, task_priority: 0, task_tokens: 100, prompt_tokens: &none, ..SlotInfo::default() },
+        SlotInfo {
+            id: 1,
+            run: SlotRun::PromptQueued,
+            task_priority: 0,
+            task_tokens: 100,
+            prompt_tokens: &none,
+            ..SlotInfo::default()
+        },
     ];
     let lower = turn_slot(1, SlotRun::PromptQueued, 1, 0, 100, 0, &none);
     let joint = |dt_us: u64, n_lower: u32, n_all: u32| StepRecord {
         dt_us,
         piece: None,
+        pended: false,
         joint_lower: true,
         n_lower,
         n_all,
@@ -640,6 +1092,87 @@ fn joint_step_splits_the_others_time() -> TestResult {
     Ok(())
 }
 
+/// Derived from the joint-step accounting in the fork's `update_slots`: a joint step with no
+/// lower prompt waiting restarts the lower classes' accounts — their decode credit is not
+/// banked for a prompt that shows up later.
+#[test]
+fn joint_steps_without_a_lower_prompt_bank_nothing() -> TestResult {
+    let limits = ShareLimits::new(0.12, 0.5, 0, true)?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let no_prompt = [gen_slot(0, 1), gen_slot(1, 0)];
+    let joint = |dt_us: u64| StepRecord {
+        dt_us,
+        piece: None,
+        pended: false,
+        joint_lower: true,
+        n_lower: 1,
+        n_all: 2,
+    };
+    accounts.record_step(&no_prompt, &limits, step(10_000, None));
+    accounts.record_step(&no_prompt, &limits, joint(20_000));
+    let with_prompt = [
+        gen_slot(0, 1),
+        gen_slot(1, 0),
+        SlotInfo {
+            id: 2,
+            run: SlotRun::PromptQueued,
+            task_priority: 0,
+            task_tokens: 100,
+            prompt_tokens: &none,
+            ..SlotInfo::default()
+        },
+    ];
+    accounts.record_step(&with_prompt, &limits, step(10_000, Some(0)));
+    assert!(
+        !accounts.lower_prompt_turn(&with_prompt, &limits, 0),
+        "no lower decode time was shared while a prompt was waiting"
+    );
+    Ok(())
+}
+
+/// Derived from the joint-step accounting in the fork's `update_slots`: the solo yardstick is a
+/// moving average of the top class's own decode steps, updated only by them — a run of joint
+/// steps cannot walk it away from the solo steps, and the others' time is what a joint step
+/// took beyond that average.
+#[test]
+fn the_solo_yardstick_is_a_moving_average_of_solo_steps() -> TestResult {
+    let limits = share_limits()?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let slots = [
+        gen_slot(0, 1),
+        SlotInfo {
+            id: 1,
+            run: SlotRun::PromptQueued,
+            task_priority: 0,
+            task_tokens: 100,
+            prompt_tokens: &none,
+            ..SlotInfo::default()
+        },
+    ];
+    let lower = turn_slot(1, SlotRun::PromptQueued, 1, 0, 100, 0, &none);
+    let joint = |dt_us: u64| StepRecord {
+        dt_us,
+        piece: None,
+        pended: false,
+        joint_lower: true,
+        n_lower: 1,
+        n_all: 100,
+    };
+    accounts.record_step(&slots, &limits, step(10_000, None));
+    accounts.record_step(&slots, &limits, step(20_000, None));
+    accounts.record_step(&slots, &limits, joint(20_050));
+    for _ in 0..3 {
+        accounts.record_step(&slots, &limits, joint(12_000));
+    }
+    assert!(
+        !accounts.prompt_budget_ok(&slots, &limits, &lower),
+        "the joint steps spent the others' time beyond the solo average"
+    );
+    Ok(())
+}
+
 /// Derived from the fork's `pp_budget_ok` and the step accounting in `update_slots`: with a
 /// same-class share, a prompt of the generating class itself is held like any contending prompt,
 /// and a short rest is read at once.
@@ -649,7 +1182,12 @@ fn same_class_share_and_short_rest() -> TestResult {
     let mut accounts = ShareAccounts::default();
     let none: Vec<u32> = Vec::new();
     let hi = [
-        SlotInfo { id: 0, run: SlotRun::Generating, task_priority: 1, ..SlotInfo::default() },
+        SlotInfo {
+            id: 0,
+            run: SlotRun::Generating,
+            task_priority: 1,
+            ..SlotInfo::default()
+        },
         SlotInfo {
             id: 1,
             run: SlotRun::PromptRunning,
@@ -668,7 +1206,13 @@ fn same_class_share_and_short_rest() -> TestResult {
     assert!(!accounts.prompt_budget_ok(&hi, &limits, &hi[1]));
     // A short rest is read at once among clients of one class.
     let limits_free = ShareLimits::new(0.5, 0.5, 50, false)?;
-    let rest = [hi[0], SlotInfo { task_tokens: 40, ..hi[1] }];
+    let rest = [
+        hi[0],
+        SlotInfo {
+            task_tokens: 40,
+            ..hi[1]
+        },
+    ];
     assert!(accounts.prompt_budget_ok(&rest, &limits_free, &rest[1]));
     Ok(())
 }
@@ -683,7 +1227,14 @@ fn regime_resets_when_the_top_generating_class_changes() -> TestResult {
     let none: Vec<u32> = Vec::new();
     let hi = [
         gen_slot(0, 1),
-        SlotInfo { id: 1, run: SlotRun::PromptQueued, task_priority: 0, task_tokens: 100, prompt_tokens: &none, ..SlotInfo::default() },
+        SlotInfo {
+            id: 1,
+            run: SlotRun::PromptQueued,
+            task_priority: 0,
+            task_tokens: 100,
+            prompt_tokens: &none,
+            ..SlotInfo::default()
+        },
     ];
     let lower = turn_slot(1, SlotRun::PromptQueued, 1, 0, 100, 0, &none);
     accounts.record_step(&hi, &limits, step(10_000, None));
@@ -708,11 +1259,19 @@ fn lower_class_turn_between_prompts_and_decode() -> TestResult {
     let slots = [
         gen_slot(0, 1),
         gen_slot(1, 0),
-        SlotInfo { id: 2, run: SlotRun::PromptQueued, task_priority: 0, task_tokens: 100, prompt_tokens: &none, ..SlotInfo::default() },
+        SlotInfo {
+            id: 2,
+            run: SlotRun::PromptQueued,
+            task_priority: 0,
+            task_tokens: 100,
+            prompt_tokens: &none,
+            ..SlotInfo::default()
+        },
     ];
     let joint = |dt_us: u64| StepRecord {
         dt_us,
         piece: None,
+        pended: false,
         joint_lower: true,
         n_lower: 1,
         n_all: 2,
@@ -731,7 +1290,14 @@ fn lower_class_turn_between_prompts_and_decode() -> TestResult {
     // Without a lower class generating there is nothing to share with.
     let solo = [
         gen_slot(0, 1),
-        SlotInfo { id: 2, run: SlotRun::PromptQueued, task_priority: 0, task_tokens: 100, prompt_tokens: &none, ..SlotInfo::default() },
+        SlotInfo {
+            id: 2,
+            run: SlotRun::PromptQueued,
+            task_priority: 0,
+            task_tokens: 100,
+            prompt_tokens: &none,
+            ..SlotInfo::default()
+        },
     ];
     assert!(accounts.lower_prompt_turn(&solo, &limits, 0));
     // Without the decode share the prompt always goes next, and the top class never waits.
@@ -741,12 +1307,63 @@ fn lower_class_turn_between_prompts_and_decode() -> TestResult {
     Ok(())
 }
 
+/// Derived from `pp_lower_prompt_turn` in the fork: the lower classes' turn accounts restart
+/// when there is no lower class to share with, so a prompt that arrives later is not held by
+/// the shares of an earlier round.
+#[test]
+fn the_lower_turn_restarts_without_a_lower_class() -> TestResult {
+    let limits = ShareLimits::new(0.12, 0.75, 0, true)?;
+    let mut accounts = ShareAccounts::default();
+    let none: Vec<u32> = Vec::new();
+    let queued = || SlotInfo {
+        id: 2,
+        run: SlotRun::PromptQueued,
+        task_priority: 0,
+        task_tokens: 100,
+        prompt_tokens: &none,
+        ..SlotInfo::default()
+    };
+    let full = [gen_slot(0, 1), gen_slot(1, 0), queued()];
+    let joint = |dt_us: u64| StepRecord {
+        dt_us,
+        piece: None,
+        pended: false,
+        joint_lower: true,
+        n_lower: 1,
+        n_all: 2,
+    };
+    accounts.record_step(&full, &limits, step(10_000, None));
+    accounts.record_step(&full, &limits, step(40_000, Some(0)));
+    accounts.record_step(&full, &limits, joint(20_000));
+    assert!(!accounts.lower_prompt_turn(&full, &limits, 0));
+    let solo = [gen_slot(0, 1), queued()];
+    assert!(
+        accounts.lower_prompt_turn(&solo, &limits, 0),
+        "no lower class is generating: nothing to share with"
+    );
+    accounts.record_step(&full, &limits, step(25_000, Some(0)));
+    accounts.record_step(&full, &limits, joint(20_000));
+    assert!(
+        accounts.lower_prompt_turn(&full, &limits, 0),
+        "the accounts restarted: 25000us of prompt against 10000us of lower decode is within the share"
+    );
+    Ok(())
+}
+
 /// Derived from the fork's `pp_higher_prompt_waiting` and `pp_lower_prompt`: which waiting
 /// prompts count as contention, and that a piece already pending is not waiting for a turn.
 #[test]
 fn waiting_and_pending_prompts() -> TestResult {
     let limits = ShareLimits::new(0.12, 0.0, 0, false)?;
-    let slots = [gen_slot(0, 1), SlotInfo { id: 1, run: SlotRun::PromptQueued, task_priority: 0, ..SlotInfo::default() }];
+    let slots = [
+        gen_slot(0, 1),
+        SlotInfo {
+            id: 1,
+            run: SlotRun::PromptQueued,
+            task_priority: 0,
+            ..SlotInfo::default()
+        },
+    ];
     assert!(higher_prompt_waiting(&slots, -1));
     assert!(!higher_prompt_waiting(&slots, 0));
     assert!(!higher_prompt_waiting(&slots, 1));
@@ -793,21 +1410,36 @@ fn prompt_piece_pick() -> TestResult {
     // The top class's prompt goes first, even between the pieces of another prompt.
     let low = turn_slot(0, SlotRun::PromptRunning, 1, 3, 100, 0, &none);
     let high = turn_slot(1, SlotRun::PromptQueued, 2, 0, 100, 2, &none);
-    assert_eq!(pick_prompt_piece(&[low, high], &cls, false, true, false, 64), Some(1));
-    // With hold-prompts a lower class's prompt waits while a higher class generates: nothing
-    // else may run, so nothing is picked.
+    assert_eq!(
+        pick_prompt_piece(&[low, high], &cls, false, true, false, 64),
+        Some(1)
+    );
+    // With hold-prompts a lower class's prompt waits while a higher class generates: only the
+    // higher class's own prompt is picked.
     let low = turn_slot(0, SlotRun::PromptRunning, 1, 3, 100, 0, &none);
     let high = turn_slot(1, SlotRun::PromptQueued, 2, 0, 100, 2, &none);
-    assert_eq!(pick_prompt_piece(&[low, high, gen_slot(2, 2)], &cls, true, true, false, 64), Some(1));
+    assert_eq!(
+        pick_prompt_piece(&[low, high, gen_slot(2, 2)], &cls, true, true, false, 64),
+        Some(1)
+    );
     let low = turn_slot(0, SlotRun::PromptQueued, 1, 0, 100, 0, &none);
-    assert_eq!(pick_prompt_piece(&[low, gen_slot(1, 2)], &cls, true, true, false, 64), None);
+    assert_eq!(
+        pick_prompt_piece(&[low, gen_slot(1, 2)], &cls, true, true, false, 64),
+        None
+    );
     let low = turn_slot(0, SlotRun::PromptQueued, 1, 0, 100, 0, &none);
     // Without hold-prompts the same slots let the lower class's prompt through.
-    assert_eq!(pick_prompt_piece(&[low, gen_slot(1, 2)], &cls, false, true, false, 64), Some(0));
+    assert_eq!(
+        pick_prompt_piece(&[low, gen_slot(1, 2)], &cls, false, true, false, 64),
+        Some(0)
+    );
     // Same class with turns: the turn order decides, and short-first applies between the turns.
     let a = turn_slot(0, SlotRun::PromptRunning, 1, 3, 100, 0, &none);
     let b = turn_slot(1, SlotRun::PromptQueued, 2, 0, 100, 0, &none);
-    assert_eq!(pick_prompt_piece(&[a, b], &cls, false, true, false, 64), Some(1));
+    assert_eq!(
+        pick_prompt_piece(&[a, b], &cls, false, true, false, 64),
+        Some(1)
+    );
     let short_resident = tokens(50, 1);
     let long_rest = turn_slot(0, SlotRun::PromptRunning, 5, 1, 100, 0, &none);
     let short_rest = turn_slot(1, SlotRun::PromptRunning, 2, 3, 100, 0, &short_resident);
@@ -828,10 +1460,20 @@ fn prompt_piece_pick() -> TestResult {
     let low_early = turn_slot(0, SlotRun::PromptRunning, 1, 1, 100, 0, &none);
     let high_late = turn_slot(1, SlotRun::PromptRunning, 2, 5, 100, 2, &none);
     assert_eq!(
-        pick_prompt_piece(&[low_early, high_late], &no_classes(), false, true, false, 64),
+        pick_prompt_piece(
+            &[low_early, high_late],
+            &no_classes(),
+            false,
+            true,
+            false,
+            64
+        ),
         Some(0)
     );
-    assert_eq!(pick_prompt_piece(&[SlotInfo::default()], &cls, false, false, false, 64), None);
+    assert_eq!(
+        pick_prompt_piece(&[SlotInfo::default()], &cls, false, false, false, 64),
+        None
+    );
     Ok(())
 }
 
@@ -860,8 +1502,18 @@ fn piece_may_run_accounts_for_shares() -> TestResult {
     // A higher class's prompt waiting outranks the budget: it gets the next turn.
     let with_higher = [
         gen_slot(0, 1),
-        SlotInfo { id: 1, run: SlotRun::PromptQueued, task_priority: 0, ..SlotInfo::default() },
-        SlotInfo { id: 2, run: SlotRun::PromptQueued, task_priority: 2, ..SlotInfo::default() },
+        SlotInfo {
+            id: 1,
+            run: SlotRun::PromptQueued,
+            task_priority: 0,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 2,
+            run: SlotRun::PromptQueued,
+            task_priority: 2,
+            ..SlotInfo::default()
+        },
     ];
     assert!(accounts.piece_may_run(&with_higher, &limits, &with_higher[1]));
     Ok(())

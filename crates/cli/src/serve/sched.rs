@@ -10,7 +10,10 @@
 //!
 //! A slot is described by [`SlotInfo`], a snapshot the caller builds from its live state.
 
-#![expect(dead_code, reason = "no caller until the admission loop consumes the decisions")]
+#![expect(
+    dead_code,
+    reason = "no caller until the admission loop consumes the decisions"
+)]
 
 use std::collections::HashMap;
 
@@ -59,7 +62,10 @@ impl ClientClasses {
             });
             by_key.insert(key.to_owned(), ClientClass { priority, name });
         }
-        Ok(Self { by_key, top: top.unwrap_or(0) })
+        Ok(Self {
+            by_key,
+            top: top.unwrap_or(0),
+        })
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -151,9 +157,12 @@ pub(super) struct SlotInfo<'a> {
 }
 
 impl SlotInfo<'_> {
-    /// Whether a request occupies the slot.
-    pub(super) fn is_processing(&self) -> bool {
-        self.run != SlotRun::Idle
+    /// Whether the slot is busy: a request occupies it, or a prompt piece is still pending in it.
+    /// The fork marks a slot busy the same way (`get_slot_infos`): `release` sets an idle slot's
+    /// state but leaves a pending piece in place, so a request cancelled mid-piece leaves the
+    /// slot unavailable until its piece has run.
+    pub(super) fn is_busy(&self) -> bool {
+        self.run != SlotRun::Idle || self.piece_pending
     }
 
     /// Prompt tokens the request in flight still has to read. Before the prompt has started the
@@ -196,9 +205,7 @@ pub(super) fn free_slots(
 ) -> Vec<usize> {
     let mut free: Vec<&SlotInfo<'_>> = slots
         .iter()
-        .filter(|s| {
-            s.run == SlotRun::Idle && Some(s.id) != exclude_id && slot_fits(slots, s, n_need)
-        })
+        .filter(|s| !s.is_busy() && Some(s.id) != exclude_id && slot_fits(slots, s, n_need))
         .collect();
     free.sort_by(|a, b| {
         (
@@ -227,7 +234,9 @@ pub(super) struct TaskFit<'a> {
     /// Slot the client asked for, if any.
     pub(super) id_slot: Option<usize>,
     pub(super) prompt_tokens: &'a [u32],
-    /// Token limit of the request; `None` uses the server's default.
+    /// Token limit of the request. The caller resolves the server's default before calling (the
+    /// fork's `params.n_predict` arrives resolved the same way); `None` means no limit was set
+    /// anywhere, and [`n_ctx_need`] falls back to the headroom.
     pub(super) n_predict: Option<usize>,
 }
 
@@ -272,7 +281,7 @@ pub(super) fn select(
         .id_slot
         .and_then(|requested| slots.iter().find(|s| s.id == requested % slots.len()))
     {
-        return if slot.is_processing() {
+        return if slot.is_busy() {
             SlotChoice::RequestedBusy(slot.id)
         } else {
             SlotChoice::Run(SlotPlan {
@@ -287,12 +296,12 @@ pub(super) fn select(
     let mut best: Option<(usize, f32)> = None;
     let mut best_src: Option<(usize, f32)> = None;
 
-    if similarity > 0.0 && !task.prompt_tokens.is_empty() {
+    if similarity != 0.0 && !task.prompt_tokens.is_empty() {
         for (i, slot) in slots.iter().enumerate() {
             if task.id_slot.is_some_and(|requested| slot.id != requested) {
                 continue;
             }
-            if !slot.is_processing() && !slot.prompt_tokens.is_empty() {
+            if !slot.is_busy() && !slot.prompt_tokens.is_empty() {
                 let lcp = common_prefix_len(slot.prompt_tokens, task.prompt_tokens);
                 let sim = lcp as f32 / task.prompt_tokens.len() as f32;
                 if task.id_slot.is_none() && !slot_fits(slots, slot, n_need) {
@@ -349,7 +358,7 @@ pub(super) fn larger_free_slot(
     }
     let mut best: Option<&SlotInfo<'_>> = None;
     for other in slots {
-        if other.run != SlotRun::Idle || other.piece_pending || other.n_ctx <= slot.n_ctx {
+        if other.is_busy() || other.n_ctx <= slot.n_ctx {
             continue;
         }
         let keep_other = keeps_for_top(classes, slot.task_priority, other);
@@ -443,6 +452,8 @@ pub(super) struct StepRecord {
     pub(super) dt_us: u64,
     /// The step ran a prompt piece of this class (`None`: it was a decode step).
     pub(super) piece: Option<ClassPriority>,
+    /// The step split a prompt ubatch into pieces.
+    pub(super) pended: bool,
     /// The decode step carried lower-class sequences next to a higher class's.
     pub(super) joint_lower: bool,
     /// Lower-class sequences and all sequences of the decode step (for the joint-step split).
@@ -465,6 +476,10 @@ impl ShareAccounts {
     /// restarts when the top generating class changes; with nothing contending the accounts
     /// start from zero, so a class decoding alone never earns a debt for the prompts that
     /// follow it.
+    ///
+    /// `slots` is the state *before* the step — the same snapshot the admission decision used —
+    /// not the state after it. The reset applies to decode steps only: a step that split a
+    /// prompt ubatch (`pended`) is itself the contention and is accounted without a reset.
     pub(super) fn record_step(
         &mut self,
         slots: &[SlotInfo<'_>],
@@ -477,8 +492,7 @@ impl ShareAccounts {
             return;
         };
         let contends = |prio: ClassPriority| prio < hi || (prio == hi && limits.share_same > 0.0);
-        let any_pending = slots.iter().any(|s| s.piece_pending);
-        if !any_pending && !lower_prompt_waiting(slots, limits, hi) {
+        if step.piece.is_none() && !step.pended && !lower_prompt_waiting(slots, limits, hi) {
             self.prompt_us = 0;
             self.decode_us = 0;
             return;
@@ -495,9 +509,12 @@ impl ShareAccounts {
                     // a joint step: what it took beyond the higher class's own step is the
                     // others' time (at least half their sequences' part of it, so an
                     // overestimated solo step cannot let them join for free)
-                    let sequences =
-                        if step.n_all > 0 { step.dt_us * u64::from(step.n_lower) / (2 * u64::from(step.n_all)) } else { 0 };
-                    let beyond = (step.dt_us as f64 - self.solo_us) as i64;
+                    let sequences = if step.n_all > 0 {
+                        step.dt_us * u64::from(step.n_lower) / (2 * u64::from(step.n_all))
+                    } else {
+                        0
+                    };
+                    let beyond = step.dt_us as i64 - self.solo_us as i64;
                     let others = sequences.max(beyond.max(0) as u64).min(step.dt_us);
                     self.prompt_us += others;
                     self.decode_us += step.dt_us - others;
@@ -709,7 +726,11 @@ pub(super) fn pick_prompt_piece(
             .filter(|(_, s)| matches!(s.run, SlotRun::PromptQueued | SlotRun::PromptRunning))
     };
     if classes.enabled() {
-        let top_gen = if hold_prompts { top_generating(slots) } else { None };
+        let top_gen = if hold_prompts {
+            top_generating(slots)
+        } else {
+            None
+        };
         let mut best: Option<usize> = None;
         for (i, slot) in candidates() {
             if top_gen.is_some_and(|hi| slot.task_priority < hi) {
