@@ -21,8 +21,8 @@ use fwe_formats::tokenizer::BpeTokenizer;
 use super::metrics::MetricsState;
 
 use super::slot::{
-    GenerationOutcome, GenerationRequest, RequestPhase, SeqId, SlotEngine, StepStatus, StreamDelta,
-    TimingsOut,
+    Admission, AdmitError, GenerationOutcome, GenerationRequest, RequestPhase, SeqId, SlotEngine,
+    StepStatus, StreamDelta, TimingsOut,
 };
 use crate::chat::ToolCallOut;
 
@@ -39,6 +39,8 @@ pub(super) fn test_tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error
 pub(super) struct FakeLog {
     prompts: Mutex<Vec<Vec<u32>>>,
     reused: Mutex<Vec<usize>>,
+    /// The conversation each admission took, in admission order.
+    slots: Mutex<Vec<SeqId>>,
     residents: Mutex<Vec<Vec<u32>>>,
     emitted: AtomicUsize,
     stopped_by_client: AtomicBool,
@@ -62,6 +64,14 @@ impl FakeLog {
     /// admission order.
     pub(super) fn reused(&self) -> Vec<usize> {
         self.reused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// The conversation each admission took, in admission order.
+    pub(super) fn slots(&self) -> Vec<SeqId> {
+        self.slots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -217,7 +227,7 @@ impl SlotEngine for FakeEngine {
         self.conversations.len()
     }
 
-    fn admit(&mut self, request: GenerationRequest) -> Result<SeqId, String> {
+    fn admit(&mut self, request: GenerationRequest) -> Result<Admission, AdmitError> {
         // The free conversation holding the longest whole resident prefix of the prompt,
         // then the one admitted longest ago — the real engine's choice.
         let prompt = &request.prompt_tokens;
@@ -236,7 +246,7 @@ impl SlotEngine for FakeEngine {
             })
             .max_by_key(|&(i, reuse, last)| (reuse, std::cmp::Reverse(last), std::cmp::Reverse(i)))
             .map(|(i, reuse, _)| (i, reuse))
-            .ok_or("every conversation is busy")?;
+            .ok_or(AdmitError::NoFreeConversation)?;
         self.log
             .prompts
             .lock()
@@ -247,6 +257,11 @@ impl SlotEngine for FakeEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(reuse);
+        self.log
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(seq);
         let now = self.log.admitted.fetch_add(1, Ordering::AcqRel) + 1;
         self.log.peak_admitted.fetch_max(now, Ordering::AcqRel);
         self.admissions += 1;
@@ -269,7 +284,10 @@ impl SlotEngine for FakeEngine {
             prefill_steps_left: self.prefill_steps,
             prefill_steps_total: self.prefill_steps,
         });
-        Ok(seq)
+        Ok(Admission {
+            seq,
+            epoch: self.admissions,
+        })
     }
 
     fn step(

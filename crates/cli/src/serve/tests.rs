@@ -14,7 +14,7 @@ use fwe_runtime::sampling::SamplingParams;
 use serde_json::{Value, json};
 
 use super::fake::FakeEngine;
-use super::signals::{RateTracker, SlotState};
+use super::signals::{PublishedSlot, RateTracker};
 use super::slot::{
     GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotEngine, SlotSettings, StepStatus,
 };
@@ -95,6 +95,8 @@ fn test_config(parallel: usize) -> ServerConfig {
         default_max_tokens: 64,
         api_key: Some(API_KEY.to_owned()),
         signals_salt: None,
+        // Fixed so the acceptance dump is byte-reproducible across runs.
+        instance: "5eed5eed5eed5eed".to_owned(),
         static_dir: None,
         created_unix: 0,
         endpoint_metrics: false,
@@ -173,7 +175,7 @@ fn bare_shared(
         dialect: Arc::new(crate::chat::ChatMl),
         job_tx: Mutex::new(job_tx),
         slots: (0..parallel)
-            .map(|_| Mutex::new(SlotState::default()))
+            .map(|_| Mutex::new(PublishedSlot::default()))
             .collect(),
         rates: Mutex::new(RateTracker::default()),
         metrics: Mutex::new(super::MetricsState::default()),
@@ -266,6 +268,7 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     assert_eq!(status, 200, "{body}");
     let parsed: Value = serde_json::from_str(body)?;
     assert_eq!(parsed["schema_version"], super::signals::SCHEMA_VERSION);
+    assert_eq!(parsed["instance"], "5eed5eed5eed5eed");
     assert_eq!(parsed["model"]["id"], "fake");
     assert_eq!(
         parsed["model"]["weights"],
@@ -279,7 +282,7 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     assert!(
         slots
             .iter()
-            .all(|s| s["state"] == "idle" && s["prefix"].is_null())
+            .all(|s| s["state"] == "idle" && s["epoch"] == 0 && s["prefix"].is_null())
     );
 
     // A chat completion leaves its conversation's message-boundary chain resident.
@@ -304,6 +307,10 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     let parsed: Value = serde_json::from_str(body)?;
     let slot0 = &parsed["slots"][0];
     assert_eq!(slot0["state"], "idle");
+    assert_eq!(
+        slot0["epoch"], 1,
+        "the request's admission gave the slot its epoch"
+    );
     assert_eq!(
         slot0["reuse"], "full_resident_prefix",
         "the engine reuses a slot's cache only whole"
@@ -367,6 +374,56 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     assert!(parsed["slots"][1]["prefix"].is_null());
     assert_eq!(parsed["slots"][1]["cached_tokens"], 0);
     assert!(parsed["slots"][0]["prefix"].is_object());
+    Ok(())
+}
+
+/// The signals body names the server process and each slot's admission epoch: a fresh
+/// slot sits at epoch 0, each admission bumps the slot it took, and nothing else does.
+#[test]
+fn signals_report_instance_and_epochs() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 2)?;
+    let addr = start(engine)?;
+    let body = signals_now(addr)?;
+    assert_eq!(body["schema_version"], super::signals::SCHEMA_VERSION);
+    assert_eq!(body["instance"], "5eed5eed5eed5eed");
+    assert!(
+        body["slots"]
+            .as_array()
+            .ok_or("slots")?
+            .iter()
+            .all(|s| s["epoch"] == 0),
+        "a fresh slot has never admitted a request"
+    );
+
+    chat(addr, &chat_body(false, 1))?;
+    wait_idle(addr)?;
+    let first_slot = log.slots()[0];
+    let body = signals_now(addr)?;
+    let epochs: Vec<u64> = body["slots"]
+        .as_array()
+        .ok_or("slots")?
+        .iter()
+        .map(|s| s["epoch"].as_u64().ok_or("epoch must be a number"))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(epochs[first_slot], 1);
+    assert_eq!(
+        epochs[1 - first_slot],
+        0,
+        "the other slot was never admitted"
+    );
+    assert_eq!(body["slots"][first_slot]["state"], "idle");
+
+    chat(addr, &chat_body(false, 1))?;
+    wait_idle(addr)?;
+    let second_slot = log.slots()[1];
+    let body = signals_now(addr)?;
+    let epoch = body["slots"][second_slot]["epoch"]
+        .as_u64()
+        .ok_or("epoch must be a number")?;
+    assert_eq!(
+        epoch, 2,
+        "the slot's epoch counts the server's admissions to it"
+    );
     Ok(())
 }
 
@@ -700,7 +757,7 @@ fn drive(
             let Some((index, request)) = pending.pop_front() else {
                 break;
             };
-            active.push((index, slot.admit(request)?, String::new()));
+            active.push((index, slot.admit(request)?.seq, String::new()));
         }
         let mut still = Vec::new();
         for (index, seq, mut text) in active.drain(..) {
@@ -809,7 +866,7 @@ fn run_one(
     prompt: &[u32],
     max_tokens: usize,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    let seq = slot.admit(greedy_request(prompt, max_tokens))?;
+    let seq = slot.admit(greedy_request(prompt, max_tokens))?.seq;
     let cancel = AtomicBool::new(false);
     loop {
         let status = slot.step(seq, &cancel, &mut |_delta| {})?;
@@ -977,7 +1034,7 @@ fn slot_metrics_prompt_window_excludes_a_decoding_request_steps() -> TestResult 
     // A settles first: its six-token prompt prefills in one chunk, then it decodes
     // while B's two-chunk prompt is still prefilling.
     let a_prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
-    let a = slot.admit(greedy_request(&a_prompt, 8))?;
+    let a = slot.admit(greedy_request(&a_prompt, 8))?.seq;
     let status = slot.step(a, &cancel, &mut |_delta| {})?;
     assert_eq!(status, StepStatus::Running, "A still has pieces to decode");
     let all_idle = slot.request_phase(a) != Some(RequestPhase::Prefill);
@@ -986,7 +1043,7 @@ fn slot_metrics_prompt_window_excludes_a_decoding_request_steps() -> TestResult 
     // B: 40 tokens prefill in two chunks (one chunk carries MAX_BATCH_COLUMNS
     // columns), so its prefill spans several of A's decode rounds.
     let b_prompt: Vec<u32> = (0..40u32).map(|i| 97 + i % 6).collect();
-    let b = slot.admit(greedy_request(&b_prompt, 1))?;
+    let b = slot.admit(greedy_request(&b_prompt, 1))?.seq;
 
     // Round: A decodes, then B's first prefill chunk runs — the admission order the
     // worker uses. B's queue and its flush happen inside B's own step, so the
@@ -1347,6 +1404,7 @@ fn a_lost_job_queue_marks_the_server_draining() -> TestResult {
             weights: "0123456789abcdef0123456789abcdef",
             order_id: None,
         },
+        "5eed5eed5eed5eed",
         4096,
         &shared.slots,
         &rates,
@@ -1552,18 +1610,18 @@ fn admit_prefers_the_whole_prefix_match_over_a_longer_partial_overlap() -> TestR
     // finished generation still holds the conversation, so the longer seed lands in the
     // free conversation even though the whole-prefix rule would have preferred
     // conversation 0 for it too.
-    let a = slot.admit(greedy_request(&[1, 2, 3], 1))?;
+    let a = slot.admit(greedy_request(&[1, 2, 3], 1))?.seq;
     while slot.step(a, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
     let short = slot.committed_tokens(a).ok_or("resident prefix")?.to_vec();
     let long: Vec<u32> = short.iter().copied().chain([4, 5, 6]).collect();
-    let b = slot.admit(greedy_request(&long, 1))?;
+    let b = slot.admit(greedy_request(&long, 1))?.seq;
     slot.retire(a)?;
     while slot.step(b, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
     slot.retire(b)?;
     // The probe extends the short resident prefix: conversation `a` holds the
     // whole-prefix match, conversation `b` the longer partial overlap.
     let probe: Vec<u32> = short.iter().copied().chain([4, 5]).collect();
-    let seq = slot.admit(greedy_request(&probe, 1))?;
+    let seq = slot.admit(greedy_request(&probe, 1))?.seq;
     assert_eq!(seq, a, "the whole-prefix match must win");
     Ok(())
 }
@@ -1582,17 +1640,17 @@ fn fake_reuse_matches_the_slot_whole_prefix_rule() -> TestResult {
             engine.retire(seq)?;
             Ok(())
         };
-    let seq = engine.admit(greedy_request(&[1, 2, 3], 3))?;
+    let seq = engine.admit(greedy_request(&[1, 2, 3], 3))?.seq;
     run_to_finish(&mut engine, seq)?;
     // The same prompt again: the resident sequence continued past it with the generated
     // tokens, so nothing is reused.
-    let seq = engine.admit(greedy_request(&[1, 2, 3], 1))?;
+    let seq = engine.admit(greedy_request(&[1, 2, 3], 1))?.seq;
     run_to_finish(&mut engine, seq)?;
     // A prompt that starts with the whole resident sequence reuses all of it.
     let resident = log.residents().pop().ok_or("the second request finished")?;
     let mut extended = resident.clone();
     extended.extend_from_slice(&[32, 98]);
-    let seq = engine.admit(greedy_request(&extended, 1))?;
+    let seq = engine.admit(greedy_request(&extended, 1))?.seq;
     run_to_finish(&mut engine, seq)?;
     assert_eq!(log.reused(), vec![0, 0, resident.len()]);
     Ok(())
@@ -1693,6 +1751,7 @@ fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
         shared.slots.iter().any(|slot| {
             slot.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .state
                 .is_busy()
         })
     };
@@ -1845,6 +1904,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         default_max_tokens: 64,
         api_key: Some(API_KEY.to_owned()),
         signals_salt: None,
+        instance: "5eed5eed5eed5eed".to_owned(),
         static_dir: None,
         created_unix: 0,
         endpoint_metrics: false,
@@ -2192,7 +2252,7 @@ fn router_chain(body: &str) -> Result<Option<Vec<String>>, Box<dyn std::error::E
 /// `cached_tokens` of a `full_resident_prefix` slot whose whole chain is a prefix of the
 /// request's chain.
 fn router_credit(signals: &Value, body: &str) -> Result<u64, Box<dyn std::error::Error>> {
-    if signals["schema_version"] != json!(4) {
+    if signals["schema_version"] != json!(5) {
         return Ok(0);
     }
     let Some(chain) = router_chain(body)? else {
@@ -2787,7 +2847,7 @@ fn the_reusable_prefix_is_what_the_next_prompt_reuses() -> TestResult {
         };
         let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
         let cancel = AtomicBool::new(false);
-        let seq = slot.admit(greedy_request(&prompt, 8))?;
+        let seq = slot.admit(greedy_request(&prompt, 8))?.seq;
         while slot.step(seq, &cancel, &mut |_| {})? == StepStatus::Running {}
         let outcome = slot.retire(seq)?;
         let t = &outcome.timings;
@@ -2805,7 +2865,7 @@ fn the_reusable_prefix_is_what_the_next_prompt_reuses() -> TestResult {
         assert!(reusable.starts_with(&prompt));
         let mut follow_up = reusable.clone();
         follow_up.extend_from_slice(&[32, 98]);
-        let seq = slot.admit(greedy_request(&follow_up, 2))?;
+        let seq = slot.admit(greedy_request(&follow_up, 2))?.seq;
         assert!(
             slot.reusable_prefix(seq).is_none(),
             "a busy conversation reports none"
@@ -3380,7 +3440,7 @@ fn slot_metrics_count_prediction_for_an_errored_request() -> TestResult {
         1,
     )?;
     let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
-    let seq = slot.admit(greedy_request(&prompt, 8))?;
+    let seq = slot.admit(greedy_request(&prompt, 8))?.seq;
     let cancel = AtomicBool::new(false);
     let mut steps = 0usize;
     let fault = loop {

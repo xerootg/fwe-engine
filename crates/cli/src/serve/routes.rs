@@ -152,10 +152,10 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
                 .enumerate()
                 .map(|(id, slot)| {
                     // A poisoned mutex still carries the last written snapshot.
-                    let slot_state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     json!({
                         "id": id,
-                        "is_processing": slot_state.is_busy(),
+                        "is_processing": slot.state.is_busy(),
                         "n_ctx": state.cfg.slot.max_seq_len
                     })
                 })
@@ -217,6 +217,7 @@ pub(super) fn write_signals(state: &SharedState, out: &mut impl Write) -> std::i
     };
     let body = signals_body(
         &identity,
+        &state.cfg.instance,
         state.cfg.slot.max_seq_len,
         &state.slots,
         &rates,
@@ -353,6 +354,7 @@ fn handle_metrics(state: &SharedState, stream: &mut TcpStream) {
         .filter(|slot| {
             slot.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .state
                 .is_busy()
         })
         .count() as u64;

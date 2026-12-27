@@ -72,12 +72,37 @@ pub(super) enum StepStatus {
 /// [`StreamContentSplitter`]. `cancel` is set by the HTTP side or the worker once the client is
 /// gone, and the conversation then finishes at its next token. The worker thread owns the
 /// engine, so an implementation may hold thread-bound accelerator state.
+/// A conversation taken for a request: its index and the server-wide admission number now
+/// published as its `epoch` (`§Slot pinning` of `docs/spec/scheduler-signals.md`).
+pub(super) struct Admission {
+    pub(super) seq: SeqId,
+    pub(super) epoch: u64,
+}
+
+/// Why [`SlotEngine::admit`] took no conversation.
+#[derive(Debug)]
+pub(super) enum AdmitError {
+    /// Every conversation serves a request.
+    NoFreeConversation,
+}
+
+impl std::fmt::Display for AdmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoFreeConversation => write!(f, "every conversation is busy"),
+        }
+    }
+}
+
+impl std::error::Error for AdmitError {}
+
 pub(super) trait SlotEngine {
     /// How many conversations can be admitted at once.
     fn capacity(&self) -> usize;
 
-    /// Takes `request` into a free conversation. Fails when every conversation is admitted.
-    fn admit(&mut self, request: GenerationRequest) -> Result<SeqId, String>;
+    /// Takes `request` into a free conversation. Fails when every conversation is
+    /// admitted.
+    fn admit(&mut self, request: GenerationRequest) -> Result<Admission, AdmitError>;
 
     /// Advances conversation `seq` by one step.
     fn step(
@@ -278,7 +303,7 @@ impl SlotEngine for ModelSlot {
         self.conversations.len()
     }
 
-    fn admit(&mut self, request: GenerationRequest) -> Result<SeqId, String> {
+    fn admit(&mut self, request: GenerationRequest) -> Result<Admission, AdmitError> {
         // Prefer the free conversation holding the longest prefix of this prompt, then the one
         // admitted longest ago.
         let prompt = &request.prompt_tokens;
@@ -301,7 +326,7 @@ impl SlotEngine for ModelSlot {
                 )
             })
             .map(|(i, _)| i)
-            .ok_or("every conversation is busy")?;
+            .ok_or(AdmitError::NoFreeConversation)?;
         self.admissions += 1;
         let conv = &mut self.conversations[seq];
         conv.last_admitted = self.admissions;
@@ -330,7 +355,10 @@ impl SlotEngine for ModelSlot {
             spec_verif_steps: 0,
             accepted_per_pos: Vec::new(),
         }));
-        Ok(seq)
+        Ok(Admission {
+            seq,
+            epoch: self.admissions,
+        })
     }
 
     fn step(

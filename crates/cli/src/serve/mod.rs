@@ -43,10 +43,10 @@ mod tests;
 
 use http::write_json_response;
 use routes::handle_connection;
-use signals::{ChainRequest, RateTracker, SlotState};
+use signals::{ChainRequest, PublishedSlot, RateTracker, SlotState};
 use slot::{
-    GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotEngine, SlotSettings,
-    StepStatus, StreamDelta,
+    Admission, GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotEngine,
+    SlotSettings, StepStatus, StreamDelta,
 };
 
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -73,6 +73,9 @@ struct ServerConfig {
     /// Optional fleet salt for the prefix-chain digest (`§Prefix chain`): keyed BLAKE3
     /// when set, so one deployment's chain hashes are not comparable across fleets.
     signals_salt: Option<[u8; 32]>,
+    /// 16 lower-case hex characters drawn at start; names this server process in the
+    /// signals body and in `fwe_slot`.
+    instance: String,
     static_dir: Option<PathBuf>,
     created_unix: u64,
     /// Whether `GET /metrics` serves the Prometheus endpoint (`--metrics`).
@@ -135,9 +138,9 @@ struct SharedState {
     tokenizer: Arc<BpeTokenizer>,
     dialect: Arc<dyn ChatDialect>,
     job_tx: Mutex<mpsc::SyncSender<InferenceJob>>,
-    /// One published state per conversation (`0..parallel`): the slot worker replaces it
-    /// with one lock write per state change, the HTTP side reads it.
-    slots: Box<[Mutex<SlotState>]>,
+    /// One published snapshot per conversation (`0..parallel`): the slot worker replaces
+    /// it with one lock write per state change, the HTTP side reads it.
+    slots: Box<[Mutex<PublishedSlot>]>,
     /// Measured throughput rates (`§Rate semantics`).
     rates: Mutex<RateTracker>,
     /// Requests admitted by the HTTP layer that wait for a free conversation slot, counted
@@ -491,6 +494,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         default_max_tokens,
         api_key,
         signals_salt,
+        instance: server_instance()?,
         static_dir: canonical_static,
         created_unix,
         endpoint_metrics,
@@ -520,7 +524,7 @@ fn start_http(
 ) -> io::Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>)> {
     let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_QUEUED_JOBS);
     let slots = (0..cfg.parallel)
-        .map(|_| Mutex::new(SlotState::default()))
+        .map(|_| Mutex::new(PublishedSlot::default()))
         .collect();
     let mut metrics = MetricsState::default();
     metrics.init();
@@ -675,8 +679,8 @@ fn run_slot_worker(
                 continue;
             }
             match engine.admit(request) {
-                Ok(seq) => {
-                    publish_slot_state(shared, seq, SlotState::Prefill);
+                Ok(Admission { seq, epoch }) => {
+                    publish_admission(shared, seq, epoch);
                     free -= 1;
                     active.push(ActiveJob {
                         seq: Some(seq),
@@ -692,7 +696,7 @@ fn run_slot_worker(
                     });
                 }
                 Err(err) => {
-                    let _ = event_tx.send(StreamEvent::Finished(Err(err)));
+                    let _ = event_tx.send(StreamEvent::Finished(Err(err.to_string())));
                 }
             }
         }
@@ -801,11 +805,37 @@ fn busy_state(phase: RequestPhase) -> SlotState {
     }
 }
 
-/// Replaces conversation `seq`'s published state: the one lock write of each state change.
+/// Replaces conversation `seq`'s published snapshot with its admission epoch and the
+/// prefill state in one lock write: the epoch changes on every admission to the slot and
+/// never otherwise (`§Slot pinning`).
+fn publish_admission(shared: &SharedState, seq: SeqId, epoch: u64) {
+    if let Some(slot) = shared.slots.get(seq) {
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = PublishedSlot {
+            epoch,
+            state: SlotState::Prefill,
+        };
+    }
+}
+
+/// Replaces conversation `seq`'s published state, keeping its epoch: the one lock write
+/// of each state change.
 fn publish_slot_state(shared: &SharedState, seq: SeqId, state: SlotState) {
     if let Some(slot) = shared.slots.get(seq) {
-        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+        let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.state = state;
     }
+}
+
+/// Draws this server process's `instance` name: 16 lower-case hex characters from 8
+/// bytes of the operating system's random pool (`§Slot pinning`).
+fn server_instance() -> Result<String, String> {
+    use std::io::Read;
+
+    let mut bytes = [0u8; 8];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|err| format!("cannot read /dev/urandom for the server instance: {err}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Records one finished request's measured rates (`§Rate semantics`). `fallback_busy` is
