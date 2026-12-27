@@ -21,8 +21,8 @@ use fwe_formats::tokenizer::BpeTokenizer;
 use super::metrics::MetricsState;
 
 use super::slot::{
-    Admission, AdmitError, GenerationOutcome, GenerationRequest, RequestPhase, SeqId, SlotEngine,
-    StepStatus, StreamDelta, TimingsOut,
+    Admission, AdmitError, GenerationOutcome, GenerationRequest, RequestPhase, SeqId, SlotConflict,
+    SlotEngine, SlotPin, StepStatus, StreamDelta, TimingsOut,
 };
 use crate::chat::ToolCallOut;
 
@@ -227,26 +227,58 @@ impl SlotEngine for FakeEngine {
         self.conversations.len()
     }
 
-    fn admit(&mut self, request: GenerationRequest) -> Result<Admission, AdmitError> {
-        // The free conversation holding the longest whole resident prefix of the prompt,
-        // then the one admitted longest ago — the real engine's choice.
+    fn admit(
+        &mut self,
+        request: GenerationRequest,
+        pin: Option<SlotPin>,
+    ) -> Result<Admission, AdmitError> {
         let prompt = &request.prompt_tokens;
-        let (seq, reuse) = self
-            .conversations
-            .iter()
-            .enumerate()
-            .filter(|(_, conv)| conv.request.is_none())
-            .map(|(i, conv)| {
+        let (seq, reuse) = match pin {
+            Some(p) => {
+                // The pinned conversation only: idle at the pinned epoch, or refused — the
+                // real engine's pin rule.
+                let conv = self
+                    .conversations
+                    .get(p.seq)
+                    .ok_or(AdmitError::NoFreeConversation)?;
+                if conv.last_admitted != p.epoch || conv.request.is_some() {
+                    return Err(AdmitError::Conflict(SlotConflict {
+                        seq: p.seq,
+                        sent_epoch: p.epoch,
+                        epoch: conv.last_admitted,
+                        busy: conv.request.is_some(),
+                    }));
+                }
                 let reuse = if !conv.committed.is_empty() && prompt.starts_with(&conv.committed) {
                     conv.committed.len()
                 } else {
                     0
                 };
-                (i, reuse, conv.last_admitted)
-            })
-            .max_by_key(|&(i, reuse, last)| (reuse, std::cmp::Reverse(last), std::cmp::Reverse(i)))
-            .map(|(i, reuse, _)| (i, reuse))
-            .ok_or(AdmitError::NoFreeConversation)?;
+                (p.seq, reuse)
+            }
+            None => {
+                // The free conversation holding the longest whole resident prefix of the
+                // prompt, then the one admitted longest ago — the real engine's choice.
+                self.conversations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, conv)| conv.request.is_none())
+                    .map(|(i, conv)| {
+                        let reuse =
+                            if !conv.committed.is_empty() && prompt.starts_with(&conv.committed) {
+                                conv.committed.len()
+                            } else {
+                                0
+                            };
+                        (i, reuse, conv.last_admitted)
+                    })
+                    .max_by_key(|&(i, reuse, last)| {
+                        (reuse, std::cmp::Reverse(last), std::cmp::Reverse(i))
+                    })
+                    .map(|(i, reuse, _)| (i, reuse))
+                    .ok_or(AdmitError::NoFreeConversation)?
+            }
+        };
         self.log
             .prompts
             .lock()

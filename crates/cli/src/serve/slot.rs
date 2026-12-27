@@ -79,17 +79,39 @@ pub(super) struct Admission {
     pub(super) epoch: u64,
 }
 
+/// A validated pin (`§Slot pinning` of `docs/spec/scheduler-signals.md`): the
+/// conversation and the epoch it must still be idle at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SlotPin {
+    pub(super) seq: SeqId,
+    pub(super) epoch: u64,
+}
+
+/// Why a pinned request was refused at admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SlotConflict {
+    pub(super) seq: SeqId,
+    pub(super) sent_epoch: u64,
+    /// The conversation's epoch now.
+    pub(super) epoch: u64,
+    pub(super) busy: bool,
+}
+
 /// Why [`SlotEngine::admit`] took no conversation.
 #[derive(Debug)]
 pub(super) enum AdmitError {
     /// Every conversation serves a request.
     NoFreeConversation,
+    /// The request's pin named a conversation that moved on or is busy; nothing was
+    /// admitted.
+    Conflict(SlotConflict),
 }
 
 impl std::fmt::Display for AdmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoFreeConversation => write!(f, "every conversation is busy"),
+            Self::Conflict(_) => write!(f, "the pinned conversation moved on or is busy"),
         }
     }
 }
@@ -101,8 +123,13 @@ pub(super) trait SlotEngine {
     fn capacity(&self) -> usize;
 
     /// Takes `request` into a free conversation. Fails when every conversation is
-    /// admitted.
-    fn admit(&mut self, request: GenerationRequest) -> Result<Admission, AdmitError>;
+    /// admitted, or when a pin names a conversation that moved on or is busy
+    /// (`§Slot pinning`).
+    fn admit(
+        &mut self,
+        request: GenerationRequest,
+        pin: Option<SlotPin>,
+    ) -> Result<Admission, AdmitError>;
 
     /// Advances conversation `seq` by one step.
     fn step(
@@ -303,30 +330,58 @@ impl SlotEngine for ModelSlot {
         self.conversations.len()
     }
 
-    fn admit(&mut self, request: GenerationRequest) -> Result<Admission, AdmitError> {
-        // Prefer the free conversation holding the longest prefix of this prompt, then the one
-        // admitted longest ago.
-        let prompt = &request.prompt_tokens;
-        let seq = self
-            .conversations
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.generation.is_none())
-            .max_by_key(|(i, c)| {
-                let n = c.committed_tokens.len();
-                let reuse = if n > 0 && prompt.len() >= n && prompt[..n] == c.committed_tokens[..] {
-                    n
-                } else {
-                    0
-                };
-                (
-                    reuse,
-                    std::cmp::Reverse(c.last_admitted),
-                    std::cmp::Reverse(*i),
-                )
-            })
-            .map(|(i, _)| i)
-            .ok_or(AdmitError::NoFreeConversation)?;
+    fn admit(
+        &mut self,
+        request: GenerationRequest,
+        pin: Option<SlotPin>,
+    ) -> Result<Admission, AdmitError> {
+        let seq = match pin {
+            Some(p) => {
+                // The pinned conversation only: idle at the pinned epoch, or refused. A
+                // conversation out of range is refused like any other miss; the HTTP layer
+                // already rejected it, this is defence in depth.
+                let conv = self
+                    .conversations
+                    .get(p.seq)
+                    .ok_or(AdmitError::NoFreeConversation)?;
+                if conv.last_admitted != p.epoch || conv.generation.is_some() {
+                    return Err(AdmitError::Conflict(SlotConflict {
+                        seq: p.seq,
+                        sent_epoch: p.epoch,
+                        epoch: conv.last_admitted,
+                        busy: conv.generation.is_some(),
+                    }));
+                }
+                p.seq
+            }
+            None => {
+                // Prefer the free conversation holding the longest prefix of this prompt, then
+                // the one admitted longest ago.
+                let prompt = &request.prompt_tokens;
+                self.conversations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.generation.is_none())
+                    .max_by_key(|(i, c)| {
+                        let n = c.committed_tokens.len();
+                        let reuse = if n > 0
+                            && prompt.len() >= n
+                            && prompt[..n] == c.committed_tokens[..]
+                        {
+                            n
+                        } else {
+                            0
+                        };
+                        (
+                            reuse,
+                            std::cmp::Reverse(c.last_admitted),
+                            std::cmp::Reverse(*i),
+                        )
+                    })
+                    .map(|(i, _)| i)
+                    .ok_or(AdmitError::NoFreeConversation)?
+            }
+        };
         self.admissions += 1;
         let conv = &mut self.conversations[seq];
         conv.last_admitted = self.admissions;

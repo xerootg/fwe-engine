@@ -10,7 +10,7 @@ use fwe_runtime::sampling::SamplingParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::chat::{ChatCompletionRequest, StreamContentSplitter, ToolCallOut};
+use crate::chat::{ChatCompletionRequest, SlotPinRequest, StreamContentSplitter, ToolCallOut};
 
 use super::http::{
     HttpRequest, is_authorized, read_http_request, serve_static_file, unix_now,
@@ -18,7 +18,7 @@ use super::http::{
     write_sse_chunk, write_sse_headers, write_sse_json,
 };
 use super::signals::{ChainRequest, ModelIdentity, signals_body};
-use super::slot::{GenerationOutcome, GenerationRequest, StreamDelta};
+use super::slot::{GenerationOutcome, GenerationRequest, SlotPin, StreamDelta};
 use super::{
     EnqueuedJob, InferenceJob, QueueTicket, READ_TIMEOUT, SharedState, StreamEvent, WRITE_TIMEOUT,
 };
@@ -44,6 +44,8 @@ struct LegacyCompletionRequest {
     stop: Option<crate::chat::StopParam>,
     #[serde(default)]
     seed: Option<u64>,
+    #[serde(default)]
+    fwe_slot: Option<SlotPinRequest>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -262,9 +264,66 @@ struct CompletionJobSpec {
     /// The chat request's prefix-chain context; `None` for raw completions and requests
     /// that cannot carry a chain.
     chain: Option<ChainRequest>,
+    /// The request's validated pin (`§Slot pinning`), `None` when unpinned.
+    pin: Option<SlotPin>,
     max_tokens: usize,
     sampling: SamplingParams,
     splitter: StreamContentSplitter,
+}
+
+/// Validates the request's `fwe_slot` against this server (`§Slot pinning` of
+/// `docs/spec/scheduler-signals.md`): the instance must name this process and the slot
+/// must exist. The epoch itself is checked by the slot worker at admission, the one place
+/// that knows the conversation's state. Errors carry the HTTP status, reason phrase and
+/// response body.
+fn slot_pin(
+    state: &SharedState,
+    pin: Option<&SlotPinRequest>,
+) -> Result<Option<SlotPin>, (u16, &'static str, Value)> {
+    let Some(pin) = pin else {
+        return Ok(None);
+    };
+    let hex_ok = pin.instance.len() == 16
+        && pin
+            .instance
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !hex_ok {
+        return Err((
+            400,
+            "Bad Request",
+            invalid_request_body("fwe_slot.instance must be 16 lower-case hex characters"),
+        ));
+    }
+    if pin.id >= state.cfg.parallel {
+        return Err((
+            400,
+            "Bad Request",
+            invalid_request_body(format!(
+                "fwe_slot.id {} does not exist: this server has slots 0 to {}",
+                pin.id,
+                state.cfg.parallel - 1
+            )),
+        ));
+    }
+    if pin.instance != state.cfg.instance {
+        return Err((
+            409,
+            "Conflict",
+            json!({"error": {
+                "message": format!(
+                    "fwe_slot.instance {} is not this server's instance {}",
+                    pin.instance, state.cfg.instance
+                ),
+                "type": "slot_conflict",
+                "code": "slot_instance",
+            }}),
+        ));
+    }
+    Ok(Some(SlotPin {
+        seq: pin.id,
+        epoch: pin.epoch,
+    }))
 }
 
 /// Which chunks of a streamed chat answer carry llama.cpp's top-level `timings` object: the
@@ -326,16 +385,16 @@ fn validate_common_params(
     Ok(sampling)
 }
 
-/// Writes the shared `invalid_request_error` body shape: the fork's
-/// `format_error_response` carries the numeric status beside the message and type
-/// (`server-common.cpp:138-142`), and the 501 body in this file does the same.
+/// The shared `invalid_request_error` body shape: the fork's `format_error_response`
+/// carries the numeric status beside the message and type (`server-common.cpp:138-142`),
+/// and the 501 body in this file does the same.
+fn invalid_request_body(message: impl std::fmt::Display) -> Value {
+    json!({"error": {"code": 400, "message": message.to_string(), "type": "invalid_request_error"}})
+}
+
+/// Writes the shared `invalid_request_error` body shape (see [`invalid_request_body`]).
 fn write_invalid_request(stream: &mut TcpStream, message: impl std::fmt::Display) {
-    let _ = write_json_response(
-        stream,
-        400,
-        "Bad Request",
-        &json!({"error": {"code": 400, "message": message.to_string(), "type": "invalid_request_error"}}),
-    );
+    let _ = write_json_response(stream, 400, "Bad Request", &invalid_request_body(message));
 }
 
 fn handle_metrics(state: &SharedState, stream: &mut TcpStream) {
@@ -571,6 +630,13 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
             return;
         }
     };
+    let pin = match slot_pin(state, parsed.fwe_slot.as_ref()) {
+        Ok(pin) => pin,
+        Err((status, reason, body)) => {
+            let _ = write_json_response(stream, status, reason, &body);
+            return;
+        }
+    };
 
     let rendered = match state.dialect.render(&parsed) {
         Ok(r) => r,
@@ -656,6 +722,7 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         CompletionJobSpec {
             prompt_tokens,
             chain,
+            pin,
             max_tokens,
             sampling,
             splitter,
@@ -681,6 +748,13 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
                 "Bad Request",
                 &json!({"error": {"message": format!("invalid JSON request: {err}"), "type": "invalid_request_error"}}),
             );
+            return;
+        }
+    };
+    let pin = match slot_pin(state, parsed.fwe_slot.as_ref()) {
+        Ok(pin) => pin,
+        Err((status, reason, body)) => {
+            let _ = write_json_response(stream, status, reason, &body);
             return;
         }
     };
@@ -727,6 +801,7 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
         CompletionJobSpec {
             prompt_tokens,
             chain: None,
+            pin,
             max_tokens,
             sampling,
             splitter,
@@ -883,6 +958,38 @@ fn execute_completion_http(
                     reasoning_acc.push_str(&reasoning);
                     content_acc.push_str(&content);
                 }
+            }
+            StreamEvent::Refused(c) => {
+                // A pin refused at admission: the worker admitted nothing, so the answer is
+                // the conflict itself, written before any stream byte (`§Slot pinning`).
+                let (message, code, busy) = if c.epoch != c.sent_epoch {
+                    (
+                        format!(
+                            "fwe_slot: slot {} is at epoch {}, not {}",
+                            c.seq, c.epoch, c.sent_epoch
+                        ),
+                        "slot_epoch",
+                        c.busy,
+                    )
+                } else {
+                    (
+                        format!("fwe_slot: slot {} is serving a request", c.seq),
+                        "slot_busy",
+                        true,
+                    )
+                };
+                let _ = write_json_response(
+                    stream,
+                    409,
+                    "Conflict",
+                    &json!({"error": {
+                        "message": message,
+                        "type": "slot_conflict",
+                        "code": code,
+                        "slot": {"id": c.seq, "epoch": c.epoch, "busy": busy},
+                    }}),
+                );
+                return;
             }
             StreamEvent::Finished(res) => {
                 final_outcome = Some(res);
@@ -1146,6 +1253,7 @@ fn enqueue_inference_job(
             splitter: spec.splitter,
         },
         chain: spec.chain,
+        pin: spec.pin,
         cancel: Arc::clone(&cancel),
         event_tx,
         ticket: QueueTicket::take(&state.queue_depth),

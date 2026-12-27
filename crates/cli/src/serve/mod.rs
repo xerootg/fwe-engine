@@ -45,8 +45,8 @@ use http::write_json_response;
 use routes::handle_connection;
 use signals::{ChainRequest, PublishedSlot, RateTracker, SlotState};
 use slot::{
-    Admission, GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotEngine,
-    SlotSettings, StepStatus, StreamDelta,
+    Admission, AdmitError, GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId,
+    SlotConflict, SlotEngine, SlotPin, SlotSettings, StepStatus, StreamDelta,
 };
 
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -84,6 +84,9 @@ struct ServerConfig {
 
 enum StreamEvent {
     Delta(StreamDelta),
+    /// The request's pin was refused at admission (`§Slot pinning`): the worker admitted
+    /// nothing. Always sent before any delta, so the HTTP side can still answer 409.
+    Refused(SlotConflict),
     Finished(Result<GenerationOutcome, String>),
 }
 
@@ -93,6 +96,8 @@ struct InferenceJob {
     /// resident cache (raw completions, renders that are not prefix-stable, ambiguous
     /// numbers).
     chain: Option<ChainRequest>,
+    /// The request's validated pin (`§Slot pinning`), `None` when unpinned.
+    pin: Option<SlotPin>,
     cancel: Arc<AtomicBool>,
     event_tx: mpsc::SyncSender<StreamEvent>,
     /// The job's place in `queue_depth`, released when the worker takes the job.
@@ -669,6 +674,7 @@ fn run_slot_worker(
             let InferenceJob {
                 request,
                 chain,
+                pin,
                 cancel,
                 event_tx,
                 ticket,
@@ -678,7 +684,7 @@ fn run_slot_worker(
             if cancel.load(Ordering::Acquire) {
                 continue;
             }
-            match engine.admit(request) {
+            match engine.admit(request, pin) {
                 Ok(Admission { seq, epoch }) => {
                     publish_admission(shared, seq, epoch);
                     free -= 1;
@@ -694,6 +700,11 @@ fn run_slot_worker(
                         content: String::new(),
                         reasoning: String::new(),
                     });
+                }
+                // A refused pin admits nothing: no capacity taken, no publication, the
+                // conflict goes to the client as its answer (`§Slot pinning`).
+                Err(AdmitError::Conflict(conflict)) => {
+                    let _ = event_tx.send(StreamEvent::Refused(conflict));
                 }
                 Err(err) => {
                     let _ = event_tx.send(StreamEvent::Finished(Err(err.to_string())));
