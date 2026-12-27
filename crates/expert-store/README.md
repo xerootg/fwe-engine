@@ -49,7 +49,7 @@ size is refused when the region is planned.
 ## `fwe generate --expert-store`
 
 ```
-fwe generate <model.gguf> [--expert-store <store.k3xs> (--expert-bank-mib N | --expert-bank-records N)] ...
+fwe generate <model.gguf> [--expert-store <store.k3xs> (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]] ...
 ```
 
 Runs GLM-5.3-Flash with its routed experts read from the store through a bank. The run is the
@@ -66,9 +66,11 @@ The size of the bank is always said, by bytes (`--expert-bank-mib N`) or by reco
 (`--expert-bank-records N`, at least N in every group, whatever they weigh): `--expert-store`
 without either is refused, naming both and the usage. The bank is one region of memory: on
 the real model a bank that holds every record weighs about the model's routed experts. A bank
-that gives a group fewer records than a token selects is refused. The bank uses the fork's LRU with
-no second chance: a plan never fails once it has no more distinct experts than the group has
-slots. The run ends with one line on what it did through the bank: runs made resident, records
+that gives a group fewer records than a token selects is refused. The bank uses the fork's policy,
+decaying LFU with a half-life of 262144 planned ids (the fork's second chance only counts under
+LFU and never picks a victim). `fwe generate` applies each plan before it plans again, so its
+plans protect nothing and none is refused once it fits the group's slots. `--expert-bank-lru` asks
+for LRU with no second chance instead. The run ends with one line on what it did through the bank: runs made resident, records
 read, records evicted.
 
 ## `fwe bench-store`

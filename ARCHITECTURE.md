@@ -57,8 +57,10 @@ and sees no store: the source makes a run of columns resident, then hands each e
 `SwiGlu` over its slot. The CLI is the one place that knows what a record holds for the model.
 Before any loader runs, the registry proves the store against the GGUF (its layout is the
 GGUF's plan, and one record of every MoE layer is the GGUF's bytes) and releases the pages that
-proof read. The bank uses the fork's LRU, under which a plan never fails once it has no more
-distinct experts than the group has slots.
+proof read. The bank uses the fork's decaying LFU. The source applies its plan before it plans
+again and selects with `RoutingKind::Applied`: it protects nothing, and no plan of its own is
+refused once it fits the group's slots, where the recorded decode kinds can be refused under LFU
+(`NoEvictableSlot`). `--expert-bank-lru` asks for LRU.
 
 ### Enforced Firewalls
 
