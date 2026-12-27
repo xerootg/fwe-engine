@@ -1,9 +1,9 @@
-//! `fwe bench-hc-mix`: times one Qwen4-35B-A3B hyper-connection mix — the host-side
-//! per-column RMS norms plus the fused CUDA mix — across column counts, reporting the
-//! host/GPU split and an output digest. `--merged` times the merged down_inject variant;
-//! which layout production takes depends on whether the checkpoint ships the merged
-//! tensor. Production runs the FFN-sublayer mix at k <= MAX_DECODE_COLUMNS through the
-//! worker-pool prewake submit hook, so the plain fused wall times slightly overstate
+//! `fwe bench-hc-mix`: times one Qwen4-35B-A3B hyper-connection mix — tile-pipelined host
+//! grouped RMS norm plus one-chunk batched CUDA HC mix — across column counts, reporting wall
+//! and optional CUDA-event times plus an output digest. `--merged` times the merged
+//! `down_inject` variant; which layout production takes depends on whether the checkpoint ships
+//! the merged tensor. Production runs the FFN-sublayer mix at `k <= MAX_DECODE_COLUMNS` through
+//! the worker-pool prewake submit hook, so the plain fused wall times slightly overstate
 //! small-k decode latency (device times are unaffected).
 
 use std::time::Instant;
@@ -11,7 +11,7 @@ use std::time::Instant;
 use fwe_backend_cuda::{CudaBackend, CudaHcDownInjectHandles, CudaMatrixHandle};
 use fwe_core::digest::fork_fnv1a64_f32;
 use fwe_core::ggml_quant::QuantType;
-use fwe_core::ops::{RmsNormConvention, grouped_rms_norm_with_convention};
+use fwe_core::ops::RmsNormConvention;
 use fwe_core::qwen4::Qwen4Config;
 use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
@@ -138,18 +138,14 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let config = Qwen4Config::qwen4_35b_a3b()?;
     let eps = config.rms_norm_eps();
     let hc_count = config.hyper_connection().count();
-    // `dev_out` must hold one tile's full per-column span (mixed + alpha + hc_dim-wide up
-    // input + inject), sized here like the model loader sizes it: generously above any single
-    // stage's own dimensions.
-    let mut gpu = CudaBackend::initialize_with_limits(
-        a.device,
-        1024 * 1024 * 1024,
-        HC_DIM,
-        HC_DIM + HC_COUNT + HC_DIM + LOW_RANK,
-    )?;
+    let (max_in_dim, max_out_dim) =
+        CudaBackend::hc_mix_staging_dims(HC_DIM, HC_COUNT, LOW_RANK, MAX_BATCH_COLUMNS)
+            .ok_or("HC mix staging dimension overflow")?;
+    let mut gpu =
+        CudaBackend::initialize_with_limits(a.device, 1024 * 1024 * 1024, max_in_dim, max_out_dim)?;
     println!(
         "bench-hc-mix on {} (Qwen4-35B-A3B HC sublayer: streams {}x{}, down {}x{}, \
-         inject {}x{}, up {}x{}, Q8_0, norm convention Effective)",
+         inject {}x{}, up {}x{}, Q8_0, norm convention Effective, tile-pipelined host norm)",
         gpu.profile().capabilities().name(),
         HC_COUNT,
         HC_DIM,
@@ -162,11 +158,9 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
     );
     let weights = upload_hc_weights(&mut gpu, 0x9e37_79b9, a.merged)?;
     if a.events {
-        println!(
-            "   k tiles |  ms/norms (host) |  ms/fused (median)   p90 |  ms/dev fused | out digest fnv1a64"
-        );
+        println!("   k tiles |  ms/total (median)   p90 |  ms/dev span | out digest fnv1a64");
     } else {
-        println!("   k tiles |  ms/norms (host) |  ms/fused (median)   p90 | out digest fnv1a64");
+        println!("   k tiles |  ms/total (median)   p90 | out digest fnv1a64");
     }
     for &k in &a.ks {
         let cols = ColumnBatch::new(k)?;
@@ -176,25 +170,10 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
         for v in &mut streams {
             *v = fill.next_activation();
         }
-        let mut normed = vec![0.0_f32; streams_len];
         let mut mixed = vec![0.0_f32; k * HIDDEN];
         let mut alpha = vec![0.0_f32; k * HC_COUNT];
 
-        let norm_columns = |normed: &mut [f32]| -> Result<(), Box<dyn std::error::Error>> {
-            for col in 0..k {
-                grouped_rms_norm_with_convention(
-                    &streams[col * HC_DIM..(col + 1) * HC_DIM],
-                    hc_count,
-                    &weights.norm_weight,
-                    RmsNormConvention::Effective,
-                    eps,
-                    &mut normed[col * HC_DIM..(col + 1) * HC_DIM],
-                )?;
-            }
-            Ok(())
-        };
         let fused = |gpu: &mut CudaBackend,
-                     normed: &[f32],
                      mixed: &mut [f32],
                      alpha: &mut [f32]|
          -> Result<(), Box<dyn std::error::Error>> {
@@ -203,7 +182,10 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
                 weights.up,
                 hc_count,
                 cols,
-                normed,
+                &streams,
+                &weights.norm_weight,
+                eps,
+                RmsNormConvention::Effective,
                 mixed,
                 alpha,
             )?;
@@ -211,26 +193,20 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
         };
 
         for _ in 0..a.warmup {
-            norm_columns(&mut normed)?;
-            fused(&mut gpu, &normed, &mut mixed, &mut alpha)?;
+            fused(&mut gpu, &mut mixed, &mut alpha)?;
         }
-        let mut norms_ms = Vec::with_capacity(a.iters);
-        let mut fused_ms = Vec::with_capacity(a.iters);
+        let mut total_ms = Vec::with_capacity(a.iters);
         let mut device_ms = Vec::with_capacity(a.iters);
         let ev_start = a.events.then(|| gpu.create_timing_event()).transpose()?;
         let ev_end = a.events.then(|| gpu.create_timing_event()).transpose()?;
         for _ in 0..a.iters {
-            let start = Instant::now();
-            norm_columns(&mut normed)?;
-            let norms_elapsed = start.elapsed().as_secs_f64() * 1000.0;
-            norms_ms.push(norms_elapsed);
             if let Some(s) = &ev_start {
                 gpu.record_timing_event(s)?;
             }
-            let fused_start = Instant::now();
-            fused(&mut gpu, &normed, &mut mixed, &mut alpha)?;
-            let fused_elapsed = fused_start.elapsed().as_secs_f64() * 1000.0;
-            fused_ms.push(fused_elapsed);
+            let start = Instant::now();
+            fused(&mut gpu, &mut mixed, &mut alpha)?;
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            total_ms.push(elapsed);
             if let Some(e) = &ev_end {
                 gpu.record_timing_event(e)?;
             }
@@ -239,18 +215,15 @@ pub fn cmd_bench_hc_mix(args: &[String]) -> Result<(), Box<dyn std::error::Error
             }
         }
         let digest = fork_fnv1a64_f32(&mixed);
-        let (norm_median, _) = summarize_ms(&mut norms_ms);
-        let (fused_median, fused_p90) = summarize_ms(&mut fused_ms);
+        let (total_median, total_p90) = summarize_ms(&mut total_ms);
         let tiles = k.div_ceil(MAX_DECODE_COLUMNS);
         if a.events {
             let (dev_median, _) = summarize_ms(&mut device_ms);
             println!(
-                "{k:>4} {tiles:>5} | {norm_median:>16.3} | {fused_median:>18.3} {fused_p90:>7.3} | {dev_median:>13.3} | {digest:016x}",
+                "{k:>4} {tiles:>5} | {total_median:>18.3} {total_p90:>7.3} | {dev_median:>12.3} | {digest:016x}",
             );
         } else {
-            println!(
-                "{k:>4} {tiles:>5} | {norm_median:>16.3} | {fused_median:>18.3} {fused_p90:>7.3} | {digest:016x}",
-            );
+            println!("{k:>4} {tiles:>5} | {total_median:>18.3} {total_p90:>7.3} | {digest:016x}",);
         }
     }
     Ok(())

@@ -1428,16 +1428,13 @@ impl Qwen4GgufModel {
             .and_then(|v| v.checked_add(shexp_ff))
             .and_then(|v| v.checked_add(1))
             .ok_or(Qwen4GgufError::DimensionOverflow)?;
-        let hc_fused_out = h
-            .checked_add(hc)
-            .and_then(|v| v.checked_add(hc_dim))
-            .and_then(|v| v.checked_add(hc))
-            .and_then(|v| v.checked_add(hc_di_out))
-            .and_then(|v| v.checked_add(lr))
-            .ok_or(Qwen4GgufError::DimensionOverflow)?;
+        let (hc_fused_in, hc_fused_out) =
+            CudaBackend::hc_mix_staging_dims(hc_dim, hc, lr, MAX_BATCH_COLUMNS)
+                .ok_or(Qwen4GgufError::DimensionOverflow)?;
 
         let max_in_dim = h
             .max(hc_dim)
+            .max(hc_fused_in)
             .max(lr)
             .max(q_dim)
             .max(val_dim)
@@ -3741,7 +3738,9 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         layer: usize,
         is_ffn: bool,
         k: usize,
-        normed_streams: &[f32],
+        streams: &[f32],
+        eps: f32,
+        convention: RmsNormConvention,
         mixed_out: &mut [f32],
         alpha_out: &mut [f32],
     ) -> Result<bool, Qwen4RunnerError> {
@@ -3788,19 +3787,17 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 *h_up,
                 hc,
                 cols,
-                normed_streams,
+                streams,
+                &hc_w.norm,
+                eps,
+                convention,
                 mixed_out,
                 alpha_out,
                 || cpu.prewake_all(),
             )
         } else {
             gpu.execute_qwen4_hc_mix_fused(
-                di_handles,
-                *h_up,
-                hc,
-                cols,
-                normed_streams,
-                mixed_out,
+                di_handles, *h_up, hc, cols, streams, &hc_w.norm, eps, convention, mixed_out,
                 alpha_out,
             )
         };
