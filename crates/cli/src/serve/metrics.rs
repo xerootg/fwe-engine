@@ -681,7 +681,10 @@ mod tests {
         // it, and the idle settle then adds the elapsed span.
         m.queue_prompt(1, t0 + std::time::Duration::from_millis(400));
         m.settle_prompt_window(false);
-        assert_eq!(m.prompt.count, 12, "a busy drain leaves the open window alone");
+        assert_eq!(
+            m.prompt.count, 12,
+            "a busy drain leaves the open window alone"
+        );
         assert!(
             m.prompt_window.is_some(),
             "the open window survives a busy drain"
