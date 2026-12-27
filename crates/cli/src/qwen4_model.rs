@@ -28,17 +28,17 @@ use fwe_backend_cuda::{
     CudaGdnQkvHandles, CudaGeneralLinearMixerHandles, CudaHcDownInjectHandles, CudaKvLayerHandle,
     CudaMatrixHandle, CudaQsaIndexerHandle, CudaSharedExpertHandles,
 };
-use fwe_core::attention::AttentionColumn;
+use fwe_core::attention::{AttentionColumn, KvCacheView, SparseGqaColumn};
 use fwe_core::backend::BackendError;
-use fwe_core::config::LayerKind;
-use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
+use fwe_core::config::{AttentionSpec, LayerKind};
+use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping, GdnHostStep};
 use fwe_core::ggml_quant::{QuantType, dequantize_row};
 use fwe_core::ops::{GdnOutputGateAct, RmsNormConvention, sigmoid, silu};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
-use fwe_core::qwen4::Qwen4Config;
+use fwe_core::qwen4::{QsaIndexerColumn, QsaIndexerSpec, Qwen4Config};
 use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 use fwe_formats::gguf::{GgufError, ShardedGgufFile};
-use fwe_runtime::qwen4_model::{QsaColumnScratch, Qwen4RunnerError, Qwen4WeightProvider};
+use fwe_runtime::qwen4_model::{Qwen4RunnerError, Qwen4WeightProvider};
 
 /// Hard cap on a single 2D matrix or 3D expert tensor loaded into host RAM (8 GiB).
 const MAX_SINGLE_TENSOR_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -3662,6 +3662,32 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         })
     }
 
+    fn try_host_gdn_columns(
+        &mut self,
+        layer: usize,
+        step: GdnHostStep<'_>,
+    ) -> Result<bool, Qwen4RunnerError> {
+        if self.cuda_gdn_layers.get(layer).copied().flatten().is_some() {
+            return Ok(false);
+        }
+        let Some(blk) = self.layers.get(layer) else {
+            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+        };
+        let Qwen4MixerWeights::Linear {
+            conv1d,
+            a_param,
+            dt_bias,
+            norm,
+            ..
+        } = &blk.mixer
+        else {
+            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+        };
+        let mut job = step.into_job(conv1d, a_param, dt_bias, norm);
+        self.cpu.execute_gdn_columns(&mut job)?;
+        Ok(true)
+    }
+
     fn try_accel_gdn_step(
         &mut self,
         layer: usize,
@@ -3826,14 +3852,37 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         }
     }
 
-    fn for_each_qsa_column(
+    fn try_host_qsa_indexer_scores(
         &mut self,
-        columns: &mut [QsaColumnScratch],
-        f: &(dyn Fn(usize, &mut QsaColumnScratch) + Sync),
-    ) -> Result<(), Qwen4RunnerError> {
+        spec: QsaIndexerSpec,
+        pooled_k: &[f32],
+        columns: &[QsaIndexerColumn<'_>],
+        scores_stride: usize,
+        scores_out: &mut [f32],
+    ) -> Result<bool, Qwen4RunnerError> {
         self.cpu
-            .for_each_mut(columns, f)
-            .map_err(|err| Qwen4RunnerError::Backend(format!("CPU QSA columns: {err}")))
+            .execute_qsa_indexer_scores(spec, pooled_k, columns, scores_stride, scores_out)?;
+        Ok(true)
+    }
+
+    fn try_host_sparse_gqa_columns(
+        &mut self,
+        spec: AttentionSpec,
+        kv_cache: KvCacheView<'_>,
+        columns: &[SparseGqaColumn<'_>],
+        head_scores_stride: usize,
+        scores_scratch: &mut [f32],
+        output: &mut [f32],
+    ) -> Result<bool, Qwen4RunnerError> {
+        self.cpu.execute_sparse_gqa_columns(
+            spec,
+            kv_cache,
+            columns,
+            head_scores_stride,
+            scores_scratch,
+            output,
+        )?;
+        Ok(true)
     }
 
     fn try_accel_qsa_indexer_score(

@@ -23,7 +23,7 @@ use fwe_core::attention::{KvCacheView, KvPrecision};
 use fwe_core::backend::BackendError;
 use fwe_core::config::{AttentionSpec, LayerIndex, LayerKind, ModelConfig};
 use fwe_core::cptc::{cptc_row_bytes, dequantize_cptc_row, validate_cptc_row};
-use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
+use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping, GdnHostStep};
 use fwe_core::ggml_quant::{QuantType, dequantize_row};
 use fwe_core::ops::RmsNormConvention;
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
@@ -2766,6 +2766,39 @@ impl Qwen35Weights for GgufCpuModel {
             self.profile.cuda_kv_gqa_ns = self.profile.cuda_kv_gqa_ns.saturating_add(dt);
             self.profile.cuda_kv_gqa_calls = self.profile.cuda_kv_gqa_calls.saturating_add(1);
         }
+        Ok(true)
+    }
+
+    fn try_host_gdn_columns(
+        &mut self,
+        layer: LayerIndex,
+        step: GdnHostStep<'_>,
+    ) -> Result<bool, ModelError> {
+        let (conv1d, ssm_a, dt_bias, ssm_norm) = match &self.weights.layer(layer)?.mixer {
+            LayerMixerWeights::Linear {
+                cuda_gdn: Some(_), ..
+            } => return Ok(false),
+            LayerMixerWeights::Linear {
+                conv1d,
+                ssm_a,
+                dt_bias,
+                ssm_norm,
+                cuda_gdn: None,
+                ..
+            } => (
+                conv1d.as_slice(),
+                ssm_a.as_slice(),
+                dt_bias.as_slice(),
+                ssm_norm.as_slice(),
+            ),
+            LayerMixerWeights::Full { .. } => {
+                return Err(ModelError::WeightProvider(
+                    "GDN host step requested on full-attn layer",
+                ));
+            }
+        };
+        let mut job = step.into_job(conv1d, ssm_a, dt_bias, ssm_norm);
+        self.backend.execute_gdn_columns(&mut job)?;
         Ok(true)
     }
 
