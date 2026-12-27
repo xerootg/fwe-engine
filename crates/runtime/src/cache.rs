@@ -331,6 +331,16 @@ impl TrunkSnapshot {
         Ok(())
     }
 
+    pub(crate) fn gdn_layer_slices_mut(
+        &mut self,
+        gdn_idx: usize,
+    ) -> Result<(&mut [f32], &mut [f32]), CacheError> {
+        let Some((conv_dst, rec_dst)) = self.gdn_layers.get_mut(gdn_idx) else {
+            return Err(CacheError::InvalidSnapshot);
+        };
+        Ok((conv_dst.as_mut(), rec_dst.as_mut()))
+    }
+
     pub(crate) fn finalize(
         &mut self,
         generation: u64,

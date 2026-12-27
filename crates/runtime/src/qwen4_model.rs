@@ -14,19 +14,22 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use fwe_core::attention::{
-    AttentionColumn, AttentionError, KvCacheView, KvPrecision, prepare_k_step, prepare_qkv_step,
-    sparse_gqa_decode_step,
+    AttentionColumn, AttentionError, KvCacheView, KvPositionSet, KvPrecision, SparseGqaColumn,
+    execute_sparse_gqa_columns_reference, prepare_k_step, prepare_qkv_step, sparse_gqa_decode_step,
 };
 use fwe_core::config::{AttentionSpec, LayerKind};
-use fwe_core::gdn::{GdnDecayConvention, GdnError, GdnHeadMapping, GdnLayerState};
+use fwe_core::gdn::{
+    GdnDecayConvention, GdnError, GdnHeadMapping, GdnHostStep, GdnLayerState, GdnSnapshotOut,
+};
 use fwe_core::ops::{
     GdnOutputGateAct, MathError, RmsNormConvention, grouped_rms_norm_with_convention,
     rms_norm_with_convention,
 };
 use fwe_core::qwen4::{
-    PleState, QsaIndexerCache, Qwen4Config, Qwen4Error, hc_apply_gates_and_mean,
-    hc_combine_in_place, hc_compute_inject_alpha, hc_init_streams, hc_scale_and_silu_in_place,
-    moe_route_top_k, ple_build_ngram_window, ple_compute_row_indices, ple_gate_conv_and_inject,
+    PleState, QsaIndexerCache, QsaIndexerColumn, QsaIndexerSpec, Qwen4Config, Qwen4Error,
+    execute_qsa_indexer_scores_reference, hc_apply_gates_and_mean, hc_combine_in_place,
+    hc_compute_inject_alpha, hc_init_streams, hc_scale_and_silu_in_place, moe_route_top_k,
+    ple_build_ngram_window, ple_compute_row_indices, ple_gate_conv_and_inject,
 };
 use fwe_core::rope::{MropePosition, RopeError, RopeTable};
 use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
@@ -867,6 +870,17 @@ pub trait Qwen4WeightProvider {
         Ok(())
     }
 
+    /// Optional host-accelerated K-column GDN hook (e.g. multi-threaded AVX2+FMA tiled Conv1d +
+    /// recurrent state update over `CpuBackend`). Returns `Ok(true)` when executed on the host
+    /// backend, or `Ok(false)` to fall back to `try_accel_gdn_step` / sequential host GDN.
+    fn try_host_gdn_columns(
+        &mut self,
+        _layer: usize,
+        _step: GdnHostStep<'_>,
+    ) -> Result<bool, Qwen4RunnerError> {
+        Ok(false)
+    }
+
     /// Optional accelerator hook executing one column of `Conv1d+SiLU` + `GDN recurrent` +
     /// `Sigmoid` gated RMSNorm on the accelerator when projections are not all GPU-resident.
     #[allow(clippy::too_many_arguments)]
@@ -939,20 +953,35 @@ pub trait Qwen4WeightProvider {
 
     /// Whether this provider keeps QSA KV or indexer state for `layer` (or the MTP head) on an
     /// accelerator. When `false`, the runner scores and attends every column of a K-column step on
-    /// the host and may hand those columns to `for_each_qsa_column` together.
+    /// the host via `try_host_qsa_indexer_scores` and `try_host_sparse_gqa_columns`.
     fn qsa_on_accel(&self, layer: usize, is_mtp: bool) -> bool;
 
-    /// Runs `f(i, &mut columns[i])` once for every column, possibly in parallel. Each call only
-    /// touches its own column.
-    fn for_each_qsa_column(
+    /// Optional host-accelerated QSA indexer block-scoring hook (e.g. multi-threaded AVX2+FMA
+    /// over `CpuBackend`, bit-identical to `execute_qsa_indexer_scores_reference`).
+    fn try_host_qsa_indexer_scores(
         &mut self,
-        columns: &mut [QsaColumnScratch],
-        f: &(dyn Fn(usize, &mut QsaColumnScratch) + Sync),
-    ) -> Result<(), Qwen4RunnerError> {
-        for (i, column) in columns.iter_mut().enumerate() {
-            f(i, column);
-        }
-        Ok(())
+        _spec: QsaIndexerSpec,
+        _pooled_k: &[f32],
+        _columns: &[QsaIndexerColumn<'_>],
+        _scores_stride: usize,
+        _scores_out: &mut [f32],
+    ) -> Result<bool, Qwen4RunnerError> {
+        Ok(false)
+    }
+
+    /// Optional host-accelerated dense/sparse GQA batch hook (e.g. multi-threaded AVX2+FMA across
+    /// all `(column, query_head)` pairs over `CpuBackend`, bit-identical to
+    /// `execute_sparse_gqa_columns_reference`).
+    fn try_host_sparse_gqa_columns(
+        &mut self,
+        _spec: AttentionSpec,
+        _kv_cache: KvCacheView<'_>,
+        _columns: &[SparseGqaColumn<'_>],
+        _head_scores_stride: usize,
+        _scores_scratch: &mut [f32],
+        _output: &mut [f32],
+    ) -> Result<bool, Qwen4RunnerError> {
+        Ok(false)
     }
 
     /// Optional accelerator hook scoring `g_vis` QSA indexer pooled blocks against each of
@@ -1045,6 +1074,7 @@ struct Qwen4ScratchDims {
     ple_heads: usize,
     max_blocks: usize,
     max_sel: usize,
+    qsa_head_scores: usize,
     mtp_eh_dim: usize,
 }
 
@@ -1091,6 +1121,10 @@ impl Qwen4ScratchDims {
         let idx_k_dim = idx.head_dim();
         let max_blocks = (max_seq_len / idx.compress_ratio()).max(1);
         let max_sel = idx.max_selected_positions().min(max_seq_len).max(1);
+        let qsa_head_scores = attn
+            .num_attention_heads()
+            .checked_mul(max_sel)
+            .ok_or_else(ovf)?;
 
         let (ple_win_len, ple_heads) = match config.ple() {
             Some(p) => (p.ngram_size(), p.num_heads()),
@@ -1107,8 +1141,21 @@ impl Qwen4ScratchDims {
 
         // Validate every batched (`k * dim`) buffer size up front so hot paths never overflow.
         for dim in [
-            h, hc_dim, lr, hc, conv_dim, val_dim, nv, q_gate_dim, kv_dim, q_dim, idx_q_dim,
-            idx_k_dim, max_blocks, n_exp,
+            h,
+            hc_dim,
+            lr,
+            hc,
+            conv_dim,
+            val_dim,
+            nv,
+            q_gate_dim,
+            kv_dim,
+            q_dim,
+            idx_q_dim,
+            idx_k_dim,
+            max_blocks,
+            qsa_head_scores,
+            n_exp,
         ] {
             k.checked_mul(dim).ok_or_else(ovf)?;
         }
@@ -1136,22 +1183,21 @@ impl Qwen4ScratchDims {
             ple_heads,
             max_blocks,
             max_sel,
+            qsa_head_scores,
             mtp_eh_dim,
         })
     }
 }
 
-/// Per-column QSA working set for one K-column step: the column's normalized indexer query, QSA
-/// query, gate and key, its block-selection scratch and visible positions, and its attention
-/// output.
+/// Per-column QSA working set for one K-column step: the column's normalized QSA query, gate, key,
+/// and visible KV positions.
 #[derive(Debug)]
-pub struct QsaColumnScratch {
+struct QsaColumnScratch {
     prefix_len: usize,
     /// Whether the column attends its whole causal prefix (no block selection).
     dense: bool,
     /// Visible positions in `selected_positions` / `selected_u32` (`prefix_len` when dense).
     n_sel: usize,
-    idx_q_norm: Box<[f32]>,
     q_norm: Box<[f32]>,
     gate: Box<[f32]>,
     k_norm: Box<[f32]>,
@@ -1160,8 +1206,6 @@ pub struct QsaColumnScratch {
     selected_positions: Box<[usize]>,
     selected_u32: Box<[u32]>,
     attn_scores: Box<[f32]>,
-    attn_out: Box<[f32]>,
-    status: Result<(), Qwen4RunnerError>,
 }
 
 impl QsaColumnScratch {
@@ -1170,7 +1214,6 @@ impl QsaColumnScratch {
             prefix_len: 0,
             dense: true,
             n_sel: 0,
-            idx_q_norm: vec![0.0; dims.idx_q_dim].into_boxed_slice(),
             q_norm: vec![0.0; dims.q_dim].into_boxed_slice(),
             gate: vec![0.0; dims.q_dim].into_boxed_slice(),
             k_norm: vec![0.0; dims.kv_dim].into_boxed_slice(),
@@ -1179,36 +1222,7 @@ impl QsaColumnScratch {
             selected_positions: vec![0usize; dims.max_sel].into_boxed_slice(),
             selected_u32: vec![0u32; dims.max_sel].into_boxed_slice(),
             attn_scores: vec![0.0; dims.max_sel].into_boxed_slice(),
-            attn_out: vec![0.0; dims.q_dim].into_boxed_slice(),
-            status: Ok(()),
         }
-    }
-
-    /// Selects this column's visible positions from the first `prefix_len` cached tokens and runs
-    /// sparse gated GQA over them into `attn_out`.
-    fn select_and_attend(
-        &mut self,
-        attn: AttentionSpec,
-        indexer: &QsaIndexerCache,
-        kv: KvCacheView<'_>,
-    ) -> Result<(), Qwen4RunnerError> {
-        let n_sel = indexer.select_visible_positions_at(
-            self.prefix_len,
-            &self.idx_q_norm,
-            &mut self.block_scores,
-            &mut self.block_indices,
-            &mut self.selected_positions,
-        )?;
-        sparse_gqa_decode_step(
-            attn,
-            &self.q_norm,
-            Some(&self.gate),
-            kv,
-            &self.selected_positions[..n_sel],
-            &mut self.attn_scores,
-            &mut self.attn_out,
-        )?;
-        Ok(())
     }
 }
 
@@ -1248,6 +1262,7 @@ struct Qwen4Scratch {
     qsa_k: Box<[f32]>,
     qsa_v: Box<[f32]>,
     qsa_k_norm: Box<[f32]>,
+    qsa_scores_scratch: Box<[f32]>,
     qsa_attn_out: Box<[f32]>,
     idx_q: Box<[f32]>,
     idx_k: Box<[f32]>,
@@ -1294,12 +1309,13 @@ impl Qwen4Scratch {
             gdn_z: vec![0.0; k * dims.val_dim].into_boxed_slice(),
             gdn_beta: vec![0.0; k * dims.nv].into_boxed_slice(),
             gdn_alpha: vec![0.0; k * dims.nv].into_boxed_slice(),
-            gdn_conv_out: vec![0.0; dims.conv_dim].into_boxed_slice(),
+            gdn_conv_out: vec![0.0; k * dims.conv_dim].into_boxed_slice(),
             gdn_out: vec![0.0; k * dims.val_dim].into_boxed_slice(),
             qsa_q_gate: vec![0.0; k * dims.q_gate_dim].into_boxed_slice(),
             qsa_k: vec![0.0; k * dims.kv_dim].into_boxed_slice(),
             qsa_v: vec![0.0; k * dims.kv_dim].into_boxed_slice(),
             qsa_k_norm: vec![0.0; dims.kv_dim].into_boxed_slice(),
+            qsa_scores_scratch: vec![0.0; k * dims.qsa_head_scores].into_boxed_slice(),
             qsa_attn_out: vec![0.0; k * dims.q_dim].into_boxed_slice(),
             idx_q: vec![0.0; k * dims.idx_q_dim].into_boxed_slice(),
             idx_k: vec![0.0; k * dims.idx_k_dim].into_boxed_slice(),
@@ -2442,68 +2458,108 @@ impl Qwen4Runner {
         )?;
 
         let t_step = self.profile_enabled.then(Instant::now);
-        for col in 0..k {
-            let qkv_c = &self.scratch.gdn_qkv[col * conv_dim..(col + 1) * conv_dim];
-            let z_c = &self.scratch.gdn_z[col * val_dim..(col + 1) * val_dim];
-            let alpha_c = &self.scratch.gdn_alpha[col * nv..(col + 1) * nv];
-            let beta_c = &self.scratch.gdn_beta[col * nv..(col + 1) * nv];
-            let out_c = &mut self.scratch.gdn_out[col * val_dim..(col + 1) * val_dim];
+        let ran_tiled_host = if !self.accel_gdn_layers[layer] {
+            let Qwen4LayerSlot::Linear(ref mut gdn) = self.seq.cache_mut().layers[layer] else {
+                return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+            };
+            let snap_out = snap_col0.as_deref_mut().map(|snap| {
+                let dst = &mut snap.linear_states[lin_idx];
+                GdnSnapshotOut {
+                    col: 0,
+                    conv_window: &mut dst.conv_window,
+                    recurrent_state: &mut dst.recurrent_state,
+                }
+            });
+            weights.try_host_gdn_columns(
+                layer,
+                GdnHostStep {
+                    state: gdn,
+                    k,
+                    mixed_qkv_in: &self.scratch.gdn_qkv[..k * conv_dim],
+                    z: &self.scratch.gdn_z[..k * val_dim],
+                    a: &self.scratch.gdn_alpha[..k * nv],
+                    b: &self.scratch.gdn_beta[..k * nv],
+                    decay_convention: decay_conv,
+                    head_mapping: head_map,
+                    gate_act: GdnOutputGateAct::Sigmoid,
+                    rms_norm_eps: eps,
+                    snapshot: snap_out,
+                    mixed_conv_scratch: &mut self.scratch.gdn_conv_out[..k * conv_dim],
+                    output: &mut self.scratch.gdn_out[..k * val_dim],
+                },
+            )?
+        } else {
+            false
+        };
 
-            match weights.try_accel_gdn_step(
-                layer, qkv_c, z_c, alpha_c, beta_c, decay_conv, head_map, eps, out_c,
-            ) {
-                Ok(true) => {
-                    if start_pos + col == 0 {
+        if !ran_tiled_host {
+            for col in 0..k {
+                let qkv_c = &self.scratch.gdn_qkv[col * conv_dim..(col + 1) * conv_dim];
+                let z_c = &self.scratch.gdn_z[col * val_dim..(col + 1) * val_dim];
+                let alpha_c = &self.scratch.gdn_alpha[col * nv..(col + 1) * nv];
+                let beta_c = &self.scratch.gdn_beta[col * nv..(col + 1) * nv];
+                let out_c = &mut self.scratch.gdn_out[col * val_dim..(col + 1) * val_dim];
+
+                match weights.try_accel_gdn_step(
+                    layer, qkv_c, z_c, alpha_c, beta_c, decay_conv, head_map, eps, out_c,
+                ) {
+                    Ok(true) => {
+                        if start_pos + col == 0 {
+                            self.accel_gdn_layers[layer] = true;
+                        } else if !self.accel_gdn_layers[layer] {
+                            return Err(Qwen4RunnerError::Backend(
+                                "GDN layer switched from host to accelerator mid-sequence"
+                                    .to_owned(),
+                            ));
+                        }
+                        if col == 0 && snap_col0.is_some() {
+                            weights.capture_accel_gdn_layer_snapshot(layer)?;
+                        }
+                    }
+                    Ok(false) => {
+                        if self.accel_gdn_layers[layer] {
+                            return Err(Qwen4RunnerError::Backend(
+                                "GDN layer fell back from accelerator to host mid-sequence"
+                                    .to_owned(),
+                            ));
+                        }
+                        let conv_w = weights.linear_conv1d_weight(layer)?;
+                        let a_param = weights.linear_a_param(layer)?;
+                        let dt_bias = weights.linear_dt_bias(layer)?;
+                        let norm_w = weights.linear_norm_weight(layer)?;
+                        let Qwen4LayerSlot::Linear(ref mut gdn) =
+                            self.seq.cache_mut().layers[layer]
+                        else {
+                            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+                        };
+                        let conv_buf = &mut self.scratch.gdn_conv_out[..conv_dim];
+                        gdn.causal_conv1d_step_silu(qkv_c, conv_w, conv_buf)?;
+                        gdn.recurrent_step_with_gate_act(
+                            conv_buf,
+                            z_c,
+                            alpha_c,
+                            beta_c,
+                            a_param,
+                            dt_bias,
+                            decay_conv,
+                            head_map,
+                            GdnOutputGateAct::Sigmoid,
+                            norm_w,
+                            eps,
+                            out_c,
+                        )?;
+                        if col == 0
+                            && let Some(snap) = snap_col0.as_deref_mut()
+                        {
+                            let dst = &mut snap.linear_states[lin_idx];
+                            dst.conv_window.copy_from_slice(gdn.conv_window());
+                            dst.recurrent_state.copy_from_slice(gdn.recurrent_state());
+                        }
+                    }
+                    Err(err) => {
                         self.accel_gdn_layers[layer] = true;
-                    } else if !self.accel_gdn_layers[layer] {
-                        return Err(Qwen4RunnerError::Backend(
-                            "GDN layer switched from host to accelerator mid-sequence".to_owned(),
-                        ));
+                        return Err(err);
                     }
-                    if col == 0 && snap_col0.is_some() {
-                        weights.capture_accel_gdn_layer_snapshot(layer)?;
-                    }
-                }
-                Ok(false) => {
-                    if self.accel_gdn_layers[layer] {
-                        return Err(Qwen4RunnerError::Backend(
-                            "GDN layer fell back from accelerator to host mid-sequence".to_owned(),
-                        ));
-                    }
-                    let conv_w = weights.linear_conv1d_weight(layer)?;
-                    let a_param = weights.linear_a_param(layer)?;
-                    let dt_bias = weights.linear_dt_bias(layer)?;
-                    let norm_w = weights.linear_norm_weight(layer)?;
-                    let Qwen4LayerSlot::Linear(ref mut gdn) = self.seq.cache_mut().layers[layer]
-                    else {
-                        return Err(Qwen4RunnerError::LayerKindMismatch { layer });
-                    };
-                    gdn.causal_conv1d_step_silu(qkv_c, conv_w, &mut self.scratch.gdn_conv_out)?;
-                    gdn.recurrent_step_with_gate_act(
-                        &self.scratch.gdn_conv_out,
-                        z_c,
-                        alpha_c,
-                        beta_c,
-                        a_param,
-                        dt_bias,
-                        decay_conv,
-                        head_map,
-                        GdnOutputGateAct::Sigmoid,
-                        norm_w,
-                        eps,
-                        out_c,
-                    )?;
-                    if col == 0
-                        && let Some(snap) = snap_col0.as_deref_mut()
-                    {
-                        let dst = &mut snap.linear_states[lin_idx];
-                        dst.conv_window.copy_from_slice(gdn.conv_window());
-                        dst.recurrent_state.copy_from_slice(gdn.recurrent_state());
-                    }
-                }
-                Err(err) => {
-                    self.accel_gdn_layers[layer] = true;
-                    return Err(err);
                 }
             }
         }
@@ -2562,9 +2618,8 @@ impl Qwen4Runner {
                 self.accel_qsa_idx_layers[layer],
             )
         };
-        if k > 1 && !accel_kv_latched && !accel_idx_latched && !weights.qsa_on_accel(layer, is_mtp)
-        {
-            self.run_qsa_host_columns(weights, layer, k, start_pos)?;
+        if !accel_kv_latched && !accel_idx_latched && !weights.qsa_on_accel(layer, is_mtp) {
+            self.run_qsa_host_columns(weights, layer, k, start_pos, is_mtp)?;
         } else {
             self.run_qsa_accel_columns(weights, layer, k, start_pos, is_mtp)?;
         }
@@ -2578,11 +2633,11 @@ impl Qwen4Runner {
         Ok(())
     }
 
-    /// QSA for `k` columns with the layer's KV and indexer state on the accelerator (or latched to
+    /// QSA for `k` columns with the layer's KV or indexer state on the accelerator (or latched to
     /// it): one accelerator call scores every column's indexer query, the host picks each column's
     /// blocks from the cache state that existed when that column was the newest token, and one
-    /// accelerator call appends all `k` tokens and attends every column. The MTP head runs here
-    /// with `k == 1`. When the accelerator declines, the columns run on the host one by one.
+    /// accelerator call appends all `k` tokens and attends every column. When the accelerator
+    /// declines, the columns run on the host one by one.
     fn run_qsa_accel_columns<W: Qwen4WeightProvider + ?Sized>(
         &mut self,
         weights: &mut W,
@@ -2883,22 +2938,22 @@ impl Qwen4Runner {
         }
     }
 
-    /// Host QSA for `k` columns at once.
+    /// Host QSA for `1..=MAX_BATCH_COLUMNS` columns (trunk or MTP head).
     ///
     /// First appends every column's indexer key and KV row in position order (the only cache
-    /// writes). Pooled blocks and KV rows never change once written, so column `c` then sees exactly
-    /// the cache it would have seen when it was the newest token by limiting itself to the first
-    /// `start_seq + c + 1` entries. Block selection and sparse attention for all columns therefore
-    /// run together through `for_each_qsa_column`, bit-identical to the column-by-column path.
+    /// writes). Pooled blocks and KV rows never change once written, so column `c` then sees
+    /// exactly the cache it would have seen when it was the newest token by limiting itself to the
+    /// first `start_seq + c + 1` entries. Block scoring and head-parallel dense/sparse GQA then fan
+    /// out across `try_host_qsa_indexer_scores` and `try_host_sparse_gqa_columns`, bit-identical to
+    /// the sequential reference path even at `k == 1` decode and MTP draft steps.
     fn run_qsa_host_columns<W: Qwen4WeightProvider + ?Sized>(
         &mut self,
         weights: &mut W,
         layer: usize,
         k: usize,
         start_pos: usize,
+        is_mtp: bool,
     ) -> Result<(), Qwen4RunnerError> {
-        // Trunk-only: MTP steps always run with k == 1 and take the per-column path below
-        // in `run_qsa_mixer`, so the host-columns fast path never sees the MTP caches.
         let attn = self.config.attention();
         let q_dim = self.dims.q_dim;
         let q_gate_dim = self.dims.q_gate_dim;
@@ -2907,6 +2962,9 @@ impl Qwen4Runner {
         let idx_heads = idx_spec.num_heads();
         let idx_hd = idx_spec.head_dim();
         let idx_q_dim = self.dims.idx_q_dim;
+        let max_blocks = self.dims.max_blocks;
+        let max_sel = self.dims.max_sel;
+        let qsa_head_scores = self.dims.qsa_head_scores;
         let eps = self.config.rms_norm_eps();
         let norm_conv = weights.rms_norm_convention();
 
@@ -2915,12 +2973,13 @@ impl Qwen4Runner {
                 u32::try_from(start_pos + col)
                     .map_err(|_| Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?,
             );
-            let column = &mut self.scratch.qsa_columns[col];
             {
                 let idx_q_norm_w = weights.indexer_q_norm_weight(layer)?;
                 let raw_idx_q = &self.scratch.idx_q[col * idx_q_dim..(col + 1) * idx_q_dim];
+                let idx_q_norm =
+                    &mut self.scratch.idx_q_norm[col * idx_q_dim..(col + 1) * idx_q_dim];
                 for ih in 0..idx_heads {
-                    let dst = &mut column.idx_q_norm[ih * idx_hd..(ih + 1) * idx_hd];
+                    let dst = &mut idx_q_norm[ih * idx_hd..(ih + 1) * idx_hd];
                     rms_norm_with_convention(
                         &raw_idx_q[ih * idx_hd..(ih + 1) * idx_hd],
                         idx_q_norm_w,
@@ -2931,6 +2990,7 @@ impl Qwen4Runner {
                     self.rope.apply_head_in_place(dst, pos)?;
                 }
             }
+            let column = &mut self.scratch.qsa_columns[col];
             {
                 let q_norm_w = weights.qsa_q_norm_weight(layer)?;
                 let k_norm_w = weights.qsa_k_norm_weight(layer)?;
@@ -2950,13 +3010,7 @@ impl Qwen4Runner {
                 )?;
             }
             let idx_k_norm_w = weights.indexer_k_norm_weight(layer)?;
-            let Qwen4LayerSlot::Full {
-                ref mut indexer,
-                kv: ref mut kv_buf,
-            } = self.seq.cache_mut().layers[layer]
-            else {
-                return Err(Qwen4RunnerError::LayerKindMismatch { layer });
-            };
+            let indexer = Self::qsa_indexer_mut(self.seq.cache_mut(), layer, is_mtp)?;
             indexer.append_raw_k_and_pool(
                 &self.scratch.idx_k[col * idx_hd..(col + 1) * idx_hd],
                 idx_k_norm_w,
@@ -2965,33 +3019,116 @@ impl Qwen4Runner {
                 &self.rope,
                 pos,
             )?;
+            let prefix_len = indexer.seq_len();
+            let dense = indexer.attends_densely_at(prefix_len)?;
+            let kv_buf = Self::qsa_kv_mut(self.seq.cache_mut(), layer, is_mtp)?;
             kv_buf.append_token(
                 &self.scratch.qsa_k_norm,
                 &self.scratch.qsa_v[col * kv_dim..(col + 1) * kv_dim],
             )?;
-            column.prefix_len = indexer.seq_len();
-            column.status = Ok(());
+            column.prefix_len = prefix_len;
+            column.dense = dense;
+            column.n_sel = prefix_len;
         }
 
+        let mut sparse_cols = [QsaIndexerColumn::EMPTY; MAX_BATCH_COLUMNS];
+        let mut sparse_col_indices = [0usize; MAX_BATCH_COLUMNS];
+        let mut n_sparse = 0usize;
         {
-            let Qwen4LayerSlot::Full {
-                ref indexer,
-                ref kv,
-            } = self.seq.cache().layers[layer]
-            else {
+            let indexer = Self::qsa_indexer(self.seq.cache(), layer, is_mtp)?;
+            for (col, column) in self.scratch.qsa_columns[..k].iter().enumerate() {
+                if !column.dense {
+                    sparse_cols[n_sparse] = QsaIndexerColumn {
+                        q_idx: &self.scratch.idx_q_norm[col * idx_q_dim..(col + 1) * idx_q_dim],
+                        g_vis: indexer.pooled_blocks_at(column.prefix_len)?,
+                    };
+                    sparse_col_indices[n_sparse] = col;
+                    n_sparse += 1;
+                }
+            }
+        }
+
+        if n_sparse > 0 {
+            let scores_slice = &mut self.scratch.idx_block_scores[..n_sparse * max_blocks];
+            let ran_host_idx = {
+                let indexer = Self::qsa_indexer(self.seq.cache(), layer, is_mtp)?;
+                weights.try_host_qsa_indexer_scores(
+                    idx_spec,
+                    indexer.pooled_k_slice(),
+                    &sparse_cols[..n_sparse],
+                    max_blocks,
+                    scores_slice,
+                )?
+            };
+            let indexer = Self::qsa_indexer(self.seq.cache(), layer, is_mtp)?;
+            if !ran_host_idx {
+                execute_qsa_indexer_scores_reference(
+                    idx_spec,
+                    indexer.pooled_k_slice(),
+                    &sparse_cols[..n_sparse],
+                    max_blocks,
+                    scores_slice,
+                )?;
+            }
+            for (s_idx, &col) in sparse_col_indices[..n_sparse].iter().enumerate() {
+                let g_vis = sparse_cols[s_idx].g_vis;
+                let column = &mut self.scratch.qsa_columns[col];
+                column.n_sel = indexer.select_visible_positions_from_scores_at(
+                    column.prefix_len,
+                    &scores_slice[s_idx * max_blocks..s_idx * max_blocks + g_vis],
+                    &mut column.block_indices,
+                    &mut column.selected_positions,
+                )?;
+            }
+        }
+
+        let mut gqa_cols = [SparseGqaColumn::EMPTY; MAX_BATCH_COLUMNS];
+        for (slot, column) in gqa_cols
+            .iter_mut()
+            .zip(self.scratch.qsa_columns[..k].iter())
+        {
+            *slot = SparseGqaColumn {
+                query: &column.q_norm,
+                gate: Some(&column.gate),
+                positions: if column.dense {
+                    KvPositionSet::Dense(column.prefix_len)
+                } else {
+                    KvPositionSet::Sparse(&column.selected_positions[..column.n_sel])
+                },
+            };
+        }
+
+        let kv_view = if is_mtp {
+            self.seq
+                .cache()
+                .mtp_kv
+                .as_ref()
+                .ok_or(Qwen4RunnerError::MtpNotSupported)?
+                .as_view()?
+        } else {
+            let Qwen4LayerSlot::Full { ref kv, .. } = self.seq.cache().layers[layer] else {
                 return Err(Qwen4RunnerError::LayerKindMismatch { layer });
             };
-            let kv_view = kv.as_view()?;
-            let task = |_: usize, column: &mut QsaColumnScratch| {
-                column.status = column.select_and_attend(attn, indexer, kv_view);
-            };
-            weights.for_each_qsa_column(&mut self.scratch.qsa_columns[..k], &task)?;
-        }
+            kv.as_view()?
+        };
 
-        for (col, column) in self.scratch.qsa_columns[..k].iter_mut().enumerate() {
-            core::mem::replace(&mut column.status, Ok(()))?;
-            self.scratch.qsa_attn_out[col * q_dim..(col + 1) * q_dim]
-                .copy_from_slice(&column.attn_out);
+        let scores_scratch = &mut self.scratch.qsa_scores_scratch[..k * qsa_head_scores];
+        let out_slice = &mut self.scratch.qsa_attn_out[..k * q_dim];
+        if !weights.try_host_sparse_gqa_columns(
+            attn,
+            kv_view,
+            &gqa_cols[..k],
+            max_sel,
+            scores_scratch,
+            out_slice,
+        )? {
+            execute_sparse_gqa_columns_reference(
+                attn,
+                kv_view,
+                &gqa_cols[..k],
+                scores_scratch,
+                out_slice,
+            )?;
         }
         Ok(())
     }
@@ -3850,21 +3987,49 @@ mod tests {
             false
         }
 
-        fn for_each_qsa_column(
+        fn try_host_qsa_indexer_scores(
             &mut self,
-            columns: &mut [QsaColumnScratch],
-            f: &(dyn Fn(usize, &mut QsaColumnScratch) + Sync),
-        ) -> Result<(), Qwen4RunnerError> {
-            if self.reverse_qsa_columns {
-                for (i, column) in columns.iter_mut().enumerate().rev() {
-                    f(i, column);
-                }
-            } else {
-                for (i, column) in columns.iter_mut().enumerate() {
-                    f(i, column);
-                }
+            spec: QsaIndexerSpec,
+            pooled_k: &[f32],
+            columns: &[QsaIndexerColumn<'_>],
+            scores_stride: usize,
+            scores_out: &mut [f32],
+        ) -> Result<bool, Qwen4RunnerError> {
+            if !self.reverse_qsa_columns {
+                return Ok(false);
             }
-            Ok(())
+            for (c, col) in columns.iter().enumerate().rev() {
+                let dst = &mut scores_out[c * scores_stride..c * scores_stride + col.g_vis];
+                fwe_core::qwen4::score_qsa_indexer_blocks_reference(
+                    spec, pooled_k, col.g_vis, col.q_idx, dst,
+                )?;
+            }
+            Ok(true)
+        }
+
+        fn try_host_sparse_gqa_columns(
+            &mut self,
+            spec: AttentionSpec,
+            kv_cache: KvCacheView<'_>,
+            columns: &[SparseGqaColumn<'_>],
+            _head_scores_stride: usize,
+            scores_scratch: &mut [f32],
+            output: &mut [f32],
+        ) -> Result<bool, Qwen4RunnerError> {
+            if !self.reverse_qsa_columns {
+                return Ok(false);
+            }
+            let q_dim = spec.num_attention_heads() * spec.head_dim();
+            for (c, col) in columns.iter().enumerate().rev() {
+                execute_sparse_gqa_columns_reference(
+                    spec,
+                    kv_cache,
+                    core::slice::from_ref(col),
+                    scores_scratch,
+                    &mut output[c * q_dim..(c + 1) * q_dim],
+                )?;
+            }
+            Ok(true)
         }
 
         fn embed_tokens(

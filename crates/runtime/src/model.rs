@@ -10,9 +10,10 @@ use fwe_core::attention::{
     AttentionError, KvCacheView, KvPrecision, gqa_decode_step, prepare_k_step, prepare_qkv_step,
 };
 use fwe_core::config::{LayerIndex, LayerKind, ModelConfig};
-use fwe_core::gdn::{GdnDecayConvention, GdnError, GdnHeadMapping};
+use fwe_core::gdn::{GdnDecayConvention, GdnError, GdnHeadMapping, GdnHostStep, GdnSnapshotOut};
 use fwe_core::ops::{
-    MathError, RmsNormConvention, mtp_fuse_inputs, rms_norm_with_convention, swiglu,
+    GdnOutputGateAct, MathError, RmsNormConvention, mtp_fuse_inputs, rms_norm_with_convention,
+    swiglu,
 };
 use fwe_core::rope::{MropePosition, RopeTable};
 use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
@@ -144,6 +145,17 @@ pub trait Qwen35Weights {
         _k_normed: &[f32],
         _v: &[f32],
         _out: &mut [f32],
+    ) -> Result<bool, ModelError> {
+        Ok(false)
+    }
+
+    /// Optional host-accelerated K-column GDN hook (e.g. multi-threaded AVX2+FMA tiled Conv1d +
+    /// recurrent state update over `CpuBackend`). Returns `Ok(true)` if `step` was executed on
+    /// the host backend, or `Ok(false)` to fall back to `try_accel_gdn_step` / sequential host GDN.
+    fn try_host_gdn_columns(
+        &mut self,
+        _layer: LayerIndex,
+        _step: GdnHostStep<'_>,
     ) -> Result<bool, ModelError> {
         Ok(false)
     }
@@ -319,7 +331,7 @@ impl ForwardScratch {
             attn_out: vec![0.0_f32; checked(k_batch, dims.q_dim)?],
             attn_scores: vec![0.0_f32; max_seq_len],
             gdn_mixed_in: vec![0.0_f32; checked(k_batch, dims.conv_dim)?],
-            gdn_mixed_conv: vec![0.0_f32; dims.conv_dim],
+            gdn_mixed_conv: vec![0.0_f32; checked(k_batch, dims.conv_dim)?],
             gdn_z: vec![0.0_f32; checked(k_batch, dims.value_dim)?],
             gdn_a: vec![0.0_f32; checked(k_batch, dims.num_v_heads)?],
             gdn_b: vec![0.0_f32; checked(k_batch, dims.num_v_heads)?],
@@ -618,66 +630,99 @@ impl Qwen35Runner {
                             &mut self.scratch.gdn_b[..k * d.num_v_heads],
                         )?;
 
-                        for c in 0..k {
-                            let mixed_c =
-                                &self.scratch.gdn_mixed_in[c * d.conv_dim..(c + 1) * d.conv_dim];
-                            let z_c = &self.scratch.gdn_z[c * d.value_dim..(c + 1) * d.value_dim];
-                            let a_c =
-                                &self.scratch.gdn_a[c * d.num_v_heads..(c + 1) * d.num_v_heads];
-                            let b_c =
-                                &self.scratch.gdn_b[c * d.num_v_heads..(c + 1) * d.num_v_heads];
-                            let out_c =
-                                &mut self.scratch.gdn_out[c * d.value_dim..(c + 1) * d.value_dim];
+                        let ran_tiled_host = if !self.accel_gdn_layers[raw_layer] {
+                            let Some(LayerStateSlot::LinearAttention(gdn_state)) =
+                                self.seq.cache_mut().layer_mut(layer_idx)
+                            else {
+                                return Err(ModelError::InternalInvariant);
+                            };
+                            let snap_out = match snapshot.as_mut() {
+                                Some((snap, snap_col)) => {
+                                    let (conv_dst, rec_dst) =
+                                        snap.gdn_layer_slices_mut(gdn_layer_idx)?;
+                                    Some(GdnSnapshotOut {
+                                        col: *snap_col,
+                                        conv_window: conv_dst,
+                                        recurrent_state: rec_dst,
+                                    })
+                                }
+                                None => None,
+                            };
+                            weights.try_host_gdn_columns(
+                                layer_idx,
+                                GdnHostStep {
+                                    state: gdn_state,
+                                    k,
+                                    mixed_qkv_in: &self.scratch.gdn_mixed_in[..k * d.conv_dim],
+                                    z: &self.scratch.gdn_z[..k * d.value_dim],
+                                    a: &self.scratch.gdn_a[..k * d.num_v_heads],
+                                    b: &self.scratch.gdn_b[..k * d.num_v_heads],
+                                    decay_convention: gdn_conv,
+                                    head_mapping: gdn_heads,
+                                    gate_act: GdnOutputGateAct::Silu,
+                                    rms_norm_eps: eps,
+                                    snapshot: snap_out,
+                                    mixed_conv_scratch: &mut self.scratch.gdn_mixed_conv
+                                        [..k * d.conv_dim],
+                                    output: &mut self.scratch.gdn_out[..k * d.value_dim],
+                                },
+                            )?
+                        } else {
+                            false
+                        };
 
-                            let handled_on_accel = weights.try_accel_gdn_step(
-                                layer_idx, mixed_c, z_c, a_c, b_c, gdn_conv, gdn_heads, eps, out_c,
-                            )?;
-                            if handled_on_accel {
-                                if start_pos + c == 0 {
-                                    self.accel_gdn_layers[raw_layer] = true;
-                                } else if !self.accel_gdn_layers[raw_layer] {
-                                    return Err(ModelError::InternalInvariant);
-                                }
-                                if let Some((_, snap_col)) = snapshot.as_ref()
-                                    && c == *snap_col
-                                {
-                                    weights.capture_accel_gdn_snapshot(layer_idx)?;
-                                }
-                            } else {
-                                if self.accel_gdn_layers[raw_layer] {
-                                    return Err(ModelError::InternalInvariant);
-                                }
-                                let conv_w = weights.gdn_conv_weight(layer_idx)?;
-                                let a_param = weights.gdn_a_param(layer_idx)?;
-                                let dt_bias = weights.gdn_dt_bias(layer_idx)?;
-                                let gdn_norm_w = weights.gdn_norm_weight(layer_idx)?;
-                                let Some(LayerStateSlot::LinearAttention(gdn_state)) =
-                                    self.seq.cache_mut().layer_mut(layer_idx)
-                                else {
-                                    return Err(ModelError::InternalInvariant);
-                                };
-                                gdn_state.causal_conv1d_step_silu(
-                                    mixed_c,
-                                    conv_w,
-                                    &mut self.scratch.gdn_mixed_conv,
-                                )?;
-                                gdn_state.recurrent_step(
-                                    &self.scratch.gdn_mixed_conv,
-                                    z_c,
-                                    a_c,
-                                    b_c,
-                                    a_param,
-                                    dt_bias,
-                                    gdn_conv,
-                                    gdn_heads,
-                                    gdn_norm_w,
-                                    eps,
+                        if !ran_tiled_host {
+                            for c in 0..k {
+                                let mixed_c = &self.scratch.gdn_mixed_in
+                                    [c * d.conv_dim..(c + 1) * d.conv_dim];
+                                let z_c =
+                                    &self.scratch.gdn_z[c * d.value_dim..(c + 1) * d.value_dim];
+                                let a_c =
+                                    &self.scratch.gdn_a[c * d.num_v_heads..(c + 1) * d.num_v_heads];
+                                let b_c =
+                                    &self.scratch.gdn_b[c * d.num_v_heads..(c + 1) * d.num_v_heads];
+                                let out_c = &mut self.scratch.gdn_out
+                                    [c * d.value_dim..(c + 1) * d.value_dim];
+
+                                let handled_on_accel = weights.try_accel_gdn_step(
+                                    layer_idx, mixed_c, z_c, a_c, b_c, gdn_conv, gdn_heads, eps,
                                     out_c,
                                 )?;
-                                if let Some((snap, snap_col)) = snapshot.as_mut()
-                                    && c == *snap_col
-                                {
-                                    snap.write_gdn_layer(gdn_layer_idx, gdn_state)?;
+                                if handled_on_accel {
+                                    if start_pos + c == 0 {
+                                        self.accel_gdn_layers[raw_layer] = true;
+                                    } else if !self.accel_gdn_layers[raw_layer] {
+                                        return Err(ModelError::InternalInvariant);
+                                    }
+                                    if let Some((_, snap_col)) = snapshot.as_ref()
+                                        && c == *snap_col
+                                    {
+                                        weights.capture_accel_gdn_snapshot(layer_idx)?;
+                                    }
+                                } else {
+                                    if self.accel_gdn_layers[raw_layer] {
+                                        return Err(ModelError::InternalInvariant);
+                                    }
+                                    let conv_w = weights.gdn_conv_weight(layer_idx)?;
+                                    let a_param = weights.gdn_a_param(layer_idx)?;
+                                    let dt_bias = weights.gdn_dt_bias(layer_idx)?;
+                                    let gdn_norm_w = weights.gdn_norm_weight(layer_idx)?;
+                                    let Some(LayerStateSlot::LinearAttention(gdn_state)) =
+                                        self.seq.cache_mut().layer_mut(layer_idx)
+                                    else {
+                                        return Err(ModelError::InternalInvariant);
+                                    };
+                                    let conv_buf = &mut self.scratch.gdn_mixed_conv[..d.conv_dim];
+                                    gdn_state.causal_conv1d_step_silu(mixed_c, conv_w, conv_buf)?;
+                                    gdn_state.recurrent_step(
+                                        conv_buf, z_c, a_c, b_c, a_param, dt_bias, gdn_conv,
+                                        gdn_heads, gdn_norm_w, eps, out_c,
+                                    )?;
+                                    if let Some((snap, snap_col)) = snapshot.as_mut()
+                                        && c == *snap_col
+                                    {
+                                        snap.write_gdn_layer(gdn_layer_idx, gdn_state)?;
+                                    }
                                 }
                             }
                         }
