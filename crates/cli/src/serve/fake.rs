@@ -147,8 +147,9 @@ struct FakeRequest {
     reused: usize,
     /// Prefill steps left before the first piece replays.
     prefill_steps_left: usize,
-    /// Whether this request's processed prompt tokens joined the wall-time window.
-    prompt_queued: bool,
+    /// Prefill steps the request was admitted with, so each step can queue its share
+    /// of the processed prompt tokens (`metrics_queue_prompt` per prompt ubatch).
+    prefill_steps_total: usize,
 }
 
 impl FakeRequest {
@@ -266,7 +267,7 @@ impl SlotEngine for FakeEngine {
             timings_per_second: self.timings_per_second,
             reused: reuse,
             prefill_steps_left: self.prefill_steps,
-            prompt_queued: false,
+            prefill_steps_total: self.prefill_steps,
         });
         Ok(seq)
     }
@@ -288,24 +289,25 @@ impl SlotEngine for FakeEngine {
         let req = conv.request.as_mut().ok_or("no request")?;
         self.steps_since_drain += 1;
         if req.prefill_steps_left > 0 {
-            // The prefill queues its processed tokens into the global wall-time window
-            // before the step waits (`metrics_queue_prompt`, backdated to the batch's
-            // start), and the last prefill step asks for the flush the way the fork's
-            // ubatch with output does.
-            if !req.prompt_queued {
-                let processed = req.request.prompt_tokens.len() - req.reused;
-                self.pending.queue_prompt(processed as u64, Instant::now());
-                if req.reused > 0 {
-                    // The reused prefix is cache, not work (`add_prompt_cached`).
-                    self.pending.record_prompt_cached(req.reused as u64);
-                }
-                req.prompt_queued = true;
+            // The prefill queues its share of the processed tokens into the global
+            // wall-time window at each step's start (`metrics_queue_prompt`, backdated
+            // to the step's start), records the reused prefix as cache once
+            // (`add_prompt_cached`), and closes the window at the step's end the way
+            // the fork's ubatch with output does.
+            let total = req.prefill_steps_total;
+            let idx = total - req.prefill_steps_left;
+            let processed = req.request.prompt_tokens.len() - req.reused;
+            let share = processed / total + usize::from(idx < processed % total);
+            if share > 0 {
+                self.pending.queue_prompt(share as u64, Instant::now());
+            }
+            if idx == 0 && req.reused > 0 {
+                // The reused prefix is cache, not work (`add_prompt_cached`).
+                self.pending.record_prompt_cached(req.reused as u64);
             }
             req.prefill_steps_left -= 1;
-            if req.prefill_steps_left == 0 {
-                self.pending.request_prompt_flush();
-            }
             std::thread::sleep(self.prefill_delay);
+            self.pending.request_prompt_flush(Instant::now());
             return Ok(StepStatus::Running);
         }
         let piece = self
@@ -349,6 +351,10 @@ impl SlotEngine for FakeEngine {
             }
         };
         if !done {
+            // A decode step ran a trunk forward, so it closes the window at its end
+            // like any step with output: another request's prefill window must not
+            // swallow this step's wall time.
+            self.pending.request_prompt_flush(Instant::now());
             return Ok(StepStatus::Running);
         }
         if req.stopped {
@@ -374,6 +380,9 @@ impl SlotEngine for FakeEngine {
         if self.log.drop_cache_on_finish.load(Ordering::Acquire) {
             conv.committed.clear();
         }
+        // The finishing step ran the forward that sampled the last token, so it
+        // closes the window like any step with output.
+        self.pending.request_prompt_flush(Instant::now());
         Ok(StepStatus::Finished)
     }
 

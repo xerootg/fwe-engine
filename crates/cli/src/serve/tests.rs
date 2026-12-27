@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 
 use super::fake::FakeEngine;
 use super::signals::{RateTracker, SlotState};
-use super::slot::{GenerationRequest, ModelSlot, SeqId, SlotEngine, SlotSettings, StepStatus};
+use super::slot::{
+    GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotEngine, SlotSettings, StepStatus,
+};
 use super::{
     InferenceJob, QueueTicket, ServerConfig, SharedState, StreamEvent, run_slot_worker, start_http,
 };
@@ -791,8 +793,9 @@ fn slot_metrics_account_forwards_prompt_flush_and_prediction() -> TestResult {
     assert!(generated > 0, "the request generated tokens");
 
     let mut metrics = slot.take_metrics();
-    // The worker settles the prompt window after each drain; a direct take settles it
-    // the same way (`metrics_flush_idle`).
+    // Every step closed the window it queued (`metrics_flush_prompt`); the worker's
+    // idle settle is the fallback for a queue that never saw one
+    // (`metrics_flush_idle`).
     metrics.settle_prompt_window(true);
     assert!(counter_sample(&mut metrics, "n_decode_total")? > 0);
     let text = metrics.render_and_reset_bucket(0, 0);
@@ -848,12 +851,13 @@ fn slot_metrics_account_forwards_prompt_flush_and_prediction() -> TestResult {
     Ok(())
 }
 
-/// A prompt longer than one prefill chunk queues both chunks into one wall-time window
-/// (`metrics_queue_prompt` per prompt ubatch), the window closes when the prefill
-/// completes (`metrics_flush_prompt` at the ubatch with output), and the processed count
-/// covers every prompt token when nothing is cached.
+/// A prompt longer than one prefill chunk queues each chunk's tokens at its own step
+/// (`metrics_queue_prompt` per prompt ubatch), and each step's flush closes that
+/// window at the step's end (`metrics_flush_prompt` at the ubatch with output), so
+/// the processed count covers every prompt token when nothing is cached and the
+/// wall time covers both chunks.
 #[test]
-fn slot_metrics_prompt_window_spans_a_chunked_prefill() -> TestResult {
+fn slot_metrics_prompt_window_covers_a_chunked_prefill() -> TestResult {
     let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
     let settings = SlotSettings {
         max_seq_len: 64,
@@ -872,7 +876,7 @@ fn slot_metrics_prompt_window_spans_a_chunked_prefill() -> TestResult {
     assert_eq!(
         counter_sample(&mut metrics, "prompt_tokens_total")?,
         40,
-        "both chunks queued their tokens into the one window"
+        "both chunks queued their tokens"
     );
     assert_eq!(
         counter_sample(&mut metrics, "prompt_tokens_cached_total")?,
@@ -880,7 +884,7 @@ fn slot_metrics_prompt_window_spans_a_chunked_prefill() -> TestResult {
     );
     assert!(
         gauge_sample(&mut metrics, "prompt_seconds_total")? > 0.0,
-        "the window's wall time covers both chunks"
+        "both chunks' windows carry wall time"
     );
     // Two prefill ubatches (32-token columns) plus the one decode forward after the
     // first token came from the prefill's logits.
@@ -888,6 +892,109 @@ fn slot_metrics_prompt_window_spans_a_chunked_prefill() -> TestResult {
         counter_sample(&mut metrics, "n_decode_total")?,
         3,
         "both prefill chunks count as decode calls"
+    );
+    Ok(())
+}
+
+/// A decoding request's steps never land inside a prefilling request's wall-time
+/// window: the fork flushes the queued prompt time after every ubatch in which any
+/// token asked for output (`has_output`, `server-context.cpp:5776-5779`), and a
+/// decoding request's sampled token asks for output in every one of its ubatches, so
+/// the flush closes the window at the flush point itself
+/// (`metrics_flush_prompt`, `server-context.cpp:6351-6354`) and no window is ever
+/// left open across another step. The worker steps its conversations in admission
+/// order (`run_slot_worker`'s `active.retain_mut` over the jobs as they were pushed),
+/// so a prefilling conversation admitted earlier steps before a decoding one in the
+/// same round — the order that would let a drain-time close swallow the decode step.
+#[test]
+fn slot_metrics_prompt_window_excludes_a_decoding_request_steps() -> TestResult {
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
+    let cancel = AtomicBool::new(false);
+    let mut shared = super::MetricsState::default();
+    // One round of the worker's drain: fold the slot's pending metrics into the
+    // shared state and settle the idle fallback the way the worker does. Every step
+    // with a trunk forward must leave no window open, so anything pending here
+    // proves a queue outlived its step.
+    let drain = |slot: &mut ModelSlot, shared: &mut super::MetricsState, all_idle: bool| {
+        let metrics = slot.take_metrics();
+        assert!(
+            !metrics.has_open_prompt_window(),
+            "no window may stay open across a step with a trunk forward"
+        );
+        shared.merge(metrics);
+        shared.settle_prompt_window(all_idle);
+    };
+
+    // A settles first: its six-token prompt prefills in one chunk, then it decodes
+    // while B's two-chunk prompt is still prefilling.
+    let a_prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
+    let a = slot.admit(greedy_request(&a_prompt, 8))?;
+    let status = slot.step(a, &cancel, &mut |_delta| {})?;
+    assert_eq!(status, StepStatus::Running, "A still has pieces to decode");
+    let all_idle = slot.request_phase(a) != Some(RequestPhase::Prefill);
+    drain(&mut slot, &mut shared, all_idle);
+
+    // B: 40 tokens prefill in two chunks (one chunk carries MAX_BATCH_COLUMNS
+    // columns), so its prefill spans several of A's decode rounds.
+    let b_prompt: Vec<u32> = (0..40u32).map(|i| 97 + i % 6).collect();
+    let b = slot.admit(greedy_request(&b_prompt, 1))?;
+
+    // Round: A decodes, then B's first prefill chunk runs — the admission order the
+    // worker uses. B's queue and its flush happen inside B's own step, so the
+    // window closes at B's step end and A's decode above it stays outside.
+    let status = slot.step(a, &cancel, &mut |_delta| {})?;
+    assert_eq!(status, StepStatus::Running);
+    let status = slot.step(b, &cancel, &mut |_delta| {})?;
+    assert_eq!(
+        status,
+        StepStatus::Running,
+        "B has a second chunk to prefill"
+    );
+    drain(&mut slot, &mut shared, false);
+
+    // Decode-only rounds of A run while B still has its second chunk to prefill:
+    // with the fork's flush rule each of them closes nothing (B's window already
+    // closed inside B's step), while a window left open across them would swallow
+    // every step.
+    let mut decode_rounds = 0usize;
+    loop {
+        let status = slot.step(a, &cancel, &mut |_delta| {})?;
+        let finished = status == StepStatus::Finished;
+        if finished {
+            slot.retire(a)?;
+        }
+        drain(&mut slot, &mut shared, false);
+        if finished {
+            break;
+        }
+        decode_rounds += 1;
+    }
+    assert!(
+        decode_rounds >= 2,
+        "A must decode for several rounds while B prefills, not {decode_rounds}"
+    );
+
+    // B's second chunk completes its prefill and finishes the request.
+    let status = slot.step(b, &cancel, &mut |_delta| {})?;
+    assert_eq!(status, StepStatus::Finished);
+    slot.retire(b)?;
+    drain(&mut slot, &mut shared, true);
+
+    assert_eq!(
+        counter_sample(&mut shared, "prompt_tokens_total")?,
+        46,
+        "A's prompt tokens plus both of B's chunks"
+    );
+    assert!(
+        gauge_sample(&mut shared, "prompt_seconds_total")? > 0.0,
+        "the windows closed with wall time"
     );
     Ok(())
 }
@@ -1005,8 +1112,8 @@ fn slot_metrics_skip_prediction_accounting_for_zero_generated_tokens() -> TestRe
     assert_eq!(generated, 0, "a first-token stop generates nothing");
 
     let mut metrics = slot.take_metrics();
-    // The prompt accounting still happened; the direct take settles the window the way
-    // the worker's drain does (`metrics_flush_idle`).
+    // The prompt accounting still happened (each step closed its own window); the
+    // idle settle is the worker-drain fallback (`metrics_flush_idle`).
     metrics.settle_prompt_window(true);
     assert_eq!(
         counter_sample(&mut metrics, "prompt_tokens_total")?
@@ -1254,12 +1361,13 @@ fn finished_requests_record_rates() -> TestResult {
     Ok(())
 }
 
-/// Two overlapping prefills share one global wall-time window (`metrics_queue_prompt` +
-/// `metrics_flush_prompt`): the window opens at the first prefill step, joins the second
-/// request's tokens, and closes once, so `prompt_seconds_total` covers the overlapped
-/// period once instead of once per request.
+/// Two overlapping prefills count their wall time once (`metrics_queue_prompt` +
+/// `metrics_flush_prompt`): each prefill step queues its share of the processed
+/// tokens and closes its own window at the step's end, so `prompt_seconds_total`
+/// sums the four 200 ms prefill steps once each instead of once per request, and no
+/// decode step between them joins the prompt time.
 #[test]
-fn overlapping_prefills_share_one_wall_time_window() -> TestResult {
+fn overlapping_prefills_count_their_wall_time_once() -> TestResult {
     let (mut engine, _log) = FakeEngine::new(vec!["a"; 4], Duration::ZERO, 2)?;
     engine.set_prefill(2, Duration::from_millis(200));
     let (shared, jobs) = bare_shared(2)?;
@@ -1287,15 +1395,16 @@ fn overlapping_prefills_share_one_wall_time_window() -> TestResult {
         .metrics
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Both requests queue their 3 processed prompt tokens at their first prefill step.
+    // Each request's 3 processed prompt tokens queue across its two prefill steps
+    // (2 then 1), so the counter sees both requests' tokens once.
     assert_eq!(counter_sample(&mut metrics, "prompt_tokens_total")?, 6);
-    // One window spans both prefills: two rounds of two 200 ms prefill steps, counted
-    // once. Per-request windows would each span the rounds they overlap in and add up
-    // well past the wall time.
+    // Four per-step windows — two rounds of two 200 ms prefill steps — add up once
+    // each. Windows spanning whole rounds would double-count the overlapped period
+    // and add up well past the wall time.
     let window_us = (gauge_sample(&mut metrics, "prompt_seconds_total")? * 1e6) as u64;
     assert!(
         (800_000..=900_000).contains(&window_us),
-        "the window covers the four 200 ms prefill steps once, got {window_us} µs"
+        "the windows cover the four 200 ms prefill steps once, got {window_us} µs"
     );
     Ok(())
 }

@@ -452,8 +452,9 @@ impl ModelSlot {
     /// `metrics_post_decode` for the trunk forwards it ran (decode counters over all
     /// active conversations, as the fork counts every processing slot per ubatch), the
     /// step's prefilled tokens queued into the global prompt wall-time window
-    /// (`metrics_queue_prompt`, backdated to the step's start), and the cached count
-    /// plus the flush request when prefill completed this step.
+    /// (`metrics_queue_prompt`, backdated to the step's start), the cached count when
+    /// prefill completed, and the flush that closes the window at this step's end when
+    /// the step ran a trunk forward.
     fn collect_step_metrics(
         &mut self,
         seq: SeqId,
@@ -463,26 +464,19 @@ impl ModelSlot {
     ) {
         let ubatches = self.conversations[seq].ubatches;
         let delta = ubatches.saturating_sub(prev_ubatches);
-        let active: Vec<&Conversation> = self
-            .conversations
-            .iter()
-            .filter(|c| c.generation.is_some())
-            .collect();
-        if delta > 0 {
-            let seq_len_max = active
-                .iter()
-                .filter_map(|conv| conv.generation.as_ref())
-                .map(|generation| {
-                    (generation.prompt_tokens.len() + generation.generated_tokens) as u64
-                })
-                .max()
-                .unwrap_or(0);
-            self.pending
-                .record_ubatch(delta, active.len() as u64, seq_len_max);
+        let mut busy = 0u64;
+        let mut seq_len_max = 0u64;
+        for conv in &self.conversations {
+            if let Some(generation) = conv.generation.as_ref() {
+                busy += 1;
+                seq_len_max = seq_len_max
+                    .max((generation.prompt_tokens.len() + generation.generated_tokens) as u64);
+            }
         }
         if let Some(generation) = self.conversations[seq].generation.as_mut() {
-            // Overlapping prefills share one global wall-time window, so the window's
-            // time is never counted twice (`metrics_queue_prompt`).
+            // The step's prefilled tokens join the wall-time window before the flush
+            // below, so the window they open closes at this same step's end
+            // (`metrics_queue_prompt`).
             let newly_prefilled = generation.prefilled_n.saturating_sub(prev_prefilled);
             if newly_prefilled > 0 {
                 self.pending
@@ -491,8 +485,20 @@ impl ModelSlot {
             if generation.prompt_stats_ready {
                 generation.prompt_stats_ready = false;
                 self.pending.record_prompt_cached(generation.cache_n as u64);
-                self.pending.request_prompt_flush();
             }
+        }
+        if delta > 0 {
+            self.pending.record_ubatch(delta, busy, seq_len_max);
+            // The fork flushes the queued prompt wall time after every ubatch in which
+            // any token asked for output (`has_output`, `metrics_flush_prompt`), and a
+            // decoding request's sampled token asks in every one of its ubatches — so
+            // another conversation's decode step must never land inside an open
+            // prefill window, and the flush closes the window at the flush point
+            // itself. fwe runs one conversation per forward, so every step with a
+            // trunk forward corresponds to a ubatch with output and closes the window
+            // at this step's end; the queue above happens first, so the step's own
+            // tokens are inside.
+            self.pending.request_prompt_flush(Instant::now());
         }
     }
 }
