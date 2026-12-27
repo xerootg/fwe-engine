@@ -2335,7 +2335,7 @@ pub(crate) mod tests {
         assert_eq!(q35_gen_ngram.generated_ids, q35_ref_ids);
         assert!(trace_csv.is_file());
 
-        let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+        let (_q4_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
         let mut q4_eng = load_engine(
             &shard,
             EngineLoadOptions {
