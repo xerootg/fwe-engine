@@ -20,7 +20,7 @@ use super::{
     InferenceJob, QueueTicket, ServerConfig, SharedState, StreamEvent, run_slot_worker, start_http,
 };
 use crate::chat::StreamContentSplitter;
-use crate::engine::load_engine;
+use crate::engine::{EngineLoadOptions, load_engine};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -640,15 +640,17 @@ fn qwen4_slot(
         tokenizer, engine, ..
     } = load_engine(
         shard,
-        2,
-        settings.max_seq_len,
-        Some(KvPrecision::F32),
-        0,
-        None,
-        speculative,
-        true,
-        false,
-        None,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: settings.max_seq_len,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: speculative,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
     )?;
     let vocab = engine.vocab_size();
     Ok(ModelSlot::new(
