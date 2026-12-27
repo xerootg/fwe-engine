@@ -3044,7 +3044,7 @@ fn a_pin_at_an_old_epoch_is_refused() -> TestResult {
 /// serving at (`§Slot pinning`).
 #[test]
 fn a_pin_to_a_busy_slot_is_refused() -> TestResult {
-    let (engine, _log) = FakeEngine::new(vec!["piece "; 20], Duration::from_millis(200), 2)?;
+    let (engine, _log) = FakeEngine::new(vec!["piece "; 20], Duration::from_millis(200), 1)?;
     let addr = start(engine)?;
     let signals = signals_now(addr)?;
     let instance = signals["instance"].as_str().ok_or("instance")?.to_owned();

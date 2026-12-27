@@ -639,13 +639,68 @@ impl ActiveJob {
 /// was full.
 const STALLED_ROUND_PAUSE: Duration = Duration::from_millis(1);
 
+/// Admits one job into the engine on the caller's behalf: the job's ticket is dropped (it no
+/// longer counts as waiting), a cancelled request is dropped unread, an admission is
+/// published and takes a conversation, and a refused pin or an engine error goes to the
+/// client as the request's answer (`§Slot pinning`).
+fn admit_job(
+    engine: &mut dyn SlotEngine,
+    shared: &SharedState,
+    job: InferenceJob,
+    active: &mut Vec<ActiveJob>,
+    free: &mut usize,
+) {
+    let InferenceJob {
+        request,
+        chain,
+        pin,
+        cancel,
+        event_tx,
+        ticket,
+    } = job;
+    drop(ticket);
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+    match engine.admit(request, pin) {
+        Ok(Admission { seq, epoch }) => {
+            publish_admission(shared, seq, epoch);
+            *free -= 1;
+            active.push(ActiveJob {
+                seq: Some(seq),
+                cancel,
+                event_tx,
+                backlog: VecDeque::new(),
+                busy_rounds: 0,
+                busy_sum: 0,
+                chain,
+                published: RequestPhase::Prefill,
+                content: String::new(),
+                reasoning: String::new(),
+            });
+        }
+        // A refused pin admits nothing: no capacity taken, no publication, the
+        // conflict goes to the client as its answer (`§Slot pinning`).
+        Err(AdmitError::Conflict(conflict)) => {
+            let _ = event_tx.send(StreamEvent::Refused(conflict));
+        }
+        Err(err) => {
+            let _ = event_tx.send(StreamEvent::Finished(Err(err.to_string())));
+        }
+    }
+}
+
 /// Runs queued jobs on `engine` until every job sender is gone.
 ///
 /// Admits jobs while the engine has a free conversation, then gives every admitted
 /// conversation one step per round, so up to `capacity()` requests decode interleaved. Waits
-/// for a job only when nothing is admitted. A client that reads slowly holds back only its own
-/// conversation: its events queue in the job, and the conversation is not stepped until they
-/// are delivered. However the worker exits, the server is marked draining.
+/// for a job only when nothing is admitted and none is waiting. A pinned request is examined
+/// the moment it is read: it is admitted to its slot or refused with the conflict, never
+/// held for capacity (`§Slot pinning`). An unpinned request that arrives while every
+/// conversation is busy is held in `waiting`, still counted by `queue_depth` through its
+/// ticket, and admitted in arrival order once one frees. A client that reads slowly holds
+/// back only its own conversation: its events queue in the job, and the conversation is not
+/// stepped until they are delivered. However the worker exits, the server is marked draining.
 fn run_slot_worker(
     engine: &mut dyn SlotEngine,
     shared: &SharedState,
@@ -653,12 +708,21 @@ fn run_slot_worker(
 ) {
     let _drain = DrainOnExit(&shared.draining);
     let mut active: Vec<ActiveJob> = Vec::with_capacity(engine.capacity());
+    // Unpinned requests that arrived while every conversation was busy, in arrival order;
+    // each still holds its queue ticket, so `queue_depth` keeps counting it.
+    let mut waiting: VecDeque<InferenceJob> = VecDeque::new();
     let mut open = true;
     loop {
         let admitted = active.iter().filter(|job| job.seq.is_some()).count();
         let mut free = engine.capacity().saturating_sub(admitted);
-        while open && free > 0 {
-            let next = if active.is_empty() {
+        while free > 0 {
+            let Some(job) = waiting.pop_front() else {
+                break;
+            };
+            admit_job(engine, shared, job, &mut active, &mut free);
+        }
+        while open && (free > 0 || waiting.len() < MAX_QUEUED_JOBS) {
+            let next = if active.is_empty() && waiting.is_empty() {
                 jobs.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
             } else {
                 jobs.try_recv()
@@ -671,48 +735,16 @@ fn run_slot_worker(
                     break;
                 }
             };
-            let InferenceJob {
-                request,
-                chain,
-                pin,
-                cancel,
-                event_tx,
-                ticket,
-            } = job;
-            // Taken off the queue: the job no longer counts as waiting.
-            drop(ticket);
-            if cancel.load(Ordering::Acquire) {
+            // A pinned request gets its answer now whatever the capacity; an unpinned one is
+            // held only while no conversation is free, keeping its ticket.
+            if job.pin.is_none() && free == 0 {
+                waiting.push_back(job);
                 continue;
             }
-            match engine.admit(request, pin) {
-                Ok(Admission { seq, epoch }) => {
-                    publish_admission(shared, seq, epoch);
-                    free -= 1;
-                    active.push(ActiveJob {
-                        seq: Some(seq),
-                        cancel,
-                        event_tx,
-                        backlog: VecDeque::new(),
-                        busy_rounds: 0,
-                        busy_sum: 0,
-                        chain,
-                        published: RequestPhase::Prefill,
-                        content: String::new(),
-                        reasoning: String::new(),
-                    });
-                }
-                // A refused pin admits nothing: no capacity taken, no publication, the
-                // conflict goes to the client as its answer (`§Slot pinning`).
-                Err(AdmitError::Conflict(conflict)) => {
-                    let _ = event_tx.send(StreamEvent::Refused(conflict));
-                }
-                Err(err) => {
-                    let _ = event_tx.send(StreamEvent::Finished(Err(err.to_string())));
-                }
-            }
+            admit_job(engine, shared, job, &mut active, &mut free);
         }
         if active.is_empty() {
-            if open {
+            if open || !waiting.is_empty() {
                 continue;
             }
             return;
