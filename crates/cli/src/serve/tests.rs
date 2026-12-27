@@ -3461,6 +3461,25 @@ fn tokenize_mixed_array_gives_add_special_to_the_first_element_only() -> TestRes
     assert_eq!(status, 400, "{rejected}");
     let parsed: Value = serde_json::from_str(body)?;
     assert_eq!(parsed["error"]["type"], json!("invalid_request_error"));
+    // The error body carries the numeric status the way the fork's
+    // `format_error_response` does.
+    assert_eq!(parsed["error"]["code"], json!(400));
+
+    // A wrong-typed optional field is rejected too: the fork's loose `json_value`
+    // parsing falls back to the default and answers 200, fwe does not.
+    let wrong_typed = exchange(
+        addr,
+        &post(
+            "/tokenize",
+            &json!({"content": "hi", "add_special": "yes"}),
+            Some(API_KEY),
+        ),
+    )?;
+    let (status, body) = split_response(&wrong_typed)?;
+    assert_eq!(status, 400, "{wrong_typed}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["error"]["type"], json!("invalid_request_error"));
+    assert_eq!(parsed["error"]["code"], json!(400));
     Ok(())
 }
 

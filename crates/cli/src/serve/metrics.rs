@@ -26,8 +26,10 @@
 //! | `server.cpp:215` `:244-246` route registrations | `GET /metrics`, `POST /tokenize`, `POST /detokenize`, `POST /apply-template`, behind the same API-key middleware as the other endpoints | Server setup | `routes.rs` `is_api_route` + match arms |
 //!
 //! Declared deltas beyond the rows above: fwe has no sleeping-queue cached-metrics path
-//! (the fork's fast path when `queue_tasks.is_sleeping()`); malformed bodies return
-//! `400 invalid_request_error` where the fork's JSON layer throws (5xx); the `bench.py`
+//! (the fork's fast path when `queue_tasks.is_sleeping()`); a wrong-typed optional field
+//! (for example `"add_special": "yes"` on `/tokenize`) falls back to its default and
+//! answers 200 in the fork's loose JSON parsing, while fwe rejects the body with
+//! `400 invalid_request_error`; the `bench.py`
 //! query for `llamacpp:kv_cache_usage_ratio` comes back empty against the fork too, which
 //! emits no such metric.
 
