@@ -12,6 +12,7 @@ use fwe_runtime::sampling::{SamplingParams, TokenSampler};
 use fwe_runtime::speculate::draft_ngram_from_history;
 use serde::Serialize;
 
+use super::metrics::MetricsState;
 use crate::chat::{StreamContentSplitter, ToolCallOut};
 use crate::engine::EngineHandle;
 use crate::flush_utf8_to_string;
@@ -101,6 +102,11 @@ pub(super) trait SlotEngine {
     /// `§Generated assistant turn`), or `None` when the conversation serves a request or
     /// would reset its state instead.
     fn reusable_prefix(&mut self, seq: SeqId) -> Option<&[u32]>;
+
+    /// Takes the server metrics accumulated since the last call: per-trunk-forward decode
+    /// counters and per-request prompt, prediction and speculative figures. The worker
+    /// drains this every round into the shared state the `/metrics` endpoint renders.
+    fn take_metrics(&mut self) -> MetricsState;
 }
 
 /// The phase of a request in flight, as [`SlotEngine::request_phase`] reports it.
@@ -136,6 +142,8 @@ pub(super) struct ModelSlot {
     conversations: Vec<Conversation>,
     /// Monotonic admission counter for least-recently-used reuse.
     admissions: u64,
+    /// Metrics accumulated since the worker last drained them.
+    pending: MetricsState,
 }
 
 /// One conversation: resident state that outlives a request (the prefix cache) plus the
@@ -155,6 +163,9 @@ struct Conversation {
     verify_buf: [u32; MAX_DECODE_COLUMNS],
     last_admitted: u64,
     generation: Option<Box<Generation>>,
+    /// Trunk forwards this conversation has run (prefill chunks, decode singles and
+    /// verification batches) — the fwe counterpart of the fork's ubatch count.
+    ubatches: u64,
     /// Speculative batches whose every draft was accepted.
     #[cfg(test)]
     full_accepts: usize,
@@ -183,6 +194,14 @@ struct Generation {
     /// The resident state ran ahead of `committed_tokens`; drop the prefix cache at the end.
     cache_dirty: bool,
     tool_calls: Vec<ToolCallOut>,
+    /// Set when prefill completes; the step drains the prompt figures into the metrics
+    /// once, at the same point in the request the fork flushes its queued prompt stats.
+    prompt_stats_ready: bool,
+    /// Speculative figures for this request, merged into the metrics on retirement.
+    spec_draft_tokens: u64,
+    spec_draft_accepted: u64,
+    spec_verif_steps: u64,
+    accepted_per_pos: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +242,7 @@ impl ModelSlot {
                 verify_buf: [0u32; MAX_DECODE_COLUMNS],
                 last_admitted: 0,
                 generation: None,
+                ubatches: 0,
                 #[cfg(test)]
                 full_accepts: 0,
             });
@@ -234,6 +254,7 @@ impl ModelSlot {
             stop_token_ids,
             conversations,
             admissions: 0,
+            pending: MetricsState::default(),
         })
     }
 
@@ -303,6 +324,11 @@ impl SlotEngine for ModelSlot {
             piece_buf: String::new(),
             cache_dirty: false,
             tool_calls: Vec::new(),
+            prompt_stats_ready: false,
+            spec_draft_tokens: 0,
+            spec_draft_accepted: 0,
+            spec_verif_steps: 0,
+            accepted_per_pos: Vec::new(),
         }));
         Ok(seq)
     }
@@ -321,6 +347,12 @@ impl SlotEngine for ModelSlot {
         {
             return Err(format!("conversation {seq} has no request"));
         }
+        let prev_ubatches = self.conversations[seq].ubatches;
+        let prev_prefilled = self.conversations[seq]
+            .generation
+            .as_ref()
+            .map_or(0, |generation| generation.prefilled_n);
+        let step_started = Instant::now();
         let res = self.engine.bind_conversation(seq).and_then(|()| {
             let ctx = StepContext {
                 settings: &self.settings,
@@ -330,6 +362,7 @@ impl SlotEngine for ModelSlot {
             };
             ctx.step(&mut *self.engine, &mut self.conversations[seq], on_delta)
         });
+        self.collect_step_metrics(seq, prev_ubatches, prev_prefilled, step_started);
         if res.is_err() {
             // A mid-flight failure invalidates the prefix cache so the conversation's next
             // request cleanly resets runner and accelerator state.
@@ -351,6 +384,23 @@ impl SlotEngine for ModelSlot {
             .generation
             .take()
             .ok_or_else(|| format!("conversation {seq} has no request"))?;
+        // `metrics_on_prediction` runs from `slot.release`'s `callback_on_reset`
+        // (server-context.cpp:885-895, :1797-1802) on every release, engine errors
+        // included, whenever the request produced at least one token.
+        if generation.generated_tokens > 0 {
+            let predicted_us = (generation
+                .t_decode
+                .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
+                * 1000.0) as u64;
+            self.pending.add_prediction(
+                generation.generated_tokens as u64,
+                predicted_us,
+                generation.spec_draft_tokens,
+                generation.spec_draft_accepted,
+                generation.spec_verif_steps,
+                &generation.accepted_per_pos,
+            );
+        }
         if generation.phase != Phase::Finished {
             conv.committed_tokens.clear();
             return Err("request did not finish".to_owned());
@@ -376,6 +426,10 @@ impl SlotEngine for ModelSlot {
         resident_state_is_reusable(&*self.engine, conv, self.settings.use_mtp)
             .then_some(conv.committed_tokens.as_slice())
     }
+
+    fn take_metrics(&mut self) -> MetricsState {
+        std::mem::take(&mut self.pending)
+    }
 }
 
 /// Whether the engine state bound for `conv` still matches its committed tokens, so a prompt
@@ -391,6 +445,64 @@ fn resident_state_is_reusable(
         && n == engine.trunk_position()
         && (!use_mtp || engine.mtp_position() == Some(n - 1))
         && engine.has_last_hidden(conv.last_h_col)
+}
+
+impl ModelSlot {
+    /// Merges the accounting one step produced into the pending metrics:
+    /// `metrics_post_decode` for the trunk forwards it ran (decode counters over all
+    /// active conversations, as the fork counts every processing slot per ubatch), the
+    /// step's prefilled tokens queued into the global prompt wall-time window
+    /// (`metrics_queue_prompt`, backdated to the step's start), the cached count when
+    /// prefill completed, and the flush that closes the window at this step's end when
+    /// the step ran a trunk forward.
+    fn collect_step_metrics(
+        &mut self,
+        seq: SeqId,
+        prev_ubatches: u64,
+        prev_prefilled: usize,
+        step_started: Instant,
+    ) {
+        let ubatches = self.conversations[seq].ubatches;
+        let delta = ubatches.saturating_sub(prev_ubatches);
+        let mut busy = 0u64;
+        let mut seq_len_max = 0u64;
+        for conv in &self.conversations {
+            if let Some(generation) = conv.generation.as_ref() {
+                busy += 1;
+                seq_len_max = seq_len_max
+                    .max((generation.prompt_tokens.len() + generation.generated_tokens) as u64);
+            }
+        }
+        if let Some(generation) = self.conversations[seq].generation.as_mut() {
+            // The step's prefilled tokens join the wall-time window before the flush
+            // below, so the window they open closes at this same step's end
+            // (`metrics_queue_prompt`).
+            let newly_prefilled = generation.prefilled_n.saturating_sub(prev_prefilled);
+            if newly_prefilled > 0 {
+                self.pending
+                    .queue_prompt(newly_prefilled as u64, step_started);
+            }
+            if generation.prompt_stats_ready {
+                generation.prompt_stats_ready = false;
+                self.pending.record_prompt_cached(generation.cache_n as u64);
+            }
+        }
+        if delta > 0 {
+            self.pending.record_ubatch(delta, busy, seq_len_max);
+            // The fork flushes the queued prompt wall time after every ubatch in which
+            // any token asked for output (`has_output`, `metrics_flush_prompt`), and a
+            // decoding request's sampled token asks in every one of its ubatches — so
+            // another conversation's decode step must never land inside an open
+            // prefill window, and the flush closes the window at the flush point
+            // itself. fwe flushes at every step with a trunk forward whether or not a
+            // token asked for output: an intermediate prefill chunk, where the fork's
+            // ubatch has no output token and no flush, closes its own window per chunk
+            // instead of one window spanning the whole prompt (the declared
+            // flush-boundary delta); the queue above happens first, so the step's own
+            // tokens are inside.
+            self.pending.request_prompt_flush(Instant::now());
+        }
+    }
 }
 
 /// Borrowed engine-wide inputs of one step.
@@ -483,6 +595,7 @@ impl StepContext<'_> {
             if let Some(last_logits) = engine.forward_prefill_chunk(chunk, is_last_chunk)? {
                 conv.last_logits.copy_from_slice(last_logits);
             }
+            conv.ubatches += 1;
             let last_col = chunk_len - 1;
             conv.committed_tokens.extend_from_slice(chunk);
 
@@ -507,6 +620,7 @@ impl StepContext<'_> {
         generation.prompt_ms = generation
             .t_prefill
             .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        generation.prompt_stats_ready = true;
         generation.t_decode = Some(Instant::now());
         conv.sampler.reseed(generation.sampling.seed);
         generation
@@ -574,6 +688,7 @@ impl StepContext<'_> {
             engine.sync_mtp_kv(next_tok, conv.last_h_col, conv.last_h_pos)?;
         }
         let logits = engine.forward_single_token(next_tok)?;
+        conv.ubatches += 1;
         conv.last_logits.copy_from_slice(logits);
         conv.committed_tokens.push(next_tok);
         conv.last_h_col = 0;
@@ -683,6 +798,7 @@ impl StepContext<'_> {
                 engine.sync_mtp_kv(cur_tok, conv.last_h_col, conv.last_h_pos)?;
             }
             let logits = engine.forward_single_token(cur_tok)?;
+            conv.ubatches += 1;
             conv.last_logits.copy_from_slice(logits);
             conv.committed_tokens.push(cur_tok);
             let v1 = argmax_token(&conv.last_logits).map_err(|err| err.to_string())?;
@@ -700,6 +816,20 @@ impl StepContext<'_> {
         let pos_t0 = u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
         let (accepted, next_tok) =
             engine.run_verify_batch(&conv.verify_buf[..=m], Some(&mut conv.last_logits))?;
+        conv.ubatches += 1;
+        // Speculative accounting for this verification round (`server-context.cpp:5022`,
+        // `:6153-6161`): the drafts proposed, how many the target accepted, one
+        // verification step, and one accept per draft position below `accepted`.
+        generation.spec_draft_tokens += m as u64;
+        generation.spec_draft_accepted += accepted as u64;
+        generation.spec_verif_steps += 1;
+        let max_draft_positions = cfg.spec_draft_max.unwrap_or(MAX_DECODE_COLUMNS - 1);
+        if generation.accepted_per_pos.len() < max_draft_positions {
+            generation.accepted_per_pos.resize(max_draft_positions, 0);
+        }
+        for count in generation.accepted_per_pos.iter_mut().take(accepted) {
+            *count += 1;
+        }
 
         if accepted == m {
             #[cfg(test)]

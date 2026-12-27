@@ -27,10 +27,13 @@ use crate::engine::{
 };
 use crate::gguf_model::FpgaSplitConfig;
 
+use metrics::MetricsState;
+
 #[cfg(test)]
 mod fake;
 mod http;
 mod jcs;
+mod metrics;
 mod routes;
 mod sched;
 mod signals;
@@ -72,6 +75,8 @@ struct ServerConfig {
     signals_salt: Option<[u8; 32]>,
     static_dir: Option<PathBuf>,
     created_unix: u64,
+    /// Whether `GET /metrics` serves the Prometheus endpoint (`--metrics`).
+    endpoint_metrics: bool,
 }
 
 enum StreamEvent {
@@ -143,6 +148,8 @@ struct SharedState {
     draining: AtomicBool,
     active_conns: AtomicUsize,
     request_counter: AtomicU64,
+    /// Server metrics the slot worker feeds and `/metrics` renders.
+    metrics: Mutex<MetricsState>,
 }
 
 struct ConnGuard<'a> {
@@ -158,7 +165,7 @@ impl Drop for ConnGuard<'_> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key-env VAR] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key-env VAR] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--metrics]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -182,6 +189,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut static_dir: Option<PathBuf> = None;
     let mut default_max_tokens: usize = 4096;
     let mut parallel: usize = 1;
+    let mut endpoint_metrics = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -305,6 +313,9 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                     .get(i)
                     .ok_or("--default-max-tokens requires a value")?
                     .parse()?;
+            }
+            "--metrics" => {
+                endpoint_metrics = true;
             }
             other => return Err(format!("unknown flag `{other}` for `fwe serve`").into()),
         }
@@ -482,6 +493,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         signals_salt,
         static_dir: canonical_static,
         created_unix,
+        endpoint_metrics,
     };
     let settings = cfg.slot;
     let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tokenizer), dialect)?;
@@ -510,6 +522,8 @@ fn start_http(
     let slots = (0..cfg.parallel)
         .map(|_| Mutex::new(SlotState::default()))
         .collect();
+    let mut metrics = MetricsState::default();
+    metrics.init();
     let shared = Arc::new(SharedState {
         cfg,
         tokenizer,
@@ -521,6 +535,7 @@ fn start_http(
         draining: AtomicBool::new(false),
         active_conns: AtomicUsize::new(0),
         request_counter: AtomicU64::new(1),
+        metrics: Mutex::new(metrics),
     });
 
     let accept_state = Arc::clone(&shared);
@@ -763,6 +778,17 @@ fn run_slot_worker(
         });
         if !moved {
             std::thread::sleep(STALLED_ROUND_PAUSE);
+        }
+        // The prompt wall-time window closes when nothing is prefilling
+        // (`metrics_flush_idle`), so the drain passes whether any conversation still is.
+        let all_idle = active.iter().all(|job| {
+            job.seq
+                .is_none_or(|seq| engine.request_phase(seq) != Some(RequestPhase::Prefill))
+        });
+        let metrics = engine.take_metrics();
+        if let Ok(mut shared_metrics) = shared.metrics.lock() {
+            shared_metrics.merge(metrics);
+            shared_metrics.settle_prompt_window(all_idle);
         }
     }
 }

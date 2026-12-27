@@ -2,7 +2,11 @@
 //!
 //! It replays a fixed script of text pieces, one piece per generated token, through the
 //! request's [`StreamContentSplitter`](crate::chat::StreamContentSplitter), so streaming, stop
-//! strings and tool-call parsing behave exactly as they do behind a real model. It keeps each
+//! strings and tool-call parsing behave exactly as they do behind a real model. Its metrics
+//! report one decode step per [`SlotEngine::step`] call, so the worker's drain-and-merge
+//! accounting is observable from `/metrics`, and its configured prefill steps queue the
+//! request's processed prompt tokens into the global wall-time window the way the real
+//! engine's prefill chunks do. It keeps each
 //! conversation's resident tokens the way the model-backed engine does — the prompt, then every
 //! generated token that was fed back, which is every emitted token but the last unless the
 //! request ended on its stop token — and reuses them only whole, logging how many prompt
@@ -10,9 +14,11 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fwe_formats::tokenizer::BpeTokenizer;
+
+use super::metrics::MetricsState;
 
 use super::slot::{
     GenerationOutcome, GenerationRequest, RequestPhase, SeqId, SlotEngine, StepStatus, StreamDelta,
@@ -33,6 +39,7 @@ pub(super) fn test_tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error
 pub(super) struct FakeLog {
     prompts: Mutex<Vec<Vec<u32>>>,
     reused: Mutex<Vec<usize>>,
+    residents: Mutex<Vec<Vec<u32>>>,
     emitted: AtomicUsize,
     stopped_by_client: AtomicBool,
     admitted: AtomicUsize,
@@ -55,6 +62,14 @@ impl FakeLog {
     /// admission order.
     pub(super) fn reused(&self) -> Vec<usize> {
         self.reused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// The resident sequence each finishing request left behind, in finish order.
+    pub(super) fn residents(&self) -> Vec<Vec<u32>> {
+        self.residents
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -98,6 +113,15 @@ pub(super) struct FakeEngine {
     /// Wall-clock throughput every conversation reports; zero means no wall-clock
     /// figures at all.
     timings_per_second: f64,
+    /// Prefill steps every admitted request runs before its first piece, each waiting
+    /// `prefill_delay`; zero means the prompt processes at admission.
+    prefill_steps: usize,
+    /// Wall time one prefill step waits.
+    prefill_delay: Duration,
+    /// Metrics accumulated since the worker last drained, prompt window included.
+    pending: MetricsState,
+    /// Decode steps since the worker last drained the metrics, one per `step` call.
+    steps_since_drain: u64,
 }
 
 /// One conversation: its resident tokens and the request in flight, if any.
@@ -121,6 +145,11 @@ struct FakeRequest {
     timings_per_second: f64,
     /// Prompt tokens reused from the conversation's resident cache at admission.
     reused: usize,
+    /// Prefill steps left before the first piece replays.
+    prefill_steps_left: usize,
+    /// Prefill steps the request was admitted with, so each step can queue its share
+    /// of the processed prompt tokens (`metrics_queue_prompt` per prompt ubatch).
+    prefill_steps_total: usize,
 }
 
 impl FakeRequest {
@@ -159,6 +188,10 @@ impl FakeEngine {
                 conversations: (0..capacity).map(|_| FakeConversation::default()).collect(),
                 admissions: 0,
                 timings_per_second: 0.0,
+                prefill_steps: 0,
+                prefill_delay: Duration::ZERO,
+                pending: MetricsState::default(),
+                steps_since_drain: 0,
             },
             log,
         ))
@@ -168,6 +201,14 @@ impl FakeEngine {
     /// the rate recorder (`§Rate semantics`) through the full worker.
     pub(super) fn set_timings(&mut self, tok_per_s: f64) {
         self.timings_per_second = tok_per_s;
+    }
+
+    /// Gives every admitted request `steps` prefill steps of `delay` before its first
+    /// piece, so a test can overlap prefills and observe the prompt wall-time window
+    /// (`§Prompt wall-time window`).
+    pub(super) fn set_prefill(&mut self, steps: usize, delay: Duration) {
+        self.prefill_steps = steps;
+        self.prefill_delay = delay;
     }
 }
 
@@ -225,6 +266,8 @@ impl SlotEngine for FakeEngine {
             tool_calls: Vec::new(),
             timings_per_second: self.timings_per_second,
             reused: reuse,
+            prefill_steps_left: self.prefill_steps,
+            prefill_steps_total: self.prefill_steps,
         });
         Ok(seq)
     }
@@ -244,6 +287,29 @@ impl SlotEngine for FakeEngine {
             .get_mut(seq)
             .ok_or("no such conversation")?;
         let req = conv.request.as_mut().ok_or("no request")?;
+        self.steps_since_drain += 1;
+        if req.prefill_steps_left > 0 {
+            // The prefill queues its share of the processed tokens into the global
+            // wall-time window at each step's start (`metrics_queue_prompt`, backdated
+            // to the step's start), records the reused prefix as cache once
+            // (`add_prompt_cached`), and closes the window at the step's end the way
+            // the fork's ubatch with output does.
+            let total = req.prefill_steps_total;
+            let idx = total - req.prefill_steps_left;
+            let processed = req.request.prompt_tokens.len() - req.reused;
+            let share = processed / total + usize::from(idx < processed % total);
+            if share > 0 {
+                self.pending.queue_prompt(share as u64, Instant::now());
+            }
+            if idx == 0 && req.reused > 0 {
+                // The reused prefix is cache, not work (`add_prompt_cached`).
+                self.pending.record_prompt_cached(req.reused as u64);
+            }
+            req.prefill_steps_left -= 1;
+            std::thread::sleep(self.prefill_delay);
+            self.pending.request_prompt_flush(Instant::now());
+            return Ok(StepStatus::Running);
+        }
         let piece = self
             .script
             .get(req.next_piece)
@@ -285,6 +351,10 @@ impl SlotEngine for FakeEngine {
             }
         };
         if !done {
+            // A decode step ran a trunk forward, so it closes the window at its end
+            // like any step with output: another request's prefill window must not
+            // swallow this step's wall time.
+            self.pending.request_prompt_flush(Instant::now());
             return Ok(StepStatus::Running);
         }
         if req.stopped {
@@ -302,9 +372,17 @@ impl SlotEngine for FakeEngine {
             req.tool_calls = calls;
         }
         req.finished = true;
+        self.log
+            .residents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(conv.committed.clone());
         if self.log.drop_cache_on_finish.load(Ordering::Acquire) {
             conv.committed.clear();
         }
+        // The finishing step ran the forward that sampled the last token, so it
+        // closes the window like any step with output.
+        self.pending.request_prompt_flush(Instant::now());
         Ok(StepStatus::Finished)
     }
 
@@ -329,16 +407,35 @@ impl SlotEngine for FakeEngine {
     }
 
     fn request_phase(&self, seq: SeqId) -> Option<RequestPhase> {
-        // Prefill happens at admission, so a request in flight is always decoding.
-        self.conversations
-            .get(seq)?
-            .request
-            .as_ref()
-            .map(|_| RequestPhase::Decode)
+        // A request in its configured prefill steps is prefilling; otherwise the prompt
+        // processed at admission and the request is decoding.
+        self.conversations.get(seq)?.request.as_ref().map(|req| {
+            if req.prefill_steps_left > 0 {
+                RequestPhase::Prefill
+            } else {
+                RequestPhase::Decode
+            }
+        })
     }
 
     fn reusable_prefix(&mut self, seq: SeqId) -> Option<&[u32]> {
         let conv = self.conversations.get(seq)?;
         (conv.request.is_none() && !conv.committed.is_empty()).then_some(conv.committed.as_slice())
+    }
+
+    fn take_metrics(&mut self) -> MetricsState {
+        let mut metrics = std::mem::take(&mut self.pending);
+        let steps = std::mem::take(&mut self.steps_since_drain);
+        if steps > 0 {
+            // Every conversation with a request was resident for each of those steps,
+            // the way the slot counts all active conversations per ubatch.
+            let busy = self
+                .conversations
+                .iter()
+                .filter(|conv| conv.request.is_some())
+                .count() as u64;
+            metrics.record_ubatch(steps, busy.max(1), 0);
+        }
+        metrics
     }
 }

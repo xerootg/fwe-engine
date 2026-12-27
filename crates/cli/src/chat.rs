@@ -48,6 +48,11 @@ pub(crate) struct ChatCompletionRequest {
     pub(crate) enable_thinking: Option<bool>,
     #[serde(default)]
     pub(crate) chat_template_kwargs: Option<ChatTemplateKwargs>,
+    /// Jinja `add_generation_prompt`: append the assistant opener after the last
+    /// message. Defaults to true (the fork reads it with `json_value(body,
+    /// "add_generation_prompt", true)`, `tools/server/server-common.cpp:1684`).
+    #[serde(default)]
+    pub(crate) add_generation_prompt: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -177,14 +182,18 @@ pub(crate) struct RenderedChatPrompt {
 }
 
 /// The render-context fields the prefix-chain seed record carries (`§Prefix chain`):
-/// the resolved thinking controls. The template id and the tool definitions join them
-/// in the seed record; they live with the dialect and the request, not here.
+/// the resolved thinking controls and the generation-prompt switch. The template id and
+/// the tool definitions join them in the seed record; they live with the dialect and
+/// the request, not here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RenderFlags {
     pub(crate) enable_thinking: bool,
     pub(crate) preserve_thinking: bool,
     /// The effort the render used; `None` when thinking is off, where no effort renders.
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    /// Jinja `add_generation_prompt` as the render resolved it: the assistant opener is
+    /// appended after the last message when true.
+    pub(crate) add_generation_prompt: bool,
 }
 
 /// A reasoning effort as the template renders it: `high` renders exactly as `xhigh`, so
@@ -247,8 +256,9 @@ impl RenderedChatPrompt {
         (out, counts)
     }
 
-    #[cfg(test)]
-    fn joined_text(&self) -> String {
+    /// All segment texts concatenated: the rendered prompt as it reads before
+    /// tokenization, with special tokens as text (what `/apply-template` returns).
+    pub(crate) fn joined_text(&self) -> String {
         let mut s = String::new();
         for seg in &self.segments {
             s.push_str(&seg.text);
@@ -659,8 +669,10 @@ pub(crate) fn render_qwen38_chat_prompt(
 
     // Close out the final message (and any leading system group when every message is a
     // system message) against the generation template, which can also share its opener
-    // segment with the last message's closing template.
-    let last_boundary = if segs.last().is_some_and(|s| s.parse_special) {
+    // segment with the last message's closing template. Without the generation prompt
+    // the render is a plain continuation: the last message keeps its closing template.
+    let add_generation_prompt = req.add_generation_prompt.unwrap_or(true);
+    let last_boundary = if add_generation_prompt && segs.last().is_some_and(|s| s.parse_special) {
         segs.len() - 1
     } else {
         segs.len()
@@ -672,13 +684,14 @@ pub(crate) fn render_qwen38_chat_prompt(
         message_ends[req.messages.len() - 1] = last_boundary;
     }
 
-    push_template(&mut segs, "<|im_start|>assistant\n");
-    if enable_thinking {
-        push_template(&mut segs, "<think>\n");
-    } else {
-        push_template(&mut segs, "<think>\n\n</think>\n\n");
+    if add_generation_prompt {
+        push_template(&mut segs, "<|im_start|>assistant\n");
+        if enable_thinking {
+            push_template(&mut segs, "<think>\n");
+        } else {
+            push_template(&mut segs, "<think>\n\n</think>\n\n");
+        }
     }
-
     Ok(RenderedChatPrompt {
         segments: segs,
         message_end_segments: message_ends,
@@ -687,6 +700,7 @@ pub(crate) fn render_qwen38_chat_prompt(
             enable_thinking,
             preserve_thinking,
             reasoning_effort,
+            add_generation_prompt,
         },
         started_in_think: enable_thinking,
         has_tools,

@@ -1,6 +1,7 @@
 # Scheduler signals contract
 
-Version 3 — `schema_version: 3`.
+Version 4 — `schema_version: 4`. Version 4 added `add_generation_prompt` to the seed
+record (`§Seed record`), which changes every chain hash.
 
 `fwe serve` exposes one GET endpoint that reports the scheduling signals an external
 router needs to place requests across a fleet of inference servers: per-slot KV-cache
@@ -31,7 +32,7 @@ endpoint is open. The response is `application/json`.
 
 ```json
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "model": {
     "id": "qwen3.8-27b",
     "weights": "9f34c8d21b7e0a559f34c8d21b7e0a55",
@@ -116,6 +117,7 @@ request renders. The seed record is this JSON object:
 
 ```json
 {
+  "add_generation_prompt": true,
   "enable_thinking": true,
   "preserve_thinking": true,
   "reasoning_effort": "xhigh",
@@ -124,6 +126,11 @@ request renders. The seed record is this JSON object:
 }
 ```
 
+- `add_generation_prompt`: the request's `add_generation_prompt` as the chat template
+  resolves it: `true` when the field is absent or `null`, so the assistant opener is
+  appended after the last message. A request that renders without the opener carries a
+  chain whose seed records the switch, but no server publishes a resident chain for it:
+  no follow-up render can start with the request's own render.
 - `template`: the chat template's canonical identifier (for the reference engine,
   `chatml`).
 - `tools`: the request's `tools` value exactly as received when the request carried
