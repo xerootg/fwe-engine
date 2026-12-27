@@ -775,16 +775,21 @@ fn run_slot_worker(
         if !moved {
             std::thread::sleep(STALLED_ROUND_PAUSE);
         }
+        // The prompt wall-time window closes when nothing is prefilling
+        // (`metrics_flush_idle`), so the drain passes whether any conversation still is.
+        let all_idle = active.iter().all(|job| {
+            job.seq
+                .is_none_or(|seq| engine.request_phase(seq) != Some(RequestPhase::Prefill))
+        });
         let metrics = engine.take_metrics();
-        if metrics != MetricsState::default()
-            && let Ok(mut shared_metrics) = shared.metrics.lock()
-        {
+        if let Ok(mut shared_metrics) = shared.metrics.lock() {
             shared_metrics.merge(metrics);
+            shared_metrics.settle_prompt_window(all_idle);
         }
     }
 }
 
-/// The published state of a conversation serving a request in `phase.
+/// The published state of a conversation serving a request in `phase`.
 fn busy_state(phase: RequestPhase) -> SlotState {
     match phase {
         RequestPhase::Prefill => SlotState::Prefill,

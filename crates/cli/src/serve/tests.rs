@@ -20,7 +20,8 @@ use super::{
     InferenceJob, QueueTicket, ServerConfig, SharedState, StreamEvent, run_slot_worker, start_http,
 };
 use crate::chat::StreamContentSplitter;
-use crate::engine::load_engine;
+use crate::engine::{EngineHandle, load_engine};
+use fwe_runtime::stage_digest::StageId;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -744,6 +745,20 @@ fn counter_sample(
     Ok(line.parse::<u64>()?)
 }
 
+/// Renders `metrics` and parses one `llamacpp:<name>` floating-point sample out of it.
+fn gauge_sample(
+    metrics: &mut super::MetricsState,
+    name: &str,
+) -> Result<f64, Box<dyn std::error::Error>> {
+    let text = metrics.render_and_reset_bucket(0, 0);
+    let prefix = format!("llamacpp:{name} ");
+    let line = text
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .ok_or_else(|| format!("{name} missing from:\n{text}"))?;
+    Ok(line.parse::<f64>()?)
+}
+
 /// Runs one greedy request to completion on `slot` and returns its generated token count.
 fn run_one(
     slot: &mut ModelSlot,
@@ -776,6 +791,9 @@ fn slot_metrics_account_forwards_prompt_flush_and_prediction() -> TestResult {
     assert!(generated > 0, "the request generated tokens");
 
     let mut metrics = slot.take_metrics();
+    // The worker settles the prompt window after each drain; a direct take settles it
+    // the same way (`metrics_flush_idle`).
+    metrics.settle_prompt_window(true);
     assert!(counter_sample(&mut metrics, "n_decode_total")? > 0);
     let text = metrics.render_and_reset_bucket(0, 0);
     assert!(
@@ -804,6 +822,73 @@ fn slot_metrics_account_forwards_prompt_flush_and_prediction() -> TestResult {
         !text.contains("_per_pos_total{"),
         "no per-position series without speculative rounds:\n{text}"
     );
+
+    // A follow-up prompt extends the resident sequence by two tokens: those two are
+    // processed, the resident ones come back as cache (`add_prompt_cached` counts
+    // reuse separately from work).
+    let resident = slot
+        .committed_tokens(0)
+        .ok_or("missing conversation")?
+        .to_vec();
+    let mut follow_up = resident.clone();
+    follow_up.extend_from_slice(&[32, 98]);
+    let _ = run_one(&mut slot, &follow_up, 2)?;
+    let mut metrics = slot.take_metrics();
+    metrics.settle_prompt_window(true);
+    assert_eq!(
+        counter_sample(&mut metrics, "prompt_tokens_total")?,
+        2,
+        "only the tokens past the resident sequence are processed"
+    );
+    assert_eq!(
+        counter_sample(&mut metrics, "prompt_tokens_cached_total")?,
+        resident.len() as u64,
+        "the resident sequence lands in the cached counter"
+    );
+    Ok(())
+}
+
+/// A prompt longer than one prefill chunk queues both chunks into one wall-time window
+/// (`metrics_queue_prompt` per prompt ubatch), the window closes when the prefill
+/// completes (`metrics_flush_prompt` at the ubatch with output), and the processed count
+/// covers every prompt token when nothing is cached.
+#[test]
+fn slot_metrics_prompt_window_spans_a_chunked_prefill() -> TestResult {
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    // One chunk carries MAX_BATCH_COLUMNS columns, so 40 tokens prefill in two chunks.
+    let prompt: Vec<u32> = (0..40u32).map(|i| 97 + i % 6).collect();
+    let generated = run_one(&mut slot, &prompt, 2)?;
+    assert!(generated > 0);
+
+    let mut metrics = slot.take_metrics();
+    metrics.settle_prompt_window(true);
+    assert_eq!(
+        counter_sample(&mut metrics, "prompt_tokens_total")?,
+        40,
+        "both chunks queued their tokens into the one window"
+    );
+    assert_eq!(
+        counter_sample(&mut metrics, "prompt_tokens_cached_total")?,
+        0
+    );
+    assert!(
+        gauge_sample(&mut metrics, "prompt_seconds_total")? > 0.0,
+        "the window's wall time covers both chunks"
+    );
+    // Two prefill ubatches (32-token columns) plus the one decode forward after the
+    // first token came from the prefill's logits.
+    assert_eq!(
+        counter_sample(&mut metrics, "n_decode_total")?,
+        3,
+        "both prefill chunks count as decode calls"
+    );
     Ok(())
 }
 
@@ -814,7 +899,9 @@ fn slot_metrics_account_speculative_drafts_per_position() -> TestResult {
         max_seq_len: 64,
         use_mtp: true,
         spec_ngram: 0,
-        spec_draft_max: Some(1),
+        // Two draft positions: an off-by-one in the per-position accounting can no
+        // longer hide inside a one-element series.
+        spec_draft_max: Some(2),
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
     let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
@@ -822,19 +909,43 @@ fn slot_metrics_account_speculative_drafts_per_position() -> TestResult {
     assert!(generated > 0);
 
     let mut metrics = slot.take_metrics();
-    assert!(counter_sample(&mut metrics, "spec_decode_num_drafts_total")? > 0);
-    assert!(counter_sample(&mut metrics, "spec_decode_num_draft_tokens_total")? > 0);
-    assert!(counter_sample(&mut metrics, "spec_decode_num_accepted_tokens_total")? > 0);
+    let drafts = counter_sample(&mut metrics, "spec_decode_num_drafts_total")?;
+    let draft_tokens = counter_sample(&mut metrics, "spec_decode_num_draft_tokens_total")?;
+    let accepted = counter_sample(&mut metrics, "spec_decode_num_accepted_tokens_total")?;
+    // Deterministic on the synthetic shard: one verification round drafting two tokens,
+    // one accepted. Draft tokens are counted when drafted, not when accepted, and the
+    // decode counter includes the verification ubatch.
+    assert_eq!(drafts, 1);
+    assert_eq!(draft_tokens, 2, "draft tokens are counted when drafted");
+    assert_eq!(accepted, 1);
+    assert_eq!(
+        counter_sample(&mut metrics, "n_decode_total")?,
+        3,
+        "one prefill ubatch, one verification ubatch, one decode forward"
+    );
     let text = metrics.render_and_reset_bucket(0, 0);
-    let prefix = "spec_decode_num_accepted_tokens_per_pos_total{position=\"0\"} ";
-    let value = text
-        .lines()
-        .find_map(|line| line.strip_prefix(&format!("llamacpp:{prefix}")))
-        .ok_or_else(|| format!("per-position series missing:\n{text}"))?;
-    assert_ne!(
-        value.parse::<u64>()?,
-        0,
-        "accepted drafts land on their draft position:\n{text}"
+    let prefix = "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"";
+    let mut per_pos_sum = 0u64;
+    let mut positions = 0usize;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix(prefix) else {
+            continue;
+        };
+        let value = rest
+            .rsplit_once("} ")
+            .ok_or_else(|| format!("malformed per-position line: {line}"))?
+            .1;
+        per_pos_sum += value.parse::<u64>()?;
+        positions += 1;
+    }
+    assert!(
+        positions >= 2,
+        "two draft positions render two series:\n{text}"
+    );
+    // The per-position series partitions the accepted tokens exactly.
+    assert_eq!(
+        per_pos_sum, accepted,
+        "per-position sum {per_pos_sum} must equal accepted {accepted}:\n{text}"
     );
     Ok(())
 }
@@ -864,7 +975,9 @@ fn slot_metrics_skip_prediction_accounting_for_zero_generated_tokens() -> TestRe
     assert_eq!(generated, 0, "a first-token stop generates nothing");
 
     let mut metrics = slot.take_metrics();
-    // The prompt accounting still happened.
+    // The prompt accounting still happened; the direct take settles the window the way
+    // the worker's drain does (`metrics_flush_idle`).
+    metrics.settle_prompt_window(true);
     assert_eq!(
         counter_sample(&mut metrics, "prompt_tokens_total")?
             + counter_sample(&mut metrics, "prompt_tokens_cached_total")?,
@@ -1096,6 +1209,157 @@ fn finished_requests_record_rates() -> TestResult {
     // stream, 14 in aggregate across the two streams.
     assert!(json["decode_tok_s"][0].is_null());
     assert_eq!(json["decode_tok_s"][1], json!(14.0));
+    Ok(())
+}
+
+/// Two overlapping prefills share one global wall-time window (`metrics_queue_prompt` +
+/// `metrics_flush_prompt`): the window opens at the first prefill step, joins the second
+/// request's tokens, and closes once, so `prompt_seconds_total` covers the overlapped
+/// period once instead of once per request.
+#[test]
+fn overlapping_prefills_share_one_wall_time_window() -> TestResult {
+    let (mut engine, _log) = FakeEngine::new(vec!["a"; 4], Duration::ZERO, 2)?;
+    engine.set_prefill(2, Duration::from_millis(200));
+    let (shared, jobs) = bare_shared(2)?;
+    let (events_a, _cancel_a) = queue_job(&shared, 4, 8)?;
+    let (events_b, _cancel_b) = queue_job(&shared, 4, 8)?;
+    {
+        let worker_state = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let mut engine = engine;
+            run_slot_worker(&mut engine, &worker_state, &jobs);
+        });
+    }
+    for events in [events_a, events_b] {
+        loop {
+            match events.recv_timeout(Duration::from_secs(10))? {
+                StreamEvent::Delta(_) => {}
+                StreamEvent::Finished(outcome) => {
+                    outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+                    break;
+                }
+            }
+        }
+    }
+    let mut metrics = shared
+        .metrics
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Both requests queue their 3 processed prompt tokens at their first prefill step.
+    assert_eq!(counter_sample(&mut metrics, "prompt_tokens_total")?, 6);
+    // One window spans both prefills: two rounds of two 200 ms prefill steps, counted
+    // once. Per-request windows would each span the rounds they overlap in and add up
+    // well past the wall time.
+    let window_us = (gauge_sample(&mut metrics, "prompt_seconds_total")? * 1e6) as u64;
+    assert!(
+        (800_000..=900_000).contains(&window_us),
+        "the window covers the four 200 ms prefill steps once, got {window_us} µs"
+    );
+    Ok(())
+}
+
+/// The processing gauge counts only slots with work: zero once every request finished
+/// (the fork's `test_metrics_prometheus_format` asserts the same after completions).
+#[test]
+fn metrics_requests_processing_drops_to_zero_after_a_completion() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["x"; 2], Duration::ZERO, 1)?;
+    let (addr, shared) = start_shared_metrics(engine, true)?;
+    let (events, _cancel) = queue_job(&shared, 2, 2)?;
+    loop {
+        match events.recv_timeout(Duration::from_secs(10))? {
+            StreamEvent::Delta(_) => {}
+            StreamEvent::Finished(outcome) => {
+                outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+                break;
+            }
+        }
+    }
+    let body = wait_for_metrics(addr, |body| {
+        metric_value(body, "requests_processing") == Some("0")
+    })?;
+    assert_eq!(metric_value(&body, "requests_processing"), Some("0"));
+    Ok(())
+}
+
+/// A second identical request runs entirely from the resident cache: its prompt adds
+/// nothing to `prompt_tokens_total` and its tokens all land in
+/// `prompt_tokens_cached_total` (the fork's `test_metrics_prompt_processed_and_cached`
+/// sums both across the two requests).
+#[test]
+fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult {
+    let (mut engine, _log) = FakeEngine::new(vec!["x"; 4], Duration::ZERO, 1)?;
+    // One prefill step per request: the fake queues its prompt accounting there the
+    // way a real engine's ubatch does.
+    engine.set_prefill(1, Duration::ZERO);
+    let (shared, jobs) = bare_shared(1)?;
+    {
+        let worker_state = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let mut engine = engine;
+            run_slot_worker(&mut engine, &worker_state, &jobs);
+        });
+    }
+    for _ in 0..2 {
+        let (events, _cancel) = queue_job(&shared, 3, 2)?;
+        loop {
+            match events.recv_timeout(Duration::from_secs(10))? {
+                StreamEvent::Delta(_) => {}
+                StreamEvent::Finished(outcome) => {
+                    outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+                    break;
+                }
+            }
+        }
+    }
+    let mut metrics = shared
+        .metrics
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(counter_sample(&mut metrics, "prompt_tokens_total")?, 3);
+    assert_eq!(
+        counter_sample(&mut metrics, "prompt_tokens_cached_total")?,
+        3
+    );
+    Ok(())
+}
+
+/// Every decode call during two overlapping requests sees both slots busy, so the
+/// average busy slots per decode sits well above one (the fork's `test_metrics` runs
+/// `--parallel 2` with two requests in flight and reads the same gauge).
+#[test]
+fn worker_metrics_average_busy_slots_above_one_while_two_overlap() -> TestResult {
+    let (mut engine, _log) = FakeEngine::new(vec!["a"; 4], Duration::ZERO, 2)?;
+    engine.set_prefill(2, Duration::from_millis(50));
+    let (shared, jobs) = bare_shared(2)?;
+    let (events_a, _cancel_a) = queue_job(&shared, 4, 8)?;
+    let (events_b, _cancel_b) = queue_job(&shared, 4, 8)?;
+    {
+        let worker_state = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let mut engine = engine;
+            run_slot_worker(&mut engine, &worker_state, &jobs);
+        });
+    }
+    for events in [events_a, events_b] {
+        loop {
+            match events.recv_timeout(Duration::from_secs(10))? {
+                StreamEvent::Delta(_) => {}
+                StreamEvent::Finished(outcome) => {
+                    outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+                    break;
+                }
+            }
+        }
+    }
+    let mut metrics = shared
+        .metrics
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let busy = gauge_sample(&mut metrics, "n_busy_slots_per_decode")?;
+    assert!(
+        busy > 1.5,
+        "overlapping requests share decode calls: average busy slots {busy}"
+    );
     Ok(())
 }
 
@@ -2563,12 +2827,13 @@ fn metrics_without_the_flag_answers_the_forks_501() -> TestResult {
     let response = get_at(addr, "/metrics")?;
     let (status, body) = split_response(&response)?;
     assert_eq!(status, 501, "{response}");
-    let parsed: Value = serde_json::from_str(body)?;
+    // Byte-for-byte with the fork's `format_error_response` (server-common.cpp:101-142):
+    // serde_json's sorted map keys produce the fork's insertion order (code, message, type).
     assert_eq!(
-        parsed["error"]["message"],
-        json!("This server does not support metrics endpoint. Start it with `--metrics`")
+        body,
+        "{\"error\":{\"code\":501,\"message\":\"This server does not support metrics endpoint. \
+         Start it with `--metrics`\",\"type\":\"not_supported_error\"}}"
     );
-    assert_eq!(parsed["error"]["type"], json!("not_supported_error"));
     Ok(())
 }
 
@@ -2626,6 +2891,225 @@ fn metrics_counters_move_after_a_chat_completion() -> TestResult {
     let second = get_at(addr, "/metrics")?;
     let (_, second_body) = split_response(&second)?;
     assert_eq!(metric_value(second_body, "n_decode_total"), Some(decode));
+    Ok(())
+}
+
+/// Engine handle that fails every `forward_single_token` call once `fail_after` decode
+/// forwards have completed, so a test can drive a request into a mid-decode engine error.
+struct FailsDecodeAfter {
+    inner: Box<dyn EngineHandle>,
+    fail_after: usize,
+    forwards: usize,
+}
+
+impl EngineHandle for FailsDecodeAfter {
+    fn arch_label(&self) -> &'static str {
+        self.inner.arch_label()
+    }
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+    fn eos_token_id(&self) -> u32 {
+        self.inner.eos_token_id()
+    }
+    fn has_mtp(&self) -> bool {
+        self.inner.has_mtp()
+    }
+    fn trunk_position(&self) -> usize {
+        self.inner.trunk_position()
+    }
+    fn max_prefill_columns(&self) -> usize {
+        self.inner.max_prefill_columns()
+    }
+    fn selection_ties(&self) -> (u64, u64) {
+        self.inner.selection_ties()
+    }
+    fn mtp_position(&self) -> Option<usize> {
+        self.inner.mtp_position()
+    }
+    fn has_last_hidden(&self, col: usize) -> bool {
+        self.inner.has_last_hidden(col)
+    }
+    fn set_conversation_capacity(&mut self, capacity: usize) -> Result<(), String> {
+        self.inner.set_conversation_capacity(capacity)
+    }
+    fn bind_conversation(&mut self, seq_id: usize) -> Result<(), String> {
+        self.inner.bind_conversation(seq_id)
+    }
+    fn reset(&mut self) -> Result<(), String> {
+        self.inner.reset()
+    }
+    fn set_profile_enabled(&mut self, enabled: bool) {
+        self.inner.set_profile_enabled(enabled);
+    }
+    fn reset_profile(&mut self) {
+        self.inner.reset_profile();
+    }
+    fn set_stage_digests_enabled(&mut self, enabled: bool) {
+        self.inner.set_stage_digests_enabled(enabled);
+    }
+    fn stage_digests(&self) -> &[(StageId, u64)] {
+        self.inner.stage_digests()
+    }
+    fn enable_call_trace(&mut self, capacity: usize) -> Result<(), String> {
+        self.inner.enable_call_trace(capacity)
+    }
+    fn call_trace(&self) -> Option<&crate::call_trace::CallTrace> {
+        self.inner.call_trace()
+    }
+    fn format_load_summary(
+        &self,
+        load_secs: f64,
+        kv_precision: KvPrecision,
+        extra: &str,
+    ) -> String {
+        self.inner
+            .format_load_summary(load_secs, kv_precision, extra)
+    }
+    fn format_prefill_profile(&self, prompt_tokens: usize, prefill_secs: f64) -> Option<String> {
+        self.inner
+            .format_prefill_profile(prompt_tokens, prefill_secs)
+    }
+    fn format_accel_summary(&self) -> Option<String> {
+        self.inner.format_accel_summary()
+    }
+    fn format_decode_profile(&self, decode_steps: usize, decode_secs: f64) -> Option<String> {
+        self.inner.format_decode_profile(decode_steps, decode_secs)
+    }
+    fn forward_prefill_chunk(
+        &mut self,
+        chunk: &[u32],
+        compute_last_logits: bool,
+    ) -> Result<Option<&[f32]>, String> {
+        self.inner.forward_prefill_chunk(chunk, compute_last_logits)
+    }
+    fn forward_single_token(&mut self, tok: u32) -> Result<&[f32], String> {
+        if self.forwards >= self.fail_after {
+            return Err("decode fault injected by the test".to_owned());
+        }
+        self.forwards += 1;
+        self.inner.forward_single_token(tok)
+    }
+    fn sync_mtp_kv(&mut self, next_tok: u32, trunk_col: usize, pos_u32: u32) -> Result<(), String> {
+        self.inner.sync_mtp_kv(next_tok, trunk_col, pos_u32)
+    }
+    fn forward_mtp_from_trunk(
+        &mut self,
+        draft_tok: u32,
+        trunk_col: usize,
+        pos_u32: u32,
+    ) -> Result<&[f32], String> {
+        self.inner
+            .forward_mtp_from_trunk(draft_tok, trunk_col, pos_u32)
+    }
+    fn forward_mtp_from_hidden(&mut self, draft_tok: u32, pos_u32: u32) -> Result<&[f32], String> {
+        self.inner.forward_mtp_from_hidden(draft_tok, pos_u32)
+    }
+    fn rollback_mtp_to(&mut self, new_seq_len: usize) -> Result<(), String> {
+        self.inner.rollback_mtp_to(new_seq_len)
+    }
+    fn run_verify_batch(
+        &mut self,
+        verify_tokens: &[u32],
+        last_logits_out: Option<&mut [f32]>,
+    ) -> Result<(usize, u32), String> {
+        self.inner.run_verify_batch(verify_tokens, last_logits_out)
+    }
+    fn run_verify_batch_observing(
+        &mut self,
+        verify_tokens: &[u32],
+        last_logits_out: Option<&mut [f32]>,
+        on_committed_logits: Option<crate::engine::CommittedLogitsObserver<'_>>,
+    ) -> Result<(usize, u32), String> {
+        self.inner
+            .run_verify_batch_observing(verify_tokens, last_logits_out, on_committed_logits)
+    }
+    fn commit_verify_outcome(
+        &mut self,
+        verify_tokens: &[u32],
+        accepted: usize,
+        pos_t0: u32,
+        use_mtp: bool,
+        max_seq_len: usize,
+    ) -> Result<(usize, u32), String> {
+        self.inner
+            .commit_verify_outcome(verify_tokens, accepted, pos_t0, use_mtp, max_seq_len)
+    }
+}
+
+#[test]
+fn slot_metrics_count_prediction_for_an_errored_request() -> TestResult {
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let crate::engine::LoadedEngine {
+        tokenizer, engine, ..
+    } = load_engine(
+        &shard,
+        2,
+        settings.max_seq_len,
+        Some(KvPrecision::F32),
+        0,
+        None,
+        false,
+        true,
+        false,
+        None,
+    )?;
+    let vocab = engine.vocab_size();
+    let mut slot = ModelSlot::new(
+        Box::new(FailsDecodeAfter {
+            inner: engine,
+            fail_after: 2,
+            forwards: 0,
+        }),
+        settings,
+        Arc::new(tokenizer),
+        vocab,
+        Vec::new(),
+        1,
+    )?;
+    let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
+    let seq = slot.admit(greedy_request(&prompt, 8))?;
+    let cancel = AtomicBool::new(false);
+    let mut steps = 0usize;
+    let fault = loop {
+        match slot.step(seq, &cancel, &mut |_delta| {}) {
+            Ok(_status) => steps += 1,
+            Err(err) => break err,
+        }
+    };
+    assert_eq!(
+        steps, 3,
+        "the prefill plus two decode forwards ran before the injected fault"
+    );
+    assert!(
+        fault.contains("decode fault injected by the test"),
+        "the request died on the engine fault, got: {fault}"
+    );
+    assert!(
+        slot.retire(seq).is_err(),
+        "the release reports the unfinished request"
+    );
+
+    // The fork counts a request's generated tokens when the request is released, engine
+    // error included (server-context.cpp:885-895, :1797-1802). The prefill sampled the
+    // first token and two decode forwards each emitted one before the fault fired.
+    let mut metrics = slot.take_metrics();
+    assert_eq!(
+        counter_sample(&mut metrics, "tokens_predicted_total")?,
+        3,
+        "first token free with the prefill, then one per completed decode forward"
+    );
+    assert_eq!(
+        counter_sample(&mut metrics, "n_decode_total")?,
+        3,
+        "one prefill ubatch plus one ubatch per completed decode forward"
+    );
     Ok(())
 }
 
@@ -2801,6 +3285,99 @@ fn detokenize_joins_pieces_skips_unknown_ids_and_defaults_to_empty() -> TestResu
     let (_, body) = split_response(&empty)?;
     let parsed: Value = serde_json::from_str(body)?;
     assert_eq!(parsed["content"], json!(""));
+
+    // Invalid UTF-8 answers 200 with one U+FFFD per rejected byte, the fork's
+    // `dump_safe` replace behaviour, not a 500.
+    let invalid = exchange(
+        addr,
+        &post("/detokenize", &json!({"tokens": [195]}), Some(API_KEY)),
+    )?;
+    let (status, body) = split_response(&invalid)?;
+    assert_eq!(status, 200, "{invalid}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["content"], json!("\u{FFFD}"));
+
+    // A multi-byte character split across two tokens reassembles.
+    let split = exchange(
+        addr,
+        &post("/detokenize", &json!({"tokens": [195, 169]}), Some(API_KEY)),
+    )?;
+    let (status, body) = split_response(&split)?;
+    assert_eq!(status, 200, "{split}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["content"], json!("é"));
+    Ok(())
+}
+
+#[test]
+fn apply_template_honours_add_generation_prompt() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec![], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    for (add_generation_prompt, expect_opener) in [(true, true), (false, false)] {
+        let mut body = chat_body(false, 16);
+        body["add_generation_prompt"] = json!(add_generation_prompt);
+        let response = exchange(addr, &post("/apply-template", &body, Some(API_KEY)))?;
+        let (status, resp_body) = split_response(&response)?;
+        assert_eq!(status, 200, "{response}");
+        let parsed: Value = serde_json::from_str(resp_body)?;
+        let prompt = parsed["prompt"].as_str().unwrap_or_default();
+        let opener = "<|im_start|>assistant\n";
+        if expect_opener {
+            assert!(prompt.contains(opener), "with prompt on: {prompt}");
+        } else {
+            assert!(!prompt.contains(opener), "with prompt off: {prompt}");
+            assert!(
+                prompt.ends_with("<|im_end|>\n"),
+                "with prompt off: {prompt}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn detokenize_replaces_invalid_utf8_like_the_forks_serializer() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec![], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let replacement = "\u{FFFD}";
+    // The vocabulary's single-byte tokens sit at ids equal to their byte value.
+    // Each case is one the fork's nlohmann replace handler defines: the maximal
+    // invalid subsequence becomes one U+FFFD, and a sequence truncated at the end
+    // of the input becomes one U+FFFD for its tail.
+    let cases: &[(&str, &[u32], String)] = &[
+        ("lone continuation byte", &[0x80], replacement.to_string()),
+        (
+            "lead truncated at the end",
+            &[0xE2, 0x82],
+            replacement.to_string(),
+        ),
+        (
+            "overlong encoding",
+            &[0xE0, 0x80, 0x80],
+            replacement.repeat(3),
+        ),
+        (
+            "surrogate encoding",
+            &[0xED, 0xA0, 0x80],
+            replacement.repeat(3),
+        ),
+        (
+            "lead above the U+10FFFF range",
+            &[0xF5],
+            replacement.to_string(),
+        ),
+        ("valid text untouched", &[104, 105], "hi".to_string()),
+    ];
+    for (name, tokens, expected) in cases {
+        let response = exchange(
+            addr,
+            &post("/detokenize", &json!({ "tokens": tokens }), Some(API_KEY)),
+        )?;
+        let (status, body) = split_response(&response)?;
+        assert_eq!(status, 200, "{name}: {response}");
+        let parsed: Value = serde_json::from_str(body)?;
+        assert_eq!(parsed["content"], json!(expected), "{name}");
+    }
     Ok(())
 }
 

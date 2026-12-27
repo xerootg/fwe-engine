@@ -348,6 +348,11 @@ impl SlotEngine for ModelSlot {
             return Err(format!("conversation {seq} has no request"));
         }
         let prev_ubatches = self.conversations[seq].ubatches;
+        let prev_prefilled = self.conversations[seq]
+            .generation
+            .as_ref()
+            .map_or(0, |generation| generation.prefilled_n);
+        let step_started = Instant::now();
         let res = self.engine.bind_conversation(seq).and_then(|()| {
             let ctx = StepContext {
                 settings: &self.settings,
@@ -357,7 +362,7 @@ impl SlotEngine for ModelSlot {
             };
             ctx.step(&mut *self.engine, &mut self.conversations[seq], on_delta)
         });
-        self.collect_step_metrics(seq, prev_ubatches);
+        self.collect_step_metrics(seq, prev_ubatches, prev_prefilled, step_started);
         if res.is_err() {
             // A mid-flight failure invalidates the prefix cache so the conversation's next
             // request cleanly resets runner and accelerator state.
@@ -379,12 +384,9 @@ impl SlotEngine for ModelSlot {
             .generation
             .take()
             .ok_or_else(|| format!("conversation {seq} has no request"))?;
-        if generation.phase != Phase::Finished {
-            conv.committed_tokens.clear();
-            return Err("request did not finish".to_owned());
-        }
-        // `metrics_on_prediction`: the prediction and speculative figures merge on the
-        // final response, only when the request produced at least one token.
+        // `metrics_on_prediction` runs from `slot.release`'s `callback_on_reset`
+        // (server-context.cpp:885-895, :1797-1802) on every release, engine errors
+        // included, whenever the request produced at least one token.
         if generation.generated_tokens > 0 {
             let predicted_us = (generation
                 .t_decode
@@ -398,6 +400,10 @@ impl SlotEngine for ModelSlot {
                 generation.spec_verif_steps,
                 &generation.accepted_per_pos,
             );
+        }
+        if generation.phase != Phase::Finished {
+            conv.committed_tokens.clear();
+            return Err("request did not finish".to_owned());
         }
         Ok(generation.outcome())
     }
@@ -444,9 +450,17 @@ fn resident_state_is_reusable(
 impl ModelSlot {
     /// Merges the accounting one step produced into the pending metrics:
     /// `metrics_post_decode` for the trunk forwards it ran (decode counters over all
-    /// active conversations, as the fork counts every processing slot per ubatch), and
-    /// the prompt figures when prefill completed this step.
-    fn collect_step_metrics(&mut self, seq: SeqId, prev_ubatches: u64) {
+    /// active conversations, as the fork counts every processing slot per ubatch), the
+    /// step's prefilled tokens queued into the global prompt wall-time window
+    /// (`metrics_queue_prompt`, backdated to the step's start), and the cached count
+    /// plus the flush request when prefill completed this step.
+    fn collect_step_metrics(
+        &mut self,
+        seq: SeqId,
+        prev_ubatches: u64,
+        prev_prefilled: usize,
+        step_started: Instant,
+    ) {
         let ubatches = self.conversations[seq].ubatches;
         let delta = ubatches.saturating_sub(prev_ubatches);
         let active: Vec<&Conversation> = self
@@ -466,15 +480,19 @@ impl ModelSlot {
             self.pending
                 .record_ubatch(delta, active.len() as u64, seq_len_max);
         }
-        if let Some(generation) = self.conversations[seq].generation.as_mut()
-            && generation.prompt_stats_ready
-        {
-            generation.prompt_stats_ready = false;
-            self.pending.record_prompt(
-                generation.cache_n as u64,
-                generation.prefilled_n as u64,
-                (generation.prompt_ms * 1000.0) as u64,
-            );
+        if let Some(generation) = self.conversations[seq].generation.as_mut() {
+            // Overlapping prefills share one global wall-time window, so the window's
+            // time is never counted twice (`metrics_queue_prompt`).
+            let newly_prefilled = generation.prefilled_n.saturating_sub(prev_prefilled);
+            if newly_prefilled > 0 {
+                self.pending
+                    .queue_prompt(newly_prefilled as u64, step_started);
+            }
+            if generation.prompt_stats_ready {
+                generation.prompt_stats_ready = false;
+                self.pending.record_prompt_cached(generation.cache_n as u64);
+                self.pending.request_prompt_flush();
+            }
         }
     }
 }

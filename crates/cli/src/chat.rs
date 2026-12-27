@@ -48,6 +48,11 @@ pub(crate) struct ChatCompletionRequest {
     pub(crate) enable_thinking: Option<bool>,
     #[serde(default)]
     pub(crate) chat_template_kwargs: Option<ChatTemplateKwargs>,
+    /// Jinja `add_generation_prompt`: append the assistant opener after the last
+    /// message. Defaults to true (the fork reads it with `json_value(body,
+    /// "add_generation_prompt", true)`, `tools/server/server-common.cpp:1684`).
+    #[serde(default)]
+    pub(crate) add_generation_prompt: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -660,8 +665,10 @@ pub(crate) fn render_qwen38_chat_prompt(
 
     // Close out the final message (and any leading system group when every message is a
     // system message) against the generation template, which can also share its opener
-    // segment with the last message's closing template.
-    let last_boundary = if segs.last().is_some_and(|s| s.parse_special) {
+    // segment with the last message's closing template. Without the generation prompt
+    // the render is a plain continuation: the last message keeps its closing template.
+    let add_generation_prompt = req.add_generation_prompt.unwrap_or(true);
+    let last_boundary = if add_generation_prompt && segs.last().is_some_and(|s| s.parse_special) {
         segs.len() - 1
     } else {
         segs.len()
@@ -673,13 +680,14 @@ pub(crate) fn render_qwen38_chat_prompt(
         message_ends[req.messages.len() - 1] = last_boundary;
     }
 
-    push_template(&mut segs, "<|im_start|>assistant\n");
-    if enable_thinking {
-        push_template(&mut segs, "<think>\n");
-    } else {
-        push_template(&mut segs, "<think>\n\n</think>\n\n");
+    if add_generation_prompt {
+        push_template(&mut segs, "<|im_start|>assistant\n");
+        if enable_thinking {
+            push_template(&mut segs, "<think>\n");
+        } else {
+            push_template(&mut segs, "<think>\n\n</think>\n\n");
+        }
     }
-
     Ok(RenderedChatPrompt {
         segments: segs,
         message_end_segments: message_ends,

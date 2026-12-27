@@ -8,12 +8,12 @@
 //!
 //! | Fork site | What it does | When it is evaluated | Rust counterpart |
 //! |---|---|---|---|
-//! | `server-context.cpp:1921` `metrics.init()` | Records `t_start` (µs since epoch) | Once, when the server context is built | `MetricsState::init` before the listener binds (`mod.rs`) |
+//! | `server-common.h:582-584` `server_metrics::init`, called at `server-context.cpp:1921` | Records `t_start = ggml_time_us()` — CLOCK_MONOTONIC microseconds since boot (`ggml.c:578-585`), not epoch time | Once, when the server context is built | `MetricsState::init` before the listener binds (`mod.rs`). Declared delta: fwe records µs since the Unix epoch; the fork sends its monotonic-since-boot value under the same `Process-Start-Time-Unix` header name (`server-context.cpp:7007`) |
 //! | `server-common.h:540-610` `server_metrics` + `bucket` | `bucket.add(n, steps, t_us)`; `n_per_second() = steps / time * 1e6` with `0.0` when `time == 0`; `add_prompt(n, t_us)` adds to `prompt` and `prompt_bucket` with `steps = n`; `add_prompt_cached`; `reset_bucket` clears only the two rate buckets | On each accounting call | `Bucket` / `MetricsState` in this file, same field-for-field math |
-//! | `server-context.cpp:6300` `metrics_queue_prompt`, called at `:4328` (prompt pieces), `:5535` (prompt tokens), `:6349` (per prompt token in the ubatch); `t_prompt_start = t_decode_start` on the first queue | Queues prompt token counts until the batch compute is known | At batch submit, before the decode is synchronized | `Generation.prompt_ms` is taken when prefill completes (`slot.rs` `prefill_chunk` tail), flushed by `ModelSlot::step` into its pending `MetricsState` |
-//! | `server-context.cpp:6311` `metrics_flush_prompt`, called at `:4329`, `:6353` (the ubatch has output, i.e. the last prompt ubatch), `:6375` (`metrics_flush_idle` at `:4374`) | Adds the queued prompt tokens and wall time to `prompt` + `prompt_bucket` | After the context is synchronized | Flushed once per request at prefill completion (the same point in the request the fork flushes at: the last prompt ubatch). Declared delta: a request that never finishes prefill contributes no prompt stats (the fork's idle-flush path adds them when all slots go idle) |
+//! | `server-context.cpp:6302-6311` `metrics_queue_prompt`, called at `:4328` (prompt pieces), `:5535` (mtmd chunk), `:6349` (per prompt ubatch); the first queue backdates `t_prompt_start` to `t_decode_start` (`metrics_pre_decode` `:6294-6298`, before the batch submits) | Queues processed prompt tokens into one global wall-time window | At batch submit, before the decode is synchronized | `MetricsState::queue_prompt`, called from `ModelSlot::collect_step_metrics` after each step that prefilled tokens, backdated to the step's start (the fork backdates to the decode batch's start); the fake engine queues its prefill steps the same way. Declared delta: fwe queues per step (one conversation per step), the fork per batch (all slots' prompt tokens in one ubatch) |
+//! | `server-context.cpp:6313-6319` `metrics_flush_prompt`, called at `:4329` (prompt pieces), `:6351-6354` (the ubatch has output, i.e. a prefill completed), and `metrics_flush_idle` `:6357-6365` at `:4374` (all slots idle) | Adds the queued prompt tokens and the window's wall time to `prompt` + `prompt_bucket`, closing the window | After the context is synchronized | `MetricsState::settle_prompt_window`, called by the worker after every drain merge: a completed prefill sets the flush flag (the `:6353` point), and the window also closes when no conversation is prefilling (the `metrics_flush_idle` point). Declared delta: the fork splits the wall time at every flush, so two prefills completing in the same fwe drain round fold into one window |
 //! | `server-context.cpp:5414` `metrics.add_prompt_cached(n_past)` | Counts tokens reused from the prefix cache | At prompt submission, `n_past` = the reused prefix | `Generation.cache_n`, flushed together with the prompt stats |
-//! | `server-context.cpp:6319-6327` `metrics_post_decode`, called at `:5873` after every successful `llama_decode` ubatch (prompt and generation tokens share one batch): `n_decode++`; per slot, `is_processing()` adds to `n_busy_slots` and `slot.prompt.n_tokens()` feeds `n_tokens_max` | Per-ubatch decode accounting | After each ubatch succeeds | `ModelSlot::step` after each successful step that ran a trunk forward (`Conversation.ubatches` delta): `n_decode += delta`, `n_busy_slots += delta * active conversations`, `n_tokens_max = max` over active conversations of `prompt_tokens.len() + generated_tokens`. Declared delta: the fork reads each slot's resident length per ubatch; fwe reads the request's full prompt plus generated tokens — the maximum converges to the same value. Draft-side MTP forwards count nothing, matching the `n_decode_total` HELP text ("excluding speculative decoding") |
+//! | `server-context.cpp:6319-6327` `metrics_post_decode`, called at `:5873` after every successful `llama_decode` ubatch (prompt and generation tokens share one batch): `n_decode++`; per slot, `is_processing()` adds to `n_busy_slots` and `slot.prompt.n_tokens()` feeds `n_tokens_max` | Per-ubatch decode accounting | After each ubatch succeeds | `ModelSlot::step` after each successful step that ran a trunk forward (`Conversation.ubatches` delta): `n_decode += delta`, `n_busy_slots += delta * active conversations`, `n_tokens_max = max` over active conversations of `prompt_tokens.len() + generated_tokens`. Declared delta: the fork samples `slot.prompt.n_tokens()` (the resident sequence, `server-slot-sched.h:43-45`) over ALL slots including idle resident KV (`server-context.cpp:6322-6327`), and a slot's sampled token joins the resident sequence only when the next batch is built (`handle_last_sampled_token`, `server-context.cpp:806-811, :863`) — so the fork's maximum for a completed request is `prompt + n_gen − 1`. fwe reads `prompt_tokens.len() + generated_tokens` over active conversations, which is exactly `prompt + n_gen` — always one higher than the fork for a completed request. Draft-side MTP forwards count nothing, matching the `n_decode_total` HELP text ("excluding speculative decoding") |
 //! | `server-context.cpp:6381-6394` `metrics_on_prediction`, called at `:1800` on the final response when `stats.n_gen > 0` | `predict` + `predict_bucket` add `(n_gen, n_gen_steps(), t_gen_us)`; draft stats and `n_accepted_per_pos` merge from the slot | Once per request, on its final response | `ModelSlot::retire` on `Finished`, from `Generation` counters |
 //! | `server-common.h:470-527` slot stats: `n_gen_steps() = n_gen - 1` (the first token's logits come from the prompt batch); `t_gen_us() = max(1, t_gen_last - t_prompt_last)` | Predict rate uses decode steps, not tokens, so the "free" first token does not inflate it | Per request | `steps = generated_tokens - 1` (saturating); `t_us = predicted_ms * 1000` without the `max(1, …)` — a zero time still yields a zero rate through the `time == 0` guard (declared delta) |
 //! | `server-context.cpp:5022` `n_draft_tokens += draft.size()` (per draft round, before the verify ubatch); `:6153` `n_draft_accepted += n_accepted`; `:6154` `n_draft_verif_steps += 1`; `:6158` `n_accepted_per_pos.resize(common_speculative_n_max(...))`; `:6161` `n_accepted_per_pos[i]++` for `i < n_accepted` | Speculative accounting per verification round | At each draft-and-verify round | `decode_speculative` after `run_verify_batch`: `n_draft_tokens += m`, `n_draft_accepted += accepted`, `n_draft_verif_steps += 1`, `n_accepted_per_pos[i]++` for `i < accepted`, resized to the configured maximum draft count |
@@ -31,7 +31,7 @@
 //! query for `llamacpp:kv_cache_usage_ratio` comes back empty against the fork too, which
 //! emits no such metric.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// A count/steps/time triple (`server_metrics::bucket`).
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -60,6 +60,16 @@ impl Bucket {
     }
 }
 
+/// One open wall-time window over processed prompt tokens (`t_prompt_start` +
+/// `n_prompt_queued`, `server-context.cpp:1362-1364`): the first queue opens it at the
+/// decode batch's start, later queues join it, and a flush adds the whole window to the
+/// prompt accounting and closes it.
+#[derive(Debug, Clone, PartialEq)]
+struct PromptWindow {
+    started: Instant,
+    tokens: u64,
+}
+
 /// Cumulative and per-scrape-window server metrics, field-for-field the fork's
 /// `server_metrics` (`server-common.h:540`).
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -78,6 +88,11 @@ pub(super) struct MetricsState {
     n_draft_accepted: u64,
     n_draft_verif_steps: u64,
     n_accepted_per_pos: Vec<u64>,
+    /// The open global prompt wall-time window (`t_prompt_start` + `n_prompt_queued`).
+    prompt_window: Option<PromptWindow>,
+    /// A prefill completed and asked for the window to close (`metrics_flush_prompt`
+    /// at the ubatch with output).
+    prompt_window_flush: bool,
 }
 
 impl MetricsState {
@@ -102,14 +117,51 @@ impl MetricsState {
         self.n_tokens_max = self.n_tokens_max.max(seq_len_max);
     }
 
-    /// Adds one request's prompt figures at prefill completion (`metrics_flush_prompt`):
-    /// `cached` reused tokens and `processed` tokens over `t_us`. A zero processed count
-    /// adds no prompt time, as the fork's `metrics_queue_prompt` skips empty queues.
-    pub(super) fn record_prompt(&mut self, cached: u64, processed: u64, t_us: u64) {
+    /// Queues processed prompt tokens into the global wall-time window
+    /// (`metrics_queue_prompt`, `server-context.cpp:6302-6311`): the first queue opens
+    /// the window at `started` (the fork backdates it to the decode batch's start), a
+    /// zero count queues nothing, later queues join the open one.
+    pub(super) fn queue_prompt(&mut self, tokens: u64, started: Instant) {
+        if tokens == 0 {
+            return;
+        }
+        match &mut self.prompt_window {
+            Some(window) => {
+                window.started = window.started.min(started);
+                window.tokens += tokens;
+            }
+            None => self.prompt_window = Some(PromptWindow { started, tokens }),
+        }
+    }
+
+    /// Marks that a prefill completed, so the window closes at this drain even while
+    /// other requests are still prefilling (`metrics_flush_prompt` at the ubatch with
+    /// output, `server-context.cpp:6351-6354`).
+    pub(super) fn request_prompt_flush(&mut self) {
+        self.prompt_window_flush = true;
+    }
+
+    /// Adds one request's reused-token count (`metrics.add_prompt_cached`,
+    /// `server-context.cpp:5414`).
+    pub(super) fn record_prompt_cached(&mut self, cached: u64) {
         self.n_prompt_cached += cached;
-        if processed > 0 {
-            self.prompt.add(processed, processed, t_us);
-            self.prompt_bucket.add(processed, processed, t_us);
+    }
+
+    /// Adds one closed window's tokens and wall time to the prompt accounting
+    /// (`metrics.add_prompt`).
+    fn add_prompt_window(&mut self, tokens: u64, t_us: u64) {
+        self.prompt.add(tokens, tokens, t_us);
+        self.prompt_bucket.add(tokens, tokens, t_us);
+    }
+
+    /// Closes the prompt window when a prefill completed or everything went idle
+    /// (`metrics_flush_prompt` + `metrics_flush_idle`, `server-context.cpp:6313-6319`,
+    /// `:6357-6365`): the queued tokens and the window's wall time join the prompt
+    /// accounting. Called after every worker drain.
+    pub(super) fn settle_prompt_window(&mut self, all_idle: bool) {
+        let flush = std::mem::take(&mut self.prompt_window_flush) || all_idle;
+        if flush && let Some(window) = self.prompt_window.take() {
+            self.add_prompt_window(window.tokens, window.started.elapsed().as_micros() as u64);
         }
     }
 
@@ -148,7 +200,7 @@ impl MetricsState {
     }
 
     /// Merges a worker's accumulated delta into the shared state.
-    pub(super) fn merge(&mut self, other: MetricsState) {
+    pub(super) fn merge(&mut self, mut other: MetricsState) {
         self.prompt = add_buckets(&self.prompt, &other.prompt);
         self.predict = add_buckets(&self.predict, &other.predict);
         self.prompt_bucket = add_buckets(&self.prompt_bucket, &other.prompt_bucket);
@@ -172,6 +224,17 @@ impl MetricsState {
         {
             *dst += src;
         }
+        // A window still open in the delta joins the open one here, so overlapping
+        // prefills share one wall-time window across drains.
+        match (&mut self.prompt_window, other.prompt_window.take()) {
+            (Some(window), Some(incoming)) => {
+                window.started = window.started.min(incoming.started);
+                window.tokens += incoming.tokens;
+            }
+            (None, Some(incoming)) => self.prompt_window = Some(incoming),
+            (Some(_), None) | (None, None) => {}
+        }
+        self.prompt_window_flush |= other.prompt_window_flush;
     }
 
     /// Renders the Prometheus text exposition and then clears the rate buckets, so the
@@ -395,7 +458,8 @@ mod tests {
     fn render_matches_the_fork_names_types_and_help_lines_byte_for_byte() {
         let mut m = MetricsState::default();
         m.init();
-        m.record_prompt(4, 10, 500_000);
+        m.record_prompt_cached(4);
+        m.add_prompt_window(10, 500_000);
         m.n_decode = 3;
         m.n_busy_slots = 5;
         m.n_tokens_max = 128;
@@ -484,7 +548,7 @@ mod tests {
     #[test]
     fn render_resets_the_rate_buckets_but_keeps_the_cumulative_counters() {
         let mut m = MetricsState::default();
-        m.record_prompt(0, 10, 500_000);
+        m.add_prompt_window(10, 500_000);
         m.add_prediction(7, 600_000, 0, 0, 0, &[]);
         let first = m.render_and_reset_bucket(0, 0);
         assert!(first.contains("llamacpp:prompt_tokens_seconds 20\n"));
@@ -500,14 +564,14 @@ mod tests {
     #[test]
     fn merge_adds_buckets_counters_and_widens_the_position_series() {
         let mut base = MetricsState::default();
-        base.record_prompt(0, 10, 1_000_000);
+        base.add_prompt_window(10, 1_000_000);
         base.n_decode = 5;
         base.n_busy_slots = 6;
         base.n_tokens_max = 100;
         base.add_prediction(4, 500_000, 3, 2, 1, &[1, 1]);
 
         let mut delta = MetricsState::default();
-        delta.record_prompt(0, 7, 500_000);
+        delta.add_prompt_window(7, 500_000);
         delta.n_decode = 2;
         delta.n_busy_slots = 3;
         delta.n_tokens_max = 250;
@@ -524,5 +588,80 @@ mod tests {
         assert_eq!(base.n_draft_accepted, 4);
         assert_eq!(base.n_draft_verif_steps, 2);
         assert_eq!(base.n_accepted_per_pos, vec![2, 2, 1]);
+        // The predict bucket merges with the prompt one, so the throughput gauge
+        // keeps working across drains.
+        let text = base.render_and_reset_bucket(0, 0);
+        let rate = text
+            .lines()
+            .find_map(|line| line.strip_prefix("llamacpp:predicted_tokens_seconds "))
+            .unwrap_or("missing");
+        assert!(
+            rate.parse::<f64>().unwrap_or(0.0) > 0.0,
+            "the merged predict bucket drives the throughput gauge:\n{text}"
+        );
+    }
+
+    #[test]
+    fn prompt_window_covers_overlapping_queues_once_and_settles_on_flush_or_idle() {
+        let mut m = MetricsState::default();
+        let t0 = Instant::now();
+        // Two prefills queue into one window; the earliest start wins and a zero count
+        // queues nothing (`metrics_queue_prompt` skips empty queues).
+        m.queue_prompt(10, t0);
+        m.queue_prompt(6, t0 + std::time::Duration::from_millis(5));
+        m.queue_prompt(0, t0);
+        // No flush request and nothing idle: the window stays open.
+        m.settle_prompt_window(false);
+        assert_eq!(m.prompt.count, 0);
+
+        // A completed prefill closes the window from the earliest queue's start.
+        m.request_prompt_flush();
+        m.settle_prompt_window(false);
+        assert_eq!(m.prompt.count, 16);
+        assert!(m.prompt.time > 0, "the window's wall time is accounted");
+        assert!(m.prompt_window.is_none());
+
+        // A request that never finishes prefill still settles when everything goes idle
+        // (`metrics_flush_idle`).
+        let t1 = Instant::now();
+        m.queue_prompt(3, t1 - std::time::Duration::from_millis(2));
+        m.settle_prompt_window(true);
+        assert_eq!(m.prompt.count, 19);
+        assert!(!m.prompt_window_flush, "the flush flag does not linger");
+
+        // A zero-token queue opens no window, so a prefill step that processed
+        // nothing adds no wall time.
+        let t2 = Instant::now();
+        m.queue_prompt(0, t2);
+        assert!(
+            m.prompt_window.is_none(),
+            "a zero-token queue opens no window"
+        );
+    }
+
+    #[test]
+    fn merge_joins_open_prompt_windows_and_keeps_the_earliest_start() {
+        let t0 = Instant::now();
+        let mut base = MetricsState::default();
+        base.queue_prompt(10, t0);
+        let mut delta = MetricsState::default();
+        delta.queue_prompt(6, t0 - std::time::Duration::from_millis(5));
+        delta.request_prompt_flush();
+        base.merge(delta);
+        assert_eq!(
+            base.prompt_window.as_ref().map(|window| window.tokens),
+            Some(16),
+            "the merged window stays open"
+        );
+        assert!(
+            base.prompt_window
+                .as_ref()
+                .is_some_and(|window| window.started < t0),
+            "the earliest start wins"
+        );
+        assert!(
+            base.prompt_window_flush,
+            "a flush request survives the merge"
+        );
     }
 }
