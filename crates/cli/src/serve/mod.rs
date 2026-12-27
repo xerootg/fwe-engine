@@ -22,7 +22,9 @@ use fwe_formats::tokenizer::BpeTokenizer;
 use serde_json::json;
 
 use crate::chat::{ChatDialect, select_chat_dialect};
-use crate::engine::{ComputePlacement, LoadedEngine, ModelCheckpoint, ModelLoaderRegistry};
+use crate::engine::{
+    ComputePlacement, EngineLoadOptions, LoadedEngine, ModelCheckpoint, ModelLoaderRegistry,
+};
 use crate::gguf_model::FpgaSplitConfig;
 
 #[cfg(test)]
@@ -407,15 +409,17 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     } = registry.load_opened(
         &arch,
         checkpoint,
-        threads,
-        max_seq_len,
-        kv_precision,
-        gpu_vram_bytes,
-        fpga_cfg.as_ref(),
-        use_speculative,
-        !no_cuda_qsa,
-        false,
-        None,
+        EngineLoadOptions {
+            threads,
+            max_seq_len,
+            kv_precision,
+            gpu_vram_bytes,
+            fpga_cfg: fpga_cfg.as_ref(),
+            use_speculative,
+            accel_qsa: !no_cuda_qsa,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
     )?;
     let order_id = serve_order_id(compute_placement);
     let load_secs = t_load.elapsed().as_secs_f64();

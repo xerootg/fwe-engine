@@ -4001,7 +4001,7 @@ pub(crate) mod tests {
     use fwe_runtime::qwen4_model::Qwen4Runner;
     use fwe_runtime::runner::{DraftHead, ModelRunner};
 
-    use crate::engine::load_engine;
+    use crate::engine::{EngineLoadOptions, load_engine};
     use crate::gguf_model::FpgaSplitConfig;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -4722,28 +4722,32 @@ pub(crate) mod tests {
             // Verify EngineHandle auto-detection and speculative verify/commit exactness vs K=1!
             let mut plain_eng = load_engine(
                 &shard1,
-                2,
-                48,
-                Some(KvPrecision::F32),
-                0,
-                None,
-                false,
-                true,
-                false,
-                None,
+                EngineLoadOptions {
+                    threads: 2,
+                    max_seq_len: 48,
+                    kv_precision: Some(KvPrecision::F32),
+                    gpu_vram_bytes: 0,
+                    fpga_cfg: None,
+                    use_speculative: false,
+                    accel_qsa: true,
+                    mmap_release_after_use: false,
+                    expert_store: None,
+                },
             )?
             .engine;
             let mut spec_eng = load_engine(
                 &shard1,
-                2,
-                48,
-                Some(KvPrecision::F32),
-                0,
-                None,
-                true,
-                true,
-                false,
-                None,
+                EngineLoadOptions {
+                    threads: 2,
+                    max_seq_len: 48,
+                    kv_precision: Some(KvPrecision::F32),
+                    gpu_vram_bytes: 0,
+                    fpga_cfg: None,
+                    use_speculative: true,
+                    accel_qsa: true,
+                    mmap_release_after_use: false,
+                    expert_store: None,
+                },
             )?
             .engine;
             assert_eq!(plain_eng.arch_label(), "qwen4exp");
@@ -5560,15 +5564,17 @@ pub(crate) mod tests {
             // The engine loads a Qwen4 model with an FPGA config and reports the placement.
             let eng = load_engine(
                 &fx.gpath,
-                2,
-                16,
-                Some(KvPrecision::F32),
-                0,
-                Some(&cfg),
-                false,
-                true,
-                false,
-                None,
+                EngineLoadOptions {
+                    threads: 2,
+                    max_seq_len: 16,
+                    kv_precision: Some(KvPrecision::F32),
+                    gpu_vram_bytes: 0,
+                    fpga_cfg: Some(&cfg),
+                    use_speculative: false,
+                    accel_qsa: true,
+                    mmap_release_after_use: false,
+                    expert_store: None,
+                },
             )?
             .engine;
             assert!(

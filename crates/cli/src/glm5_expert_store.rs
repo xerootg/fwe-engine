@@ -721,8 +721,8 @@ impl BankedExperts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::ModelLoaderRegistry;
     use crate::engine::tests::StoreLoader;
+    use crate::engine::{EngineLoadOptions, ModelLoaderRegistry};
     use crate::glm5_model::tests::{GoldenPrompt, parse_golden_prompts};
     use crate::{GenerateReport, run_generate};
     use fwe_formats::expert_store::{StoreLayout, write_store_file};
@@ -1021,15 +1021,17 @@ mod tests {
             Ok(
                 match registry.load_path(
                     &fixture.gguf,
-                    1,
-                    16,
-                    None,
-                    0,
-                    None,
-                    false,
-                    true,
-                    false,
-                    Some(&options),
+                    EngineLoadOptions {
+                        threads: 1,
+                        max_seq_len: 16,
+                        kv_precision: None,
+                        gpu_vram_bytes: 0,
+                        fpga_cfg: None,
+                        use_speculative: false,
+                        accel_qsa: true,
+                        mmap_release_after_use: false,
+                        expert_store: Some(&options),
+                    },
                 ) {
                     Ok(_) => "loaded".to_owned(),
                     Err(err) => err.to_string(),
@@ -1082,15 +1084,17 @@ mod tests {
             ExpertStoreOptions::new(fixture.store.clone(), None, Some(records(9)?), false)?;
         let why = match other.load_path(
             &qwen,
-            1,
-            16,
-            None,
-            0,
-            None,
-            false,
-            true,
-            false,
-            Some(&options),
+            EngineLoadOptions {
+                threads: 1,
+                max_seq_len: 16,
+                kv_precision: None,
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: Some(&options),
+            },
         ) {
             Ok(_) => "loaded".to_owned(),
             Err(err) => err.to_string(),
