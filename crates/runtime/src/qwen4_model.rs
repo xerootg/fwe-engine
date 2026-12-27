@@ -2633,11 +2633,11 @@ impl Qwen4Runner {
         Ok(())
     }
 
-    /// QSA for `k` columns with the layer's KV and indexer state on the accelerator (or latched to
+    /// QSA for `k` columns with the layer's KV or indexer state on the accelerator (or latched to
     /// it): one accelerator call scores every column's indexer query, the host picks each column's
     /// blocks from the cache state that existed when that column was the newest token, and one
-    /// accelerator call appends all `k` tokens and attends every column. The MTP head runs here
-    /// with `k == 1`. When the accelerator declines, the columns run on the host one by one.
+    /// accelerator call appends all `k` tokens and attends every column. When the accelerator
+    /// declines, the columns run on the host one by one.
     fn run_qsa_accel_columns<W: Qwen4WeightProvider + ?Sized>(
         &mut self,
         weights: &mut W,

@@ -31,19 +31,11 @@ use fwe_core::tensor::MAX_BATCH_COLUMNS;
 
 use crate::pool::RowWorkerPool;
 #[cfg(target_arch = "x86_64")]
-use crate::simd_x86::has_avx2_fma;
+use crate::simd_x86::{DisjointMutF32Ptr, all_finite_avx2, has_avx2_fma};
 
 /// Number of pooled blocks scored per worker task in `execute_qsa_indexer_scores`.
 #[cfg(target_arch = "x86_64")]
 const INDEXER_BLOCK_TILE: usize = 32;
-
-#[cfg(target_arch = "x86_64")]
-struct MutF32Ptr(*mut f32);
-
-// SAFETY: Every worker task indexes disjoint `(col, block_tile)` or `(col, query_head)` slices
-// validated before dispatch; no two threads ever alias overlapping elements.
-#[cfg(target_arch = "x86_64")]
-unsafe impl Sync for MutF32Ptr {}
 
 /// Scores `columns` against `pooled_k` in parallel across `RowWorkerPool` using AVX2 + FMA with
 /// zero heap allocations, matching `execute_qsa_indexer_scores_reference` bit for bit.
@@ -145,7 +137,7 @@ fn execute_qsa_indexer_scores_x86(
     }
 
     let scale = 1.0_f32 / (head_dim as f32).sqrt();
-    let scores_ptr = MutF32Ptr(scores_out.as_mut_ptr());
+    let scores_ptr = DisjointMutF32Ptr(scores_out.as_mut_ptr());
     let non_finite = AtomicBool::new(false);
     let prefix_slice = &tile_prefix[..=columns.len()];
 
@@ -405,8 +397,8 @@ fn execute_sparse_gqa_columns_x86(
 
     let scale = 1.0_f32 / (head_dim as f32).sqrt();
     let raw_storage = kv_cache.raw_storage();
-    let scores_ptr = MutF32Ptr(scores_scratch.as_mut_ptr());
-    let output_ptr = MutF32Ptr(output.as_mut_ptr());
+    let scores_ptr = DisjointMutF32Ptr(scores_scratch.as_mut_ptr());
+    let output_ptr = DisjointMutF32Ptr(output.as_mut_ptr());
     let non_finite = AtomicBool::new(false);
 
     let run_head = |task_id: usize| {
@@ -458,12 +450,6 @@ fn execute_sparse_gqa_columns_x86(
         return Err(AttentionError::Math(MathError::NonFiniteValue));
     }
     Ok(())
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn all_finite_avx2(slice: &[f32]) -> bool {
-    slice.iter().all(|v| v.is_finite())
 }
 
 #[cfg(target_arch = "x86_64")]

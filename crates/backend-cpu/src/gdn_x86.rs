@@ -23,7 +23,7 @@ use fwe_core::tensor::MAX_BATCH_COLUMNS;
 
 use crate::pool::RowWorkerPool;
 #[cfg(target_arch = "x86_64")]
-use crate::simd_x86::has_avx2_fma;
+use crate::simd_x86::{DisjointMutF32Ptr, all_finite_avx2, has_avx2_fma};
 
 /// Maximum value heads handled by stack-allocated per-column discretization tables.
 #[cfg(target_arch = "x86_64")]
@@ -36,14 +36,6 @@ const MAX_GDN_HEAD_DIM: usize = 256;
 /// Channels grouped per worker task during `k`-column depthwise causal `Conv1d + SiLU`.
 #[cfg(target_arch = "x86_64")]
 const CONV_CHANNEL_TILE: usize = 64;
-
-#[cfg(target_arch = "x86_64")]
-struct MutF32Ptr(*mut f32);
-
-// SAFETY: Every worker task indexes disjoint channel or value-head sub-slices validated before
-// dispatch; no two threads ever alias overlapping elements.
-#[cfg(target_arch = "x86_64")]
-unsafe impl Sync for MutF32Ptr {}
 
 /// Executes `job` using multi-threaded AVX2 + FMA channel/head tiling when supported, falling back
 /// cleanly to `job.execute_reference()` otherwise.
@@ -213,7 +205,7 @@ fn execute_gdn_columns_x86(
     //    cleanly with both `conv_window` and `recurrent_state` untouched.
     let conv_tiles = conv_dim.div_ceil(CONV_CHANNEL_TILE);
     let conv_scratch = &mut job.mixed_conv_scratch[..k * conv_dim];
-    let conv_scratch_ptr = MutF32Ptr(conv_scratch.as_mut_ptr());
+    let conv_scratch_ptr = DisjointMutF32Ptr(conv_scratch.as_mut_ptr());
     let conv_non_finite = AtomicBool::new(false);
     let mixed_qkv_in = job.mixed_qkv_in;
     let conv_weight = job.conv_weight;
@@ -253,13 +245,13 @@ fn execute_gdn_columns_x86(
     //    the `nv` independent value heads (`vh in 0..nv`), keeping each head's `dk * dv` state
     //    resident in L2 cache across the entire batch.
     let head_state_elems = dk * dv;
-    let rec_ptr = MutF32Ptr(recurrent_state.as_mut_ptr());
-    let out_ptr = MutF32Ptr(job.output.as_mut_ptr());
+    let rec_ptr = DisjointMutF32Ptr(recurrent_state.as_mut_ptr());
+    let out_ptr = DisjointMutF32Ptr(job.output.as_mut_ptr());
     let snap_col = job.snapshot.as_ref().map(|s| s.col);
     let snap_rec_ptr = job
         .snapshot
         .as_mut()
-        .map(|s| MutF32Ptr(s.recurrent_state.as_mut_ptr()));
+        .map(|s| DisjointMutF32Ptr(s.recurrent_state.as_mut_ptr()));
     let mixed_conv_ro: &[f32] = conv_scratch;
     let z = job.z;
     let norm_weight = job.norm_weight;
@@ -384,12 +376,6 @@ fn advance_conv_window_in_place(
             }
         }
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn all_finite_avx2(slice: &[f32]) -> bool {
-    slice.iter().all(|v| v.is_finite())
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -615,103 +601,106 @@ mod tests {
                 let z: Vec<f32> = (0..k * val_dim).map(|_| next_f32(&mut rng, 1.4)).collect();
                 let a: Vec<f32> = (0..k * nv).map(|_| next_f32(&mut rng, 2.0)).collect();
                 let b: Vec<f32> = (0..k * nv).map(|_| next_f32(&mut rng, 2.0)).collect();
-                let snap_col = if k == 1 { 0 } else { k / 2 };
+                let snap_cols: &[usize] = if k == 1 { &[0] } else { &[0, k / 2, k - 1] };
 
-                let mut ref_state = GdnLayerState::new_boxed(spec)?;
-                ref_state.restore_state(&init_conv, &init_rec)?;
-                let mut ref_scratch = vec![0.0_f32; conv_dim];
-                let mut ref_out = vec![0.0_f32; k * val_dim];
-                let mut ref_snap_conv = vec![0.0_f32; conv_dim * conv_k];
-                let mut ref_snap_rec = vec![0.0_f32; nv * dk * dv];
-                {
-                    let mut ref_job = GdnColumnsJob {
-                        state: &mut ref_state,
-                        k,
-                        mixed_qkv_in: &qkv,
-                        z: &z,
-                        a: &a,
-                        b: &b,
-                        conv_weight: &conv_w,
-                        a_param: &a_param,
-                        dt_bias: &dt_bias,
-                        norm_weight: &norm_w,
-                        decay_convention: decay_conv,
-                        head_mapping: head_map,
-                        gate_act,
-                        rms_norm_eps: 1e-6,
-                        snapshot: Some(GdnSnapshotOut {
-                            col: snap_col,
-                            conv_window: &mut ref_snap_conv,
-                            recurrent_state: &mut ref_snap_rec,
-                        }),
-                        mixed_conv_scratch: &mut ref_scratch,
-                        output: &mut ref_out,
-                    };
-                    ref_job.execute_reference()?;
-                }
-
-                for threads in [1usize, 4, 16] {
-                    let mut backend = CpuBackend::host_ddr5_profile_with_threads(64, threads)?;
-                    let mut got_state = GdnLayerState::new_boxed(spec)?;
-                    got_state.restore_state(&init_conv, &init_rec)?;
-                    let mut got_scratch = vec![0.0_f32; k * conv_dim];
-                    let mut got_out = vec![0.0_f32; k * val_dim];
-                    let mut got_snap_conv = vec![0.0_f32; conv_dim * conv_k];
-                    let mut got_snap_rec = vec![0.0_f32; nv * dk * dv];
-
-                    let mut job = GdnColumnsJob {
-                        state: &mut got_state,
-                        k,
-                        mixed_qkv_in: &qkv,
-                        z: &z,
-                        a: &a,
-                        b: &b,
-                        conv_weight: &conv_w,
-                        a_param: &a_param,
-                        dt_bias: &dt_bias,
-                        norm_weight: &norm_w,
-                        decay_convention: decay_conv,
-                        head_mapping: head_map,
-                        gate_act,
-                        rms_norm_eps: 1e-6,
-                        snapshot: Some(GdnSnapshotOut {
-                            col: snap_col,
-                            conv_window: &mut got_snap_conv,
-                            recurrent_state: &mut got_snap_rec,
-                        }),
-                        mixed_conv_scratch: &mut got_scratch,
-                        output: &mut got_out,
-                    };
-                    backend.execute_gdn_columns(&mut job)?;
-
-                    for (idx, (&g, &w)) in got_out.iter().zip(&ref_out).enumerate() {
-                        assert_eq!(
-                            g.to_bits(),
-                            w.to_bits(),
-                            "out mismatch k={k} threads={threads} idx={idx}"
-                        );
-                    }
-                    for (idx, (&g, &w)) in got_state
-                        .conv_window()
-                        .iter()
-                        .zip(ref_state.conv_window())
-                        .enumerate()
+                for &snap_col in snap_cols {
+                    let mut ref_state = GdnLayerState::new_boxed(spec)?;
+                    ref_state.restore_state(&init_conv, &init_rec)?;
+                    let mut ref_scratch = vec![0.0_f32; conv_dim];
+                    let mut ref_out = vec![0.0_f32; k * val_dim];
+                    let mut ref_snap_conv = vec![0.0_f32; conv_dim * conv_k];
+                    let mut ref_snap_rec = vec![0.0_f32; nv * dk * dv];
                     {
-                        assert_eq!(g.to_bits(), w.to_bits(), "conv_window idx={idx}");
+                        let mut ref_job = GdnColumnsJob {
+                            state: &mut ref_state,
+                            k,
+                            mixed_qkv_in: &qkv,
+                            z: &z,
+                            a: &a,
+                            b: &b,
+                            conv_weight: &conv_w,
+                            a_param: &a_param,
+                            dt_bias: &dt_bias,
+                            norm_weight: &norm_w,
+                            decay_convention: decay_conv,
+                            head_mapping: head_map,
+                            gate_act,
+                            rms_norm_eps: 1e-6,
+                            snapshot: Some(GdnSnapshotOut {
+                                col: snap_col,
+                                conv_window: &mut ref_snap_conv,
+                                recurrent_state: &mut ref_snap_rec,
+                            }),
+                            mixed_conv_scratch: &mut ref_scratch,
+                            output: &mut ref_out,
+                        };
+                        ref_job.execute_reference()?;
                     }
-                    for (idx, (&g, &w)) in got_state
-                        .recurrent_state()
-                        .iter()
-                        .zip(ref_state.recurrent_state())
-                        .enumerate()
-                    {
-                        assert_eq!(g.to_bits(), w.to_bits(), "recurrent_state idx={idx}");
-                    }
-                    for (idx, (&g, &w)) in got_snap_conv.iter().zip(&ref_snap_conv).enumerate() {
-                        assert_eq!(g.to_bits(), w.to_bits(), "snap_conv idx={idx}");
-                    }
-                    for (idx, (&g, &w)) in got_snap_rec.iter().zip(&ref_snap_rec).enumerate() {
-                        assert_eq!(g.to_bits(), w.to_bits(), "snap_rec idx={idx}");
+
+                    for threads in [1usize, 4, 16] {
+                        let mut backend = CpuBackend::host_ddr5_profile_with_threads(64, threads)?;
+                        let mut got_state = GdnLayerState::new_boxed(spec)?;
+                        got_state.restore_state(&init_conv, &init_rec)?;
+                        let mut got_scratch = vec![0.0_f32; k * conv_dim];
+                        let mut got_out = vec![0.0_f32; k * val_dim];
+                        let mut got_snap_conv = vec![0.0_f32; conv_dim * conv_k];
+                        let mut got_snap_rec = vec![0.0_f32; nv * dk * dv];
+
+                        let mut job = GdnColumnsJob {
+                            state: &mut got_state,
+                            k,
+                            mixed_qkv_in: &qkv,
+                            z: &z,
+                            a: &a,
+                            b: &b,
+                            conv_weight: &conv_w,
+                            a_param: &a_param,
+                            dt_bias: &dt_bias,
+                            norm_weight: &norm_w,
+                            decay_convention: decay_conv,
+                            head_mapping: head_map,
+                            gate_act,
+                            rms_norm_eps: 1e-6,
+                            snapshot: Some(GdnSnapshotOut {
+                                col: snap_col,
+                                conv_window: &mut got_snap_conv,
+                                recurrent_state: &mut got_snap_rec,
+                            }),
+                            mixed_conv_scratch: &mut got_scratch,
+                            output: &mut got_out,
+                        };
+                        backend.execute_gdn_columns(&mut job)?;
+
+                        for (idx, (&g, &w)) in got_out.iter().zip(&ref_out).enumerate() {
+                            assert_eq!(
+                                g.to_bits(),
+                                w.to_bits(),
+                                "out mismatch k={k} snap={snap_col} threads={threads} idx={idx}"
+                            );
+                        }
+                        for (idx, (&g, &w)) in got_state
+                            .conv_window()
+                            .iter()
+                            .zip(ref_state.conv_window())
+                            .enumerate()
+                        {
+                            assert_eq!(g.to_bits(), w.to_bits(), "conv_window idx={idx}");
+                        }
+                        for (idx, (&g, &w)) in got_state
+                            .recurrent_state()
+                            .iter()
+                            .zip(ref_state.recurrent_state())
+                            .enumerate()
+                        {
+                            assert_eq!(g.to_bits(), w.to_bits(), "recurrent_state idx={idx}");
+                        }
+                        for (idx, (&g, &w)) in got_snap_conv.iter().zip(&ref_snap_conv).enumerate()
+                        {
+                            assert_eq!(g.to_bits(), w.to_bits(), "snap_conv idx={idx}");
+                        }
+                        for (idx, (&g, &w)) in got_snap_rec.iter().zip(&ref_snap_rec).enumerate() {
+                            assert_eq!(g.to_bits(), w.to_bits(), "snap_rec idx={idx}");
+                        }
                     }
                 }
             }
