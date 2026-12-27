@@ -892,6 +892,36 @@ fn slot_metrics_prompt_window_spans_a_chunked_prefill() -> TestResult {
     Ok(())
 }
 
+/// Two conversations stepping side by side sit in every shared ubatch, so the
+/// busy-slots gauge averages near two, not one (`n_busy_slots_per_decode` counts all
+/// active conversations per ubatch).
+#[test]
+fn slot_metrics_average_busy_slots_over_two_active_conversations() -> TestResult {
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
+    let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
+    let runs = drive(
+        &mut slot,
+        vec![greedy_request(&prompt, 3), greedy_request(&prompt, 3)],
+    )?;
+    assert_eq!(runs.len(), 2, "both conversations finished");
+
+    let mut metrics = slot.take_metrics();
+    metrics.settle_prompt_window(true);
+    let busy = gauge_sample(&mut metrics, "n_busy_slots_per_decode")?;
+    assert!(
+        busy > 1.5,
+        "both conversations were resident through the shared ubatches: {busy}"
+    );
+    Ok(())
+}
+
 #[test]
 fn slot_metrics_account_speculative_drafts_per_position() -> TestResult {
     let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;

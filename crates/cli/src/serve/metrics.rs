@@ -589,14 +589,14 @@ mod tests {
         assert_eq!(base.n_draft_verif_steps, 2);
         assert_eq!(base.n_accepted_per_pos, vec![2, 2, 1]);
         // The predict bucket merges with the prompt one, so the throughput gauge
-        // keeps working across drains.
+        // keeps working across drains: five steps over 750 ms renders 6.66667.
         let text = base.render_and_reset_bucket(0, 0);
         let rate = text
             .lines()
             .find_map(|line| line.strip_prefix("llamacpp:predicted_tokens_seconds "))
             .unwrap_or("missing");
-        assert!(
-            rate.parse::<f64>().unwrap_or(0.0) > 0.0,
+        assert_eq!(
+            rate, "6.66667",
             "the merged predict bucket drives the throughput gauge:\n{text}"
         );
     }
