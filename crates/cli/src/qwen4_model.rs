@@ -3990,7 +3990,6 @@ pub(crate) mod tests {
     use crate::qwen4_fpga::InjectedFault;
 
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use fwe_core::attention::KvPrecision;
     use fwe_formats::tokenizer::BpeTokenizer;
@@ -4000,8 +3999,6 @@ pub(crate) mod tests {
 
     use crate::engine::{EngineLoadOptions, load_engine};
     use crate::gguf_model::FpgaSplitConfig;
-
-    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     enum KvVal {
         U16(u16),
@@ -4155,21 +4152,15 @@ pub(crate) mod tests {
         Ok((vocab, types))
     }
 
-    /// Writes a tiny two-shard Qwen4 GGUF (byte-level vocabulary, MTP head) to a fresh temp
-    /// directory and returns the first shard's path.
+    /// Writes a tiny two-shard Qwen4 GGUF (byte-level vocabulary, MTP head) to a self-cleaning
+    /// temp directory and returns the directory guard alongside the first shard's path.
     pub(crate) fn make_synthetic_two_shard_qwen4(
         merged_layout: bool,
-    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "fwe_qwen4_gguf_test_{}_{}_{}",
-            std::process::id(),
-            id,
-            if merged_layout { "merged" } else { "sep" }
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
-        make_synthetic_two_shard_qwen4_with_geometry(&dir, merged_layout, 16, 8, 16, 64)
+    ) -> Result<(tempfile::TempDir, PathBuf), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let shard1 =
+            make_synthetic_two_shard_qwen4_with_geometry(dir.path(), merged_layout, 16, 8, 16, 64)?;
+        Ok((dir, shard1))
     }
 
     /// Writes a two-shard synthetic Qwen4 GGUF into `dir` with configurable projection widths
@@ -4645,7 +4636,7 @@ pub(crate) mod tests {
     fn two_shard_qwen4_gguf_loads_lazy_engram_and_runs_bit_exact_across_k_and_layouts()
     -> Result<(), Box<dyn std::error::Error>> {
         for merged in [true, false] {
-            let shard1 = make_synthetic_two_shard_qwen4(merged)?;
+            let (_dir, shard1) = make_synthetic_two_shard_qwen4(merged)?;
             let mut sharded = ShardedGgufFile::open(&shard1)?;
             let tok = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
             assert_eq!(tok.vocab_size(), 259);
@@ -4852,10 +4843,6 @@ pub(crate) mod tests {
             assert_eq!(col2, 2);
             assert_eq!(pos2, (prompt.len() + 5) as u32);
             assert_eq!(spec_eng.mtp_position(), Some(spec_eng.trunk_position() - 1));
-
-            if let Some(dir) = shard1.parent() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
         Ok(())
     }
@@ -4913,7 +4900,7 @@ pub(crate) mod tests {
     /// A two-layer `qwen4exp` GGUF with real IQ4_XS routed experts (h = expert ff = 256, four
     /// experts, top-2), plus layer 0's raw expert and shared-expert bytes.
     struct Iq4XsQwen4Fixture {
-        dir: PathBuf,
+        _dir: tempfile::TempDir,
         gpath: PathBuf,
         l0_gate_exps: Vec<Vec<u8>>,
         l0_up_exps: Vec<Vec<u8>>,
@@ -4960,16 +4947,8 @@ pub(crate) mod tests {
         let (tokens, token_types) = gpt2_byte_vocab_plus_specials()?;
         let vocab = tokens.len() as u64;
 
-        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "fwe_qwen4_iq4xs_test_{}_{}_{}",
-            std::process::id(),
-            id,
-            if merged_layout { "merged" } else { "sep" }
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
-        let gpath = dir.join("tiny-qwen4-iq4xs.gguf");
+        let dir = tempfile::tempdir()?;
+        let gpath = dir.path().join("tiny-qwen4-iq4xs.gguf");
 
         let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = vec![
             (
@@ -5312,7 +5291,7 @@ pub(crate) mod tests {
         ];
         write_test_gguf(&gpath, &kvs, &tensors)?;
         Ok(Iq4XsQwen4Fixture {
-            dir,
+            _dir: dir,
             gpath,
             l0_gate_exps,
             l0_up_exps,
@@ -5335,7 +5314,7 @@ pub(crate) mod tests {
         let shexp_ff = IQ4_FIXTURE_SHEXP_FF;
         for merged_layout in [true, false] {
             let Iq4XsQwen4Fixture {
-                dir,
+                _dir,
                 gpath,
                 l0_gate_exps,
                 l0_up_exps,
@@ -5439,8 +5418,6 @@ pub(crate) mod tests {
                     .execute_moe_routed_experts(0, &x, &[0, 1, 2], &[0.5, 0.3, 0.2], &mut zero_out)
                     .is_err()
             );
-
-            let _ = std::fs::remove_dir_all(&dir);
         }
         Ok(())
     }
@@ -5578,7 +5555,6 @@ pub(crate) mod tests {
                 eng.format_load_summary(0.0, KvPrecision::F32, "")
                     .contains("fpga_ddr4=")
             );
-            let _ = std::fs::remove_dir_all(&fx.dir);
         }
         Ok(())
     }
@@ -5653,7 +5629,6 @@ pub(crate) mod tests {
             assert_bits(&want_narrow, &got, &format!("{fault:?} next call"));
             assert_eq!(batches, 0, "{fault:?} next call");
         }
-        let _ = std::fs::remove_dir_all(&fx.dir);
         Ok(())
     }
 
@@ -5675,7 +5650,7 @@ pub(crate) mod tests {
     #[test]
     fn fpga_expert_split_leaves_non_iq4_xs_experts_on_the_cpu()
     -> Result<(), Box<dyn std::error::Error>> {
-        let shard1 = make_synthetic_two_shard_qwen4(false)?;
+        let (_dir, shard1) = make_synthetic_two_shard_qwen4(false)?;
         let cfg = FpgaSplitConfig::simulated(0.25)?;
         let model = Qwen4GgufModel::from_sharded_gguf_with_state(
             ShardedGgufFile::open(&shard1)?,

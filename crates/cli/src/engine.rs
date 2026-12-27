@@ -2335,7 +2335,7 @@ pub(crate) mod tests {
         assert_eq!(q35_gen_ngram.generated_ids, q35_ref_ids);
         assert!(trace_csv.is_file());
 
-        let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+        let (_q4_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
         let mut q4_eng = load_engine(
             &shard,
             EngineLoadOptions {
@@ -2414,9 +2414,6 @@ pub(crate) mod tests {
         assert_eq!(q4_gen_plain.generated_ids, q4_ref_ids);
         assert_eq!(q4_gen_mtp.generated_ids, q4_ref_ids);
         assert_eq!(q4_gen_ngram.generated_ids, q4_ref_ids);
-        if let Some(parent) = shard.parent() {
-            let _ = std::fs::remove_dir_all(parent);
-        }
         Ok(())
     }
 

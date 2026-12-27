@@ -690,7 +690,7 @@ struct InterleaveCase {
 /// conversation's follow-up turn reuses its prefix after the other conversation ran in between.
 #[test]
 fn interleaved_conversations_equal_their_solo_runs() -> TestResult {
-    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
     // 40 prompt tokens: two prefill chunks. The model's positions end at 64.
     let long: Vec<u32> = (0..40u32).map(|i| 97 + (i * 7) % 26).collect();
     let short: Vec<u32> = vec![72, 101, 108, 108, 111];
@@ -1998,7 +1998,7 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
 /// (generated tokens over the decode wall time).
 #[test]
 fn the_reusable_prefix_is_what_the_next_prompt_reuses() -> TestResult {
-    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
     let prompt: Vec<u32> = (0..20u32).map(|i| 97 + (i * 5) % 26).collect();
     for (use_mtp, spec_ngram, draft) in [(false, 0, None), (true, 0, Some(1)), (false, 1, Some(1))]
     {
