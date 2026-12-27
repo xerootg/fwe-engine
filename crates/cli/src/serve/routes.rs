@@ -266,13 +266,11 @@ struct CompletionJobSpec {
     splitter: StreamContentSplitter,
 }
 
-/// Which chunks of a streamed chat answer carry llama.cpp's top-level `timings` object.
-///
-/// The llama.cpp web UI asks for it with `timings_per_token` and reads it from the stream to
-/// show the token rate; plain OpenAI clients never send that field and get no extra data.
+/// Which chunks of a streamed chat answer carry llama.cpp's top-level `timings` object: the
+/// finish chunk always (as llama-server does), every content chunk too when the request sets
+/// `timings_per_token: true`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamTimings {
-    Off,
     LastChunk,
     EveryChunk,
 }
@@ -280,8 +278,7 @@ enum StreamTimings {
 impl StreamTimings {
     fn from_request(timings_per_token: Option<bool>) -> Self {
         match timings_per_token {
-            None => Self::Off,
-            Some(false) => Self::LastChunk,
+            None | Some(false) => Self::LastChunk,
             Some(true) => Self::EveryChunk,
         }
     }
@@ -936,7 +933,7 @@ fn execute_completion_http(
             model,
             stream: true,
             include_usage,
-            timings,
+            ..
         } => {
             let finish_reason = if !outcome.tool_calls.is_empty() {
                 "tool_calls"
@@ -994,7 +991,7 @@ fn execute_completion_http(
                 model,
                 json!({}),
                 Some(finish_reason),
-                (timings != StreamTimings::Off).then_some(&outcome.timings),
+                Some(&outcome.timings),
             );
             if include_usage {
                 let usage_chunk = json!({

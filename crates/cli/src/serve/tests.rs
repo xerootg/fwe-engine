@@ -489,9 +489,16 @@ fn is_finish_chunk(chunk: &Value) -> bool {
 }
 
 #[test]
-fn streams_without_timings_per_token_carry_no_timings() -> TestResult {
+fn streams_without_timings_per_token_put_timings_on_the_finish_chunk_only() -> TestResult {
     let chunks = stream_with_timings_flag(None)?;
-    assert!(chunks.iter().all(|(_, has)| !has), "{chunks:?}");
+    for (chunk, has) in &chunks {
+        assert_eq!(*has, is_finish_chunk(chunk), "{chunk}");
+    }
+    let (finish, _) = chunks
+        .iter()
+        .find(|(c, _)| is_finish_chunk(c))
+        .ok_or("no finish chunk")?;
+    assert_eq!(finish["timings"]["predicted_n"], json!(3));
     Ok(())
 }
 
@@ -526,6 +533,39 @@ fn timings_per_token_true_puts_running_timings_on_every_piece() -> TestResult {
         .find(|(c, _)| is_finish_chunk(c))
         .ok_or("no finish chunk")?;
     assert!(has, "{finish}");
+    Ok(())
+}
+
+/// The finish chunk's `timings.predicted_n` equals the usage chunk's `usage.completion_tokens`:
+/// one generated-token count under two names.
+#[test]
+fn the_finish_chunk_count_equals_usage() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let mut body = chat_body(true, 16);
+    body["stream_options"] = json!({"include_usage": true});
+    let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+    let (status, sse) = split_response(&response)?;
+    assert_eq!(status, 200, "{response}");
+    let mut finish_count = None;
+    let mut usage_count = None;
+    for line in sse.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let chunk: Value = serde_json::from_str(data)?;
+        if is_finish_chunk(&chunk) {
+            finish_count = Some(chunk["timings"]["predicted_n"].clone());
+        }
+        if chunk["usage"].is_object() {
+            usage_count = Some(chunk["usage"]["completion_tokens"].clone());
+        }
+    }
+    assert_eq!(finish_count.ok_or("no finish chunk")?, json!(3));
+    assert_eq!(usage_count.ok_or("no usage chunk")?, json!(3));
     Ok(())
 }
 
