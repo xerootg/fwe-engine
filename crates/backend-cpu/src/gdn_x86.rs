@@ -753,6 +753,13 @@ mod tests {
             output: &mut out,
         };
         assert_eq!(
+            job.execute_reference(),
+            Err(GdnError::Math(MathError::NonFiniteValue))
+        );
+        assert_eq!(job.state.conv_window(), init_conv.as_slice());
+        assert_eq!(job.state.recurrent_state(), init_rec.as_slice());
+
+        assert_eq!(
             backend.execute_gdn_columns(&mut job),
             Err(GdnError::Math(MathError::NonFiniteValue))
         );

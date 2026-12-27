@@ -575,6 +575,37 @@ impl GdnColumnsJob<'_> {
                 actual: self.mixed_conv_scratch.len(),
             });
         }
+        if self.conv_weight.len() != conv_dim * conv_k {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "conv_weight",
+                expected: conv_dim * conv_k,
+                actual: self.conv_weight.len(),
+            });
+        }
+        if self.a_param.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "a_param",
+                expected: nv,
+                actual: self.a_param.len(),
+            });
+        }
+        if self.dt_bias.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "dt_bias",
+                expected: nv,
+                actual: self.dt_bias.len(),
+            });
+        }
+        if self.norm_weight.len() != dv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "norm_weight",
+                expected: dv,
+                actual: self.norm_weight.len(),
+            });
+        }
+        if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
+            return Err(GdnError::Math(MathError::InvalidEps));
+        }
         if let Some(ref snap) = self.snapshot {
             if snap.col >= k {
                 return Err(GdnError::SliceLengthMismatch {
@@ -596,6 +627,26 @@ impl GdnColumnsJob<'_> {
                     expected: nv * dk * dv,
                     actual: snap.recurrent_state.len(),
                 });
+            }
+        }
+        if !all_finite(self.mixed_qkv_in)
+            || !all_finite(self.conv_weight)
+            || !all_finite(self.z)
+            || !all_finite(self.norm_weight)
+        {
+            return Err(GdnError::Math(MathError::NonFiniteValue));
+        }
+        for col in 0..k {
+            let a_c = &self.a[col * nv..(col + 1) * nv];
+            let b_c = &self.b[col * nv..(col + 1) * nv];
+            for vh in 0..nv {
+                discretize_head(
+                    a_c[vh],
+                    b_c[vh],
+                    self.a_param[vh],
+                    self.dt_bias[vh],
+                    self.decay_convention,
+                )?;
             }
         }
 
