@@ -604,7 +604,9 @@ mod tests {
     #[test]
     fn prompt_window_covers_overlapping_queues_once_and_settles_on_flush_or_idle() {
         let mut m = MetricsState::default();
-        let t0 = Instant::now();
+        // Backdated 2 ms so the closed window's elapsed time is at least 2 ms however
+        // fast the clock reads run between the queue and the settle.
+        let t0 = Instant::now() - std::time::Duration::from_millis(2);
         // Two prefills queue into one window; the earliest start wins and a zero count
         // queues nothing (`metrics_queue_prompt` skips empty queues).
         m.queue_prompt(10, t0);
@@ -618,7 +620,11 @@ mod tests {
         m.request_prompt_flush();
         m.settle_prompt_window(false);
         assert_eq!(m.prompt.count, 16);
-        assert!(m.prompt.time > 0, "the window's wall time is accounted");
+        assert!(
+            m.prompt.time >= 2_000,
+            "the window's wall time is accounted from the backdated start: {}",
+            m.prompt.time
+        );
         assert!(m.prompt_window.is_none());
 
         // A request that never finishes prefill still settles when everything goes idle
