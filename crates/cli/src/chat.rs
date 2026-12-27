@@ -182,14 +182,18 @@ pub(crate) struct RenderedChatPrompt {
 }
 
 /// The render-context fields the prefix-chain seed record carries (`§Prefix chain`):
-/// the resolved thinking controls. The template id and the tool definitions join them
-/// in the seed record; they live with the dialect and the request, not here.
+/// the resolved thinking controls and the generation-prompt switch. The template id and
+/// the tool definitions join them in the seed record; they live with the dialect and
+/// the request, not here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RenderFlags {
     pub(crate) enable_thinking: bool,
     pub(crate) preserve_thinking: bool,
     /// The effort the render used; `None` when thinking is off, where no effort renders.
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    /// Jinja `add_generation_prompt` as the render resolved it: the assistant opener is
+    /// appended after the last message when true.
+    pub(crate) add_generation_prompt: bool,
 }
 
 /// A reasoning effort as the template renders it: `high` renders exactly as `xhigh`, so
@@ -696,6 +700,7 @@ pub(crate) fn render_qwen38_chat_prompt(
             enable_thinking,
             preserve_thinking,
             reasoning_effort,
+            add_generation_prompt,
         },
         started_in_think: enable_thinking,
         has_tools,

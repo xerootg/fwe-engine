@@ -1491,6 +1491,41 @@ fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult
     Ok(())
 }
 
+/// Admit picks the free conversation whose whole resident prefix matches the prompt,
+/// even when another free conversation shares a longer partial overlap: the whole
+/// match keeps a reusable cache, while a partial-overlap pick would destroy a longer
+/// resident state for reuse the rule never grants.
+#[test]
+fn admit_prefers_the_whole_prefix_match_over_a_longer_partial_overlap() -> TestResult {
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
+    let cancel = AtomicBool::new(false);
+    // A short request finishes in conversation 0. Its resident prefix is read while the
+    // finished generation still holds the conversation, so the longer seed lands in the
+    // free conversation even though the whole-prefix rule would have preferred
+    // conversation 0 for it too.
+    let a = slot.admit(greedy_request(&[1, 2, 3], 1))?;
+    while slot.step(a, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
+    let short = slot.committed_tokens(a).ok_or("resident prefix")?.to_vec();
+    let long: Vec<u32> = short.iter().copied().chain([4, 5, 6]).collect();
+    let b = slot.admit(greedy_request(&long, 1))?;
+    slot.retire(a)?;
+    while slot.step(b, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
+    slot.retire(b)?;
+    // The probe extends the short resident prefix: conversation `a` holds the
+    // whole-prefix match, conversation `b` the longer partial overlap.
+    let probe: Vec<u32> = short.iter().copied().chain([4, 5]).collect();
+    let seq = slot.admit(greedy_request(&probe, 1))?;
+    assert_eq!(seq, a, "the whole-prefix match must win");
+    Ok(())
+}
+
 /// The fake reuses a resident sequence only whole, the way `ModelSlot::admit` does
 /// (`full_resident_prefix`): a prompt that the resident sequence continued past with
 /// generated tokens reuses nothing, and a prompt that starts with the whole resident
@@ -1521,9 +1556,10 @@ fn fake_reuse_matches_the_slot_whole_prefix_rule() -> TestResult {
     Ok(())
 }
 
-/// Every decode call during two overlapping requests sees both slots busy, so the
-/// average busy slots per decode sits well above one (the fork's `test_metrics` runs
-/// `--parallel 2` with two requests in flight and reads the same gauge).
+/// While two requests overlap, every decode forward records both resident
+/// conversations as busy: the gauge counts resident requests per forward, not
+/// co-batched columns (the fork's `test_metrics` runs `--parallel 2` with two
+/// requests in flight and reads the same gauge).
 #[test]
 fn worker_metrics_average_busy_slots_above_one_while_two_overlap() -> TestResult {
     let (mut engine, _log) = FakeEngine::new(vec!["a"; 4], Duration::ZERO, 2)?;
@@ -1556,7 +1592,7 @@ fn worker_metrics_average_busy_slots_above_one_while_two_overlap() -> TestResult
     let busy = gauge_sample(&mut metrics, "n_busy_slots_per_decode")?;
     assert!(
         busy > 1.5,
-        "overlapping requests share decode calls: average busy slots {busy}"
+        "both conversations count as busy in every decode forward while they overlap: average busy slots {busy}"
     );
     Ok(())
 }
@@ -1693,6 +1729,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
                     enable_thinking: true,
                     preserve_thinking: true,
                     reasoning_effort: Some(crate::chat::ReasoningEffort::Xhigh),
+                    add_generation_prompt: true,
                 },
                 started_in_think: true,
                 has_tools,
@@ -2080,6 +2117,7 @@ fn router_chain(body: &str) -> Result<Option<Vec<String>>, Box<dyn std::error::E
         (true, _) => return Ok(None),
     };
     let seed = json!({
+        "add_generation_prompt": req["add_generation_prompt"].as_bool().unwrap_or(true),
         "enable_thinking": enable_thinking,
         "preserve_thinking": preserve_thinking,
         "reasoning_effort": reasoning_effort,
@@ -3484,8 +3522,8 @@ fn detokenize_joins_pieces_skips_unknown_ids_and_defaults_to_empty() -> TestResu
     let parsed: Value = serde_json::from_str(body)?;
     assert_eq!(parsed["content"], json!(""));
 
-    // Invalid UTF-8 answers 200 with one U+FFFD per rejected byte, the fork's
-    // `dump_safe` replace behaviour, not a 500.
+    // Invalid UTF-8 answers 200 with U+FFFD replacement characters — the fork's
+    // `dump_safe` replace behaviour, one per maximal invalid subpart — not a 500.
     let invalid = exchange(
         addr,
         &post("/detokenize", &json!({"tokens": [195]}), Some(API_KEY)),

@@ -116,6 +116,7 @@ request renders. The seed record is this JSON object:
 
 ```json
 {
+  "add_generation_prompt": true,
   "enable_thinking": true,
   "preserve_thinking": true,
   "reasoning_effort": "xhigh",
@@ -124,6 +125,11 @@ request renders. The seed record is this JSON object:
 }
 ```
 
+- `add_generation_prompt`: the request's `add_generation_prompt` as the chat template
+  resolves it: `true` when the field is absent or `null`, so the assistant opener is
+  appended after the last message. A request that renders without the opener carries a
+  chain whose seed records the switch, but no server publishes a resident chain for it:
+  no follow-up render can start with the request's own render.
 - `template`: the chat template's canonical identifier (for the reference engine,
   `chatml`).
 - `tools`: the request's `tools` value exactly as received when the request carried

@@ -52,13 +52,15 @@ fn chain_hash_hex(h: u64) -> String {
 }
 
 /// The chain's seed record (`§Seed record`): everything but the messages that changes
-/// how a request renders. `tools` is the request's tool-definition array verbatim.
+/// how a request renders. `tools` is the request's tool-definition array verbatim; the
+/// generation-prompt switch renders the assistant opener after the last message.
 fn seed_record(
     template: &str,
     request: &ChatCompletionRequest,
     rendered: &RenderedChatPrompt,
 ) -> Value {
     json!({
+        "add_generation_prompt": rendered.render_flags.add_generation_prompt,
         "enable_thinking": rendered.render_flags.enable_thinking,
         "preserve_thinking": rendered.render_flags.preserve_thinking,
         "reasoning_effort": rendered.render_flags.reasoning_effort.map(ReasoningEffort::as_str),
@@ -683,7 +685,7 @@ mod tests {
     fn chain_hash_matches_pinned_bytes() -> TestResult {
         let chain = chain_request(r#"{"messages":[{"role":"user","content":"hello"}]}"#, None)?
             .ok_or("chain")?;
-        let seed = pinned(&[br#"{"enable_thinking":true,"preserve_thinking":true,"reasoning_effort":"xhigh","template":"chatml","tools":null}"#]);
+        let seed = pinned(&[br#"{"add_generation_prompt":true,"enable_thinking":true,"preserve_thinking":true,"reasoning_effort":"xhigh","template":"chatml","tools":null}"#]);
         let h0 = pinned(&[&seed.to_le_bytes(), br#"{"content":"hello","role":"user"}"#]);
         assert_eq!(chain.chain.hashes, vec![h0]);
         Ok(())
@@ -695,6 +697,7 @@ mod tests {
         for variant in [
             r#"{"messages":[{"role":"user","content":"hello"}],"reasoning_effort":"low"}"#,
             r#"{"messages":[{"role":"user","content":"hello"}],"enable_thinking":false}"#,
+            r#"{"messages":[{"role":"user","content":"hello"}],"add_generation_prompt":false}"#,
             r#"{"messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"f"}}]}"#,
         ] {
             assert_ne!(hashes(variant)?, base, "{variant} must seed differently");
@@ -715,6 +718,18 @@ mod tests {
             );
             Ok(())
         };
+        // Absent, explicit `true` and explicit `null` all resolve the same way.
+        same(
+            r#""add_generation_prompt":true"#,
+            r#""add_generation_prompt":null"#,
+        )?;
+        assert_eq!(
+            hashes(r#"{"messages":[{"role":"user","content":"hello"}]}"#)?,
+            hashes(
+                r#"{"messages":[{"role":"user","content":"hello"}],"add_generation_prompt":true}"#
+            )?,
+            "absent and explicit true are the same control"
+        );
         same(
             r#""reasoning_effort":"high""#,
             r#""reasoning_effort":"xhigh""#,
@@ -924,6 +939,41 @@ mod tests {
             chain
                 .resident(&ChatMl, &tok, None, &turn(Some("<think>"), None), &special)
                 .is_none()
+        );
+        Ok(())
+    }
+
+    /// A request without the generation prompt renders a plain continuation: the last
+    /// message keeps its closing template and no assistant opener follows it, so no
+    /// follow-up render can start with the request's own render. The request still
+    /// carries a chain (the seed records the switch), but the slot publishes none for
+    /// it and a router credits none.
+    #[test]
+    fn no_chain_is_published_without_the_generation_prompt() -> TestResult {
+        let tok = tokenizer()?;
+        let false_body = r#"{"messages":[{"role":"user","content":"q"}],"add_generation_prompt":false,"chat_template_kwargs":{"enable_thinking":false}}"#;
+        let chain = chain_request(false_body, None)?.ok_or("the request still carries a chain")?;
+        let p = prepare(false_body)?;
+        let mut committed = p.prompt.clone();
+        committed.extend(tok.encode("answer", false));
+        assert!(
+            chain
+                .resident(&ChatMl, &tok, None, &turn(Some("answer"), None), &committed)
+                .is_none(),
+            "no chain is published without the generation prompt"
+        );
+
+        // The same request with the generation prompt publishes one: the switch is the
+        // only difference.
+        let true_body = r#"{"messages":[{"role":"user","content":"q"}],"add_generation_prompt":true,"chat_template_kwargs":{"enable_thinking":false}}"#;
+        let chain = chain_request(true_body, None)?.ok_or("chain")?;
+        let p = prepare(true_body)?;
+        let mut committed = p.prompt.clone();
+        committed.extend(tok.encode("answer", false));
+        assert!(
+            chain
+                .resident(&ChatMl, &tok, None, &turn(Some("answer"), None), &committed)
+                .is_some()
         );
         Ok(())
     }
