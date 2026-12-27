@@ -2152,7 +2152,7 @@ fn router_chain(body: &str) -> Result<Option<Vec<String>>, Box<dyn std::error::E
 /// `cached_tokens` of a `full_resident_prefix` slot whose whole chain is a prefix of the
 /// request's chain.
 fn router_credit(signals: &Value, body: &str) -> Result<u64, Box<dyn std::error::Error>> {
-    if signals["schema_version"] != json!(3) {
+    if signals["schema_version"] != json!(4) {
         return Ok(0);
     }
     let Some(chain) = router_chain(body)? else {

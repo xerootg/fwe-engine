@@ -16,8 +16,9 @@ use crate::chat::{
 use crate::engine::ModelCheckpoint;
 use fwe_formats::gguf::ReadPattern;
 
-/// Contract version of the signals body (`schema_version`).
-pub(super) const SCHEMA_VERSION: u64 = 3;
+/// Contract version of the signals body (`schema_version`). Version 4 added
+/// `add_generation_prompt` to the chain seed record, which changes every hash.
+pub(super) const SCHEMA_VERSION: u64 = 4;
 
 /// The chain digest: BLAKE3 (keyed when a fleet salt is configured) truncated to its
 /// first 8 bytes, read little-endian (`§Chain definition` of `docs/spec/scheduler-signals.md`).
