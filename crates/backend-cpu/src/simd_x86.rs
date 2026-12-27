@@ -40,6 +40,23 @@ pub fn has_avx2_fma() -> bool {
     }
 }
 
+/// Raw `*mut f32` wrapper shared across `RowWorkerPool` closures whose callers partition indices
+/// into pairwise-disjoint sub-slices before dispatch.
+#[cfg(target_arch = "x86_64")]
+pub(crate) struct DisjointMutF32Ptr(pub(crate) *mut f32);
+
+// SAFETY: Callers verify that every worker task touches strictly disjoint, in-bounds element
+// ranges and joins all workers before accessing the backing slice again.
+#[cfg(target_arch = "x86_64")]
+unsafe impl Sync for DisjointMutF32Ptr {}
+
+/// Checks that every element in `slice` is finite under AVX2 + FMA codegen.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn all_finite_avx2(slice: &[f32]) -> bool {
+    slice.iter().all(|v| v.is_finite())
+}
+
 /// Evaluates rows `[row_start..row_end)` of an IQ4_XS matrix (`total_rows`, `sb_per_row`) against
 /// `k` (`1..=MAX_BATCH_COLUMNS`) Q8_K activation columns, writing column-major outputs into
 /// `output[col * total_rows + row]`.

@@ -3095,72 +3095,98 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
             let d_s_h = gpu.upload_matrix(QuantType::Q8_0, &d_sep_raw, hc_dim, lr)?;
             let i_s_h = gpu.upload_matrix(QuantType::Q8_0, &i_sep_raw, hc_dim, hc)?;
             let up_h = gpu.upload_matrix(QuantType::Q8_0, &up_raw, lr, hc_dim)?;
+            let norm_w: Vec<f32> = (0..hc_dim)
+                .map(|i| 1.0 + 0.05 * ((i as f32) * 0.13).sin())
+                .collect();
+            let hc_eps = 1e-6_f32;
             let mut max_hc_err = 0.0_f32;
-            for merged in [true, false] {
-                let di_h = if merged {
-                    CudaHcDownInjectHandles::Merged(di_m_h)
-                } else {
-                    CudaHcDownInjectHandles::Separate {
-                        down: d_s_h,
-                        inject: i_s_h,
-                    }
-                };
-                for k in [1usize, 3, 10] {
-                    let x: Vec<f32> = (0..k * hc_dim)
-                        .map(|i| (((k * 29 + i * 5) as f32) * 0.029).cos() * 0.5)
-                        .collect();
-                    let mut gpu_mixed = vec![0.0_f32; k * hc_h];
-                    let mut gpu_alpha = vec![0.0_f32; k * hc];
-                    gpu.execute_qwen4_hc_mix_fused(
-                        di_h,
-                        up_h,
-                        hc,
-                        ColumnBatch::new(k)?,
-                        &x,
-                        &mut gpu_mixed,
-                        &mut gpu_alpha,
-                    )?;
-                    let inv_hc = 1.0_f32 / (hc as f32);
-                    for c in 0..k {
-                        let xc = &x[c * hc_dim..(c + 1) * hc_dim];
-                        let mut down = vec![0.0_f32; lr];
-                        for r in 0..lr {
-                            let v: f32 = if merged {
-                                (0..hc_dim).map(|j| di_dense[r * hc_dim + j] * xc[j]).sum()
-                            } else {
-                                (0..hc_dim)
-                                    .map(|j| d_sep_dense[r * hc_dim + j] * xc[j])
-                                    .sum()
-                            };
-                            down[r] = fwe_core::ops::silu(v * inv_hc);
+            for convention in [
+                fwe_core::ops::RmsNormConvention::Effective,
+                fwe_core::ops::RmsNormConvention::ZeroCentered,
+            ] {
+                for merged in [true, false] {
+                    let di_h = if merged {
+                        CudaHcDownInjectHandles::Merged(di_m_h)
+                    } else {
+                        CudaHcDownInjectHandles::Separate {
+                            down: d_s_h,
+                            inject: i_s_h,
                         }
-                        let mut inj = vec![0.0_f32; hc];
-                        for r in 0..hc {
-                            inj[r] = if merged {
-                                (0..hc_dim)
-                                    .map(|j| di_dense[(lr + r) * hc_dim + j] * xc[j])
-                                    .sum()
-                            } else {
-                                (0..hc_dim)
-                                    .map(|j| i_sep_dense[r * hc_dim + j] * xc[j])
-                                    .sum()
-                            };
-                        }
-                        let mut up_ref = vec![0.0_f32; hc_dim];
-                        for r in 0..hc_dim {
-                            up_ref[r] = (0..lr).map(|j| up_dense[r * lr + j] * down[j]).sum();
-                        }
-                        let mut mixed_ref = vec![0.0_f32; hc_h];
-                        let mut alpha_ref = vec![0.0_f32; hc];
-                        fwe_core::qwen4::hc_apply_gates_and_mean(xc, &up_ref, hc, &mut mixed_ref)?;
-                        fwe_core::qwen4::hc_compute_inject_alpha(&inj, hc, &mut alpha_ref)?;
-                        for r in 0..hc_h {
-                            max_hc_err =
-                                max_hc_err.max((mixed_ref[r] - gpu_mixed[c * hc_h + r]).abs());
-                        }
-                        for r in 0..hc {
-                            max_hc_err =
-                                max_hc_err.max((alpha_ref[r] - gpu_alpha[c * hc + r]).abs());
+                    };
+                    for k in [1usize, 3, 10] {
+                        let x: Vec<f32> = (0..k * hc_dim)
+                            .map(|i| (((k * 29 + i * 5) as f32) * 0.029).cos() * 0.5)
+                            .collect();
+                        let mut gpu_mixed = vec![0.0_f32; k * hc_h];
+                        let mut gpu_alpha = vec![0.0_f32; k * hc];
+                        gpu.execute_qwen4_hc_mix_fused(
+                            di_h,
+                            up_h,
+                            hc,
+                            ColumnBatch::new(k)?,
+                            &x,
+                            &norm_w,
+                            hc_eps,
+                            convention,
+                            &mut gpu_mixed,
+                            &mut gpu_alpha,
+                        )?;
+                        let inv_hc = 1.0_f32 / (hc as f32);
+                        let mut normed_col = vec![0.0_f32; hc_dim];
+                        for c in 0..k {
+                            fwe_core::ops::grouped_rms_norm_with_convention(
+                                &x[c * hc_dim..(c + 1) * hc_dim],
+                                hc,
+                                &norm_w,
+                                convention,
+                                hc_eps,
+                                &mut normed_col,
+                            )?;
+                            let xc = normed_col.as_slice();
+                            let mut down = vec![0.0_f32; lr];
+                            for r in 0..lr {
+                                let v: f32 = if merged {
+                                    (0..hc_dim).map(|j| di_dense[r * hc_dim + j] * xc[j]).sum()
+                                } else {
+                                    (0..hc_dim)
+                                        .map(|j| d_sep_dense[r * hc_dim + j] * xc[j])
+                                        .sum()
+                                };
+                                down[r] = fwe_core::ops::silu(v * inv_hc);
+                            }
+                            let mut inj = vec![0.0_f32; hc];
+                            for r in 0..hc {
+                                inj[r] = if merged {
+                                    (0..hc_dim)
+                                        .map(|j| di_dense[(lr + r) * hc_dim + j] * xc[j])
+                                        .sum()
+                                } else {
+                                    (0..hc_dim)
+                                        .map(|j| i_sep_dense[r * hc_dim + j] * xc[j])
+                                        .sum()
+                                };
+                            }
+                            let mut up_ref = vec![0.0_f32; hc_dim];
+                            for r in 0..hc_dim {
+                                up_ref[r] = (0..lr).map(|j| up_dense[r * lr + j] * down[j]).sum();
+                            }
+                            let mut mixed_ref = vec![0.0_f32; hc_h];
+                            let mut alpha_ref = vec![0.0_f32; hc];
+                            fwe_core::qwen4::hc_apply_gates_and_mean(
+                                xc,
+                                &up_ref,
+                                hc,
+                                &mut mixed_ref,
+                            )?;
+                            fwe_core::qwen4::hc_compute_inject_alpha(&inj, hc, &mut alpha_ref)?;
+                            for r in 0..hc_h {
+                                max_hc_err =
+                                    max_hc_err.max((mixed_ref[r] - gpu_mixed[c * hc_h + r]).abs());
+                            }
+                            for r in 0..hc {
+                                max_hc_err =
+                                    max_hc_err.max((alpha_ref[r] - gpu_alpha[c * hc + r]).abs());
+                            }
                         }
                     }
                 }
@@ -3172,7 +3198,7 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                 .into());
             }
             println!(
-                "  Fused Qwen4 HC Mix+Gates+Alpha (Merged+Separate, K=1/3/10): PASS (max_abs_err={max_hc_err:.3e})"
+                "  Fused Qwen4 HC Mix+Gates+Alpha (Merged+Separate, Effective+ZeroCentered, K=1/3/10): PASS (max_abs_err={max_hc_err:.3e})"
             );
         }
     }

@@ -782,7 +782,7 @@ fn run_one(
 
 #[test]
 fn slot_metrics_account_forwards_prompt_flush_and_prediction() -> TestResult {
-    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
     let settings = SlotSettings {
         max_seq_len: 64,
         use_mtp: false,
@@ -860,7 +860,7 @@ fn slot_metrics_account_forwards_prompt_flush_and_prediction() -> TestResult {
 /// wall time covers both chunks.
 #[test]
 fn slot_metrics_prompt_window_covers_a_chunked_prefill() -> TestResult {
-    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
     let settings = SlotSettings {
         max_seq_len: 64,
         use_mtp: false,
@@ -910,7 +910,7 @@ fn slot_metrics_prompt_window_covers_a_chunked_prefill() -> TestResult {
 /// same round — the order that would let a drain-time close swallow the decode step.
 #[test]
 fn slot_metrics_prompt_window_excludes_a_decoding_request_steps() -> TestResult {
-    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
     let settings = SlotSettings {
         max_seq_len: 64,
         use_mtp: false,
@@ -1006,7 +1006,7 @@ fn slot_metrics_prompt_window_excludes_a_decoding_request_steps() -> TestResult 
 /// active conversations per ubatch).
 #[test]
 fn slot_metrics_average_busy_slots_over_two_active_conversations() -> TestResult {
-    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
     let settings = SlotSettings {
         max_seq_len: 64,
         use_mtp: false,
@@ -1033,7 +1033,7 @@ fn slot_metrics_average_busy_slots_over_two_active_conversations() -> TestResult
 
 #[test]
 fn slot_metrics_account_speculative_drafts_per_position() -> TestResult {
-    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
     let settings = SlotSettings {
         max_seq_len: 64,
         use_mtp: true,
@@ -1091,7 +1091,7 @@ fn slot_metrics_account_speculative_drafts_per_position() -> TestResult {
 
 #[test]
 fn slot_metrics_skip_prediction_accounting_for_zero_generated_tokens() -> TestResult {
-    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
     let settings = SlotSettings {
         max_seq_len: 64,
         use_mtp: false,
@@ -1150,7 +1150,7 @@ struct InterleaveCase {
 /// conversation's follow-up turn reuses its prefix after the other conversation ran in between.
 #[test]
 fn interleaved_conversations_equal_their_solo_runs() -> TestResult {
-    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
     // 40 prompt tokens: two prefill chunks. The model's positions end at 64.
     let long: Vec<u32> = (0..40u32).map(|i| 97 + (i * 7) % 26).collect();
     let short: Vec<u32> = vec![72, 101, 108, 108, 111];
@@ -1499,7 +1499,7 @@ fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult
 /// resident state for reuse the rule never grants.
 #[test]
 fn admit_prefers_the_whole_prefix_match_over_a_longer_partial_overlap() -> TestResult {
-    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
     let settings = SlotSettings {
         max_seq_len: 64,
         use_mtp: false,
@@ -2709,7 +2709,7 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
 /// (generated tokens over the decode wall time).
 #[test]
 fn the_reusable_prefix_is_what_the_next_prompt_reuses() -> TestResult {
-    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
     let prompt: Vec<u32> = (0..20u32).map(|i| 97 + (i * 5) % 26).collect();
     for (use_mtp, spec_ngram, draft) in [(false, 0, None), (true, 0, Some(1)), (false, 1, Some(1))]
     {
@@ -3277,7 +3277,7 @@ impl EngineHandle for FailsDecodeAfter {
 
 #[test]
 fn slot_metrics_count_prediction_for_an_errored_request() -> TestResult {
-    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
     let settings = SlotSettings {
         max_seq_len: 64,
         use_mtp: false,

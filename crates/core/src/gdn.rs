@@ -128,6 +128,13 @@ impl GdnLayerState {
         &self.conv_window
     }
 
+    /// Borrows the convolution sliding window and recurrent associative state together so a
+    /// validated host backend (`fwe-backend-cpu`) can advance multiple columns in place without
+    /// reallocating or breaking slice-length invariants.
+    pub fn state_slices_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+        (&mut self.conv_window, &mut self.recurrent_state)
+    }
+
     /// Total heap bytes backing this layer's convolution window, recurrent state, and scratch slices.
     #[must_use]
     pub fn allocated_bytes(&self) -> usize {
@@ -421,6 +428,260 @@ impl GdnLayerState {
             )?;
         }
 
+        Ok(())
+    }
+}
+
+/// Optional post-column snapshot destination slices for [`GdnColumnsJob`].
+#[derive(Debug)]
+pub struct GdnSnapshotOut<'a> {
+    /// Column index `col < k` whose post-step state must be copied out.
+    pub col: usize,
+    /// Destination slice of length `conv_dim * conv_kernel_dim`.
+    pub conv_window: &'a mut [f32],
+    /// Destination slice of length `num_value_heads * key_head_dim * value_head_dim`.
+    pub recurrent_state: &'a mut [f32],
+}
+
+/// Runner-owned inputs, scratch, and outputs for advancing one Gated DeltaNet layer across `k`
+/// columns on the host before binding the provider's layer weight slices (`conv_weight`,
+/// `a_param`, `dt_bias`, `norm_weight`).
+#[derive(Debug)]
+pub struct GdnHostStep<'a> {
+    pub state: &'a mut GdnLayerState,
+    pub k: usize,
+    pub mixed_qkv_in: &'a [f32],
+    pub z: &'a [f32],
+    pub a: &'a [f32],
+    pub b: &'a [f32],
+    pub decay_convention: GdnDecayConvention,
+    pub head_mapping: GdnHeadMapping,
+    pub gate_act: GdnOutputGateAct,
+    pub rms_norm_eps: f32,
+    pub snapshot: Option<GdnSnapshotOut<'a>>,
+    pub mixed_conv_scratch: &'a mut [f32],
+    pub output: &'a mut [f32],
+}
+
+impl<'a> GdnHostStep<'a> {
+    /// Binds layer parameter slices to form a complete [`GdnColumnsJob`].
+    #[must_use]
+    pub fn into_job(
+        self,
+        conv_weight: &'a [f32],
+        a_param: &'a [f32],
+        dt_bias: &'a [f32],
+        norm_weight: &'a [f32],
+    ) -> GdnColumnsJob<'a> {
+        GdnColumnsJob {
+            state: self.state,
+            k: self.k,
+            mixed_qkv_in: self.mixed_qkv_in,
+            z: self.z,
+            a: self.a,
+            b: self.b,
+            conv_weight,
+            a_param,
+            dt_bias,
+            norm_weight,
+            decay_convention: self.decay_convention,
+            head_mapping: self.head_mapping,
+            gate_act: self.gate_act,
+            rms_norm_eps: self.rms_norm_eps,
+            snapshot: self.snapshot,
+            mixed_conv_scratch: self.mixed_conv_scratch,
+            output: self.output,
+        }
+    }
+}
+
+/// Borrowed inputs, scratch, and outputs for advancing one Gated DeltaNet layer across `k`
+/// consecutive token columns on the host.
+#[derive(Debug)]
+pub struct GdnColumnsJob<'a> {
+    pub state: &'a mut GdnLayerState,
+    pub k: usize,
+    pub mixed_qkv_in: &'a [f32],
+    pub z: &'a [f32],
+    pub a: &'a [f32],
+    pub b: &'a [f32],
+    pub conv_weight: &'a [f32],
+    pub a_param: &'a [f32],
+    pub dt_bias: &'a [f32],
+    pub norm_weight: &'a [f32],
+    pub decay_convention: GdnDecayConvention,
+    pub head_mapping: GdnHeadMapping,
+    pub gate_act: GdnOutputGateAct,
+    pub rms_norm_eps: f32,
+    pub snapshot: Option<GdnSnapshotOut<'a>>,
+    /// Scratch buffer of length at least `k * state.conv_dim()` (or `state.conv_dim()` for
+    /// single-column sequential execution).
+    pub mixed_conv_scratch: &'a mut [f32],
+    pub output: &'a mut [f32],
+}
+
+impl GdnColumnsJob<'_> {
+    /// Executes the canonical sequential per-column `causal_conv1d_step_silu` +
+    /// `recurrent_step_with_gate_act` reference loop.
+    pub fn execute_reference(&mut self) -> Result<(), GdnError> {
+        let spec = self.state.spec();
+        let conv_dim = self.state.conv_dim();
+        let conv_k = spec.conv_kernel_dim();
+        let nv = spec.num_value_heads();
+        let dk = spec.key_head_dim();
+        let dv = spec.value_head_dim();
+        let val_dim = nv * dv;
+        let k = self.k;
+
+        if k == 0 || self.mixed_qkv_in.len() != k.saturating_mul(conv_dim) {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "mixed_qkv_in",
+                expected: k.max(1).saturating_mul(conv_dim),
+                actual: self.mixed_qkv_in.len(),
+            });
+        }
+        if self.z.len() != k.saturating_mul(val_dim) {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "z",
+                expected: k.saturating_mul(val_dim),
+                actual: self.z.len(),
+            });
+        }
+        if self.output.len() != k.saturating_mul(val_dim) {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "output",
+                expected: k.saturating_mul(val_dim),
+                actual: self.output.len(),
+            });
+        }
+        if self.a.len() != k.saturating_mul(nv) {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "a",
+                expected: k.saturating_mul(nv),
+                actual: self.a.len(),
+            });
+        }
+        if self.b.len() != k.saturating_mul(nv) {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "b",
+                expected: k.saturating_mul(nv),
+                actual: self.b.len(),
+            });
+        }
+        if self.mixed_conv_scratch.len() < conv_dim {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "mixed_conv_scratch",
+                expected: conv_dim,
+                actual: self.mixed_conv_scratch.len(),
+            });
+        }
+        if self.conv_weight.len() != conv_dim * conv_k {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "conv_weight",
+                expected: conv_dim * conv_k,
+                actual: self.conv_weight.len(),
+            });
+        }
+        if self.a_param.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "a_param",
+                expected: nv,
+                actual: self.a_param.len(),
+            });
+        }
+        if self.dt_bias.len() != nv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "dt_bias",
+                expected: nv,
+                actual: self.dt_bias.len(),
+            });
+        }
+        if self.norm_weight.len() != dv {
+            return Err(GdnError::SliceLengthMismatch {
+                name: "norm_weight",
+                expected: dv,
+                actual: self.norm_weight.len(),
+            });
+        }
+        if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
+            return Err(GdnError::Math(MathError::InvalidEps));
+        }
+        if let Some(ref snap) = self.snapshot {
+            if snap.col >= k {
+                return Err(GdnError::SliceLengthMismatch {
+                    name: "snapshot.col",
+                    expected: k,
+                    actual: snap.col,
+                });
+            }
+            if snap.conv_window.len() != conv_dim * conv_k {
+                return Err(GdnError::SliceLengthMismatch {
+                    name: "snapshot.conv_window",
+                    expected: conv_dim * conv_k,
+                    actual: snap.conv_window.len(),
+                });
+            }
+            if snap.recurrent_state.len() != nv * dk * dv {
+                return Err(GdnError::SliceLengthMismatch {
+                    name: "snapshot.recurrent_state",
+                    expected: nv * dk * dv,
+                    actual: snap.recurrent_state.len(),
+                });
+            }
+        }
+        if !all_finite(self.mixed_qkv_in)
+            || !all_finite(self.conv_weight)
+            || !all_finite(self.z)
+            || !all_finite(self.norm_weight)
+        {
+            return Err(GdnError::Math(MathError::NonFiniteValue));
+        }
+        for col in 0..k {
+            let a_c = &self.a[col * nv..(col + 1) * nv];
+            let b_c = &self.b[col * nv..(col + 1) * nv];
+            for vh in 0..nv {
+                discretize_head(
+                    a_c[vh],
+                    b_c[vh],
+                    self.a_param[vh],
+                    self.dt_bias[vh],
+                    self.decay_convention,
+                )?;
+            }
+        }
+
+        let conv_buf = &mut self.mixed_conv_scratch[..conv_dim];
+        for col in 0..k {
+            let qkv_c = &self.mixed_qkv_in[col * conv_dim..(col + 1) * conv_dim];
+            let z_c = &self.z[col * val_dim..(col + 1) * val_dim];
+            let a_c = &self.a[col * nv..(col + 1) * nv];
+            let b_c = &self.b[col * nv..(col + 1) * nv];
+            let out_c = &mut self.output[col * val_dim..(col + 1) * val_dim];
+
+            self.state
+                .causal_conv1d_step_silu(qkv_c, self.conv_weight, conv_buf)?;
+            self.state.recurrent_step_with_gate_act(
+                conv_buf,
+                z_c,
+                a_c,
+                b_c,
+                self.a_param,
+                self.dt_bias,
+                self.decay_convention,
+                self.head_mapping,
+                self.gate_act,
+                self.norm_weight,
+                self.rms_norm_eps,
+                out_c,
+            )?;
+            if let Some(ref mut snap) = self.snapshot
+                && col == snap.col
+            {
+                snap.conv_window.copy_from_slice(self.state.conv_window());
+                snap.recurrent_state
+                    .copy_from_slice(self.state.recurrent_state());
+            }
+        }
         Ok(())
     }
 }

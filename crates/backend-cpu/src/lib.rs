@@ -3,8 +3,10 @@
 //! Combines a persistent zero-lock P-core worker pool with bit-exact AVX2 + FMA decode-once
 //! K-column kernels, matching `fwe_core::quant::vec_dot_iq4_xs_q8_k` bit-for-bit.
 
+pub(crate) mod gdn_x86;
 pub(crate) mod gqa_x86;
 pub(crate) mod pool;
+pub(crate) mod qsa_x86;
 
 /// Largest `k * top_k` slot count the grouped MoE batch dispatch accepts in one call.
 pub use crate::pool::MAX_MOE_BATCH_SLOTS;
@@ -13,14 +15,15 @@ pub(crate) mod scalar_fma_x86;
 pub(crate) mod simd_mixed_x86;
 pub(crate) mod simd_x86;
 
-use fwe_core::attention::{KvCacheView, KvPrecision};
+use fwe_core::attention::{AttentionError, KvCacheView, KvPrecision, SparseGqaColumn};
 use fwe_core::backend::{
     BackendError, DeviceCapabilities, MemoryTopology, RowSliceBackend, RowSliceJob,
 };
 use fwe_core::config::AttentionSpec;
+use fwe_core::gdn::{GdnColumnsJob, GdnError};
 use fwe_core::ggml_quant::QuantType;
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
-use fwe_core::qwen4::Qwen4Error;
+use fwe_core::qwen4::{QsaIndexerColumn, QsaIndexerSpec, Qwen4Error};
 use fwe_core::reference_order::ReferenceOrder;
 use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_BATCH_COLUMNS, WeightFormat};
 
@@ -621,6 +624,56 @@ impl CpuBackend {
             ));
         }
         Ok(())
+    }
+
+    /// Executes `k` columns of causal `Conv1d + SiLU` and Gated DeltaNet recurrent updates across
+    /// `RowWorkerPool` using AVX2 + FMA, bit-identical (`to_bits()`) to `fwe-core`.
+    pub fn execute_gdn_columns(&mut self, job: &mut GdnColumnsJob<'_>) -> Result<(), GdnError> {
+        crate::gdn_x86::execute_gdn_columns(&mut self.pool, self.use_avx2, job)
+    }
+
+    /// Scores Qwen4 QSA indexer pooled key blocks across `RowWorkerPool` using AVX2 + FMA,
+    /// bit-identical (`to_bits()`) to `fwe-core`.
+    pub fn execute_qsa_indexer_scores(
+        &mut self,
+        spec: QsaIndexerSpec,
+        pooled_k: &[f32],
+        columns: &[QsaIndexerColumn<'_>],
+        scores_stride: usize,
+        scores_out: &mut [f32],
+    ) -> Result<(), Qwen4Error> {
+        crate::qsa_x86::execute_qsa_indexer_scores(
+            &mut self.pool,
+            self.use_avx2,
+            spec,
+            pooled_k,
+            columns,
+            scores_stride,
+            scores_out,
+        )
+    }
+
+    /// Executes dense or sparse GQA across all `(column, query_head)` pairs over `RowWorkerPool`
+    /// using AVX2 + FMA, bit-identical (`to_bits()`) to `fwe-core`.
+    pub fn execute_sparse_gqa_columns(
+        &mut self,
+        spec: AttentionSpec,
+        kv_cache: KvCacheView<'_>,
+        columns: &[SparseGqaColumn<'_>],
+        head_scores_stride: usize,
+        scores_scratch: &mut [f32],
+        output: &mut [f32],
+    ) -> Result<(), AttentionError> {
+        crate::qsa_x86::execute_sparse_gqa_columns(
+            &mut self.pool,
+            self.use_avx2,
+            spec,
+            kv_cache,
+            columns,
+            head_scores_stride,
+            scores_scratch,
+            output,
+        )
     }
 }
 

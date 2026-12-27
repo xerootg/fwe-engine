@@ -1493,30 +1493,14 @@ impl QsaIndexerCache {
             });
         }
 
-        let scale = 1.0_f32 / (head_dim as f32).sqrt();
         let scores = &mut block_scores_scratch[..g_vis];
-        for (g, score_slot) in scores.iter_mut().enumerate() {
-            let k_vec = &self.pooled_k[g * head_dim..(g + 1) * head_dim];
-            let mut sum = 0.0_f32;
-            for h in 0..n_heads {
-                let q_vec = &q_idx[h * head_dim..(h + 1) * head_dim];
-                let mut dot = 0.0_f32;
-                for (&qv, &kv) in q_vec.iter().zip(k_vec.iter()) {
-                    dot = qv.mul_add(kv, dot);
-                }
-                if !dot.is_finite() {
-                    return Err(Qwen4Error::Math(MathError::NonFiniteValue));
-                }
-                if dot > 0.0 {
-                    sum += dot;
-                }
-            }
-            let s = sum * scale;
-            if !s.is_finite() {
-                return Err(Qwen4Error::Math(MathError::NonFiniteValue));
-            }
-            *score_slot = s;
-        }
+        score_qsa_indexer_blocks_reference(
+            self.spec,
+            &self.pooled_k[..g_vis * head_dim],
+            g_vis,
+            q_idx,
+            scores,
+        )?;
         self.select_visible_positions_from_scores_at(
             prefix_len,
             scores,
@@ -1629,7 +1613,7 @@ impl QsaIndexerCache {
     }
 
     /// Number of pooled blocks complete within the first `prefix_len` cached tokens.
-    fn pooled_blocks_at(&self, prefix_len: usize) -> Result<usize, Qwen4Error> {
+    pub fn pooled_blocks_at(&self, prefix_len: usize) -> Result<usize, Qwen4Error> {
         if self.seq_len == 0 {
             return Err(Qwen4Error::EmptyIndexerCache);
         }
@@ -1645,6 +1629,134 @@ impl QsaIndexerCache {
             Ok(prefix_len / self.spec.compress_ratio())
         }
     }
+}
+
+/// Scores `g_vis` pooled QSA indexer key blocks (`pooled_k[..g_vis * spec.head_dim()]`) against
+/// one normalized indexer query `q_idx` (`[spec.num_heads() * spec.head_dim()]`) into
+/// `scores_out[..g_vis]` using the canonical sequential ReLU-dot reduction order.
+pub fn score_qsa_indexer_blocks_reference(
+    spec: QsaIndexerSpec,
+    pooled_k: &[f32],
+    g_vis: usize,
+    q_idx: &[f32],
+    scores_out: &mut [f32],
+) -> Result<(), Qwen4Error> {
+    let head_dim = spec.head_dim();
+    let n_heads = spec.num_heads();
+    let expected_q = n_heads
+        .checked_mul(head_dim)
+        .ok_or(Qwen4Error::CapacityOverflow)?;
+    if q_idx.len() != expected_q {
+        return Err(Qwen4Error::SliceLengthMismatch {
+            name: "q_idx",
+            expected: expected_q,
+            actual: q_idx.len(),
+        });
+    }
+    if !q_idx.iter().all(|v| v.is_finite()) {
+        return Err(Qwen4Error::Math(MathError::NonFiniteValue));
+    }
+    let req_k = g_vis
+        .checked_mul(head_dim)
+        .ok_or(Qwen4Error::CapacityOverflow)?;
+    if pooled_k.len() < req_k {
+        return Err(Qwen4Error::SliceLengthMismatch {
+            name: "pooled_k",
+            expected: req_k,
+            actual: pooled_k.len(),
+        });
+    }
+    if scores_out.len() < g_vis {
+        return Err(Qwen4Error::SliceLengthMismatch {
+            name: "block_scores_scratch",
+            expected: g_vis,
+            actual: scores_out.len(),
+        });
+    }
+
+    let scale = 1.0_f32 / (head_dim as f32).sqrt();
+    for (g, score_slot) in scores_out.iter_mut().take(g_vis).enumerate() {
+        let k_vec = &pooled_k[g * head_dim..(g + 1) * head_dim];
+        let mut sum = 0.0_f32;
+        for h in 0..n_heads {
+            let q_vec = &q_idx[h * head_dim..(h + 1) * head_dim];
+            let mut dot = 0.0_f32;
+            for (&qv, &kv) in q_vec.iter().zip(k_vec.iter()) {
+                dot = qv.mul_add(kv, dot);
+            }
+            if !dot.is_finite() {
+                return Err(Qwen4Error::Math(MathError::NonFiniteValue));
+            }
+            if dot > 0.0 {
+                sum += dot;
+            }
+        }
+        let s = sum * scale;
+        if !s.is_finite() {
+            return Err(Qwen4Error::Math(MathError::NonFiniteValue));
+        }
+        *score_slot = s;
+    }
+    Ok(())
+}
+
+/// Immutable inputs for scoring one column's QSA indexer query against the first `g_vis` pooled
+/// key blocks of a shared `QsaIndexerCache`.
+#[derive(Debug, Clone, Copy)]
+pub struct QsaIndexerColumn<'a> {
+    pub q_idx: &'a [f32],
+    pub g_vis: usize,
+}
+
+impl QsaIndexerColumn<'static> {
+    /// Empty placeholder column for initializing fixed-size stack arrays.
+    pub const EMPTY: Self = Self {
+        q_idx: &[],
+        g_vis: 0,
+    };
+}
+
+/// Executes canonical reference QSA indexer block scoring across `columns`, writing column `c`'s
+/// `g_vis` scores at `scores_out[c * scores_stride .. c * scores_stride + col.g_vis]`.
+pub fn execute_qsa_indexer_scores_reference(
+    spec: QsaIndexerSpec,
+    pooled_k: &[f32],
+    columns: &[QsaIndexerColumn<'_>],
+    scores_stride: usize,
+    scores_out: &mut [f32],
+) -> Result<(), Qwen4Error> {
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let req_out = (columns.len() - 1)
+        .checked_mul(scores_stride)
+        .and_then(|v| v.checked_add(columns[columns.len() - 1].g_vis))
+        .ok_or(Qwen4Error::CapacityOverflow)?;
+    if scores_out.len() < req_out {
+        return Err(Qwen4Error::SliceLengthMismatch {
+            name: "block_scores_scratch",
+            expected: req_out,
+            actual: scores_out.len(),
+        });
+    }
+    for (c, col) in columns.iter().enumerate() {
+        if col.g_vis > scores_stride {
+            return Err(Qwen4Error::SliceLengthMismatch {
+                name: "scores_stride",
+                expected: col.g_vis,
+                actual: scores_stride,
+            });
+        }
+        let base = c * scores_stride;
+        score_qsa_indexer_blocks_reference(
+            spec,
+            pooled_k,
+            col.g_vis,
+            col.q_idx,
+            &mut scores_out[base..base + col.g_vis],
+        )?;
+    }
+    Ok(())
 }
 
 /// Computes Qwen4 MoE routing: FP32 softmax over all experts, deterministic top-k selection on
