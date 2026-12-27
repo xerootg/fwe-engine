@@ -61,7 +61,7 @@ use fwe_runtime::scheduler::SplitMatMulScheduler;
 use fwe_runtime::speculate::draft_ngram_from_history;
 use fwe_runtime::stage_digest::{FORK_FNV_BASIS, fork_fnv1a64_f32, fork_fnv1a64_update_f32};
 
-use crate::engine::{ModelLoaderRegistry, load_engine};
+use crate::engine::{EngineLoadOptions, ModelLoaderRegistry, load_engine};
 use crate::gguf_model::FpgaSplitConfig;
 
 fn main() -> ExitCode {
@@ -181,9 +181,7 @@ fn print_usage() {
     println!(
         "  bench-hc-mix [--ks 1,8,16,32] [--iters N] [--warmup N] [--events] [--merged]  Benchmark the fused CUDA HC mix on Qwen4-35B-A3B shapes"
     );
-    println!(
-        "  generate <path.gguf|bundle-dir> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs (--expert-bank-mib N | --expert-bank-records N)]"
-    );
+    println!("  generate <path.gguf|bundle-dir> {GENERATE_ARGS}");
     println!(
         "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
     );
@@ -1039,12 +1037,20 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
     run_generate(args).map(|_| ())
 }
 
+/// The flags of `fwe generate` from the prompt alternatives onward: the one owner of that
+/// text. `print_usage` prints it as the tail of the `generate` line (whose positional part
+/// also advertises model bundles), and `generate_usage` prints it in the errors that refuse
+/// the subcommand's arguments (where the checkpoint has not been opened yet).
+const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]";
+
 /// How `fwe generate` is called, for the errors that refuse its arguments.
-const GENERATE_USAGE: &str = "usage: fwe generate <path.gguf> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs (--expert-bank-mib N | --expert-bank-records N)]";
+fn generate_usage() -> String {
+    format!("usage: fwe generate <path.gguf> {GENERATE_ARGS}")
+}
 
 pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err(GENERATE_USAGE.into());
+        return Err(generate_usage().into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -1072,6 +1078,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut expert_store: Option<String> = None;
     let mut expert_bank_mib: Option<NonZeroU64> = None;
     let mut expert_bank_records: Option<NonZeroU32> = None;
+    let mut expert_bank_lru = false;
     let mut call_trace: Option<String> = None;
 
     let mut i = 1usize;
@@ -1208,6 +1215,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                         })?,
                 );
             }
+            "--expert-bank-lru" => expert_bank_lru = true,
             "--expert-bank-records" => {
                 i += 1;
                 expert_bank_records = Some(
@@ -1258,9 +1266,11 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     }
     let fpga_cfg =
         FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k, fpga_prefill)?;
-    if expert_store.is_none() && (expert_bank_mib.is_some() || expert_bank_records.is_some()) {
+    if expert_store.is_none()
+        && (expert_bank_mib.is_some() || expert_bank_records.is_some() || expert_bank_lru)
+    {
         return Err(
-            "`--expert-bank-mib` and `--expert-bank-records` size the bank of `--expert-store`"
+            "`--expert-bank-mib` and `--expert-bank-records` size, and `--expert-bank-lru` chooses, the bank of `--expert-store`"
                 .into(),
         );
     }
@@ -1272,8 +1282,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                 PathBuf::from(path),
                 expert_bank_mib,
                 expert_bank_records,
+                expert_bank_lru,
             )
-            .map_err(|why| format!("{why}\n{GENERATE_USAGE}"))?,
+            .map_err(|why| format!("{why}\n{}", generate_usage()))?,
         ),
         None => None,
     };
@@ -1298,15 +1309,17 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         compute_placement: _,
     } = load_engine(
         gguf_path,
-        threads,
-        max_seq_len,
-        kv_precision,
-        gpu_vram_bytes,
-        fpga_cfg.as_ref(),
-        use_speculative,
-        !no_cuda_qsa,
-        mmap_release_after_use,
-        expert_store_options.as_ref(),
+        EngineLoadOptions {
+            threads,
+            max_seq_len,
+            kv_precision,
+            gpu_vram_bytes,
+            fpga_cfg: fpga_cfg.as_ref(),
+            use_speculative,
+            accel_qsa: !no_cuda_qsa,
+            mmap_release_after_use,
+            expert_store: expert_store_options.as_ref(),
+        },
     )?;
     let load_secs = t_load.elapsed().as_secs_f64();
     if call_trace.is_some() {

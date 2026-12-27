@@ -227,6 +227,17 @@ fn fnv_u32(mut h: u64, v: u32) -> u64 {
     h
 }
 
+/// How a replay selects what a trace recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consumer {
+    /// The recorded kinds, with the protection they give.
+    Recorded,
+    /// A consumer that applies its plan before it plans again: every decode record is planned
+    /// as [`RoutingKind::Applied`], which protects nothing, and a prompt record is only looked
+    /// up.
+    Synchronous,
+}
+
 /// A record the bank refused, by its index among the whole records read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayError {
@@ -253,6 +264,17 @@ pub fn replay(
     reader: &mut TraceReader<'_>,
     bank: &mut ExpertBank,
 ) -> Result<ReplayReport, ReplayError> {
+    replay_as(reader, bank, Consumer::Recorded)
+}
+
+/// Replays every whole record of `reader` through `bank` as `consumer` selects it
+/// ([`replay`] for [`Consumer::Recorded`]). The digest folds each record by the kind it was
+/// recorded as, so two consumers' digests differ only where their decisions do.
+pub fn replay_as(
+    reader: &mut TraceReader<'_>,
+    bank: &mut ExpertBank,
+    consumer: Consumer,
+) -> Result<ReplayReport, ReplayError> {
     let mut report = ReplayReport {
         digest: FNV_BASIS,
         ..ReplayReport::default()
@@ -263,18 +285,30 @@ pub fn replay(
         ids.clear();
         fills.clear();
         ids.extend(record.ids());
+        // A trace records four kinds; the fifth is never read from one.
         let kind_index = match record.kind {
             RoutingKind::Decode => 0,
             RoutingKind::DecodeColumns => 1,
             RoutingKind::PromptBank => 2,
             RoutingKind::PromptStaged => 3,
+            RoutingKind::Applied => continue,
         };
         report.records[kind_index as usize] += 1;
         let mut h = fnv_u32(fnv_u32(report.digest, record.layer), kind_index);
         // The record just counted, numbered from zero.
         let index = report.records.iter().sum::<u64>() - 1;
+        let kind = match (consumer, record.kind) {
+            (Consumer::Recorded, recorded) => recorded,
+            (Consumer::Synchronous, RoutingKind::Decode | RoutingKind::DecodeColumns) => {
+                RoutingKind::Applied
+            }
+            (Consumer::Synchronous, RoutingKind::PromptBank | RoutingKind::PromptStaged) => {
+                RoutingKind::PromptStaged
+            }
+            (Consumer::Synchronous, RoutingKind::Applied) => RoutingKind::Applied,
+        };
         let selection = bank
-            .select(record.layer, record.kind, &ids)
+            .select(record.layer, kind, &ids)
             .map_err(|source| ReplayError {
                 record: index,
                 source,
@@ -299,7 +333,7 @@ pub fn replay(
             }
             Selection::Uncached { selected } => {
                 match record.kind {
-                    RoutingKind::Decode | RoutingKind::DecodeColumns => {
+                    RoutingKind::Decode | RoutingKind::DecodeColumns | RoutingKind::Applied => {
                         report.decode_selected += selected as u64;
                     }
                     RoutingKind::PromptBank | RoutingKind::PromptStaged => {

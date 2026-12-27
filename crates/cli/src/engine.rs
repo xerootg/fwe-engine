@@ -1247,6 +1247,27 @@ pub(crate) struct ModelLoadArgs<'a> {
     pub(crate) expert_store: Option<&'a CheckedExpertStore>,
 }
 
+/// How a model is loaded, the single argument bundle of [`ModelLoaderRegistry::load_path`],
+/// [`ModelLoaderRegistry::load_opened`], and [`load_engine`] after the checkpoint itself.
+/// Every field is written explicitly at each call site; there is no default load.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EngineLoadOptions<'a> {
+    pub(crate) threads: usize,
+    pub(crate) max_seq_len: usize,
+    /// `None` takes the architecture's [`ModelLoader::default_kv_precision`].
+    pub(crate) kv_precision: Option<KvPrecision>,
+    pub(crate) gpu_vram_bytes: u64,
+    pub(crate) fpga_cfg: Option<&'a FpgaSplitConfig>,
+    pub(crate) use_speculative: bool,
+    pub(crate) accel_qsa: bool,
+    /// Opt-in streaming hint for mapped-checkpoint architectures: advise the OS, after each trunk
+    /// layer's weights were last read in a pass, that its mapped pages are reclaimable.
+    pub(crate) mmap_release_after_use: bool,
+    /// The expert store the routed experts come from, checked against the checkpoint before any
+    /// loader runs, for a loader that serves them ([`ModelLoader::supports_expert_store`]).
+    pub(crate) expert_store: Option<&'a ExpertStoreOptions>,
+}
+
 /// Opened checkpoint payload resolved once before dispatching to a registered [`ModelLoader`].
 pub(crate) enum ModelCheckpoint {
     /// Hardware-native `.fwe` model bundle directory (`model_bundle.json`).
@@ -1743,21 +1764,23 @@ impl ModelLoaderRegistry {
     /// Resolves `arch` against this registry, refuses `mmap_release_after_use` unless the resolved
     /// loader implements it, fills in [`ModelLoader::default_kv_precision`] when `kv_precision` is
     /// `None`, and loads `checkpoint` into a [`LoadedEngine`].
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_opened(
         &self,
         arch: &str,
         checkpoint: ModelCheckpoint,
-        threads: usize,
-        max_seq_len: usize,
-        kv_precision: Option<KvPrecision>,
-        gpu_vram_bytes: u64,
-        fpga_cfg: Option<&FpgaSplitConfig>,
-        use_speculative: bool,
-        accel_qsa: bool,
-        mmap_release_after_use: bool,
-        expert_store: Option<&ExpertStoreOptions>,
+        options: EngineLoadOptions<'_>,
     ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
+        let EngineLoadOptions {
+            threads,
+            max_seq_len,
+            kv_precision,
+            gpu_vram_bytes,
+            fpga_cfg,
+            use_speculative,
+            accel_qsa,
+            mmap_release_after_use,
+            expert_store,
+        } = options;
         let loader = self.resolve(arch)?;
         if mmap_release_after_use && !loader.supports_mmap_release_after_use() {
             return Err(format!(
@@ -1816,34 +1839,13 @@ impl ModelLoaderRegistry {
     /// Opens `model_path` once, resolves its registered [`ModelLoader`], fills in the loader's
     /// [`ModelLoader::default_kv_precision`] when `kv_precision` is `None`, and returns the
     /// initialized [`LoadedEngine`].
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_path(
         &self,
         model_path: &Path,
-        threads: usize,
-        max_seq_len: usize,
-        kv_precision: Option<KvPrecision>,
-        gpu_vram_bytes: u64,
-        fpga_cfg: Option<&FpgaSplitConfig>,
-        use_speculative: bool,
-        accel_qsa: bool,
-        mmap_release_after_use: bool,
-        expert_store: Option<&ExpertStoreOptions>,
+        options: EngineLoadOptions<'_>,
     ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
         let (arch, checkpoint) = ModelCheckpoint::open(model_path)?;
-        self.load_opened(
-            &arch,
-            checkpoint,
-            threads,
-            max_seq_len,
-            kv_precision,
-            gpu_vram_bytes,
-            fpga_cfg,
-            use_speculative,
-            accel_qsa,
-            mmap_release_after_use,
-            expert_store,
-        )
+        self.load_opened(&arch, checkpoint, options)
     }
 
     pub(crate) fn inspect_gguf(
@@ -1860,31 +1862,11 @@ impl ModelLoaderRegistry {
 /// Loads a [`LoadedEngine`] from a single/sharded `.gguf` or `.fwe` model bundle via
 /// [`ModelLoaderRegistry::builtin`], using the architecture's
 /// [`ModelLoader::default_kv_precision`] when `kv_precision` is `None`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_engine(
     model_path: &Path,
-    threads: usize,
-    max_seq_len: usize,
-    kv_precision: Option<KvPrecision>,
-    gpu_vram_bytes: u64,
-    fpga_cfg: Option<&FpgaSplitConfig>,
-    use_speculative: bool,
-    accel_qsa: bool,
-    mmap_release_after_use: bool,
-    expert_store: Option<&ExpertStoreOptions>,
+    options: EngineLoadOptions<'_>,
 ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
-    ModelLoaderRegistry::builtin()?.load_path(
-        model_path,
-        threads,
-        max_seq_len,
-        kv_precision,
-        gpu_vram_bytes,
-        fpga_cfg,
-        use_speculative,
-        accel_qsa,
-        mmap_release_after_use,
-        expert_store,
-    )
+    ModelLoaderRegistry::builtin()?.load_path(model_path, options)
 }
 
 #[cfg(test)]
@@ -2203,28 +2185,32 @@ pub(crate) mod tests {
 
         let mut q35_plain = load_engine(
             &q35_path,
-            2,
-            48,
-            Some(KvPrecision::F32),
-            0,
-            None,
-            false,
-            true,
-            false,
-            None,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 48,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
         )?
         .engine;
         let mut q35_spec = load_engine(
             &q35_path,
-            2,
-            48,
-            Some(KvPrecision::F32),
-            0,
-            None,
-            true,
-            true,
-            false,
-            None,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 48,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: true,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
         )?
         .engine;
         assert_eq!(q35_plain.arch_label(), "qwen35");
@@ -2352,15 +2338,17 @@ pub(crate) mod tests {
         let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
         let mut q4_eng = load_engine(
             &shard,
-            2,
-            32,
-            Some(KvPrecision::F32),
-            0,
-            None,
-            false,
-            true,
-            false,
-            None,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
         )?
         .engine;
         assert_eq!(q4_eng.arch_label(), "qwen4exp");
@@ -2629,6 +2617,7 @@ pub(crate) mod tests {
             dir.path().join("unused.k3xs"),
             None,
             std::num::NonZeroU32::new(1),
+            false,
         )?;
         let q35_path = dir.path().join("store_refused_q35.gguf");
         crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
@@ -2638,15 +2627,17 @@ pub(crate) mod tests {
             Ok(
                 match registry.load_path(
                     path,
-                    1,
-                    16,
-                    None,
-                    0,
-                    None,
-                    false,
-                    true,
-                    false,
-                    Some(&options),
+                    EngineLoadOptions {
+                        threads: 1,
+                        max_seq_len: 16,
+                        kv_precision: None,
+                        gpu_vram_bytes: 0,
+                        fpga_cfg: None,
+                        use_speculative: false,
+                        accel_qsa: true,
+                        mmap_release_after_use: false,
+                        expert_store: Some(&options),
+                    },
                 ) {
                     Ok(_) => "loaded".to_owned(),
                     Err(err) => err.to_string(),
@@ -2700,15 +2691,17 @@ pub(crate) mod tests {
                 |mmap_release_after_use: bool| -> Result<String, Box<dyn std::error::Error>> {
                     match registry.load_path(
                         &path,
-                        1,
-                        16,
-                        None,
-                        0,
-                        None,
-                        false,
-                        true,
-                        mmap_release_after_use,
-                        None,
+                        EngineLoadOptions {
+                            threads: 1,
+                            max_seq_len: 16,
+                            kv_precision: None,
+                            gpu_vram_bytes: 0,
+                            fpga_cfg: None,
+                            use_speculative: false,
+                            accel_qsa: true,
+                            mmap_release_after_use,
+                            expert_store: None,
+                        },
                     ) {
                         Ok(_) => {
                             Err(format!("`{arch}` unexpectedly loaded a header-only GGUF").into())
@@ -2737,7 +2730,20 @@ pub(crate) mod tests {
         // 1. Auto-detect `qwen35` single-file GGUF, packed `.fwe` bundle, and `qwen4exp` sharded GGUF.
         let q35_path = dir.path().join("auto_qwen35.gguf");
         crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
-        let q35_loaded = load_engine(&q35_path, 2, 32, None, 0, None, false, true, false, None)?;
+        let q35_loaded = load_engine(
+            &q35_path,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: None,
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
+        )?;
         assert_eq!(q35_loaded.engine.arch_label(), "qwen35");
         assert_eq!(q35_loaded.kv_precision, KvPrecision::Q8_0);
 
@@ -2756,15 +2762,17 @@ pub(crate) mod tests {
         }
         let bundle_eng = load_engine(
             &bundle_dir,
-            2,
-            32,
-            Some(KvPrecision::F32),
-            0,
-            None,
-            false,
-            true,
-            false,
-            None,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
         )?
         .engine;
         assert_eq!(bundle_eng.arch_label(), "qwen35");
@@ -2776,15 +2784,17 @@ pub(crate) mod tests {
         assert_eq!(Qwen4Loader.default_kv_precision(), KvPrecision::Q8_0);
         let q4_loaded = load_engine(
             &q4_shard1,
-            2,
-            32,
-            Some(KvPrecision::F32),
-            0,
-            None,
-            false,
-            true,
-            false,
-            None,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
         )?;
         assert_eq!(q4_loaded.engine.arch_label(), "qwen4exp");
         assert_eq!(q4_loaded.kv_precision, KvPrecision::F32);
@@ -2797,7 +2807,20 @@ pub(crate) mod tests {
 
         let glm5_path = dir.path().join("auto_glm5.gguf");
         std::fs::write(&glm5_path, fwe_glm5_fixture::tiny_glm5_gguf()?)?;
-        let glm5_loaded = load_engine(&glm5_path, 2, 32, None, 0, None, false, true, false, None)?;
+        let glm5_loaded = load_engine(
+            &glm5_path,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: None,
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
+        )?;
         assert_eq!(glm5_loaded.engine.arch_label(), "glm5-next");
         assert_eq!(glm5_loaded.kv_precision, KvPrecision::F16);
         let glm5_sharded = ShardedGgufFile::open(&glm5_path)?;
@@ -2817,15 +2840,17 @@ pub(crate) mod tests {
             }
             let load_err = match load_engine(
                 &unknown_path,
-                2,
-                32,
-                Some(KvPrecision::F32),
-                0,
-                None,
-                false,
-                true,
-                false,
-                None,
+                EngineLoadOptions {
+                    threads: 2,
+                    max_seq_len: 32,
+                    kv_precision: Some(KvPrecision::F32),
+                    gpu_vram_bytes: 0,
+                    fpga_cfg: None,
+                    use_speculative: false,
+                    accel_qsa: true,
+                    mmap_release_after_use: false,
+                    expert_store: None,
+                },
             ) {
                 Ok(_) => return Err("unknown architecture unexpectedly loaded".into()),
                 Err(err) => err.to_string(),
@@ -2856,15 +2881,17 @@ pub(crate) mod tests {
         }
         let missing_err = match load_engine(
             &missing_arch_path,
-            2,
-            32,
-            Some(KvPrecision::F32),
-            0,
-            None,
-            false,
-            true,
-            false,
-            None,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
         ) {
             Ok(_) => return Err("missing architecture unexpectedly loaded".into()),
             Err(err) => err,
@@ -2894,15 +2921,17 @@ pub(crate) mod tests {
             }
             let bad_err = match load_engine(
                 &bad_path,
-                2,
-                32,
-                Some(KvPrecision::F32),
-                0,
-                None,
-                false,
-                true,
-                false,
-                None,
+                EngineLoadOptions {
+                    threads: 2,
+                    max_seq_len: 32,
+                    kv_precision: Some(KvPrecision::F32),
+                    gpu_vram_bytes: 0,
+                    fpga_cfg: None,
+                    use_speculative: false,
+                    accel_qsa: true,
+                    mmap_release_after_use: false,
+                    expert_store: None,
+                },
             ) {
                 Ok(_) => return Err("invalid architecture metadata unexpectedly loaded".into()),
                 Err(err) => err,
@@ -2997,15 +3026,17 @@ pub(crate) mod tests {
         }
         let dispatched_err = match custom_reg.load_path(
             &custom_path,
-            1,
-            16,
-            None,
-            0,
-            None,
-            false,
-            true,
-            false,
-            None,
+            EngineLoadOptions {
+                threads: 1,
+                max_seq_len: 16,
+                kv_precision: None,
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
         ) {
             Ok(_) => return Err("synthetic loader unexpectedly returned Ok".into()),
             Err(err) => err.to_string(),

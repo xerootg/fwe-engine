@@ -10,7 +10,9 @@ use std::num::NonZeroU32;
 use fwe_core::expert_bank::{
     BankError, BankGeometry, BankGroupLayout, EvictionPolicy, ExpertBank, Routing, RoutingKind,
 };
-use fwe_formats::routing_trace::{ReplayError, TraceDamage, TraceLimits, TraceReader, replay};
+use fwe_formats::routing_trace::{
+    Consumer, ReplayError, TraceDamage, TraceLimits, TraceReader, replay, replay_as,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -45,6 +47,42 @@ fn policy(s: &str) -> Result<EvictionPolicy, Box<dyn std::error::Error>> {
         },
         _ => return Err(format!("bad policy {s}").into()),
     })
+}
+
+#[test]
+fn a_trace_the_recorded_kinds_refuse_replays_for_a_consumer_that_applies_its_plan_first()
+-> TestResult {
+    // The banks the fork's own planner refuses (`fails` in the gold). A consumer that applies
+    // its plan before it plans again protects nothing, so its plans are never refused: every
+    // record of the trace replays to the end.
+    let mut refused_banks = 0;
+    for line in GOLD.lines().filter(|l| !l.starts_with('#')) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f[2] != "fails" {
+            continue;
+        }
+        refused_banks += 1;
+        let (policy, mib) = (policy(f[0])?, f[1].parse::<u64>()?);
+        let geometry = geometry(mib)?;
+        let records = TraceReader::new(TRACE, LIMITS).count();
+        let mut bank = ExpertBank::new(&geometry, policy);
+        let mut reader = TraceReader::new(TRACE, LIMITS);
+        // The premise, asserted here and not taken from the gold table: the recorded kinds
+        // do refuse this bank.
+        assert!(
+            replay(
+                &mut TraceReader::new(TRACE, LIMITS),
+                &mut ExpertBank::new(&geometry, policy)
+            )
+            .is_err()
+        );
+        let report = replay_as(&mut reader, &mut bank, Consumer::Synchronous)?;
+        assert_eq!(report.records.iter().sum::<u64>(), records as u64);
+        assert!(report.decode_fills > 0);
+        assert!(bank.evicted() > 0);
+    }
+    assert!(refused_banks > 0);
+    Ok(())
 }
 
 #[test]
