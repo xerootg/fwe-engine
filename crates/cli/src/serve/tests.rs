@@ -1126,16 +1126,28 @@ fn interleaved_conversations_equal_their_solo_runs() -> TestResult {
     Ok(())
 }
 
-/// Queues a fake-engine job whose events go to a channel of `depth`.
+/// Queues a fake-engine job with the standard three-token prompt, whose events go to a
+/// channel of `depth`.
 fn queue_job(
     shared: &SharedState,
+    max_tokens: usize,
+    depth: usize,
+) -> Result<(mpsc::Receiver<StreamEvent>, Arc<AtomicBool>), Box<dyn std::error::Error>> {
+    queue_job_tokens(shared, &[1, 2, 3], max_tokens, depth)
+}
+
+/// Queues a fake-engine job with an explicit prompt, whose events go to a channel of
+/// `depth`.
+fn queue_job_tokens(
+    shared: &SharedState,
+    prompt: &[u32],
     max_tokens: usize,
     depth: usize,
 ) -> Result<(mpsc::Receiver<StreamEvent>, Arc<AtomicBool>), Box<dyn std::error::Error>> {
     let (event_tx, events) = mpsc::sync_channel(depth);
     let cancel = Arc::new(AtomicBool::new(false));
     let job = InferenceJob {
-        request: greedy_request(&[1, 2, 3], max_tokens),
+        request: greedy_request(prompt, max_tokens),
         chain: None,
         cancel: Arc::clone(&cancel),
         event_tx,
@@ -1317,7 +1329,7 @@ fn metrics_requests_processing_drops_to_zero_after_a_completion() -> TestResult 
 /// sums both across the two requests).
 #[test]
 fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult {
-    let (mut engine, _log) = FakeEngine::new(vec!["x"; 4], Duration::ZERO, 1)?;
+    let (mut engine, log) = FakeEngine::new(vec!["x"; 4], Duration::ZERO, 1)?;
     // One prefill step per request: the fake queues its prompt accounting there the
     // way a real engine's ubatch does.
     engine.set_prefill(1, Duration::ZERO);
@@ -1329,15 +1341,30 @@ fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult
             run_slot_worker(&mut engine, &worker_state, &jobs);
         });
     }
-    for _ in 0..2 {
-        let (events, _cancel) = queue_job(&shared, 3, 2)?;
-        loop {
-            match events.recv_timeout(Duration::from_secs(10))? {
-                StreamEvent::Delta(_) => {}
-                StreamEvent::Finished(outcome) => {
-                    outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
-                    break;
-                }
+    let (events, _cancel) = queue_job(&shared, 3, 2)?;
+    loop {
+        match events.recv_timeout(Duration::from_secs(10))? {
+            StreamEvent::Delta(_) => {}
+            StreamEvent::Finished(outcome) => {
+                outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+                break;
+            }
+        }
+    }
+    // The second request's prompt starts with the first conversation's whole resident
+    // sequence (the prompt plus the generated tokens it fed back) and adds two new
+    // tokens: the only shape fwe reuses, `full_resident_prefix` (the fork's
+    // `test_metrics_prompt_processed_and_cached` sums both counters across two requests).
+    let resident = log.residents().pop().ok_or("the first request finished")?;
+    let mut second_prompt = resident.clone();
+    second_prompt.extend_from_slice(&[32, 98]);
+    let (events, _cancel) = queue_job_tokens(&shared, &second_prompt, 2, 2)?;
+    loop {
+        match events.recv_timeout(Duration::from_secs(10))? {
+            StreamEvent::Delta(_) => {}
+            StreamEvent::Finished(outcome) => {
+                outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+                break;
             }
         }
     }
@@ -1345,11 +1372,43 @@ fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult
         .metrics
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert_eq!(counter_sample(&mut metrics, "prompt_tokens_total")?, 3);
+    // The first request processed its 3 prompt tokens; the second processed only its
+    // two-token suffix past the resident sequence.
+    assert_eq!(counter_sample(&mut metrics, "prompt_tokens_total")?, 5);
     assert_eq!(
         counter_sample(&mut metrics, "prompt_tokens_cached_total")?,
-        3
+        resident.len() as u64,
     );
+    Ok(())
+}
+
+/// The fake reuses a resident sequence only whole, the way `ModelSlot::admit` does
+/// (`full_resident_prefix`): a prompt that the resident sequence continued past with
+/// generated tokens reuses nothing, and a prompt that starts with the whole resident
+/// sequence reuses every resident token.
+#[test]
+fn fake_reuse_matches_the_slot_whole_prefix_rule() -> TestResult {
+    let (mut engine, log) = FakeEngine::new(vec!["x"; 4], Duration::ZERO, 1)?;
+    let cancel = AtomicBool::new(false);
+    let run_to_finish =
+        |engine: &mut FakeEngine, seq: SeqId| -> Result<(), Box<dyn std::error::Error>> {
+            while engine.step(seq, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
+            engine.retire(seq)?;
+            Ok(())
+        };
+    let seq = engine.admit(greedy_request(&[1, 2, 3], 3))?;
+    run_to_finish(&mut engine, seq)?;
+    // The same prompt again: the resident sequence continued past it with the generated
+    // tokens, so nothing is reused.
+    let seq = engine.admit(greedy_request(&[1, 2, 3], 1))?;
+    run_to_finish(&mut engine, seq)?;
+    // A prompt that starts with the whole resident sequence reuses all of it.
+    let resident = log.residents().pop().ok_or("the second request finished")?;
+    let mut extended = resident.clone();
+    extended.extend_from_slice(&[32, 98]);
+    let seq = engine.admit(greedy_request(&extended, 1))?;
+    run_to_finish(&mut engine, seq)?;
+    assert_eq!(log.reused(), vec![0, 0, resident.len()]);
     Ok(())
 }
 

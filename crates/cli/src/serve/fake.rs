@@ -39,6 +39,7 @@ pub(super) fn test_tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error
 pub(super) struct FakeLog {
     prompts: Mutex<Vec<Vec<u32>>>,
     reused: Mutex<Vec<usize>>,
+    residents: Mutex<Vec<Vec<u32>>>,
     emitted: AtomicUsize,
     stopped_by_client: AtomicBool,
     admitted: AtomicUsize,
@@ -61,6 +62,14 @@ impl FakeLog {
     /// admission order.
     pub(super) fn reused(&self) -> Vec<usize> {
         self.reused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// The resident sequence each finishing request left behind, in finish order.
+    pub(super) fn residents(&self) -> Vec<Vec<u32>> {
+        self.residents
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -217,15 +226,11 @@ impl SlotEngine for FakeEngine {
             .enumerate()
             .filter(|(_, conv)| conv.request.is_none())
             .map(|(i, conv)| {
-                // The longest shared prefix of the prompt and the resident tokens,
-                // never longer than the prompt itself — the real engine reuses cache
-                // even when the resident sequence continued past the prompt with
-                // generated tokens.
-                let reuse = prompt
-                    .iter()
-                    .zip(conv.committed.iter())
-                    .take_while(|(prompt_tok, resident)| prompt_tok == resident)
-                    .count();
+                let reuse = if !conv.committed.is_empty() && prompt.starts_with(&conv.committed) {
+                    conv.committed.len()
+                } else {
+                    0
+                };
                 (i, reuse, conv.last_admitted)
             })
             .max_by_key(|&(i, reuse, last)| (reuse, std::cmp::Reverse(last), std::cmp::Reverse(i)))
@@ -361,6 +366,11 @@ impl SlotEngine for FakeEngine {
             req.tool_calls = calls;
         }
         req.finished = true;
+        self.log
+            .residents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(conv.committed.clone());
         if self.log.drop_cache_on_finish.load(Ordering::Acquire) {
             conv.committed.clear();
         }
