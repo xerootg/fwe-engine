@@ -1,9 +1,11 @@
 //! Slot scheduling decisions for `fwe serve`, as pure functions over slot state.
 //!
 //! [`ClientClasses`] rank API keys into priority classes. [`reserve_defers`] keeps the last free
-//! slots for the top class. [`select`] picks the slot a request runs in: the slot it asks for,
-//! the one whose resident prompt is most similar to the request's, or the smallest free slot that
-//! fits, with the prefix of a conversation that outgrew its slot copied to the destination. The
+//! slots for the top class. [`select`] picks the slot a request runs in: a pinned request runs
+//! in its slot when that slot is idle at the pinned epoch and is refused otherwise; it never
+//! waits and an id is never wrapped. Otherwise the one whose resident prompt is most similar to
+//! the request's, or the smallest free slot that fits, with the prefix of a conversation that
+//! outgrew its slot copied to the destination. The
 //! prompt-turn order and [`ShareAccounts`] decide when a prompt piece may run while another class
 //! generates. The admission loop owns the wait list and applies these decisions; nothing here
 //! blocks, queues or touches the engine.
@@ -43,6 +45,8 @@
 )]
 
 use std::collections::HashMap;
+
+use super::slot::{SlotConflict, SlotPin};
 
 /// Priority of a client's class; higher preempts lower. Clients without a class have 0.
 pub(super) type ClassPriority = i32;
@@ -114,16 +118,15 @@ impl ClientClasses {
 
 /// The last `reserve` free slots stay for the top client class, so its request joins the running
 /// batch at the next step instead of waiting for a slot. True when a task of `task_priority` must
-/// not take a free slot. A task that asked for a slot by id is never held: it waits for that slot
-/// either way.
+/// not take a free slot. A pinned task is never held: it is admitted to its slot or refused.
 pub(super) fn reserve_defers(
-    id_slot: Option<usize>,
+    pinned: bool,
     n_free: usize,
     reserve: usize,
     task_priority: ClassPriority,
     classes: &ClientClasses,
 ) -> bool {
-    id_slot.is_none()
+    !pinned
         && reserve > 0
         && classes.enabled()
         && task_priority < classes.top()
@@ -182,6 +185,10 @@ pub(super) struct SlotInfo<'a> {
     pub(super) prompt_turn: u64,
     /// Class of the conversation this slot last served.
     pub(super) last_priority: ClassPriority,
+    /// The slot's admission epoch: the server-wide admission number of the request it last
+    /// admitted, the value the signals body publishes (`slot::Admission::epoch`); 0 if it never
+    /// admitted one.
+    pub(super) epoch: u64,
     /// The slot's own context size (`--ctx-per-slot`).
     pub(super) n_ctx: usize,
 }
@@ -261,8 +268,8 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 
 /// A request the scheduler places.
 pub(super) struct TaskFit<'a> {
-    /// Slot the client asked for, if any.
-    pub(super) id_slot: Option<usize>,
+    /// The slot and epoch the request is pinned to (`fwe_slot`), if any.
+    pub(super) pin: Option<SlotPin>,
     pub(super) prompt_tokens: &'a [u32],
     /// Token limit of the request. The caller resolves the server's default before calling (the
     /// fork's `params.n_predict` arrives resolved the same way); `None` means no limit was set
@@ -284,19 +291,29 @@ pub(super) struct SlotPlan {
 pub(super) enum SlotChoice {
     /// Run in the planned slot.
     Run(SlotPlan),
-    /// The slot the client asked for is busy; wait for it.
-    RequestedBusy(usize),
+    /// A pinned request the slot it names cannot take: it is refused, never queued.
+    Refused(PinRefusal),
     /// No slot is available; wait.
     Wait,
 }
 
+/// Why a pinned request is refused (`docs/spec/scheduler-signals.md`, `§Slot pinning`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PinRefusal {
+    /// No slot has this id; ids are never wrapped around the slot count.
+    NoSuchSlot(usize),
+    /// The slot was admitted since the pinned epoch, or serves a request.
+    Conflict(SlotConflict),
+}
+
 /// Decides which slot runs `task`, without applying anything.
 ///
-/// The slot the client asked for wins. Otherwise the slot whose resident prompt shares the most
-/// with the request (at least `slot_prompt_similarity` of the request's length) keeps its state;
-/// a slot too small for the request can still hand its prefix to the slot that is picked. Without
-/// a similar slot, the smallest free slot that fits takes the request: empty slots first, then
-/// the least recently used ones.
+/// A pinned request runs in its slot when that slot is idle at the pinned epoch and is refused
+/// otherwise; it never waits and an id is never wrapped. Otherwise the slot whose resident prompt
+/// shares the most with the request (at least `slot_prompt_similarity` of the request's length)
+/// keeps its state; a slot too small for the request can still hand its prefix to the slot that
+/// is picked. Without a similar slot, the smallest free slot that fits takes the request: empty
+/// slots first, then the least recently used ones.
 pub(super) fn select(
     slots: &[SlotInfo<'_>],
     task: &TaskFit<'_>,
@@ -305,21 +322,33 @@ pub(super) fn select(
     classes: &ClientClasses,
     task_priority: ClassPriority,
 ) -> SlotChoice {
-    let n_need = n_ctx_need(task.prompt_tokens.len(), task.n_predict, headroom);
-
-    if let Some(slot) = task
-        .id_slot
-        .and_then(|requested| slots.iter().find(|s| s.id == requested % slots.len()))
-    {
-        return if slot.is_busy() {
-            SlotChoice::RequestedBusy(slot.id)
-        } else {
-            SlotChoice::Run(SlotPlan {
-                id_slot: slot.id,
-                id_slot_src: None,
-            })
+    if let Some(p) = task.pin {
+        let Some(slot) = slots.iter().find(|s| s.id == p.seq) else {
+            return SlotChoice::Refused(PinRefusal::NoSuchSlot(p.seq));
         };
+        if slot.epoch != p.epoch {
+            return SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+                seq: p.seq,
+                sent_epoch: p.epoch,
+                epoch: slot.epoch,
+                busy: slot.is_busy(),
+            }));
+        }
+        if slot.is_busy() {
+            return SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+                seq: p.seq,
+                sent_epoch: p.epoch,
+                epoch: slot.epoch,
+                busy: true,
+            }));
+        }
+        return SlotChoice::Run(SlotPlan {
+            id_slot: slot.id,
+            id_slot_src: None,
+        });
     }
+
+    let n_need = n_ctx_need(task.prompt_tokens.len(), task.n_predict, headroom);
 
     // The slot that shares the most of its prompt with the request, and the free slot too small
     // for the request that holds the most of it.
@@ -328,13 +357,10 @@ pub(super) fn select(
 
     if similarity != 0.0 && !task.prompt_tokens.is_empty() {
         for (i, slot) in slots.iter().enumerate() {
-            if task.id_slot.is_some_and(|requested| slot.id != requested) {
-                continue;
-            }
             if !slot.is_busy() && !slot.prompt_tokens.is_empty() {
                 let lcp = common_prefix_len(slot.prompt_tokens, task.prompt_tokens);
                 let sim = lcp as f32 / task.prompt_tokens.len() as f32;
-                if task.id_slot.is_none() && !slot_fits(slots, slot, n_need) {
+                if !slot_fits(slots, slot, n_need) {
                     if sim > best_src.map_or(0.0, |(_, s)| s) && sim > similarity {
                         best_src = Some((i, sim));
                     }
@@ -383,7 +409,7 @@ pub(super) fn larger_free_slot(
         return None;
     }
     let n_free = slots.iter().filter(|s| s.run == SlotRun::Idle).count();
-    if reserve_defers(None, n_free, reserve, slot.task_priority, classes) {
+    if reserve_defers(false, n_free, reserve, slot.task_priority, classes) {
         return None;
     }
     let mut best: Option<&SlotInfo<'_>> = None;

@@ -83,7 +83,7 @@ fn smallest_slot_that_fits() -> TestResult {
         let choice = fit(
             &slots,
             &TaskFit {
-                id_slot: None,
+                pin: None,
                 prompt_tokens: &task,
                 n_predict: *n_predict,
             },
@@ -214,7 +214,7 @@ fn outgrown_conversation_prefix_is_reused_from_the_old_slot() -> TestResult {
     let choice = fit(
         &slots,
         &TaskFit {
-            id_slot: None,
+            pin: None,
             prompt_tokens: &task,
             n_predict: Some(8),
         },
@@ -248,8 +248,8 @@ fn single_slot_conversation_stops_when_it_outgrows() -> TestResult {
 }
 
 /// Ported from `test_no_larger_slot_free`, second half: the large slot is taken by a request that
-/// named it by id, so the outgrown conversation has nowhere to move and the request for that slot
-/// waits for it.
+/// named it by id, so the outgrown conversation has nowhere to move and a request pinned to that
+/// slot is refused.
 #[test]
 fn the_outgrown_move_waits_for_a_slot_taken_by_id() -> TestResult {
     let prompts: Vec<Vec<u32>> = [256, 512].iter().map(|&c| tokens(c - 1, 1)).collect();
@@ -272,18 +272,23 @@ fn the_outgrown_move_waits_for_a_slot_taken_by_id() -> TestResult {
     ];
     assert_eq!(larger_free_slot(&slots, 0, 0, &no_classes()), None);
     // Derived from the fork's `server_slot_sched::select`: in the Python test the id-1 request
-    // finds its slot free; here it is busy, and the request waits for it.
+    // finds its slot free; here it is busy, and the pinned request is refused.
     assert_eq!(
         fit(
             &slots,
             &TaskFit {
-                id_slot: Some(1),
+                pin: Some(SlotPin { seq: 1, epoch: 0 }),
                 prompt_tokens: &prompts[1],
                 n_predict: None
             },
             &no_classes()
         ),
-        SlotChoice::RequestedBusy(1)
+        SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+            seq: 1,
+            sent_epoch: 0,
+            epoch: 0,
+            busy: true
+        }))
     );
     Ok(())
 }
@@ -349,7 +354,7 @@ fn prefix_moves_to_the_larger_slot() -> TestResult {
     let choice = fit(
         &slots,
         &TaskFit {
-            id_slot: None,
+            pin: None,
             prompt_tokens: &task,
             n_predict: Some(64),
         },
@@ -383,7 +388,7 @@ fn prefix_moves_to_the_larger_slot() -> TestResult {
     let choice = fit(
         &slots,
         &TaskFit {
-            id_slot: None,
+            pin: None,
             prompt_tokens: &fitting,
             n_predict: Some(8),
         },
@@ -440,23 +445,23 @@ fn reserve_keeps_the_last_free_slot_for_the_top_class() -> TestResult {
         "the top class moves"
     );
 
-    let defer_cases: &[(Option<usize>, usize, usize, i32, bool)] = &[
-        (None, 1, 1, 0, true),
-        (None, 2, 1, 0, false),
-        (None, 0, 1, 0, true),
-        (None, 1, 2, 0, true),
-        (None, 1, 1, 1, false),
-        (None, 1, 0, 0, false),
-        (Some(0), 1, 1, 0, false),
+    let defer_cases: &[(bool, usize, usize, i32, bool)] = &[
+        (false, 1, 1, 0, true),
+        (false, 2, 1, 0, false),
+        (false, 0, 1, 0, true),
+        (false, 1, 2, 0, true),
+        (false, 1, 1, 1, false),
+        (false, 1, 0, 0, false),
+        (true, 1, 1, 0, false),
     ];
-    for (id_slot, n_free, reserve, prio, want) in defer_cases {
+    for (pinned, n_free, reserve, prio, want) in defer_cases {
         assert_eq!(
-            reserve_defers(*id_slot, *n_free, *reserve, *prio, &cls),
+            reserve_defers(*pinned, *n_free, *reserve, *prio, &cls),
             *want
         );
     }
     assert!(
-        !reserve_defers(None, 1, 1, 0, &no_classes()),
+        !reserve_defers(false, 1, 1, 0, &no_classes()),
         "no classes: nothing is reserved"
     );
     Ok(())
@@ -498,7 +503,7 @@ fn top_class_slot_goes_last() -> TestResult {
     let choice = fit(
         &slots,
         &TaskFit {
-            id_slot: None,
+            pin: None,
             prompt_tokens: &task,
             n_predict: Some(8),
         },
@@ -623,11 +628,11 @@ fn free_slot_order() -> TestResult {
     Ok(())
 }
 
-/// Derived from the fork's `server_slot_sched::select`: the requested slot wins over the free-slot
-/// order (which would hand out slot 1, the least recently used), wraps around the slot count, and
-/// waits when the named slot is busy.
+/// A pinned request runs in its slot only while that slot is idle at the pinned epoch; a moved
+/// epoch, a busy slot or an id past the slot count is refused, never queued and never wrapped.
+/// This is the fwe pin rule, not the fork's `id_slot` (which waits and wraps).
 #[test]
-fn requested_slot() -> TestResult {
+fn a_pinned_slot_runs_only_at_its_epoch() -> TestResult {
     let empty: Vec<u32> = Vec::new();
     let slots = [
         SlotInfo {
@@ -635,6 +640,7 @@ fn requested_slot() -> TestResult {
             n_ctx: 256,
             prompt_tokens: &empty,
             t_last_used: 9,
+            epoch: 4,
             ..SlotInfo::default()
         },
         SlotInfo {
@@ -642,6 +648,7 @@ fn requested_slot() -> TestResult {
             n_ctx: 256,
             prompt_tokens: &empty,
             t_last_used: 3,
+            epoch: 2,
             ..SlotInfo::default()
         },
         SlotInfo {
@@ -650,44 +657,124 @@ fn requested_slot() -> TestResult {
             run: SlotRun::Generating,
             prompt_tokens: &empty,
             task_tokens: 10,
+            epoch: 7,
             ..SlotInfo::default()
         },
     ];
-    let cases: &[(usize, SlotChoice)] = &[
+    let pin = |seq: usize, epoch: u64| Some(SlotPin { seq, epoch });
+    let cases: &[(Option<SlotPin>, SlotChoice)] = &[
         (
-            0,
+            pin(0, 4),
             SlotChoice::Run(SlotPlan {
                 id_slot: 0,
                 id_slot_src: None,
             }),
         ),
-        (2, SlotChoice::RequestedBusy(2)),
         (
-            3,
-            SlotChoice::Run(SlotPlan {
-                id_slot: 0,
-                id_slot_src: None,
-            }),
+            pin(0, 3),
+            SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+                seq: 0,
+                sent_epoch: 3,
+                epoch: 4,
+                busy: false,
+            })),
         ),
+        (
+            pin(2, 7),
+            SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+                seq: 2,
+                sent_epoch: 7,
+                epoch: 7,
+                busy: true,
+            })),
+        ),
+        (
+            pin(2, 6),
+            SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+                seq: 2,
+                sent_epoch: 6,
+                epoch: 7,
+                busy: true,
+            })),
+        ),
+        (pin(3, 0), SlotChoice::Refused(PinRefusal::NoSuchSlot(3))),
     ];
-    for (requested, want) in cases {
+    for (p, want) in cases {
         let got = fit(
             &slots,
             &TaskFit {
-                id_slot: Some(*requested),
+                pin: *p,
                 prompt_tokens: &empty,
                 n_predict: Some(8),
             },
             &no_classes(),
         );
-        assert_eq!(&got, want, "requested slot {requested}");
+        assert_eq!(&got, want, "pin {:?}", p);
     }
+    Ok(())
+}
+
+/// A pin decides over similarity and slot size: the task's own prompt is resident in the smaller
+/// slot, so unpinned it stays there, but pinned it runs in the slot it names.
+#[test]
+fn a_pin_overrides_similarity_and_size() -> TestResult {
+    let resident = tokens(100, 1);
+    let empty: Vec<u32> = Vec::new();
+    let slots = [
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &resident,
+            epoch: 1,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 512,
+            prompt_tokens: &empty,
+            epoch: 5,
+            ..SlotInfo::default()
+        },
+    ];
+    let task = tokens(100, 1);
+    assert_eq!(
+        fit(
+            &slots,
+            &TaskFit {
+                pin: None,
+                prompt_tokens: &task,
+                n_predict: Some(8),
+            },
+            &no_classes()
+        ),
+        SlotChoice::Run(SlotPlan {
+            id_slot: 0,
+            id_slot_src: None,
+        }),
+        "unpinned, the slot holding the whole prompt keeps it"
+    );
+    assert_eq!(
+        fit(
+            &slots,
+            &TaskFit {
+                pin: Some(SlotPin { seq: 1, epoch: 5 }),
+                prompt_tokens: &task,
+                n_predict: Some(8),
+            },
+            &no_classes()
+        ),
+        SlotChoice::Run(SlotPlan {
+            id_slot: 1,
+            id_slot_src: None,
+        }),
+        "the pin decides"
+    );
     Ok(())
 }
 
 /// Derived from the fork's `get_slot_infos` and `release`: a slot whose prompt piece is still
 /// pending is busy even though no request occupies it any more (a request cancelled mid-piece
-/// leaves the piece pending), so a new request waits for it — placed freely or asked for by id.
+/// leaves the piece pending), so a new request waits for it — placed freely or pinned (refused).
 #[test]
 fn a_slot_with_a_pending_piece_is_not_free() -> TestResult {
     let empty: Vec<u32> = Vec::new();
@@ -712,7 +799,7 @@ fn a_slot_with_a_pending_piece_is_not_free() -> TestResult {
         fit(
             &slots,
             &TaskFit {
-                id_slot: None,
+                pin: None,
                 prompt_tokens: &task,
                 n_predict: Some(8)
             },
@@ -724,13 +811,18 @@ fn a_slot_with_a_pending_piece_is_not_free() -> TestResult {
         fit(
             &slots,
             &TaskFit {
-                id_slot: Some(0),
+                pin: Some(SlotPin { seq: 0, epoch: 0 }),
                 prompt_tokens: &task,
                 n_predict: Some(8)
             },
             &no_classes()
         ),
-        SlotChoice::RequestedBusy(0)
+        SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+            seq: 0,
+            sent_epoch: 0,
+            epoch: 0,
+            busy: true
+        }))
     );
     Ok(())
 }
@@ -761,10 +853,10 @@ fn client_class_table() -> TestResult {
         "the top class is the first priority read, then the max"
     );
     assert!(
-        !reserve_defers(None, 1, 1, -5, &negative),
+        !reserve_defers(false, 1, 1, -5, &negative),
         "the top class itself is never held"
     );
-    assert!(reserve_defers(None, 1, 1, -6, &negative));
+    assert!(reserve_defers(false, 1, 1, -6, &negative));
     Ok(())
 }
 
@@ -1296,7 +1388,7 @@ fn a_source_slot_below_the_similarity_threshold_is_not_used() -> TestResult {
     };
     let prompt = tokens(100, 1);
     let task = TaskFit {
-        id_slot: None,
+        pin: None,
         prompt_tokens: &prompt,
         n_predict: Some(200),
     };
