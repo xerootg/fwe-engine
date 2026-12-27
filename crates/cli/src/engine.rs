@@ -2414,9 +2414,6 @@ pub(crate) mod tests {
         assert_eq!(q4_gen_plain.generated_ids, q4_ref_ids);
         assert_eq!(q4_gen_mtp.generated_ids, q4_ref_ids);
         assert_eq!(q4_gen_ngram.generated_ids, q4_ref_ids);
-        if let Some(parent) = shard.parent() {
-            let _ = std::fs::remove_dir_all(parent);
-        }
         Ok(())
     }
 
