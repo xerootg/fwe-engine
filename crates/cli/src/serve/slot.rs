@@ -494,9 +494,11 @@ impl ModelSlot {
             // decoding request's sampled token asks in every one of its ubatches — so
             // another conversation's decode step must never land inside an open
             // prefill window, and the flush closes the window at the flush point
-            // itself. fwe runs one conversation per forward, so every step with a
-            // trunk forward corresponds to a ubatch with output and closes the window
-            // at this step's end; the queue above happens first, so the step's own
+            // itself. fwe flushes at every step with a trunk forward whether or not a
+            // token asked for output: an intermediate prefill chunk, where the fork's
+            // ubatch has no output token and no flush, closes its own window per chunk
+            // instead of one window spanning the whole prompt (the declared
+            // flush-boundary delta); the queue above happens first, so the step's own
             // tokens are inside.
             self.pending.request_prompt_flush(Instant::now());
         }

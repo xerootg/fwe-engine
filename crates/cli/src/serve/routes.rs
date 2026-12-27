@@ -330,7 +330,7 @@ fn validate_common_params(
 
 /// Writes the shared `invalid_request_error` body shape: the fork's
 /// `format_error_response` carries the numeric status beside the message and type
-/// (`server-common.cpp:137-141`), and the 501 body in this file does the same.
+/// (`server-common.cpp:138-142`), and the 501 body in this file does the same.
 fn write_invalid_request(stream: &mut TcpStream, message: impl std::fmt::Display) {
     let _ = write_json_response(
         stream,
