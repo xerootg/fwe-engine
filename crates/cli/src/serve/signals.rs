@@ -955,6 +955,13 @@ mod tests {
         let false_body = r#"{"messages":[{"role":"user","content":"q"}],"add_generation_prompt":false,"chat_template_kwargs":{"enable_thinking":false}}"#;
         let chain = chain_request(false_body, None)?.ok_or("the request still carries a chain")?;
         let p = prepare(false_body)?;
+        // The last message's boundary covers every rendered segment, closing template
+        // included: nothing is reserved for a generated opener.
+        assert_eq!(
+            p.rendered.message_end_segments,
+            vec![p.rendered.segments.len()]
+        );
+        assert_eq!(chain.chain.tokens, vec![p.prompt.len()]);
         let mut committed = p.prompt.clone();
         committed.extend(tok.encode("answer", false));
         assert!(
@@ -969,6 +976,12 @@ mod tests {
         let true_body = r#"{"messages":[{"role":"user","content":"q"}],"add_generation_prompt":true,"chat_template_kwargs":{"enable_thinking":false}}"#;
         let chain = chain_request(true_body, None)?.ok_or("chain")?;
         let p = prepare(true_body)?;
+        // The closing template and the assistant opener merge into one follow-up-owned
+        // segment that the last message's boundary excludes.
+        assert_eq!(
+            p.rendered.message_end_segments,
+            vec![p.rendered.segments.len() - 1]
+        );
         let mut committed = p.prompt.clone();
         committed.extend(tok.encode("answer", false));
         assert!(

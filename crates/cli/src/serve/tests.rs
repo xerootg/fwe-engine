@@ -2684,6 +2684,32 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             ],
             first_turn_edit: Some(("\"x\":1}", "\"x\":1.0}")),
         },
+        RuleCase {
+            name: "add_generation_prompt false in both turns",
+            script: vec!["Sunny."],
+            extra: merge(&no_think, &json!({"add_generation_prompt": false})),
+            second_extra: json!({}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
+        RuleCase {
+            name: "add_generation_prompt false in the first turn, true in the second",
+            script: vec!["Sunny."],
+            extra: merge(&no_think, &json!({"add_generation_prompt": false})),
+            second_extra: json!({"add_generation_prompt": true}),
+            max_tokens: 16,
+            cancel_first: false,
+            between: Between::Nothing,
+            follow_up: user_next.clone(),
+            expect_credit: false,
+            history: Vec::new(),
+            first_turn_edit: None,
+        },
     ];
     let mut failures = Vec::new();
     for case in &cases {
