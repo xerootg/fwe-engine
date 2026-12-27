@@ -428,6 +428,21 @@ fn signals_report_instance_and_epochs() -> TestResult {
     Ok(())
 }
 
+/// The instance name a server process draws is 16 lower-case hex characters, the form
+/// `fwe_slot.instance` validation demands (`§Slot pinning`).
+#[test]
+fn the_server_instance_is_sixteen_lower_case_hex_characters() -> TestResult {
+    let instance = super::server_instance().map_err(|err| err.to_string())?;
+    assert_eq!(instance.len(), 16, "{instance}");
+    assert!(
+        instance
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        "{instance}"
+    );
+    Ok(())
+}
+
 #[test]
 fn signals_order_follows_the_loaded_placement() {
     use crate::engine::ComputePlacement;
@@ -2344,7 +2359,13 @@ fn router_place(
 /// the spelling the client sent, so re-encoding (a number literal written another way)
 /// would change the prompt across turns and break cache reuse (`§Numbers`).
 fn pinned(body: &str, pin: &Value) -> Result<String, Box<dyn std::error::Error>> {
-    let brace = body.find('{').ok_or("the body is not a JSON object")?;
+    // The splice goes after the opening brace, so the body's first non-whitespace byte must
+    // be that brace: anything else is not a JSON object to add a member to.
+    let brace = body
+        .bytes()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .filter(|&at| body.as_bytes()[at] == b'{')
+        .ok_or("the body is not a JSON object")?;
     let rest = &body[brace + 1..];
     let comma = if rest.trim_start().starts_with('}') {
         ""
@@ -3037,6 +3058,21 @@ fn a_pin_at_an_old_epoch_is_refused() -> TestResult {
         reused_before,
         "the refused request admitted nothing"
     );
+    // The refusal never counted as an admission: the next one takes the epoch right
+    // after the last successful one.
+    let before = signals_now(addr)?["slots"][0]["epoch"]
+        .as_u64()
+        .ok_or("epoch")?;
+    chat(addr, &pin_of(json!(before)))?;
+    wait_idle(addr)?;
+    let after = signals_now(addr)?["slots"][0]["epoch"]
+        .as_u64()
+        .ok_or("epoch")?;
+    assert_eq!(
+        after,
+        before + 1,
+        "the refusal never counted as an admission"
+    );
     Ok(())
 }
 
@@ -3081,6 +3117,94 @@ fn a_pin_to_a_busy_slot_is_refused() -> TestResult {
         json!({"id": 0, "epoch": busy_epoch, "busy": true})
     );
     worker.join().map_err(|_| "worker thread panicked")??;
+    Ok(())
+}
+
+/// Unpinned requests that arrive while every conversation is busy wait in the worker in
+/// arrival order, each still counted by `queue_depth` until it is taken for admission
+/// (`§Response`, `§Slot pinning`).
+#[test]
+fn held_requests_keep_counting_and_run_in_arrival_order() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["piece "; 8], Duration::from_millis(100), 1)?;
+    let addr = start(engine)?;
+    let slow = json!({
+        "messages": [{"role": "user", "content": "slow"}],
+        "max_tokens": 8,
+    });
+    let worker = std::thread::spawn(move || -> Result<String, String> {
+        exchange(addr, &post("/v1/chat/completions", &slow, Some(API_KEY)))
+            .map_err(|err| err.to_string())
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let busy_epoch;
+    loop {
+        let body = signals_now(addr)?;
+        if body["slots"][0]["state"] != "idle" {
+            busy_epoch = body["slots"][0]["epoch"].as_u64().ok_or("epoch")?;
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("the slot never went busy".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let queue_at = |want: u64| -> Result<(), Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if signals_now(addr)?["queue_depth"].as_u64() == Some(want) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err("the queue depth never reached its mark".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let held = |content: &str| -> Value {
+        json!({
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": 2,
+        })
+    };
+    // The prompts are sent in order and differ in length, so the order the engine admits
+    // them in is visible in the log.
+    let first = std::thread::spawn(move || -> Result<String, String> {
+        let body = held("short");
+        exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))
+            .map_err(|err| err.to_string())
+    });
+    queue_at(1)?;
+    let second = std::thread::spawn(move || -> Result<String, String> {
+        let body = held("a much longer prompt that tokenizes to many more tokens");
+        exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))
+            .map_err(|err| err.to_string())
+    });
+    queue_at(2)?;
+    // A pinned request is answered at once even while the queue is held: refused as busy,
+    // taking no place in it.
+    let instance = signals_now(addr)?["instance"].clone();
+    let pin = json!({
+        "messages": [{"role": "user", "content": "pinned"}],
+        "max_tokens": 2,
+        "fwe_slot": {"instance": instance, "id": 0, "epoch": busy_epoch},
+    });
+    let response = exchange(addr, &post("/v1/chat/completions", &pin, Some(API_KEY)))?;
+    let (status, text) = split_response(&response)?;
+    assert_eq!(status, 409, "{text}");
+    let parsed: Value = serde_json::from_str(text)?;
+    assert_eq!(parsed["error"]["code"], "slot_busy");
+    queue_at(2)?;
+    worker.join().map_err(|_| "worker thread panicked")??;
+    let first_text = first.join().map_err(|_| "first thread panicked")??;
+    let second_text = second.join().map_err(|_| "second thread panicked")??;
+    assert_eq!(split_response(&first_text)?.0, 200, "{first_text}");
+    assert_eq!(split_response(&second_text)?.0, 200, "{second_text}");
+    let prompts = log.prompts();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(
+        prompts[1].len() < prompts[2].len(),
+        "the request held first ran first: {prompts:?}"
+    );
     Ok(())
 }
 
@@ -3170,6 +3294,7 @@ fn slot_pin_validation() -> TestResult {
                 "{name}: {text}"
             );
             assert_eq!(parsed["error"]["type"], "invalid_request_error", "{name}");
+            assert_eq!(parsed["error"]["code"], 400, "{name}");
         }
         // A repeated top-level `fwe_slot` key, written twice as the client would send it
         // (a parsed value cannot carry a repeated key).
@@ -3187,6 +3312,7 @@ fn slot_pin_validation() -> TestResult {
                 .starts_with("invalid JSON request"),
             "{text}"
         );
+        assert_eq!(parsed["error"]["code"], 400, "{text}");
     }
     Ok(())
 }
@@ -3301,10 +3427,10 @@ fn pinned_credit_survives_a_request_the_engine_reads_first() -> TestResult {
                     }
                     _ => None,
                 };
-                let g_body = match &g_place.pin {
-                    Some(pin) => pinned(&g_val.to_string(), pin)?,
-                    None => unreachable!("G is always pinned"),
-                };
+                let g_body = pinned(
+                    &g_val.to_string(),
+                    g_place.pin.as_ref().ok_or("G is always pinned")?,
+                )?;
                 let u_body = match &u_pin {
                     Some(pin) => pinned(
                         &json!({"messages": [{"role": "user", "content": "Hello there."}], "max_tokens": 4}).to_string(),
@@ -3533,6 +3659,30 @@ fn a_pin_on_the_real_engine_follows_the_same_rule() -> TestResult {
         }),
     )?;
     assert_eq!(admission.seq, other);
+    // The same conversation while it serves the request, at the epoch it is serving at:
+    // refused as busy.
+    let busy_conflict = slot
+        .admit(
+            greedy_request(&[4, 5, 6], 1),
+            Some(SlotPin {
+                seq: other,
+                epoch: admission.epoch,
+            }),
+        )
+        .err()
+        .ok_or("the busy pin was refused")?;
+    match busy_conflict {
+        AdmitError::Conflict(c) => assert_eq!(
+            c,
+            SlotConflict {
+                seq: other,
+                sent_epoch: admission.epoch,
+                epoch: admission.epoch,
+                busy: true
+            }
+        ),
+        other => return Err(format!("expected a conflict, got {other:?}").into()),
+    }
     while slot.step(admission.seq, &cancel, &mut |_| {})? == StepStatus::Running {}
     let outcome = slot.retire(admission.seq)?;
     assert_eq!(outcome.timings.cache_n, 0);
@@ -3556,6 +3706,16 @@ fn a_pin_on_the_real_engine_follows_the_same_rule() -> TestResult {
         ),
         other => return Err(format!("expected a conflict, got {other:?}").into()),
     }
+    // Neither refusal took a conversation: the next admission counts on from the last
+    // successful one.
+    let after = slot.admit(greedy_request(&[7, 8, 9], 1), None)?;
+    assert_eq!(
+        after.epoch,
+        admission.epoch + 1,
+        "a refusal never counts as an admission"
+    );
+    while slot.step(after.seq, &cancel, &mut |_| {})? == StepStatus::Running {}
+    slot.retire(after.seq)?;
     Ok(())
 }
 

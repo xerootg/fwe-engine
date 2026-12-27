@@ -100,14 +100,17 @@ struct InferenceJob {
     pin: Option<SlotPin>,
     cancel: Arc<AtomicBool>,
     event_tx: mpsc::SyncSender<StreamEvent>,
-    /// The job's place in `queue_depth`, released when the worker takes the job.
+    /// The job's place in `queue_depth`, released when the worker takes it for admission
+    /// (or evaluates its pin).
     ticket: QueueTicket,
 }
 
 /// A queued job's count in `queue_depth` (`§Response` of `docs/spec/scheduler-signals.md`):
 /// taking the ticket counts the job and dropping it uncounts it — when the worker takes the
-/// job, or when a send fails and the job is dropped. The job carries its own count, so the
-/// count rises before the job can be sent and falls exactly once.
+/// job for admission (or evaluates its pin), or when a send fails and the job is dropped. An
+/// unpinned job the worker holds while every conversation is busy keeps its ticket, so it
+/// keeps counting. The job carries its own count, so the count rises before the job can be
+/// sent and falls exactly once.
 struct QueueTicket(Arc<AtomicUsize>);
 
 impl QueueTicket {

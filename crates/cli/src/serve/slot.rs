@@ -63,15 +63,6 @@ pub(super) enum StepStatus {
     Finished,
 }
 
-/// An engine that holds up to [`Self::capacity`] conversations and advances them one step at a
-/// time, so the worker can interleave them.
-///
-/// The lifecycle of a request is `admit`, then `step` until it returns
-/// [`StepStatus::Finished`] or an error, then `retire`. A step is one prefill chunk or one decode
-/// pass. `on_delta` receives text already split by the request's
-/// [`StreamContentSplitter`]. `cancel` is set by the HTTP side or the worker once the client is
-/// gone, and the conversation then finishes at its next token. The worker thread owns the
-/// engine, so an implementation may hold thread-bound accelerator state.
 /// A conversation taken for a request: its index and the server-wide admission number now
 /// published as its `epoch` (`§Slot pinning` of `docs/spec/scheduler-signals.md`).
 pub(super) struct Admission {
@@ -118,6 +109,15 @@ impl std::fmt::Display for AdmitError {
 
 impl std::error::Error for AdmitError {}
 
+/// An engine that holds up to [`Self::capacity`] conversations and advances them one step at a
+/// time, so the worker can interleave them.
+///
+/// The lifecycle of a request is `admit`, then `step` until it returns
+/// [`StepStatus::Finished`] or an error, then `retire`. A step is one prefill chunk or one decode
+/// pass. `on_delta` receives text already split by the request's
+/// [`StreamContentSplitter`]. `cancel` is set by the HTTP side or the worker once the client is
+/// gone, and the conversation then finishes at its next token. The worker thread owns the
+/// engine, so an implementation may hold thread-bound accelerator state.
 pub(super) trait SlotEngine {
     /// How many conversations can be admitted at once.
     fn capacity(&self) -> usize;

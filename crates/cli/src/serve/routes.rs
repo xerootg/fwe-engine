@@ -20,7 +20,8 @@ use super::http::{
 use super::signals::{ChainRequest, ModelIdentity, signals_body};
 use super::slot::{GenerationOutcome, GenerationRequest, SlotPin, StreamDelta};
 use super::{
-    EnqueuedJob, InferenceJob, QueueTicket, READ_TIMEOUT, SharedState, StreamEvent, WRITE_TIMEOUT,
+    EnqueuedJob, InferenceJob, MAX_QUEUED_JOBS, QueueTicket, READ_TIMEOUT, SharedState,
+    StreamEvent, WRITE_TIMEOUT,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -621,12 +622,7 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
     let parsed: ChatCompletionRequest = match serde_json::from_slice(req.body()) {
         Ok(r) => r,
         Err(err) => {
-            let _ = write_json_response(
-                stream,
-                400,
-                "Bad Request",
-                &json!({"error": {"message": format!("invalid JSON request: {err}"), "type": "invalid_request_error"}}),
-            );
+            write_invalid_request(stream, format!("invalid JSON request: {err}"));
             return;
         }
     };
@@ -742,12 +738,7 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
     let parsed: LegacyCompletionRequest = match serde_json::from_slice(req.body()) {
         Ok(r) => r,
         Err(err) => {
-            let _ = write_json_response(
-                stream,
-                400,
-                "Bad Request",
-                &json!({"error": {"message": format!("invalid JSON request: {err}"), "type": "invalid_request_error"}}),
-            );
+            write_invalid_request(stream, format!("invalid JSON request: {err}"));
             return;
         }
     };
@@ -1245,6 +1236,17 @@ fn enqueue_inference_job(
 ) -> Result<EnqueuedJob, (u16, &'static str, &'static str)> {
     let (event_tx, events) = mpsc::sync_channel::<StreamEvent>(64);
     let cancel = Arc::new(AtomicBool::new(false));
+    let ticket = QueueTicket::take(&state.queue_depth);
+    // The bound counts every request the worker has not taken for admission yet: the ones
+    // still in the channel and the unpinned ones it holds while every conversation is busy.
+    if spec.pin.is_none() && state.queue_depth.load(Ordering::Acquire) > MAX_QUEUED_JOBS {
+        drop(ticket);
+        return Err((
+            503,
+            "Service Unavailable",
+            "inference queue is full; retry shortly",
+        ));
+    }
     let job = InferenceJob {
         request: GenerationRequest {
             prompt_tokens: spec.prompt_tokens,
@@ -1256,7 +1258,7 @@ fn enqueue_inference_job(
         pin: spec.pin,
         cancel: Arc::clone(&cancel),
         event_tx,
-        ticket: QueueTicket::take(&state.queue_depth),
+        ticket,
     };
     try_send_inference_job(state, job).map_err(|err| match err {
         QueueError::Full => (

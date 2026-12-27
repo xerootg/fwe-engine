@@ -3,9 +3,9 @@
 //! [`ClientClasses`] rank API keys into priority classes. [`reserve_defers`] keeps the last free
 //! slots for the top class. [`select`] picks the slot a request runs in: a pinned request runs
 //! in its slot when that slot is idle at the pinned epoch and is refused otherwise; it never
-//! waits and an id is never wrapped. Otherwise the one whose resident prompt is most similar to
-//! the request's, or the smallest free slot that fits, with the prefix of a conversation that
-//! outgrew its slot copied to the destination. The
+//! waits and an id is never wrapped. For an unpinned request, it picks the slot whose resident
+//! prompt is most similar to the request's, or the smallest free slot that fits, with the
+//! prefix of a conversation that outgrew its slot copied to the destination. The
 //! prompt-turn order and [`ShareAccounts`] decide when a prompt piece may run while another class
 //! generates. The admission loop owns the wait list and applies these decisions; nothing here
 //! blocks, queues or touches the engine.
