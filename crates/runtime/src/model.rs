@@ -1637,6 +1637,9 @@ pub enum ModelError {
     Attention(AttentionError),
     Gdn(GdnError),
     Math(MathError),
+    /// Grammar-constrained sampling failed: masking found no viable token, or the chosen
+    /// token left no live parse.
+    Grammar(crate::grammar::GrammarError),
 }
 
 impl From<CacheError> for ModelError {
@@ -1660,6 +1663,12 @@ impl From<GdnError> for ModelError {
 impl From<MathError> for ModelError {
     fn from(value: MathError) -> Self {
         Self::Math(value)
+    }
+}
+
+impl From<crate::grammar::GrammarError> for ModelError {
+    fn from(value: crate::grammar::GrammarError) -> Self {
+        Self::Grammar(value)
     }
 }
 
@@ -1703,6 +1712,7 @@ impl fmt::Display for ModelError {
             Self::Attention(err) => write!(f, "attention error: {err}"),
             Self::Gdn(err) => write!(f, "GDN error: {err}"),
             Self::Math(err) => write!(f, "math error: {err}"),
+            Self::Grammar(err) => write!(f, "grammar error: {err}"),
         }
     }
 }

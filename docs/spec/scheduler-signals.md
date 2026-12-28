@@ -187,7 +187,7 @@ if the key is a field of its typed request:
 - at the top level: `model`, `messages`, `tools`, `temperature`, `top_p`, `top_k`,
   `repeat_penalty`, `max_tokens`, `max_completion_tokens`, `stream`, `stream_options`,
   `timings_per_token`, `stop`, `seed`, `reasoning_effort`, `enable_thinking`,
-  `chat_template_kwargs`, `add_generation_prompt`, `fwe_slot`;
+  `chat_template_kwargs`, `add_generation_prompt`, `fwe_slot`, `grammar`;
 - in `stream_options`: `include_usage`;
 - in `fwe_slot`: `instance`, `id`, `epoch`;
 - in `chat_template_kwargs`: `enable_thinking`, `preserve_thinking`,

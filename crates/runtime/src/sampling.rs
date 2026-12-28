@@ -1,9 +1,10 @@
 //! Deterministic, zero-hot-path-allocation token sampling (greedy, repeat penalty, top-k,
-//! nucleus top-p, and temperature scaling) for `Qwen35Runner`.
+//! nucleus top-p, temperature scaling, and grammar masking) for `Qwen35Runner`.
 
 use fwe_core::ops::MathError;
 use fwe_core::splitmix64::SplitMix64;
 
+use crate::grammar::GrammarSampler;
 use crate::model::{ModelError, argmax_token};
 
 /// Upper bound on `repeat_penalty` so repeated negative logits remain finite and well-ordered.
@@ -110,11 +111,22 @@ impl TokenSampler {
 
     /// Samples the next token ID from `logits` without mutating `logits` or allocating on the
     /// hot path (once sized to `logits.len()`).
+    ///
+    /// When `grammar` is `Some`, sampling is rejection-first, as the reference sampler does
+    /// it: the token is drawn through the unconstrained path (greedy argmax, or the
+    /// repeat-penalty / top-k / top-p / temperature draw), kept as-is when the grammar
+    /// allows it, and only otherwise is the whole vocabulary masked with
+    /// [`GrammarSampler::apply`] before penalizing and drawing again — including the
+    /// pure-greedy path, which is otherwise bypassed. Whichever token is returned, the
+    /// grammar has been advanced by it, so the sampler both constrains and accepts. A
+    /// grammar error (no viable token, or the chosen token left no live parse) is returned
+    /// as [`ModelError::Grammar`].
     pub fn sample(
         &mut self,
         logits: &[f32],
         history: &[u32],
         params: &SamplingParams,
+        grammar: Option<&mut GrammarSampler>,
     ) -> Result<u32, ModelError> {
         if logits.is_empty() {
             return Err(ModelError::EmptyLogits);
@@ -123,13 +135,49 @@ impl TokenSampler {
             return Err(ModelError::Math(MathError::NonFiniteValue));
         }
 
-        if params.is_pure_greedy() {
+        if grammar.is_none() && params.is_pure_greedy() {
             return argmax_token(logits);
         }
+        let Some(grammar) = grammar else {
+            return self.draw_from_logits(logits, history, params);
+        };
 
-        self.build_unique_window(history, params);
-        let penalty = f64::from(params.repeat_penalty);
+        // Rejection-first draw: the unconstrained candidate usually fits the grammar, so
+        // the full-vocabulary mask is paid only on the rare rejected draw.
+        let candidate = if params.is_pure_greedy() {
+            argmax_token(logits)?
+        } else {
+            self.draw_from_logits(logits, history, params)?
+        };
+        if grammar.allows(candidate) {
+            grammar.accept(candidate)?;
+            return Ok(candidate);
+        }
 
+        // Fallback: mask the whole vocabulary, then penalize and draw among the allowed.
+        self.candidates.clear();
+        self.candidates.reserve(logits.len());
+        for (idx, &raw) in logits.iter().enumerate() {
+            if !raw.is_finite() {
+                return Err(ModelError::Math(MathError::NonFiniteValue));
+            }
+            let tok_id = u32::try_from(idx).map_err(|_| ModelError::CapacityOverflow)?;
+            self.candidates.push((tok_id, f64::from(raw)));
+        }
+        grammar.apply(&mut self.candidates)?;
+        let chosen = self.draw_from_candidates(history, params)?;
+        grammar.accept(chosen)?;
+        Ok(chosen)
+    }
+
+    /// Builds the full-vocabulary candidate list from `logits` and draws through the
+    /// repeat penalty and the greedy / top-k / top-p / temperature path.
+    fn draw_from_logits(
+        &mut self,
+        logits: &[f32],
+        history: &[u32],
+        params: &SamplingParams,
+    ) -> Result<u32, ModelError> {
         // Greedy with repeat penalty: O(V + W log W) via binary search only when needed,
         // or direct candidate fill. Using `candidates` with O(W) patch keeps both greedy and
         // stochastic O(V + W) instead of O(V * W).
@@ -142,17 +190,34 @@ impl TokenSampler {
             let tok_id = u32::try_from(idx).map_err(|_| ModelError::CapacityOverflow)?;
             self.candidates.push((tok_id, f64::from(raw)));
         }
+        self.draw_from_candidates(history, params)
+    }
+
+    /// Penalizes and draws from `self.candidates` (already built, in ascending token order).
+    fn draw_from_candidates(
+        &mut self,
+        history: &[u32],
+        params: &SamplingParams,
+    ) -> Result<u32, ModelError> {
+        self.build_unique_window(history, params);
+        let penalty = f64::from(params.repeat_penalty);
         for &tok_id in &self.unique_window {
-            if let Some(entry) = self.candidates.get_mut(tok_id as usize) {
-                let adjusted = if entry.1 > 0.0 {
-                    entry.1 / penalty
+            // Candidates stay sorted by token id after masking (masking compacts in
+            // order), so the penalized token is one binary search away.
+            if let Ok(pos) = self
+                .candidates
+                .binary_search_by_key(&tok_id, |&(candidate, _)| candidate)
+            {
+                let entry = &mut self.candidates[pos].1;
+                let adjusted = if *entry > 0.0 {
+                    *entry / penalty
                 } else {
-                    entry.1 * penalty
+                    *entry * penalty
                 };
                 if !adjusted.is_finite() {
                     return Err(ModelError::Math(MathError::NonFiniteValue));
                 }
-                entry.1 = adjusted;
+                *entry = adjusted;
             }
         }
 
@@ -222,16 +287,18 @@ impl TokenSampler {
 
         let draw = self.next_unit_f64() * kept_weight;
         let mut cum = 0.0_f64;
+        let mut chosen = self
+            .candidates
+            .get(kept_len.saturating_sub(1))
+            .map_or(first_tok, |&(tok_id, _)| tok_id);
         for &(tok_id, w) in self.candidates.iter().take(kept_len) {
             cum += w;
             if draw < cum {
-                return Ok(tok_id);
+                chosen = tok_id;
+                break;
             }
         }
-        Ok(self
-            .candidates
-            .get(kept_len.saturating_sub(1))
-            .map_or(first_tok, |&(tok_id, _)| tok_id))
+        Ok(chosen)
     }
 }
 
@@ -245,7 +312,7 @@ mod tests {
         let logits = [0.5_f32, 2.0, 1.8, -1.0];
         let greedy = SamplingParams::default();
         assert!(greedy.is_pure_greedy());
-        assert_eq!(sampler.sample(&logits, &[1], &greedy)?, 1);
+        assert_eq!(sampler.sample(&logits, &[1], &greedy, None)?, 1);
 
         let penalized = SamplingParams {
             temperature: 0.0,
@@ -254,9 +321,134 @@ mod tests {
             ..SamplingParams::default()
         };
         // Token 1 is penalized: 2.0 / 1.5 = 1.333 < 1.8 -> picks token 2.
-        assert_eq!(sampler.sample(&logits, &[1, 1, 1], &penalized)?, 2);
+        assert_eq!(sampler.sample(&logits, &[1, 1, 1], &penalized, None)?, 2);
         // Outside repeat window -> token 1 still wins.
-        assert_eq!(sampler.sample(&logits, &[1, 3, 3, 3, 3], &penalized)?, 1);
+        assert_eq!(
+            sampler.sample(&logits, &[1, 3, 3, 3, 3], &penalized, None)?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn grammar_masks_greedy_and_stochastic_draws() -> Result<(), ModelError> {
+        use crate::grammar::{Grammar, GrammarVocab};
+
+        // Vocab: 0 => "a", 1 => "b", 2 => "c".
+        let vocab = std::sync::Arc::new(
+            GrammarVocab::new(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()], &[])
+                .map_err(ModelError::Grammar)?,
+        );
+        let grammar = std::sync::Arc::new(
+            Grammar::compile("\nroot ::= \"a\" \"b\"", "root", None)
+                .map_err(ModelError::Grammar)?,
+        );
+
+        let logits = [0.0_f32, 5.0, 9.0];
+        let greedy = SamplingParams::default();
+        let mut sampler = TokenSampler::new(logits.len());
+        let mut grammar_sampler = GrammarSampler::new(
+            std::sync::Arc::clone(&grammar),
+            std::sync::Arc::clone(&vocab),
+        );
+        // Greedy would pick token 2 ("c"); the grammar allows only the "a" prefix.
+        assert_eq!(
+            sampler.sample(&logits, &[], &greedy, Some(&mut grammar_sampler))?,
+            0
+        );
+        // The grammar advanced by "a": now only "b" is viable, still against greedy's
+        // preference for "c".
+        assert_eq!(
+            sampler.sample(&logits, &[], &greedy, Some(&mut grammar_sampler))?,
+            1
+        );
+        // The grammar completed: only an end-of-generation token would pass, and this
+        // vocabulary has none, so masking leaves nothing.
+        assert!(matches!(
+            sampler.sample(&logits, &[], &greedy, Some(&mut grammar_sampler)),
+            Err(ModelError::Grammar(_))
+        ));
+
+        // Stochastic draws respect the mask too.
+        let hot = SamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 0,
+            seed: 3,
+        };
+        let mut sampler = TokenSampler::new(logits.len());
+        let mut fresh = GrammarSampler::new(grammar, vocab);
+        let tok = sampler.sample(&logits, &[], &hot, Some(&mut fresh))?;
+        assert_eq!(
+            tok, 0,
+            "first step of root ::= \"a\" \"b\" allows only \"a\""
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejection_first_draw_advances_the_grammar() -> Result<(), ModelError> {
+        use crate::grammar::{Grammar, GrammarVocab};
+
+        // Vocab: 0 => "a", 1 => "b", 2 => "c". The unconstrained argmax is token 0
+        // (first of the tied maxima) and the grammar allows it, so the fast path draws
+        // it — and must still accept it, so the next step is constrained to "b".
+        let vocab = std::sync::Arc::new(
+            GrammarVocab::new(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()], &[])
+                .map_err(ModelError::Grammar)?,
+        );
+        let grammar = std::sync::Arc::new(
+            Grammar::compile("\nroot ::= \"a\" \"b\"", "root", None)
+                .map_err(ModelError::Grammar)?,
+        );
+        let logits = [9.0_f32, 5.0, 9.0];
+        let greedy = SamplingParams::default();
+        let mut sampler = TokenSampler::new(logits.len());
+        let mut grammar_sampler = GrammarSampler::new(grammar, vocab);
+        assert_eq!(
+            sampler.sample(&logits, &[], &greedy, Some(&mut grammar_sampler))?,
+            0
+        );
+        // The unconstrained argmax is still token 0, but the grammar now needs "b": the
+        // masked fallback must pick it.
+        assert_eq!(
+            sampler.sample(&logits, &[], &greedy, Some(&mut grammar_sampler))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeat_penalty_applies_on_the_grammar_masked_fallback() -> Result<(), ModelError> {
+        use crate::grammar::{Grammar, GrammarVocab};
+
+        // Vocab: 0 => "a", 1 => "b", 2 => "c"; grammar allows "b" | "c". The
+        // unconstrained draw picks "a", so the fallback masks to [b, c] — and there the
+        // penalty on the recently drawn "b" must flip the choice to "c". A penalty
+        // applied by list position instead of token id would land on "c" and pick "b".
+        let vocab = std::sync::Arc::new(
+            GrammarVocab::new(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()], &[])
+                .map_err(ModelError::Grammar)?,
+        );
+        let grammar = std::sync::Arc::new(
+            Grammar::compile("\nroot ::= \"b\" | \"c\"", "root", None)
+                .map_err(ModelError::Grammar)?,
+        );
+        let logits = [9.0_f32, 5.0, 4.5];
+        let params = SamplingParams {
+            temperature: 0.0,
+            repeat_penalty: 2.0,
+            repeat_last_n: 4,
+            ..SamplingParams::default()
+        };
+        let mut sampler = TokenSampler::new(logits.len());
+        let mut grammar_sampler = GrammarSampler::new(grammar, vocab);
+        assert_eq!(
+            sampler.sample(&logits, &[1], &params, Some(&mut grammar_sampler))?,
+            2
+        );
         Ok(())
     }
 
@@ -278,8 +470,8 @@ mod tests {
 
         let mut seen = [false; 6];
         for _ in 0..64 {
-            let a = s1.sample(&logits, &[], &params)?;
-            let b = s2.sample(&logits, &[], &params)?;
+            let a = s1.sample(&logits, &[], &params, None)?;
+            let b = s2.sample(&logits, &[], &params, None)?;
             assert_eq!(a, b);
             // top_k = 2 with tie-break by token id keeps only tokens 1 and 2.
             assert!(a == 1 || a == 2, "unexpected token {a}");
@@ -293,7 +485,7 @@ mod tests {
     fn rejects_non_finite_logits_and_invalid_params() {
         let mut sampler = TokenSampler::new(4);
         assert!(matches!(
-            sampler.sample(&[1.0, f32::NAN], &[], &SamplingParams::default()),
+            sampler.sample(&[1.0, f32::NAN], &[], &SamplingParams::default(), None),
             Err(ModelError::Math(MathError::NonFiniteValue))
         ));
         assert!(

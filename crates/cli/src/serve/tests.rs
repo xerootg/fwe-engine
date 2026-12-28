@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use fwe_core::attention::KvPrecision;
 use fwe_formats::tokenizer::BpeTokenizer;
+use fwe_runtime::grammar::GrammarVocab;
 use fwe_runtime::sampling::SamplingParams;
 use serde_json::{Value, json};
 
@@ -33,6 +34,19 @@ const API_KEY: &str = "loopback-key";
 
 fn tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error>> {
     super::fake::test_tokenizer()
+}
+
+/// The grammar vocabulary of the test tokenizer, built the way [`super::start_http`]
+/// builds the shared state's.
+fn grammar_vocab_for_tests() -> Result<Arc<GrammarVocab>, Box<dyn std::error::Error>> {
+    let tokenizer = tokenizer()?;
+    Ok(
+        super::grammar_vocab_pieces(&tokenizer, tokenizer.vocab_size()).and_then(|pieces| {
+            GrammarVocab::new(pieces, tokenizer.eos_token_ids())
+                .map(Arc::new)
+                .map_err(|err| err.to_string())
+        })?,
+    )
 }
 
 /// The GPT-2 byte-to-unicode table (`bytes_to_unicode`): printable bytes map to themselves,
@@ -175,6 +189,7 @@ fn bare_shared(
         cfg: test_config(parallel),
         tokenizer: Arc::new(tokenizer()?),
         dialect: Arc::new(crate::chat::ChatMl),
+        grammar_vocab: grammar_vocab_for_tests()?,
         job_tx: Mutex::new(job_tx),
         slots: (0..parallel)
             .map(|_| Mutex::new(PublishedSlot::default()))
@@ -846,6 +861,7 @@ fn greedy_request(prompt: &[u32], max_tokens: usize) -> GenerationRequest {
         max_tokens,
         sampling: SamplingParams::default(),
         splitter: StreamContentSplitter::stop_only(Vec::new()),
+        grammar: None,
     }
 }
 
@@ -4708,4 +4724,183 @@ fn a_full_held_queue_does_not_hold_back_a_pinned_refusal() -> TestResult {
         assert_eq!(split_response(&text)?.0, 200, "{text}");
     }
     Ok(())
+}
+
+/// The synthetic Qwen4 fixture's grammar vocabulary: raw byte pieces with the fixture
+/// tokenizer's end-of-sequence tokens as the end-of-generation set, built the way
+/// [`super::grammar_vocab_pieces`] builds the server's.
+fn synthetic_grammar_vocab(
+    tokenizer: &BpeTokenizer,
+    vocab_size: usize,
+) -> Result<Arc<fwe_runtime::grammar::GrammarVocab>, Box<dyn std::error::Error>> {
+    Ok(
+        super::grammar_vocab_pieces(tokenizer, vocab_size).and_then(|pieces| {
+            fwe_runtime::grammar::GrammarVocab::new(pieces, tokenizer.eos_token_ids())
+                .map(Arc::new)
+                .map_err(|err| err.to_string())
+        })?,
+    )
+}
+
+/// One `grammar` pair as the client writes it, doubled by the repeated-key test.
+const RAW_GRAMMAR_PAIR: &str = r#""grammar":"root ::= \"a\"""#;
+
+#[test]
+fn invalid_grammar_is_a_bad_request_on_both_completion_endpoints() -> TestResult {
+    for (path, mut body, grammar_text) in [
+        (
+            "/v1/chat/completions",
+            chat_body(false, 4),
+            "root ::= \"a\" | (unterminated",
+        ),
+        (
+            "/v1/completions",
+            json!({"prompt": "hi", "max_tokens": 4}),
+            "root ::= \"a\" | (unterminated",
+        ),
+        (
+            "/v1/chat/completions",
+            chat_body(false, 4),
+            "root ::= \"a\"{3,1}",
+        ),
+        (
+            "/v1/completions",
+            json!({"prompt": "hi", "max_tokens": 4}),
+            "root ::= \"a\"{3,1}",
+        ),
+    ] {
+        body["grammar"] = json!(grammar_text);
+        let (engine, _log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+        let addr = start(engine)?;
+        let response = exchange(addr, &post(path, &body, Some(API_KEY)))?;
+        let (status, text) = split_response(&response)?;
+        assert_eq!(status, 400, "{text}");
+        let parsed: Value = serde_json::from_str(text)?;
+        assert_eq!(parsed["error"]["code"], json!(400), "{text}");
+        assert_eq!(parsed["error"]["type"], "invalid_request_error", "{text}");
+    }
+    Ok(())
+}
+
+/// A repeated `grammar` key is a field of the typed request, so the parse rejects the
+/// request.
+#[test]
+fn a_repeated_grammar_key_is_a_bad_request() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let one = RAW_GRAMMAR_PAIR;
+    let body =
+        format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":2,{one},{one}}}"#);
+    let response = exchange(
+        addr,
+        &post_text("/v1/chat/completions", &body, Some(API_KEY)),
+    )?;
+    let (status, text) = split_response(&response)?;
+    assert_eq!(status, 400, "{text}");
+    let parsed: Value = serde_json::from_str(text)?;
+    assert!(
+        parsed["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("invalid JSON request"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_grammar_means_no_constraint() -> TestResult {
+    let mut body = chat_body(false, 4);
+    body["grammar"] = json!("   ");
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+    let (status, text) = split_response(&response)?;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(log.prompts().len(), 1, "the request ran");
+    Ok(())
+}
+
+/// Builds the synthetic Qwen4 slot with a `yes` | `no` grammar request ready to run,
+/// returning the kept `TempDir` alongside the slot so the directory outlives the test.
+fn constrained_synthetic_slot(
+    settings: SlotSettings,
+) -> Result<(tempfile::TempDir, ModelSlot, GenerationRequest), Box<dyn std::error::Error>> {
+    let (dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let crate::engine::LoadedEngine {
+        tokenizer, engine, ..
+    } = load_engine(
+        &shard,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: settings.max_seq_len,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: settings.use_mtp || settings.spec_ngram > 0,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
+    )?;
+    let vocab_size = engine.vocab_size();
+    let grammar_vocab = synthetic_grammar_vocab(&tokenizer, vocab_size)?;
+    let grammar = fwe_runtime::grammar::Grammar::compile(
+        "\nroot ::= \"yes\" | \"no\"\n",
+        "root",
+        Some(&grammar_vocab),
+    )
+    .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+    let stop_token_ids = tokenizer.eos_token_ids().to_vec();
+    let slot = ModelSlot::new(
+        engine,
+        settings,
+        Arc::new(tokenizer),
+        vocab_size,
+        stop_token_ids,
+        1,
+    )?;
+    let mut request = greedy_request(&[99, 121, 122, 99, 110, 122, 97, 98, 99], 8);
+    request.grammar = Some(Arc::new(grammar));
+    Ok((dir, slot, request))
+}
+
+/// Runs one grammar-constrained request on the synthetic slot and asserts the completion
+/// is a whole sentence of the grammar's language.
+fn assert_constrained_completion(settings: SlotSettings) -> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, mut slot, request) = constrained_synthetic_slot(settings)?;
+    let runs = drive(&mut slot, vec![request])?;
+    assert_eq!(runs.len(), 1);
+    assert!(
+        runs[0].text == "yes" || runs[0].text == "no",
+        "the completion must be a whole grammar sentence, got {:?}",
+        runs[0].text
+    );
+    Ok(())
+}
+
+/// A grammar on the synthetic Qwen4 slot constrains the whole completion to the grammar's
+/// language: every masked step may only draw tokens the automaton allows, and once the
+/// grammar completes only the end-of-generation token remains, so the request stops
+/// exactly at the forced answer instead of running to `max_tokens`.
+#[test]
+fn grammar_constrains_the_synthetic_slot_completion() -> TestResult {
+    assert_constrained_completion(SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    })
+}
+
+/// N-gram speculative drafting must never bypass the grammar: a constrained request
+/// decodes one masked token at a time even with drafting configured on.
+#[test]
+fn grammar_constrains_a_speculative_slot_completion() -> TestResult {
+    assert_constrained_completion(SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 2,
+        spec_draft_max: None,
+    })
 }

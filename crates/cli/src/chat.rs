@@ -57,6 +57,10 @@ pub(crate) struct ChatCompletionRequest {
     /// one named slot, only while that slot is idle at the epoch the router matched against.
     #[serde(default)]
     pub(crate) fwe_slot: Option<SlotPinRequest>,
+    /// A GBNF grammar constraining the completion; empty or whitespace-only means none
+    /// (the fork's `grammar: ""`), anything else must compile or the request is invalid.
+    #[serde(default)]
+    pub(crate) grammar: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
