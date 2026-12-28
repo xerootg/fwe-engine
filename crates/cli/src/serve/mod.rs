@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fwe_core::attention::KvPrecision;
 use fwe_core::tensor::MAX_DECODE_COLUMNS;
 use fwe_formats::tokenizer::BpeTokenizer;
+use fwe_runtime::grammar::GrammarVocab;
 use serde_json::json;
 
 use crate::chat::{ChatDialect, select_chat_dialect};
@@ -145,6 +146,9 @@ struct SharedState {
     cfg: ServerConfig,
     tokenizer: Arc<BpeTokenizer>,
     dialect: Arc<dyn ChatDialect>,
+    /// The grammar's view of the tokenizer's vocabulary, built once at startup: request
+    /// grammars compile against it (`<piece>` token elements resolve through it).
+    grammar_vocab: Arc<GrammarVocab>,
     job_tx: Mutex<mpsc::SyncSender<InferenceJob>>,
     /// One published snapshot per conversation (`0..parallel`): the slot worker replaces
     /// it with one lock write per state change, the HTTP side reads it.
@@ -522,6 +526,23 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+/// Every token's raw byte piece, indexed by token id up to `vocab_size`: the grammar's
+/// view of a tokenizer's vocabulary. Tokens the tokenizer does not know (padded engine
+/// vocabularies) carry empty pieces and are never grammar-viable.
+pub(super) fn grammar_vocab_pieces(
+    tokenizer: &BpeTokenizer,
+    vocab_size: usize,
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut pieces = Vec::with_capacity(vocab_size);
+    for id in 0..vocab_size {
+        let Ok(id) = u32::try_from(id) else {
+            return Err("vocabulary size exceeds the token id range".to_owned());
+        };
+        pieces.push(tokenizer.decode_token_bytes(id, false).unwrap_or_default());
+    }
+    Ok(pieces)
+}
+
 /// Starts the acceptor thread on `listener` and returns the shared state plus the job queue a
 /// slot worker drains with [`run_slot_worker`].
 fn start_http(
@@ -536,10 +557,18 @@ fn start_http(
         .collect();
     let mut metrics = MetricsState::default();
     metrics.init();
+    let grammar_vocab = grammar_vocab_pieces(&tokenizer, tokenizer.vocab_size())
+        .and_then(|pieces| {
+            GrammarVocab::new(pieces, tokenizer.eos_token_ids())
+                .map(Arc::new)
+                .map_err(|err| format!("grammar vocabulary: {err}"))
+        })
+        .map_err(io::Error::other)?;
     let shared = Arc::new(SharedState {
         cfg,
         tokenizer,
         dialect,
+        grammar_vocab,
         job_tx: Mutex::new(job_tx),
         slots,
         rates: Mutex::new(RateTracker::default()),

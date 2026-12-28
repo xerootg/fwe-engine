@@ -5,6 +5,7 @@
 pub mod arena;
 pub mod cache;
 pub mod glm5_model;
+pub mod grammar;
 pub mod model;
 pub mod planner;
 pub mod qwen4_model;

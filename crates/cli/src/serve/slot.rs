@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 use fwe_formats::tokenizer::BpeTokenizer;
+use fwe_runtime::grammar::{Grammar, GrammarSampler, GrammarVocab};
 use fwe_runtime::model::argmax_token;
 use fwe_runtime::sampling::{SamplingParams, TokenSampler};
 use fwe_runtime::speculate::draft_ngram_from_history;
@@ -51,6 +52,8 @@ pub(super) struct GenerationRequest {
     pub(super) max_tokens: usize,
     pub(super) sampling: SamplingParams,
     pub(super) splitter: StreamContentSplitter,
+    /// The request's compiled GBNF grammar; `None` samples freely.
+    pub(super) grammar: Option<Arc<Grammar>>,
 }
 
 /// Index of an admitted conversation, `0..capacity()`.
@@ -191,6 +194,9 @@ pub(super) struct ModelSlot {
     settings: SlotSettings,
     tokenizer: Arc<BpeTokenizer>,
     stop_token_ids: Vec<u32>,
+    /// The grammar's view of the vocabulary: raw byte pieces and end-of-generation flags
+    /// for every token, built once at construction and shared by every request's sampler.
+    grammar_vocab: Arc<GrammarVocab>,
     conversations: Vec<Conversation>,
     /// Monotonic admission counter for least-recently-used reuse.
     admissions: u64,
@@ -243,6 +249,9 @@ struct Generation {
     client_cancelled: bool,
     pending_utf8: Vec<u8>,
     piece_buf: String,
+    /// The request's grammar sampler, advanced by every sampled token; `None` samples
+    /// freely.
+    grammar: Option<GrammarSampler>,
     /// The resident state ran ahead of `committed_tokens`; drop the prefix cache at the end.
     cache_dirty: bool,
     tool_calls: Vec<ToolCallOut>,
@@ -282,6 +291,19 @@ impl ModelSlot {
         capacity: usize,
     ) -> Result<Self, String> {
         engine.set_conversation_capacity(capacity)?;
+        // The grammar's vocabulary view: every token's raw byte piece, with the stop
+        // tokens as the end-of-generation set, so a completed grammar can only be closed
+        // by a token the request would stop on.
+        let pieces = super::grammar_vocab_pieces(&tokenizer, vocab_size)?;
+        let eog_ids: Vec<u32> = stop_token_ids
+            .iter()
+            .copied()
+            .filter(|id| (*id as usize) < vocab_size)
+            .collect();
+        let grammar_vocab = Arc::new(
+            GrammarVocab::new(pieces, &eog_ids)
+                .map_err(|err| format!("grammar vocabulary: {err}"))?,
+        );
         let mut conversations = Vec::with_capacity(capacity);
         for _ in 0..capacity {
             conversations.push(Conversation {
@@ -304,6 +326,7 @@ impl ModelSlot {
             settings,
             tokenizer,
             stop_token_ids,
+            grammar_vocab,
             conversations,
             admissions: 0,
             pending: MetricsState::default(),
@@ -385,12 +408,16 @@ impl SlotEngine for ModelSlot {
         self.admissions += 1;
         let conv = &mut self.conversations[seq];
         conv.last_admitted = self.admissions;
+        let grammar = request
+            .grammar
+            .map(|grammar| GrammarSampler::new(grammar, Arc::clone(&self.grammar_vocab)));
         conv.generation = Some(Box::new(Generation {
             history: Vec::with_capacity(request.prompt_tokens.len() + request.max_tokens.min(512)),
             prompt_tokens: request.prompt_tokens,
             max_tokens: request.max_tokens,
             sampling: request.sampling,
             splitter: request.splitter,
+            grammar,
             phase: Phase::Admitted,
             cache_n: 0,
             prefilled_n: 0,
@@ -711,7 +738,12 @@ impl StepContext<'_> {
             .extend_from_slice(&generation.prompt_tokens);
         let first_tok = conv
             .sampler
-            .sample(&conv.last_logits, &generation.history, &generation.sampling)
+            .sample(
+                &conv.last_logits,
+                &generation.history,
+                &generation.sampling,
+                generation.grammar.as_mut(),
+            )
             .map_err(|err| err.to_string())?;
         if self.emit(generation, first_tok, on_delta)? {
             return self.finish(conv, on_delta);
@@ -729,8 +761,12 @@ impl StepContext<'_> {
         on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepStatus, String> {
         let generation = conv.generation.as_ref().ok_or("no request")?;
+        // A grammar constraint must never be bypassed by speculative drafts: draft tokens
+        // are sampled without the grammar, so a conversation with an active grammar always
+        // decodes one masked token at a time.
         let use_speculative = (self.settings.use_mtp || self.settings.spec_ngram > 0)
-            && generation.sampling.is_pure_greedy();
+            && generation.sampling.is_pure_greedy()
+            && generation.grammar.is_none();
         let next = if use_speculative {
             self.decode_speculative(engine, conv, tok, on_delta)?
         } else {
@@ -778,7 +814,12 @@ impl StepContext<'_> {
         conv.last_h_pos = u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
         let sampled = conv
             .sampler
-            .sample(&conv.last_logits, &generation.history, &generation.sampling)
+            .sample(
+                &conv.last_logits,
+                &generation.history,
+                &generation.sampling,
+                generation.grammar.as_mut(),
+            )
             .map_err(|err| err.to_string())?;
         if self.emit(generation, sampled, on_delta)? {
             return Ok(None);

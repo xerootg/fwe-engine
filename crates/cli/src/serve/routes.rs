@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 use fwe_formats::tokenizer::BpeTokenizer;
+use fwe_runtime::grammar::Grammar;
 use fwe_runtime::sampling::SamplingParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,6 +48,9 @@ struct LegacyCompletionRequest {
     seed: Option<u64>,
     #[serde(default)]
     fwe_slot: Option<SlotPinRequest>,
+    /// A GBNF grammar constraining the completion; empty or whitespace-only means none.
+    #[serde(default)]
+    grammar: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -270,6 +274,23 @@ struct CompletionJobSpec {
     max_tokens: usize,
     sampling: SamplingParams,
     splitter: StreamContentSplitter,
+    /// The request's compiled grammar; `None` samples freely.
+    grammar: Option<Arc<Grammar>>,
+}
+
+/// Compiles the request's `grammar` field: `None`, empty or whitespace-only means no
+/// constraint (the fork's `grammar: ""`), anything else must parse against the server's
+/// grammar vocabulary or the request is invalid.
+fn request_grammar(
+    state: &SharedState,
+    grammar: Option<&str>,
+) -> Result<Option<Arc<Grammar>>, String> {
+    let Some(text) = grammar.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    Grammar::compile(text, "root", Some(&state.grammar_vocab))
+        .map(|grammar| Some(Arc::new(grammar)))
+        .map_err(|err| format!("invalid grammar: {err}"))
 }
 
 /// Validates the request's `fwe_slot` against this server (`§Slot pinning` of
@@ -711,6 +732,13 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         .stream_options
         .as_ref()
         .is_some_and(|s| s.include_usage);
+    let grammar = match request_grammar(state, parsed.grammar.as_deref()) {
+        Ok(grammar) => grammar,
+        Err(msg) => {
+            write_invalid_request(stream, msg);
+            return;
+        }
+    };
 
     execute_completion_http(
         state,
@@ -722,6 +750,7 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
             max_tokens,
             sampling,
             splitter,
+            grammar,
         },
         CompletionMode::Chat {
             completion_id: &completion_id,
@@ -785,6 +814,13 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
         .filter(|s| !s.is_empty())
         .unwrap_or(&state.cfg.model_alias);
     let completion_id = format!("cmpl-fwe-{req_seq}");
+    let grammar = match request_grammar(state, parsed.grammar.as_deref()) {
+        Ok(grammar) => grammar,
+        Err(msg) => {
+            write_invalid_request(stream, msg);
+            return;
+        }
+    };
 
     execute_completion_http(
         state,
@@ -796,6 +832,7 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
             max_tokens,
             sampling,
             splitter,
+            grammar,
         },
         CompletionMode::Legacy {
             completion_id: &completion_id,
@@ -1253,6 +1290,7 @@ fn enqueue_inference_job(
             max_tokens: spec.max_tokens,
             sampling: spec.sampling,
             splitter: spec.splitter,
+            grammar: spec.grammar,
         },
         chain: spec.chain,
         pin: spec.pin,
