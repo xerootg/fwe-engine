@@ -205,9 +205,13 @@ For any other key (for example a message's `tool_call_id`, or any key inside `to
 inside an `arguments` object) the last occurrence wins, and a router must parse the same
 way.
 
-None of the sampling, budget, or tool-selection fields (`temperature` through
-`parallel_tool_calls`) alters prompt rendering or the seed record, so two requests that
-differ only in them share a chain; they change only how the completion is sampled.
+The sampling, budget, and tool-selection controls (`temperature`, `top_p`, `top_k`,
+`min_p`, `repeat_penalty`, `repeat_last_n`, `frequency_penalty`, `presence_penalty`,
+`logit_bias`, `max_tokens`, `max_completion_tokens`, `stop`, `seed`, `grammar`,
+`json_schema`, `response_format`, `thinking_budget_tokens`, `reasoning_budget_tokens`,
+`reasoning_budget_message`, `tool_choice`, `parallel_tool_calls`) do not alter prompt
+rendering or the seed record, so two requests that differ only in them share a chain;
+they change only how the completion is sampled or stopped.
 
 A hash mismatch across implementations only loses a cache hit (the router
 under-counts reuse); it can never misroute.

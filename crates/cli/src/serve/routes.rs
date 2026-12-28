@@ -590,8 +590,7 @@ fn declared_function_tools(tools: &[Value]) -> Vec<String> {
             function
                 .get("name")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
+                .filter(|name| !name.trim().is_empty())
                 .map(ToOwned::to_owned)
         })
         .collect()
@@ -709,14 +708,12 @@ fn validate_common_params(
     if raw.max_tokens == 0 {
         return Err("max_tokens must be >= 1");
     }
-    let repeat_last_n = raw.repeat_last_n.or(Some(defaults.repeat_last_n));
-    let repeat_last_n = match repeat_last_n {
+    let repeat_last_n = match raw.repeat_last_n.unwrap_or(defaults.repeat_last_n) {
         // `-1` resolves to the context size; `0` disables the penalties.
-        Some(-1) => i64::try_from(max_seq_len)
+        -1 => i64::try_from(max_seq_len)
             .map_err(|_| "context size exceeds the repeat window range")?,
-        Some(n) if n < -1 => return Err("repeat_last_n must be >= -1"),
-        Some(n) => n,
-        None => 64,
+        n if n < -1 => return Err("repeat_last_n must be >= -1"),
+        n => n,
     };
     let sampling = SamplingParams {
         temperature: raw.temperature.unwrap_or(defaults.temperature),
@@ -1236,15 +1233,24 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         .as_deref()
         .unwrap_or(&state.cfg.default_sampling.reasoning_budget_message)
         .to_owned();
+    let think_open = state.dialect.think_open_tag();
+    let think_close = tool_grammar.think_close_tag();
+    if budget_message.contains(think_open) || budget_message.contains(think_close) {
+        write_invalid_request(
+            stream,
+            "reasoning_budget_message must not contain the reasoning delimiter tags",
+        );
+        return;
+    }
     let reasoning_budget_plan = (reasoning_budget >= 0 || grammar_trigger.is_some()).then(|| {
-        let think_open = state.dialect.think_open_tag();
-        let think_close = state.dialect.tool_call_grammar().think_close_tag();
+        // Tokenize the message text literally (`parse_special = false`) so client text
+        // never injects special control tokens before the reasoning close delimiter.
+        let mut forced_tokens = state.tokenizer.encode(&budget_message, false);
+        forced_tokens.extend(state.tokenizer.encode(think_close, true));
         ReasoningBudgetPlan {
             start_tokens: state.tokenizer.encode(think_open, true),
             end_tokens: state.tokenizer.encode(think_close, true),
-            forced_tokens: state
-                .tokenizer
-                .encode(&format!("{budget_message}{think_close}"), true),
+            forced_tokens,
             budget: if reasoning_budget < 0 {
                 i32::MAX
             } else {

@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fwe_formats::tokenizer::BpeTokenizer;
+use fwe_runtime::grammar::Grammar;
+use fwe_runtime::reasoning_budget::ReasoningBudgetState;
 use fwe_runtime::sampling::SamplingParams;
 
 use super::metrics::MetricsState;
@@ -42,12 +44,18 @@ pub(super) struct FakeLog {
     reused: Mutex<Vec<usize>>,
     /// Whether each admitted request carried a compiled grammar, in admission order.
     grammars: Mutex<Vec<bool>>,
+    /// The compiled grammar attached to each admitted request, in admission order.
+    compiled_grammars: Mutex<Vec<Option<Arc<Grammar>>>>,
     /// Whether each admitted request's grammar was built lazy, in admission order.
     grammar_triggers: Mutex<Vec<bool>>,
     /// Logit-bias entry count per admitted request, in admission order.
     logit_biases: Mutex<Vec<usize>>,
     /// Each admitted request's reasoning budget (`None` when absent), in admission order.
     budgets: Mutex<Vec<Option<i32>>>,
+    /// Each admitted request's initial reasoning-budget state, in admission order.
+    budget_states: Mutex<Vec<Option<ReasoningBudgetState>>>,
+    /// Each admitted request's forced reasoning-budget tokens, in admission order.
+    budget_forced_tokens: Mutex<Vec<Option<Vec<u32>>>>,
     /// Each admitted request's sampling parameters, in admission order.
     samplings: Mutex<Vec<SamplingParams>>,
     /// The conversation each admission took, in admission order.
@@ -98,6 +106,30 @@ impl FakeLog {
     /// Each admitted request's reasoning budget (`None` when absent), in admission order.
     pub(super) fn budgets(&self) -> Vec<Option<i32>> {
         self.budgets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// The compiled grammar attached to each admitted request, in admission order.
+    pub(super) fn compiled_grammars(&self) -> Vec<Option<Arc<Grammar>>> {
+        self.compiled_grammars
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Each admitted request's initial reasoning-budget state, in admission order.
+    pub(super) fn budget_states(&self) -> Vec<Option<ReasoningBudgetState>> {
+        self.budget_states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Each admitted request's forced reasoning-budget tokens, in admission order.
+    pub(super) fn budget_forced_tokens(&self) -> Vec<Option<Vec<u32>>> {
+        self.budget_forced_tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -346,6 +378,11 @@ impl SlotEngine for FakeEngine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(request.grammar.is_some());
         self.log
+            .compiled_grammars
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(request.grammar.clone());
+        self.log
             .grammar_triggers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -360,6 +397,26 @@ impl SlotEngine for FakeEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(request.reasoning_budget.as_ref().map(|plan| plan.budget));
+        self.log
+            .budget_states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(
+                request
+                    .reasoning_budget
+                    .as_ref()
+                    .map(|plan| plan.initial_state),
+            );
+        self.log
+            .budget_forced_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(
+                request
+                    .reasoning_budget
+                    .as_ref()
+                    .map(|plan| plan.forced_tokens.clone()),
+            );
         self.log
             .samplings
             .lock()

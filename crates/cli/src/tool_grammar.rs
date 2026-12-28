@@ -147,15 +147,26 @@ fn add_tool_rule(
     };
     GrammarBuilder::validate_keyword_types(&params)
         .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), err))?;
+    let scope = format!("tool-{idx}");
+    builder
+        .resolve_refs_scoped(&mut params, &scope)
+        .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), err))?;
     let mut schema_info = SchemaInfo::new();
     schema_info
-        .resolve_refs(&mut params)
+        .resolve_already_scoped_refs(&params, &scope)
         .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), err))?;
-    builder
-        .resolve_refs(&mut params, 0)
+    let effective = schema_info
+        .deref_root(&params)
+        .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), err))?;
+    if !effective.is_object() {
+        return Err(format!(
+            "tool `{name}` parameters must resolve to a JSON object"
+        ));
+    }
+    GrammarBuilder::validate_keyword_types(effective)
         .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), err))?;
 
-    if let Some(schema_type) = params.get("type").filter(|v| !v.is_null()) {
+    if let Some(schema_type) = effective.get("type").filter(|v| !v.is_null()) {
         let allows_object = match schema_type {
             OrderedJson::String(s) => s.as_ref() == "object",
             OrderedJson::Array(items) => {
@@ -171,7 +182,7 @@ fn add_tool_rule(
         }
     }
 
-    let properties: Vec<(String, OrderedJson)> = match params.get("properties") {
+    let properties: Vec<(String, OrderedJson)> = match effective.get("properties") {
         None | Some(OrderedJson::Null) => Vec::new(),
         Some(value) => value
             .as_object()
@@ -180,7 +191,7 @@ fn add_tool_rule(
             .map(|(key, val)| (key.clone(), val.clone()))
             .collect(),
     };
-    let required: BTreeSet<String> = match params.get("required") {
+    let required: BTreeSet<String> = match effective.get("required") {
         None | Some(OrderedJson::Null) => BTreeSet::new(),
         Some(value) => {
             let items = value.as_array().ok_or_else(|| {
@@ -196,7 +207,7 @@ fn add_tool_rule(
             set
         }
     };
-    let additional_properties_false = match params.get("additionalProperties") {
+    let additional_properties_false = match effective.get("additionalProperties") {
         None | Some(OrderedJson::Null) | Some(OrderedJson::Bool(true)) => false,
         Some(OrderedJson::Bool(false)) => true,
         Some(value) if value.is_object() => false,
@@ -568,5 +579,205 @@ mod tests {
                 .is_err(),
             "tool list above MAX_TOOL_GRAMMAR_TOOLS must fail fast"
         );
+    }
+
+    #[test]
+    fn isolates_per_tool_refs_and_dereferences_top_level_parameter_refs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let vocab = byte_vocab_with_eos()?;
+        // Tools `a` and `b` both define `#/$defs/V` with incompatible types (`integer`
+        // vs `boolean`); tool `c` uses a chained top-level `$ref` (`#/$defs/Outer -> #/$defs/P`)
+        // with `required: ["n"]` and `additionalProperties: false`.
+        let tools = [
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "a",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"x": {"$ref": "#/$defs/V"}},
+                        "required": ["x"],
+                        "$defs": {"V": {"type": "integer"}}
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "b",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"x": {"$ref": "#/$defs/V"}},
+                        "required": ["x"],
+                        "$defs": {"V": {"type": "boolean"}}
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "c",
+                    "parameters": {
+                        "$ref": "#/$defs/Outer",
+                        "$defs": {
+                            "Outer": {"$ref": "#/$defs/P"},
+                            "P": {
+                                "type": "object",
+                                "properties": {"n": {"type": "integer"}},
+                                "required": ["n"],
+                                "additionalProperties": false
+                            }
+                        }
+                    }
+                }
+            }),
+        ];
+        let allowed = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let gbnf =
+            build_tool_call_grammar(&tools, &allowed, &ToolCallGrammar::CHATML, false, None)?;
+        let wrap = |inner: &str| {
+            format!(
+                "{open}\n{inner}\n{close}",
+                open = concat!("<", "tool_call", ">"),
+                close = concat!("</", "tool_call", ">")
+            )
+        };
+        let p_close = concat!("</", "parameter", ">");
+
+        assert!(matches_grammar(
+            &gbnf,
+            &vocab,
+            &wrap(&format!(
+                "<function=a>\n<parameter=x>5{p_close}\n</function>"
+            ))
+        )?);
+        assert!(!matches_grammar(
+            &gbnf,
+            &vocab,
+            &wrap(&format!(
+                "<function=a>\n<parameter=x>true{p_close}\n</function>"
+            ))
+        )?);
+        assert!(matches_grammar(
+            &gbnf,
+            &vocab,
+            &wrap(&format!(
+                "<function=b>\n<parameter=x>true{p_close}\n</function>"
+            ))
+        )?);
+        assert!(!matches_grammar(
+            &gbnf,
+            &vocab,
+            &wrap(&format!(
+                "<function=b>\n<parameter=x>5{p_close}\n</function>"
+            ))
+        )?);
+
+        // A top-level `$ref` enforces `required: ["n"]` and `additionalProperties: false`.
+        assert!(matches_grammar(
+            &gbnf,
+            &vocab,
+            &wrap(&format!(
+                "<function=c>\n<parameter=n>42{p_close}\n</function>"
+            ))
+        )?);
+        assert!(!matches_grammar(
+            &gbnf,
+            &vocab,
+            &wrap("<function=c>\n</function>")
+        )?);
+        assert!(!matches_grammar(
+            &gbnf,
+            &vocab,
+            &wrap(&format!(
+                "<function=c>\n<parameter=zzz>hello{p_close}\n</function>"
+            ))
+        )?);
+
+        // Circular top-level `$ref` fails cleanly as a conversion error.
+        let cycle = [json!({
+            "type": "function",
+            "function": {
+                "name": "loop_tool",
+                "parameters": {
+                    "$ref": "#/$defs/A",
+                    "$defs": {"A": {"$ref": "#/$defs/A"}}
+                }
+            }
+        })];
+        assert!(
+            build_tool_call_grammar(
+                &cycle,
+                &["loop_tool".to_owned()],
+                &ToolCallGrammar::CHATML,
+                false,
+                None,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_flag_two_char_until_and_zero_arg_strict_tools_are_enforced()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let vocab = byte_vocab_with_eos()?;
+        let strict_zero = json!({
+            "type": "function",
+            "function": {
+                "name": "strict_ping",
+                "parameters": {"type": "object", "additionalProperties": false}
+            }
+        });
+        let stub_zero = json!({
+            "type": "function",
+            "function": {"name": "stub_ping"}
+        });
+        let open = concat!("<", "tool_call", ">");
+        let close = concat!("</", "tool_call", ">");
+        let p_close = concat!("</", "parameter", ">");
+        let one_strict = format!("{open}\n<function=strict_ping>\n</function>\n{close}");
+        let strict_with_arg = format!(
+            "{open}\n<function=strict_ping>\n<parameter=x>1{p_close}\n</function>\n{close}"
+        );
+        let stub_with_arg =
+            format!("{open}\n<function=stub_ping>\n<parameter=x>1{p_close}\n</function>\n{close}");
+
+        // `additionalProperties: false` on a zero-property tool rejects any parameter tag,
+        // whereas a parameterless stub accepts arbitrary parameter tags.
+        let gbnf_single = build_tool_call_grammar(
+            &[strict_zero.clone(), stub_zero.clone()],
+            &["strict_ping".to_owned(), "stub_ping".to_owned()],
+            &ToolCallGrammar::CHATML,
+            false,
+            None,
+        )?;
+        assert!(matches_grammar(&gbnf_single, &vocab, &one_strict)?);
+        assert!(!matches_grammar(&gbnf_single, &vocab, &strict_with_arg)?);
+        assert!(matches_grammar(&gbnf_single, &vocab, &stub_with_arg)?);
+
+        // `parallel = false` rejects two calls; `parallel = true` accepts two calls.
+        let two_calls = format!("{one_strict}\n{one_strict}");
+        assert!(!matches_grammar(&gbnf_single, &vocab, &two_calls)?);
+        let gbnf_parallel = build_tool_call_grammar(
+            &[strict_zero],
+            &["strict_ping".to_owned()],
+            &ToolCallGrammar::CHATML,
+            true,
+            Some("</"),
+        )?;
+        // A two-character `think_close = "</"` accepts `"a < b "` before `"</"` and two
+        // parallel calls after it, while rejecting an embedded `"</"` inside reasoning.
+        assert!(matches_grammar(
+            &gbnf_parallel,
+            &vocab,
+            &format!("a < b </{two_calls}")
+        )?);
+        assert!(!matches_grammar(
+            &gbnf_parallel,
+            &vocab,
+            &format!("early </ more </{one_strict}")
+        )?);
+        Ok(())
     }
 }

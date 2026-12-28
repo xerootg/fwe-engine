@@ -809,15 +809,23 @@ impl StepContext<'_> {
         on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepStatus, String> {
         let generation = conv.generation.as_ref().ok_or("no request")?;
-        // A grammar, a reasoning budget or a logit bias must never be bypassed by
-        // speculative drafts: draft tokens are sampled without any of them, so a
-        // conversation carrying a constraint always decodes one constrained token at a
-        // time.
+        // Speculative decoding remains lossless while sampling is pure greedy, no logit
+        // biases are set, any active grammar is still awaiting its lazy trigger, and any
+        // reasoning budget has at least two unconstrained positions left before forcing.
+        let budget_horizon = generation
+            .reasoning_budget
+            .as_ref()
+            .map_or(MAX_DECODE_COLUMNS, |rb| {
+                rb.unconstrained_horizon(MAX_DECODE_COLUMNS)
+            });
         let use_speculative = (self.settings.use_mtp || self.settings.spec_ngram > 0)
             && generation.sampling.is_pure_greedy()
-            && generation.grammar.is_none()
-            && generation.reasoning_budget.is_none()
-            && generation.logit_bias.is_empty();
+            && generation.logit_bias.is_empty()
+            && generation
+                .grammar
+                .as_ref()
+                .is_none_or(GrammarSampler::is_awaiting_trigger)
+            && budget_horizon >= 2;
         let next = if use_speculative {
             self.decode_speculative(engine, conv, tok, on_delta)?
         } else {
@@ -912,6 +920,16 @@ impl StepContext<'_> {
         }
         let mtp_pos = engine.mtp_position().unwrap_or(0);
         let trunk_room = max_seq_len.saturating_sub(trunk_pos);
+        let budget_horizon = generation
+            .reasoning_budget
+            .as_ref()
+            .map_or(MAX_DECODE_COLUMNS, |rb| {
+                rb.unconstrained_horizon(MAX_DECODE_COLUMNS)
+            });
+        if budget_horizon < 2 {
+            return Err("decode_speculative requires an unconstrained horizon >= 2".to_owned());
+        }
+        let draft_budget_cap = budget_horizon - 1;
         let can_speculate = rem >= 2 && trunk_room >= 2;
 
         let mut m = 0usize;
@@ -921,6 +939,7 @@ impl StepContext<'_> {
                 .unwrap_or(MAX_DECODE_COLUMNS - 1)
                 .min(rem - 1)
                 .min(trunk_room - 1)
+                .min(draft_budget_cap)
                 .min(MAX_DECODE_COLUMNS - 1);
             m = draft_ngram_from_history(
                 &generation.history,
@@ -938,6 +957,7 @@ impl StepContext<'_> {
                 .unwrap_or(1)
                 .min(rem - 1)
                 .min(trunk_room - 1)
+                .min(draft_budget_cap)
                 .min(MAX_DECODE_COLUMNS - 1);
             let mtp_logits =
                 engine.forward_mtp_from_trunk(cur_tok, conv.last_h_col, conv.last_h_pos)?;
@@ -970,6 +990,17 @@ impl StepContext<'_> {
             }
         }
 
+        if m > 0
+            && let Some(grammar) = generation.grammar.as_ref()
+            && let Some(trig_idx) =
+                grammar.first_trigger_step(generation.reasoning_budget.as_ref(), &conv.drafts[..m])
+        {
+            // Never verify unconstrained drafts past the draft that fires the lazy
+            // trigger: truncating at `trig_idx + 1` leaves the first post-trigger token
+            // to be sampled from `conv.last_logits` under grammar masking.
+            m = (trig_idx + 1).min(m);
+        }
+
         if m == 0 {
             if use_mtp && mtp_pos < max_seq_len {
                 engine.sync_mtp_kv(cur_tok, conv.last_h_col, conv.last_h_pos)?;
@@ -978,7 +1009,17 @@ impl StepContext<'_> {
             conv.ubatches += 1;
             conv.last_logits.copy_from_slice(logits);
             conv.committed_tokens.push(cur_tok);
-            let v1 = argmax_token(&conv.last_logits).map_err(|err| err.to_string())?;
+            let v1 = conv
+                .sampler
+                .sample_with_constraints(
+                    &conv.last_logits,
+                    &generation.history,
+                    &generation.sampling,
+                    &generation.logit_bias,
+                    generation.reasoning_budget.as_mut(),
+                    generation.grammar.as_mut(),
+                )
+                .map_err(|err| err.to_string())?;
             conv.last_h_col = 0;
             conv.last_h_pos =
                 u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
@@ -991,7 +1032,7 @@ impl StepContext<'_> {
         conv.verify_buf[0] = cur_tok;
         conv.verify_buf[1..=m].copy_from_slice(&conv.drafts[..m]);
         let pos_t0 = u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
-        let (accepted, next_tok) =
+        let (accepted, _raw_next_tok) =
             engine.run_verify_batch(&conv.verify_buf[..=m], Some(&mut conv.last_logits))?;
         conv.ubatches += 1;
         // Speculative accounting for this verification round (`server-context.cpp:5022`,
@@ -1008,6 +1049,26 @@ impl StepContext<'_> {
             *count += 1;
         }
 
+        let advance_verified_draft =
+            |generation: &mut Generation, dtok: u32| -> Result<(), String> {
+                let apply_grammar = generation.grammar.is_some()
+                    && !(generation
+                        .grammar
+                        .as_ref()
+                        .is_some_and(GrammarSampler::is_lazy)
+                        && generation
+                            .reasoning_budget
+                            .as_ref()
+                            .is_some_and(ReasoningBudgetSampler::is_active));
+                if let Some(rb) = generation.reasoning_budget.as_mut() {
+                    rb.accept(dtok);
+                }
+                if apply_grammar && let Some(grammar) = generation.grammar.as_mut() {
+                    grammar.accept(dtok).map_err(|err| err.to_string())?;
+                }
+                Ok(())
+            };
+
         if accepted == m {
             #[cfg(test)]
             {
@@ -1017,6 +1078,7 @@ impl StepContext<'_> {
                 .extend_from_slice(&conv.verify_buf[..=m]);
             let accepted_drafts = conv.drafts;
             for &dtok in accepted_drafts.iter().take(m) {
+                advance_verified_draft(generation, dtok)?;
                 if self.emit(generation, dtok, on_delta)? {
                     generation.cache_dirty = true;
                     return Ok(None);
@@ -1031,10 +1093,21 @@ impl StepContext<'_> {
             )?;
             conv.last_h_col = new_col;
             conv.last_h_pos = new_pos;
-            if self.emit(generation, next_tok, on_delta)? {
+            let sampled_next = conv
+                .sampler
+                .sample_with_constraints(
+                    &conv.last_logits,
+                    &generation.history,
+                    &generation.sampling,
+                    &generation.logit_bias,
+                    generation.reasoning_budget.as_mut(),
+                    generation.grammar.as_mut(),
+                )
+                .map_err(|err| err.to_string())?;
+            if self.emit(generation, sampled_next, on_delta)? {
                 return Ok(None);
             }
-            Ok(Some(next_tok))
+            Ok(Some(sampled_next))
         } else if accepted == 0 {
             let (new_col, new_pos) = engine.commit_verify_outcome(
                 &conv.verify_buf[..=m],
@@ -1046,19 +1119,42 @@ impl StepContext<'_> {
             conv.committed_tokens.push(cur_tok);
             conv.last_h_col = new_col;
             conv.last_h_pos = new_pos;
-            if self.emit(generation, next_tok, on_delta)? {
+            let sampled_next = conv
+                .sampler
+                .sample_with_constraints(
+                    &conv.last_logits,
+                    &generation.history,
+                    &generation.sampling,
+                    &generation.logit_bias,
+                    generation.reasoning_budget.as_mut(),
+                    generation.grammar.as_mut(),
+                )
+                .map_err(|err| err.to_string())?;
+            if self.emit(generation, sampled_next, on_delta)? {
                 return Ok(None);
             }
-            Ok(Some(next_tok))
+            Ok(Some(sampled_next))
         } else {
             let accepted_drafts = conv.drafts;
             for &dtok in accepted_drafts.iter().take(accepted) {
+                advance_verified_draft(generation, dtok)?;
                 if self.emit(generation, dtok, on_delta)? {
                     generation.cache_dirty = true;
                     return Ok(None);
                 }
             }
-            if self.emit(generation, next_tok, on_delta)? {
+            let sampled_next = conv
+                .sampler
+                .sample_with_constraints(
+                    &conv.last_logits,
+                    &generation.history,
+                    &generation.sampling,
+                    &generation.logit_bias,
+                    generation.reasoning_budget.as_mut(),
+                    generation.grammar.as_mut(),
+                )
+                .map_err(|err| err.to_string())?;
+            if self.emit(generation, sampled_next, on_delta)? {
                 generation.cache_dirty = true;
                 return Ok(None);
             }
@@ -1073,7 +1169,7 @@ impl StepContext<'_> {
                 .extend_from_slice(&conv.verify_buf[..=accepted]);
             conv.last_h_col = new_col;
             conv.last_h_pos = new_pos;
-            Ok(Some(next_tok))
+            Ok(Some(sampled_next))
         }
     }
 

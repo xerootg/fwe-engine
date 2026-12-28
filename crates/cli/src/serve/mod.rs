@@ -57,8 +57,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Server-side sampling defaults (`fwe serve` flags): every request field left unset
-/// falls back to these, and `/props` reports them.
+/// Server-side sampling and reasoning-budget defaults (`fwe serve` flags): every request
+/// field left unset falls back to these, and `/props` reports the eight sampling fields
+/// under `default_generation_settings`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DefaultSamplingConfig {
     pub(crate) temperature: f32,

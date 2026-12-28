@@ -59,7 +59,7 @@ pub fn utf8_is_complete(bytes: &[u8]) -> bool {
 
 /// A token sequence matcher: advances position by position and reports a full match,
 /// resynchronising on a prefix restart, exactly as the reference matcher does.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct TokenMatcher {
     tokens: Vec<u32>,
     pos: usize,
@@ -101,7 +101,7 @@ impl TokenMatcher {
 /// prefill tokens); every accepted token advances it. While the state is
 /// [`ReasoningBudgetState::Forcing`], [`Self::forced_token`] names the one token that may
 /// be sampled next.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReasoningBudgetSampler {
     /// The vocabulary used for UTF-8 boundary detection; `None` treats every token as
     /// UTF-8 complete, as the reference's `vocab == nullptr` does.
@@ -216,6 +216,36 @@ impl ReasoningBudgetSampler {
                 | ReasoningBudgetState::WaitingUtf8
                 | ReasoningBudgetState::Forcing
         )
+    }
+
+    /// Upper bound (capped at `cap`) on how many consecutive tokens can be sampled from
+    /// the current state without [`Self::forced_token`] ever returning `Some`.
+    ///
+    /// A speculative verifier checking `m` drafts plus one bonus token needs at least
+    /// `m + 1` unconstrained positions, and even if a natural end closes the current
+    /// block mid-batch, a subsequent start tag in the same batch must not be able to
+    /// exhaust a tiny budget and enter `Forcing`.
+    #[must_use]
+    pub fn unconstrained_horizon(&self, cap: usize) -> usize {
+        let cap_i32 = i32::try_from(cap).unwrap_or(i32::MAX);
+        let safe_reopen = self.start_matcher.tokens.is_empty() || self.budget >= cap_i32;
+        match self.state {
+            ReasoningBudgetState::Forcing | ReasoningBudgetState::WaitingUtf8 => 0,
+            ReasoningBudgetState::Counting => {
+                if !safe_reopen {
+                    0
+                } else {
+                    usize::try_from(self.remaining).unwrap_or(0).min(cap)
+                }
+            }
+            ReasoningBudgetState::Idle | ReasoningBudgetState::Done => {
+                if safe_reopen {
+                    cap
+                } else {
+                    0
+                }
+            }
+        }
     }
 
     /// Advances the state machine by one accepted token.
@@ -464,8 +494,7 @@ mod tests {
         s.accept(0); // remaining 0, but the piece is an incomplete UTF-8 sequence -> WaitingUtf8
         assert_eq!(s.state(), ReasoningBudgetState::WaitingUtf8);
         assert!(s.forced_token().is_none(), "forcing waits for UTF-8");
-        s.accept(2); // still incomplete (the token's own piece is complete ASCII, but the
-        // budget's byte view is per-token: complete, so forcing begins)
+        s.accept(2); // complete ASCII piece: the per-token UTF-8 check passes, so forcing begins
         assert_eq!(s.state(), ReasoningBudgetState::Forcing);
         assert_eq!(s.forced_token(), Some(5));
         s.accept(5); // forced message consumed
@@ -586,5 +615,92 @@ mod tests {
         assert_eq!(s.state(), ReasoningBudgetState::Counting);
         s.accept(101);
         assert_eq!(s.state(), ReasoningBudgetState::Done);
+    }
+
+    #[test]
+    fn matcher_resyncs_on_overlapping_prefix_and_idle_zero_budget_forces_immediately() {
+        // Overlapping start prefix `[100, 100, 101]` against `start = [100, 101]` must
+        // resync at the second `100` and activate on `101`.
+        expect_window(
+            "start matcher prefix resync",
+            (
+                &[100, 101],
+                &[200],
+                &[300, 200],
+                1,
+                ReasoningBudgetState::Idle,
+            ),
+            &[100, 100, 101, 50, 300, 200],
+            (Some(4), Some(5)),
+        );
+        // Idle start with `budget == 0` transitions directly into `Forcing` on the start tag.
+        expect_window(
+            "idle zero budget forces right after start tag",
+            (&[100], &[101], &[102, 101], 0, ReasoningBudgetState::Idle),
+            &[100, 102, 101, 50],
+            (Some(1), Some(2)),
+        );
+    }
+
+    #[test]
+    fn entering_waiting_utf8_resets_end_matcher_and_is_active_tracks_all_states()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Piece 0 (`[0xE2]`) is incomplete UTF-8 and ALSO the first token of `end = [0, 1]`;
+        // piece 1 (`[0x80]`) is ALSO incomplete UTF-8 and the second token of `end`.
+        // When `budget = 1` expires on token `0`, entering `WaitingUtf8` resets
+        // `end_matcher`, so feeding token `1` next must NOT complete `end` into `Done` —
+        // it stays in `WaitingUtf8` until complete ASCII token `2` triggers `Forcing`.
+        let vocab = Arc::new(GrammarVocab::new(
+            vec![
+                b"\xE2".to_vec(), // 0: incomplete UTF-8 lead, end[0]
+                b"\x80".to_vec(), // 1: incomplete UTF-8 cont, end[1]
+                b"x".to_vec(),    // 2: complete ASCII
+                b"<t>".to_vec(),  // 3: start
+                b"!".to_vec(),    // 4: forced
+            ],
+            &[],
+        )?);
+        let mut s = ReasoningBudgetSampler::new_with_state(
+            Some(Arc::clone(&vocab)),
+            vec![3],
+            vec![0, 1],
+            vec![4],
+            1,
+            ReasoningBudgetState::Idle,
+        );
+        assert!(!s.is_active(), "Idle is not active");
+        assert_eq!(
+            s.unconstrained_horizon(8),
+            0,
+            "small budget blocks speculation"
+        );
+        s.accept(3);
+        assert_eq!(s.state(), ReasoningBudgetState::Counting);
+        assert!(s.is_active(), "Counting is active");
+        s.accept(0); // remaining -> 0 on incomplete UTF-8; end_matcher must reset
+        assert_eq!(s.state(), ReasoningBudgetState::WaitingUtf8);
+        assert!(s.is_active(), "WaitingUtf8 is active");
+        assert_eq!(s.unconstrained_horizon(8), 0);
+        s.accept(1); // would complete `end = [0, 1]` if `end_matcher` had not been reset
+        assert_eq!(s.state(), ReasoningBudgetState::WaitingUtf8);
+        s.accept(2); // complete ASCII -> Forcing
+        assert_eq!(s.state(), ReasoningBudgetState::Forcing);
+        assert!(s.is_active(), "Forcing is active");
+        assert_eq!(s.unconstrained_horizon(8), 0);
+        s.accept(4); // forced token consumed -> Done
+        assert_eq!(s.state(), ReasoningBudgetState::Done);
+        assert!(!s.is_active(), "Done is not active");
+
+        // Large budget reports exact remaining horizon while Counting and full cap when Idle/Done.
+        let mut big = sampler(&[10], &[11], &[12], 100, ReasoningBudgetState::Idle);
+        assert_eq!(big.unconstrained_horizon(8), 8);
+        big.accept(10);
+        assert_eq!(big.unconstrained_horizon(8), 8);
+        let mut near = sampler(&[10], &[11], &[12], 100, ReasoningBudgetState::Counting);
+        for _ in 0..97 {
+            near.accept(50);
+        }
+        assert_eq!(near.unconstrained_horizon(8), 3);
+        Ok(())
     }
 }

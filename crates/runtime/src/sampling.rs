@@ -1145,4 +1145,270 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn presence_penalty_duplicate_biases_pure_greedy_and_bounds_are_enforced()
+    -> Result<(), ModelError> {
+        let mut sampler = TokenSampler::new(4);
+
+        // Presence penalty subtracts once regardless of occurrence count (not multiplied by count).
+        let presence_only = SamplingParams {
+            temperature: 0.0,
+            presence_penalty: 1.0,
+            frequency_penalty: 0.0,
+            repeat_last_n: 8,
+            ..SamplingParams::default()
+        };
+        assert!(!presence_only.is_pure_greedy());
+        // Token 0 seen 3 times: `5.0 - 1.0 = 4.0 > 3.5` (token 0 still wins; `count * 1.0` would drop to 2.0).
+        assert_eq!(
+            sampler.sample(&[5.0, 3.5], &[0, 0, 0], &presence_only, None)?,
+            0
+        );
+        // And `presence_penalty` bypasses the pure-greedy argmax fast path when it flips the top token.
+        assert_eq!(sampler.sample(&[1.5, 2.0], &[1], &presence_only, None)?, 0);
+
+        // Frequency penalty also disables `is_pure_greedy` and scales by occurrence count.
+        let freq_only = SamplingParams {
+            temperature: 0.0,
+            frequency_penalty: 1.0,
+            repeat_last_n: 8,
+            ..SamplingParams::default()
+        };
+        assert!(!freq_only.is_pure_greedy());
+        assert_eq!(sampler.sample(&[3.5, 5.0], &[1, 1], &freq_only, None)?, 0);
+
+        // Duplicate `LogitBias` entries for the same token sum their offsets instead of overwriting.
+        let greedy = SamplingParams::default();
+        let summed = [
+            LogitBias {
+                token_id: 0,
+                bias: 1.5,
+            },
+            LogitBias {
+                token_id: 0,
+                bias: 1.5,
+            },
+        ];
+        assert_eq!(
+            sampler.sample_with_constraints(&[0.0, 2.5], &[], &greedy, &summed, None, None)?,
+            0
+        );
+
+        // Exact parameter validation bounds on `min_p`, `frequency_penalty`, and `presence_penalty`.
+        for bad in [
+            SamplingParams {
+                min_p: -0.01,
+                ..greedy
+            },
+            SamplingParams {
+                min_p: 1.01,
+                ..greedy
+            },
+            SamplingParams {
+                frequency_penalty: 2.01,
+                ..greedy
+            },
+            SamplingParams {
+                frequency_penalty: -2.01,
+                ..greedy
+            },
+            SamplingParams {
+                presence_penalty: 2.01,
+                ..greedy
+            },
+            SamplingParams {
+                presence_penalty: -2.01,
+                ..greedy
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?} must fail validation");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_triggers_fire_in_idle_suppress_in_forcing_and_eager_forcing_advances_grammar()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let vocab = std::sync::Arc::new(GrammarVocab::new(
+            vec![
+                b"a".to_vec(),               // 0
+                b"b".to_vec(),               // 1
+                b"c".to_vec(),               // 2
+                TOOL_TRIGGER_PIECE.to_vec(), // 3: lazy trigger
+            ],
+            &[],
+        )?);
+        let lazy_g = std::sync::Arc::new(Grammar::compile(
+            &format!(
+                "root ::= \"{}\" \"b\"",
+                std::str::from_utf8(TOOL_TRIGGER_PIECE)?
+            ),
+            "root",
+            None,
+        )?);
+        let greedy = SamplingParams::default();
+        let mut sampler = TokenSampler::new(4);
+
+        // 1. While the budget is `Idle`, a lazy grammar IS active (not suppressed): drawing
+        //    the trigger token fires the grammar so the next step masks to `"b"`.
+        let mut lazy = GrammarSampler::new_lazy(
+            std::sync::Arc::clone(&lazy_g),
+            std::sync::Arc::clone(&vocab),
+            &[3],
+            &[],
+        );
+        let mut idle_rb = ReasoningBudgetSampler::new_with_state(
+            Some(std::sync::Arc::clone(&vocab)),
+            vec![99],
+            vec![98],
+            vec![1],
+            5,
+            ReasoningBudgetState::Idle,
+        );
+        assert_eq!(
+            sampler.sample_with_constraints(
+                &[0.0, 0.0, 0.0, 9.0],
+                &[],
+                &greedy,
+                &[],
+                Some(&mut idle_rb),
+                Some(&mut lazy),
+            )?,
+            3
+        );
+        assert!(
+            !lazy.is_awaiting_trigger(),
+            "Idle budget must not suppress lazy trigger"
+        );
+        assert_eq!(
+            sampler.sample_with_constraints(
+                &[9.0, 1.0, 8.0, 0.0],
+                &[],
+                &greedy,
+                &[],
+                Some(&mut idle_rb),
+                Some(&mut lazy),
+            )?,
+            1
+        );
+
+        // 2. While the budget is `Forcing`, `is_active()` is true, so even if the forced
+        //    sequence emits token 3 (the lazy trigger), the lazy grammar stays suppressed!
+        let mut lazy_in_forcing = GrammarSampler::new_lazy(
+            std::sync::Arc::clone(&lazy_g),
+            std::sync::Arc::clone(&vocab),
+            &[3],
+            &[],
+        );
+        let mut forcing_rb = ReasoningBudgetSampler::new_with_state(
+            Some(std::sync::Arc::clone(&vocab)),
+            vec![99],
+            vec![98],
+            vec![3, 0],
+            0,
+            ReasoningBudgetState::Counting,
+        );
+        assert_eq!(forcing_rb.state(), ReasoningBudgetState::Forcing);
+        assert_eq!(
+            sampler.sample_with_constraints(
+                &[9.0, 0.0, 0.0, 0.0],
+                &[],
+                &greedy,
+                &[],
+                Some(&mut forcing_rb),
+                Some(&mut lazy_in_forcing),
+            )?,
+            3
+        );
+        assert!(
+            lazy_in_forcing.is_awaiting_trigger(),
+            "Forcing state must suppress lazy grammar triggers"
+        );
+
+        // 3. With an EAGER grammar (`root ::= "a" "b" "c"`):
+        //    - Step 0 (`Counting`, `budget = 1`, logits prefer `"a"`): takes the
+        //      rejection-first fast accept AND decrements the budget into `Forcing`.
+        //    - Step 1 (`Forcing` token `"b"`): checks `grammar.allows(1)` AND calls
+        //      `grammar.accept(1)`, advancing the grammar to `"c"` so step 2 masks `"a"`/`"b"`
+        //      and picks `"c"`.
+        //    - Forcing a token the eager grammar rejects (`"c"` when `"a"` is required)
+        //      returns `ModelError::Grammar(GrammarError::NoViableToken)`.
+        let eager_g = std::sync::Arc::new(Grammar::compile(
+            "root ::= \"a\" \"b\" \"c\"",
+            "root",
+            None,
+        )?);
+        let mut eager = GrammarSampler::new(
+            std::sync::Arc::clone(&eager_g),
+            std::sync::Arc::clone(&vocab),
+        );
+        let mut count_rb = ReasoningBudgetSampler::new_with_state(
+            Some(std::sync::Arc::clone(&vocab)),
+            vec![99],
+            vec![98],
+            vec![1],
+            1,
+            ReasoningBudgetState::Counting,
+        );
+        // Step 0: rejection-first accept of token 0 (`"a"`) must advance `count_rb` to `Forcing`.
+        assert_eq!(
+            sampler.sample_with_constraints(
+                &[9.0, 0.0, 0.0, 0.0],
+                &[],
+                &greedy,
+                &[],
+                Some(&mut count_rb),
+                Some(&mut eager),
+            )?,
+            0
+        );
+        assert_eq!(count_rb.state(), ReasoningBudgetState::Forcing);
+        // Step 1: forced token 1 (`"b"`) wins over argmax `"c"` and advances `eager` to `"c"`.
+        assert_eq!(
+            sampler.sample_with_constraints(
+                &[0.0, 0.0, 9.0, 0.0],
+                &[],
+                &greedy,
+                &[],
+                Some(&mut count_rb),
+                Some(&mut eager),
+            )?,
+            1
+        );
+        assert_eq!(count_rb.state(), ReasoningBudgetState::Done);
+        // Step 2: `eager` was advanced past `"b"`, so only `"c"` (token 2) is viable now.
+        assert_eq!(
+            sampler.sample_with_constraints(
+                &[9.0, 8.0, 1.0, 0.0],
+                &[],
+                &greedy,
+                &[],
+                Some(&mut count_rb),
+                Some(&mut eager),
+            )?,
+            2
+        );
+
+        // Incompatible forced token against an eager grammar errors cleanly.
+        let mut bad_eager = GrammarSampler::new(eager_g, std::sync::Arc::clone(&vocab));
+        let mut bad_rb = ReasoningBudgetSampler::new_with_state(
+            Some(vocab),
+            vec![99],
+            vec![98],
+            vec![2], // `"c"` where `"a"` is required
+            0,
+            ReasoningBudgetState::Counting,
+        );
+        let res = sampler.sample_with_constraints(
+            &[9.0, 0.0, 0.0, 0.0],
+            &[],
+            &greedy,
+            &[],
+            Some(&mut bad_rb),
+            Some(&mut bad_eager),
+        );
+        assert_eq!(res, Err(ModelError::Grammar(GrammarError::NoViableToken)));
+        Ok(())
+    }
 }

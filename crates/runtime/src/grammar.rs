@@ -1712,6 +1712,52 @@ impl GrammarSampler {
         self.lazy
     }
 
+    /// Returns the earliest index in `drafts` whose acceptance would fire this lazy
+    /// grammar's trigger (accounting for `reasoning_budget` suppression across `drafts`),
+    /// or `None` when the grammar is already active or none of `drafts` triggers it.
+    #[must_use]
+    pub fn first_trigger_step(
+        &self,
+        reasoning_budget: Option<&crate::reasoning_budget::ReasoningBudgetSampler>,
+        drafts: &[u32],
+    ) -> Option<usize> {
+        if !self.awaiting_trigger {
+            return None;
+        }
+        let mut rb = reasoning_budget.cloned();
+        let mut buf = if self.trigger_patterns.is_empty() {
+            Vec::new()
+        } else {
+            self.trigger_buffer.clone()
+        };
+        for (i, &tok) in drafts.iter().enumerate() {
+            let apply_grammar = !(self.lazy
+                && rb
+                    .as_ref()
+                    .is_some_and(crate::reasoning_budget::ReasoningBudgetSampler::is_active));
+            if let Some(rb) = rb.as_mut() {
+                rb.accept(tok);
+            }
+            if !apply_grammar {
+                continue;
+            }
+            if self.trigger_tokens.contains(&tok) {
+                return Some(i);
+            }
+            if !self.trigger_patterns.is_empty() {
+                buf.extend_from_slice(self.vocab.piece(tok));
+                if self
+                    .trigger_patterns
+                    .iter()
+                    .any(|pattern| find_subslice(&buf, pattern).is_some())
+                {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
     /// Whether `token` is currently viable: `true` while awaiting a lazy trigger, otherwise
     /// the single-token check through [`Self::apply`] — no full-vocabulary scan.
     pub fn allows(&mut self, token: u32) -> bool {

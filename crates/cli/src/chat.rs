@@ -1005,8 +1005,7 @@ pub(crate) fn parse_tool_choice(value: Option<&Value>) -> Result<ToolChoice, Str
             let name = function
                 .get("name")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
+                .filter(|name| !name.trim().is_empty())
                 .ok_or("tool_choice.function.name must be a non-empty string")?;
             Ok(ToolChoice::Named(name.to_owned()))
         }

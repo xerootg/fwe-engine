@@ -1547,8 +1547,16 @@ impl SchemaConverter {
     }
 
     fn resolve_ref(&mut self, ref_str: &str, depth: usize) -> Result<String, JsonSchemaError> {
-        let fragment = ref_str.split_once('#').map_or(ref_str, |(_, f)| f);
-        let ref_name = format!("ref{}", replace_invalid_rule_chars(fragment));
+        let (scope, fragment) = ref_str.split_once('#').unwrap_or(("", ref_str));
+        let ref_name = if scope.is_empty() {
+            format!("ref{}", replace_invalid_rule_chars(fragment))
+        } else {
+            format!(
+                "{}-ref{}",
+                replace_invalid_rule_chars(scope),
+                replace_invalid_rule_chars(fragment)
+            )
+        };
         if !self.rules.contains_key(&ref_name) && !self.refs_being_resolved.contains(ref_str) {
             self.refs_being_resolved.insert(ref_str.to_owned());
             let resolved = self
@@ -2142,12 +2150,52 @@ impl SchemaConverter {
     /// Resolves every internal `#/` JSON-Pointer `$ref` of `schema`, recording the
     /// referenced (sub)schemas. Pointers always walk the root document, as in the
     /// reference; external URIs are unsupported.
+    fn prefix_internal_refs(
+        node: &mut OrderedJson,
+        url: &str,
+        depth: usize,
+    ) -> Result<(), JsonSchemaError> {
+        if depth > MAX_SCHEMA_DEPTH {
+            return Err(JsonSchemaError {
+                message: format!("schema nests deeper than {MAX_SCHEMA_DEPTH} levels"),
+            });
+        }
+        match node {
+            OrderedJson::Array(items) => {
+                let items = Arc::make_mut(items);
+                for item in items.iter_mut() {
+                    Self::prefix_internal_refs(item, url, depth + 1)?;
+                }
+                Ok(())
+            }
+            OrderedJson::Object(members) => {
+                let members = Arc::make_mut(members);
+                for (key, value) in members.iter_mut() {
+                    if key == "$ref" {
+                        if let OrderedJson::String(s) = value
+                            && s.starts_with("#/")
+                        {
+                            *value = OrderedJson::String(Arc::from(format!("{url}{s}")));
+                        }
+                    } else {
+                        Self::prefix_internal_refs(value, url, depth + 1)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn resolve_refs(
         &mut self,
         schema: &mut OrderedJson,
         url: &str,
         depth: usize,
     ) -> Result<(), JsonSchemaError> {
+        if !url.is_empty() {
+            Self::prefix_internal_refs(schema, url, depth)?;
+        }
         let root_copy = schema.clone();
         self.resolve_refs_walk(schema, &root_copy, url, depth)
     }
@@ -2193,22 +2241,21 @@ impl SchemaConverter {
                             ),
                         });
                     }
-                    if !reference.starts_with("#/") {
+                    let expected_prefix = format!("{url}#/");
+                    let Some(rest) = reference.strip_prefix(&expected_prefix) else {
                         return Err(JsonSchemaError {
                             message: format!("Unsupported ref: {reference}"),
                         });
-                    }
-                    let full_ref = format!("{url}{reference}");
-                    let pointer = full_ref.split_once('#').map_or("", |(_, p)| p);
+                    };
                     // The pointer walks the root by reference; only the resolved target
                     // is cloned once and shared through an `Arc`.
                     let mut current: &OrderedJson = root;
-                    for sel in pointer.split('/').skip(1) {
+                    for sel in rest.split('/') {
                         // RFC 6901 array indices are "0" or a non-zero digit run.
                         if current.is_array() && sel.len() > 1 && sel.starts_with('0') {
                             return Err(JsonSchemaError {
                                 message: format!(
-                                    "Error resolving ref {full_ref}: {sel} is not a JSON \
+                                    "Error resolving ref {reference}: {sel} is not a JSON \
                                      Pointer array index"
                                 ),
                             });
@@ -2223,15 +2270,14 @@ impl SchemaConverter {
                         let Some(next) = resolved else {
                             return Err(JsonSchemaError {
                                 message: format!(
-                                    "Error resolving ref {full_ref}: {sel} not in {}",
+                                    "Error resolving ref {reference}: {sel} not in {}",
                                     current.dump()
                                 ),
                             });
                         };
                         current = next;
                     }
-                    self.refs
-                        .insert(full_ref.clone(), Arc::new(current.clone()));
+                    self.refs.insert(reference, Arc::new(current.clone()));
                 }
                 // The reference stops walking at a `$ref` node; fwe also walks the
                 // remaining members, so `$ref` chains that hang off a referencing root
@@ -2418,6 +2464,17 @@ impl GrammarBuilder<'_> {
     ) -> Result<(), JsonSchemaError> {
         self.converter.resolve_refs(schema, "", depth)
     }
+
+    /// Resolves the `$ref`s of `schema` under an isolated `scope` prefix so multiple
+    /// independent root schemas (such as per-tool `parameters`) can share one builder
+    /// without colliding on `#/$defs/...` names.
+    pub(crate) fn resolve_refs_scoped(
+        &mut self,
+        schema: &mut OrderedJson,
+        scope: &str,
+    ) -> Result<(), JsonSchemaError> {
+        self.converter.resolve_refs(schema, scope, 0)
+    }
 }
 
 /// Runs `cb` against a fresh converter and returns the formatted grammar.
@@ -2469,8 +2526,43 @@ impl SchemaInfo {
     }
 
     /// Resolves the `$ref`s of `schema` in place.
+    #[allow(dead_code)]
     pub fn resolve_refs(&mut self, schema: &mut OrderedJson) -> Result<(), JsonSchemaError> {
         self.converter.resolve_refs(schema, "", 0)
+    }
+
+    /// Resolves the `$ref`s of `schema` under `scope` (matching
+    /// [`GrammarBuilder::resolve_refs_scoped`] when `schema` has not yet been prefixed,
+    /// or walking an already-prefixed `schema` when called after the builder).
+    pub(crate) fn resolve_already_scoped_refs(
+        &mut self,
+        schema: &OrderedJson,
+        scope: &str,
+    ) -> Result<(), JsonSchemaError> {
+        self.converter.resolve_refs_walk(schema, schema, scope, 0)
+    }
+
+    /// Follows any chain of top-level `$ref`s on `schema` (rejecting cycles) and returns
+    /// the resolved target schema, or `schema` itself when it carries no top-level `$ref`.
+    pub(crate) fn deref_root<'a>(
+        &'a self,
+        mut schema: &'a OrderedJson,
+    ) -> Result<&'a OrderedJson, JsonSchemaError> {
+        let mut visited = BTreeSet::new();
+        while let Some(reference) = schema.get("$ref").and_then(OrderedJson::as_str) {
+            if !visited.insert(reference.to_owned()) {
+                return Err(JsonSchemaError {
+                    message: format!("circular top-level $ref: {reference}"),
+                });
+            }
+            let Some(target) = self.converter.refs.get(reference) else {
+                return Err(JsonSchemaError {
+                    message: format!("unresolved top-level $ref: {reference}"),
+                });
+            };
+            schema = target.as_ref();
+        }
+        Ok(schema)
     }
 
     /// Whether any branch of `schema` can produce a string value.
