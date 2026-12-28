@@ -285,18 +285,22 @@ struct CompletionJobSpec {
 }
 
 /// Resolves the request's JSON-schema constraint from a top-level `json_schema` and the
-/// OpenAI `response_format` object. `None`/`null` means absent; every non-null schema is
-/// required to be a JSON Schema object, like the reference's request parse. The resolved
-/// schema is `Some` exactly when the completion is schema-constrained.
-fn resolve_json_schema(
+/// OpenAI `response_format` object. `None`/`null` means absent. fwe's own rules (stricter
+/// than the reference's request parse, which passes JSON values through with only a
+/// warning): every non-null schema is required to be a JSON Schema object, explicit null
+/// falls back to the empty-object schema where the reference defaults, a `json_object`
+/// response_format supplies its own `schema` or — with no top-level schema — the
+/// empty-object schema, and a `json_schema` response_format supplies its wrapper's
+/// `schema` or — with no top-level schema — the empty-object schema. The resolved schema
+/// is `Some` exactly when the completion is schema-constrained.
+pub(super) fn resolve_json_schema(
     json_schema: Option<&crate::json_schema::OrderedJson>,
     response_format: Option<&crate::json_schema::OrderedJson>,
 ) -> Result<Option<crate::json_schema::OrderedJson>, String> {
     use crate::json_schema::OrderedJson;
     let empty_object = || OrderedJson::Object(Vec::new());
-    // A non-null schema member must be a JSON Schema object, like the reference's
-    // `json_value(..., json::object())` object requirement; explicit null falls back to
-    // the empty-object schema.
+    // A non-null schema member must be a JSON Schema object (fwe's own, stricter rule);
+    // explicit null falls back to the empty-object schema.
     let schema_member = |value: Option<&OrderedJson>, field: &str| -> Result<OrderedJson, String> {
         match value {
             None | Some(OrderedJson::Null) => Ok(empty_object()),

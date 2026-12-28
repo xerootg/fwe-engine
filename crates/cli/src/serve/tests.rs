@@ -5100,3 +5100,187 @@ fn repeated_json_schema_keys_are_bad_requests() -> TestResult {
     }
     Ok(())
 }
+
+/// Direct resolution checks on `resolve_json_schema`: every shape's exact resolved schema
+/// (or error), independent of the HTTP layer.
+#[test]
+fn resolve_json_schema_shapes_resolve_exactly() -> Result<(), Box<dyn std::error::Error>> {
+    use super::routes::resolve_json_schema;
+    use crate::json_schema::OrderedJson;
+
+    let object_schema = || {
+        OrderedJson::parse(r#"{"type": "object", "properties": {"ok": {"type": "boolean"}}}"#)
+            .map_err(|err| -> Box<dyn std::error::Error> { err.message.into() })
+    };
+    let top = Some(object_schema()?);
+    let empty_object = OrderedJson::Object(Vec::new());
+
+    // "text" keeps the top-level schema.
+    let rf = Some(OrderedJson::parse(r#"{"type": "text"}"#)?);
+    assert_eq!(
+        resolve_json_schema(top.as_ref(), rf.as_ref())?,
+        top,
+        "text must keep the top-level schema"
+    );
+
+    // json_object without a schema keeps the top-level schema.
+    let rf = Some(OrderedJson::parse(r#"{"type": "json_object"}"#)?);
+    assert_eq!(
+        resolve_json_schema(top.as_ref(), rf.as_ref())?,
+        top,
+        "json_object without a schema must keep the top-level schema"
+    );
+
+    // json_schema wrapper without a schema keeps the top-level schema.
+    let rf = Some(OrderedJson::parse(
+        r#"{"type": "json_schema", "json_schema": {"name": "x"}}"#,
+    )?);
+    assert_eq!(
+        resolve_json_schema(top.as_ref(), rf.as_ref())?,
+        top,
+        "a wrapper without a schema must keep the top-level schema"
+    );
+
+    // A wrapper schema beside a top-level schema is a conflict.
+    let rf = Some(OrderedJson::parse(
+        r#"{"type": "json_schema", "json_schema": {"schema": {"type": "string"}}}"#,
+    )?);
+    assert!(
+        resolve_json_schema(top.as_ref(), rf.as_ref()).is_err(),
+        "a wrapper schema beside a top-level schema must be a conflict"
+    );
+
+    // Explicit nulls are absent everywhere.
+    assert_eq!(
+        resolve_json_schema(Some(&OrderedJson::Null), None)?,
+        None,
+        "an explicit null json_schema is absent"
+    );
+    assert_eq!(
+        resolve_json_schema(None, Some(&OrderedJson::Null))?,
+        None,
+        "an explicit null response_format is absent"
+    );
+    let rf = Some(OrderedJson::parse(r#"{"type": null}"#)?);
+    assert_eq!(
+        resolve_json_schema(top.as_ref(), rf.as_ref())?,
+        top,
+        "an explicit null type imposes nothing"
+    );
+    let rf = Some(OrderedJson::parse(
+        r#"{"type": "json_object", "schema": null}"#,
+    )?);
+    assert_eq!(
+        resolve_json_schema(None, rf.as_ref())?,
+        Some(empty_object.clone()),
+        "a null schema member falls back to the empty-object schema"
+    );
+    let rf = Some(OrderedJson::parse(
+        r#"{"type": "json_schema", "json_schema": null}"#,
+    )?);
+    assert_eq!(
+        resolve_json_schema(None, rf.as_ref())?,
+        Some(empty_object.clone()),
+        "a null wrapper falls back to the empty-object schema"
+    );
+    let rf = Some(OrderedJson::parse(
+        r#"{"type": "json_schema", "json_schema": {"schema": null}}"#,
+    )?);
+    assert_eq!(
+        resolve_json_schema(None, rf.as_ref())?,
+        Some(empty_object.clone()),
+        "a null wrapper schema falls back to the empty-object schema"
+    );
+
+    // Non-object schemas are rejected.
+    for text in ["true", "false", "3", "\"x\"", "[]"] {
+        let value = OrderedJson::parse(text)?;
+        assert!(
+            resolve_json_schema(Some(&value), None).is_err(),
+            "json_schema {text} must be rejected"
+        );
+    }
+    let rf = Some(OrderedJson::parse(
+        r#"{"type": "json_object", "schema": 123}"#,
+    )?);
+    assert!(
+        resolve_json_schema(None, rf.as_ref()).is_err(),
+        "a non-object response_format.schema must be rejected"
+    );
+    let rf = Some(OrderedJson::parse(
+        r#"{"type": "json_schema", "json_schema": {"schema": true}}"#,
+    )?);
+    assert!(
+        resolve_json_schema(None, rf.as_ref()).is_err(),
+        "a non-object wrapper schema must be rejected"
+    );
+
+    // A non-object response_format and a non-string type are rejected.
+    let rf = Some(OrderedJson::parse(r#""text""#)?);
+    assert!(
+        resolve_json_schema(None, rf.as_ref()).is_err(),
+        "a non-object response_format must be rejected"
+    );
+    let rf = Some(OrderedJson::parse(r#"{"type": 3}"#)?);
+    assert!(
+        resolve_json_schema(None, rf.as_ref()).is_err(),
+        "a non-string type must be rejected"
+    );
+    Ok(())
+}
+
+/// A whitespace-only `grammar` next to a schema is no grammar at all: the schema applies.
+#[test]
+fn whitespace_grammar_next_to_a_schema_is_not_a_conflict() -> TestResult {
+    let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}},
+                         "required": ["ok"]});
+    let mut body = chat_body(false, 4);
+    body["grammar"] = json!("   \n");
+    body["json_schema"] = schema;
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+    let (status, text) = split_response(&response)?;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(log.grammars(), vec![true], "the schema grammar is attached");
+    Ok(())
+}
+
+/// Non-ASCII regex patterns convert without panicking: the valid ones answer 200 and the
+/// ones whose grammar cannot compile answer 400 — never an empty response.
+#[test]
+fn non_ascii_patterns_answer_without_panicking() -> TestResult {
+    for (pattern, expect_ok) in [
+        ("^\u{e9}$", true),
+        ("^a\u{e9}$", true),
+        ("^\u{e9}a$", true),
+        ("^\u{e9}+$", true),
+        ("^\u{e9}{2}$", true),
+        ("^\u{e9}{2,}$", true),
+        ("^(\u{e9})$", true),
+        ("^\u{65e5}\u{672c}$", true),
+        ("^\u{1f600}?$", true),
+        ("^a\u{1f600}b$", true),
+        ("^a.\u{e9}$", true),
+        ("^a\u{e9}.$", true),
+        ("^[\\\u{e9}]$", false),
+        ("^\\\u{e9}$", false),
+        ("^a\\\u{e9}$", false),
+    ] {
+        let body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4,
+            "json_schema": {"type": "string", "pattern": pattern},
+        });
+        let (engine, _log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+        let addr = start(engine)?;
+        let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+        let (status, text) = split_response(&response)?;
+        assert_eq!(
+            status,
+            if expect_ok { 200 } else { 400 },
+            "{pattern}: {text}"
+        );
+    }
+    Ok(())
+}

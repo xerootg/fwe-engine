@@ -3,21 +3,36 @@
 //!
 //! The converter follows the reference `json-schema-to-grammar` implementation: rule naming,
 //! the sorted rule table, the builtin primitive and string-format rules, repetition and
-//! integer-range construction, regex-to-GBNF pattern conversion, and `#/` JSON-Pointer `$ref`
-//! resolution all produce the same rule text the reference produces. Two deliberate
-//! differences keep untrusted HTTP schemas safe: schema traversal is depth-capped (a deeply
-//! nested schema or a cyclic `$ref` chain is a request error, not a stack overflow), and
-//! integer bounds use checked arithmetic (out-of-range bounds are request errors).
+//! integer-range construction, regex-to-GBNF pattern conversion, and `#/` JSON-Pointer
+//! `$ref` resolution produce the same rule text the reference produces for the committed
+//! fixture's schema shapes. Beyond that parity, the converter is hardened for untrusted
+//! HTTP schemas with these deliberate differences:
+//!
+//! 1. everything bounded by [`MAX_SCHEMA_DEPTH`], [`MAX_SCHEMA_VISITS`],
+//!    [`MAX_GENERATED_RULES`], [`MAX_GENERATED_BYTES`], [`MAX_RESOLVED_REFS`] and
+//!    [`MAX_PROPERTY_NAME_CHARS`] is a request error instead of unbounded work, memory or
+//!    recursion;
+//! 2. integer bounds use checked arithmetic — out-of-range bounds, non-integer counts and
+//!    non-string `$ref`s are request errors;
+//! 3. present-but-wrong-typed keywords (`oneOf`, `anyOf`, `allOf`, `enum`, `required`,
+//!    `pattern`, `format`) are request errors, where the reference throws or ignores them;
+//! 4. external `$ref` URIs and `$ref`s that do not resolve are request errors, and `$ref`
+//!    chains are walked past sibling keys;
+//! 5. the additional-properties exclusion trie keys by UTF-8 character with GBNF class
+//!    escaping, so non-ASCII property names exclude the real code points;
+//! 6. curly-brace pattern ranges with an inverted bound and non-integer pattern counts are
+//!    errors, and an unsupported lookaround records a warning and continues.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 
 /// Upper bound on schema traversal depth (`$ref` resolution, schema visiting, pattern
-/// conversion, trie walks), so a deeply nested or self-referencing schema is a request
-/// error instead of a call-stack overflow, which would abort the whole server process.
+/// conversion), so a deeply nested or self-referencing schema is a request error instead
+/// of a call-stack overflow, which would abort the whole server process.
 pub const MAX_SCHEMA_DEPTH: usize = 128;
 
 /// Largest repetition/bounds count the converter accepts; at exactly this value a
@@ -79,6 +94,11 @@ impl OrderedJson {
     #[must_use]
     pub fn is_string(&self) -> bool {
         matches!(self, Self::String(_))
+    }
+
+    #[must_use]
+    pub fn is_array(&self) -> bool {
+        matches!(self, Self::Array(_))
     }
 
     /// The string value, or `None` for any other type.
@@ -163,8 +183,9 @@ impl OrderedJson {
             Self::Int(v) => out.push_str(&v.to_string()),
             Self::Uint(v) => out.push_str(&v.to_string()),
             Self::Float(f) => {
-                // Integral floats keep one decimal like the reference's number printer;
-                // everything else uses the shortest round-trip form.
+                // Integral floats below 1e16 keep one decimal, matching the reference's
+                // number printer in that range; larger or non-integral floats use the
+                // shortest round-trip form, which can differ from the reference.
                 if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16 {
                     out.push_str(&format!("{f:.1}"));
                 } else {
@@ -290,12 +311,33 @@ impl<'de> Deserialize<'de> for OrderedJson {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                // First-seen key order holds; a repeated key overwrites in place. Small
+                // objects scan linearly; past a threshold an index map keeps large
+                // objects linear-time.
+                const INDEX_THRESHOLD: usize = 16;
                 let mut members: Vec<(String, OrderedJson)> = Vec::new();
+                let mut index: HashMap<String, usize> = HashMap::new();
                 while let Some((key, value)) = map.next_entry::<String, OrderedJson>()? {
-                    // First-seen key order holds; a repeated key overwrites in place.
-                    match members.iter_mut().find(|(name, _)| *name == key) {
-                        Some(entry) => entry.1 = value,
-                        None => members.push((key, value)),
+                    if members.len() == INDEX_THRESHOLD {
+                        index = members
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (name, _))| (name.clone(), i))
+                            .collect();
+                    }
+                    if members.len() < INDEX_THRESHOLD {
+                        match members.iter_mut().find(|(name, _)| *name == key) {
+                            Some(entry) => entry.1 = value,
+                            None => members.push((key, value)),
+                        }
+                    } else {
+                        match index.get(&key) {
+                            Some(&i) => members[i].1 = value,
+                            None => {
+                                index.insert(key.clone(), members.len());
+                                members.push((key, value));
+                            }
+                        }
                     }
                 }
                 Ok(OrderedJson::Object(members))
@@ -866,14 +908,43 @@ pub fn build_min_max_int(
     })
 }
 
+/// Upper bound on `visit` calls per conversion, so a schema whose alternatives fan out
+/// (`{"type": ["object", "object"], ...}` nested in itself) is a fast request error
+/// instead of exponential rule generation.
+pub const MAX_SCHEMA_VISITS: usize = 4_096;
+
+/// Upper bound on the rules one conversion may register.
+pub const MAX_GENERATED_RULES: usize = 4_096;
+
+/// Upper bound on the total rule text one conversion may produce.
+pub const MAX_GENERATED_BYTES: usize = 1_048_576;
+
+/// Upper bound on the `type` alternatives of one schema (JSON Schema defines seven
+/// primitive types).
+pub const MAX_TYPE_ALTERNATIVES: usize = 16;
+
+/// Upper bound on the resolved `$ref` targets one conversion records.
+pub const MAX_RESOLVED_REFS: usize = 1_024;
+
+/// Longest property name the additional-properties exclusion trie accepts; longer names
+/// are a request error, keeping the trie walk shallow enough for a debug-build stack.
+pub const MAX_PROPERTY_NAME_CHARS: usize = 256;
+
 /// One pending schema visitor frame for the error-and-rule state a conversion accumulates.
 struct SchemaConverter {
     dotall: bool,
     rules: BTreeMap<String, String>,
-    refs: HashMap<String, OrderedJson>,
+    /// Per base name, the lowest suffix that may still be free, so collision suffixing is
+    /// amortized constant time instead of a rescan from zero.
+    next_rule_suffix: HashMap<String, usize>,
+    /// Resolved `$ref` targets, shared through `Arc` so many references to one large node
+    /// cost one copy.
+    refs: HashMap<String, Arc<OrderedJson>>,
     refs_being_resolved: HashSet<String>,
     errors: Vec<String>,
     warnings: Vec<String>,
+    visits: usize,
+    rule_bytes: usize,
 }
 
 impl SchemaConverter {
@@ -883,33 +954,56 @@ impl SchemaConverter {
         Self {
             dotall,
             rules,
+            next_rule_suffix: HashMap::new(),
             refs: HashMap::new(),
             refs_being_resolved: HashSet::new(),
             errors: Vec::new(),
             warnings: Vec::new(),
+            visits: 0,
+            rule_bytes: 0,
         }
+    }
+
+    /// Inserts a rule under a name known to be free, within the size budgets.
+    fn insert_new_rule(&mut self, key: &str, rule: &str) {
+        if self.rules.len() >= MAX_GENERATED_RULES {
+            self.errors.push(format!(
+                "the schema generates more than {MAX_GENERATED_RULES} rules"
+            ));
+            return;
+        }
+        if self.rule_bytes + rule.len() > MAX_GENERATED_BYTES {
+            self.errors.push(format!(
+                "the schema generates more than {MAX_GENERATED_BYTES} bytes of rules"
+            ));
+            return;
+        }
+        self.rule_bytes += rule.len();
+        self.rules.insert(key.to_owned(), rule.to_owned());
     }
 
     fn add_rule(&mut self, name: &str, rule: &str) -> String {
         let esc_name: String = replace_invalid_rule_chars(name);
         match self.rules.get(&esc_name) {
-            Some(existing) if existing != rule => {}
-            _ => {
-                self.rules.insert(esc_name.clone(), rule.to_owned());
+            Some(existing) if *existing == rule => return esc_name,
+            Some(_) => {}
+            None => {
+                self.insert_new_rule(&esc_name, rule);
                 return esc_name;
             }
         }
-        let mut i = 0;
-        loop {
+        let mut i = self.next_rule_suffix.get(&esc_name).copied().unwrap_or(0);
+        let key = loop {
             let key = format!("{esc_name}{i}");
             match self.rules.get(&key) {
-                Some(existing) if existing != rule => i += 1,
-                _ => {
-                    self.rules.insert(key.clone(), rule.to_owned());
-                    return key;
-                }
+                Some(existing) if *existing == rule => return key,
+                Some(_) => i += 1,
+                None => break key,
             }
-        }
+        };
+        self.next_rule_suffix.insert(esc_name, i + 1);
+        self.insert_new_rule(&key, rule);
+        key
     }
 
     /// [`Self::add_primitive`] for a rule looked up by its own table key.
@@ -1008,10 +1102,22 @@ impl SchemaConverter {
                 .push("Pattern nests deeper than the supported depth".to_owned());
             return Err(());
         }
+        // The walk tracks byte offsets into `sub_pattern` (ASCII marker bytes like `(`,
+        // `?` and `:` can be compared at the byte level because multi-byte characters
+        // never contain bytes below 0x80), but every character is read through
+        // [`char_at`] and every advance steps one whole UTF-8 character, so no slice
+        // index can land inside a multi-byte character.
+        let sub_pattern = state.sub_pattern;
+        let char_at = |i: usize| -> char {
+            sub_pattern
+                .get(i..)
+                .and_then(|rest| rest.chars().next())
+                .unwrap_or('\u{fffd}')
+        };
         let mut i = state.i;
         let start = i;
-        let length = state.sub_pattern.len();
-        let bytes = state.sub_pattern.as_bytes();
+        let length = sub_pattern.len();
+        let bytes = sub_pattern.as_bytes();
         let mut seq: Vec<(String, bool)> = Vec::new();
 
         let join_seq = |seq: &[(String, bool)]| -> (String, bool) {
@@ -1052,7 +1158,7 @@ impl SchemaConverter {
         };
 
         while i < length {
-            let c = bytes[i] as char;
+            let c = char_at(i);
             if c == '.' {
                 let dot = self.get_dot();
                 seq.push((dot, false));
@@ -1068,7 +1174,7 @@ impl SchemaConverter {
                         let mut d = 1;
                         while i < length && d > 0 {
                             if bytes[i] == b'\\' && i + 1 < length {
-                                i += 2;
+                                i += 1 + char_at(i + 1).len_utf8();
                             } else {
                                 if bytes[i] == b'(' {
                                     d += 1;
@@ -1099,11 +1205,13 @@ impl SchemaConverter {
                 let mut square_brackets = String::from("[");
                 i += 1;
                 while i < length && bytes[i] != b']' {
-                    if bytes[i] == b'\\' {
-                        square_brackets.push_str(&state.sub_pattern[i..(i + 2).min(length)]);
-                        i += 2;
+                    if bytes[i] == b'\\' && i + 1 < length {
+                        square_brackets.push('\\');
+                        let escaped = char_at(i + 1);
+                        square_brackets.push(escaped);
+                        i += 1 + escaped.len_utf8();
                     } else {
-                        let ch = state.sub_pattern[i..].chars().next().unwrap_or('\u{fffd}');
+                        let ch = char_at(i);
                         square_brackets.push(ch);
                         i += ch.len_utf8();
                     }
@@ -1131,8 +1239,8 @@ impl SchemaConverter {
                 let mut curly_brackets = String::from("{");
                 i += 1;
                 while i < length && bytes[i] != b'}' {
-                    curly_brackets.push(bytes[i] as char);
-                    i += 1;
+                    curly_brackets.push(char_at(i));
+                    i += char_at(i).len_utf8();
                 }
                 if i >= length {
                     self.errors.push("Unbalanced curly brackets".to_owned());
@@ -1220,27 +1328,26 @@ impl SchemaConverter {
                 let mut literal = String::new();
                 let is_non_literal = |c: char| NON_LITERAL_CHARS.contains(c);
                 while i < length {
-                    if bytes[i] == b'\\' && i < length - 1 {
-                        let next = bytes[i + 1] as char;
+                    if bytes[i] == b'\\' && i + 1 < length {
+                        let next = char_at(i + 1);
                         if ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.contains(next) {
                             i += 1;
-                            literal.push(bytes[i] as char);
+                            literal.push(char_at(i));
                             i += 1;
                         } else {
-                            literal.push_str(&state.sub_pattern[i..(i + 2).min(length)]);
-                            i += 2;
+                            literal.push('\\');
+                            literal.push(next);
+                            i += 1 + next.len_utf8();
                         }
                     } else if bytes[i] == b'"' {
                         literal.push_str("\\\"");
                         i += 1;
                     } else {
-                        let ch = state.sub_pattern[i..].chars().next().unwrap_or('\u{fffd}');
-                        let next_is_special = state.sub_pattern[i + 1..]
-                            .chars()
-                            .next()
-                            .is_some_and(is_non_literal);
+                        let ch = char_at(i);
+                        let next_is_special =
+                            sub_pattern[i..].chars().nth(1).is_some_and(is_non_literal);
                         if !is_non_literal(ch)
-                            && (i == length - 1
+                            && (i + ch.len_utf8() == length
                                 || literal.is_empty()
                                 || bytes[i + 1] == b'.'
                                 || !next_is_special)
@@ -1255,12 +1362,9 @@ impl SchemaConverter {
                 if !literal.is_empty() {
                     seq.push((literal, true));
                 } else {
-                    // Nothing consumable at this position; skip one byte to make progress.
-                    let ch_len = state.sub_pattern[i..]
-                        .chars()
-                        .next()
-                        .map_or(1, char::len_utf8);
-                    i += ch_len;
+                    // Nothing consumable at this position; skip one character to make
+                    // progress.
+                    i += char_at(i).len_utf8();
                 }
             }
         }
@@ -1269,10 +1373,12 @@ impl SchemaConverter {
     }
 
     /// Builds a string rule that matches any JSON string but the given ones (a trie walk).
+    /// Builds a string rule that matches any JSON string but the given ones (a trie walk
+    /// over characters, with GBNF class escaping, so multi-byte property names exclude
+    /// the real code points).
     fn not_strings(&mut self, strings: &[String]) -> Result<String, JsonSchemaError> {
-        // Trie nodes keyed by byte, children in sorted order like the reference's map.
         struct TrieNode {
-            children: BTreeMap<u8, TrieNode>,
+            children: BTreeMap<char, TrieNode>,
             is_end_of_string: bool,
         }
         impl TrieNode {
@@ -1282,50 +1388,66 @@ impl SchemaConverter {
                     is_end_of_string: false,
                 }
             }
-            fn insert(&mut self, s: &[u8]) {
+            fn insert(&mut self, s: &str) -> Result<(), JsonSchemaError> {
                 let mut node = self;
-                for &b in s {
-                    node = node.children.entry(b).or_insert_with(TrieNode::new);
+                let mut chars = 0usize;
+                for c in s.chars() {
+                    chars += 1;
+                    if chars > MAX_PROPERTY_NAME_CHARS {
+                        return Err(JsonSchemaError {
+                            message: format!(
+                                "property names longer than {MAX_PROPERTY_NAME_CHARS} \
+                                 characters are not supported"
+                            ),
+                        });
+                    }
+                    node = node.children.entry(c).or_insert_with(TrieNode::new);
                 }
                 node.is_end_of_string = true;
+                Ok(())
             }
         }
 
         let mut trie = TrieNode::new();
         for s in strings {
-            trie.insert(s.as_bytes());
+            trie.insert(s)?;
         }
 
         let char_rule = self.add_known_primitive("char");
+
+        fn class_escape(c: char) -> String {
+            match c {
+                ']' => "\\]".to_owned(),
+                '\\' => "\\\\".to_owned(),
+                '-' => "\\-".to_owned(),
+                '\n' => "\\n".to_owned(),
+                '\r' => "\\r".to_owned(),
+                '\t' => "\\t".to_owned(),
+                c => c.to_string(),
+            }
+        }
 
         fn visit(
             node: &TrieNode,
             char_rule: &str,
             out: &mut String,
-            depth: usize,
         ) -> Result<(), JsonSchemaError> {
-            const MAX_TRIE_DEPTH: usize = 4096;
-            if depth > MAX_TRIE_DEPTH {
-                return Err(JsonSchemaError {
-                    message: format!("property names nest deeper than {MAX_TRIE_DEPTH} bytes"),
-                });
-            }
             let mut rejects = String::new();
             let mut first = true;
-            for (b, child) in &node.children {
-                let ch = char::from_u32(u32::from(*b)).unwrap_or('\u{fffd}');
+            for (c, child) in &node.children {
                 if first {
                     first = false;
                 } else {
                     out.push_str(" | ");
                 }
-                rejects.push(ch);
+                let escaped = class_escape(*c);
+                rejects.push_str(&escaped);
                 out.push('[');
-                out.push(ch);
+                out.push_str(&escaped);
                 out.push(']');
                 if !child.children.is_empty() {
                     out.push_str(" (");
-                    visit(child, char_rule, out, depth + 1)?;
+                    visit(child, char_rule, out)?;
                     out.push(')');
                 } else if child.is_end_of_string {
                     out.push_str(&format!(" {char_rule}+"));
@@ -1341,7 +1463,7 @@ impl SchemaConverter {
         }
 
         let mut out = String::from("[\"] ( ");
-        visit(&trie, &char_rule, &mut out, 0)?;
+        visit(&trie, &char_rule, &mut out)?;
         out.push_str(" )");
         if !trie.is_end_of_string {
             out.push('?');
@@ -1355,7 +1477,11 @@ impl SchemaConverter {
         let ref_name = format!("ref{}", replace_invalid_rule_chars(fragment));
         if !self.rules.contains_key(&ref_name) && !self.refs_being_resolved.contains(ref_str) {
             self.refs_being_resolved.insert(ref_str.to_owned());
-            let resolved = self.refs.get(ref_str).cloned().unwrap_or(OrderedJson::Null);
+            let resolved = self
+                .refs
+                .get(ref_str)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(OrderedJson::Null));
             // The reference replaces the ref name with the visited rule's final name.
             let final_name = self.visit(&resolved, &ref_name, depth)?;
             self.refs_being_resolved.remove(ref_str);
@@ -1522,6 +1648,17 @@ impl SchemaConverter {
         Ok(rule)
     }
 
+    /// A present-but-wrong-typed keyword is a request error, like the reference's type
+    /// checks.
+    fn keyword_type_error(keyword: &str, value: &OrderedJson) -> JsonSchemaError {
+        JsonSchemaError {
+            message: format!(
+                "{keyword} must be of the expected type, got {}",
+                value.dump()
+            ),
+        }
+    }
+
     fn generate_constant_rule(value: &OrderedJson) -> String {
         format_literal(&value.dump())
     }
@@ -1537,11 +1674,22 @@ impl SchemaConverter {
                 message: format!("schema nests deeper than {MAX_SCHEMA_DEPTH} levels"),
             });
         }
+        self.visits += 1;
+        if self.visits > MAX_SCHEMA_VISITS {
+            return Err(JsonSchemaError {
+                message: format!(
+                    "the schema needs more than {MAX_SCHEMA_VISITS} conversions to resolve"
+                ),
+            });
+        }
         let schema_type = schema.get("type").cloned().unwrap_or(OrderedJson::Null);
-        let schema_format = schema
-            .get("format")
-            .and_then(OrderedJson::as_str)
-            .unwrap_or("");
+        let schema_format = match schema.get("format") {
+            None => "",
+            Some(OrderedJson::String(text)) => text.as_str(),
+            Some(other) => {
+                return Err(Self::keyword_type_error("format", other));
+            }
+        };
         let rule_name = if is_reserved_name(name) {
             format!("{name}-")
         } else if name.is_empty() {
@@ -1554,14 +1702,29 @@ impl SchemaConverter {
             let target = self.resolve_ref(reference, depth + 1)?;
             return Ok(self.add_rule(&rule_name, &target));
         }
-        let one_of = schema.get("oneOf").and_then(OrderedJson::as_array);
-        let any_of = schema.get("anyOf").and_then(OrderedJson::as_array);
+        let one_of = schema.get("oneOf");
+        let any_of = schema.get("anyOf");
+        for (keyword, value) in [("oneOf", one_of), ("anyOf", any_of)] {
+            if let Some(value) = value {
+                value
+                    .as_array()
+                    .ok_or_else(|| Self::keyword_type_error(keyword, value))?;
+            }
+        }
         if one_of.is_some() || any_of.is_some() {
-            let alt_schemas = one_of.unwrap_or_else(|| any_of.unwrap_or(&[]));
+            let alt_schemas = one_of
+                .and_then(OrderedJson::as_array)
+                .or_else(|| any_of.and_then(OrderedJson::as_array))
+                .unwrap_or(&[]);
             let rule = self.generate_union_rule(name, alt_schemas, depth + 1)?;
             return Ok(self.add_rule(&rule_name, &rule));
         }
         if let Some(types) = schema_type.as_array() {
+            if types.len() > MAX_TYPE_ALTERNATIVES {
+                return Err(JsonSchemaError {
+                    message: format!("a type array lists more than {MAX_TYPE_ALTERNATIVES} types"),
+                });
+            }
             let mut schema_types = Vec::with_capacity(types.len());
             for t in types {
                 let mut schema_copy = schema.clone();
@@ -1575,7 +1738,10 @@ impl SchemaConverter {
             let rule = format!("{} space", Self::generate_constant_rule(value));
             return Ok(self.add_rule(&rule_name, &rule));
         }
-        if let Some(values) = schema.get("enum").and_then(OrderedJson::as_array) {
+        if let Some(enum_value) = schema.get("enum") {
+            let values = enum_value
+                .as_array()
+                .ok_or_else(|| Self::keyword_type_error("enum", enum_value))?;
             let enum_values: Vec<String> =
                 values.iter().map(Self::generate_constant_rule).collect();
             let rule = format!("({}) space", enum_values.join(" | "));
@@ -1588,7 +1754,10 @@ impl SchemaConverter {
             .is_some_and(|ap| *ap != OrderedJson::Bool(true));
         if type_is_null_or_object && (schema.contains("properties") || additional_relevant) {
             let mut required = BTreeSet::new();
-            if let Some(items) = schema.get("required").and_then(OrderedJson::as_array) {
+            if let Some(required_value) = schema.get("required") {
+                let items = required_value
+                    .as_array()
+                    .ok_or_else(|| Self::keyword_type_error("required", required_value))?;
                 for item in items {
                     if let Some(s) = item.as_str() {
                         required.insert(s.to_owned());
@@ -1605,7 +1774,10 @@ impl SchemaConverter {
             return Ok(self.add_rule(&rule_name, &object_rule));
         }
         let type_allows_all_of = type_is_null_or_object || schema_type.as_str() == Some("string");
-        if type_allows_all_of && schema.contains("allOf") {
+        if type_allows_all_of && let Some(all_of_value) = schema.get("allOf") {
+            all_of_value
+                .as_array()
+                .ok_or_else(|| Self::keyword_type_error("allOf", all_of_value))?;
             let mut required: BTreeSet<String> = BTreeSet::new();
             let mut properties: Vec<(String, OrderedJson)> = Vec::new();
             let mut enum_values: BTreeMap<String, usize> = BTreeMap::new();
@@ -1702,9 +1874,10 @@ impl SchemaConverter {
             return Ok(self.add_rule(&rule_name, &rule));
         }
         let type_allows_string = schema_type.is_null() || schema_type.as_str() == Some("string");
-        if type_allows_string
-            && let Some(pattern) = schema.get("pattern").and_then(OrderedJson::as_str)
-        {
+        if type_allows_string && let Some(pattern_value) = schema.get("pattern") {
+            let pattern = pattern_value
+                .as_str()
+                .ok_or_else(|| Self::keyword_type_error("pattern", pattern_value))?;
             return Ok(self.visit_pattern(pattern, &rule_name));
         }
         if type_allows_string && is_uuid_format(schema_format) {
@@ -1826,7 +1999,7 @@ impl SchemaConverter {
                 .refs
                 .get(reference)
                 .cloned()
-                .unwrap_or(OrderedJson::Null);
+                .unwrap_or_else(|| Arc::new(OrderedJson::Null));
             return self.add_all_of_component(
                 &resolved,
                 is_required,
@@ -1901,37 +2074,55 @@ impl SchemaConverter {
                     }
                     None => None,
                 };
-                if let Some(reference) = reference {
-                    if !self.refs.contains_key(&reference) {
-                        if !reference.starts_with("#/") {
+                if let Some(reference) = reference
+                    && !self.refs.contains_key(&reference)
+                {
+                    if self.refs.len() >= MAX_RESOLVED_REFS {
+                        return Err(JsonSchemaError {
+                            message: format!(
+                                "the schema resolves more than {MAX_RESOLVED_REFS} references"
+                            ),
+                        });
+                    }
+                    if !reference.starts_with("#/") {
+                        return Err(JsonSchemaError {
+                            message: format!("Unsupported ref: {reference}"),
+                        });
+                    }
+                    let full_ref = format!("{url}{reference}");
+                    let pointer = full_ref.split_once('#').map_or("", |(_, p)| p);
+                    // The pointer walks the root by reference; only the resolved target
+                    // is cloned once and shared through an `Arc`.
+                    let mut current: &OrderedJson = root;
+                    for sel in pointer.split('/').skip(1) {
+                        // RFC 6901 array indices are "0" or a non-zero digit run.
+                        if current.is_array() && sel.len() > 1 && sel.starts_with('0') {
                             return Err(JsonSchemaError {
-                                message: format!("Unsupported ref: {reference}"),
+                                message: format!(
+                                    "Error resolving ref {full_ref}: {sel} is not a JSON \
+                                     Pointer array index"
+                                ),
                             });
                         }
-                        let full_ref = format!("{url}{reference}");
-                        let pointer = full_ref.split_once('#').map_or("", |(_, p)| p);
-                        let mut current = root.clone();
-                        for sel in pointer.split('/').skip(1) {
-                            let resolved = match &current {
-                                OrderedJson::Object(_) => current.get(sel).cloned(),
-                                OrderedJson::Array(items) => sel
-                                    .parse::<usize>()
-                                    .ok()
-                                    .and_then(|index| items.get(index).cloned()),
-                                _ => None,
-                            };
-                            let Some(next) = resolved else {
-                                return Err(JsonSchemaError {
-                                    message: format!(
-                                        "Error resolving ref {full_ref}: {sel} not in {}",
-                                        current.dump()
-                                    ),
-                                });
-                            };
-                            current = next;
-                        }
-                        self.refs.insert(full_ref.clone(), current);
+                        let resolved = match current {
+                            OrderedJson::Object(_) => current.get(sel),
+                            OrderedJson::Array(items) => {
+                                sel.parse::<usize>().ok().and_then(|index| items.get(index))
+                            }
+                            _ => None,
+                        };
+                        let Some(next) = resolved else {
+                            return Err(JsonSchemaError {
+                                message: format!(
+                                    "Error resolving ref {full_ref}: {sel} not in {}",
+                                    current.dump()
+                                ),
+                            });
+                        };
+                        current = next;
                     }
+                    self.refs
+                        .insert(full_ref.clone(), Arc::new(current.clone()));
                 }
                 // The reference stops walking at a `$ref` node; fwe also walks the
                 // remaining members, so `$ref` chains that hang off a referencing root

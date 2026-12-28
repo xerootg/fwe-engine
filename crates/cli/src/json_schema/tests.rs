@@ -46,9 +46,14 @@ fn converter_matches_the_reference_grammar_byte_for_byte() -> Result<(), Box<dyn
             Ok(actual) => {
                 assert!(case.success, "case {} unexpectedly succeeded", case.name);
                 let expected = case.grammar.as_deref().unwrap_or_default();
+                assert!(
+                    actual.ends_with('\n'),
+                    "case {} must end with a newline",
+                    case.name
+                );
                 assert_eq!(
-                    actual.trim(),
-                    expected.trim(),
+                    actual.trim_end_matches('\n'),
+                    expected.trim_end_matches('\n'),
                     "case {} drifted from the reference",
                     case.name
                 );
@@ -314,4 +319,440 @@ fn out_of_range_bounds_are_errors() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn schema_depth_cap_is_at_the_documented_limit() {
     assert_eq!(MAX_SCHEMA_DEPTH, 128);
+}
+
+// ---- untrusted-schema hardening (depth, work, size and memory budgets) ----
+
+/// Non-ASCII regex patterns: every probe converts without panicking, the
+/// syntactically valid ones produce grammars the GBNF parser accepts, and the
+/// escaped-into-class ones produce grammars it rejects (a request error, not a
+/// crash).
+#[test]
+fn non_ascii_patterns_never_panic() -> Result<(), Box<dyn std::error::Error>> {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| -> Result<(), String> {
+            for (pattern, compiles) in [
+                ("^\u{e9}$", true),
+                ("^a\u{e9}$", true),
+                ("^\u{e9}a$", true),
+                ("^\u{e9}+$", true),
+                ("^\u{e9}{2}$", true),
+                ("^\u{e9}{2,}$", true),
+                ("^(\u{e9})$", true),
+                ("^\u{65e5}\u{672c}$", true),
+                ("^\u{1f600}?$", true),
+                ("^a\u{1f600}b$", true),
+                ("^a.\u{e9}$", true),
+                ("^a\u{e9}.$", true),
+                ("^[\\\u{e9}]$", false),
+                ("^\\\u{e9}$", false),
+                ("^a\\\u{e9}$", false),
+            ] {
+                let schema = OrderedJson::parse(&format!(
+                    r#"{{"type": "string", "pattern": {}}}"#,
+                    OrderedJson::String(pattern.to_owned()).dump()
+                ))
+                .map_err(|err| err.message)?;
+                let outcome = json_schema_to_grammar(&schema);
+                match outcome {
+                    Ok(grammar) => {
+                        let compiled =
+                            fwe_runtime::grammar::Grammar::compile(&grammar, "root", None);
+                        assert_eq!(
+                            compiled.is_ok(),
+                            compiles,
+                            "pattern {pattern} grammar:\n{grammar}"
+                        );
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "pattern {pattern} must convert, got: {}",
+                            err.message
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    handle.join().map_err(|_| "test thread panicked")??;
+    Ok(())
+}
+
+#[test]
+fn conversion_budgets_stop_runaway_schemas() -> Result<(), Box<dyn std::error::Error>> {
+    // An exponentially fanning type array (each alternative carries the nested
+    // schema) hits the conversion-visit budget long before it can generate
+    // unbounded rules.
+    let mut schema = OrderedJson::parse(r#"{"type": "string"}"#)?;
+    for _ in 0..24 {
+        schema = OrderedJson::Object(vec![
+            (
+                "type".to_owned(),
+                OrderedJson::Array(vec![
+                    OrderedJson::String("object".to_owned()),
+                    OrderedJson::String("object".to_owned()),
+                ]),
+            ),
+            (
+                "properties".to_owned(),
+                OrderedJson::Object(vec![("a".to_owned(), schema)]),
+            ),
+        ]);
+    }
+    let started = std::time::Instant::now();
+    let outcome = json_schema_to_grammar(&schema);
+    assert!(outcome.is_err(), "the fan-out schema must hit a budget");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the budget must stop the fan-out quickly"
+    );
+
+    // More than 16 type alternatives is an error.
+    let many: Vec<OrderedJson> = (0..17)
+        .map(|_| OrderedJson::String("object".to_owned()))
+        .collect();
+    let schema = OrderedJson::Object(vec![("type".to_owned(), OrderedJson::Array(many))]);
+    assert!(
+        json_schema_to_grammar(&schema).is_err(),
+        "more than 16 type alternatives must be an error"
+    );
+
+    // A schema whose rules would exceed the byte budget is an error.
+    let mut enum_values = Vec::new();
+    for i in 0..40_000usize {
+        enum_values.push(OrderedJson::String(format!("value-{i:06}-padding-padding")));
+    }
+    let schema = OrderedJson::Object(vec![("enum".to_owned(), OrderedJson::Array(enum_values))]);
+    assert!(
+        json_schema_to_grammar(&schema).is_err(),
+        "rule text over the byte budget must be an error"
+    );
+    Ok(())
+}
+
+#[test]
+fn colliding_rule_names_resolve_in_amortized_constant_time()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Distinct property names that clean to the same rule name used to rescan the
+    // suffix space from zero for every rule.
+    let mut properties = Vec::new();
+    for i in 0..2_000u32 {
+        let name = format!("a{}", char::from_u32(0x4e00 + i).unwrap_or('x'));
+        properties.push((
+            crate::json_schema::OrderedJson::String(name).dump(),
+            OrderedJson::parse(r#"{"type": "string"}"#)?,
+        ));
+    }
+    // Required properties keep the object rule flat; the work under test is the
+    // 2,000 colliding add_rule calls.
+    let mut required = Vec::new();
+    for (name, _) in &properties {
+        required.push(OrderedJson::String(name.clone()));
+    }
+    let schema = OrderedJson::Object(vec![
+        ("type".to_owned(), OrderedJson::String("object".to_owned())),
+        ("properties".to_owned(), OrderedJson::Object(properties)),
+        ("required".to_owned(), OrderedJson::Array(required)),
+        ("additionalProperties".to_owned(), OrderedJson::Bool(false)),
+    ]);
+    let started = std::time::Instant::now();
+    let outcome = json_schema_to_grammar(&schema);
+    if let Err(err) = &outcome {
+        return Err(format!("2,000 colliding names convert, got: {}", err.message).into());
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "collision suffixing must be amortized constant time, took {:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
+
+#[test]
+fn ref_resolution_shares_targets_and_rejects_bad_pointers() -> Result<(), Box<dyn std::error::Error>>
+{
+    // Leading-zero array indices are not JSON Pointer indices.
+    let schema = OrderedJson::parse(r##"{"$ref": "#/d/00", "d": ["x"]}"##)?;
+    assert!(
+        json_schema_to_grammar(&schema).is_err(),
+        "a leading-zero array index must be an error"
+    );
+
+    // More than MAX_RESOLVED_REFS distinct references is an error.
+    let mut defs = Vec::new();
+    for i in 0..1_100usize {
+        defs.push((
+            format!("k{i}"),
+            OrderedJson::parse(r#"{"type": "string"}"#)?,
+        ));
+    }
+    let mut properties = Vec::new();
+    for i in 0..1_100usize {
+        properties.push((
+            format!("p{i}"),
+            OrderedJson::Object(vec![(
+                "$ref".to_owned(),
+                OrderedJson::String(format!("#/$defs/k{i}")),
+            )]),
+        ));
+    }
+    let schema = OrderedJson::Object(vec![
+        ("$defs".to_owned(), OrderedJson::Object(defs)),
+        ("type".to_owned(), OrderedJson::String("object".to_owned())),
+        ("properties".to_owned(), OrderedJson::Object(properties)),
+    ]);
+    assert!(
+        json_schema_to_grammar(&schema).is_err(),
+        "more resolved refs than the budget must be an error"
+    );
+    Ok(())
+}
+
+#[test]
+fn large_objects_deserialize_in_linear_time() -> Result<(), Box<dyn std::error::Error>> {
+    let mut body = String::from("{");
+    for i in 0..50_000usize {
+        if i > 0 {
+            body.push(',');
+        }
+        body.push_str(&format!("\"k{i:06}\": {i}"));
+    }
+    body.push('}');
+    let started = std::time::Instant::now();
+    let parsed = OrderedJson::parse(&body)?;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "50,000 keys must deserialize in linear time, took {:?}",
+        started.elapsed()
+    );
+    let OrderedJson::Object(members) = &parsed else {
+        return Err("an object".into());
+    };
+    assert_eq!(members.len(), 50_000);
+    assert_eq!(members[0].0, "k000000");
+    assert_eq!(members[49_999].0, "k049999");
+    Ok(())
+}
+
+#[test]
+fn property_name_ties_are_char_keyed_and_length_capped() -> Result<(), Box<dyn std::error::Error>> {
+    // A non-ASCII declared key is excluded by its real code point: the generated
+    // grammar compiles and the exclusion class carries the character.
+    let schema = OrderedJson::parse(
+        r#"{"type": "object",
+                "properties": {"\u{e9}": {"type": "string"}},
+                "additionalProperties": true}"#
+            .replace("\\u{e9}", "\u{e9}")
+            .as_str(),
+    )?;
+    let grammar = json_schema_to_grammar(&schema)?;
+    assert!(
+        grammar.contains('\u{e9}'),
+        "the exclusion class must carry the real character:\n{grammar}"
+    );
+    assert!(
+        fwe_runtime::grammar::Grammar::compile(&grammar, "root", None).is_ok(),
+        "the non-ASCII exclusion grammar must compile:\n{grammar}"
+    );
+
+    // A single property name past the character cap is an error, not a deep
+    // recursion (run on a 2 MiB stack, the server's connection-thread size, where a
+    // regression would overflow and abort the test process).
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| -> Result<(), String> {
+            let name = "x".repeat(3_000);
+            let schema = OrderedJson::Object(vec![
+                ("type".to_owned(), OrderedJson::String("object".to_owned())),
+                (
+                    "properties".to_owned(),
+                    OrderedJson::Object(vec![(
+                        name,
+                        OrderedJson::parse(r#"{"type": "string"}"#).map_err(|err| err.message)?,
+                    )]),
+                ),
+                ("additionalProperties".to_owned(), OrderedJson::Bool(true)),
+            ]);
+            assert!(
+                json_schema_to_grammar(&schema).is_err(),
+                "a 3,000-character property name must be an error"
+            );
+            Ok(())
+        })?;
+    handle.join().map_err(|_| "test thread panicked")??;
+    Ok(())
+}
+
+// ---- keyword type strictness ----
+
+#[test]
+fn wrong_typed_keywords_are_errors() -> Result<(), Box<dyn std::error::Error>> {
+    for text in [
+        r#"{"oneOf": "x"}"#,
+        r#"{"anyOf": 3}"#,
+        r#"{"allOf": {}}"#,
+        r#"{"enum": "red"}"#,
+        r#"{"type": "object", "properties": {"a": {"type": "string"}}, "required": "a"}"#,
+        r#"{"type": "string", "pattern": 5}"#,
+        r#"{"type": "string", "format": 5}"#,
+    ] {
+        let schema = OrderedJson::parse(text)?;
+        assert!(
+            json_schema_to_grammar(&schema).is_err(),
+            "a wrong-typed keyword must be an error: {text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn depth_caps_apply_to_every_recursion_entry() -> Result<(), Box<dyn std::error::Error>> {
+    // Nested `items` exhausts the visit cap.
+    let mut schema = OrderedJson::parse(r#"{"type": "string"}"#)?;
+    for _ in 0..200 {
+        schema = OrderedJson::Object(vec![("items".to_owned(), OrderedJson::Array(vec![schema]))]);
+    }
+    assert!(
+        json_schema_to_grammar(&schema).is_err(),
+        "deeply nested items must be an error"
+    );
+
+    // Nested `properties` exhaust the object-rule cap.
+    let mut schema = OrderedJson::parse(r#"{"type": "string"}"#)?;
+    for _ in 0..200 {
+        schema = OrderedJson::Object(vec![(
+            "properties".to_owned(),
+            OrderedJson::Object(vec![("a".to_owned(), schema)]),
+        )]);
+    }
+    assert!(
+        json_schema_to_grammar(&schema).is_err(),
+        "deeply nested properties must be an error"
+    );
+
+    // A long allOf/$ref chain exhausts the component cap: every component is a
+    // reference to the next reference, so the component walk recurses once per hop.
+    let mut defs = Vec::new();
+    for i in 0..300usize {
+        let body = if i == 299 {
+            OrderedJson::parse(r#"{"type": "string"}"#)?
+        } else {
+            OrderedJson::Object(vec![(
+                "$ref".to_owned(),
+                OrderedJson::String(format!("#/$defs/r{}", i + 1)),
+            )])
+        };
+        defs.push((format!("r{i}"), body));
+    }
+    let schema = OrderedJson::Object(vec![
+        ("$defs".to_owned(), OrderedJson::Object(defs)),
+        (
+            "allOf".to_owned(),
+            OrderedJson::Array(vec![OrderedJson::Object(vec![(
+                "$ref".to_owned(),
+                OrderedJson::String("#/$defs/r0".to_owned()),
+            )])]),
+        ),
+    ]);
+    assert!(
+        json_schema_to_grammar(&schema).is_err(),
+        "a deep allOf/$ref chain must be an error"
+    );
+
+    // A direct $ref self-cycle terminates through the resolving guard and produces a
+    // grammar (which then fails to compile as left-recursive).
+    let cyclic =
+        OrderedJson::parse(r##"{"$defs": {"a": {"$ref": "#/$defs/a"}}, "$ref": "#/$defs/a"}"##)?;
+    let grammar = json_schema_to_grammar(&cyclic)
+        .map_err(|err| -> Box<dyn std::error::Error> { err.message.into() })?;
+    assert!(
+        fwe_runtime::grammar::Grammar::compile(&grammar, "root", None).is_err(),
+        "the self-referential rule must not compile"
+    );
+    Ok(())
+}
+
+#[test]
+fn count_and_range_bounds_are_checked() -> Result<(), Box<dyn std::error::Error>> {
+    // A maxLength above the count ceiling (but inside i64) is an error.
+    let schema = OrderedJson::parse(r#"{"type": "string", "maxLength": 2147483648}"#)?;
+    assert!(
+        json_schema_to_grammar(&schema).is_err(),
+        "maxLength past the count ceiling must be an error"
+    );
+
+    // A pattern range with an inverted bound is an error.
+    let schema = OrderedJson::parse(r#"{"type": "string", "pattern": "^a{2,1}$"}"#)?;
+    assert!(
+        json_schema_to_grammar(&schema).is_err(),
+        "an inverted pattern range must be an error"
+    );
+
+    // An inverted item repetition emits the reference's literal range, which the
+    // GBNF parser rejects (a request error at compile time).
+    assert_eq!(
+        super::build_repetition("x", 3, 1, "")?,
+        "x{3,1}",
+        "the reference emits the literal inverted range"
+    );
+    assert!(
+        fwe_runtime::grammar::Grammar::compile("root ::= x{3,1}", "root", None).is_err(),
+        "an inverted range must not compile"
+    );
+
+    // A float count is truncated like the reference's numeric conversion.
+    let float_bound = OrderedJson::parse(r#"{"type": "string", "maxLength": 4.9}"#)?;
+    let int_bound = OrderedJson::parse(r#"{"type": "string", "maxLength": 4}"#)?;
+    assert_eq!(
+        json_schema_to_grammar(&float_bound)?,
+        json_schema_to_grammar(&int_bound)?,
+        "a float bound truncates to its integer part"
+    );
+
+    // An integral float const keeps its one-decimal form.
+    let schema = OrderedJson::parse(r#"{"const": 5.0}"#)?;
+    assert_eq!(
+        json_schema_to_grammar(&schema)?,
+        "root ::= \"5.0\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n",
+        "an integral float const dumps with one decimal"
+    );
+    Ok(())
+}
+
+#[test]
+fn exclusive_and_negative_integer_bounds_shape_the_grammar()
+-> Result<(), Box<dyn std::error::Error>> {
+    // exclusiveMinimum/exclusiveMaximum shift the bounds by one.
+    let schema =
+        OrderedJson::parse(r#"{"type": "integer", "exclusiveMinimum": 0, "exclusiveMaximum": 3}"#)?;
+    let grammar = json_schema_to_grammar(&schema)?;
+    assert!(
+        grammar.contains("[1-2]"),
+        "the exclusive bounds must constrain to 1..=2:\n{grammar}"
+    );
+    assert!(compile_ok(&grammar));
+
+    // A negative range negates both bounds.
+    let schema = OrderedJson::parse(r#"{"type": "integer", "minimum": -100, "maximum": -10}"#)?;
+    let grammar = json_schema_to_grammar(&schema)?;
+    assert_eq!(
+        grammar,
+        "root ::= (\"-\" (([1-8] [0-9] | [9] [0-9]) | \"100\")) space\n\
+             space ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n",
+        "a negative range emits the exact negated form"
+    );
+    assert!(compile_ok(&grammar));
+    Ok(())
+}
+
+#[test]
+fn unsupported_pattern_syntax_warns_without_failing() -> Result<(), Box<dyn std::error::Error>> {
+    // A lookaround is skipped with a warning; the conversion still succeeds.
+    let schema = OrderedJson::parse(r#"{"type": "string", "pattern": "^(?=a)b$"}"#)?;
+    assert!(
+        json_schema_to_grammar(&schema).is_ok(),
+        "an unsupported lookaround must warn, not fail"
+    );
+    Ok(())
 }
