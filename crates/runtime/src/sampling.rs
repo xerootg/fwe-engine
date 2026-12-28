@@ -112,18 +112,21 @@ impl TokenSampler {
     /// Samples the next token ID from `logits` without mutating `logits` or allocating on the
     /// hot path (once sized to `logits.len()`).
     ///
-    /// When `grammar` is `Some`, its [`GrammarSampler::apply`] masks the candidate list to the
-    /// tokens the grammar allows before penalizing and drawing — including the pure-greedy
-    /// path, which is otherwise bypassed — and the chosen token is passed to
-    /// [`GrammarSampler::accept`] before returning, so the sampler both constrains and
-    /// advances the grammar. A grammar error (no viable token, or the chosen token left no
-    /// live parse) is returned as [`ModelError::Grammar`].
+    /// When `grammar` is `Some`, sampling is rejection-first, as the reference sampler does
+    /// it: the token is drawn through the unconstrained path (greedy argmax, or the
+    /// repeat-penalty / top-k / top-p / temperature draw), kept as-is when the grammar
+    /// allows it, and only otherwise is the whole vocabulary masked with
+    /// [`GrammarSampler::apply`] before penalizing and drawing again — including the
+    /// pure-greedy path, which is otherwise bypassed. Whichever token is returned, the
+    /// grammar has been advanced by it, so the sampler both constrains and accepts. A
+    /// grammar error (no viable token, or the chosen token left no live parse) is returned
+    /// as [`ModelError::Grammar`].
     pub fn sample(
         &mut self,
         logits: &[f32],
         history: &[u32],
         params: &SamplingParams,
-        mut grammar: Option<&mut GrammarSampler>,
+        grammar: Option<&mut GrammarSampler>,
     ) -> Result<u32, ModelError> {
         if logits.is_empty() {
             return Err(ModelError::EmptyLogits);
@@ -135,7 +138,46 @@ impl TokenSampler {
         if grammar.is_none() && params.is_pure_greedy() {
             return argmax_token(logits);
         }
+        let Some(grammar) = grammar else {
+            return self.draw_from_logits(logits, history, params);
+        };
 
+        // Rejection-first draw: the unconstrained candidate usually fits the grammar, so
+        // the full-vocabulary mask is paid only on the rare rejected draw.
+        let candidate = if params.is_pure_greedy() {
+            argmax_token(logits)?
+        } else {
+            self.draw_from_logits(logits, history, params)?
+        };
+        if grammar.allows(candidate) {
+            grammar.accept(candidate)?;
+            return Ok(candidate);
+        }
+
+        // Fallback: mask the whole vocabulary, then penalize and draw among the allowed.
+        self.candidates.clear();
+        self.candidates.reserve(logits.len());
+        for (idx, &raw) in logits.iter().enumerate() {
+            if !raw.is_finite() {
+                return Err(ModelError::Math(MathError::NonFiniteValue));
+            }
+            let tok_id = u32::try_from(idx).map_err(|_| ModelError::CapacityOverflow)?;
+            self.candidates.push((tok_id, f64::from(raw)));
+        }
+        grammar.apply(&mut self.candidates)?;
+        let chosen = self.draw_from_candidates(history, params)?;
+        grammar.accept(chosen)?;
+        Ok(chosen)
+    }
+
+    /// Builds the full-vocabulary candidate list from `logits` and draws through the
+    /// repeat penalty and the greedy / top-k / top-p / temperature path.
+    fn draw_from_logits(
+        &mut self,
+        logits: &[f32],
+        history: &[u32],
+        params: &SamplingParams,
+    ) -> Result<u32, ModelError> {
         // Greedy with repeat penalty: O(V + W log W) via binary search only when needed,
         // or direct candidate fill. Using `candidates` with O(W) patch keeps both greedy and
         // stochastic O(V + W) instead of O(V * W).
@@ -148,10 +190,15 @@ impl TokenSampler {
             let tok_id = u32::try_from(idx).map_err(|_| ModelError::CapacityOverflow)?;
             self.candidates.push((tok_id, f64::from(raw)));
         }
-        if let Some(grammar) = grammar.as_deref_mut() {
-            grammar.apply(&mut self.candidates)?;
-        }
+        self.draw_from_candidates(history, params)
+    }
 
+    /// Penalizes and draws from `self.candidates` (already built, in ascending token order).
+    fn draw_from_candidates(
+        &mut self,
+        history: &[u32],
+        params: &SamplingParams,
+    ) -> Result<u32, ModelError> {
         self.build_unique_window(history, params);
         let penalty = f64::from(params.repeat_penalty);
         for &tok_id in &self.unique_window {
@@ -182,9 +229,6 @@ impl TokenSampler {
                     best_val = val;
                     best_id = tok_id;
                 }
-            }
-            if let Some(grammar) = grammar {
-                grammar.accept(best_id)?;
             }
             return Ok(best_id);
         }
@@ -253,9 +297,6 @@ impl TokenSampler {
                 chosen = tok_id;
                 break;
             }
-        }
-        if let Some(grammar) = grammar {
-            grammar.accept(chosen)?;
         }
         Ok(chosen)
     }

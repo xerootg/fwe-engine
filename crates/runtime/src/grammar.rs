@@ -242,7 +242,8 @@ fn decode_utf8_into(src: &[u8], partial_start: PartialUtf8, out: &mut Vec<u32>) 
 }
 
 /// The grammar matcher's view of a vocabulary: every token's raw byte piece, the
-/// end-of-generation flags, and an exact piece-to-id index for `<token>` elements.
+/// end-of-generation flags, an exact piece-to-id index for `<token>` elements, and the
+/// pre-decoded code points each piece starts with.
 ///
 /// Built once per model at startup and shared through an `Arc`; a sampling step performs no
 /// vocabulary construction.
@@ -251,6 +252,12 @@ pub struct GrammarVocab {
     pieces: Vec<Vec<u8>>,
     eog: Vec<bool>,
     token_ids: HashMap<Vec<u8>, u32>,
+    /// Pre-decoded code points for a decode with no partial-UTF-8 carry (`n_remain == 0`):
+    /// every token's run in one flat table, each run terminated by `0`, with the per-token
+    /// run offset and the partial state the piece itself leaves. Invariant for the
+    /// vocabulary's lifetime, so a masking step with no carry never re-decodes pieces.
+    cp_table: Box<[u32]>,
+    cp_runs: Box<[(u32, PartialUtf8)]>,
 }
 
 impl GrammarVocab {
@@ -282,11 +289,30 @@ impl GrammarVocab {
             }
             eog[idx] = true;
         }
+        let mut cp_table = Vec::new();
+        let mut cp_runs = Vec::with_capacity(vocab_size);
+        for piece in &pieces {
+            let start = u32::try_from(cp_table.len()).map_err(|_| GrammarError::Syntax {
+                message: "vocabulary code point table exceeds the offset range".into(),
+            })?;
+            let partial = decode_utf8_into(piece, PartialUtf8::default(), &mut cp_table);
+            cp_runs.push((start, partial));
+        }
         Ok(Self {
             pieces,
             eog,
             token_ids,
+            cp_table: cp_table.into(),
+            cp_runs: cp_runs.into(),
         })
+    }
+
+    /// The pre-decoded run of `token` (offset into [`Self::cp_table`] and the partial state
+    /// the piece leaves), or `None` when the id is out of range.
+    #[must_use]
+    pub fn predecoded_run(&self, token: u32) -> Option<(usize, PartialUtf8)> {
+        let (start, partial) = *self.cp_runs.get(token as usize)?;
+        Some((start as usize, partial))
     }
 
     /// Number of tokens in the vocabulary.
@@ -963,6 +989,20 @@ fn is_end_of_sequence(elem: &Element) -> bool {
     matches!(elem.typ, Gretype::End | Gretype::Alt)
 }
 
+/// The first offset where `needle` appears in `haystack` as a contiguous subslice; an empty
+/// needle matches at the start, as the reference's pattern search does.
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
 fn is_end_at(rules: &[Box<[Element]>], pos: (u32, u32)) -> bool {
     rules
         .get(pos.0 as usize)
@@ -1280,9 +1320,10 @@ struct RejectScratch {
 /// Grammar state for one generation: the compiled rules, the live parse stacks, the partial
 /// UTF-8 carry, and the lazy-trigger state.
 ///
-/// `apply` masks the candidate list a sampler built; `accept` advances the state by the
-/// sampled token. Scratch buffers are reused across steps, so steady-state sampling performs
-/// no per-step allocation beyond arena growth.
+/// `apply` masks the candidate list a sampler built; `allows` checks one token cheaply for
+/// the rejection-first draw; `accept` advances the state by the sampled token. Scratch
+/// buffers are reused across steps, so steady-state sampling performs no per-step allocation
+/// beyond arena growth.
 #[derive(Debug)]
 pub struct GrammarSampler {
     grammar: Arc<Grammar>,
@@ -1291,12 +1332,22 @@ pub struct GrammarSampler {
     partial_utf8: PartialUtf8,
     awaiting_trigger: bool,
     trigger_tokens: Vec<u32>,
+    /// Literal byte patterns a lazy grammar also triggers on; empty with token-only
+    /// triggers.
+    trigger_patterns: Vec<Vec<u8>>,
+    /// Bytes accepted while waiting for a pattern trigger, with the `(token, start, end)`
+    /// of every piece in the buffer. Unused with token-only triggers.
     trigger_buffer: Vec<u8>,
     trigger_buffer_positions: Vec<(u32, usize, usize)>,
     /// Code point arena shared by every candidate of the current `apply` call.
     cp_arena: Vec<u32>,
+    /// Whether the current `apply` call reads pre-decoded runs from the vocabulary instead
+    /// of the arena (the no-carry case).
+    from_predecoded: bool,
     candidates: Vec<Cand>,
     rejected: Vec<bool>,
+    /// Single-token scratch for [`Self::allows`].
+    check_buf: Vec<(u32, f64)>,
     scratch: RejectScratch,
 }
 
@@ -1304,18 +1355,28 @@ impl GrammarSampler {
     /// Builds the sampler for `grammar`, starting from the root rule's alternates.
     #[must_use]
     pub fn new(grammar: Arc<Grammar>, vocab: Arc<GrammarVocab>) -> Self {
-        Self::build(grammar, vocab, false, Vec::new())
+        Self::build(grammar, vocab, false, Vec::new(), Vec::new())
     }
 
     /// Builds a lazy sampler: sampling is unconstrained until one of `trigger_tokens` is
-    /// accepted, after which the grammar constrains every further token.
+    /// accepted or one of the literal `trigger_patterns` appears in the accepted bytes,
+    /// after which the grammar constrains every further token. Bytes accepted before a
+    /// pattern trigger are buffered and the tokens overlapping the match are replayed into
+    /// the grammar.
     #[must_use]
     pub fn new_lazy(
         grammar: Arc<Grammar>,
         vocab: Arc<GrammarVocab>,
         trigger_tokens: &[u32],
+        trigger_patterns: &[Vec<u8>],
     ) -> Self {
-        Self::build(grammar, vocab, true, trigger_tokens.to_vec())
+        Self::build(
+            grammar,
+            vocab,
+            true,
+            trigger_tokens.to_vec(),
+            trigger_patterns.to_vec(),
+        )
     }
 
     fn build(
@@ -1323,6 +1384,7 @@ impl GrammarSampler {
         vocab: Arc<GrammarVocab>,
         lazy: bool,
         trigger_tokens: Vec<u32>,
+        trigger_patterns: Vec<Vec<u8>>,
     ) -> Self {
         let stacks = initial_stacks(grammar.rules(), grammar.root());
         let vocab_size = vocab.vocab_size();
@@ -1333,11 +1395,14 @@ impl GrammarSampler {
             partial_utf8: PartialUtf8::default(),
             awaiting_trigger: lazy,
             trigger_tokens,
+            trigger_patterns,
             trigger_buffer: Vec::new(),
             trigger_buffer_positions: Vec::new(),
             cp_arena: Vec::with_capacity(64),
+            from_predecoded: false,
             candidates: Vec::with_capacity(vocab_size.min(1024)),
             rejected: Vec::with_capacity(vocab_size.min(1024)),
+            check_buf: Vec::with_capacity(4),
             scratch: RejectScratch::default(),
         }
     }
@@ -1348,16 +1413,33 @@ impl GrammarSampler {
         self.awaiting_trigger
     }
 
+    /// Whether `token` is currently viable: `true` while awaiting a lazy trigger, otherwise
+    /// the single-token check through [`Self::apply`] — no full-vocabulary scan.
+    pub fn allows(&mut self, token: u32) -> bool {
+        if self.awaiting_trigger {
+            return true;
+        }
+        let mut buf = std::mem::take(&mut self.check_buf);
+        buf.clear();
+        buf.push((token, 1.0));
+        let allowed = self.apply(&mut buf).is_ok();
+        self.check_buf = buf;
+        allowed
+    }
+
     /// Masks `candidates` down to the tokens the grammar allows, in place, keeping each
     /// candidate's `(token, weight)` pair. Returns an error when nothing is allowed.
     ///
     /// End-of-generation tokens pass whenever some stack has completed; otherwise they are
-    /// masked, as are tokens with empty pieces and tokens the automaton rejects.
+    /// masked, as are tokens with empty pieces and tokens the automaton rejects. With no
+    /// partial-UTF-8 carry the candidates' code points come from the vocabulary's
+    /// pre-decoded table instead of re-decoding every piece.
     pub fn apply(&mut self, candidates: &mut Vec<(u32, f64)>) -> Result<(), GrammarError> {
         if self.awaiting_trigger {
             return Ok(());
         }
         let allow_eog = self.stacks.iter().any(GrammarStack::is_empty);
+        self.from_predecoded = self.partial_utf8.n_remain == 0;
 
         self.cp_arena.clear();
         self.candidates.clear();
@@ -1372,6 +1454,18 @@ impl GrammarSampler {
                 let piece = self.vocab.piece(tok);
                 if piece.is_empty() || piece[0] == 0 {
                     self.rejected[i] = true;
+                } else if self.from_predecoded {
+                    let Some((start, partial)) = self.vocab.predecoded_run(tok) else {
+                        self.rejected[i] = true;
+                        continue;
+                    };
+                    self.candidates.push(Cand {
+                        index: i,
+                        start,
+                        off: 0,
+                        partial,
+                        id: tok,
+                    });
                 } else {
                     let start = self.cp_arena.len();
                     let partial = decode_utf8_into(piece, self.partial_utf8, &mut self.cp_arena);
@@ -1519,9 +1613,14 @@ impl GrammarSampler {
         scratch.advanced = continued_rejects;
     }
 
-    /// Code point `off` of `cand` from the arena.
+    /// Code point `off` of `cand` from the current decode source: the vocabulary's
+    /// pre-decoded table when the step carries no partial UTF-8, the arena otherwise.
     fn cp(&self, cand: &Cand, off: usize) -> u32 {
-        self.cp_arena[cand.start + off]
+        if self.from_predecoded {
+            self.vocab.cp_table[cand.start + off]
+        } else {
+            self.cp_arena[cand.start + off]
+        }
     }
 
     /// Advances the grammar state by `token`'s piece from the vocabulary.
@@ -1541,10 +1640,37 @@ impl GrammarSampler {
                 self.trigger_buffer_positions.clear();
                 return self.accept_token(token, piece);
             }
+            if self.trigger_patterns.is_empty() {
+                // Token-only triggers buffer nothing: the pre-trigger tokens are dropped,
+                // as the reference drops its buffer on the trigger token.
+                return Ok(());
+            }
             let start = self.trigger_buffer.len();
             let end = start + piece.len();
             self.trigger_buffer_positions.push((token, start, end));
             self.trigger_buffer.extend_from_slice(piece);
+            // The earliest pattern match in the buffer fires the trigger.
+            let matched = self
+                .trigger_patterns
+                .iter()
+                .filter_map(|pattern| find_subslice(&self.trigger_buffer, pattern))
+                .min();
+            let Some(match_start) = matched else {
+                return Ok(());
+            };
+            self.awaiting_trigger = false;
+            // Replay the tokens overlapping the match, slicing partial pieces at the
+            // match start, then drop the buffer.
+            let positions = std::mem::take(&mut self.trigger_buffer_positions);
+            let buffer = std::mem::take(&mut self.trigger_buffer);
+            for (tok, tok_start, tok_end) in &positions {
+                if *tok_end <= match_start {
+                    continue;
+                }
+                let piece_start = (*tok_start).max(match_start);
+                let tok_piece = &buffer[piece_start..*tok_end];
+                self.accept_token(*tok, tok_piece)?;
+            }
             return Ok(());
         }
 
@@ -2568,7 +2694,7 @@ mod tests {
         // The trigger token's piece must itself be a grammar prefix: on the trigger the
         // buffered tokens are discarded and the trigger token is accepted into the grammar.
         let grammar = Arc::new(compile("\nroot ::= \"<t>\" \"a\" \"b\"")?);
-        let mut sampler = GrammarSampler::new_lazy(grammar, Arc::clone(&vocab), &[3]);
+        let mut sampler = GrammarSampler::new_lazy(grammar, Arc::clone(&vocab), &[3], &[]);
         assert!(sampler.is_awaiting_trigger());
 
         let mut candidates: Vec<(u32, f64)> = (0..4u32).map(|t| (t, 1.0)).collect();
@@ -2581,6 +2707,10 @@ mod tests {
 
         sampler.accept(1)?;
         assert!(sampler.is_awaiting_trigger(), "non-trigger tokens buffer");
+        assert!(
+            sampler.trigger_buffer.is_empty(),
+            "token-only triggers buffer nothing"
+        );
         sampler.accept(3)?;
         assert!(
             !sampler.is_awaiting_trigger(),
@@ -2597,18 +2727,84 @@ mod tests {
         Ok(())
     }
 
-    /// Measures the per-token cost of masking a full 128k-token candidate list, in the two
-    /// shapes that matter: a grammar whose first character most of the vocabulary rejects
-    /// (the common case), and a grammar every token's piece keeps matching, so the whole
-    /// vocabulary flows deep into the automaton (the JSON-string case). Release builds
-    /// assert budgets sized from the measured release cost of a full masking pass on a
-    /// laptop-class CPU — the common case must stay a small fraction of even a
-    /// conservative 100 ms decode step, and the shared-prefix worst case must stay well
-    /// under the step itself; the production sampling budget is the hardware gate's call.
-    /// Debug builds run unoptimized, so they only assert generous bounds that still catch
+    #[test]
+    fn pattern_triggers_replay_the_overlapping_tokens() -> Result<(), GrammarError> {
+        // Vocab: 0 => "x", 1 => "<tool", 2 => "_call>", 3 => "a", 4 => eog.
+        let vocab = byte_vocab(&[b"x", b"<tool", b"_call>", b"a", b"<eog>"], &[4])?;
+        let grammar = Arc::new(compile("\nroot ::= \"<tool_call>\" \"a\"")?);
+        let mut sampler =
+            GrammarSampler::new_lazy(grammar, Arc::clone(&vocab), &[], &[b"<tool_call>".to_vec()]);
+        assert!(sampler.is_awaiting_trigger());
+
+        // Pre-trigger tokens are unconstrained and buffered.
+        let mut candidates: Vec<(u32, f64)> = (0..5u32).map(|t| (t, 1.0)).collect();
+        sampler.apply(&mut candidates)?;
+        assert_eq!(candidates.len(), 5, "unconstrained while awaiting");
+        sampler.accept(0)?;
+        sampler.accept(1)?;
+        assert!(
+            sampler.is_awaiting_trigger(),
+            "the pattern is not complete yet"
+        );
+
+        // The pattern completes across the token boundary; the "x" before the match is
+        // dropped, the two tokens forming the pattern are replayed whole.
+        sampler.accept(2)?;
+        assert!(!sampler.is_awaiting_trigger(), "the pattern fired");
+        assert!(sampler.trigger_buffer.is_empty(), "the buffer is dropped");
+
+        let mut candidates: Vec<(u32, f64)> = (0..5u32).map(|t| (t, 1.0)).collect();
+        sampler.apply(&mut candidates)?;
+        assert_eq!(
+            candidates,
+            vec![(3, 1.0)],
+            "only the grammar's continuation is viable"
+        );
+        sampler.accept(3)?;
+
+        // The completed grammar allows only end-of-generation.
+        let mut candidates: Vec<(u32, f64)> = (0..5u32).map(|t| (t, 1.0)).collect();
+        sampler.apply(&mut candidates)?;
+        assert_eq!(candidates, vec![(4, 1.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn pattern_triggers_slice_a_partially_matched_token() -> Result<(), GrammarError> {
+        // The pattern starts inside a token: vocab 0 => "x", 1 => "a<tool", 2 => "b".
+        // The match begins at the second byte of token 1, so only the suffix "<tool" is
+        // replayed into the grammar.
+        let vocab = byte_vocab(&[b"x", b"a<tool", b"b"], &[])?;
+        let grammar = Arc::new(compile("\nroot ::= \"<tool\" \"b\"")?);
+        let mut sampler =
+            GrammarSampler::new_lazy(grammar, Arc::clone(&vocab), &[], &[b"<tool".to_vec()]);
+        sampler.accept(0)?;
+        sampler.accept(1)?;
+        assert!(
+            !sampler.is_awaiting_trigger(),
+            "the pattern inside the token fired"
+        );
+        // The replayed suffix consumed "<tool"; "b" continues the grammar.
+        let mut candidates: Vec<(u32, f64)> = (0..3u32).map(|t| (t, 1.0)).collect();
+        sampler.apply(&mut candidates)?;
+        assert_eq!(candidates, vec![(2, 1.0)]);
+        Ok(())
+    }
+
+    /// Measures the per-token grammar cost in the three shapes that matter: the
+    /// rejection-first fast path (the unconstrained draw already fits the grammar, so a
+    /// step costs one single-token check), the full-vocabulary fallback mask when the
+    /// grammar's first character most of the vocabulary rejects, and the worst case where
+    /// every token's piece keeps matching and flows deep into the automaton (the
+    /// JSON-string shape). Release builds assert budgets sized from the measured release
+    /// cost on a laptop-class CPU — the fast path must stay far under 1% of even a
+    /// conservative 100 ms decode step, and both masking shapes must stay well under the
+    /// step itself; the production sampling budget is the hardware gate's call. Debug
+    /// builds run unoptimized, so they only assert generous bounds that still catch
     /// algorithmic blowups.
     #[test]
     fn grammar_masking_cost_is_negligible_per_token() -> Result<(), GrammarError> {
+        use crate::model::ModelError;
         use std::time::Instant;
 
         const VOCAB: usize = 128_256;
@@ -2638,19 +2834,52 @@ mod tests {
             Ok(start.elapsed().as_secs_f64() / f64::from(iterations as u32))
         };
 
+        // Fast path: the greedy draw is the one token whose whole piece keeps matching
+        // the grammar, so every step pays only the single-token check.
+        let fast_path = {
+            // The rule keeps matching the token's whole piece, so the same greedy draw
+            // stays viable forever — the JSON-string shape through the fast path.
+            let grammar = Arc::new(compile("\nroot ::= [a-z0-9]+\n")?);
+            let mut sampler = GrammarSampler::new(Arc::clone(&grammar), Arc::clone(&vocab));
+            let mut token_sampler = crate::sampling::TokenSampler::new(VOCAB);
+            let mut peaked = logits.clone();
+            peaked[12] = 100.0; // piece "m000012"
+            let params = crate::sampling::SamplingParams::default();
+            let start = Instant::now();
+            for _ in 0..iterations {
+                let tok = token_sampler
+                    .sample(&peaked, &[], &params, Some(&mut sampler))
+                    .map_err(|err| match err {
+                        ModelError::Grammar(err) => err,
+                        other => GrammarError::Syntax {
+                            message: format!("sampler error: {other}"),
+                        },
+                    })?;
+                let _ = std::hint::black_box(tok);
+            }
+            start.elapsed().as_secs_f64() / f64::from(iterations as u32)
+        };
+
         let selective = measure("\nroot ::= \"m\" [0-9]+ \" \"\n")?;
         let shared_prefix = measure("\nroot ::= [a-z0-9]+ \" \"\n")?;
         eprintln!(
-            "grammar masking: selective {selective:?}/token, shared prefix {shared_prefix:?}/token"
+            "grammar cost: fast path {fast_path:?}/token, full mask selective \
+             {selective:?}/token, shared prefix {shared_prefix:?}/token"
         );
 
         if cfg!(debug_assertions) {
             assert!(
-                selective < 1.0 && shared_prefix < 1.0,
-                "grammar-masked sampling blew past even a generous debug bound, got \
-                 selective {selective:?}, shared prefix {shared_prefix:?}"
+                fast_path < 1.0 && selective < 1.0 && shared_prefix < 1.0,
+                "grammar-masked sampling blew past even a generous debug bound, got fast \
+                 path {fast_path:?}, selective {selective:?}, shared prefix \
+                 {shared_prefix:?}"
             );
         } else {
+            assert!(
+                fast_path < 0.0005,
+                "the rejection-first fast path must stay under half a millisecond per \
+                 token, got {fast_path:?}"
+            );
             assert!(
                 selective < 0.008,
                 "grammar-masked sampling must stay a small fraction of the decode step \
