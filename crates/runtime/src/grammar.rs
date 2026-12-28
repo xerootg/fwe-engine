@@ -3581,13 +3581,44 @@ mod tests {
 
         // Token-only triggers obey budget suppression and report the matching draft index
         // once outside reasoning.
-        let tok_sampler = GrammarSampler::new_lazy(grammar, Arc::clone(&vocab), &[4], &[]);
+        let tok_sampler =
+            GrammarSampler::new_lazy(Arc::clone(&grammar), Arc::clone(&vocab), &[4], &[]);
         assert_eq!(tok_sampler.first_trigger_step(Some(&budget), &[4, 0]), None);
         assert_eq!(
             tok_sampler.first_trigger_step(Some(&budget), &[4, 5, 0, 4]),
             Some(3)
         );
         assert_eq!(tok_sampler.first_trigger_step(None, &[0, 4]), Some(1));
+
+        // Exact `pattern.len() - 1` overlap boundary (10 of 11 `<tool_call>` bytes
+        // already buffered before a 1-byte `>` draft) and the `> 256`-byte heap fallback
+        // (1 buffered `<` byte completed by `tool_call>` ahead of a 300-byte draft).
+        let long_piece = [b'x'; 300];
+        let edge_vocab = byte_vocab(
+            &[
+                &open_call[..open_call.len() - 1],
+                b">",
+                b"<",
+                &open_call[1..],
+                &long_piece,
+            ],
+            &[],
+        )?;
+        let mut exact_overlap = GrammarSampler::new_lazy(
+            Arc::clone(&grammar),
+            Arc::clone(&edge_vocab),
+            &[],
+            &[open_call.to_vec()],
+        );
+        exact_overlap.accept(0)?;
+        assert!(exact_overlap.is_awaiting_trigger());
+        assert_eq!(exact_overlap.first_trigger_step(None, &[1]), Some(0));
+
+        let mut heap_overlap =
+            GrammarSampler::new_lazy(grammar, edge_vocab, &[], &[open_call.to_vec()]);
+        heap_overlap.accept(2)?;
+        assert!(heap_overlap.is_awaiting_trigger());
+        assert_eq!(heap_overlap.first_trigger_step(None, &[3, 4]), Some(0));
         Ok(())
     }
 }
