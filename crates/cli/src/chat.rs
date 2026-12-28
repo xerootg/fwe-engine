@@ -34,8 +34,8 @@ pub(crate) struct ChatCompletionRequest {
     pub(crate) stream: bool,
     #[serde(default)]
     pub(crate) stream_options: Option<StreamOptions>,
-    /// llama.cpp server extension: when present, a streamed answer carries a top-level
-    /// `timings` object on its last chunk, and on every chunk when `true`.
+    /// llama.cpp server extension: `true` puts a running `timings` object on every streamed
+    /// chunk; the finish chunk carries one whatever the value.
     #[serde(default)]
     pub(crate) timings_per_token: Option<bool>,
     #[serde(default)]
@@ -53,12 +53,26 @@ pub(crate) struct ChatCompletionRequest {
     /// "add_generation_prompt", true)`, `tools/server/server-common.cpp:1684`).
     #[serde(default)]
     pub(crate) add_generation_prompt: Option<bool>,
+    /// fwe extension (`docs/spec/scheduler-signals.md`, `§Slot pinning`): run this request in
+    /// one named slot, only while that slot is idle at the epoch the router matched against.
+    #[serde(default)]
+    pub(crate) fwe_slot: Option<SlotPinRequest>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct StreamOptions {
     #[serde(default)]
     pub(crate) include_usage: bool,
+}
+
+/// fwe extension (`docs/spec/scheduler-signals.md`, `§Slot pinning`): run this request in
+/// slot `id`, only while that slot is idle at `epoch` on server `instance`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SlotPinRequest {
+    pub(crate) instance: String,
+    pub(crate) id: usize,
+    pub(crate) epoch: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

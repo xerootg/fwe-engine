@@ -43,10 +43,10 @@ mod tests;
 
 use http::write_json_response;
 use routes::handle_connection;
-use signals::{ChainRequest, RateTracker, SlotState};
+use signals::{ChainRequest, PublishedSlot, RateTracker, SlotState};
 use slot::{
-    GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotEngine, SlotSettings,
-    StepStatus, StreamDelta,
+    Admission, AdmitError, GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId,
+    SlotConflict, SlotEngine, SlotPin, SlotSettings, StepStatus, StreamDelta,
 };
 
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -73,6 +73,9 @@ struct ServerConfig {
     /// Optional fleet salt for the prefix-chain digest (`§Prefix chain`): keyed BLAKE3
     /// when set, so one deployment's chain hashes are not comparable across fleets.
     signals_salt: Option<[u8; 32]>,
+    /// 16 lower-case hex characters drawn at start; names this server process in the
+    /// signals body and in `fwe_slot`.
+    instance: String,
     static_dir: Option<PathBuf>,
     created_unix: u64,
     /// Whether `GET /metrics` serves the Prometheus endpoint (`--metrics`).
@@ -81,6 +84,9 @@ struct ServerConfig {
 
 enum StreamEvent {
     Delta(StreamDelta),
+    /// The request's pin was refused at admission (`§Slot pinning`): the worker admitted
+    /// nothing. Always sent before any delta, so the HTTP side can still answer 409.
+    Refused(SlotConflict),
     Finished(Result<GenerationOutcome, String>),
 }
 
@@ -90,16 +96,21 @@ struct InferenceJob {
     /// resident cache (raw completions, renders that are not prefix-stable, ambiguous
     /// numbers).
     chain: Option<ChainRequest>,
+    /// The request's validated pin (`§Slot pinning`), `None` when unpinned.
+    pin: Option<SlotPin>,
     cancel: Arc<AtomicBool>,
     event_tx: mpsc::SyncSender<StreamEvent>,
-    /// The job's place in `queue_depth`, released when the worker takes the job.
+    /// The job's place in `queue_depth`, released when the worker takes it for admission
+    /// (or evaluates its pin).
     ticket: QueueTicket,
 }
 
 /// A queued job's count in `queue_depth` (`§Response` of `docs/spec/scheduler-signals.md`):
 /// taking the ticket counts the job and dropping it uncounts it — when the worker takes the
-/// job, or when a send fails and the job is dropped. The job carries its own count, so the
-/// count rises before the job can be sent and falls exactly once.
+/// job for admission (or evaluates its pin), or when a send fails and the job is dropped. An
+/// unpinned job the worker holds while every conversation is busy keeps its ticket, so it
+/// keeps counting. The job carries its own count, so the count rises before the job can be
+/// sent and falls exactly once.
 struct QueueTicket(Arc<AtomicUsize>);
 
 impl QueueTicket {
@@ -135,9 +146,9 @@ struct SharedState {
     tokenizer: Arc<BpeTokenizer>,
     dialect: Arc<dyn ChatDialect>,
     job_tx: Mutex<mpsc::SyncSender<InferenceJob>>,
-    /// One published state per conversation (`0..parallel`): the slot worker replaces it
-    /// with one lock write per state change, the HTTP side reads it.
-    slots: Box<[Mutex<SlotState>]>,
+    /// One published snapshot per conversation (`0..parallel`): the slot worker replaces
+    /// it with one lock write per state change, the HTTP side reads it.
+    slots: Box<[Mutex<PublishedSlot>]>,
     /// Measured throughput rates (`§Rate semantics`).
     rates: Mutex<RateTracker>,
     /// Requests admitted by the HTTP layer that wait for a free conversation slot, counted
@@ -491,6 +502,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         default_max_tokens,
         api_key,
         signals_salt,
+        instance: server_instance()?,
         static_dir: canonical_static,
         created_unix,
         endpoint_metrics,
@@ -518,9 +530,9 @@ fn start_http(
     tokenizer: Arc<BpeTokenizer>,
     dialect: Arc<dyn ChatDialect>,
 ) -> io::Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>)> {
-    let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_QUEUED_JOBS);
+    let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_CONCURRENT_CONNS);
     let slots = (0..cfg.parallel)
-        .map(|_| Mutex::new(SlotState::default()))
+        .map(|_| Mutex::new(PublishedSlot::default()))
         .collect();
     let mut metrics = MetricsState::default();
     metrics.init();
@@ -630,13 +642,68 @@ impl ActiveJob {
 /// was full.
 const STALLED_ROUND_PAUSE: Duration = Duration::from_millis(1);
 
+/// Admits one job into the engine on the caller's behalf: the job's ticket is dropped (it no
+/// longer counts as waiting), a cancelled request is dropped unread, an admission is
+/// published and takes a conversation, and a refused pin or an engine error goes to the
+/// client as the request's answer (`§Slot pinning`).
+fn admit_job(
+    engine: &mut dyn SlotEngine,
+    shared: &SharedState,
+    job: InferenceJob,
+    active: &mut Vec<ActiveJob>,
+    free: &mut usize,
+) {
+    let InferenceJob {
+        request,
+        chain,
+        pin,
+        cancel,
+        event_tx,
+        ticket,
+    } = job;
+    drop(ticket);
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+    match engine.admit(request, pin) {
+        Ok(Admission { seq, epoch }) => {
+            publish_admission(shared, seq, epoch);
+            *free -= 1;
+            active.push(ActiveJob {
+                seq: Some(seq),
+                cancel,
+                event_tx,
+                backlog: VecDeque::new(),
+                busy_rounds: 0,
+                busy_sum: 0,
+                chain,
+                published: RequestPhase::Prefill,
+                content: String::new(),
+                reasoning: String::new(),
+            });
+        }
+        // A refused pin admits nothing: no capacity taken, no publication, the
+        // conflict goes to the client as its answer (`§Slot pinning`).
+        Err(AdmitError::Conflict(conflict)) => {
+            let _ = event_tx.send(StreamEvent::Refused(conflict));
+        }
+        Err(err) => {
+            let _ = event_tx.send(StreamEvent::Finished(Err(err.to_string())));
+        }
+    }
+}
+
 /// Runs queued jobs on `engine` until every job sender is gone.
 ///
 /// Admits jobs while the engine has a free conversation, then gives every admitted
 /// conversation one step per round, so up to `capacity()` requests decode interleaved. Waits
-/// for a job only when nothing is admitted. A client that reads slowly holds back only its own
-/// conversation: its events queue in the job, and the conversation is not stepped until they
-/// are delivered. However the worker exits, the server is marked draining.
+/// for a job only when nothing is admitted and none is waiting. A pinned request is examined
+/// the moment it is read: it is admitted to its slot or refused with the conflict, never
+/// held for capacity (`§Slot pinning`). An unpinned request that arrives while every
+/// conversation is busy is held in `waiting`, still counted by `queue_depth` through its
+/// ticket, and admitted in arrival order once one frees. A client that reads slowly holds
+/// back only its own conversation: its events queue in the job, and the conversation is not
+/// stepped until they are delivered. However the worker exits, the server is marked draining.
 fn run_slot_worker(
     engine: &mut dyn SlotEngine,
     shared: &SharedState,
@@ -644,12 +711,21 @@ fn run_slot_worker(
 ) {
     let _drain = DrainOnExit(&shared.draining);
     let mut active: Vec<ActiveJob> = Vec::with_capacity(engine.capacity());
+    // Unpinned requests that arrived while every conversation was busy, in arrival order;
+    // each still holds its queue ticket, so `queue_depth` keeps counting it.
+    let mut waiting: VecDeque<InferenceJob> = VecDeque::new();
     let mut open = true;
     loop {
         let admitted = active.iter().filter(|job| job.seq.is_some()).count();
         let mut free = engine.capacity().saturating_sub(admitted);
-        while open && free > 0 {
-            let next = if active.is_empty() {
+        while free > 0 {
+            let Some(job) = waiting.pop_front() else {
+                break;
+            };
+            admit_job(engine, shared, job, &mut active, &mut free);
+        }
+        while open {
+            let next = if active.is_empty() && waiting.is_empty() {
                 jobs.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
             } else {
                 jobs.try_recv()
@@ -662,42 +738,16 @@ fn run_slot_worker(
                     break;
                 }
             };
-            let InferenceJob {
-                request,
-                chain,
-                cancel,
-                event_tx,
-                ticket,
-            } = job;
-            // Taken off the queue: the job no longer counts as waiting.
-            drop(ticket);
-            if cancel.load(Ordering::Acquire) {
+            // A pinned request gets its answer now whatever the capacity; an unpinned one is
+            // held only while no conversation is free, keeping its ticket.
+            if job.pin.is_none() && free == 0 {
+                waiting.push_back(job);
                 continue;
             }
-            match engine.admit(request) {
-                Ok(seq) => {
-                    publish_slot_state(shared, seq, SlotState::Prefill);
-                    free -= 1;
-                    active.push(ActiveJob {
-                        seq: Some(seq),
-                        cancel,
-                        event_tx,
-                        backlog: VecDeque::new(),
-                        busy_rounds: 0,
-                        busy_sum: 0,
-                        chain,
-                        published: RequestPhase::Prefill,
-                        content: String::new(),
-                        reasoning: String::new(),
-                    });
-                }
-                Err(err) => {
-                    let _ = event_tx.send(StreamEvent::Finished(Err(err)));
-                }
-            }
+            admit_job(engine, shared, job, &mut active, &mut free);
         }
         if active.is_empty() {
-            if open {
+            if open || !waiting.is_empty() {
                 continue;
             }
             return;
@@ -801,11 +851,37 @@ fn busy_state(phase: RequestPhase) -> SlotState {
     }
 }
 
-/// Replaces conversation `seq`'s published state: the one lock write of each state change.
+/// Replaces conversation `seq`'s published snapshot with its admission epoch and the
+/// prefill state in one lock write: the epoch changes on every admission to the slot and
+/// never otherwise (`§Slot pinning`).
+fn publish_admission(shared: &SharedState, seq: SeqId, epoch: u64) {
+    if let Some(slot) = shared.slots.get(seq) {
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = PublishedSlot {
+            epoch,
+            state: SlotState::Prefill,
+        };
+    }
+}
+
+/// Replaces conversation `seq`'s published state, keeping its epoch: the one lock write
+/// of each state change.
 fn publish_slot_state(shared: &SharedState, seq: SeqId, state: SlotState) {
     if let Some(slot) = shared.slots.get(seq) {
-        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+        let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.state = state;
     }
+}
+
+/// Draws this server process's `instance` name: 16 lower-case hex characters from 8
+/// bytes of the operating system's random pool (`§Slot pinning`).
+fn server_instance() -> Result<String, String> {
+    use std::io::Read;
+
+    let mut bytes = [0u8; 8];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|err| format!("cannot read /dev/urandom for the server instance: {err}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Records one finished request's measured rates (`§Rate semantics`). `fallback_busy` is

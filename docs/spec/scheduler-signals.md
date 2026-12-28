@@ -1,7 +1,10 @@
 # Scheduler signals contract
 
-Version 4 — `schema_version: 4`. Version 4 added `add_generation_prompt` to the seed
-record (`§Seed record`), which changes every chain hash.
+Version 5 — `schema_version: 5`. Version 5 added the server `instance` and the
+per-slot admission `epoch`, and made a `cached_tokens` credit valid only for a
+request pinned to the slot it names (`§Slot pinning`). Version 4 added
+`add_generation_prompt` to the seed record (`§Seed record`), which changes every
+chain hash.
 
 `fwe serve` exposes one GET endpoint that reports the scheduling signals an external
 router needs to place requests across a fleet of inference servers: per-slot KV-cache
@@ -32,17 +35,19 @@ endpoint is open. The response is `application/json`.
 
 ```json
 {
-  "schema_version": 4,
+  "schema_version": 5,
   "model": {
     "id": "qwen3.8-27b",
     "weights": "9f34c8d21b7e0a559f34c8d21b7e0a55",
     "order_id": "ggml-cpu-neon@028082ef8"
   },
   "draining": false,
+  "instance": "9c41e07a5b3d2f18",
   "queue_depth": 2,
   "slots": [
     {
       "id": 0,
+      "epoch": 17,
       "state": "decode",
       "n_ctx": 32768,
       "cached_tokens": 0,
@@ -51,6 +56,7 @@ endpoint is open. The response is `application/json`.
     },
     {
       "id": 1,
+      "epoch": 12,
       "state": "idle",
       "n_ctx": 32768,
       "cached_tokens": 760,
@@ -75,8 +81,10 @@ endpoint is open. The response is `application/json`.
 | `model.weights` | string | Opaque weights-identity digest: the same weight files produce the same value. It is a sampled digest, not an integrity check. See [Weights identity and arithmetic order](#weights-identity-and-arithmetic-order). |
 | `model.order_id` | string or null | The arithmetic-order identifier of the one backend that holds all compute and state after load, or `null` otherwise. See the same section. |
 | `draining` | boolean | True once the server's slot worker is gone (`§Lifecycle`). The server accepts no new work. |
-| `queue_depth` | integer | Requests the HTTP layer has accepted that the slot worker has not yet taken. A request counts from the moment its job exists, before it is sent to the worker, and stops counting when the worker receives it or the send is refused. |
+| `instance` | string | 16 lower-case hex characters drawn when the server process starts. A different value means a different process: nothing a router learned from an earlier instance applies. |
+| `queue_depth` | integer | Requests the HTTP layer has accepted that the worker has not yet taken for admission. A request counts from the moment its job exists, before it is sent to the worker, and stops counting when the worker takes it for admission (or evaluates its pin) or the send is refused. An unpinned request that arrives while every conversation is busy is held by the worker and keeps counting until a conversation frees up. |
 | `slots[].id` | integer | Conversation index, stable while the server runs. |
+| `slots[].epoch` | integer | The server-wide admission number of the request this slot last admitted, 0 if it has admitted none since the server started. It changes on every admission to the slot and never otherwise; an idle slot's resident cache is fixed for as long as its epoch is. |
 | `slots[].state` | string | One value per slot: `idle` (no request), `prefill` (reading a prompt), `decode` (generating, including its final steps). |
 | `slots[].n_ctx` | integer | The slot's context window in tokens. |
 | `slots[].cached_tokens` | integer | The prompt tokens a request reuses from this slot when the slot's whole chain is a prefix of the request's chain (`§Matching`). It is 0 whenever `prefix` is null. |
@@ -179,8 +187,9 @@ if the key is a field of its typed request:
 - at the top level: `model`, `messages`, `tools`, `temperature`, `top_p`, `top_k`,
   `repeat_penalty`, `max_tokens`, `max_completion_tokens`, `stream`, `stream_options`,
   `timings_per_token`, `stop`, `seed`, `reasoning_effort`, `enable_thinking`,
-  `chat_template_kwargs`;
+  `chat_template_kwargs`, `add_generation_prompt`, `fwe_slot`;
 - in `stream_options`: `include_usage`;
+- in `fwe_slot`: `instance`, `id`, `epoch`;
 - in `chat_template_kwargs`: `enable_thinking`, `preserve_thinking`,
   `reasoning_effort`;
 - in a message: `role`, `content`, `reasoning_content`, `tool_calls`;
@@ -285,11 +294,66 @@ continues past the agreed elements into text the request does not contain, and t
 version's engine can only reuse a resident cache whole.
 
 The router credits a request with the largest `cached_tokens` among matching slots,
-and 0 when none matches. The credit is what the request reuses when the server accepts
-it and admits it to that slot before the slot serves anything else. It applies only to
+and 0 when none matches. A router may credit a request with a slot's `cached_tokens`
+only when it sends the request pinned (`§Slot pinning`) to that slot at the `epoch`
+and `instance` of the body it matched against. The server then either admits the
+request to that slot, which reuses exactly `cached_tokens`, or refuses it with 409,
+and it reuses nothing. A request sent unpinned earns no credit. It applies only to
 requests the server accepts: a request the server rejects (a repeated typed field, an
 unknown effort, a prompt longer than the context window, any other 400) reuses
 nothing, and a router that sends it anyway has spent the credit on an error.
+
+A router should pin requests without credit too, to an idle slot it has not already
+pinned, preferring a slot with no chain, then fewer cached tokens, then a lower
+epoch, so they do not take slots its credited requests are aimed at.
+
+## Slot pinning
+
+A request may name the slot it must run in and the state it must still find there.
+The field is a top-level `fwe_slot` object on `POST /v1/chat/completions` and
+`POST /v1/completions`:
+
+```json
+"fwe_slot": {"instance": "9c41e07a5b3d2f18", "id": 1, "epoch": 17}
+```
+
+- `instance`: string, exactly 16 lower-case hex characters. It must equal the
+  server's `instance` from the signals body.
+- `id`: non-negative integer, the slot id (`slots[].id`). It must be below the
+  server's slot count.
+- `epoch`: non-negative integer, the slot's `epoch` from the signals body.
+
+`"fwe_slot": null` and an absent field both mean "not pinned". Unknown keys inside
+the object are refused, and a repeated `fwe_slot` key — at the top level or inside
+the object — is refused: the field carries correctness, so a typo must fail loudly.
+
+The server admits a pinned request only when the named slot is free and its
+admission `epoch` equals the pinned `epoch`. Otherwise it refuses the request with
+**409 Conflict** and admits nothing; it never waits for the slot and never falls
+back to another slot. The refusals, in the order the server checks them:
+
+- the `id` is not a slot of this server: **400**, an `invalid_request_error`;
+- the `instance` is not this server's: **409**, `code: "slot_instance"`, checked
+  before the request is tokenized;
+- the slot's `epoch` moved on since the pinned one (anything was admitted there
+  since the body the router matched against): **409**, `code: "slot_epoch"`,
+  checked at admission;
+- the slot is busy at the pinned `epoch`: **409**, `code: "slot_busy"`, checked at
+  admission. Only a router that pinned a slot its body showed busy sees this, which
+  a router following this document never does.
+
+A refused request reuses nothing and produces no stream. The refusal is the whole
+answer: a 409 body with `type: "slot_conflict"` and a `code`. The `slot_epoch` and
+`slot_busy` bodies also carry the `slot` object - the slot's `id`, `epoch` and busy
+state as the server sees them; a `slot_instance` body carries no `slot` object,
+since no slot is named.
+
+An unpinned request is admitted as before: to the free slot holding the longest
+whole resident prefix of its prompt, then to the slot admitted longest ago.
+
+`fwe_slot` is not part of the chain: the chain covers only `messages` plus the seed
+record (`§Chain definition`), so pinning a request never changes what it reuses or
+hashes.
 
 ## Weights identity and arithmetic order
 

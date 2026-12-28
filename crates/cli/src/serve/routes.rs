@@ -10,7 +10,7 @@ use fwe_runtime::sampling::SamplingParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::chat::{ChatCompletionRequest, StreamContentSplitter, ToolCallOut};
+use crate::chat::{ChatCompletionRequest, SlotPinRequest, StreamContentSplitter, ToolCallOut};
 
 use super::http::{
     HttpRequest, is_authorized, read_http_request, serve_static_file, unix_now,
@@ -18,9 +18,10 @@ use super::http::{
     write_sse_chunk, write_sse_headers, write_sse_json,
 };
 use super::signals::{ChainRequest, ModelIdentity, signals_body};
-use super::slot::{GenerationOutcome, GenerationRequest, StreamDelta};
+use super::slot::{GenerationOutcome, GenerationRequest, SlotPin, StreamDelta};
 use super::{
-    EnqueuedJob, InferenceJob, QueueTicket, READ_TIMEOUT, SharedState, StreamEvent, WRITE_TIMEOUT,
+    EnqueuedJob, InferenceJob, MAX_QUEUED_JOBS, QueueTicket, READ_TIMEOUT, SharedState,
+    StreamEvent, WRITE_TIMEOUT,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -44,6 +45,8 @@ struct LegacyCompletionRequest {
     stop: Option<crate::chat::StopParam>,
     #[serde(default)]
     seed: Option<u64>,
+    #[serde(default)]
+    fwe_slot: Option<SlotPinRequest>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,10 +155,10 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
                 .enumerate()
                 .map(|(id, slot)| {
                     // A poisoned mutex still carries the last written snapshot.
-                    let slot_state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     json!({
                         "id": id,
-                        "is_processing": slot_state.is_busy(),
+                        "is_processing": slot.state.is_busy(),
                         "n_ctx": state.cfg.slot.max_seq_len
                     })
                 })
@@ -217,6 +220,7 @@ pub(super) fn write_signals(state: &SharedState, out: &mut impl Write) -> std::i
     };
     let body = signals_body(
         &identity,
+        &state.cfg.instance,
         state.cfg.slot.max_seq_len,
         &state.slots,
         &rates,
@@ -261,18 +265,73 @@ struct CompletionJobSpec {
     /// The chat request's prefix-chain context; `None` for raw completions and requests
     /// that cannot carry a chain.
     chain: Option<ChainRequest>,
+    /// The request's validated pin (`§Slot pinning`), `None` when unpinned.
+    pin: Option<SlotPin>,
     max_tokens: usize,
     sampling: SamplingParams,
     splitter: StreamContentSplitter,
 }
 
-/// Which chunks of a streamed chat answer carry llama.cpp's top-level `timings` object.
-///
-/// The llama.cpp web UI asks for it with `timings_per_token` and reads it from the stream to
-/// show the token rate; plain OpenAI clients never send that field and get no extra data.
+/// Validates the request's `fwe_slot` against this server (`§Slot pinning` of
+/// `docs/spec/scheduler-signals.md`): the instance must name this process and the slot
+/// must exist. The epoch itself is checked by the slot worker at admission, the one place
+/// that knows the conversation's state. Errors carry the HTTP status, reason phrase and
+/// response body.
+fn slot_pin(
+    state: &SharedState,
+    pin: Option<&SlotPinRequest>,
+) -> Result<Option<SlotPin>, (u16, &'static str, Value)> {
+    let Some(pin) = pin else {
+        return Ok(None);
+    };
+    let hex_ok = pin.instance.len() == 16
+        && pin
+            .instance
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !hex_ok {
+        return Err((
+            400,
+            "Bad Request",
+            invalid_request_body("fwe_slot.instance must be 16 lower-case hex characters"),
+        ));
+    }
+    if pin.id >= state.cfg.parallel {
+        return Err((
+            400,
+            "Bad Request",
+            invalid_request_body(format!(
+                "fwe_slot.id {} does not exist: this server has slots 0 to {}",
+                pin.id,
+                state.cfg.parallel - 1
+            )),
+        ));
+    }
+    if pin.instance != state.cfg.instance {
+        return Err((
+            409,
+            "Conflict",
+            json!({"error": {
+                "message": format!(
+                    "fwe_slot.instance {} is not this server's instance {}",
+                    pin.instance, state.cfg.instance
+                ),
+                "type": "slot_conflict",
+                "code": "slot_instance",
+            }}),
+        ));
+    }
+    Ok(Some(SlotPin {
+        seq: pin.id,
+        epoch: pin.epoch,
+    }))
+}
+
+/// Which chunks of a streamed chat answer carry llama.cpp's top-level `timings` object: the
+/// finish chunk always (as llama-server does), every content chunk too when the request sets
+/// `timings_per_token: true`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamTimings {
-    Off,
     LastChunk,
     EveryChunk,
 }
@@ -280,8 +339,7 @@ enum StreamTimings {
 impl StreamTimings {
     fn from_request(timings_per_token: Option<bool>) -> Self {
         match timings_per_token {
-            None => Self::Off,
-            Some(false) => Self::LastChunk,
+            None | Some(false) => Self::LastChunk,
             Some(true) => Self::EveryChunk,
         }
     }
@@ -328,16 +386,16 @@ fn validate_common_params(
     Ok(sampling)
 }
 
-/// Writes the shared `invalid_request_error` body shape: the fork's
-/// `format_error_response` carries the numeric status beside the message and type
-/// (`server-common.cpp:138-142`), and the 501 body in this file does the same.
+/// The shared `invalid_request_error` body shape: the fork's `format_error_response`
+/// carries the numeric status beside the message and type (`server-common.cpp:138-142`),
+/// and the 501 body in this file does the same.
+fn invalid_request_body(message: impl std::fmt::Display) -> Value {
+    json!({"error": {"code": 400, "message": message.to_string(), "type": "invalid_request_error"}})
+}
+
+/// Writes the shared `invalid_request_error` body shape (see [`invalid_request_body`]).
 fn write_invalid_request(stream: &mut TcpStream, message: impl std::fmt::Display) {
-    let _ = write_json_response(
-        stream,
-        400,
-        "Bad Request",
-        &json!({"error": {"code": 400, "message": message.to_string(), "type": "invalid_request_error"}}),
-    );
+    let _ = write_json_response(stream, 400, "Bad Request", &invalid_request_body(message));
 }
 
 fn handle_metrics(state: &SharedState, stream: &mut TcpStream) {
@@ -356,6 +414,7 @@ fn handle_metrics(state: &SharedState, stream: &mut TcpStream) {
         .filter(|slot| {
             slot.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .state
                 .is_busy()
         })
         .count() as u64;
@@ -563,12 +622,14 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
     let parsed: ChatCompletionRequest = match serde_json::from_slice(req.body()) {
         Ok(r) => r,
         Err(err) => {
-            let _ = write_json_response(
-                stream,
-                400,
-                "Bad Request",
-                &json!({"error": {"message": format!("invalid JSON request: {err}"), "type": "invalid_request_error"}}),
-            );
+            write_invalid_request(stream, format!("invalid JSON request: {err}"));
+            return;
+        }
+    };
+    let pin = match slot_pin(state, parsed.fwe_slot.as_ref()) {
+        Ok(pin) => pin,
+        Err((status, reason, body)) => {
+            let _ = write_json_response(stream, status, reason, &body);
             return;
         }
     };
@@ -657,6 +718,7 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         CompletionJobSpec {
             prompt_tokens,
             chain,
+            pin,
             max_tokens,
             sampling,
             splitter,
@@ -676,12 +738,14 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
     let parsed: LegacyCompletionRequest = match serde_json::from_slice(req.body()) {
         Ok(r) => r,
         Err(err) => {
-            let _ = write_json_response(
-                stream,
-                400,
-                "Bad Request",
-                &json!({"error": {"message": format!("invalid JSON request: {err}"), "type": "invalid_request_error"}}),
-            );
+            write_invalid_request(stream, format!("invalid JSON request: {err}"));
+            return;
+        }
+    };
+    let pin = match slot_pin(state, parsed.fwe_slot.as_ref()) {
+        Ok(pin) => pin,
+        Err((status, reason, body)) => {
+            let _ = write_json_response(stream, status, reason, &body);
             return;
         }
     };
@@ -728,6 +792,7 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
         CompletionJobSpec {
             prompt_tokens,
             chain: None,
+            pin,
             max_tokens,
             sampling,
             splitter,
@@ -885,6 +950,38 @@ fn execute_completion_http(
                     content_acc.push_str(&content);
                 }
             }
+            StreamEvent::Refused(c) => {
+                // A pin refused at admission: the worker admitted nothing, so the answer is
+                // the conflict itself, written before any stream byte (`§Slot pinning`).
+                let (message, code, busy) = if c.epoch != c.sent_epoch {
+                    (
+                        format!(
+                            "fwe_slot: slot {} is at epoch {}, not {}",
+                            c.seq, c.epoch, c.sent_epoch
+                        ),
+                        "slot_epoch",
+                        c.busy,
+                    )
+                } else {
+                    (
+                        format!("fwe_slot: slot {} is serving a request", c.seq),
+                        "slot_busy",
+                        true,
+                    )
+                };
+                let _ = write_json_response(
+                    stream,
+                    409,
+                    "Conflict",
+                    &json!({"error": {
+                        "message": message,
+                        "type": "slot_conflict",
+                        "code": code,
+                        "slot": {"id": c.seq, "epoch": c.epoch, "busy": busy},
+                    }}),
+                );
+                return;
+            }
             StreamEvent::Finished(res) => {
                 final_outcome = Some(res);
                 break;
@@ -936,7 +1033,7 @@ fn execute_completion_http(
             model,
             stream: true,
             include_usage,
-            timings,
+            ..
         } => {
             let finish_reason = if !outcome.tool_calls.is_empty() {
                 "tool_calls"
@@ -994,7 +1091,7 @@ fn execute_completion_http(
                 model,
                 json!({}),
                 Some(finish_reason),
-                (timings != StreamTimings::Off).then_some(&outcome.timings),
+                Some(&outcome.timings),
             );
             if include_usage {
                 let usage_chunk = json!({
@@ -1139,6 +1236,17 @@ fn enqueue_inference_job(
 ) -> Result<EnqueuedJob, (u16, &'static str, &'static str)> {
     let (event_tx, events) = mpsc::sync_channel::<StreamEvent>(64);
     let cancel = Arc::new(AtomicBool::new(false));
+    let ticket = QueueTicket::take(&state.queue_depth);
+    // The bound counts every request the worker has not taken for admission yet: the ones
+    // still in the channel and the unpinned ones it holds while every conversation is busy.
+    if spec.pin.is_none() && state.queue_depth.load(Ordering::Acquire) > MAX_QUEUED_JOBS {
+        drop(ticket);
+        return Err((
+            503,
+            "Service Unavailable",
+            "inference queue is full; retry shortly",
+        ));
+    }
     let job = InferenceJob {
         request: GenerationRequest {
             prompt_tokens: spec.prompt_tokens,
@@ -1147,9 +1255,10 @@ fn enqueue_inference_job(
             splitter: spec.splitter,
         },
         chain: spec.chain,
+        pin: spec.pin,
         cancel: Arc::clone(&cancel),
         event_tx,
-        ticket: QueueTicket::take(&state.queue_depth),
+        ticket,
     };
     try_send_inference_job(state, job).map_err(|err| match err {
         QueueError::Full => (

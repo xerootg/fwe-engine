@@ -14,12 +14,14 @@ use fwe_runtime::sampling::SamplingParams;
 use serde_json::{Value, json};
 
 use super::fake::FakeEngine;
-use super::signals::{RateTracker, SlotState};
+use super::signals::{PublishedSlot, RateTracker};
 use super::slot::{
-    GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotEngine, SlotSettings, StepStatus,
+    AdmitError, GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotConflict, SlotEngine,
+    SlotPin, SlotSettings, StepStatus,
 };
 use super::{
-    InferenceJob, QueueTicket, ServerConfig, SharedState, StreamEvent, run_slot_worker, start_http,
+    InferenceJob, MAX_QUEUED_JOBS, QueueTicket, ServerConfig, SharedState, StreamEvent,
+    run_slot_worker, start_http,
 };
 use crate::chat::StreamContentSplitter;
 use crate::engine::{EngineHandle, EngineLoadOptions, load_engine};
@@ -95,6 +97,8 @@ fn test_config(parallel: usize) -> ServerConfig {
         default_max_tokens: 64,
         api_key: Some(API_KEY.to_owned()),
         signals_salt: None,
+        // Fixed so the acceptance dump is byte-reproducible across runs.
+        instance: "5eed5eed5eed5eed".to_owned(),
         static_dir: None,
         created_unix: 0,
         endpoint_metrics: false,
@@ -173,7 +177,7 @@ fn bare_shared(
         dialect: Arc::new(crate::chat::ChatMl),
         job_tx: Mutex::new(job_tx),
         slots: (0..parallel)
-            .map(|_| Mutex::new(SlotState::default()))
+            .map(|_| Mutex::new(PublishedSlot::default()))
             .collect(),
         rates: Mutex::new(RateTracker::default()),
         metrics: Mutex::new(super::MetricsState::default()),
@@ -266,6 +270,7 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     assert_eq!(status, 200, "{body}");
     let parsed: Value = serde_json::from_str(body)?;
     assert_eq!(parsed["schema_version"], super::signals::SCHEMA_VERSION);
+    assert_eq!(parsed["instance"], "5eed5eed5eed5eed");
     assert_eq!(parsed["model"]["id"], "fake");
     assert_eq!(
         parsed["model"]["weights"],
@@ -279,7 +284,7 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     assert!(
         slots
             .iter()
-            .all(|s| s["state"] == "idle" && s["prefix"].is_null())
+            .all(|s| s["state"] == "idle" && s["epoch"] == 0 && s["prefix"].is_null())
     );
 
     // A chat completion leaves its conversation's message-boundary chain resident.
@@ -304,6 +309,10 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     let parsed: Value = serde_json::from_str(body)?;
     let slot0 = &parsed["slots"][0];
     assert_eq!(slot0["state"], "idle");
+    assert_eq!(
+        slot0["epoch"], 1,
+        "the request's admission gave the slot its epoch"
+    );
     assert_eq!(
         slot0["reuse"], "full_resident_prefix",
         "the engine reuses a slot's cache only whole"
@@ -367,6 +376,71 @@ fn signals_endpoint_reports_model_slots_and_prefix_chains() -> TestResult {
     assert!(parsed["slots"][1]["prefix"].is_null());
     assert_eq!(parsed["slots"][1]["cached_tokens"], 0);
     assert!(parsed["slots"][0]["prefix"].is_object());
+    Ok(())
+}
+
+/// The signals body names the server process and each slot's admission epoch: a fresh
+/// slot sits at epoch 0, each admission bumps the slot it took, and nothing else does.
+#[test]
+fn signals_report_instance_and_epochs() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 2)?;
+    let addr = start(engine)?;
+    let body = signals_now(addr)?;
+    assert_eq!(body["schema_version"], super::signals::SCHEMA_VERSION);
+    assert_eq!(body["instance"], "5eed5eed5eed5eed");
+    assert!(
+        body["slots"]
+            .as_array()
+            .ok_or("slots")?
+            .iter()
+            .all(|s| s["epoch"] == 0),
+        "a fresh slot has never admitted a request"
+    );
+
+    chat(addr, &chat_body(false, 1))?;
+    wait_idle(addr)?;
+    let first_slot = log.slots()[0];
+    let body = signals_now(addr)?;
+    let epochs: Vec<u64> = body["slots"]
+        .as_array()
+        .ok_or("slots")?
+        .iter()
+        .map(|s| s["epoch"].as_u64().ok_or("epoch must be a number"))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(epochs[first_slot], 1);
+    assert_eq!(
+        epochs[1 - first_slot],
+        0,
+        "the other slot was never admitted"
+    );
+    assert_eq!(body["slots"][first_slot]["state"], "idle");
+
+    chat(addr, &chat_body(false, 1))?;
+    wait_idle(addr)?;
+    let second_slot = log.slots()[1];
+    let body = signals_now(addr)?;
+    let epoch = body["slots"][second_slot]["epoch"]
+        .as_u64()
+        .ok_or("epoch must be a number")?;
+    assert_eq!(
+        epoch, 2,
+        "the slot's epoch counts the server's admissions to it"
+    );
+    Ok(())
+}
+
+/// The instance name a server process draws is 16 lower-case hex characters, the form
+/// `fwe_slot.instance` validation demands (`§Slot pinning`).
+#[test]
+fn the_server_instance_is_sixteen_lower_case_hex_characters() -> TestResult {
+    let instance = super::server_instance().map_err(|err| err.to_string())?;
+    assert_eq!(instance.len(), 16, "{instance}");
+    assert!(
+        instance
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        "{instance}"
+    );
     Ok(())
 }
 
@@ -489,9 +563,16 @@ fn is_finish_chunk(chunk: &Value) -> bool {
 }
 
 #[test]
-fn streams_without_timings_per_token_carry_no_timings() -> TestResult {
+fn streams_without_timings_per_token_put_timings_on_the_finish_chunk_only() -> TestResult {
     let chunks = stream_with_timings_flag(None)?;
-    assert!(chunks.iter().all(|(_, has)| !has), "{chunks:?}");
+    for (chunk, has) in &chunks {
+        assert_eq!(*has, is_finish_chunk(chunk), "{chunk}");
+    }
+    let (finish, _) = chunks
+        .iter()
+        .find(|(c, _)| is_finish_chunk(c))
+        .ok_or("no finish chunk")?;
+    assert_eq!(finish["timings"]["predicted_n"], json!(3));
     Ok(())
 }
 
@@ -526,6 +607,39 @@ fn timings_per_token_true_puts_running_timings_on_every_piece() -> TestResult {
         .find(|(c, _)| is_finish_chunk(c))
         .ok_or("no finish chunk")?;
     assert!(has, "{finish}");
+    Ok(())
+}
+
+/// The finish chunk's `timings.predicted_n` equals the usage chunk's `usage.completion_tokens`:
+/// one generated-token count under two names.
+#[test]
+fn the_finish_chunk_count_equals_usage() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["Hello", ",", " world"], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let mut body = chat_body(true, 16);
+    body["stream_options"] = json!({"include_usage": true});
+    let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+    let (status, sse) = split_response(&response)?;
+    assert_eq!(status, 200, "{response}");
+    let mut finish_count = None;
+    let mut usage_count = None;
+    for line in sse.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let chunk: Value = serde_json::from_str(data)?;
+        if is_finish_chunk(&chunk) {
+            finish_count = Some(chunk["timings"]["predicted_n"].clone());
+        }
+        if chunk["usage"].is_object() {
+            usage_count = Some(chunk["usage"]["completion_tokens"].clone());
+        }
+    }
+    assert_eq!(finish_count.ok_or("no finish chunk")?, json!(3));
+    assert_eq!(usage_count.ok_or("no usage chunk")?, json!(3));
     Ok(())
 }
 
@@ -660,7 +774,7 @@ fn drive(
             let Some((index, request)) = pending.pop_front() else {
                 break;
             };
-            active.push((index, slot.admit(request)?, String::new()));
+            active.push((index, slot.admit(request, None)?.seq, String::new()));
         }
         let mut still = Vec::new();
         for (index, seq, mut text) in active.drain(..) {
@@ -769,7 +883,7 @@ fn run_one(
     prompt: &[u32],
     max_tokens: usize,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    let seq = slot.admit(greedy_request(prompt, max_tokens))?;
+    let seq = slot.admit(greedy_request(prompt, max_tokens), None)?.seq;
     let cancel = AtomicBool::new(false);
     loop {
         let status = slot.step(seq, &cancel, &mut |_delta| {})?;
@@ -937,7 +1051,7 @@ fn slot_metrics_prompt_window_excludes_a_decoding_request_steps() -> TestResult 
     // A settles first: its six-token prompt prefills in one chunk, then it decodes
     // while B's two-chunk prompt is still prefilling.
     let a_prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
-    let a = slot.admit(greedy_request(&a_prompt, 8))?;
+    let a = slot.admit(greedy_request(&a_prompt, 8), None)?.seq;
     let status = slot.step(a, &cancel, &mut |_delta| {})?;
     assert_eq!(status, StepStatus::Running, "A still has pieces to decode");
     let all_idle = slot.request_phase(a) != Some(RequestPhase::Prefill);
@@ -946,7 +1060,7 @@ fn slot_metrics_prompt_window_excludes_a_decoding_request_steps() -> TestResult 
     // B: 40 tokens prefill in two chunks (one chunk carries MAX_BATCH_COLUMNS
     // columns), so its prefill spans several of A's decode rounds.
     let b_prompt: Vec<u32> = (0..40u32).map(|i| 97 + i % 6).collect();
-    let b = slot.admit(greedy_request(&b_prompt, 1))?;
+    let b = slot.admit(greedy_request(&b_prompt, 1), None)?.seq;
 
     // Round: A decodes, then B's first prefill chunk runs — the admission order the
     // worker uses. B's queue and its flush happen inside B's own step, so the
@@ -1258,6 +1372,7 @@ fn queue_job_tokens(
     let job = InferenceJob {
         request: greedy_request(prompt, max_tokens),
         chain: None,
+        pin: None,
         cancel: Arc::clone(&cancel),
         event_tx,
         ticket: QueueTicket::take(&shared.queue_depth),
@@ -1307,6 +1422,7 @@ fn a_lost_job_queue_marks_the_server_draining() -> TestResult {
             weights: "0123456789abcdef0123456789abcdef",
             order_id: None,
         },
+        "5eed5eed5eed5eed",
         4096,
         &shared.slots,
         &rates,
@@ -1341,6 +1457,7 @@ fn finished_requests_record_rates() -> TestResult {
         loop {
             match events.recv_timeout(Duration::from_secs(10))? {
                 StreamEvent::Delta(_) => {}
+                StreamEvent::Refused(_) => {}
                 StreamEvent::Finished(outcome) => {
                     outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                     break;
@@ -1386,6 +1503,7 @@ fn overlapping_prefills_count_their_wall_time_once() -> TestResult {
         loop {
             match events.recv_timeout(Duration::from_secs(10))? {
                 StreamEvent::Delta(_) => {}
+                StreamEvent::Refused(_) => {}
                 StreamEvent::Finished(outcome) => {
                     outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                     break;
@@ -1421,6 +1539,7 @@ fn metrics_requests_processing_drops_to_zero_after_a_completion() -> TestResult 
     loop {
         match events.recv_timeout(Duration::from_secs(10))? {
             StreamEvent::Delta(_) => {}
+            StreamEvent::Refused(_) => {}
             StreamEvent::Finished(outcome) => {
                 outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                 break;
@@ -1456,6 +1575,7 @@ fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult
     loop {
         match events.recv_timeout(Duration::from_secs(10))? {
             StreamEvent::Delta(_) => {}
+            StreamEvent::Refused(_) => {}
             StreamEvent::Finished(outcome) => {
                 outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                 break;
@@ -1473,6 +1593,7 @@ fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult
     loop {
         match events.recv_timeout(Duration::from_secs(10))? {
             StreamEvent::Delta(_) => {}
+            StreamEvent::Refused(_) => {}
             StreamEvent::Finished(outcome) => {
                 outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                 break;
@@ -1512,18 +1633,18 @@ fn admit_prefers_the_whole_prefix_match_over_a_longer_partial_overlap() -> TestR
     // finished generation still holds the conversation, so the longer seed lands in the
     // free conversation even though the whole-prefix rule would have preferred
     // conversation 0 for it too.
-    let a = slot.admit(greedy_request(&[1, 2, 3], 1))?;
+    let a = slot.admit(greedy_request(&[1, 2, 3], 1), None)?.seq;
     while slot.step(a, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
     let short = slot.committed_tokens(a).ok_or("resident prefix")?.to_vec();
     let long: Vec<u32> = short.iter().copied().chain([4, 5, 6]).collect();
-    let b = slot.admit(greedy_request(&long, 1))?;
+    let b = slot.admit(greedy_request(&long, 1), None)?.seq;
     slot.retire(a)?;
     while slot.step(b, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
     slot.retire(b)?;
     // The probe extends the short resident prefix: conversation `a` holds the
     // whole-prefix match, conversation `b` the longer partial overlap.
     let probe: Vec<u32> = short.iter().copied().chain([4, 5]).collect();
-    let seq = slot.admit(greedy_request(&probe, 1))?;
+    let seq = slot.admit(greedy_request(&probe, 1), None)?.seq;
     assert_eq!(seq, a, "the whole-prefix match must win");
     Ok(())
 }
@@ -1542,17 +1663,17 @@ fn fake_reuse_matches_the_slot_whole_prefix_rule() -> TestResult {
             engine.retire(seq)?;
             Ok(())
         };
-    let seq = engine.admit(greedy_request(&[1, 2, 3], 3))?;
+    let seq = engine.admit(greedy_request(&[1, 2, 3], 3), None)?.seq;
     run_to_finish(&mut engine, seq)?;
     // The same prompt again: the resident sequence continued past it with the generated
     // tokens, so nothing is reused.
-    let seq = engine.admit(greedy_request(&[1, 2, 3], 1))?;
+    let seq = engine.admit(greedy_request(&[1, 2, 3], 1), None)?.seq;
     run_to_finish(&mut engine, seq)?;
     // A prompt that starts with the whole resident sequence reuses all of it.
     let resident = log.residents().pop().ok_or("the second request finished")?;
     let mut extended = resident.clone();
     extended.extend_from_slice(&[32, 98]);
-    let seq = engine.admit(greedy_request(&extended, 1))?;
+    let seq = engine.admit(greedy_request(&extended, 1), None)?.seq;
     run_to_finish(&mut engine, seq)?;
     assert_eq!(log.reused(), vec![0, 0, resident.len()]);
     Ok(())
@@ -1580,6 +1701,7 @@ fn worker_metrics_average_busy_slots_above_one_while_two_overlap() -> TestResult
         loop {
             match events.recv_timeout(Duration::from_secs(10))? {
                 StreamEvent::Delta(_) => {}
+                StreamEvent::Refused(_) => {}
                 StreamEvent::Finished(outcome) => {
                     outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                     break;
@@ -1636,6 +1758,7 @@ fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
     let finished = loop {
         match reader.recv_timeout(Duration::from_secs(10))? {
             StreamEvent::Delta(_) => deltas += 1,
+            StreamEvent::Refused(_) => {}
             StreamEvent::Finished(outcome) => break outcome?,
         }
     };
@@ -1653,6 +1776,7 @@ fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
         shared.slots.iter().any(|slot| {
             slot.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .state
                 .is_busy()
         })
     };
@@ -1805,6 +1929,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         default_max_tokens: 64,
         api_key: Some(API_KEY.to_owned()),
         signals_salt: None,
+        instance: "5eed5eed5eed5eed".to_owned(),
         static_dir: None,
         created_unix: 0,
         endpoint_metrics: false,
@@ -2147,35 +2272,111 @@ fn router_chain(body: &str) -> Result<Option<Vec<String>>, Box<dyn std::error::E
     Ok(Some(out))
 }
 
-/// The cached-token credit a spec-following router gives `body` from a signals body
-/// (`§Matching`): 0 for a schema version it does not know; otherwise the largest
-/// `cached_tokens` of a `full_resident_prefix` slot whose whole chain is a prefix of the
-/// request's chain.
-fn router_credit(signals: &Value, body: &str) -> Result<u64, Box<dyn std::error::Error>> {
-    if signals["schema_version"] != json!(4) {
-        return Ok(0);
+/// A spec-following router's placement of one request: the cached-token credit it may
+/// count (`§Matching`) and the `fwe_slot` object it pins the request with, `None` when
+/// it sends the request unpinned.
+struct Placement {
+    credit: u64,
+    pin: Option<Value>,
+}
+
+/// Places `body` against a signals body the way `§Matching` and `§Slot pinning` require:
+/// the credit is the largest `cached_tokens` among idle, unspent, whole-chain-matching
+/// slots, and the pin names that slot; with no credited match the request is pinned to
+/// the uncredited choice (no chain, then fewer cached tokens, then a lower epoch, then a
+/// lower id) at credit 0; with no idle unspent slot at all it goes unpinned.
+fn router_place(
+    signals: &Value,
+    body: &str,
+    spent: &[(u64, u64)],
+) -> Result<Placement, Box<dyn std::error::Error>> {
+    if signals["schema_version"] != json!(5) || signals["instance"].as_str().is_none() {
+        return Ok(Placement {
+            credit: 0,
+            pin: None,
+        });
     }
-    let Some(chain) = router_chain(body)? else {
-        return Ok(0);
+    let idle: Vec<&Value> = signals["slots"]
+        .as_array()
+        .ok_or("slots")?
+        .iter()
+        .filter(|slot| {
+            slot["state"] == "idle"
+                && !spent.contains(&(
+                    slot["id"].as_u64().unwrap_or_default(),
+                    slot["epoch"].as_u64().unwrap_or_default(),
+                ))
+        })
+        .collect();
+    let pin_of = |slot: &Value| json!({"instance": signals["instance"], "id": slot["id"], "epoch": slot["epoch"]});
+    if let Some(chain) = router_chain(body)? {
+        let mut best: Option<(&Value, u64)> = None;
+        for slot in &idle {
+            if slot["reuse"] != "full_resident_prefix" {
+                continue;
+            }
+            let Some(hashes) = slot["prefix"]["hashes"].as_array() else {
+                continue;
+            };
+            let matches = hashes.len() <= chain.len()
+                && hashes
+                    .iter()
+                    .zip(&chain)
+                    .all(|(h, c)| h.as_str() == Some(c.as_str()));
+            let cached = slot["cached_tokens"].as_u64().ok_or("cached_tokens")?;
+            if matches && best.is_none_or(|(_, seen)| cached > seen) {
+                best = Some((slot, cached));
+            }
+        }
+        if let Some((slot, credit)) = best {
+            return Ok(Placement {
+                credit,
+                pin: Some(pin_of(slot)),
+            });
+        }
+    }
+    let choice = idle
+        .iter()
+        .min_by_key(|slot| {
+            (
+                !slot["prefix"].is_null(),
+                slot["cached_tokens"].as_u64().unwrap_or_default(),
+                slot["epoch"].as_u64().unwrap_or_default(),
+                slot["id"].as_u64().unwrap_or_default(),
+            )
+        })
+        .map(|slot| Placement {
+            credit: 0,
+            pin: Some(pin_of(slot)),
+        });
+    Ok(choice.unwrap_or(Placement {
+        credit: 0,
+        pin: None,
+    }))
+}
+
+/// Splices `"fwe_slot":<pin>` into `body` right after its first non-whitespace `{`, with
+/// no comma when the object is empty. The body is never re-encoded: the engine renders
+/// the spelling the client sent, so re-encoding (a number literal written another way)
+/// would change the prompt across turns and break cache reuse (`§Numbers`).
+fn pinned(body: &str, pin: &Value) -> Result<String, Box<dyn std::error::Error>> {
+    // The splice goes after the opening brace, so the body's first non-whitespace byte must
+    // be that brace: anything else is not a JSON object to add a member to.
+    let brace = body
+        .bytes()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .filter(|&at| body.as_bytes()[at] == b'{')
+        .ok_or("the body is not a JSON object")?;
+    let rest = &body[brace + 1..];
+    let comma = if rest.trim_start().starts_with('}') {
+        ""
+    } else {
+        ","
     };
-    let mut best = 0u64;
-    for slot in signals["slots"].as_array().ok_or("slots")? {
-        if slot["reuse"] != "full_resident_prefix" {
-            continue;
-        }
-        let Some(hashes) = slot["prefix"]["hashes"].as_array() else {
-            continue;
-        };
-        let matches = hashes.len() <= chain.len()
-            && hashes
-                .iter()
-                .zip(&chain)
-                .all(|(h, c)| h.as_str() == Some(c.as_str()));
-        if matches {
-            best = best.max(slot["cached_tokens"].as_u64().ok_or("cached_tokens")?);
-        }
-    }
-    Ok(best)
+    Ok(format!(
+        "{}\"fwe_slot\":{pin}{comma}{rest}",
+        &body[..=brace]
+    ))
 }
 
 /// The router's canonical JSON agrees with RFC 8785's own examples (the Appendix B finite
@@ -2359,9 +2560,10 @@ fn merge(base: &Value, over: &Value) -> Value {
     out
 }
 
-/// Runs one row: the first turn, whatever happens in between, then the router's credit for
-/// the second turn against the engine's actual reuse. Returns `(credit, reused)`.
-fn run_rule_case(case: &RuleCase) -> Result<(u64, usize), Box<dyn std::error::Error>> {
+/// Runs one row: the first turn, whatever happens in between, then the router's placement
+/// and pinned send of the second turn against the engine's actual reuse. Returns
+/// `(credit, reused, record)`, where `record` is the row's acceptance JSON line.
+fn run_rule_case(case: &RuleCase) -> Result<(u64, usize, String), Box<dyn std::error::Error>> {
     let step = if case.cancel_first {
         Duration::from_millis(20)
     } else {
@@ -2424,11 +2626,38 @@ fn run_rule_case(case: &RuleCase) -> Result<(u64, usize), Box<dyn std::error::Er
         &case.second_extra,
     );
     let second_text = second.to_string();
-    let credit = router_credit(&signals_now(addr)?, &second_text)?;
-    let response = exchange(addr, &post("/v1/chat/completions", &second, Some(API_KEY)))?;
+    let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, signals_text) = split_response(&response)?;
+    assert_eq!(status, 200, "{signals_text}");
+    let signals: Value = serde_json::from_str(signals_text)?;
+    let placement = router_place(&signals, &second_text, &[])?;
+    // The pin names an idle slot at the epoch the body showed, and this test runs alone
+    // against the server, so the pin holds and the request is admitted.
+    let sent = match &placement.pin {
+        Some(pin) => pinned(&second_text, pin)?,
+        None => second_text.clone(),
+    };
+    let response = exchange(
+        addr,
+        &post_text("/v1/chat/completions", &sent, Some(API_KEY)),
+    )?;
     assert_eq!(split_response(&response)?.0, 200, "{response}");
     let reused = *log.reused().last().ok_or("the second turn was admitted")?;
-    Ok((credit, reused))
+    let record = format!(
+        "{{\"name\":{},\"first_body\":{},\"second_body\":{},\"signals\":{},\"credit\":{},\"reused\":{},\"expect_credit\":{},\"pin\":{}}}",
+        serde_json::to_string(case.name)?,
+        serde_json::to_string(&first_text)?,
+        serde_json::to_string(&sent)?,
+        serde_json::to_string(signals_text)?,
+        placement.credit,
+        reused,
+        case.expect_credit,
+        match &placement.pin {
+            Some(pin) => serde_json::to_string(pin)?,
+            None => "null".to_owned(),
+        },
+    );
+    Ok((placement.credit, reused, record))
 }
 
 /// The acceptance test of the signals contract: for a table of two-turn conversations, the
@@ -2712,8 +2941,11 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
         },
     ];
     let mut failures = Vec::new();
+    let mut records = String::new();
     for case in &cases {
-        let (credit, reused) = run_rule_case(case)?;
+        let (credit, reused, record) = run_rule_case(case)?;
+        records.push_str(&record);
+        records.push('\n');
         eprintln!(
             "governing rule | {:<62} | credit {credit:>4} | reused {reused:>4}",
             case.name
@@ -2725,7 +2957,623 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
             failures.push(format!("{}: expected a positive credit", case.name));
         }
     }
+    // The acceptance record a router regenerates its fixture from: one JSON line per row,
+    // written when `FWE_ACCEPTANCE_OUT` names a file.
+    if let Ok(out) = std::env::var("FWE_ACCEPTANCE_OUT") {
+        std::fs::write(out, &records)?;
+    }
     assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
+/// The `cache_n` a streamed chat answer's finish chunk reports.
+fn finish_cache_n(sse: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    for line in sse.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let chunk: Value = serde_json::from_str(data)?;
+        if is_finish_chunk(&chunk) {
+            return Ok(chunk["timings"]["cache_n"].as_u64().ok_or("no cache_n")?);
+        }
+    }
+    Err("no finish chunk".into())
+}
+
+/// A pin overrides the whole-prefix rule: a request runs in the slot it names even when
+/// another slot would reuse more of its prompt (`§Slot pinning`).
+#[test]
+fn a_pinned_request_runs_in_its_slot_even_when_another_reuses_more() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["Sunny", " and", " mild."], Duration::ZERO, 2)?;
+    let addr = start(engine)?;
+    let first = json!({
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 4,
+    });
+    let answered = chat(addr, &first)?;
+    chat(
+        addr,
+        &json!({
+            "messages": [{"role": "user", "content": "Weather in Rome?"}],
+            "max_tokens": 4,
+        }),
+    )?;
+    wait_idle(addr)?;
+    let b_slot = log.slots()[1];
+    let signals = signals_now(addr)?;
+    let pin = json!({
+        "instance": signals["instance"],
+        "id": b_slot,
+        "epoch": signals["slots"][b_slot]["epoch"],
+    });
+    let second = json!({
+        "messages": [first["messages"][0].clone(), answered, {"role": "user", "content": "And tomorrow?"}],
+        "max_tokens": 4,
+    });
+    let body = pinned(&second.to_string(), &pin)?;
+    let response = exchange(
+        addr,
+        &post_text("/v1/chat/completions", &body, Some(API_KEY)),
+    )?;
+    assert_eq!(split_response(&response)?.0, 200, "{response}");
+    assert_eq!(*log.slots().last().ok_or("admitted")?, b_slot);
+    assert_eq!(*log.reused().last().ok_or("reused")?, 0);
+    Ok(())
+}
+
+/// A pin at an epoch the slot has moved past is refused with the slot's state as the
+/// server sees it, and the refused request admits nothing (`§Slot pinning`).
+#[test]
+fn a_pin_at_an_old_epoch_is_refused() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let signals = signals_now(addr)?;
+    let pin_of = |epoch: Value| {
+        json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 2,
+            "fwe_slot": {"instance": signals["instance"], "id": 0, "epoch": epoch},
+        })
+    };
+    chat(addr, &pin_of(signals["slots"][0]["epoch"].clone()))?;
+    wait_idle(addr)?;
+    let reused_before = log.reused().len();
+    let response = exchange(
+        addr,
+        &post("/v1/chat/completions", &pin_of(json!(0)), Some(API_KEY)),
+    )?;
+    let (status, text) = split_response(&response)?;
+    assert_eq!(status, 409, "{text}");
+    let parsed: Value = serde_json::from_str(text)?;
+    assert_eq!(parsed["error"]["code"], "slot_epoch");
+    let now = signals_now(addr)?["slots"][0]["epoch"].clone();
+    assert_eq!(
+        parsed["error"]["slot"],
+        json!({"id": 0, "epoch": now, "busy": false})
+    );
+    assert_eq!(
+        log.reused().len(),
+        reused_before,
+        "the refused request admitted nothing"
+    );
+    // The refusal never counted as an admission: the next one takes the epoch right
+    // after the last successful one.
+    let before = signals_now(addr)?["slots"][0]["epoch"]
+        .as_u64()
+        .ok_or("epoch")?;
+    chat(addr, &pin_of(json!(before)))?;
+    wait_idle(addr)?;
+    let after = signals_now(addr)?["slots"][0]["epoch"]
+        .as_u64()
+        .ok_or("epoch")?;
+    assert_eq!(
+        after,
+        before + 1,
+        "the refusal never counted as an admission"
+    );
+    Ok(())
+}
+
+/// A pin to a busy slot is refused with the busy flag set, even at the epoch the slot is
+/// serving at (`§Slot pinning`).
+#[test]
+fn a_pin_to_a_busy_slot_is_refused() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["piece "; 20], Duration::from_millis(200), 1)?;
+    let addr = start(engine)?;
+    let signals = signals_now(addr)?;
+    let instance = signals["instance"].as_str().ok_or("instance")?.to_owned();
+    let first = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 20,
+        "fwe_slot": {"instance": instance, "id": 0, "epoch": signals["slots"][0]["epoch"]},
+    });
+    let worker = std::thread::spawn(move || -> Result<String, String> {
+        exchange(addr, &post("/v1/chat/completions", &first, Some(API_KEY)))
+            .map_err(|err| err.to_string())
+    });
+    let busy_epoch;
+    loop {
+        let slot = &signals_now(addr)?["slots"][0];
+        if slot["state"] != "idle" {
+            busy_epoch = slot["epoch"].as_u64().ok_or("epoch")?;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let second = json!({
+        "messages": [{"role": "user", "content": "again"}],
+        "max_tokens": 2,
+        "fwe_slot": {"instance": instance, "id": 0, "epoch": busy_epoch},
+    });
+    let response = exchange(addr, &post("/v1/chat/completions", &second, Some(API_KEY)))?;
+    let (status, text) = split_response(&response)?;
+    assert_eq!(status, 409, "{text}");
+    let parsed: Value = serde_json::from_str(text)?;
+    assert_eq!(parsed["error"]["code"], "slot_busy");
+    assert_eq!(
+        parsed["error"]["slot"],
+        json!({"id": 0, "epoch": busy_epoch, "busy": true})
+    );
+    worker.join().map_err(|_| "worker thread panicked")??;
+    Ok(())
+}
+
+/// Unpinned requests that arrive while every conversation is busy wait in the worker in
+/// arrival order, each still counted by `queue_depth` until it is taken for admission
+/// (`§Response`, `§Slot pinning`).
+#[test]
+fn held_requests_keep_counting_and_run_in_arrival_order() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["piece "; 8], Duration::from_millis(100), 1)?;
+    let addr = start(engine)?;
+    let slow = json!({
+        "messages": [{"role": "user", "content": "slow"}],
+        "max_tokens": 8,
+    });
+    let worker = std::thread::spawn(move || -> Result<String, String> {
+        exchange(addr, &post("/v1/chat/completions", &slow, Some(API_KEY)))
+            .map_err(|err| err.to_string())
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let busy_epoch;
+    loop {
+        let body = signals_now(addr)?;
+        if body["slots"][0]["state"] != "idle" {
+            busy_epoch = body["slots"][0]["epoch"].as_u64().ok_or("epoch")?;
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("the slot never went busy".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let queue_at = |want: u64| -> Result<(), Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if signals_now(addr)?["queue_depth"].as_u64() == Some(want) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err("the queue depth never reached its mark".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let held = |content: &str| -> Value {
+        json!({
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": 2,
+        })
+    };
+    // The prompts are sent in order and differ in length, so the order the engine admits
+    // them in is visible in the log.
+    let first = std::thread::spawn(move || -> Result<String, String> {
+        let body = held("short");
+        exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))
+            .map_err(|err| err.to_string())
+    });
+    queue_at(1)?;
+    let second = std::thread::spawn(move || -> Result<String, String> {
+        let body = held("a much longer prompt that tokenizes to many more tokens");
+        exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))
+            .map_err(|err| err.to_string())
+    });
+    queue_at(2)?;
+    // A pinned request is answered at once even while the queue is held: refused as busy,
+    // taking no place in it.
+    let instance = signals_now(addr)?["instance"].clone();
+    let pin = json!({
+        "messages": [{"role": "user", "content": "pinned"}],
+        "max_tokens": 2,
+        "fwe_slot": {"instance": instance, "id": 0, "epoch": busy_epoch},
+    });
+    let response = exchange(addr, &post("/v1/chat/completions", &pin, Some(API_KEY)))?;
+    let (status, text) = split_response(&response)?;
+    assert_eq!(status, 409, "{text}");
+    let parsed: Value = serde_json::from_str(text)?;
+    assert_eq!(parsed["error"]["code"], "slot_busy");
+    queue_at(2)?;
+    worker.join().map_err(|_| "worker thread panicked")??;
+    let first_text = first.join().map_err(|_| "first thread panicked")??;
+    let second_text = second.join().map_err(|_| "second thread panicked")??;
+    assert_eq!(split_response(&first_text)?.0, 200, "{first_text}");
+    assert_eq!(split_response(&second_text)?.0, 200, "{second_text}");
+    let prompts = log.prompts();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(
+        prompts[1].len() < prompts[2].len(),
+        "the request held first ran first: {prompts:?}"
+    );
+    Ok(())
+}
+
+/// `fwe_slot` is validated against the server before the request is rendered or
+/// tokenized, on both completion endpoints (`§Slot pinning`).
+#[test]
+fn slot_pin_validation() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 2)?;
+    let addr = start(engine)?;
+    let hex_message = "fwe_slot.instance must be 16 lower-case hex characters";
+    let bad_instance =
+        "fwe_slot.instance 0000000000000000 is not this server's instance 5eed5eed5eed5eed";
+    // (the fwe_slot value, the status, the exact error body when the refusal has one)
+    let exact: Vec<(Value, u16, Option<Value>)> = vec![
+        (
+            json!({"instance": "5EED5EED5EED5EED", "id": 0, "epoch": 0}),
+            400,
+            Some(
+                json!({"error": {"code": 400, "message": hex_message, "type": "invalid_request_error"}}),
+            ),
+        ),
+        (
+            json!({"instance": "5eed", "id": 0, "epoch": 0}),
+            400,
+            Some(
+                json!({"error": {"code": 400, "message": hex_message, "type": "invalid_request_error"}}),
+            ),
+        ),
+        (
+            json!({"instance": "5eed5eed5eed5eed", "id": 2, "epoch": 0}),
+            400,
+            Some(
+                json!({"error": {"code": 400, "message": "fwe_slot.id 2 does not exist: this server has slots 0 to 1", "type": "invalid_request_error"}}),
+            ),
+        ),
+        (
+            json!({"instance": "0000000000000000", "id": 0, "epoch": 0}),
+            409,
+            Some(
+                json!({"error": {"message": bad_instance, "type": "slot_conflict", "code": "slot_instance"}}),
+            ),
+        ),
+        (Value::Null, 200, None),
+    ];
+    // (the fwe_slot value) — refused at the parse with the message's opening checked.
+    let parse_refused = vec![
+        (
+            "an unknown key inside the object",
+            json!({"instance": "5eed5eed5eed5eed", "id": 0, "epoch": 0, "x": 1}),
+        ),
+        (
+            "a negative epoch",
+            json!({"instance": "5eed5eed5eed5eed", "id": 0, "epoch": -1}),
+        ),
+    ];
+    for (path, base) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}),
+        ),
+        ("/v1/completions", json!({"prompt": "hi", "max_tokens": 2})),
+    ] {
+        for (fwe_slot, status, error) in &exact {
+            let body = merge(&base, &json!({"fwe_slot": fwe_slot}));
+            let response = exchange(addr, &post(path, &body, Some(API_KEY)))?;
+            let (got, text) = split_response(&response)?;
+            assert_eq!(got, *status, "{path}: {text}");
+            if let Some(want) = error {
+                assert_eq!(
+                    serde_json::from_str::<Value>(text)?,
+                    *want,
+                    "{path}: {text}"
+                );
+            }
+        }
+        for (name, fwe_slot) in &parse_refused {
+            let body = merge(&base, &json!({"fwe_slot": fwe_slot}));
+            let response = exchange(addr, &post(path, &body, Some(API_KEY)))?;
+            let (got, text) = split_response(&response)?;
+            assert_eq!(got, 400, "{name}: {text}");
+            let parsed: Value = serde_json::from_str(text)?;
+            assert!(
+                parsed["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("invalid JSON request"),
+                "{name}: {text}"
+            );
+            assert_eq!(parsed["error"]["type"], "invalid_request_error", "{name}");
+            assert_eq!(parsed["error"]["code"], 400, "{name}");
+        }
+        // A repeated top-level `fwe_slot` key, written twice as the client would send it
+        // (a parsed value cannot carry a repeated key).
+        let base_text = base.to_string();
+        let object = r#""fwe_slot":{"instance":"5eed5eed5eed5eed","id":0,"epoch":0}"#;
+        let dup = format!("{}{object},{object}}}", &base_text[..base_text.len() - 1]);
+        let response = exchange(addr, &post_text(path, &dup, Some(API_KEY)))?;
+        let (got, text) = split_response(&response)?;
+        assert_eq!(got, 400, "{text}");
+        let parsed: Value = serde_json::from_str(text)?;
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("invalid JSON request"),
+            "{text}"
+        );
+        assert_eq!(parsed["error"]["code"], 400, "{text}");
+    }
+    Ok(())
+}
+
+/// Pinning a request does not change its chain: the router computes the same credit for
+/// a body with and without the `fwe_slot` member, and the pinned request reuses exactly
+/// that credit (`§Slot pinning`).
+#[test]
+fn fwe_slot_is_not_part_of_the_chain() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let signals = signals_now(addr)?;
+    let instance = signals["instance"].as_str().ok_or("instance")?.to_owned();
+    let first = json!({
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 4,
+        "fwe_slot": {"instance": instance, "id": 0, "epoch": signals["slots"][0]["epoch"]},
+    });
+    let answered = chat(addr, &first)?;
+    wait_idle(addr)?;
+    let second = json!({
+        "messages": [first["messages"][0].clone(), answered, {"role": "user", "content": "And tomorrow?"}],
+        "max_tokens": 4,
+    });
+    let second_text = second.to_string();
+    let signals = signals_now(addr)?;
+    let unpinned = router_place(&signals, &second_text, &[])?;
+    assert!(unpinned.credit > 0, "the slot holds a prefix of the chain");
+    let pin = json!({
+        "instance": instance,
+        "id": 0,
+        "epoch": signals["slots"][0]["epoch"],
+    });
+    let pinned_place = router_place(&signals, &pinned(&second_text, &pin)?, &[])?;
+    assert_eq!(
+        pinned_place.credit, unpinned.credit,
+        "pinning does not change the chain"
+    );
+    let body = pinned(&second_text, pinned_place.pin.as_ref().ok_or("a pin")?)?;
+    let response = exchange(
+        addr,
+        &post_text("/v1/chat/completions", &body, Some(API_KEY)),
+    )?;
+    assert_eq!(split_response(&response)?.0, 200, "{response}");
+    assert_eq!(
+        *log.reused().last().ok_or("admitted")? as u64,
+        unpinned.credit
+    );
+    Ok(())
+}
+
+/// The round the pin exists for: a request credited against its slot keeps that slot
+/// even when the engine reads an unpinned request first. Pinned, the newcomer is pinned
+/// to another slot and nobody loses; unpinned, it may take the credited slot and the
+/// credited request is refused instead of overcounting (`§Matching`, `§Slot pinning`).
+#[test]
+fn pinned_credit_survives_a_request_the_engine_reads_first() -> TestResult {
+    let out = std::env::var("FWE_PIN_RACE_OUT").ok();
+    let mut lines = String::new();
+    for size in [200usize, 3000] {
+        for variant in ["pinned", "direct"] {
+            let mut answered200 = 0usize;
+            let mut refused409 = 0usize;
+            for trial in 0..20usize {
+                let (engine, log) =
+                    FakeEngine::new(vec!["Sunny", " and", " mild."], Duration::ZERO, 2)?;
+                let addr = start(engine)?;
+                let first = json!({
+                    "messages": [{"role": "user", "content": "Paris weather report. ".repeat(size / 22 + 1)}],
+                    "max_tokens": 4,
+                });
+                let answered = chat(addr, &first)?;
+                chat(
+                    addr,
+                    &json!({
+                        "messages": [{"role": "user", "content": "Tell me about Rome."}],
+                        "max_tokens": 4,
+                    }),
+                )?;
+                wait_idle(addr)?;
+                let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+                let (status, signals_text) = split_response(&response)?;
+                assert_eq!(status, 200, "{signals_text}");
+                let signals: Value = serde_json::from_str(signals_text)?;
+                let g_val = json!({
+                    "messages": [first["messages"][0].clone(), answered, {"role": "user", "content": "And tomorrow?"}],
+                    "max_tokens": 4,
+                    "stream": true,
+                });
+                let g_place = router_place(&signals, &g_val.to_string(), &[])?;
+                assert!(g_place.credit > 0, "A's slot holds a prefix of G's chain");
+                let g_pin = g_place.pin.clone().ok_or("a pin for G")?;
+                assert_eq!(
+                    g_pin["id"],
+                    json!(log.slots()[0]),
+                    "G is pinned to A's slot"
+                );
+                let u_pin = match variant {
+                    "pinned" => {
+                        let spent = [(
+                            g_pin["id"].as_u64().ok_or("id")?,
+                            g_pin["epoch"].as_u64().ok_or("epoch")?,
+                        )];
+                        let place = router_place(
+                            &signals,
+                            &json!({"messages": [{"role": "user", "content": "Hello there."}], "max_tokens": 4}).to_string(),
+                            &spent,
+                        )?;
+                        let pin = place.pin.clone().ok_or("a pin for U")?;
+                        assert_eq!(pin["id"], json!(log.slots()[1]), "U is pinned to B's slot");
+                        Some(pin)
+                    }
+                    _ => None,
+                };
+                let g_body = pinned(
+                    &g_val.to_string(),
+                    g_place.pin.as_ref().ok_or("G is always pinned")?,
+                )?;
+                let u_body = match &u_pin {
+                    Some(pin) => pinned(
+                        &json!({"messages": [{"role": "user", "content": "Hello there."}], "max_tokens": 4}).to_string(),
+                        pin,
+                    )?,
+                    None => json!({"messages": [{"role": "user", "content": "Hello there."}], "max_tokens": 4}).to_string(),
+                };
+                let g_sent = g_body.clone();
+                let u_sent = u_body.clone();
+                let g_thread = std::thread::spawn(move || -> Result<String, String> {
+                    exchange(
+                        addr,
+                        &post_text("/v1/chat/completions", &g_sent, Some(API_KEY)),
+                    )
+                    .map_err(|err| err.to_string())
+                });
+                let u_thread = std::thread::spawn(move || -> Result<String, String> {
+                    exchange(
+                        addr,
+                        &post_text("/v1/chat/completions", &u_sent, Some(API_KEY)),
+                    )
+                    .map_err(|err| err.to_string())
+                });
+                let g_response = g_thread.join().map_err(|_| "G thread panicked")??;
+                let u_response = u_thread.join().map_err(|_| "U thread panicked")??;
+                let (g_status, g_text) = split_response(&g_response)?;
+                let (u_status, u_text) = split_response(&u_response)?;
+                assert_eq!(u_status, 200, "{u_text}");
+                let g_cache = if g_status == 200 {
+                    Some(finish_cache_n(g_text)?)
+                } else {
+                    None
+                };
+                match (g_status, variant) {
+                    (200, _) => assert_eq!(
+                        g_cache,
+                        Some(g_place.credit),
+                        "a 200 never reuses less than its credit"
+                    ),
+                    (409, "direct") => {
+                        let parsed: Value = serde_json::from_str(g_text)?;
+                        assert_eq!(parsed["error"]["code"], "slot_epoch", "{g_text}");
+                    }
+                    (_, other) => {
+                        return Err(
+                            format!("unexpected {other} outcome: {g_status} {g_text}").into()
+                        );
+                    }
+                }
+                if g_status == 200 {
+                    answered200 += 1;
+                } else {
+                    refused409 += 1;
+                }
+                let line = json!({
+                    "variant": variant,
+                    "size": size,
+                    "trial": trial,
+                    "signals": signals_text,
+                    "g_body": g_body,
+                    "u_body": u_body,
+                    "credit": g_place.credit,
+                    "pin": g_pin,
+                    "g_status": g_status,
+                    "g_code": if g_status == 409 {
+                        serde_json::from_str::<Value>(g_text)?["error"]["code"].clone()
+                    } else {
+                        Value::Null
+                    },
+                    "g_reused": g_cache,
+                });
+                lines.push_str(&line.to_string());
+                lines.push('\n');
+            }
+            eprintln!(
+                "pin race | size {size} | {variant}: {answered200} x 200, {refused409} x 409"
+            );
+        }
+    }
+    if let Some(out) = out {
+        std::fs::write(out, &lines)?;
+    }
+    Ok(())
+}
+
+/// Two routers pinning the same slot at the same epoch race at the engine: exactly one
+/// is admitted and the other is refused with the epoch the slot moved to
+/// (`§Slot pinning`).
+#[test]
+fn two_routers_pinning_one_slot_admit_one() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["ok"], Duration::from_millis(50), 1)?;
+    let addr = start(engine)?;
+    let first = json!({
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 4,
+    });
+    let answered = chat(addr, &first)?;
+    wait_idle(addr)?;
+    let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, signals_text) = split_response(&response)?;
+    assert_eq!(status, 200, "{signals_text}");
+    let signals: Value = serde_json::from_str(signals_text)?;
+    let second = json!({
+        "messages": [first["messages"][0].clone(), answered, {"role": "user", "content": "And tomorrow?"}],
+        "max_tokens": 4,
+        "stream": true,
+    });
+    let second_text = second.to_string();
+    let place = router_place(&signals, &second_text, &[])?;
+    let pin = place.pin.clone().ok_or("a pin")?;
+    let sent = pinned(&second_text, &pin)?;
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let sent = sent.clone();
+            std::thread::spawn(move || -> Result<String, String> {
+                exchange(
+                    addr,
+                    &post_text("/v1/chat/completions", &sent, Some(API_KEY)),
+                )
+                .map_err(|err| err.to_string())
+            })
+        })
+        .collect();
+    let mut answered200 = 0usize;
+    let mut refused409 = 0usize;
+    for handle in handles {
+        let response = handle.join().map_err(|_| "router thread panicked")??;
+        let (status, text) = split_response(&response)?;
+        match status {
+            200 => {
+                answered200 += 1;
+                assert_eq!(finish_cache_n(text)?, place.credit);
+            }
+            409 => {
+                refused409 += 1;
+                let parsed: Value = serde_json::from_str(text)?;
+                assert_eq!(parsed["error"]["code"], "slot_epoch", "{text}");
+            }
+            other => return Err(format!("unexpected status {other}: {text}").into()),
+        }
+    }
+    assert_eq!((answered200, refused409), (1, 1));
     Ok(())
 }
 
@@ -2747,7 +3595,7 @@ fn the_reusable_prefix_is_what_the_next_prompt_reuses() -> TestResult {
         };
         let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
         let cancel = AtomicBool::new(false);
-        let seq = slot.admit(greedy_request(&prompt, 8))?;
+        let seq = slot.admit(greedy_request(&prompt, 8), None)?.seq;
         while slot.step(seq, &cancel, &mut |_| {})? == StepStatus::Running {}
         let outcome = slot.retire(seq)?;
         let t = &outcome.timings;
@@ -2765,7 +3613,7 @@ fn the_reusable_prefix_is_what_the_next_prompt_reuses() -> TestResult {
         assert!(reusable.starts_with(&prompt));
         let mut follow_up = reusable.clone();
         follow_up.extend_from_slice(&[32, 98]);
-        let seq = slot.admit(greedy_request(&follow_up, 2))?;
+        let seq = slot.admit(greedy_request(&follow_up, 2), None)?.seq;
         assert!(
             slot.reusable_prefix(seq).is_none(),
             "a busy conversation reports none"
@@ -2778,6 +3626,97 @@ fn the_reusable_prefix_is_what_the_next_prompt_reuses() -> TestResult {
             "mtp={use_mtp} ngram={spec_ngram}: the next prompt reused the whole reported prefix"
         );
     }
+    Ok(())
+}
+
+/// The real engine follows the same pin rule the fake models (`§Slot pinning`): a pin
+/// overrides the whole-prefix choice, and a pin at an epoch the conversation moved past
+/// is refused, never queued and never wrapped.
+#[test]
+fn a_pin_on_the_real_engine_follows_the_same_rule() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
+    let cancel = AtomicBool::new(false);
+    let prompt: Vec<u32> = (0..20u32).map(|i| 97 + (i * 5) % 26).collect();
+    let seq = slot.admit(greedy_request(&prompt, 8), None)?.seq;
+    while slot.step(seq, &cancel, &mut |_| {})? == StepStatus::Running {}
+    slot.retire(seq)?;
+    // The follow-up would reuse the whole resident prefix on `seq`; pinned to the empty
+    // other conversation it runs there and reuses nothing.
+    let other = 1 - seq;
+    let mut follow_up = prompt.clone();
+    follow_up.extend_from_slice(&[32, 98]);
+    let admission = slot.admit(
+        greedy_request(&follow_up, 2),
+        Some(SlotPin {
+            seq: other,
+            epoch: 0,
+        }),
+    )?;
+    assert_eq!(admission.seq, other);
+    // The same conversation while it serves the request, at the epoch it is serving at:
+    // refused as busy.
+    let busy_conflict = slot
+        .admit(
+            greedy_request(&[4, 5, 6], 1),
+            Some(SlotPin {
+                seq: other,
+                epoch: admission.epoch,
+            }),
+        )
+        .err()
+        .ok_or("the busy pin was refused")?;
+    match busy_conflict {
+        AdmitError::Conflict(c) => assert_eq!(
+            c,
+            SlotConflict {
+                seq: other,
+                sent_epoch: admission.epoch,
+                epoch: admission.epoch,
+                busy: true
+            }
+        ),
+        other => return Err(format!("expected a conflict, got {other:?}").into()),
+    }
+    while slot.step(admission.seq, &cancel, &mut |_| {})? == StepStatus::Running {}
+    let outcome = slot.retire(admission.seq)?;
+    assert_eq!(outcome.timings.cache_n, 0);
+    // The same conversation at the epoch it moved past: refused, idle.
+    let conflict = slot
+        .admit(
+            greedy_request(&[1, 2, 3], 1),
+            Some(SlotPin { seq, epoch: 0 }),
+        )
+        .err()
+        .ok_or("the stale pin was refused")?;
+    match conflict {
+        AdmitError::Conflict(c) => assert_eq!(
+            c,
+            SlotConflict {
+                seq,
+                sent_epoch: 0,
+                epoch: 1,
+                busy: false
+            }
+        ),
+        other => return Err(format!("expected a conflict, got {other:?}").into()),
+    }
+    // Neither refusal took a conversation: the next admission counts on from the last
+    // successful one.
+    let after = slot.admit(greedy_request(&[7, 8, 9], 1), None)?;
+    assert_eq!(
+        after.epoch,
+        admission.epoch + 1,
+        "a refusal never counts as an admission"
+    );
+    while slot.step(after.seq, &cancel, &mut |_| {})? == StepStatus::Running {}
+    slot.retire(after.seq)?;
     Ok(())
 }
 
@@ -2920,6 +3859,7 @@ fn a_job_counts_in_queue_depth_before_it_is_sent() -> TestResult {
     let job = InferenceJob {
         request: greedy_request(&[1, 2, 3], 4),
         chain: None,
+        pin: None,
         cancel: Arc::new(AtomicBool::new(false)),
         event_tx,
         ticket: QueueTicket::take(&shared.queue_depth),
@@ -3340,7 +4280,7 @@ fn slot_metrics_count_prediction_for_an_errored_request() -> TestResult {
         1,
     )?;
     let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
-    let seq = slot.admit(greedy_request(&prompt, 8))?;
+    let seq = slot.admit(greedy_request(&prompt, 8), None)?.seq;
     let cancel = AtomicBool::new(false);
     let mut steps = 0usize;
     let fault = loop {
@@ -3681,5 +4621,91 @@ fn apply_template_returns_the_rendered_prompt() -> TestResult {
         parsed["prompt"],
         json!("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
     );
+    Ok(())
+}
+
+/// A held queue at its bound does not hold back a pinned request's answer: the pin is
+/// refused as busy while every conversation still serves, and the held requests all run
+/// after (`§Slot pinning`).
+#[test]
+fn a_full_held_queue_does_not_hold_back_a_pinned_refusal() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["piece "; 20], Duration::from_millis(150), 1)?;
+    let addr = start(engine)?;
+    let slow = json!({
+        "messages": [{"role": "user", "content": "slow"}],
+        "max_tokens": 20,
+    });
+    let worker = std::thread::spawn(move || -> Result<String, String> {
+        exchange(addr, &post("/v1/chat/completions", &slow, Some(API_KEY)))
+            .map_err(|err| err.to_string())
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let busy_epoch;
+    loop {
+        let body = signals_now(addr)?;
+        if body["slots"][0]["state"] != "idle" {
+            busy_epoch = body["slots"][0]["epoch"].as_u64().ok_or("epoch")?;
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("the slot never went busy".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let held = |content: &str| -> Value {
+        json!({
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": 2,
+        })
+    };
+    let holders: Vec<_> = (0..MAX_QUEUED_JOBS)
+        .map(|n| {
+            let body = held(&format!("held request {n}"));
+            std::thread::spawn(move || -> Result<String, String> {
+                exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))
+                    .map_err(|err| err.to_string())
+            })
+        })
+        .collect();
+    // Every unpinned request the bound allows is held, and the worker has pulled them
+    // into its held list while the slot is still busy.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if signals_now(addr)?["queue_depth"].as_u64() == Some(MAX_QUEUED_JOBS as u64) {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("the queue never filled".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(350));
+    let started = Instant::now();
+    let instance = signals_now(addr)?["instance"].clone();
+    let pin = json!({
+        "messages": [{"role": "user", "content": "pinned"}],
+        "max_tokens": 2,
+        "fwe_slot": {"instance": instance, "id": 0, "epoch": busy_epoch},
+    });
+    let response = exchange(addr, &post("/v1/chat/completions", &pin, Some(API_KEY)))?;
+    let (status, text) = split_response(&response)?;
+    assert_eq!(status, 409, "{text}");
+    let parsed: Value = serde_json::from_str(text)?;
+    assert_eq!(parsed["error"]["code"], "slot_busy", "{text}");
+    assert!(
+        Instant::now() - started < Duration::from_secs(1),
+        "the pin was answered while the slot was still busy"
+    );
+    assert_eq!(
+        signals_now(addr)?["slots"][0]["epoch"].as_u64(),
+        Some(busy_epoch),
+        "the slot never moved: the refusal was not late"
+    );
+    // Every held request still runs once the slot frees.
+    worker.join().map_err(|_| "worker thread panicked")??;
+    for handle in holders {
+        let text = handle.join().map_err(|_| "held thread panicked")??;
+        assert_eq!(split_response(&text)?.0, 200, "{text}");
+    }
     Ok(())
 }

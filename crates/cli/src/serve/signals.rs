@@ -17,8 +17,20 @@ use crate::engine::ModelCheckpoint;
 use fwe_formats::gguf::ReadPattern;
 
 /// Contract version of the signals body (`schema_version`). Version 4 added
-/// `add_generation_prompt` to the chain seed record, which changes every hash.
-pub(super) const SCHEMA_VERSION: u64 = 4;
+/// `add_generation_prompt` to the chain seed record, which changes every hash. Version 5
+/// added the server `instance` and the per-slot admission `epoch`, and makes credit valid
+/// only for a request pinned to the slot it names (`§Slot pinning`).
+pub(super) const SCHEMA_VERSION: u64 = 5;
+
+/// One conversation's published snapshot: its admission epoch plus its state. The slot
+/// worker replaces it with one lock write per state change, the HTTP side reads it.
+#[derive(Debug, Default)]
+pub(super) struct PublishedSlot {
+    /// The server-wide admission number of the request this slot last admitted, 0 when it
+    /// has admitted none since the server started (`§Slot pinning`).
+    pub(super) epoch: u64,
+    pub(super) state: SlotState,
+}
 
 /// The chain digest: BLAKE3 (keyed when a fleet salt is configured) truncated to its
 /// first 8 bytes, read little-endian (`§Chain definition` of `docs/spec/scheduler-signals.md`).
@@ -566,16 +578,18 @@ pub(super) struct ModelIdentity<'a> {
     pub(super) order_id: Option<&'a str>,
 }
 
-/// Builds the `GET /fwe/v1/signals` response body. `slots` carries one mutex-guarded
-/// state per conversation and sizes the slot list; `rates` is a copy of the measured
-/// figures, so no lock is held while the body is written; `draining` is true once the
-/// slot worker is gone. Every slot reports `reuse: "full_resident_prefix"`: its chain
-/// covers the whole resident prefix, so a router may count `cached_tokens` only when the
-/// slot's whole chain is a prefix of the request's chain (`§Matching`).
+/// Builds the `GET /fwe/v1/signals` response body. `instance` names this server process;
+/// `slots` carries one mutex-guarded snapshot per conversation and sizes the slot list;
+/// `rates` is a copy of the measured figures, so no lock is held while the body is
+/// written; `draining` is true once the slot worker is gone. Every slot reports
+/// `reuse: "full_resident_prefix"`: its chain covers the whole resident prefix, so a
+/// router may count `cached_tokens` only when the slot's whole chain is a prefix of the
+/// request's chain and the request is pinned to the slot (`§Matching`).
 pub(super) fn signals_body(
     identity: &ModelIdentity<'_>,
+    instance: &str,
     n_ctx: usize,
-    slots: &[Mutex<SlotState>],
+    slots: &[Mutex<PublishedSlot>],
     rates: &RateTracker,
     queue_depth: usize,
     draining: bool,
@@ -584,13 +598,14 @@ pub(super) fn signals_body(
         .iter()
         .enumerate()
         .map(|(i, slot)| {
-            // A poisoned mutex still carries the last written state; no writer of this
-            // lock can panic while holding it.
-            let state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let resident = state.resident();
+            // A poisoned mutex still carries the last written snapshot; no writer of
+            // this lock can panic while holding it.
+            let slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let resident = slot.state.resident();
             json!({
                 "id": i,
-                "state": state.name(),
+                "epoch": slot.epoch,
+                "state": slot.state.name(),
                 "n_ctx": n_ctx,
                 "cached_tokens": resident.map_or(0, |r| r.cached_tokens),
                 "reuse": "full_resident_prefix",
@@ -600,6 +615,7 @@ pub(super) fn signals_body(
         .collect();
     json!({
         "schema_version": SCHEMA_VERSION,
+        "instance": instance,
         "model": { "id": identity.id, "weights": identity.weights, "order_id": identity.order_id },
         "draining": draining,
         "queue_depth": queue_depth,
@@ -1317,9 +1333,15 @@ mod tests {
             .resident(&ChatMl, &tok, None, &turn(Some("a"), None), &p.prompt)
             .ok_or("resident")?;
         let slots = vec![
-            Mutex::new(SlotState::Decode),
-            Mutex::new(SlotState::Idle(Some(resident))),
-            Mutex::new(SlotState::default()),
+            Mutex::new(PublishedSlot {
+                epoch: 3,
+                state: SlotState::Decode,
+            }),
+            Mutex::new(PublishedSlot {
+                epoch: 1,
+                state: SlotState::Idle(Some(resident)),
+            }),
+            Mutex::new(PublishedSlot::default()),
         ];
         let rates = RateTracker::default();
         let identity = ModelIdentity {
@@ -1327,8 +1349,18 @@ mod tests {
             weights: "9f34c8d21b7e0a559f34c8d21b7e0a55",
             order_id: Some("ggml-cpu-neon@028082ef8"),
         };
-        let body = signals_body(&identity, 32_768, &slots, &rates, 2, false);
+        let body = signals_body(
+            &identity,
+            "5eed5eed5eed5eed",
+            32_768,
+            &slots,
+            &rates,
+            2,
+            false,
+        );
         assert_eq!(body["schema_version"], SCHEMA_VERSION);
+        assert_eq!(body["instance"], "5eed5eed5eed5eed");
+        assert_eq!(body["slots"][0]["epoch"], 3);
         assert_eq!(body["model"]["order_id"], "ggml-cpu-neon@028082ef8");
         assert_eq!(body["queue_depth"], 2);
         // A busy slot publishes no chain and no cached tokens.
@@ -1372,13 +1404,17 @@ mod tests {
                 &committed,
             )
             .ok_or("resident")?;
-        let slots = [Mutex::new(SlotState::Idle(Some(resident)))];
+        let slots = [Mutex::new(PublishedSlot {
+            epoch: 1,
+            state: SlotState::Idle(Some(resident)),
+        })];
         let body = signals_body(
             &ModelIdentity {
                 id: "qwen3.8-27b",
                 weights: "0123456789abcdef0123456789abcdef",
                 order_id: Some("ggml-cpu-neon@028082ef8"),
             },
+            "5eed5eed5eed5eed",
             32_768,
             &slots,
             &RateTracker::default(),

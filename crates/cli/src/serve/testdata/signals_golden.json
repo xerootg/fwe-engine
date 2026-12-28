@@ -1,5 +1,6 @@
 {
   "draining": false,
+  "instance": "5eed5eed5eed5eed",
   "model": {
     "id": "qwen3.8-27b",
     "order_id": "ggml-cpu-neon@028082ef8",
@@ -10,10 +11,11 @@
     "decode_tok_s": [],
     "prefill_tok_s": null
   },
-  "schema_version": 4,
+  "schema_version": 5,
   "slots": [
     {
       "cached_tokens": 140,
+      "epoch": 1,
       "id": 0,
       "n_ctx": 32768,
       "prefix": {
