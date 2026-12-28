@@ -15,7 +15,7 @@
 //! 2. integer bounds use checked arithmetic — out-of-range bounds, non-numeric counts and
 //!    non-string `$ref`s are request errors;
 //! 3. present-but-wrong-typed keywords (`oneOf`, `anyOf`, `allOf`, `enum`, `required`,
-//!    `pattern`, `format`) are request errors, wherever they appear;
+//!    `pattern`, `format`) are request errors wherever the converter visits a schema;
 //! 4. external `$ref` URIs and `$ref`s that do not resolve are request errors, and `$ref`
 //!    chains are walked past sibling keys;
 //! 5. the additional-properties exclusion trie walks the JSON-escaped property key
@@ -928,9 +928,16 @@ pub const MAX_TYPE_ALTERNATIVES: usize = 16;
 /// Upper bound on the resolved `$ref` targets one conversion records.
 pub const MAX_RESOLVED_REFS: usize = 1_024;
 
-/// Longest property name the additional-properties exclusion trie accepts; longer names
-/// are a request error, keeping the trie walk shallow enough for a debug-build stack.
+/// Longest property name (counted on the JSON-escaped key form) the additional-properties
+/// exclusion trie accepts; longer names are a request error, keeping the trie walk shallow
+/// enough for a debug-build stack.
 pub const MAX_PROPERTY_NAME_CHARS: usize = 256;
+
+/// Maximum number of error lines joined into a [`JsonSchemaError`] message.
+const MAX_REPORTED_ERRORS: usize = 16;
+
+/// Maximum byte length of a joined [`JsonSchemaError`] message.
+const MAX_ERROR_MESSAGE_BYTES: usize = 4_096;
 
 /// The state one schema conversion accumulates: the rule table with its budgets, the
 /// resolved `$ref` targets, and the errors and warnings the conversion produces.
@@ -947,7 +954,9 @@ struct SchemaConverter {
     errors: Vec<String>,
     warnings: Vec<String>,
     visits: usize,
+    all_of_enum_items: usize,
     rule_bytes: usize,
+    budget_exceeded: bool,
 }
 
 impl SchemaConverter {
@@ -963,19 +972,28 @@ impl SchemaConverter {
             errors: Vec::new(),
             warnings: Vec::new(),
             visits: 0,
+            all_of_enum_items: 0,
             rule_bytes: 0,
+            budget_exceeded: false,
         }
     }
 
-    /// Inserts a rule under a name known to be free, within the size budgets.
+    /// Inserts a rule under a name known to be free, within the size budgets. Once a
+    /// budget is exceeded, records the error once and becomes a no-op so callers cannot
+    /// accumulate millions of duplicate error lines.
     fn insert_new_rule(&mut self, key: &str, rule: &str) {
+        if self.budget_exceeded {
+            return;
+        }
         if self.rules.len() >= MAX_GENERATED_RULES {
+            self.budget_exceeded = true;
             self.errors.push(format!(
                 "the schema generates more than {MAX_GENERATED_RULES} rules"
             ));
             return;
         }
         if self.rule_bytes + rule.len() > MAX_GENERATED_BYTES {
+            self.budget_exceeded = true;
             self.errors.push(format!(
                 "the schema generates more than {MAX_GENERATED_BYTES} bytes of rules"
             ));
@@ -1161,6 +1179,9 @@ impl SchemaConverter {
         };
 
         while i < length {
+            if self.budget_exceeded {
+                return Err(());
+            }
             let c = char_at(i);
             if c == '.' {
                 let dot = self.get_dot();
@@ -1520,6 +1541,9 @@ impl SchemaConverter {
         let mut prop_kv_rule_names: HashMap<String, String> = HashMap::new();
         let mut prop_names: Vec<String> = Vec::new();
         for (prop_name, prop_schema) in properties {
+            if self.budget_exceeded {
+                self.check_errors()?;
+            }
             let kv_base = if name.is_empty() {
                 prop_name.clone()
             } else {
@@ -1587,76 +1611,56 @@ impl SchemaConverter {
                 rule.push_str(" \",\" space ( ");
             }
 
-            // Builds the optional-property chain bottom-up: the rest rule for the
-            // suffix starting at property j is registered before the rule that
-            // references it, exactly as the reference's recursive construction
-            // registers them. The iterative loop keeps wide objects free of
-            // call-stack recursion; their size is bounded by the rule budgets.
-            fn suffix_rules(
-                converter: &mut SchemaConverter,
-                prop_kv_rule_names: &HashMap<String, String>,
-                rule_prefix: &str,
-                optional_props: &[String],
-                start: usize,
-            ) -> Result<String, JsonSchemaError> {
-                if start >= optional_props.len() {
-                    return Ok(String::new());
+            // Build the optional-property suffix `-rest` rules in one linear bottom-up
+            // pass: `rest_name_after[j]` is the rule covering `optional_props[j + 1..]`,
+            // registered under `{rule_prefix}{optional_props[j]}-rest` from the rightmost
+            // suffix leftward — the exact registration order of the reference's recursive
+            // helper, without its O(n^2) recomputation or call-stack recursion.
+            let rule_prefix = if name.is_empty() {
+                String::new()
+            } else {
+                format!("{name}-")
+            };
+            let m = optional_props.len();
+            let mut rest_name_after: Vec<Option<String>> = vec![None; m];
+            let mut next_opt_tail = String::new();
+            for j in (1..m).rev() {
+                if self.budget_exceeded {
+                    self.check_errors()?;
                 }
-                // rest_for[j] is the rule text for the suffix starting at j; the last
-                // property has none.
-                let mut rest_for: Vec<String> = vec![String::new(); optional_props.len() + 1];
-                for j in (start + 1..optional_props.len()).rev() {
-                    let k = &optional_props[j];
-                    let kv_rule_name = prop_kv_rule_names
-                        .get(k)
-                        .map_or("", String::as_str)
-                        .to_owned();
-                    let comma_ref = format!("( \",\" space {kv_rule_name} )");
-                    let mut res = format!("{comma_ref}{}", if k == "*" { "*" } else { "?" });
-                    if !rest_for[j + 1].is_empty() {
-                        let rest_name =
-                            converter.add_rule(&format!("{rule_prefix}{k}-rest"), &rest_for[j + 1]);
-                        res.push(' ');
-                        res.push_str(&rest_name);
-                    }
-                    rest_for[j] = res;
+                let k_next = &optional_props[j];
+                let kv_next = prop_kv_rule_names.get(k_next).map_or("", String::as_str);
+                let mut opt_tail = format!(
+                    "( \",\" space {kv_next} ){}",
+                    if k_next == "*" { "*" } else { "?" }
+                );
+                if !next_opt_tail.is_empty() {
+                    opt_tail.push(' ');
+                    opt_tail.push_str(&next_opt_tail);
                 }
-                // The head property uses the same shape with first_is_optional false.
-                let k = &optional_props[start];
-                let kv_rule_name = prop_kv_rule_names
-                    .get(k)
-                    .map_or("", String::as_str)
-                    .to_owned();
-                let comma_ref = format!("( \",\" space {kv_rule_name} )");
-                let mut res = if k == "*" {
-                    format!("{kv_rule_name} {comma_ref}*")
-                } else {
-                    kv_rule_name.clone()
-                };
-                if !rest_for[start + 1].is_empty() {
-                    let rest_name =
-                        converter.add_rule(&format!("{rule_prefix}{k}-rest"), &rest_for[start + 1]);
-                    res.push(' ');
-                    res.push_str(&rest_name);
-                }
-                Ok(res)
+                let k_prev = &optional_props[j - 1];
+                let registered = self.add_rule(&format!("{rule_prefix}{k_prev}-rest"), &opt_tail);
+                next_opt_tail = registered.clone();
+                rest_name_after[j - 1] = Some(registered);
             }
 
-            for (i, _prop) in optional_props.iter().enumerate() {
+            for (i, k) in optional_props.iter().enumerate() {
+                if self.budget_exceeded {
+                    self.check_errors()?;
+                }
                 if i > 0 {
                     rule.push_str(" | ");
                 }
-                rule.push_str(&suffix_rules(
-                    self,
-                    &prop_kv_rule_names,
-                    &if name.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{name}-")
-                    },
-                    &optional_props,
-                    i,
-                )?);
+                let kv_rule_name = prop_kv_rule_names.get(k).map_or("", String::as_str);
+                if k == "*" {
+                    rule.push_str(&format!("{kv_rule_name} ( \",\" space {kv_rule_name} )*"));
+                } else {
+                    rule.push_str(kv_rule_name);
+                }
+                if let Some(rest_name) = &rest_name_after[i] {
+                    rule.push(' ');
+                    rule.push_str(rest_name);
+                }
             }
             if !required_props.is_empty() {
                 rule.push_str(" )");
@@ -2081,6 +2085,12 @@ impl SchemaConverter {
         }
         if let Some(values) = comp_schema.get("enum").and_then(OrderedJson::as_array) {
             for v in values {
+                self.all_of_enum_items += 1;
+                if self.all_of_enum_items > MAX_SCHEMA_VISITS {
+                    return Err(JsonSchemaError {
+                        message: format!("allOf merges more than {MAX_SCHEMA_VISITS} enum values"),
+                    });
+                }
                 let rule = Self::generate_constant_rule(v);
                 *enum_values.entry(rule).or_insert(0) += 1;
             }
@@ -2201,9 +2211,28 @@ impl SchemaConverter {
 
     fn check_errors(&self) -> Result<(), JsonSchemaError> {
         if !self.errors.is_empty() {
-            return Err(JsonSchemaError {
-                message: format!("JSON schema conversion failed:\n{}", self.errors.join("\n")),
-            });
+            let shown: Vec<&str> = self
+                .errors
+                .iter()
+                .take(MAX_REPORTED_ERRORS)
+                .map(String::as_str)
+                .collect();
+            let mut joined = format!("JSON schema conversion failed:\n{}", shown.join("\n"));
+            if self.errors.len() > MAX_REPORTED_ERRORS {
+                joined.push_str(&format!(
+                    "\n... ({} more errors)",
+                    self.errors.len() - MAX_REPORTED_ERRORS
+                ));
+            }
+            if joined.len() > MAX_ERROR_MESSAGE_BYTES {
+                let mut end = MAX_ERROR_MESSAGE_BYTES;
+                while !joined.is_char_boundary(end) {
+                    end -= 1;
+                }
+                joined.truncate(end);
+                joined.push_str("...");
+            }
+            return Err(JsonSchemaError { message: joined });
         }
         if !self.warnings.is_empty() {
             eprintln!(

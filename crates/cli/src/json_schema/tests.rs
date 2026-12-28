@@ -1034,8 +1034,9 @@ fn all_of_property_multiplication_is_bounded() -> Result<(), Box<dyn std::error:
     let handle = std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| -> Result<(), String> {
-            // 2,000 allOf components referencing one shared 500-property object:
-            // without the component budget the merge pushes a million entries.
+            // 1. Merged-property cap: one shared 500-property $ref target referenced 20
+            // times in allOf (1 distinct ref, 20 component visits, 10,000 merged
+            // properties > MAX_SCHEMA_VISITS).
             let mut target_properties = Vec::new();
             for i in 0..500usize {
                 target_properties.push((
@@ -1047,28 +1048,142 @@ fn all_of_property_multiplication_is_bounded() -> Result<(), Box<dyn std::error:
                 ("type".to_owned(), OrderedJson::String(Arc::from("object"))),
                 ("properties".to_owned(), oj_object(target_properties)),
             ]);
-            let mut defs = Vec::new();
-            let mut all_of = Vec::new();
-            for i in 0..2_000usize {
-                defs.push((format!("t{i}"), target.clone()));
-                all_of.push(oj_object(vec![(
-                    "$ref".to_owned(),
-                    OrderedJson::String(Arc::from(format!("#/$defs/t{i}").as_str())),
-                )]));
-            }
+            let ref_node = oj_object(vec![(
+                "$ref".to_owned(),
+                OrderedJson::String(Arc::from("#/$defs/t")),
+            )]);
             let schema = oj_object(vec![
-                ("$defs".to_owned(), oj_object(defs)),
-                ("allOf".to_owned(), oj_array(all_of)),
+                (
+                    "$defs".to_owned(),
+                    oj_object(vec![("t".to_owned(), target)]),
+                ),
+                ("allOf".to_owned(), oj_array(vec![ref_node.clone(); 20])),
             ]);
             let started = std::time::Instant::now();
-            let outcome = json_schema_to_grammar(&schema);
+            let Err(err) = json_schema_to_grammar(&schema) else {
+                return Err("20 x 500 merged properties must hit the allOf property cap".into());
+            };
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(2),
-                "the allOf multiplication must be a fast error"
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "the allOf property cap must fail fast"
             );
             assert!(
-                outcome.is_err(),
-                "2,000 x 500 merged properties must hit a budget"
+                err.message.contains("allOf merges more than"),
+                "expected allOf property budget message, got: {}",
+                err.message
+            );
+
+            // 2. Component-visit cap: one shared empty-object $ref target referenced
+            // 4,100 times in allOf (1 distinct ref, 0 merged properties, > 4,096 visits).
+            let empty_target = oj_object(vec![(
+                "type".to_owned(),
+                OrderedJson::String(Arc::from("object")),
+            )]);
+            let schema = oj_object(vec![
+                (
+                    "$defs".to_owned(),
+                    oj_object(vec![("t".to_owned(), empty_target)]),
+                ),
+                ("allOf".to_owned(), oj_array(vec![ref_node.clone(); 4_100])),
+            ]);
+            let started = std::time::Instant::now();
+            let Err(err) = json_schema_to_grammar(&schema) else {
+                return Err("4,100 allOf component visits must hit the visit cap".into());
+            };
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "the allOf visit cap must fail fast"
+            );
+            assert!(
+                err.message.contains("conversions to resolve"),
+                "expected visit budget message, got: {}",
+                err.message
+            );
+
+            // 3. Merged-enum cap: one shared 500-item enum $ref target referenced 20
+            // times in allOf (1 distinct ref, 20 visits, 10,000 enum items > 4,096).
+            let enum_items: Vec<OrderedJson> = (0..500i64).map(OrderedJson::Int).collect();
+            let enum_target = oj_object(vec![("enum".to_owned(), oj_array(enum_items))]);
+            let schema = oj_object(vec![
+                (
+                    "$defs".to_owned(),
+                    oj_object(vec![("t".to_owned(), enum_target)]),
+                ),
+                ("allOf".to_owned(), oj_array(vec![ref_node; 20])),
+            ]);
+            let started = std::time::Instant::now();
+            let Err(err) = json_schema_to_grammar(&schema) else {
+                return Err("20 x 500 allOf enum items must hit the allOf enum cap".into());
+            };
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "the allOf enum cap must fail fast"
+            );
+            assert!(
+                err.message.contains("enum values"),
+                "expected allOf enum budget message, got: {}",
+                err.message
+            );
+            Ok(())
+        })?;
+    handle.join().map_err(|_| "test thread panicked")??;
+    Ok(())
+}
+
+#[test]
+fn wide_optional_objects_convert_past_depth_cap_and_fail_fast_at_rule_cap()
+-> Result<(), Box<dyn std::error::Error>> {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| -> Result<(), String> {
+            // 140 optional properties (> MAX_SCHEMA_DEPTH = 128, well under
+            // MAX_GENERATED_RULES = 4,096) succeed and compile cleanly because the
+            // optional-property suffix chain is built iteratively in linear time.
+            let mut props_140 = Vec::new();
+            for i in 0..140usize {
+                props_140.push((
+                    format!("p{i}"),
+                    OrderedJson::parse(r#"{"type": "string"}"#).map_err(|e| e.message)?,
+                ));
+            }
+            let wide_ok = oj_object(vec![
+                ("type".to_owned(), OrderedJson::String(Arc::from("object"))),
+                ("properties".to_owned(), oj_object(props_140)),
+            ]);
+            let grammar = json_schema_to_grammar(&wide_ok).map_err(|e| e.message)?;
+            assert!(
+                compile_ok(&grammar),
+                "140 optional properties must produce a compilable grammar"
+            );
+
+            // 4,095 optional properties trip MAX_GENERATED_RULES, stop immediately,
+            // and return a short, bounded error message.
+            let mut props_4095 = Vec::new();
+            for i in 0..4_095usize {
+                props_4095.push((format!("{i}"), oj_object(Vec::new())));
+            }
+            let wide_err = oj_object(vec![
+                ("type".to_owned(), OrderedJson::String(Arc::from("object"))),
+                ("properties".to_owned(), oj_object(props_4095)),
+            ]);
+            let started = std::time::Instant::now();
+            let Err(err) = json_schema_to_grammar(&wide_err) else {
+                return Err("4,095 optional properties must exceed the rule budget".into());
+            };
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "4,095 optional properties must fail fast, took {:?}",
+                started.elapsed()
+            );
+            assert!(
+                err.message.contains("more than 4096 rules"),
+                "expected rule budget error, got: {}",
+                err.message
+            );
+            assert!(
+                err.message.len() < 256,
+                "error message must stay short, got {} bytes",
+                err.message.len()
             );
             Ok(())
         })?;
