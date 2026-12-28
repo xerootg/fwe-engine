@@ -39,6 +39,8 @@ pub(super) fn test_tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error
 pub(super) struct FakeLog {
     prompts: Mutex<Vec<Vec<u32>>>,
     reused: Mutex<Vec<usize>>,
+    /// Whether each admitted request carried a compiled grammar, in admission order.
+    grammars: Mutex<Vec<bool>>,
     /// The conversation each admission took, in admission order.
     slots: Mutex<Vec<SeqId>>,
     residents: Mutex<Vec<Vec<u32>>>,
@@ -55,6 +57,14 @@ impl FakeLog {
     pub(super) fn prompts(&self) -> Vec<Vec<u32>> {
         // A poisoned mutex still carries the recorded prompts; nothing here panics.
         self.prompts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Whether each admitted request carried a compiled grammar, in admission order.
+    pub(super) fn grammars(&self) -> Vec<bool> {
+        self.grammars
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -289,6 +299,11 @@ impl SlotEngine for FakeEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(reuse);
+        self.log
+            .grammars
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(request.grammar.is_some());
         self.log
             .slots
             .lock()

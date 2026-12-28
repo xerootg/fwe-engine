@@ -14,6 +14,7 @@ mod gguf_model;
 mod glm5_expert_store;
 mod glm5_model;
 mod hc_bench;
+mod json_schema;
 mod probe_node;
 mod q8k_bench;
 mod qwen4_fpga;
