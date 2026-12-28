@@ -57,41 +57,56 @@ pub fn utf8_is_complete(bytes: &[u8]) -> bool {
     false
 }
 
-/// A token sequence matcher: advances position by position and reports a full match,
-/// resynchronising on a prefix restart, exactly as the reference matcher does.
-#[derive(Debug, Clone)]
-struct TokenMatcher {
-    tokens: Vec<u32>,
-    pos: usize,
+/// Advances a token-sequence matcher by one token, resynchronising on a prefix restart
+/// and returning `true` when the full sequence completed and re-armed.
+fn advance_matcher(tokens: &[u32], pos: &mut usize, token: u32) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    if token == tokens[*pos] {
+        *pos += 1;
+        if *pos >= tokens.len() {
+            *pos = 0;
+            return true;
+        }
+    } else {
+        *pos = 0;
+        if token == tokens[0] {
+            *pos = 1;
+        }
+    }
+    false
 }
 
-impl TokenMatcher {
-    fn new(tokens: Vec<u32>) -> Self {
-        Self { tokens, pos: 0 }
+/// Scalar state registers of [`ReasoningBudgetSampler`], kept separate from its
+/// immutable token slices so [`ReasoningBudgetCursor`] can simulate draft sequences on
+/// the stack without allocating.
+#[derive(Debug, Clone, Copy)]
+struct BudgetRegisters {
+    remaining: i32,
+    state: ReasoningBudgetState,
+    start_pos: usize,
+    end_pos: usize,
+    force_pos: usize,
+}
+
+/// Stack-allocated simulation cursor over an immutable [`ReasoningBudgetSampler`].
+#[derive(Debug, Clone, Copy)]
+pub struct ReasoningBudgetCursor<'a> {
+    sampler: &'a ReasoningBudgetSampler,
+    regs: BudgetRegisters,
+}
+
+impl ReasoningBudgetCursor<'_> {
+    /// Whether the simulated budget state is suppressing an active reasoning block.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        ReasoningBudgetSampler::state_is_active(self.regs.state)
     }
 
-    /// Feeds one token; `true` when the sequence completed and the matcher re-armed.
-    fn advance(&mut self, token: u32) -> bool {
-        if self.tokens.is_empty() {
-            return false;
-        }
-        if token == self.tokens[self.pos] {
-            self.pos += 1;
-            if self.pos >= self.tokens.len() {
-                self.pos = 0;
-                return true;
-            }
-        } else {
-            self.pos = 0;
-            if token == self.tokens[0] {
-                self.pos = 1;
-            }
-        }
-        false
-    }
-
-    fn reset(&mut self) {
-        self.pos = 0;
+    /// Advances the simulated state by one token without mutating the underlying sampler.
+    pub fn accept(&mut self, token: u32) {
+        self.sampler.step_registers(&mut self.regs, token);
     }
 }
 
@@ -106,14 +121,11 @@ pub struct ReasoningBudgetSampler {
     /// The vocabulary used for UTF-8 boundary detection; `None` treats every token as
     /// UTF-8 complete, as the reference's `vocab == nullptr` does.
     vocab: Option<Arc<GrammarVocab>>,
-    start_matcher: TokenMatcher,
-    end_matcher: TokenMatcher,
+    start_tokens: Vec<u32>,
+    end_tokens: Vec<u32>,
     forced_tokens: Vec<u32>,
     budget: i32,
-    remaining: i32,
-    state: ReasoningBudgetState,
-    /// Next position in `forced_tokens` while forcing.
-    force_pos: usize,
+    regs: BudgetRegisters,
 }
 
 impl ReasoningBudgetSampler {
@@ -139,13 +151,17 @@ impl ReasoningBudgetSampler {
         }
         Self {
             vocab,
-            start_matcher: TokenMatcher::new(start_tokens),
-            end_matcher: TokenMatcher::new(end_tokens),
+            start_tokens,
+            end_tokens,
             forced_tokens,
             budget,
-            remaining: budget,
-            state,
-            force_pos: 0,
+            regs: BudgetRegisters {
+                remaining: budget,
+                state,
+                start_pos: 0,
+                end_pos: 0,
+                force_pos: 0,
+            },
         }
     }
 
@@ -191,7 +207,7 @@ impl ReasoningBudgetSampler {
     /// The current state.
     #[must_use]
     pub fn state(&self) -> ReasoningBudgetState {
-        self.state
+        self.regs.state
     }
 
     /// The token that must be sampled next while forcing, `None` otherwise (and `None`
@@ -199,8 +215,8 @@ impl ReasoningBudgetSampler {
     /// [`ReasoningBudgetState::Done`]).
     #[must_use]
     pub fn forced_token(&self) -> Option<u32> {
-        if self.state == ReasoningBudgetState::Forcing {
-            self.forced_tokens.get(self.force_pos).copied()
+        if self.regs.state == ReasoningBudgetState::Forcing {
+            self.forced_tokens.get(self.regs.force_pos).copied()
         } else {
             None
         }
@@ -210,32 +226,44 @@ impl ReasoningBudgetSampler {
     /// grammar defers to (`Idle` and `Done` leave the grammar free to trigger).
     #[must_use]
     pub fn is_active(&self) -> bool {
+        Self::state_is_active(self.regs.state)
+    }
+
+    const fn state_is_active(state: ReasoningBudgetState) -> bool {
         matches!(
-            self.state,
+            state,
             ReasoningBudgetState::Counting
                 | ReasoningBudgetState::WaitingUtf8
                 | ReasoningBudgetState::Forcing
         )
     }
 
-    /// Upper bound (capped at `cap`) on how many consecutive tokens can be sampled from
-    /// the current state without [`Self::forced_token`] ever returning `Some`.
+    /// Returns a zero-allocation stack cursor starting at `self`'s current state.
+    #[must_use]
+    pub fn cursor(&self) -> ReasoningBudgetCursor<'_> {
+        ReasoningBudgetCursor {
+            sampler: self,
+            regs: self.regs,
+        }
+    }
+
+    /// Conservative safe count (capped at `cap`) of consecutive tokens guaranteed to be
+    /// drawn from the current state without [`Self::forced_token`] returning `Some`.
     ///
-    /// A speculative verifier checking `m` drafts plus one bonus token needs at least
-    /// `m + 1` unconstrained positions, and even if a natural end closes the current
-    /// block mid-batch, a subsequent start tag in the same batch must not be able to
-    /// exhaust a tiny budget and enter `Forcing`.
+    /// Returns `0` while in `WaitingUtf8` or `Forcing`, or whenever `start_tokens` is
+    /// non-empty and `budget < cap` so a reasoning block reopening mid-batch could
+    /// exhaust its budget within `cap` tokens.
     #[must_use]
     pub fn unconstrained_horizon(&self, cap: usize) -> usize {
         let cap_i32 = i32::try_from(cap).unwrap_or(i32::MAX);
-        let safe_reopen = self.start_matcher.tokens.is_empty() || self.budget >= cap_i32;
-        match self.state {
+        let safe_reopen = self.start_tokens.is_empty() || self.budget >= cap_i32;
+        match self.regs.state {
             ReasoningBudgetState::Forcing | ReasoningBudgetState::WaitingUtf8 => 0,
             ReasoningBudgetState::Counting => {
                 if !safe_reopen {
                     0
                 } else {
-                    usize::try_from(self.remaining).unwrap_or(0).min(cap)
+                    usize::try_from(self.regs.remaining).unwrap_or(0).min(cap)
                 }
             }
             ReasoningBudgetState::Idle | ReasoningBudgetState::Done => {
@@ -250,36 +278,42 @@ impl ReasoningBudgetSampler {
 
     /// Advances the state machine by one accepted token.
     pub fn accept(&mut self, token: u32) {
-        match self.state {
+        let mut regs = self.regs;
+        self.step_registers(&mut regs, token);
+        self.regs = regs;
+    }
+
+    fn step_registers(&self, regs: &mut BudgetRegisters, token: u32) {
+        match regs.state {
             ReasoningBudgetState::Idle => {
-                if self.start_matcher.advance(token) {
-                    self.remaining = self.budget;
-                    self.state = if self.remaining <= 0 {
-                        self.begin_forcing()
+                if advance_matcher(&self.start_tokens, &mut regs.start_pos, token) {
+                    regs.remaining = self.budget;
+                    regs.state = if regs.remaining <= 0 {
+                        self.begin_forcing_regs(regs)
                     } else {
                         ReasoningBudgetState::Counting
                     };
                 }
             }
             ReasoningBudgetState::Counting | ReasoningBudgetState::WaitingUtf8 => {
-                if self.end_matcher.advance(token) {
-                    self.state = ReasoningBudgetState::Done;
+                if advance_matcher(&self.end_tokens, &mut regs.end_pos, token) {
+                    regs.state = ReasoningBudgetState::Done;
                 } else {
                     let utf8_complete = match &self.vocab {
                         None => true,
                         Some(vocab) => utf8_is_complete(vocab.piece(token)),
                     };
-                    if self.state == ReasoningBudgetState::WaitingUtf8 {
+                    if regs.state == ReasoningBudgetState::WaitingUtf8 {
                         if utf8_complete {
-                            self.state = self.begin_forcing();
+                            regs.state = self.begin_forcing_regs(regs);
                         }
                     } else {
-                        self.remaining -= 1;
-                        if self.remaining <= 0 {
-                            self.state = if utf8_complete {
-                                self.begin_forcing()
+                        regs.remaining -= 1;
+                        if regs.remaining <= 0 {
+                            regs.state = if utf8_complete {
+                                self.begin_forcing_regs(regs)
                             } else {
-                                self.end_matcher.reset();
+                                regs.end_pos = 0;
                                 ReasoningBudgetState::WaitingUtf8
                             };
                         }
@@ -287,19 +321,19 @@ impl ReasoningBudgetSampler {
                 }
             }
             ReasoningBudgetState::Forcing => {
-                self.force_pos += 1;
-                if self.force_pos >= self.forced_tokens.len() {
-                    self.state = ReasoningBudgetState::Done;
+                regs.force_pos += 1;
+                if regs.force_pos >= self.forced_tokens.len() {
+                    regs.state = ReasoningBudgetState::Done;
                 }
             }
             ReasoningBudgetState::Done => {
                 // Re-arm on a new start tag: a response may open several reasoning
                 // blocks, and each gets a fresh budget window.
-                if self.start_matcher.advance(token) {
-                    self.remaining = self.budget;
-                    self.end_matcher.reset();
-                    self.state = if self.remaining <= 0 {
-                        self.begin_forcing()
+                if advance_matcher(&self.start_tokens, &mut regs.start_pos, token) {
+                    regs.remaining = self.budget;
+                    regs.end_pos = 0;
+                    regs.state = if regs.remaining <= 0 {
+                        self.begin_forcing_regs(regs)
                     } else {
                         ReasoningBudgetState::Counting
                     };
@@ -310,22 +344,24 @@ impl ReasoningBudgetSampler {
 
     /// Enters the forcing state, or goes straight to `Done` when there is nothing to
     /// force.
-    fn begin_forcing(&mut self) -> ReasoningBudgetState {
+    fn begin_forcing_regs(&self, regs: &mut BudgetRegisters) -> ReasoningBudgetState {
         if self.forced_tokens.is_empty() {
             return ReasoningBudgetState::Done;
         }
-        self.force_pos = 0;
-        self.end_matcher.reset();
+        regs.force_pos = 0;
+        regs.end_pos = 0;
         ReasoningBudgetState::Forcing
     }
 
     /// Resets to the initial passthrough state.
     pub fn reset(&mut self) {
-        self.state = ReasoningBudgetState::Idle;
-        self.remaining = self.budget;
-        self.start_matcher.reset();
-        self.end_matcher.reset();
-        self.force_pos = 0;
+        self.regs = BudgetRegisters {
+            remaining: self.budget,
+            state: ReasoningBudgetState::Idle,
+            start_pos: 0,
+            end_pos: 0,
+            force_pos: 0,
+        };
     }
 }
 

@@ -117,6 +117,32 @@ impl DefaultSamplingConfig {
         if self.reasoning_budget < -1 {
             return Err("--reasoning-budget must be >= -1".to_owned());
         }
+        if self
+            .reasoning_budget_message
+            .contains(concat!("<", "think", ">"))
+            || self
+                .reasoning_budget_message
+                .contains(concat!("</", "think", ">"))
+        {
+            return Err(
+                "--reasoning-budget-message must not contain the reasoning delimiter tags"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_for_dialect(&self, dialect: &dyn ChatDialect) -> Result<(), String> {
+        let think_open = dialect.think_open_tag();
+        let think_close = dialect.tool_call_grammar().think_close_tag();
+        if self.reasoning_budget_message.contains(think_open)
+            || self.reasoning_budget_message.contains(think_close)
+        {
+            return Err(
+                "--reasoning-budget-message must not contain the reasoning delimiter tags"
+                    .to_owned(),
+            );
+        }
         Ok(())
     }
 }
@@ -555,6 +581,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let (arch, checkpoint) = ModelCheckpoint::open(gguf_path)?;
     let _ = registry.resolve(&arch)?;
     let dialect = select_chat_dialect(&arch)?;
+    default_sampling.validate_for_dialect(dialect.as_ref())?;
     let page_bytes = u64::try_from(fwe_expert_store::page_size()?.bytes())?;
     let model_weights = signals::weights_identity(&checkpoint, page_bytes)?;
     let LoadedEngine {

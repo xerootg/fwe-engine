@@ -2147,9 +2147,8 @@ impl SchemaConverter {
         Ok(())
     }
 
-    /// Resolves every internal `#/` JSON-Pointer `$ref` of `schema`, recording the
-    /// referenced (sub)schemas. Pointers always walk the root document, as in the
-    /// reference; external URIs are unsupported.
+    /// Prefixes every internal `#/` JSON-Pointer `$ref` in `node` with `url` so
+    /// multiple schemas sharing one converter keep distinct reference namespaces.
     fn prefix_internal_refs(
         node: &mut OrderedJson,
         url: &str,
@@ -2187,6 +2186,9 @@ impl SchemaConverter {
         }
     }
 
+    /// Resolves every internal `#/` JSON-Pointer `$ref` of `schema`, recording the
+    /// referenced (sub)schemas. Pointers always walk the root document, as in the
+    /// reference; external URIs are unsupported.
     fn resolve_refs(
         &mut self,
         schema: &mut OrderedJson,
@@ -2525,16 +2527,10 @@ impl SchemaInfo {
         }
     }
 
-    /// Resolves the `$ref`s of `schema` in place.
-    #[allow(dead_code)]
-    pub fn resolve_refs(&mut self, schema: &mut OrderedJson) -> Result<(), JsonSchemaError> {
-        self.converter.resolve_refs(schema, "", 0)
-    }
-
-    /// Resolves the `$ref`s of `schema` under `scope` (matching
-    /// [`GrammarBuilder::resolve_refs_scoped`] when `schema` has not yet been prefixed,
-    /// or walking an already-prefixed `schema` when called after the builder).
-    pub(crate) fn resolve_already_scoped_refs(
+    /// Resolves the `$ref`s of `schema` under `scope` without mutating `schema`
+    /// (`scope = ""` walks standard `#/` pointers; a non-empty `scope` walks pointers
+    /// previously prefixed by [`GrammarBuilder::resolve_refs_scoped`]).
+    pub(crate) fn resolve_scoped_refs(
         &mut self,
         schema: &OrderedJson,
         scope: &str,

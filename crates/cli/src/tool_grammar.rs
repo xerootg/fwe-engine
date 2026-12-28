@@ -116,7 +116,7 @@ pub(crate) fn build_tool_call_grammar(
         },
         GrammarOptions::default(),
     )
-    .map_err(|err| tool_grammar_error("tool grammar", err))
+    .map_err(|err| tool_grammar_error("tool grammar", None, err))
 }
 
 /// Finds the function tool named `name` in `tools` (either the OpenAI wrapper shape
@@ -142,29 +142,34 @@ fn add_tool_rule(
     let mut params = match function.get("parameters") {
         None | Some(Value::Null) => OrderedJson::Object(Arc::new(Vec::new())),
         Some(value) if value.is_object() => OrderedJson::from_serde_value(value, 0)
-            .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), err))?,
+            .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), None, err))?,
         Some(_) => return Err(format!("tool `{name}` parameters must be a JSON object")),
     };
     GrammarBuilder::validate_keyword_types(&params)
-        .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), err))?;
+        .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), None, err))?;
     let scope = format!("tool-{idx}");
     builder
         .resolve_refs_scoped(&mut params, &scope)
-        .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), err))?;
+        .map_err(|err| {
+            tool_grammar_error(&format!("tool `{name}` parameters"), Some(&scope), err)
+        })?;
     let mut schema_info = SchemaInfo::new();
     schema_info
-        .resolve_already_scoped_refs(&params, &scope)
-        .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), err))?;
-    let effective = schema_info
-        .deref_root(&params)
-        .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), err))?;
+        .resolve_scoped_refs(&params, &scope)
+        .map_err(|err| {
+            tool_grammar_error(&format!("tool `{name}` parameters"), Some(&scope), err)
+        })?;
+    let effective = schema_info.deref_root(&params).map_err(|err| {
+        tool_grammar_error(&format!("tool `{name}` parameters"), Some(&scope), err)
+    })?;
     if !effective.is_object() {
         return Err(format!(
             "tool `{name}` parameters must resolve to a JSON object"
         ));
     }
-    GrammarBuilder::validate_keyword_types(effective)
-        .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), err))?;
+    GrammarBuilder::validate_keyword_types(effective).map_err(|err| {
+        tool_grammar_error(&format!("tool `{name}` parameters"), Some(&scope), err)
+    })?;
 
     if let Some(schema_type) = effective.get("type").filter(|v| !v.is_null()) {
         let allows_object = match schema_type {
@@ -229,9 +234,9 @@ fn add_tool_rule(
     let mut required_rules = Vec::new();
     let mut optional_rules = Vec::new();
     for (pidx, (prop_name, prop_schema)) in properties.iter().enumerate() {
-        builder
-            .check_budget()
-            .map_err(|err| tool_grammar_error(&format!("tool `{name}` parameters"), err))?;
+        builder.check_budget().map_err(|err| {
+            tool_grammar_error(&format!("tool `{name}` parameters"), Some(&scope), err)
+        })?;
         let value_rule =
             add_value_rule(builder, idx, pidx, prop_schema, &schema_info, value_close)?;
         let block = builder.add_rule(
@@ -292,8 +297,9 @@ fn add_value_rule(
     schema_info: &SchemaInfo,
     value_close: &str,
 ) -> Result<String, String> {
+    let scope = format!("tool-{idx}");
     GrammarBuilder::validate_keyword_types(schema)
-        .map_err(|err| tool_grammar_error("tool parameter schema", err))?;
+        .map_err(|err| tool_grammar_error("tool parameter schema", Some(&scope), err))?;
     if schema_info.resolves_to_string(schema) {
         if let Some(value) = schema.get("const").and_then(OrderedJson::as_str) {
             return Ok(gbnf_format_literal(value));
@@ -319,7 +325,7 @@ fn add_value_rule(
     } else {
         builder
             .add_schema(&format!("tool-{idx}-arg-{pidx}-schema"), schema, 0)
-            .map_err(|err| tool_grammar_error("tool parameter schema", err))
+            .map_err(|err| tool_grammar_error("tool parameter schema", Some(&scope), err))
     }
 }
 
@@ -465,9 +471,14 @@ fn add_until_rule(
     add_checked(builder, base, &root_rule)
 }
 
-/// Wraps a conversion failure with the part of the request it came from.
-fn tool_grammar_error(part: &str, err: JsonSchemaError) -> String {
-    format!("invalid {part}: {err}")
+/// Wraps a conversion failure with the part of the request it came from, stripping any
+/// internal per-tool `$ref` namespace prefix so error messages report `#/…` pointers.
+fn tool_grammar_error(part: &str, scope: Option<&str>, err: JsonSchemaError) -> String {
+    let message = match scope {
+        Some(s) if !s.is_empty() => err.message.replace(&format!("{s}#/"), "#/"),
+        _ => err.message,
+    };
+    format!("invalid {part}: {message}")
 }
 
 #[cfg(test)]
@@ -694,7 +705,8 @@ mod tests {
             ))
         )?);
 
-        // Circular top-level `$ref` fails cleanly as a conversion error.
+        // Circular top-level `$ref` fails cleanly as a conversion error and reports the
+        // client-visible `#/$defs/A` pointer rather than the internal tool scope.
         let cycle = [json!({
             "type": "function",
             "function": {
@@ -705,16 +717,135 @@ mod tests {
                 }
             }
         })];
+        let Err(cycle_err) = build_tool_call_grammar(
+            &cycle,
+            &["loop_tool".to_owned()],
+            &ToolCallGrammar::CHATML,
+            false,
+            None,
+        ) else {
+            return Err("circular top-level $ref must fail".into());
+        };
         assert!(
-            build_tool_call_grammar(
-                &cycle,
-                &["loop_tool".to_owned()],
-                &ToolCallGrammar::CHATML,
-                false,
-                None,
-            )
-            .is_err()
+            cycle_err.contains("#/$defs/A") && !cycle_err.contains("tool-0"),
+            "unexpected cycle error text: {cycle_err}"
         );
+
+        // Colliding object-typed `$defs` across tools (plus `$ref` inside an `anyOf`
+        // array) keep distinct rule names and schemas: `obj_a` takes `{"k": integer}` or
+        // `null`, while `obj_b` takes `{"k": boolean}` only.
+        let obj_tools = [
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "obj_a",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "p": {"anyOf": [{"$ref": "#/$defs/Payload"}, {"type": "null"}]}
+                        },
+                        "required": ["p"],
+                        "additionalProperties": false,
+                        "$defs": {
+                            "Payload": {
+                                "type": "object",
+                                "properties": {"k": {"type": "integer"}},
+                                "required": ["k"],
+                                "additionalProperties": false
+                            }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "obj_b",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"p": {"$ref": "#/$defs/Payload"}},
+                        "required": ["p"],
+                        "additionalProperties": false,
+                        "$defs": {
+                            "Payload": {
+                                "type": "object",
+                                "properties": {"k": {"type": "boolean"}},
+                                "required": ["k"],
+                                "additionalProperties": false
+                            }
+                        }
+                    }
+                }
+            }),
+        ];
+        let obj_gbnf = build_tool_call_grammar(
+            &obj_tools,
+            &["obj_a".to_owned(), "obj_b".to_owned()],
+            &ToolCallGrammar::CHATML,
+            false,
+            None,
+        )?;
+        assert!(matches_grammar(
+            &obj_gbnf,
+            &vocab,
+            &wrap(&format!(
+                "<function=obj_a>\n<parameter=p>{{\"k\": 7}}{p_close}\n</function>"
+            ))
+        )?);
+        assert!(matches_grammar(
+            &obj_gbnf,
+            &vocab,
+            &wrap(&format!(
+                "<function=obj_a>\n<parameter=p>null{p_close}\n</function>"
+            ))
+        )?);
+        assert!(!matches_grammar(
+            &obj_gbnf,
+            &vocab,
+            &wrap(&format!(
+                "<function=obj_a>\n<parameter=p>{{\"k\": true}}{p_close}\n</function>"
+            ))
+        )?);
+        assert!(matches_grammar(
+            &obj_gbnf,
+            &vocab,
+            &wrap(&format!(
+                "<function=obj_b>\n<parameter=p>{{\"k\": true}}{p_close}\n</function>"
+            ))
+        )?);
+        assert!(!matches_grammar(
+            &obj_gbnf,
+            &vocab,
+            &wrap(&format!(
+                "<function=obj_b>\n<parameter=p>{{\"k\": 7}}{p_close}\n</function>"
+            ))
+        )?);
+
+        // Top-level `$ref` targets that resolve to a boolean schema (`true`) or to a
+        // non-object `type` (`"string"`) fail validation rather than degrading to stubs.
+        for bad_target in [json!(true), json!({"type": "string"})] {
+            let bad_tools = [json!({
+                "type": "function",
+                "function": {
+                    "name": "bad_top",
+                    "parameters": {
+                        "$ref": "#/$defs/Target",
+                        "$defs": {"Target": bad_target}
+                    }
+                }
+            })];
+            assert!(
+                build_tool_call_grammar(
+                    &bad_tools,
+                    &["bad_top".to_owned()],
+                    &ToolCallGrammar::CHATML,
+                    false,
+                    None,
+                )
+                .is_err(),
+                "non-object top-level $ref target must fail"
+            );
+        }
         Ok(())
     }
 

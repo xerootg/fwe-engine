@@ -5431,6 +5431,8 @@ fn cmd_serve_rejects_invalid_sampling_defaults_before_the_model_loads() -> TestR
         vec!["--frequency-penalty", "3"],
         vec!["--presence-penalty", "-2.5"],
         vec!["--reasoning-budget", "-2"],
+        vec!["--reasoning-budget-message", concat!("</", "think", ">")],
+        vec!["--reasoning-budget-message", concat!("<", "think", ">")],
     ] {
         let mut args = vec!["/nonexistent/model.gguf".to_owned()];
         args.extend(flags.iter().map(|flag| (*flag).to_owned()));
@@ -6493,38 +6495,188 @@ fn slot_speculation_gates_constraints_and_stays_lossless_on_lazy_tool_grammars()
         "lazy grammar on ModelSlot must not constrain pre-trigger tokens to <tool_call>"
     );
 
-    // Also test a lazy trigger that fires mid-stream on `first_byte`: speculation truncates
-    // cleanly at the trigger and constrains the remaining bytes identically to `plain_slot`.
-    let mid_gbnf = format!(
-        "root ::= {} \"OK\"",
-        crate::json_schema::gbnf_format_literal(&(first_byte as char).to_string())
-    );
-    let mid_compiled = Arc::new(fwe_runtime::grammar::Grammar::compile(
-        &mid_gbnf, "root", None,
-    )?);
-    let make_mid_req = || GenerationRequest {
-        prompt_tokens: prompt_tokens.clone(),
-        max_tokens: 6,
-        sampling: SamplingParams::default(),
-        splitter: crate::chat::StreamContentSplitter::new(
-            false,
-            false,
-            Vec::new(),
-            crate::chat::ToolParamSchemas::new(),
-            1,
-            crate::chat::ToolCallGrammar::CHATML,
-        ),
-        grammar: Some(Arc::clone(&mid_compiled)),
-        grammar_trigger: Some(vec![vec![first_byte]]),
-        logit_bias: Vec::new(),
-        reasoning_budget: None,
-    };
-    let (_, mid_spec_c, _) = run_slot(&mut spec_slot, make_mid_req())?;
-    let (_, mid_plain_c, _) = run_slot(&mut plain_slot, make_mid_req())?;
-    assert_eq!(mid_spec_c, mid_plain_c);
+    // Speculative parity sweep across MTP + n-gram (`spec_slot`), n-gram-only
+    // (`ngram_slot`, where early steps have `m == 0` inside `decode_speculative`), and
+    // non-speculative (`plain_slot`):
+    // 1. Lazy triggers firing at mid-stream positions >= 1 (after speculative drafting is
+    //    active) truncate the batch at the trigger and mask post-trigger tokens identically.
+    // 2. Reasoning budgets >= 8 count down across speculative verify batches into forcing.
+    // 3. Started-in-think runs suppress lazy triggers that appear inside the reasoning
+    //    tokens and fire them only in post-`</think>` content.
+    let (_dir_n, mut ngram_slot, _) = synthetic_qwen4_slot(SlotSettings {
+        max_seq_len: 512,
+        use_mtp: false,
+        spec_ngram: 2,
+        spec_draft_max: Some(6),
+    })?;
+    let (_, _, _) = run_slot(
+        &mut plain_slot,
+        GenerationRequest {
+            reasoning_budget: None,
+            ..synthetic_chat_request(&tokenizer, false, -1, "", 40)?
+        },
+    )?;
+    let baseline_tokens = plain_slot
+        .committed_tokens(0)
+        .ok_or("missing baseline committed tokens")?[prompt_tokens.len()..]
+        .to_vec();
+    let mut seen_pieces = std::collections::BTreeSet::new();
+    let mut mid_triggers = Vec::new();
+    for (pos, &tok_id) in baseline_tokens.iter().enumerate() {
+        let piece = tokenizer.decode_token_bytes(tok_id, false)?;
+        let is_first = seen_pieces.insert(piece.clone());
+        // Any non-empty piece without NUL that ends on a complete UTF-8 boundary leaves
+        // zero pending continuation bytes after `<[tok_id]>`, so `"OK"` immediately follows.
+        if pos >= 1
+            && is_first
+            && !piece.is_empty()
+            && !piece.contains(&0)
+            && fwe_runtime::reasoning_budget::utf8_is_complete(&piece)
+        {
+            mid_triggers.push((pos, tok_id, piece));
+        }
+    }
     assert!(
-        mid_spec_c.ends_with("OK"),
-        "post-trigger tokens must obey the lazy grammar on a speculative slot, got {mid_spec_c:?}"
+        mid_triggers.len() >= 4,
+        "expected >= 4 distinct mid-stream trigger token positions, got {mid_triggers:?}"
+    );
+    let mut saw_spec_drafts_on_trigger = false;
+    for (pos, tok_id, trig_piece) in mid_triggers.into_iter().take(12) {
+        let mid_gbnf = format!("root ::= <[{tok_id}]> \"OK\"");
+        let mid_compiled = Arc::new(fwe_runtime::grammar::Grammar::compile(
+            &mid_gbnf, "root", None,
+        )?);
+        let cap_tokens = pos + 4;
+        let make_mid_req = || GenerationRequest {
+            prompt_tokens: prompt_tokens.clone(),
+            max_tokens: cap_tokens,
+            sampling: SamplingParams::default(),
+            splitter: crate::chat::StreamContentSplitter::new(
+                false,
+                false,
+                Vec::new(),
+                crate::chat::ToolParamSchemas::new(),
+                1,
+                crate::chat::ToolCallGrammar::CHATML,
+            ),
+            grammar: Some(Arc::clone(&mid_compiled)),
+            grammar_trigger: Some(vec![trig_piece.clone()]),
+            logit_bias: Vec::new(),
+            reasoning_budget: None,
+        };
+        let (_, spec_mid_c, spec_mid_drafts) = run_slot(&mut spec_slot, make_mid_req())?;
+        let (_, ng_mid_c, _) = run_slot(&mut ngram_slot, make_mid_req())?;
+        let (_, plain_mid_c, _) = run_slot(&mut plain_slot, make_mid_req())?;
+        if pos >= 2 && spec_mid_drafts > 0 {
+            saw_spec_drafts_on_trigger = true;
+        }
+        assert_eq!(
+            spec_mid_c, plain_mid_c,
+            "MTP+ngram trigger mismatch at pos={pos} tok={tok_id}"
+        );
+        assert_eq!(
+            ng_mid_c, plain_mid_c,
+            "ngram-only trigger mismatch at pos={pos} tok={tok_id}"
+        );
+        assert!(
+            spec_mid_c.ends_with("OK"),
+            "post-trigger tokens must obey the lazy grammar at pos={pos}, got {spec_mid_c:?}"
+        );
+    }
+    assert!(
+        saw_spec_drafts_on_trigger,
+        "mid-stream lazy trigger sweep must exercise active speculative drafting"
+    );
+
+    for (budget, msg) in [(8, ""), (9, "x"), (11, ""), (15, "x"), (20, "")] {
+        let (spec_br, spec_bc, b_drafts) = run_slot(
+            &mut spec_slot,
+            synthetic_chat_request(&tokenizer, true, budget, msg, 32)?,
+        )?;
+        let (ng_br, ng_bc, _) = run_slot(
+            &mut ngram_slot,
+            synthetic_chat_request(&tokenizer, true, budget, msg, 32)?,
+        )?;
+        let (plain_br, plain_bc, _) = run_slot(
+            &mut plain_slot,
+            synthetic_chat_request(&tokenizer, true, budget, msg, 32)?,
+        )?;
+        assert!(
+            b_drafts > 0,
+            "budget={budget} must draft speculatively before forcing"
+        );
+        assert_eq!((spec_br, spec_bc), (plain_br.clone(), plain_bc.clone()));
+        assert_eq!((ng_br, ng_bc), (plain_br, plain_bc));
+    }
+
+    let think_req_base = synthetic_chat_request(&tokenizer, true, 10, "", 36)?;
+    let think_prompt_len = think_req_base.prompt_tokens.len();
+    let _ = run_slot(&mut plain_slot, think_req_base)?;
+    let think_committed = plain_slot
+        .committed_tokens(0)
+        .ok_or("missing think committed tokens")?[think_prompt_len..]
+        .to_vec();
+    let think_close_bytes = concat!("</", "think", ">").as_bytes();
+    let mut think_candidates = Vec::new();
+    for (idx, &tok_id) in think_committed.iter().enumerate() {
+        let piece = tokenizer.decode_token_bytes(tok_id, false)?;
+        if !piece.is_empty()
+            && !piece.contains(&0)
+            && fwe_runtime::reasoning_budget::utf8_is_complete(&piece)
+            && !piece.iter().any(|b| think_close_bytes.contains(b))
+            && !think_candidates.iter().any(|&(_, id, _)| id == tok_id)
+        {
+            think_candidates.push((idx, tok_id, piece));
+        }
+    }
+    // Include both early reasoning-window tokens (`idx < 10`) and post-`</think>` content
+    // tokens (`idx >= 18`, where the trigger must fire in content and append `"OK"`).
+    let mut selected_think: Vec<(usize, u32, Vec<u8>)> = think_candidates
+        .iter()
+        .filter(|(idx, _, _)| *idx < 10)
+        .take(4)
+        .cloned()
+        .collect();
+    selected_think.extend(
+        think_candidates
+            .into_iter()
+            .filter(|(idx, _, _)| *idx >= 18)
+            .take(4),
+    );
+    assert!(
+        selected_think.iter().any(|(idx, _, _)| *idx < 10)
+            && selected_think.iter().any(|(idx, _, _)| *idx >= 18),
+        "expected trigger tokens in both reasoning and content: {think_committed:?}"
+    );
+    let mut saw_content_fire = false;
+    for (_, tok_id, trig_piece) in selected_think {
+        let lazy_gbnf = format!("root ::= <[{tok_id}]> \"OK\"");
+        let lazy_compiled = Arc::new(fwe_runtime::grammar::Grammar::compile(
+            &lazy_gbnf, "root", None,
+        )?);
+        let make_think_lazy = || -> Result<GenerationRequest, Box<dyn std::error::Error>> {
+            let mut req = synthetic_chat_request(&tokenizer, true, 10, "", 40)?;
+            req.grammar = Some(Arc::clone(&lazy_compiled));
+            req.grammar_trigger = Some(vec![trig_piece.clone()]);
+            Ok(req)
+        };
+        let (sr, sc, sd) = run_slot(&mut spec_slot, make_think_lazy()?)?;
+        let (nr, nc, _) = run_slot(&mut ngram_slot, make_think_lazy()?)?;
+        let (pr, pc, _) = run_slot(&mut plain_slot, make_think_lazy()?)?;
+        assert!(sd > 0);
+        assert_eq!((sr.clone(), sc.clone()), (pr.clone(), pc.clone()));
+        assert_eq!((nr, nc), (pr, pc));
+        assert!(
+            !sr.ends_with("OK"),
+            "lazy trigger inside reasoning must stay suppressed, got reasoning={sr:?}"
+        );
+        if sc.ends_with("OK") {
+            saw_content_fire = true;
+        }
+    }
+    assert!(
+        saw_content_fire,
+        "at least one post-reasoning content trigger must fire and emit OK"
     );
     Ok(())
 }

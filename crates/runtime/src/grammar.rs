@@ -1715,6 +1715,10 @@ impl GrammarSampler {
     /// Returns the earliest index in `drafts` whose acceptance would fire this lazy
     /// grammar's trigger (accounting for `reasoning_budget` suppression across `drafts`),
     /// or `None` when the grammar is already active or none of `drafts` triggers it.
+    ///
+    /// Simulates the budget on the stack through [`ReasoningBudgetSampler::cursor`] and
+    /// inspects only the trailing overlap of `trigger_buffer` that can span a boundary
+    /// into `drafts`, keeping per-step work independent of prior prose length.
     #[must_use]
     pub fn first_trigger_step(
         &self,
@@ -1724,17 +1728,42 @@ impl GrammarSampler {
         if !self.awaiting_trigger {
             return None;
         }
-        let mut rb = reasoning_budget.cloned();
-        let mut buf = if self.trigger_patterns.is_empty() {
-            Vec::new()
+        let mut rb = reasoning_budget.map(crate::reasoning_budget::ReasoningBudgetSampler::cursor);
+        let tail = if self.trigger_patterns.is_empty() {
+            &[][..]
         } else {
-            self.trigger_buffer.clone()
+            let max_overlap = self
+                .trigger_patterns
+                .iter()
+                .map(|p| p.len().saturating_sub(1))
+                .max()
+                .unwrap_or(0);
+            let tail_start = self.trigger_buffer.len().saturating_sub(max_overlap);
+            &self.trigger_buffer[tail_start..]
         };
+        let draft_bytes: usize = if self.trigger_patterns.is_empty() {
+            0
+        } else {
+            drafts.iter().map(|&t| self.vocab.piece(t).len()).sum()
+        };
+        let mut stack_buf = [0u8; 256];
+        let mut heap_buf = Vec::new();
+        let needed = tail.len().saturating_add(draft_bytes);
+        let use_stack = needed <= stack_buf.len();
+        let mut len = tail.len();
+        if !self.trigger_patterns.is_empty() {
+            if use_stack {
+                stack_buf[..len].copy_from_slice(tail);
+            } else {
+                heap_buf.reserve_exact(needed);
+                heap_buf.extend_from_slice(tail);
+            }
+        }
         for (i, &tok) in drafts.iter().enumerate() {
             let apply_grammar = !(self.lazy
                 && rb
                     .as_ref()
-                    .is_some_and(crate::reasoning_budget::ReasoningBudgetSampler::is_active));
+                    .is_some_and(crate::reasoning_budget::ReasoningBudgetCursor::is_active));
             if let Some(rb) = rb.as_mut() {
                 rb.accept(tok);
             }
@@ -1745,11 +1774,19 @@ impl GrammarSampler {
                 return Some(i);
             }
             if !self.trigger_patterns.is_empty() {
-                buf.extend_from_slice(self.vocab.piece(tok));
+                let piece = self.vocab.piece(tok);
+                let window = if use_stack {
+                    stack_buf[len..len + piece.len()].copy_from_slice(piece);
+                    len += piece.len();
+                    &stack_buf[..len]
+                } else {
+                    heap_buf.extend_from_slice(piece);
+                    heap_buf.as_slice()
+                };
                 if self
                     .trigger_patterns
                     .iter()
-                    .any(|pattern| find_subslice(&buf, pattern).is_some())
+                    .any(|pattern| find_subslice(window, pattern).is_some())
                 {
                     return Some(i);
                 }
@@ -3472,6 +3509,85 @@ mod tests {
             assert!(match_string(nested_tail, ok.as_bytes())?);
         }
         assert!(!match_string(nested_tail, b"z")?);
+        Ok(())
+    }
+
+    #[test]
+    fn first_trigger_step_handles_split_buffers_budget_transitions_and_token_triggers()
+    -> Result<(), GrammarError> {
+        use crate::reasoning_budget::{ReasoningBudgetSampler, ReasoningBudgetState};
+
+        let open_call = concat!("<", "tool_call", ">").as_bytes();
+        let close_think = concat!("</", "think", ">").as_bytes();
+        let vocab = byte_vocab(
+            &[
+                b"prose ",
+                b"<tool",
+                b"_ca",
+                b"ll>",
+                open_call,
+                close_think,
+                b"ok",
+            ],
+            &[],
+        )?;
+        let grammar = Arc::new(compile(&format!(
+            "root ::= \"{}\" \"ok\"",
+            concat!("<", "tool_call", ">")
+        ))?);
+
+        // Multi-token pattern split across pre-existing `trigger_buffer` bytes and
+        // incoming drafts, after long buffered prose: only the trailing overlap is
+        // needed, and scanning drafts leaves `sampler` unmutated.
+        let mut sampler = GrammarSampler::new_lazy(
+            Arc::clone(&grammar),
+            Arc::clone(&vocab),
+            &[],
+            &[open_call.to_vec()],
+        );
+        for _ in 0..100 {
+            sampler.accept(0)?;
+        }
+        sampler.accept(1)?;
+        assert!(sampler.is_awaiting_trigger());
+        assert_eq!(sampler.first_trigger_step(None, &[2, 3, 6]), Some(1));
+        assert!(sampler.is_awaiting_trigger());
+        assert_eq!(sampler.first_trigger_step(None, &[2, 0]), None);
+
+        // Reasoning-budget suppression and mid-batch natural close: draft 0 (`<tool_call>`)
+        // lands while `Counting` and stays suppressed, draft 1 (`</think>`) closes the
+        // reasoning block into `Done`, and draft 3 (`<tool_call>`) fires at index 3
+        // without mutating the underlying `ReasoningBudgetSampler`.
+        let fresh_sampler = GrammarSampler::new_lazy(
+            Arc::clone(&grammar),
+            Arc::clone(&vocab),
+            &[],
+            &[open_call.to_vec()],
+        );
+        let budget = ReasoningBudgetSampler::new_with_state(
+            Some(Arc::clone(&vocab)),
+            Vec::new(),
+            vec![5],
+            vec![5],
+            10,
+            ReasoningBudgetState::Counting,
+        );
+        assert_eq!(
+            fresh_sampler.first_trigger_step(Some(&budget), &[4, 5, 0, 4]),
+            Some(3)
+        );
+        assert_eq!(budget.state(), ReasoningBudgetState::Counting);
+        assert_eq!(budget.unconstrained_horizon(8), 8);
+
+        // Token-only triggers obey budget suppression and report the matching draft index
+        // once outside reasoning.
+        let tok_sampler = GrammarSampler::new_lazy(grammar, Arc::clone(&vocab), &[4], &[]);
+        assert_eq!(tok_sampler.first_trigger_step(Some(&budget), &[4, 0]), None);
+        assert_eq!(
+            tok_sampler.first_trigger_step(Some(&budget), &[4, 5, 0, 4]),
+            Some(3)
+        );
+        assert_eq!(tok_sampler.first_trigger_step(None, &[0, 4]), Some(1));
         Ok(())
     }
 }
