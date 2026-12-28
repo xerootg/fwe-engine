@@ -3222,23 +3222,40 @@ mod tests {
     fn deep_group_nesting_is_rejected_not_a_stack_overflow()
     -> Result<(), Box<dyn std::error::Error>> {
         // The parser recurses once per group; run on a 2 MiB stack (the server's
-        // connection-thread size) to prove a deep grammar answers with an error instead
-        // of overflowing, which would abort the process.
+        // connection-thread size) to prove the exact MAX_NESTING_DEPTH boundary, sibling
+        // depth resets, and a 5,000-deep grammar all behave without overflowing.
         let handle = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
-            .spawn(|| {
-                let depth = 5000;
-                let mut text = String::from("\nroot ::= ");
-                text.push_str(&"(".repeat(depth));
-                text.push_str("\"a\"");
-                text.push_str(&")".repeat(depth));
-                text.push('\n');
-                assert!(
-                    matches!(parse(&text), Err(GrammarError::Syntax { .. })),
-                    "deep nesting must be a syntax error"
-                );
+            .spawn(|| -> Result<(), GrammarError> {
+                let nested = |depth: usize| -> String {
+                    let mut text = String::from("\nroot ::= ");
+                    text.push_str(&"(".repeat(depth));
+                    text.push_str("\"a\"");
+                    text.push_str(&")".repeat(depth));
+                    text.push('\n');
+                    text
+                };
+                parse(&nested(MAX_NESTING_DEPTH))?;
+                for bad_depth in [MAX_NESTING_DEPTH + 1, 5000] {
+                    assert!(
+                        matches!(parse(&nested(bad_depth)), Err(GrammarError::Syntax { .. })),
+                        "depth {bad_depth} must be a syntax error"
+                    );
+                }
+
+                // Many sequential sibling groups have depth 1, so closing a group must
+                // decrement nesting_depth rather than accumulating across siblings.
+                let mut siblings = String::from("\nroot ::=");
+                for _ in 0..(MAX_NESTING_DEPTH + 64) {
+                    siblings.push_str(" (\"a\")");
+                }
+                siblings.push('\n');
+                parse(&siblings)?;
+                Ok(())
             })?;
-        handle.join().map_err(|_| "test thread panicked")?;
+        handle
+            .join()
+            .map_err(|_| -> Box<dyn std::error::Error> { "test thread panicked".into() })??;
         Ok(())
     }
 
@@ -3305,24 +3322,20 @@ mod tests {
 
     #[test]
     fn shared_prefix_alternates_survive_via_the_code_point_rewind() -> Result<(), GrammarError> {
-        let vocab = byte_vocab(&[b"a", b"b", b"c"], &[])?;
+        // Multi-character pieces force `reject_candidates_for_stack` to consume `'a'` on
+        // the first alternate (`"ab"`), reject `"ac"` and `"ad"` on `'b'`, and rewind the
+        // consumed code point (`off - 1`) before the second alternate (`"ac"`) runs — so
+        // both `"ab"` (token 0) and `"ac"` (token 1) survive while `"ad"` (token 2) is
+        // rejected.
+        let vocab = byte_vocab(&[b"ab", b"ac", b"ad"], &[])?;
         let grammar = Arc::new(compile("\nroot ::= \"ab\" | \"ac\"\n")?);
         let mut sampler = GrammarSampler::new(grammar, vocab);
         let mut candidates: Vec<(u32, f64)> = (0..3u32).map(|t| (t, 1.0)).collect();
         sampler.apply(&mut candidates)?;
         assert_eq!(
             candidates,
-            vec![(0, 1.0)],
-            "only the shared prefix continues"
-        );
-        sampler.accept(0)?;
-        let mut candidates: Vec<(u32, f64)> = (0..3u32).map(|t| (t, 1.0)).collect();
-        sampler.apply(&mut candidates)?;
-        assert_eq!(
-            candidates,
-            vec![(1, 1.0), (2, 1.0)],
-            "both continuations survive: the consumed code point is rewound before the \
-             alternates check"
+            vec![(0, 1.0), (1, 1.0)],
+            "both shared-prefix multi-character pieces survive via the code-point rewind"
         );
         Ok(())
     }
