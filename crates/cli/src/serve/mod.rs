@@ -530,7 +530,7 @@ fn start_http(
     tokenizer: Arc<BpeTokenizer>,
     dialect: Arc<dyn ChatDialect>,
 ) -> io::Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>)> {
-    let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_QUEUED_JOBS);
+    let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_CONCURRENT_CONNS);
     let slots = (0..cfg.parallel)
         .map(|_| Mutex::new(PublishedSlot::default()))
         .collect();
@@ -724,7 +724,7 @@ fn run_slot_worker(
             };
             admit_job(engine, shared, job, &mut active, &mut free);
         }
-        while open && (free > 0 || waiting.len() < MAX_QUEUED_JOBS) {
+        while open {
             let next = if active.is_empty() && waiting.is_empty() {
                 jobs.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
             } else {

@@ -20,7 +20,8 @@ use super::slot::{
     SlotPin, SlotSettings, StepStatus,
 };
 use super::{
-    InferenceJob, QueueTicket, ServerConfig, SharedState, StreamEvent, run_slot_worker, start_http,
+    InferenceJob, MAX_QUEUED_JOBS, QueueTicket, ServerConfig, SharedState, StreamEvent,
+    run_slot_worker, start_http,
 };
 use crate::chat::StreamContentSplitter;
 use crate::engine::{EngineHandle, EngineLoadOptions, load_engine};
@@ -4620,5 +4621,91 @@ fn apply_template_returns_the_rendered_prompt() -> TestResult {
         parsed["prompt"],
         json!("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
     );
+    Ok(())
+}
+
+/// A held queue at its bound does not hold back a pinned request's answer: the pin is
+/// refused as busy while every conversation still serves, and the held requests all run
+/// after (`§Slot pinning`).
+#[test]
+fn a_full_held_queue_does_not_hold_back_a_pinned_refusal() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["piece "; 20], Duration::from_millis(150), 1)?;
+    let addr = start(engine)?;
+    let slow = json!({
+        "messages": [{"role": "user", "content": "slow"}],
+        "max_tokens": 20,
+    });
+    let worker = std::thread::spawn(move || -> Result<String, String> {
+        exchange(addr, &post("/v1/chat/completions", &slow, Some(API_KEY)))
+            .map_err(|err| err.to_string())
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let busy_epoch;
+    loop {
+        let body = signals_now(addr)?;
+        if body["slots"][0]["state"] != "idle" {
+            busy_epoch = body["slots"][0]["epoch"].as_u64().ok_or("epoch")?;
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("the slot never went busy".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let held = |content: &str| -> Value {
+        json!({
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": 2,
+        })
+    };
+    let holders: Vec<_> = (0..MAX_QUEUED_JOBS)
+        .map(|n| {
+            let body = held(&format!("held request {n}"));
+            std::thread::spawn(move || -> Result<String, String> {
+                exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))
+                    .map_err(|err| err.to_string())
+            })
+        })
+        .collect();
+    // Every unpinned request the bound allows is held, and the worker has pulled them
+    // into its held list while the slot is still busy.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if signals_now(addr)?["queue_depth"].as_u64() == Some(MAX_QUEUED_JOBS as u64) {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("the queue never filled".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(350));
+    let started = Instant::now();
+    let instance = signals_now(addr)?["instance"].clone();
+    let pin = json!({
+        "messages": [{"role": "user", "content": "pinned"}],
+        "max_tokens": 2,
+        "fwe_slot": {"instance": instance, "id": 0, "epoch": busy_epoch},
+    });
+    let response = exchange(addr, &post("/v1/chat/completions", &pin, Some(API_KEY)))?;
+    let (status, text) = split_response(&response)?;
+    assert_eq!(status, 409, "{text}");
+    let parsed: Value = serde_json::from_str(text)?;
+    assert_eq!(parsed["error"]["code"], "slot_busy", "{text}");
+    assert!(
+        Instant::now() - started < Duration::from_secs(1),
+        "the pin was answered while the slot was still busy"
+    );
+    assert_eq!(
+        signals_now(addr)?["slots"][0]["epoch"].as_u64(),
+        Some(busy_epoch),
+        "the slot never moved: the refusal was not late"
+    );
+    // Every held request still runs once the slot frees.
+    worker.join().map_err(|_| "worker thread panicked")??;
+    for handle in holders {
+        let text = handle.join().map_err(|_| "held thread panicked")??;
+        assert_eq!(split_response(&text)?.0, 200, "{text}");
+    }
     Ok(())
 }
