@@ -65,6 +65,51 @@ impl OrderedJson {
         })
     }
 
+    /// Converts a parsed `serde_json::Value` into [`OrderedJson`] directly without
+    /// serializing and re-parsing, bounded by [`MAX_SCHEMA_DEPTH`].
+    pub(crate) fn from_serde_value(
+        value: &serde_json::Value,
+        depth: usize,
+    ) -> Result<Self, JsonSchemaError> {
+        if depth > MAX_SCHEMA_DEPTH {
+            return Err(JsonSchemaError {
+                message: format!("schema nests deeper than {MAX_SCHEMA_DEPTH} levels"),
+            });
+        }
+        match value {
+            serde_json::Value::Null => Ok(Self::Null),
+            serde_json::Value::Bool(b) => Ok(Self::Bool(*b)),
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Ok(Self::Int(i))
+                } else if let Some(u) = n.as_u64() {
+                    Ok(Self::Uint(u))
+                } else if let Some(f) = n.as_f64() {
+                    Ok(Self::Float(f))
+                } else {
+                    Err(JsonSchemaError {
+                        message: format!("unsupported JSON number: {n}"),
+                    })
+                }
+            }
+            serde_json::Value::String(s) => Ok(Self::String(Arc::from(s.as_str()))),
+            serde_json::Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(Self::from_serde_value(item, depth + 1)?);
+                }
+                Ok(Self::Array(Arc::new(out)))
+            }
+            serde_json::Value::Object(map) => {
+                let mut out = Vec::with_capacity(map.len());
+                for (k, v) in map {
+                    out.push((k.clone(), Self::from_serde_value(v, depth + 1)?));
+                }
+                Ok(Self::Object(Arc::new(out)))
+            }
+        }
+    }
+
     /// The member `key` of an object, if present.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Self> {
@@ -518,8 +563,22 @@ fn is_reserved_name(name: &str) -> bool {
         || STRING_FORMAT_RULES.iter().any(|(n, _)| *n == name)
 }
 
+/// Escapes one character for a GBNF character class, using only the escapes the GBNF
+/// parser accepts (hex forms for the specials the parser has no named escape for, so `-`
+/// cannot form an accidental range and `^` cannot empty a negated class).
+pub(crate) fn class_escape(c: char) -> String {
+    match c {
+        ']' => "\\]".to_owned(),
+        '\\' => "\\\\".to_owned(),
+        '-' => "\\x2D".to_owned(),
+        '^' => "\\x5E".to_owned(),
+        '"' => "\\\"".to_owned(),
+        c if (c as u32) < 0x20 || (c as u32) == 0x7F => format!("\\x{:02X}", c as u32),
+        c => c.to_string(),
+    }
+}
+
 /// Escapes a literal for a GBNF quoted string.
-#[allow(dead_code)] // exposed for the upcoming tool-call grammar builders
 pub fn gbnf_format_literal(literal: &str) -> String {
     let mut escaped = String::with_capacity(literal.len());
     for c in literal.chars() {
@@ -1442,24 +1501,6 @@ impl SchemaConverter {
 
         let char_rule = self.add_known_primitive("char");
 
-        // Escapes one character for a GBNF character class, using only the escapes the
-        // GBNF parser accepts (hex forms for the specials the parser has no named escape
-        // for, so `-` cannot form an accidental range and `^` cannot empty a negated
-        // class).
-        fn class_escape(c: char) -> String {
-            match c {
-                ']' => "\\]".to_owned(),
-                '\\' => "\\\\".to_owned(),
-                '-' => "\\x2D".to_owned(),
-                '^' => "\\x5E".to_owned(),
-                '"' => "\\\"".to_owned(),
-                c if (c as u32) < 0x20 || (c as u32) == 0x7F => {
-                    format!("\\x{:02X}", c as u32)
-                }
-                c => c.to_string(),
-            }
-        }
-
         fn visit(
             node: &TrieNode,
             char_rule: &str,
@@ -2340,9 +2381,22 @@ pub struct GrammarBuilder<'a> {
 
 impl GrammarBuilder<'_> {
     /// Registers `rule` under `name` (collision-suffixed) and returns its final name.
-    #[allow(dead_code)] // exposed for the upcoming tool-call grammar builders
     pub fn add_rule(&mut self, name: &str, rule: &str) -> String {
         self.converter.add_rule(name, rule)
+    }
+
+    /// Fails fast if the converter has already hit its rule, byte, or visit budget.
+    pub(crate) fn check_budget(&self) -> Result<(), JsonSchemaError> {
+        if self.converter.budget_exceeded {
+            self.converter.check_errors()?;
+        }
+        Ok(())
+    }
+
+    /// Validates the structural keyword types on `schema` when `visit` is bypassed (for
+    /// example on tool parameter wrappers or raw string parameter rules).
+    pub(crate) fn validate_keyword_types(schema: &OrderedJson) -> Result<(), JsonSchemaError> {
+        SchemaConverter::validate_schema_keyword_types(schema)
     }
 
     /// Visits `schema` as rule `name` (`"root"` and `""` both denote the root).
@@ -2396,7 +2450,6 @@ pub fn json_schema_to_grammar(schema: &OrderedJson) -> Result<String, JsonSchema
 }
 
 /// Probes a resolved schema for structural information.
-#[allow(dead_code)] // exposed for the upcoming tool-call grammar builders
 pub struct SchemaInfo {
     converter: SchemaConverter,
 }
@@ -2408,7 +2461,6 @@ impl Default for SchemaInfo {
 }
 
 impl SchemaInfo {
-    #[allow(dead_code)] // exposed for the upcoming tool-call grammar builders
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -2417,13 +2469,11 @@ impl SchemaInfo {
     }
 
     /// Resolves the `$ref`s of `schema` in place.
-    #[allow(dead_code)] // exposed for the upcoming tool-call grammar builders
     pub fn resolve_refs(&mut self, schema: &mut OrderedJson) -> Result<(), JsonSchemaError> {
         self.converter.resolve_refs(schema, "", 0)
     }
 
     /// Whether any branch of `schema` can produce a string value.
-    #[allow(dead_code)] // exposed for the upcoming tool-call grammar builders
     #[must_use]
     pub fn resolves_to_string(&self, schema: &OrderedJson) -> bool {
         fn check(

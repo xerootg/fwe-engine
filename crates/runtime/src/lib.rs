@@ -9,6 +9,7 @@ pub mod grammar;
 pub mod model;
 pub mod planner;
 pub mod qwen4_model;
+pub mod reasoning_budget;
 pub mod runner;
 pub mod sampling;
 pub mod scheduler;

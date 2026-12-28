@@ -9,7 +9,8 @@ use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::grammar::{Grammar, GrammarSampler, GrammarVocab};
 use fwe_runtime::model::argmax_token;
-use fwe_runtime::sampling::{SamplingParams, TokenSampler};
+use fwe_runtime::reasoning_budget::{ReasoningBudgetSampler, ReasoningBudgetState};
+use fwe_runtime::sampling::{LogitBias, SamplingParams, TokenSampler};
 use fwe_runtime::speculate::draft_ngram_from_history;
 use serde::Serialize;
 
@@ -54,6 +55,26 @@ pub(super) struct GenerationRequest {
     pub(super) splitter: StreamContentSplitter,
     /// The request's compiled GBNF grammar; `None` samples freely.
     pub(super) grammar: Option<Arc<Grammar>>,
+    /// Byte patterns a lazy grammar triggers on; `Some` builds the grammar sampler
+    /// lazy (unconstrained until a pattern is accepted), `None` builds it eager.
+    pub(super) grammar_trigger: Option<Vec<Vec<u8>>>,
+    /// Per-token logit adjustments applied before penalties and drawing.
+    pub(super) logit_bias: Vec<LogitBias>,
+    /// The request's reasoning budget, resolved by the routes layer into token
+    /// sequences and an initial state.
+    pub(super) reasoning_budget: Option<ReasoningBudgetPlan>,
+}
+
+/// A resolved reasoning budget: the token sequences around a reasoning block, the cap,
+/// and the state the sampler starts in (the render knows whether the prompt already
+/// opened a reasoning block).
+#[derive(Debug, Clone)]
+pub(super) struct ReasoningBudgetPlan {
+    pub(super) start_tokens: Vec<u32>,
+    pub(super) end_tokens: Vec<u32>,
+    pub(super) forced_tokens: Vec<u32>,
+    pub(super) budget: i32,
+    pub(super) initial_state: ReasoningBudgetState,
 }
 
 /// Index of an admitted conversation, `0..capacity()`.
@@ -252,6 +273,11 @@ struct Generation {
     /// The request's grammar sampler, advanced by every sampled token; `None` samples
     /// freely.
     grammar: Option<GrammarSampler>,
+    /// The request's reasoning budget, advanced by every sampled token; while forcing,
+    /// the sampler may only draw the forced token.
+    reasoning_budget: Option<ReasoningBudgetSampler>,
+    /// Per-token logit biases applied before penalties and drawing.
+    logit_bias: Vec<LogitBias>,
     /// The resident state ran ahead of `committed_tokens`; drop the prefix cache at the end.
     cache_dirty: bool,
     tool_calls: Vec<ToolCallOut>,
@@ -410,7 +436,25 @@ impl SlotEngine for ModelSlot {
         conv.last_admitted = self.admissions;
         let grammar = request
             .grammar
-            .map(|grammar| GrammarSampler::new(grammar, Arc::clone(&self.grammar_vocab)));
+            .map(|grammar| match &request.grammar_trigger {
+                Some(triggers) => GrammarSampler::new_lazy(
+                    grammar,
+                    Arc::clone(&self.grammar_vocab),
+                    &[],
+                    triggers,
+                ),
+                None => GrammarSampler::new(grammar, Arc::clone(&self.grammar_vocab)),
+            });
+        let reasoning_budget = request.reasoning_budget.map(|plan| {
+            ReasoningBudgetSampler::new_with_state(
+                Some(Arc::clone(&self.grammar_vocab)),
+                plan.start_tokens,
+                plan.end_tokens,
+                plan.forced_tokens,
+                plan.budget,
+                plan.initial_state,
+            )
+        });
         conv.generation = Some(Box::new(Generation {
             history: Vec::with_capacity(request.prompt_tokens.len() + request.max_tokens.min(512)),
             prompt_tokens: request.prompt_tokens,
@@ -418,6 +462,8 @@ impl SlotEngine for ModelSlot {
             sampling: request.sampling,
             splitter: request.splitter,
             grammar,
+            reasoning_budget,
+            logit_bias: request.logit_bias,
             phase: Phase::Admitted,
             cache_n: 0,
             prefilled_n: 0,
@@ -738,10 +784,12 @@ impl StepContext<'_> {
             .extend_from_slice(&generation.prompt_tokens);
         let first_tok = conv
             .sampler
-            .sample(
+            .sample_with_constraints(
                 &conv.last_logits,
                 &generation.history,
                 &generation.sampling,
+                &generation.logit_bias,
+                generation.reasoning_budget.as_mut(),
                 generation.grammar.as_mut(),
             )
             .map_err(|err| err.to_string())?;
@@ -761,12 +809,15 @@ impl StepContext<'_> {
         on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepStatus, String> {
         let generation = conv.generation.as_ref().ok_or("no request")?;
-        // A grammar constraint must never be bypassed by speculative drafts: draft tokens
-        // are sampled without the grammar, so a conversation with an active grammar always
-        // decodes one masked token at a time.
+        // A grammar, a reasoning budget or a logit bias must never be bypassed by
+        // speculative drafts: draft tokens are sampled without any of them, so a
+        // conversation carrying a constraint always decodes one constrained token at a
+        // time.
         let use_speculative = (self.settings.use_mtp || self.settings.spec_ngram > 0)
             && generation.sampling.is_pure_greedy()
-            && generation.grammar.is_none();
+            && generation.grammar.is_none()
+            && generation.reasoning_budget.is_none()
+            && generation.logit_bias.is_empty();
         let next = if use_speculative {
             self.decode_speculative(engine, conv, tok, on_delta)?
         } else {
@@ -814,10 +865,12 @@ impl StepContext<'_> {
         conv.last_h_pos = u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
         let sampled = conv
             .sampler
-            .sample(
+            .sample_with_constraints(
                 &conv.last_logits,
                 &generation.history,
                 &generation.sampling,
+                &generation.logit_bias,
+                generation.reasoning_budget.as_mut(),
                 generation.grammar.as_mut(),
             )
             .map_err(|err| err.to_string())?;

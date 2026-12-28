@@ -1619,6 +1619,8 @@ pub struct GrammarSampler {
     vocab: Arc<GrammarVocab>,
     stacks: Vec<GrammarStack>,
     partial_utf8: PartialUtf8,
+    /// Whether the grammar was built lazy (see [`Self::is_lazy`]).
+    lazy: bool,
     awaiting_trigger: bool,
     trigger_tokens: Vec<u32>,
     /// Literal byte patterns a lazy grammar also triggers on; empty with token-only
@@ -1682,6 +1684,7 @@ impl GrammarSampler {
             vocab,
             stacks,
             partial_utf8: PartialUtf8::default(),
+            lazy,
             awaiting_trigger: lazy,
             trigger_tokens,
             trigger_patterns,
@@ -1700,6 +1703,13 @@ impl GrammarSampler {
     #[must_use]
     pub fn is_awaiting_trigger(&self) -> bool {
         self.awaiting_trigger
+    }
+
+    /// Whether this sampler was built lazy: a lazy grammar defers to an active reasoning
+    /// budget, so its triggers stay suppressed inside a reasoning block.
+    #[must_use]
+    pub fn is_lazy(&self) -> bool {
+        self.lazy
     }
 
     /// Whether `token` is currently viable: `true` while awaiting a lazy trigger, otherwise

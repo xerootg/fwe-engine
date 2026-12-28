@@ -20,6 +20,7 @@ use fwe_core::attention::KvPrecision;
 use fwe_core::tensor::MAX_DECODE_COLUMNS;
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::grammar::GrammarVocab;
+use fwe_runtime::sampling::SamplingParams;
 use serde_json::json;
 
 use crate::chat::{ChatDialect, select_chat_dialect};
@@ -56,6 +57,69 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Server-side sampling defaults (`fwe serve` flags): every request field left unset
+/// falls back to these, and `/props` reports them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DefaultSamplingConfig {
+    pub(crate) temperature: f32,
+    pub(crate) top_p: f32,
+    pub(crate) top_k: usize,
+    pub(crate) min_p: f32,
+    pub(crate) repeat_penalty: f32,
+    /// Trailing penalty window; `-1` resolves to the context size at request time,
+    /// `0` disables the penalties, anything below `-1` is a startup error.
+    pub(crate) repeat_last_n: i64,
+    pub(crate) frequency_penalty: f32,
+    pub(crate) presence_penalty: f32,
+    /// Token cap inside a reasoning block (`-1` = unlimited, `0` = close immediately).
+    pub(crate) reasoning_budget: i32,
+    /// Text forced out with the reasoning close tag when the budget expires.
+    pub(crate) reasoning_budget_message: String,
+}
+
+impl Default for DefaultSamplingConfig {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 64,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            reasoning_budget: -1,
+            reasoning_budget_message: String::new(),
+        }
+    }
+}
+
+impl DefaultSamplingConfig {
+    /// Validates the defaults before the model loads, so a bad flag fails at startup
+    /// instead of on the first request.
+    fn validate(&self) -> Result<(), String> {
+        let sampling = SamplingParams {
+            temperature: self.temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
+            repeat_penalty: self.repeat_penalty,
+            repeat_last_n: 64,
+            frequency_penalty: self.frequency_penalty,
+            presence_penalty: self.presence_penalty,
+            seed: 0,
+        };
+        sampling.validate().map_err(|err| err.to_string())?;
+        if self.repeat_last_n < -1 {
+            return Err("--repeat-last-n must be >= -1".to_owned());
+        }
+        if self.reasoning_budget < -1 {
+            return Err("--reasoning-budget must be >= -1".to_owned());
+        }
+        Ok(())
+    }
+}
+
 /// Immutable server configuration shared across connection handler threads.
 #[derive(Debug)]
 struct ServerConfig {
@@ -70,6 +134,8 @@ struct ServerConfig {
     /// Conversations decoded at once (`--parallel`).
     parallel: usize,
     default_max_tokens: usize,
+    /// Sampling defaults every request field left unset falls back to.
+    default_sampling: DefaultSamplingConfig,
     api_key: Option<String>,
     /// Optional fleet salt for the prefix-chain digest (`§Prefix chain`): keyed BLAKE3
     /// when set, so one deployment's chain hashes are not comparable across fleets.
@@ -182,7 +248,7 @@ impl Drop for ConnGuard<'_> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key-env VAR] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--metrics]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key-env VAR] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -207,6 +273,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut default_max_tokens: usize = 4096;
     let mut parallel: usize = 1;
     let mut endpoint_metrics = false;
+    let mut default_sampling = DefaultSamplingConfig::default();
 
     let mut i = 1usize;
     while i < args.len() {
@@ -334,6 +401,65 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             "--metrics" => {
                 endpoint_metrics = true;
             }
+            "--temp" | "--temperature" => {
+                i += 1;
+                default_sampling.temperature =
+                    args.get(i).ok_or("--temp requires a value")?.parse()?;
+            }
+            "--top-p" => {
+                i += 1;
+                default_sampling.top_p = args.get(i).ok_or("--top-p requires a value")?.parse()?;
+            }
+            "--top-k" => {
+                i += 1;
+                default_sampling.top_k = args.get(i).ok_or("--top-k requires a value")?.parse()?;
+            }
+            "--min-p" => {
+                i += 1;
+                default_sampling.min_p = args.get(i).ok_or("--min-p requires a value")?.parse()?;
+            }
+            "--repeat-penalty" => {
+                i += 1;
+                default_sampling.repeat_penalty = args
+                    .get(i)
+                    .ok_or("--repeat-penalty requires a value")?
+                    .parse()?;
+            }
+            "--repeat-last-n" => {
+                i += 1;
+                default_sampling.repeat_last_n = args
+                    .get(i)
+                    .ok_or("--repeat-last-n requires a value")?
+                    .parse()?;
+            }
+            "--frequency-penalty" => {
+                i += 1;
+                default_sampling.frequency_penalty = args
+                    .get(i)
+                    .ok_or("--frequency-penalty requires a value")?
+                    .parse()?;
+            }
+            "--presence-penalty" => {
+                i += 1;
+                default_sampling.presence_penalty = args
+                    .get(i)
+                    .ok_or("--presence-penalty requires a value")?
+                    .parse()?;
+            }
+            "--reasoning-budget" => {
+                i += 1;
+                default_sampling.reasoning_budget = args
+                    .get(i)
+                    .ok_or("--reasoning-budget requires a value")?
+                    .parse()?;
+            }
+            "--reasoning-budget-message" => {
+                i += 1;
+                default_sampling.reasoning_budget_message = args
+                    .get(i)
+                    .ok_or("--reasoning-budget-message requires a value")?
+                    .clone();
+            }
             other => return Err(format!("unknown flag `{other}` for `fwe serve`").into()),
         }
         i += 1;
@@ -348,6 +474,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     if default_max_tokens == 0 {
         return Err("--default-max-tokens must be >= 1".into());
     }
+    default_sampling.validate()?;
     if parallel == 0 {
         return Err("--parallel must be >= 1".into());
     }
@@ -506,6 +633,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         },
         parallel,
         default_max_tokens,
+        default_sampling,
         api_key,
         signals_salt,
         instance: server_instance()?,

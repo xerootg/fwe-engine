@@ -25,11 +25,40 @@ pub(crate) struct ChatCompletionRequest {
     #[serde(default)]
     pub(crate) top_k: Option<usize>,
     #[serde(default)]
+    pub(crate) min_p: Option<f32>,
+    #[serde(default)]
     pub(crate) repeat_penalty: Option<f32>,
+    /// Trailing history window for the repetition penalties; `-1` resolves to the
+    /// server's context size, `0` disables them, anything below `-1` is invalid.
+    #[serde(default)]
+    pub(crate) repeat_last_n: Option<i64>,
+    #[serde(default)]
+    pub(crate) frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub(crate) presence_penalty: Option<f32>,
+    /// Per-token logit adjustments (OpenAI object form or the fork's array pairs);
+    /// validated and converted by the routes layer.
+    #[serde(default)]
+    pub(crate) logit_bias: Option<Value>,
     #[serde(default)]
     pub(crate) max_tokens: Option<usize>,
     #[serde(default)]
     pub(crate) max_completion_tokens: Option<usize>,
+    /// Token cap inside a reasoning block (`-1` = unlimited); an alias of
+    /// `reasoning_budget_tokens` and rejected when the two disagree.
+    #[serde(default)]
+    pub(crate) thinking_budget_tokens: Option<i32>,
+    #[serde(default)]
+    pub(crate) reasoning_budget_tokens: Option<i32>,
+    /// Text forced out with the reasoning close tag when the budget expires.
+    #[serde(default)]
+    pub(crate) reasoning_budget_message: Option<String>,
+    /// `"none"`, `"auto"`, `"required"`, or `{"type":"function","function":{"name":..}}`.
+    #[serde(default)]
+    pub(crate) tool_choice: Option<Value>,
+    /// Whether the tool-call grammar allows several calls in one completion.
+    #[serde(default)]
+    pub(crate) parallel_tool_calls: Option<bool>,
     #[serde(default)]
     pub(crate) stream: bool,
     #[serde(default)]
@@ -931,6 +960,60 @@ impl ToolCallGrammar {
     }
 }
 
+/// The OpenAI `tool_choice` selector, parsed and validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ToolChoice {
+    /// The model must not call tools: tool-call parsing is off and no grammar is built.
+    None,
+    /// The model may call tools or answer in prose: a lazy grammar triggers on the
+    /// tool-call open tag.
+    Auto,
+    /// The model must call one of the declared tools: an eager grammar.
+    Required,
+    /// The model must call the named function: an eager grammar restricted to it.
+    Named(String),
+}
+
+/// Parses a request's `tool_choice` field into [`ToolChoice`]; every other JSON shape is
+/// a request error.
+pub(crate) fn parse_tool_choice(value: Option<&Value>) -> Result<ToolChoice, String> {
+    match value {
+        None | Some(Value::Null) => Ok(ToolChoice::Auto),
+        Some(Value::String(s)) => match s.as_str() {
+            "none" => Ok(ToolChoice::None),
+            "auto" => Ok(ToolChoice::Auto),
+            "required" => Ok(ToolChoice::Required),
+            other => Err(format!(
+                "invalid tool_choice `{other}` (expected \"none\", \"auto\", \"required\", \
+                 or an object naming one function)"
+            )),
+        },
+        Some(Value::Object(obj)) => {
+            let kind = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or("tool_choice object must carry `type: \"function\"`")?;
+            if kind != "function" {
+                return Err(format!(
+                    "invalid tool_choice type `{kind}` (expected \"function\")"
+                ));
+            }
+            let function = obj
+                .get("function")
+                .and_then(Value::as_object)
+                .ok_or("tool_choice object must carry a `function` object")?;
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .ok_or("tool_choice.function.name must be a non-empty string")?;
+            Ok(ToolChoice::Named(name.to_owned()))
+        }
+        Some(_) => Err("tool_choice must be a string or an object naming one function".to_owned()),
+    }
+}
+
 /// Model chat-template and streaming-output dialect contract used by `/v1/chat/completions`.
 pub(crate) trait ChatDialect: fmt::Debug + Send + Sync {
     /// Canonical dialect identifier (for example `"chatml"`).
@@ -938,6 +1021,9 @@ pub(crate) trait ChatDialect: fmt::Debug + Send + Sync {
 
     /// Renders an OpenAI chat completion request into control-token-safe prompt segments.
     fn render(&self, req: &ChatCompletionRequest) -> Result<RenderedChatPrompt, String>;
+
+    /// The token text that opens a reasoning block (the reasoning budget's start tag).
+    fn think_open_tag(&self) -> &'static str;
 
     /// Returns deduplicated end-of-turn / end-of-sequence token IDs for this dialect.
     fn stop_token_ids(&self, tokenizer: &BpeTokenizer, fallback_eos: u32) -> Vec<u32>;
@@ -966,6 +1052,10 @@ impl ChatDialect for ChatMl {
 
     fn render(&self, req: &ChatCompletionRequest) -> Result<RenderedChatPrompt, String> {
         render_qwen38_chat_prompt(req)
+    }
+
+    fn think_open_tag(&self) -> &'static str {
+        concat!("<", "think", ">")
     }
 
     fn stop_token_ids(&self, tokenizer: &BpeTokenizer, fallback_eos: u32) -> Vec<u32> {
@@ -1090,6 +1180,12 @@ impl StreamContentSplitter {
             0,
             ToolCallGrammar::CHATML,
         )
+    }
+
+    /// Turns tool-call extraction off (`tool_choice: "none"`): the splitter never leaves
+    /// `Content`, so no `tool_calls` are parsed from the output.
+    pub(crate) fn disable_tool_parsing(&mut self) {
+        self.enable_tool_parsing = false;
     }
 
     /// Feeds newly decoded UTF-8 text and returns safe-to-emit `reasoning`/`content` deltas.
