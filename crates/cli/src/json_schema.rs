@@ -9,19 +9,20 @@
 //! HTTP schemas with these deliberate differences:
 //!
 //! 1. everything bounded by [`MAX_SCHEMA_DEPTH`], [`MAX_SCHEMA_VISITS`],
-//!    [`MAX_GENERATED_RULES`], [`MAX_GENERATED_BYTES`], [`MAX_RESOLVED_REFS`] and
-//!    [`MAX_PROPERTY_NAME_CHARS`] is a request error instead of unbounded work, memory or
-//!    recursion;
-//! 2. integer bounds use checked arithmetic — out-of-range bounds, non-integer counts and
+//!    [`MAX_GENERATED_RULES`], [`MAX_GENERATED_BYTES`], [`MAX_RESOLVED_REFS`],
+//!    [`MAX_TYPE_ALTERNATIVES`] and [`MAX_PROPERTY_NAME_CHARS`] is a request error instead
+//!    of unbounded work, memory or recursion;
+//! 2. integer bounds use checked arithmetic — out-of-range bounds, non-numeric counts and
 //!    non-string `$ref`s are request errors;
 //! 3. present-but-wrong-typed keywords (`oneOf`, `anyOf`, `allOf`, `enum`, `required`,
-//!    `pattern`, `format`) are request errors, where the reference throws or ignores them;
+//!    `pattern`, `format`) are request errors, wherever they appear;
 //! 4. external `$ref` URIs and `$ref`s that do not resolve are request errors, and `$ref`
 //!    chains are walked past sibling keys;
-//! 5. the additional-properties exclusion trie keys by UTF-8 character with GBNF class
-//!    escaping, so non-ASCII property names exclude the real code points;
-//! 6. curly-brace pattern ranges with an inverted bound and non-integer pattern counts are
-//!    errors, and an unsupported lookaround records a warning and continues.
+//! 5. the additional-properties exclusion trie walks the JSON-escaped property key
+//!    characters (the text a key takes inside JSON) with GBNF hex and backslash class
+//!    escaping, so declared keys — ASCII or not — exclude their real JSON form;
+//! 6. curly-brace pattern ranges with an inverted bound and non-numeric pattern counts
+//!    are errors.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -41,7 +42,8 @@ pub const MAX_COUNT: i64 = i32::MAX as i64;
 
 /// An order-preserving JSON value: object keys keep their first-seen order and a repeated
 /// key overwrites the value in place (last occurrence wins without moving the position),
-/// matching the reference's ordered JSON and the server's seed-record canonical form.
+/// matching the reference's ordered JSON. Heap variants are `Arc`-backed, so cloning a
+/// schema subtree is an atomic refcount bump.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OrderedJson {
     Null,
@@ -49,9 +51,9 @@ pub enum OrderedJson {
     Int(i64),
     Uint(u64),
     Float(f64),
-    String(String),
-    Array(Vec<OrderedJson>),
-    Object(Vec<(String, OrderedJson)>),
+    String(Arc<str>),
+    Array(Arc<Vec<OrderedJson>>),
+    Object(Arc<Vec<(String, OrderedJson)>>),
 }
 
 impl OrderedJson {
@@ -114,7 +116,7 @@ impl OrderedJson {
     #[must_use]
     pub fn as_array(&self) -> Option<&[Self]> {
         match self {
-            Self::Array(items) => Some(items),
+            Self::Array(items) => Some(items.as_slice()),
             _ => None,
         }
     }
@@ -123,7 +125,7 @@ impl OrderedJson {
     #[must_use]
     pub fn as_object(&self) -> Option<&[(String, Self)]> {
         match self {
-            Self::Object(members) => Some(members),
+            Self::Object(members) => Some(members.as_slice()),
             _ => None,
         }
     }
@@ -284,7 +286,7 @@ impl<'de> Deserialize<'de> for OrderedJson {
             }
 
             fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(OrderedJson::String(v.to_owned()))
+                Ok(OrderedJson::String(Arc::from(v)))
             }
 
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
@@ -307,7 +309,7 @@ impl<'de> Deserialize<'de> for OrderedJson {
                 while let Some(item) = seq.next_element()? {
                     items.push(item);
                 }
-                Ok(OrderedJson::Array(items))
+                Ok(OrderedJson::Array(Arc::new(items)))
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -340,7 +342,7 @@ impl<'de> Deserialize<'de> for OrderedJson {
                         }
                     }
                 }
-                Ok(OrderedJson::Object(members))
+                Ok(OrderedJson::Object(Arc::new(members)))
             }
         }
         deserializer.deserialize_any(OrderedJsonVisitor)
@@ -930,7 +932,8 @@ pub const MAX_RESOLVED_REFS: usize = 1_024;
 /// are a request error, keeping the trie walk shallow enough for a debug-build stack.
 pub const MAX_PROPERTY_NAME_CHARS: usize = 256;
 
-/// One pending schema visitor frame for the error-and-rule state a conversion accumulates.
+/// The state one schema conversion accumulates: the rule table with its budgets, the
+/// resolved `$ref` targets, and the errors and warnings the conversion produces.
 struct SchemaConverter {
     dotall: bool,
     rules: BTreeMap<String, String>,
@@ -1181,7 +1184,7 @@ impl SchemaConverter {
                                 } else if bytes[i] == b')' {
                                     d -= 1;
                                 }
-                                i += 1;
+                                i += char_at(i).len_utf8();
                             }
                         }
                         continue;
@@ -1372,10 +1375,9 @@ impl SchemaConverter {
         Ok(join_seq(&seq))
     }
 
-    /// Builds a string rule that matches any JSON string but the given ones (a trie walk).
-    /// Builds a string rule that matches any JSON string but the given ones (a trie walk
-    /// over characters, with GBNF class escaping, so multi-byte property names exclude
-    /// the real code points).
+    /// Builds a string rule that matches any JSON string but the given ones: a trie walk
+    /// over the JSON-escaped key characters, with GBNF class escaping, so declared keys
+    /// exclude their exact JSON form.
     fn not_strings(&mut self, strings: &[String]) -> Result<String, JsonSchemaError> {
         struct TrieNode {
             children: BTreeMap<char, TrieNode>,
@@ -1410,19 +1412,29 @@ impl SchemaConverter {
 
         let mut trie = TrieNode::new();
         for s in strings {
-            trie.insert(s)?;
+            // The grammar matches JSON text, where a key appears in its JSON-escaped
+            // form (the same text the property's own `-kv` literal carries) — walk that.
+            let dumped = OrderedJson::String(Arc::from(s.as_str())).dump();
+            let escaped_key = &dumped[1..dumped.len() - 1];
+            trie.insert(escaped_key)?;
         }
 
         let char_rule = self.add_known_primitive("char");
 
+        // Escapes one character for a GBNF character class, using only the escapes the
+        // GBNF parser accepts (hex forms for the specials the parser has no named escape
+        // for, so `-` cannot form an accidental range and `^` cannot empty a negated
+        // class).
         fn class_escape(c: char) -> String {
             match c {
                 ']' => "\\]".to_owned(),
                 '\\' => "\\\\".to_owned(),
-                '-' => "\\-".to_owned(),
-                '\n' => "\\n".to_owned(),
-                '\r' => "\\r".to_owned(),
-                '\t' => "\\t".to_owned(),
+                '-' => "\\x2D".to_owned(),
+                '^' => "\\x5E".to_owned(),
+                '"' => "\\\"".to_owned(),
+                c if (c as u32) < 0x20 || (c as u32) == 0x7F => {
+                    format!("\\x{:02X}", c as u32)
+                }
                 c => c.to_string(),
             }
         }
@@ -1518,7 +1530,7 @@ impl SchemaConverter {
                 &format!("{kv_base}-kv"),
                 &format!(
                     "{} space \":\" space {prop_rule_name}",
-                    format_literal(&OrderedJson::String(prop_name.clone()).dump())
+                    format_literal(&OrderedJson::String(Arc::from(prop_name.as_str())).dump())
                 ),
             );
             prop_kv_rule_names.insert(prop_name.clone(), kv_rule);
@@ -1575,45 +1587,55 @@ impl SchemaConverter {
                 rule.push_str(" \",\" space ( ");
             }
 
-            fn get_recursive_refs(
+            // Builds the optional-property chain bottom-up: the rest rule for the
+            // suffix starting at property j is registered before the rule that
+            // references it, exactly as the reference's recursive construction
+            // registers them. The iterative loop keeps wide objects free of
+            // call-stack recursion; their size is bounded by the rule budgets.
+            fn suffix_rules(
                 converter: &mut SchemaConverter,
                 prop_kv_rule_names: &HashMap<String, String>,
                 rule_prefix: &str,
-                ks: &[String],
-                first_is_optional: bool,
-                depth: usize,
+                optional_props: &[String],
+                start: usize,
             ) -> Result<String, JsonSchemaError> {
-                if ks.is_empty() {
+                if start >= optional_props.len() {
                     return Ok(String::new());
                 }
-                if depth > MAX_SCHEMA_DEPTH {
-                    return Err(JsonSchemaError {
-                        message: format!("schema nests deeper than {MAX_SCHEMA_DEPTH} levels"),
-                    });
+                // rest_for[j] is the rule text for the suffix starting at j; the last
+                // property has none.
+                let mut rest_for: Vec<String> = vec![String::new(); optional_props.len() + 1];
+                for j in (start + 1..optional_props.len()).rev() {
+                    let k = &optional_props[j];
+                    let kv_rule_name = prop_kv_rule_names
+                        .get(k)
+                        .map_or("", String::as_str)
+                        .to_owned();
+                    let comma_ref = format!("( \",\" space {kv_rule_name} )");
+                    let mut res = format!("{comma_ref}{}", if k == "*" { "*" } else { "?" });
+                    if !rest_for[j + 1].is_empty() {
+                        let rest_name =
+                            converter.add_rule(&format!("{rule_prefix}{k}-rest"), &rest_for[j + 1]);
+                        res.push(' ');
+                        res.push_str(&rest_name);
+                    }
+                    rest_for[j] = res;
                 }
-                let k = &ks[0];
+                // The head property uses the same shape with first_is_optional false.
+                let k = &optional_props[start];
                 let kv_rule_name = prop_kv_rule_names
                     .get(k)
                     .map_or("", String::as_str)
                     .to_owned();
                 let comma_ref = format!("( \",\" space {kv_rule_name} )");
-                let mut res = if first_is_optional {
-                    format!("{comma_ref}{}", if k == "*" { "*" } else { "?" })
-                } else if k == "*" {
+                let mut res = if k == "*" {
                     format!("{kv_rule_name} {comma_ref}*")
                 } else {
                     kv_rule_name.clone()
                 };
-                if ks.len() > 1 {
-                    let rest = get_recursive_refs(
-                        converter,
-                        prop_kv_rule_names,
-                        rule_prefix,
-                        &ks[1..],
-                        true,
-                        depth + 1,
-                    )?;
-                    let rest_name = converter.add_rule(&format!("{rule_prefix}{k}-rest"), &rest);
+                if !rest_for[start + 1].is_empty() {
+                    let rest_name =
+                        converter.add_rule(&format!("{rule_prefix}{k}-rest"), &rest_for[start + 1]);
                     res.push(' ');
                     res.push_str(&rest_name);
                 }
@@ -1624,7 +1646,7 @@ impl SchemaConverter {
                 if i > 0 {
                     rule.push_str(" | ");
                 }
-                rule.push_str(&get_recursive_refs(
+                rule.push_str(&suffix_rules(
                     self,
                     &prop_kv_rule_names,
                     &if name.is_empty() {
@@ -1632,9 +1654,8 @@ impl SchemaConverter {
                     } else {
                         format!("{name}-")
                     },
-                    &optional_props[i..],
-                    false,
-                    depth,
+                    &optional_props,
+                    i,
                 )?);
             }
             if !required_props.is_empty() {
@@ -1646,6 +1667,25 @@ impl SchemaConverter {
         rule.push_str(" \"}\" space");
 
         Ok(rule)
+    }
+
+    /// Validates the types of the structural keywords wherever they appear, so a
+    /// wrong-typed keyword is a request error even where the converter would not read it.
+    fn validate_schema_keyword_types(schema: &OrderedJson) -> Result<(), JsonSchemaError> {
+        let Some(members) = schema.as_object() else {
+            return Ok(());
+        };
+        for (key, value) in members {
+            let wrong = match key.as_str() {
+                "oneOf" | "anyOf" | "allOf" | "enum" | "required" => !value.is_array(),
+                "pattern" | "format" => !value.is_string(),
+                _ => false,
+            };
+            if wrong {
+                return Err(Self::keyword_type_error(key, value));
+            }
+        }
+        Ok(())
     }
 
     /// A present-but-wrong-typed keyword is a request error, like the reference's type
@@ -1682,10 +1722,11 @@ impl SchemaConverter {
                 ),
             });
         }
+        Self::validate_schema_keyword_types(schema)?;
         let schema_type = schema.get("type").cloned().unwrap_or(OrderedJson::Null);
         let schema_format = match schema.get("format") {
             None => "",
-            Some(OrderedJson::String(text)) => text.as_str(),
+            Some(OrderedJson::String(text)) => text.as_ref(),
             Some(other) => {
                 return Err(Self::keyword_type_error("format", other));
             }
@@ -1994,6 +2035,18 @@ impl SchemaConverter {
                 message: format!("schema nests deeper than {MAX_SCHEMA_DEPTH} levels"),
             });
         }
+        Self::validate_schema_keyword_types(comp_schema)?;
+        // Merged components multiply a shared target's properties once per component;
+        // count the work and bound the merged list so the multiplication stays a fast
+        // request error.
+        self.visits += 1;
+        if self.visits > MAX_SCHEMA_VISITS {
+            return Err(JsonSchemaError {
+                message: format!(
+                    "the schema needs more than {MAX_SCHEMA_VISITS} conversions to resolve"
+                ),
+            });
+        }
         if let Some(reference) = comp_schema.get("$ref").and_then(OrderedJson::as_str) {
             let resolved = self
                 .refs
@@ -2014,6 +2067,11 @@ impl SchemaConverter {
             .and_then(OrderedJson::as_object)
         {
             for (key, value) in props {
+                if properties.len() >= MAX_SCHEMA_VISITS {
+                    return Err(JsonSchemaError {
+                        message: format!("allOf merges more than {MAX_SCHEMA_VISITS} properties"),
+                    });
+                }
                 properties.push((key.clone(), value.clone()));
                 if is_required {
                     required.insert(key.clone());
@@ -2045,7 +2103,7 @@ impl SchemaConverter {
 
     fn resolve_refs_walk(
         &mut self,
-        node: &mut OrderedJson,
+        node: &OrderedJson,
         root: &OrderedJson,
         url: &str,
         depth: usize,
@@ -2057,7 +2115,7 @@ impl SchemaConverter {
         }
         match node {
             OrderedJson::Array(items) => {
-                for item in items {
+                for item in items.iter() {
                     self.resolve_refs_walk(item, root, url, depth + 1)?;
                 }
                 Ok(())
@@ -2066,7 +2124,7 @@ impl SchemaConverter {
                 // A `$ref` must be a string; anything else is a request error like the
                 // reference's type check.
                 let reference = match node.get("$ref") {
-                    Some(OrderedJson::String(text)) => Some(text.clone()),
+                    Some(OrderedJson::String(text)) => Some(text.to_string()),
                     Some(other) => {
                         return Err(JsonSchemaError {
                             message: format!("$ref must be a string, got {}", other.dump()),
@@ -2128,7 +2186,7 @@ impl SchemaConverter {
                 // remaining members, so `$ref` chains that hang off a referencing root
                 // (or target) resolve too.
                 if let OrderedJson::Object(members) = node {
-                    for (name, value) in members.iter_mut() {
+                    for (name, value) in members.iter() {
                         if name == "$ref" {
                             continue;
                         }
@@ -2231,6 +2289,7 @@ fn schema_is_empty(schema: &OrderedJson) -> bool {
 /// Sets or replaces `key` in an object, keeping the first-seen position.
 fn set_member(schema: &mut OrderedJson, key: &str, value: OrderedJson) {
     if let OrderedJson::Object(members) = schema {
+        let members = Arc::make_mut(members);
         match members.iter_mut().find(|(name, _)| name == key) {
             Some(entry) => entry.1 = value,
             None => members.push((key.to_owned(), value)),
@@ -2362,7 +2421,7 @@ impl SchemaInfo {
             }
             if let Some(schema_type) = s.get("type") {
                 match schema_type {
-                    OrderedJson::String(t) if t == "string" => return true,
+                    OrderedJson::String(t) if t.as_ref() == "string" => return true,
                     OrderedJson::Array(types)
                         if types.iter().any(|t| t.as_str() == Some("string")) =>
                     {

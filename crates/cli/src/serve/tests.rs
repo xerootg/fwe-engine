@@ -5113,7 +5113,7 @@ fn resolve_json_schema_shapes_resolve_exactly() -> Result<(), Box<dyn std::error
             .map_err(|err| -> Box<dyn std::error::Error> { err.message.into() })
     };
     let top = Some(object_schema()?);
-    let empty_object = OrderedJson::Object(Vec::new());
+    let empty_object = OrderedJson::Object(std::sync::Arc::new(Vec::new()));
 
     // "text" keeps the top-level schema.
     let rf = Some(OrderedJson::parse(r#"{"type": "text"}"#)?);
@@ -5175,6 +5175,11 @@ fn resolve_json_schema_shapes_resolve_exactly() -> Result<(), Box<dyn std::error
         Some(empty_object.clone()),
         "a null schema member falls back to the empty-object schema"
     );
+    assert_eq!(
+        resolve_json_schema(top.as_ref(), rf.as_ref())?,
+        top,
+        "a null json_object.schema beside a top-level schema keeps the top-level schema"
+    );
     let rf = Some(OrderedJson::parse(
         r#"{"type": "json_schema", "json_schema": null}"#,
     )?);
@@ -5190,6 +5195,11 @@ fn resolve_json_schema_shapes_resolve_exactly() -> Result<(), Box<dyn std::error
         resolve_json_schema(None, rf.as_ref())?,
         Some(empty_object.clone()),
         "a null wrapper schema falls back to the empty-object schema"
+    );
+    assert_eq!(
+        resolve_json_schema(top.as_ref(), rf.as_ref())?,
+        top,
+        "a null wrapper schema beside a top-level schema keeps the top-level schema"
     );
 
     // Non-object schemas are rejected.

@@ -298,7 +298,7 @@ pub(super) fn resolve_json_schema(
     response_format: Option<&crate::json_schema::OrderedJson>,
 ) -> Result<Option<crate::json_schema::OrderedJson>, String> {
     use crate::json_schema::OrderedJson;
-    let empty_object = || OrderedJson::Object(Vec::new());
+    let empty_object = || OrderedJson::Object(std::sync::Arc::new(Vec::new()));
     // A non-null schema member must be a JSON Schema object (fwe's own, stricter rule);
     // explicit null falls back to the empty-object schema.
     let schema_member = |value: Option<&OrderedJson>, field: &str| -> Result<OrderedJson, String> {
@@ -332,7 +332,7 @@ pub(super) fn resolve_json_schema(
     }
     let response_type = match response_format.get("type") {
         None | Some(OrderedJson::Null) => "",
-        Some(OrderedJson::String(text)) => text.as_str(),
+        Some(OrderedJson::String(text)) => text.as_ref(),
         Some(other) => {
             return Err(format!(
                 "response_format type must be a string, but got {}",
@@ -343,8 +343,9 @@ pub(super) fn resolve_json_schema(
     let conflict = "cannot specify both json_schema and response_format with a schema".to_owned();
     let schema = match response_type {
         "" | "text" => top,
-        "json_object" => {
-            if response_format.contains("schema") {
+        "json_object" => match response_format.get("schema") {
+            None | Some(OrderedJson::Null) => Some(top.unwrap_or_else(empty_object)),
+            Some(_) => {
                 if top.is_some() {
                     return Err(conflict);
                 }
@@ -352,10 +353,8 @@ pub(super) fn resolve_json_schema(
                     response_format.get("schema"),
                     "response_format.schema",
                 )?)
-            } else {
-                Some(top.unwrap_or_else(empty_object))
             }
-        }
+        },
         "json_schema" => {
             let wrapper = match response_format.get("json_schema") {
                 None | Some(OrderedJson::Null) => empty_object(),
