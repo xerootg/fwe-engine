@@ -389,6 +389,70 @@ mod tests {
     }
 
     #[test]
+    fn rejection_first_draw_advances_the_grammar() -> Result<(), ModelError> {
+        use crate::grammar::{Grammar, GrammarVocab};
+
+        // Vocab: 0 => "a", 1 => "b", 2 => "c". The unconstrained argmax is token 0
+        // (first of the tied maxima) and the grammar allows it, so the fast path draws
+        // it — and must still accept it, so the next step is constrained to "b".
+        let vocab = std::sync::Arc::new(
+            GrammarVocab::new(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()], &[])
+                .map_err(ModelError::Grammar)?,
+        );
+        let grammar = std::sync::Arc::new(
+            Grammar::compile("\nroot ::= \"a\" \"b\"", "root", None)
+                .map_err(ModelError::Grammar)?,
+        );
+        let logits = [9.0_f32, 5.0, 9.0];
+        let greedy = SamplingParams::default();
+        let mut sampler = TokenSampler::new(logits.len());
+        let mut grammar_sampler = GrammarSampler::new(grammar, vocab);
+        assert_eq!(
+            sampler.sample(&logits, &[], &greedy, Some(&mut grammar_sampler))?,
+            0
+        );
+        // The unconstrained argmax is still token 0, but the grammar now needs "b": the
+        // masked fallback must pick it.
+        assert_eq!(
+            sampler.sample(&logits, &[], &greedy, Some(&mut grammar_sampler))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeat_penalty_applies_on_the_grammar_masked_fallback() -> Result<(), ModelError> {
+        use crate::grammar::{Grammar, GrammarVocab};
+
+        // Vocab: 0 => "a", 1 => "b", 2 => "c"; grammar allows "b" | "c". The
+        // unconstrained draw picks "a", so the fallback masks to [b, c] — and there the
+        // penalty on the recently drawn "b" must flip the choice to "c". A penalty
+        // applied by list position instead of token id would land on "c" and pick "b".
+        let vocab = std::sync::Arc::new(
+            GrammarVocab::new(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()], &[])
+                .map_err(ModelError::Grammar)?,
+        );
+        let grammar = std::sync::Arc::new(
+            Grammar::compile("\nroot ::= \"b\" | \"c\"", "root", None)
+                .map_err(ModelError::Grammar)?,
+        );
+        let logits = [9.0_f32, 5.0, 4.5];
+        let params = SamplingParams {
+            temperature: 0.0,
+            repeat_penalty: 2.0,
+            repeat_last_n: 4,
+            ..SamplingParams::default()
+        };
+        let mut sampler = TokenSampler::new(logits.len());
+        let mut grammar_sampler = GrammarSampler::new(grammar, vocab);
+        assert_eq!(
+            sampler.sample(&logits, &[1], &params, Some(&mut grammar_sampler))?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
     fn stochastic_top_k_top_p_is_deterministic_and_respects_support() -> Result<(), ModelError> {
         let logits = [-10.0_f32, 1.0, 1.0, -10.0, 1.0, -10.0];
         let params = SamplingParams {

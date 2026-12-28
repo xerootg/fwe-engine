@@ -147,7 +147,9 @@ struct SharedState {
     tokenizer: Arc<BpeTokenizer>,
     dialect: Arc<dyn ChatDialect>,
     /// The grammar's view of the tokenizer's vocabulary, built once at startup: request
-    /// grammars compile against it (`<piece>` token elements resolve through it).
+    /// grammars compile against it (`<piece>` token elements resolve through it). The
+    /// slot builds its own copy with the request stop set as the end-of-generation set
+    /// for runtime masking; this one only needs the piece-to-id index at parse time.
     grammar_vocab: Arc<GrammarVocab>,
     job_tx: Mutex<mpsc::SyncSender<InferenceJob>>,
     /// One published snapshot per conversation (`0..parallel`): the slot worker replaces
