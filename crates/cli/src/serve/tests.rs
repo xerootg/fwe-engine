@@ -4904,3 +4904,199 @@ fn grammar_constrains_a_speculative_slot_completion() -> TestResult {
         spec_draft_max: None,
     })
 }
+
+/// The JSON-schema constraint a request carries reaches the slot as a compiled grammar:
+/// the synthetic Qwen4 completion is exactly one boolean-property object.
+#[test]
+fn json_schema_constrains_the_synthetic_slot_completion() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let crate::engine::LoadedEngine {
+        tokenizer, engine, ..
+    } = load_engine(
+        &shard,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: settings.max_seq_len,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: false,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
+    )?;
+    let vocab_size = engine.vocab_size();
+    let grammar_vocab = synthetic_grammar_vocab(&tokenizer, vocab_size)?;
+    let schema = crate::json_schema::OrderedJson::parse(
+        r#"{"type": "object", "properties": {"ok": {"type": "boolean"}},
+           "required": ["ok"], "additionalProperties": false}"#,
+    )
+    .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+    let gbnf = crate::json_schema::json_schema_to_grammar(&schema)
+        .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+    let grammar = fwe_runtime::grammar::Grammar::compile(&gbnf, "root", Some(&grammar_vocab))
+        .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+    let stop_token_ids = tokenizer.eos_token_ids().to_vec();
+    let mut slot = ModelSlot::new(
+        engine,
+        settings,
+        Arc::new(tokenizer),
+        vocab_size,
+        stop_token_ids,
+        1,
+    )?;
+    // Enough tokens for the object, its whitespace rule and the stop token.
+    let mut request = greedy_request(&[97, 98, 99], 40);
+    request.grammar = Some(Arc::new(grammar));
+    let runs = drive(&mut slot, vec![request])?;
+    assert_eq!(runs.len(), 1);
+    let parsed: Value =
+        serde_json::from_str(&runs[0].text).map_err(|err| -> Box<dyn std::error::Error> {
+            format!(
+                "the completion must be one ok-object, got {:?}: {err}",
+                runs[0].text
+            )
+            .into()
+        })?;
+    assert!(
+        parsed == json!({"ok": true}) || parsed == json!({"ok": false}),
+        "{parsed}"
+    );
+    Ok(())
+}
+
+/// Every accepted `response_format` / `json_schema` shape answers 200 on both completion
+/// endpoints.
+#[test]
+fn accepted_json_schema_shapes_are_ok_on_both_endpoints() -> TestResult {
+    let ok_schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}},
+                           "required": ["ok"]});
+    for path in ["/v1/chat/completions", "/v1/completions"] {
+        let base: Value = if path == "/v1/chat/completions" {
+            chat_body(false, 4)
+        } else {
+            json!({"prompt": "hi", "max_tokens": 4})
+        };
+        for (shape, expect_grammar) in [
+            (json!({"response_format": {"type": "text"}}), false),
+            (json!({}), false),
+            (json!({"response_format": {"type": "json_object"}}), true),
+            (
+                json!({"response_format": {"type": "json_object", "schema": ok_schema}}),
+                true,
+            ),
+            (
+                json!({"response_format": {"type": "json_schema",
+                                        "json_schema": {"name": "out", "strict": true,
+                                                         "schema": ok_schema}}}),
+                true,
+            ),
+            (json!({"json_schema": ok_schema}), true),
+        ] {
+            let mut body = base.clone();
+            for (key, value) in shape.as_object().into_iter().flatten() {
+                body[key] = value.clone();
+            }
+            let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+            let addr = start(engine)?;
+            let response = exchange(addr, &post(path, &body, Some(API_KEY)))?;
+            let (status, text) = split_response(&response)?;
+            assert_eq!(status, 200, "{path}: {shape}: {text}");
+            let grammars = log.grammars();
+            assert_eq!(grammars, vec![expect_grammar], "{path}: {shape}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_json_schema_shapes_are_bad_requests_on_both_endpoints() -> TestResult {
+    for path in ["/v1/chat/completions", "/v1/completions"] {
+        let base: Value = if path == "/v1/chat/completions" {
+            chat_body(false, 4)
+        } else {
+            json!({"prompt": "hi", "max_tokens": 4})
+        };
+        let ok_schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+        for shape in [
+            json!({"response_format": {"type": "kaboom"}}),
+            json!({"response_format": {"type": 3}}),
+            json!({"response_format": "a string is not an object"}),
+            json!({"response_format": {"type": "json_schema",
+                                       "json_schema": "not an object"}}),
+            json!({"response_format": {"type": "json_schema",
+                                       "json_schema": {"schema": {"type": "string",
+                                                                   "pattern": "^a("}}}}),
+            json!({"json_schema": {"type": "kaboom"}}),
+            json!({"json_schema": {"type": 123}}),
+            json!({"json_schema": false}),
+            json!({"json_schema": true}),
+            json!({"response_format": {"type": "json_object", "schema": 123}}),
+            json!({"response_format": {"type": "json_schema",
+                                       "json_schema": {"schema": true}}}),
+            json!({"json_schema": {"$ref": 123}}),
+            json!({"json_schema": {"$ref": "https://elsewhere/schema.json"}}),
+            json!({"json_schema": ok_schema, "grammar": "root ::= \"x\""}),
+            json!({"json_schema": ok_schema,
+                   "response_format": {"type": "json_object", "schema": ok_schema}}),
+        ] {
+            let mut body = base.clone();
+            for (key, value) in shape.as_object().into_iter().flatten() {
+                body[key] = value.clone();
+            }
+            let (engine, _log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+            let addr = start(engine)?;
+            let response = exchange(addr, &post(path, &body, Some(API_KEY)))?;
+            let (status, text) = split_response(&response)?;
+            assert_eq!(status, 400, "{path}: {shape}: {text}");
+            let parsed: Value = serde_json::from_str(text)?;
+            assert_eq!(
+                parsed["error"]["code"],
+                json!(400),
+                "{path}: {shape}: {text}"
+            );
+            assert_eq!(
+                parsed["error"]["type"], "invalid_request_error",
+                "{path}: {shape}: {text}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Repeated `response_format` / `json_schema` keys are fields of the typed request, so the
+/// parse rejects the request.
+#[test]
+fn repeated_json_schema_keys_are_bad_requests() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let rf = r#""response_format":{"type":"text"}"#;
+    let js = r#""json_schema":{"type":"object"}"#;
+    for doubled in [
+        format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":2,{rf},{rf}}}"#),
+        format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":2,{js},{js}}}"#),
+    ] {
+        let response = exchange(
+            addr,
+            &post_text("/v1/chat/completions", &doubled, Some(API_KEY)),
+        )?;
+        let (status, text) = split_response(&response)?;
+        assert_eq!(status, 400, "{text}");
+        let parsed: Value = serde_json::from_str(text)?;
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("invalid JSON request"),
+            "{text}"
+        );
+    }
+    Ok(())
+}

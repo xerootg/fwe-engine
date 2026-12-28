@@ -61,6 +61,13 @@ pub(crate) struct ChatCompletionRequest {
     /// (the fork's `grammar: ""`), anything else must compile or the request is invalid.
     #[serde(default)]
     pub(crate) grammar: Option<String>,
+    /// A JSON Schema constraining the completion, either directly or wrapped in
+    /// `response_format`; converted to a grammar before the job is queued.
+    #[serde(default)]
+    pub(crate) json_schema: Option<crate::json_schema::OrderedJson>,
+    /// The OpenAI `response_format` object (`text`, `json_object`, or `json_schema`).
+    #[serde(default)]
+    pub(crate) response_format: Option<crate::json_schema::OrderedJson>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

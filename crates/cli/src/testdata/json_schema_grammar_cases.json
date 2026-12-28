@@ -1,0 +1,464 @@
+[
+ {
+  "name": "min 0",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"minimum\": 0\n        }",
+  "grammar": "root ::= ([0] | [1-9] [0-9]{0,15}) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min 1",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"minimum\": 1\n        }",
+  "grammar": "root ::= ([1-9] [0-9]{0,15}) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min 3",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"minimum\": 3\n        }",
+  "grammar": "root ::= ([1-2] [0-9]{1,15} | [3-9] [0-9]{0,15}) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min 9",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"minimum\": 9\n        }",
+  "grammar": "root ::= ([1-8] [0-9]{1,15} | [9] [0-9]{0,15}) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min 10",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"minimum\": 10\n        }",
+  "grammar": "root ::= ([1] ([0-9]{1,15}) | [2-9] [0-9]{1,15}) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min 25",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"minimum\": 25\n        }",
+  "grammar": "root ::= ([1] [0-9]{2,15} | [2] ([0-4] [0-9]{1,14} | [5-9] [0-9]{0,14}) | [3-9] [0-9]{1,15}) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "max 30",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"maximum\": 30\n        }",
+  "grammar": "root ::= (\"-\" [1-9] [0-9]{0,15} | [0-9] | ([1-2] [0-9] | [3] \"0\")) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min -5",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"minimum\": -5\n        }",
+  "grammar": "root ::= (\"-\" ([0-5]) | [0] | [1-9] [0-9]{0,15}) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min -123",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"minimum\": -123\n        }",
+  "grammar": "root ::= (\"-\" ([0-9] | ([1-8] [0-9] | [9] [0-9]) | \"1\" ([0-1] [0-9] | [2] [0-3])) | [0] | [1-9] [0-9]{0,15}) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "max -5",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"maximum\": -5\n        }",
+  "grammar": "root ::= (\"-\" ([0-4] [0-9]{1,15} | [5-9] [0-9]{0,15})) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "max 1",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"maximum\": 1\n        }",
+  "grammar": "root ::= (\"-\" [1-9] [0-9]{0,15} | [0-1]) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "max 100",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"maximum\": 100\n        }",
+  "grammar": "root ::= (\"-\" [1-9] [0-9]{0,15} | [0-9] | ([1-8] [0-9] | [9] [0-9]) | \"100\") space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min 0 max 23",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"minimum\": 0,\n            \"maximum\": 23\n        }",
+  "grammar": "root ::= ([0-9] | ([1] [0-9] | [2] [0-3])) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min 15 max 300",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"minimum\": 15,\n            \"maximum\": 300\n        }",
+  "grammar": "root ::= (([1] ([5-9]) | [2-9] [0-9]) | ([1-2] [0-9]{2} | [3] \"00\")) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min 5 max 30",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"minimum\": 5,\n            \"maximum\": 30\n        }",
+  "grammar": "root ::= ([5-9] | ([1-2] [0-9] | [3] \"0\")) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min -123 max 42",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"minimum\": -123,\n            \"maximum\": 42\n        }",
+  "grammar": "root ::= (\"-\" ([0-9] | ([1-8] [0-9] | [9] [0-9]) | \"1\" ([0-1] [0-9] | [2] [0-3])) | [0-9] | ([1-3] [0-9] | [4] [0-2])) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min -10 max 10",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\",\n            \"minimum\": -10,\n            \"maximum\": 10\n        }",
+  "grammar": "root ::= (\"-\" ([0-9] | \"10\") | [0-9] | \"10\") space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "unknown type",
+  "status": "FAILURE",
+  "schema": "{\n            \"type\": \"kaboom\"\n        }",
+  "grammar": null
+ },
+ {
+  "name": "invalid type",
+  "status": "FAILURE",
+  "schema": "{\n            \"type\": 123\n        }",
+  "grammar": null
+ },
+ {
+  "name": "empty schema (object)",
+  "status": "SUCCESS",
+  "schema": "{}",
+  "grammar": "array ::= \"[\" space ( value (\",\" space value)* )? \"]\" space\nboolean ::= (\"true\" | \"false\") space\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nnull ::= \"null\" space\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nobject ::= \"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? \"}\" space\nroot ::= object\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\nvalue ::= object | array | string | number | boolean | null\n"
+ },
+ {
+  "name": "exotic formats",
+  "status": "SUCCESS",
+  "schema": "{\n            \"items\": [\n                { \"format\": \"date\" },\n                { \"format\": \"uuid\" },\n                { \"format\": \"time\" },\n                { \"format\": \"date-time\" }\n            ]\n        }",
+  "grammar": "date ::= [0-9]{4} \"-\" ( \"0\" [1-9] | \"1\" [0-2] ) \"-\" ( \"0\" [1-9] | [1-2] [0-9] | \"3\" [0-1] )\ndate-string ::= \"\\\"\" date \"\\\"\" space\ndate-time ::= date \"T\" time\ndate-time-string ::= \"\\\"\" date-time \"\\\"\" space\nroot ::= \"[\" space tuple-0 \",\" space uuid \",\" space tuple-2 \",\" space tuple-3 \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\ntime ::= ([01] [0-9] | \"2\" [0-3]) \":\" [0-5] [0-9] \":\" [0-5] [0-9] ( \".\" [0-9]{3} )? ( \"Z\" | ( \"+\" | \"-\" ) ( [01] [0-9] | \"2\" [0-3] ) \":\" [0-5] [0-9] )\ntime-string ::= \"\\\"\" time \"\\\"\" space\ntuple-0 ::= date-string\ntuple-2 ::= time-string\ntuple-3 ::= date-time-string\nuuid ::= \"\\\"\" [0-9a-fA-F]{8} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{12} \"\\\"\" space\n"
+ },
+ {
+  "name": "string",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"string\"\n        }",
+  "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nroot ::= \"\\\"\" char* \"\\\"\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "string w/ min length 1",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"string\",\n            \"minLength\": 1\n        }",
+  "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nroot ::= \"\\\"\" char+ \"\\\"\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "string w/ min length 3",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"string\",\n            \"minLength\": 3\n        }",
+  "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nroot ::= \"\\\"\" char{3,} \"\\\"\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "string w/ max length",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"string\",\n            \"maxLength\": 3\n        }",
+  "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nroot ::= \"\\\"\" char{0,3} \"\\\"\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "string w/ min & max length",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"string\",\n            \"minLength\": 1,\n            \"maxLength\": 4\n        }",
+  "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nroot ::= \"\\\"\" char{1,4} \"\\\"\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "boolean",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"boolean\"\n        }",
+  "grammar": "root ::= (\"true\" | \"false\") space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "integer",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"integer\"\n        }",
+  "grammar": "integral-part ::= [0] | [1-9] [0-9]{0,15}\nroot ::= (\"-\"? integral-part) space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "string const",
+  "status": "SUCCESS",
+  "schema": "{\n            \"const\": \"foo\"\n        }",
+  "grammar": "root ::= \"\\\"foo\\\"\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "non-string const",
+  "status": "SUCCESS",
+  "schema": "{\n            \"const\": 123\n        }",
+  "grammar": "root ::= \"123\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "non-string enum",
+  "status": "SUCCESS",
+  "schema": "{\n            \"enum\": [\"red\", \"amber\", \"green\", null, 42, [\"foo\"]]\n        }",
+  "grammar": "root ::= (\"\\\"red\\\"\" | \"\\\"amber\\\"\" | \"\\\"green\\\"\" | \"null\" | \"42\" | \"[\\\"foo\\\"]\") space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "string array",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"array\",\n            \"prefixItems\": { \"type\": \"string\" }\n        }",
+  "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nroot ::= \"[\" space (string (\",\" space string)*)? \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\n"
+ },
+ {
+  "name": "nullable string array",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": [\"array\", \"null\"],\n            \"prefixItems\": { \"type\": \"string\" }\n        }",
+  "grammar": "alternative-0 ::= \"[\" space (string (\",\" space string)*)? \"]\" space\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nnull ::= \"null\" space\nroot ::= alternative-0 | null\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\n"
+ },
+ {
+  "name": "tuple1",
+  "status": "SUCCESS",
+  "schema": "{\n            \"prefixItems\": [{ \"type\": \"string\" }]\n        }",
+  "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nroot ::= \"[\" space string \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\n"
+ },
+ {
+  "name": "tuple2",
+  "status": "SUCCESS",
+  "schema": "{\n            \"prefixItems\": [{ \"type\": \"string\" }, { \"type\": \"number\" }]\n        }",
+  "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nroot ::= \"[\" space string \",\" space number \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\n"
+ },
+ {
+  "name": "array with empty items",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"array\",\n            \"items\": {}\n        }",
+  "grammar": "array ::= \"[\" space ( value (\",\" space value)* )? \"]\" space\nboolean ::= (\"true\" | \"false\") space\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nitem ::= object\nnull ::= \"null\" space\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nobject ::= \"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? \"}\" space\nroot ::= \"[\" space (item (\",\" space item)*)? \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\nvalue ::= object | array | string | number | boolean | null\n"
+ },
+ {
+  "name": "array with empty items and prefixItems",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"array\",\n            \"items\": {},\n            \"prefixItems\": { \"type\": \"string\" }\n        }",
+  "grammar": "array ::= \"[\" space ( value (\",\" space value)* )? \"]\" space\nboolean ::= (\"true\" | \"false\") space\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nitem ::= object\nnull ::= \"null\" space\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nobject ::= \"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? \"}\" space\nroot ::= \"[\" space (item (\",\" space item)*)? \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\nvalue ::= object | array | string | number | boolean | null\n"
+ },
+ {
+  "name": "number",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"number\"\n        }",
+  "grammar": "decimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nroot ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "minItems",
+  "status": "SUCCESS",
+  "schema": "{\n            \"items\": {\n                \"type\": \"boolean\"\n            },\n            \"minItems\": 2\n        }",
+  "grammar": "boolean ::= (\"true\" | \"false\") space\nroot ::= \"[\" space boolean (\",\" space boolean)+ \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "maxItems 0",
+  "status": "SUCCESS",
+  "schema": "{\n            \"items\": {\n                \"type\": \"boolean\"\n            },\n            \"maxItems\": 0\n        }",
+  "grammar": "boolean ::= (\"true\" | \"false\") space\nroot ::= \"[\" space  \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "maxItems 1",
+  "status": "SUCCESS",
+  "schema": "{\n            \"items\": {\n                \"type\": \"boolean\"\n            },\n            \"maxItems\": 1\n        }",
+  "grammar": "boolean ::= (\"true\" | \"false\") space\nroot ::= \"[\" space boolean? \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "maxItems 2",
+  "status": "SUCCESS",
+  "schema": "{\n            \"items\": {\n                \"type\": \"boolean\"\n            },\n            \"maxItems\": 2\n        }",
+  "grammar": "boolean ::= (\"true\" | \"false\") space\nroot ::= \"[\" space (boolean (\",\" space boolean)?)? \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min + maxItems",
+  "status": "SUCCESS",
+  "schema": "{\n            \"items\": {\n                \"type\": [\"number\", \"integer\"]\n            },\n            \"minItems\": 3,\n            \"maxItems\": 5\n        }",
+  "grammar": "decimal-part ::= [0-9]{1,16}\ninteger ::= (\"-\"? integral-part) space\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nitem ::= number | integer\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nroot ::= \"[\" space item (\",\" space item){2,4} \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min + max items with min + max values across zero",
+  "status": "SUCCESS",
+  "schema": "{\n            \"items\": {\n                \"type\": \"integer\",\n                \"minimum\": -12,\n                \"maximum\": 207\n            },\n            \"minItems\": 3,\n            \"maxItems\": 5\n        }",
+  "grammar": "item ::= (\"-\" ([0-9] | \"1\" [0-2]) | [0-9] | ([1-8] [0-9] | [9] [0-9]) | ([1] [0-9]{2} | [2] \"0\" [0-7])) space\nroot ::= \"[\" space item (\",\" space item){2,4} \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "min + max items with min + max values",
+  "status": "SUCCESS",
+  "schema": "{\n            \"items\": {\n                \"type\": \"integer\",\n                \"minimum\": 12,\n                \"maximum\": 207\n            },\n            \"minItems\": 3,\n            \"maxItems\": 5\n        }",
+  "grammar": "item ::= (([1] ([2-9]) | [2-9] [0-9]) | ([1] [0-9]{2} | [2] \"0\" [0-7])) space\nroot ::= \"[\" space item (\",\" space item){2,4} \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "simple regexp",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"string\",\n            \"pattern\": \"^abc?d*efg+(hij)?kl$\"\n        }",
+  "grammar": "root ::= \"\\\"\" (\"ab\" \"c\"? \"d\"* \"ef\" \"g\"+ (\"hij\")? \"kl\") \"\\\"\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "regexp escapes",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"string\",\n            \"pattern\": \"^\\\\[\\\\]\\\\{\\\\}\\\\(\\\\)\\\\|\\\\+\\\\*\\\\?$\"\n        }",
+  "grammar": "root ::= \"\\\"\" (\"[]{}()|+*?\") \"\\\"\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "regexp quote",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"string\",\n            \"pattern\": \"^\\\"$\"\n        }",
+  "grammar": "root ::= \"\\\"\" (\"\\\"\") \"\\\"\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "regexp with top-level alternation",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"string\",\n            \"pattern\": \"^A|B|C|D$\"\n        }",
+  "grammar": "root ::= \"\\\"\" (\"A\" | \"B\" | \"C\" | \"D\") \"\\\"\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "regexp",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"string\",\n            \"pattern\": \"^(\\\\([0-9]{1,3}\\\\))?[0-9]{3}-[0-9]{4} a{3,5}nd...$\"\n        }",
+  "grammar": "dot ::= [^\\x0A\\x0D]\nroot ::= \"\\\"\" ((\"(\" root-1{1,3} \")\")? root-1{3,3} \"-\" root-1{4,4} \" \" \"a\"{3,5} \"nd\" dot dot dot) \"\\\"\" space\nroot-1 ::= [0-9]\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "required props in original order",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"object\",\n            \"properties\": {\n                \"b\": {\"type\": \"string\"},\n                \"c\": {\"type\": \"string\"},\n                \"a\": {\"type\": \"string\"}\n            },\n            \"required\": [\n                \"a\",\n                \"b\",\n                \"c\"\n            ],\n            \"additionalProperties\": false,\n            \"definitions\": {}\n        }",
+  "grammar": "a-kv ::= \"\\\"a\\\"\" space \":\" space string\nb-kv ::= \"\\\"b\\\"\" space \":\" space string\nc-kv ::= \"\\\"c\\\"\" space \":\" space string\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nroot ::= \"{\" space b-kv \",\" space c-kv \",\" space a-kv \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\n"
+ },
+ {
+  "name": "1 optional prop",
+  "status": "SUCCESS",
+  "schema": "{\n            \"properties\": {\n                \"a\": {\n                \"type\": \"string\"\n                }\n            },\n            \"additionalProperties\": false\n        }",
+  "grammar": "a-kv ::= \"\\\"a\\\"\" space \":\" space string\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nroot ::= \"{\" space  (a-kv )? \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\n"
+ },
+ {
+  "name": "N optional props",
+  "status": "SUCCESS",
+  "schema": "{\n            \"properties\": {\n                \"a\": {\"type\": \"string\"},\n                \"b\": {\"type\": \"string\"},\n                \"c\": {\"type\": \"string\"}\n            },\n            \"additionalProperties\": false\n        }",
+  "grammar": "a-kv ::= \"\\\"a\\\"\" space \":\" space string\na-rest ::= ( \",\" space b-kv )? b-rest\nb-kv ::= \"\\\"b\\\"\" space \":\" space string\nb-rest ::= ( \",\" space c-kv )?\nc-kv ::= \"\\\"c\\\"\" space \":\" space string\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nroot ::= \"{\" space  (a-kv a-rest | b-kv b-rest | c-kv )? \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\n"
+ },
+ {
+  "name": "required + optional props each in original order",
+  "status": "SUCCESS",
+  "schema": "{\n            \"properties\": {\n                \"b\": {\"type\": \"string\"},\n                \"a\": {\"type\": \"string\"},\n                \"d\": {\"type\": \"string\"},\n                \"c\": {\"type\": \"string\"}\n            },\n            \"required\": [\"a\", \"b\"],\n            \"additionalProperties\": false\n        }",
+  "grammar": "a-kv ::= \"\\\"a\\\"\" space \":\" space string\nb-kv ::= \"\\\"b\\\"\" space \":\" space string\nc-kv ::= \"\\\"c\\\"\" space \":\" space string\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nd-kv ::= \"\\\"d\\\"\" space \":\" space string\nd-rest ::= ( \",\" space c-kv )?\nroot ::= \"{\" space b-kv \",\" space a-kv ( \",\" space ( d-kv d-rest | c-kv ) )? \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\n"
+ },
+ {
+  "name": "additional props",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"object\",\n            \"additionalProperties\": {\"type\": \"array\", \"items\": {\"type\": \"number\"}}\n        }",
+  "grammar": "additional-kv ::= string \":\" space additional-value\nadditional-value ::= \"[\" space (number (\",\" space number)*)? \"]\" space\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nroot ::= \"{\" space  (additional-kv ( \",\" space additional-kv )* )? \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\n"
+ },
+ {
+  "name": "additional props (true)",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"object\",\n            \"additionalProperties\": true\n        }",
+  "grammar": "array ::= \"[\" space ( value (\",\" space value)* )? \"]\" space\nboolean ::= (\"true\" | \"false\") space\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nnull ::= \"null\" space\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nobject ::= \"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? \"}\" space\nroot ::= object\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\nvalue ::= object | array | string | number | boolean | null\n"
+ },
+ {
+  "name": "additional props (implicit)",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"object\"\n        }",
+  "grammar": "array ::= \"[\" space ( value (\",\" space value)* )? \"]\" space\nboolean ::= (\"true\" | \"false\") space\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nnull ::= \"null\" space\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nobject ::= \"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? \"}\" space\nroot ::= object\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\nvalue ::= object | array | string | number | boolean | null\n"
+ },
+ {
+  "name": "empty w/o additional props",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"object\",\n            \"additionalProperties\": false\n        }",
+  "grammar": "root ::= \"{\" space  \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "required + additional props",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"object\",\n            \"properties\": {\n                \"a\": {\"type\": \"number\"}\n            },\n            \"required\": [\"a\"],\n            \"additionalProperties\": {\"type\": \"string\"}\n        }",
+  "grammar": "a-kv ::= \"\\\"a\\\"\" space \":\" space number\nadditional-k ::= [\"] ( [a] char+ | [^\"a] char* )? [\"] space\nadditional-kv ::= additional-k \":\" space string\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nroot ::= \"{\" space a-kv ( \",\" space ( additional-kv ( \",\" space additional-kv )* ) )? \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\n"
+ },
+ {
+  "name": "optional + additional props",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"object\",\n            \"properties\": {\n                \"a\": {\"type\": \"number\"}\n            },\n            \"additionalProperties\": {\"type\": \"number\"}\n        }",
+  "grammar": "a-kv ::= \"\\\"a\\\"\" space \":\" space number\na-rest ::= ( \",\" space additional-kv )*\nadditional-k ::= [\"] ( [a] char+ | [^\"a] char* )? [\"] space\nadditional-kv ::= additional-k \":\" space number\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nroot ::= \"{\" space  (a-kv a-rest | additional-kv ( \",\" space additional-kv )* )? \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "required + optional + additional props",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"object\",\n            \"properties\": {\n                \"and\": {\"type\": \"number\"},\n                \"also\": {\"type\": \"number\"}\n            },\n            \"required\": [\"and\"],\n            \"additionalProperties\": {\"type\": \"number\"}\n        }",
+  "grammar": "additional-k ::= [\"] ( [a] ([l] ([s] ([o] char+ | [^\"o] char*) | [^\"s] char*) | [n] ([d] char+ | [^\"d] char*) | [^\"ln] char*) | [^\"a] char* )? [\"] space\nadditional-kv ::= additional-k \":\" space number\nalso-kv ::= \"\\\"also\\\"\" space \":\" space number\nalso-rest ::= ( \",\" space additional-kv )*\nand-kv ::= \"\\\"and\\\"\" space \":\" space number\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nroot ::= \"{\" space and-kv ( \",\" space ( also-kv also-rest | additional-kv ( \",\" space additional-kv )* ) )? \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "optional props with empty name",
+  "status": "SUCCESS",
+  "schema": "{\n            \"properties\": {\n                \"\": {\"type\": \"integer\"},\n                \"a\": {\"type\": \"integer\"}\n            },\n            \"additionalProperties\": {\"type\": \"integer\"}\n        }",
+  "grammar": "-kv ::= \"\\\"\\\"\" space \":\" space root\n-rest ::= ( \",\" space a-kv )? a-rest\na-kv ::= \"\\\"a\\\"\" space \":\" space integer\na-rest ::= ( \",\" space additional-kv )*\nadditional-k ::= [\"] ( [a] char+ | [^\"a] char* ) [\"] space\nadditional-kv ::= additional-k \":\" space integer\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ninteger ::= (\"-\"? integral-part) space\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nroot ::= (\"-\"? integral-part) space\nroot0 ::= \"{\" space  (-kv -rest | a-kv a-rest | additional-kv ( \",\" space additional-kv )* )? \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "optional props with nested names",
+  "status": "SUCCESS",
+  "schema": "{\n            \"properties\": {\n                \"a\": {\"type\": \"integer\"},\n                \"aa\": {\"type\": \"integer\"}\n            },\n            \"additionalProperties\": {\"type\": \"integer\"}\n        }",
+  "grammar": "a-kv ::= \"\\\"a\\\"\" space \":\" space integer\na-rest ::= ( \",\" space aa-kv )? aa-rest\naa-kv ::= \"\\\"aa\\\"\" space \":\" space integer\naa-rest ::= ( \",\" space additional-kv )*\nadditional-k ::= [\"] ( [a] ([a] char+ | [^\"a] char*) | [^\"a] char* )? [\"] space\nadditional-kv ::= additional-k \":\" space integer\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ninteger ::= (\"-\"? integral-part) space\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nroot ::= \"{\" space  (a-kv a-rest | aa-kv aa-rest | additional-kv ( \",\" space additional-kv )* )? \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "optional props with common prefix",
+  "status": "SUCCESS",
+  "schema": "{\n            \"properties\": {\n                \"ab\": {\"type\": \"integer\"},\n                \"ac\": {\"type\": \"integer\"}\n            },\n            \"additionalProperties\": {\"type\": \"integer\"}\n        }",
+  "grammar": "ab-kv ::= \"\\\"ab\\\"\" space \":\" space integer\nab-rest ::= ( \",\" space ac-kv )? ac-rest\nac-kv ::= \"\\\"ac\\\"\" space \":\" space integer\nac-rest ::= ( \",\" space additional-kv )*\nadditional-k ::= [\"] ( [a] ([b] char+ | [c] char+ | [^\"bc] char*) | [^\"a] char* )? [\"] space\nadditional-kv ::= additional-k \":\" space integer\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ninteger ::= (\"-\"? integral-part) space\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nroot ::= \"{\" space  (ab-kv ab-rest | ac-kv ac-rest | additional-kv ( \",\" space additional-kv )* )? \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "top-level $ref",
+  "status": "SUCCESS",
+  "schema": "{\n            \"$ref\": \"#/definitions/foo\",\n            \"definitions\": {\n                \"foo\": {\n                    \"type\": \"object\",\n                    \"properties\": {\n                        \"a\": {\n                            \"type\": \"string\"\n                        }\n                    },\n                    \"required\": [\n                        \"a\"\n                    ],\n                    \"additionalProperties\": false\n                }\n            }\n        }",
+  "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nref-definitions-foo ::= \"{\" space ref-definitions-foo-a-kv \"}\" space\nref-definitions-foo-a-kv ::= \"\\\"a\\\"\" space \":\" space string\nroot ::= ref-definitions-foo\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\n"
+ },
+ {
+  "name": "anyOf",
+  "status": "SUCCESS",
+  "schema": "{\n            \"anyOf\": [\n                {\"$ref\": \"#/definitions/foo\"},\n                {\"$ref\": \"#/definitions/bar\"}\n            ],\n            \"definitions\": {\n                \"foo\": {\n                    \"properties\": {\"a\": {\"type\": \"number\"}}\n                },\n                \"bar\": {\n                    \"properties\": {\"b\": {\"type\": \"number\"}}\n                }\n            },\n            \"type\": \"object\"\n        }",
+  "grammar": "alternative-0 ::= ref-definitions-foo\nalternative-1 ::= ref-definitions-bar\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nref-definitions-bar ::= \"{\" space  (ref-definitions-bar-b-kv )? \"}\" space\nref-definitions-bar-b-kv ::= \"\\\"b\\\"\" space \":\" space number\nref-definitions-foo ::= \"{\" space  (ref-definitions-foo-a-kv )? \"}\" space\nref-definitions-foo-a-kv ::= \"\\\"a\\\"\" space \":\" space number\nroot ::= alternative-0 | alternative-1\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "anyOf $ref",
+  "status": "SUCCESS",
+  "schema": "{\n            \"properties\": {\n                \"a\": {\n                    \"anyOf\": [\n                        {\"type\": \"string\"},\n                        {\"type\": \"number\"}\n                    ]\n                },\n                \"b\": {\n                    \"anyOf\": [\n                        {\"$ref\": \"#/properties/a/anyOf/0\"},\n                        {\"type\": \"boolean\"}\n                    ]\n                }\n            },\n            \"type\": \"object\"\n        }",
+  "grammar": "a ::= string | number\na-kv ::= \"\\\"a\\\"\" space \":\" space a\na-rest ::= ( \",\" space b-kv )?\nb ::= b-0 | boolean\nb-0 ::= string\nb-kv ::= \"\\\"b\\\"\" space \":\" space b\nboolean ::= (\"true\" | \"false\") space\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nroot ::= \"{\" space  (a-kv a-rest | b-kv )? \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\n"
+ },
+ {
+  "name": "mix of allOf, anyOf and $ref (similar to https://json.schemastore.org/tsconfig.json)",
+  "status": "SUCCESS",
+  "schema": "{\n            \"allOf\": [\n                {\"$ref\": \"#/definitions/foo\"},\n                {\"$ref\": \"#/definitions/bar\"},\n                {\n                \"anyOf\": [\n                    {\"$ref\": \"#/definitions/baz\"},\n                    {\"$ref\": \"#/definitions/bam\"}\n                ]\n                }\n            ],\n            \"definitions\": {\n                \"foo\": {\n                    \"properties\": {\"a\": {\"type\": \"number\"}}\n                },\n                \"bar\": {\n                    \"properties\": {\"b\": {\"type\": \"number\"}}\n                },\n                \"bam\": {\n                    \"properties\": {\"c\": {\"type\": \"number\"}}\n                },\n                \"baz\": {\n                    \"properties\": {\"d\": {\"type\": \"number\"}}\n                }\n            },\n            \"type\": \"object\"\n        }",
+  "grammar": "a-kv ::= \"\\\"a\\\"\" space \":\" space number\nb-kv ::= \"\\\"b\\\"\" space \":\" space number\nc-kv ::= \"\\\"c\\\"\" space \":\" space number\nd-kv ::= \"\\\"d\\\"\" space \":\" space number\nd-rest ::= ( \",\" space c-kv )?\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nroot ::= \"{\" space a-kv \",\" space b-kv ( \",\" space ( d-kv d-rest | c-kv ) )? \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "allOf with enum schema",
+  "status": "SUCCESS",
+  "schema": "{\n            \"allOf\": [\n                {\"$ref\": \"#/definitions/foo\"}\n            ],\n            \"definitions\": {\n                \"foo\": {\n                    \"type\": \"string\",\n                    \"enum\": [\"a\", \"b\"]\n                }\n            }\n        }",
+  "grammar": "root ::= (\"\\\"a\\\"\" | \"\\\"b\\\"\") space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "allOf with multiple enum schemas",
+  "status": "SUCCESS",
+  "schema": "{\n            \"allOf\": [\n                {\"$ref\": \"#/definitions/foo\"},\n                {\"$ref\": \"#/definitions/bar\"}\n            ],\n            \"definitions\": {\n                \"foo\": {\n                    \"type\": \"string\",\n                    \"enum\": [\"a\", \"b\", \"c\"]\n                },\n                \"bar\": {\n                    \"type\": \"string\",\n                    \"enum\": [\"b\", \"c\", \"d\"]\n                }\n            }\n        }",
+  "grammar": "root ::= (\"\\\"b\\\"\" | \"\\\"c\\\"\") space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "conflicting names",
+  "status": "SUCCESS",
+  "schema": "{\n            \"type\": \"object\",\n            \"properties\": {\n                \"number\": {\n                \"type\": \"object\",\n                \"properties\": {\n                    \"number\": {\n                    \"type\": \"object\",\n                        \"properties\": {\n                            \"root\": {\n                                \"type\": \"number\"\n                            }\n                        },\n                        \"required\": [\n                            \"root\"\n                        ],\n                        \"additionalProperties\": false\n                    }\n                },\n                \"required\": [\n                    \"number\"\n                ],\n                \"additionalProperties\": false\n                }\n            },\n            \"required\": [\n                \"number\"\n            ],\n            \"additionalProperties\": false,\n            \"definitions\": {}\n        }",
+  "grammar": "decimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nnumber- ::= \"{\" space number-number-kv \"}\" space\nnumber-kv ::= \"\\\"number\\\"\" space \":\" space number-\nnumber-number ::= \"{\" space number-number-root-kv \"}\" space\nnumber-number-kv ::= \"\\\"number\\\"\" space \":\" space number-number\nnumber-number-root-kv ::= \"\\\"root\\\"\" space \":\" space number\nroot ::= \"{\" space number-kv \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "description only (no type) treated as unconstrained",
+  "status": "SUCCESS",
+  "schema": "{\"description\": \"The 0-based index of the last line to be retrieved (inclusive). If None, read until the end of the file.\"}",
+  "grammar": "array ::= \"[\" space ( value (\",\" space value)* )? \"]\" space\nboolean ::= (\"true\" | \"false\") space\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nnull ::= \"null\" space\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)? space\nobject ::= \"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? \"}\" space\nroot ::= value\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\nvalue ::= object | array | string | number | boolean | null\n"
+ },
+ {
+  "name": "literal string with escapes",
+  "status": "SUCCESS",
+  "schema": "{\n            \"properties\": {\n                \"code\": {\n                    \"const\": \" \\r \\n \\\" \\\\ \",\n                    \"description\": \"Generated code\",\n                    \"title\": \"Code\",\n                    \"type\": \"string\"\n                }\n            },\n            \"required\": [\n                \"code\"\n            ],\n            \"title\": \"DecoderResponse\",\n            \"type\": \"object\"\n        }",
+  "grammar": "code ::= \"\\\" \\\\r \\\\n \\\\\\\" \\\\\\\\ \\\"\" space\ncode-kv ::= \"\\\"code\\\"\" space \":\" space code\nroot ::= \"{\" space code-kv \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "regexp with non-capturing group",
+  "status": "SUCCESS",
+  "schema": "{\n                \"type\": \"string\",\n                \"pattern\": \"^(?:foo|bar)baz$\"\n            }",
+  "grammar": "root ::= \"\\\"\" ((\"foo\" | \"bar\") \"baz\") \"\\\"\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "regexp with nested non-capturing groups",
+  "status": "SUCCESS",
+  "schema": "{\n                \"type\": \"string\",\n                \"pattern\": \"^(?:(?:ab)+c)?d$\"\n            }",
+  "grammar": "root ::= \"\\\"\" (((\"ab\")+ \"c\")? \"d\") \"\\\"\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+ },
+ {
+  "name": "bounding_box_list_schema",
+  "status": "SUCCESS",
+  "schema": "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"box\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":4,\"maxItems\":4}},\"required\":[\"title\",\"box\"]}}",
+  "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ninteger ::= (\"-\"? integral-part) space\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\nitem ::= \"{\" space item-title-kv \",\" space item-box-kv \"}\" space\nitem-box ::= \"[\" space integer (\",\" space integer){3,3} \"]\" space\nitem-box-kv ::= \"\\\"box\\\"\" space \":\" space item-box\nitem-title-kv ::= \"\\\"title\\\"\" space \":\" space string\nroot ::= \"[\" space (item (\",\" space item)*)? \"]\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\n"
+ },
+ {
+  "name": "event_flyer_extraction_schema",
+  "status": "SUCCESS",
+  "schema": "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"event\",\"art\",\"cause\",\"business\",\"lost_found\",\"other\"]},\"summary\":{\"type\":\"string\"},\"text\":{\"type\":\"string\",\"maxLength\":1200},\"events\":{\"type\":\"array\",\"maxItems\":6,\"items\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"start\":{\"type\":\"string\"},\"end\":{\"type\":\"string\"},\"all_day\":{\"type\":\"boolean\"},\"venue\":{\"type\":\"string\"},\"address\":{\"type\":\"string\"},\"price\":{\"type\":\"string\"},\"notes\":{\"type\":\"string\"}},\"required\":[\"title\",\"start\",\"end\",\"all_day\",\"venue\",\"address\",\"price\",\"notes\"]}},\"urls\":{\"type\":\"array\",\"maxItems\":10,\"items\":{\"type\":\"string\"}},\"people\":{\"type\":\"array\",\"maxItems\":10,\"items\":{\"type\":\"string\"}},\"interest\":{\"type\":\"string\"}},\"required\":[\"title\",\"kind\",\"summary\",\"text\",\"events\",\"urls\",\"people\",\"interest\"]}",
+  "grammar": "boolean ::= (\"true\" | \"false\") space\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\nevents ::= \"[\" space (events-item (\",\" space events-item){0,5})? \"]\" space\nevents-item ::= \"{\" space events-item-title-kv \",\" space events-item-start-kv \",\" space events-item-end-kv \",\" space events-item-all-day-kv \",\" space events-item-venue-kv \",\" space events-item-address-kv \",\" space events-item-price-kv \",\" space events-item-notes-kv \"}\" space\nevents-item-address-kv ::= \"\\\"address\\\"\" space \":\" space string\nevents-item-all-day-kv ::= \"\\\"all_day\\\"\" space \":\" space boolean\nevents-item-end-kv ::= \"\\\"end\\\"\" space \":\" space string\nevents-item-notes-kv ::= \"\\\"notes\\\"\" space \":\" space string\nevents-item-price-kv ::= \"\\\"price\\\"\" space \":\" space string\nevents-item-start-kv ::= \"\\\"start\\\"\" space \":\" space string\nevents-item-title-kv ::= \"\\\"title\\\"\" space \":\" space string\nevents-item-venue-kv ::= \"\\\"venue\\\"\" space \":\" space string\nevents-kv ::= \"\\\"events\\\"\" space \":\" space events\ninterest-kv ::= \"\\\"interest\\\"\" space \":\" space string\nkind ::= (\"\\\"event\\\"\" | \"\\\"art\\\"\" | \"\\\"cause\\\"\" | \"\\\"business\\\"\" | \"\\\"lost_found\\\"\" | \"\\\"other\\\"\") space\nkind-kv ::= \"\\\"kind\\\"\" space \":\" space kind\npeople ::= \"[\" space (string (\",\" space string){0,9})? \"]\" space\npeople-kv ::= \"\\\"people\\\"\" space \":\" space people\nroot ::= \"{\" space title-kv \",\" space kind-kv \",\" space summary-kv \",\" space text-kv \",\" space events-kv \",\" space urls-kv \",\" space people-kv \",\" space interest-kv \"}\" space\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\" space\nsummary-kv ::= \"\\\"summary\\\"\" space \":\" space string\ntext ::= \"\\\"\" char{0,1200} \"\\\"\" space\ntext-kv ::= \"\\\"text\\\"\" space \":\" space text\ntitle-kv ::= \"\\\"title\\\"\" space \":\" space string\nurls ::= \"[\" space (string (\",\" space string){0,9})? \"]\" space\nurls-kv ::= \"\\\"urls\\\"\" space \":\" space urls\n"
+ }
+]

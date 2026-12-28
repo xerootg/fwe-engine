@@ -51,6 +51,12 @@ struct LegacyCompletionRequest {
     /// A GBNF grammar constraining the completion; empty or whitespace-only means none.
     #[serde(default)]
     grammar: Option<String>,
+    /// A JSON Schema constraining the completion, directly or via `response_format`.
+    #[serde(default)]
+    json_schema: Option<crate::json_schema::OrderedJson>,
+    /// The OpenAI `response_format` object (`text`, `json_object`, or `json_schema`).
+    #[serde(default)]
+    response_format: Option<crate::json_schema::OrderedJson>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -276,6 +282,124 @@ struct CompletionJobSpec {
     splitter: StreamContentSplitter,
     /// The request's compiled grammar; `None` samples freely.
     grammar: Option<Arc<Grammar>>,
+}
+
+/// Resolves the request's JSON-schema constraint from a top-level `json_schema` and the
+/// OpenAI `response_format` object. `None`/`null` means absent; every non-null schema is
+/// required to be a JSON Schema object, like the reference's request parse. The resolved
+/// schema is `Some` exactly when the completion is schema-constrained.
+fn resolve_json_schema(
+    json_schema: Option<&crate::json_schema::OrderedJson>,
+    response_format: Option<&crate::json_schema::OrderedJson>,
+) -> Result<Option<crate::json_schema::OrderedJson>, String> {
+    use crate::json_schema::OrderedJson;
+    let empty_object = || OrderedJson::Object(Vec::new());
+    // A non-null schema member must be a JSON Schema object, like the reference's
+    // `json_value(..., json::object())` object requirement; explicit null falls back to
+    // the empty-object schema.
+    let schema_member = |value: Option<&OrderedJson>, field: &str| -> Result<OrderedJson, String> {
+        match value {
+            None | Some(OrderedJson::Null) => Ok(empty_object()),
+            Some(schema) if schema.is_object() => Ok(schema.clone()),
+            Some(other) => Err(format!(
+                "{field} must be a JSON object, but got {}",
+                other.dump()
+            )),
+        }
+    };
+
+    let top = match json_schema {
+        None | Some(OrderedJson::Null) => Ok(None),
+        Some(value) if value.is_object() => Ok(Some(value.clone())),
+        Some(other) => Err(format!(
+            "json_schema must be a JSON Schema object, but got {}",
+            other.dump()
+        )),
+    }?;
+
+    let Some(response_format) = response_format.filter(|rf| !rf.is_null()) else {
+        return Ok(top);
+    };
+    if !response_format.is_object() {
+        return Err(format!(
+            "response_format must be a JSON object, but got {}",
+            response_format.dump()
+        ));
+    }
+    let response_type = match response_format.get("type") {
+        None | Some(OrderedJson::Null) => "",
+        Some(OrderedJson::String(text)) => text.as_str(),
+        Some(other) => {
+            return Err(format!(
+                "response_format type must be a string, but got {}",
+                other.dump()
+            ));
+        }
+    };
+    let conflict = "cannot specify both json_schema and response_format with a schema".to_owned();
+    let schema = match response_type {
+        "" | "text" => top,
+        "json_object" => {
+            if response_format.contains("schema") {
+                if top.is_some() {
+                    return Err(conflict);
+                }
+                Some(schema_member(
+                    response_format.get("schema"),
+                    "response_format.schema",
+                )?)
+            } else {
+                Some(top.unwrap_or_else(empty_object))
+            }
+        }
+        "json_schema" => {
+            let wrapper = match response_format.get("json_schema") {
+                None | Some(OrderedJson::Null) => empty_object(),
+                Some(wrapper) if wrapper.is_object() => wrapper.clone(),
+                Some(other) => {
+                    return Err(format!(
+                        "response_format.json_schema must be a JSON object, but got {}",
+                        other.dump()
+                    ));
+                }
+            };
+            match wrapper.get("schema") {
+                None | Some(OrderedJson::Null) => Some(top.unwrap_or_else(empty_object)),
+                Some(_) => {
+                    if top.is_some() {
+                        return Err(conflict);
+                    }
+                    Some(schema_member(
+                        wrapper.get("schema"),
+                        "response_format.json_schema.schema",
+                    )?)
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "response_format type must be one of \"text\" or \"json_object\" or \
+                 \"json_schema\", but got: {other}"
+            ));
+        }
+    };
+    Ok(schema)
+}
+
+/// Converts the resolved schema to GBNF and compiles it against the server's grammar
+/// vocabulary; `None` samples freely. Every failure is a request error.
+fn compile_schema_grammar(
+    state: &SharedState,
+    schema: &Option<crate::json_schema::OrderedJson>,
+) -> Result<Option<Arc<Grammar>>, String> {
+    let Some(schema) = schema else {
+        return Ok(None);
+    };
+    let gbnf = crate::json_schema::json_schema_to_grammar(schema)
+        .map_err(|err| format!("invalid json_schema: {err}"))?;
+    fwe_runtime::grammar::Grammar::compile(&gbnf, "root", Some(&state.grammar_vocab))
+        .map(|grammar| Some(Arc::new(grammar)))
+        .map_err(|err| format!("invalid json_schema grammar: {err}"))
 }
 
 /// Compiles the request's `grammar` field: `None`, empty or whitespace-only means no
@@ -732,6 +856,33 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         .stream_options
         .as_ref()
         .is_some_and(|s| s.include_usage);
+    let schema =
+        match resolve_json_schema(parsed.json_schema.as_ref(), parsed.response_format.as_ref()) {
+            Ok(schema) => schema,
+            Err(msg) => {
+                write_invalid_request(stream, msg);
+                return;
+            }
+        };
+    if schema.is_some()
+        && parsed
+            .grammar
+            .as_deref()
+            .is_some_and(|g| !g.trim().is_empty())
+    {
+        write_invalid_request(
+            stream,
+            "cannot specify both grammar and json_schema / response_format",
+        );
+        return;
+    }
+    let schema_grammar = match compile_schema_grammar(state, &schema) {
+        Ok(grammar) => grammar,
+        Err(msg) => {
+            write_invalid_request(stream, msg);
+            return;
+        }
+    };
     let grammar = match request_grammar(state, parsed.grammar.as_deref()) {
         Ok(grammar) => grammar,
         Err(msg) => {
@@ -739,6 +890,7 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
             return;
         }
     };
+    let grammar = schema_grammar.or(grammar);
 
     execute_completion_http(
         state,
@@ -814,6 +966,33 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
         .filter(|s| !s.is_empty())
         .unwrap_or(&state.cfg.model_alias);
     let completion_id = format!("cmpl-fwe-{req_seq}");
+    let schema =
+        match resolve_json_schema(parsed.json_schema.as_ref(), parsed.response_format.as_ref()) {
+            Ok(schema) => schema,
+            Err(msg) => {
+                write_invalid_request(stream, msg);
+                return;
+            }
+        };
+    if schema.is_some()
+        && parsed
+            .grammar
+            .as_deref()
+            .is_some_and(|g| !g.trim().is_empty())
+    {
+        write_invalid_request(
+            stream,
+            "cannot specify both grammar and json_schema / response_format",
+        );
+        return;
+    }
+    let schema_grammar = match compile_schema_grammar(state, &schema) {
+        Ok(grammar) => grammar,
+        Err(msg) => {
+            write_invalid_request(stream, msg);
+            return;
+        }
+    };
     let grammar = match request_grammar(state, parsed.grammar.as_deref()) {
         Ok(grammar) => grammar,
         Err(msg) => {
@@ -821,6 +1000,7 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
             return;
         }
     };
+    let grammar = schema_grammar.or(grammar);
 
     execute_completion_http(
         state,
