@@ -9,6 +9,7 @@ pub mod job;
 pub mod probe;
 pub mod queue;
 pub mod ring;
+pub mod uram_bar;
 mod worker;
 pub mod xdma;
 
@@ -41,6 +42,11 @@ pub use queue::{
 };
 pub use ring::{
     CompletionSlot, DescriptorSlot, HostRingPair, RingConsumer, RingError, RingProducer, spsc_ring,
+};
+pub use uram_bar::{
+    Ddr4ResidentExpert, EngineWeightSlice, URAM_AXI_BASE, URAM_RES_BAR4_OFFSET, URAM_RES_BYTES,
+    URAM_STAGE_BAR4_OFFSET, URAM_STAGE_BYTES, URAM_STREAM_WEIGHT_BYTES, URAM_TOTAL_BYTES,
+    UramBarEngine, UramBarError, UramBarStats, resolve_xdma_pci_bdf, uram_kib_from_params2,
 };
 pub use xdma::{
     AlignedBuffer, BAR0_ENGINE_BASE, BAR0_MAP_BYTES, DDR4_ACT_SLOT, DDR4_ACT_SLOT_BYTES,

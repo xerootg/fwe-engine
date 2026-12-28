@@ -71,6 +71,8 @@ pub(crate) struct FpgaRowSplit {
 #[derive(Debug, Clone)]
 pub struct FpgaSplitConfig {
     transport: FpgaSplitTransport,
+    /// Optional explicit PCIe BDF for `BAR4` UltraRAM mapping (`None` resolves via `/sys/class/xdma`).
+    pci_bdf: Option<String>,
     /// Explicit row share; `None` lets each model apply its own default.
     row_share: Option<f64>,
     pin_cpu: Option<usize>,
@@ -94,11 +96,32 @@ impl FpgaSplitConfig {
         }
         Ok(Self {
             transport: FpgaSplitTransport::Xdma { dev_prefix },
+            pci_bdf: None,
             row_share,
             pin_cpu: None,
             max_k: DEFAULT_FPGA_MAX_K,
             prefill_tiles: true,
         })
+    }
+
+    #[must_use]
+    pub fn with_pci_bdf(mut self, pci_bdf: Option<String>) -> Self {
+        self.pci_bdf = pci_bdf;
+        self
+    }
+
+    #[must_use]
+    pub fn xdma_dev_prefix(&self) -> Option<&str> {
+        match &self.transport {
+            FpgaSplitTransport::Xdma { dev_prefix } => Some(dev_prefix.as_str()),
+            #[cfg(test)]
+            FpgaSplitTransport::Simulated { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn pci_bdf(&self) -> Option<&str> {
+        self.pci_bdf.as_deref()
     }
 
     /// Validates and constructs an optional `FpgaSplitConfig` from shared CLI flag values.
@@ -132,6 +155,7 @@ impl FpgaSplitConfig {
         Self::validate_share(row_share)?;
         Ok(Self {
             transport: FpgaSplitTransport::Simulated { has_queue: true },
+            pci_bdf: None,
             row_share: Some(row_share),
             pin_cpu: None,
             max_k: DEFAULT_FPGA_MAX_K,

@@ -61,6 +61,8 @@ enum BankSize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExpertStoreOptions {
     path: PathBuf,
+    nvme_p2p_bdf: Option<String>,
+    nvme_p2p_model: Option<String>,
     size: BankSize,
     /// `--expert-bank-lru`.
     lru: bool,
@@ -97,7 +99,44 @@ impl ExpertStoreOptions {
                 );
             }
         };
-        Ok(Self { path, size, lru })
+        Ok(Self {
+            path,
+            nvme_p2p_bdf: None,
+            nvme_p2p_model: None,
+            size,
+            lru,
+        })
+    }
+
+    /// Constructs bank options backed by a dedicated userspace NVMe P2P scratch controller
+    /// (`--nvme-p2p <bdf> [--nvme-p2p-model <substr>]`).
+    pub(crate) fn new_nvme_p2p(
+        pci_bdf: String,
+        expected_model_substr: Option<String>,
+        bank_mib: Option<NonZeroU64>,
+        bank_records: Option<NonZeroU32>,
+        lru: bool,
+    ) -> Result<Self, String> {
+        let mut opts = Self::new(PathBuf::new(), bank_mib, bank_records, lru)
+            .map_err(|why| why.replace("`--expert-store`", "`--nvme-p2p`"))?;
+        opts.nvme_p2p_bdf = Some(pci_bdf);
+        opts.nvme_p2p_model = expected_model_substr;
+        Ok(opts)
+    }
+
+    #[must_use]
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub(crate) fn nvme_p2p_bdf(&self) -> Option<&str> {
+        self.nvme_p2p_bdf.as_deref()
+    }
+
+    #[must_use]
+    pub(crate) fn nvme_p2p_model(&self) -> Option<&str> {
+        self.nvme_p2p_model.as_deref()
     }
 
     /// The bank's policy: the fork's decaying LFU, or LRU with no second chance when
@@ -113,7 +152,12 @@ impl ExpertStoreOptions {
     }
 
     /// The bank's byte budget.
-    fn budget(&self, groups: &[BankGroupLayout], n_expert: u32, page: u64) -> Result<u64, String> {
+    pub(crate) fn budget(
+        &self,
+        groups: &[BankGroupLayout],
+        n_expert: u32,
+        page: u64,
+    ) -> Result<u64, String> {
         match self.size {
             BankSize::Bytes(bytes) => Ok(bytes.get()),
             BankSize::Records(records) => budget_for_records(groups, records.get(), n_expert, page),
@@ -175,6 +219,23 @@ pub(crate) struct CheckedExpertStore {
     compared: u64,
 }
 
+impl CheckedExpertStore {
+    #[must_use]
+    pub(crate) const fn options(&self) -> &ExpertStoreOptions {
+        &self.options
+    }
+
+    #[must_use]
+    pub(crate) const fn layout(&self) -> &StoreLayout {
+        &self.layout
+    }
+
+    #[must_use]
+    pub(crate) const fn compared(&self) -> u64 {
+        self.compared
+    }
+}
+
 /// Opens the store under `options` and proves it holds `gguf`'s routed experts: its layout is
 /// the GGUF's plan, and one record of every MoE layer is the GGUF's bytes. The pages the proof
 /// reads are then told to the OS to be not needed, so a run that reads its experts from the
@@ -187,6 +248,15 @@ pub(crate) fn check(
     options: &ExpertStoreOptions,
     gguf: &ShardedGgufFile,
 ) -> Result<CheckedExpertStore, String> {
+    if options.nvme_p2p_bdf.is_some() {
+        let layout = StoreLayout::plan(gguf)
+            .map_err(|err| format!("this GGUF's routed experts cannot go into a store: {err}"))?;
+        return Ok(CheckedExpertStore {
+            options: options.clone(),
+            layout,
+            compared: 0,
+        });
+    }
     let path = options.path.display();
     let store = ExpertStore::open(&options.path)
         .map_err(|err| format!("`--expert-store {path}`: {err}"))?;
@@ -315,6 +385,12 @@ impl Bank {
         config: &Glm5Config,
         threads: NonZeroUsize,
     ) -> Result<Self, String> {
+        if checked.options.nvme_p2p_bdf.is_some() {
+            return Err(
+                "`--nvme-p2p` userspace NVMe P2P is not supported for architecture `glm5-next`"
+                    .to_owned(),
+            );
+        }
         let path = checked.options.path.display();
         let file = StoreFile::open(&checked.options.path, IoMode::Buffered)
             .map_err(|err| format!("`--expert-store {path}`: {err}"))?;

@@ -5,7 +5,7 @@ use std::io::{self, ErrorKind};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
-use fwe_formats::expert_store::{STORE_ALIGN, StoreError, StoreLayout};
+use fwe_formats::expert_store::{STORE_ALIGN, StoreError, StoreLayout, store_file_capacity};
 
 use crate::aligned::{AlignedBytes, PageSize, page_size};
 use crate::error::Error;
@@ -178,14 +178,16 @@ fn head_layout(file: &File, page: PageSize, mode: IoMode) -> Result<StoreLayout,
     if mode == IoMode::Buffered {
         return Ok(StoreLayout::read_from(file)?);
     }
-    let file_len = file.metadata()?.len();
+    let (file_len, is_block) = store_file_capacity(file)?;
     let block = usize::try_from(STORE_ALIGN)?;
     let mut first = AlignedBytes::zeroed(block, page.bytes())?;
     read_whole(file, &mut first, 0).map_err(|err| refusal(None, err))?;
     let head_len = StoreLayout::head_len(&first)?;
     let mut head = AlignedBytes::zeroed(head_len, page.bytes())?;
     read_whole(file, &mut head, 0).map_err(|err| refusal(None, err))?;
-    Ok(StoreLayout::from_head(&head, file_len)?)
+    Ok(StoreLayout::from_head_for_capacity(
+        &head, file_len, is_block,
+    )?)
 }
 
 /// The kernel's refusals of direct I/O: `O_DIRECT` not offered (`EOPNOTSUPP`, `ENOTTY` on

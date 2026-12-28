@@ -97,6 +97,29 @@ pub trait Qwen35Weights {
     fn mtp_k_norm_weight(&self) -> Result<&[f32], ModelError>;
     fn mtp_shared_head_norm_weight(&self) -> Result<&[f32], ModelError>;
 
+    /// Optional custom FFN hook (e.g. sparse MoE + gated shared expert in `qwen3next` blocks)
+    /// executing the entire post-attention FFN block (`ffn_in` -> `ffn_out`, `k * hidden_size`)
+    /// in place of the dense SwiGLU `FfnGate`/`FfnUp`/`FfnDown` projections.
+    fn try_custom_ffn(
+        &mut self,
+        _layer: LayerIndex,
+        _columns: ColumnBatch,
+        _normed_in: &[f32],
+        _ffn_out: &mut [f32],
+    ) -> Result<bool, ModelError> {
+        Ok(false)
+    }
+
+    /// Optional custom FFN hook for the NextN MTP draft block when its FFN is a sparse MoE block.
+    fn try_custom_mtp_ffn(
+        &mut self,
+        _columns: ColumnBatch,
+        _normed_in: &[f32],
+        _ffn_out: &mut [f32],
+    ) -> Result<bool, ModelError> {
+        Ok(false)
+    }
+
     /// Optional fused accelerator hook executing an entire K-column linear-attention (GDN) mixer
     /// (`qkv`, `z`, `alpha`, `beta`, `Conv1d+SiLU`, `GDN recurrent + fused gated RMSNorm`,
     /// optional device-side snapshot at `snap_col`, and `ssm_out`) in one device-resident pipeline.
@@ -872,29 +895,36 @@ impl Qwen35Runner {
             }
 
             let ffn_in = &self.scratch.normed[..k * d.hidden];
-            weights.project_linear(
-                ProjectionOp::FfnGate(layer_idx),
+            if !weights.try_custom_ffn(
+                layer_idx,
                 cols,
                 ffn_in,
-                &mut self.scratch.ffn_gate[..k * d.inter],
-            )?;
-            weights.project_linear(
-                ProjectionOp::FfnUp(layer_idx),
-                cols,
-                ffn_in,
-                &mut self.scratch.ffn_up[..k * d.inter],
-            )?;
-            swiglu(
-                &self.scratch.ffn_gate[..k * d.inter],
-                &self.scratch.ffn_up[..k * d.inter],
-                &mut self.scratch.ffn_act[..k * d.inter],
-            )?;
-            weights.project_linear(
-                ProjectionOp::FfnDown(layer_idx),
-                cols,
-                &self.scratch.ffn_act[..k * d.inter],
                 &mut self.scratch.ffn_down[..k * d.hidden],
-            )?;
+            )? {
+                weights.project_linear(
+                    ProjectionOp::FfnGate(layer_idx),
+                    cols,
+                    ffn_in,
+                    &mut self.scratch.ffn_gate[..k * d.inter],
+                )?;
+                weights.project_linear(
+                    ProjectionOp::FfnUp(layer_idx),
+                    cols,
+                    ffn_in,
+                    &mut self.scratch.ffn_up[..k * d.inter],
+                )?;
+                swiglu(
+                    &self.scratch.ffn_gate[..k * d.inter],
+                    &self.scratch.ffn_up[..k * d.inter],
+                    &mut self.scratch.ffn_act[..k * d.inter],
+                )?;
+                weights.project_linear(
+                    ProjectionOp::FfnDown(layer_idx),
+                    cols,
+                    &self.scratch.ffn_act[..k * d.inter],
+                    &mut self.scratch.ffn_down[..k * d.hidden],
+                )?;
+            }
 
             add_in_place(
                 &mut self.scratch.hidden[..k * d.hidden],
@@ -1157,29 +1187,31 @@ impl Qwen35Runner {
             &mut self.scratch.normed[..d.hidden],
         )?;
         let ffn_in = &self.scratch.normed[..d.hidden];
-        weights.project_linear(
-            ProjectionOp::MtpFfnGate,
-            one_col,
-            ffn_in,
-            &mut self.scratch.ffn_gate[..d.inter],
-        )?;
-        weights.project_linear(
-            ProjectionOp::MtpFfnUp,
-            one_col,
-            ffn_in,
-            &mut self.scratch.ffn_up[..d.inter],
-        )?;
-        swiglu(
-            &self.scratch.ffn_gate[..d.inter],
-            &self.scratch.ffn_up[..d.inter],
-            &mut self.scratch.ffn_act[..d.inter],
-        )?;
-        weights.project_linear(
-            ProjectionOp::MtpFfnDown,
-            one_col,
-            &self.scratch.ffn_act[..d.inter],
-            &mut self.scratch.ffn_down[..d.hidden],
-        )?;
+        if !weights.try_custom_mtp_ffn(one_col, ffn_in, &mut self.scratch.ffn_down[..d.hidden])? {
+            weights.project_linear(
+                ProjectionOp::MtpFfnGate,
+                one_col,
+                ffn_in,
+                &mut self.scratch.ffn_gate[..d.inter],
+            )?;
+            weights.project_linear(
+                ProjectionOp::MtpFfnUp,
+                one_col,
+                ffn_in,
+                &mut self.scratch.ffn_up[..d.inter],
+            )?;
+            swiglu(
+                &self.scratch.ffn_gate[..d.inter],
+                &self.scratch.ffn_up[..d.inter],
+                &mut self.scratch.ffn_act[..d.inter],
+            )?;
+            weights.project_linear(
+                ProjectionOp::MtpFfnDown,
+                one_col,
+                &self.scratch.ffn_act[..d.inter],
+                &mut self.scratch.ffn_down[..d.hidden],
+            )?;
+        }
         add_in_place(
             &mut self.scratch.hidden[..d.hidden],
             &self.scratch.ffn_down[..d.hidden],

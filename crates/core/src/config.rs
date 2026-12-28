@@ -464,10 +464,119 @@ impl ModelConfig {
     }
 }
 
+/// Validated Qwen3-Next MoE (`qwen3next`) model architecture configuration.
+///
+/// Shares the Qwen3.8 (`qwen35`) hybrid Gated DeltaNet + gated-GQA trunk topology while replacing
+/// each block's dense SwiGLU FFN with a sparse top-`k` normalized-softmax MoE plus a
+/// sigmoid-gated shared expert.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen3NextConfig {
+    trunk: ModelConfig,
+    num_experts: NonZeroUsize,
+    num_experts_per_tok: NonZeroUsize,
+    moe_intermediate_size: NonZeroUsize,
+    shared_expert_intermediate_size: NonZeroUsize,
+}
+
+impl Qwen3NextConfig {
+    /// Constructs a validated `Qwen3NextConfig`.
+    pub fn new(
+        trunk: ModelConfig,
+        num_experts: usize,
+        num_experts_per_tok: usize,
+        moe_intermediate_size: usize,
+        shared_expert_intermediate_size: usize,
+    ) -> Result<Self, ConfigError> {
+        let num_experts =
+            NonZeroUsize::new(num_experts).ok_or(ConfigError::ZeroDimension("num_experts"))?;
+        let num_experts_per_tok = NonZeroUsize::new(num_experts_per_tok)
+            .ok_or(ConfigError::ZeroDimension("num_experts_per_tok"))?;
+        let moe_intermediate_size = NonZeroUsize::new(moe_intermediate_size)
+            .ok_or(ConfigError::ZeroDimension("moe_intermediate_size"))?;
+        let shared_expert_intermediate_size = NonZeroUsize::new(shared_expert_intermediate_size)
+            .ok_or(ConfigError::ZeroDimension(
+                "shared_expert_intermediate_size",
+            ))?;
+        if num_experts_per_tok.get() > num_experts.get() {
+            return Err(ConfigError::InvalidMoeTopK {
+                top_k: num_experts_per_tok.get(),
+                num_experts: num_experts.get(),
+            });
+        }
+        Ok(Self {
+            trunk,
+            num_experts,
+            num_experts_per_tok,
+            moe_intermediate_size,
+            shared_expert_intermediate_size,
+        })
+    }
+
+    /// Canonical configuration for `Qwen/Qwen3-Next-80B-A3B` (`qwen3next`).
+    pub fn qwen3_next_80b_a3b() -> Result<Self, ConfigError> {
+        let mut layer_kinds = Vec::with_capacity(48);
+        for index in 0..48 {
+            if (index + 1) % 4 == 0 {
+                layer_kinds.push(LayerKind::FullAttention);
+            } else {
+                layer_kinds.push(LayerKind::LinearAttention);
+            }
+        }
+        let attention = AttentionSpec::new(16, 2, 256, true)?;
+        let linear_attention = LinearAttentionSpec::new(4, 16, 128, 32, 128)?;
+        let rope = RopeSpec::new(10_000_000.0, 64, attention.head_dim(), false, [32, 0, 0])?;
+        let mtp = MtpSpec::new(0, false);
+        let trunk = ModelConfig::new(
+            2048,
+            512,
+            151_936,
+            262_144,
+            1e-6,
+            false,
+            151_645,
+            layer_kinds,
+            attention,
+            linear_attention,
+            rope,
+            mtp,
+        )?;
+        Self::new(trunk, 512, 10, 512, 512)
+    }
+
+    #[must_use]
+    pub const fn trunk(&self) -> &ModelConfig {
+        &self.trunk
+    }
+
+    #[must_use]
+    pub const fn num_experts(&self) -> usize {
+        self.num_experts.get()
+    }
+
+    #[must_use]
+    pub const fn num_experts_per_tok(&self) -> usize {
+        self.num_experts_per_tok.get()
+    }
+
+    #[must_use]
+    pub const fn moe_intermediate_size(&self) -> usize {
+        self.moe_intermediate_size.get()
+    }
+
+    #[must_use]
+    pub const fn shared_expert_intermediate_size(&self) -> usize {
+        self.shared_expert_intermediate_size.get()
+    }
+}
+
 /// Configuration validation failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     ZeroDimension(&'static str),
+    InvalidMoeTopK {
+        top_k: usize,
+        num_experts: usize,
+    },
     InvalidGqaRatio {
         query_heads: usize,
         kv_heads: usize,
@@ -501,6 +610,10 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ZeroDimension(name) => write!(f, "dimension `{name}` must be non-zero"),
+            Self::InvalidMoeTopK { top_k, num_experts } => write!(
+                f,
+                "num_experts_per_tok ({top_k}) cannot exceed num_experts ({num_experts})"
+            ),
             Self::InvalidGqaRatio {
                 query_heads,
                 kv_heads,
@@ -576,6 +689,20 @@ mod tests {
             cfg.layer_kind(cfg.layer_index(63)?),
             Some(LayerKind::FullAttention)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn qwen3_next_80b_a3b_matches_spec_geometry() -> Result<(), ConfigError> {
+        let cfg = Qwen3NextConfig::qwen3_next_80b_a3b()?;
+        assert_eq!(cfg.trunk().num_layers(), 48);
+        assert_eq!(cfg.trunk().linear_attention_layer_count(), 36);
+        assert_eq!(cfg.trunk().full_attention_layer_count(), 12);
+        assert_eq!(cfg.trunk().hidden_size(), 2048);
+        assert_eq!(cfg.num_experts(), 512);
+        assert_eq!(cfg.num_experts_per_tok(), 10);
+        assert_eq!(cfg.moe_intermediate_size(), 512);
+        assert_eq!(cfg.shared_expert_intermediate_size(), 512);
         Ok(())
     }
 

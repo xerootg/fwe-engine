@@ -1013,7 +1013,7 @@ impl ChatDialect for ChatMl {
 /// Selects the registered [`ChatDialect`] for a loaded engine's architecture label.
 pub(crate) fn select_chat_dialect(arch: &str) -> Result<Arc<dyn ChatDialect>, String> {
     match arch {
-        "qwen35" | "qwen4exp" => Ok(Arc::new(ChatMl)),
+        "qwen35" | "qwen4exp" | "qwen3next" => Ok(Arc::new(ChatMl)),
         other => Err(format!(
             "unsupported chat dialect for model architecture `{other}`"
         )),
