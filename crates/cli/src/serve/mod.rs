@@ -1524,7 +1524,8 @@ fn move_outgrown_conversations(
 
 /// Settles `job` after one prefill or decode step on `seq` returned `status`: updates published
 /// slot state (and decode-concurrency accounting when `is_decode_round`), or retires `seq`,
-/// publishes its idle resident chain, records measured rates, and queues `StreamEvent::Finished`.
+/// publishes its idle resident chain, records measured rates, and queues `StreamEvent::Finished`
+/// in `job.backlog` so round metrics merge into `shared.metrics` before events flush to clients.
 fn settle_active_job(
     engine: &mut dyn SlotEngine,
     shared: &SharedState,
@@ -1546,7 +1547,6 @@ fn settle_active_job(
                     publish_slot_state(shared, seq, busy_state(phase), engine.resident_len(seq));
                 }
             }
-            job.flush();
             return;
         }
         Ok(StepStatus::Finished) => engine.retire(seq),
@@ -1580,7 +1580,6 @@ fn settle_active_job(
         record_rates(shared, out, round_decoding, job.busy_rounds, job.busy_sum);
     }
     job.backlog.push_back(StreamEvent::Finished(outcome));
-    job.flush();
 }
 
 /// Folds pending engine metrics into `shared.metrics` and closes the prompt wall-time window
@@ -1855,8 +1854,13 @@ fn run_slot_worker(
             }
         }
 
-        active.retain(|job| job.seq.is_some() || !job.backlog.is_empty());
+        // Merge engine metrics before flushing `StreamEvent::Delta` / `StreamEvent::Finished` so
+        // any `/metrics` scrape triggered by response completion observes this round's counters.
         drain_round_metrics(engine, shared, &active);
+        active.retain_mut(|job| {
+            let flushed = job.flush();
+            job.seq.is_some() || !flushed
+        });
     }
 }
 

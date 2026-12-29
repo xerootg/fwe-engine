@@ -233,6 +233,27 @@ impl SlotInfo<'_> {
         }
     }
 
+    /// Idle view of a slot whose client channel is backpressured for this round, keeping its
+    /// resident-cache metadata (`t_last_used`, `last_priority`, `epoch`, `n_ctx`) while clearing
+    /// in-flight task state so round selection and share accounting agree on the active regime.
+    const fn as_backpressured_idle(&self) -> SlotInfo<'static> {
+        SlotInfo {
+            id: self.id,
+            run: SlotRun::Idle,
+            piece_pending: false,
+            t_last_used: self.t_last_used,
+            prompt_tokens: &[],
+            task_tokens: 0,
+            task_priority: 0,
+            task_seq: 0,
+            prompt_turn: 0,
+            decode_turn: 0,
+            last_priority: self.last_priority,
+            epoch: self.epoch,
+            n_ctx: self.n_ctx,
+        }
+    }
+
     /// Pre-step scheduling snapshot with an empty `prompt_tokens` slice for
     /// [`ShareAccounts::record_step`], treating a backpressured slot (`!is_ready`) as idle for
     /// this round so a client that stopped reading its socket cannot stall other classes.
@@ -254,21 +275,7 @@ impl SlotInfo<'_> {
                 n_ctx: self.n_ctx,
             }
         } else {
-            SlotInfo {
-                id: self.id,
-                run: SlotRun::Idle,
-                piece_pending: false,
-                t_last_used: self.t_last_used,
-                prompt_tokens: &[],
-                task_tokens: 0,
-                task_priority: 0,
-                task_seq: 0,
-                prompt_turn: 0,
-                decode_turn: 0,
-                last_priority: self.last_priority,
-                epoch: self.epoch,
-                n_ctx: self.n_ctx,
-            }
+            self.as_backpressured_idle()
         }
     }
 }
@@ -1213,21 +1220,7 @@ pub(super) fn plan_round(
                     if is_ready(s.id) {
                         *s
                     } else {
-                        SlotInfo {
-                            id: s.id,
-                            run: SlotRun::Idle,
-                            piece_pending: false,
-                            t_last_used: s.t_last_used,
-                            prompt_tokens: &[],
-                            task_tokens: 0,
-                            task_priority: 0,
-                            task_seq: 0,
-                            prompt_turn: 0,
-                            decode_turn: 0,
-                            last_priority: s.last_priority,
-                            epoch: s.epoch,
-                            n_ctx: s.n_ctx,
-                        }
+                        s.as_backpressured_idle()
                     }
                 })
                 .collect()
