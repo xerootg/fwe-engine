@@ -109,6 +109,7 @@ fn test_config(parallel: usize) -> ServerConfig {
         },
         parallel,
         default_max_tokens: 64,
+        default_sampling: super::DefaultSamplingConfig::default(),
         api_key: Some(API_KEY.to_owned()),
         signals_salt: None,
         // Fixed so the acceptance dump is byte-reproducible across runs.
@@ -862,6 +863,9 @@ fn greedy_request(prompt: &[u32], max_tokens: usize) -> GenerationRequest {
         sampling: SamplingParams::default(),
         splitter: StreamContentSplitter::stop_only(Vec::new()),
         grammar: None,
+        grammar_trigger: None,
+        logit_bias: Vec::new(),
+        reasoning_budget: None,
     }
 }
 
@@ -1832,6 +1836,10 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
             "bracket-test"
         }
 
+        fn think_open_tag(&self) -> &'static str {
+            "<thought>"
+        }
+
         fn render(
             &self,
             req: &crate::chat::ChatCompletionRequest,
@@ -1943,6 +1951,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         },
         parallel: 1,
         default_max_tokens: 64,
+        default_sampling: super::DefaultSamplingConfig::default(),
         api_key: Some(API_KEY.to_owned()),
         signals_salt: None,
         instance: "5eed5eed5eed5eed".to_owned(),
@@ -5292,5 +5301,1384 @@ fn non_ascii_patterns_answer_without_panicking() -> TestResult {
             "{pattern}: {text}"
         );
     }
+    Ok(())
+}
+
+// ---- Server-side sampling defaults, logit_bias, reasoning budget, tool_choice ----
+
+use fwe_runtime::reasoning_budget::ReasoningBudgetState;
+
+use super::slot::ReasoningBudgetPlan;
+
+fn start_with_defaults(
+    engine: FakeEngine,
+    defaults: super::DefaultSamplingConfig,
+) -> Result<(SocketAddr, Arc<SharedState>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let mut cfg = test_config(engine.capacity());
+    cfg.default_sampling = defaults;
+    let (shared, jobs) = start_http(
+        listener,
+        cfg,
+        Arc::new(tokenizer()?),
+        Arc::new(crate::chat::ChatMl),
+    )?;
+    let worker_state = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let mut engine = engine;
+        run_slot_worker(&mut engine, &worker_state, &jobs);
+    });
+    Ok((addr, shared))
+}
+
+#[test]
+fn props_report_the_sampling_defaults() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let defaults = super::DefaultSamplingConfig {
+        temperature: 0.7,
+        top_p: 0.95,
+        top_k: 20,
+        min_p: 0.05,
+        repeat_penalty: 1.1,
+        repeat_last_n: 128,
+        frequency_penalty: 0.2,
+        presence_penalty: 0.1,
+        ..super::DefaultSamplingConfig::default()
+    };
+    let (addr, _shared) = start_with_defaults(engine, defaults)?;
+    let response = exchange(addr, &get("/props", Some(API_KEY)))?;
+    let (status, body) = split_response(&response)?;
+    assert_eq!(status, 200, "{body}");
+    let parsed: Value = serde_json::from_str(body)?;
+    let d = &parsed["default_generation_settings"];
+    // f32 defaults round-trip through JSON with f64 precision, so compare with a tolerance.
+    let close = |key: &str, want: f64| -> Result<(), Box<dyn std::error::Error>> {
+        let got = d[key].as_f64().ok_or(format!("{key} not a number"))?;
+        assert!((got - want).abs() < 1e-6, "{key} = {got}, want {want}");
+        Ok(())
+    };
+    close("temperature", 0.7)?;
+    close("top_p", 0.95)?;
+    assert_eq!(d["top_k"], json!(20));
+    close("min_p", 0.05)?;
+    close("repeat_penalty", 1.1)?;
+    assert_eq!(d["repeat_last_n"], json!(128));
+    close("frequency_penalty", 0.2)?;
+    close("presence_penalty", 0.1)?;
+    Ok(())
+}
+
+#[test]
+fn request_fields_override_the_sampling_defaults() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let defaults = super::DefaultSamplingConfig {
+        repeat_last_n: -1, // resolves to the context size
+        ..super::DefaultSamplingConfig::default()
+    };
+    let (addr, _shared) = start_with_defaults(engine, defaults)?;
+
+    // No fields: the defaults apply (repeat_last_n resolves to max_seq_len).
+    let response = exchange(
+        addr,
+        &post("/v1/chat/completions", &chat_body(false, 2), Some(API_KEY)),
+    )?;
+    assert_eq!(split_response(&response)?.0, 200);
+    let samplings = log.samplings();
+    assert_eq!(samplings.len(), 1);
+    assert_eq!(samplings[0].repeat_last_n, 4096);
+
+    // Explicit fields: the defaults lose.
+    let mut body = chat_body(false, 2);
+    body["temperature"] = json!(1.5);
+    body["min_p"] = json!(0.3);
+    body["repeat_last_n"] = json!(7);
+    body["frequency_penalty"] = json!(-1.0);
+    body["presence_penalty"] = json!(2.0);
+    let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+    assert_eq!(split_response(&response)?.0, 200);
+    let sampling = &log.samplings()[1];
+    assert_eq!(sampling.temperature, 1.5);
+    assert_eq!(sampling.min_p, 0.3);
+    assert_eq!(sampling.repeat_last_n, 7);
+    assert_eq!(sampling.frequency_penalty, -1.0);
+    assert_eq!(sampling.presence_penalty, 2.0);
+
+    // Out-of-range request fields are rejected.
+    for (field, value) in [
+        ("min_p", json!(1.5)),
+        ("min_p", json!(-0.1)),
+        ("repeat_last_n", json!(-2)),
+        ("frequency_penalty", json!(3.0)),
+        ("presence_penalty", json!(-3.0)),
+    ] {
+        let mut body = chat_body(false, 2);
+        body[field] = value;
+        let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+        assert_eq!(split_response(&response)?.0, 400, "{field}");
+    }
+    Ok(())
+}
+
+#[test]
+fn cmd_serve_rejects_invalid_sampling_defaults_before_the_model_loads() -> TestResult {
+    for flags in [
+        vec!["--temp", "-1"],
+        vec!["--top-p", "0"],
+        vec!["--min-p", "1.5"],
+        vec!["--repeat-penalty", "0.5"],
+        vec!["--repeat-last-n", "-2"],
+        vec!["--frequency-penalty", "3"],
+        vec!["--presence-penalty", "-2.5"],
+        vec!["--reasoning-budget", "-2"],
+        vec!["--reasoning-budget-message", concat!("</", "think", ">")],
+        vec!["--reasoning-budget-message", concat!("<", "think", ">")],
+    ] {
+        let mut args = vec!["/nonexistent/model.gguf".to_owned()];
+        args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+        let Err(err) = super::cmd_serve(&args) else {
+            return Err(format!("flags {flags:?} must fail validation").into());
+        };
+        let err = err.to_string();
+        assert!(
+            !err.contains("No such file"),
+            "flags {flags:?} must fail validation before the model opens, got: {err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn logit_bias_reaches_the_engine_and_bad_shapes_are_rejected() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let mut body = chat_body(false, 2);
+    body["logit_bias"] = json!({"64": 1.5, "65": false, "hello": -0.5});
+    let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+    assert_eq!(split_response(&response)?.0, 200);
+    // Token 64 and the banned 65 carry one entry each; the text target adds its pieces.
+    assert!(log.logit_biases()[0] >= 3, "text target must add entries");
+
+    // Array pairs work on the legacy endpoint too.
+    let legacy = json!({"prompt": "hi", "max_tokens": 2, "logit_bias": [[64, 0.5], [65, false]]});
+    let response = exchange(addr, &post("/v1/completions", &legacy, Some(API_KEY)))?;
+    assert_eq!(split_response(&response)?.0, 200);
+    assert_eq!(log.logit_biases()[1], 2);
+
+    for bad in [
+        json!({"300": 1.0}),     // id outside the vocabulary
+        json!({"-1": 1.0}),      // negative id
+        json!({"64": true}),     // `true` is not a bias
+        json!({"64": "big"}),    // string value
+        json!({"": 1.0}),        // empty text target
+        json!([[64]]),           // array pair needs both entries
+        json!([[64, 1.0, 2.0]]), // ...and only two
+        json!([[64.5, 1.0]]),    // float token id
+        json!([[true, 1.0]]),    // boolean token id
+        json!([64, false]),      // bare pair, not nested
+        json!("64"),             // string shape
+        json!(64),               // number shape
+    ] {
+        let mut body = chat_body(false, 2);
+        body["logit_bias"] = bad;
+        let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+        assert_eq!(split_response(&response)?.0, 400);
+        let mut legacy = json!({"prompt": "hi", "max_tokens": 2});
+        legacy["logit_bias"] = body["logit_bias"].clone();
+        let response = exchange(addr, &post("/v1/completions", &legacy, Some(API_KEY)))?;
+        assert_eq!(split_response(&response)?.0, 400);
+    }
+    // `null` means no bias at all.
+    let mut body = chat_body(false, 2);
+    body["logit_bias"] = Value::Null;
+    let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+    assert_eq!(split_response(&response)?.0, 200);
+    Ok(())
+}
+
+#[test]
+fn reasoning_budget_requests_are_validated_and_plumbed() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let (addr, _shared) = start_with_defaults(
+        engine,
+        super::DefaultSamplingConfig {
+            reasoning_budget: 9,
+            ..super::DefaultSamplingConfig::default()
+        },
+    )?;
+
+    for (field, value, want) in [
+        ("thinking_budget_tokens", json!(0), Some(0)),
+        ("reasoning_budget_tokens", json!(5), Some(5)),
+        ("thinking_budget_tokens", json!(Value::Null), Some(9)),
+    ] {
+        let mut body = chat_body(false, 2);
+        body[field] = value;
+        let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+        assert_eq!(split_response(&response)?.0, 200, "{field}");
+        assert_eq!(log.budgets().last().copied().flatten(), want);
+    }
+
+    for bad in [
+        json!({"thinking_budget_tokens": -2}),
+        json!({"reasoning_budget_tokens": -3}),
+        json!({"thinking_budget_tokens": 2, "reasoning_budget_tokens": 3}),
+    ] {
+        let mut body = chat_body(false, 2);
+        for (key, value) in bad.as_object().ok_or("object")? {
+            body[key] = value.clone();
+        }
+        let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+        assert_eq!(split_response(&response)?.0, 400, "{bad}");
+    }
+    Ok(())
+}
+
+/// Builds a chat-style request for the synthetic slot: a user turn plus the assistant
+/// generation prompt, optionally ending inside a reasoning block.
+fn synthetic_chat_request(
+    tokenizer: &BpeTokenizer,
+    started_in_think: bool,
+    budget: i32,
+    budget_message: &str,
+    max_tokens: usize,
+) -> Result<GenerationRequest, Box<dyn std::error::Error>> {
+    let think_open = concat!("<", "think", ">");
+    let think_close = concat!("</", "think", ">");
+    let mut prompt = tokenizer.encode("user: hi\nassistant: ", false);
+    if started_in_think {
+        prompt.extend(tokenizer.encode(think_open, true));
+        prompt.push(u32::from(b'\n'));
+    }
+    let splitter = crate::chat::StreamContentSplitter::new(
+        started_in_think,
+        false,
+        Vec::new(),
+        crate::chat::ToolParamSchemas::new(),
+        1,
+        crate::chat::ToolCallGrammar::CHATML,
+    );
+    Ok(GenerationRequest {
+        prompt_tokens: prompt,
+        max_tokens,
+        sampling: SamplingParams::default(),
+        splitter,
+        grammar: None,
+        grammar_trigger: None,
+        logit_bias: Vec::new(),
+        reasoning_budget: Some(ReasoningBudgetPlan {
+            start_tokens: tokenizer.encode(think_open, true),
+            end_tokens: tokenizer.encode(think_close, true),
+            forced_tokens: tokenizer.encode(&format!("{budget_message}{think_close}"), true),
+            budget,
+            initial_state: if started_in_think {
+                ReasoningBudgetState::Counting
+            } else {
+                ReasoningBudgetState::Idle
+            },
+        }),
+    })
+}
+
+/// Runs one request on `slot` to completion, splitting its stream into the reasoning and
+/// content parts the splitter produced.
+fn budget_run_parts(
+    slot: &mut ModelSlot,
+    request: GenerationRequest,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let seq = slot.admit(request, None)?.seq;
+    let cancel = AtomicBool::new(false);
+    loop {
+        let status = slot.step(seq, &cancel, &mut |delta| {
+            reasoning.push_str(&delta.reasoning);
+            content.push_str(&delta.content);
+        })?;
+        if status == StepStatus::Finished {
+            slot.retire(seq)?;
+            break;
+        }
+    }
+    Ok((reasoning, content))
+}
+
+fn synthetic_qwen4_slot(
+    settings: SlotSettings,
+) -> Result<(tempfile::TempDir, ModelSlot, BpeTokenizer), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4_with_geometry(
+        dir.path(),
+        false,
+        16,
+        8,
+        16,
+        512,
+    )?;
+    let crate::engine::LoadedEngine {
+        tokenizer, engine, ..
+    } = crate::engine::load_engine(
+        &shard,
+        crate::engine::EngineLoadOptions {
+            threads: 2,
+            max_seq_len: settings.max_seq_len,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: settings.use_mtp || settings.spec_ngram > 0,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
+    )?;
+    let vocab_size = engine.vocab_size();
+    let stop_token_ids = tokenizer.eos_token_ids().to_vec();
+    let slot = ModelSlot::new(
+        engine,
+        settings,
+        Arc::new(tokenizer.clone()),
+        vocab_size,
+        stop_token_ids,
+        1,
+    )?;
+    Ok((dir, slot, tokenizer))
+}
+
+#[test]
+fn a_zero_reasoning_budget_forces_the_close_tag_immediately() -> TestResult {
+    let settings = SlotSettings {
+        max_seq_len: 512,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let (_dir, mut slot, tokenizer) = synthetic_qwen4_slot(settings)?;
+
+    // The prompt opened a reasoning block and the budget is 0: the very first sampled
+    // token must be the reasoning close tag (or the message that precedes it), so the
+    // reasoning stream stays empty and the answer lands in content.
+    let request = synthetic_chat_request(&tokenizer, true, 0, "", 24)?;
+    let (reasoning, content) = budget_run_parts(&mut slot, request)?;
+    assert_eq!(reasoning, "", "no reasoning may survive a zero budget");
+    assert!(!content.is_empty(), "the answer must reach content");
+
+    // A budget of a few tokens lets a little reasoning through before the forced close.
+    let request = synthetic_chat_request(&tokenizer, true, 3, "", 24)?;
+    let (reasoning, content) = budget_run_parts(&mut slot, request)?;
+    assert!(!content.is_empty(), "the answer must reach content");
+    assert!(reasoning.len() < content.len() + 64);
+
+    // With the block already closed in the prompt the budget never activates.
+    let request = synthetic_chat_request(&tokenizer, false, 0, "", 24)?;
+    let (reasoning, content) = budget_run_parts(&mut slot, request)?;
+    assert_eq!(reasoning, "");
+    assert!(!content.is_empty());
+    Ok(())
+}
+
+const TOOL_OPEN_TAG: &str = concat!("<", "tool_call", ">");
+const TOOL_CLOSE_TAG: &str = concat!("</", "tool_call", ">");
+const PARAM_CLOSE_TAG: &str = concat!("</", "parameter", ">");
+
+#[test]
+fn tool_choice_none_keeps_prose_and_skips_the_grammar() -> TestResult {
+    let (engine, log) = FakeEngine::new(
+        vec![
+            "Plan ",
+            TOOL_OPEN_TAG,
+            "\n<function=echo_num>\n<arg_key>n</arg_key><arg_value>42",
+            PARAM_CLOSE_TAG,
+            "\n</function>\n",
+            TOOL_CLOSE_TAG,
+        ],
+        Duration::ZERO,
+        1,
+    )?;
+    let addr = start(engine)?;
+    let mut body = chat_body(false, 16);
+    body["tools"] = json!([{"type": "function", "function": {"name": "echo_num"}}]);
+    body["tool_choice"] = json!("none");
+    let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+    let (status, text) = split_response(&response)?;
+    assert_eq!(status, 200, "{text}");
+    let parsed: Value = serde_json::from_str(text)?;
+    // The whole scripted call stays in content and no tool_calls are extracted.
+    let content = parsed["choices"][0]["message"]["content"]
+        .as_str()
+        .ok_or("content string")?;
+    assert!(content.contains(TOOL_OPEN_TAG), "{content}");
+    assert!(parsed["choices"][0]["message"].get("tool_calls").is_none());
+    assert_eq!(log.grammars(), vec![false]);
+    assert_eq!(log.grammar_triggers(), vec![false]);
+
+    // The prefix chain survives the switch: echoing the first turn reuses it.
+    let mut echo = chat_body(false, 16);
+    echo["tools"] = body["tools"].clone();
+    echo["tool_choice"] = json!("none");
+    echo["messages"] = json!([
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": content},
+        {"role": "user", "content": "again"},
+    ]);
+    let response = exchange(addr, &post("/v1/chat/completions", &echo, Some(API_KEY)))?;
+    assert_eq!(split_response(&response)?.0, 200);
+    assert!(log.reused()[1] > 0, "the echoed turn must reuse the prefix");
+    Ok(())
+}
+
+#[test]
+fn tool_choice_auto_builds_a_lazy_grammar_and_defers_to_a_schema() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+
+    // Tools with `auto`: a lazy grammar triggers on the tool-call open tag, and the
+    // reasoning budget arrives with it (unlimited, for trigger suppression).
+    let mut body = chat_body(false, 2);
+    body["tools"] = json!([{"type": "function", "function": {"name": "echo_num"}}]);
+    body["tool_choice"] = json!("auto");
+    let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+    assert_eq!(split_response(&response)?.0, 200);
+    assert_eq!(log.grammar_triggers(), vec![true]);
+    assert_eq!(log.budgets(), vec![Some(i32::MAX)]);
+
+    // An active response schema wins over `auto` tools: the schema grammar rides along
+    // but nothing is lazy and no budget arrives.
+    let mut schema_body = body.clone();
+    schema_body["response_format"] =
+        json!({"type": "json_schema", "json_schema": {"schema": {"type": "object"}}});
+    let response = exchange(
+        addr,
+        &post("/v1/chat/completions", &schema_body, Some(API_KEY)),
+    )?;
+    assert_eq!(split_response(&response)?.0, 200);
+    assert_eq!(log.grammars(), vec![true, true]);
+    assert_eq!(log.grammar_triggers(), vec![true, false]);
+    assert_eq!(log.budgets(), vec![Some(i32::MAX), None]);
+
+    // A custom grammar next to `auto` tools is a conflict.
+    let mut grammar_body = body.clone();
+    grammar_body["grammar"] = json!("root ::= \"a\"");
+    let response = exchange(
+        addr,
+        &post("/v1/chat/completions", &grammar_body, Some(API_KEY)),
+    )?;
+    assert_eq!(split_response(&response)?.0, 400);
+
+    // Tools plus `none`: no grammar at all.
+    let mut none_body = body.clone();
+    none_body["tool_choice"] = json!("none");
+    let response = exchange(
+        addr,
+        &post("/v1/chat/completions", &none_body, Some(API_KEY)),
+    )?;
+    assert_eq!(split_response(&response)?.0, 200);
+    assert!(!log.grammars()[2]);
+    assert!(!log.grammar_triggers()[2]);
+    Ok(())
+}
+
+#[test]
+fn invalid_tool_choice_requests_are_rejected() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let tools = json!([{"type": "function", "function": {"name": "echo_num"}}]);
+    let mut bad_bodies = Vec::new();
+    for choice in [
+        json!("bogus"),
+        json!("NONE"),
+        json!(5),
+        json!({"type": "wizard"}),
+        json!({"type": "function"}),
+        json!({"type": "function", "function": {"name": "  "}}),
+        json!({"type": "function", "function": {}}),
+    ] {
+        let mut body = chat_body(false, 2);
+        body["tools"] = tools.clone();
+        body["tool_choice"] = choice;
+        bad_bodies.push(body);
+    }
+    // `required` / named without the tool, and `required` next to a schema or grammar.
+    let mut required = chat_body(false, 2);
+    required["tool_choice"] = json!("required");
+    bad_bodies.push(required);
+    let mut named = chat_body(false, 2);
+    named["tools"] = tools.clone();
+    named["tool_choice"] = json!({"type": "function", "function": {"name": "missing"}});
+    bad_bodies.push(named);
+    let mut required_schema = chat_body(false, 2);
+    required_schema["tools"] = tools.clone();
+    required_schema["tool_choice"] = json!("required");
+    required_schema["response_format"] =
+        json!({"type": "json_schema", "json_schema": {"schema": {"type": "object"}}});
+    bad_bodies.push(required_schema);
+    let mut named_grammar = chat_body(false, 2);
+    named_grammar["tools"] = tools.clone();
+    named_grammar["tool_choice"] = json!({"type": "function", "function": {"name": "echo_num"}});
+    named_grammar["grammar"] = json!("root ::= \"a\"");
+    bad_bodies.push(named_grammar);
+
+    for body in &bad_bodies {
+        let response = exchange(addr, &post("/v1/chat/completions", body, Some(API_KEY)))?;
+        let (status, text) = split_response(&response)?;
+        assert_eq!(status, 400, "{text}");
+    }
+    Ok(())
+}
+
+/// Runs one request on the synthetic slot and returns its parsed tool calls.
+fn slot_tool_calls(
+    slot: &mut ModelSlot,
+    request: GenerationRequest,
+) -> Result<Vec<crate::chat::ToolCallOut>, Box<dyn std::error::Error>> {
+    let seq = slot.admit(request, None)?.seq;
+    let cancel = AtomicBool::new(false);
+    let mut text = String::new();
+    loop {
+        let status = slot.step(seq, &cancel, &mut |delta| {
+            text.push_str(&delta.reasoning);
+            text.push_str(&delta.content);
+        })?;
+        if status == StepStatus::Finished {
+            let outcome = slot.retire(seq)?;
+            return Ok(outcome.tool_calls);
+        }
+    }
+}
+
+/// The tool set the tool-choice end-to-end tests constrain with: one typed integer
+/// parameter, one string enum, and one parameterless stub.
+fn tool_choice_tools() -> Value {
+    json!([
+        {"type": "function", "function": {
+            "name": "echo_num",
+            "parameters": {"type": "object",
+                "properties": {"n": {"type": "integer"}},
+                "required": ["n"]},
+        }},
+        {"type": "function", "function": {
+            "name": "get_city",
+            "parameters": {"type": "object",
+                "properties": {"city": {"type": "string", "enum": ["Paris", "Rome"]}},
+                "required": ["city"]},
+        }},
+        {"type": "function", "function": {"name": "ping"}},
+    ])
+}
+
+fn tool_choice_request(
+    tokenizer: &BpeTokenizer,
+    tools: &Value,
+    allowed_override: Option<&[&str]>,
+    started_in_think: bool,
+    budget: i32,
+    parallel: bool,
+    max_tokens: usize,
+) -> Result<GenerationRequest, Box<dyn std::error::Error>> {
+    let think_open = concat!("<", "think", ">");
+    let think_close = concat!("</", "think", ">");
+    let mut prompt = tokenizer.encode("user: hi\nassistant: ", false);
+    if started_in_think {
+        prompt.extend(tokenizer.encode(think_open, true));
+        prompt.push(u32::from(b'\n'));
+    }
+    let tool_grammar = crate::chat::ToolCallGrammar::CHATML;
+    let names: Vec<String> = match allowed_override {
+        Some(slice) => slice.iter().map(|s| (*s).to_owned()).collect(),
+        None => tools
+            .as_array()
+            .ok_or("tools array")?
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str().map(ToOwned::to_owned))
+            .collect(),
+    };
+    let gbnf = crate::tool_grammar::build_tool_call_grammar(
+        tools.as_array().ok_or("tools array")?,
+        &names,
+        &tool_grammar,
+        parallel,
+        started_in_think.then_some(think_close),
+    )?;
+    let grammar = Arc::new(fwe_runtime::grammar::Grammar::compile(&gbnf, "root", None)?);
+    let mut schemas = crate::chat::ToolParamSchemas::new();
+    for name in &names {
+        schemas.insert(name.clone(), std::collections::BTreeMap::new());
+        if let Some(props) = tools
+            .as_array()
+            .and_then(|t| {
+                t.iter().find_map(|tool| {
+                    (tool["function"]["name"].as_str() == Some(name.as_str()))
+                        .then_some(tool["function"]["parameters"]["properties"].clone())
+                })
+            })
+            .and_then(|p| p.as_object().cloned())
+        {
+            let mut params = std::collections::BTreeMap::new();
+            for (key, value) in props {
+                if let Some(ty) = value["type"].as_str() {
+                    params.insert(key, ty.to_owned());
+                }
+            }
+            schemas.insert(name.clone(), params);
+        }
+    }
+    let splitter = crate::chat::StreamContentSplitter::new(
+        started_in_think,
+        true,
+        Vec::new(),
+        schemas,
+        1,
+        tool_grammar,
+    );
+    let think_open_tokens = tokenizer.encode(think_open, true);
+    let think_close_tokens = tokenizer.encode(think_close, true);
+    Ok(GenerationRequest {
+        prompt_tokens: prompt,
+        max_tokens,
+        sampling: SamplingParams::default(),
+        splitter,
+        grammar: Some(grammar),
+        grammar_trigger: None,
+        logit_bias: Vec::new(),
+        reasoning_budget: Some(ReasoningBudgetPlan {
+            start_tokens: think_open_tokens,
+            end_tokens: think_close_tokens.clone(),
+            forced_tokens: think_close_tokens,
+            budget,
+            initial_state: if started_in_think {
+                ReasoningBudgetState::Counting
+            } else {
+                ReasoningBudgetState::Idle
+            },
+        }),
+    })
+}
+
+#[test]
+fn tool_choice_required_and_named_constrain_the_synthetic_completion() -> TestResult {
+    let settings = SlotSettings {
+        max_seq_len: 512,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let (_dir, mut slot, tokenizer) = synthetic_qwen4_slot(settings)?;
+    let tools = tool_choice_tools();
+
+    // A named function with thinking off: restricting `allowed` to `get_city` (which
+    // unconstrained argmax would not pick ahead of `echo_num`) forces exactly one
+    // `get_city` call with its enum argument.
+    let request = tool_choice_request(
+        &tokenizer,
+        &tools,
+        Some(&["get_city"]),
+        false,
+        -1,
+        false,
+        128,
+    )?;
+    let calls = slot_tool_calls(&mut slot, request)?;
+    assert_eq!(calls.len(), 1, "one call, no parallelism");
+    assert_eq!(calls[0].function.name, "get_city");
+    let args: Value = serde_json::from_str(&calls[0].function.arguments)?;
+    let city = args.get("city").and_then(Value::as_str);
+    assert!(
+        city == Some("Paris") || city == Some("Rome"),
+        "enum city expected, got {args}"
+    );
+
+    // Restricting to `echo_num` produces a typed integer argument.
+    let request = tool_choice_request(
+        &tokenizer,
+        &tools,
+        Some(&["echo_num"]),
+        false,
+        -1,
+        false,
+        128,
+    )?;
+    let calls = slot_tool_calls(&mut slot, request)?;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "echo_num");
+    let args: Value = serde_json::from_str(&calls[0].function.arguments)?;
+    assert!(
+        args.get("n").is_some_and(Value::is_number),
+        "integer coerced, got {args}"
+    );
+
+    // `required` across all declared tools with parallel calls allowed: at least one call parses.
+    let request = tool_choice_request(&tokenizer, &tools, None, false, -1, true, 192)?;
+    let calls = slot_tool_calls(&mut slot, request)?;
+    assert!(!calls.is_empty(), "required must produce a call");
+    for call in &calls {
+        assert!(
+            call.function.name == "echo_num"
+                || call.function.name == "get_city"
+                || call.function.name == "ping",
+            "unexpected call {}",
+            call.function.name
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tool_choice_required_with_a_reasoning_budget_stays_constrained() -> TestResult {
+    let settings = SlotSettings {
+        max_seq_len: 512,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let (_dir, mut slot, tokenizer) = synthetic_qwen4_slot(settings)?;
+    let tools = tool_choice_tools();
+
+    // Thinking on with a zero budget: the forced close tag satisfies the eager grammar's
+    // reasoning prefix, then the completion is a valid call.
+    let request = tool_choice_request(&tokenizer, &tools, None, true, 0, false, 192)?;
+    let calls = slot_tool_calls(&mut slot, request)?;
+    assert_eq!(calls.len(), 1);
+
+    // Thinking on with a small budget: a couple of grammar-checked reasoning tokens,
+    // then the forced close, then the call.
+    let request = tool_choice_request(&tokenizer, &tools, None, true, 2, false, 192)?;
+    let calls = slot_tool_calls(&mut slot, request)?;
+    assert_eq!(calls.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn repeated_new_typed_fields_are_rejected() -> TestResult {
+    let (engine, _log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+    let kwargs = r#""chat_template_kwargs":{"enable_thinking":false}"#;
+    for repeated in [
+        r#""min_p":0.1,"min_p":0.2"#,
+        r#""repeat_last_n":1,"repeat_last_n":2"#,
+        r#""frequency_penalty":0.1,"frequency_penalty":0.2"#,
+        r#""presence_penalty":0.1,"presence_penalty":0.2"#,
+        r#""logit_bias":{"1":0},"logit_bias":{"2":0}"#,
+        r#""thinking_budget_tokens":1,"thinking_budget_tokens":2"#,
+        r#""reasoning_budget_tokens":1,"reasoning_budget_tokens":2"#,
+        r#""reasoning_budget_message":"a","reasoning_budget_message":"b""#,
+        r#""tool_choice":"auto","tool_choice":"none""#,
+        r#""parallel_tool_calls":true,"parallel_tool_calls":false"#,
+    ] {
+        let body =
+            format!(r#"{{"messages":[{{"role":"user","content":"a"}}],{kwargs},{repeated}}}"#);
+        let response = exchange(
+            addr,
+            &post_text("/v1/chat/completions", &body, Some(API_KEY)),
+        )?;
+        let (status, text) = split_response(&response)?;
+        assert_eq!(status, 400, "{text}");
+    }
+    for repeated in [
+        r#""min_p":0.1,"min_p":0.2"#,
+        r#""repeat_last_n":1,"repeat_last_n":2"#,
+        r#""frequency_penalty":0.1,"frequency_penalty":0.2"#,
+        r#""presence_penalty":0.1,"presence_penalty":0.2"#,
+        r#""logit_bias":{},"logit_bias":{}"#,
+    ] {
+        let body = format!(r#"{{"prompt":"a","max_tokens":2,{repeated}}}"#);
+        let response = exchange(addr, &post_text("/v1/completions", &body, Some(API_KEY)))?;
+        let (status, text) = split_response(&response)?;
+        assert_eq!(status, 400, "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn http_tool_choice_thinking_parallel_defaults_budget_message_and_chain_stability() -> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let tok = tokenizer()?;
+    let vocab_size = tok.vocab_size();
+    let (addr, shared) = start_with_defaults(engine, super::DefaultSamplingConfig::default())?;
+
+    // Exact `logit_bias` boundary `vocab_size - 1` succeeds and `vocab_size` is rejected.
+    let mut at_max = chat_body(false, 2);
+    at_max["logit_bias"] = json!({(vocab_size - 1).to_string(): 0.5});
+    assert_eq!(
+        split_response(&exchange(
+            addr,
+            &post("/v1/chat/completions", &at_max, Some(API_KEY))
+        )?)?
+        .0,
+        200
+    );
+    let mut past_max = chat_body(false, 2);
+    past_max["logit_bias"] = json!({vocab_size.to_string(): 0.5});
+    assert_eq!(
+        split_response(&exchange(
+            addr,
+            &post("/v1/chat/completions", &past_max, Some(API_KEY))
+        )?)?
+        .0,
+        400
+    );
+
+    // Untrimmed non-empty tool names (`" f "`) round-trip across `auto`, `required`, and named.
+    let spaced_tool = json!([{"type": "function", "function": {"name": " f ", "parameters": {"type": "object", "additionalProperties": false}}}]);
+    for choice in [
+        json!("auto"),
+        json!("required"),
+        json!({"type": "function", "function": {"name": " f "}}),
+    ] {
+        let mut body = chat_body(false, 2);
+        body["tools"] = spaced_tool.clone();
+        body["tool_choice"] = choice;
+        let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+        let (status, text) = split_response(&response)?;
+        assert_eq!(status, 200, "{text}");
+    }
+
+    // `reasoning_budget_message` containing `<think>` or `</think>` is rejected with 400,
+    // and special-token strings inside `reasoning_budget_message` are encoded literally.
+    for bad_msg in [
+        concat!("stop ", "</", "think", ">"),
+        concat!("reopen ", "<", "think", ">"),
+    ] {
+        let mut body = chat_body(false, 2);
+        body["thinking_budget_tokens"] = json!(2);
+        body["reasoning_budget_message"] = json!(bad_msg);
+        let response = exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))?;
+        assert_eq!(split_response(&response)?.0, 400);
+    }
+    let mut literal_msg = chat_body(false, 2);
+    literal_msg["thinking_budget_tokens"] = json!(2);
+    literal_msg["reasoning_budget_message"] = json!("<|im_end|>");
+    assert_eq!(
+        split_response(&exchange(
+            addr,
+            &post("/v1/chat/completions", &literal_msg, Some(API_KEY))
+        )?)?
+        .0,
+        200
+    );
+    let forced = log
+        .budget_forced_tokens()
+        .last()
+        .cloned()
+        .flatten()
+        .ok_or("missing forced tokens")?;
+    let im_end_special = tok.encode("<|im_end|>", true);
+    assert!(
+        !forced.starts_with(&im_end_special),
+        "reasoning_budget_message must not parse special control tokens: {forced:?}"
+    );
+
+    // Inspect the compiled grammar and initial budget state produced over HTTP:
+    // - `enable_thinking: true` + `tool_choice: "required"` (default `parallel_tool_calls` = true)
+    //   sets `initial_state == Counting` and builds an eager grammar requiring `</think>` before
+    //   one or more tool calls;
+    // - `enable_thinking: false` + `parallel_tool_calls: false` sets `initial_state == Idle` and
+    //   builds an eager grammar rejecting a reasoning prefix and rejecting two calls.
+    let ping_tools = json!([{"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "additionalProperties": false}}}]);
+    let mut think_req = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 2,
+        "tools": ping_tools,
+        "tool_choice": "required",
+        "thinking_budget_tokens": 4,
+    });
+    assert_eq!(
+        split_response(&exchange(
+            addr,
+            &post("/v1/chat/completions", &think_req, Some(API_KEY))
+        )?)?
+        .0,
+        200
+    );
+    let think_idx = log.compiled_grammars().len() - 1;
+    assert_eq!(
+        log.budget_states()[think_idx],
+        Some(ReasoningBudgetState::Counting)
+    );
+    let think_grammar = log.compiled_grammars()[think_idx]
+        .clone()
+        .ok_or("missing compiled grammar")?;
+
+    think_req["chat_template_kwargs"] = json!({"enable_thinking": false});
+    think_req["parallel_tool_calls"] = json!(false);
+    assert_eq!(
+        split_response(&exchange(
+            addr,
+            &post("/v1/chat/completions", &think_req, Some(API_KEY))
+        )?)?
+        .0,
+        200
+    );
+    let no_think_idx = log.compiled_grammars().len() - 1;
+    assert_eq!(
+        log.budget_states()[no_think_idx],
+        Some(ReasoningBudgetState::Idle)
+    );
+    let no_think_grammar = log.compiled_grammars()[no_think_idx]
+        .clone()
+        .ok_or("missing compiled grammar")?;
+
+    let matches_http_grammar =
+        |grammar: &Arc<fwe_runtime::grammar::Grammar>, text: &str| -> Result<bool, String> {
+            let mut sampler = fwe_runtime::grammar::GrammarSampler::new(
+                Arc::clone(grammar),
+                Arc::clone(&shared.grammar_vocab),
+            );
+            for id in tok.encode(text, true) {
+                if !sampler.allows(id) {
+                    return Ok(false);
+                }
+                sampler.accept(id).map_err(|e| e.to_string())?;
+            }
+            let eog = *shared
+                .dialect
+                .stop_token_ids(&tok, 0)
+                .first()
+                .ok_or("missing stop token id")?;
+            Ok(sampler.allows(eog))
+        };
+    let one_call = format!("{TOOL_OPEN_TAG}\n<function=ping>\n</function>\n{TOOL_CLOSE_TAG}");
+    let two_calls = format!("{one_call}\n{one_call}");
+    let close_think = concat!("</", "think", ">");
+    assert!(matches_http_grammar(
+        &think_grammar,
+        &format!("plan{close_think}{two_calls}")
+    )?);
+    assert!(!matches_http_grammar(&think_grammar, &one_call)?);
+    assert!(matches_http_grammar(&no_think_grammar, &one_call)?);
+    assert!(!matches_http_grammar(&no_think_grammar, &two_calls)?);
+    assert!(!matches_http_grammar(
+        &no_think_grammar,
+        &format!("plan{close_think}{one_call}")
+    )?);
+
+    // Changing every sampling, budget, and tool-selection control preserves the
+    // rendered prompt and prefix chain, and an echoed multi-turn follow-up reuses
+    // the entire resident turn.
+    let chain_script = vec!["plan\n", concat!("</", "think", ">"), "\n\n", "ok"];
+    let (chain_engine, chain_log) = FakeEngine::new(chain_script, Duration::ZERO, 1)?;
+    let chain_addr = start(chain_engine)?;
+    let base_msgs = json!([
+        {"role": "system", "content": "helpful"},
+        {"role": "user", "content": "solve"}
+    ]);
+    let turn1 = json!({
+        "messages": base_msgs,
+        "tools": ping_tools,
+        "temperature": 0.2,
+        "top_p": 0.9,
+        "top_k": 10,
+        "min_p": 0.05,
+        "repeat_penalty": 1.1,
+        "repeat_last_n": 32,
+        "frequency_penalty": 0.1,
+        "presence_penalty": 0.2,
+        "logit_bias": {"64": 0.5},
+        "max_tokens": 16,
+        "stop": ["END"],
+        "seed": 11,
+        "thinking_budget_tokens": 10,
+        "reasoning_budget_message": "wrap up",
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "timings_per_token": false,
+    });
+    assert_eq!(
+        split_response(&exchange(
+            chain_addr,
+            &post("/v1/chat/completions", &turn1, Some(API_KEY))
+        )?)?
+        .0,
+        200
+    );
+    let sig1: Value = serde_json::from_str(
+        split_response(&exchange(
+            chain_addr,
+            &get("/fwe/v1/signals", Some(API_KEY)),
+        )?)?
+        .1,
+    )?;
+    let prefix1 = sig1["slots"][0]["prefix"].clone();
+
+    let turn2 = json!({
+        "messages": base_msgs,
+        "tools": ping_tools,
+        "temperature": 0.8,
+        "top_p": 0.7,
+        "top_k": 50,
+        "min_p": 0.2,
+        "repeat_penalty": 1.4,
+        "repeat_last_n": -1,
+        "frequency_penalty": -0.3,
+        "presence_penalty": 0.5,
+        "logit_bias": [[65, false]],
+        "max_tokens": 32,
+        "stop": ["STOP"],
+        "seed": 99,
+        "reasoning_budget_tokens": 0,
+        "reasoning_budget_message": "now",
+        "tool_choice": "required",
+        "parallel_tool_calls": false,
+        "timings_per_token": true,
+    });
+    let turn2_resp = exchange(
+        chain_addr,
+        &post("/v1/chat/completions", &turn2, Some(API_KEY)),
+    )?;
+    let (turn2_status, turn2_body) = split_response(&turn2_resp)?;
+    assert_eq!(turn2_status, 200);
+    let echoed = serde_json::from_str::<Value>(turn2_body)?["choices"][0]["message"].clone();
+    let sig2: Value = serde_json::from_str(
+        split_response(&exchange(
+            chain_addr,
+            &get("/fwe/v1/signals", Some(API_KEY)),
+        )?)?
+        .1,
+    )?;
+    assert_eq!(sig2["slots"][0]["prefix"], prefix1);
+    assert_eq!(chain_log.prompts()[1], chain_log.prompts()[0]);
+
+    let turn3 = json!({
+        "messages": [
+            {"role": "system", "content": "helpful"},
+            {"role": "user", "content": "solve"},
+            echoed,
+            {"role": "user", "content": "continue"}
+        ],
+        "tools": ping_tools,
+        "tool_choice": "none",
+        "grammar": "root ::= \"ok\"",
+        "max_tokens": 16,
+    });
+    assert_eq!(
+        split_response(&exchange(
+            chain_addr,
+            &post("/v1/chat/completions", &turn3, Some(API_KEY))
+        )?)?
+        .0,
+        200
+    );
+    assert_eq!(chain_log.reused()[2], chain_log.residents()[1].len());
+    Ok(())
+}
+
+#[test]
+fn slot_speculation_gates_constraints_and_stays_lossless_on_lazy_tool_grammars() -> TestResult {
+    let spec_settings = SlotSettings {
+        max_seq_len: 512,
+        use_mtp: true,
+        spec_ngram: 2,
+        spec_draft_max: Some(4),
+    };
+    let plain_settings = SlotSettings {
+        max_seq_len: 512,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let (_dir_s, mut spec_slot, tokenizer) = synthetic_qwen4_slot(spec_settings)?;
+    let (_dir_p, mut plain_slot, _) = synthetic_qwen4_slot(plain_settings)?;
+
+    let run_slot = |slot: &mut ModelSlot,
+                    req: GenerationRequest|
+     -> Result<(String, String, u64), Box<dyn std::error::Error>> {
+        let _ = slot.take_metrics();
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let seq = slot.admit(req, None)?.seq;
+        let cancel = AtomicBool::new(false);
+        loop {
+            let status = slot.step(seq, &cancel, &mut |delta| {
+                reasoning.push_str(&delta.reasoning);
+                content.push_str(&delta.content);
+            })?;
+            if status == StepStatus::Finished {
+                let _ = slot.retire(seq)?;
+                let mut metrics = slot.take_metrics();
+                let draft_tokens =
+                    counter_sample(&mut metrics, "spec_decode_num_draft_tokens_total")?;
+                return Ok((reasoning, content, draft_tokens));
+            }
+        }
+    };
+
+    // Baseline unconstrained run to see what token/bytes pure greedy picks first.
+    let base_req = synthetic_chat_request(&tokenizer, false, -1, "", 16)?;
+    let prompt_tokens = base_req.prompt_tokens.clone();
+    let (_, base_content, base_drafts) = run_slot(
+        &mut plain_slot,
+        GenerationRequest {
+            reasoning_budget: None,
+            ..base_req
+        },
+    )?;
+    assert!(!base_content.is_empty());
+    assert_eq!(base_drafts, 0);
+    let first_byte = base_content.as_bytes()[0];
+
+    // A `logit_bias` banning `first_byte` disables speculation (`draft_tokens == 0`)
+    // on `spec_slot` and prevents `first_byte` from being emitted at position 0.
+    let banned_req = GenerationRequest {
+        prompt_tokens: prompt_tokens.clone(),
+        max_tokens: 12,
+        sampling: SamplingParams::default(),
+        splitter: crate::chat::StreamContentSplitter::new(
+            false,
+            false,
+            Vec::new(),
+            crate::chat::ToolParamSchemas::new(),
+            1,
+            crate::chat::ToolCallGrammar::CHATML,
+        ),
+        grammar: None,
+        grammar_trigger: None,
+        logit_bias: vec![fwe_runtime::sampling::LogitBias {
+            token_id: u32::from(first_byte),
+            bias: f32::NEG_INFINITY,
+        }],
+        reasoning_budget: None,
+    };
+    let (_, biased_content, biased_drafts) = run_slot(&mut spec_slot, banned_req)?;
+    assert_eq!(
+        biased_drafts, 0,
+        "logit_bias must disable speculative drafting"
+    );
+    assert_ne!(
+        biased_content.as_bytes().first().copied(),
+        Some(first_byte),
+        "banned first token must not survive on a speculative slot"
+    );
+
+    // A small finite reasoning budget (`budget = 1`) disables speculation and forces
+    // the close tag after 1 reasoning token even when MTP and n-gram drafting are enabled.
+    let tight_budget_req = synthetic_chat_request(&tokenizer, true, 1, "", 16)?;
+    let (tight_r, tight_c, tight_drafts) = run_slot(&mut spec_slot, tight_budget_req)?;
+    assert_eq!(
+        tight_drafts, 0,
+        "a 1-token reasoning budget must not bypass forcing via speculative drafts"
+    );
+    assert!(
+        tight_r.len() <= 4,
+        "reasoning capped to 1 token, got {tight_r:?}"
+    );
+    assert!(!tight_c.is_empty());
+
+    // `tool_choice: "auto"` (`grammar_trigger = Some`, `budget = i32::MAX`) builds a
+    // lazy grammar on the real slot (so unconstrained prose emits freely instead of failing
+    // or forcing `<tool_call>`), keeps speculative decoding active (`draft_tokens > 0`),
+    // and produces output bit-identical to the non-speculative slot.
+    let tools = tool_choice_tools();
+    let tool_grammar = crate::chat::ToolCallGrammar::CHATML;
+    let names = vec!["ping".to_owned()];
+    let gbnf = crate::tool_grammar::build_tool_call_grammar(
+        tools.as_array().ok_or("tools")?,
+        &names,
+        &tool_grammar,
+        true,
+        None,
+    )?;
+    let compiled = Arc::new(fwe_runtime::grammar::Grammar::compile(&gbnf, "root", None)?);
+    let make_auto_req = || -> Result<GenerationRequest, Box<dyn std::error::Error>> {
+        let mut req = synthetic_chat_request(&tokenizer, true, i32::MAX, "", 24)?;
+        req.grammar = Some(Arc::clone(&compiled));
+        req.grammar_trigger = Some(vec![tool_grammar.open_tag().as_bytes().to_vec()]);
+        Ok(req)
+    };
+    let (spec_r, spec_c, auto_spec_drafts) = run_slot(&mut spec_slot, make_auto_req()?)?;
+    let (plain_r, plain_c, _) = run_slot(&mut plain_slot, make_auto_req()?)?;
+    assert!(
+        auto_spec_drafts > 0,
+        "tool_choice auto must keep speculative decoding active while awaiting its trigger"
+    );
+    assert_eq!(spec_r, plain_r);
+    assert_eq!(spec_c, plain_c);
+    assert!(
+        !spec_r.starts_with(TOOL_OPEN_TAG),
+        "lazy grammar on ModelSlot must not constrain pre-trigger tokens to <tool_call>"
+    );
+
+    // Speculative parity sweep across MTP + n-gram (`spec_slot`), n-gram-only
+    // (`ngram_slot`, where early steps have `m == 0` inside `decode_speculative`), and
+    // non-speculative (`plain_slot`):
+    // 1. Lazy triggers firing at mid-stream positions >= 1 (after speculative drafting is
+    //    active) truncate the batch at the trigger and mask post-trigger tokens identically.
+    // 2. Reasoning budgets >= 8 count down across speculative verify batches into forcing.
+    // 3. Started-in-think runs suppress lazy triggers that appear inside the reasoning
+    //    tokens and fire them only in post-`</think>` content.
+    let (_dir_n, mut ngram_slot, _) = synthetic_qwen4_slot(SlotSettings {
+        max_seq_len: 512,
+        use_mtp: false,
+        spec_ngram: 2,
+        spec_draft_max: Some(7),
+    })?;
+    let (_, _, _) = run_slot(
+        &mut plain_slot,
+        GenerationRequest {
+            reasoning_budget: None,
+            ..synthetic_chat_request(&tokenizer, false, -1, "", 52)?
+        },
+    )?;
+    let baseline_tokens = plain_slot
+        .committed_tokens(0)
+        .ok_or("missing baseline committed tokens")?[prompt_tokens.len()..]
+        .to_vec();
+    let mut seen_pieces = std::collections::BTreeSet::new();
+    let mut mid_triggers = Vec::new();
+    for (pos, &tok_id) in baseline_tokens.iter().enumerate() {
+        let piece = tokenizer.decode_token_bytes(tok_id, false)?;
+        let is_first = seen_pieces.insert(piece.clone());
+        // Any non-empty piece without NUL that ends on a complete UTF-8 boundary leaves
+        // zero pending continuation bytes after `<[tok_id]>`, so the suffix literal
+        // immediately follows.
+        if pos >= 1
+            && is_first
+            && !piece.is_empty()
+            && !piece.contains(&0)
+            && fwe_runtime::reasoning_budget::utf8_is_complete(&piece)
+        {
+            mid_triggers.push((pos, tok_id, piece));
+        }
+    }
+    assert!(
+        mid_triggers.len() >= 4,
+        "expected >= 4 distinct mid-stream trigger token positions, got {mid_triggers:?}"
+    );
+    let mut saw_spec_drafts_on_trigger = false;
+    for (pos, tok_id, trig_piece) in mid_triggers {
+        let mid_gbnf = format!("root ::= <[{tok_id}]> ( \"A\" | \"B\" ){{6}} \"OK\"");
+        let mid_compiled = Arc::new(fwe_runtime::grammar::Grammar::compile(
+            &mid_gbnf, "root", None,
+        )?);
+        let cap_tokens = pos + 18;
+        let make_mid_req = || GenerationRequest {
+            prompt_tokens: prompt_tokens.clone(),
+            max_tokens: cap_tokens,
+            sampling: SamplingParams::default(),
+            splitter: crate::chat::StreamContentSplitter::new(
+                false,
+                false,
+                Vec::new(),
+                crate::chat::ToolParamSchemas::new(),
+                1,
+                crate::chat::ToolCallGrammar::CHATML,
+            ),
+            grammar: Some(Arc::clone(&mid_compiled)),
+            grammar_trigger: Some(vec![trig_piece.clone()]),
+            logit_bias: Vec::new(),
+            reasoning_budget: None,
+        };
+        let (_, spec_mid_c, spec_mid_drafts) = run_slot(&mut spec_slot, make_mid_req())?;
+        let (_, ng_mid_c, _) = run_slot(&mut ngram_slot, make_mid_req())?;
+        let (_, plain_mid_c, _) = run_slot(&mut plain_slot, make_mid_req())?;
+        if pos >= 2 && spec_mid_drafts > 0 {
+            saw_spec_drafts_on_trigger = true;
+        }
+        assert_eq!(
+            spec_mid_c, plain_mid_c,
+            "MTP+ngram trigger mismatch at pos={pos} tok={tok_id}"
+        );
+        assert_eq!(
+            ng_mid_c, plain_mid_c,
+            "ngram-only trigger mismatch at pos={pos} tok={tok_id}"
+        );
+        assert!(
+            spec_mid_c.ends_with("OK"),
+            "post-trigger tokens must obey the lazy grammar at pos={pos}, got {spec_mid_c:?}"
+        );
+    }
+    assert!(
+        saw_spec_drafts_on_trigger,
+        "mid-stream lazy trigger sweep must exercise active speculative drafting"
+    );
+
+    for budget in [8, 9, 10, 11, 12, 13, 15, 17, 20, 25, 33] {
+        for msg in ["", "x"] {
+            let (spec_br, spec_bc, b_drafts) = run_slot(
+                &mut spec_slot,
+                synthetic_chat_request(&tokenizer, true, budget, msg, 44)?,
+            )?;
+            let (ng_br, ng_bc, _) = run_slot(
+                &mut ngram_slot,
+                synthetic_chat_request(&tokenizer, true, budget, msg, 44)?,
+            )?;
+            let (plain_br, plain_bc, _) = run_slot(
+                &mut plain_slot,
+                synthetic_chat_request(&tokenizer, true, budget, msg, 44)?,
+            )?;
+            assert!(
+                b_drafts > 0,
+                "budget={budget} msg={msg:?} must draft speculatively before forcing"
+            );
+            assert_eq!(
+                (spec_br, spec_bc),
+                (plain_br.clone(), plain_bc.clone()),
+                "MTP+ngram budget mismatch at budget={budget} msg={msg:?}"
+            );
+            assert_eq!(
+                (ng_br, ng_bc),
+                (plain_br, plain_bc),
+                "ngram-only budget mismatch at budget={budget} msg={msg:?}"
+            );
+        }
+    }
+
+    let think_close_bytes = concat!("</", "think", ">").as_bytes();
+    let mut saw_content_fire = false;
+    for budget in [9, 12, 17, i32::MAX] {
+        let think_req_base = synthetic_chat_request(&tokenizer, true, budget, "", 48)?;
+        let think_prompt_len = think_req_base.prompt_tokens.len();
+        let _ = run_slot(&mut plain_slot, think_req_base)?;
+        let think_committed = plain_slot
+            .committed_tokens(0)
+            .ok_or("missing think committed tokens")?[think_prompt_len..]
+            .to_vec();
+        let mut candidates = Vec::new();
+        for &tok_id in &think_committed {
+            let piece = tokenizer.decode_token_bytes(tok_id, false)?;
+            if !piece.is_empty()
+                && !piece.contains(&0)
+                && fwe_runtime::reasoning_budget::utf8_is_complete(&piece)
+                && !piece.iter().any(|b| think_close_bytes.contains(b))
+                && !candidates.iter().any(|&(id, _)| id == tok_id)
+            {
+                candidates.push((tok_id, piece));
+            }
+        }
+        for (tok_id, trig_piece) in candidates {
+            let lazy_gbnf = format!("root ::= <[{tok_id}]> ( \"A\" | \"B\" ){{4}} \"OK\"");
+            let lazy_compiled = Arc::new(fwe_runtime::grammar::Grammar::compile(
+                &lazy_gbnf, "root", None,
+            )?);
+            let make_think_lazy = || -> Result<GenerationRequest, Box<dyn std::error::Error>> {
+                let mut req = synthetic_chat_request(&tokenizer, true, budget, "", 48)?;
+                req.grammar = Some(Arc::clone(&lazy_compiled));
+                req.grammar_trigger = Some(vec![trig_piece.clone()]);
+                Ok(req)
+            };
+            let (sr, sc, sd) = run_slot(&mut spec_slot, make_think_lazy()?)?;
+            let (nr, nc, _) = run_slot(&mut ngram_slot, make_think_lazy()?)?;
+            let (pr, pc, _) = run_slot(&mut plain_slot, make_think_lazy()?)?;
+            assert!(sd > 0);
+            assert_eq!(
+                (sr.clone(), sc.clone()),
+                (pr.clone(), pc.clone()),
+                "MTP+ngram think+lazy mismatch at budget={budget} tok={tok_id}"
+            );
+            assert_eq!(
+                (nr, nc),
+                (pr, pc),
+                "ngram-only think+lazy mismatch at budget={budget} tok={tok_id}"
+            );
+            assert!(
+                !sr.ends_with("OK"),
+                "lazy trigger inside reasoning must stay suppressed, got reasoning={sr:?}"
+            );
+            if sc.ends_with("OK") {
+                saw_content_fire = true;
+            }
+        }
+    }
+    assert!(
+        saw_content_fire,
+        "at least one post-reasoning content trigger must fire and emit OK"
+    );
     Ok(())
 }

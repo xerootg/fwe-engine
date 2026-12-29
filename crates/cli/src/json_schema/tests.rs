@@ -218,29 +218,29 @@ fn resolves_to_string_follows_the_reference_probes() -> Result<(), Box<dyn std::
     assert!(!info.resolves_to_string(&number_schema));
 
     // A $ref to a string schema resolves through the recorded reference.
-    let mut referenced =
+    let referenced =
         OrderedJson::parse(r##"{"$ref": "#/$defs/str", "$defs": {"str": {"type": "string"}}}"##)?;
-    info.resolve_refs(&mut referenced)?;
+    info.resolve_scoped_refs(&referenced, "")?;
     assert!(info.resolves_to_string(&referenced));
 
     // A two-hop $ref chain resolves through the intermediate reference.
-    let mut chained = OrderedJson::parse(
+    let chained = OrderedJson::parse(
         r##"{"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"type": "string"}}}"##,
     )?;
-    info.resolve_refs(&mut chained)?;
+    info.resolve_scoped_refs(&chained, "")?;
     let got = info.resolves_to_string(&chained);
     assert!(
         got,
-        "the two-hop chain resolves to a string; refs registered by resolve_refs"
+        "the two-hop chain resolves to a string; refs registered by resolve_scoped_refs"
     );
 
     // A cyclic $ref chain is not a string, and does not recurse forever. A fresh probe
     // per schema, like the serve path uses.
     let mut fresh = SchemaInfo::new();
-    let mut cyclic = OrderedJson::parse(
+    let cyclic = OrderedJson::parse(
         r##"{"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}}}"##,
     )?;
-    fresh.resolve_refs(&mut cyclic)?;
+    fresh.resolve_scoped_refs(&cyclic, "")?;
     assert!(!fresh.resolves_to_string(&cyclic));
 
     // Union, enum, const and string-keyword probes.

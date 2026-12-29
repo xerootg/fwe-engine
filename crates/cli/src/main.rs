@@ -22,6 +22,7 @@ mod qwen4_fpga;
 mod qwen4_model;
 mod serve;
 mod store_bench;
+mod tool_grammar;
 mod verify_hip;
 mod verify_hip_rtc;
 mod verify_nvrtc;

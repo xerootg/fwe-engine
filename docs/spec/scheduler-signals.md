@@ -185,10 +185,13 @@ When a JSON object repeats a key, the server's request parse rejects the request
 if the key is a field of its typed request:
 
 - at the top level: `model`, `messages`, `tools`, `temperature`, `top_p`, `top_k`,
-  `repeat_penalty`, `max_tokens`, `max_completion_tokens`, `stream`, `stream_options`,
+  `min_p`, `repeat_penalty`, `repeat_last_n`, `frequency_penalty`, `presence_penalty`,
+  `logit_bias`, `max_tokens`, `max_completion_tokens`, `stream`, `stream_options`,
   `timings_per_token`, `stop`, `seed`, `reasoning_effort`, `enable_thinking`,
   `chat_template_kwargs`, `add_generation_prompt`, `fwe_slot`, `grammar`,
-  `json_schema`, `response_format`;
+  `json_schema`, `response_format`, `thinking_budget_tokens`,
+  `reasoning_budget_tokens`, `reasoning_budget_message`, `tool_choice`,
+  `parallel_tool_calls`;
 - in `stream_options`: `include_usage`;
 - in `fwe_slot`: `instance`, `id`, `epoch`;
 - in `chat_template_kwargs`: `enable_thinking`, `preserve_thinking`,
@@ -201,6 +204,14 @@ if the key is a field of its typed request:
 For any other key (for example a message's `tool_call_id`, or any key inside `tools` or
 inside an `arguments` object) the last occurrence wins, and a router must parse the same
 way.
+
+The sampling, budget, and tool-selection controls (`temperature`, `top_p`, `top_k`,
+`min_p`, `repeat_penalty`, `repeat_last_n`, `frequency_penalty`, `presence_penalty`,
+`logit_bias`, `max_tokens`, `max_completion_tokens`, `stop`, `seed`, `grammar`,
+`json_schema`, `response_format`, `thinking_budget_tokens`, `reasoning_budget_tokens`,
+`reasoning_budget_message`, `tool_choice`, `parallel_tool_calls`) do not alter prompt
+rendering or the seed record, so two requests that differ only in them share a chain;
+they change only how the completion is sampled or stopped.
 
 A hash mismatch across implementations only loses a cache hit (the router
 under-counts reuse); it can never misroute.

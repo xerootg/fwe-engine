@@ -7,11 +7,16 @@ use std::sync::{Arc, mpsc};
 
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::grammar::Grammar;
-use fwe_runtime::sampling::SamplingParams;
+use fwe_runtime::reasoning_budget::ReasoningBudgetState;
+use fwe_runtime::sampling::{LogitBias, SamplingParams};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::chat::{ChatCompletionRequest, SlotPinRequest, StreamContentSplitter, ToolCallOut};
+use crate::chat::{
+    ChatCompletionRequest, SlotPinRequest, StreamContentSplitter, ToolCallGrammar, ToolCallOut,
+    ToolChoice, parse_tool_choice,
+};
+use crate::tool_grammar::build_tool_call_grammar;
 
 use super::http::{
     HttpRequest, is_authorized, read_http_request, serve_static_file, unix_now,
@@ -19,10 +24,12 @@ use super::http::{
     write_sse_chunk, write_sse_headers, write_sse_json,
 };
 use super::signals::{ChainRequest, ModelIdentity, signals_body};
-use super::slot::{GenerationOutcome, GenerationRequest, SlotPin, StreamDelta};
+use super::slot::{
+    GenerationOutcome, GenerationRequest, ReasoningBudgetPlan, SlotPin, StreamDelta,
+};
 use super::{
-    EnqueuedJob, InferenceJob, MAX_QUEUED_JOBS, QueueTicket, READ_TIMEOUT, SharedState,
-    StreamEvent, WRITE_TIMEOUT,
+    DefaultSamplingConfig, EnqueuedJob, InferenceJob, MAX_QUEUED_JOBS, QueueTicket, READ_TIMEOUT,
+    SharedState, StreamEvent, WRITE_TIMEOUT,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -37,7 +44,17 @@ struct LegacyCompletionRequest {
     #[serde(default)]
     top_k: Option<usize>,
     #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
     repeat_penalty: Option<f32>,
+    #[serde(default)]
+    repeat_last_n: Option<i64>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    logit_bias: Option<Value>,
     #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
@@ -144,11 +161,20 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
             let _ = write_json_response(&mut stream, 200, "OK", &body);
         }
         ("GET", "/props") => {
+            let defaults = &state.cfg.default_sampling;
             let body = json!({
                 "default_generation_settings": {
                     "n_ctx": state.cfg.slot.max_seq_len,
                     "n_predict": state.cfg.default_max_tokens,
-                    "model": state.cfg.model_alias
+                    "model": state.cfg.model_alias,
+                    "temperature": defaults.temperature,
+                    "top_p": defaults.top_p,
+                    "top_k": defaults.top_k,
+                    "min_p": defaults.min_p,
+                    "repeat_penalty": defaults.repeat_penalty,
+                    "repeat_last_n": defaults.repeat_last_n,
+                    "frequency_penalty": defaults.frequency_penalty,
+                    "presence_penalty": defaults.presence_penalty,
                 },
                 "total_slots": state.cfg.parallel,
                 "model_alias": state.cfg.model_alias,
@@ -282,6 +308,12 @@ struct CompletionJobSpec {
     splitter: StreamContentSplitter,
     /// The request's compiled grammar; `None` samples freely.
     grammar: Option<Arc<Grammar>>,
+    /// Byte patterns a lazy grammar triggers on; `None` builds the grammar sampler eager.
+    grammar_trigger: Option<Vec<Vec<u8>>>,
+    /// Per-token logit adjustments.
+    logit_bias: Vec<LogitBias>,
+    /// The resolved reasoning budget; `None` samples without one.
+    reasoning_budget: Option<ReasoningBudgetPlan>,
 }
 
 /// Resolves the request's JSON-schema constraint from a top-level `json_schema` and the
@@ -405,6 +437,21 @@ fn compile_schema_grammar(
         .map_err(|err| format!("invalid json_schema grammar: {err}"))
 }
 
+/// Builds and compiles the tool-call grammar for `allowed` over `tools`.
+fn compile_tool_grammar(
+    state: &SharedState,
+    tools: &[Value],
+    allowed: &[String],
+    tool_grammar: &ToolCallGrammar,
+    parallel: bool,
+    think_close: Option<&str>,
+) -> Result<Arc<Grammar>, String> {
+    let gbnf = build_tool_call_grammar(tools, allowed, tool_grammar, parallel, think_close)?;
+    Grammar::compile(&gbnf, "root", Some(&state.grammar_vocab))
+        .map(Arc::new)
+        .map_err(|err| format!("invalid tool grammar: {err}"))
+}
+
 /// Compiles the request's `grammar` field: `None`, empty or whitespace-only means no
 /// constraint (the fork's `grammar: ""`), anything else must parse against the server's
 /// grammar vocabulary or the request is invalid.
@@ -418,6 +465,135 @@ fn request_grammar(
     Grammar::compile(text, "root", Some(&state.grammar_vocab))
         .map(|grammar| Some(Arc::new(grammar)))
         .map_err(|err| format!("invalid grammar: {err}"))
+}
+
+/// An integer-shaped `logit_bias` key: an optional `-` followed by ASCII digits. Such a
+/// key is always a token id (never tokenized as text); a digit run too long for `i64` is
+/// a request error.
+fn integer_key(key: &str) -> Result<Option<i64>, String> {
+    let digits = key.strip_prefix('-').unwrap_or(key);
+    let int_shaped = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    if !int_shaped {
+        return Ok(None);
+    }
+    key.parse::<i64>()
+        .map(Some)
+        .map_err(|_| format!("logit_bias token id `{key}` is out of range"))
+}
+
+/// The bias value of one `logit_bias` entry: a finite number, or boolean `false` to ban
+/// the token outright.
+fn logit_bias_value(value: &Value) -> Result<f32, String> {
+    match value {
+        Value::Number(number) => {
+            let raw = number
+                .as_f64()
+                .ok_or("logit_bias values must be finite numbers")?;
+            let bias = raw as f32;
+            if !bias.is_finite() {
+                return Err(format!("logit_bias value `{raw}` is outside the f32 range"));
+            }
+            Ok(bias)
+        }
+        Value::Bool(false) => Ok(f32::NEG_INFINITY),
+        Value::Bool(true) => Err("logit_bias boolean values must be false (a ban)".to_owned()),
+        _ => Err("logit_bias values must be numbers or false".to_owned()),
+    }
+}
+
+/// Tokenizes one `logit_bias` text target into its tokens, each carrying `bias`.
+fn tokenized_target(state: &SharedState, text: &str, bias: f32) -> Result<Vec<LogitBias>, String> {
+    if text.is_empty() {
+        return Err("logit_bias text targets must not be empty".to_owned());
+    }
+    Ok(state
+        .tokenizer
+        .encode(text, false)
+        .into_iter()
+        .map(|token_id| LogitBias { token_id, bias })
+        .collect())
+}
+
+/// Parses a request's `logit_bias` into per-token adjustments: absent or null means no
+/// adjustments, an object maps token ids or text pieces to a finite bias or `false`
+/// (ban), and an array carries `[token id or text, bias]` pairs. Anything else, an
+/// out-of-range id, or a non-integer numeric id is a request error.
+fn parse_logit_bias(state: &SharedState, value: Option<&Value>) -> Result<Vec<LogitBias>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let vocab_size = state.tokenizer.vocab_size();
+    let check_id = |id: i64| -> Result<u32, String> {
+        u32::try_from(id)
+            .ok()
+            .filter(|id| (*id as usize) < vocab_size)
+            .ok_or_else(|| {
+                format!("logit_bias token id {id} is outside the vocabulary (0..{vocab_size})")
+            })
+    };
+    let mut out = Vec::new();
+    match value {
+        Value::Object(map) => {
+            for (key, bias_value) in map {
+                let bias = logit_bias_value(bias_value)?;
+                match integer_key(key)? {
+                    Some(id) => out.push(LogitBias {
+                        token_id: check_id(id)?,
+                        bias,
+                    }),
+                    None => out.extend(tokenized_target(state, key, bias)?),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                let pair = item
+                    .as_array()
+                    .ok_or("logit_bias array entries must be [token, bias] pairs")?;
+                if pair.len() != 2 {
+                    return Err("logit_bias array entries must be [token, bias] pairs".to_owned());
+                }
+                let bias = logit_bias_value(&pair[1])?;
+                match &pair[0] {
+                    Value::Number(number) => {
+                        let id = number
+                            .as_i64()
+                            .ok_or("logit_bias token ids must be integers")?;
+                        out.push(LogitBias {
+                            token_id: check_id(id)?,
+                            bias,
+                        });
+                    }
+                    Value::String(text) => out.extend(tokenized_target(state, text, bias)?),
+                    _ => {
+                        return Err("logit_bias targets must be token ids or strings".to_owned());
+                    }
+                }
+            }
+        }
+        _ => {
+            return Err(
+                "logit_bias must be an object or an array of [token, bias] pairs".to_owned(),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// The declared function tools' names, in request order: every tool object carrying a
+/// non-empty function name (the OpenAI wrapper shape or a bare function object).
+fn declared_function_tools(tools: &[Value]) -> Vec<String> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function").unwrap_or(tool);
+            function
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .collect()
 }
 
 /// Validates the request's `fwe_slot` against this server (`§Slot pinning` of
@@ -510,25 +686,45 @@ enum CompletionMode<'a> {
     },
 }
 
-fn validate_common_params(
+struct RawSamplingFields {
     max_tokens: usize,
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<usize>,
+    min_p: Option<f32>,
     repeat_penalty: Option<f32>,
+    repeat_last_n: Option<i64>,
+    frequency_penalty: Option<f32>,
+    presence_penalty: Option<f32>,
     seed: Option<u64>,
+}
+
+fn validate_common_params(
+    raw: RawSamplingFields,
+    defaults: &DefaultSamplingConfig,
+    max_seq_len: usize,
     req_seq: u64,
 ) -> Result<SamplingParams, &'static str> {
-    if max_tokens == 0 {
+    if raw.max_tokens == 0 {
         return Err("max_tokens must be >= 1");
     }
+    let repeat_last_n = match raw.repeat_last_n.unwrap_or(defaults.repeat_last_n) {
+        // `-1` resolves to the context size; `0` disables the penalties.
+        -1 => i64::try_from(max_seq_len)
+            .map_err(|_| "context size exceeds the repeat window range")?,
+        n if n < -1 => return Err("repeat_last_n must be >= -1"),
+        n => n,
+    };
     let sampling = SamplingParams {
-        temperature: temperature.unwrap_or(0.0),
-        top_p: top_p.unwrap_or(1.0),
-        top_k: top_k.unwrap_or(0),
-        repeat_penalty: repeat_penalty.unwrap_or(1.0),
-        repeat_last_n: 64,
-        seed: seed.unwrap_or(req_seq),
+        temperature: raw.temperature.unwrap_or(defaults.temperature),
+        top_p: raw.top_p.unwrap_or(defaults.top_p),
+        top_k: raw.top_k.unwrap_or(defaults.top_k),
+        min_p: raw.min_p.unwrap_or(defaults.min_p),
+        repeat_penalty: raw.repeat_penalty.unwrap_or(defaults.repeat_penalty),
+        repeat_last_n: usize::try_from(repeat_last_n).map_err(|_| "repeat_last_n must be >= -1")?,
+        frequency_penalty: raw.frequency_penalty.unwrap_or(defaults.frequency_penalty),
+        presence_penalty: raw.presence_penalty.unwrap_or(defaults.presence_penalty),
+        seed: raw.seed.unwrap_or(req_seq),
     };
     sampling.validate()?;
     Ok(sampling)
@@ -801,12 +997,20 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         .or(parsed.max_tokens)
         .unwrap_or(state.cfg.default_max_tokens);
     let sampling = match validate_common_params(
-        max_tokens,
-        parsed.temperature,
-        parsed.top_p,
-        parsed.top_k,
-        parsed.repeat_penalty,
-        parsed.seed,
+        RawSamplingFields {
+            max_tokens,
+            temperature: parsed.temperature,
+            top_p: parsed.top_p,
+            top_k: parsed.top_k,
+            min_p: parsed.min_p,
+            repeat_penalty: parsed.repeat_penalty,
+            repeat_last_n: parsed.repeat_last_n,
+            frequency_penalty: parsed.frequency_penalty,
+            presence_penalty: parsed.presence_penalty,
+            seed: parsed.seed,
+        },
+        &state.cfg.default_sampling,
+        state.cfg.slot.max_seq_len,
         req_seq,
     ) {
         Ok(s) => s,
@@ -817,6 +1021,13 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
                 "Bad Request",
                 &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
             );
+            return;
+        }
+    };
+    let logit_bias = match parse_logit_bias(state, parsed.logit_bias.as_ref()) {
+        Ok(bias) => bias,
+        Err(msg) => {
+            write_invalid_request(stream, msg);
             return;
         }
     };
@@ -848,7 +1059,7 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         .stop
         .map(crate::chat::StopParam::into_vec)
         .unwrap_or_default();
-    let splitter = state.dialect.splitter(&rendered, stops, req_seq);
+    let mut splitter = state.dialect.splitter(&rendered, stops, req_seq);
     let response_model = parsed
         .model
         .as_deref()
@@ -893,7 +1104,165 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
             return;
         }
     };
-    let grammar = schema_grammar.or(grammar);
+    let mut grammar = schema_grammar.or(grammar);
+
+    // `tool_choice` decides whether the completion is constrained to tool calls: `none`
+    // turns tool-call parsing off, `auto` builds a lazy grammar triggered by the
+    // tool-call open tag (unless a response schema wins), and `required` / a named
+    // function build an eager grammar over the declared tools.
+    let tool_choice = match parse_tool_choice(parsed.tool_choice.as_ref()) {
+        Ok(choice) => choice,
+        Err(msg) => {
+            write_invalid_request(stream, msg);
+            return;
+        }
+    };
+    let tools = parsed.tools.as_deref().unwrap_or(&[]);
+    let function_tools = declared_function_tools(tools);
+    let parallel_tool_calls = parsed.parallel_tool_calls.unwrap_or(true);
+    let mut grammar_trigger: Option<Vec<Vec<u8>>> = None;
+    let tool_grammar = state.dialect.tool_call_grammar();
+    let open_tag = tool_grammar.open_tag();
+    let eager: Option<(Vec<String>, Option<String>)> = match tool_choice {
+        ToolChoice::None => {
+            splitter.disable_tool_parsing();
+            None
+        }
+        ToolChoice::Auto => {
+            if !function_tools.is_empty() && schema.is_none() {
+                if grammar.is_some() {
+                    write_invalid_request(
+                        stream,
+                        "cannot specify both grammar and tools unless tool_choice is \"none\"",
+                    );
+                    return;
+                }
+                match compile_tool_grammar(
+                    state,
+                    tools,
+                    &function_tools,
+                    &tool_grammar,
+                    parallel_tool_calls,
+                    None,
+                ) {
+                    Ok(compiled) => {
+                        grammar = Some(compiled);
+                        grammar_trigger = Some(vec![open_tag.as_bytes().to_vec()]);
+                    }
+                    Err(msg) => {
+                        write_invalid_request(stream, msg);
+                        return;
+                    }
+                }
+            }
+            None
+        }
+        ToolChoice::Required => Some((function_tools.clone(), None)),
+        ToolChoice::Named(name) => Some((vec![name.clone()], Some(name))),
+    };
+    if let Some((allowed, named)) = eager {
+        if allowed.is_empty() {
+            write_invalid_request(
+                stream,
+                "tool_choice \"required\" (or a named function) requires at least one \
+                 function tool in `tools`",
+            );
+            return;
+        }
+        if let Some(name) = named
+            && !function_tools.iter().any(|tool| tool == &name)
+        {
+            write_invalid_request(
+                stream,
+                format!("tool_choice names `{name}`, which is not in `tools`"),
+            );
+            return;
+        }
+        if grammar.is_some() || schema.is_some() {
+            write_invalid_request(
+                stream,
+                "cannot combine tool_choice \"required\" (or a named function) with a \
+                 grammar or a response schema",
+            );
+            return;
+        }
+        let think_close = rendered
+            .started_in_think
+            .then(|| tool_grammar.think_close_tag());
+        match compile_tool_grammar(
+            state,
+            tools,
+            &allowed,
+            &tool_grammar,
+            parallel_tool_calls,
+            think_close,
+        ) {
+            Ok(compiled) => grammar = Some(compiled),
+            Err(msg) => {
+                write_invalid_request(stream, msg);
+                return;
+            }
+        }
+    }
+
+    // The reasoning budget: the request's token cap (or the server default) around the
+    // dialect's reasoning block. A lazy tool grammar needs one even when the cap is
+    // unlimited, so its trigger stays suppressed inside a reasoning block.
+    let requested_budget = match (
+        parsed.thinking_budget_tokens,
+        parsed.reasoning_budget_tokens,
+    ) {
+        (Some(one), Some(other)) if one != other => {
+            write_invalid_request(
+                stream,
+                "thinking_budget_tokens and reasoning_budget_tokens must agree when both \
+                 are set",
+            );
+            return;
+        }
+        (Some(one), _) => Some(one),
+        (None, other) => other,
+    };
+    if requested_budget.is_some_and(|budget| budget < -1) {
+        write_invalid_request(stream, "reasoning_budget_tokens must be >= -1");
+        return;
+    }
+    let reasoning_budget = requested_budget.unwrap_or(state.cfg.default_sampling.reasoning_budget);
+    let budget_message = parsed
+        .reasoning_budget_message
+        .as_deref()
+        .unwrap_or(&state.cfg.default_sampling.reasoning_budget_message)
+        .to_owned();
+    let think_open = state.dialect.think_open_tag();
+    let think_close = tool_grammar.think_close_tag();
+    if budget_message.contains(think_open) || budget_message.contains(think_close) {
+        write_invalid_request(
+            stream,
+            "reasoning_budget_message must not contain the reasoning delimiter tags",
+        );
+        return;
+    }
+    let reasoning_budget_plan = (reasoning_budget >= 0 || grammar_trigger.is_some()).then(|| {
+        // Tokenize the message text literally (`parse_special = false`) so client text
+        // never injects special control tokens before the reasoning close delimiter.
+        let mut forced_tokens = state.tokenizer.encode(&budget_message, false);
+        forced_tokens.extend(state.tokenizer.encode(think_close, true));
+        ReasoningBudgetPlan {
+            start_tokens: state.tokenizer.encode(think_open, true),
+            end_tokens: state.tokenizer.encode(think_close, true),
+            forced_tokens,
+            budget: if reasoning_budget < 0 {
+                i32::MAX
+            } else {
+                reasoning_budget
+            },
+            initial_state: if rendered.started_in_think {
+                ReasoningBudgetState::Counting
+            } else {
+                ReasoningBudgetState::Idle
+            },
+        }
+    });
 
     execute_completion_http(
         state,
@@ -906,6 +1275,9 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
             sampling,
             splitter,
             grammar,
+            grammar_trigger,
+            logit_bias,
+            reasoning_budget: reasoning_budget_plan,
         },
         CompletionMode::Chat {
             completion_id: &completion_id,
@@ -937,12 +1309,20 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
     let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed);
     let max_tokens = parsed.max_tokens.unwrap_or(state.cfg.default_max_tokens);
     let sampling = match validate_common_params(
-        max_tokens,
-        parsed.temperature,
-        parsed.top_p,
-        parsed.top_k,
-        parsed.repeat_penalty,
-        parsed.seed,
+        RawSamplingFields {
+            max_tokens,
+            temperature: parsed.temperature,
+            top_p: parsed.top_p,
+            top_k: parsed.top_k,
+            min_p: parsed.min_p,
+            repeat_penalty: parsed.repeat_penalty,
+            repeat_last_n: parsed.repeat_last_n,
+            frequency_penalty: parsed.frequency_penalty,
+            presence_penalty: parsed.presence_penalty,
+            seed: parsed.seed,
+        },
+        &state.cfg.default_sampling,
+        state.cfg.slot.max_seq_len,
         req_seq,
     ) {
         Ok(s) => s,
@@ -953,6 +1333,13 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
                 "Bad Request",
                 &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
             );
+            return;
+        }
+    };
+    let logit_bias = match parse_logit_bias(state, parsed.logit_bias.as_ref()) {
+        Ok(bias) => bias,
+        Err(msg) => {
+            write_invalid_request(stream, msg);
             return;
         }
     };
@@ -1016,6 +1403,9 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
             sampling,
             splitter,
             grammar,
+            grammar_trigger: None,
+            logit_bias,
+            reasoning_budget: None,
         },
         CompletionMode::Legacy {
             completion_id: &completion_id,
@@ -1474,6 +1864,9 @@ fn enqueue_inference_job(
             sampling: spec.sampling,
             splitter: spec.splitter,
             grammar: spec.grammar,
+            grammar_trigger: spec.grammar_trigger,
+            logit_bias: spec.logit_bias,
+            reasoning_budget: spec.reasoning_budget,
         },
         chain: spec.chain,
         pin: spec.pin,
