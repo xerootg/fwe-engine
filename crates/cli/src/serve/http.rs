@@ -622,15 +622,24 @@ pub(super) fn write_bytes_response_with_headers(
     stream.flush()
 }
 
+pub(super) fn write_serializable_json_response<T: serde::Serialize>(
+    stream: &mut impl Write,
+    status: u16,
+    reason: &str,
+    body: &T,
+) -> io::Result<()> {
+    let payload =
+        serde_json::to_vec(body).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    write_bytes_response(stream, status, reason, "application/json", &payload, false)
+}
+
 pub(super) fn write_json_response(
     stream: &mut impl Write,
     status: u16,
     reason: &str,
     body: &Value,
 ) -> io::Result<()> {
-    let payload =
-        serde_json::to_vec(body).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    write_bytes_response(stream, status, reason, "application/json", &payload, false)
+    write_serializable_json_response(stream, status, reason, body)
 }
 
 pub(super) fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {

@@ -309,23 +309,29 @@ pub(super) fn assistant_message(
 }
 
 pub(super) struct CompletionJobSpec {
-    pub(super) prompt_tokens: Vec<u32>,
+    prompt_tokens: Vec<u32>,
     /// The chat request's prefix-chain context; `None` for raw completions and requests
     /// that cannot carry a chain.
-    pub(super) chain: Option<ChainRequest>,
+    chain: Option<ChainRequest>,
     /// The request's validated pin (`§Slot pinning`), `None` when unpinned.
-    pub(super) pin: Option<SlotPin>,
-    pub(super) max_tokens: usize,
-    pub(super) sampling: SamplingParams,
-    pub(super) splitter: StreamContentSplitter,
+    pin: Option<SlotPin>,
+    max_tokens: usize,
+    sampling: SamplingParams,
+    splitter: StreamContentSplitter,
     /// The request's compiled grammar; `None` samples freely.
-    pub(super) grammar: Option<Arc<Grammar>>,
+    grammar: Option<Arc<Grammar>>,
     /// Byte patterns a lazy grammar triggers on; `None` builds the grammar sampler eager.
-    pub(super) grammar_trigger: Option<Vec<Vec<u8>>>,
+    grammar_trigger: Option<Vec<Vec<u8>>>,
     /// Per-token logit adjustments.
-    pub(super) logit_bias: Vec<LogitBias>,
+    logit_bias: Vec<LogitBias>,
     /// The resolved reasoning budget; `None` samples without one.
-    pub(super) reasoning_budget: Option<ReasoningBudgetPlan>,
+    reasoning_budget: Option<ReasoningBudgetPlan>,
+}
+
+impl CompletionJobSpec {
+    pub(super) fn set_prompt_tokens(&mut self, prompt_tokens: Vec<u32>) {
+        self.prompt_tokens = prompt_tokens;
+    }
 }
 
 /// Resolves the request's JSON-schema constraint from a top-level `json_schema` and the
@@ -1209,35 +1215,12 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
     };
 
     let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed);
-    let (prompt_tokens, message_tokens) = rendered.encode_with_message_boundaries(&state.tokenizer);
-    // The chain hashes each message object exactly as the client sent it (explicit nulls
-    // and unmodelled keys included), so the body is read once more as plain JSON; the
-    // typed parse above already proved it well-formed.
-    let raw_messages: Vec<Value> = serde_json::from_slice::<Value>(req.body())
-        .ok()
-        .and_then(|body| match body {
-            Value::Object(mut map) => match map.remove("messages") {
-                Some(Value::Array(messages)) => Some(messages),
-                _ => None,
-            },
-            _ => None,
-        })
-        .unwrap_or_default();
-    let chain = ChainRequest::new(
-        state.dialect.id(),
-        parsed.clone(),
-        &raw_messages,
-        &rendered,
-        &prompt_tokens,
-        &message_tokens,
-        state.cfg.signals_salt.as_ref(),
-    );
-    let spec = match prepare_chat_job_spec(
+    let mut spec = match prepare_chat_job_spec(
         state,
         &parsed,
         &rendered,
-        prompt_tokens,
-        chain,
+        Vec::new(),
+        None,
         pin,
         state.cfg.default_max_tokens,
         req_seq,
@@ -1248,6 +1231,30 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
             return;
         }
     };
+    let (prompt_tokens, message_tokens) = rendered.encode_with_message_boundaries(&state.tokenizer);
+    // The chain hashes each message object exactly as the client sent it (explicit nulls
+    // and unmodelled keys included), so the body is read once more as plain JSON only
+    // after request, grammar, and sampling validation succeeded.
+    let raw_messages: Vec<Value> = serde_json::from_slice::<Value>(req.body())
+        .ok()
+        .and_then(|body| match body {
+            Value::Object(mut map) => match map.remove("messages") {
+                Some(Value::Array(messages)) => Some(messages),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_default();
+    spec.chain = ChainRequest::new(
+        state.dialect.id(),
+        parsed.clone(),
+        &raw_messages,
+        &rendered,
+        &prompt_tokens,
+        &message_tokens,
+        state.cfg.signals_salt.as_ref(),
+    );
+    spec.prompt_tokens = prompt_tokens;
     let response_model = parsed
         .model
         .as_deref()

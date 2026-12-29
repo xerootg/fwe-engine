@@ -56,6 +56,8 @@ pub(super) struct FakeLog {
     budget_states: Mutex<Vec<Option<ReasoningBudgetState>>>,
     /// Each admitted request's forced reasoning-budget tokens, in admission order.
     budget_forced_tokens: Mutex<Vec<Option<Vec<u32>>>>,
+    /// Each admitted request's `max_tokens` limit, in admission order.
+    max_tokens: Mutex<Vec<usize>>,
     /// Each admitted request's sampling parameters, in admission order.
     samplings: Mutex<Vec<SamplingParams>>,
     /// The conversation each admission took, in admission order.
@@ -130,6 +132,14 @@ impl FakeLog {
     /// Each admitted request's forced reasoning-budget tokens, in admission order.
     pub(super) fn budget_forced_tokens(&self) -> Vec<Option<Vec<u32>>> {
         self.budget_forced_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Each admitted request's `max_tokens` limit, in admission order.
+    pub(super) fn max_tokens(&self) -> Vec<usize> {
+        self.max_tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -427,6 +437,11 @@ impl SlotEngine for FakeEngine {
                     .as_ref()
                     .map(|plan| plan.forced_tokens.clone()),
             );
+        self.log
+            .max_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(request.max_tokens);
         self.log
             .samplings
             .lock()

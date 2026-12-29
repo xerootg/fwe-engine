@@ -14,20 +14,26 @@
 //! - Tool `defer_loading: true` is placed inside the converted tool's `function` object so
 //!   dialects whose templates unwrap `tool["function"]` before checking `defer_loading`
 //!   (`glm5-next`) withhold deferred tools until a `tool_reference` reveals them.
+//! - Non-streaming `tool_use.input` objects serialize through [`ChatJson`] so emitted
+//!   argument key insertion order is preserved verbatim when a client echoes a non-streamed
+//!   assistant turn back into `glm5-next`.
 //! - Streamed content blocks close strictly in sequential order (`thinking` closes with
 //!   `signature_delta` + `content_block_stop` before `text` or `tool_use` opens; `text`
 //!   closes before `tool_use` opens), matching the `@anthropic-ai/sdk` streaming state
 //!   machine.
 //! - When a request `stop_sequences` string terminates generation (without tool calls),
 //!   `stop_reason` reports `"stop_sequence"` alongside `stop_sequence: "<matched>"`.
+//! - `409` `slot_conflict` responses keep the string `error.code` (`"slot_instance"`,
+//!   `"slot_epoch"`, `"slot_busy"`) defined by `docs/spec/scheduler-signals.md`
+//!   `§Slot pinning`, wrapped in Anthropic's `"type": "error"` envelope.
 
 use std::fmt;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::chat::{
@@ -36,7 +42,10 @@ use crate::chat::{
 };
 use crate::json_schema::OrderedJson;
 
-use super::http::{HttpRequest, write_anthropic_sse_event, write_json_response, write_sse_headers};
+use super::http::{
+    HttpRequest, write_anthropic_sse_event, write_json_response, write_serializable_json_response,
+    write_sse_headers,
+};
 use super::routes::{enqueue_inference_job, prepare_chat_job_spec, slot_pin};
 use super::slot::{GenerationOutcome, StreamDelta};
 use super::{EnqueuedJob, SharedState, StreamEvent};
@@ -835,6 +844,34 @@ fn parse_slot_pin_request(raw: &ChatJson) -> Result<SlotPinRequest, String> {
         .map_err(|err| format!("invalid `fwe_slot`: {err}"))
 }
 
+fn parse_stop_override(value: &ChatJson, field: &str) -> Result<Option<StopParam>, String> {
+    match value {
+        ChatJson::Null => Ok(None),
+        ChatJson::String(s) => Ok(Some(StopParam::Single(s.clone()))),
+        ChatJson::Array(items) => {
+            let mut seqs = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    ChatJson::String(s) => seqs.push(s.clone()),
+                    _ => return Err(format!("`{field}` entries must be strings")),
+                }
+            }
+            Ok(Some(StopParam::Multiple(seqs)))
+        }
+        _ => Err(format!("`{field}` must be a string or an array of strings")),
+    }
+}
+
+fn parse_positive_max_tokens(value: &ChatJson, field: &str) -> Result<Option<usize>, String> {
+    match opt_i64_field(Some(value), field)? {
+        None => Ok(None),
+        Some(n) if n < 1 => Err(format!("{field} must be >= 1")),
+        Some(n) => usize::try_from(n)
+            .map(Some)
+            .map_err(|_| format!("`{field}` is out of range")),
+    }
+}
+
 fn apply_extra_params(
     req: &mut ChatCompletionRequest,
     extra: &[(String, ChatJson)],
@@ -842,6 +879,43 @@ fn apply_extra_params(
 ) -> Result<(), String> {
     for (k, v) in extra {
         match k.as_str() {
+            "temperature" => {
+                if let Some(val) = opt_f32_field(Some(v), "extra_params.temperature")? {
+                    req.temperature = Some(val);
+                }
+            }
+            "top_p" => {
+                if let Some(val) = opt_f32_field(Some(v), "extra_params.top_p")? {
+                    req.top_p = Some(val);
+                }
+            }
+            "top_k" => {
+                if let Some(val) = opt_usize_field(Some(v), "extra_params.top_k")? {
+                    req.top_k = Some(val);
+                }
+            }
+            "max_tokens" => {
+                if let Some(val) = parse_positive_max_tokens(v, "extra_params.max_tokens")? {
+                    req.max_tokens = Some(val);
+                }
+            }
+            "max_completion_tokens" => {
+                if let Some(val) =
+                    parse_positive_max_tokens(v, "extra_params.max_completion_tokens")?
+                {
+                    req.max_completion_tokens = Some(val);
+                }
+            }
+            "stop" => {
+                if let Some(stop) = parse_stop_override(v, "extra_params.stop")? {
+                    req.stop = Some(stop);
+                }
+            }
+            "stop_sequences" => {
+                if let Some(stop) = parse_stop_override(v, "extra_params.stop_sequences")? {
+                    req.stop = Some(stop);
+                }
+            }
             "seed" => {
                 if let Some(seed) = opt_u64_field(Some(v), "extra_params.seed")? {
                     req.seed = Some(seed);
@@ -944,7 +1018,9 @@ fn apply_extra_params(
                 ChatJson::Null => {}
                 other => req.chat_template_kwargs = Some(parse_chat_template_kwargs(other)?),
             },
-            _ => {}
+            other => {
+                return Err(format!("unknown `extra_params` field `{other}`"));
+            }
         }
     }
     Ok(())
@@ -1289,6 +1365,54 @@ fn write_message_start_sse(
         .is_ok()
 }
 
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicContentBlockOut<'a> {
+    Thinking {
+        thinking: &'a str,
+        signature: &'static str,
+    },
+    Text {
+        text: &'a str,
+    },
+    ToolUse {
+        id: &'a str,
+        name: &'a str,
+        input: ChatJson,
+    },
+}
+
+#[derive(Serialize)]
+struct AnthropicUsageOut {
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+    input_tokens: usize,
+    output_tokens: usize,
+}
+
+#[derive(Serialize)]
+struct AnthropicMessageResponse<'a> {
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    role: &'static str,
+    content: Vec<AnthropicContentBlockOut<'a>>,
+    model: &'a str,
+    stop_reason: &'static str,
+    stop_sequence: Option<&'a str>,
+    usage: AnthropicUsageOut,
+    timings: &'a super::slot::TimingsOut,
+}
+
+/// Parses `ToolCallOut.function.arguments` into an order-preserving [`ChatJson::Object`]
+/// for non-streaming `tool_use.input`, falling back to `{}` if malformed or non-object.
+fn parse_tool_use_output_input(arguments: &str) -> ChatJson {
+    match ChatJson::parse(arguments) {
+        Ok(obj @ ChatJson::Object(_)) => obj,
+        _ => ChatJson::Object(Vec::new()),
+    }
+}
+
 /// Handles `POST /v1/messages/count_tokens`.
 pub(super) fn handle_anthropic_count_tokens(
     state: &SharedState,
@@ -1309,6 +1433,19 @@ pub(super) fn handle_anthropic_count_tokens(
             return;
         }
     };
+    if let Err(msg) = prepare_chat_job_spec(
+        state,
+        &parsed,
+        &rendered,
+        Vec::new(),
+        None,
+        None,
+        ANTHROPIC_DEFAULT_MAX_TOKENS,
+        0,
+    ) {
+        write_anthropic_invalid_request(stream, msg);
+        return;
+    }
     let (prompt_tokens, _) = rendered.encode_with_message_boundaries(&state.tokenizer);
     let _ = write_json_response(
         stream,
@@ -1351,6 +1488,22 @@ pub(super) fn handle_anthropic_messages(
     };
 
     let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed);
+    let mut spec = match prepare_chat_job_spec(
+        state,
+        &parsed,
+        &rendered,
+        Vec::new(),
+        None,
+        pin,
+        ANTHROPIC_DEFAULT_MAX_TOKENS,
+        req_seq,
+    ) {
+        Ok(spec) => spec,
+        Err(msg) => {
+            write_anthropic_invalid_request(stream, msg);
+            return;
+        }
+    };
     let (prompt_tokens, _) = rendered.encode_with_message_boundaries(&state.tokenizer);
     let prompt_len = prompt_tokens.len();
     if prompt_len == 0 || prompt_len >= state.cfg.slot.max_seq_len {
@@ -1363,23 +1516,7 @@ pub(super) fn handle_anthropic_messages(
         );
         return;
     }
-
-    let spec = match prepare_chat_job_spec(
-        state,
-        &parsed,
-        &rendered,
-        prompt_tokens,
-        None,
-        pin,
-        ANTHROPIC_DEFAULT_MAX_TOKENS,
-        req_seq,
-    ) {
-        Ok(spec) => spec,
-        Err(msg) => {
-            write_anthropic_invalid_request(stream, msg);
-            return;
-        }
-    };
+    spec.set_prompt_tokens(prompt_tokens);
 
     let response_model = parsed
         .model
@@ -1700,54 +1837,45 @@ pub(super) fn handle_anthropic_messages(
             }),
         );
     } else {
-        let mut content_blocks = Vec::new();
+        let mut content_blocks = Vec::with_capacity(2 + outcome.tool_calls.len());
         if !reasoning_acc.is_empty() {
-            content_blocks.push(json!({
-                "type": "thinking",
-                "thinking": reasoning_acc,
-                "signature": "",
-            }));
+            content_blocks.push(AnthropicContentBlockOut::Thinking {
+                thinking: &reasoning_acc,
+                signature: "",
+            });
         }
         if !content_acc.is_empty() {
-            content_blocks.push(json!({
-                "type": "text",
-                "text": content_acc,
-            }));
+            content_blocks.push(AnthropicContentBlockOut::Text { text: &content_acc });
         }
         for tc in &outcome.tool_calls {
-            let input_val = serde_json::from_str::<Value>(&tc.function.arguments)
-                .ok()
-                .filter(Value::is_object)
-                .unwrap_or_else(|| json!({}));
-            content_blocks.push(json!({
-                "type": "tool_use",
-                "id": tc.id,
-                "name": tc.function.name,
-                "input": input_val,
-            }));
+            content_blocks.push(AnthropicContentBlockOut::ToolUse {
+                id: &tc.id,
+                name: &tc.function.name,
+                input: parse_tool_use_output_input(&tc.function.arguments),
+            });
         }
         let (cache_read, cache_creation, plain_input) = anthropic_input_usage(
             prompt_len,
             outcome.timings.cache_n,
             outcome.timings.prompt_n,
         );
-        let body = json!({
-            "id": msg_id,
-            "type": "message",
-            "role": "assistant",
-            "content": content_blocks,
-            "model": response_model,
-            "stop_reason": stop_reason,
-            "stop_sequence": stop_sequence,
-            "usage": {
-                "cache_read_input_tokens": cache_read,
-                "cache_creation_input_tokens": cache_creation,
-                "input_tokens": plain_input,
-                "output_tokens": outcome.generated_tokens,
+        let body = AnthropicMessageResponse {
+            id: &msg_id,
+            kind: "message",
+            role: "assistant",
+            content: content_blocks,
+            model: response_model,
+            stop_reason,
+            stop_sequence,
+            usage: AnthropicUsageOut {
+                cache_read_input_tokens: cache_read,
+                cache_creation_input_tokens: cache_creation,
+                input_tokens: plain_input,
+                output_tokens: outcome.generated_tokens,
             },
-            "timings": outcome.timings,
-        });
-        let _ = write_json_response(stream, 200, "OK", &body);
+            timings: &outcome.timings,
+        };
+        let _ = write_serializable_json_response(stream, 200, "OK", &body);
     }
 }
 
@@ -1849,5 +1977,23 @@ mod tests {
         assert_eq!(join_all(&["", "beta"]), "beta");
         assert_eq!(join_all(&["alpha", ""]), "alpha");
         assert_eq!(join_all(&["", "", "gamma", ""]), "gamma");
+    }
+
+    #[test]
+    fn tool_use_output_input_preserves_key_order_and_falls_back_to_empty_object()
+    -> Result<(), serde_json::Error> {
+        let ordered =
+            parse_tool_use_output_input(r#"{"z_outer":{"z_inner":1,"a_inner":2},"a_outer":"ok"}"#);
+        assert_eq!(
+            serde_json::to_string(&ordered)?,
+            r#"{"z_outer":{"z_inner":1,"a_inner":2},"a_outer":"ok"}"#
+        );
+        for non_obj in ["", "not-json", "[1, 2]", "42", "\"str\"", "true", "null"] {
+            assert_eq!(
+                serde_json::to_string(&parse_tool_use_output_input(non_obj))?,
+                "{}"
+            );
+        }
+        Ok(())
     }
 }
