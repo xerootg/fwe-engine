@@ -191,9 +191,16 @@ fn start_without_worker(parallel: usize) -> Result<StartedServer, Box<dyn std::e
 fn bare_shared(
     parallel: usize,
 ) -> Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>), Box<dyn std::error::Error>> {
+    bare_shared_with_config(test_config(parallel))
+}
+
+fn bare_shared_with_config(
+    cfg: ServerConfig,
+) -> Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>), Box<dyn std::error::Error>> {
+    let parallel = cfg.slots_n_ctx.len();
     let (job_tx, job_rx) = mpsc::sync_channel(8);
     let shared = Arc::new(SharedState {
-        cfg: test_config(parallel),
+        cfg,
         tokenizer: Arc::new(tokenizer()?),
         dialect: Arc::new(crate::chat::ChatMl),
         grammar_vocab: grammar_vocab_for_tests()?,
@@ -10347,7 +10354,12 @@ fn resolve_sched_policy_validates_bounds_and_flag_dependencies() -> TestResult {
             || open_err.to_string().contains("nonexistent"),
         "valid scheduling flags must reach model open, got: {open_err}"
     );
+    Ok(())
+}
 
+#[test]
+fn plan_round_enforces_backpressure_liveness_hold_share_regimes_and_round_robin() -> TestResult {
+    use super::SchedCliFlags;
     // Direct `plan_round` branch coverage:
     // 1. A non-ready `PromptRunning` slot is skipped so a ready `PromptQueued` slot runs.
     // 2. A backpressured top-class generating slot (`ready[0] == false`) never freezes ready
@@ -10774,23 +10786,7 @@ fn isolated_round_worker_enforces_prefill_turns_share_batch_caps_and_backpressur
         prefill_turns: true,
         ..super::SchedCliFlags::default()
     })?;
-    let (job_tx_a, job_rx_a) = mpsc::sync_channel(16);
-    let shared_a = Arc::new(SharedState {
-        cfg: cfg_a,
-        tokenizer: Arc::new(tokenizer()?),
-        dialect: Arc::new(crate::chat::ChatMl),
-        grammar_vocab: grammar_vocab_for_tests()?,
-        job_tx: Mutex::new(job_tx_a),
-        slots: (0..4)
-            .map(|_| Mutex::new(PublishedSlot::default()))
-            .collect(),
-        rates: Mutex::new(RateTracker::default()),
-        metrics: Mutex::new(super::MetricsState::default()),
-        queue_depth: Arc::new(AtomicUsize::new(0)),
-        draining: AtomicBool::new(false),
-        active_conns: AtomicUsize::new(0),
-        request_counter: AtomicU64::new(1),
-    });
+    let (shared_a, job_rx_a) = bare_shared_with_config(cfg_a)?;
     let mut receivers_a = Vec::new();
     for i in 0..4u32 {
         let prompt = vec![65 + i, 66 + i, 67 + i, 68 + i];
@@ -10856,23 +10852,7 @@ fn isolated_round_worker_enforces_prefill_turns_share_batch_caps_and_backpressur
         prefill_short_first: true,
         ..super::SchedCliFlags::default()
     })?;
-    let (job_tx_b, job_rx_b) = mpsc::sync_channel(8);
-    let shared_b = Arc::new(SharedState {
-        cfg: cfg_b,
-        tokenizer: Arc::new(tokenizer()?),
-        dialect: Arc::new(crate::chat::ChatMl),
-        grammar_vocab: grammar_vocab_for_tests()?,
-        job_tx: Mutex::new(job_tx_b),
-        slots: (0..2)
-            .map(|_| Mutex::new(PublishedSlot::default()))
-            .collect(),
-        rates: Mutex::new(RateTracker::default()),
-        metrics: Mutex::new(super::MetricsState::default()),
-        queue_depth: Arc::new(AtomicUsize::new(0)),
-        draining: AtomicBool::new(false),
-        active_conns: AtomicUsize::new(0),
-        request_counter: AtomicU64::new(1),
-    });
+    let (shared_b, job_rx_b) = bare_shared_with_config(cfg_b)?;
     let long_prompt: Vec<u32> = (0..80u32).map(|i| 65 + (i % 26)).collect();
     let short_prompt: Vec<u32> = vec![70, 71, 72, 73];
     let (rx_long, _c_long) = queue_job_tokens(&shared_b, &long_prompt, 1, 8)?;
@@ -11104,9 +11084,12 @@ fn isolated_round_worker_enforces_prefill_turns_share_batch_caps_and_backpressur
     // --prefill-decode-share`): while `vip`'s 1-slot channel is full (`ready[0] == false`),
     // `run_slot_worker` must pass `ready` into `effective_pre_step_snapshot` so `ShareAccounts`
     // stays in `mid`'s regime (`5`) and `low` joins `mid` in `Decode([1, 2])` without waiting on
-    // `vip`. Also verifies `shared.metrics` has already merged retired token counts before
-    // `StreamEvent::Finished` reaches clients.
+    // `vip`. Setting a `take_metrics` delay on `FakeEngine` deterministically pins the
+    // `drain_round_metrics`-before-flush ordering: if `StreamEvent::Finished` were flushed before
+    // `drain_round_metrics` merged `take_metrics`, reading `n_decode_total` immediately after
+    // `Finished` would race ahead of the delayed merge and miss the final round.
     let (mut engine_3c, log_3c) = FakeEngine::new(vec!["z"; 6], Duration::from_millis(2), 3)?;
+    engine_3c.set_take_metrics_delay(Duration::from_millis(12));
     let mut cfg_3c = test_config(3);
     cfg_3c.endpoint_metrics = true;
     cfg_3c.auth = AuthPolicy::new(
@@ -11118,23 +11101,7 @@ fn isolated_round_worker_enforces_prefill_turns_share_batch_caps_and_backpressur
         prefill_decode_share: true,
         ..super::SchedCliFlags::default()
     })?;
-    let (job_tx_3c, job_rx_3c) = mpsc::sync_channel(16);
-    let shared_3c = Arc::new(SharedState {
-        cfg: cfg_3c,
-        tokenizer: Arc::new(tokenizer()?),
-        dialect: Arc::new(crate::chat::ChatMl),
-        grammar_vocab: grammar_vocab_for_tests()?,
-        job_tx: Mutex::new(job_tx_3c),
-        slots: (0..3)
-            .map(|_| Mutex::new(PublishedSlot::default()))
-            .collect(),
-        rates: Mutex::new(RateTracker::default()),
-        metrics: Mutex::new(super::MetricsState::default()),
-        queue_depth: Arc::new(AtomicUsize::new(0)),
-        draining: AtomicBool::new(false),
-        active_conns: AtomicUsize::new(0),
-        request_counter: AtomicU64::new(1),
-    });
+    let (shared_3c, job_rx_3c) = bare_shared_with_config(cfg_3c)?;
     let (events_vip, _c_vip) = queue_job_tokens_with_priority(&shared_3c, &[10, 11], 6, 1, 10)?;
     {
         let worker_state = Arc::clone(&shared_3c);

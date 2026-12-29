@@ -263,6 +263,9 @@ pub(super) struct FakeEngine {
     prefill_steps: usize,
     /// Wall time one prefill step waits.
     prefill_delay: Duration,
+    /// Optional delay inside `take_metrics` so tests can widen the window between event
+    /// delivery and metric draining and catch flush-before-drain regressions deterministically.
+    take_metrics_delay: Duration,
     /// Metrics accumulated since the worker last drained, prompt window included.
     pending: MetricsState,
 }
@@ -394,6 +397,7 @@ impl FakeEngine {
                 timings_per_second: 0.0,
                 prefill_steps: 0,
                 prefill_delay: Duration::ZERO,
+                take_metrics_delay: Duration::ZERO,
                 pending: MetricsState::default(),
             },
             log,
@@ -412,6 +416,12 @@ impl FakeEngine {
     pub(super) fn set_prefill(&mut self, steps: usize, delay: Duration) {
         self.prefill_steps = steps;
         self.prefill_delay = delay;
+    }
+
+    /// Sleeps `delay` inside `take_metrics` so a worker test can deterministically verify
+    /// that round metrics merge into `shared.metrics` before events flush to client channels.
+    pub(super) fn set_take_metrics_delay(&mut self, delay: Duration) {
+        self.take_metrics_delay = delay;
     }
 }
 
@@ -919,6 +929,9 @@ impl SlotEngine for FakeEngine {
     }
 
     fn take_metrics(&mut self) -> MetricsState {
+        if !self.take_metrics_delay.is_zero() {
+            std::thread::sleep(self.take_metrics_delay);
+        }
         std::mem::take(&mut self.pending)
     }
 }
