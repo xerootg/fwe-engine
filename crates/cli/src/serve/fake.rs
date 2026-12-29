@@ -22,10 +22,10 @@ use fwe_runtime::reasoning_budget::ReasoningBudgetState;
 use fwe_runtime::sampling::SamplingParams;
 
 use super::metrics::MetricsState;
-use super::sched::{ClassPriority, SlotInfo, SlotRun};
+use super::sched::{ClassPriority, PromptChunk, SlotInfo, SlotRun};
 use super::slot::{
-    Admission, AdmitError, GenerationOutcome, GenerationRequest, RequestPhase, SeqId, SlotEngine,
-    StepStatus, StreamDelta, TimingsOut,
+    Admission, AdmitError, DecodeTask, GenerationOutcome, GenerationRequest, RequestPhase, SeqId,
+    SlotEngine, StepStatus, StreamDelta, TimingsOut,
 };
 use crate::chat::ToolCallOut;
 
@@ -35,6 +35,13 @@ pub(super) fn test_tokenizer() -> Result<BpeTokenizer, Box<dyn std::error::Error
         &["<|im_start|>", "<|im_end|>", "<think>", "</think>"],
         Some("<|im_end|>"),
     )?)
+}
+
+/// One isolated engine round executed by [`FakeEngine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FakeRound {
+    Prefill(SeqId),
+    Decode(Vec<SeqId>),
 }
 
 /// What a [`FakeEngine`] observed, shared with the test that owns it.
@@ -66,6 +73,8 @@ pub(super) struct FakeLog {
     priorities: Mutex<Vec<ClassPriority>>,
     /// Outgrow slot moves `(src, dst)`, in move order.
     moves: Mutex<Vec<(SeqId, SeqId)>>,
+    /// Isolated rounds (`Prefill(slot)` or `Decode(slots)`), in execution order.
+    rounds: Mutex<Vec<FakeRound>>,
     residents: Mutex<Vec<Vec<u32>>>,
     emitted: AtomicUsize,
     stopped_by_client: AtomicBool,
@@ -190,6 +199,14 @@ impl FakeLog {
             .clone()
     }
 
+    /// Isolated engine rounds (`Prefill(slot)` or `Decode(slots)`), in execution order.
+    pub(super) fn rounds(&self) -> Vec<FakeRound> {
+        self.rounds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// The resident sequence each finishing request left behind, in finish order.
     pub(super) fn residents(&self) -> Vec<Vec<u32>> {
         self.residents
@@ -233,6 +250,8 @@ pub(super) struct FakeEngine {
     conversations: Vec<FakeConversation>,
     /// Admission counter for least-recently-used tie-breaking, as the real engine does.
     admissions: u64,
+    /// Prompt-piece turn counter (`SlotInfo::prompt_turn`).
+    prompt_turns: u64,
     /// Wall-clock throughput every conversation reports; zero means no wall-clock
     /// figures at all.
     timings_per_second: f64,
@@ -243,8 +262,6 @@ pub(super) struct FakeEngine {
     prefill_delay: Duration,
     /// Metrics accumulated since the worker last drained, prompt window included.
     pending: MetricsState,
-    /// Decode steps since the worker last drained the metrics, one per `step` call.
-    steps_since_drain: u64,
 }
 
 /// One conversation: its context limit, resident tokens, and the request in flight, if any.
@@ -255,6 +272,8 @@ struct FakeConversation {
     task_priority: ClassPriority,
     last_priority: ClassPriority,
     task_seq: u64,
+    prompt_turn: u64,
+    decode_steps_served: u64,
     request: Option<FakeRequest>,
 }
 
@@ -267,6 +286,8 @@ impl FakeConversation {
             task_priority: 0,
             last_priority: 0,
             task_seq: 0,
+            prompt_turn: 0,
+            decode_steps_served: 0,
             request: None,
         }
     }
@@ -365,11 +386,11 @@ impl FakeEngine {
                 log: Arc::clone(&log),
                 conversations: slots_n_ctx.into_iter().map(FakeConversation::new).collect(),
                 admissions: 0,
+                prompt_turns: 0,
                 timings_per_second: 0.0,
                 prefill_steps: 0,
                 prefill_delay: Duration::ZERO,
                 pending: MetricsState::default(),
-                steps_since_drain: 0,
             },
             log,
         ))
@@ -409,8 +430,6 @@ impl SlotEngine for FakeEngine {
                             } else {
                                 SlotRun::PromptRunning
                             }
-                        } else if req.next_piece == 0 && !req.finished {
-                            SlotRun::PromptQueued
                         } else {
                             SlotRun::Generating
                         };
@@ -434,7 +453,16 @@ impl SlotEngine for FakeEngine {
                     } else {
                         conv.task_seq
                     },
-                    prompt_turn: 0,
+                    prompt_turn: if run == SlotRun::Idle {
+                        0
+                    } else {
+                        conv.prompt_turn
+                    },
+                    decode_steps_served: if run == SlotRun::Idle {
+                        0
+                    } else {
+                        conv.decode_steps_served
+                    },
                     last_priority: conv.last_priority,
                     epoch: conv.last_admitted,
                     n_ctx: conv.n_ctx,
@@ -552,10 +580,15 @@ impl SlotEngine for FakeEngine {
         conv.task_priority = priority;
         conv.last_priority = priority;
         conv.task_seq = task_seq;
-        // Prefill: keep the reused prefix (or reset), then commit the rest of the prompt.
+        conv.prompt_turn = 0;
+        conv.decode_steps_served = 0;
+        // Prefill: keep the reused prefix (or reset). When explicit prefill steps are
+        // configured, each `step_prefill` commits its share; otherwise commit at admission.
         conv.committed.truncate(reuse);
-        conv.committed
-            .extend_from_slice(&request.prompt_tokens[reuse..]);
+        if self.prefill_steps == 0 {
+            conv.committed
+                .extend_from_slice(&request.prompt_tokens[reuse..]);
+        }
         conv.request = Some(FakeRequest {
             request,
             next_piece: 0,
@@ -603,6 +636,8 @@ impl SlotEngine for FakeEngine {
         self.conversations[src].task_priority = 0;
         self.conversations[src].last_priority = 0;
         self.conversations[src].task_seq = 0;
+        self.conversations[src].prompt_turn = 0;
+        self.conversations[src].decode_steps_served = 0;
 
         self.admissions += 1;
         self.conversations[dst].last_admitted = self.admissions;
@@ -621,147 +656,217 @@ impl SlotEngine for FakeEngine {
         self.conversations.get(seq).map_or(0, |c| c.committed.len())
     }
 
-    fn step(
+    fn step_prefill(
         &mut self,
         seq: SeqId,
         cancel: &AtomicBool,
-        on_delta: &mut dyn FnMut(StreamDelta),
-    ) -> Result<StepStatus, String> {
+        _on_delta: &mut dyn FnMut(StreamDelta),
+    ) -> Result<(StepStatus, PromptChunk), String> {
         assert!(
             !self.log.panic_on_step.load(Ordering::Acquire),
             "fake engine step panicked on request"
         );
+        let busy = self
+            .conversations
+            .iter()
+            .filter(|conv| conv.request.is_some())
+            .count() as u64;
         let conv = self
             .conversations
             .get_mut(seq)
             .ok_or("no such conversation")?;
         let req = conv.request.as_mut().ok_or("no request")?;
-        self.steps_since_drain += 1;
-        if req.prefill_steps_left > 0 {
-            // The prefill queues its share of the processed tokens into the global
-            // wall-time window at each step's start (`metrics_queue_prompt`, backdated
-            // to the step's start), records the reused prefix as cache once
-            // (`add_prompt_cached`), and closes the window at the step's end the way
-            // the fork's ubatch with output does.
-            let total = req.prefill_steps_total;
-            let idx = total - req.prefill_steps_left;
-            let processed = req.request.prompt_tokens.len() - req.reused;
-            let share = processed / total + usize::from(idx < processed % total);
-            if share > 0 {
-                self.pending.queue_prompt(share as u64, Instant::now());
-            }
-            if idx == 0 && req.reused > 0 {
-                // The reused prefix is cache, not work (`add_prompt_cached`).
-                self.pending.record_prompt_cached(req.reused as u64);
-            }
-            req.prefill_steps_left -= 1;
-            std::thread::sleep(self.prefill_delay);
-            self.pending.request_prompt_flush(Instant::now());
-            return Ok(StepStatus::Running);
+        if req.prefill_steps_left == 0 {
+            return Err("conversation is not in prefill".to_owned());
         }
-        if req.next_piece > 0
-            && conv.committed.len().saturating_add(req.unfed.len().max(1)) >= conv.n_ctx
-        {
-            req.hit_stop = false;
-            let (tail, calls) = req.request.splitter.finish();
-            if !tail.reasoning.is_empty() || !tail.content.is_empty() {
-                on_delta(StreamDelta {
-                    reasoning: tail.reasoning,
-                    content: tail.content,
-                    timings: req.timings(),
-                });
-            }
-            req.hit_stop |= tail.hit_stop;
-            req.tool_calls = calls;
-            req.finished = true;
-            self.log
-                .residents
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(conv.committed.clone());
-            if self.log.drop_cache_on_finish.load(Ordering::Acquire) {
-                conv.committed.clear();
-                conv.last_priority = 0;
-            }
-            self.pending.request_prompt_flush(Instant::now());
-            return Ok(StepStatus::Finished);
-        }
-        let piece = self
-            .script
-            .get(req.next_piece)
-            .filter(|_| req.next_piece < req.request.max_tokens);
-        let done = match piece {
-            // The script ran out: the model samples its stop token after feeding the
-            // last emitted piece.
-            None => {
-                conv.committed.append(&mut req.unfed);
-                req.hit_stop = req.next_piece < req.request.max_tokens;
-                true
-            }
-            // A cancelled request stops before feeding the last emitted piece.
-            Some(_) if cancel.load(Ordering::Acquire) => {
-                req.stopped = true;
-                true
-            }
-            Some(piece) => {
-                conv.committed.append(&mut req.unfed);
-                req.unfed = self.tokenizer.encode(piece, true);
-                req.next_piece += 1;
-                self.log.emitted.fetch_add(1, Ordering::AcqRel);
-                let delta = req.request.splitter.push_text(piece);
-                if !delta.reasoning.is_empty() || !delta.content.is_empty() {
-                    on_delta(StreamDelta {
-                        reasoning: delta.reasoning,
-                        content: delta.content,
-                        timings: req.timings(),
-                    });
-                }
-                if delta.hit_stop || req.next_piece >= req.request.max_tokens {
-                    // A stop string or `max_tokens` ends the request on this piece, which
-                    // is never fed back.
-                    req.hit_stop = delta.hit_stop;
-                    true
-                } else {
-                    std::thread::sleep(self.step);
-                    false
-                }
-            }
-        };
-        if !done {
-            // A decode step ran a trunk forward, so it closes the window at its end
-            // like any step with output: another request's prefill window must not
-            // swallow this step's wall time.
-            self.pending.request_prompt_flush(Instant::now());
-            return Ok(StepStatus::Running);
-        }
-        if req.stopped {
+        if cancel.load(Ordering::Acquire) {
+            req.stopped = true;
             self.log.stopped_by_client.store(true, Ordering::Release);
-        } else {
-            let (tail, calls) = req.request.splitter.finish();
-            if !tail.reasoning.is_empty() || !tail.content.is_empty() {
-                on_delta(StreamDelta {
-                    reasoning: tail.reasoning,
-                    content: tail.content,
-                    timings: req.timings(),
-                });
-            }
-            req.hit_stop |= tail.hit_stop;
-            req.tool_calls = calls;
+            return Err("request cancelled during prefill".to_owned());
         }
-        req.finished = true;
+        self.prompt_turns += 1;
+        conv.prompt_turn = self.prompt_turns;
         self.log
-            .residents
+            .rounds
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(conv.committed.clone());
-        if self.log.drop_cache_on_finish.load(Ordering::Acquire) {
-            conv.committed.clear();
-            conv.last_priority = 0;
+            .push(FakeRound::Prefill(seq));
+        self.pending.record_ubatch(1, busy.max(1), 0);
+
+        let total = req.prefill_steps_total;
+        let idx = total - req.prefill_steps_left;
+        let processed = req.request.prompt_tokens.len() - req.reused;
+        let share = processed / total + usize::from(idx < processed % total);
+        if share > 0 {
+            let cur_len = conv.committed.len();
+            let end_len = (cur_len + share).min(req.request.prompt_tokens.len());
+            conv.committed
+                .extend_from_slice(&req.request.prompt_tokens[cur_len..end_len]);
+            self.pending.queue_prompt(share as u64, Instant::now());
         }
-        // The finishing step ran the forward that sampled the last token, so it
-        // closes the window like any step with output.
+        if idx == 0 && req.reused > 0 {
+            self.pending.record_prompt_cached(req.reused as u64);
+        }
+        req.prefill_steps_left -= 1;
+        let chunk = if req.prefill_steps_left == 0 {
+            PromptChunk::Last
+        } else {
+            PromptChunk::Whole
+        };
+        std::thread::sleep(self.prefill_delay);
         self.pending.request_prompt_flush(Instant::now());
-        Ok(StepStatus::Finished)
+        Ok((StepStatus::Running, chunk))
+    }
+
+    fn step_decode_batch(
+        &mut self,
+        tasks: &[DecodeTask<'_>],
+        on_delta: &mut dyn FnMut(SeqId, StreamDelta),
+    ) -> Vec<(SeqId, Result<StepStatus, String>)> {
+        assert!(
+            !self.log.panic_on_step.load(Ordering::Acquire),
+            "fake engine step panicked on request"
+        );
+        if tasks.is_empty() {
+            return Vec::new();
+        }
+        let busy = self
+            .conversations
+            .iter()
+            .filter(|conv| conv.request.is_some())
+            .count() as u64;
+        self.log
+            .rounds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(FakeRound::Decode(tasks.iter().map(|t| t.seq).collect()));
+        self.pending.record_ubatch(1, busy.max(1), 0);
+
+        let drop_cache = self.log.drop_cache_on_finish.load(Ordering::Acquire);
+        let mut any_continuing = false;
+        let mut out = Vec::with_capacity(tasks.len());
+
+        for task in tasks {
+            let seq = task.seq;
+            let res = (|| -> Result<StepStatus, String> {
+                let conv = self
+                    .conversations
+                    .get_mut(seq)
+                    .ok_or("no such conversation")?;
+                let req = conv.request.as_mut().ok_or("no request")?;
+                if req.prefill_steps_left > 0 {
+                    return Err("conversation is still prefilling".to_owned());
+                }
+                conv.decode_steps_served += 1;
+                if req.next_piece > 0
+                    && conv.committed.len().saturating_add(req.unfed.len().max(1)) >= conv.n_ctx
+                {
+                    req.hit_stop = false;
+                    let (tail, calls) = req.request.splitter.finish();
+                    if !tail.reasoning.is_empty() || !tail.content.is_empty() {
+                        on_delta(
+                            seq,
+                            StreamDelta {
+                                reasoning: tail.reasoning,
+                                content: tail.content,
+                                timings: req.timings(),
+                            },
+                        );
+                    }
+                    req.hit_stop |= tail.hit_stop;
+                    req.tool_calls = calls;
+                    req.finished = true;
+                    self.log
+                        .residents
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(conv.committed.clone());
+                    if drop_cache {
+                        conv.committed.clear();
+                        conv.last_priority = 0;
+                    }
+                    return Ok(StepStatus::Finished);
+                }
+
+                let piece = self
+                    .script
+                    .get(req.next_piece)
+                    .filter(|_| req.next_piece < req.request.max_tokens);
+                let done = match piece {
+                    None => {
+                        conv.committed.append(&mut req.unfed);
+                        req.hit_stop = req.next_piece < req.request.max_tokens;
+                        true
+                    }
+                    Some(_) if task.cancel.load(Ordering::Acquire) => {
+                        req.stopped = true;
+                        true
+                    }
+                    Some(piece) => {
+                        conv.committed.append(&mut req.unfed);
+                        req.unfed = self.tokenizer.encode(piece, true);
+                        req.next_piece += 1;
+                        self.log.emitted.fetch_add(1, Ordering::AcqRel);
+                        let delta = req.request.splitter.push_text(piece);
+                        if !delta.reasoning.is_empty() || !delta.content.is_empty() {
+                            on_delta(
+                                seq,
+                                StreamDelta {
+                                    reasoning: delta.reasoning,
+                                    content: delta.content,
+                                    timings: req.timings(),
+                                },
+                            );
+                        }
+                        if delta.hit_stop || req.next_piece >= req.request.max_tokens {
+                            req.hit_stop = delta.hit_stop;
+                            true
+                        } else {
+                            any_continuing = true;
+                            false
+                        }
+                    }
+                };
+                if !done {
+                    return Ok(StepStatus::Running);
+                }
+                if req.stopped {
+                    self.log.stopped_by_client.store(true, Ordering::Release);
+                } else {
+                    let (tail, calls) = req.request.splitter.finish();
+                    if !tail.reasoning.is_empty() || !tail.content.is_empty() {
+                        on_delta(
+                            seq,
+                            StreamDelta {
+                                reasoning: tail.reasoning,
+                                content: tail.content,
+                                timings: req.timings(),
+                            },
+                        );
+                    }
+                    req.hit_stop |= tail.hit_stop;
+                    req.tool_calls = calls;
+                }
+                req.finished = true;
+                self.log
+                    .residents
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(conv.committed.clone());
+                if drop_cache {
+                    conv.committed.clear();
+                    conv.last_priority = 0;
+                }
+                Ok(StepStatus::Finished)
+            })();
+            out.push((seq, res));
+        }
+
+        if any_continuing && !self.step.is_zero() {
+            std::thread::sleep(self.step);
+        }
+        self.pending.request_prompt_flush(Instant::now());
+        out
     }
 
     fn retire(&mut self, seq: SeqId) -> Result<GenerationOutcome, String> {
@@ -771,6 +876,8 @@ impl SlotEngine for FakeEngine {
             .ok_or("no such conversation")?;
         conv.task_priority = 0;
         conv.task_seq = 0;
+        conv.prompt_turn = 0;
+        conv.decode_steps_served = 0;
         let mut req = conv.request.take().ok_or("no request")?;
         self.log.admitted.fetch_sub(1, Ordering::AcqRel);
         if !req.finished {
@@ -807,18 +914,6 @@ impl SlotEngine for FakeEngine {
     }
 
     fn take_metrics(&mut self) -> MetricsState {
-        let mut metrics = std::mem::take(&mut self.pending);
-        let steps = std::mem::take(&mut self.steps_since_drain);
-        if steps > 0 {
-            // Every conversation with a request was resident for each of those steps,
-            // the way the slot counts all active conversations per ubatch.
-            let busy = self
-                .conversations
-                .iter()
-                .filter(|conv| conv.request.is_some())
-                .count() as u64;
-            metrics.record_ubatch(steps, busy.max(1), 0);
-        }
-        metrics
+        std::mem::take(&mut self.pending)
     }
 }

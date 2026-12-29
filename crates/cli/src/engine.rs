@@ -18,7 +18,7 @@ use fwe_runtime::cache::LayerCache;
 use fwe_runtime::glm5_model::{Glm5Runner, Glm5WeightProvider};
 use fwe_runtime::model::{Qwen35Runner, Qwen35Weights, argmax_token};
 use fwe_runtime::qwen4_model::{Qwen4Runner, Qwen4WeightProvider};
-use fwe_runtime::runner::{DraftHead, ModelRunner};
+use fwe_runtime::runner::{ColumnPlan, DraftHead, ModelRunner};
 use fwe_runtime::seq_state::SeqState;
 use fwe_runtime::stage_digest::{StageDigest, StageId};
 
@@ -244,6 +244,13 @@ struct ParkedSeq<C: LayerCache> {
     pending_verify: Option<([u32; MAX_DECODE_COLUMNS], usize)>,
 }
 
+/// Saved slot index and speculative rollback snapshot for a tail conversation temporarily
+/// extracted into `Engine::batch_seqs` during [`Engine::forward_decode_batch`].
+struct ParkedBatchMeta<C: LayerCache> {
+    seq_id: usize,
+    snap: Option<Box<C::Snapshot>>,
+}
+
 /// Generic model + runner + multi-conversation slot container implementing [`EngineHandle`].
 pub(crate) struct Engine<R: ModelRunner, M, D = WithDraftHead> {
     model: M,
@@ -251,6 +258,11 @@ pub(crate) struct Engine<R: ModelRunner, M, D = WithDraftHead> {
     snap: Option<Box<<R::Cache as LayerCache>::Snapshot>>,
     pending_verify: Option<([u32; MAX_DECODE_COLUMNS], usize)>,
     parked: Vec<Option<ParkedSeq<R::Cache>>>,
+    /// Pre-allocated pointer scratch for `forward_decode_batch` (`ParkedSeq` holds boxed
+    /// `SeqState`, so moving the box avoids copying multi-megabyte sequence caches).
+    #[allow(clippy::vec_box)]
+    batch_seqs: Vec<Box<SeqState<R::Cache>>>,
+    batch_meta: Vec<ParkedBatchMeta<R::Cache>>,
     bound: usize,
     _draft: PhantomData<fn() -> D>,
 }
@@ -272,6 +284,8 @@ where
             snap,
             pending_verify: None,
             parked: vec![None],
+            batch_seqs: Vec::with_capacity(MAX_DECODE_COLUMNS - 1),
+            batch_meta: Vec::with_capacity(MAX_DECODE_COLUMNS - 1),
             bound: 0,
             _draft: PhantomData,
         })
@@ -299,6 +313,8 @@ where
             snap,
             pending_verify: None,
             parked: vec![None],
+            batch_seqs: Vec::with_capacity(MAX_DECODE_COLUMNS - 1),
+            batch_meta: Vec::with_capacity(MAX_DECODE_COLUMNS - 1),
             bound: 0,
             _draft: PhantomData,
         })
@@ -363,6 +379,12 @@ pub(crate) trait EngineHandle {
     ) -> Result<Option<&[f32]>, String>;
 
     fn forward_single_token(&mut self, tok: u32) -> Result<&[f32], String>;
+
+    /// Advances every conversation in `plan` (`1..=MAX_DECODE_COLUMNS`) by one decode token in a
+    /// single batched trunk and output-head pass, returning column-major `[plan.len() * vocab_size]`
+    /// logits in `plan.entries()` order. Leaves `plan.head().seq_id()` bound on execution; upfront
+    /// validation failures leave the previously bound conversation and every slot untouched.
+    fn forward_decode_batch(&mut self, plan: &ColumnPlan) -> Result<&[f32], String>;
 
     fn sync_mtp_kv(&mut self, next_tok: u32, trunk_col: usize, pos_u32: u32) -> Result<(), String>;
 
@@ -617,6 +639,78 @@ where
         self.runner
             .forward_columns(self.model.weights_mut(), &[tok])
             .map_err(|err| err.to_string())
+    }
+
+    fn forward_decode_batch(&mut self, plan: &ColumnPlan) -> Result<&[f32], String> {
+        struct RestoreBatchGuard<'a, C: LayerCache> {
+            parked: &'a mut [Option<ParkedSeq<C>>],
+            #[allow(clippy::vec_box)]
+            batch_seqs: &'a mut Vec<Box<SeqState<C>>>,
+            batch_meta: &'a mut Vec<ParkedBatchMeta<C>>,
+        }
+
+        impl<C: LayerCache> Drop for RestoreBatchGuard<'_, C> {
+            fn drop(&mut self) {
+                while let (Some(seq), Some(meta)) = (self.batch_seqs.pop(), self.batch_meta.pop()) {
+                    self.parked[meta.seq_id] = Some(ParkedSeq {
+                        seq,
+                        snap: meta.snap,
+                        pending_verify: None,
+                    });
+                }
+            }
+        }
+
+        let cap = self.parked.len();
+        for entry in plan.entries() {
+            let sid = entry.seq_id();
+            if sid >= cap {
+                return Err(format!(
+                    "conversation {sid} out of range for capacity {cap}"
+                ));
+            }
+            let has_uncommitted_verify = if sid == self.bound {
+                self.pending_verify.is_some()
+            } else {
+                let Some(parked) = self.parked[sid].as_ref() else {
+                    return Err("conversation state missing".to_owned());
+                };
+                parked.pending_verify.is_some()
+            };
+            if has_uncommitted_verify {
+                return Err(format!(
+                    "conversation {sid} has uncommitted draft verification"
+                ));
+            }
+        }
+        self.bind_conversation(plan.head().seq_id())?;
+        if plan.tail().is_empty() {
+            return self
+                .runner
+                .forward_decode_batch(self.model.weights_mut(), &mut [], plan.tokens())
+                .map_err(|err| err.to_string());
+        }
+        let guard = RestoreBatchGuard {
+            parked: &mut self.parked,
+            batch_seqs: &mut self.batch_seqs,
+            batch_meta: &mut self.batch_meta,
+        };
+        for entry in plan.tail() {
+            let Some(state) = guard.parked[entry.seq_id()].take() else {
+                return Err("conversation state missing".to_owned());
+            };
+            guard.batch_seqs.push(state.seq);
+            guard.batch_meta.push(ParkedBatchMeta {
+                seq_id: entry.seq_id(),
+                snap: state.snap,
+            });
+        }
+        let res = self
+            .runner
+            .forward_decode_batch(self.model.weights_mut(), guard.batch_seqs, plan.tokens())
+            .map_err(|err| err.to_string());
+        drop(guard);
+        res
     }
 
     fn sync_mtp_kv(&mut self, next_tok: u32, trunk_col: usize, pos_u32: u32) -> Result<(), String> {
@@ -2131,6 +2225,15 @@ pub(crate) mod tests {
             trunk_col: usize,
         ) -> Result<&[f32], Self::Error> {
             self.0.project_logits(weights, trunk_col)
+        }
+
+        fn forward_decode_batch(
+            &mut self,
+            weights: &mut Self::Weights,
+            other_seqs: &mut [Box<SeqState<Self::Cache>>],
+            tokens: &[u32],
+        ) -> Result<&[f32], Self::Error> {
+            self.0.forward_decode_batch(weights, other_seqs, tokens)
         }
 
         fn forward_verify_batch(
