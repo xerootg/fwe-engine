@@ -39,12 +39,9 @@
 //!
 //! Every value `record_step` writes has a fork site above; it adds nothing of its own.
 
-#![expect(
-    dead_code,
-    reason = "no caller until the admission loop consumes the decisions"
-)]
-
+use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::fmt;
 
 use super::slot::{SlotConflict, SlotPin};
 
@@ -60,18 +57,30 @@ pub(super) struct ClientClass {
 
 /// Client classes: an API key ranks the requests sent with it. Without classes every client has
 /// priority 0.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(super) struct ClientClasses {
     by_key: HashMap<String, ClientClass>,
+    /// Distinct keys in first-seen table order so accepted API keys assemble deterministically.
+    keys: Vec<String>,
     top: ClassPriority,
+}
+
+impl fmt::Debug for ClientClasses {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientClasses")
+            .field("key_count", &self.by_key.len())
+            .field("top", &self.top)
+            .finish()
+    }
 }
 
 impl ClientClasses {
     /// Parses the class table: one entry per line, `key priority [name]`, `#` starts a comment.
-    /// The top class is the highest priority read, or 0 for an empty table.
+    /// Repeated keys take the last entry; the top class is the highest active priority in the
+    /// resulting table, or 0 for an empty table.
     pub(super) fn parse(text: &str) -> Result<Self, String> {
         let mut by_key: HashMap<String, ClientClass> = HashMap::new();
-        let mut top: Option<ClassPriority> = None;
+        let mut keys: Vec<String> = Vec::new();
         for line in text.lines() {
             let line = match line.split_once('#') {
                 Some((head, _)) => head,
@@ -87,20 +96,27 @@ impl ClientClasses {
             let name = fields
                 .next()
                 .map_or_else(|| format!("class{priority}"), str::to_owned);
-            top = Some(match top {
-                Some(t) => t.max(priority),
-                None => priority,
-            });
+            if !by_key.contains_key(key) {
+                keys.push(key.to_owned());
+            }
             by_key.insert(key.to_owned(), ClientClass { priority, name });
         }
-        Ok(Self {
-            by_key,
-            top: top.unwrap_or(0),
-        })
+        let top = by_key.values().map(|c| c.priority).max().unwrap_or(0);
+        Ok(Self { by_key, keys, top })
     }
 
     pub(super) fn enabled(&self) -> bool {
         !self.by_key.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    /// Distinct API keys present in the class table, in first-seen file order.
+    pub(super) fn keys(&self) -> &[String] {
+        &self.keys
     }
 
     /// The highest priority any class has.
@@ -204,6 +220,13 @@ impl SlotInfo<'_> {
 
     /// Prompt tokens the request in flight still has to read. Before the prompt has started the
     /// part already resident is not known yet, so this is the whole prompt then.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed by multi-conversation prompt-piece scheduling"
+        )
+    )]
     pub(super) fn prompt_left(&self) -> usize {
         if self.run == SlotRun::PromptQueued {
             self.task_tokens
@@ -262,6 +285,7 @@ pub(super) fn free_slots(
 }
 
 /// Length of the longest common prefix of `a` and `b`.
+#[cfg(test)]
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
@@ -281,8 +305,8 @@ pub(super) struct TaskFit<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SlotPlan {
     pub(super) id_slot: usize,
-    /// A free slot too small for the request that holds its prefix: its state is copied to
-    /// `id_slot` first.
+    /// A free slot too small for the request that holds its prefix (`select` reference tests).
+    #[cfg(test)]
     pub(super) id_slot_src: Option<usize>,
 }
 
@@ -302,11 +326,119 @@ pub(super) enum SlotChoice {
 pub(super) enum PinRefusal {
     /// No slot has this id; ids are never wrapped around the slot count.
     NoSuchSlot(usize),
-    /// The slot was admitted since the pinned epoch, or serves a request.
+    /// The slot was admitted since the pinned epoch, serves a request, or cannot hold the
+    /// prompt inside its context window.
     Conflict(SlotConflict),
 }
 
-/// Decides which slot runs `task`, without applying anything.
+fn check_pin(slots: &[SlotInfo<'_>], pin: SlotPin, prompt_len: usize) -> SlotChoice {
+    let Some(slot) = slots.iter().find(|s| s.id == pin.seq) else {
+        return SlotChoice::Refused(PinRefusal::NoSuchSlot(pin.seq));
+    };
+    if slot.epoch != pin.epoch {
+        return SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+            seq: pin.seq,
+            sent_epoch: pin.epoch,
+            epoch: slot.epoch,
+            busy: slot.is_busy(),
+            too_small: None,
+        }));
+    }
+    if slot.is_busy() {
+        return SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+            seq: pin.seq,
+            sent_epoch: pin.epoch,
+            epoch: slot.epoch,
+            busy: true,
+            too_small: None,
+        }));
+    }
+    if slot.n_ctx > 0 && prompt_len >= slot.n_ctx {
+        return SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+            seq: pin.seq,
+            sent_epoch: pin.epoch,
+            epoch: slot.epoch,
+            busy: false,
+            too_small: Some((prompt_len, slot.n_ctx)),
+        }));
+    }
+    SlotChoice::Run(SlotPlan {
+        id_slot: slot.id,
+        #[cfg(test)]
+        id_slot_src: None,
+    })
+}
+
+/// Ordering tuple for [`select_whole_prefix`]: `(prefix_len, not_reserved_for_top, smaller_n_ctx, lower_slot_id)`.
+type WholePrefixRank = (usize, bool, Reverse<usize>, Reverse<usize>);
+
+/// Decides which slot runs `task` under `full_resident_prefix` reuse (`docs/spec/scheduler-signals.md`),
+/// without mutating slot state.
+///
+/// A pinned request runs in its slot when that slot is idle at the pinned epoch and holds room
+/// for the prompt, and is refused otherwise; it never waits and an id is never wrapped. For an
+/// unpinned request, only fitting idle slots whose entire resident sequence prefixes
+/// `task.prompt_tokens` qualify as prefix matches (avoiding evictions of longer non-prefix caches
+/// that the engine cannot roll back mid-sequence): longest whole prefix wins, breaking ties in
+/// favor of non-reserved-class slots, smaller fitting `n_ctx`, and lower slot id. An undersized
+/// idle slot's resident cache is left untouched so its idle epoch invariant holds; [`free_slots`]
+/// picks the smallest fitting idle slot instead.
+pub(super) fn select_whole_prefix(
+    slots: &[SlotInfo<'_>],
+    task: &TaskFit<'_>,
+    headroom: usize,
+    classes: &ClientClasses,
+    task_priority: ClassPriority,
+) -> SlotChoice {
+    if let Some(p) = task.pin {
+        return check_pin(slots, p, task.prompt_tokens.len());
+    }
+
+    let n_need = n_ctx_need(task.prompt_tokens.len(), task.n_predict, headroom)
+        .max(task.prompt_tokens.len().saturating_add(1));
+
+    let mut best: Option<(usize, WholePrefixRank)> = None;
+
+    if !task.prompt_tokens.is_empty() {
+        for (i, slot) in slots.iter().enumerate() {
+            if !slot.is_busy()
+                && !slot.prompt_tokens.is_empty()
+                && slot_fits(slots, slot, n_need)
+                && task.prompt_tokens.starts_with(slot.prompt_tokens)
+            {
+                let rank = (
+                    slot.prompt_tokens.len(),
+                    !keeps_for_top(classes, task_priority, slot),
+                    Reverse(slot.n_ctx),
+                    Reverse(slot.id),
+                );
+                if best.is_none_or(|(_, cur)| rank > cur) {
+                    best = Some((i, rank));
+                }
+            }
+        }
+    }
+
+    if let Some((i, _)) = best {
+        return SlotChoice::Run(SlotPlan {
+            id_slot: slots[i].id,
+            #[cfg(test)]
+            id_slot_src: None,
+        });
+    }
+
+    match free_slots(slots, 1, None, n_need, classes, task_priority).first() {
+        Some(&id) => SlotChoice::Run(SlotPlan {
+            id_slot: id,
+            #[cfg(test)]
+            id_slot_src: None,
+        }),
+        None => SlotChoice::Wait,
+    }
+}
+
+/// Decides which slot runs `task` under partial-prefix longest-common-prefix similarity, without
+/// applying anything.
 ///
 /// A pinned request runs in its slot when that slot is idle at the pinned epoch and is refused
 /// otherwise; it never waits and an id is never wrapped. Otherwise the slot whose resident prompt
@@ -314,6 +446,7 @@ pub(super) enum PinRefusal {
 /// keeps its state; a slot too small for the request can still hand its prefix to the slot that
 /// is picked. Without a similar slot, the smallest free slot that fits takes the request: empty
 /// slots first, then the least recently used ones.
+#[cfg(test)]
 pub(super) fn select(
     slots: &[SlotInfo<'_>],
     task: &TaskFit<'_>,
@@ -323,32 +456,11 @@ pub(super) fn select(
     task_priority: ClassPriority,
 ) -> SlotChoice {
     if let Some(p) = task.pin {
-        let Some(slot) = slots.iter().find(|s| s.id == p.seq) else {
-            return SlotChoice::Refused(PinRefusal::NoSuchSlot(p.seq));
-        };
-        if slot.epoch != p.epoch {
-            return SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
-                seq: p.seq,
-                sent_epoch: p.epoch,
-                epoch: slot.epoch,
-                busy: slot.is_busy(),
-            }));
-        }
-        if slot.is_busy() {
-            return SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
-                seq: p.seq,
-                sent_epoch: p.epoch,
-                epoch: slot.epoch,
-                busy: true,
-            }));
-        }
-        return SlotChoice::Run(SlotPlan {
-            id_slot: slot.id,
-            id_slot_src: None,
-        });
+        return check_pin(slots, p, task.prompt_tokens.len());
     }
 
-    let n_need = n_ctx_need(task.prompt_tokens.len(), task.n_predict, headroom);
+    let n_need = n_ctx_need(task.prompt_tokens.len(), task.n_predict, headroom)
+        .max(task.prompt_tokens.len().saturating_add(1));
 
     // The slot that shares the most of its prompt with the request, and the free slot too small
     // for the request that holds the most of it.
@@ -441,6 +553,13 @@ pub(super) fn larger_free_slot(
 /// [`ShareLimits::new`]; the fields are private so a limit outside the accepted range cannot be
 /// constructed. Unlike the reference server, which clamps a share into 0.01..=0.9, `new` rejects
 /// one: the caller sees the mistake instead of a silently different share.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
+    )
+)]
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ShareLimits {
     /// Share against a higher generating class.
@@ -457,6 +576,13 @@ pub(super) struct ShareLimits {
 impl ShareLimits {
     /// `share` and a non-zero `share_same` must be in 0.01..=0.9; `share_same` of 0.0 or less
     /// turns the same-class share off.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
+        )
+    )]
     pub(super) fn new(
         share: f64,
         share_same: f64,
@@ -486,6 +612,13 @@ impl ShareLimits {
 /// Time accounts of one contention regime: what prompt pieces and decode steps used while the
 /// top class generates. The regime resets when the top generating class changes, so a share
 /// never piles up across regimes. [`ShareAccounts::record_step`] is the one way time enters.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
+    )
+)]
 #[derive(Debug, Default)]
 pub(super) struct ShareAccounts {
     hi_last: Option<ClassPriority>,
@@ -503,6 +636,13 @@ pub(super) struct ShareAccounts {
 }
 
 /// One engine step, as [`ShareAccounts::record_step`] accounts it.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
+    )
+)]
 #[derive(Debug, Clone, Copy)]
 pub(super) struct StepRecord {
     /// Wall time of the step.
@@ -512,6 +652,13 @@ pub(super) struct StepRecord {
 
 /// What an engine step computed. A step is a decode step of the generating slots or a prompt
 /// ubatch (or a piece of one) of a single slot, never both.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StepWork {
     /// A decode step: `lower` sequences of classes below the top generating class joined
@@ -525,6 +672,13 @@ pub(super) enum StepWork {
 }
 
 /// Which part of a prompt a prompt step computed.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PromptChunk {
     /// A ubatch run whole; the prompt continues after it.
@@ -539,6 +693,13 @@ pub(super) enum PromptChunk {
     NextPiece,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
+    )
+)]
 impl ShareAccounts {
     /// Starts the accounts over when `hi` differs from the regime's class.
     fn regime(&mut self, hi: Option<ClassPriority>) {
@@ -767,6 +928,13 @@ impl ShareAccounts {
 }
 
 /// The highest class that is generating, if any.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
+    )
+)]
 pub(super) fn top_generating(slots: &[SlotInfo<'_>]) -> Option<ClassPriority> {
     slots
         .iter()
@@ -777,6 +945,13 @@ pub(super) fn top_generating(slots: &[SlotInfo<'_>]) -> Option<ClassPriority> {
 
 /// Is a prompt of a class higher than `prio` waiting? It gets the next prompt turn. A slot with
 /// a piece already pending is not waiting: its turn has come.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
+    )
+)]
 pub(super) fn higher_prompt_waiting(slots: &[SlotInfo<'_>], prio: ClassPriority) -> bool {
     slots.iter().any(|s| {
         !s.piece_pending
@@ -787,6 +962,13 @@ pub(super) fn higher_prompt_waiting(slots: &[SlotInfo<'_>], prio: ClassPriority)
 
 /// Does a prompt of class `prio` share the engine with the generating class `hi` (and not simply
 /// run first)? A lower class always does; the same class only with `share_same`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
+    )
+)]
 fn contends(limits: &ShareLimits, prio: ClassPriority, hi: ClassPriority) -> bool {
     prio < hi || (prio == hi && limits.share_same > 0.0)
 }
@@ -794,6 +976,13 @@ fn contends(limits: &ShareLimits, prio: ClassPriority, hi: ClassPriority) -> boo
 /// Is a prompt that shares the engine with `hi` waiting or pending (a lower class's; with
 /// `share_same` also the same class's), or, with the decode share, a lower class generating? An
 /// idle slot's pending piece is a released request's leftover, not a prompt: it holds nothing.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
+    )
+)]
 pub(super) fn lower_prompt_waiting(
     slots: &[SlotInfo<'_>],
     limits: &ShareLimits,
@@ -803,6 +992,13 @@ pub(super) fn lower_prompt_waiting(
 }
 
 /// Does `slot` make contention with `hi` (the fork's `pp_lower_prompt`, for one slot)?
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
+    )
+)]
 fn prompt_contends(slot: &SlotInfo<'_>, limits: &ShareLimits, hi: ClassPriority) -> bool {
     if slot.run == SlotRun::Idle {
         return false;
@@ -815,6 +1011,13 @@ fn prompt_contends(slot: &SlotInfo<'_>, limits: &ShareLimits, hi: ClassPriority)
 
 /// Is a prompt of a class lower than `hi` waiting or pending? An idle slot's pending piece is
 /// not (it has no task to have a class).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
+    )
+)]
 fn lower_class_prompt(slots: &[SlotInfo<'_>], hi: ClassPriority) -> bool {
     slots.iter().any(|s| {
         s.run != SlotRun::Idle
@@ -827,6 +1030,13 @@ fn lower_class_prompt(slots: &[SlotInfo<'_>], hi: ClassPriority) -> bool {
 /// one piece goes first (fewest tokens left first), then a prompt that has not started, then the
 /// one whose last piece is oldest; ties: the older request. `piece_cap` is the token capacity of
 /// one piece.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece scheduling"
+    )
+)]
 pub(super) fn prompt_turn_before(
     short_first: bool,
     a: &SlotInfo<'_>,
@@ -868,6 +1078,13 @@ pub(super) fn prompt_turn_before(
 ///
 /// Without classes: with `turns`, the turn order alone; without, the first prompt already being
 /// read by slot index, else the first waiting one.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by multi-conversation prompt-piece scheduling"
+    )
+)]
 pub(super) fn pick_prompt_piece(
     slots: &[SlotInfo<'_>],
     classes: &ClientClasses,

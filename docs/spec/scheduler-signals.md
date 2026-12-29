@@ -82,7 +82,7 @@ endpoint is open. The response is `application/json`.
 | `model.order_id` | string or null | The arithmetic-order identifier of the one backend that holds all compute and state after load, or `null` otherwise. See the same section. |
 | `draining` | boolean | True once the server's slot worker is gone (`§Lifecycle`). The server accepts no new work. |
 | `instance` | string | 16 lower-case hex characters drawn when the server process starts. A different value means a different process: nothing a router learned from an earlier instance applies. |
-| `queue_depth` | integer | Requests the HTTP layer has accepted that the worker has not yet taken for admission. A request counts from the moment its job exists, before it is sent to the worker, and stops counting when the worker takes it for admission (or evaluates its pin) or the send is refused. An unpinned request that arrives while every conversation is busy is held by the worker and keeps counting until a conversation frees up. |
+| `queue_depth` | integer | Requests the HTTP layer has accepted that the worker has not yet admitted. A request counts from the moment its job exists, before it is sent to the worker, and stops counting when the worker admits it (or evaluates its pin) or the send is refused. An unpinned request that the worker defers — while every fitting conversation is busy, or while the remaining free slots are reserved for a higher client class — is held by the worker and keeps counting until it is admitted. |
 | `slots[].id` | integer | Conversation index, stable while the server runs. |
 | `slots[].epoch` | integer | The server-wide admission number of the request this slot last admitted, 0 if it has admitted none since the server started. It changes on every admission to the slot and never otherwise; an idle slot's resident cache is fixed for as long as its epoch is. |
 | `slots[].state` | string | One value per slot: `idle` (no request), `prefill` (reading a prompt), `decode` (generating, including its final steps). |
@@ -374,13 +374,16 @@ back to another slot. The refusals, in the order the server checks them:
   checked at admission;
 - the slot is busy at the pinned `epoch`: **409**, `code: "slot_busy"`, checked at
   admission. Only a router that pinned a slot its body showed busy sees this, which
-  a router following this document never does.
+  a router following this document never does;
+- the prompt fits the server's largest context window (`< max(slots[].n_ctx)`) but is
+  at least as long as the pinned slot's `n_ctx`: **409**, `code: "slot_ctx"`, checked
+  at admission.
 
 A refused request reuses nothing and produces no stream. The refusal is the whole
-answer: a 409 body with `type: "slot_conflict"` and a `code`. The `slot_epoch` and
-`slot_busy` bodies also carry the `slot` object - the slot's `id`, `epoch` and busy
-state as the server sees them; a `slot_instance` body carries no `slot` object,
-since no slot is named.
+answer: a 409 body with `type: "slot_conflict"` and a `code`. The `slot_epoch`,
+`slot_busy`, and `slot_ctx` bodies also carry the `slot` object — the slot's `id`,
+`epoch`, and busy state as the server sees them (plus `n_ctx` on `slot_ctx`); a
+`slot_instance` body carries no `slot` object, since no slot is named.
 
 An unpinned request is admitted as before: to the free slot holding the longest
 whole resident prefix of its prompt, then to the slot admitted longest ago.

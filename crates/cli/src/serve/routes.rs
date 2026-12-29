@@ -19,10 +19,11 @@ use crate::chat::{
 use crate::tool_grammar::build_tool_call_grammar;
 
 use super::http::{
-    HttpRequest, is_authorized, read_http_request, serve_static_file, unix_now,
-    write_bytes_response, write_bytes_response_with_headers, write_empty_cors, write_json_response,
-    write_sse_chunk, write_sse_headers, write_sse_json,
+    HttpRequest, read_http_request, serve_static_file, unix_now, write_bytes_response,
+    write_bytes_response_with_headers, write_empty_cors, write_json_response, write_sse_chunk,
+    write_sse_headers, write_sse_json,
 };
+use super::sched::{ClassPriority, reserve_defers};
 use super::signals::{ChainRequest, ModelIdentity, signals_body};
 use super::slot::{
     GenerationOutcome, GenerationRequest, ReasoningBudgetPlan, SlotPin, StreamDelta,
@@ -139,19 +140,26 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
                 | "/v1/completions"
         );
 
-    if is_api_route && !is_authorized(&req, state.cfg.api_key.as_deref()) {
-        let body = if is_anthropic_route {
-            super::anthropic::anthropic_error_body(
-                401,
-                "authentication_error",
-                "invalid or missing API key",
-            )
-        } else {
-            json!({"error": {"message": "invalid or missing API key", "type": "authentication_error"}})
-        };
-        let _ = write_json_response(&mut stream, 401, "Unauthorized", &body);
-        return;
-    }
+    let client_priority = if is_api_route {
+        match state.cfg.auth.authenticate(&req) {
+            Ok(priority) => priority,
+            Err(()) => {
+                let body = if is_anthropic_route {
+                    super::anthropic::anthropic_error_body(
+                        401,
+                        "authentication_error",
+                        "invalid or missing API key",
+                    )
+                } else {
+                    json!({"error": {"message": "invalid or missing API key", "type": "authentication_error"}})
+                };
+                let _ = write_json_response(&mut stream, 401, "Unauthorized", &body);
+                return;
+            }
+        }
+    } else {
+        0
+    };
 
     match (req.method(), route) {
         ("GET", "/v1/models" | "/models") => {
@@ -168,7 +176,7 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         }
         ("GET", "/props") => {
             let defaults = &state.cfg.default_sampling;
-            let body = json!({
+            let mut body = json!({
                 "default_generation_settings": {
                     "n_ctx": state.cfg.slot.max_seq_len,
                     "n_predict": state.cfg.default_max_tokens,
@@ -190,9 +198,13 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
                 "modalities": { "vision": false, "audio": false },
                 "build_info": "fwe-engine"
             });
+            if state.cfg.ctx_per_slot_configured {
+                body["slots_n_ctx"] = json!(&state.cfg.slots_n_ctx);
+            }
             let _ = write_json_response(&mut stream, 200, "OK", &body);
         }
         ("GET", "/slots") => {
+            let mut idle_slots = 0usize;
             let slots: Vec<Value> = state
                 .slots
                 .iter()
@@ -200,13 +212,35 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
                 .map(|(id, slot)| {
                     // A poisoned mutex still carries the last written snapshot.
                     let slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let busy = slot.state.is_busy();
+                    if !busy {
+                        idle_slots += 1;
+                    }
+                    let slot_n_ctx = state
+                        .cfg
+                        .slots_n_ctx
+                        .get(id)
+                        .copied()
+                        .unwrap_or(state.cfg.slot.max_seq_len);
                     json!({
                         "id": id,
-                        "is_processing": slot.state.is_busy(),
-                        "n_ctx": state.cfg.slot.max_seq_len
+                        "is_processing": busy,
+                        "n_ctx": slot_n_ctx,
+                        "n_prompt_tokens": slot.n_tokens,
                     })
                 })
                 .collect();
+            if query_param(req.path(), "fail_on_no_slot").is_some_and(|v| !v.is_empty())
+                && idle_slots == 0
+            {
+                let _ = write_json_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    &json!({"error": {"code": 503, "message": "no slot available", "type": "unavailable_error"}}),
+                );
+                return;
+            }
             let body = Value::Array(slots);
             let _ = write_json_response(&mut stream, 200, "OK", &body);
         }
@@ -214,16 +248,16 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
             let _ = write_signals(state, &mut stream);
         }
         ("POST", "/v1/chat/completions") => {
-            handle_chat_completions(state, &req, &mut stream);
+            handle_chat_completions(state, &req, client_priority, &mut stream);
         }
         ("POST", "/v1/messages") => {
-            super::anthropic::handle_anthropic_messages(state, &req, &mut stream);
+            super::anthropic::handle_anthropic_messages(state, &req, client_priority, &mut stream);
         }
         ("POST", "/v1/messages/count_tokens") => {
             super::anthropic::handle_anthropic_count_tokens(state, &req, &mut stream);
         }
         ("POST", "/v1/completions") => {
-            handle_legacy_completions(state, &req, &mut stream);
+            handle_legacy_completions(state, &req, client_priority, &mut stream);
         }
         ("GET", "/metrics") => {
             handle_metrics(state, &mut stream);
@@ -253,6 +287,18 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
     }
 }
 
+fn query_param<'a>(raw_path: &'a str, name: &str) -> Option<&'a str> {
+    let (_, query) = raw_path.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == name
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
 /// Writes the `GET /fwe/v1/signals` response. The rates are copied out under their lock
 /// and the lock is released before anything is written, so a client that reads slowly
 /// never holds back the slot worker recording rates.
@@ -271,7 +317,7 @@ pub(super) fn write_signals(state: &SharedState, out: &mut impl Write) -> std::i
     let body = signals_body(
         &identity,
         &state.cfg.instance,
-        state.cfg.slot.max_seq_len,
+        &state.cfg.slots_n_ctx,
         &state.slots,
         &rates,
         state.queue_depth.load(Ordering::Acquire),
@@ -318,6 +364,10 @@ pub(super) struct CompletionJobSpec {
     /// The request's validated pin (`§Slot pinning`), `None` when unpinned.
     pin: Option<SlotPin>,
     max_tokens: usize,
+    /// Explicit token limit sent by the client (`None` when falling back to server default).
+    requested_max_tokens: Option<usize>,
+    /// Authenticated client-class priority (`0` when auth or classes are off).
+    priority: ClassPriority,
     sampling: SamplingParams,
     splitter: StreamContentSplitter,
     /// The request's compiled grammar; `None` samples freely.
@@ -333,6 +383,10 @@ pub(super) struct CompletionJobSpec {
 impl CompletionJobSpec {
     pub(super) fn set_prompt_tokens(&mut self, prompt_tokens: Vec<u32>) {
         self.prompt_tokens = prompt_tokens;
+    }
+
+    pub(super) fn set_priority(&mut self, priority: ClassPriority) {
+        self.priority = priority;
     }
 }
 
@@ -782,10 +836,14 @@ fn handle_metrics(state: &SharedState, stream: &mut TcpStream) {
                 .is_busy()
         })
         .count() as u64;
+    let n_deferred = state.queue_depth.load(Ordering::Acquire) as u64;
     let (start_header, body) = match state.metrics.lock() {
         Ok(mut metrics) => {
             let start = metrics.process_start_unix_us();
-            (start, metrics.render_and_reset_bucket(n_processing, 0))
+            (
+                start,
+                metrics.render_and_reset_bucket(n_processing, n_deferred),
+            )
         }
         Err(_) => {
             let _ = write_json_response(
@@ -998,10 +1056,8 @@ pub(super) fn prepare_chat_job_spec(
     default_max_tokens: usize,
     req_seq: u64,
 ) -> Result<CompletionJobSpec, String> {
-    let max_tokens = parsed
-        .max_completion_tokens
-        .or(parsed.max_tokens)
-        .unwrap_or(default_max_tokens);
+    let requested_max_tokens = parsed.max_completion_tokens.or(parsed.max_tokens);
+    let max_tokens = requested_max_tokens.unwrap_or(default_max_tokens);
     let sampling = validate_common_params(
         RawSamplingFields {
             max_tokens,
@@ -1183,6 +1239,8 @@ pub(super) fn prepare_chat_job_spec(
         chain,
         pin,
         max_tokens,
+        requested_max_tokens,
+        priority: 0,
         sampling,
         splitter,
         grammar,
@@ -1192,7 +1250,12 @@ pub(super) fn prepare_chat_job_spec(
     })
 }
 
-fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut TcpStream) {
+fn handle_chat_completions(
+    state: &SharedState,
+    req: &HttpRequest,
+    client_priority: ClassPriority,
+    stream: &mut TcpStream,
+) {
     let parsed: ChatCompletionRequest = match serde_json::from_slice(req.body()) {
         Ok(r) => r,
         Err(err) => {
@@ -1257,6 +1320,7 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         state.cfg.signals_salt.as_ref(),
     );
     spec.prompt_tokens = prompt_tokens;
+    spec.set_priority(client_priority);
     let response_model = parsed
         .model
         .as_deref()
@@ -1283,7 +1347,12 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
     );
 }
 
-fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mut TcpStream) {
+fn handle_legacy_completions(
+    state: &SharedState,
+    req: &HttpRequest,
+    client_priority: ClassPriority,
+    stream: &mut TcpStream,
+) {
     let parsed: LegacyCompletionRequest = match serde_json::from_slice(req.body()) {
         Ok(r) => r,
         Err(err) => {
@@ -1300,7 +1369,8 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
     };
 
     let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed);
-    let max_tokens = parsed.max_tokens.unwrap_or(state.cfg.default_max_tokens);
+    let requested_max_tokens = parsed.max_tokens;
+    let max_tokens = requested_max_tokens.unwrap_or(state.cfg.default_max_tokens);
     let sampling = match validate_common_params(
         RawSamplingFields {
             max_tokens,
@@ -1393,6 +1463,8 @@ fn handle_legacy_completions(state: &SharedState, req: &HttpRequest, stream: &mu
             chain: None,
             pin,
             max_tokens,
+            requested_max_tokens,
+            priority: client_priority,
             sampling,
             splitter,
             grammar,
@@ -1432,12 +1504,12 @@ fn execute_completion_http(
     } = match enqueue_inference_job(state, spec) {
         Ok(job) => job,
         Err((status, reason, msg)) => {
-            let _ = write_json_response(
-                stream,
-                status,
-                reason,
-                &json!({"error": {"message": msg, "type": "server_error"}}),
-            );
+            let err_body = if status == 503 {
+                json!({"error": {"code": 503, "message": msg, "type": "unavailable_error"}})
+            } else {
+                json!({"error": {"message": msg, "type": "server_error"}})
+            };
+            let _ = write_json_response(stream, status, reason, &err_body);
             return;
         }
     };
@@ -1556,22 +1628,7 @@ fn execute_completion_http(
             StreamEvent::Refused(c) => {
                 // A pin refused at admission: the worker admitted nothing, so the answer is
                 // the conflict itself, written before any stream byte (`§Slot pinning`).
-                let (message, code, busy) = if c.epoch != c.sent_epoch {
-                    (
-                        format!(
-                            "fwe_slot: slot {} is at epoch {}, not {}",
-                            c.seq, c.epoch, c.sent_epoch
-                        ),
-                        "slot_epoch",
-                        c.busy,
-                    )
-                } else {
-                    (
-                        format!("fwe_slot: slot {} is serving a request", c.seq),
-                        "slot_busy",
-                        true,
-                    )
-                };
+                let (message, code, slot) = c.describe();
                 let _ = write_json_response(
                     stream,
                     409,
@@ -1580,8 +1637,17 @@ fn execute_completion_http(
                         "message": message,
                         "type": "slot_conflict",
                         "code": code,
-                        "slot": {"id": c.seq, "epoch": c.epoch, "busy": busy},
+                        "slot": slot,
                     }}),
+                );
+                return;
+            }
+            StreamEvent::Unavailable(msg) => {
+                let _ = write_json_response(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    &json!({"error": {"code": 503, "message": msg, "type": "unavailable_error"}}),
                 );
                 return;
             }
@@ -1837,11 +1903,26 @@ pub(super) fn enqueue_inference_job(
     state: &SharedState,
     spec: CompletionJobSpec,
 ) -> Result<EnqueuedJob, (u16, &'static str, &'static str)> {
+    if spec.pin.is_none()
+        && reserve_defers(
+            false,
+            state.cfg.parallel,
+            state.cfg.slot_reserve,
+            spec.priority,
+            state.cfg.auth.classes(),
+        )
+    {
+        return Err((
+            503,
+            "Service Unavailable",
+            "no slot available for client class",
+        ));
+    }
     let (event_tx, events) = mpsc::sync_channel::<StreamEvent>(64);
     let cancel = Arc::new(AtomicBool::new(false));
     let ticket = QueueTicket::take(&state.queue_depth);
-    // The bound counts every request the worker has not taken for admission yet: the ones
-    // still in the channel and the unpinned ones it holds while every conversation is busy.
+    // The bound counts every request the worker has not admitted yet: the ones still in
+    // the channel and the unpinned ones it holds while every fitting slot is busy or reserved.
     if spec.pin.is_none() && state.queue_depth.load(Ordering::Acquire) > MAX_QUEUED_JOBS {
         drop(ticket);
         return Err((
@@ -1861,6 +1942,8 @@ pub(super) fn enqueue_inference_job(
             logit_bias: spec.logit_bias,
             reasoning_budget: spec.reasoning_budget,
         },
+        requested_max_tokens: spec.requested_max_tokens,
+        priority: spec.priority,
         chain: spec.chain,
         pin: spec.pin,
         cancel: Arc::clone(&cancel),

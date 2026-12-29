@@ -15,6 +15,7 @@ use fwe_runtime::sampling::SamplingParams;
 use serde_json::{Value, json};
 
 use super::fake::FakeEngine;
+use super::http::AuthPolicy;
 use super::signals::{PublishedSlot, RateTracker};
 use super::slot::{
     AdmitError, GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotConflict, SlotEngine,
@@ -108,9 +109,13 @@ fn test_config(parallel: usize) -> ServerConfig {
             spec_draft_max: None,
         },
         parallel,
+        slots_n_ctx: vec![4096; parallel].into_boxed_slice(),
+        ctx_per_slot_configured: false,
+        ctx_slot_headroom: 4096,
+        slot_reserve: 0,
         default_max_tokens: 64,
         default_sampling: super::DefaultSamplingConfig::default(),
-        api_key: Some(API_KEY.to_owned()),
+        auth: AuthPolicy::from_test_key(API_KEY),
         signals_salt: None,
         // Fixed so the acceptance dump is byte-reproducible across runs.
         instance: "5eed5eed5eed5eed".to_owned(),
@@ -1391,6 +1396,8 @@ fn queue_job_tokens(
     let cancel = Arc::new(AtomicBool::new(false));
     let job = InferenceJob {
         request: greedy_request(prompt, max_tokens),
+        requested_max_tokens: Some(max_tokens),
+        priority: 0,
         chain: None,
         pin: None,
         cancel: Arc::clone(&cancel),
@@ -1443,7 +1450,7 @@ fn a_lost_job_queue_marks_the_server_draining() -> TestResult {
             order_id: None,
         },
         "5eed5eed5eed5eed",
-        4096,
+        &[4096],
         &shared.slots,
         &rates,
         shared.queue_depth.load(Ordering::Acquire),
@@ -1478,6 +1485,7 @@ fn finished_requests_record_rates() -> TestResult {
             match events.recv_timeout(Duration::from_secs(10))? {
                 StreamEvent::Delta(_) => {}
                 StreamEvent::Refused(_) => {}
+                StreamEvent::Unavailable(msg) => return Err(msg.into()),
                 StreamEvent::Finished(outcome) => {
                     outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                     break;
@@ -1524,6 +1532,7 @@ fn overlapping_prefills_count_their_wall_time_once() -> TestResult {
             match events.recv_timeout(Duration::from_secs(10))? {
                 StreamEvent::Delta(_) => {}
                 StreamEvent::Refused(_) => {}
+                StreamEvent::Unavailable(msg) => return Err(msg.into()),
                 StreamEvent::Finished(outcome) => {
                     outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                     break;
@@ -1560,6 +1569,7 @@ fn metrics_requests_processing_drops_to_zero_after_a_completion() -> TestResult 
         match events.recv_timeout(Duration::from_secs(10))? {
             StreamEvent::Delta(_) => {}
             StreamEvent::Refused(_) => {}
+            StreamEvent::Unavailable(msg) => return Err(msg.into()),
             StreamEvent::Finished(outcome) => {
                 outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                 break;
@@ -1596,6 +1606,7 @@ fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult
         match events.recv_timeout(Duration::from_secs(10))? {
             StreamEvent::Delta(_) => {}
             StreamEvent::Refused(_) => {}
+            StreamEvent::Unavailable(msg) => return Err(msg.into()),
             StreamEvent::Finished(outcome) => {
                 outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                 break;
@@ -1614,6 +1625,7 @@ fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult
         match events.recv_timeout(Duration::from_secs(10))? {
             StreamEvent::Delta(_) => {}
             StreamEvent::Refused(_) => {}
+            StreamEvent::Unavailable(msg) => return Err(msg.into()),
             StreamEvent::Finished(outcome) => {
                 outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                 break;
@@ -1722,6 +1734,7 @@ fn worker_metrics_average_busy_slots_above_one_while_two_overlap() -> TestResult
             match events.recv_timeout(Duration::from_secs(10))? {
                 StreamEvent::Delta(_) => {}
                 StreamEvent::Refused(_) => {}
+                StreamEvent::Unavailable(msg) => return Err(msg.into()),
                 StreamEvent::Finished(outcome) => {
                     outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                     break;
@@ -1779,6 +1792,7 @@ fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
         match reader.recv_timeout(Duration::from_secs(10))? {
             StreamEvent::Delta(_) => deltas += 1,
             StreamEvent::Refused(_) => {}
+            StreamEvent::Unavailable(msg) => return Err(msg.into()),
             StreamEvent::Finished(outcome) => break outcome?,
         }
     };
@@ -1950,9 +1964,13 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
             spec_draft_max: None,
         },
         parallel: 1,
+        slots_n_ctx: vec![4096].into_boxed_slice(),
+        ctx_per_slot_configured: false,
+        ctx_slot_headroom: 4096,
+        slot_reserve: 0,
         default_max_tokens: 64,
         default_sampling: super::DefaultSamplingConfig::default(),
-        api_key: Some(API_KEY.to_owned()),
+        auth: AuthPolicy::from_test_key(API_KEY),
         signals_salt: None,
         instance: "5eed5eed5eed5eed".to_owned(),
         static_dir: None,
@@ -3736,7 +3754,8 @@ fn a_pin_on_the_real_engine_follows_the_same_rule() -> TestResult {
                 seq: other,
                 sent_epoch: admission.epoch,
                 epoch: admission.epoch,
-                busy: true
+                busy: true,
+                too_small: None,
             }
         ),
         other => return Err(format!("expected a conflict, got {other:?}").into()),
@@ -3759,7 +3778,8 @@ fn a_pin_on_the_real_engine_follows_the_same_rule() -> TestResult {
                 seq,
                 sent_epoch: 0,
                 epoch: 1,
-                busy: false
+                busy: false,
+                too_small: None,
             }
         ),
         other => return Err(format!("expected a conflict, got {other:?}").into()),
@@ -3916,6 +3936,8 @@ fn a_job_counts_in_queue_depth_before_it_is_sent() -> TestResult {
     let (event_tx, _events) = mpsc::sync_channel(4);
     let job = InferenceJob {
         request: greedy_request(&[1, 2, 3], 4),
+        requested_max_tokens: Some(4),
+        priority: 0,
         chain: None,
         pin: None,
         cancel: Arc::new(AtomicBool::new(false)),
@@ -4197,6 +4219,9 @@ impl EngineHandle for FailsDecodeAfter {
     }
     fn bind_conversation(&mut self, seq_id: usize) -> Result<(), String> {
         self.inner.bind_conversation(seq_id)
+    }
+    fn swap_conversations(&mut self, a: usize, b: usize) -> Result<(), String> {
+        self.inner.swap_conversations(a, b)
     }
     fn reset(&mut self) -> Result<(), String> {
         self.inner.reset()
@@ -8777,6 +8802,7 @@ fn anthropic_streaming_edge_cases_stop_ties_and_synthetic_model_slot_http() -> T
             let addr = listener.local_addr().map_err(|err| err.to_string())?;
             let mut cfg = test_config(1);
             cfg.slot = settings;
+            cfg.slots_n_ctx = vec![settings.max_seq_len].into_boxed_slice();
             let (shared, jobs) = start_http(
                 listener,
                 cfg,
@@ -8846,5 +8872,1059 @@ fn anthropic_streaming_edge_cases_stop_ties_and_synthetic_model_slot_http() -> T
         !trimmed_prefix.contains("\"city\""),
         "matched stop sequence must be trimmed from output text: {resp_synth_stop}"
     );
+    Ok(())
+}
+
+/// Starts a loopback server configured with `cfg` and `engine`.
+fn start_with_config(
+    engine: FakeEngine,
+    cfg: ServerConfig,
+) -> Result<(SocketAddr, Arc<SharedState>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (shared, jobs) = start_http(
+        listener,
+        cfg,
+        Arc::new(tokenizer()?),
+        Arc::new(crate::chat::ChatMl),
+    )?;
+    let worker_state = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let mut engine = engine;
+        run_slot_worker(&mut engine, &worker_state, &jobs);
+    });
+    Ok((addr, shared))
+}
+
+#[test]
+fn slot_layout_auth_files_and_reserve_config_helpers_validate_strictly() -> TestResult {
+    // `--ctx-per-slot` sets `parallel`, `max_seq_len`, and `ctx_per_slot_configured`.
+    let layout = super::resolve_slot_layout(
+        32768,
+        false,
+        1,
+        false,
+        Some("1048576, 204800, 204800, 204800, 204800"),
+    )?;
+    assert_eq!(layout.max_seq_len, 1_048_576);
+    assert_eq!(layout.parallel, 5);
+    assert_eq!(
+        &*layout.slots_n_ctx,
+        &[1_048_576, 204_800, 204_800, 204_800, 204_800]
+    );
+    assert!(layout.ctx_per_slot_configured);
+
+    // Matching explicit `--parallel` succeeds; mismatched `--parallel` or explicit
+    // `--max-seq-len` fails.
+    let matched = super::resolve_slot_layout(32768, false, 2, true, Some("16,64"))?;
+    assert_eq!(&*matched.slots_n_ctx, &[16, 64]);
+    assert!(super::resolve_slot_layout(32768, false, 3, true, Some("16,64")).is_err());
+    assert!(super::resolve_slot_layout(1024, true, 2, false, Some("16,64")).is_err());
+    assert!(super::resolve_slot_layout(32768, false, 1, false, Some("")).is_err());
+    assert!(super::resolve_slot_layout(32768, false, 1, false, Some("16,")).is_err());
+    assert!(super::resolve_slot_layout(32768, false, 1, false, Some("15,64")).is_err());
+    assert!(super::resolve_slot_layout(32768, false, 1, false, Some("abc")).is_err());
+
+    // Uniform `--max-seq-len` + `--parallel` keeps `ctx_per_slot_configured == false`.
+    let uniform = super::resolve_slot_layout(2048, true, 3, true, None)?;
+    assert!(!uniform.ctx_per_slot_configured);
+    assert_eq!(uniform.max_seq_len, 2048);
+    assert_eq!(&*uniform.slots_n_ctx, &[2048, 2048, 2048]);
+    assert!(super::resolve_slot_layout(15, true, 1, false, None).is_err());
+    assert!(super::resolve_slot_layout(64, true, 0, true, None).is_err());
+
+    // `--slot-reserve` overrides `FWE_SLOT_RESERVE`; invalid env fails startup.
+    assert_eq!(
+        super::resolve_slot_reserve(Some(2), |_| Some("bad".to_owned()))?,
+        2
+    );
+    assert_eq!(super::resolve_slot_reserve(None, |_| None)?, 0);
+    assert_eq!(
+        super::resolve_slot_reserve(None, |_| Some("  ".to_owned()))?,
+        0
+    );
+    assert_eq!(
+        super::resolve_slot_reserve(None, |k| (k == "FWE_SLOT_RESERVE").then(|| "3".to_owned()))?,
+        3
+    );
+    assert!(super::resolve_slot_reserve(None, |_| Some("-1".to_owned())).is_err());
+    assert!(super::resolve_slot_reserve(None, |_| Some("two".to_owned())).is_err());
+
+    // Comma key lists, `--api-key-file`, `--api-key-env` / `FWE_API_KEY`, and `--client-classes`
+    // merge cleanly, enforce size and control-byte bounds, and redact all keys in `Debug`.
+    assert_eq!(
+        super::parse_comma_keys(" alpha , , beta ", "--api-key")?,
+        vec!["alpha".to_owned(), "beta".to_owned()]
+    );
+    assert!(super::parse_comma_keys(" , , ", "--api-key").is_err());
+    assert!(super::parse_comma_keys("ok,bad\nkey", "--api-key").is_err());
+
+    let dir = tempfile::tempdir()?;
+    let key_file = dir.path().join("keys.txt");
+    std::fs::write(
+        &key_file,
+        "# leading comment\n\n  file-key-one  \n# middle comment\nfile-key-two\n",
+    )?;
+    assert_eq!(
+        super::load_api_key_file(&key_file)?,
+        vec!["file-key-one".to_owned(), "file-key-two".to_owned()]
+    );
+
+    let empty_file = dir.path().join("empty.txt");
+    std::fs::write(&empty_file, "# comments only\n   \n")?;
+    assert!(super::load_api_key_file(&empty_file).is_err());
+
+    let oversized_file = dir.path().join("oversized.txt");
+    std::fs::write(&oversized_file, vec![b'k'; super::MAX_AUTH_FILE_BYTES + 1])?;
+    assert!(super::load_api_key_file(&oversized_file).is_err());
+
+    let classes_file = dir.path().join("classes.conf");
+    std::fs::write(
+        &classes_file,
+        "# key priority name\nclass-vip 10 interactive\nclass-bg 1 background # trailing note\n",
+    )?;
+
+    // Open when nothing is configured.
+    let open = super::resolve_auth_policy(&[], &[], None, None, |_| None)?;
+    assert!(!open.is_enabled());
+    assert_eq!(open.key_count(), 0);
+
+    // Default `FWE_API_KEY` + `FWE_CLIENT_CLASSES` env fallback when explicit flags are absent.
+    let classes_path_str = classes_file
+        .to_str()
+        .ok_or("tempdir path not utf8")?
+        .to_owned();
+    let from_env = super::resolve_auth_policy(&[], &[], None, None, |k| match k {
+        "FWE_API_KEY" => Some("env-k1, env-k2".to_owned()),
+        "FWE_CLIENT_CLASSES" => Some(classes_path_str.clone()),
+        _ => None,
+    })?;
+    assert!(from_env.is_enabled());
+    assert_eq!(from_env.key_count(), 4);
+    assert_eq!(from_env.classes().top(), 10);
+
+    // Explicit `--api-key` + `--api-key-file` + `--api-key-env` + `--client-classes` merges
+    // and deduplicates keys while ignoring `FWE_API_KEY`.
+    let merged = super::resolve_auth_policy(
+        &["cli-k1, class-vip".to_owned()],
+        std::slice::from_ref(&key_file),
+        Some("CUSTOM_KEYS"),
+        Some(&classes_file),
+        |k| match k {
+            "CUSTOM_KEYS" => Some("custom-k1".to_owned()),
+            "FWE_API_KEY" => Some("ignored-default-env-key".to_owned()),
+            _ => None,
+        },
+    )?;
+    assert_eq!(
+        merged.key_count(),
+        6,
+        "cli-k1, class-vip, file-key-one, file-key-two, custom-k1, class-bg"
+    );
+    assert!(
+        super::resolve_auth_policy(&[], &[], Some("MISSING_KEY_ENV"), None, |_| None).is_err(),
+        "explicit --api-key-env pointing at an unset variable must fail"
+    );
+
+    let mut cfg = test_config(2);
+    cfg.auth = merged;
+    cfg.signals_salt = Some([0x7au8; 32]);
+    let dbg = format!("{cfg:?}");
+    for secret in [
+        "cli-k1",
+        "class-vip",
+        "class-bg",
+        "file-key-one",
+        "file-key-two",
+        "custom-k1",
+        "122, 122",
+    ] {
+        assert!(
+            !dbg.contains(secret),
+            "ServerConfig Debug leaked {secret}: {dbg}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn heterogeneous_ctx_per_slot_places_300k_prompt_bypasses_smaller_and_reports_gauges() -> TestResult
+{
+    let slots_ctx = [1_048_576usize, 204_800, 204_800, 204_800, 204_800];
+    let (engine, log) =
+        FakeEngine::with_slot_contexts(vec!["ok"; 8], Duration::from_millis(30), &slots_ctx)?;
+    let mut cfg = test_config(slots_ctx.len());
+    cfg.slot.max_seq_len = 1_048_576;
+    cfg.slots_n_ctx = slots_ctx.to_vec().into_boxed_slice();
+    cfg.ctx_per_slot_configured = true;
+    cfg.ctx_slot_headroom = 4096;
+    cfg.endpoint_metrics = true;
+    let (addr, _shared) = start_with_config(engine, cfg)?;
+
+    // `/props` exposes `slots_n_ctx` when `--ctx-per-slot` is active, and omits it otherwise.
+    let (st_props, body_props) = exchange_split(addr, &get("/props", Some(API_KEY)))?;
+    assert_eq!(st_props, 200, "{body_props}");
+    let props: Value = serde_json::from_str(&body_props)?;
+    assert_eq!(props["total_slots"], json!(5));
+    assert_eq!(
+        props["default_generation_settings"]["n_ctx"],
+        json!(1_048_576)
+    );
+    assert_eq!(
+        props["slots_n_ctx"],
+        json!([1_048_576, 204_800, 204_800, 204_800, 204_800])
+    );
+
+    let (uniform_engine, _) = FakeEngine::new(vec!["ok"], Duration::ZERO, 2)?;
+    let uniform_addr = start(uniform_engine)?;
+    let (_, uniform_props_body) = exchange_split(uniform_addr, &get("/props", Some(API_KEY)))?;
+    let uniform_props: Value = serde_json::from_str(&uniform_props_body)?;
+    assert!(
+        uniform_props.get("slots_n_ctx").is_none(),
+        "uniform servers without --ctx-per-slot must omit slots_n_ctx: {uniform_props}"
+    );
+
+    // `/slots` and `/fwe/v1/signals` report each slot's individual `n_ctx`.
+    let (st_slots, body_slots) = exchange_split(addr, &get("/slots", Some(API_KEY)))?;
+    assert_eq!(st_slots, 200, "{body_slots}");
+    let slots_json: Value = serde_json::from_str(&body_slots)?;
+    let got_slot_ctxs: Vec<u64> = slots_json
+        .as_array()
+        .ok_or("slots array")?
+        .iter()
+        .filter_map(|s| s["n_ctx"].as_u64())
+        .collect();
+    assert_eq!(
+        got_slot_ctxs,
+        vec![1_048_576, 204_800, 204_800, 204_800, 204_800]
+    );
+    let sig_initial = signals_now(addr)?;
+    let sig_ctxs: Vec<u64> = sig_initial["slots"]
+        .as_array()
+        .ok_or("signals slots")?
+        .iter()
+        .filter_map(|s| s["n_ctx"].as_u64())
+        .collect();
+    assert_eq!(
+        sig_ctxs,
+        vec![1_048_576, 204_800, 204_800, 204_800, 204_800]
+    );
+
+    // A short request lands in the smallest fitting slot (`204_800` at id 1), leaving the
+    // `1_048_576` slot 0 untouched (`epoch == 0`).
+    let short_req = json!({
+        "prompt": "short prompt",
+        "max_tokens": 1,
+    });
+    let (st_short, body_short) =
+        exchange_split(addr, &post("/v1/completions", &short_req, Some(API_KEY)))?;
+    assert_eq!(st_short, 200, "{body_short}");
+    let sig_after_short = signals_now(addr)?;
+    assert_eq!(sig_after_short["slots"][0]["epoch"], json!(0));
+    assert_eq!(sig_after_short["slots"][1]["epoch"], json!(1));
+    let (_, slots_after_short_body) = exchange_split(addr, &get("/slots", Some(API_KEY)))?;
+    let slots_after_short: Value = serde_json::from_str(&slots_after_short_body)?;
+    assert!(
+        slots_after_short[1]["n_prompt_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "slot 1 reports resident n_prompt_tokens after completion: {slots_after_short}"
+    );
+    assert_eq!(slots_after_short[0]["n_prompt_tokens"], json!(0));
+
+    // Build a 300,000-token prompt (18,750 space-delimited 16-byte chunks under the
+    // byte-level test tokenizer). First 300k request occupies the 1M slot 0; second 300k
+    // request waits in the deferred queue (`queue_depth == 1`, `requests_deferred == 1`);
+    // a short request arriving behind it bypasses the waiting 300k request immediately
+    // into an idle 200k slot without head-of-line blocking.
+    let prompt_300k = "aaaaaaaaaaaaaaa ".repeat(18_750);
+    assert_eq!(prompt_300k.len(), 300_000);
+    let large_body_a = json!({
+        "prompt": prompt_300k,
+        "max_tokens": 8,
+    })
+    .to_string();
+    let large_body_b = json!({
+        "prompt": prompt_300k,
+        "max_tokens": 2,
+    })
+    .to_string();
+
+    let h_large_a = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
+            addr,
+            &post_text("/v1/completions", &large_body_a, Some(API_KEY)),
+        )
+        .map_err(|e| e.to_string())
+    });
+
+    // Wait until slot 0 (`1M`) is actively serving `h_large_a`.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let sig = signals_now(addr)?;
+        if sig["slots"][0]["state"] != json!("idle") {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("first 300k request never entered slot 0".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Launch the second 300k request: slot 0 is busy and slots 1..4 are 204,800 (< 300k),
+    // so the worker holds it in the deferred wait list.
+    let h_large_b = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
+            addr,
+            &post_text("/v1/completions", &large_body_b, Some(API_KEY)),
+        )
+        .map_err(|e| e.to_string())
+    });
+
+    loop {
+        let sig = signals_now(addr)?;
+        if sig["queue_depth"] == json!(1) && sig["slots"][0]["state"] != json!("idle") {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("second 300k request never deferred behind busy 1M slot".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // `/metrics` reports `llamacpp:requests_deferred 1` while the second 300k job waits.
+    let (_, metrics_body) = exchange_split(addr, &get("/metrics", Some(API_KEY)))?;
+    assert_eq!(
+        metric_value(&metrics_body, "requests_deferred"),
+        Some("1"),
+        "{metrics_body}"
+    );
+    assert_eq!(
+        metric_value(&metrics_body, "requests_processing"),
+        Some("1"),
+        "{metrics_body}"
+    );
+
+    // While `h_large_b` is still deferred waiting for slot 0, a small request bypasses it
+    // immediately into an idle 204,800 slot.
+    let bypass_req = json!({
+        "prompt": "bypass small request",
+        "max_tokens": 1,
+    });
+    let (st_bypass, body_bypass) =
+        exchange_split(addr, &post("/v1/completions", &bypass_req, Some(API_KEY)))?;
+    assert_eq!(st_bypass, 200, "{body_bypass}");
+
+    let raw_a = h_large_a.join().map_err(|_| "large_a panicked")??;
+    let (st_a, body_a) = split_response(&raw_a)?;
+    assert_eq!(st_a, 200, "{body_a}");
+    let parsed_a: Value = serde_json::from_str(body_a)?;
+    assert_eq!(parsed_a["usage"]["prompt_tokens"], json!(300_000));
+
+    let raw_b = h_large_b.join().map_err(|_| "large_b panicked")??;
+    let (st_b, body_b) = split_response(&raw_b)?;
+    assert_eq!(st_b, 200, "{body_b}");
+    let parsed_b: Value = serde_json::from_str(body_b)?;
+    assert_eq!(parsed_b["usage"]["prompt_tokens"], json!(300_000));
+
+    wait_idle(addr)?;
+    let sig_end = signals_now(addr)?;
+    assert_eq!(sig_end["queue_depth"], json!(0));
+    assert_eq!(
+        sig_end["slots"][0]["epoch"],
+        json!(4),
+        "slot 0 served both 300k requests (admissions 2 and 4); small requests used 200k slots (admissions 1 and 3)"
+    );
+    let (_, metrics_end) = exchange_split(addr, &get("/metrics", Some(API_KEY)))?;
+    assert_eq!(metric_value(&metrics_end, "requests_deferred"), Some("0"));
+    assert_eq!(log.prompts().len(), 4);
+    Ok(())
+}
+
+#[test]
+fn omitted_max_tokens_uses_ctx_slot_headroom_while_explicit_limit_overrides_it() -> TestResult {
+    // Slot 0 has `n_ctx = 64`, slot 1 has `n_ctx = 256`, `default_max_tokens = 8`, and
+    // `ctx_slot_headroom = 100`. A ~20-token prompt WITHOUT `max_tokens` needs
+    // `20 + 100 = 120 > 64` and lands in slot 1; WITH `"max_tokens": 8` it needs
+    // `20 + 8 = 28 <= 64` and lands in slot 0.
+    let (engine, _log) = FakeEngine::with_slot_contexts(vec!["z"; 16], Duration::ZERO, &[64, 256])?;
+    let mut cfg = test_config(2);
+    cfg.slot.max_seq_len = 256;
+    cfg.slots_n_ctx = vec![64, 256].into_boxed_slice();
+    cfg.ctx_per_slot_configured = true;
+    cfg.ctx_slot_headroom = 100;
+    cfg.default_max_tokens = 8;
+    let (addr, _shared) = start_with_config(engine, cfg)?;
+
+    // Omitted `max_tokens` on `/v1/completions` -> uses `ctx_slot_headroom = 100` -> slot 1 (`256`),
+    // while still capping generation at `default_max_tokens = 8`.
+    let omitted = json!({
+        "prompt": "twenty byte prompt!!",
+    });
+    let (st1, b1) = exchange_split(addr, &post("/v1/completions", &omitted, Some(API_KEY)))?;
+    assert_eq!(st1, 200, "{b1}");
+    let v1: Value = serde_json::from_str(&b1)?;
+    assert_eq!(v1["usage"]["completion_tokens"], json!(8));
+    let sig1 = signals_now(addr)?;
+    assert_eq!(sig1["slots"][0]["epoch"], json!(0));
+    assert_eq!(sig1["slots"][1]["epoch"], json!(1));
+
+    // Explicit `max_tokens: 8` on `/v1/completions` -> `20 + 8 = 28 <= 64` -> slot 0 (`64`).
+    let explicit = json!({
+        "prompt": "twenty byte prompt??",
+        "max_tokens": 8,
+    });
+    let (st2, b2) = exchange_split(addr, &post("/v1/completions", &explicit, Some(API_KEY)))?;
+    assert_eq!(st2, 200, "{b2}");
+    let sig2 = signals_now(addr)?;
+    assert_eq!(sig2["slots"][0]["epoch"], json!(2));
+    assert_eq!(sig2["slots"][1]["epoch"], json!(1));
+    Ok(())
+}
+
+#[test]
+fn multi_key_auth_client_classes_slot_reserve_and_priority_wait_order() -> TestResult {
+    let classes =
+        super::sched::ClientClasses::parse("vip-key 10 vip\nbatch-key 2 batch\nlow-key -1 low\n")?;
+    let auth = AuthPolicy::new(vec!["shared-key".to_owned()], classes)?;
+
+    // Part 1: Auth enforcement + priority propagation across OpenAI and Anthropic routes.
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 2)?;
+    let mut cfg = test_config(2);
+    cfg.auth = auth.clone();
+    cfg.endpoint_metrics = true;
+    let (addr, _shared) = start_with_config(engine, cfg)?;
+
+    assert_eq!(exchange_split(addr, &get("/health", None))?.0, 200);
+    assert_eq!(exchange_split(addr, &get("/props", None))?.0, 401);
+    assert_eq!(
+        exchange_split(addr, &get("/props", Some("unknown-key")))?.0,
+        401
+    );
+    // An invalid `Authorization: Bearer` header is never bypassed by `X-Api-Key`.
+    let bad_bearer_with_x_api = "GET /slots HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\nX-Api-Key: vip-key\r\nConnection: close\r\n\r\n";
+    assert_eq!(exchange_split(addr, bad_bearer_with_x_api)?.0, 401);
+
+    for key in ["shared-key", "vip-key", "batch-key", "low-key"] {
+        assert_eq!(exchange_split(addr, &get("/slots", Some(key)))?.0, 200);
+    }
+
+    assert_eq!(
+        exchange_split(
+            addr,
+            &post(
+                "/v1/chat/completions",
+                &chat_body(false, 1),
+                Some("shared-key")
+            ),
+        )?
+        .0,
+        200
+    );
+    assert_eq!(
+        exchange_split(
+            addr,
+            &post(
+                "/v1/completions",
+                &json!({"prompt": "a", "max_tokens": 1}),
+                Some("vip-key")
+            ),
+        )?
+        .0,
+        200
+    );
+    let anth_body = json!({
+        "model": "fake",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "b"}],
+    });
+    assert_eq!(
+        exchange_split(
+            addr,
+            &post_anthropic("/v1/messages", &anth_body, Some("batch-key"))
+        )?
+        .0,
+        200
+    );
+    assert_eq!(
+        exchange_split(
+            addr,
+            &post_anthropic("/v1/messages", &anth_body, Some("low-key"))
+        )?
+        .0,
+        200
+    );
+    assert_eq!(log.priorities(), vec![0, 10, 2, -1]);
+
+    // Part 2: `--slot-reserve 1` with 2 slots holds the last free slot for the top class (10),
+    // lets a top-class request take that reserved slot immediately while lower-class requests
+    // wait, and drains deferred requests in strict `(priority desc, FIFO)` order.
+    let (res_engine, res_log) = FakeEngine::new(vec!["w"; 8], Duration::from_millis(25), 2)?;
+    let mut res_cfg = test_config(2);
+    res_cfg.auth = auth.clone();
+    res_cfg.slot_reserve = 1;
+    res_cfg.endpoint_metrics = true;
+    let (res_addr, _res_shared) = start_with_config(res_engine, res_cfg)?;
+
+    // Occupy slot 0 with a top-class request (`n_free` drops from 2 to 1 `<= slot_reserve`).
+    let holder_req = json!({"prompt": "holder", "max_tokens": 8});
+    let h_holder = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
+            res_addr,
+            &post("/v1/completions", &holder_req, Some("vip-key")),
+        )
+        .map_err(|e| e.to_string())
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let sig = signals_now_with_key(res_addr, "vip-key")?;
+        if sig["slots"][0]["state"] != json!("idle") {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("holder request never started".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Queue `low-key` (-1), then `batch-key` #1 (2, prompt "b1"), then `batch-key` #2 (2, prompt "bb2").
+    // Even though slot 1 is idle, `--slot-reserve 1` defers all three lower-class requests.
+    let h_low = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
+            res_addr,
+            &post(
+                "/v1/completions",
+                &json!({"prompt": "L", "max_tokens": 1}),
+                Some("low-key"),
+            ),
+        )
+        .map_err(|e| e.to_string())
+    });
+    wait_for_queue_depth(res_addr, "vip-key", 1, deadline)?;
+
+    let h_batch1 = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
+            res_addr,
+            &post(
+                "/v1/completions",
+                &json!({"prompt": "BB", "max_tokens": 1}),
+                Some("batch-key"),
+            ),
+        )
+        .map_err(|e| e.to_string())
+    });
+    wait_for_queue_depth(res_addr, "vip-key", 2, deadline)?;
+
+    let h_batch2 = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
+            res_addr,
+            &post(
+                "/v1/completions",
+                &json!({"prompt": "BBB", "max_tokens": 1}),
+                Some("batch-key"),
+            ),
+        )
+        .map_err(|e| e.to_string())
+    });
+    wait_for_queue_depth(res_addr, "vip-key", 3, deadline)?;
+
+    // Confirm slot 1 is STILL idle (`epoch == 0`) while all 3 lower-class jobs are deferred,
+    // and `/metrics` reports `requests_deferred == 3`.
+    let sig_held = signals_now_with_key(res_addr, "vip-key")?;
+    assert_eq!(sig_held["slots"][1]["state"], json!("idle"));
+    assert_eq!(sig_held["slots"][1]["epoch"], json!(0));
+    let (_, m_held) = exchange_split(res_addr, &get("/metrics", Some("vip-key")))?;
+    assert_eq!(metric_value(&m_held, "requests_deferred"), Some("3"));
+
+    // A top-class (`vip-key`, priority 10) request arrives now and takes reserved slot 1
+    // immediately without waiting behind the 3 deferred lower-class jobs.
+    let (st_vip, body_vip) = exchange_split(
+        res_addr,
+        &post(
+            "/v1/completions",
+            &json!({"prompt": "VVVV", "max_tokens": 1}),
+            Some("vip-key"),
+        ),
+    )?;
+    assert_eq!(st_vip, 200, "{body_vip}");
+    assert!(
+        signals_now_with_key(res_addr, "vip-key")?["slots"][1]["epoch"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2,
+        "reserved slot 1 served the top-class request"
+    );
+
+    for h in [h_holder, h_low, h_batch1, h_batch2] {
+        let raw = h.join().map_err(|_| "request thread panicked")??;
+        assert_eq!(split_response(&raw)?.0, 200, "{raw}");
+    }
+
+    // Admissions order: holder (10, len 6), vip-immediate (10, len 4), then batch1 (2, len 2),
+    // batch2 (2, len 3), and low (-1, len 1).
+    assert_eq!(res_log.priorities(), vec![10, 10, 2, 2, -1]);
+    let prompt_lens: Vec<usize> = res_log.prompts().iter().map(Vec::len).collect();
+    assert_eq!(prompt_lens, vec![6, 4, 2, 3, 1]);
+
+    // Part 3: `keeps_for_top` protects an idle slot holding a top-class conversation from
+    // eviction by a lower-class unpinned request when another idle slot is available.
+    let (keep_engine, _) = FakeEngine::new(vec!["k"], Duration::ZERO, 2)?;
+    let mut keep_cfg = test_config(2);
+    keep_cfg.auth = auth.clone();
+    let (keep_addr, _) = start_with_config(keep_engine, keep_cfg)?;
+
+    // Top-class request populates slot 0 (`epoch == 1`, `last_priority == 10`).
+    assert_eq!(
+        exchange_split(
+            keep_addr,
+            &post(
+                "/v1/completions",
+                &json!({"prompt": "top conversation seed", "max_tokens": 1}),
+                Some("vip-key"),
+            ),
+        )?
+        .0,
+        200
+    );
+    // Lower-class request populates slot 1 (`epoch == 2`, `last_priority == 2`).
+    assert_eq!(
+        exchange_split(
+            keep_addr,
+            &post(
+                "/v1/completions",
+                &json!({"prompt": "other seed", "max_tokens": 1}),
+                Some("batch-key"),
+            ),
+        )?
+        .0,
+        200
+    );
+    // Even though slot 0 is LESS recently used (`t_last_used == 1 < 2`), a new unrelated
+    // lower-class request evicts slot 1 (`epoch 2 -> 3`) so slot 0's top-class cache survives!
+    assert_eq!(
+        exchange_split(
+            keep_addr,
+            &post(
+                "/v1/completions",
+                &json!({"prompt": "unrelated lower turn", "max_tokens": 1}),
+                Some("low-key"),
+            ),
+        )?
+        .0,
+        200
+    );
+    let keep_sig = signals_now_with_key(keep_addr, "vip-key")?;
+    assert_eq!(
+        keep_sig["slots"][0]["epoch"],
+        json!(1),
+        "top-class slot 0 was preserved across lower-class eviction"
+    );
+    assert_eq!(keep_sig["slots"][1]["epoch"], json!(3));
+
+    // Part 4: `slot_reserve >= parallel` returns 503 immediately (`unavailable_error` on
+    // OpenAI, `overloaded_error` on Anthropic) for unpinned lower-class requests without
+    // leaving `queue_depth > 0`, while top-class and pinned requests still succeed.
+    let (full_res_engine, _) = FakeEngine::new(vec!["r"], Duration::ZERO, 1)?;
+    let mut full_res_cfg = test_config(1);
+    full_res_cfg.auth = auth;
+    full_res_cfg.slot_reserve = 1;
+    let (full_res_addr, _) = start_with_config(full_res_engine, full_res_cfg)?;
+
+    let (st_oai_503, body_oai_503) = exchange_split(
+        full_res_addr,
+        &post(
+            "/v1/chat/completions",
+            &chat_body(false, 1),
+            Some("batch-key"),
+        ),
+    )?;
+    assert_eq!(st_oai_503, 503, "{body_oai_503}");
+    let v_oai_503: Value = serde_json::from_str(&body_oai_503)?;
+    assert_eq!(v_oai_503["error"]["type"], json!("unavailable_error"));
+    assert_eq!(v_oai_503["error"]["code"], json!(503));
+
+    let (st_anth_503, body_anth_503) = exchange_split(
+        full_res_addr,
+        &post_anthropic("/v1/messages", &anth_body, Some("low-key")),
+    )?;
+    assert_eq!(st_anth_503, 503, "{body_anth_503}");
+    let v_anth_503: Value = serde_json::from_str(&body_anth_503)?;
+    assert_eq!(v_anth_503["error"]["type"], json!("overloaded_error"));
+
+    let sig_full = signals_now_with_key(full_res_addr, "vip-key")?;
+    assert_eq!(sig_full["queue_depth"], json!(0));
+    let inst = sig_full["instance"].clone();
+
+    // Pinned lower-class request is admitted when its named slot is idle at the pinned epoch.
+    let pinned_lower = json!({
+        "prompt": "pinned bypasses reserve",
+        "max_tokens": 1,
+        "fwe_slot": {"instance": inst, "id": 0, "epoch": 0},
+    });
+    assert_eq!(
+        exchange_split(
+            full_res_addr,
+            &post("/v1/completions", &pinned_lower, Some("low-key")),
+        )?
+        .0,
+        200
+    );
+    // Unpinned top-class request succeeds on the reserved slot.
+    assert_eq!(
+        exchange_split(
+            full_res_addr,
+            &post(
+                "/v1/chat/completions",
+                &chat_body(false, 1),
+                Some("vip-key")
+            ),
+        )?
+        .0,
+        200
+    );
+    Ok(())
+}
+
+fn signals_now_with_key(addr: SocketAddr, key: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    let (status, body) = exchange_split(addr, &get("/fwe/v1/signals", Some(key)))?;
+    assert_eq!(status, 200, "{body}");
+    Ok(serde_json::from_str(&body)?)
+}
+
+fn wait_for_queue_depth(
+    addr: SocketAddr,
+    key: &str,
+    expected: u64,
+    deadline: Instant,
+) -> TestResult {
+    loop {
+        if signals_now_with_key(addr, key)?["queue_depth"].as_u64() == Some(expected) {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("timed out waiting for queue_depth == {expected}").into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn slots_fail_on_no_slot_and_pinned_slot_ctx_conflict_behave_per_contract() -> TestResult {
+    let (engine, _log) =
+        FakeEngine::with_slot_contexts(vec!["s"; 8], Duration::from_millis(25), &[32, 512])?;
+    let mut cfg = test_config(2);
+    cfg.slot.max_seq_len = 512;
+    cfg.slots_n_ctx = vec![32, 512].into_boxed_slice();
+    cfg.ctx_per_slot_configured = true;
+    let (addr, _shared) = start_with_config(engine, cfg)?;
+
+    // With idle slots, `/slots?fail_on_no_slot=1` returns 200.
+    assert_eq!(
+        exchange_split(addr, &get("/slots?fail_on_no_slot=1", Some(API_KEY)))?.0,
+        200
+    );
+
+    // Pinning slot 0 (`n_ctx = 32`) with a 40-token prompt (`< max_seq_len = 256`, `>= 32`)
+    // returns `409 Conflict` (`type: "slot_conflict"`, `code: "slot_ctx"`, `slot.n_ctx: 32`)
+    // on both OpenAI and Anthropic routes without advancing slot 0's epoch.
+    let sig0 = signals_now(addr)?;
+    let instance = sig0["instance"].clone();
+    let long_40 = "x".repeat(40);
+    let oai_pin_small = json!({
+        "prompt": long_40,
+        "max_tokens": 4,
+        "fwe_slot": {"instance": instance, "id": 0, "epoch": 0},
+    });
+    let (st_409, body_409) = exchange_split(
+        addr,
+        &post("/v1/completions", &oai_pin_small, Some(API_KEY)),
+    )?;
+    assert_eq!(st_409, 409, "{body_409}");
+    let v_409: Value = serde_json::from_str(&body_409)?;
+    assert_eq!(v_409["error"]["type"], json!("slot_conflict"));
+    assert_eq!(v_409["error"]["code"], json!("slot_ctx"));
+    assert_eq!(
+        v_409["error"]["slot"],
+        json!({"id": 0, "epoch": 0, "busy": false, "n_ctx": 32})
+    );
+
+    let anth_pin_small = json!({
+        "model": "fake",
+        "max_tokens": 4,
+        "messages": [{"role": "user", "content": long_40}],
+        "fwe_slot": {"instance": instance, "id": 0, "epoch": 0},
+    });
+    let (st_anth_409, body_anth_409) = exchange_split(
+        addr,
+        &post_anthropic("/v1/messages", &anth_pin_small, Some(API_KEY)),
+    )?;
+    assert_eq!(st_anth_409, 409, "{body_anth_409}");
+    let v_anth_409: Value = serde_json::from_str(&body_anth_409)?;
+    assert_eq!(v_anth_409["error"]["type"], json!("slot_conflict"));
+    assert_eq!(v_anth_409["error"]["code"], json!("slot_ctx"));
+    assert_eq!(v_anth_409["error"]["slot"]["n_ctx"], json!(32));
+    assert_eq!(
+        signals_now(addr)?["slots"][0]["epoch"],
+        json!(0),
+        "refused slot_ctx pins must not advance the slot epoch"
+    );
+
+    // Retrying pinned to slot 1 (`n_ctx = 256`) succeeds, and while both slots 0 and 1 are
+    // busy `/slots?fail_on_no_slot=1` returns 503 `unavailable_error` (while `/slots` and
+    // `/slots?fail_on_no_slot=` still return 200).
+    let req_slot0 = json!({"prompt": "short", "max_tokens": 8});
+    let req_slot1 = json!({
+        "prompt": long_40,
+        "max_tokens": 8,
+        "fwe_slot": {"instance": instance, "id": 1, "epoch": 0},
+    });
+    let h0 = std::thread::spawn(move || -> Result<String, String> {
+        exchange(addr, &post("/v1/completions", &req_slot0, Some(API_KEY)))
+            .map_err(|e| e.to_string())
+    });
+    let h1 = std::thread::spawn(move || -> Result<String, String> {
+        exchange(addr, &post("/v1/completions", &req_slot1, Some(API_KEY)))
+            .map_err(|e| e.to_string())
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let sig = signals_now(addr)?;
+        if sig["slots"][0]["state"] != json!("idle") && sig["slots"][1]["state"] != json!("idle") {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("both slots never went busy simultaneously".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let (st_no_slot, body_no_slot) =
+        exchange_split(addr, &get("/slots?fail_on_no_slot=1", Some(API_KEY)))?;
+    assert_eq!(st_no_slot, 503, "{body_no_slot}");
+    let v_no_slot: Value = serde_json::from_str(&body_no_slot)?;
+    assert_eq!(v_no_slot["error"]["type"], json!("unavailable_error"));
+    assert_eq!(v_no_slot["error"]["code"], json!(503));
+
+    assert_eq!(exchange_split(addr, &get("/slots", Some(API_KEY)))?.0, 200);
+    assert_eq!(
+        exchange_split(addr, &get("/slots?fail_on_no_slot=", Some(API_KEY)))?.0,
+        200
+    );
+
+    assert_eq!(
+        split_response(&h0.join().map_err(|_| "h0 panicked")??)?.0,
+        200
+    );
+    assert_eq!(
+        split_response(&h1.join().map_err(|_| "h1 panicked")??)?.0,
+        200
+    );
+    Ok(())
+}
+
+#[test]
+fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_blocked() -> TestResult {
+    // Part 1: HTTP + `FakeEngine` (`slots_n_ctx = [20, 64]`, `ctx_slot_headroom = 4`,
+    // `default_max_tokens = 24`). A 12-token prompt without `max_tokens` has
+    // `n_ctx_need = 12 + 4 = 16 <= 20`, so it starts in slot 0 (`20`), outgrows slot 0 at
+    // 20 tokens, moves seamlessly to slot 1 (`64`), and completes all 24 generated tokens.
+    let (engine, log) = FakeEngine::with_slot_contexts(vec!["m"; 30], Duration::ZERO, &[20, 64])?;
+    let mut cfg = test_config(2);
+    cfg.slot.max_seq_len = 64;
+    cfg.slots_n_ctx = vec![20, 64].into_boxed_slice();
+    cfg.ctx_per_slot_configured = true;
+    cfg.ctx_slot_headroom = 4;
+    cfg.default_max_tokens = 24;
+    let (addr, _shared) = start_with_config(engine, cfg)?;
+
+    let req = json!({
+        "prompt": "twelve-bytes",
+    });
+    let (st, body) = exchange_split(addr, &post("/v1/completions", &req, Some(API_KEY)))?;
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body)?;
+    assert_eq!(v["usage"]["prompt_tokens"], json!(12));
+    assert_eq!(v["usage"]["completion_tokens"], json!(24));
+    assert_eq!(v["choices"][0]["finish_reason"], json!("length"));
+    assert_eq!(log.moves(), vec![(0, 1)]);
+
+    let sig = signals_now(addr)?;
+    assert_eq!(sig["slots"][0]["state"], json!("idle"));
+    assert_eq!(sig["slots"][0]["epoch"], json!(1));
+    assert_eq!(sig["slots"][1]["state"], json!("idle"));
+    assert_eq!(sig["slots"][1]["epoch"], json!(2));
+    let (_, slots_body) = exchange_split(addr, &get("/slots", Some(API_KEY)))?;
+    let slots_v: Value = serde_json::from_str(&slots_body)?;
+    assert_eq!(slots_v[0]["n_prompt_tokens"], json!(0));
+    assert!(slots_v[1]["n_prompt_tokens"].as_u64().unwrap_or(0) >= 35);
+
+    // When the only larger slot is reserved for a higher client class (`--slot-reserve 1`),
+    // a lower-class conversation cannot move into it and finishes cleanly at its own slot's
+    // `n_ctx` (`12 + 8 = 20`, `finish_reason: "length"`).
+    let classes = super::sched::ClientClasses::parse("vip 5 vip\nlow 0 low\n")?;
+    let (blocked_engine, blocked_log) =
+        FakeEngine::with_slot_contexts(vec!["m"; 30], Duration::ZERO, &[20, 64])?;
+    let mut blocked_cfg = test_config(2);
+    blocked_cfg.slot.max_seq_len = 64;
+    blocked_cfg.slots_n_ctx = vec![20, 64].into_boxed_slice();
+    blocked_cfg.ctx_per_slot_configured = true;
+    blocked_cfg.ctx_slot_headroom = 4;
+    blocked_cfg.default_max_tokens = 24;
+    blocked_cfg.slot_reserve = 1;
+    blocked_cfg.auth = AuthPolicy::new(Vec::new(), classes)?;
+    let (blocked_addr, _) = start_with_config(blocked_engine, blocked_cfg)?;
+
+    let (st_blk, body_blk) =
+        exchange_split(blocked_addr, &post("/v1/completions", &req, Some("low")))?;
+    assert_eq!(st_blk, 200, "{body_blk}");
+    let v_blk: Value = serde_json::from_str(&body_blk)?;
+    assert_eq!(v_blk["usage"]["prompt_tokens"], json!(12));
+    assert_eq!(
+        v_blk["usage"]["completion_tokens"],
+        json!(8),
+        "must stop at slot 0 n_ctx (12 + 8 = 20) when larger slot 1 is reserved"
+    );
+    assert_eq!(v_blk["choices"][0]["finish_reason"], json!("length"));
+    assert!(blocked_log.moves().is_empty());
+
+    // Part 2: Real synthetic Qwen4 `ModelSlot` — moving an active conversation from a
+    // 24-token slot into a 64-token slot mid-decode (with a third conversation present so
+    // `Engine::swap_conversations` exercises non-bound sequence swapping) produces output
+    // and committed tokens identical to running in a 64-token slot from token 0, across
+    // both plain greedy decoding and speculative (`use_mtp: true, spec_ngram: 2`) decoding;
+    // and an unmoved 24-token slot stops cleanly at `prompt_len + generated_tokens == 24`.
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(true)?;
+    let prompt: Vec<u32> = vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+    let bystander_prompt: Vec<u32> = vec![21, 22, 23, 24];
+    let cancel = AtomicBool::new(false);
+
+    for (use_mtp, spec_ngram) in [(false, 0usize), (true, 2usize)] {
+        let settings = SlotSettings {
+            max_seq_len: 64,
+            use_mtp,
+            spec_ngram,
+            spec_draft_max: Some(4),
+        };
+        let load_opts = EngineLoadOptions {
+            threads: 2,
+            max_seq_len: settings.max_seq_len,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: use_mtp || spec_ngram > 0,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        };
+
+        // Reference solo run in a single `[64]` slot (`stop_token_ids = &[]` so EOS never
+        // terminates early before `max_tokens = 26`).
+        let loaded_ref = load_engine(&shard, load_opts)?;
+        let vocab = loaded_ref.engine.vocab_size();
+        let mut ref_slot = ModelSlot::with_slot_contexts(
+            loaded_ref.engine,
+            settings,
+            Arc::new(loaded_ref.tokenizer),
+            vocab,
+            Vec::new(),
+            &[64],
+        )?;
+        ref_slot.admit_at(0, greedy_request(&prompt, 26), 0, 1)?;
+        let mut ref_text = String::new();
+        while ref_slot.step(0, &cancel, &mut |d| ref_text.push_str(&d.content))?
+            != StepStatus::Finished
+        {}
+        let ref_outcome = ref_slot.retire(0)?;
+        assert_eq!(ref_outcome.generated_tokens, 26);
+        let ref_committed = ref_slot
+            .committed_tokens(0)
+            .ok_or("missing ref committed")?
+            .to_vec();
+
+        // Heterogeneous `[24, 64, 32]` slot run: slot 0 starts `[10 prompt + 26 gen = 36 > 24]`,
+        // slot 2 steps alongside it so `engine.bound` becomes `2` right before `0 -> 1` swaps!
+        let loaded_het = load_engine(&shard, load_opts)?;
+        let mut het_slot = ModelSlot::with_slot_contexts(
+            loaded_het.engine,
+            settings,
+            Arc::new(loaded_het.tokenizer),
+            vocab,
+            Vec::new(),
+            &[24, 64, 32],
+        )?;
+        // Seed slot 1 (`64`) with a short finished conversation first to verify `move_conversation`
+        // cleanly replaces a non-empty destination slot and resets vacated slot 0!
+        het_slot.admit_at(1, greedy_request(&[31, 32, 33], 2), 0, 1)?;
+        while het_slot.step(1, &cancel, &mut |_| {})? != StepStatus::Finished {}
+        het_slot.retire(1)?;
+        assert_ne!(het_slot.resident_len(1), 0);
+
+        het_slot.admit_at(0, greedy_request(&prompt, 26), 5, 2)?;
+        het_slot.admit_at(2, greedy_request(&bystander_prompt, 6), 0, 3)?;
+        let mut cur_seq = 0usize;
+        let mut moved_once = false;
+        let mut het_text = String::new();
+        let mut bystander_done = false;
+        loop {
+            if !moved_once && super::sched::outgrows_slot(&het_slot.slot_infos()[cur_seq]) {
+                // Step slot 2 right before moving `0 -> 1` so `engine.bound == 2` (`!= 0, != 1`).
+                if !bystander_done
+                    && het_slot.step(2, &cancel, &mut |_| {})? == StepStatus::Finished
+                {
+                    het_slot.retire(2)?;
+                    bystander_done = true;
+                }
+                let adm = het_slot.move_conversation(0, 1)?;
+                assert_eq!(adm.seq, 1);
+                assert_eq!(het_slot.resident_len(0), 0);
+                cur_seq = 1;
+                moved_once = true;
+            }
+            if het_slot.step(cur_seq, &cancel, &mut |d| het_text.push_str(&d.content))?
+                == StepStatus::Finished
+            {
+                break;
+            }
+            if !bystander_done && het_slot.step(2, &cancel, &mut |_| {})? == StepStatus::Finished {
+                het_slot.retire(2)?;
+                bystander_done = true;
+            }
+        }
+        assert!(
+            moved_once,
+            "conversation must outgrow 24-token slot 0 and move to 64-token slot 1 (mtp={use_mtp})"
+        );
+        let het_outcome = het_slot.retire(cur_seq)?;
+        assert_eq!(het_outcome.generated_tokens, 26);
+        assert_eq!(het_text, ref_text, "moved stream differed (mtp={use_mtp})");
+        assert_eq!(
+            het_slot.committed_tokens(1),
+            Some(ref_committed.as_slice()),
+            "moved committed tokens differed (mtp={use_mtp})"
+        );
+
+        // Unmoved `[24]` single slot stops cleanly at `10 + 14 == 24` (`hit_stop_or_eos == false`).
+        let loaded_cap = load_engine(&shard, load_opts)?;
+        let mut cap_slot = ModelSlot::with_slot_contexts(
+            loaded_cap.engine,
+            settings,
+            Arc::new(loaded_cap.tokenizer),
+            vocab,
+            Vec::new(),
+            &[24],
+        )?;
+        cap_slot.admit_at(0, greedy_request(&prompt, 26), 0, 1)?;
+        while cap_slot.step(0, &cancel, &mut |_| {})? != StepStatus::Finished {}
+        let cap_outcome = cap_slot.retire(0)?;
+        assert_eq!(
+            prompt.len() + cap_outcome.generated_tokens,
+            24,
+            "single 24-ctx slot must stop cleanly at n_ctx (mtp={use_mtp})"
+        );
+        assert!(!cap_outcome.hit_stop_or_eos);
+    }
     Ok(())
 }

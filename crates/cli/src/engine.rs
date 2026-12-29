@@ -324,6 +324,10 @@ pub(crate) trait EngineHandle {
     /// Swaps conversation `seq_id` (`0..capacity`) into the runner in O(1) pointer swaps.
     fn bind_conversation(&mut self, seq_id: usize) -> Result<(), String>;
 
+    /// Swaps the resident sequence states of conversations `a` and `b` (`0..capacity`) in O(1)
+    /// pointer swaps, rejecting runners whose layers hold non-swappable accelerator state.
+    fn swap_conversations(&mut self, a: usize, b: usize) -> Result<(), String>;
+
     fn reset(&mut self) -> Result<(), String>;
     fn set_profile_enabled(&mut self, enabled: bool);
     fn reset_profile(&mut self);
@@ -505,6 +509,34 @@ where
         std::mem::swap(&mut self.pending_verify, &mut state.pending_verify);
         self.parked[self.bound] = Some(state);
         self.bound = seq_id;
+        Ok(())
+    }
+
+    fn swap_conversations(&mut self, a: usize, b: usize) -> Result<(), String> {
+        let cap = self.parked.len();
+        if a >= cap || b >= cap {
+            return Err(format!(
+                "conversation swap ({a}, {b}) out of range for capacity {cap}"
+            ));
+        }
+        if a == b {
+            return Ok(());
+        }
+        if self.bound == a {
+            self.bind_conversation(b)?;
+            let a_state = self.parked[a]
+                .take()
+                .ok_or_else(|| "conversation state missing".to_owned())?;
+            self.parked[b] = Some(a_state);
+            self.bound = a;
+        } else {
+            self.bind_conversation(a)?;
+            let b_state = self.parked[b]
+                .take()
+                .ok_or_else(|| "conversation state missing".to_owned())?;
+            self.parked[a] = Some(b_state);
+            self.bound = b;
+        }
         Ok(())
     }
 

@@ -1459,6 +1459,7 @@ pub(super) fn handle_anthropic_count_tokens(
 pub(super) fn handle_anthropic_messages(
     state: &SharedState,
     req: &HttpRequest,
+    client_priority: super::sched::ClassPriority,
     stream: &mut TcpStream,
 ) {
     let parsed = match parse_anthropic_request(req.body(), state.dialect.id()) {
@@ -1517,6 +1518,7 @@ pub(super) fn handle_anthropic_messages(
         return;
     }
     spec.set_prompt_tokens(prompt_tokens);
+    spec.set_priority(client_priority);
 
     let response_model = parsed
         .model
@@ -1674,22 +1676,7 @@ pub(super) fn handle_anthropic_messages(
                 }
             }
             StreamEvent::Refused(c) => {
-                let (message, code, busy) = if c.epoch != c.sent_epoch {
-                    (
-                        format!(
-                            "fwe_slot: slot {} is at epoch {}, not {}",
-                            c.seq, c.epoch, c.sent_epoch
-                        ),
-                        "slot_epoch",
-                        c.busy,
-                    )
-                } else {
-                    (
-                        format!("fwe_slot: slot {} is serving a request", c.seq),
-                        "slot_busy",
-                        true,
-                    )
-                };
+                let (message, code, slot) = c.describe();
                 let _ = write_json_response(
                     stream,
                     409,
@@ -1700,10 +1687,14 @@ pub(super) fn handle_anthropic_messages(
                             "message": message,
                             "type": "slot_conflict",
                             "code": code,
-                            "slot": {"id": c.seq, "epoch": c.epoch, "busy": busy},
+                            "slot": slot,
                         }
                     }),
                 );
+                return;
+            }
+            StreamEvent::Unavailable(msg) => {
+                write_anthropic_error(stream, 503, "Service Unavailable", "overloaded_error", msg);
                 return;
             }
             StreamEvent::Finished(res) => {

@@ -22,14 +22,17 @@ use fwe_formats::gguf::ReadPattern;
 /// only for a request pinned to the slot it names (`§Slot pinning`).
 pub(super) const SCHEMA_VERSION: u64 = 5;
 
-/// One conversation's published snapshot: its admission epoch plus its state. The slot
-/// worker replaces it with one lock write per state change, the HTTP side reads it.
+/// One conversation's published snapshot: its admission epoch, state, and resident or
+/// active prompt token count. The slot worker replaces it with one lock write per state
+/// change, the HTTP side reads it.
 #[derive(Debug, Default)]
 pub(super) struct PublishedSlot {
     /// The server-wide admission number of the request this slot last admitted, 0 when it
     /// has admitted none since the server started (`§Slot pinning`).
     pub(super) epoch: u64,
     pub(super) state: SlotState,
+    /// Prompt or resident token count reported on `GET /slots` (`n_prompt_tokens`).
+    pub(super) n_tokens: usize,
 }
 
 /// The chain digest: BLAKE3 (keyed when a fleet salt is configured) truncated to its
@@ -651,7 +654,7 @@ pub(super) struct ModelIdentity<'a> {
 pub(super) fn signals_body(
     identity: &ModelIdentity<'_>,
     instance: &str,
-    n_ctx: usize,
+    slots_n_ctx: &[usize],
     slots: &[Mutex<PublishedSlot>],
     rates: &RateTracker,
     queue_depth: usize,
@@ -665,11 +668,16 @@ pub(super) fn signals_body(
             // this lock can panic while holding it.
             let slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let resident = slot.state.resident();
+            let slot_n_ctx = slots_n_ctx
+                .get(i)
+                .copied()
+                .or_else(|| slots_n_ctx.last().copied())
+                .unwrap_or(0);
             json!({
                 "id": i,
                 "epoch": slot.epoch,
                 "state": slot.state.name(),
-                "n_ctx": n_ctx,
+                "n_ctx": slot_n_ctx,
                 "cached_tokens": resident.map_or(0, |r| r.cached_tokens),
                 "reuse": "full_resident_prefix",
                 "prefix": resident.map_or(Value::Null, |r| r.chain.to_json()),
@@ -1399,10 +1407,12 @@ mod tests {
             Mutex::new(PublishedSlot {
                 epoch: 3,
                 state: SlotState::Decode,
+                n_tokens: 12,
             }),
             Mutex::new(PublishedSlot {
                 epoch: 1,
                 state: SlotState::Idle(Some(resident)),
+                n_tokens: p.prompt.len(),
             }),
             Mutex::new(PublishedSlot::default()),
         ];
@@ -1415,7 +1425,7 @@ mod tests {
         let body = signals_body(
             &identity,
             "5eed5eed5eed5eed",
-            32_768,
+            &[1_048_576, 204_800, 32_768],
             &slots,
             &rates,
             2,
@@ -1424,6 +1434,9 @@ mod tests {
         assert_eq!(body["schema_version"], SCHEMA_VERSION);
         assert_eq!(body["instance"], "5eed5eed5eed5eed");
         assert_eq!(body["slots"][0]["epoch"], 3);
+        assert_eq!(body["slots"][0]["n_ctx"], 1_048_576);
+        assert_eq!(body["slots"][1]["n_ctx"], 204_800);
+        assert_eq!(body["slots"][2]["n_ctx"], 32_768);
         assert_eq!(body["model"]["order_id"], "ggml-cpu-neon@028082ef8");
         assert_eq!(body["queue_depth"], 2);
         // A busy slot publishes no chain and no cached tokens.
@@ -1470,6 +1483,7 @@ mod tests {
         let slots = [Mutex::new(PublishedSlot {
             epoch: 1,
             state: SlotState::Idle(Some(resident)),
+            n_tokens: committed.len(),
         })];
         let body = signals_body(
             &ModelIdentity {
@@ -1478,7 +1492,7 @@ mod tests {
                 order_id: Some("ggml-cpu-neon@028082ef8"),
             },
             "5eed5eed5eed5eed",
-            32_768,
+            &[32_768],
             &slots,
             &RateTracker::default(),
             0,

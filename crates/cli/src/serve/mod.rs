@@ -7,9 +7,10 @@
 //! KV+GDN cache reuse, Qwen3.8 ChatML + `<think>` + tool calling, SSE streaming, and lossless
 //! MTP + n-gram speculative decoding.
 
+use std::cmp::Reverse;
 use std::collections::VecDeque;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -44,16 +45,22 @@ mod slot;
 #[cfg(test)]
 mod tests;
 
-use http::write_json_response;
+use http::{AuthPolicy, write_json_response};
 use routes::handle_connection;
+use sched::{
+    ClassPriority, ClientClasses, PinRefusal, SlotChoice, TaskFit, larger_free_slot, outgrows_slot,
+    reserve_defers, select_whole_prefix,
+};
 use signals::{ChainRequest, PublishedSlot, RateTracker, SlotState};
 use slot::{
-    Admission, AdmitError, GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId,
-    SlotConflict, SlotEngine, SlotPin, SlotSettings, StepStatus, StreamDelta,
+    Admission, GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotConflict,
+    SlotEngine, SlotPin, SlotSettings, StepStatus, StreamDelta,
 };
 
 const MAX_CONCURRENT_CONNS: usize = 64;
 const MAX_QUEUED_JOBS: usize = 16;
+const MAX_AUTH_FILE_BYTES: usize = 1024 * 1024;
+const DEFAULT_CTX_SLOT_HEADROOM: usize = 4096;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -149,7 +156,6 @@ impl DefaultSamplingConfig {
 }
 
 /// Immutable server configuration shared across connection handler threads.
-#[derive(Debug)]
 struct ServerConfig {
     model_alias: String,
     model_path_label: String,
@@ -161,10 +167,19 @@ struct ServerConfig {
     slot: SlotSettings,
     /// Conversations decoded at once (`--parallel`).
     parallel: usize,
+    /// Per-slot context windows (`slots_n_ctx.len() == parallel`, `max == slot.max_seq_len`).
+    slots_n_ctx: Box<[usize]>,
+    /// True iff `--ctx-per-slot` was explicitly configured (`GET /props` includes `slots_n_ctx`).
+    ctx_per_slot_configured: bool,
+    /// Expected output headroom (`--ctx-per-slot-headroom`) when a request omits `max_tokens`.
+    ctx_slot_headroom: usize,
+    /// Free slots kept for the top client class (`--slot-reserve` / `FWE_SLOT_RESERVE`).
+    slot_reserve: usize,
     default_max_tokens: usize,
     /// Sampling defaults every request field left unset falls back to.
     default_sampling: DefaultSamplingConfig,
-    api_key: Option<String>,
+    /// Multi-key authentication and client-class priority policy (redacted in `Debug`).
+    auth: AuthPolicy,
     /// Optional fleet salt for the prefix-chain digest (`§Prefix chain`): keyed BLAKE3
     /// when set, so one deployment's chain hashes are not comparable across fleets.
     signals_salt: Option<[u8; 32]>,
@@ -177,16 +192,51 @@ struct ServerConfig {
     endpoint_metrics: bool,
 }
 
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("model_alias", &self.model_alias)
+            .field("model_path_label", &self.model_path_label)
+            .field("model_weights", &self.model_weights)
+            .field("order_id", &self.order_id)
+            .field("slot", &self.slot)
+            .field("parallel", &self.parallel)
+            .field("slots_n_ctx", &self.slots_n_ctx)
+            .field("ctx_per_slot_configured", &self.ctx_per_slot_configured)
+            .field("ctx_slot_headroom", &self.ctx_slot_headroom)
+            .field("slot_reserve", &self.slot_reserve)
+            .field("default_max_tokens", &self.default_max_tokens)
+            .field("default_sampling", &self.default_sampling)
+            .field("auth", &self.auth)
+            .field(
+                "signals_salt",
+                &self.signals_salt.as_ref().map(|_| "<redacted>"),
+            )
+            .field("instance", &self.instance)
+            .field("static_dir", &self.static_dir)
+            .field("created_unix", &self.created_unix)
+            .field("endpoint_metrics", &self.endpoint_metrics)
+            .finish()
+    }
+}
+
 enum StreamEvent {
     Delta(StreamDelta),
     /// The request's pin was refused at admission (`§Slot pinning`): the worker admitted
     /// nothing. Always sent before any delta, so the HTTP side can still answer 409.
     Refused(SlotConflict),
+    /// No unreserved or fitting slot can serve the request; answered with 503 before any delta.
+    Unavailable(String),
     Finished(Result<GenerationOutcome, String>),
 }
 
 struct InferenceJob {
     request: GenerationRequest,
+    /// Explicit token cap requested by the client (`None` when falling back to server default,
+    /// so [`sched::n_ctx_need`] uses `ctx_slot_headroom`).
+    requested_max_tokens: Option<usize>,
+    /// Authenticated client-class priority (`0` when auth or classes are off).
+    priority: ClassPriority,
     /// The request's prefix-chain context, `None` when the request cannot identify a
     /// resident cache (raw completions, renders that are not prefix-stable, ambiguous
     /// numbers).
@@ -273,10 +323,230 @@ impl Drop for ConnGuard<'_> {
     }
 }
 
+/// Reads a small configuration file (API keys or client classes) bounded by
+/// [`MAX_AUTH_FILE_BYTES`] so a misplaced path cannot exhaust memory.
+fn read_bounded_utf8_file(path: &Path, flag: &str) -> Result<String, String> {
+    let file = File::open(path)
+        .map_err(|err| format!("cannot open {flag} `{}`: {err}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_AUTH_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("cannot read {flag} `{}`: {err}", path.display()))?;
+    if bytes.len() > MAX_AUTH_FILE_BYTES {
+        return Err(format!(
+            "{flag} `{}` exceeds {MAX_AUTH_FILE_BYTES}-byte limit",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{flag} `{}` is not valid UTF-8", path.display()))
+}
+
+/// Splits a comma-separated key list (`--api-key` or `--api-key-env`), trimming whitespace
+/// around each entry and rejecting lists that yield zero non-empty keys.
+fn parse_comma_keys(raw: &str, source: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for piece in raw.split(',') {
+        let trimmed = piece.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+            return Err(format!("{source} contains control characters"));
+        }
+        out.push(trimmed.to_owned());
+    }
+    if out.is_empty() {
+        return Err(format!("{source} contains no non-empty API keys"));
+    }
+    Ok(out)
+}
+
+/// Loads one-key-per-line `--api-key-file` (`#` starts a comment line; blank lines are skipped).
+/// Refuses an empty key file so authentication is never disabled silently.
+fn load_api_key_file(path: &Path) -> Result<Vec<String>, String> {
+    let text = read_bounded_utf8_file(path, "--api-key-file")?;
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+            return Err(format!(
+                "--api-key-file `{}` contains control characters",
+                path.display()
+            ));
+        }
+        keys.push(trimmed.to_owned());
+    }
+    if keys.is_empty() {
+        return Err(format!(
+            "--api-key-file `{}` contains no API keys",
+            path.display()
+        ));
+    }
+    Ok(keys)
+}
+
+/// Resolves the server's [`AuthPolicy`] from `--api-key`, `--api-key-file`, `--api-key-env`
+/// (or default `FWE_API_KEY` when no explicit key flag was given), and `--client-classes`
+/// (or `FWE_CLIENT_CLASSES`).
+fn resolve_auth_policy(
+    raw_api_keys: &[String],
+    api_key_files: &[PathBuf],
+    api_key_env: Option<&str>,
+    client_classes_path: Option<&Path>,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<AuthPolicy, String> {
+    let mut keys = Vec::new();
+    for raw in raw_api_keys {
+        keys.extend(parse_comma_keys(raw, "--api-key")?);
+    }
+    for path in api_key_files {
+        keys.extend(load_api_key_file(path)?);
+    }
+    if let Some(var_name) = api_key_env {
+        let val = env_lookup(var_name).ok_or_else(|| {
+            format!("environment variable `{var_name}` required by --api-key-env is not set")
+        })?;
+        keys.extend(parse_comma_keys(
+            &val,
+            &format!("environment variable `{var_name}`"),
+        )?);
+    } else if raw_api_keys.is_empty()
+        && api_key_files.is_empty()
+        && let Some(val) = env_lookup("FWE_API_KEY")
+        && !val.trim().is_empty()
+    {
+        keys.extend(parse_comma_keys(
+            &val,
+            "environment variable `FWE_API_KEY`",
+        )?);
+    }
+
+    let resolved_classes_path: Option<PathBuf> = match client_classes_path {
+        Some(p) => {
+            if p.as_os_str().is_empty() {
+                return Err("--client-classes path must not be empty".to_owned());
+            }
+            Some(p.to_path_buf())
+        }
+        None => env_lookup("FWE_CLIENT_CLASSES")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    };
+    let classes = match resolved_classes_path {
+        Some(path) => {
+            let text = read_bounded_utf8_file(&path, "--client-classes")?;
+            ClientClasses::parse(&text)
+                .map_err(|err| format!("--client-classes `{}`: {err}", path.display()))?
+        }
+        None => ClientClasses::default(),
+    };
+    AuthPolicy::new(keys, classes)
+}
+
+/// Parses `--ctx-per-slot N0,N1,...` into validated per-slot context sizes (`>= 16` each).
+fn parse_ctx_per_slot_arg(raw: &str) -> Result<Vec<usize>, String> {
+    if raw.trim().is_empty() {
+        return Err("--ctx-per-slot requires at least one context size".to_owned());
+    }
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(format!("invalid empty entry in --ctx-per-slot `{raw}`"));
+        }
+        let n: usize = trimmed
+            .parse()
+            .map_err(|_| format!("invalid context size `{trimmed}` in --ctx-per-slot"))?;
+        if n < 16 {
+            return Err(format!("every --ctx-per-slot value must be >= 16, got {n}"));
+        }
+        out.push(n);
+    }
+    Ok(out)
+}
+
+/// Validated slot count and per-slot context table resolved from CLI flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedSlotLayout {
+    max_seq_len: usize,
+    parallel: usize,
+    slots_n_ctx: Box<[usize]>,
+    ctx_per_slot_configured: bool,
+}
+
+/// Resolves [`ResolvedSlotLayout`] from `--max-seq-len`, `--parallel`, and `--ctx-per-slot`.
+fn resolve_slot_layout(
+    max_seq_len: usize,
+    max_seq_len_explicit: bool,
+    parallel: usize,
+    parallel_explicit: bool,
+    ctx_per_slot_arg: Option<&str>,
+) -> Result<ResolvedSlotLayout, String> {
+    if let Some(raw) = ctx_per_slot_arg {
+        if max_seq_len_explicit {
+            return Err("cannot combine --ctx-per-slot with --max-seq-len".to_owned());
+        }
+        let list = parse_ctx_per_slot_arg(raw)?;
+        if parallel_explicit && parallel != list.len() {
+            return Err(format!(
+                "--ctx-per-slot has {} values, --parallel is {parallel}",
+                list.len()
+            ));
+        }
+        let resolved_parallel = list.len();
+        let resolved_max = list.iter().copied().max().unwrap_or(16);
+        Ok(ResolvedSlotLayout {
+            max_seq_len: resolved_max,
+            parallel: resolved_parallel,
+            slots_n_ctx: list.into_boxed_slice(),
+            ctx_per_slot_configured: true,
+        })
+    } else {
+        if max_seq_len < 16 {
+            return Err("--max-seq-len must be >= 16".to_owned());
+        }
+        if parallel == 0 {
+            return Err("--parallel must be >= 1".to_owned());
+        }
+        Ok(ResolvedSlotLayout {
+            max_seq_len,
+            parallel,
+            slots_n_ctx: vec![max_seq_len; parallel].into_boxed_slice(),
+            ctx_per_slot_configured: false,
+        })
+    }
+}
+
+/// Resolves `--slot-reserve` or `FWE_SLOT_RESERVE` (default `0`).
+fn resolve_slot_reserve(
+    slot_reserve_arg: Option<usize>,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<usize, String> {
+    if let Some(reserve) = slot_reserve_arg {
+        return Ok(reserve);
+    }
+    match env_lookup("FWE_SLOT_RESERVE") {
+        None => Ok(0),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(0);
+            }
+            trimmed.parse::<usize>().map_err(|_| {
+                format!("invalid FWE_SLOT_RESERVE `{trimmed}` (expected integer >= 0)")
+            })
+        }
+    }
+}
+
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key-env VAR] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -284,6 +554,10 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut alias: Option<String> = None;
     let mut threads: usize = crate::DEFAULT_CPU_THREADS;
     let mut max_seq_len: usize = 32768;
+    let mut max_seq_len_explicit = false;
+    let mut ctx_per_slot_arg: Option<String> = None;
+    let mut ctx_slot_headroom: usize = DEFAULT_CTX_SLOT_HEADROOM;
+    let mut slot_reserve_arg: Option<usize> = None;
     let mut kv_precision: Option<KvPrecision> = None;
     let mut gpu_vram_mib: u64 = 0;
     let mut fpga_dev: Option<String> = None;
@@ -296,11 +570,15 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut no_cuda_qsa = false;
     let mut spec_ngram: usize = 0;
     let mut spec_draft_max: Option<usize> = None;
+    let mut raw_api_keys: Vec<String> = Vec::new();
+    let mut api_key_files: Vec<PathBuf> = Vec::new();
     let mut api_key_env: Option<String> = None;
+    let mut client_classes_path: Option<PathBuf> = None;
     let mut signals_salt_env: Option<String> = None;
     let mut static_dir: Option<PathBuf> = None;
     let mut default_max_tokens: usize = 4096;
     let mut parallel: usize = 1;
+    let mut parallel_explicit = false;
     let mut endpoint_metrics = false;
     let mut default_sampling = DefaultSamplingConfig::default();
     let mut expert_store: Option<String> = None;
@@ -335,6 +613,30 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                     .get(i)
                     .ok_or("--max-seq-len requires a value")?
                     .parse()?;
+                max_seq_len_explicit = true;
+            }
+            "--ctx-per-slot" => {
+                i += 1;
+                ctx_per_slot_arg = Some(
+                    args.get(i)
+                        .ok_or("--ctx-per-slot requires a value")?
+                        .clone(),
+                );
+            }
+            "--ctx-per-slot-headroom" => {
+                i += 1;
+                ctx_slot_headroom = args
+                    .get(i)
+                    .ok_or("--ctx-per-slot-headroom requires a value")?
+                    .parse()?;
+            }
+            "--slot-reserve" => {
+                i += 1;
+                slot_reserve_arg = Some(
+                    args.get(i)
+                        .ok_or("--slot-reserve requires a value")?
+                        .parse()?,
+                );
             }
             "--kv" => {
                 i += 1;
@@ -411,10 +713,27 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             "--parallel" => {
                 i += 1;
                 parallel = args.get(i).ok_or("--parallel requires a value")?.parse()?;
+                parallel_explicit = true;
+            }
+            "--api-key" => {
+                i += 1;
+                raw_api_keys.push(args.get(i).ok_or("--api-key requires a value")?.clone());
+            }
+            "--api-key-file" => {
+                i += 1;
+                api_key_files.push(PathBuf::from(
+                    args.get(i).ok_or("--api-key-file requires a value")?,
+                ));
             }
             "--api-key-env" => {
                 i += 1;
                 api_key_env = Some(args.get(i).ok_or("--api-key-env requires a value")?.clone());
+            }
+            "--client-classes" => {
+                i += 1;
+                client_classes_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--client-classes requires a value")?,
+                ));
             }
             "--signals-salt-env" => {
                 i += 1;
@@ -548,16 +867,23 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     if threads == 0 {
         return Err("--threads must be >= 1".into());
     }
-    if max_seq_len < 16 {
-        return Err("--max-seq-len must be >= 16".into());
-    }
+    let ResolvedSlotLayout {
+        max_seq_len,
+        parallel,
+        slots_n_ctx,
+        ctx_per_slot_configured,
+    } = resolve_slot_layout(
+        max_seq_len,
+        max_seq_len_explicit,
+        parallel,
+        parallel_explicit,
+        ctx_per_slot_arg.as_deref(),
+    )?;
+    let slot_reserve = resolve_slot_reserve(slot_reserve_arg, |k| std::env::var(k).ok())?;
     if default_max_tokens == 0 {
         return Err("--default-max-tokens must be >= 1".into());
     }
     default_sampling.validate()?;
-    if parallel == 0 {
-        return Err("--parallel must be >= 1".into());
-    }
     if parallel > 1 && gpu_vram_mib > 0 {
         return Err(
             "--parallel above 1 needs host-resident conversation state, but \
@@ -615,22 +941,13 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         )?),
         _ => None,
     };
-    let api_key = match api_key_env {
-        Some(var_name) => {
-            let val = std::env::var(&var_name).map_err(|_| {
-                format!("environment variable `{var_name}` required by --api-key-env is not set")
-            })?;
-            let trimmed = val.trim().to_owned();
-            if trimmed.is_empty() {
-                return Err(format!("environment variable `{var_name}` is empty").into());
-            }
-            Some(trimmed)
-        }
-        None => std::env::var("FWE_API_KEY")
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty()),
-    };
+    let auth = resolve_auth_policy(
+        &raw_api_keys,
+        &api_key_files,
+        api_key_env.as_deref(),
+        client_classes_path.as_deref(),
+        |k| std::env::var(k).ok(),
+    )?;
     let signals_salt = match signals_salt_env {
         Some(var_name) => {
             let val = std::env::var(&var_name).map_err(|_| {
@@ -726,10 +1043,12 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             load_secs,
             resolved_kv,
             &format!(
-                "alias={model_alias}, dialect={} (tool_tag={}), ctx={max_seq_len}, parallel={parallel}, mtp={use_mtp}, ngram={spec_ngram}, auth={}",
+                "alias={model_alias}, dialect={} (tool_tag={}), ctx={max_seq_len}, parallel={parallel}, mtp={use_mtp}, ngram={spec_ngram}, auth={}, auth_keys={}, classes_top={}, reserve={slot_reserve}",
                 dialect.id(),
                 dialect.tool_call_grammar().open_tag(),
-                api_key.is_some()
+                auth.is_enabled(),
+                auth.key_count(),
+                auth.classes().top(),
             ),
         )
     );
@@ -738,6 +1057,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     eprintln!("fwe serve listening on http://{}", listener.local_addr()?);
 
     let tokenizer = Arc::new(tokenizer);
+    let slot_contexts_for_engine = slots_n_ctx.clone();
     let cfg = ServerConfig {
         model_alias,
         model_path_label,
@@ -750,9 +1070,13 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             spec_draft_max,
         },
         parallel,
+        slots_n_ctx,
+        ctx_per_slot_configured,
+        ctx_slot_headroom,
+        slot_reserve,
         default_max_tokens,
         default_sampling,
-        api_key,
+        auth,
         signals_salt,
         instance: server_instance()?,
         static_dir: canonical_static,
@@ -762,13 +1086,13 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let settings = cfg.slot;
     let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tokenizer), dialect)?;
     // The engine stays on this thread, the one that initialized the CUDA context.
-    let mut slot = ModelSlot::new(
+    let mut slot = ModelSlot::with_slot_contexts(
         engine,
         settings,
         tokenizer,
         vocab_size,
         stop_token_ids,
-        parallel,
+        &slot_contexts_for_engine,
     )?;
     run_slot_worker(&mut slot, &shared, &jobs);
     Ok(())
@@ -919,19 +1243,25 @@ impl ActiveJob {
 /// was full.
 const STALLED_ROUND_PAUSE: Duration = Duration::from_millis(1);
 
-/// Admits one job into the engine on the caller's behalf: the job's ticket is dropped (it no
-/// longer counts as waiting), a cancelled request is dropped unread, an admission is
-/// published and takes a conversation, and a refused pin or an engine error goes to the
-/// client as the request's answer (`§Slot pinning`).
-fn admit_job(
+/// One deferred unpinned request in the worker's class-ordered wait list.
+struct WaitingJob {
+    arrival_seq: u64,
+    job: InferenceJob,
+}
+
+/// Evaluates and admits or refuses a pinned request immediately (`§Slot pinning`), dropping
+/// its [`QueueTicket`] so it never enters the deferred wait list.
+fn admit_pinned_job(
     engine: &mut dyn SlotEngine,
     shared: &SharedState,
     job: InferenceJob,
+    arrival_seq: u64,
     active: &mut Vec<ActiveJob>,
-    free: &mut usize,
 ) {
     let InferenceJob {
         request,
+        requested_max_tokens,
+        priority,
         chain,
         pin,
         cancel,
@@ -942,10 +1272,86 @@ fn admit_job(
     if cancel.load(Ordering::Acquire) {
         return;
     }
-    match engine.admit(request, pin) {
+    let choice = {
+        let infos = engine.slot_infos();
+        select_whole_prefix(
+            &infos,
+            &TaskFit {
+                pin,
+                prompt_tokens: &request.prompt_tokens,
+                n_predict: requested_max_tokens,
+            },
+            shared.cfg.ctx_slot_headroom,
+            shared.cfg.auth.classes(),
+            priority,
+        )
+    };
+    match choice {
+        SlotChoice::Run(plan) => {
+            let prompt_len = request.prompt_tokens.len();
+            match engine.admit_at(plan.id_slot, request, priority, arrival_seq) {
+                Ok(Admission { seq, epoch }) => {
+                    publish_admission(shared, seq, epoch, prompt_len);
+                    active.push(ActiveJob {
+                        seq: Some(seq),
+                        cancel,
+                        event_tx,
+                        backlog: VecDeque::new(),
+                        busy_rounds: 0,
+                        busy_sum: 0,
+                        chain,
+                        published: RequestPhase::Prefill,
+                        content: String::new(),
+                        reasoning: String::new(),
+                    });
+                }
+                Err(err) => {
+                    let _ = event_tx.send(StreamEvent::Finished(Err(err.to_string())));
+                }
+            }
+        }
+        SlotChoice::Refused(PinRefusal::Conflict(conflict)) => {
+            let _ = event_tx.send(StreamEvent::Refused(conflict));
+        }
+        SlotChoice::Refused(PinRefusal::NoSuchSlot(id)) => {
+            let _ = event_tx.send(StreamEvent::Finished(Err(format!(
+                "fwe_slot.id {id} does not exist"
+            ))));
+        }
+        SlotChoice::Wait => {
+            let _ = event_tx.send(StreamEvent::Unavailable("no slot available".to_owned()));
+        }
+    }
+}
+
+/// Admits an unpinned job into `target_seq` selected by [`select_whole_prefix`], dropping its
+/// [`QueueTicket`].
+fn admit_planned_job(
+    engine: &mut dyn SlotEngine,
+    shared: &SharedState,
+    target_seq: SeqId,
+    job: InferenceJob,
+    arrival_seq: u64,
+    active: &mut Vec<ActiveJob>,
+) {
+    let InferenceJob {
+        request,
+        requested_max_tokens: _,
+        priority,
+        chain,
+        pin: _,
+        cancel,
+        event_tx,
+        ticket,
+    } = job;
+    drop(ticket);
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+    let prompt_len = request.prompt_tokens.len();
+    match engine.admit_at(target_seq, request, priority, arrival_seq) {
         Ok(Admission { seq, epoch }) => {
-            publish_admission(shared, seq, epoch);
-            *free -= 1;
+            publish_admission(shared, seq, epoch, prompt_len);
             active.push(ActiveJob {
                 seq: Some(seq),
                 cancel,
@@ -959,28 +1365,75 @@ fn admit_job(
                 reasoning: String::new(),
             });
         }
-        // A refused pin admits nothing: no capacity taken, no publication, the
-        // conflict goes to the client as its answer (`§Slot pinning`).
-        Err(AdmitError::Conflict(conflict)) => {
-            let _ = event_tx.send(StreamEvent::Refused(conflict));
-        }
         Err(err) => {
             let _ = event_tx.send(StreamEvent::Finished(Err(err.to_string())));
         }
     }
 }
 
+/// Moves generating conversations that filled their slot (`outgrows_slot`) into the smallest
+/// larger free unreserved slot (`larger_free_slot`) before newly waiting requests take free
+/// slots. When no larger slot is free (or the remaining free slots are reserved for a higher
+/// class), the conversation stays put and finishes cleanly at its slot's `n_ctx` boundary.
+fn move_outgrown_conversations(
+    engine: &mut dyn SlotEngine,
+    shared: &SharedState,
+    active: &mut [ActiveJob],
+) {
+    for job in active.iter_mut() {
+        let Some(cur_seq) = job.seq else {
+            continue;
+        };
+        let dst_opt = {
+            let infos = engine.slot_infos();
+            if !infos
+                .iter()
+                .find(|s| s.id == cur_seq)
+                .is_some_and(outgrows_slot)
+            {
+                None
+            } else {
+                larger_free_slot(
+                    &infos,
+                    cur_seq,
+                    shared.cfg.slot_reserve,
+                    shared.cfg.auth.classes(),
+                )
+            }
+        };
+        if let Some(dst_seq) = dst_opt
+            && let Ok(Admission { seq, epoch }) = engine.move_conversation(cur_seq, dst_seq)
+        {
+            job.seq = Some(seq);
+            publish_slot_state(
+                shared,
+                cur_seq,
+                SlotState::Idle(None),
+                engine.resident_len(cur_seq),
+            );
+            publish_slot_admission_state(
+                shared,
+                seq,
+                epoch,
+                busy_state(job.published),
+                engine.resident_len(seq),
+            );
+        }
+    }
+}
+
 /// Runs queued jobs on `engine` until every job sender is gone.
 ///
-/// Admits jobs while the engine has a free conversation, then gives every admitted
-/// conversation one step per round, so up to `capacity()` requests decode interleaved. Waits
-/// for a job only when nothing is admitted and none is waiting. A pinned request is examined
-/// the moment it is read: it is admitted to its slot or refused with the conflict, never
-/// held for capacity (`§Slot pinning`). An unpinned request that arrives while every
-/// conversation is busy is held in `waiting`, still counted by `queue_depth` through its
-/// ticket, and admitted in arrival order once one frees. A client that reads slowly holds
-/// back only its own conversation: its events queue in the job, and the conversation is not
-/// stepped until they are delivered. However the worker exits, the server is marked draining.
+/// Admits jobs through [`select_whole_prefix`] and [`reserve_defers`], then gives every
+/// admitted conversation one step per round, so up to `capacity()` requests decode
+/// interleaved. A pinned request is examined the moment it is read: it is admitted to its
+/// slot or refused with the conflict, never held (`§Slot pinning`). Unpinned requests that
+/// cannot run yet — because every fitting slot is busy, or because the remaining free slots
+/// are reserved for the top client class — stay in `waiting` ordered by highest
+/// [`ClassPriority`] first and arrival order second, keeping their [`QueueTicket`] so both
+/// `queue_depth` and `llamacpp:requests_deferred` count them. When a large waiting request
+/// needs a busy larger slot while smaller slots are free, later smaller requests bypass it
+/// into the smaller free slots without head-of-line blocking.
 fn run_slot_worker(
     engine: &mut dyn SlotEngine,
     shared: &SharedState,
@@ -988,19 +1441,12 @@ fn run_slot_worker(
 ) {
     let _drain = DrainOnExit(&shared.draining);
     let mut active: Vec<ActiveJob> = Vec::with_capacity(engine.capacity());
-    // Unpinned requests that arrived while every conversation was busy, in arrival order;
-    // each still holds its queue ticket, so `queue_depth` keeps counting it.
-    let mut waiting: VecDeque<InferenceJob> = VecDeque::new();
+    let mut waiting: Vec<WaitingJob> = Vec::new();
+    let mut next_arrival_seq: u64 = 0;
     let mut open = true;
     loop {
-        let admitted = active.iter().filter(|job| job.seq.is_some()).count();
-        let mut free = engine.capacity().saturating_sub(admitted);
-        while free > 0 {
-            let Some(job) = waiting.pop_front() else {
-                break;
-            };
-            admit_job(engine, shared, job, &mut active, &mut free);
-        }
+        waiting.retain(|w| !w.job.cancel.load(Ordering::Acquire));
+
         while open {
             let next = if active.is_empty() && waiting.is_empty() {
                 jobs.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
@@ -1015,16 +1461,107 @@ fn run_slot_worker(
                     break;
                 }
             };
-            // A pinned request gets its answer now whatever the capacity; an unpinned one is
-            // held only while no conversation is free, keeping its ticket.
-            if job.pin.is_none() && free == 0 {
-                waiting.push_back(job);
+            next_arrival_seq += 1;
+            if job.pin.is_some() {
+                move_outgrown_conversations(engine, shared, &mut active);
+                admit_pinned_job(engine, shared, job, next_arrival_seq, &mut active);
                 continue;
             }
-            admit_job(engine, shared, job, &mut active, &mut free);
+            if reserve_defers(
+                false,
+                engine.capacity(),
+                shared.cfg.slot_reserve,
+                job.priority,
+                shared.cfg.auth.classes(),
+            ) {
+                let _ = job.event_tx.send(StreamEvent::Unavailable(
+                    "no slot available for client class".to_owned(),
+                ));
+                continue;
+            }
+            let pos = waiting.partition_point(|w| {
+                (Reverse(w.job.priority), w.arrival_seq)
+                    <= (Reverse(job.priority), next_arrival_seq)
+            });
+            waiting.insert(
+                pos,
+                WaitingJob {
+                    arrival_seq: next_arrival_seq,
+                    job,
+                },
+            );
         }
+
+        move_outgrown_conversations(engine, shared, &mut active);
+
+        let mut idx = 0usize;
+        while idx < waiting.len() {
+            if waiting[idx].job.cancel.load(Ordering::Acquire) {
+                waiting.remove(idx);
+                continue;
+            }
+            let choice = {
+                let infos = engine.slot_infos();
+                let n_free = infos.iter().filter(|s| !s.is_busy()).count();
+                if n_free == 0 {
+                    break;
+                }
+                if reserve_defers(
+                    false,
+                    n_free,
+                    shared.cfg.slot_reserve,
+                    waiting[idx].job.priority,
+                    shared.cfg.auth.classes(),
+                ) {
+                    // `waiting` is sorted descending by priority, so every subsequent
+                    // entry also has `priority < classes.top()`.
+                    break;
+                }
+                select_whole_prefix(
+                    &infos,
+                    &TaskFit {
+                        pin: None,
+                        prompt_tokens: &waiting[idx].job.request.prompt_tokens,
+                        n_predict: waiting[idx].job.requested_max_tokens,
+                    },
+                    shared.cfg.ctx_slot_headroom,
+                    shared.cfg.auth.classes(),
+                    waiting[idx].job.priority,
+                )
+            };
+            match choice {
+                SlotChoice::Run(plan) => {
+                    let w = waiting.remove(idx);
+                    admit_planned_job(
+                        engine,
+                        shared,
+                        plan.id_slot,
+                        w.job,
+                        w.arrival_seq,
+                        &mut active,
+                    );
+                }
+                SlotChoice::Wait => {
+                    idx += 1;
+                }
+                SlotChoice::Refused(_) => {
+                    let w = waiting.remove(idx);
+                    let _ = w
+                        .job
+                        .event_tx
+                        .send(StreamEvent::Unavailable("no slot available".to_owned()));
+                }
+            }
+        }
+
         if active.is_empty() {
-            if open || !waiting.is_empty() {
+            for w in waiting.drain(..) {
+                let _ = w
+                    .job
+                    .event_tx
+                    .send(StreamEvent::Unavailable("no slot available".to_owned()));
+            }
+            if open {
                 continue;
             }
             return;
@@ -1068,7 +1605,12 @@ fn run_slot_worker(
                         }
                         if phase != job.published {
                             job.published = phase;
-                            publish_slot_state(shared, seq, busy_state(phase));
+                            publish_slot_state(
+                                shared,
+                                seq,
+                                busy_state(phase),
+                                engine.resident_len(seq),
+                            );
                         }
                     }
                     job.flush();
@@ -1096,7 +1638,12 @@ fn run_slot_worker(
                 }),
                 Err(_) => None,
             };
-            publish_slot_state(shared, seq, SlotState::Idle(resident));
+            publish_slot_state(
+                shared,
+                seq,
+                SlotState::Idle(resident),
+                engine.resident_len(seq),
+            );
             if let Ok(out) = &outcome {
                 record_rates(shared, out, round_decoding, job.busy_rounds, job.busy_sum);
             }
@@ -1131,21 +1678,35 @@ fn busy_state(phase: RequestPhase) -> SlotState {
 /// Replaces conversation `seq`'s published snapshot with its admission epoch and the
 /// prefill state in one lock write: the epoch changes on every admission to the slot and
 /// never otherwise (`§Slot pinning`).
-fn publish_admission(shared: &SharedState, seq: SeqId, epoch: u64) {
+fn publish_admission(shared: &SharedState, seq: SeqId, epoch: u64, n_tokens: usize) {
+    publish_slot_admission_state(shared, seq, epoch, SlotState::Prefill, n_tokens);
+}
+
+/// Replaces conversation `seq`'s published snapshot with a new admission epoch, `state`,
+/// and `n_tokens` in one lock write.
+fn publish_slot_admission_state(
+    shared: &SharedState,
+    seq: SeqId,
+    epoch: u64,
+    state: SlotState,
+    n_tokens: usize,
+) {
     if let Some(slot) = shared.slots.get(seq) {
         *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = PublishedSlot {
             epoch,
-            state: SlotState::Prefill,
+            state,
+            n_tokens,
         };
     }
 }
 
-/// Replaces conversation `seq`'s published state, keeping its epoch: the one lock write
-/// of each state change.
-fn publish_slot_state(shared: &SharedState, seq: SeqId, state: SlotState) {
+/// Replaces conversation `seq`'s published state and `n_tokens`, keeping its epoch: the
+/// one lock write of each state change.
+fn publish_slot_state(shared: &SharedState, seq: SeqId, state: SlotState, n_tokens: usize) {
     if let Some(slot) = shared.slots.get(seq) {
         let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         slot.state = state;
+        slot.n_tokens = n_tokens;
     }
 }
 
