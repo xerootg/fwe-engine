@@ -26,6 +26,7 @@ use crate::call_trace::CallTrace;
 use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
 use crate::glm5_expert_store::{CheckedExpertStore, ExpertStoreOptions, ExpertStoreStats};
 use crate::glm5_model::{Glm5GgufModel, Glm5TensorRole};
+use crate::qwen3next_model::Qwen3NextGgufModel;
 use crate::qwen4_model::Qwen4GgufModel;
 
 /// Per-column committed-logits observer callback used during speculative batch verification.
@@ -1711,6 +1712,65 @@ impl ModelLoader for Glm5Loader {
     }
 }
 
+/// Loader for Qwen3-Next (`general.architecture == "qwen3next"`) single-file or sharded GGUFs.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Qwen3NextLoader;
+
+impl ModelLoader for Qwen3NextLoader {
+    fn architecture(&self) -> &'static str {
+        "qwen3next"
+    }
+
+    fn supports_expert_store(&self) -> bool {
+        true
+    }
+
+    fn load(
+        &self,
+        checkpoint: ModelCheckpoint,
+        args: &ModelLoadArgs<'_>,
+    ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
+        if args.gpu_vram_bytes > 0 {
+            return Err(
+                "GPU VRAM offload (`--gpu-vram-mib`) is not wired for architecture `qwen3next`"
+                    .into(),
+            );
+        }
+        match checkpoint {
+            ModelCheckpoint::Gguf(mut sharded) => {
+                let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
+                let model = Qwen3NextGgufModel::load(
+                    sharded,
+                    args.threads,
+                    args.expert_store,
+                    args.fpga_cfg,
+                )?;
+                let placement = model.compute_placement();
+                let runner = Qwen35Runner::new_boxed(
+                    model.trunk_config().clone(),
+                    args.max_seq_len,
+                    args.kv_precision,
+                )?;
+                let engine = Engine::new(model, runner, args.use_speculative)?;
+                Ok((tokenizer, Box::new(engine), placement))
+            }
+            ModelCheckpoint::Bundle(_) => {
+                Err("model bundle loading is not supported for architecture `qwen3next`".into())
+            }
+        }
+    }
+
+    fn inspect_gguf(
+        &self,
+        model_name: &str,
+        gguf: &ShardedGgufFile,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = gguf.extract_qwen3next_config()?;
+        crate::print_qwen3next_config(model_name, &cfg);
+        Ok(())
+    }
+}
+
 /// Ordered registry of [`ModelLoader`] implementations keyed by `general.architecture`.
 #[derive(Debug, Default)]
 pub(crate) struct ModelLoaderRegistry {
@@ -1729,6 +1789,7 @@ impl ModelLoaderRegistry {
         registry.register(Box::new(Qwen35Loader))?;
         registry.register(Box::new(Qwen4Loader))?;
         registry.register(Box::new(Glm5Loader))?;
+        registry.register(Box::new(Qwen3NextLoader))?;
         Ok(registry)
     }
 
@@ -2823,6 +2884,27 @@ pub(crate) mod tests {
         let glm5_sharded = ShardedGgufFile::open(&glm5_path)?;
         registry.inspect_gguf("tiny-glm5", &glm5_sharded)?;
 
+        let q3n_path = dir.path().join("auto_qwen3next.gguf");
+        crate::qwen3next_model::tests::write_tiny_qwen3next_gguf(&q3n_path)?;
+        let q3n_loaded = load_engine(
+            &q3n_path,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: None,
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
+        )?;
+        assert_eq!(q3n_loaded.engine.arch_label(), "qwen3next");
+        assert_eq!(q3n_loaded.kv_precision, KvPrecision::Q8_0);
+        let q3n_sharded = ShardedGgufFile::open(&q3n_path)?;
+        registry.inspect_gguf("tiny-qwen3next", &q3n_sharded)?;
+
         // 2. Unknown `general.architecture` (including whitespace-padded names) produces one error
         // naming every registered architecture on both `load_engine` and `inspect_gguf`.
         for bad_arch in ["unregistered_model", " qwen35 "] {
@@ -2855,7 +2937,7 @@ pub(crate) mod tests {
             assert_eq!(
                 load_err,
                 format!(
-                    "unsupported GGUF architecture `{bad_arch}` (known architectures: qwen35, qwen4exp, glm5-next)"
+                    "unsupported GGUF architecture `{bad_arch}` (known architectures: qwen35, qwen4exp, glm5-next, qwen3next)"
                 )
             );
 
@@ -3009,7 +3091,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             nope_err,
-            "unsupported GGUF architecture `nope` (known architectures: qwen35, qwen4exp, glm5-next, custom_arch)"
+            "unsupported GGUF architecture `nope` (known architectures: qwen35, qwen4exp, glm5-next, qwen3next, custom_arch)"
         );
 
         let custom_path = dir.path().join("custom_arch.gguf");

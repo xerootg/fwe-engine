@@ -30,6 +30,7 @@ pub mod aligned;
 pub mod bank;
 pub mod error;
 pub mod file;
+pub mod nvme_p2p;
 pub(crate) mod pool;
 pub mod region;
 pub mod rng;
