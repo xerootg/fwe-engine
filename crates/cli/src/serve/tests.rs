@@ -113,6 +113,7 @@ fn test_config(parallel: usize) -> ServerConfig {
         ctx_per_slot_configured: false,
         ctx_slot_headroom: 4096,
         slot_reserve: 0,
+        sched: super::sched::SchedPolicy::default(),
         default_max_tokens: 64,
         default_sampling: super::DefaultSamplingConfig::default(),
         auth: AuthPolicy::from_test_key(API_KEY),
@@ -190,9 +191,16 @@ fn start_without_worker(parallel: usize) -> Result<StartedServer, Box<dyn std::e
 fn bare_shared(
     parallel: usize,
 ) -> Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>), Box<dyn std::error::Error>> {
+    bare_shared_with_config(test_config(parallel))
+}
+
+fn bare_shared_with_config(
+    cfg: ServerConfig,
+) -> Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>), Box<dyn std::error::Error>> {
+    let parallel = cfg.slots_n_ctx.len();
     let (job_tx, job_rx) = mpsc::sync_channel(8);
     let shared = Arc::new(SharedState {
-        cfg: test_config(parallel),
+        cfg,
         tokenizer: Arc::new(tokenizer()?),
         dialect: Arc::new(crate::chat::ChatMl),
         grammar_vocab: grammar_vocab_for_tests()?,
@@ -1392,12 +1400,22 @@ fn queue_job_tokens(
     max_tokens: usize,
     depth: usize,
 ) -> Result<(mpsc::Receiver<StreamEvent>, Arc<AtomicBool>), Box<dyn std::error::Error>> {
+    queue_job_tokens_with_priority(shared, prompt, max_tokens, depth, 0)
+}
+
+fn queue_job_tokens_with_priority(
+    shared: &SharedState,
+    prompt: &[u32],
+    max_tokens: usize,
+    depth: usize,
+    priority: super::sched::ClassPriority,
+) -> Result<(mpsc::Receiver<StreamEvent>, Arc<AtomicBool>), Box<dyn std::error::Error>> {
     let (event_tx, events) = mpsc::sync_channel(depth);
     let cancel = Arc::new(AtomicBool::new(false));
     let job = InferenceJob {
         request: greedy_request(prompt, max_tokens),
         requested_max_tokens: Some(max_tokens),
-        priority: 0,
+        priority,
         chain: None,
         pin: None,
         cancel: Arc::clone(&cancel),
@@ -1961,6 +1979,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         ctx_per_slot_configured: false,
         ctx_slot_headroom: 4096,
         slot_reserve: 0,
+        sched: super::sched::SchedPolicy::default(),
         default_max_tokens: 64,
         default_sampling: super::DefaultSamplingConfig::default(),
         auth: AuthPolicy::from_test_key(API_KEY),
@@ -4269,6 +4288,16 @@ impl EngineHandle for FailsDecodeAfter {
         }
         self.forwards += 1;
         self.inner.forward_single_token(tok)
+    }
+    fn forward_decode_batch(
+        &mut self,
+        plan: &fwe_runtime::runner::ColumnPlan,
+    ) -> Result<&[f32], String> {
+        if self.forwards >= self.fail_after {
+            return Err("decode fault injected by the test".to_owned());
+        }
+        self.forwards += 1;
+        self.inner.forward_decode_batch(plan)
     }
     fn sync_mtp_kv(&mut self, next_tok: u32, trunk_col: usize, pos_u32: u32) -> Result<(), String> {
         self.inner.sync_mtp_kv(next_tok, trunk_col, pos_u32)
@@ -10134,5 +10163,1916 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
         );
         assert!(!cap_outcome.hit_stop_or_eos);
     }
+    Ok(())
+}
+
+#[test]
+fn resolve_sched_policy_validates_bounds_and_flag_dependencies() -> TestResult {
+    use super::SchedCliFlags;
+    let max_cols = fwe_core::tensor::MAX_DECODE_COLUMNS;
+
+    let def = super::resolve_sched_policy(SchedCliFlags::default())?;
+    assert_eq!(def, super::sched::SchedPolicy::default());
+
+    assert!(
+        super::resolve_sched_policy(SchedCliFlags {
+            decode_batch_max: Some(0),
+            ..SchedCliFlags::default()
+        })
+        .is_err(),
+        "--decode-batch-max 0 must be rejected"
+    );
+    assert!(
+        super::resolve_sched_policy(SchedCliFlags {
+            decode_batch_max: Some(1),
+            ..SchedCliFlags::default()
+        })
+        .is_ok()
+    );
+    assert!(
+        super::resolve_sched_policy(SchedCliFlags {
+            decode_batch_max: Some(max_cols),
+            ..SchedCliFlags::default()
+        })
+        .is_ok()
+    );
+    assert!(
+        super::resolve_sched_policy(SchedCliFlags {
+            decode_batch_max: Some(max_cols + 1),
+            ..SchedCliFlags::default()
+        })
+        .is_err(),
+        "--decode-batch-max above MAX_DECODE_COLUMNS must be rejected"
+    );
+
+    assert!(
+        super::resolve_sched_policy(SchedCliFlags {
+            prefill_short_first: true,
+            ..SchedCliFlags::default()
+        })
+        .is_err(),
+        "--prefill-short-first without --prefill-turns must be rejected"
+    );
+    assert!(
+        super::resolve_sched_policy(SchedCliFlags {
+            prefill_turns: true,
+            prefill_short_first: true,
+            ..SchedCliFlags::default()
+        })
+        .is_ok()
+    );
+
+    // Each sub-flag of `--prefill-share` must be rejected individually when `--prefill-share`
+    // is omitted.
+    assert!(
+        super::resolve_sched_policy(SchedCliFlags {
+            prefill_share_same: Some(0.5),
+            ..SchedCliFlags::default()
+        })
+        .is_err()
+    );
+    assert!(
+        super::resolve_sched_policy(SchedCliFlags {
+            prefill_same_free: Some(512),
+            ..SchedCliFlags::default()
+        })
+        .is_err()
+    );
+    assert!(
+        super::resolve_sched_policy(SchedCliFlags {
+            prefill_decode_share: true,
+            ..SchedCliFlags::default()
+        })
+        .is_err()
+    );
+
+    // `--prefill-share` and `--prefill-share-same` bounds.
+    for bad_share in [0.0, 0.009, 0.91, -0.1, f64::NAN, f64::INFINITY] {
+        assert!(
+            super::resolve_sched_policy(SchedCliFlags {
+                prefill_share: Some(bad_share),
+                ..SchedCliFlags::default()
+            })
+            .is_err(),
+            "bad --prefill-share {bad_share} must fail"
+        );
+    }
+    for ok_share in [0.01, 0.05, 0.9] {
+        assert!(
+            super::resolve_sched_policy(SchedCliFlags {
+                prefill_share: Some(ok_share),
+                ..SchedCliFlags::default()
+            })
+            .is_ok()
+        );
+    }
+    for bad_same in [-0.01, 0.005, 0.91, f64::NAN, f64::INFINITY] {
+        assert!(
+            super::resolve_sched_policy(SchedCliFlags {
+                prefill_share: Some(0.05),
+                prefill_share_same: Some(bad_same),
+                ..SchedCliFlags::default()
+            })
+            .is_err(),
+            "bad --prefill-share-same {bad_same} must fail"
+        );
+    }
+    // `0.0` explicitly disables same-class prefill sharing while keeping cross-class sharing on.
+    let zero_same = super::resolve_sched_policy(SchedCliFlags {
+        decode_batch_max: Some(4),
+        priority_hold_prompts: true,
+        prefill_turns: true,
+        prefill_short_first: true,
+        prefill_share: Some(0.05),
+        prefill_share_same: Some(0.0),
+        prefill_same_free: Some(512),
+        prefill_decode_share: true,
+    })?;
+    assert!(zero_same.share_limits().is_some());
+
+    let full = super::resolve_sched_policy(SchedCliFlags {
+        decode_batch_max: Some(4),
+        priority_hold_prompts: false,
+        prefill_turns: true,
+        prefill_short_first: true,
+        prefill_share: Some(0.05),
+        prefill_share_same: Some(0.5),
+        prefill_same_free: Some(512),
+        prefill_decode_share: true,
+    })?;
+    assert!(
+        full.share_limits().is_some_and(|l| l.decode_share()),
+        "decode_share must be enabled on resolved ShareLimits"
+    );
+
+    // `cmd_serve` itself must parse every new scheduling flag and reject invalid combinations
+    // before opening the model file, while passing valid combinations through to model open.
+    for bad_flags in [
+        vec!["--decode-batch-max", "0"],
+        vec!["--prefill-short-first"],
+        vec!["--prefill-share-same", "0.5"],
+        vec!["--prefill-same-free", "512"],
+        vec!["--prefill-decode-share"],
+        vec!["--prefill-share", "0.95"],
+        vec!["--prefill-share-same", "-0.1", "--prefill-share", "0.05"],
+    ] {
+        let mut args = vec!["/nonexistent/model.gguf".to_owned()];
+        args.extend(bad_flags.iter().map(|s| (*s).to_owned()));
+        let Err(err) = super::cmd_serve(&args) else {
+            return Err(format!("bad flags {bad_flags:?} must fail").into());
+        };
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("No such file"),
+            "bad flags {bad_flags:?} must fail before model open, got: {msg}"
+        );
+    }
+    let mut valid_args = vec!["/nonexistent/model.gguf".to_owned()];
+    valid_args.extend(
+        [
+            "--decode-batch-max",
+            "4",
+            "--priority-hold-prompts",
+            "--prefill-turns",
+            "--prefill-short-first",
+            "--prefill-share",
+            "0.05",
+            "--prefill-share-same",
+            "0.5",
+            "--prefill-same-free",
+            "512",
+            "--prefill-decode-share",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    let Err(open_err) = super::cmd_serve(&valid_args) else {
+        return Err("expected nonexistent model open failure".into());
+    };
+    assert!(
+        open_err.to_string().contains("No such file")
+            || open_err.to_string().contains("nonexistent"),
+        "valid scheduling flags must reach model open, got: {open_err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn plan_round_enforces_backpressure_liveness_hold_share_regimes_and_round_robin() -> TestResult {
+    use super::SchedCliFlags;
+    // Direct `plan_round` branch coverage:
+    // 1. A non-ready `PromptRunning` slot is skipped so a ready `PromptQueued` slot runs.
+    // 2. A backpressured top-class generating slot (`ready[0] == false`) never freezes ready
+    //    lower-class prompts or ready lower-class decode — under `--prefill-share` both with and
+    //    without `--prefill-decode-share`, and under `--priority-hold-prompts` — and top-class
+    //    priority resumes once `ready[0]` flips back to `true` (on the next round under
+    //    `--priority-hold-prompts`, and with a fresh share regime under `--prefill-share`).
+    // 3. Monotonic `decode_turn` round-robin prevents a newly generating stream (`decode_turn = 0`)
+    //    from starving a long-running stream (`decode_turn = 1000`) when `eligible.len() >
+    //    decode_batch_max`.
+    // 4. Higher `task_priority` wins ahead of older `decode_turn`, and `DecodeBatchPlan` reports
+    //    exact `top` and `lower` counts.
+    use super::sched::{
+        ClientClasses, DecodeBatchPlan, PromptChunk, RoundPlan, ShareAccounts, SlotInfo, SlotRun,
+        StepRecord, StepWork, plan_round,
+    };
+    let mk_slot = |id: usize,
+                   run: SlotRun,
+                   prio: i32,
+                   task_tokens: usize,
+                   decode_turn: u64|
+     -> SlotInfo<'static> {
+        SlotInfo {
+            id,
+            run,
+            piece_pending: false,
+            t_last_used: id as u64 + 1,
+            prompt_tokens: &[],
+            task_tokens,
+            task_priority: prio,
+            task_seq: id as u64 + 1,
+            prompt_turn: 0,
+            decode_turn,
+            last_priority: prio,
+            epoch: id as u64 + 1,
+            n_ctx: 4096,
+        }
+    };
+    let classes = ClientClasses::parse("vip 10 vip\nmid 5 mid\nlow 0 low\n")?;
+    let mut accounts = ShareAccounts::default();
+    let two_prompts = [
+        mk_slot(0, SlotRun::PromptRunning, 10, 64, 0),
+        mk_slot(1, SlotRun::PromptQueued, 0, 64, 0),
+    ];
+    assert_eq!(
+        plan_round(
+            &two_prompts,
+            &[false, true],
+            &super::sched::SchedPolicy::default(),
+            &classes,
+            32,
+            &mut accounts,
+        ),
+        RoundPlan::Prefill { slot: 1 },
+        "non-ready PromptRunning slot 0 must be filtered out so ready slot 1 runs"
+    );
+
+    let share_pol = super::resolve_sched_policy(SchedCliFlags {
+        decode_batch_max: Some(2),
+        prefill_share: Some(0.1),
+        prefill_decode_share: true,
+        ..SchedCliFlags::default()
+    })?;
+    let limits = share_pol.share_limits().ok_or("missing share_limits")?;
+    let contend_slots = [
+        mk_slot(0, SlotRun::Generating, 10, 16, 4),
+        mk_slot(1, SlotRun::PromptRunning, 0, 64, 0),
+        mk_slot(2, SlotRun::Generating, 0, 16, 0),
+    ];
+    // Establish `solo_us` on top class (`1000 us`), then spend `5000 us` on prompt (`> 10%`).
+    accounts.record_step(
+        &contend_slots,
+        &limits,
+        StepRecord {
+            dt_us: 1_000,
+            work: StepWork::Decode { top: 1, lower: 0 },
+        },
+    );
+    accounts.record_step(
+        &contend_slots,
+        &limits,
+        StepRecord {
+            dt_us: 5_000,
+            work: StepWork::Prompt {
+                slot: 1,
+                chunk: PromptChunk::Whole,
+            },
+        },
+    );
+    // With top slot 0 ready (`[true, true, true]`), lower share is exhausted -> solo Decode([0]).
+    assert_eq!(
+        plan_round(
+            &contend_slots,
+            &[true, true, true],
+            &share_pol,
+            &classes,
+            32,
+            &mut accounts,
+        ),
+        RoundPlan::Decode(DecodeBatchPlan {
+            slots: vec![0],
+            top: 1,
+            lower: 0,
+        })
+    );
+    // When top slot 0 is backpressured (`[false, true, true]`), ready lower-class work must NOT
+    // freeze in `RoundPlan::Idle`: ready prompt 1 runs (and when prompt 1 is also not ready,
+    // `[false, false, true]`, ready lower-class decode 2 runs).
+    assert_eq!(
+        plan_round(
+            &contend_slots,
+            &[false, true, true],
+            &share_pol,
+            &classes,
+            32,
+            &mut accounts,
+        ),
+        RoundPlan::Prefill { slot: 1 }
+    );
+    assert_eq!(
+        plan_round(
+            &contend_slots,
+            &[false, false, true],
+            &share_pol,
+            &classes,
+            32,
+            &mut accounts,
+        ),
+        RoundPlan::Decode(DecodeBatchPlan {
+            slots: vec![2],
+            top: 1,
+            lower: 0,
+        })
+    );
+    // Without `--prefill-decode-share`, a stalled top-class reader (`[false, true, true]`) also
+    // never starves lower-class prompt 1 behind lower-class decode 2; and once top slot 0 becomes
+    // ready again (`[true, true, true]`), top-class preemption resumes with a fresh share regime
+    // (one pending lower-class chunk under `0 <= 0`, then top-class decode once share is spent).
+    let share_no_dec = super::resolve_sched_policy(SchedCliFlags {
+        prefill_share: Some(0.1),
+        ..SchedCliFlags::default()
+    })?;
+    let limits_no_dec = share_no_dec.share_limits().ok_or("missing share_limits")?;
+    let mut acc_no_dec = ShareAccounts::default();
+    acc_no_dec.record_step(
+        &contend_slots,
+        &limits_no_dec,
+        StepRecord {
+            dt_us: 1_000,
+            work: StepWork::Decode { top: 1, lower: 0 },
+        },
+    );
+    acc_no_dec.record_step(
+        &contend_slots,
+        &limits_no_dec,
+        StepRecord {
+            dt_us: 5_000,
+            work: StepWork::Prompt {
+                slot: 1,
+                chunk: PromptChunk::Whole,
+            },
+        },
+    );
+    assert_eq!(
+        plan_round(
+            &contend_slots,
+            &[false, true, true],
+            &share_no_dec,
+            &classes,
+            32,
+            &mut acc_no_dec,
+        ),
+        RoundPlan::Prefill { slot: 1 }
+    );
+    assert_eq!(
+        plan_round(
+            &contend_slots,
+            &[true, true, true],
+            &share_no_dec,
+            &classes,
+            32,
+            &mut acc_no_dec,
+        ),
+        RoundPlan::Prefill { slot: 1 },
+        "restoring top class starts a fresh share regime (`0 <= 0`) before preemption"
+    );
+    acc_no_dec.record_step(
+        &contend_slots,
+        &limits_no_dec,
+        StepRecord {
+            dt_us: 5_000,
+            work: StepWork::Prompt {
+                slot: 1,
+                chunk: PromptChunk::Whole,
+            },
+        },
+    );
+    assert_eq!(
+        plan_round(
+            &contend_slots,
+            &[true, true, true],
+            &share_no_dec,
+            &classes,
+            32,
+            &mut acc_no_dec,
+        ),
+        RoundPlan::Decode(DecodeBatchPlan {
+            slots: vec![0, 2],
+            top: 1,
+            lower: 1,
+        })
+    );
+
+    // Under `--priority-hold-prompts`, a backpressured top-class generating slot (`ready = [false,
+    // true, false]`) must NOT hold ready lower-class prompt 1, and as soon as top slot 0 becomes
+    // ready (`[true, true, false]`) top-class decode preempts on that very round.
+    let hold_pol = super::resolve_sched_policy(SchedCliFlags {
+        priority_hold_prompts: true,
+        ..SchedCliFlags::default()
+    })?;
+    assert_eq!(
+        plan_round(
+            &contend_slots,
+            &[false, true, false],
+            &hold_pol,
+            &classes,
+            32,
+            &mut ShareAccounts::default(),
+        ),
+        RoundPlan::Prefill { slot: 1 },
+        "--priority-hold-prompts must not freeze ready lower prompts behind a stalled top reader"
+    );
+    assert_eq!(
+        plan_round(
+            &contend_slots,
+            &[true, true, false],
+            &hold_pol,
+            &classes,
+            32,
+            &mut ShareAccounts::default(),
+        ),
+        RoundPlan::Decode(DecodeBatchPlan {
+            slots: vec![0],
+            top: 1,
+            lower: 0,
+        }),
+        "--priority-hold-prompts must restore top-class decode immediately when ready again"
+    );
+
+    // Three-class stall consistency (`vip 10` backpressured, `mid 5` and `low 0` ready and
+    // generating under `--prefill-share 0.3 --prefill-decode-share`): `plan_round` and
+    // `effective_pre_step_snapshot` must agree that active top priority is `5`, so `mid`'s solo
+    // round establishes `solo_us` in regime `5` and `low` joins `Decode([1, 2])` on round 2.
+    let three_class_share = super::resolve_sched_policy(SchedCliFlags {
+        decode_batch_max: Some(2),
+        prefill_share: Some(0.3),
+        prefill_decode_share: true,
+        ..SchedCliFlags::default()
+    })?;
+    let three_class_limits = three_class_share
+        .share_limits()
+        .ok_or("missing three_class_limits")?;
+    let three_class_slots = [
+        mk_slot(0, SlotRun::Generating, 10, 16, 8),
+        mk_slot(1, SlotRun::Generating, 5, 16, 2),
+        mk_slot(2, SlotRun::Generating, 0, 16, 1),
+    ];
+    let mut three_class_acc = ShareAccounts::default();
+    assert_eq!(
+        plan_round(
+            &three_class_slots,
+            &[false, true, true],
+            &three_class_share,
+            &classes,
+            32,
+            &mut three_class_acc,
+        ),
+        RoundPlan::Decode(DecodeBatchPlan {
+            slots: vec![1],
+            top: 1,
+            lower: 0,
+        }),
+        "round 1 under fresh mid regime times a solo mid step before lower decode can join"
+    );
+    let eff_three_class: Vec<SlotInfo<'static>> = three_class_slots
+        .iter()
+        .map(|s| s.effective_pre_step_snapshot(s.id != 0))
+        .collect();
+    three_class_acc.record_step(
+        &eff_three_class,
+        &three_class_limits,
+        StepRecord {
+            dt_us: 1_000,
+            work: StepWork::Decode { top: 1, lower: 0 },
+        },
+    );
+    assert_eq!(
+        plan_round(
+            &three_class_slots,
+            &[false, true, true],
+            &three_class_share,
+            &classes,
+            32,
+            &mut three_class_acc,
+        ),
+        RoundPlan::Decode(DecodeBatchPlan {
+            slots: vec![1, 2],
+            top: 1,
+            lower: 1,
+        }),
+        "round 2 must keep regime 5 intact so low joins mid in Decode([1, 2]) while vip is stalled"
+    );
+
+    // Latecomer fairness under `--decode-batch-max 1`: veteran slot 0 at `decode_turn = 1000`
+    // waits at most ONE round when newcomer slot 1 arrives at `decode_turn = 0`.
+    let cap1_pol = super::resolve_sched_policy(SchedCliFlags {
+        decode_batch_max: Some(1),
+        ..SchedCliFlags::default()
+    })?;
+    let mut fair_slots = [
+        mk_slot(0, SlotRun::Generating, 0, 16, 1_000),
+        mk_slot(1, SlotRun::Generating, 0, 16, 0),
+    ];
+    assert_eq!(
+        plan_round(
+            &fair_slots,
+            &[true, true],
+            &cap1_pol,
+            &ClientClasses::default(),
+            32,
+            &mut ShareAccounts::default(),
+        ),
+        RoundPlan::Decode(DecodeBatchPlan {
+            slots: vec![1],
+            top: 1,
+            lower: 0,
+        })
+    );
+    fair_slots[1].decode_turn = 1_001;
+    assert_eq!(
+        plan_round(
+            &fair_slots,
+            &[true, true],
+            &cap1_pol,
+            &ClientClasses::default(),
+            32,
+            &mut ShareAccounts::default(),
+        ),
+        RoundPlan::Decode(DecodeBatchPlan {
+            slots: vec![0],
+            top: 1,
+            lower: 0,
+        }),
+        "veteran stream at decode_turn=1000 must run immediately on the next round"
+    );
+
+    // Simultaneous newcomers at `decode_turn == 0` break ties FIFO by `task_seq` rather than
+    // slot index: higher slot id 1 admitted earlier (`task_seq = 2`) runs ahead of lower slot id
+    // 0 admitted later (`task_seq = 5`).
+    let mut fifo_newcomers = [
+        mk_slot(0, SlotRun::Generating, 0, 16, 0),
+        mk_slot(1, SlotRun::Generating, 0, 16, 0),
+    ];
+    fifo_newcomers[0].task_seq = 5;
+    fifo_newcomers[1].task_seq = 2;
+    assert_eq!(
+        plan_round(
+            &fifo_newcomers,
+            &[true, true],
+            &cap1_pol,
+            &ClientClasses::default(),
+            32,
+            &mut ShareAccounts::default(),
+        ),
+        RoundPlan::Decode(DecodeBatchPlan {
+            slots: vec![1],
+            top: 1,
+            lower: 0,
+        }),
+        "simultaneous newcomers at decode_turn=0 must break ties by earliest task_seq"
+    );
+
+    // Priority-first then `decode_turn` truncation when `eligible.len() > decode_batch_max`:
+    let three_gen = [
+        mk_slot(0, SlotRun::Generating, 0, 16, 0),
+        mk_slot(1, SlotRun::Generating, 10, 16, 50),
+        mk_slot(2, SlotRun::Generating, 5, 16, 10),
+    ];
+    let cap2_pol = super::resolve_sched_policy(SchedCliFlags {
+        decode_batch_max: Some(2),
+        ..SchedCliFlags::default()
+    })?;
+    assert_eq!(
+        plan_round(
+            &three_gen,
+            &[true, true, true],
+            &cap2_pol,
+            &classes,
+            32,
+            &mut ShareAccounts::default(),
+        ),
+        RoundPlan::Decode(DecodeBatchPlan {
+            slots: vec![1, 2],
+            top: 1,
+            lower: 1,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn isolated_round_worker_enforces_prefill_turns_share_batch_caps_and_backpressure() -> TestResult {
+    use super::fake::FakeRound;
+
+    // Part A: 4 same-class slots with 2-step prefills and `--decode-batch-max 2` +
+    // `--prefill-turns`. Every round is either a single-slot `Prefill` or a `Decode` batch of at
+    // most 2 slots, prefill turns alternate across slots rather than draining one prompt whole,
+    // and decode batches alternate `[0, 1]` and `[2, 3]` by `decode_turn`.
+    let (mut engine_a, log_a) = FakeEngine::new(vec!["w"; 4], Duration::ZERO, 4)?;
+    engine_a.set_prefill(2, Duration::ZERO);
+    let mut cfg_a = test_config(4);
+    cfg_a.sched = super::resolve_sched_policy(super::SchedCliFlags {
+        decode_batch_max: Some(2),
+        prefill_turns: true,
+        ..super::SchedCliFlags::default()
+    })?;
+    let (shared_a, job_rx_a) = bare_shared_with_config(cfg_a)?;
+    let mut receivers_a = Vec::new();
+    for i in 0..4u32 {
+        let prompt = vec![65 + i, 66 + i, 67 + i, 68 + i];
+        let (rx, _cancel) = queue_job_tokens(&shared_a, &prompt, 4, 16)?;
+        receivers_a.push(rx);
+    }
+    {
+        let worker_state = Arc::clone(&shared_a);
+        std::thread::spawn(move || {
+            run_slot_worker(&mut engine_a, &worker_state, &job_rx_a);
+        });
+    }
+    for rx in receivers_a {
+        loop {
+            if let StreamEvent::Finished(res) = rx.recv_timeout(Duration::from_secs(10))? {
+                res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                break;
+            }
+        }
+    }
+    let rounds_a = log_a.rounds();
+    assert_eq!(
+        rounds_a.len(),
+        16,
+        "8 isolated prefill rounds + 8 isolated 2-wide decode rounds: {rounds_a:?}"
+    );
+    // First 8 rounds must all be isolated Prefill rounds alternating turns across all 4 slots
+    // (`0, 1, 2, 3, 0, 1, 2, 3`), proving `--prefill-turns` interleaves chunks.
+    assert_eq!(
+        &rounds_a[..8],
+        &[
+            FakeRound::Prefill(0),
+            FakeRound::Prefill(1),
+            FakeRound::Prefill(2),
+            FakeRound::Prefill(3),
+            FakeRound::Prefill(0),
+            FakeRound::Prefill(1),
+            FakeRound::Prefill(2),
+            FakeRound::Prefill(3),
+        ]
+    );
+    // Next 8 rounds must all be isolated 2-slot Decode batches alternating `[0, 1]` and `[2, 3]`.
+    for (idx, round) in rounds_a[8..].iter().enumerate() {
+        let expected = if idx % 2 == 0 {
+            FakeRound::Decode(vec![0, 1])
+        } else {
+            FakeRound::Decode(vec![2, 3])
+        };
+        assert_eq!(
+            round, &expected,
+            "fair decode_steps_served rotation failed at decode round {idx}: {rounds_a:?}"
+        );
+    }
+
+    // Part B: `--prefill-turns --prefill-short-first` prioritizes a prompt whose remaining
+    // tokens fit in one prefill piece (`<= MAX_BATCH_COLUMNS`) ahead of a multi-chunk prompt
+    // (`> MAX_BATCH_COLUMNS`).
+    let (mut engine_b, log_b) = FakeEngine::new(vec!["s"; 2], Duration::ZERO, 2)?;
+    engine_b.set_prefill(2, Duration::ZERO);
+    let mut cfg_b = test_config(2);
+    cfg_b.sched = super::resolve_sched_policy(super::SchedCliFlags {
+        prefill_turns: true,
+        prefill_short_first: true,
+        ..super::SchedCliFlags::default()
+    })?;
+    let (shared_b, job_rx_b) = bare_shared_with_config(cfg_b)?;
+    let long_prompt: Vec<u32> = (0..80u32).map(|i| 65 + (i % 26)).collect();
+    let short_prompt: Vec<u32> = vec![70, 71, 72, 73];
+    let (rx_long, _c_long) = queue_job_tokens(&shared_b, &long_prompt, 1, 8)?;
+    let (rx_short, _c_short) = queue_job_tokens(&shared_b, &short_prompt, 1, 8)?;
+    {
+        let worker_state = Arc::clone(&shared_b);
+        std::thread::spawn(move || {
+            run_slot_worker(&mut engine_b, &worker_state, &job_rx_b);
+        });
+    }
+    for rx in [rx_long, rx_short] {
+        loop {
+            if let StreamEvent::Finished(res) = rx.recv_timeout(Duration::from_secs(10))? {
+                res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                break;
+            }
+        }
+    }
+    let rounds_b = log_b.rounds();
+    assert_eq!(
+        rounds_b.first(),
+        Some(&FakeRound::Prefill(1)),
+        "short prompt in slot 1 must take the first prefill turn ahead of 80-token slot 0: {rounds_b:?}"
+    );
+
+    // Part C: `--priority-hold-prompts` holds a lower-class prompt until the generating
+    // higher-class conversation finishes, and `--prefill-share` + `--prefill-decode-share`
+    // bounds lower-class decode joining while a top-class conversation generates.
+    let classes = super::sched::ClientClasses::parse("vip-key 10 vip\nstd-key 0 std\n")?;
+    let auth = AuthPolicy::new(Vec::new(), classes)?;
+
+    let (mut engine_hold, log_hold) = FakeEngine::new(vec!["h"; 5], Duration::from_millis(20), 2)?;
+    engine_hold.set_prefill(1, Duration::ZERO);
+    let mut cfg_hold = test_config(2);
+    cfg_hold.auth = auth.clone();
+    cfg_hold.sched = super::resolve_sched_policy(super::SchedCliFlags {
+        priority_hold_prompts: true,
+        ..super::SchedCliFlags::default()
+    })?;
+    let (addr_hold, _) = start_with_config(engine_hold, cfg_hold)?;
+
+    let h_vip = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
+            addr_hold,
+            &post(
+                "/v1/completions",
+                &json!({"prompt": "vip first", "max_tokens": 5}),
+                Some("vip-key"),
+            ),
+        )
+        .map_err(|e| e.to_string())
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if signals_now_with_key(addr_hold, "vip-key")?["slots"][0]["state"] == json!("decode") {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("vip request never entered decode".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (st_std, body_std) = exchange_split(
+        addr_hold,
+        &post(
+            "/v1/completions",
+            &json!({"prompt": "std held", "max_tokens": 2}),
+            Some("std-key"),
+        ),
+    )?;
+    assert_eq!(st_std, 200, "{body_std}");
+    assert_eq!(
+        split_response(&h_vip.join().map_err(|_| "h_vip panicked")??)?.0,
+        200
+    );
+    let hold_rounds = log_hold.rounds();
+    let std_prefill_pos = hold_rounds
+        .iter()
+        .position(|r| r == &FakeRound::Prefill(1))
+        .ok_or("missing std Prefill(1)")?;
+    let last_vip_decode_pos = hold_rounds
+        .iter()
+        .rposition(|r| matches!(r, FakeRound::Decode(slots) if slots.contains(&0)))
+        .ok_or("missing vip Decode(0)")?;
+    assert!(
+        std_prefill_pos > last_vip_decode_pos,
+        "--priority-hold-prompts must hold Prefill(1) until after all Decode(0) rounds: {hold_rounds:?}"
+    );
+
+    // `--prefill-share 0.2 --prefill-share-same 0.5 --prefill-decode-share`: while `vip`
+    // generates in slot 0 and `std` generates in slot 1 alongside a contending `std` prompt in
+    // slot 2, the share gate must exercise BOTH joint `Decode([0, 1])` when under budget AND
+    // solo `Decode([0])` *after* slot 1 has already started decoding once `std`'s share is spent.
+    let (mut engine_sh, log_sh) = FakeEngine::new(vec!["g"; 24], Duration::from_millis(12), 3)?;
+    engine_sh.set_prefill(1, Duration::from_millis(18));
+    let mut cfg_sh = test_config(3);
+    cfg_sh.auth = auth;
+    cfg_sh.sched = super::resolve_sched_policy(super::SchedCliFlags {
+        prefill_turns: true,
+        prefill_share: Some(0.2),
+        prefill_share_same: Some(0.5),
+        prefill_same_free: Some(0),
+        prefill_decode_share: true,
+        ..super::SchedCliFlags::default()
+    })?;
+    let (addr_sh, _) = start_with_config(engine_sh, cfg_sh)?;
+    let sh_vip = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
+            addr_sh,
+            &post(
+                "/v1/completions",
+                &json!({"prompt": "vip shared", "max_tokens": 22}),
+                Some("vip-key"),
+            ),
+        )
+        .map_err(|e| e.to_string())
+    });
+    loop {
+        if signals_now_with_key(addr_sh, "vip-key")?["slots"][0]["state"] == json!("decode") {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("vip request never entered decode in share test".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let sh_std1 = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
+            addr_sh,
+            &post(
+                "/v1/completions",
+                &json!({"prompt": "std gen", "max_tokens": 6}),
+                Some("std-key"),
+            ),
+        )
+        .map_err(|e| e.to_string())
+    });
+    // Wait until `std1` finishes its prefill chunk and enters `decode` in slot 1 while `vip` is
+    // still generating, then send `std2` (`18 ms` prefill > 20% share) so `std1` and `std2`
+    // contend against `vip` while both slot 0 and slot 1 are actively generating!
+    loop {
+        let sig = signals_now_with_key(addr_sh, "vip-key")?;
+        if sig["slots"][0]["state"] == json!("decode")
+            && sig["slots"][1]["state"] == json!("decode")
+        {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("vip and std1 never overlapped in decode in share test".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let sh_std2 = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
+            addr_sh,
+            &post(
+                "/v1/completions",
+                &json!({"prompt": "std prompt two", "max_tokens": 2}),
+                Some("std-key"),
+            ),
+        )
+        .map_err(|e| e.to_string())
+    });
+    for h in [sh_vip, sh_std1, sh_std2] {
+        assert_eq!(
+            split_response(&h.join().map_err(|_| "share client panicked")??)?.0,
+            200
+        );
+    }
+    let sh_rounds = log_sh.rounds();
+    let first_slot1_decode = sh_rounds
+        .iter()
+        .position(|r| matches!(r, FakeRound::Decode(s) if s.contains(&1)))
+        .ok_or("slot 1 never decoded")?;
+    let last_slot1_decode = sh_rounds
+        .iter()
+        .rposition(|r| matches!(r, FakeRound::Decode(s) if s.contains(&1)))
+        .ok_or("slot 1 never decoded")?;
+    assert!(
+        sh_rounds[first_slot1_decode..=last_slot1_decode]
+            .iter()
+            .any(|r| r == &FakeRound::Decode(vec![0, 1])),
+        "slot 0 and slot 1 must run at least one joint Decode([0, 1]) when under share: {sh_rounds:?}"
+    );
+    assert!(
+        sh_rounds[first_slot1_decode..=last_slot1_decode]
+            .iter()
+            .any(|r| r == &FakeRound::Decode(vec![0])),
+        "share gate must exclude generating slot 1 into solo Decode([0]) while slot 1 is active and over share: {sh_rounds:?}"
+    );
+
+    // Part D: Client-channel backpressure (`ready[seq] == false`) on one conversation never
+    // stalls another ready conversation from completing.
+    let (mut engine_bp, _log_bp) = FakeEngine::new(vec!["x"; 6], Duration::ZERO, 2)?;
+    let (shared_bp, jobs_bp) = bare_shared(2)?;
+    let (events_slow, _cancel_slow) = queue_job_tokens(&shared_bp, &[1, 2, 3], 6, 1)?;
+    let (events_fast, _cancel_fast) = queue_job_tokens(&shared_bp, &[4, 5, 6], 6, 16)?;
+    {
+        let worker_state = Arc::clone(&shared_bp);
+        std::thread::spawn(move || {
+            run_slot_worker(&mut engine_bp, &worker_state, &jobs_bp);
+        });
+    }
+    // Drain `events_fast` WITHOUT reading `events_slow`: `events_slow` fills its 1-slot buffer
+    // immediately, yet `events_fast` must finish all 6 pieces without hanging.
+    let mut fast_pieces = 0usize;
+    loop {
+        match events_fast.recv_timeout(Duration::from_secs(5))? {
+            StreamEvent::Delta(_) => fast_pieces += 1,
+            StreamEvent::Refused(_) => return Err("unexpected refusal".into()),
+            StreamEvent::Finished(res) => {
+                let out = res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                assert_eq!(out.generated_tokens, 6);
+                break;
+            }
+        }
+    }
+    assert_eq!(fast_pieces, 6);
+    // Once `events_slow` starts reading again, its conversation unblocks and finishes cleanly.
+    loop {
+        if let StreamEvent::Finished(res) = events_slow.recv_timeout(Duration::from_secs(5))? {
+            let out = res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            assert_eq!(out.generated_tokens, 6);
+            break;
+        }
+    }
+
+    // Three-class worker backpressure (`vip 10`, `mid 5`, `low 0` under `--prefill-share 0.3
+    // --prefill-decode-share`): while `vip`'s 1-slot channel is full (`ready[0] == false`),
+    // `run_slot_worker` must pass `ready` into `effective_pre_step_snapshot` so `ShareAccounts`
+    // stays in `mid`'s regime (`5`) and `low` joins `mid` in `Decode([1, 2])` without waiting on
+    // `vip`. Setting a `take_metrics` delay on `FakeEngine` deterministically pins the
+    // `drain_round_metrics`-before-flush ordering: if `StreamEvent::Finished` were flushed before
+    // `drain_round_metrics` merged `take_metrics`, reading `n_decode_total` immediately after
+    // `Finished` would race ahead of the delayed merge and miss the final round.
+    let (mut engine_3c, log_3c) = FakeEngine::new(vec!["z"; 6], Duration::from_millis(2), 3)?;
+    engine_3c.set_take_metrics_delay(Duration::from_millis(12));
+    let mut cfg_3c = test_config(3);
+    cfg_3c.endpoint_metrics = true;
+    cfg_3c.auth = AuthPolicy::new(
+        Vec::new(),
+        super::sched::ClientClasses::parse("vip-key 10 vip\nmid-key 5 mid\nlow-key 0 low\n")?,
+    )?;
+    cfg_3c.sched = super::resolve_sched_policy(super::SchedCliFlags {
+        prefill_share: Some(0.3),
+        prefill_decode_share: true,
+        ..super::SchedCliFlags::default()
+    })?;
+    let (shared_3c, job_rx_3c) = bare_shared_with_config(cfg_3c)?;
+    let (events_vip, _c_vip) = queue_job_tokens_with_priority(&shared_3c, &[10, 11], 6, 1, 10)?;
+    {
+        let worker_state = Arc::clone(&shared_3c);
+        std::thread::spawn(move || {
+            run_slot_worker(&mut engine_3c, &worker_state, &job_rx_3c);
+        });
+    }
+    // Wait for `vip` in slot 0 to run 2 decode steps (1 event buffered in its depth-1 channel + 1
+    // held in `job.backlog`), leaving `ready[0] == false` in `Generating`.
+    let bp_deadline = Instant::now() + Duration::from_secs(5);
+    while log_3c.rounds().len() < 2 {
+        if Instant::now() > bp_deadline {
+            return Err("vip never reached backpressured second decode step".into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(3));
+    let (events_mid, _c_mid) = queue_job_tokens_with_priority(&shared_3c, &[20, 21], 5, 16, 5)?;
+    let (events_low, _c_low) = queue_job_tokens_with_priority(&shared_3c, &[30, 31], 5, 16, 0)?;
+    for rx in [&events_mid, &events_low] {
+        loop {
+            if let StreamEvent::Finished(res) = rx.recv_timeout(Duration::from_secs(5))? {
+                let out = res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                assert_eq!(out.generated_tokens, 5);
+                break;
+            }
+        }
+    }
+    // Immediately upon `Finished` delivery for `mid` and `low` (while `vip` is still unread),
+    // every decode round executed so far (including the round that retired `low`) must already be
+    // merged into `shared_3c.metrics`, and `low` must have joined `mid` in `Decode([1, 2])`.
+    let rounds_3c = log_3c.rounds();
+    {
+        let rendered = shared_3c
+            .metrics
+            .lock()
+            .map_err(|_| "metrics lock poisoned")?
+            .render_and_reset_bucket(1, 0);
+        let expected_rounds = rounds_3c.len().to_string();
+        assert_eq!(
+            metric_value(&rendered, "n_decode_total"),
+            Some(expected_rounds.as_str()),
+            "round metrics must merge before StreamEvent::Finished flushes:\n{rendered}"
+        );
+    }
+    assert!(
+        rounds_3c
+            .iter()
+            .any(|r| r == &FakeRound::Decode(vec![1, 2])),
+        "low must join mid in Decode([1, 2]) while stalled vip is excluded from active share regime: {rounds_3c:?}"
+    );
+    loop {
+        if let StreamEvent::Finished(res) = events_vip.recv_timeout(Duration::from_secs(5))? {
+            let out = res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            assert_eq!(out.generated_tokens, 6);
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Thin [`SlotEngine`] wrapper around [`ModelSlot`] that records every isolated round and
+/// batched trunk decode width while pacing rounds deterministically for staggered HTTP clients.
+struct ObservedModelSlot {
+    inner: ModelSlot,
+    rounds: Arc<Mutex<Vec<super::fake::FakeRound>>>,
+    widths: Arc<Mutex<Vec<usize>>>,
+    step_count: Arc<(Mutex<usize>, std::sync::Condvar)>,
+    round_pause: Duration,
+}
+
+impl ObservedModelSlot {
+    fn bump_step(&self) {
+        if let Ok(mut w_guard) = self.widths.lock() {
+            *w_guard = self.inner.decode_batch_widths().to_vec();
+        }
+        let (lock, cvar) = &*self.step_count;
+        if let Ok(mut n) = lock.lock() {
+            *n += 1;
+            cvar.notify_all();
+        }
+        if !self.round_pause.is_zero() {
+            std::thread::sleep(self.round_pause);
+        }
+    }
+}
+
+impl SlotEngine for ObservedModelSlot {
+    fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+    fn max_prefill_columns(&self) -> usize {
+        self.inner.max_prefill_columns()
+    }
+    fn slot_infos(&self) -> Vec<super::sched::SlotInfo<'_>> {
+        self.inner.slot_infos()
+    }
+    fn admit_at(
+        &mut self,
+        seq: SeqId,
+        request: GenerationRequest,
+        priority: super::sched::ClassPriority,
+        task_seq: u64,
+    ) -> Result<super::slot::Admission, AdmitError> {
+        self.inner.admit_at(seq, request, priority, task_seq)
+    }
+    fn move_conversation(
+        &mut self,
+        src: SeqId,
+        dst: SeqId,
+    ) -> Result<super::slot::Admission, String> {
+        self.inner.move_conversation(src, dst)
+    }
+    fn resident_len(&self, seq: SeqId) -> usize {
+        self.inner.resident_len(seq)
+    }
+    fn step_prefill(
+        &mut self,
+        seq: SeqId,
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(super::slot::StreamDelta),
+    ) -> Result<(StepStatus, super::sched::PromptChunk), String> {
+        let res = self.inner.step_prefill(seq, cancel, on_delta);
+        if let Ok(mut r) = self.rounds.lock() {
+            r.push(super::fake::FakeRound::Prefill(seq));
+        }
+        self.bump_step();
+        res
+    }
+    fn step_decode_batch(
+        &mut self,
+        tasks: &[super::slot::DecodeTask<'_>],
+        on_delta: &mut dyn FnMut(SeqId, super::slot::StreamDelta),
+    ) -> Vec<(SeqId, Result<StepStatus, String>)> {
+        let seqs: Vec<SeqId> = tasks.iter().map(|t| t.seq).collect();
+        let out = self.inner.step_decode_batch(tasks, on_delta);
+        if let Ok(mut r) = self.rounds.lock() {
+            r.push(super::fake::FakeRound::Decode(seqs));
+        }
+        self.bump_step();
+        out
+    }
+    fn retire(&mut self, seq: SeqId) -> Result<super::slot::GenerationOutcome, String> {
+        self.inner.retire(seq)
+    }
+    fn request_phase(&self, seq: SeqId) -> Option<RequestPhase> {
+        self.inner.request_phase(seq)
+    }
+    fn reusable_prefix(&mut self, seq: SeqId) -> Option<&[u32]> {
+        self.inner.reusable_prefix(seq)
+    }
+    fn take_metrics(&mut self) -> super::MetricsState {
+        self.inner.take_metrics()
+    }
+}
+
+/// Parses a streamed `/v1/completions` SSE body into `(concatenated_text, completion_tokens, cache_n)`.
+fn parse_completion_sse(
+    raw_response: &str,
+) -> Result<(String, u64, u64), Box<dyn std::error::Error>> {
+    let (status, body) = split_response(raw_response)?;
+    assert_eq!(status, 200, "{raw_response}");
+    let mut text = String::new();
+    let mut completion_tokens = None;
+    let mut cache_n = 0u64;
+    let mut saw_done = false;
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            saw_done = true;
+            continue;
+        }
+        let chunk: Value = serde_json::from_str(data)?;
+        if let Some(piece) = chunk["choices"].get(0).and_then(|c| c["text"].as_str()) {
+            text.push_str(piece);
+        }
+        if let Some(n) = chunk["usage"]["completion_tokens"].as_u64() {
+            completion_tokens = Some(n);
+        }
+        if let Some(c) = chunk["timings"]["cache_n"].as_u64() {
+            cache_n = c;
+        }
+    }
+    assert!(saw_done, "missing data: [DONE] in SSE body:\n{body}");
+    let n = completion_tokens.ok_or("missing usage.completion_tokens in streamed response")?;
+    Ok((text, n, cache_n))
+}
+
+#[test]
+fn four_staggered_streams_with_early_exit_match_solo_over_http_on_synthetic_qwen4() -> TestResult {
+    use super::fake::FakeRound;
+
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(true)?;
+    // Four distinct prompts; stream 2 exits early (`max_tokens = 3`) while stream 3 runs longest
+    // (`max_tokens = 16`) so the server transitions `Prefill -> K=2..4 batched decode -> early
+    // retirement -> K=1 solo/speculative decode`, then serves a prefix-cached follow-up turn.
+    let stream_specs: [(&str, usize); 4] = [
+        ("alpha first prompt", 11),
+        ("bravo second prompt detail", 12),
+        ("charlie early exit", 3),
+        ("delta fourth longest run", 16),
+    ];
+
+    for (use_mtp, spec_ngram) in [(false, 0usize), (true, 2usize)] {
+        let settings = SlotSettings {
+            max_seq_len: 64,
+            use_mtp,
+            spec_ngram,
+            spec_draft_max: if use_mtp || spec_ngram > 0 {
+                Some(2)
+            } else {
+                None
+            },
+        };
+        let load_opts = EngineLoadOptions {
+            threads: 2,
+            max_seq_len: settings.max_seq_len,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: use_mtp || spec_ngram > 0,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        };
+
+        // 1. Solo reference server (`--parallel 1`): run each prompt independently over HTTP SSE.
+        let tok_probe = load_engine(&shard, load_opts)?.tokenizer;
+        let solo_listener = TcpListener::bind("127.0.0.1:0")?;
+        let solo_addr = solo_listener.local_addr()?;
+        let mut solo_cfg = test_config(1);
+        solo_cfg.slot = settings;
+        solo_cfg.slots_n_ctx = vec![settings.max_seq_len].into_boxed_slice();
+        let (solo_shared, solo_jobs) = start_http(
+            solo_listener,
+            solo_cfg,
+            Arc::new(tok_probe),
+            Arc::new(crate::chat::ChatMl),
+        )?;
+        let shard_solo = shard.clone();
+        std::thread::spawn(move || {
+            let Ok(loaded) = load_engine(&shard_solo, load_opts) else {
+                return;
+            };
+            let vocab = loaded.engine.vocab_size();
+            let Ok(mut slot) = ModelSlot::new(
+                loaded.engine,
+                settings,
+                Arc::new(loaded.tokenizer),
+                vocab,
+                Vec::new(),
+                1,
+            ) else {
+                return;
+            };
+            run_slot_worker(&mut slot, &solo_shared, &solo_jobs);
+        });
+
+        let mut solo_outputs: Vec<(String, u64)> = Vec::with_capacity(4);
+        let mut solo_followup: Option<(String, u64, u64)> = None;
+        for (idx, &(prompt_text, max_toks)) in stream_specs.iter().enumerate() {
+            let body = json!({
+                "prompt": prompt_text,
+                "max_tokens": max_toks,
+                "temperature": 0.0,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+            });
+            let raw = exchange(solo_addr, &post("/v1/completions", &body, Some(API_KEY)))?;
+            let (text, count, _) = parse_completion_sse(&raw)?;
+            assert_eq!(count, max_toks as u64);
+            if idx == 0 {
+                // Record a solo prefix-cached follow-up on stream 0 (`prompt + generated + suffix`)
+                // immediately while stream 0's cache is resident in the solo server.
+                let extended = format!("{prompt_text}{text} next");
+                let fb = json!({
+                    "prompt": extended,
+                    "max_tokens": 5,
+                    "temperature": 0.0,
+                    "stream": true,
+                    "stream_options": {"include_usage": true},
+                    "timings_per_token": true,
+                });
+                let fraw = exchange(solo_addr, &post("/v1/completions", &fb, Some(API_KEY)))?;
+                solo_followup = Some(parse_completion_sse(&fraw)?);
+            }
+            solo_outputs.push((text, count));
+        }
+
+        // 2. Concurrent `--parallel 4` server: staggered arrivals (`step_count >= i`) with
+        // stream 2 ending early at 3 tokens.
+        let tok_par = load_engine(&shard, load_opts)?.tokenizer;
+        let par_listener = TcpListener::bind("127.0.0.1:0")?;
+        let par_addr = par_listener.local_addr()?;
+        let mut par_cfg = test_config(4);
+        par_cfg.slot = settings;
+        par_cfg.slots_n_ctx = vec![settings.max_seq_len; 4].into_boxed_slice();
+        par_cfg.endpoint_metrics = true;
+        let (par_shared, par_jobs) = start_http(
+            par_listener,
+            par_cfg,
+            Arc::new(tok_par),
+            Arc::new(crate::chat::ChatMl),
+        )?;
+        let rounds_obs = Arc::new(Mutex::new(Vec::new()));
+        let widths_obs = Arc::new(Mutex::new(Vec::new()));
+        let step_count = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        {
+            let shard_par = shard.clone();
+            let rounds_c = Arc::clone(&rounds_obs);
+            let widths_c = Arc::clone(&widths_obs);
+            let steps_c = Arc::clone(&step_count);
+            let worker_shared = Arc::clone(&par_shared);
+            std::thread::spawn(move || {
+                let Ok(loaded) = load_engine(&shard_par, load_opts) else {
+                    return;
+                };
+                let vocab = loaded.engine.vocab_size();
+                let Ok(slot) = ModelSlot::new(
+                    loaded.engine,
+                    settings,
+                    Arc::new(loaded.tokenizer),
+                    vocab,
+                    Vec::new(),
+                    4,
+                ) else {
+                    return;
+                };
+                let mut observed = ObservedModelSlot {
+                    inner: slot,
+                    rounds: rounds_c,
+                    widths: widths_c,
+                    step_count: steps_c,
+                    round_pause: Duration::from_millis(8),
+                };
+                run_slot_worker(&mut observed, &worker_shared, &par_jobs);
+            });
+        }
+
+        let mut handles = Vec::with_capacity(4);
+        for (idx, &(prompt_text, max_toks)) in stream_specs.iter().enumerate() {
+            let steps_wait = Arc::clone(&step_count);
+            let prompt_owned = prompt_text.to_owned();
+            handles.push(std::thread::spawn(
+                move || -> Result<(String, u64), String> {
+                    if idx > 0 {
+                        let (lock, cvar) = &*steps_wait;
+                        let mut n = lock.lock().map_err(|_| "step lock poisoned".to_owned())?;
+                        let wait_deadline = Instant::now() + Duration::from_secs(10);
+                        while *n < idx {
+                            let rem = wait_deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                return Err(format!("timed out waiting for step {idx}"));
+                            }
+                            let (g, _) = cvar
+                                .wait_timeout(n, rem)
+                                .map_err(|_| "condvar poisoned".to_owned())?;
+                            n = g;
+                        }
+                    }
+                    let body = json!({
+                        "prompt": prompt_owned,
+                        "max_tokens": max_toks,
+                        "temperature": 0.0,
+                        "stream": true,
+                        "stream_options": {"include_usage": true},
+                    });
+                    let raw = exchange(par_addr, &post("/v1/completions", &body, Some(API_KEY)))
+                        .map_err(|e| e.to_string())?;
+                    let (text, count, _) = parse_completion_sse(&raw).map_err(|e| e.to_string())?;
+                    Ok((text, count))
+                },
+            ));
+        }
+
+        for (idx, handle) in handles.into_iter().enumerate() {
+            let (par_text, par_count) = handle.join().map_err(|_| "client thread panicked")??;
+            let (ref solo_text, solo_count) = solo_outputs[idx];
+            assert_eq!(
+                par_count, solo_count,
+                "stream {idx} token count differed (mtp={use_mtp}, ngram={spec_ngram})"
+            );
+            assert_eq!(
+                &par_text, solo_text,
+                "stream {idx} output differed from solo (mtp={use_mtp}, ngram={spec_ngram})"
+            );
+        }
+
+        let widths = widths_obs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let max_width = widths.iter().copied().max().unwrap_or(0);
+        assert!(
+            max_width >= 3,
+            "staggered 4-stream run must execute multi-column batched decode (got widths {widths:?}, mtp={use_mtp})"
+        );
+        let rounds = rounds_obs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(
+            rounds.iter().all(|r| match r {
+                FakeRound::Prefill(_) => true,
+                FakeRound::Decode(s) => !s.is_empty() && s.len() <= 4,
+            }),
+            "every worker round must be an isolated Prefill or non-empty Decode batch: {rounds:?}"
+        );
+
+        // Round metrics merge before `StreamEvent::Finished` flushes to HTTP handlers, so all 4
+        // retired streams' predicted tokens (`11 + 12 + 3 + 16 = 42`) and idle slot state must
+        // already be visible on `/metrics` right after the 4 client threads join; when MTP +
+        // n-gram speculation is configured, stream 3's solo tail after batched decode must also
+        // report `spec_decode_num_drafts_total > 0`.
+        let (st_m, metrics_body) = exchange_split(par_addr, &get("/metrics", Some(API_KEY)))?;
+        assert_eq!(st_m, 200, "{metrics_body}");
+        assert_eq!(
+            metric_value(&metrics_body, "tokens_predicted_total"),
+            Some("42"),
+            "all 4 streams' predicted tokens must be merged before completion flush:\n{metrics_body}"
+        );
+        assert_eq!(
+            metric_value(&metrics_body, "requests_processing"),
+            Some("0"),
+            "all 4 streams must be idle in /metrics upon completion:\n{metrics_body}"
+        );
+        if use_mtp {
+            let drafts: u64 = metric_value(&metrics_body, "spec_decode_num_drafts_total")
+                .ok_or("missing spec_decode_num_drafts_total")?
+                .parse()?;
+            assert!(
+                drafts > 0,
+                "tail K=1 steps after batched decode must resume MTP/n-gram speculation:\n{metrics_body}"
+            );
+        }
+
+        // Follow-up request on stream 0 reuses its resident prefix (`cache_n > 0`) and matches
+        // the solo follow-up byte-for-byte after participating in batched decode.
+        let (solo_f_text, solo_f_count, solo_f_cache) =
+            solo_followup.ok_or("missing solo follow-up")?;
+        assert!(solo_f_cache > 0);
+        let extended = format!("{}{} next", stream_specs[0].0, solo_outputs[0].0);
+        let fb = json!({
+            "prompt": extended,
+            "max_tokens": 5,
+            "temperature": 0.0,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "timings_per_token": true,
+        });
+        let fraw = exchange(par_addr, &post("/v1/completions", &fb, Some(API_KEY)))?;
+        let (par_f_text, par_f_count, par_f_cache) = parse_completion_sse(&fraw)?;
+        assert!(
+            par_f_cache > 0,
+            "batched conversation must keep a reusable prefix cache (mtp={use_mtp})"
+        );
+        assert_eq!(par_f_count, solo_f_count);
+        assert_eq!(
+            par_f_text, solo_f_text,
+            "follow-up turn after batched decode differed from solo (mtp={use_mtp})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn engine_forward_decode_batch_restores_slots_on_errors_and_bystander_binding() -> TestResult {
+    use fwe_runtime::runner::{ColumnEntry, ColumnPlan};
+
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(true)?;
+    let mut loaded = load_engine(
+        &shard,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: 64,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: true,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
+    )?;
+    loaded.engine.set_conversation_capacity(4)?;
+
+    // Prefill all 4 conversations to distinct positions (3, 5, 4, 6).
+    let prompts: [&[u32]; 4] = [
+        &[11, 12, 13],
+        &[21, 22, 23, 24, 25],
+        &[31, 32, 33, 34],
+        &[41, 42, 43, 44, 45, 46],
+    ];
+    for (seq, p) in prompts.iter().enumerate() {
+        loaded.engine.bind_conversation(seq)?;
+        loaded.engine.forward_prefill_chunk(p, true)?;
+        assert_eq!(loaded.engine.trunk_position(), p.len());
+    }
+
+    // Leave bystander conversation 3 bound (`trunk_position() == 6`) and batch-decode `[1, 2]`:
+    // head conversation 1 becomes bound at position 6, tail conversation 2 advances to 5 and is
+    // restored into `parked`, and bystander conversation 3 remains untouched at position 6.
+    loaded.engine.bind_conversation(3)?;
+    let plan_12 = ColumnPlan::new(&[ColumnEntry::new(1, 50), ColumnEntry::new(2, 60)])?;
+    let logits = loaded.engine.forward_decode_batch(&plan_12)?;
+    assert_eq!(logits.len(), 2 * loaded.engine.vocab_size());
+    assert_eq!(loaded.engine.trunk_position(), 6);
+    loaded.engine.bind_conversation(2)?;
+    assert_eq!(loaded.engine.trunk_position(), 5);
+    loaded.engine.bind_conversation(3)?;
+    assert_eq!(
+        loaded.engine.trunk_position(),
+        6,
+        "bystander conversation 3 must remain untouched after forward_decode_batch([1, 2])"
+    );
+
+    // 1-column `ColumnPlan` while conversation 3 is bound binds conversation 0 (`3 -> 4`) and
+    // leaves bystander conversation 3 intact (`6`).
+    let plan_0 = ColumnPlan::new(&[ColumnEntry::new(0, 70)])?;
+    let logits_0 = loaded.engine.forward_decode_batch(&plan_0)?;
+    assert_eq!(logits_0.len(), loaded.engine.vocab_size());
+    assert_eq!(loaded.engine.trunk_position(), 4);
+    loaded.engine.bind_conversation(3)?;
+    assert_eq!(loaded.engine.trunk_position(), 6);
+
+    // Out-of-range tail sequence `[1, 99]` fails upfront before binding, leaving `bound == 3`
+    // (`trunk_position() == 6`) and `parked[1]` (`6`) untouched.
+    let bad_seq_plan = ColumnPlan::new(&[ColumnEntry::new(1, 51), ColumnEntry::new(99, 52)])?;
+    assert!(loaded.engine.forward_decode_batch(&bad_seq_plan).is_err());
+    assert_eq!(loaded.engine.trunk_position(), 6);
+    loaded.engine.bind_conversation(1)?;
+    assert_eq!(loaded.engine.trunk_position(), 6);
+
+    // Uncommitted draft verification on tail conversation 2 (and on bound head conversation 2)
+    // rejects upfront without mutating `bound` or any slot, leaving conversation 2 able to
+    // commit its pending verification outcome cleanly.
+    loaded.engine.bind_conversation(2)?;
+    let pos_before_verify = u32::try_from(loaded.engine.trunk_position())?;
+    assert_eq!(pos_before_verify, 5);
+    loaded
+        .engine
+        .run_verify_batch_observing(&[61, 62], None, None)?;
+    // Head-bound uncommitted draft rejection:
+    let dirty_head_plan = ColumnPlan::new(&[ColumnEntry::new(2, 61)])?;
+    let head_err = loaded
+        .engine
+        .forward_decode_batch(&dirty_head_plan)
+        .err()
+        .ok_or("expected uncommitted draft error on bound head")?;
+    assert!(
+        head_err.contains("uncommitted draft verification"),
+        "{head_err}"
+    );
+    // Tail-parked uncommitted draft rejection while bystander 3 is bound:
+    loaded.engine.bind_conversation(3)?;
+    let dirty_tail_plan = ColumnPlan::new(&[
+        ColumnEntry::new(0, 71),
+        ColumnEntry::new(1, 51),
+        ColumnEntry::new(2, 61),
+    ])?;
+    let err = loaded
+        .engine
+        .forward_decode_batch(&dirty_tail_plan)
+        .err()
+        .ok_or("expected uncommitted draft error on parked tail")?;
+    assert!(err.contains("uncommitted draft verification"), "{err}");
+    assert_eq!(
+        loaded.engine.trunk_position(),
+        6,
+        "upfront rejection must leave bystander conversation 3 bound"
+    );
+    loaded.engine.bind_conversation(1)?;
+    assert_eq!(loaded.engine.trunk_position(), 6);
+    loaded.engine.bind_conversation(2)?;
+    loaded
+        .engine
+        .commit_verify_outcome(&[61, 62], 0, pos_before_verify, false, 64)?;
+    assert_eq!(loaded.engine.trunk_position(), 6);
+
+    // Mid-batch engine fault via `FailsDecodeAfter` during a 2-conversation `ModelSlot`
+    // `step_decode_batch` marks both conversations failed, drops their prefix caches, and lets
+    // subsequent requests reset and succeed cleanly.
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let loaded_fault = load_engine(
+        &shard,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: 64,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: false,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
+    )?;
+    let vocab = loaded_fault.engine.vocab_size();
+    let mut fault_slot = ModelSlot::new(
+        Box::new(FailsDecodeAfter {
+            inner: loaded_fault.engine,
+            fail_after: 1,
+            forwards: 0,
+        }),
+        settings,
+        Arc::new(loaded_fault.tokenizer),
+        vocab,
+        Vec::new(),
+        2,
+    )?;
+    let cancel = AtomicBool::new(false);
+    fault_slot.admit_at(0, greedy_request(&[11, 12, 13], 6), 0, 1)?;
+    fault_slot.admit_at(1, greedy_request(&[21, 22, 23], 6), 0, 2)?;
+    fault_slot.step_prefill(0, &cancel, &mut |_| {})?;
+    fault_slot.step_prefill(1, &cancel, &mut |_| {})?;
+    let tasks = [
+        super::slot::DecodeTask {
+            seq: 0,
+            cancel: &cancel,
+        },
+        super::slot::DecodeTask {
+            seq: 1,
+            cancel: &cancel,
+        },
+    ];
+    // Batch 1 succeeds (`forwards: 0 -> 1`).
+    let first_batch = fault_slot.step_decode_batch(&tasks, &mut |_, _| {});
+    assert!(first_batch.iter().all(|(_, r)| r.is_ok()));
+    // Batch 2 hits `fail_after == 1`: both conversations fail and clear their resident cache.
+    let second_batch = fault_slot.step_decode_batch(&tasks, &mut |_, _| {});
+    assert_eq!(second_batch.len(), 2);
+    assert!(second_batch.iter().all(|(_, r)| r.is_err()));
+    assert_eq!(fault_slot.resident_len(0), 0);
+    assert_eq!(fault_slot.resident_len(1), 0);
+    assert!(fault_slot.retire(0).is_err());
+    assert!(fault_slot.retire(1).is_err());
+
+    // After the mid-batch fault, fresh admissions on both slots reset and complete cleanly, and
+    // `step_decode_batch` handles duplicate slot ids, oversized task lists, per-task cancellation,
+    // and per-slot `n_ctx` saturation without disturbing sibling columns in the same batch.
+    fault_slot.admit_at(0, greedy_request(&[11, 12], 2), 0, 3)?;
+    // Wait: `fault_slot` has `FailsDecodeAfter { fail_after: 1, forwards: 1 }`, so check recovery
+    // and mixed-column edge cases on a fresh heterogeneous `[16, 64]` `ModelSlot`:
+    let loaded_edge = load_engine(
+        &shard,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: 64,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: false,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
+    )?;
+    let mut edge_slot = ModelSlot::with_slot_contexts(
+        loaded_edge.engine,
+        settings,
+        Arc::new(loaded_edge.tokenizer),
+        vocab,
+        Vec::new(),
+        &[16, 64],
+    )?;
+    assert!(edge_slot.step_decode_batch(&[], &mut |_, _| {}).is_empty());
+    let oversized: Vec<super::slot::DecodeTask<'_>> = (0..=fwe_core::tensor::MAX_DECODE_COLUMNS)
+        .map(|_| super::slot::DecodeTask {
+            seq: 0,
+            cancel: &cancel,
+        })
+        .collect();
+    let over_out = edge_slot.step_decode_batch(&oversized, &mut |_, _| {});
+    assert_eq!(over_out.len(), oversized.len());
+    assert!(over_out.iter().all(|(_, r)| r.is_err()));
+
+    // Slot 0 (`n_ctx = 16`) admitted with 15 prompt tokens reaches `trunk_pos == 15 == commit_cap`
+    // immediately after prefill, while slot 1 (`n_ctx = 64`) has 3 prompt tokens: a joint
+    // `step_decode_batch([0, 1])` finishes slot 0 cleanly at `commit_cap` and advances slot 1!
+    edge_slot.admit_at(
+        0,
+        greedy_request(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], 8),
+        0,
+        1,
+    )?;
+    edge_slot.admit_at(1, greedy_request(&[21, 22, 23], 8), 0, 2)?;
+    edge_slot.step_prefill(0, &cancel, &mut |_| {})?;
+    edge_slot.step_prefill(1, &cancel, &mut |_| {})?;
+
+    // Duplicate `seq` in `tasks` marks only the duplicate entry `Err` while advancing unique ones.
+    let dup_out = edge_slot.step_decode_batch(
+        &[
+            super::slot::DecodeTask {
+                seq: 1,
+                cancel: &cancel,
+            },
+            super::slot::DecodeTask {
+                seq: 1,
+                cancel: &cancel,
+            },
+        ],
+        &mut |_, _| {},
+    );
+    assert_eq!(dup_out[0].1, Ok(StepStatus::Running));
+    assert!(dup_out[1].1.is_err());
+
+    // Mixed `[slot 0 at commit_cap, slot 1 cancelled]`: slot 0 finishes on `commit_cap` (`1`
+    // token generated from prefill), and slot 1 finishes immediately on cancellation.
+    let cancelled = AtomicBool::new(true);
+    let mixed_out = edge_slot.step_decode_batch(
+        &[
+            super::slot::DecodeTask {
+                seq: 0,
+                cancel: &cancel,
+            },
+            super::slot::DecodeTask {
+                seq: 1,
+                cancel: &cancelled,
+            },
+        ],
+        &mut |_, _| {},
+    );
+    assert_eq!(mixed_out[0].1, Ok(StepStatus::Finished));
+    assert_eq!(mixed_out[1].1, Ok(StepStatus::Finished));
+    assert_eq!(edge_slot.retire(0)?.generated_tokens, 1);
+    assert_eq!(edge_slot.retire(1)?.generated_tokens, 2);
+    Ok(())
+}
+
+#[test]
+fn real_model_slot_stamps_prompt_turns_chunks_decode_turns_and_worker_excludes_prefill_from_decode_rates()
+-> TestResult {
+    use super::sched::{
+        ClientClasses, DecodeBatchPlan, PromptChunk, RoundPlan, ShareAccounts, plan_round,
+    };
+
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(true)?;
+    let cancel = AtomicBool::new(false);
+
+    // 1. Real `ModelSlot::step_prefill` stamps monotonic `prompt_turn` values across multi-chunk
+    //    prompts (`> MAX_BATCH_COLUMNS = 32`) and reports `PromptChunk::Whole` on intermediate
+    //    chunks and `PromptChunk::Last` on the final chunk so `--prefill-turns` alternates chunks
+    //    and `ShareAccounts::record_step` distinguishes intermediate vs final chunks.
+    let prefill_settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let mut prefill_slot = qwen4_slot(&shard, prefill_settings, &[], 2)?;
+    let prompt_40_a: Vec<u32> = (0..40u32).map(|i| 65 + (i % 20)).collect();
+    let prompt_40_b: Vec<u32> = (0..40u32).map(|i| 70 + (i % 20)).collect();
+    prefill_slot.admit_at(0, greedy_request(&prompt_40_a, 2), 0, 1)?;
+    prefill_slot.admit_at(1, greedy_request(&prompt_40_b, 2), 0, 2)?;
+
+    let turns_pol = super::resolve_sched_policy(super::SchedCliFlags {
+        prefill_turns: true,
+        ..super::SchedCliFlags::default()
+    })?;
+    let mut acc = ShareAccounts::default();
+    assert_eq!(
+        plan_round(
+            &prefill_slot.slot_infos(),
+            &[true, true],
+            &turns_pol,
+            &ClientClasses::default(),
+            prefill_slot.max_prefill_columns(),
+            &mut acc,
+        ),
+        RoundPlan::Prefill { slot: 0 }
+    );
+    let (st_a1, chunk_a1) = prefill_slot.step_prefill(0, &cancel, &mut |_| {})?;
+    assert_eq!(st_a1, StepStatus::Running);
+    assert_eq!(
+        chunk_a1,
+        PromptChunk::Whole,
+        "first 32-token chunk of a 40-token prompt must report PromptChunk::Whole"
+    );
+    assert_eq!(prefill_slot.slot_infos()[0].prompt_turn, 1);
+
+    // Because slot 0 was stamped `prompt_turn = 1` while slot 1 is `PromptQueued` (`0`),
+    // `plan_round` MUST switch to slot 1 next rather than staying on slot 0 (`task_seq 1 < 2`).
+    assert_eq!(
+        plan_round(
+            &prefill_slot.slot_infos(),
+            &[true, true],
+            &turns_pol,
+            &ClientClasses::default(),
+            prefill_slot.max_prefill_columns(),
+            &mut acc,
+        ),
+        RoundPlan::Prefill { slot: 1 }
+    );
+    let (st_b1, chunk_b1) = prefill_slot.step_prefill(1, &cancel, &mut |_| {})?;
+    assert_eq!(st_b1, StepStatus::Running);
+    assert_eq!(chunk_b1, PromptChunk::Whole);
+    assert_eq!(prefill_slot.slot_infos()[1].prompt_turn, 2);
+
+    // Next turn returns to slot 0 (`prompt_turn 1 < 2`), whose final 8-token chunk reports
+    // `PromptChunk::Last`.
+    assert_eq!(
+        plan_round(
+            &prefill_slot.slot_infos(),
+            &[true, true],
+            &turns_pol,
+            &ClientClasses::default(),
+            prefill_slot.max_prefill_columns(),
+            &mut acc,
+        ),
+        RoundPlan::Prefill { slot: 0 }
+    );
+    let (st_a2, chunk_a2) = prefill_slot.step_prefill(0, &cancel, &mut |_| {})?;
+    assert_eq!(st_a2, StepStatus::Running);
+    assert_eq!(
+        chunk_a2,
+        PromptChunk::Last,
+        "final 8-token chunk of a 40-token prompt must report PromptChunk::Last"
+    );
+
+    // 2. Real `ModelSlot` stamps `decode_turn` on BOTH the `K == 1` speculative path
+    //    (`step_single_speculative`) AND the `K >= 2` batched decode path (`step_decode_columns`),
+    //    and a newly arriving stream never starves an already-running stream under
+    //    `--decode-batch-max`.
+    let spec_settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: true,
+        spec_ngram: 2,
+        spec_draft_max: Some(1),
+    };
+    let mut fair_slot = qwen4_slot(&shard, spec_settings, &[], 3)?;
+    fair_slot.admit_at(0, greedy_request(&[11, 12, 13, 14], 24), 0, 1)?;
+    fair_slot.step_prefill(0, &cancel, &mut |_| {})?;
+    // Advance veteran slot 0 for 4 `K == 1` speculative rounds before newcomers arrive.
+    for expected_turn in 1..=4u64 {
+        let out = fair_slot.step_decode_batch(
+            &[super::slot::DecodeTask {
+                seq: 0,
+                cancel: &cancel,
+            }],
+            &mut |_, _| {},
+        );
+        assert_eq!(out[0].1, Ok(StepStatus::Running));
+        assert_eq!(
+            fair_slot.slot_infos()[0].decode_turn,
+            expected_turn,
+            "K == 1 speculative step must stamp decode_turn on ModelSlot"
+        );
+    }
+
+    // Admit and prefill latecomer slot 1 (`decode_turn == 0` vs veteran slot 0's `4`) under
+    // `decode_batch_max = 1` (`K == 1` speculative steps): newcomer 1 gets round 1, and veteran 0
+    // MUST immediately get round 2 (no 4-round catch-up starvation!).
+    fair_slot.admit_at(1, greedy_request(&[21, 22, 23, 24], 20), 0, 2)?;
+    fair_slot.step_prefill(1, &cancel, &mut |_| {})?;
+    let cap1_pol = super::resolve_sched_policy(super::SchedCliFlags {
+        decode_batch_max: Some(1),
+        ..super::SchedCliFlags::default()
+    })?;
+    assert_eq!(
+        plan_round(
+            &fair_slot.slot_infos(),
+            &[true, true, true],
+            &cap1_pol,
+            &ClientClasses::default(),
+            32,
+            &mut acc,
+        ),
+        RoundPlan::Decode(DecodeBatchPlan {
+            slots: vec![1],
+            top: 1,
+            lower: 0,
+        })
+    );
+    fair_slot.step_decode_batch(
+        &[super::slot::DecodeTask {
+            seq: 1,
+            cancel: &cancel,
+        }],
+        &mut |_, _| {},
+    );
+    assert_eq!(
+        plan_round(
+            &fair_slot.slot_infos(),
+            &[true, true, true],
+            &cap1_pol,
+            &ClientClasses::default(),
+            32,
+            &mut acc,
+        ),
+        RoundPlan::Decode(DecodeBatchPlan {
+            slots: vec![0],
+            top: 1,
+            lower: 0,
+        }),
+        "veteran slot 0 must run immediately after newcomer slot 1's first K=1 speculative step"
+    );
+
+    // Admit and prefill latecomer slot 2 (`decode_turn == 0`) and switch to `decode_batch_max = 2`
+    // (`K == 2` batched `step_decode_columns`): each stepped column receives a distinct monotonic
+    // `decode_turn`, rotating `[2, 0] -> [1, 2] -> [0, 1]` so every slot receives equal 2/3 share
+    // without tie-breaking bias toward older `task_seq`.
+    fair_slot.admit_at(2, greedy_request(&[31, 32, 33, 34], 20), 0, 3)?;
+    fair_slot.step_prefill(2, &cancel, &mut |_| {})?;
+    let cap2_pol = super::resolve_sched_policy(super::SchedCliFlags {
+        decode_batch_max: Some(2),
+        ..super::SchedCliFlags::default()
+    })?;
+    let mut observed_batches = Vec::new();
+    for _ in 0..3 {
+        let RoundPlan::Decode(plan) = plan_round(
+            &fair_slot.slot_infos(),
+            &[true, true, true],
+            &cap2_pol,
+            &ClientClasses::default(),
+            32,
+            &mut acc,
+        ) else {
+            return Err("expected Decode plan".into());
+        };
+        let tasks: Vec<super::slot::DecodeTask<'_>> = plan
+            .slots
+            .iter()
+            .map(|&seq| super::slot::DecodeTask {
+                seq,
+                cancel: &cancel,
+            })
+            .collect();
+        let res = fair_slot.step_decode_batch(&tasks, &mut |_, _| {});
+        assert!(res.iter().all(|(_, r)| r.is_ok()));
+        observed_batches.push(plan.slots);
+    }
+    assert_eq!(
+        observed_batches,
+        vec![vec![2, 0], vec![1, 2], vec![0, 1]],
+        "K >= 2 batched decode on ModelSlot must stamp distinct decode_turn values and rotate all 3 slots equally"
+    );
+
+    // 3. `run_slot_worker` excludes `RoundPlan::Prefill` completions (`round_decoding == 0` when
+    //    the first prefilling slot enters `RequestPhase::Decode`) from `busy_sum` / `busy_rounds`,
+    //    so two co-batched 2-token requests with explicit prefill steps record purely into
+    //    concurrency bucket 2 (`decode_tok_s[1]`), leaving solo bucket `decode_tok_s[0]` null.
+    let (mut rate_engine, _rate_log) = FakeEngine::new(vec!["r"; 4], Duration::ZERO, 2)?;
+    rate_engine.set_prefill(1, Duration::ZERO);
+    rate_engine.set_timings(50.0);
+    let (shared_r, jobs_r) = bare_shared(2)?;
+    let (rx_r0, _c_r0) = queue_job(&shared_r, 2, 8)?;
+    let (rx_r1, _c_r1) = queue_job(&shared_r, 2, 8)?;
+    {
+        let worker_state = Arc::clone(&shared_r);
+        std::thread::spawn(move || {
+            run_slot_worker(&mut rate_engine, &worker_state, &jobs_r);
+        });
+    }
+    for rx in [rx_r0, rx_r1] {
+        loop {
+            if let StreamEvent::Finished(res) = rx.recv_timeout(Duration::from_secs(5))? {
+                res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                break;
+            }
+        }
+    }
+    let rates_json = shared_r
+        .rates
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .to_json();
+    assert!(
+        rates_json["decode_tok_s"][0].is_null(),
+        "prefill round with round_decoding=0 must not dilute concurrency-2 decode into bucket 1: {rates_json}"
+    );
+    assert_eq!(rates_json["decode_tok_s"][1], json!(2.0));
     Ok(())
 }

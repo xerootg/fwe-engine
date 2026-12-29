@@ -43,6 +43,8 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt;
 
+use fwe_core::tensor::MAX_DECODE_COLUMNS;
+
 use super::slot::{SlotConflict, SlotPin};
 
 /// Priority of a client's class; higher preempts lower. Clients without a class have 0.
@@ -199,6 +201,9 @@ pub(super) struct SlotInfo<'a> {
     pub(super) task_seq: u64,
     /// Prompt pieces this slot has waited for since its request was admitted.
     pub(super) prompt_turn: u64,
+    /// Monotonic decode-round stamp of this slot's most recent decode step (`0` before its first
+    /// decode step), ordering round-robin batch truncation without starving older streams.
+    pub(super) decode_turn: u64,
     /// Class of the conversation this slot last served.
     pub(super) last_priority: ClassPriority,
     /// The slot's admission epoch: the server-wide admission number of the request it last
@@ -220,18 +225,57 @@ impl SlotInfo<'_> {
 
     /// Prompt tokens the request in flight still has to read. Before the prompt has started the
     /// part already resident is not known yet, so this is the whole prompt then.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by multi-conversation prompt-piece scheduling"
-        )
-    )]
     pub(super) fn prompt_left(&self) -> usize {
         if self.run == SlotRun::PromptQueued {
             self.task_tokens
         } else {
             self.task_tokens.saturating_sub(self.prompt_tokens.len())
+        }
+    }
+
+    /// Idle view of a slot whose client channel is backpressured for this round, keeping its
+    /// resident-cache metadata (`t_last_used`, `last_priority`, `epoch`, `n_ctx`) while clearing
+    /// in-flight task state so round selection and share accounting agree on the active regime.
+    const fn as_backpressured_idle(&self) -> SlotInfo<'static> {
+        SlotInfo {
+            id: self.id,
+            run: SlotRun::Idle,
+            piece_pending: false,
+            t_last_used: self.t_last_used,
+            prompt_tokens: &[],
+            task_tokens: 0,
+            task_priority: 0,
+            task_seq: 0,
+            prompt_turn: 0,
+            decode_turn: 0,
+            last_priority: self.last_priority,
+            epoch: self.epoch,
+            n_ctx: self.n_ctx,
+        }
+    }
+
+    /// Pre-step scheduling snapshot with an empty `prompt_tokens` slice for
+    /// [`ShareAccounts::record_step`], treating a backpressured slot (`!is_ready`) as idle for
+    /// this round so a client that stopped reading its socket cannot stall other classes.
+    pub(super) const fn effective_pre_step_snapshot(&self, is_ready: bool) -> SlotInfo<'static> {
+        if is_ready {
+            SlotInfo {
+                id: self.id,
+                run: self.run,
+                piece_pending: self.piece_pending,
+                t_last_used: self.t_last_used,
+                prompt_tokens: &[],
+                task_tokens: self.task_tokens,
+                task_priority: self.task_priority,
+                task_seq: self.task_seq,
+                prompt_turn: self.prompt_turn,
+                decode_turn: self.decode_turn,
+                last_priority: self.last_priority,
+                epoch: self.epoch,
+                n_ctx: self.n_ctx,
+            }
+        } else {
+            self.as_backpressured_idle()
         }
     }
 }
@@ -585,14 +629,7 @@ pub(super) fn larger_free_slot(
 /// [`ShareLimits::new`]; the fields are private so a limit outside the accepted range cannot be
 /// constructed. Unlike the reference server, which clamps a share into 0.01..=0.9, `new` rejects
 /// one: the caller sees the mistake instead of a silently different share.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
-    )
-)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ShareLimits {
     /// Share against a higher generating class.
     share: f64,
@@ -608,13 +645,6 @@ pub(super) struct ShareLimits {
 impl ShareLimits {
     /// `share` and a non-zero `share_same` must be in 0.01..=0.9; `share_same` of 0.0 or less
     /// turns the same-class share off.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
-        )
-    )]
     pub(super) fn new(
         share: f64,
         share_same: f64,
@@ -639,18 +669,15 @@ impl ShareLimits {
             decode_share,
         })
     }
+
+    pub(super) const fn decode_share(&self) -> bool {
+        self.decode_share
+    }
 }
 
 /// Time accounts of one contention regime: what prompt pieces and decode steps used while the
 /// top class generates. The regime resets when the top generating class changes, so a share
 /// never piles up across regimes. [`ShareAccounts::record_step`] is the one way time enters.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
-    )
-)]
 #[derive(Debug, Default)]
 pub(super) struct ShareAccounts {
     hi_last: Option<ClassPriority>,
@@ -668,13 +695,6 @@ pub(super) struct ShareAccounts {
 }
 
 /// One engine step, as [`ShareAccounts::record_step`] accounts it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
-    )
-)]
 #[derive(Debug, Clone, Copy)]
 pub(super) struct StepRecord {
     /// Wall time of the step.
@@ -684,13 +704,6 @@ pub(super) struct StepRecord {
 
 /// What an engine step computed. A step is a decode step of the generating slots or a prompt
 /// ubatch (or a piece of one) of a single slot, never both.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
-    )
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StepWork {
     /// A decode step: `lower` sequences of classes below the top generating class joined
@@ -704,13 +717,6 @@ pub(super) enum StepWork {
 }
 
 /// Which part of a prompt a prompt step computed.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
-    )
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PromptChunk {
     /// A ubatch run whole; the prompt continues after it.
@@ -720,18 +726,19 @@ pub(super) enum PromptChunk {
     Last,
     /// The first piece of a ubatch the engine split into pieces (the decode returned
     /// "pending"), the prompt's last ubatch or not.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "intra-ubatch layer-sliced prompt piece")
+    )]
     FirstPiece,
     /// A later piece of a split ubatch (the fork's `pp_step`).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "intra-ubatch layer-sliced prompt piece")
+    )]
     NextPiece,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
-    )
-)]
 impl ShareAccounts {
     /// Starts the accounts over when `hi` differs from the regime's class.
     fn regime(&mut self, hi: Option<ClassPriority>) {
@@ -960,13 +967,6 @@ impl ShareAccounts {
 }
 
 /// The highest class that is generating, if any.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
-    )
-)]
 pub(super) fn top_generating(slots: &[SlotInfo<'_>]) -> Option<ClassPriority> {
     slots
         .iter()
@@ -977,13 +977,6 @@ pub(super) fn top_generating(slots: &[SlotInfo<'_>]) -> Option<ClassPriority> {
 
 /// Is a prompt of a class higher than `prio` waiting? It gets the next prompt turn. A slot with
 /// a piece already pending is not waiting: its turn has come.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
-    )
-)]
 pub(super) fn higher_prompt_waiting(slots: &[SlotInfo<'_>], prio: ClassPriority) -> bool {
     slots.iter().any(|s| {
         !s.piece_pending
@@ -994,13 +987,6 @@ pub(super) fn higher_prompt_waiting(slots: &[SlotInfo<'_>], prio: ClassPriority)
 
 /// Does a prompt of class `prio` share the engine with the generating class `hi` (and not simply
 /// run first)? A lower class always does; the same class only with `share_same`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
-    )
-)]
 fn contends(limits: &ShareLimits, prio: ClassPriority, hi: ClassPriority) -> bool {
     prio < hi || (prio == hi && limits.share_same > 0.0)
 }
@@ -1008,13 +994,6 @@ fn contends(limits: &ShareLimits, prio: ClassPriority, hi: ClassPriority) -> boo
 /// Is a prompt that shares the engine with `hi` waiting or pending (a lower class's; with
 /// `share_same` also the same class's), or, with the decode share, a lower class generating? An
 /// idle slot's pending piece is a released request's leftover, not a prompt: it holds nothing.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
-    )
-)]
 pub(super) fn lower_prompt_waiting(
     slots: &[SlotInfo<'_>],
     limits: &ShareLimits,
@@ -1024,13 +1003,6 @@ pub(super) fn lower_prompt_waiting(
 }
 
 /// Does `slot` make contention with `hi` (the fork's `pp_lower_prompt`, for one slot)?
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
-    )
-)]
 fn prompt_contends(slot: &SlotInfo<'_>, limits: &ShareLimits, hi: ClassPriority) -> bool {
     if slot.run == SlotRun::Idle {
         return false;
@@ -1043,13 +1015,6 @@ fn prompt_contends(slot: &SlotInfo<'_>, limits: &ShareLimits, hi: ClassPriority)
 
 /// Is a prompt of a class lower than `hi` waiting or pending? An idle slot's pending piece is
 /// not (it has no task to have a class).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece and decode-share scheduling"
-    )
-)]
 fn lower_class_prompt(slots: &[SlotInfo<'_>], hi: ClassPriority) -> bool {
     slots.iter().any(|s| {
         s.run != SlotRun::Idle
@@ -1062,13 +1027,6 @@ fn lower_class_prompt(slots: &[SlotInfo<'_>], hi: ClassPriority) -> bool {
 /// one piece goes first (fewest tokens left first), then a prompt that has not started, then the
 /// one whose last piece is oldest; ties: the older request. `piece_cap` is the token capacity of
 /// one piece.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece scheduling"
-    )
-)]
 pub(super) fn prompt_turn_before(
     short_first: bool,
     a: &SlotInfo<'_>,
@@ -1110,13 +1068,6 @@ pub(super) fn prompt_turn_before(
 ///
 /// Without classes: with `turns`, the turn order alone; without, the first prompt already being
 /// read by slot index, else the first waiting one.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by multi-conversation prompt-piece scheduling"
-    )
-)]
 pub(super) fn pick_prompt_piece(
     slots: &[SlotInfo<'_>],
     classes: &ClientClasses,
@@ -1174,6 +1125,165 @@ pub(super) fn pick_prompt_piece(
             .or_else(|| candidates().find(|(_, s)| s.run == SlotRun::PromptQueued))
             .map(|(i, _)| i)
     }
+}
+
+/// Validated multi-conversation round-scheduling policy for `fwe serve`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct SchedPolicy {
+    decode_batch_max: usize,
+    hold_prompts: bool,
+    prefill_turns: bool,
+    prefill_short_first: bool,
+    share_limits: Option<ShareLimits>,
+}
+
+impl Default for SchedPolicy {
+    fn default() -> Self {
+        Self {
+            decode_batch_max: MAX_DECODE_COLUMNS,
+            hold_prompts: false,
+            prefill_turns: false,
+            prefill_short_first: false,
+            share_limits: None,
+        }
+    }
+}
+
+impl SchedPolicy {
+    pub(super) fn new(
+        decode_batch_max: usize,
+        hold_prompts: bool,
+        prefill_turns: bool,
+        prefill_short_first: bool,
+        share_limits: Option<ShareLimits>,
+    ) -> Result<Self, String> {
+        if !(1..=MAX_DECODE_COLUMNS).contains(&decode_batch_max) {
+            return Err(format!(
+                "--decode-batch-max must be in 1..={MAX_DECODE_COLUMNS}, got {decode_batch_max}"
+            ));
+        }
+        if prefill_short_first && !prefill_turns {
+            return Err("--prefill-short-first requires --prefill-turns".to_owned());
+        }
+        Ok(Self {
+            decode_batch_max,
+            hold_prompts,
+            prefill_turns,
+            prefill_short_first,
+            share_limits,
+        })
+    }
+
+    pub(super) const fn share_limits(&self) -> Option<ShareLimits> {
+        self.share_limits
+    }
+}
+
+/// Selected generating slots for one batched decode round (`server-context.cpp:4832-4880`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DecodeBatchPlan {
+    /// Slot ids (`SlotInfo::id`) to advance together in one decode batch.
+    pub(super) slots: Vec<usize>,
+    /// Sequences in `slots` at the highest generating priority.
+    pub(super) top: u32,
+    /// Sequences in `slots` strictly below the highest generating priority.
+    pub(super) lower: u32,
+}
+
+/// Mutually exclusive work for one engine round: either one isolated prompt prefill chunk on a
+/// single slot or one decode batch across up to `MAX_DECODE_COLUMNS` generating slots, never both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RoundPlan {
+    Prefill { slot: usize },
+    Decode(DecodeBatchPlan),
+    Idle,
+}
+
+/// Plans one isolated engine round over `slots`, considering only slots whose client channels
+/// flushed (`ready[slot.id] == true`). A slot whose client channel is backpressured cannot step
+/// in this round and is treated as idle for round selection and contention accounting so a slow
+/// or paused reader never freezes ready work in other slots.
+pub(super) fn plan_round(
+    slots: &[SlotInfo<'_>],
+    ready: &[bool],
+    policy: &SchedPolicy,
+    classes: &ClientClasses,
+    piece_cap: usize,
+    accounts: &mut ShareAccounts,
+) -> RoundPlan {
+    let is_ready = |id: usize| ready.get(id).copied().unwrap_or(false);
+    let filtered: Option<Vec<SlotInfo<'_>>> =
+        (!slots.iter().all(|s| !s.is_busy() || is_ready(s.id))).then(|| {
+            slots
+                .iter()
+                .map(|s| {
+                    if is_ready(s.id) {
+                        *s
+                    } else {
+                        s.as_backpressured_idle()
+                    }
+                })
+                .collect()
+        });
+    let active_slots: &[SlotInfo<'_>] = filtered.as_deref().unwrap_or(slots);
+
+    let picked_prompt = pick_prompt_piece(
+        active_slots,
+        classes,
+        policy.hold_prompts,
+        policy.prefill_turns,
+        policy.prefill_short_first,
+        piece_cap,
+    );
+
+    if let Some(idx) = picked_prompt {
+        let cand = &active_slots[idx];
+        let may_run = match &policy.share_limits {
+            None => true,
+            Some(limits) => accounts.piece_may_run(active_slots, limits, cand),
+        };
+        if may_run {
+            return RoundPlan::Prefill { slot: cand.id };
+        }
+    }
+
+    let hi_now = top_generating(active_slots);
+    let lower_may_join = match &policy.share_limits {
+        Some(limits) if limits.decode_share() => {
+            accounts.lower_decode_may_join(active_slots, limits)
+        }
+        _ => true,
+    };
+
+    let mut eligible: Vec<&SlotInfo<'_>> = active_slots
+        .iter()
+        .filter(|s| {
+            s.run == SlotRun::Generating
+                && (lower_may_join || hi_now.is_none_or(|hi| s.task_priority >= hi))
+        })
+        .collect();
+    if eligible.is_empty() {
+        return RoundPlan::Idle;
+    }
+    if eligible.len() > policy.decode_batch_max {
+        eligible.sort_by_key(|s| (Reverse(s.task_priority), s.decode_turn, s.task_seq));
+        eligible.truncate(policy.decode_batch_max);
+    }
+
+    let mut top = 0u32;
+    let mut lower = 0u32;
+    for s in &eligible {
+        if hi_now.is_some_and(|hi| s.task_priority < hi) {
+            lower += 1;
+        } else {
+            top += 1;
+        }
+    }
+    RoundPlan::Decode(DecodeBatchPlan {
+        slots: eligible.into_iter().map(|s| s.id).collect(),
+        top,
+        lower,
+    })
 }
 
 #[cfg(test)]

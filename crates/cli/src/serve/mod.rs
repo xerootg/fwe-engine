@@ -48,13 +48,14 @@ mod tests;
 use http::{AuthPolicy, write_json_response};
 use routes::handle_connection;
 use sched::{
-    ClassPriority, ClientClasses, PinChoice, PinRefusal, evaluate_pin, larger_free_slot,
-    outgrows_slot, reserve_defers, select_unpinned_whole_prefix,
+    ClassPriority, ClientClasses, DecodeBatchPlan, PinChoice, PinRefusal, RoundPlan, SchedPolicy,
+    ShareAccounts, ShareLimits, SlotInfo, StepRecord, StepWork, evaluate_pin, larger_free_slot,
+    outgrows_slot, plan_round, reserve_defers, select_unpinned_whole_prefix,
 };
 use signals::{ChainRequest, PublishedSlot, RateTracker, SlotState};
 use slot::{
-    Admission, GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotConflict,
-    SlotEngine, SlotPin, SlotSettings, StepStatus, StreamDelta,
+    Admission, DecodeTask, GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId,
+    SlotConflict, SlotEngine, SlotPin, SlotSettings, StepStatus, StreamDelta,
 };
 
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -175,6 +176,8 @@ struct ServerConfig {
     ctx_slot_headroom: usize,
     /// Free slots kept for the top client class (`--slot-reserve` / `FWE_SLOT_RESERVE`).
     slot_reserve: usize,
+    /// Multi-conversation round-scheduling policy (decode batch cap, prompt turns, share limits).
+    sched: SchedPolicy,
     default_max_tokens: usize,
     /// Sampling defaults every request field left unset falls back to.
     default_sampling: DefaultSamplingConfig,
@@ -205,6 +208,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("ctx_per_slot_configured", &self.ctx_per_slot_configured)
             .field("ctx_slot_headroom", &self.ctx_slot_headroom)
             .field("slot_reserve", &self.slot_reserve)
+            .field("sched", &self.sched)
             .field("default_max_tokens", &self.default_max_tokens)
             .field("default_sampling", &self.default_sampling)
             .field("auth", &self.auth)
@@ -542,10 +546,65 @@ fn resolve_slot_reserve(
     }
 }
 
+/// Raw `fwe serve` round-scheduling CLI flags validated into [`SchedPolicy`] by
+/// [`resolve_sched_policy`].
+#[derive(Debug, Clone, Copy, Default)]
+struct SchedCliFlags {
+    decode_batch_max: Option<usize>,
+    priority_hold_prompts: bool,
+    prefill_turns: bool,
+    prefill_short_first: bool,
+    prefill_share: Option<f64>,
+    prefill_share_same: Option<f64>,
+    prefill_same_free: Option<usize>,
+    prefill_decode_share: bool,
+}
+
+/// Resolves [`SchedPolicy`] from the `fwe serve` round-scheduling flags.
+fn resolve_sched_policy(flags: SchedCliFlags) -> Result<SchedPolicy, String> {
+    let batch_max = flags.decode_batch_max.unwrap_or(MAX_DECODE_COLUMNS);
+    let share_limits = match flags.prefill_share {
+        Some(share) => {
+            if let Some(same) = flags.prefill_share_same
+                && (!same.is_finite() || same < 0.0)
+            {
+                return Err(format!(
+                    "--prefill-share-same must be 0 or in 0.01..=0.9, got {same}"
+                ));
+            }
+            Some(ShareLimits::new(
+                share,
+                flags.prefill_share_same.unwrap_or(0.0),
+                flags.prefill_same_free.unwrap_or(0),
+                flags.prefill_decode_share,
+            )?)
+        }
+        None => {
+            if flags.prefill_share_same.is_some()
+                || flags.prefill_same_free.is_some()
+                || flags.prefill_decode_share
+            {
+                return Err(
+                    "--prefill-share-same, --prefill-same-free, and --prefill-decode-share require --prefill-share"
+                        .to_owned(),
+                );
+            }
+            None
+        }
+    };
+    SchedPolicy::new(
+        batch_max,
+        flags.priority_hold_prompts,
+        flags.prefill_turns,
+        flags.prefill_short_first,
+        share_limits,
+    )
+}
+
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -557,6 +616,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut ctx_per_slot_arg: Option<String> = None;
     let mut ctx_slot_headroom: usize = DEFAULT_CTX_SLOT_HEADROOM;
     let mut slot_reserve_arg: Option<usize> = None;
+    let mut sched_flags = SchedCliFlags::default();
     let mut kv_precision: Option<KvPrecision> = None;
     let mut gpu_vram_mib: u64 = 0;
     let mut fpga_dev: Option<String> = None;
@@ -636,6 +696,50 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                         .ok_or("--slot-reserve requires a value")?
                         .parse()?,
                 );
+            }
+            "--decode-batch-max" => {
+                i += 1;
+                sched_flags.decode_batch_max = Some(
+                    args.get(i)
+                        .ok_or("--decode-batch-max requires a value")?
+                        .parse()?,
+                );
+            }
+            "--priority-hold-prompts" => {
+                sched_flags.priority_hold_prompts = true;
+            }
+            "--prefill-turns" => {
+                sched_flags.prefill_turns = true;
+            }
+            "--prefill-short-first" => {
+                sched_flags.prefill_short_first = true;
+            }
+            "--prefill-share" => {
+                i += 1;
+                sched_flags.prefill_share = Some(
+                    args.get(i)
+                        .ok_or("--prefill-share requires a value")?
+                        .parse()?,
+                );
+            }
+            "--prefill-share-same" => {
+                i += 1;
+                sched_flags.prefill_share_same = Some(
+                    args.get(i)
+                        .ok_or("--prefill-share-same requires a value")?
+                        .parse()?,
+                );
+            }
+            "--prefill-same-free" => {
+                i += 1;
+                sched_flags.prefill_same_free = Some(
+                    args.get(i)
+                        .ok_or("--prefill-same-free requires a value")?
+                        .parse()?,
+                );
+            }
+            "--prefill-decode-share" => {
+                sched_flags.prefill_decode_share = true;
             }
             "--kv" => {
                 i += 1;
@@ -879,6 +983,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         ctx_per_slot_arg.as_deref(),
     )?;
     let slot_reserve = resolve_slot_reserve(slot_reserve_arg, |k| std::env::var(k).ok())?;
+    let sched = resolve_sched_policy(sched_flags)?;
     if default_max_tokens == 0 {
         return Err("--default-max-tokens must be >= 1".into());
     }
@@ -1073,6 +1178,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         ctx_per_slot_configured,
         ctx_slot_headroom,
         slot_reserve,
+        sched,
         default_max_tokens,
         default_sampling,
         auth,
@@ -1416,14 +1522,89 @@ fn move_outgrown_conversations(
     }
 }
 
+/// Settles `job` after one prefill or decode step on `seq` returned `status`: updates published
+/// slot state (and decode-concurrency accounting when `is_decode_round`), or retires `seq`,
+/// publishes its idle resident chain, records measured rates, and queues `StreamEvent::Finished`
+/// in `job.backlog` so round metrics merge into `shared.metrics` before events flush to clients.
+fn settle_active_job(
+    engine: &mut dyn SlotEngine,
+    shared: &SharedState,
+    job: &mut ActiveJob,
+    seq: SeqId,
+    status: Result<StepStatus, String>,
+    is_decode_round: bool,
+    round_decoding: usize,
+) {
+    let outcome = match status {
+        Ok(StepStatus::Running) => {
+            if let Some(phase) = engine.request_phase(seq) {
+                if is_decode_round && phase == RequestPhase::Decode {
+                    job.busy_sum += round_decoding as u64;
+                    job.busy_rounds += 1;
+                }
+                if phase != job.published {
+                    job.published = phase;
+                    publish_slot_state(shared, seq, busy_state(phase), engine.resident_len(seq));
+                }
+            }
+            return;
+        }
+        Ok(StepStatus::Finished) => engine.retire(seq),
+        Err(err) => {
+            let _ = engine.retire(seq);
+            Err(err)
+        }
+    };
+    job.seq = None;
+    let resident = match &outcome {
+        Ok(out) => job.chain.as_ref().and_then(|chain| {
+            let turn = routes::assistant_message(&job.content, &job.reasoning, &out.tool_calls);
+            let committed = engine.reusable_prefix(seq)?;
+            chain.resident(
+                &*shared.dialect,
+                &shared.tokenizer,
+                shared.cfg.signals_salt.as_ref(),
+                &turn,
+                committed,
+            )
+        }),
+        Err(_) => None,
+    };
+    publish_slot_state(
+        shared,
+        seq,
+        SlotState::Idle(resident),
+        engine.resident_len(seq),
+    );
+    if let Ok(out) = &outcome {
+        record_rates(shared, out, round_decoding, job.busy_rounds, job.busy_sum);
+    }
+    job.backlog.push_back(StreamEvent::Finished(outcome));
+}
+
+/// Folds pending engine metrics into `shared.metrics` and closes the prompt wall-time window
+/// once no active conversation remains in prefill (`metrics_flush_idle`).
+fn drain_round_metrics(engine: &mut dyn SlotEngine, shared: &SharedState, active: &[ActiveJob]) {
+    let all_idle = active.iter().all(|job| {
+        job.seq
+            .is_none_or(|seq| engine.request_phase(seq) != Some(RequestPhase::Prefill))
+    });
+    let metrics = engine.take_metrics();
+    if let Ok(mut shared_metrics) = shared.metrics.lock() {
+        shared_metrics.merge(metrics);
+        shared_metrics.settle_prompt_window(all_idle);
+    }
+}
+
 /// Runs queued jobs on `engine` until every job sender is gone.
 ///
-/// Admits jobs through [`select_unpinned_whole_prefix`] and [`reserve_defers`], then gives every
-/// admitted conversation one step per round, so up to `capacity()` requests decode
-/// interleaved. A pinned request is examined the moment it is read: it is admitted to its
-/// slot or refused with the conflict, never held (`§Slot pinning`). Unpinned requests that
-/// cannot run yet — because every fitting slot is busy, or because the remaining free slots
-/// are reserved for the top client class — stay in `waiting` ordered by highest
+/// Admits jobs through [`select_unpinned_whole_prefix`] and [`reserve_defers`], then executes
+/// isolated rounds planned by [`plan_round`]: each round runs either one prompt prefill chunk
+/// on a single conversation or one decode batch across up to `MAX_DECODE_COLUMNS` generating
+/// conversations, never both. A pinned request is examined the moment it is read: it is
+/// admitted to its slot or refused with the conflict, never held (`§Slot pinning`). Unpinned
+/// requests that cannot run yet — because every fitting slot is busy, or because the remaining
+/// free slots are reserved for the top client class — stay in `waiting` ordered by highest
 /// [`ClassPriority`] first and arrival order second, keeping their [`QueueTicket`] so both
 /// `queue_depth` and `llamacpp:requests_deferred` count them. When a large waiting request
 /// needs a busy larger slot while smaller slots are free, later smaller requests bypass it
@@ -1434,7 +1615,12 @@ fn run_slot_worker(
     jobs: &mpsc::Receiver<InferenceJob>,
 ) {
     let _drain = DrainOnExit(&shared.draining);
-    let mut active: Vec<ActiveJob> = Vec::with_capacity(engine.capacity());
+    let capacity = engine.capacity();
+    let piece_cap = engine.max_prefill_columns();
+    let mut share_accounts = ShareAccounts::default();
+    let mut pre_step_slots: Vec<SlotInfo<'static>> = Vec::with_capacity(capacity);
+    let mut ready: Vec<bool> = vec![false; capacity];
+    let mut active: Vec<ActiveJob> = Vec::with_capacity(capacity);
     let mut waiting: Vec<WaitingJob> = Vec::new();
     let mut next_arrival_seq: u64 = 0;
     let mut open = true;
@@ -1519,12 +1705,32 @@ fn run_slot_worker(
             }
         }
 
+        ready.resize(engine.capacity(), false);
+        ready.fill(false);
+        active.retain_mut(|job| {
+            let flushed = job.flush();
+            if let Some(seq) = job.seq {
+                if let Some(slot_ready) = ready.get_mut(seq) {
+                    *slot_ready = flushed;
+                }
+                true
+            } else {
+                !flushed
+            }
+        });
+
         if active.is_empty() {
             if open {
                 continue;
             }
             return;
         }
+        if !ready.iter().copied().any(std::convert::identity) {
+            std::thread::sleep(STALLED_ROUND_PAUSE);
+            drain_round_metrics(engine, shared, &active);
+            continue;
+        }
+
         // The contention figure every request decoding in this round records
         // (`§Rate semantics`): the conversations in the decode phase at the start of
         // the round. One definition serves both the multi-round average and a request
@@ -1536,93 +1742,125 @@ fn run_slot_worker(
                     .is_some_and(|seq| engine.request_phase(seq) == Some(RequestPhase::Decode))
             })
             .count();
-        let mut moved = false;
-        active.retain_mut(|job| {
-            if !job.flush() {
-                return true;
+
+        let round_plan = {
+            let infos = engine.slot_infos();
+            pre_step_slots.clear();
+            if shared.cfg.sched.share_limits().is_some() {
+                pre_step_slots.extend(infos.iter().map(|s| {
+                    s.effective_pre_step_snapshot(ready.get(s.id).copied().unwrap_or(false))
+                }));
             }
-            let Some(seq) = job.seq else {
-                return false;
-            };
-            moved = true;
-            let backlog = &mut job.backlog;
-            let mut content = String::new();
-            let mut reasoning = String::new();
-            let status = engine.step(seq, &job.cancel, &mut |delta| {
-                content.push_str(&delta.content);
-                reasoning.push_str(&delta.reasoning);
-                backlog.push_back(StreamEvent::Delta(delta));
-            });
-            job.content.push_str(&content);
-            job.reasoning.push_str(&reasoning);
-            let outcome = match status {
-                Ok(StepStatus::Running) => {
-                    if let Some(phase) = engine.request_phase(seq) {
-                        if phase == RequestPhase::Decode {
-                            job.busy_sum += round_decoding as u64;
-                            job.busy_rounds += 1;
+            plan_round(
+                &infos,
+                &ready,
+                &shared.cfg.sched,
+                shared.cfg.auth.classes(),
+                piece_cap,
+                &mut share_accounts,
+            )
+        };
+
+        match round_plan {
+            RoundPlan::Idle => {
+                std::thread::sleep(STALLED_ROUND_PAUSE);
+            }
+            RoundPlan::Prefill { slot: seq } => {
+                if let Some(job) = active.iter_mut().find(|j| j.seq == Some(seq)) {
+                    let t0 = Instant::now();
+                    let mut content = String::new();
+                    let mut reasoning = String::new();
+                    let backlog = &mut job.backlog;
+                    let res = engine.step_prefill(seq, &job.cancel, &mut |delta| {
+                        content.push_str(&delta.content);
+                        reasoning.push_str(&delta.reasoning);
+                        backlog.push_back(StreamEvent::Delta(delta));
+                    });
+                    let dt_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    job.content.push_str(&content);
+                    job.reasoning.push_str(&reasoning);
+                    let status = match res {
+                        Ok((st, chunk)) => {
+                            if let Some(limits) = shared.cfg.sched.share_limits().as_ref() {
+                                share_accounts.record_step(
+                                    &pre_step_slots,
+                                    limits,
+                                    StepRecord {
+                                        dt_us,
+                                        work: StepWork::Prompt { slot: seq, chunk },
+                                    },
+                                );
+                            }
+                            Ok(st)
                         }
-                        if phase != job.published {
-                            job.published = phase;
-                            publish_slot_state(
-                                shared,
+                        Err(err) => Err(err),
+                    };
+                    settle_active_job(engine, shared, job, seq, status, false, round_decoding);
+                }
+            }
+            RoundPlan::Decode(DecodeBatchPlan { slots, top, lower }) => {
+                let tasks: Vec<DecodeTask<'_>> = slots
+                    .iter()
+                    .filter_map(|&seq| {
+                        active
+                            .iter()
+                            .find(|j| j.seq == Some(seq))
+                            .map(|j| DecodeTask {
                                 seq,
-                                busy_state(phase),
-                                engine.resident_len(seq),
+                                cancel: &j.cancel,
+                            })
+                    })
+                    .collect();
+                if tasks.is_empty() {
+                    std::thread::sleep(STALLED_ROUND_PAUSE);
+                } else {
+                    let t0 = Instant::now();
+                    let mut deltas: Vec<(SeqId, StreamDelta)> = Vec::new();
+                    let results = engine.step_decode_batch(&tasks, &mut |seq, delta| {
+                        deltas.push((seq, delta));
+                    });
+                    let dt_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    if let Some(limits) = shared.cfg.sched.share_limits().as_ref() {
+                        share_accounts.record_step(
+                            &pre_step_slots,
+                            limits,
+                            StepRecord {
+                                dt_us,
+                                work: StepWork::Decode { top, lower },
+                            },
+                        );
+                    }
+                    for (seq, delta) in deltas {
+                        if let Some(job) = active.iter_mut().find(|j| j.seq == Some(seq)) {
+                            job.content.push_str(&delta.content);
+                            job.reasoning.push_str(&delta.reasoning);
+                            job.backlog.push_back(StreamEvent::Delta(delta));
+                        }
+                    }
+                    for (seq, status) in results {
+                        if let Some(job) = active.iter_mut().find(|j| j.seq == Some(seq)) {
+                            settle_active_job(
+                                engine,
+                                shared,
+                                job,
+                                seq,
+                                status,
+                                true,
+                                round_decoding,
                             );
                         }
                     }
-                    job.flush();
-                    return true;
                 }
-                Ok(StepStatus::Finished) => engine.retire(seq),
-                Err(err) => {
-                    let _ = engine.retire(seq);
-                    Err(err)
-                }
-            };
-            job.seq = None;
-            let resident = match &outcome {
-                Ok(out) => job.chain.as_ref().and_then(|chain| {
-                    let turn =
-                        routes::assistant_message(&job.content, &job.reasoning, &out.tool_calls);
-                    let committed = engine.reusable_prefix(seq)?;
-                    chain.resident(
-                        &*shared.dialect,
-                        &shared.tokenizer,
-                        shared.cfg.signals_salt.as_ref(),
-                        &turn,
-                        committed,
-                    )
-                }),
-                Err(_) => None,
-            };
-            publish_slot_state(
-                shared,
-                seq,
-                SlotState::Idle(resident),
-                engine.resident_len(seq),
-            );
-            if let Ok(out) = &outcome {
-                record_rates(shared, out, round_decoding, job.busy_rounds, job.busy_sum);
             }
-            job.backlog.push_back(StreamEvent::Finished(outcome));
-            !job.flush()
-        });
-        if !moved {
-            std::thread::sleep(STALLED_ROUND_PAUSE);
         }
-        // The prompt wall-time window closes when nothing is prefilling
-        // (`metrics_flush_idle`), so the drain passes whether any conversation still is.
-        let all_idle = active.iter().all(|job| {
-            job.seq
-                .is_none_or(|seq| engine.request_phase(seq) != Some(RequestPhase::Prefill))
+
+        // Merge engine metrics before flushing `StreamEvent::Delta` / `StreamEvent::Finished` so
+        // any `/metrics` scrape triggered by response completion observes this round's counters.
+        drain_round_metrics(engine, shared, &active);
+        active.retain_mut(|job| {
+            let flushed = job.flush();
+            job.seq.is_some() || !flushed
         });
-        let metrics = engine.take_metrics();
-        if let Ok(mut shared_metrics) = shared.metrics.lock() {
-            shared_metrics.merge(metrics);
-            shared_metrics.settle_prompt_window(all_idle);
-        }
     }
 }
 

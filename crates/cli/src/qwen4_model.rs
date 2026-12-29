@@ -3831,6 +3831,14 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         Ok(true)
     }
 
+    fn has_accel_state(&self) -> bool {
+        self.cuda_gdn_count > 0
+            || self.cuda_qsa_kv_count > 0
+            || self.cuda_qsa_idx_count > 0
+            || self.cuda_mtp_kv.is_some()
+            || self.cuda_mtp_idx.is_some()
+    }
+
     fn qsa_on_accel(&self, layer: usize, is_mtp: bool) -> bool {
         if self.cuda.is_none() {
             return false;

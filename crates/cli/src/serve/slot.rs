@@ -10,12 +10,13 @@ use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::grammar::{Grammar, GrammarSampler, GrammarVocab};
 use fwe_runtime::model::argmax_token;
 use fwe_runtime::reasoning_budget::{ReasoningBudgetSampler, ReasoningBudgetState};
+use fwe_runtime::runner::{ColumnEntry, ColumnPlan};
 use fwe_runtime::sampling::{LogitBias, SamplingParams, TokenSampler};
 use fwe_runtime::speculate::draft_ngram_from_history;
 use serde::Serialize;
 
 use super::metrics::MetricsState;
-use super::sched::{ClassPriority, SlotInfo, SlotRun};
+use super::sched::{ClassPriority, PromptChunk, SlotInfo, SlotRun};
 #[cfg(test)]
 use super::sched::{ClientClasses, PinRefusal, SlotChoice, TaskFit, select_whole_prefix};
 use crate::chat::{StreamContentSplitter, ToolCallOut};
@@ -236,18 +237,30 @@ pub(super) fn admit_with_scheduler<E: SlotEngine + ?Sized>(
     }
 }
 
-/// An engine that holds up to [`Self::capacity`] conversations and advances them one step at a
-/// time, so the worker can interleave them.
+/// One decoding conversation included in a batched decode step.
+pub(super) struct DecodeTask<'a> {
+    pub(super) seq: SeqId,
+    pub(super) cancel: &'a AtomicBool,
+}
+
+/// An engine that holds up to [`Self::capacity`] conversations and advances them either one
+/// isolated prompt prefill chunk ([`Self::step_prefill`]) or one batched decode pass across
+/// generating conversations ([`Self::step_decode_batch`]), never both in the same round.
 ///
-/// The lifecycle of a request is `admit_at` (or `admit`), then `step` until it returns
-/// [`StepStatus::Finished`] or an error, then `retire`. A step is one prefill chunk or one decode
-/// pass. `on_delta` receives text already split by the request's
-/// [`StreamContentSplitter`]. `cancel` is set by the HTTP side or the worker once the client is
-/// gone, and the conversation then finishes at its next token. The worker thread owns the
-/// engine, so an implementation may hold thread-bound accelerator state.
+/// The lifecycle of a request is `admit_at` (or `admit`), then `step_prefill` / `step_decode_batch`
+/// (or `step` for single-conversation callers) until [`StepStatus::Finished`] or an error, then
+/// `retire`. `on_delta` receives text already split by the request's [`StreamContentSplitter`].
+/// `cancel` is set by the HTTP side or the worker once the client is gone, and the conversation
+/// then finishes at its next token. The worker thread owns the engine, so an implementation may
+/// hold thread-bound accelerator state.
 pub(super) trait SlotEngine {
     /// How many conversations can be admitted at once.
     fn capacity(&self) -> usize;
+
+    /// Maximum prompt tokens processed in one [`Self::step_prefill`] chunk.
+    fn max_prefill_columns(&self) -> usize {
+        MAX_BATCH_COLUMNS
+    }
 
     /// Read-only scheduler snapshot of every conversation (`0..capacity()`).
     fn slot_infos(&self) -> Vec<SlotInfo<'_>>;
@@ -281,13 +294,45 @@ pub(super) trait SlotEngine {
         admit_with_scheduler(self, request, pin)
     }
 
-    /// Advances conversation `seq` by one step.
+    /// Advances conversation `seq` by one isolated prompt prefill chunk, returning `(status, chunk)`.
+    fn step_prefill(
+        &mut self,
+        seq: SeqId,
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(StreamDelta),
+    ) -> Result<(StepStatus, PromptChunk), String>;
+
+    /// Advances `tasks` (`1..=MAX_DECODE_COLUMNS` generating conversations) together in one
+    /// decode step, emitting deltas tagged with each conversation's [`SeqId`] and returning one
+    /// `(seq, result)` pair per entry in `tasks` in input order.
+    fn step_decode_batch(
+        &mut self,
+        tasks: &[DecodeTask<'_>],
+        on_delta: &mut dyn FnMut(SeqId, StreamDelta),
+    ) -> Vec<(SeqId, Result<StepStatus, String>)>;
+
+    /// Advances conversation `seq` by one single-conversation prefill or decode step.
+    #[cfg(test)]
     fn step(
         &mut self,
         seq: SeqId,
         cancel: &AtomicBool,
         on_delta: &mut dyn FnMut(StreamDelta),
-    ) -> Result<StepStatus, String>;
+    ) -> Result<StepStatus, String> {
+        match self.request_phase(seq) {
+            Some(RequestPhase::Prefill) => {
+                self.step_prefill(seq, cancel, on_delta).map(|(st, _)| st)
+            }
+            Some(RequestPhase::Decode) => self
+                .step_decode_batch(&[DecodeTask { seq, cancel }], &mut |_, delta| {
+                    on_delta(delta);
+                })
+                .into_iter()
+                .next()
+                .map_or_else(|| Err("empty decode batch outcome".to_owned()), |(_, r)| r),
+            None => Err(format!("conversation {seq} has no request")),
+        }
+    }
 
     /// Frees conversation `seq` for the next request and returns how its request ended.
     ///
@@ -347,8 +392,15 @@ pub(super) struct ModelSlot {
     conversations: Vec<Conversation>,
     /// Monotonic admission counter for least-recently-used reuse.
     admissions: u64,
+    /// Monotonic prompt-piece turn counter (`SlotInfo::prompt_turn`).
+    prompt_turns: u64,
+    /// Monotonic decode-round turn counter (`SlotInfo::decode_turn`).
+    decode_turns: u64,
     /// Metrics accumulated since the worker last drained them.
     pending: MetricsState,
+    /// Widths (`ColumnPlan::len()`) of batched trunk decode forwards executed by this slot.
+    #[cfg(test)]
+    decode_batch_widths: Vec<usize>,
 }
 
 /// One conversation: resident state that outlives a request (the prefix cache) plus the
@@ -375,6 +427,10 @@ struct Conversation {
     last_priority: ClassPriority,
     /// Arrival order of the active request (`0` when idle).
     task_seq: u64,
+    /// Last prompt-piece turn index served for the active request (`0` before its first piece).
+    prompt_turn: u64,
+    /// Last decode-round turn index served for the active request (`0` before its first decode step).
+    decode_turn: u64,
     generation: Option<Box<Generation>>,
     /// Trunk forwards this conversation has run (prefill chunks, decode singles and
     /// verification batches) — the fwe counterpart of the fork's ubatch count.
@@ -512,6 +568,8 @@ impl ModelSlot {
                 task_priority: 0,
                 last_priority: 0,
                 task_seq: 0,
+                prompt_turn: 0,
+                decode_turn: 0,
                 generation: None,
                 ubatches: 0,
                 #[cfg(test)]
@@ -526,7 +584,11 @@ impl ModelSlot {
             grammar_vocab,
             conversations,
             admissions: 0,
+            prompt_turns: 0,
+            decode_turns: 0,
             pending: MetricsState::default(),
+            #[cfg(test)]
+            decode_batch_widths: Vec::new(),
         })
     }
 
@@ -543,11 +605,21 @@ impl ModelSlot {
     pub(super) fn full_accepts(&self) -> usize {
         self.conversations.iter().map(|c| c.full_accepts).sum()
     }
+
+    /// Widths (`ColumnPlan::len()`) of batched trunk decode forwards executed so far.
+    #[cfg(test)]
+    pub(super) fn decode_batch_widths(&self) -> &[usize] {
+        &self.decode_batch_widths
+    }
 }
 
 impl SlotEngine for ModelSlot {
     fn capacity(&self) -> usize {
         self.conversations.len()
+    }
+
+    fn max_prefill_columns(&self) -> usize {
+        self.engine.max_prefill_columns()
     }
 
     fn slot_infos(&self) -> Vec<SlotInfo<'_>> {
@@ -585,7 +657,16 @@ impl SlotEngine for ModelSlot {
                     } else {
                         conv.task_seq
                     },
-                    prompt_turn: 0,
+                    prompt_turn: if run == SlotRun::Idle {
+                        0
+                    } else {
+                        conv.prompt_turn
+                    },
+                    decode_turn: if run == SlotRun::Idle {
+                        0
+                    } else {
+                        conv.decode_turn
+                    },
                     last_priority: conv.last_priority,
                     epoch: conv.last_admitted,
                     n_ctx: conv.n_ctx,
@@ -620,6 +701,8 @@ impl SlotEngine for ModelSlot {
         conv.task_priority = priority;
         conv.last_priority = priority;
         conv.task_seq = task_seq;
+        conv.prompt_turn = 0;
+        conv.decode_turn = 0;
         let grammar = request
             .grammar
             .map(|grammar| match &request.grammar_trigger {
@@ -716,6 +799,8 @@ impl SlotEngine for ModelSlot {
         vacated.task_priority = 0;
         vacated.last_priority = 0;
         vacated.task_seq = 0;
+        vacated.prompt_turn = 0;
+        vacated.decode_turn = 0;
 
         self.admissions += 1;
         self.conversations[dst].last_admitted = self.admissions;
@@ -731,20 +816,26 @@ impl SlotEngine for ModelSlot {
             .map_or(0, |c| c.committed_tokens.len())
     }
 
-    fn step(
+    fn step_prefill(
         &mut self,
         seq: SeqId,
         cancel: &AtomicBool,
         on_delta: &mut dyn FnMut(StreamDelta),
-    ) -> Result<StepStatus, String> {
-        if self
+    ) -> Result<(StepStatus, PromptChunk), String> {
+        let Some(phase) = self
             .conversations
             .get(seq)
             .and_then(|c| c.generation.as_ref())
-            .is_none()
-        {
+            .map(|g| g.phase)
+        else {
             return Err(format!("conversation {seq} has no request"));
+        };
+        if !matches!(phase, Phase::Admitted | Phase::Prefill) {
+            return Err(format!("conversation {seq} is not in prefill"));
         }
+        self.prompt_turns += 1;
+        self.conversations[seq].prompt_turn = self.prompt_turns;
+
         let prev_ubatches = self.conversations[seq].ubatches;
         let prev_prefilled = self.conversations[seq]
             .generation
@@ -758,20 +849,70 @@ impl SlotEngine for ModelSlot {
                 stop_token_ids: &self.stop_token_ids,
                 cancel,
             };
-            ctx.step(&mut *self.engine, &mut self.conversations[seq], on_delta)
+            if phase == Phase::Admitted {
+                ctx.reuse_prefix(&mut *self.engine, &mut self.conversations[seq])?;
+            }
+            ctx.prefill_chunk(&mut *self.engine, &mut self.conversations[seq], on_delta)
         });
         self.collect_step_metrics(seq, prev_ubatches, prev_prefilled, step_started);
-        if res.is_err() {
-            // A mid-flight failure invalidates the prefix cache so the conversation's next
-            // request cleanly resets runner and accelerator state.
-            let conv = &mut self.conversations[seq];
-            conv.committed_tokens.clear();
-            conv.last_priority = 0;
-            if let Some(generation) = conv.generation.as_mut() {
-                generation.phase = Phase::Failed;
+        match res {
+            Ok(status) => {
+                let chunk = match self.conversations[seq].generation.as_ref().map(|g| g.phase) {
+                    Some(Phase::Prefill) => PromptChunk::Whole,
+                    _ => PromptChunk::Last,
+                };
+                Ok((status, chunk))
+            }
+            Err(err) => {
+                self.mark_conversation_failed(seq);
+                Err(err)
             }
         }
-        res
+    }
+
+    fn step_decode_batch(
+        &mut self,
+        tasks: &[DecodeTask<'_>],
+        on_delta: &mut dyn FnMut(SeqId, StreamDelta),
+    ) -> Vec<(SeqId, Result<StepStatus, String>)> {
+        if tasks.is_empty() {
+            return Vec::new();
+        }
+        if tasks.len() > MAX_DECODE_COLUMNS {
+            return tasks
+                .iter()
+                .map(|t| {
+                    (
+                        t.seq,
+                        Err(format!(
+                            "decode batch length {} exceeds maximum {MAX_DECODE_COLUMNS}",
+                            tasks.len()
+                        )),
+                    )
+                })
+                .collect();
+        }
+
+        // Single-conversation decode runs lossless MTP / n-gram speculation whenever eligible.
+        if tasks.len() == 1 {
+            let task = &tasks[0];
+            let can_speculate = self
+                .conversations
+                .get(task.seq)
+                .and_then(|c| c.generation.as_ref())
+                .is_some_and(|g| {
+                    matches!(g.phase, Phase::Decode { .. })
+                        && is_speculative_eligible(&self.settings, g)
+                });
+            if can_speculate {
+                let res = self.step_single_speculative(task.seq, task.cancel, &mut |delta| {
+                    on_delta(task.seq, delta);
+                });
+                return vec![(task.seq, res)];
+            }
+        }
+
+        self.step_decode_columns(tasks, on_delta)
     }
 
     fn retire(&mut self, seq: SeqId) -> Result<GenerationOutcome, String> {
@@ -781,6 +922,8 @@ impl SlotEngine for ModelSlot {
             .ok_or_else(|| format!("no conversation {seq}"))?;
         conv.task_priority = 0;
         conv.task_seq = 0;
+        conv.prompt_turn = 0;
+        conv.decode_turn = 0;
         let generation = conv
             .generation
             .take()
@@ -850,6 +993,321 @@ fn resident_state_is_reusable(
 }
 
 impl ModelSlot {
+    /// Invalidates a conversation's prefix cache and marks its active request failed so the next
+    /// request cleanly resets runner and accelerator state.
+    fn mark_conversation_failed(&mut self, seq: SeqId) {
+        if let Some(conv) = self.conversations.get_mut(seq) {
+            conv.committed_tokens.clear();
+            conv.last_priority = 0;
+            if let Some(generation) = conv.generation.as_mut() {
+                generation.phase = Phase::Failed;
+            }
+        }
+    }
+
+    fn active_busy_and_max_seq(&self) -> (u64, u64) {
+        let mut busy = 0u64;
+        let mut seq_len_max = 0u64;
+        for conv in &self.conversations {
+            if let Some(generation) = conv.generation.as_ref() {
+                busy += 1;
+                seq_len_max = seq_len_max
+                    .max((generation.prompt_tokens.len() + generation.generated_tokens) as u64);
+            }
+        }
+        (busy, seq_len_max)
+    }
+
+    fn step_single_speculative(
+        &mut self,
+        seq: SeqId,
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(StreamDelta),
+    ) -> Result<StepStatus, String> {
+        let Some(Phase::Decode { tok }) = self
+            .conversations
+            .get(seq)
+            .and_then(|c| c.generation.as_ref())
+            .map(|g| g.phase)
+        else {
+            return Err(format!("conversation {seq} is not in decode"));
+        };
+        self.decode_turns += 1;
+        self.conversations[seq].decode_turn = self.decode_turns;
+        let prev_ubatches = self.conversations[seq].ubatches;
+        let prev_prefilled = self.conversations[seq]
+            .generation
+            .as_ref()
+            .map_or(0, |generation| generation.prefilled_n);
+        let step_started = Instant::now();
+        let res = self.engine.bind_conversation(seq).and_then(|()| {
+            let ctx = StepContext {
+                settings: &self.settings,
+                tokenizer: &self.tokenizer,
+                stop_token_ids: &self.stop_token_ids,
+                cancel,
+            };
+            let next = ctx.decode_speculative(
+                &mut *self.engine,
+                &mut self.conversations[seq],
+                tok,
+                on_delta,
+            )?;
+            match next {
+                Some(next_tok) => {
+                    if let Some(generation) = self.conversations[seq].generation.as_mut() {
+                        generation.phase = Phase::Decode { tok: next_tok };
+                    }
+                    Ok(StepStatus::Running)
+                }
+                None => ctx.finish(&mut self.conversations[seq], on_delta),
+            }
+        });
+        self.collect_step_metrics(seq, prev_ubatches, prev_prefilled, step_started);
+        if res.is_err() {
+            self.mark_conversation_failed(seq);
+        }
+        res
+    }
+
+    /// Executes one batched decode forward across `1..=MAX_DECODE_COLUMNS` conversations via
+    /// [`ColumnPlan`] and [`EngineHandle::forward_decode_batch`].
+    #[allow(clippy::too_many_lines)]
+    fn step_decode_columns(
+        &mut self,
+        tasks: &[DecodeTask<'_>],
+        on_delta: &mut dyn FnMut(SeqId, StreamDelta),
+    ) -> Vec<(SeqId, Result<StepStatus, String>)> {
+        let mut outcomes: Vec<(SeqId, Option<Result<StepStatus, String>>)> =
+            tasks.iter().map(|t| (t.seq, None)).collect();
+        let mut entries = [ColumnEntry::new(0, 0); MAX_DECODE_COLUMNS];
+        let mut outcome_indices = [0usize; MAX_DECODE_COLUMNS];
+        let mut start_positions = [0usize; MAX_DECODE_COLUMNS];
+        let mut n_entries = 0usize;
+        let use_mtp = self.settings.use_mtp;
+
+        for (task_idx, task) in tasks.iter().enumerate() {
+            let seq = task.seq;
+            if tasks[..task_idx].iter().any(|prev| prev.seq == seq) {
+                outcomes[task_idx].1 =
+                    Some(Err(format!("duplicate conversation {seq} in decode batch")));
+                continue;
+            }
+            let Some(phase) = self
+                .conversations
+                .get(seq)
+                .and_then(|c| c.generation.as_ref())
+                .map(|g| g.phase)
+            else {
+                outcomes[task_idx].1 = Some(Err(format!("conversation {seq} has no request")));
+                continue;
+            };
+            let tok = match phase {
+                Phase::Decode { tok } => tok,
+                Phase::Finished => {
+                    outcomes[task_idx].1 = Some(Ok(StepStatus::Finished));
+                    continue;
+                }
+                Phase::Failed => {
+                    outcomes[task_idx].1 =
+                        Some(Err("the conversation failed and must be retired".to_owned()));
+                    continue;
+                }
+                Phase::Admitted | Phase::Prefill => {
+                    outcomes[task_idx].1 =
+                        Some(Err(format!("conversation {seq} is still prefilling")));
+                    continue;
+                }
+            };
+
+            self.decode_turns += 1;
+            self.conversations[seq].decode_turn = self.decode_turns;
+
+            if task.cancel.load(Ordering::Acquire) {
+                if let Some(generation) = self.conversations[seq].generation.as_mut() {
+                    generation.client_cancelled = true;
+                }
+                let ctx = StepContext {
+                    settings: &self.settings,
+                    tokenizer: &self.tokenizer,
+                    stop_token_ids: &self.stop_token_ids,
+                    cancel: task.cancel,
+                };
+                let res = ctx.finish(&mut self.conversations[seq], &mut |delta| {
+                    on_delta(seq, delta);
+                });
+                if res.is_err() {
+                    self.mark_conversation_failed(seq);
+                }
+                outcomes[task_idx].1 = Some(res);
+                continue;
+            }
+
+            if let Err(err) = self.engine.bind_conversation(seq) {
+                self.mark_conversation_failed(seq);
+                outcomes[task_idx].1 = Some(Err(err));
+                continue;
+            }
+            let max_seq_len = self.conversations[seq].n_ctx;
+            let commit_cap = max_seq_len.saturating_sub(1);
+            let trunk_pos = self.engine.trunk_position();
+            if trunk_pos >= commit_cap {
+                let ctx = StepContext {
+                    settings: &self.settings,
+                    tokenizer: &self.tokenizer,
+                    stop_token_ids: &self.stop_token_ids,
+                    cancel: task.cancel,
+                };
+                let res = ctx.finish(&mut self.conversations[seq], &mut |delta| {
+                    on_delta(seq, delta);
+                });
+                if res.is_err() {
+                    self.mark_conversation_failed(seq);
+                }
+                outcomes[task_idx].1 = Some(res);
+                continue;
+            }
+
+            if use_mtp && self.engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
+                let last_h_col = self.conversations[seq].last_h_col;
+                let last_h_pos = self.conversations[seq].last_h_pos;
+                if let Err(err) = self.engine.sync_mtp_kv(tok, last_h_col, last_h_pos) {
+                    self.mark_conversation_failed(seq);
+                    outcomes[task_idx].1 = Some(Err(err));
+                    continue;
+                }
+            }
+
+            entries[n_entries] = ColumnEntry::new(seq, tok);
+            outcome_indices[n_entries] = task_idx;
+            start_positions[n_entries] = trunk_pos;
+            n_entries += 1;
+        }
+
+        if n_entries == 0 {
+            return outcomes
+                .into_iter()
+                .map(|(seq, res)| {
+                    (
+                        seq,
+                        res.unwrap_or_else(|| Err("missing decode outcome".to_owned())),
+                    )
+                })
+                .collect();
+        }
+
+        let plan = match ColumnPlan::new(&entries[..n_entries]) {
+            Ok(plan) => plan,
+            Err(err) => {
+                let msg = err.to_string();
+                for &idx in &outcome_indices[..n_entries] {
+                    let seq = outcomes[idx].0;
+                    self.mark_conversation_failed(seq);
+                    outcomes[idx].1 = Some(Err(msg.clone()));
+                }
+                return outcomes
+                    .into_iter()
+                    .map(|(seq, res)| {
+                        (
+                            seq,
+                            res.unwrap_or_else(|| Err("missing decode outcome".to_owned())),
+                        )
+                    })
+                    .collect();
+            }
+        };
+
+        let vocab_size = self.engine.vocab_size();
+        #[cfg(test)]
+        self.decode_batch_widths.push(plan.len());
+
+        match self.engine.forward_decode_batch(&plan) {
+            Ok(batch_logits) => {
+                for (col, entry) in plan.entries().iter().enumerate() {
+                    let src = &batch_logits[col * vocab_size..(col + 1) * vocab_size];
+                    self.conversations[entry.seq_id()]
+                        .last_logits
+                        .copy_from_slice(src);
+                }
+            }
+            Err(err) => {
+                for &idx in &outcome_indices[..n_entries] {
+                    let seq = outcomes[idx].0;
+                    self.mark_conversation_failed(seq);
+                    outcomes[idx].1 = Some(Err(err.clone()));
+                }
+                return outcomes
+                    .into_iter()
+                    .map(|(seq, res)| {
+                        (
+                            seq,
+                            res.unwrap_or_else(|| Err("missing decode outcome".to_owned())),
+                        )
+                    })
+                    .collect();
+            }
+        }
+
+        for (col, entry) in plan.entries().iter().enumerate() {
+            let seq = entry.seq_id();
+            let next_tok = entry.token_id();
+            let task_idx = outcome_indices[col];
+            let trunk_pos = start_positions[col];
+            let cancel = tasks[task_idx].cancel;
+            let ctx = StepContext {
+                settings: &self.settings,
+                tokenizer: &self.tokenizer,
+                stop_token_ids: &self.stop_token_ids,
+                cancel,
+            };
+            let res = (|| -> Result<StepStatus, String> {
+                let pos_u32 =
+                    u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
+                let conv = &mut self.conversations[seq];
+                conv.ubatches += 1;
+                conv.committed_tokens.push(next_tok);
+                conv.last_h_col = 0;
+                conv.last_h_pos = pos_u32;
+                let generation = conv.generation.as_mut().ok_or("no request")?;
+                let sampled = conv
+                    .sampler
+                    .sample_with_constraints(
+                        &conv.last_logits,
+                        &generation.history,
+                        &generation.sampling,
+                        &generation.logit_bias,
+                        generation.reasoning_budget.as_mut(),
+                        generation.grammar.as_mut(),
+                    )
+                    .map_err(|err| err.to_string())?;
+                if ctx.emit(generation, sampled, &mut |delta| on_delta(seq, delta))? {
+                    ctx.finish(conv, &mut |delta| on_delta(seq, delta))
+                } else {
+                    generation.phase = Phase::Decode { tok: sampled };
+                    Ok(StepStatus::Running)
+                }
+            })();
+            if res.is_err() {
+                self.mark_conversation_failed(seq);
+            }
+            outcomes[task_idx].1 = Some(res);
+        }
+
+        let (busy, seq_len_max) = self.active_busy_and_max_seq();
+        self.pending.record_ubatch(1, busy, seq_len_max);
+        self.pending.request_prompt_flush(Instant::now());
+
+        outcomes
+            .into_iter()
+            .map(|(seq, res)| {
+                (
+                    seq,
+                    res.unwrap_or_else(|| Err("missing decode outcome".to_owned())),
+                )
+            })
+            .collect()
+    }
+
     /// Merges the accounting one step produced into the pending metrics:
     /// `metrics_post_decode` for the trunk forwards it ran (decode counters over all
     /// active conversations, as the fork counts every processing slot per ubatch), the
@@ -866,15 +1324,7 @@ impl ModelSlot {
     ) {
         let ubatches = self.conversations[seq].ubatches;
         let delta = ubatches.saturating_sub(prev_ubatches);
-        let mut busy = 0u64;
-        let mut seq_len_max = 0u64;
-        for conv in &self.conversations {
-            if let Some(generation) = conv.generation.as_ref() {
-                busy += 1;
-                seq_len_max = seq_len_max
-                    .max((generation.prompt_tokens.len() + generation.generated_tokens) as u64);
-            }
-        }
+        let (busy, seq_len_max) = self.active_busy_and_max_seq();
         if let Some(generation) = self.conversations[seq].generation.as_mut() {
             // The step's prefilled tokens join the wall-time window before the flush
             // below, so the window they open closes at this same step's end
@@ -907,6 +1357,24 @@ impl ModelSlot {
     }
 }
 
+/// Whether `generation` can losslessly run single-conversation MTP / n-gram speculation.
+fn is_speculative_eligible(settings: &SlotSettings, generation: &Generation) -> bool {
+    let budget_horizon = generation
+        .reasoning_budget
+        .as_ref()
+        .map_or(MAX_DECODE_COLUMNS, |rb| {
+            rb.unconstrained_horizon(MAX_DECODE_COLUMNS)
+        });
+    (settings.use_mtp || settings.spec_ngram > 0)
+        && generation.sampling.is_pure_greedy()
+        && generation.logit_bias.is_empty()
+        && generation
+            .grammar
+            .as_ref()
+            .is_none_or(GrammarSampler::is_awaiting_trigger)
+        && budget_horizon >= 2
+}
+
 /// Borrowed engine-wide inputs of one step.
 struct StepContext<'a> {
     settings: &'a SlotSettings,
@@ -916,27 +1384,6 @@ struct StepContext<'a> {
 }
 
 impl StepContext<'_> {
-    fn step(
-        self,
-        engine: &mut dyn EngineHandle,
-        conv: &mut Conversation,
-        on_delta: &mut dyn FnMut(StreamDelta),
-    ) -> Result<StepStatus, String> {
-        let Some(generation) = conv.generation.as_mut() else {
-            return Err("conversation has no request".to_owned());
-        };
-        match generation.phase {
-            Phase::Admitted => {
-                self.reuse_prefix(engine, conv)?;
-                self.prefill_chunk(engine, conv, on_delta)
-            }
-            Phase::Prefill => self.prefill_chunk(engine, conv, on_delta),
-            Phase::Decode { tok } => self.decode(engine, conv, tok, on_delta),
-            Phase::Finished => Ok(StepStatus::Finished),
-            Phase::Failed => Err("the conversation failed and must be retired".to_owned()),
-        }
-    }
-
     /// Reuses the conversation's resident state when its tokens are a prefix of the prompt
     /// (strictly checking trunk position, MTP position, and retained hidden column validity),
     /// and resets it otherwise.
@@ -1050,95 +1497,6 @@ impl StepContext<'_> {
         }
         generation.phase = Phase::Decode { tok: first_tok };
         Ok(StepStatus::Running)
-    }
-
-    /// One decode pass: a single token, or one speculative draft-and-verify batch.
-    fn decode(
-        &self,
-        engine: &mut dyn EngineHandle,
-        conv: &mut Conversation,
-        tok: u32,
-        on_delta: &mut dyn FnMut(StreamDelta),
-    ) -> Result<StepStatus, String> {
-        let generation = conv.generation.as_ref().ok_or("no request")?;
-        // Speculative decoding remains lossless while sampling is pure greedy, no logit
-        // biases are set, any active grammar is still awaiting its lazy trigger, and any
-        // reasoning budget has at least two unconstrained positions left before forcing.
-        let budget_horizon = generation
-            .reasoning_budget
-            .as_ref()
-            .map_or(MAX_DECODE_COLUMNS, |rb| {
-                rb.unconstrained_horizon(MAX_DECODE_COLUMNS)
-            });
-        let use_speculative = (self.settings.use_mtp || self.settings.spec_ngram > 0)
-            && generation.sampling.is_pure_greedy()
-            && generation.logit_bias.is_empty()
-            && generation
-                .grammar
-                .as_ref()
-                .is_none_or(GrammarSampler::is_awaiting_trigger)
-            && budget_horizon >= 2;
-        let next = if use_speculative {
-            self.decode_speculative(engine, conv, tok, on_delta)?
-        } else {
-            self.decode_single(engine, conv, tok, on_delta)?
-        };
-        match next {
-            Some(tok) => {
-                if let Some(generation) = conv.generation.as_mut() {
-                    generation.phase = Phase::Decode { tok };
-                }
-                Ok(StepStatus::Running)
-            }
-            None => self.finish(conv, on_delta),
-        }
-    }
-
-    /// Feeds `next_tok` and samples the next token. Returns the token to feed next, or `None`
-    /// when the request is done.
-    fn decode_single(
-        &self,
-        engine: &mut dyn EngineHandle,
-        conv: &mut Conversation,
-        next_tok: u32,
-        on_delta: &mut dyn FnMut(StreamDelta),
-    ) -> Result<Option<u32>, String> {
-        let max_seq_len = conv.n_ctx;
-        let commit_cap = max_seq_len.saturating_sub(1);
-        let use_mtp = self.settings.use_mtp;
-        let generation = conv.generation.as_mut().ok_or("no request")?;
-        if self.cancel.load(Ordering::Acquire) {
-            generation.client_cancelled = true;
-            return Ok(None);
-        }
-        let trunk_pos = engine.trunk_position();
-        if trunk_pos >= commit_cap {
-            return Ok(None);
-        }
-        if use_mtp && engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
-            engine.sync_mtp_kv(next_tok, conv.last_h_col, conv.last_h_pos)?;
-        }
-        let logits = engine.forward_single_token(next_tok)?;
-        conv.ubatches += 1;
-        conv.last_logits.copy_from_slice(logits);
-        conv.committed_tokens.push(next_tok);
-        conv.last_h_col = 0;
-        conv.last_h_pos = u32::try_from(trunk_pos).map_err(|_| "position overflow".to_owned())?;
-        let sampled = conv
-            .sampler
-            .sample_with_constraints(
-                &conv.last_logits,
-                &generation.history,
-                &generation.sampling,
-                &generation.logit_bias,
-                generation.reasoning_budget.as_mut(),
-                generation.grammar.as_mut(),
-            )
-            .map_err(|err| err.to_string())?;
-        if self.emit(generation, sampled, on_delta)? {
-            return Ok(None);
-        }
-        Ok(Some(sampled))
     }
 
     /// One lossless speculative pass from `cur_tok`: draft with n-grams or the MTP head, verify

@@ -186,6 +186,10 @@ pub enum Glm5RunnerError {
         got: usize,
         max: usize,
     },
+    DecodeBatchSequenceMismatch {
+        seqs: usize,
+        tokens: usize,
+    },
     VerifyBatchOutOfRange {
         got: usize,
         max: usize,
@@ -240,6 +244,10 @@ impl fmt::Display for Glm5RunnerError {
             Self::BatchTooLarge { got, max } => {
                 write!(f, "token batch length {got} exceeds runner capacity {max}")
             }
+            Self::DecodeBatchSequenceMismatch { seqs, tokens } => write!(
+                f,
+                "decode batch sequence count {seqs} does not match token count {tokens}"
+            ),
             Self::VerifyBatchOutOfRange { got, max } => {
                 write!(f, "speculative verify batch length {got} outside 2..={max}")
             }
@@ -1381,6 +1389,7 @@ struct Glm5Scratch {
     idx: IndexerRunnerScratch,
     ffn: Glm5FfnScratch,
     logits: Box<[f32]>,
+    batch_logits: Box<[f32]>,
 }
 
 impl Glm5Scratch {
@@ -1404,6 +1413,8 @@ impl Glm5Scratch {
             checked_alloc_elems::<bool>(max_batch_cols.checked_mul(padded_cells_cap))?;
         let _ = checked_alloc_elems::<HcCoefficients>(Some(max_batch_cols))?;
         let vocab_len = checked_alloc_elems::<f32>(Some(config.vocab_size()))?;
+        let batch_logits_len =
+            checked_alloc_elems::<f32>(MAX_DECODE_COLUMNS.checked_mul(vocab_len))?;
         let q_rank_len = checked_alloc_elems::<f32>(Some(mla.q_rank()))?;
         let latent_len = checked_alloc_elems::<f32>(Some(mla.latent()))?;
         let _ = checked_alloc_elems::<f32>(mla.heads().checked_mul(mla.key_dim()))?;
@@ -1457,6 +1468,7 @@ impl Glm5Scratch {
                 max_batch_cols,
             ),
             logits: vec![0.0; vocab_len].into_boxed_slice(),
+            batch_logits: vec![0.0; batch_logits_len].into_boxed_slice(),
         })
     }
 
@@ -1482,6 +1494,7 @@ impl Glm5Scratch {
             + self.idx.allocated_bytes()
             + self.ffn.allocated_bytes()
             + core::mem::size_of_val(&*self.logits)
+            + core::mem::size_of_val(&*self.batch_logits)
     }
 }
 
@@ -2387,6 +2400,139 @@ impl ModelRunner for Glm5Runner {
                 .push((StageId::Logits, fork_fnv1a64_f32(&self.scratch.logits)));
         }
         Ok(&self.scratch.logits)
+    }
+
+    fn forward_decode_batch(
+        &mut self,
+        weights: &mut Self::Weights,
+        other_seqs: &mut [Box<SeqState<Self::Cache>>],
+        tokens: &[u32],
+    ) -> Result<&[f32], Self::Error> {
+        self.stage_digests.clear();
+        if weights.config() != &self.config {
+            return Err(Glm5RunnerError::ConfigMismatch);
+        }
+        if tokens.is_empty() {
+            return Err(Glm5RunnerError::EmptyTokenBatch);
+        }
+        let max_decode = MAX_DECODE_COLUMNS.min(self.max_batch_cols);
+        let k = tokens.len();
+        if k > max_decode {
+            return Err(Glm5RunnerError::BatchTooLarge {
+                got: k,
+                max: max_decode,
+            });
+        }
+        if other_seqs.len().checked_add(1) != Some(k) {
+            return Err(Glm5RunnerError::DecodeBatchSequenceMismatch {
+                seqs: other_seqs.len().saturating_add(1),
+                tokens: k,
+            });
+        }
+        if k == 1 {
+            return self.forward_columns(weights, tokens);
+        }
+        if self.accel_state_latched || weights.has_accel_state() {
+            return Err(Glm5RunnerError::SequenceSwapUnsupportedWithAccelState);
+        }
+        if weights.output_norm().len() != self.config.hidden() {
+            return Err(Glm5Error::Length {
+                what: "output_norm.weight",
+                expected: self.config.hidden(),
+                actual: weights.output_norm().len(),
+            }
+            .into());
+        }
+        let vocab_size = self.config.vocab_size();
+        for (col, &tok) in tokens.iter().enumerate() {
+            let seq_ref: &SeqState<Glm5Cache> = if col == 0 {
+                &self.seq
+            } else {
+                &other_seqs[col - 1]
+            };
+            if seq_ref.family() != self.family {
+                return Err(Glm5RunnerError::SequenceFamilyMismatch);
+            }
+            if seq_ref.cache().is_poisoned() {
+                return Err(Glm5RunnerError::CachePoisoned);
+            }
+            let end_pos = seq_ref
+                .cache()
+                .seq_len()
+                .checked_add(1)
+                .ok_or(CacheError::CapacityOverflow)?;
+            if end_pos > self.max_seq_len {
+                return Err(CacheError::SequenceFull {
+                    max_seq_len: self.max_seq_len,
+                }
+                .into());
+            }
+            if (tok as usize) >= vocab_size {
+                return Err(Glm5RunnerError::TokenOutOfVocabulary {
+                    token_id: tok,
+                    vocab_size,
+                });
+            }
+        }
+
+        struct RestoreSeqGuard<'a> {
+            runner: &'a mut Glm5Runner,
+            other: &'a mut Box<SeqState<Glm5Cache>>,
+        }
+
+        impl Drop for RestoreSeqGuard<'_> {
+            fn drop(&mut self) {
+                core::mem::swap(&mut self.runner.seq, self.other);
+            }
+        }
+
+        let poison_all = |bound: &mut SeqState<Glm5Cache>,
+                          others: &mut [Box<SeqState<Glm5Cache>>]| {
+            bound.cache_mut().poisoned = true;
+            bound.cache_mut().has_last_hc_mean = false;
+            bound.trunk_mut().clear();
+            bound.draft_mut().clear();
+            for seq in others.iter_mut() {
+                seq.cache_mut().poisoned = true;
+                seq.cache_mut().has_last_hc_mean = false;
+                seq.trunk_mut().clear();
+                seq.draft_mut().clear();
+            }
+        };
+
+        if let Err(err) = self.forward_columns(weights, &tokens[..1]) {
+            poison_all(&mut self.seq, other_seqs);
+            self.stage_digests.clear();
+            return Err(err);
+        }
+        self.scratch.batch_logits[..vocab_size].copy_from_slice(&self.scratch.logits);
+
+        for (idx, &tok) in tokens[1..].iter().enumerate() {
+            let col = idx + 1;
+            let step_res = {
+                core::mem::swap(&mut self.seq, &mut other_seqs[idx]);
+                let guard = RestoreSeqGuard {
+                    runner: self,
+                    other: &mut other_seqs[idx],
+                };
+                let res = guard
+                    .runner
+                    .forward_columns(&mut *weights, core::slice::from_ref(&tok))
+                    .map(|_| ());
+                if res.is_ok() {
+                    guard.runner.scratch.batch_logits[col * vocab_size..(col + 1) * vocab_size]
+                        .copy_from_slice(&guard.runner.scratch.logits);
+                }
+                res
+            };
+            if let Err(err) = step_res {
+                poison_all(&mut self.seq, other_seqs);
+                self.stage_digests.clear();
+                return Err(err);
+            }
+        }
+        self.stage_digests.clear();
+        Ok(&self.scratch.batch_logits[..k * vocab_size])
     }
 
     fn forward_verify_batch(
@@ -3730,6 +3876,95 @@ mod tests {
             passes(4),
             "speculative verify batch runs one pass per column"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_forward_decode_batch_matches_solo_at_mixed_depths_and_guards() -> TestResult {
+        let cfg = tiny_test_config(4, 1, 0)?;
+        let vocab = cfg.vocab_size();
+        let prompts: &[&[u32]] = &[&[1, 3], &[2, 4, 6, 8, 10], &[5, 7, 9]];
+        let step = [11u32, 12, 13];
+
+        let mut solo_logits: Vec<Vec<f32>> = Vec::with_capacity(3);
+        for (s, &prompt) in prompts.iter().enumerate() {
+            let mut w = SyntheticGlm5Weights::new(cfg.clone())?;
+            let mut r = Glm5Runner::new_boxed(cfg.clone(), 32, KvPrecision::F16)?;
+            let _ = r.forward_prefill_chunk(&mut w, prompt, false)?;
+            solo_logits.push(r.forward_columns(&mut w, &[step[s]])?.to_vec());
+        }
+
+        let mut weights = SyntheticGlm5Weights::new(cfg.clone())?;
+        let mut runner = Glm5Runner::new_boxed(cfg.clone(), 32, KvPrecision::F16)?;
+        let mut others = [runner.new_sequence()?, runner.new_sequence()?];
+        let _ = runner.forward_prefill_chunk(&mut weights, prompts[0], false)?;
+        for s in 1..3 {
+            runner.swap_sequence(&mut others[s - 1])?;
+            let _ = runner.forward_prefill_chunk(&mut weights, prompts[s], false)?;
+            runner.swap_sequence(&mut others[s - 1])?;
+        }
+
+        let out = runner
+            .forward_decode_batch(&mut weights, &mut others, &step)?
+            .to_vec();
+        assert_eq!(out.len(), 3 * vocab);
+        for (s, want) in solo_logits.iter().enumerate() {
+            let got = &out[s * vocab..(s + 1) * vocab];
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "GLM5 seq={s} idx={i}");
+            }
+        }
+        assert_eq!(runner.trunk_position(), prompts[0].len() + 1);
+        assert_eq!(others[0].cache().seq_len(), prompts[1].len() + 1);
+        assert_eq!(others[1].cache().seq_len(), prompts[2].len() + 1);
+
+        assert_eq!(
+            runner
+                .forward_decode_batch(&mut weights, &mut [], &[4])?
+                .len(),
+            vocab
+        );
+        assert_eq!(
+            runner.forward_decode_batch(&mut weights, &mut [], &[]),
+            Err(Glm5RunnerError::EmptyTokenBatch)
+        );
+        assert_eq!(
+            runner.forward_decode_batch(&mut weights, &mut others[..1], &[1, 2, 3]),
+            Err(Glm5RunnerError::DecodeBatchSequenceMismatch { seqs: 2, tokens: 3 })
+        );
+        let other_runner = Glm5Runner::new_boxed(cfg, 32, KvPrecision::F16)?;
+        let mut foreign = [other_runner.new_sequence()?];
+        assert_eq!(
+            runner.forward_decode_batch(&mut weights, &mut foreign, &[1, 2]),
+            Err(Glm5RunnerError::SequenceFamilyMismatch)
+        );
+        weights.accel_state = true;
+        assert_eq!(
+            runner.forward_decode_batch(&mut weights, &mut others[..1], &[1, 2]),
+            Err(Glm5RunnerError::SequenceSwapUnsupportedWithAccelState)
+        );
+        weights.accel_state = false;
+
+        let mut bystander = runner.new_sequence()?;
+        weights.fail_on_embed_token = Some(29);
+        assert!(
+            runner
+                .forward_decode_batch(&mut weights, &mut others, &[14, 15, 29])
+                .is_err()
+        );
+        assert!(
+            runner.cache().is_poisoned(),
+            "primary column 0 must be poisoned when column 2 fails"
+        );
+        assert!(
+            others[0].cache().is_poisoned(),
+            "already-advanced non-primary column 1 must be poisoned when column 2 fails"
+        );
+        assert!(others[1].cache().is_poisoned());
+        assert!(!bystander.cache().is_poisoned());
+        runner.swap_sequence(&mut bystander)?;
+        assert!(!runner.cache().is_poisoned());
+        assert!(bystander.cache().is_poisoned());
         Ok(())
     }
 }

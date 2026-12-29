@@ -2953,6 +2953,14 @@ impl Qwen35Weights for GgufCpuModel {
         }
         Ok(())
     }
+
+    fn has_accel_state(&self) -> bool {
+        self.cuda.is_some()
+            && self.weights.layers.iter().any(|layer| match &layer.mixer {
+                LayerMixerWeights::Full { cuda_kv, .. } => cuda_kv.is_some(),
+                LayerMixerWeights::Linear { cuda_gdn, .. } => cuda_gdn.is_some(),
+            })
+    }
 }
 
 /// Errors encountered while loading a `GgufCpuModel`.

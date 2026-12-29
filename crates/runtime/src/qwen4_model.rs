@@ -951,6 +951,10 @@ pub trait Qwen4WeightProvider {
         Ok(false)
     }
 
+    /// Whether this provider keeps single-conversation layer state (GDN, QSA KV, or QSA indexer)
+    /// on an accelerator, preventing multi-conversation [`ModelRunner::forward_decode_batch`].
+    fn has_accel_state(&self) -> bool;
+
     /// Whether this provider keeps QSA KV or indexer state for `layer` (or the MTP head) on an
     /// accelerator. When `false`, the runner scores and attends every column of a K-column step on
     /// the host via `try_host_qsa_indexer_scores` and `try_host_sparse_gqa_columns`.
@@ -1343,6 +1347,7 @@ enum HcSublayer {
 #[derive(Clone, Copy)]
 enum HcCollapseTarget {
     TrunkOutput,
+    TrunkOutputScratch,
     MtpHead,
 }
 
@@ -1707,6 +1712,687 @@ impl Qwen4Runner {
         } else {
             Ok(None)
         }
+    }
+
+    /// Advances `token_ids.len()` (`1..=MAX_DECODE_COLUMNS`) distinct conversations by one decode
+    /// token each in a single batched trunk and output-head pass.
+    fn forward_decode_batch_inner<W: Qwen4WeightProvider + ?Sized>(
+        &mut self,
+        weights: &mut W,
+        other_seqs: &mut [Box<SeqState<Qwen4Cache>>],
+        token_ids: &[u32],
+    ) -> Result<&[f32], Qwen4RunnerError> {
+        self.stage_digests.clear();
+        let k = token_ids.len();
+        if k == 0 || k > MAX_DECODE_COLUMNS {
+            return Err(Qwen4RunnerError::InvalidBatchColumns {
+                actual: k,
+                max: MAX_DECODE_COLUMNS,
+            });
+        }
+        if other_seqs.len().checked_add(1) != Some(k) {
+            return Err(Qwen4RunnerError::DecodeBatchSequenceMismatch {
+                seqs: other_seqs.len().saturating_add(1),
+                tokens: k,
+            });
+        }
+        if k == 1 {
+            let logits = self.forward_prefill_chunk_inner(weights, token_ids, true)?;
+            return logits.ok_or(Qwen4RunnerError::CachePoisoned);
+        }
+        let num_layers = self.config.num_layers();
+        let any_qsa_accel = (0..num_layers).any(|l| weights.qsa_on_accel(l, false))
+            || weights.qsa_on_accel(0, true);
+        if self.has_accel_state() || weights.has_accel_state() || any_qsa_accel {
+            return Err(Qwen4RunnerError::SequenceNotSwappable(
+                "accelerator-resident layers hold one conversation",
+            ));
+        }
+
+        let mut start_positions = [0usize; MAX_DECODE_COLUMNS];
+        let vocab = self.config.vocab_size();
+        let needs_ple = self.config.ple().is_some();
+        for (col, &tid) in token_ids.iter().enumerate() {
+            let seq_ref: &SeqState<Qwen4Cache> = if col == 0 {
+                &self.seq
+            } else {
+                &other_seqs[col - 1]
+            };
+            if seq_ref.family() != self.family {
+                return Err(Qwen4RunnerError::SequenceNotSwappable(
+                    "the state was allocated for a runner of another shape",
+                ));
+            }
+            let cache = seq_ref.cache();
+            if cache.is_poisoned() {
+                return Err(Qwen4RunnerError::CachePoisoned);
+            }
+            let start_pos = cache.seq_len();
+            let end_pos = start_pos
+                .checked_add(1)
+                .ok_or(Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
+            if end_pos > cache.max_seq_len() {
+                return Err(Qwen4RunnerError::Cache(CacheError::SequenceFull {
+                    max_seq_len: cache.max_seq_len(),
+                }));
+            }
+            let _ = u32::try_from(start_pos)
+                .map_err(|_| Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
+            if (tid as usize) >= vocab {
+                return Err(Qwen4RunnerError::InvalidTokenId {
+                    token_id: tid,
+                    vocab_size: vocab,
+                });
+            }
+            if needs_ple && cache.ple_state.is_none() {
+                return Err(Qwen4RunnerError::MissingPleState);
+            }
+            start_positions[col] = start_pos;
+        }
+
+        // Poison every participating sequence until the entire pass commits cleanly.
+        self.projected_logit_cols = 0;
+        self.seq.cache_mut().poisoned = true;
+        self.seq.trunk_mut().clear();
+        self.seq.draft_mut().clear();
+        for other in other_seqs.iter_mut() {
+            other.cache_mut().poisoned = true;
+            other.trunk_mut().clear();
+            other.draft_mut().clear();
+        }
+
+        let res =
+            self.run_decode_batch_columns(weights, other_seqs, token_ids, &start_positions[..k]);
+        if let Err(err) = res {
+            self.stage_digests.clear();
+            return Err(err);
+        }
+
+        self.seq.cache_mut().seq_len = start_positions[0] + 1;
+        self.seq.cache_mut().poisoned = false;
+        self.seq.trunk_mut().set_valid(start_positions[0], 1);
+        for (idx, other) in other_seqs.iter_mut().enumerate() {
+            let start_pos = start_positions[idx + 1];
+            other.cache_mut().seq_len = start_pos + 1;
+            other.cache_mut().poisoned = false;
+            other.trunk_mut().set_valid(start_pos, 1);
+        }
+        Ok(&self.scratch.logits[..k * vocab])
+    }
+
+    fn run_decode_batch_columns<W: Qwen4WeightProvider + ?Sized>(
+        &mut self,
+        weights: &mut W,
+        other_seqs: &mut [Box<SeqState<Qwen4Cache>>],
+        token_ids: &[u32],
+        start_positions: &[usize],
+    ) -> Result<(), Qwen4RunnerError> {
+        let k = token_ids.len();
+        let h = self.dims.h;
+        let hc = self.dims.hc;
+        let hc_dim = self.dims.hc_dim;
+        let vocab = self.config.vocab_size();
+
+        weights.embed_tokens(token_ids, &mut self.scratch.embed[..k * h])?;
+        for col in 0..k {
+            hc_init_streams(
+                &self.scratch.embed[col * h..(col + 1) * h],
+                hc,
+                &mut self.scratch.streams[col * hc_dim..(col + 1) * hc_dim],
+            )?;
+        }
+        if self.stage_digests_enabled {
+            self.stage_digests.push((
+                StageId::Embed,
+                fork_fnv1a64_f32(&self.scratch.streams[..k * hc_dim]),
+            ));
+        }
+
+        let num_layers = self.config.num_layers();
+        let prof = self.profile_enabled;
+        if prof {
+            self.profile.trunk_calls = self.profile.trunk_calls.saturating_add(1);
+            self.profile.trunk_tokens = self.profile.trunk_tokens.saturating_add(k as u64);
+        }
+
+        for layer in 0..num_layers {
+            if self.config.ple().is_some_and(|p| p.layer_index() == layer) {
+                let t0 = prof.then(Instant::now);
+                self.run_ple_injection_decode_batch(weights, other_seqs, token_ids, layer)?;
+                if let Some(t) = t0 {
+                    self.profile.ple_ns = self
+                        .profile
+                        .ple_ns
+                        .saturating_add(t.elapsed().as_nanos() as u64);
+                }
+            }
+
+            let t_hc1 = prof.then(Instant::now);
+            self.run_hc_mix(weights, layer, HcSublayer::Attention, k)?;
+            if let Some(t) = t_hc1 {
+                self.profile.hc_ns = self
+                    .profile
+                    .hc_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
+            match self.config.layer_kinds()[layer] {
+                LayerKind::LinearAttention => {
+                    let t0 = prof.then(Instant::now);
+                    self.run_gdn_mixer_decode_batch(weights, other_seqs, layer, k)?;
+                    if let Some(t) = t0 {
+                        self.profile.gdn_ns = self
+                            .profile
+                            .gdn_ns
+                            .saturating_add(t.elapsed().as_nanos() as u64);
+                    }
+                }
+                LayerKind::FullAttention => {
+                    let t0 = prof.then(Instant::now);
+                    self.run_qsa_mixer_decode_batch(
+                        weights,
+                        other_seqs,
+                        layer,
+                        k,
+                        start_positions,
+                    )?;
+                    if let Some(t) = t0 {
+                        self.profile.qsa_ns = self
+                            .profile
+                            .qsa_ns
+                            .saturating_add(t.elapsed().as_nanos() as u64);
+                    }
+                }
+            }
+            for col in 0..k {
+                weights.hc_combine(
+                    &mut self.scratch.streams[col * hc_dim..(col + 1) * hc_dim],
+                    &self.scratch.hc_alpha[col * hc..(col + 1) * hc],
+                    &self.scratch.sublayer_out[col * h..(col + 1) * h],
+                )?;
+            }
+            let layer_u16 = u16::try_from(layer)
+                .map_err(|_| Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
+            if self.stage_digests_enabled {
+                self.stage_digests.push((
+                    StageId::LayerAttn { layer: layer_u16 },
+                    fork_fnv1a64_f32(&self.scratch.streams[..k * hc_dim]),
+                ));
+            }
+
+            let t_hc2 = prof.then(Instant::now);
+            self.run_hc_mix(weights, layer, HcSublayer::Ffn, k)?;
+            if let Some(t) = t_hc2 {
+                self.profile.hc_ns = self
+                    .profile
+                    .hc_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
+            self.run_moe_ffn(weights, layer, k, false)?;
+            for col in 0..k {
+                weights.hc_combine(
+                    &mut self.scratch.streams[col * hc_dim..(col + 1) * hc_dim],
+                    &self.scratch.hc_alpha[col * hc..(col + 1) * hc],
+                    &self.scratch.sublayer_out[col * h..(col + 1) * h],
+                )?;
+            }
+            if self.stage_digests_enabled {
+                self.stage_digests.push((
+                    StageId::LayerFfn { layer: layer_u16 },
+                    fork_fnv1a64_f32(&self.scratch.streams[..k * hc_dim]),
+                ));
+            }
+        }
+
+        // Write each conversation's pre-collapse HC-wide streams into column 0 of its own SeqState
+        // so subsequent MTP sync/drafting reads the conversation's exact hidden state.
+        self.seq.trunk_mut().buffer_mut()[..hc_dim]
+            .copy_from_slice(&self.scratch.streams[..hc_dim]);
+        for (idx, other) in other_seqs.iter_mut().enumerate() {
+            let col = idx + 1;
+            other.trunk_mut().buffer_mut()[..hc_dim]
+                .copy_from_slice(&self.scratch.streams[col * hc_dim..(col + 1) * hc_dim]);
+        }
+
+        let t_hc = prof.then(Instant::now);
+        self.run_hc_collapse_columns(weights, 0, k, HcCollapseTarget::TrunkOutputScratch)?;
+        if let Some(t) = t_hc {
+            self.profile.hc_ns = self
+                .profile
+                .hc_ns
+                .saturating_add(t.elapsed().as_nanos() as u64);
+        }
+        if self.stage_digests_enabled {
+            self.stage_digests.push((
+                StageId::FinalNorm,
+                fork_fnv1a64_f32(&self.scratch.final_hidden[..k * h]),
+            ));
+        }
+        let t_lm = prof.then(Instant::now);
+        weights.project_lm_head(
+            &self.scratch.final_hidden[..k * h],
+            k,
+            &mut self.scratch.logits[..k * vocab],
+        )?;
+        if let Some(t) = t_lm {
+            self.profile.lm_head_ns = self
+                .profile
+                .lm_head_ns
+                .saturating_add(t.elapsed().as_nanos() as u64);
+        }
+        if self.stage_digests_enabled {
+            self.stage_digests.push((
+                StageId::Logits,
+                fork_fnv1a64_f32(&self.scratch.logits[..k * vocab]),
+            ));
+        }
+        Ok(())
+    }
+
+    fn run_ple_injection_decode_batch<W: Qwen4WeightProvider + ?Sized>(
+        &mut self,
+        weights: &mut W,
+        other_seqs: &mut [Box<SeqState<Qwen4Cache>>],
+        token_ids: &[u32],
+        layer: usize,
+    ) -> Result<(), Qwen4RunnerError> {
+        let ple_spec = self.config.ple().ok_or(Qwen4RunnerError::MissingPleState)?;
+        let k = token_ids.len();
+        let h = self.dims.h;
+        let hc = self.dims.hc;
+        let hc_dim = self.dims.hc_dim;
+        let eps = self.config.rms_norm_eps();
+        let norm_conv = weights.rms_norm_convention();
+
+        for (col, &tid) in token_ids.iter().enumerate() {
+            let prev_tokens = if col == 0 {
+                self.seq
+                    .cache()
+                    .ple_state
+                    .as_ref()
+                    .ok_or(Qwen4RunnerError::MissingPleState)?
+                    .prev_tokens()
+            } else {
+                other_seqs[col - 1]
+                    .cache()
+                    .ple_state
+                    .as_ref()
+                    .ok_or(Qwen4RunnerError::MissingPleState)?
+                    .prev_tokens()
+            };
+            ple_build_ngram_window(
+                tid,
+                prev_tokens,
+                ple_spec.eos_token_id(),
+                &mut self.scratch.ple_window,
+            )?;
+            ple_compute_row_indices(
+                ple_spec,
+                &self.scratch.ple_window,
+                &mut self.scratch.ple_rows,
+            )?;
+            weights.ple_lookup_concat(
+                &self.scratch.ple_rows,
+                &mut self.scratch.ple_emb[col * h..(col + 1) * h],
+            )?;
+        }
+
+        weights.project_ple_kv(
+            layer,
+            &self.scratch.ple_emb[..k * h],
+            k,
+            &mut self.scratch.ple_key[..k * hc_dim],
+            &mut self.scratch.ple_val[..k * h],
+        )?;
+
+        let norm_key_w = weights.ple_norm_key_weight(layer)?;
+        let norm_query_w = weights.ple_norm_query_weight(layer)?;
+        let norm_conv_w = weights.ple_norm_conv_weight(layer)?;
+        let conv_w = weights.ple_conv1d_weight(layer)?;
+        for (col, &tid) in token_ids.iter().enumerate() {
+            let ple_state = if col == 0 {
+                self.seq
+                    .cache_mut()
+                    .ple_state
+                    .as_mut()
+                    .ok_or(Qwen4RunnerError::MissingPleState)?
+            } else {
+                other_seqs[col - 1]
+                    .cache_mut()
+                    .ple_state
+                    .as_mut()
+                    .ok_or(Qwen4RunnerError::MissingPleState)?
+            };
+            let streams_col = &self.scratch.streams[col * hc_dim..(col + 1) * hc_dim];
+            grouped_rms_norm_with_convention(
+                &self.scratch.ple_key[col * hc_dim..(col + 1) * hc_dim],
+                hc,
+                norm_key_w,
+                norm_conv,
+                eps,
+                &mut self.scratch.ple_key_norm,
+            )?;
+            grouped_rms_norm_with_convention(
+                streams_col,
+                hc,
+                norm_query_w,
+                norm_conv,
+                eps,
+                &mut self.scratch.ple_query_norm,
+            )?;
+            ple_gate_conv_and_inject(
+                streams_col,
+                &self.scratch.ple_key_norm,
+                &self.scratch.ple_val[col * h..(col + 1) * h],
+                &self.scratch.ple_query_norm,
+                norm_conv_w,
+                conv_w,
+                hc,
+                norm_conv,
+                eps,
+                ple_state,
+                &mut self.scratch.ple_v_scr,
+                &mut self.scratch.ple_vn_scr,
+                &mut self.scratch.ple_next_streams,
+            )?;
+            self.scratch.streams[col * hc_dim..(col + 1) * hc_dim]
+                .copy_from_slice(&self.scratch.ple_next_streams);
+            ple_state.push_token(tid);
+        }
+        Ok(())
+    }
+
+    fn run_gdn_mixer_decode_batch<W: Qwen4WeightProvider + ?Sized>(
+        &mut self,
+        weights: &mut W,
+        other_seqs: &mut [Box<SeqState<Qwen4Cache>>],
+        layer: usize,
+        k: usize,
+    ) -> Result<(), Qwen4RunnerError> {
+        let h = self.dims.h;
+        let conv_dim = self.dims.conv_dim;
+        let val_dim = self.dims.val_dim;
+        let nv = self.dims.nv;
+        let eps = self.config.rms_norm_eps();
+        let decay_conv = weights.gdn_decay_convention();
+        let head_map = weights.gdn_head_mapping();
+
+        weights.project_linear_qkv_gate(
+            layer,
+            &self.scratch.mixed_x[..k * h],
+            k,
+            &mut self.scratch.gdn_qkv[..k * conv_dim],
+            &mut self.scratch.gdn_z[..k * val_dim],
+        )?;
+        weights.project_linear_beta_alpha(
+            layer,
+            &self.scratch.mixed_x[..k * h],
+            k,
+            &mut self.scratch.gdn_beta[..k * nv],
+            &mut self.scratch.gdn_alpha[..k * nv],
+        )?;
+
+        let t_step = self.profile_enabled.then(Instant::now);
+        for col in 0..k {
+            let qkv_c = &self.scratch.gdn_qkv[col * conv_dim..(col + 1) * conv_dim];
+            let z_c = &self.scratch.gdn_z[col * val_dim..(col + 1) * val_dim];
+            let alpha_c = &self.scratch.gdn_alpha[col * nv..(col + 1) * nv];
+            let beta_c = &self.scratch.gdn_beta[col * nv..(col + 1) * nv];
+            let out_c = &mut self.scratch.gdn_out[col * val_dim..(col + 1) * val_dim];
+            let gdn = {
+                let cache = if col == 0 {
+                    self.seq.cache_mut()
+                } else {
+                    other_seqs[col - 1].cache_mut()
+                };
+                let Qwen4LayerSlot::Linear(ref mut gdn) = cache.layers[layer] else {
+                    return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+                };
+                gdn
+            };
+            let ran_tiled = weights.try_host_gdn_columns(
+                layer,
+                GdnHostStep {
+                    state: gdn,
+                    k: 1,
+                    mixed_qkv_in: qkv_c,
+                    z: z_c,
+                    a: alpha_c,
+                    b: beta_c,
+                    decay_convention: decay_conv,
+                    head_mapping: head_map,
+                    gate_act: GdnOutputGateAct::Sigmoid,
+                    rms_norm_eps: eps,
+                    snapshot: None,
+                    mixed_conv_scratch: &mut self.scratch.gdn_conv_out[..conv_dim],
+                    output: out_c,
+                },
+            )?;
+            if !ran_tiled {
+                let conv_w = weights.linear_conv1d_weight(layer)?;
+                let a_param = weights.linear_a_param(layer)?;
+                let dt_bias = weights.linear_dt_bias(layer)?;
+                let norm_w = weights.linear_norm_weight(layer)?;
+                let conv_buf = &mut self.scratch.gdn_conv_out[..conv_dim];
+                gdn.causal_conv1d_step_silu(qkv_c, conv_w, conv_buf)?;
+                gdn.recurrent_step_with_gate_act(
+                    conv_buf,
+                    z_c,
+                    alpha_c,
+                    beta_c,
+                    a_param,
+                    dt_bias,
+                    decay_conv,
+                    head_map,
+                    GdnOutputGateAct::Sigmoid,
+                    norm_w,
+                    eps,
+                    out_c,
+                )?;
+            }
+        }
+        if let Some(t) = t_step {
+            self.profile.gdn_step_ns = self
+                .profile
+                .gdn_step_ns
+                .saturating_add(t.elapsed().as_nanos() as u64);
+        }
+
+        weights.project_linear_out(
+            layer,
+            &self.scratch.gdn_out[..k * val_dim],
+            k,
+            &mut self.scratch.sublayer_out[..k * h],
+        )?;
+        Ok(())
+    }
+
+    fn run_qsa_mixer_decode_batch<W: Qwen4WeightProvider + ?Sized>(
+        &mut self,
+        weights: &mut W,
+        other_seqs: &mut [Box<SeqState<Qwen4Cache>>],
+        layer: usize,
+        k: usize,
+        start_positions: &[usize],
+    ) -> Result<(), Qwen4RunnerError> {
+        let attn = self.config.attention();
+        let h = self.dims.h;
+        let q_dim = self.dims.q_dim;
+        let q_gate_dim = self.dims.q_gate_dim;
+        let kv_dim = self.dims.kv_dim;
+        let idx_spec = self.config.indexer();
+        let idx_heads = idx_spec.num_heads();
+        let idx_hd = idx_spec.head_dim();
+        let idx_q_dim = self.dims.idx_q_dim;
+        let max_blocks = self.dims.max_blocks;
+        let max_sel = self.dims.max_sel;
+        let qsa_head_scores = self.dims.qsa_head_scores;
+        let eps = self.config.rms_norm_eps();
+        let norm_conv = weights.rms_norm_convention();
+
+        weights.project_qsa_qkv(
+            layer,
+            &self.scratch.mixed_x[..k * h],
+            k,
+            &mut self.scratch.qsa_q_gate[..k * q_gate_dim],
+            &mut self.scratch.qsa_k[..k * kv_dim],
+            &mut self.scratch.qsa_v[..k * kv_dim],
+        )?;
+        weights.project_indexer_qk(
+            layer,
+            &self.scratch.mixed_x[..k * h],
+            k,
+            &mut self.scratch.idx_q[..k * idx_q_dim],
+            &mut self.scratch.idx_k[..k * idx_hd],
+        )?;
+
+        for (col, &start_pos) in start_positions.iter().enumerate() {
+            let pos = MropePosition::text(
+                u32::try_from(start_pos)
+                    .map_err(|_| Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?,
+            );
+            {
+                let idx_q_norm_w = weights.indexer_q_norm_weight(layer)?;
+                let raw_idx_q = &self.scratch.idx_q[col * idx_q_dim..(col + 1) * idx_q_dim];
+                let idx_q_norm =
+                    &mut self.scratch.idx_q_norm[col * idx_q_dim..(col + 1) * idx_q_dim];
+                for ih in 0..idx_heads {
+                    let dst = &mut idx_q_norm[ih * idx_hd..(ih + 1) * idx_hd];
+                    rms_norm_with_convention(
+                        &raw_idx_q[ih * idx_hd..(ih + 1) * idx_hd],
+                        idx_q_norm_w,
+                        norm_conv,
+                        eps,
+                        dst,
+                    )?;
+                    self.rope.apply_head_in_place(dst, pos)?;
+                }
+            }
+            let column = &mut self.scratch.qsa_columns[col];
+            {
+                let q_norm_w = weights.qsa_q_norm_weight(layer)?;
+                let k_norm_w = weights.qsa_k_norm_weight(layer)?;
+                prepare_qkv_step(
+                    attn,
+                    &self.rope,
+                    pos,
+                    &self.scratch.qsa_q_gate[col * q_gate_dim..(col + 1) * q_gate_dim],
+                    &self.scratch.qsa_k[col * kv_dim..(col + 1) * kv_dim],
+                    q_norm_w,
+                    k_norm_w,
+                    norm_conv,
+                    eps,
+                    &mut column.q_norm,
+                    Some(&mut column.gate),
+                    &mut self.scratch.qsa_k_norm,
+                )?;
+            }
+            let idx_k_norm_w = weights.indexer_k_norm_weight(layer)?;
+            let cache = if col == 0 {
+                self.seq.cache_mut()
+            } else {
+                other_seqs[col - 1].cache_mut()
+            };
+            let (prefix_len, dense) = {
+                let indexer = Self::qsa_indexer_mut(cache, layer, false)?;
+                indexer.append_raw_k_and_pool(
+                    &self.scratch.idx_k[col * idx_hd..(col + 1) * idx_hd],
+                    idx_k_norm_w,
+                    norm_conv,
+                    eps,
+                    &self.rope,
+                    pos,
+                )?;
+                let prefix_len = indexer.seq_len();
+                let dense = indexer.attends_densely_at(prefix_len)?;
+                (prefix_len, dense)
+            };
+            {
+                let kv_buf = Self::qsa_kv_mut(cache, layer, false)?;
+                kv_buf.append_token(
+                    &self.scratch.qsa_k_norm,
+                    &self.scratch.qsa_v[col * kv_dim..(col + 1) * kv_dim],
+                )?;
+            }
+            column.prefix_len = prefix_len;
+            column.dense = dense;
+            column.n_sel = prefix_len;
+
+            if !dense {
+                let g_vis = Self::qsa_indexer(cache, layer, false)?.pooled_blocks_at(prefix_len)?;
+                let sparse_col = [QsaIndexerColumn {
+                    q_idx: &self.scratch.idx_q_norm[col * idx_q_dim..(col + 1) * idx_q_dim],
+                    g_vis,
+                }];
+                let scores_slice = &mut self.scratch.idx_block_scores[..max_blocks];
+                let ran_host_idx = {
+                    let indexer = Self::qsa_indexer(cache, layer, false)?;
+                    weights.try_host_qsa_indexer_scores(
+                        idx_spec,
+                        indexer.pooled_k_slice(),
+                        &sparse_col,
+                        max_blocks,
+                        scores_slice,
+                    )?
+                };
+                if !ran_host_idx {
+                    let indexer = Self::qsa_indexer(cache, layer, false)?;
+                    execute_qsa_indexer_scores_reference(
+                        idx_spec,
+                        indexer.pooled_k_slice(),
+                        &sparse_col,
+                        max_blocks,
+                        scores_slice,
+                    )?;
+                }
+                let indexer = Self::qsa_indexer(cache, layer, false)?;
+                column.n_sel = indexer.select_visible_positions_from_scores_at(
+                    prefix_len,
+                    &scores_slice[..g_vis],
+                    &mut column.block_indices,
+                    &mut column.selected_positions,
+                )?;
+            }
+
+            let gqa_col = [SparseGqaColumn {
+                query: &column.q_norm,
+                gate: Some(&column.gate),
+                positions: if column.dense {
+                    KvPositionSet::Dense(column.prefix_len)
+                } else {
+                    KvPositionSet::Sparse(&column.selected_positions[..column.n_sel])
+                },
+            }];
+            let Qwen4LayerSlot::Full { ref kv, .. } = cache.layers[layer] else {
+                return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+            };
+            let kv_view = kv.as_view()?;
+            let scores_scratch = &mut self.scratch.qsa_scores_scratch[..qsa_head_scores];
+            let out_slice = &mut self.scratch.qsa_attn_out[col * q_dim..(col + 1) * q_dim];
+            if !weights.try_host_sparse_gqa_columns(
+                attn,
+                kv_view,
+                &gqa_col,
+                max_sel,
+                scores_scratch,
+                out_slice,
+            )? {
+                execute_sparse_gqa_columns_reference(
+                    attn,
+                    kv_view,
+                    &gqa_col,
+                    scores_scratch,
+                    out_slice,
+                )?;
+            }
+        }
+
+        weights.project_qsa_out(
+            layer,
+            &self.scratch.qsa_attn_out[..k * q_dim],
+            k,
+            &mut self.scratch.sublayer_out[..k * h],
+        )?;
+        Ok(())
     }
 
     /// Runs `k` (`2..=MAX_DECODE_COLUMNS`) tokens through the Qwen4 trunk while capturing a
@@ -2221,6 +2907,10 @@ impl Qwen4Runner {
                     &self.seq.trunk().buffer()
                         [col_start * hc_dim..(col_start + col_count) * hc_dim],
                 ),
+                HcCollapseTarget::TrunkOutputScratch => (
+                    weights.output_hc_norm_weight()?,
+                    &self.scratch.streams[col_start * hc_dim..(col_start + col_count) * hc_dim],
+                ),
                 HcCollapseTarget::MtpHead => (
                     weights.mtp_hc_head_norm_weight()?,
                     &self.scratch.streams[col_start * hc_dim..(col_start + col_count) * hc_dim],
@@ -2238,7 +2928,7 @@ impl Qwen4Runner {
             }
         }
         match target {
-            HcCollapseTarget::TrunkOutput => {
+            HcCollapseTarget::TrunkOutput | HcCollapseTarget::TrunkOutputScratch => {
                 weights.project_output_hc_down(
                     &self.scratch.normed_streams[..col_count * hc_dim],
                     col_count,
@@ -2255,7 +2945,7 @@ impl Qwen4Runner {
         }
         hc_scale_and_silu_in_place(&mut self.scratch.hc_down[..col_count * lr], hc)?;
         match target {
-            HcCollapseTarget::TrunkOutput => {
+            HcCollapseTarget::TrunkOutput | HcCollapseTarget::TrunkOutputScratch => {
                 weights.project_output_hc_up(
                     &self.scratch.hc_down[..col_count * lr],
                     col_count,
@@ -3692,6 +4382,15 @@ impl ModelRunner for Qwen4Runner {
         self.project_trunk_col_logits_inner(weights, trunk_col)
     }
 
+    fn forward_decode_batch(
+        &mut self,
+        weights: &mut Self::Weights,
+        other_seqs: &mut [Box<SeqState<Self::Cache>>],
+        tokens: &[u32],
+    ) -> Result<&[f32], Self::Error> {
+        self.forward_decode_batch_inner(weights, other_seqs, tokens)
+    }
+
     fn forward_verify_batch(
         &mut self,
         weights: &mut Self::Weights,
@@ -3791,6 +4490,10 @@ pub enum Qwen4RunnerError {
         actual: usize,
         max: usize,
     },
+    DecodeBatchSequenceMismatch {
+        seqs: usize,
+        tokens: usize,
+    },
     InvalidTokenId {
         token_id: u32,
         vocab_size: usize,
@@ -3865,6 +4568,10 @@ impl fmt::Display for Qwen4RunnerError {
             Self::InvalidBatchColumns { actual, max } => {
                 write!(f, "invalid Qwen4 batch column count {actual} (max {max})")
             }
+            Self::DecodeBatchSequenceMismatch { seqs, tokens } => write!(
+                f,
+                "Qwen4 decode batch sequence count {seqs} does not match token count {tokens}"
+            ),
             Self::InvalidTokenId {
                 token_id,
                 vocab_size,
@@ -3983,6 +4690,10 @@ mod tests {
     }
 
     impl Qwen4WeightProvider for SyntheticQwen4Weights {
+        fn has_accel_state(&self) -> bool {
+            false
+        }
+
         fn qsa_on_accel(&self, _layer: usize, _is_mtp: bool) -> bool {
             false
         }
@@ -5356,6 +6067,10 @@ mod tests {
             self.inner.project_lm_head(h, k, l)
         }
 
+        fn has_accel_state(&self) -> bool {
+            self.enabled
+        }
+
         fn try_accel_gdn_mixer(
             &mut self,
             layer: usize,
@@ -5711,6 +6426,10 @@ mod tests {
     }
 
     impl Qwen4WeightProvider for MockFullAccelQwen4Weights {
+        fn has_accel_state(&self) -> bool {
+            self.enabled
+        }
+
         fn qsa_on_accel(&self, _layer: usize, _is_mtp: bool) -> bool {
             self.enabled
         }
@@ -6814,6 +7533,194 @@ mod tests {
             Err(Qwen4RunnerError::CachePoisoned)
         ));
         assert_eq!(weights.lm_head_calls, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_forward_decode_batch_matches_solo_at_mixed_depths_with_mtp_and_guards()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_qwen4_config()?;
+        let vocab = cfg.vocab_size();
+        let max_seq = 32usize;
+        let prompts: &[&[u32]] = &[
+            &[3, 11],
+            &[5, 7, 13, 17, 19],
+            &[2, 9, 14, 21, 23, 27, 29, 31, 4, 8, 12, 15],
+            &[18],
+        ];
+        let step_tokens: &[[u32; 4]] = &[[6, 20, 10, 25], [16, 22, 24, 28], [26, 30, 7, 13]];
+
+        // Solo reference runs with MTP sync + draft at every step.
+        let mut solo_logits: Vec<Vec<Vec<f32>>> = vec![Vec::new(); 4];
+        let mut solo_mtp_logits: Vec<Vec<f32>> = Vec::with_capacity(4);
+        for (s, &prompt) in prompts.iter().enumerate() {
+            let mut w = SyntheticQwen4Weights::new(cfg.clone());
+            let mut r = Qwen4Runner::new_boxed(cfg.clone(), max_seq, KvPrecision::F32)?;
+            let _ = r.forward_prefill_chunk(&mut w, prompt, true)?;
+            for j in 0..prompt.len() - 1 {
+                r.sync_mtp_kv_from_trunk_col(&mut w, prompt[j + 1], j, j as u32)?;
+            }
+            let mut last_col = prompt.len() - 1;
+            let mut last_pos = (prompt.len() - 1) as u32;
+            for step in step_tokens {
+                let tok = step[s];
+                r.sync_mtp_kv_from_trunk_col(&mut w, tok, last_col, last_pos)?;
+                let logits = r.forward_columns(&mut w, &[tok])?.to_vec();
+                solo_logits[s].push(logits);
+                last_col = 0;
+                last_pos += 1;
+            }
+            let draft = r
+                .forward_mtp_draft_from_trunk_col(&mut w, 9, 0, last_pos)?
+                .to_vec();
+            solo_mtp_logits.push(draft);
+        }
+
+        // Batched run across 4 distinct sequences at mixed sequence lengths (including sparse QSA).
+        let mut weights = SyntheticQwen4Weights::new(cfg.clone());
+        let mut runner = Qwen4Runner::new_boxed(cfg.clone(), max_seq, KvPrecision::F32)?;
+        let mut others: Vec<Box<SeqState<Qwen4Cache>>> = (0..3)
+            .map(|_| runner.new_sequence())
+            .collect::<Result<_, _>>()?;
+
+        // Prefill seq 0 (bound) and seqs 1..=3 via swap.
+        for (s, &prompt) in prompts.iter().enumerate() {
+            if s > 0 {
+                runner.swap_sequence(&mut others[s - 1])?;
+            }
+            let _ = runner.forward_prefill_chunk(&mut weights, prompt, true)?;
+            for j in 0..prompt.len() - 1 {
+                runner.sync_mtp_kv_from_trunk_col(&mut weights, prompt[j + 1], j, j as u32)?;
+            }
+            if s > 0 {
+                runner.swap_sequence(&mut others[s - 1])?;
+            }
+        }
+
+        let mut last_cols: [usize; 4] = [
+            prompts[0].len() - 1,
+            prompts[1].len() - 1,
+            prompts[2].len() - 1,
+            prompts[3].len() - 1,
+        ];
+        let mut last_positions: [u32; 4] = [
+            (prompts[0].len() - 1) as u32,
+            (prompts[1].len() - 1) as u32,
+            (prompts[2].len() - 1) as u32,
+            (prompts[3].len() - 1) as u32,
+        ];
+
+        for (round, step) in step_tokens.iter().enumerate() {
+            for s in 0..4 {
+                if s > 0 {
+                    runner.swap_sequence(&mut others[s - 1])?;
+                }
+                runner.sync_mtp_kv_from_trunk_col(
+                    &mut weights,
+                    step[s],
+                    last_cols[s],
+                    last_positions[s],
+                )?;
+                if s > 0 {
+                    runner.swap_sequence(&mut others[s - 1])?;
+                }
+            }
+            weights.lm_head_calls = 0;
+            let batch_out = runner
+                .forward_decode_batch(&mut weights, &mut others, step)?
+                .to_vec();
+            assert_eq!(
+                weights.lm_head_calls, 1,
+                "one batched lm_head call per step"
+            );
+            assert_eq!(batch_out.len(), 4 * vocab);
+            for s in 0..4 {
+                let got = &batch_out[s * vocab..(s + 1) * vocab];
+                let want = &solo_logits[s][round];
+                for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "Qwen4 batched vs solo mismatch seq={s} round={round} idx={i}"
+                    );
+                }
+                last_cols[s] = 0;
+                last_positions[s] += 1;
+            }
+        }
+
+        // Verify saved pre-collapse trunk column 0 on every sequence feeds MTP drafting bit-identically.
+        for s in 0..4 {
+            if s > 0 {
+                runner.swap_sequence(&mut others[s - 1])?;
+            }
+            let got_mtp = runner
+                .forward_mtp_draft_from_trunk_col(&mut weights, 9, 0, last_positions[s])?
+                .to_vec();
+            for (i, (&g, &w)) in got_mtp.iter().zip(solo_mtp_logits[s].iter()).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "Qwen4 post-batch MTP mismatch seq={s} idx={i}"
+                );
+            }
+            if s > 0 {
+                runner.swap_sequence(&mut others[s - 1])?;
+            }
+        }
+
+        // Also check K=1 delegation through `forward_decode_batch`.
+        let k1_out = runner
+            .forward_decode_batch(&mut weights, &mut [], &[5])?
+            .to_vec();
+        assert_eq!(k1_out.len(), vocab);
+
+        // Upfront validation errors leave all sequences healthy and untouched.
+        let pos0_before = runner.trunk_position();
+        let pos1_before = others[0].cache().seq_len();
+        assert!(matches!(
+            runner.forward_decode_batch(&mut weights, &mut [], &[]),
+            Err(Qwen4RunnerError::InvalidBatchColumns { .. })
+        ));
+        assert!(matches!(
+            runner.forward_decode_batch(&mut weights, &mut others[..1], &[1, 2, 3]),
+            Err(Qwen4RunnerError::DecodeBatchSequenceMismatch { seqs: 2, tokens: 3 })
+        ));
+        assert!(matches!(
+            runner.forward_decode_batch(&mut weights, &mut others[..1], &[1, vocab as u32]),
+            Err(Qwen4RunnerError::InvalidTokenId { .. })
+        ));
+        let other_runner = Qwen4Runner::new_boxed(cfg.clone(), max_seq, KvPrecision::F32)?;
+        let mut foreign = [other_runner.new_sequence()?];
+        assert!(matches!(
+            runner.forward_decode_batch(&mut weights, &mut foreign, &[1, 2]),
+            Err(Qwen4RunnerError::SequenceNotSwappable(_))
+        ));
+        assert_eq!(runner.trunk_position(), pos0_before);
+        assert_eq!(others[0].cache().seq_len(), pos1_before);
+        assert!(!runner.cache().is_poisoned());
+        assert!(!others[0].cache().is_poisoned());
+
+        // Single-conversation accelerator state rejects K > 1 without touching caches.
+        let mut accel_w = MockAccelQwen4Weights::new(cfg, MockAccelMode::Fused)?;
+        assert!(matches!(
+            runner.forward_decode_batch(&mut accel_w, &mut others[..1], &[1, 2]),
+            Err(Qwen4RunnerError::SequenceNotSwappable(_))
+        ));
+        assert!(!runner.cache().is_poisoned());
+        assert!(!others[0].cache().is_poisoned());
+
+        // Mid-pass failure poisons every participating sequence.
+        weights.fail_on_lm_head = true;
+        assert!(
+            runner
+                .forward_decode_batch(&mut weights, &mut others[..2], &[1, 2, 3])
+                .is_err()
+        );
+        assert!(runner.cache().is_poisoned());
+        assert!(others[0].cache().is_poisoned());
+        assert!(others[1].cache().is_poisoned());
+        assert!(!others[2].cache().is_poisoned());
         Ok(())
     }
 }

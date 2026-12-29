@@ -2301,6 +2301,10 @@ fn execute_k1_hybrid_fpga_cpu(
 }
 
 impl Qwen35Weights for Qwen3NextGgufModel {
+    fn has_accel_state(&self) -> bool {
+        false
+    }
+
     fn norm_convention(&self) -> RmsNormConvention {
         RmsNormConvention::Effective
     }
