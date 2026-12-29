@@ -953,9 +953,7 @@ pub trait Qwen4WeightProvider {
 
     /// Whether this provider keeps single-conversation layer state (GDN, QSA KV, or QSA indexer)
     /// on an accelerator, preventing multi-conversation [`ModelRunner::forward_decode_batch`].
-    fn has_accel_state(&self) -> bool {
-        false
-    }
+    fn has_accel_state(&self) -> bool;
 
     /// Whether this provider keeps QSA KV or indexer state for `layer` (or the MTP head) on an
     /// accelerator. When `false`, the runner scores and attends every column of a K-column step on
@@ -4692,6 +4690,10 @@ mod tests {
     }
 
     impl Qwen4WeightProvider for SyntheticQwen4Weights {
+        fn has_accel_state(&self) -> bool {
+            false
+        }
+
         fn qsa_on_accel(&self, _layer: usize, _is_mtp: bool) -> bool {
             false
         }
@@ -6424,6 +6426,10 @@ mod tests {
     }
 
     impl Qwen4WeightProvider for MockFullAccelQwen4Weights {
+        fn has_accel_state(&self) -> bool {
+            self.enabled
+        }
+
         fn qsa_on_accel(&self, _layer: usize, _is_mtp: bool) -> bool {
             self.enabled
         }

@@ -3,7 +3,8 @@
 //! It replays a fixed script of text pieces, one piece per generated token, through the
 //! request's [`StreamContentSplitter`](crate::chat::StreamContentSplitter), so streaming, stop
 //! strings and tool-call parsing behave exactly as they do behind a real model. Its metrics
-//! report one decode step per [`SlotEngine::step`] call, so the worker's drain-and-merge
+//! report one ubatch per isolated [`SlotEngine::step_prefill`] or
+//! [`SlotEngine::step_decode_batch`] round, so the worker's drain-and-merge
 //! accounting is observable from `/metrics`, and its configured prefill steps queue the
 //! request's processed prompt tokens into the global wall-time window the way the real
 //! engine's prefill chunks do. It keeps each
@@ -252,6 +253,8 @@ pub(super) struct FakeEngine {
     admissions: u64,
     /// Prompt-piece turn counter (`SlotInfo::prompt_turn`).
     prompt_turns: u64,
+    /// Decode-round turn counter (`SlotInfo::decode_turn`).
+    decode_turns: u64,
     /// Wall-clock throughput every conversation reports; zero means no wall-clock
     /// figures at all.
     timings_per_second: f64,
@@ -273,7 +276,7 @@ struct FakeConversation {
     last_priority: ClassPriority,
     task_seq: u64,
     prompt_turn: u64,
-    decode_steps_served: u64,
+    decode_turn: u64,
     request: Option<FakeRequest>,
 }
 
@@ -287,7 +290,7 @@ impl FakeConversation {
             last_priority: 0,
             task_seq: 0,
             prompt_turn: 0,
-            decode_steps_served: 0,
+            decode_turn: 0,
             request: None,
         }
     }
@@ -387,6 +390,7 @@ impl FakeEngine {
                 conversations: slots_n_ctx.into_iter().map(FakeConversation::new).collect(),
                 admissions: 0,
                 prompt_turns: 0,
+                decode_turns: 0,
                 timings_per_second: 0.0,
                 prefill_steps: 0,
                 prefill_delay: Duration::ZERO,
@@ -458,10 +462,10 @@ impl SlotEngine for FakeEngine {
                     } else {
                         conv.prompt_turn
                     },
-                    decode_steps_served: if run == SlotRun::Idle {
+                    decode_turn: if run == SlotRun::Idle {
                         0
                     } else {
-                        conv.decode_steps_served
+                        conv.decode_turn
                     },
                     last_priority: conv.last_priority,
                     epoch: conv.last_admitted,
@@ -581,7 +585,7 @@ impl SlotEngine for FakeEngine {
         conv.last_priority = priority;
         conv.task_seq = task_seq;
         conv.prompt_turn = 0;
-        conv.decode_steps_served = 0;
+        conv.decode_turn = 0;
         // Prefill: keep the reused prefix (or reset). When explicit prefill steps are
         // configured, each `step_prefill` commits its share; otherwise commit at admission.
         conv.committed.truncate(reuse);
@@ -637,7 +641,7 @@ impl SlotEngine for FakeEngine {
         self.conversations[src].last_priority = 0;
         self.conversations[src].task_seq = 0;
         self.conversations[src].prompt_turn = 0;
-        self.conversations[src].decode_steps_served = 0;
+        self.conversations[src].decode_turn = 0;
 
         self.admissions += 1;
         self.conversations[dst].last_admitted = self.admissions;
@@ -757,7 +761,8 @@ impl SlotEngine for FakeEngine {
                 if req.prefill_steps_left > 0 {
                     return Err("conversation is still prefilling".to_owned());
                 }
-                conv.decode_steps_served += 1;
+                self.decode_turns += 1;
+                conv.decode_turn = self.decode_turns;
                 if req.next_piece > 0
                     && conv.committed.len().saturating_add(req.unfed.len().max(1)) >= conv.n_ctx
                 {
@@ -877,7 +882,7 @@ impl SlotEngine for FakeEngine {
         conv.task_priority = 0;
         conv.task_seq = 0;
         conv.prompt_turn = 0;
-        conv.decode_steps_served = 0;
+        conv.decode_turn = 0;
         let mut req = conv.request.take().ok_or("no request")?;
         self.log.admitted.fetch_sub(1, Ordering::AcqRel);
         if !req.finished {

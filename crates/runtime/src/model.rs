@@ -239,9 +239,7 @@ pub trait Qwen35Weights {
 
     /// Whether this provider holds single-conversation KV or GDN state on an accelerator,
     /// preventing multi-conversation [`ModelRunner::forward_decode_batch`].
-    fn has_accel_state(&self) -> bool {
-        false
-    }
+    fn has_accel_state(&self) -> bool;
 }
 
 /// Validated pre-computed projection widths derived once with checked arithmetic.
@@ -1041,6 +1039,7 @@ impl Qwen35Runner {
         })?;
         let d = self.scratch.dims;
         let mut start_positions = [0usize; MAX_DECODE_COLUMNS];
+        let mut start_positions_u32 = [0u32; MAX_DECODE_COLUMNS];
         for (c, &tok) in tokens.iter().enumerate() {
             let seq_ref: &SeqState<HybridLayerCache> = if c == 0 {
                 &self.seq
@@ -1062,7 +1061,7 @@ impl Qwen35Runner {
                     max_seq_len: seq_ref.cache().max_seq_len(),
                 }));
             }
-            let _ = u32::try_from(start_pos).map_err(|_| ModelError::CapacityOverflow)?;
+            let pos_u32 = u32::try_from(start_pos).map_err(|_| ModelError::CapacityOverflow)?;
             if (tok as usize) >= d.vocab {
                 return Err(ModelError::TokenOutOfRange {
                     token_id: tok,
@@ -1070,6 +1069,7 @@ impl Qwen35Runner {
                 });
             }
             start_positions[c] = start_pos;
+            start_positions_u32[c] = pos_u32;
         }
 
         for (c, &tok) in tokens.iter().enumerate() {
@@ -1091,9 +1091,12 @@ impl Qwen35Runner {
             other.draft_mut().clear();
         }
 
-        if let Err(err) =
-            self.run_decode_batch_layers_and_head(weights, other_seqs, cols, &start_positions[..k])
-        {
+        if let Err(err) = self.run_decode_batch_layers_and_head(
+            weights,
+            other_seqs,
+            cols,
+            &start_positions_u32[..k],
+        ) {
             self.stage_digests.clear();
             self.seq.cache_mut().mark_poisoned();
             for other in other_seqs.iter_mut() {
@@ -1130,7 +1133,7 @@ impl Qwen35Runner {
         weights: &mut W,
         other_seqs: &mut [Box<SeqState<HybridLayerCache>>],
         cols: ColumnBatch,
-        start_positions: &[usize],
+        start_positions_u32: &[u32],
     ) -> Result<(), ModelError> {
         let k = cols.get();
         let d = self.scratch.dims;
@@ -1276,8 +1279,7 @@ impl Qwen35Runner {
                         )?;
                     }
 
-                    for (c, &start_pos) in start_positions.iter().enumerate() {
-                        let pos_u32 = start_pos as u32;
+                    for (c, &pos_u32) in start_positions_u32.iter().enumerate() {
                         let gate_opt = if attn_spec.output_gate() {
                             Some(self.scratch.q_gate.as_mut_slice())
                         } else {
@@ -2237,6 +2239,7 @@ mod tests {
         gdn_a: Vec<f32>,
         gdn_dt: Vec<f32>,
         fail_on_op: Option<ProjectionOp>,
+        has_accel: bool,
     }
 
     impl SyntheticWeights {
@@ -2260,6 +2263,7 @@ mod tests {
                 gdn_a: vec![-0.5_f32; lin.num_value_heads()],
                 gdn_dt: vec![0.1_f32; lin.num_value_heads()],
                 fail_on_op: None,
+                has_accel: false,
             }
         }
 
@@ -2294,6 +2298,9 @@ mod tests {
     }
 
     impl Qwen35Weights for SyntheticWeights {
+        fn has_accel_state(&self) -> bool {
+            self.has_accel
+        }
         fn norm_convention(&self) -> RmsNormConvention {
             RmsNormConvention::Effective
         }
@@ -2914,6 +2921,9 @@ mod tests {
         }
 
         impl Qwen35Weights for MockAccelWeights {
+            fn has_accel_state(&self) -> bool {
+                true
+            }
             fn norm_convention(&self) -> RmsNormConvention {
                 self.inner.norm_convention()
             }
@@ -3203,6 +3213,9 @@ mod tests {
         }
 
         impl Qwen35Weights for FusedLinearWeights {
+            fn has_accel_state(&self) -> bool {
+                self.inner.has_accel_state()
+            }
             fn norm_convention(&self) -> RmsNormConvention {
                 self.inner.norm_convention()
             }
@@ -3794,6 +3807,19 @@ mod tests {
             runner.forward_decode_batch(&mut weights, &mut foreign, &[1, 2]),
             Err(ModelError::SequenceNotSwappable(_))
         ));
+
+        let pos0_before = runner.trunk_position();
+        let pos1_before = others[0].cache().trunk_position();
+        weights.has_accel = true;
+        assert!(matches!(
+            runner.forward_decode_batch(&mut weights, &mut others[..1], &[1, 2]),
+            Err(ModelError::SequenceNotSwappable(_))
+        ));
+        weights.has_accel = false;
+        assert_eq!(runner.trunk_position(), pos0_before);
+        assert_eq!(others[0].cache().trunk_position(), pos1_before);
+        assert!(!runner.seq.cache().is_poisoned());
+        assert!(!others[0].cache().is_poisoned());
 
         weights.fail_on_op = Some(ProjectionOp::OutputHead);
         assert!(

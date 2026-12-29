@@ -201,8 +201,9 @@ pub(super) struct SlotInfo<'a> {
     pub(super) task_seq: u64,
     /// Prompt pieces this slot has waited for since its request was admitted.
     pub(super) prompt_turn: u64,
-    /// Decode steps this slot's active request has executed so far.
-    pub(super) decode_steps_served: u64,
+    /// Monotonic decode-round stamp of this slot's most recent decode step (`0` before its first
+    /// decode step), ordering round-robin batch truncation without starving older streams.
+    pub(super) decode_turn: u64,
     /// Class of the conversation this slot last served.
     pub(super) last_priority: ClassPriority,
     /// The slot's admission epoch: the server-wide admission number of the request it last
@@ -232,23 +233,42 @@ impl SlotInfo<'_> {
         }
     }
 
-    /// Lightweight copy with an empty `prompt_tokens` slice so pre-step scheduling snapshots can
-    /// outlive a mutable engine step for [`ShareAccounts::record_step`].
-    pub(super) const fn without_prompt_tokens(&self) -> SlotInfo<'static> {
-        SlotInfo {
-            id: self.id,
-            run: self.run,
-            piece_pending: self.piece_pending,
-            t_last_used: self.t_last_used,
-            prompt_tokens: &[],
-            task_tokens: self.task_tokens,
-            task_priority: self.task_priority,
-            task_seq: self.task_seq,
-            prompt_turn: self.prompt_turn,
-            decode_steps_served: self.decode_steps_served,
-            last_priority: self.last_priority,
-            epoch: self.epoch,
-            n_ctx: self.n_ctx,
+    /// Pre-step scheduling snapshot with an empty `prompt_tokens` slice for
+    /// [`ShareAccounts::record_step`], treating a backpressured slot (`!is_ready`) as idle for
+    /// this round so a client that stopped reading its socket cannot stall other classes.
+    pub(super) const fn effective_pre_step_snapshot(&self, is_ready: bool) -> SlotInfo<'static> {
+        if is_ready {
+            SlotInfo {
+                id: self.id,
+                run: self.run,
+                piece_pending: self.piece_pending,
+                t_last_used: self.t_last_used,
+                prompt_tokens: &[],
+                task_tokens: self.task_tokens,
+                task_priority: self.task_priority,
+                task_seq: self.task_seq,
+                prompt_turn: self.prompt_turn,
+                decode_turn: self.decode_turn,
+                last_priority: self.last_priority,
+                epoch: self.epoch,
+                n_ctx: self.n_ctx,
+            }
+        } else {
+            SlotInfo {
+                id: self.id,
+                run: SlotRun::Idle,
+                piece_pending: false,
+                t_last_used: self.t_last_used,
+                prompt_tokens: &[],
+                task_tokens: 0,
+                task_priority: 0,
+                task_seq: 0,
+                prompt_turn: 0,
+                decode_turn: 0,
+                last_priority: self.last_priority,
+                epoch: self.epoch,
+                n_ctx: self.n_ctx,
+            }
         }
     }
 }
@@ -1173,8 +1193,9 @@ pub(super) enum RoundPlan {
 }
 
 /// Plans one isolated engine round over `slots`, considering only slots whose client channels
-/// flushed (`ready[slot.id] == true`) while keeping non-ready generating slots visible to
-/// `top_generating`.
+/// flushed (`ready[slot.id] == true`). A slot whose client channel is backpressured cannot step
+/// in this round and is treated as idle for round selection and contention accounting so a slow
+/// or paused reader never freezes ready work in other slots.
 pub(super) fn plan_round(
     slots: &[SlotInfo<'_>],
     ready: &[bool],
@@ -1184,74 +1205,67 @@ pub(super) fn plan_round(
     accounts: &mut ShareAccounts,
 ) -> RoundPlan {
     let is_ready = |id: usize| ready.get(id).copied().unwrap_or(false);
-    let any_ready_gen = slots
-        .iter()
-        .any(|s| s.run == SlotRun::Generating && is_ready(s.id));
+    let filtered: Option<Vec<SlotInfo<'_>>> =
+        (!slots.iter().all(|s| !s.is_busy() || is_ready(s.id))).then(|| {
+            slots
+                .iter()
+                .map(|s| {
+                    if is_ready(s.id) {
+                        *s
+                    } else {
+                        SlotInfo {
+                            id: s.id,
+                            run: SlotRun::Idle,
+                            piece_pending: false,
+                            t_last_used: s.t_last_used,
+                            prompt_tokens: &[],
+                            task_tokens: 0,
+                            task_priority: 0,
+                            task_seq: 0,
+                            prompt_turn: 0,
+                            decode_turn: 0,
+                            last_priority: s.last_priority,
+                            epoch: s.epoch,
+                            n_ctx: s.n_ctx,
+                        }
+                    }
+                })
+                .collect()
+        });
+    let active_slots: &[SlotInfo<'_>] = filtered.as_deref().unwrap_or(slots);
 
-    let picked_prompt = if slots
-        .iter()
-        .all(|s| !matches!(s.run, SlotRun::PromptQueued | SlotRun::PromptRunning) || is_ready(s.id))
-    {
-        pick_prompt_piece(
-            slots,
-            classes,
-            policy.hold_prompts,
-            policy.prefill_turns,
-            policy.prefill_short_first,
-            piece_cap,
-        )
-    } else {
-        let filtered: Vec<SlotInfo<'_>> = slots
-            .iter()
-            .map(|s| {
-                let mut copy = *s;
-                if matches!(copy.run, SlotRun::PromptQueued | SlotRun::PromptRunning)
-                    && !is_ready(copy.id)
-                {
-                    copy.run = SlotRun::Idle;
-                }
-                copy
-            })
-            .collect();
-        pick_prompt_piece(
-            &filtered,
-            classes,
-            policy.hold_prompts,
-            policy.prefill_turns,
-            policy.prefill_short_first,
-            piece_cap,
-        )
-    };
+    let picked_prompt = pick_prompt_piece(
+        active_slots,
+        classes,
+        policy.hold_prompts,
+        policy.prefill_turns,
+        policy.prefill_short_first,
+        piece_cap,
+    );
 
     if let Some(idx) = picked_prompt {
-        let cand = &slots[idx];
+        let cand = &active_slots[idx];
         let may_run = match &policy.share_limits {
             None => true,
-            Some(limits) => accounts.piece_may_run(slots, limits, cand),
+            Some(limits) => accounts.piece_may_run(active_slots, limits, cand),
         };
-        if may_run || !any_ready_gen {
+        if may_run {
             return RoundPlan::Prefill { slot: cand.id };
         }
     }
 
-    let hi_now = top_generating(slots);
-    let any_top_ready = hi_now.is_some_and(|hi| {
-        slots
-            .iter()
-            .any(|s| s.run == SlotRun::Generating && is_ready(s.id) && s.task_priority == hi)
-    });
+    let hi_now = top_generating(active_slots);
     let lower_may_join = match &policy.share_limits {
         Some(limits) if limits.decode_share() => {
-            any_top_ready && accounts.lower_decode_may_join(slots, limits)
+            accounts.lower_decode_may_join(active_slots, limits)
         }
         _ => true,
     };
 
-    let mut eligible: Vec<&SlotInfo<'_>> = slots
+    let mut eligible: Vec<&SlotInfo<'_>> = active_slots
         .iter()
         .filter(|s| {
             s.run == SlotRun::Generating
-                && is_ready(s.id)
                 && (lower_may_join || hi_now.is_none_or(|hi| s.task_priority >= hi))
         })
         .collect();
@@ -1259,7 +1273,7 @@ pub(super) fn plan_round(
         return RoundPlan::Idle;
     }
     if eligible.len() > policy.decode_batch_max {
-        eligible.sort_by_key(|s| (Reverse(s.task_priority), s.decode_steps_served));
+        eligible.sort_by_key(|s| (Reverse(s.task_priority), s.decode_turn, s.task_seq));
         eligible.truncate(policy.decode_batch_max);
     }
 

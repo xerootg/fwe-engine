@@ -546,9 +546,10 @@ fn resolve_slot_reserve(
     }
 }
 
-/// Resolves [`SchedPolicy`] from the `fwe serve` round-scheduling flags.
-#[allow(clippy::too_many_arguments)]
-fn resolve_sched_policy(
+/// Raw `fwe serve` round-scheduling CLI flags validated into [`SchedPolicy`] by
+/// [`resolve_sched_policy`].
+#[derive(Debug, Clone, Copy, Default)]
+struct SchedCliFlags {
     decode_batch_max: Option<usize>,
     priority_hold_prompts: bool,
     prefill_turns: bool,
@@ -557,11 +558,14 @@ fn resolve_sched_policy(
     prefill_share_same: Option<f64>,
     prefill_same_free: Option<usize>,
     prefill_decode_share: bool,
-) -> Result<SchedPolicy, String> {
-    let batch_max = decode_batch_max.unwrap_or(MAX_DECODE_COLUMNS);
-    let share_limits = match prefill_share {
+}
+
+/// Resolves [`SchedPolicy`] from the `fwe serve` round-scheduling flags.
+fn resolve_sched_policy(flags: SchedCliFlags) -> Result<SchedPolicy, String> {
+    let batch_max = flags.decode_batch_max.unwrap_or(MAX_DECODE_COLUMNS);
+    let share_limits = match flags.prefill_share {
         Some(share) => {
-            if let Some(same) = prefill_share_same
+            if let Some(same) = flags.prefill_share_same
                 && (!same.is_finite() || same < 0.0)
             {
                 return Err(format!(
@@ -570,13 +574,16 @@ fn resolve_sched_policy(
             }
             Some(ShareLimits::new(
                 share,
-                prefill_share_same.unwrap_or(0.0),
-                prefill_same_free.unwrap_or(0),
-                prefill_decode_share,
+                flags.prefill_share_same.unwrap_or(0.0),
+                flags.prefill_same_free.unwrap_or(0),
+                flags.prefill_decode_share,
             )?)
         }
         None => {
-            if prefill_share_same.is_some() || prefill_same_free.is_some() || prefill_decode_share {
+            if flags.prefill_share_same.is_some()
+                || flags.prefill_same_free.is_some()
+                || flags.prefill_decode_share
+            {
                 return Err(
                     "--prefill-share-same, --prefill-same-free, and --prefill-decode-share require --prefill-share"
                         .to_owned(),
@@ -587,9 +594,9 @@ fn resolve_sched_policy(
     };
     SchedPolicy::new(
         batch_max,
-        priority_hold_prompts,
-        prefill_turns,
-        prefill_short_first,
+        flags.priority_hold_prompts,
+        flags.prefill_turns,
+        flags.prefill_short_first,
         share_limits,
     )
 }
@@ -609,14 +616,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut ctx_per_slot_arg: Option<String> = None;
     let mut ctx_slot_headroom: usize = DEFAULT_CTX_SLOT_HEADROOM;
     let mut slot_reserve_arg: Option<usize> = None;
-    let mut decode_batch_max_arg: Option<usize> = None;
-    let mut priority_hold_prompts = false;
-    let mut prefill_turns = false;
-    let mut prefill_short_first = false;
-    let mut prefill_share_arg: Option<f64> = None;
-    let mut prefill_share_same_arg: Option<f64> = None;
-    let mut prefill_same_free_arg: Option<usize> = None;
-    let mut prefill_decode_share = false;
+    let mut sched_flags = SchedCliFlags::default();
     let mut kv_precision: Option<KvPrecision> = None;
     let mut gpu_vram_mib: u64 = 0;
     let mut fpga_dev: Option<String> = None;
@@ -699,24 +699,24 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             }
             "--decode-batch-max" => {
                 i += 1;
-                decode_batch_max_arg = Some(
+                sched_flags.decode_batch_max = Some(
                     args.get(i)
                         .ok_or("--decode-batch-max requires a value")?
                         .parse()?,
                 );
             }
             "--priority-hold-prompts" => {
-                priority_hold_prompts = true;
+                sched_flags.priority_hold_prompts = true;
             }
             "--prefill-turns" => {
-                prefill_turns = true;
+                sched_flags.prefill_turns = true;
             }
             "--prefill-short-first" => {
-                prefill_short_first = true;
+                sched_flags.prefill_short_first = true;
             }
             "--prefill-share" => {
                 i += 1;
-                prefill_share_arg = Some(
+                sched_flags.prefill_share = Some(
                     args.get(i)
                         .ok_or("--prefill-share requires a value")?
                         .parse()?,
@@ -724,7 +724,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             }
             "--prefill-share-same" => {
                 i += 1;
-                prefill_share_same_arg = Some(
+                sched_flags.prefill_share_same = Some(
                     args.get(i)
                         .ok_or("--prefill-share-same requires a value")?
                         .parse()?,
@@ -732,14 +732,14 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             }
             "--prefill-same-free" => {
                 i += 1;
-                prefill_same_free_arg = Some(
+                sched_flags.prefill_same_free = Some(
                     args.get(i)
                         .ok_or("--prefill-same-free requires a value")?
                         .parse()?,
                 );
             }
             "--prefill-decode-share" => {
-                prefill_decode_share = true;
+                sched_flags.prefill_decode_share = true;
             }
             "--kv" => {
                 i += 1;
@@ -983,16 +983,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         ctx_per_slot_arg.as_deref(),
     )?;
     let slot_reserve = resolve_slot_reserve(slot_reserve_arg, |k| std::env::var(k).ok())?;
-    let sched = resolve_sched_policy(
-        decode_batch_max_arg,
-        priority_hold_prompts,
-        prefill_turns,
-        prefill_short_first,
-        prefill_share_arg,
-        prefill_share_same_arg,
-        prefill_same_free_arg,
-        prefill_decode_share,
-    )?;
+    let sched = resolve_sched_policy(sched_flags)?;
     if default_max_tokens == 0 {
         return Err("--default-max-tokens must be >= 1".into());
     }
@@ -1757,7 +1748,9 @@ fn run_slot_worker(
             let infos = engine.slot_infos();
             pre_step_slots.clear();
             if shared.cfg.sched.share_limits().is_some() {
-                pre_step_slots.extend(infos.iter().map(SlotInfo::without_prompt_tokens));
+                pre_step_slots.extend(infos.iter().map(|s| {
+                    s.effective_pre_step_snapshot(ready.get(s.id).copied().unwrap_or(false))
+                }));
             }
             plan_round(
                 &infos,
@@ -1828,9 +1821,7 @@ fn run_slot_worker(
                         deltas.push((seq, delta));
                     });
                     let dt_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    if top > 0
-                        && let Some(limits) = shared.cfg.sched.share_limits().as_ref()
-                    {
+                    if let Some(limits) = shared.cfg.sched.share_limits().as_ref() {
                         share_accounts.record_step(
                             &pre_step_slots,
                             limits,

@@ -3945,15 +3945,26 @@ mod tests {
         );
         weights.accel_state = false;
 
+        let mut bystander = runner.new_sequence()?;
         weights.fail_on_embed_token = Some(29);
         assert!(
             runner
-                .forward_decode_batch(&mut weights, &mut others[..1], &[14, 29])
+                .forward_decode_batch(&mut weights, &mut others, &[14, 15, 29])
                 .is_err()
         );
-        assert!(runner.cache().is_poisoned());
-        assert!(others[0].cache().is_poisoned());
-        assert!(!others[1].cache().is_poisoned());
+        assert!(
+            runner.cache().is_poisoned(),
+            "primary column 0 must be poisoned when column 2 fails"
+        );
+        assert!(
+            others[0].cache().is_poisoned(),
+            "already-advanced non-primary column 1 must be poisoned when column 2 fails"
+        );
+        assert!(others[1].cache().is_poisoned());
+        assert!(!bystander.cache().is_poisoned());
+        runner.swap_sequence(&mut bystander)?;
+        assert!(!runner.cache().is_poisoned());
+        assert!(bystander.cache().is_poisoned());
         Ok(())
     }
 }

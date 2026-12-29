@@ -3711,6 +3711,9 @@ mod tests {
     }
 
     impl Qwen35Weights for HybridIq4XsWeights {
+        fn has_accel_state(&self) -> bool {
+            false
+        }
         fn norm_convention(&self) -> RmsNormConvention {
             RmsNormConvention::Effective
         }

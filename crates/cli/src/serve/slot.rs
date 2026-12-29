@@ -394,6 +394,8 @@ pub(super) struct ModelSlot {
     admissions: u64,
     /// Monotonic prompt-piece turn counter (`SlotInfo::prompt_turn`).
     prompt_turns: u64,
+    /// Monotonic decode-round turn counter (`SlotInfo::decode_turn`).
+    decode_turns: u64,
     /// Metrics accumulated since the worker last drained them.
     pending: MetricsState,
     /// Widths (`ColumnPlan::len()`) of batched trunk decode forwards executed by this slot.
@@ -427,8 +429,8 @@ struct Conversation {
     task_seq: u64,
     /// Last prompt-piece turn index served for the active request (`0` before its first piece).
     prompt_turn: u64,
-    /// Decode steps executed for the active request (`0` when idle or before first decode step).
-    decode_steps_served: u64,
+    /// Last decode-round turn index served for the active request (`0` before its first decode step).
+    decode_turn: u64,
     generation: Option<Box<Generation>>,
     /// Trunk forwards this conversation has run (prefill chunks, decode singles and
     /// verification batches) — the fwe counterpart of the fork's ubatch count.
@@ -567,7 +569,7 @@ impl ModelSlot {
                 last_priority: 0,
                 task_seq: 0,
                 prompt_turn: 0,
-                decode_steps_served: 0,
+                decode_turn: 0,
                 generation: None,
                 ubatches: 0,
                 #[cfg(test)]
@@ -583,6 +585,7 @@ impl ModelSlot {
             conversations,
             admissions: 0,
             prompt_turns: 0,
+            decode_turns: 0,
             pending: MetricsState::default(),
             #[cfg(test)]
             decode_batch_widths: Vec::new(),
@@ -659,10 +662,10 @@ impl SlotEngine for ModelSlot {
                     } else {
                         conv.prompt_turn
                     },
-                    decode_steps_served: if run == SlotRun::Idle {
+                    decode_turn: if run == SlotRun::Idle {
                         0
                     } else {
-                        conv.decode_steps_served
+                        conv.decode_turn
                     },
                     last_priority: conv.last_priority,
                     epoch: conv.last_admitted,
@@ -699,7 +702,7 @@ impl SlotEngine for ModelSlot {
         conv.last_priority = priority;
         conv.task_seq = task_seq;
         conv.prompt_turn = 0;
-        conv.decode_steps_served = 0;
+        conv.decode_turn = 0;
         let grammar = request
             .grammar
             .map(|grammar| match &request.grammar_trigger {
@@ -797,7 +800,7 @@ impl SlotEngine for ModelSlot {
         vacated.last_priority = 0;
         vacated.task_seq = 0;
         vacated.prompt_turn = 0;
-        vacated.decode_steps_served = 0;
+        vacated.decode_turn = 0;
 
         self.admissions += 1;
         self.conversations[dst].last_admitted = self.admissions;
@@ -920,7 +923,7 @@ impl SlotEngine for ModelSlot {
         conv.task_priority = 0;
         conv.task_seq = 0;
         conv.prompt_turn = 0;
-        conv.decode_steps_served = 0;
+        conv.decode_turn = 0;
         let generation = conv
             .generation
             .take()
@@ -1029,7 +1032,8 @@ impl ModelSlot {
         else {
             return Err(format!("conversation {seq} is not in decode"));
         };
-        self.conversations[seq].decode_steps_served += 1;
+        self.decode_turns += 1;
+        self.conversations[seq].decode_turn = self.decode_turns;
         let prev_ubatches = self.conversations[seq].ubatches;
         let prev_prefilled = self.conversations[seq]
             .generation
@@ -1116,7 +1120,8 @@ impl ModelSlot {
                 }
             };
 
-            self.conversations[seq].decode_steps_served += 1;
+            self.decode_turns += 1;
+            self.conversations[seq].decode_turn = self.decode_turns;
 
             if task.cancel.load(Ordering::Acquire) {
                 if let Some(generation) = self.conversations[seq].generation.as_mut() {

@@ -382,8 +382,11 @@ pub(crate) trait EngineHandle {
 
     /// Advances every conversation in `plan` (`1..=MAX_DECODE_COLUMNS`) by one decode token in a
     /// single batched trunk and output-head pass, returning column-major `[plan.len() * vocab_size]`
-    /// logits in `plan.entries()` order. Leaves `plan.head().seq_id()` bound on execution; upfront
-    /// validation failures leave the previously bound conversation and every slot untouched.
+    /// logits in `plan.entries()` order. Engine-level slot checks (slot index bounds, resident
+    /// state presence, and uncommitted speculative verification) fail before changing the bound
+    /// conversation; runner-level validation and execution bind `plan.head().seq_id()` while
+    /// runner upfront validation errors leave every conversation's KV and recurrent state
+    /// untouched.
     fn forward_decode_batch(&mut self, plan: &ColumnPlan) -> Result<&[f32], String>;
 
     fn sync_mtp_kv(&mut self, next_tok: u32, trunk_col: usize, pos_u32: u32) -> Result<(), String>;
