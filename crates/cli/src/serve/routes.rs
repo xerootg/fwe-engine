@@ -1117,7 +1117,14 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
             return;
         }
     };
-    let tools = parsed.tools.as_deref().unwrap_or(&[]);
+    let tools_values: Vec<Value> = parsed
+        .tools
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(crate::chat::ChatJson::to_serde_value)
+        .collect();
+    let tools = tools_values.as_slice();
     let function_tools = declared_function_tools(tools);
     let parallel_tool_calls = parsed.parallel_tool_calls.unwrap_or(true);
     let mut grammar_trigger: Option<Vec<Vec<u8>>> = None;

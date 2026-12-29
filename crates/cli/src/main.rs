@@ -4,6 +4,7 @@ mod bank_bench;
 mod bench_support;
 mod call_trace;
 mod chat;
+mod chat_glm;
 mod engine;
 mod expert_store_cmd;
 mod fpga_call_bench;

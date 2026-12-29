@@ -1,13 +1,398 @@
-//! Qwen3.8 ChatML prompt formatting, control-token-safe segmented tokenization,
-//! incremental `<think>` / `<tool_call>` splitting, and bounded stop-sequence matching.
+//! ChatML (`qwen35`/`qwen4exp`/`qwen3next`) and `GLM-5.3-Flash` (`glm5-next`) prompt
+//! formatting, control-token-safe segmented tokenization, incremental `<think>` /
+//! `<tool_call>` splitting, and bounded stop-sequence matching.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use fwe_formats::tokenizer::BpeTokenizer;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
+
+/// Order-preserving JSON value used on chat request fields whose key insertion order
+/// affects Jinja2 prompt rendering (`tools` and `tool_calls[].arguments`), while keeping
+/// [`serde_json::Number`] intact so conversion to [`serde_json::Value`] is lossless.
+///
+/// Repeated keys overwrite in place (last occurrence wins without moving the first-seen
+/// key position), matching Python `json.loads` and `docs/spec/scheduler-signals.md`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ChatJson {
+    Null,
+    Bool(bool),
+    Number(Number),
+    String(String),
+    Array(Vec<ChatJson>),
+    Object(Vec<(String, ChatJson)>),
+}
+
+impl ChatJson {
+    /// Parses `text` as a [`ChatJson`] value, rejecting trailing bytes.
+    pub(crate) fn parse(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    /// Converts to [`serde_json::Value`] without re-parsing numbers.
+    #[must_use]
+    pub(crate) fn to_serde_value(&self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(b) => Value::Bool(*b),
+            Self::Number(n) => Value::Number(n.clone()),
+            Self::String(s) => Value::String(s.clone()),
+            Self::Array(items) => Value::Array(items.iter().map(Self::to_serde_value).collect()),
+            Self::Object(entries) => {
+                let mut map = Map::new();
+                for (k, v) in entries {
+                    map.insert(k.clone(), v.to_serde_value());
+                }
+                Value::Object(map)
+            }
+        }
+    }
+
+    /// Converts to a [`serde_json::Value`] tree where every JSON object is encoded as an
+    /// array of `[key, value]` pairs in insertion order, so RFC 8785 JCS hashing preserves
+    /// key order while keeping JCS's canonical number check intact.
+    #[must_use]
+    pub(crate) fn to_ordered_key_tree(&self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(b) => Value::Bool(*b),
+            Self::Number(n) => Value::Number(n.clone()),
+            Self::String(s) => Value::String(s.clone()),
+            Self::Array(items) => {
+                Value::Array(items.iter().map(Self::to_ordered_key_tree).collect())
+            }
+            Self::Object(entries) => Value::Array(
+                entries
+                    .iter()
+                    .map(|(k, v)| {
+                        Value::Array(vec![Value::String(k.clone()), v.to_ordered_key_tree()])
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn as_array(&self) -> Option<&[Self]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn as_object(&self) -> Option<&[(String, Self)]> {
+        match self {
+            Self::Object(entries) => Some(entries.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Python / Jinja2 truthiness (`bool(x)`).
+    #[must_use]
+    pub(crate) fn is_python_truthy(&self) -> bool {
+        match self {
+            Self::Null => false,
+            Self::Bool(b) => *b,
+            Self::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    u != 0
+                } else if let Some(i) = n.as_i64() {
+                    i != 0
+                } else if let Some(f) = n.as_f64() {
+                    f != 0.0
+                } else {
+                    false
+                }
+            }
+            Self::String(s) => !s.is_empty(),
+            Self::Array(items) => !items.is_empty(),
+            Self::Object(entries) => !entries.is_empty(),
+        }
+    }
+
+    /// Appends Python `json.dumps(x, ensure_ascii=False)` (`tojson(ensure_ascii=False)` in
+    /// HuggingFace `transformers`'s Jinja2 environment) for the [`serde_json::Number`]
+    /// domain: `", "` after commas, `": "` after colons, insertion-ordered object keys,
+    /// raw UTF-8 above U+001F, exact decimal `i64`/`u64` integers, and CPython's shortest
+    /// round-trip float representation (`Py_DTSF_ADD_DOT_0`) for `f64` values (note that
+    /// `serde_json` parses `-0` and integers outside `i64::MIN..=u64::MAX` as `f64`).
+    pub(crate) fn write_python_json(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    let _ = write!(out, "{u}");
+                } else if let Some(i) = n.as_i64() {
+                    let _ = write!(out, "{i}");
+                } else if let Some(f) = n.as_f64() {
+                    write_python_float(f, out);
+                } else {
+                    out.push_str(&n.to_string());
+                }
+            }
+            Self::String(s) => write_python_json_string(s, out),
+            Self::Array(items) => {
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    item.write_python_json(out);
+                }
+                out.push(']');
+            }
+            Self::Object(entries) => {
+                out.push('{');
+                for (idx, (k, v)) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    write_python_json_string(k, out);
+                    out.push_str(": ");
+                    v.write_python_json(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    /// Appends compact RFC 8259 JSON preserving object key insertion order at every
+    /// nesting level (used when serializing `ToolCallOut.function.arguments` on dialects
+    /// whose prompt template renders tool-call arguments in emitted key order).
+    pub(crate) fn write_compact_json(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Number(n) => out.push_str(&n.to_string()),
+            Self::String(s) => write_python_json_string(s, out),
+            Self::Array(items) => {
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    item.write_compact_json(out);
+                }
+                out.push(']');
+            }
+            Self::Object(entries) => {
+                out.push('{');
+                for (idx, (k, v)) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_python_json_string(k, out);
+                    out.push(':');
+                    v.write_compact_json(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn write_python_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if u32::from(c) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Formats finite IEEE-754 `f64` identically to CPython `PyOS_double_to_string(f, 'r', 0,
+/// Py_DTSF_ADD_DOT_0, NULL)` (`json.dumps` float output): fixed-point for decimal
+/// exponents `-4..=15` (appending `.0` when integral) and `d[.ddd]e{+|-}{dd+}` otherwise.
+fn write_python_float(x: f64, out: &mut String) {
+    if !x.is_finite() {
+        out.push_str("null");
+        return;
+    }
+    if x == 0.0 {
+        out.push_str(if x.is_sign_negative() { "-0.0" } else { "0.0" });
+        return;
+    }
+    if x.is_sign_negative() {
+        out.push('-');
+    }
+    let abs = x.abs();
+    let shortest = format!("{abs:e}");
+    let Some((mant_short, _)) = shortest.split_once('e') else {
+        let _ = write!(out, "{abs}");
+        return;
+    };
+    let k_digits = mant_short.chars().filter(char::is_ascii_digit).count();
+    let sci = format!("{abs:.prec$e}", prec = k_digits.saturating_sub(1));
+    let Some((mantissa, exp_str)) = sci.split_once('e') else {
+        let _ = write!(out, "{abs}");
+        return;
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        let _ = write!(out, "{abs}");
+        return;
+    };
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let k = digits.len() as i32;
+    let n = exp + 1;
+    if (-4..=15).contains(&exp) {
+        if n <= 0 {
+            out.push_str("0.");
+            out.extend(std::iter::repeat_n('0', (-n) as usize));
+            out.push_str(&digits);
+        } else if n < k {
+            let split = n as usize;
+            out.push_str(&digits[..split]);
+            out.push('.');
+            out.push_str(&digits[split..]);
+        } else {
+            out.push_str(&digits);
+            out.extend(std::iter::repeat_n('0', (n - k) as usize));
+            out.push_str(".0");
+        }
+    } else {
+        out.push_str(&digits[..1]);
+        if k > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        out.push(if exp < 0 { '-' } else { '+' });
+        let _ = write!(out, "{:02}", exp.unsigned_abs());
+    }
+}
+
+/// Inserts `(key, value)` into an ordered extra-field list, overwriting any previous
+/// entry for `key` in place (`last occurrence wins`). Switches to an index map past
+/// 16 entries so objects with tens of thousands of keys deserialize in linear time.
+fn insert_ordered_member(
+    members: &mut Vec<(String, ChatJson)>,
+    index: &mut HashMap<String, usize>,
+    key: String,
+    value: ChatJson,
+) {
+    const INDEX_THRESHOLD: usize = 16;
+    if members.len() == INDEX_THRESHOLD && index.is_empty() {
+        *index = members
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| (name.clone(), i))
+            .collect();
+    }
+    if members.len() < INDEX_THRESHOLD {
+        match members.iter_mut().find(|(name, _)| *name == key) {
+            Some(entry) => entry.1 = value,
+            None => members.push((key, value)),
+        }
+    } else {
+        match index.get(&key) {
+            Some(&i) => members[i].1 = value,
+            None => {
+                index.insert(key.clone(), members.len());
+                members.push((key, value));
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ChatJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ChatJsonVisitor;
+        impl<'de> Visitor<'de> for ChatJsonVisitor {
+            type Value = ChatJson;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(ChatJson::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(ChatJson::Number(Number::from(v)))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(ChatJson::Number(Number::from(v)))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Number::from_f64(v)
+                    .map(ChatJson::Number)
+                    .ok_or_else(|| de::Error::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ChatJson::String(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ChatJson::String(v))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ChatJson::Null)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ChatJson::Null)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                ChatJson::deserialize(deserializer)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(ChatJson::Array(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut members = Vec::new();
+                let mut index = HashMap::new();
+                while let Some((key, value)) = map.next_entry::<String, ChatJson>()? {
+                    insert_ordered_member(&mut members, &mut index, key, value);
+                }
+                Ok(ChatJson::Object(members))
+            }
+        }
+        deserializer.deserialize_any(ChatJsonVisitor)
+    }
+}
 
 /// OpenAI `/v1/chat/completions` request payload (subset covering chat, streaming, tools,
 /// reasoning controls, and standard sampling parameters).
@@ -17,7 +402,7 @@ pub(crate) struct ChatCompletionRequest {
     pub(crate) model: Option<String>,
     pub(crate) messages: Vec<ChatMessage>,
     #[serde(default)]
-    pub(crate) tools: Option<Vec<Value>>,
+    pub(crate) tools: Option<Vec<ChatJson>>,
     #[serde(default)]
     pub(crate) temperature: Option<f32>,
     #[serde(default)]
@@ -76,6 +461,8 @@ pub(crate) struct ChatCompletionRequest {
     #[serde(default)]
     pub(crate) enable_thinking: Option<bool>,
     #[serde(default)]
+    pub(crate) clear_thinking: Option<bool>,
+    #[serde(default)]
     pub(crate) chat_template_kwargs: Option<ChatTemplateKwargs>,
     /// Jinja `add_generation_prompt`: append the assistant opener after the last
     /// message. Defaults to true (the fork reads it with `json_value(body,
@@ -97,6 +484,17 @@ pub(crate) struct ChatCompletionRequest {
     /// The OpenAI `response_format` object (`text`, `json_object`, or `json_schema`).
     #[serde(default)]
     pub(crate) response_format: Option<crate::json_schema::OrderedJson>,
+}
+
+impl ChatCompletionRequest {
+    /// Converts `self.tools` into [`serde_json::Value`] items for callers (`ChatMl`,
+    /// `tool_grammar`, `signals`) that operate on sorted-key JSON values.
+    #[must_use]
+    pub(crate) fn tools_as_values(&self) -> Option<Vec<Value>> {
+        self.tools
+            .as_ref()
+            .map(|tools| tools.iter().map(ChatJson::to_serde_value).collect())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -122,6 +520,8 @@ pub(crate) struct ChatTemplateKwargs {
     #[serde(default)]
     pub(crate) preserve_thinking: Option<bool>,
     #[serde(default)]
+    pub(crate) clear_thinking: Option<bool>,
+    #[serde(default)]
     pub(crate) reasoning_effort: Option<String>,
 }
 
@@ -142,47 +542,252 @@ impl StopParam {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct ChatMessage {
     pub(crate) role: String,
-    #[serde(default)]
     pub(crate) content: Option<MessageContent>,
-    #[serde(default)]
     pub(crate) reasoning_content: Option<String>,
-    #[serde(default)]
     pub(crate) tool_calls: Option<Vec<IncomingToolCall>>,
+    /// Untyped fields (`tool_call_id`, `id`, `name`, etc.) preserved in insertion order
+    /// with last-occurrence-wins (`docs/spec/scheduler-signals.md`, `§Chain definition`).
+    pub(crate) extra: Vec<(String, ChatJson)>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+impl<'de> Deserialize<'de> for ChatMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ChatMessageVisitor;
+        impl<'de> Visitor<'de> for ChatMessageVisitor {
+            type Value = ChatMessage;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a chat message object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut role: Option<String> = None;
+                let mut content: Option<Option<MessageContent>> = None;
+                let mut reasoning_content: Option<Option<String>> = None;
+                let mut tool_calls: Option<Option<Vec<IncomingToolCall>>> = None;
+                let mut extra = Vec::new();
+                let mut index = HashMap::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "role" => {
+                            if role.is_some() {
+                                return Err(de::Error::duplicate_field("role"));
+                            }
+                            role = Some(map.next_value()?);
+                        }
+                        "content" => {
+                            if content.is_some() {
+                                return Err(de::Error::duplicate_field("content"));
+                            }
+                            content = Some(map.next_value()?);
+                        }
+                        "reasoning_content" => {
+                            if reasoning_content.is_some() {
+                                return Err(de::Error::duplicate_field("reasoning_content"));
+                            }
+                            reasoning_content = Some(map.next_value()?);
+                        }
+                        "tool_calls" => {
+                            if tool_calls.is_some() {
+                                return Err(de::Error::duplicate_field("tool_calls"));
+                            }
+                            tool_calls = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let val: ChatJson = map.next_value()?;
+                            insert_ordered_member(&mut extra, &mut index, key, val);
+                        }
+                    }
+                }
+                let role = role.ok_or_else(|| de::Error::missing_field("role"))?;
+                Ok(ChatMessage {
+                    role,
+                    content: content.flatten(),
+                    reasoning_content: reasoning_content.flatten(),
+                    tool_calls: tool_calls.flatten(),
+                    extra,
+                })
+            }
+        }
+        deserializer.deserialize_map(ChatMessageVisitor)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum MessageContent {
     Text(String),
     Parts(Vec<ContentPart>),
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct ContentPart {
-    #[serde(rename = "type", default)]
-    pub(crate) kind: Option<String>,
-    #[serde(default)]
-    pub(crate) text: Option<String>,
+impl<'de> Deserialize<'de> for MessageContent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MessageContentVisitor;
+        impl<'de> Visitor<'de> for MessageContentVisitor {
+            type Value = MessageContent;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string or an array of content parts")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(MessageContent::Text(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(MessageContent::Text(v))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut parts = Vec::new();
+                while let Some(part) = seq.next_element()? {
+                    parts.push(part);
+                }
+                Ok(MessageContent::Parts(parts))
+            }
+        }
+        deserializer.deserialize_any(MessageContentVisitor)
+    }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
+pub(crate) enum ContentPart {
+    Text(String),
+    Object {
+        kind: Option<String>,
+        /// Outer `None` when `"text"` was omitted; `Some(None)` for explicit `"text": null`;
+        /// `Some(Some(s))` for `"text": s`.
+        text: Option<Option<String>>,
+        extra: Vec<(String, ChatJson)>,
+    },
+}
+
+impl<'de> Deserialize<'de> for ContentPart {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentPartVisitor;
+        impl<'de> Visitor<'de> for ContentPartVisitor {
+            type Value = ContentPart;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a content-part object or string")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ContentPart::Text(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ContentPart::Text(v))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut kind: Option<Option<String>> = None;
+                let mut text: Option<Option<String>> = None;
+                let mut extra = Vec::new();
+                let mut index = HashMap::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "type" => {
+                            if kind.is_some() {
+                                return Err(de::Error::duplicate_field("type"));
+                            }
+                            kind = Some(map.next_value()?);
+                        }
+                        "text" => {
+                            if text.is_some() {
+                                return Err(de::Error::duplicate_field("text"));
+                            }
+                            text = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let val: ChatJson = map.next_value()?;
+                            insert_ordered_member(&mut extra, &mut index, key, val);
+                        }
+                    }
+                }
+                Ok(ContentPart::Object {
+                    kind: kind.flatten(),
+                    text,
+                    extra,
+                })
+            }
+        }
+        deserializer.deserialize_any(ContentPartVisitor)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct IncomingToolCall {
-    #[serde(default)]
     pub(crate) function: Option<IncomingFunctionCall>,
-    #[serde(default)]
     pub(crate) name: Option<String>,
-    #[serde(default)]
-    pub(crate) arguments: Option<Value>,
+    pub(crate) arguments: Option<ChatJson>,
+    pub(crate) extra: Vec<(String, ChatJson)>,
+}
+
+impl<'de> Deserialize<'de> for IncomingToolCall {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IncomingToolCallVisitor;
+        impl<'de> Visitor<'de> for IncomingToolCallVisitor {
+            type Value = IncomingToolCall;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a tool_call object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut function: Option<Option<IncomingFunctionCall>> = None;
+                let mut name: Option<Option<String>> = None;
+                let mut arguments: Option<Option<ChatJson>> = None;
+                let mut extra = Vec::new();
+                let mut index = HashMap::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "function" => {
+                            if function.is_some() {
+                                return Err(de::Error::duplicate_field("function"));
+                            }
+                            function = Some(map.next_value()?);
+                        }
+                        "name" => {
+                            if name.is_some() {
+                                return Err(de::Error::duplicate_field("name"));
+                            }
+                            name = Some(map.next_value()?);
+                        }
+                        "arguments" => {
+                            if arguments.is_some() {
+                                return Err(de::Error::duplicate_field("arguments"));
+                            }
+                            arguments = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let val: ChatJson = map.next_value()?;
+                            insert_ordered_member(&mut extra, &mut index, key, val);
+                        }
+                    }
+                }
+                Ok(IncomingToolCall {
+                    function: function.flatten(),
+                    name: name.flatten(),
+                    arguments: arguments.flatten(),
+                    extra,
+                })
+            }
+        }
+        deserializer.deserialize_map(IncomingToolCallVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct IncomingFunctionCall {
     pub(crate) name: String,
     #[serde(default)]
-    pub(crate) arguments: Option<Value>,
+    pub(crate) arguments: Option<ChatJson>,
 }
 
 /// Structured OpenAI tool call emitted in assistant responses.
@@ -250,17 +855,22 @@ pub(crate) struct RenderFlags {
     pub(crate) add_generation_prompt: bool,
 }
 
-/// A reasoning effort as the template renders it: `high` renders exactly as `xhigh`, so
-/// both resolve to [`ReasoningEffort::Xhigh`].
+/// A reasoning effort as a chat template resolves it:
+/// - `ChatMl` maps `"xhigh"` and `"high"` to [`ReasoningEffort::Xhigh`] (`"xhigh"`), plus
+///   `"medium"` and `"low"`;
+/// - `Glm5Next` maps `"low"` to [`ReasoningEffort::Low`], `"high"` to
+///   [`ReasoningEffort::High`], and everything else to [`ReasoningEffort::Max`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReasoningEffort {
     Xhigh,
+    Max,
+    High,
     Medium,
     Low,
 }
 
 impl ReasoningEffort {
-    /// Parses a request's effort string.
+    /// Parses a request's effort string for `ChatMl`.
     fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "xhigh" | "high" => Ok(Self::Xhigh),
@@ -276,6 +886,8 @@ impl ReasoningEffort {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Xhigh => "xhigh",
+            Self::Max => "max",
+            Self::High => "high",
             Self::Medium => "medium",
             Self::Low => "low",
         }
@@ -355,7 +967,7 @@ fn push_template(segs: &mut Vec<PromptSegment>, text: &str) {
     });
 }
 
-fn push_literal(segs: &mut Vec<PromptSegment>, text: &str) {
+pub(crate) fn push_literal(segs: &mut Vec<PromptSegment>, text: &str) {
     if text.is_empty() {
         return;
     }
@@ -378,13 +990,21 @@ fn render_content(content: Option<&MessageContent>) -> Result<String, String> {
         Some(MessageContent::Parts(parts)) => {
             let mut out = String::new();
             for part in parts {
-                match (part.kind.as_deref(), part.text.as_deref()) {
-                    (Some("text") | None, Some(text)) => out.push_str(text),
-                    (Some(kind), _) => {
-                        return Err(format!("unsupported message content part type `{kind}`"));
+                match part {
+                    ContentPart::Text(_) => {
+                        return Err("message content part must be an object".to_owned());
                     }
-                    (None, None) => {
-                        return Err("message content part missing `text` field".to_owned());
+                    ContentPart::Object { kind, text, .. } => {
+                        let text_str = text.as_ref().and_then(Option::as_deref);
+                        match (kind.as_deref(), text_str) {
+                            (Some("text") | None, Some(t)) => out.push_str(t),
+                            (Some(k), _) => {
+                                return Err(format!("unsupported message content part type `{k}`"));
+                            }
+                            (None, None) => {
+                                return Err("message content part missing `text` field".to_owned());
+                            }
+                        }
                     }
                 }
             }
@@ -393,8 +1013,12 @@ fn render_content(content: Option<&MessageContent>) -> Result<String, String> {
     }
 }
 
-fn extract_schema_type(prop_val: &Value) -> Option<String> {
-    match prop_val.get("type") {
+fn extract_schema_type(prop_val: &Value, depth: usize) -> Option<String> {
+    const MAX_SCHEMA_TYPE_DEPTH: usize = 32;
+    if depth > MAX_SCHEMA_TYPE_DEPTH {
+        return None;
+    }
+    if let Some(ty) = match prop_val.get("type") {
         Some(Value::String(s)) => Some(s.clone()),
         Some(Value::Array(arr)) => arr
             .iter()
@@ -402,7 +1026,35 @@ fn extract_schema_type(prop_val: &Value) -> Option<String> {
             .find(|&t| t != "null")
             .map(ToOwned::to_owned),
         _ => None,
+    } {
+        return Some(ty);
     }
+    for kw in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(branches)) = prop_val.get(kw) {
+            let mut non_null: Option<String> = None;
+            for branch in branches {
+                if branch.get("type").and_then(Value::as_str) == Some("null") {
+                    continue;
+                }
+                let branch_ty = extract_schema_type(branch, depth + 1)?;
+                if let Some(ref prev) = non_null
+                    && prev != &branch_ty
+                {
+                    return None;
+                }
+                non_null = Some(branch_ty);
+            }
+            if non_null.is_some() {
+                return non_null;
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_tool_schemas_ordered(tools: &[ChatJson]) -> ToolParamSchemas {
+    let values: Vec<Value> = tools.iter().map(ChatJson::to_serde_value).collect();
+    extract_tool_schemas(&values)
 }
 
 fn extract_tool_schemas(tools: &[Value]) -> ToolParamSchemas {
@@ -419,7 +1071,7 @@ fn extract_tool_schemas(tools: &[Value]) -> ToolParamSchemas {
             .and_then(Value::as_object)
         {
             for (param_name, prop_val) in props {
-                if let Some(ty) = extract_schema_type(prop_val) {
+                if let Some(ty) = extract_schema_type(prop_val, 0) {
                     params.insert(param_name.clone(), ty);
                 }
             }
@@ -451,7 +1103,7 @@ fn split_inline_think(content: &str) -> (Option<&str>, &str) {
 /// The chat template's `trim` filter (Python `str.strip()`): removes leading and trailing
 /// characters Python counts as whitespace, which are Unicode `White_Space` plus the four
 /// ASCII separator controls U+001C..=U+001F.
-fn template_trim(text: &str) -> &str {
+pub(crate) fn template_trim(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
 }
 
@@ -488,7 +1140,7 @@ pub(crate) fn render_qwen38_chat_prompt(
         None
     };
     let reasoning_instructions = match reasoning_effort {
-        Some(ReasoningEffort::Xhigh) => {
+        Some(ReasoningEffort::Xhigh | ReasoningEffort::High | ReasoningEffort::Max) => {
             "Reasoning effort is set to xhigh. Please think carefully through the task, \
              validate key assumptions, consider plausible alternatives, and prioritize \
              correctness, consistency, and clarity in the final answer."
@@ -530,7 +1182,8 @@ pub(crate) fn render_qwen38_chat_prompt(
     let chain_element_of: Vec<usize> = (0..req.messages.len())
         .map(|idx| if idx < num_sys { 0 } else { idx - num_sys + 1 })
         .collect();
-    let tools_slice = req.tools.as_deref().unwrap_or(&[]);
+    let tools_values = req.tools_as_values().unwrap_or_default();
+    let tools_slice = tools_values.as_slice();
     let has_tools = !tools_slice.is_empty();
     let tool_schemas = extract_tool_schemas(tools_slice);
 
@@ -656,7 +1309,8 @@ pub(crate) fn render_qwen38_chat_prompt(
                         push_template(&mut segs, "<tool_call>\n<function=");
                         push_literal(&mut segs, fn_name);
                         push_template(&mut segs, ">\n");
-                        let parsed_obj: Option<Map<String, Value>> = match raw_args {
+                        let raw_args_val = raw_args.map(ChatJson::to_serde_value);
+                        let parsed_obj: Option<Map<String, Value>> = match raw_args_val.as_ref() {
                             None | Some(Value::Null) => None,
                             Some(Value::Object(map)) => Some(map.clone()),
                             Some(Value::String(s)) if s.trim().is_empty() => None,
@@ -809,13 +1463,6 @@ pub(crate) enum ToolCallBodyFormat {
     },
     /// Bare function name followed by zero or more paired key/value tags
     /// (`NAME(<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>)*`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "constructed by bare-name <arg_key>/<arg_value> chat dialects"
-        )
-    )]
     BareNameKeyValue {
         arg_key_open: &'static str,
         arg_key_close: &'static str,
@@ -855,6 +1502,24 @@ impl ToolCallGrammar {
     ) {
         Ok(grammar) => grammar,
         Err(_) => panic!("CHATML tool-call grammar constants must be valid"),
+    };
+
+    /// `GLM-5.3-Flash` (`glm5-next`) `<think>...</think>` and
+    /// `<tool_call>NAME(<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>)*</tool_call>`
+    /// grammar (`docs/spec/glm-5.3-flash/SPEC.md` §9).
+    pub(crate) const GLM5: Self = match Self::new(
+        THINK_CLOSE_TAG,
+        TOOL_OPEN_TAG,
+        TOOL_CLOSE_TAG,
+        ToolCallBodyFormat::BareNameKeyValue {
+            arg_key_open: "<arg_key>",
+            arg_key_close: "</arg_key>",
+            arg_value_open: "<arg_value>",
+            arg_value_close: "</arg_value>",
+        },
+    ) {
+        Ok(grammar) => grammar,
+        Err(_) => panic!("GLM5 tool-call grammar constants must be valid"),
     };
 
     /// Constructs a validated tool-call delimiter grammar.
@@ -955,6 +1620,72 @@ impl ToolCallGrammar {
             } => after_open.contains(function_open_prefix),
             ToolCallBodyFormat::BareNameKeyValue { arg_key_open, .. } => {
                 after_open.contains(arg_key_open)
+            }
+        }
+    }
+
+    /// Finds the relative byte offset in `after_open` (`&tool_buf[open_tag.len()..]`) of
+    /// the outer `close_tag`.
+    ///
+    /// - `TaggedFunction` (`ChatMl`) closes on the first `close_tag`, preserving existing
+    ///   recovery when a malformed parameter block omits `</parameter>`.
+    /// - `BareNameKeyValue` (`Glm5Next`) skips closed `<arg_value>...</arg_value>` spans
+    ///   so literal `</tool_call>` text inside a string argument does not truncate the
+    ///   call; if an `<arg_value>` remains unclosed at end of stream (`flush_all`), it
+    ///   falls back to the first `close_tag` after `<arg_value>` so trailing prose and
+    ///   subsequent tool calls still recover.
+    fn find_call_close(&self, after_open: &str, flush_all: bool) -> Option<usize> {
+        let tool_close = self.close_tag;
+        match self.body {
+            ToolCallBodyFormat::TaggedFunction { .. } => after_open.find(tool_close),
+            ToolCallBodyFormat::BareNameKeyValue {
+                arg_key_open,
+                arg_key_close,
+                arg_value_open,
+                arg_value_close,
+            } => {
+                let mut pos = 0usize;
+                loop {
+                    let rest = &after_open[pos..];
+                    let close_rel = rest.find(tool_close);
+                    let key_rel = rest.find(arg_key_open);
+                    match (close_rel, key_rel) {
+                        (Some(c), None) => return Some(pos + c),
+                        (Some(c), Some(k)) if c < k => return Some(pos + c),
+                        (_, Some(k)) => {
+                            let key_start = pos + k + arg_key_open.len();
+                            let Some(key_end_rel) = after_open[key_start..].find(arg_key_close)
+                            else {
+                                return after_open[key_start..]
+                                    .find(tool_close)
+                                    .map(|c| key_start + c);
+                            };
+                            let after_key = key_start + key_end_rel + arg_key_close.len();
+                            let trimmed = after_open[after_key..].trim_start();
+                            let ws_len = after_open[after_key..].len() - trimmed.len();
+                            let val_cand = after_key + ws_len;
+                            if let Some(after_v_open) =
+                                after_open[val_cand..].strip_prefix(arg_value_open)
+                            {
+                                let val_start = val_cand + arg_value_open.len();
+                                if let Some(val_end_rel) = after_v_open.find(arg_value_close) {
+                                    pos = val_start + val_end_rel + arg_value_close.len();
+                                } else if flush_all {
+                                    return after_v_open.find(tool_close).map(|c| val_start + c);
+                                } else {
+                                    return None;
+                                }
+                            } else if !flush_all
+                                && arg_value_open.starts_with(&after_open[val_cand..])
+                            {
+                                return None;
+                            } else {
+                                pos = after_key;
+                            }
+                        }
+                        (None, None) => return None,
+                    }
+                }
             }
         }
     }
@@ -1099,10 +1830,78 @@ impl ChatDialect for ChatMl {
     }
 }
 
+/// `GLM-5.3-Flash` (`glm5-next`) chat dialect (`[gMASK]<sop>`, `<|system|>`/`<|user|>`/
+/// `<|assistant|>`/`<|observation|>`, `<think>...</think>`, and bare-name
+/// `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Glm5Next;
+
+impl ChatDialect for Glm5Next {
+    fn id(&self) -> &'static str {
+        "glm5-next"
+    }
+
+    fn render(&self, req: &ChatCompletionRequest) -> Result<RenderedChatPrompt, String> {
+        crate::chat_glm::render_glm5_chat_prompt(req)
+    }
+
+    fn think_open_tag(&self) -> &'static str {
+        concat!("<", "think", ">")
+    }
+
+    fn stop_token_ids(&self, tokenizer: &BpeTokenizer, fallback_eos: u32) -> Vec<u32> {
+        let mut stop_token_ids = Vec::new();
+        if tokenizer.eos_token_ids().is_empty() {
+            stop_token_ids.push(fallback_eos);
+        } else {
+            for &id in tokenizer.eos_token_ids() {
+                if !stop_token_ids.contains(&id) {
+                    stop_token_ids.push(id);
+                }
+            }
+        }
+        // `SPEC.md` §9: `eos_token_id = [154820, 154827, 154829]`; `<|user|>` and
+        // `<|observation|>` end generation when the model hands back the turn.
+        for tok in [
+            concat!("<|", "endoftext", "|>"),
+            concat!("<|", "user", "|>"),
+            concat!("<|", "observation", "|>"),
+        ] {
+            if let Some(id) = tokenizer.token_id(tok)
+                && !stop_token_ids.contains(&id)
+            {
+                stop_token_ids.push(id);
+            }
+        }
+        stop_token_ids
+    }
+
+    fn tool_call_grammar(&self) -> ToolCallGrammar {
+        ToolCallGrammar::GLM5
+    }
+
+    fn splitter(
+        &self,
+        rendered: &RenderedChatPrompt,
+        stops: Vec<String>,
+        call_id_seed: u64,
+    ) -> StreamContentSplitter {
+        StreamContentSplitter::new(
+            rendered.started_in_think,
+            rendered.has_tools,
+            stops,
+            rendered.tool_schemas.clone(),
+            call_id_seed,
+            self.tool_call_grammar(),
+        )
+    }
+}
+
 /// Selects the registered [`ChatDialect`] for a loaded engine's architecture label.
 pub(crate) fn select_chat_dialect(arch: &str) -> Result<Arc<dyn ChatDialect>, String> {
     match arch {
         "qwen35" | "qwen4exp" | "qwen3next" => Ok(Arc::new(ChatMl)),
+        "glm5-next" => Ok(Arc::new(Glm5Next)),
         other => Err(format!(
             "unsupported chat dialect for model architecture `{other}`"
         )),
@@ -1337,7 +2136,10 @@ impl StreamContentSplitter {
                         }
                     }
 
-                    if let Some(close_rel) = self.tool_buf[tool_open.len()..].find(tool_close) {
+                    if let Some(close_rel) = self
+                        .grammar
+                        .find_call_close(&self.tool_buf[tool_open.len()..], flush_all)
+                    {
                         let close_pos = tool_open.len() + close_rel;
                         let end = close_pos + tool_close.len();
                         let block = self.tool_buf[..end].to_owned();
@@ -1394,9 +2196,8 @@ fn parse_single_tool_call_block(
     let inner = block
         .strip_prefix(grammar.open_tag())?
         .strip_suffix(grammar.close_tag())?;
-    let mut args = Map::new();
 
-    let fn_name = match *grammar.body() {
+    let (fn_name, arguments) = match *grammar.body() {
         ToolCallBodyFormat::TaggedFunction {
             function_open_prefix,
             function_open_suffix,
@@ -1417,6 +2218,7 @@ fn parse_single_tool_call_block(
                 .find(function_close)
                 .map_or(body_start, |end| &body_start[..end]);
 
+            let mut args = Map::new();
             let schema_for_fn = tool_schemas.get(fn_name);
             let mut p_rest = fn_body;
             while let Some(p_open) = p_rest.find(parameter_open_prefix) {
@@ -1433,7 +2235,9 @@ fn parse_single_tool_call_block(
                 p_rest = &p_rest[p_close + parameter_close.len()..];
                 insert_coerced_param(&mut args, schema_for_fn, param_name, val_raw);
             }
-            fn_name
+            let arguments =
+                serde_json::to_string(&Value::Object(args)).unwrap_or_else(|_| "{}".into());
+            (fn_name, arguments)
         }
         ToolCallBodyFormat::BareNameKeyValue {
             arg_key_open,
@@ -1448,6 +2252,11 @@ fn parse_single_tool_call_block(
             if fn_name.is_empty() || fn_name.chars().any(char::is_whitespace) {
                 return None;
             }
+            // Keep emitted key order (both top-level and inside nested JSON object values)
+            // so a client echoing `ToolCallOut` back re-renders the exact committed token
+            // sequence on `glm5-next`.
+            let mut ordered_args: Vec<(String, ChatJson)> = Vec::new();
+            let mut arg_index: HashMap<String, usize> = HashMap::new();
             let schema_for_fn = tool_schemas.get(fn_name);
             while let Some(k_open) = p_rest.find(arg_key_open) {
                 p_rest = &p_rest[k_open + arg_key_open.len()..];
@@ -1464,13 +2273,20 @@ fn parse_single_tool_call_block(
                 };
                 let val_raw = &after_v_open[..v_close];
                 p_rest = &after_v_open[v_close + arg_value_close.len()..];
-                insert_coerced_param(&mut args, schema_for_fn, param_name, val_raw);
+                insert_coerced_ordered_param(
+                    &mut ordered_args,
+                    &mut arg_index,
+                    schema_for_fn,
+                    param_name,
+                    val_raw,
+                );
             }
-            fn_name
+            let mut arguments = String::new();
+            ChatJson::Object(ordered_args).write_compact_json(&mut arguments);
+            (fn_name, arguments)
         }
     };
 
-    let arguments = serde_json::to_string(&Value::Object(args)).unwrap_or_else(|_| "{}".into());
     *seq = seq.saturating_add(1);
     Some(ToolCallOut {
         id: format!("call_{call_id_seed:x}_{seq}"),
@@ -1504,6 +2320,45 @@ fn insert_coerced_param(
         param_name.to_owned(),
         coerce_param_value(val_raw, declared_ty),
     );
+}
+
+fn insert_coerced_ordered_param(
+    args: &mut Vec<(String, ChatJson)>,
+    index: &mut HashMap<String, usize>,
+    schema_for_fn: Option<&BTreeMap<String, String>>,
+    param_name: &str,
+    val_raw: &str,
+) {
+    if param_name.is_empty() {
+        return;
+    }
+    let declared_ty = schema_for_fn
+        .and_then(|m| m.get(param_name))
+        .map(String::as_str);
+    let coerced = coerce_ordered_param_value(val_raw, declared_ty);
+    insert_ordered_member(args, index, param_name.to_owned(), coerced);
+}
+
+fn coerce_ordered_param_value(raw: &str, declared_type: Option<&str>) -> ChatJson {
+    match declared_type {
+        Some("string") => ChatJson::String(raw.to_owned()),
+        Some("integer" | "number" | "boolean" | "object" | "array") => {
+            ChatJson::parse(raw.trim()).unwrap_or_else(|_| ChatJson::String(raw.to_owned()))
+        }
+        _ => {
+            let t = raw.trim();
+            if t.starts_with('{')
+                || t.starts_with('[')
+                || t == "true"
+                || t == "false"
+                || t == "null"
+            {
+                ChatJson::parse(t).unwrap_or_else(|_| ChatJson::String(raw.to_owned()))
+            } else {
+                ChatJson::String(raw.to_owned())
+            }
+        }
+    }
 }
 
 fn coerce_param_value(raw: &str, declared_type: Option<&str>) -> Value {

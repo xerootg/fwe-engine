@@ -107,12 +107,14 @@ prompt a slot's KV cache already holds, without a tokenizer on the router side.
 
 ### Chain elements
 
-When a request starts with `system` or `developer` messages, the chat template merges
-those leading messages into one rendered block, and they form **element 0**. Every
-later message is its own element, in request order. A request with messages `[system,
-system, user, assistant, user]` has four elements: the system group, then one element
-per remaining message. A request that starts with a `user` message has no system
-group; its first element is that message.
+When a request starts with `system` or `developer` messages (`system` only on
+`glm5-next`, which accepts `system`, `user`, `assistant`, and `tool` and rejects
+`developer` and other roles with 400), the chat template merges those leading messages
+into one rendered block, and they form **element 0**. Every later message is its own
+element, in request order. A request with messages `[system, system, user, assistant,
+user]` has four elements: the system group, then one element per remaining message. A
+request that starts with a `user` message has no system group; its first element is
+that message.
 
 The chain covers every message of the request. A request whose thinking controls make
 rendering depend on the request's tail (`preserve_thinking: false`) has no chain at
@@ -139,10 +141,13 @@ request renders. The seed record is this JSON object:
   appended after the last message. A request that renders without the opener carries a
   chain whose seed records the switch, but no server publishes a resident chain for it:
   no follow-up render can start with the request's own render.
-- `template`: the chat template's canonical identifier (for the reference engine,
-  `chatml`).
-- `tools`: the request's `tools` value exactly as received when the request carried
-  one, an empty array included; `null` when the request had no `tools` or sent `null`.
+- `template`: the chat template's canonical identifier (`chatml` or `glm5-next`).
+- `tools`: the request's `tools` value when the request carried one, an empty array
+  included; `null` when the request had no `tools` or sent `null`. On `chatml`, which
+  serializes tool schemas with sorted object keys, `tools` enters as its parsed JSON
+  value. On `glm5-next`, whose Jinja template iterates `tools` keys in insertion order,
+  every JSON object inside `tools` is encoded as an array of `[key, value]` pairs in
+  first-seen key order before canonicalization so reordered tool keys do not share a seed.
 - `enable_thinking`, `preserve_thinking`, `reasoning_effort`: the thinking controls
   resolved as in `§Thinking controls`.
 
@@ -152,14 +157,24 @@ The reference engine reads the thinking controls from these request fields. Wher
 fields carry a control, the first one present wins. A field whose value is `null` counts
 as absent, and so does a `chat_template_kwargs` that is `null`.
 
+On `chatml`:
+
 | control | fields, in precedence order | default | seed value |
 |---|---|---|---|
 | `enable_thinking` | `chat_template_kwargs.enable_thinking`, then top-level `enable_thinking` | `true` | the resolved boolean |
 | `preserve_thinking` | `chat_template_kwargs.preserve_thinking` only | `true` | the resolved boolean; when `false` the request has no chain at all |
 | `reasoning_effort` | `chat_template_kwargs.reasoning_effort`, then top-level `reasoning_effort` | `"xhigh"` | with thinking on: `"xhigh"` for `"xhigh"` or `"high"` (they render identically), `"medium"`, or `"low"`; with thinking off: `null`, whatever the request sent, because no effort renders |
 
-With thinking on, any other effort string makes the server reject the request (400),
-and a router gives it no chain. With thinking off the effort is not read.
+With thinking on, any other effort string on `chatml` makes the server reject the
+request (400), and a router gives it no chain. With thinking off the effort is not read.
+
+On `glm5-next`:
+
+| control | fields, in precedence order | default | seed value |
+|---|---|---|---|
+| `enable_thinking` | not read by the `glm5-next` template (it always opens `<think>` when `add_generation_prompt` is true) | `true` | `true` |
+| `preserve_thinking` | inverse of `clear_thinking` (`chat_template_kwargs.clear_thinking`, then top-level `clear_thinking`, default `false`) | `true` | `!clear_thinking`; when `clear_thinking` is `true` the request has no chain at all |
+| `reasoning_effort` | `chat_template_kwargs.reasoning_effort`, then top-level `reasoning_effort` | `"max"` | `"low"` for `"low"`, `"high"` for `"high"`, and `"max"` for any other value or absent |
 
 ### Chain definition
 
@@ -175,11 +190,15 @@ h_e  = BLAKE3_64( h_{e-1} as 8 little-endian bytes || JCS(element_e) )
 ```
 
 The system group (element 0) hashes the JCS form of the JSON **array** of its member
-message objects, also when it has one member. Every other element hashes the JCS form
-of its single message object. A message object is the whole object the client sent,
-as parsed: every key, including keys this contract does not name and keys whose value
-is an explicit `null`. An explicit `"content": null` and an absent `content` hash
-differently. Key order does not matter.
+message objects, also when it has one member (`system` or `developer` on `chatml`;
+`system` on `glm5-next`). Every other element hashes the JCS form of its single message
+object. A message object is the whole object the client sent, as parsed: every key,
+including keys this contract does not name and keys whose value is an explicit `null`.
+An explicit `"content": null` and an absent `content` hash differently. Key order on the
+message object does not matter; on `glm5-next`, an object-typed `arguments` value inside
+`tool_calls` (as opposed to the standard OpenAI JSON string) is encoded as an array of
+`[key, value]` pairs in first-seen key order before canonicalization because the
+template renders those keys in insertion order.
 
 When a JSON object repeats a key, the server's request parse rejects the request (400)
 if the key is a field of its typed request:
@@ -188,13 +207,13 @@ if the key is a field of its typed request:
   `min_p`, `repeat_penalty`, `repeat_last_n`, `frequency_penalty`, `presence_penalty`,
   `logit_bias`, `max_tokens`, `max_completion_tokens`, `stream`, `stream_options`,
   `timings_per_token`, `stop`, `seed`, `reasoning_effort`, `enable_thinking`,
-  `chat_template_kwargs`, `add_generation_prompt`, `fwe_slot`, `grammar`,
-  `json_schema`, `response_format`, `thinking_budget_tokens`,
+  `clear_thinking`, `chat_template_kwargs`, `add_generation_prompt`, `fwe_slot`,
+  `grammar`, `json_schema`, `response_format`, `thinking_budget_tokens`,
   `reasoning_budget_tokens`, `reasoning_budget_message`, `tool_choice`,
   `parallel_tool_calls`;
 - in `stream_options`: `include_usage`;
 - in `fwe_slot`: `instance`, `id`, `epoch`;
-- in `chat_template_kwargs`: `enable_thinking`, `preserve_thinking`,
+- in `chat_template_kwargs`: `enable_thinking`, `preserve_thinking`, `clear_thinking`,
   `reasoning_effort`;
 - in a message: `role`, `content`, `reasoning_content`, `tool_calls`;
 - in a content part: `type`, `text`;
@@ -251,9 +270,11 @@ cross-fleet chain comparison and dictionary precomputation of hashes, nothing mo
 
 `tokens[e]` is a lower bound on the number of prompt tokens the server's own
 tokenizer produces for the rendered prompt through the end of element `e`'s rendered
-block (for the system group, the merged block's end). It may be smaller than the
-exact count where the tokenizer would merge text across the boundary. The router
-never tokenizes, and never credits `tokens[]`.
+block (for the system group, the merged block's end; on `glm5-next`, right after
+`<|observation|>` for consecutive `tool` messages whose `<tool_response>` bodies can
+reorder by tool-call id). It may be smaller than the exact count where the tokenizer
+would merge text across the boundary. The router never tokenizes, and never credits
+`tokens[]`.
 
 ### Generated assistant turn
 
