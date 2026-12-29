@@ -31,6 +31,7 @@ use crate::gguf_model::FpgaSplitConfig;
 
 use metrics::MetricsState;
 
+mod anthropic;
 #[cfg(test)]
 mod fake;
 mod http;

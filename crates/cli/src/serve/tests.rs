@@ -3818,6 +3818,7 @@ fn one_token_generations_record_no_decode_rate() -> TestResult {
     let outcome = super::slot::GenerationOutcome {
         generated_tokens: 1,
         hit_stop_or_eos: false,
+        matched_stop: None,
         tool_calls: Vec::new(),
         timings: super::slot::TimingsOut {
             cache_n: 0,
@@ -7002,5 +7003,1438 @@ fn glm5_http_apply_template_echoed_tool_reuse_and_signals_invariants() -> TestRe
         "add_generation_prompt=false must never publish a resident chain"
     );
     assert_eq!(sig_no_gen["slots"][0]["cached_tokens"], json!(0));
+    Ok(())
+}
+
+fn post_anthropic(path: &str, body: &Value, x_api_key: Option<&str>) -> String {
+    post_anthropic_text(path, &body.to_string(), x_api_key)
+}
+
+fn exchange_split(
+    addr: SocketAddr,
+    request: &str,
+) -> Result<(u16, String), Box<dyn std::error::Error>> {
+    let raw = exchange(addr, request)?;
+    let (status, body) = split_response(&raw)?;
+    Ok((status, body.to_owned()))
+}
+
+fn post_anthropic_text(path: &str, raw_body: &str, x_api_key: Option<&str>) -> String {
+    let auth = x_api_key.map_or(String::new(), |k| format!("x-api-key: {k}\r\n"));
+    format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Content-Type: application/json\r\n\
+         anthropic-version: 2023-06-01\r\n\
+         {auth}\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {raw_body}",
+        raw_body.len()
+    )
+}
+
+fn parse_anthropic_sse(raw_body: &str) -> Result<Vec<(String, Value)>, Box<dyn std::error::Error>> {
+    let mut events = Vec::new();
+    let mut current_event: Option<String> = None;
+    for line in raw_body.lines() {
+        assert_ne!(
+            line, "data: [DONE]",
+            "Anthropic SSE streams must never emit OpenAI [DONE]"
+        );
+        if let Some(ev) = line.strip_prefix("event: ") {
+            current_event = Some(ev.to_owned());
+        } else if let Some(data) = line.strip_prefix("data: ") {
+            let ev_name = current_event
+                .take()
+                .ok_or("Anthropic SSE `data:` line missing preceding `event:` line")?;
+            let val: Value = serde_json::from_str(data)?;
+            events.push((ev_name, val));
+        }
+    }
+    Ok(events)
+}
+
+#[test]
+fn anthropic_messages_auth_cors_basic_streaming_stop_and_openai_contrast() -> TestResult {
+    let (engine, log) =
+        FakeEngine::new(vec!["Hello", " there", "END", "ignored"], Duration::ZERO, 1)?;
+    let addr = start(engine)?;
+
+    // 1. CORS preflight advertises Anthropic-Version and Anthropic-Beta headers.
+    let cors = exchange(
+        addr,
+        "OPTIONS /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )?;
+    assert!(cors.starts_with("HTTP/1.1 204 "), "{cors}");
+    let cors_lower = cors.to_ascii_lowercase();
+    assert!(cors_lower.contains("anthropic-version"), "{cors}");
+    assert!(cors_lower.contains("anthropic-beta"), "{cors}");
+
+    // 2. Unauthorized requests on `/v1/messages` and `/v1/messages/count_tokens` return
+    //    401 in the Anthropic error envelope (`{"type":"error","error":{...}}`).
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        for bad_key in [None, Some("wrong-key")] {
+            let raw = exchange(
+                addr,
+                &post_anthropic(
+                    path,
+                    &json!({"model": "test", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}),
+                    bad_key,
+                ),
+            )?;
+            let (status, body) = split_response(&raw)?;
+            assert_eq!(status, 401, "{raw}");
+            let parsed: Value = serde_json::from_str(body)?;
+            assert_eq!(parsed["type"], json!("error"));
+            assert_eq!(parsed["error"]["type"], json!("authentication_error"));
+            assert_eq!(parsed["error"]["code"], json!(401));
+        }
+    }
+
+    // 3. Basic non-streaming `/v1/messages` (including `?beta=true` query string and
+    //    `x-api-key` authentication) vs OpenAI `/v1/chat/completions` format contrast.
+    let basic_req = json!({
+        "model": "claude-test",
+        "max_tokens": 50,
+        "temperature": 0.25,
+        "top_p": 0.9,
+        "top_k": 40,
+        "metadata": { "user_id": "user_123" },
+        "extra_params": {
+            "min_p": 0.05,
+            "repeat_penalty": 1.1,
+            "repeat_last_n": 32,
+            "frequency_penalty": 0.2,
+            "presence_penalty": 0.3,
+            "seed": 77,
+            "enable_thinking": false
+        },
+        "messages": [
+            { "role": "user", "content": "Say hello" }
+        ]
+    });
+    let (status, body) = exchange_split(
+        addr,
+        &post_anthropic("/v1/messages?beta=true", &basic_req, Some(API_KEY)),
+    )?;
+    assert_eq!(status, 200, "{body}");
+    let msg: Value = serde_json::from_str(&body)?;
+    assert_eq!(msg["type"], json!("message"));
+    assert_eq!(msg["role"], json!("assistant"));
+    assert_eq!(msg["model"], json!("claude-test"));
+    assert!(
+        msg["id"].as_str().is_some_and(|id| id.starts_with("msg_")),
+        "{msg}"
+    );
+    assert_eq!(msg["stop_reason"], json!("end_turn"));
+    assert!(msg["stop_sequence"].is_null());
+    assert_eq!(
+        msg["content"],
+        json!([{"type": "text", "text": "Hello thereENDignored"}])
+    );
+    assert_eq!(msg["usage"]["cache_read_input_tokens"], json!(0));
+    assert!(
+        msg["usage"]["cache_creation_input_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert_eq!(msg["usage"]["input_tokens"], json!(0));
+    assert_eq!(msg["usage"]["output_tokens"], json!(4));
+    assert_eq!(msg["timings"]["predicted_n"], json!(4));
+    assert!(msg.get("object").is_none());
+    assert!(msg.get("choices").is_none());
+
+    // Verify every sampling field + `extra_params` reached `SlotEngine`.
+    let s0 = log.samplings().first().cloned().ok_or("missing sampling")?;
+    assert!((s0.temperature - 0.25).abs() < 1e-6);
+    assert!((s0.top_p - 0.9).abs() < 1e-6);
+    assert_eq!(s0.top_k, 40);
+    assert!((s0.min_p - 0.05).abs() < 1e-6);
+    assert!((s0.repeat_penalty - 1.1).abs() < 1e-6);
+    assert_eq!(s0.repeat_last_n, 32);
+    assert!((s0.frequency_penalty - 0.2).abs() < 1e-6);
+    assert!((s0.presence_penalty - 0.3).abs() < 1e-6);
+    assert_eq!(s0.seed, 77);
+
+    // OpenAI endpoint still returns `object: "chat.completion"` and `choices`.
+    let (_, oai_raw) = exchange_split(
+        addr,
+        &post("/v1/chat/completions", &chat_body(false, 10), Some(API_KEY)),
+    )?;
+    let oai: Value = serde_json::from_str(&oai_raw)?;
+    assert_eq!(oai["object"], json!("chat.completion"));
+    assert!(oai.get("choices").is_some());
+    assert!(oai["usage"].get("prompt_tokens").is_some());
+
+    // 4. `stop_sequences` stops at the matched string, sets `stop_reason: "stop_sequence"`
+    //    and `stop_sequence: "END"`, and excludes `"END"` and trailing tokens.
+    let stop_req = json!({
+        "model": "claude-test",
+        "max_tokens": 50,
+        "stop_sequences": ["NEVER", "END"],
+        "extra_params": { "enable_thinking": false },
+        "messages": [{ "role": "user", "content": "Stop test" }]
+    });
+    let (st_stop, body_stop) = exchange_split(
+        addr,
+        &post_anthropic("/v1/messages", &stop_req, Some(API_KEY)),
+    )?;
+    assert_eq!(st_stop, 200, "{body_stop}");
+    let parsed_stop: Value = serde_json::from_str(&body_stop)?;
+    assert_eq!(parsed_stop["stop_reason"], json!("stop_sequence"));
+    assert_eq!(parsed_stop["stop_sequence"], json!("END"));
+    assert_eq!(
+        parsed_stop["content"],
+        json!([{"type": "text", "text": "Hello there"}])
+    );
+
+    // 5. `max_tokens` cap sets `stop_reason: "max_tokens"` and `stop_sequence: null`.
+    let cap_req = json!({
+        "model": "claude-test",
+        "max_tokens": 2,
+        "extra_params": { "enable_thinking": false },
+        "messages": [{ "role": "user", "content": "Cap test" }]
+    });
+    let (st_cap, body_cap) = exchange_split(
+        addr,
+        &post_anthropic("/v1/messages", &cap_req, Some(API_KEY)),
+    )?;
+    assert_eq!(st_cap, 200, "{body_cap}");
+    let parsed_cap: Value = serde_json::from_str(&body_cap)?;
+    assert_eq!(parsed_cap["stop_reason"], json!("max_tokens"));
+    assert!(parsed_cap["stop_sequence"].is_null());
+    assert_eq!(parsed_cap["usage"]["output_tokens"], json!(2));
+
+    // 6. Streaming `/v1/messages`: `message_start` -> `content_block_start(0)` ->
+    //    `content_block_delta(text_delta)` -> `content_block_stop(0)` ->
+    //    `message_delta` (with `timings`) -> `message_stop` (without `timings`).
+    let stream_req = json!({
+        "model": "claude-test",
+        "max_tokens": 50,
+        "stream": true,
+        "stop_sequences": ["END"],
+        "extra_params": { "enable_thinking": false },
+        "messages": [{ "role": "user", "content": "Stream hello" }]
+    });
+    let raw_sse = exchange(
+        addr,
+        &post_anthropic("/v1/messages", &stream_req, Some(API_KEY)),
+    )?;
+    let (st_sse, body_sse) = split_response(&raw_sse)?;
+    assert_eq!(st_sse, 200, "{raw_sse}");
+    assert!(raw_sse.contains("text/event-stream"), "{raw_sse}");
+    let events = parse_anthropic_sse(body_sse)?;
+    let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names.first().copied(), Some("message_start"));
+    assert_eq!(names.last().copied(), Some("message_stop"));
+
+    let (_, msg_start) = &events[0];
+    assert_eq!(msg_start["message"]["type"], json!("message"));
+    assert_eq!(msg_start["message"]["role"], json!("assistant"));
+    assert_eq!(msg_start["message"]["content"], json!([]));
+    assert!(
+        msg_start["message"]["usage"]["cache_creation_input_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert_eq!(msg_start["message"]["usage"]["input_tokens"], json!(0));
+    assert_eq!(msg_start["message"]["usage"]["output_tokens"], json!(0));
+
+    let mut streamed_text = String::new();
+    for (ev, payload) in &events {
+        assert_eq!(
+            payload["type"].as_str(),
+            Some(ev.as_str()),
+            "SSE event header and JSON `type` must match: {payload}"
+        );
+        if ev == "content_block_delta" && payload["delta"]["type"] == json!("text_delta") {
+            streamed_text.push_str(payload["delta"]["text"].as_str().unwrap_or(""));
+        }
+    }
+    assert_eq!(streamed_text, "Hello there");
+
+    let (_, msg_delta) = events
+        .iter()
+        .find(|(ev, _)| ev == "message_delta")
+        .ok_or("missing message_delta")?;
+    assert_eq!(msg_delta["delta"]["stop_reason"], json!("stop_sequence"));
+    assert_eq!(msg_delta["delta"]["stop_sequence"], json!("END"));
+    assert_eq!(msg_delta["usage"]["output_tokens"], json!(3));
+    assert_eq!(msg_delta["timings"]["predicted_n"], json!(3));
+
+    let (_, msg_stop) = events.last().ok_or("missing message_stop")?;
+    assert!(
+        msg_stop.get("timings").is_none(),
+        "Anthropic message_stop must not carry timings: {msg_stop}"
+    );
+    Ok(())
+}
+
+#[test]
+fn anthropic_streaming_and_non_streaming_thinking_text_and_tool_blocks_nest_strictly() -> TestResult
+{
+    // GLM-5.3-Flash turn producing thinking + prose + two tool calls in non-alphabetical
+    // argument order (`z_arg` before `a_arg`).
+    let script = vec![
+        "Plan step 1. ",
+        "Plan step 2.",
+        concat!("</", "think", ">"),
+        "Calling tools now.",
+        concat!("<", "tool_call", ">"),
+        "edit_file",
+        concat!("<", "arg_key", ">"),
+        "z_arg",
+        concat!("</", "arg_key", ">"),
+        concat!("<", "arg_value", ">"),
+        "world",
+        concat!("</", "arg_value", ">"),
+        concat!("<", "arg_key", ">"),
+        "a_arg",
+        concat!("</", "arg_key", ">"),
+        concat!("<", "arg_value", ">"),
+        "42",
+        concat!("</", "arg_value", ">"),
+        concat!("</", "tool_call", ">"),
+        concat!("<", "tool_call", ">"),
+        "list_files",
+        concat!("<", "arg_key", ">"),
+        "path",
+        concat!("</", "arg_key", ">"),
+        concat!("<", "arg_value", ">"),
+        "src",
+        concat!("</", "arg_value", ">"),
+        concat!("</", "tool_call", ">"),
+    ];
+    let (addr, _log, _tok) = start_glm5_server(script, 1)?;
+
+    let tools = json!([
+        {
+            "name": "edit_file",
+            "description": "Edit a file",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "z_arg": { "type": "string" },
+                    "a_arg": { "type": "integer" }
+                },
+                "required": ["z_arg", "a_arg"]
+            }
+        },
+        {
+            "name": "list_files",
+            "description": "List files",
+            "input_schema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        }
+    ]);
+
+    // 1. Non-streaming: `[thinking (with signature), text, tool_use, tool_use]`.
+    let non_stream = json!({
+        "model": "glm-test",
+        "max_tokens": 128,
+        "tools": tools,
+        "thinking": { "type": "enabled", "budget_tokens": 500 },
+        "messages": [{ "role": "user", "content": "Run both tools" }]
+    });
+    let (st1, body1) = exchange_split(
+        addr,
+        &post_anthropic("/v1/messages", &non_stream, Some(API_KEY)),
+    )?;
+    assert_eq!(st1, 200, "{body1}");
+    let resp1: Value = serde_json::from_str(&body1)?;
+    assert_eq!(resp1["stop_reason"], json!("tool_use"));
+    let blocks = resp1["content"].as_array().ok_or("content array")?;
+    assert_eq!(blocks.len(), 4, "{resp1}");
+    assert_eq!(blocks[0]["type"], json!("thinking"));
+    assert_eq!(blocks[0]["thinking"], json!("Plan step 1. Plan step 2."));
+    assert_eq!(blocks[0]["signature"], json!(""));
+    assert_eq!(blocks[1]["type"], json!("text"));
+    assert_eq!(blocks[1]["text"], json!("Calling tools now."));
+    assert_eq!(blocks[2]["type"], json!("tool_use"));
+    assert_eq!(blocks[2]["name"], json!("edit_file"));
+    assert_eq!(blocks[2]["input"], json!({"z_arg": "world", "a_arg": 42}));
+    assert_eq!(blocks[3]["type"], json!("tool_use"));
+    assert_eq!(blocks[3]["name"], json!("list_files"));
+    assert_eq!(blocks[3]["input"], json!({"path": "src"}));
+
+    // 2. Streaming: indices `0, 1, 2, 3` open and close strictly sequentially
+    //    (`start(i) -> delta(i)* -> stop(i)` before `start(i + 1)`), with
+    //    `signature_delta` immediately preceding `content_block_stop(0)` and
+    //    `partial_json` preserving emitted key order (`z_arg` before `a_arg`).
+    let mut stream_req = non_stream;
+    stream_req["stream"] = json!(true);
+    let (st2, body2) = exchange_split(
+        addr,
+        &post_anthropic("/v1/messages", &stream_req, Some(API_KEY)),
+    )?;
+    assert_eq!(st2, 200, "{body2}");
+    let events = parse_anthropic_sse(&body2)?;
+
+    let mut active_idx: Option<u64> = None;
+    let mut next_expected_idx = 0u64;
+    let mut saw_signature_for_0 = false;
+    let mut partial_by_idx = [String::new(), String::new(), String::new(), String::new()];
+    let mut block_types = Vec::new();
+
+    for (ev, data) in &events {
+        match ev.as_str() {
+            "content_block_start" => {
+                assert!(
+                    active_idx.is_none(),
+                    "previous block {active_idx:?} must close before next opens: {events:?}"
+                );
+                let idx = data["index"].as_u64().ok_or("start index")?;
+                assert_eq!(idx, next_expected_idx);
+                next_expected_idx += 1;
+                active_idx = Some(idx);
+                let btype = data["content_block"]["type"]
+                    .as_str()
+                    .ok_or("block type")?
+                    .to_owned();
+                if btype == "tool_use" {
+                    assert_eq!(
+                        data["content_block"]["input"],
+                        json!({}),
+                        "Anthropic tool_use content_block_start must carry input: {{}}"
+                    );
+                }
+                block_types.push(btype);
+            }
+            "content_block_delta" => {
+                let idx = data["index"].as_u64().ok_or("delta index")?;
+                assert_eq!(Some(idx), active_idx, "delta on inactive block: {data}");
+                if data["delta"]["type"] == json!("signature_delta") {
+                    assert_eq!(idx, 0);
+                    assert_eq!(data["delta"]["signature"], json!(""));
+                    saw_signature_for_0 = true;
+                }
+                if data["delta"]["type"] == json!("input_json_delta") {
+                    partial_by_idx[idx as usize]
+                        .push_str(data["delta"]["partial_json"].as_str().unwrap_or(""));
+                }
+            }
+            "content_block_stop" => {
+                let idx = data["index"].as_u64().ok_or("stop index")?;
+                assert_eq!(Some(idx), active_idx, "mismatched block stop: {data}");
+                if idx == 0 {
+                    assert!(
+                        saw_signature_for_0,
+                        "thinking block 0 must emit signature_delta before content_block_stop"
+                    );
+                }
+                active_idx = None;
+            }
+            _ => {}
+        }
+    }
+    assert!(active_idx.is_none(), "unclosed block at end of stream");
+    assert_eq!(
+        block_types,
+        vec!["thinking", "text", "tool_use", "tool_use"]
+    );
+    assert_eq!(partial_by_idx[2], r#"{"z_arg":"world","a_arg":42}"#);
+    assert_eq!(partial_by_idx[3], r#"{"path":"src"}"#);
+
+    let (_, msg_delta) = events
+        .iter()
+        .find(|(ev, _)| ev == "message_delta")
+        .ok_or("message_delta")?;
+    assert_eq!(msg_delta["delta"]["stop_reason"], json!("tool_use"));
+    Ok(())
+}
+
+#[test]
+fn anthropic_count_tokens_defer_loading_tool_reference_and_claude_code_fixes() -> TestResult {
+    let script = vec![
+        "Thinking...",
+        concat!("</", "think", ">"),
+        concat!("<", "tool_call", ">"),
+        "Read",
+        concat!("<", "arg_key", ">"),
+        "offset",
+        concat!("</", "arg_key", ">"),
+        concat!("<", "arg_value", ">"),
+        "1",
+        concat!("</", "arg_value", ">"),
+        concat!("<", "arg_key", ">"),
+        "file_path",
+        concat!("</", "arg_key", ">"),
+        concat!("<", "arg_value", ">"),
+        "src/lib.rs",
+        concat!("</", "arg_value", ">"),
+        concat!("</", "tool_call", ">"),
+    ];
+    let (glm_addr, glm_log, _tok) = start_glm5_server(script, 1)?;
+
+    // 1. `count_tokens` requires no `max_tokens`, returns only `{"input_tokens": N}`,
+    //    and matches `/apply-template` + `/tokenize` (`add_special: true, parse_special: true`)
+    //    exactly, including `defer_loading: true` and `tool_reference` (`test_anthropic_tool_reference`).
+    let search_schema = json!({"type": "object", "properties": {"query": {"type": "string"}}});
+    let purchase_schema = json!({"type": "object", "properties": {"id": {"type": "string"}}});
+    let anthropic_ref_body = json!({
+        "model": "glm-test",
+        "tools": [
+            {
+                "name": "tool_search",
+                "description": "Search tools",
+                "input_schema": search_schema
+            },
+            {
+                "name": "markItemPurchased",
+                "description": "Mark item purchased",
+                "input_schema": purchase_schema,
+                "defer_loading": true
+            }
+        ],
+        "messages": [
+            { "role": "user", "content": "Mark item abc as purchased" },
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "call_1",
+                        "name": "tool_search",
+                        "input": { "query": "purchase" }
+                    }
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_1",
+                        "content": [
+                            { "type": "tool_reference", "tool_name": "markItemPurchased" }
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+    let oai_ref_body = json!({
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "tool_search",
+                    "description": "Search tools",
+                    "parameters": search_schema
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "markItemPurchased",
+                    "description": "Mark item purchased",
+                    "parameters": purchase_schema,
+                    "defer_loading": true
+                }
+            }
+        ],
+        "messages": [
+            { "role": "user", "content": "Mark item abc as purchased" },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "tool_search",
+                            "arguments": "{\"query\":\"purchase\"}"
+                        }
+                    }
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [
+                    { "type": "tool_reference", "name": "markItemPurchased" }
+                ]
+            }
+        ]
+    });
+
+    let (st_ct, ct_raw) = exchange_split(
+        glm_addr,
+        &post_anthropic(
+            "/v1/messages/count_tokens",
+            &anthropic_ref_body,
+            Some(API_KEY),
+        ),
+    )?;
+    assert_eq!(st_ct, 200, "{ct_raw}");
+    let ct_json: Value = serde_json::from_str(&ct_raw)?;
+    assert_eq!(
+        ct_json.as_object().map(serde_json::Map::len),
+        Some(1),
+        "{ct_json}"
+    );
+    let anthropic_tokens = ct_json["input_tokens"].as_u64().ok_or("input_tokens")?;
+
+    let (_, tpl_raw) = exchange_split(
+        glm_addr,
+        &post("/apply-template", &oai_ref_body, Some(API_KEY)),
+    )?;
+    let rendered_prompt = serde_json::from_str::<Value>(&tpl_raw)?["prompt"]
+        .as_str()
+        .ok_or("prompt")?
+        .to_owned();
+    let (_, tok_raw) = exchange_split(
+        glm_addr,
+        &post(
+            "/tokenize",
+            &json!({"content": rendered_prompt, "add_special": true, "parse_special": true}),
+            Some(API_KEY),
+        ),
+    )?;
+    let oai_tokens = serde_json::from_str::<Value>(&tok_raw)?["tokens"]
+        .as_array()
+        .ok_or("tokens")?
+        .len() as u64;
+    assert_eq!(
+        anthropic_tokens, oai_tokens,
+        "Anthropic count_tokens must match OpenAI /apply-template + /tokenize exactly"
+    );
+
+    // Proves `defer_loading: true` actually withheld `markItemPurchased` from `<tools>`
+    // before any `tool_reference`: turning `defer_loading` to `false` adds the tool signature
+    // to `<tools>` and increases `input_tokens`.
+    let undeferred = json!({
+        "model": "glm-test",
+        "tools": [
+            { "name": "tool_search", "description": "Search tools", "input_schema": search_schema },
+            { "name": "markItemPurchased", "description": "Mark item purchased", "input_schema": purchase_schema, "defer_loading": false }
+        ],
+        "messages": [{ "role": "user", "content": "Hello" }]
+    });
+    let deferred = json!({
+        "model": "glm-test",
+        "tools": [
+            { "name": "tool_search", "description": "Search tools", "input_schema": search_schema },
+            { "name": "markItemPurchased", "description": "Mark item purchased", "input_schema": purchase_schema, "defer_loading": true }
+        ],
+        "messages": [{ "role": "user", "content": "Hello" }]
+    });
+    let n_undeferred = serde_json::from_str::<Value>(
+        &exchange_split(
+            glm_addr,
+            &post_anthropic("/v1/messages/count_tokens", &undeferred, Some(API_KEY)),
+        )?
+        .1,
+    )?["input_tokens"]
+        .as_u64()
+        .ok_or("n_undeferred")?;
+    let n_deferred = serde_json::from_str::<Value>(
+        &exchange_split(
+            glm_addr,
+            &post_anthropic("/v1/messages/count_tokens", &deferred, Some(API_KEY)),
+        )?
+        .1,
+    )?["input_tokens"]
+        .as_u64()
+        .ok_or("n_deferred")?;
+    assert!(
+        n_deferred < n_undeferred,
+        "defer_loading: true must withhold the deferred tool from the initial <tools> block ({n_deferred} vs {n_undeferred})"
+    );
+
+    // 2. Adaptive thinking + `output_config.effort` (`test_anthropic_output_config_effort`):
+    //    - default effort on `glm5-next` is `"Max"` (`Reasoning Effort: Max`);
+    //    - `thinking: {"type": "adaptive", "display": "omitted"}` alone defaults to `"High"`;
+    //    - `thinking: {"type": "adaptive"}` + `output_config: {"effort": "low"}` uses `"Low"`;
+    //    - `thinking: {"type": "adaptive", "effort": "high"}` overrides `output_config: {"effort": "low"}`.
+    let count_with = |extra: Value| -> Result<u64, Box<dyn std::error::Error>> {
+        let mut payload = json!({
+            "model": "glm-test",
+            "messages": [{ "role": "user", "content": "Hello" }]
+        });
+        if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let (st, raw) = exchange_split(
+            glm_addr,
+            &post_anthropic("/v1/messages/count_tokens", &payload, Some(API_KEY)),
+        )?;
+        assert_eq!(st, 200, "{raw}");
+        Ok(serde_json::from_str::<Value>(&raw)?["input_tokens"]
+            .as_u64()
+            .ok_or("input_tokens")?)
+    };
+    let n_low_kw = count_with(json!({"chat_template_kwargs": {"reasoning_effort": "low"}}))?;
+    let n_high_kw = count_with(json!({"chat_template_kwargs": {"reasoning_effort": "high"}}))?;
+    assert_eq!(
+        count_with(json!({"thinking": {"type": "adaptive", "display": "omitted"}}))?,
+        n_high_kw
+    );
+    assert_eq!(
+        count_with(json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}))?,
+        n_low_kw
+    );
+    assert_eq!(
+        count_with(
+            json!({"thinking": {"type": "adaptive", "effort": "high"}, "output_config": {"effort": "low"}})
+        )?,
+        n_high_kw
+    );
+
+    // 3. Interleaved `thinking` + `redacted_thinking` history (`test_anthropic_thinking_history_in_count_tokens`)
+    //    and non-fusing `\n` joiner on `system` blocks + `tool_result` text parts.
+    let without_thinking = count_with(json!({
+        "messages": [
+            { "role": "user", "content": "Fix bug" },
+            { "role": "assistant", "content": [{ "type": "tool_use", "id": "c1", "name": "tool_search", "input": {"query": "q"} }] },
+            { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "c1", "is_error": true, "content": [{"type": "text", "text": "line1"}, {"type": "text", "text": "line2"}] }] }
+        ]
+    }))?;
+    let with_thinking = count_with(json!({
+        "messages": [
+            { "role": "user", "content": "Fix bug" },
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": "Inspecting project layout carefully before calling tools.", "signature": "" },
+                    { "type": "redacted_thinking", "data": "opaque" },
+                    { "type": "tool_use", "id": "c1", "name": "tool_search", "input": {"query": "q"} }
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Note:" },
+                    { "type": "tool_result", "tool_use_id": "c1", "content": "line1\nline2" }
+                ]
+            }
+        ]
+    }))?;
+    assert!(with_thinking > without_thinking);
+
+    // Verify `system` array blocks joined with non-fusing `\n` match a single string `system`
+    // containing `"lineA\nlineB\nlineC"` byte-for-byte, whereas explicit trailing + leading
+    // newlines (`"lineB\n"` + `"\nlineC"`) preserve both newlines (`"lineB\n\nlineC"`).
+    let n_joined_str = count_with(json!({"system": "lineA\nlineB\nlineC"}))?;
+    let n_exact_blocks = count_with(json!({
+        "system": [
+            { "type": "text", "text": "lineA", "cache_control": {"type": "ephemeral"} },
+            { "type": "text", "text": "lineB\n" },
+            { "type": "text", "text": "lineC" }
+        ]
+    }))?;
+    assert_eq!(n_exact_blocks, n_joined_str);
+    let parsed_double_nl = super::anthropic::parse_anthropic_request(
+        serde_json::to_vec(&json!({
+            "system": [
+                { "type": "text", "text": "lineA" },
+                { "type": "text", "text": "lineB\n" },
+                { "type": "text", "text": "\nlineC" }
+            ],
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))?
+        .as_slice(),
+        "glm5-next",
+    )?;
+    assert!(matches!(
+        parsed_double_nl.messages[0].content.as_ref(),
+        Some(crate::chat::MessageContent::Text(s)) if s == "lineA\nlineB\n\nlineC"
+    ));
+
+    // 4. Multi-turn Claude Code session simulation:
+    //    - changing `x-anthropic-billing-header: ... cch=<stamp>;` between turn 1 and turn 2;
+    //    - mid-conversation `"role": "system"` environment message at `messages[1]`;
+    //    - non-alphabetical tool-use arguments (`offset` before `file_path`);
+    //    - echoed `thinking` + `tool_use` + `tool_result`;
+    //    -> Turn 2 reuses 100% of turn 1's committed cache (`cache_read_input_tokens == resident1`)!
+    let read_tools = json!([{
+        "name": "Read",
+        "description": "Read a file",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "file_path": { "type": "string" },
+                "offset": { "type": "integer" }
+            },
+            "required": ["file_path"]
+        }
+    }]);
+    let turn1 = json!({
+        "model": "glm-test",
+        "max_tokens": 128,
+        "system": [
+            { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.346; cc_entrypoint=cli; cch=a5145;" },
+            { "type": "text", "text": "You are Claude Code.", "cache_control": {"type": "ephemeral"} }
+        ],
+        "tools": read_tools,
+        "thinking": { "type": "adaptive", "display": "omitted" },
+        "output_config": { "effort": "high" },
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "Read src/lib.rs" }] },
+            { "role": "system", "content": "# Environment\nPlatform: linux" }
+        ]
+    });
+    let (st_t1, raw_t1) = exchange_split(
+        glm_addr,
+        &post_anthropic("/v1/messages", &turn1, Some(API_KEY)),
+    )?;
+    assert_eq!(st_t1, 200, "{raw_t1}");
+    let body_t1: Value = serde_json::from_str(&raw_t1)?;
+    assert_eq!(body_t1["stop_reason"], json!("tool_use"));
+    assert_eq!(body_t1["usage"]["cache_read_input_tokens"], json!(0));
+    let created_t1 = body_t1["usage"]["cache_creation_input_tokens"]
+        .as_u64()
+        .ok_or("created_t1")?;
+    assert!(created_t1 > 0);
+    assert_eq!(body_t1["usage"]["input_tokens"], json!(0));
+    let resident1 = glm_log.residents().first().ok_or("resident1")?.len();
+    let call_id = body_t1["content"][1]["id"].as_str().ok_or("call_id")?;
+
+    // `/v1/messages` does not publish an OpenAI prefix chain on `/fwe/v1/signals`.
+    wait_idle(glm_addr)?;
+    let sig_after_t1 = signals_now(glm_addr)?;
+    assert!(sig_after_t1["slots"][0]["prefix"].is_null());
+
+    // Turn 2 sends a DIFFERENT `cch=99beef01;` (even different length? Same 5-char length
+    // `99bee` for exact prefix match, as `cch=` replaces in-place with same-length `'f'`!),
+    // echoes the assistant turn with `offset` before `file_path`, and adds `tool_result`.
+    let turn2_raw = format!(
+        r##"{{
+            "model": "glm-test",
+            "max_tokens": 128,
+            "system": [
+                {{ "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.346; cc_entrypoint=cli; cch=99bee;" }},
+                {{ "type": "text", "text": "You are Claude Code." }}
+            ],
+            "tools": {},
+            "thinking": {{ "type": "adaptive", "display": "omitted" }},
+            "output_config": {{ "effort": "high" }},
+            "messages": [
+                {{ "role": "user", "content": [{{ "type": "text", "text": "Read src/lib.rs" }}] }},
+                {{ "role": "system", "content": "# Environment\nPlatform: linux" }},
+                {{
+                    "role": "assistant",
+                    "content": [
+                        {{ "type": "thinking", "thinking": "Thinking...", "signature": "" }},
+                        {{ "type": "tool_use", "id": "{call_id}", "name": "Read", "input": {{"offset": 1, "file_path": "src/lib.rs"}} }}
+                    ]
+                }},
+                {{
+                    "role": "user",
+                    "content": [
+                        {{ "type": "tool_result", "tool_use_id": "{call_id}", "content": "pub fn ok() {{}}" }}
+                    ]
+                }}
+            ]
+        }}"##,
+        read_tools
+    );
+    let (st_t2, raw_t2) = exchange_split(
+        glm_addr,
+        &post_anthropic_text("/v1/messages", &turn2_raw, Some(API_KEY)),
+    )?;
+    assert_eq!(st_t2, 200, "{raw_t2}");
+    let body_t2: Value = serde_json::from_str(&raw_t2)?;
+    assert_eq!(
+        body_t2["usage"]["cache_read_input_tokens"],
+        json!(resident1),
+        "normalized cch= billing header + preserved tool_use input key order must hit 100% of turn 1's cache"
+    );
+    assert!(
+        body_t2["usage"]["cache_creation_input_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert_eq!(body_t2["usage"]["input_tokens"], json!(0));
+
+    // Total `cache_read + cache_creation + input_tokens` on `/v1/messages` equals
+    // `/v1/messages/count_tokens` on the exact same payload (including adversarial literal
+    // `<|assistant|>` text in user content).
+    let (_, ct_t2_raw) = exchange_split(
+        glm_addr,
+        &post_anthropic_text("/v1/messages/count_tokens", &turn2_raw, Some(API_KEY)),
+    )?;
+    let ct_t2 = serde_json::from_str::<Value>(&ct_t2_raw)?["input_tokens"]
+        .as_u64()
+        .ok_or("ct_t2")?;
+    let sum_t2 = body_t2["usage"]["cache_read_input_tokens"]
+        .as_u64()
+        .unwrap_or(0)
+        + body_t2["usage"]["cache_creation_input_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+        + body_t2["usage"]["input_tokens"].as_u64().unwrap_or(0);
+    assert_eq!(sum_t2, ct_t2);
+    Ok(())
+}
+
+#[test]
+fn anthropic_empty_messages_mid_turn_system_on_chatml_tool_choice_pinning_and_validation()
+-> TestResult {
+    let (engine, log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 2)?;
+    let addr = start(engine)?;
+
+    // 1. `messages: []` is accepted on `/v1/messages` and `/v1/messages/count_tokens`
+    //    (`test_anthropic_empty_messages`), while `/v1/chat/completions` still rejects it.
+    let (st_empty, body_empty) = exchange_split(
+        addr,
+        &post_anthropic(
+            "/v1/messages",
+            &json!({"model": "test", "max_tokens": 16, "messages": []}),
+            Some(API_KEY),
+        ),
+    )?;
+    assert_eq!(st_empty, 200, "{body_empty}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body_empty)?["type"],
+        json!("message")
+    );
+    let (st_oai_empty, _) = split_response(&exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &json!({"messages": [], "max_tokens": 16}),
+            Some(API_KEY),
+        ),
+    )?)?;
+    assert_eq!(st_oai_empty, 400);
+
+    // 2. Non-leading `"role": "system"` message + `output_config.effort: "max"` succeed on
+    //    `ChatMl` (Claude Code 2.1.346 compatibility on Qwen models).
+    let cc_chatml = json!({
+        "model": "qwen-test",
+        "system": "Top system",
+        "thinking": { "type": "adaptive", "display": "omitted", "budget_tokens": 64 },
+        "output_config": {
+            "effort": "max",
+            "format": {
+                "type": "json_schema",
+                "schema": {
+                    "type": "object",
+                    "properties": { "ok": { "type": "boolean" } },
+                    "required": ["ok"]
+                }
+            }
+        },
+        "messages": [
+            { "role": "user", "content": "Edit file" },
+            { "role": "system", "content": "# Environment\nLinux" }
+        ]
+    });
+    let (st_cc, body_cc) = exchange_split(
+        addr,
+        &post_anthropic("/v1/messages", &cc_chatml, Some(API_KEY)),
+    )?;
+    assert_eq!(st_cc, 200, "{body_cc}");
+    assert_eq!(log.budgets().last().copied(), Some(Some(64)));
+    assert_eq!(log.grammars().last().copied(), Some(true));
+
+    // 3. `thinking: {"type": "enabled"}` defaults budget to 10_000; `{"type": "disabled"}`
+    //    sets budget to 0; `tool_choice` (`auto`, `any`, `tool`, `none`) + `disable_parallel_tool_use`
+    //    compile lazy, eager, and disabled tool grammars.
+    let tool_decl = json!([{
+        "name": "ping",
+        "description": "Ping host",
+        "input_schema": {
+            "type": "object",
+            "properties": { "target": { "type": "string" } },
+            "required": ["target"]
+        }
+    }]);
+    let (st_en, _) = split_response(&exchange(
+        addr,
+        &post_anthropic(
+            "/v1/messages",
+            &json!({
+                "tools": tool_decl,
+                "tool_choice": { "type": "auto", "disable_parallel_tool_use": true },
+                "thinking": { "type": "enabled" },
+                "messages": [{ "role": "user", "content": "ping" }]
+            }),
+            Some(API_KEY),
+        ),
+    )?)?;
+    assert_eq!(st_en, 200);
+    assert_eq!(log.budgets().last().copied(), Some(Some(10_000)));
+    assert_eq!(log.grammar_triggers().last().copied(), Some(true));
+
+    let (st_any, _) = split_response(&exchange(
+        addr,
+        &post_anthropic(
+            "/v1/messages",
+            &json!({
+                "tools": tool_decl,
+                "tool_choice": { "type": "any", "disable_parallel_tool_use": true },
+                "thinking": { "type": "disabled" },
+                "messages": [{ "role": "user", "content": "ping" }]
+            }),
+            Some(API_KEY),
+        ),
+    )?)?;
+    assert_eq!(st_any, 200);
+    assert_eq!(log.budgets().last().copied(), Some(Some(0)));
+    assert_eq!(log.grammar_triggers().last().copied(), Some(false));
+    assert_eq!(log.grammars().last().copied(), Some(true));
+
+    let (st_named, _) = split_response(&exchange(
+        addr,
+        &post_anthropic(
+            "/v1/messages",
+            &json!({
+                "tools": tool_decl,
+                "tool_choice": { "type": "tool", "name": "ping" },
+                "messages": [{ "role": "user", "content": "ping" }]
+            }),
+            Some(API_KEY),
+        ),
+    )?)?;
+    assert_eq!(st_named, 200);
+    assert_eq!(log.grammar_triggers().last().copied(), Some(false));
+    assert_eq!(log.grammars().last().copied(), Some(true));
+
+    let (st_none, _) = split_response(&exchange(
+        addr,
+        &post_anthropic(
+            "/v1/messages",
+            &json!({
+                "tools": tool_decl,
+                "tool_choice": { "type": "none" },
+                "messages": [{ "role": "user", "content": "ping" }]
+            }),
+            Some(API_KEY),
+        ),
+    )?)?;
+    assert_eq!(st_none, 200);
+    assert_eq!(log.grammars().last().copied(), Some(false));
+
+    // 4. `fwe_slot` pinning on `/v1/messages`: valid pin succeeds, stale epoch returns 409
+    //    `slot_conflict` inside an Anthropic `"type": "error"` envelope.
+    wait_idle(addr)?;
+    let sig = signals_now(addr)?;
+    let inst = sig["instance"].as_str().ok_or("instance")?;
+    let epoch1 = sig["slots"][1]["epoch"].as_u64().ok_or("epoch1")?;
+    let (st_pin_ok, _) = split_response(&exchange(
+        addr,
+        &post_anthropic(
+            "/v1/messages",
+            &json!({
+                "fwe_slot": { "instance": inst, "id": 1, "epoch": epoch1 },
+                "messages": [{ "role": "user", "content": "pinned" }]
+            }),
+            Some(API_KEY),
+        ),
+    )?)?;
+    assert_eq!(st_pin_ok, 200);
+    wait_idle(addr)?;
+    let (st_pin_stale, raw_stale) = exchange_split(
+        addr,
+        &post_anthropic(
+            "/v1/messages",
+            &json!({
+                "fwe_slot": { "instance": inst, "id": 1, "epoch": epoch1 },
+                "messages": [{ "role": "user", "content": "stale pin" }]
+            }),
+            Some(API_KEY),
+        ),
+    )?;
+    assert_eq!(st_pin_stale, 409, "{raw_stale}");
+    let stale_json: Value = serde_json::from_str(&raw_stale)?;
+    assert_eq!(stale_json["type"], json!("error"));
+    assert_eq!(stale_json["error"]["type"], json!("slot_conflict"));
+    assert_eq!(stale_json["error"]["code"], json!("slot_epoch"));
+
+    // 5. Image & document rejection (`test_anthropic_vision_format_accepted` and
+    //    `test_anthropic_tool_result_with_image`) return 400 with `"image input is not supported"`.
+    for img_payload in [
+        json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" } },
+                    { "type": "text", "text": "What is this?" }
+                ]
+            }]
+        }),
+        json!({
+            "messages": [
+                { "role": "user", "content": "Read image" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "read", "input": {} }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": [{ "type": "image", "source": { "type": "url", "url": "https://example.invalid/a.png" } }] }] }
+            ]
+        }),
+        json!({
+            "system": [{ "type": "image", "source": { "type": "base64", "data": "AAAA" } }],
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    ] {
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let (st, raw) =
+                exchange_split(addr, &post_anthropic(path, &img_payload, Some(API_KEY)))?;
+            assert_eq!(st, 400, "{path}: {raw}");
+            let err: Value = serde_json::from_str(&raw)?;
+            assert_eq!(err["type"], json!("error"));
+            let msg = err["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            assert!(
+                msg.contains("image input is not supported"),
+                "expected image unsupported message, got: {err}"
+            );
+        }
+    }
+
+    // 6. Comprehensive 400 validation sweep: missing `messages`, duplicate typed keys,
+    //    wrong field types, invalid enum values, and schema conflicts.
+    let bad_payloads = [
+        r#"{"model":"test","max_tokens":10}"#,
+        r#"{"messages":null}"#,
+        r#"{"messages":"not-an-array"}"#,
+        r#"{"messages":[{"role":"user","content":"a"}],"messages":[{"role":"user","content":"b"}]}"#,
+        r#"{"model":"a","model":"b","messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"system":"a","system":"b","messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"max_tokens":10,"max_tokens":20,"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"tools":[],"tools":[],"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"tool_choice":{"type":"auto"},"tool_choice":{"type":"none"},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"thinking":{"type":"adaptive"},"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"output_config":{},"output_config":{},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"stop_sequences":[],"stop_sequences":[],"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"temperature":0.1,"temperature":0.2,"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"top_p":0.8,"top_p":0.9,"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"top_k":10,"top_k":20,"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"stream":false,"stream":true,"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"metadata":{},"metadata":{},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"chat_template_kwargs":{},"chat_template_kwargs":{},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"extra_params":{},"extra_params":{},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"fwe_slot":null,"fwe_slot":null,"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"max_tokens":0,"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"max_tokens":-5,"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"max_tokens":"50","messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"system":123,"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"system":[{"type":"unknown"}],"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"tools":"bad","messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"tools":[{"name":""}],"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"tools":[{"name":"f","input_schema":true}],"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"tools":[{"name":"f","defer_loading":"yes"}],"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"tool_choice":"auto","messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"tool_choice":{"type":"bogus"},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"tool_choice":{"type":"tool"},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"tool_choice":{"type":"tool","name":"missing"},"tools":[{"name":"present"}],"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"thinking":"enabled","messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"thinking":{"type":"enabled","budget_tokens":-1},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"thinking":{"type":"disabled","budget_tokens":10},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"thinking":{"type":"bogus"},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"output_config":{"effort":"ultra"},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"output_config":{"format":{"type":"json_schema","schema":true}},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"output_config":{"format":{"type":"json_schema","schema":{}}},"extra_params":{"json_schema":{}},"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"stop_sequences":"END","messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"stop_sequences":[123],"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"stream":"true","messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"metadata":"bad","messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"extra_params":[],"messages":[{"role":"user","content":"a"}]}"#,
+        r#"{"messages":[{"role":"wizard","content":"a"}]}"#,
+        r#"{"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"f","input":[1,2]}]}]}"#,
+        r#"{"messages":[{"role":"user","content":[{"type":"document"}]}]}"#,
+    ];
+    for raw_bad in bad_payloads {
+        let (st, raw) = exchange_split(
+            addr,
+            &post_anthropic_text("/v1/messages", raw_bad, Some(API_KEY)),
+        )?;
+        assert_eq!(st, 400, "expected 400 for `{raw_bad}`, got {st}: {raw}");
+        let err: Value = serde_json::from_str(&raw)?;
+        assert_eq!(err["type"], json!("error"), "{raw_bad}: {err}");
+        assert_eq!(err["error"]["type"], json!("invalid_request_error"));
+    }
+
+    // 7. 2 MiB worker-stack safety on deep JSON nesting.
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| -> Result<(), String> {
+            let deep = format!(
+                "{}\"x\"{}",
+                r#"{"messages":[{"role":"user","content":"#.to_owned() + &"[".repeat(200),
+                "]".repeat(200) + "}]}"
+            );
+            assert!(
+                super::anthropic::parse_anthropic_request(deep.as_bytes(), "chatml").is_err(),
+                "200-deep array must be rejected cleanly without overflowing a 2 MiB stack"
+            );
+            Ok(())
+        })?;
+    handle.join().map_err(|_| "2 MiB stack probe panicked")??;
+    Ok(())
+}
+
+#[test]
+fn anthropic_streaming_edge_cases_stop_ties_and_synthetic_model_slot_http() -> TestResult {
+    // 1. Stop-sequence tie-breaking: earliest byte position in text wins, and ties at the
+    //    same byte offset prefer the earlier entry in `stop_sequences`.
+    let (tie_engine, _tie_log) =
+        FakeEngine::new(vec!["Hello ", "thereEND", "!"], Duration::ZERO, 1)?;
+    let tie_addr = start(tie_engine)?;
+    let (st_same_pos, body_same_pos) = exchange_split(
+        tie_addr,
+        &post_anthropic(
+            "/v1/messages",
+            &json!({
+                "stop_sequences": ["thereEND", "there"],
+                "extra_params": { "enable_thinking": false },
+                "messages": [{ "role": "user", "content": "tie" }]
+            }),
+            Some(API_KEY),
+        ),
+    )?;
+    assert_eq!(st_same_pos, 200);
+    let p_same: Value = serde_json::from_str(&body_same_pos)?;
+    assert_eq!(p_same["stop_reason"], json!("stop_sequence"));
+    assert_eq!(p_same["stop_sequence"], json!("thereEND"));
+
+    let (st_earlier_pos, body_earlier_pos) = exchange_split(
+        tie_addr,
+        &post_anthropic(
+            "/v1/messages",
+            &json!({
+                "stop_sequences": ["END", "there"],
+                "extra_params": { "enable_thinking": false },
+                "messages": [{ "role": "user", "content": "earlier" }]
+            }),
+            Some(API_KEY),
+        ),
+    )?;
+    assert_eq!(st_earlier_pos, 200);
+    let p_earlier: Value = serde_json::from_str(&body_earlier_pos)?;
+    assert_eq!(p_earlier["stop_reason"], json!("stop_sequence"));
+    assert_eq!(p_earlier["stop_sequence"], json!("there"));
+    assert_eq!(
+        p_earlier["content"],
+        json!([{"type": "text", "text": "Hello "}])
+    );
+
+    // 2. Zero-delta streaming (tool-only output with thinking disabled, where the splitter
+    //    holds the entire `<tool_call>` until finish) and immediate-EOS (`vec![]`) streaming:
+    //    both emit `message_start` at finish time, plus streamed warm-cache `cache_read_input_tokens`.
+    let (tool_only_engine, tool_only_log) = FakeEngine::new(
+        vec![
+            "<tool_call>\n<function=ping>\n<parameter=target>\nhost-a\n</parameter>\n</function>\n</tool_call>",
+        ],
+        Duration::ZERO,
+        1,
+    )?;
+    let tool_only_addr = start(tool_only_engine)?;
+    let tool_only_req = json!({
+        "stream": true,
+        "tools": [{
+            "name": "ping",
+            "description": "Ping",
+            "input_schema": {
+                "type": "object",
+                "properties": { "target": { "type": "string" } },
+                "required": ["target"]
+            }
+        }],
+        "extra_params": { "enable_thinking": false },
+        "messages": [{ "role": "user", "content": "ping host-a" }]
+    });
+    let (st_to1, sse_to1) = exchange_split(
+        tool_only_addr,
+        &post_anthropic("/v1/messages", &tool_only_req, Some(API_KEY)),
+    )?;
+    assert_eq!(st_to1, 200, "{sse_to1}");
+    let ev_to1 = parse_anthropic_sse(&sse_to1)?;
+    let ev_names_to1: Vec<&str> = ev_to1.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        ev_names_to1,
+        vec![
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    assert_eq!(ev_to1[1].1["index"], json!(0));
+    assert_eq!(ev_to1[1].1["content_block"]["type"], json!("tool_use"));
+    let call_id_to1 = ev_to1[1].1["content_block"]["id"]
+        .as_str()
+        .ok_or("call_id_to1")?
+        .to_owned();
+    let resident_to1 = tool_only_log
+        .residents()
+        .first()
+        .ok_or("resident_to1")?
+        .len();
+
+    // Streamed turn 2 echoing the tool call + tool_result reports `cache_read_input_tokens`
+    // in `message_start`.
+    let tool_only_t2 = json!({
+        "stream": true,
+        "tools": tool_only_req["tools"],
+        "extra_params": { "enable_thinking": false },
+        "messages": [
+            { "role": "user", "content": "ping host-a" },
+            {
+                "role": "assistant",
+                "content": [{ "type": "tool_use", "id": call_id_to1, "name": "ping", "input": { "target": "host-a" } }]
+            },
+            {
+                "role": "user",
+                "content": [{ "type": "tool_result", "tool_use_id": call_id_to1, "content": "ok" }]
+            }
+        ]
+    });
+    let (st_to2, sse_to2) = exchange_split(
+        tool_only_addr,
+        &post_anthropic("/v1/messages", &tool_only_t2, Some(API_KEY)),
+    )?;
+    assert_eq!(st_to2, 200, "{sse_to2}");
+    let ev_to2 = parse_anthropic_sse(&sse_to2)?;
+    assert_eq!(
+        ev_to2[0].1["message"]["usage"]["cache_read_input_tokens"],
+        json!(resident_to1)
+    );
+
+    // Immediate EOS (`vec![]`) and thinking-only truncated at `max_tokens: 1` (verifies
+    // `signature_delta` + `content_block_stop(0)` when stream ends inside `<think>`).
+    let (eos_engine, _) = FakeEngine::new(vec![], Duration::ZERO, 1)?;
+    let eos_addr = start(eos_engine)?;
+    let (st_eos, sse_eos) = exchange_split(
+        eos_addr,
+        &post_anthropic(
+            "/v1/messages",
+            &json!({"stream": true, "messages": [{"role": "user", "content": "empty"}]}),
+            Some(API_KEY),
+        ),
+    )?;
+    assert_eq!(st_eos, 200, "{sse_eos}");
+    let ev_eos = parse_anthropic_sse(&sse_eos)?;
+    let ev_names_eos: Vec<&str> = ev_eos.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        ev_names_eos,
+        vec!["message_start", "message_delta", "message_stop"]
+    );
+    assert_eq!(ev_eos[1].1["delta"]["stop_reason"], json!("end_turn"));
+    assert_eq!(ev_eos[1].1["usage"]["output_tokens"], json!(0));
+
+    let (think_cap_engine, _) = FakeEngine::new(vec!["still thinking", "more"], Duration::ZERO, 1)?;
+    let think_cap_addr = start(think_cap_engine)?;
+    let (st_tc, sse_tc) = exchange_split(
+        think_cap_addr,
+        &post_anthropic(
+            "/v1/messages",
+            &json!({"stream": true, "max_tokens": 1, "messages": [{"role": "user", "content": "think"}]}),
+            Some(API_KEY),
+        ),
+    )?;
+    assert_eq!(st_tc, 200, "{sse_tc}");
+    let ev_tc = parse_anthropic_sse(&sse_tc)?;
+    assert_eq!(
+        ev_tc.first().map(|(n, _)| n.as_str()),
+        Some("message_start")
+    );
+    assert_eq!(
+        ev_tc.get(1).map(|(n, _)| n.as_str()),
+        Some("content_block_start")
+    );
+    let mut tc_thinking = String::new();
+    for (ev, d) in &ev_tc {
+        if ev == "content_block_delta" && d["delta"]["type"] == json!("thinking_delta") {
+            tc_thinking.push_str(d["delta"]["thinking"].as_str().unwrap_or(""));
+        }
+    }
+    assert_eq!(tc_thinking, "still thinking");
+    let stop_pos = ev_tc
+        .iter()
+        .position(|(n, _)| n == "content_block_stop")
+        .ok_or("missing content_block_stop")?;
+    assert_eq!(
+        ev_tc[stop_pos - 1].1["delta"]["type"],
+        json!("signature_delta")
+    );
+    assert_eq!(
+        ev_tc[stop_pos + 1].1["delta"]["stop_reason"],
+        json!("max_tokens")
+    );
+    assert_eq!(ev_tc.last().map(|(n, _)| n.as_str()), Some("message_stop"));
+
+    // 3. End-to-end `ModelSlot` over HTTP `POST /v1/messages` on the synthetic Qwen4 model
+    //    with `thinking: {"type": "disabled"}` and `output_config.format` JSON-schema grammar.
+    let settings = SlotSettings {
+        max_seq_len: 512,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+    };
+    let (addr_tx, addr_rx) = mpsc::sync_channel::<Result<SocketAddr, String>>(1);
+    std::thread::spawn(move || {
+        let run = || -> Result<(), String> {
+            let (_dir, mut slot, synth_tok) =
+                synthetic_qwen4_slot(settings).map_err(|err| err.to_string())?;
+            let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| err.to_string())?;
+            let addr = listener.local_addr().map_err(|err| err.to_string())?;
+            let mut cfg = test_config(1);
+            cfg.slot = settings;
+            let (shared, jobs) = start_http(
+                listener,
+                cfg,
+                Arc::new(synth_tok),
+                Arc::new(crate::chat::ChatMl),
+            )
+            .map_err(|err| err.to_string())?;
+            let _ = addr_tx.send(Ok(addr));
+            run_slot_worker(&mut slot, &shared, &jobs);
+            Ok(())
+        };
+        if let Err(err) = run() {
+            let _ = addr_tx.send(Err(err));
+        }
+    });
+    let synth_addr = addr_rx.recv()??;
+
+    let synth_req = json!({
+        "model": "qwen4-synth",
+        "max_tokens": 64,
+        "thinking": { "type": "disabled" },
+        "output_config": {
+            "format": {
+                "type": "json_schema",
+                "schema": {
+                    "type": "object",
+                    "properties": { "city": { "type": "string", "enum": ["Paris", "Rome"] } },
+                    "required": ["city"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "messages": [{ "role": "user", "content": "Pick a city" }]
+    });
+    let (st_synth, body_synth) = exchange_split(
+        synth_addr,
+        &post_anthropic("/v1/messages", &synth_req, Some(API_KEY)),
+    )?;
+    assert_eq!(st_synth, 200, "{body_synth}");
+    let resp_synth: Value = serde_json::from_str(&body_synth)?;
+    let synth_blocks = resp_synth["content"].as_array().ok_or("synth content")?;
+    let text_block = synth_blocks
+        .iter()
+        .find(|b| b["type"] == json!("text"))
+        .ok_or("missing text block")?;
+    let parsed_out: Value = serde_json::from_str(text_block["text"].as_str().ok_or("text str")?)?;
+    let city = parsed_out["city"].as_str();
+    assert!(
+        city == Some("Paris") || city == Some("Rome"),
+        "{resp_synth}"
+    );
     Ok(())
 }

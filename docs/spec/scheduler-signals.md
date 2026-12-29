@@ -308,7 +308,8 @@ object it builds equals the non-streamed message.
 - the slot serves a request (`state` is `prefill` or `decode`): its cache is
   changing, and the next routing decision cannot count on any part of it;
 - the slot never served a chat request, or its last request was a raw completion
-  (no message structure);
+  or an Anthropic `/v1/messages` request (which reuses in-slot token prefixes
+  without publishing an OpenAI prefix chain);
 - the last request had no chain (`preserve_thinking: false`, or a number rule in
   `§Numbers`);
 - the generated turn failed the derivation in `§Generated assistant turn` (for
@@ -343,8 +344,8 @@ epoch, so they do not take slots its credited requests are aimed at.
 ## Slot pinning
 
 A request may name the slot it must run in and the state it must still find there.
-The field is a top-level `fwe_slot` object on `POST /v1/chat/completions` and
-`POST /v1/completions`:
+The field is a top-level `fwe_slot` object on `POST /v1/chat/completions`,
+`POST /v1/completions`, and `POST /v1/messages`:
 
 ```json
 "fwe_slot": {"instance": "9c41e07a5b3d2f18", "id": 1, "epoch": 17}

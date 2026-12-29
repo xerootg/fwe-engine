@@ -512,6 +512,7 @@ impl SlotEngine for FakeEngine {
             // last emitted piece.
             None => {
                 conv.committed.append(&mut req.unfed);
+                req.hit_stop = req.next_piece < req.request.max_tokens;
                 true
             }
             // A cancelled request stops before feeding the last emitted piece.
@@ -591,9 +592,11 @@ impl SlotEngine for FakeEngine {
             return Err("request did not finish".to_owned());
         }
         let timings = req.timings();
+        let matched_stop = req.request.splitter.matched_stop().map(ToOwned::to_owned);
         Ok(GenerationOutcome {
             generated_tokens: req.next_piece,
             hit_stop_or_eos: req.hit_stop,
+            matched_stop,
             tool_calls: std::mem::take(&mut req.tool_calls),
             timings,
         })

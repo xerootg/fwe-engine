@@ -1112,7 +1112,17 @@ pub(crate) fn template_trim(text: &str) -> &str {
 pub(crate) fn render_qwen38_chat_prompt(
     req: &ChatCompletionRequest,
 ) -> Result<RenderedChatPrompt, String> {
-    if req.messages.is_empty() {
+    render_qwen38_chat_prompt_with_options(req, false)
+}
+
+/// Renders a ChatML prompt, optionally allowing an empty `messages` slice (used by the
+/// Anthropic `/v1/messages` compatibility layer, where `messages: []` renders the
+/// generation prompt directly).
+pub(crate) fn render_qwen38_chat_prompt_with_options(
+    req: &ChatCompletionRequest,
+    allow_empty_messages: bool,
+) -> Result<RenderedChatPrompt, String> {
+    if !allow_empty_messages && req.messages.is_empty() {
         return Err("`messages` cannot be empty".to_owned());
     }
 
@@ -1752,6 +1762,16 @@ pub(crate) trait ChatDialect: fmt::Debug + Send + Sync {
     /// Renders an OpenAI chat completion request into control-token-safe prompt segments.
     fn render(&self, req: &ChatCompletionRequest) -> Result<RenderedChatPrompt, String>;
 
+    /// Renders a chat request while permitting `messages` to be empty (used by Anthropic
+    /// `/v1/messages` and `/v1/messages/count_tokens`, where `messages: []` renders the
+    /// generation prompt).
+    fn render_allowing_empty(
+        &self,
+        req: &ChatCompletionRequest,
+    ) -> Result<RenderedChatPrompt, String> {
+        self.render(req)
+    }
+
     /// The token text that opens a reasoning block (the reasoning budget's start tag).
     fn think_open_tag(&self) -> &'static str;
 
@@ -1782,6 +1802,13 @@ impl ChatDialect for ChatMl {
 
     fn render(&self, req: &ChatCompletionRequest) -> Result<RenderedChatPrompt, String> {
         render_qwen38_chat_prompt(req)
+    }
+
+    fn render_allowing_empty(
+        &self,
+        req: &ChatCompletionRequest,
+    ) -> Result<RenderedChatPrompt, String> {
+        render_qwen38_chat_prompt_with_options(req, true)
     }
 
     fn think_open_tag(&self) -> &'static str {
@@ -1843,6 +1870,13 @@ impl ChatDialect for Glm5Next {
 
     fn render(&self, req: &ChatCompletionRequest) -> Result<RenderedChatPrompt, String> {
         crate::chat_glm::render_glm5_chat_prompt(req)
+    }
+
+    fn render_allowing_empty(
+        &self,
+        req: &ChatCompletionRequest,
+    ) -> Result<RenderedChatPrompt, String> {
+        crate::chat_glm::render_glm5_chat_prompt_with_options(req, true)
     }
 
     fn think_open_tag(&self) -> &'static str {
@@ -1929,6 +1963,7 @@ pub(crate) struct StreamContentSplitter {
     skip_newlines_left: usize,
     enable_tool_parsing: bool,
     stopped: bool,
+    matched_stop: Option<String>,
 }
 
 const THINK_CLOSE_TAG: &str = "</think>";
@@ -1964,6 +1999,7 @@ impl StreamContentSplitter {
             skip_newlines_left: 0,
             enable_tool_parsing,
             stopped: false,
+            matched_stop: None,
         }
     }
 
@@ -1986,6 +2022,11 @@ impl StreamContentSplitter {
         self.enable_tool_parsing = false;
     }
 
+    /// Returns the user stop sequence that ended generation, if one matched.
+    pub(crate) fn matched_stop(&self) -> Option<&str> {
+        self.matched_stop.as_deref()
+    }
+
     /// Feeds newly decoded UTF-8 text and returns safe-to-emit `reasoning`/`content` deltas.
     pub(crate) fn push_text(&mut self, text: &str) -> SplitDelta {
         let mut delta = SplitDelta::default();
@@ -2000,10 +2041,11 @@ impl StreamContentSplitter {
         }
 
         self.stop_buf.push_str(text);
-        if let Some(earliest) = self.find_earliest_stop() {
+        if let Some((earliest, stop_idx)) = self.find_earliest_stop() {
             let prefix = self.stop_buf[..earliest].to_owned();
             self.stop_buf.clear();
             self.stopped = true;
+            self.matched_stop = Some(self.stops[stop_idx].clone());
             if !prefix.is_empty() {
                 self.push_post_stop(&prefix, false, &mut delta);
             }
@@ -2037,10 +2079,11 @@ impl StreamContentSplitter {
         (delta, calls)
     }
 
-    fn find_earliest_stop(&self) -> Option<usize> {
+    fn find_earliest_stop(&self) -> Option<(usize, usize)> {
         self.stops
             .iter()
-            .filter_map(|stop| self.stop_buf.find(stop.as_str()))
+            .enumerate()
+            .filter_map(|(idx, stop)| self.stop_buf.find(stop.as_str()).map(|pos| (pos, idx)))
             .min()
     }
 

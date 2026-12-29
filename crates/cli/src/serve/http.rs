@@ -557,7 +557,7 @@ pub(super) fn write_empty_cors(
         "HTTP/1.1 {status} {reason}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta\r\n\
          Content-Length: 0\r\n\
          Connection: close\r\n\r\n"
     );
@@ -674,6 +674,21 @@ pub(super) fn write_sse_json(stream: &mut TcpStream, payload: &Value) -> io::Res
     let line = serde_json::to_string(payload)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     stream.write_all(b"data: ")?;
+    stream.write_all(line.as_bytes())?;
+    stream.write_all(b"\n\n")?;
+    stream.flush()
+}
+
+pub(super) fn write_anthropic_sse_event(
+    stream: &mut TcpStream,
+    event: &str,
+    payload: &Value,
+) -> io::Result<()> {
+    let line = serde_json::to_string(payload)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    stream.write_all(b"event: ")?;
+    stream.write_all(event.as_bytes())?;
+    stream.write_all(b"\ndata: ")?;
     stream.write_all(line.as_bytes())?;
     stream.write_all(b"\n\n")?;
     stream.flush()
