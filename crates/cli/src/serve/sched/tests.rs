@@ -1047,6 +1047,26 @@ fn select_whole_prefix_requires_full_resident_match_and_checks_pinned_ctx() -> T
         }),
         "non-top-class 256-ctx slot 2 beats top-class slot 0, 512-ctx slot 1, and higher-id slot 3"
     );
+    // With zero headroom and no explicit token limit, the `+ 1` floor (`prompt_len + 1`)
+    // prevents an unpinned 128-token prompt from landing in a 128-token slot with zero room
+    // to decode.
+    assert_eq!(
+        select_whole_prefix(
+            &sized_slots,
+            &TaskFit {
+                pin: None,
+                prompt_tokens: &too_long_for_small,
+                n_predict: None,
+            },
+            0,
+            &cls,
+            0,
+        ),
+        SlotChoice::Run(SlotPlan {
+            id_slot: 1,
+            id_slot_src: None,
+        })
+    );
     Ok(())
 }
 

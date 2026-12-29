@@ -9023,13 +9023,24 @@ fn slot_layout_auth_files_and_reserve_config_helpers_validate_strictly() -> Test
     assert_eq!(
         merged.authenticate(&bearer_hdr("ignored-default-env-key")),
         Err(()),
-        "FWE_API_KEY must be ignored when explicit --api-key / --api-key-file / --api-key-env flags are set"
+        "FWE_API_KEY must be ignored when --api-key-env is set"
     );
     assert_eq!(merged.authenticate(&bearer_hdr("cli-k1")), Ok(0));
     assert_eq!(merged.authenticate(&bearer_hdr("class-vip")), Ok(10));
     assert_eq!(merged.authenticate(&bearer_hdr("class-bg")), Ok(1));
     assert_eq!(merged.authenticate(&bearer_hdr("file-key-one")), Ok(0));
     assert_eq!(merged.authenticate(&bearer_hdr("custom-k1")), Ok(0));
+
+    // `--api-key` alone (without `--api-key-file` or `--api-key-env`) suppresses `FWE_API_KEY`.
+    let cli_only =
+        super::resolve_auth_policy(&["cli-only-key".to_owned()], &[], None, None, |k| {
+            (k == "FWE_API_KEY").then(|| "ignored-when-cli-set".to_owned())
+        })?;
+    assert_eq!(
+        cli_only.authenticate(&bearer_hdr("ignored-when-cli-set")),
+        Err(())
+    );
+    assert_eq!(cli_only.authenticate(&bearer_hdr("cli-only-key")), Ok(0));
 
     // `--api-key-file` alone (without `--api-key` or `--api-key-env`) also suppresses `FWE_API_KEY`.
     let file_only =

@@ -1313,8 +1313,8 @@ fn admit_pinned_job(
     }
 }
 
-/// Admits an unpinned job into `target_seq` selected by [`select_whole_prefix`], dropping its
-/// [`QueueTicket`].
+/// Admits an unpinned job into `target_seq` selected by [`select_unpinned_whole_prefix`],
+/// dropping its [`QueueTicket`].
 fn admit_planned_job(
     engine: &mut dyn SlotEngine,
     shared: &SharedState,
@@ -1418,7 +1418,7 @@ fn move_outgrown_conversations(
 
 /// Runs queued jobs on `engine` until every job sender is gone.
 ///
-/// Admits jobs through [`select_whole_prefix`] and [`reserve_defers`], then gives every
+/// Admits jobs through [`select_unpinned_whole_prefix`] and [`reserve_defers`], then gives every
 /// admitted conversation one step per round, so up to `capacity()` requests decode
 /// interleaved. A pinned request is examined the moment it is read: it is admitted to its
 /// slot or refused with the conflict, never held (`§Slot pinning`). Unpinned requests that
@@ -1459,18 +1459,6 @@ fn run_slot_worker(
             if job.pin.is_some() {
                 move_outgrown_conversations(engine, shared, &mut active);
                 admit_pinned_job(engine, shared, job, next_arrival_seq, &mut active);
-                continue;
-            }
-            if reserve_defers(
-                false,
-                engine.capacity(),
-                shared.cfg.slot_reserve,
-                job.priority,
-                shared.cfg.auth.classes(),
-            ) {
-                let _ = job.event_tx.send(StreamEvent::Finished(Err(
-                    "no slot available for client class".to_owned(),
-                )));
                 continue;
             }
             let pos = waiting.partition_point(|w| {
@@ -1532,12 +1520,6 @@ fn run_slot_worker(
         }
 
         if active.is_empty() {
-            for w in waiting.drain(..) {
-                let _ = w
-                    .job
-                    .event_tx
-                    .send(StreamEvent::Finished(Err("no slot available".to_owned())));
-            }
             if open {
                 continue;
             }
