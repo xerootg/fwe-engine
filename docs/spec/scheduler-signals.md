@@ -449,7 +449,9 @@ so every server that uses a GPU reports `null`. It is also `null` when the serve
 computes on a CPU path the registry has no variant for (x86 AVX2; the registry only
 names the NEON order). The server derives the field from where the loader actually
 placed the compute, not from configuration flags. A server that does not track the
-concept (the llama-server adapter) reports `null` as well.
+concept (the llama-server adapter) reports `null` as well. `GET /props` exposes the
+same `weights` and `order_id` values at top level so operator and canary preflight
+checks can verify arithmetic-order identity before sending prompts.
 
 A router matching servers uses this ladder, cheapest first:
 

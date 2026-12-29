@@ -185,6 +185,8 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
                 "total_slots": state.cfg.parallel,
                 "model_alias": state.cfg.model_alias,
                 "model_path": state.cfg.model_path_label,
+                "weights": state.cfg.model_weights,
+                "order_id": state.cfg.order_id,
                 "modalities": { "vision": false, "audio": false },
                 "build_info": "fwe-engine"
             });

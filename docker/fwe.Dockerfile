@@ -28,10 +28,15 @@ LABEL org.opencontainers.image.source=https://github.com/xerootg/fwe-engine \
       org.opencontainers.image.licenses=GPL-3.0-only \
       org.opencontainers.image.description="fwe inference engine with the CUDA backend"
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
       "cuda-nvrtc-${CUDA_APT_VERSION}=${NVRTC_VERSION}" \
+      python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/fwe /usr/local/bin/fwe
-RUN useradd --system --uid 10001 --create-home --home-dir /var/lib/fwe fwe
+COPY --chmod=0755 tools/canary/canary-fwe.sh /usr/local/bin/canary-fwe.sh
+COPY --chmod=0755 tools/canary/gate.py /usr/local/share/fwe-canary/gate.py
+RUN ln -s /usr/local/share/fwe-canary/gate.py /usr/local/bin/fwe-canary-gate \
+    && useradd --system --uid 10001 --create-home --home-dir /var/lib/fwe fwe
 USER 10001
 WORKDIR /var/lib/fwe
 ENTRYPOINT ["/usr/local/bin/fwe"]
