@@ -2019,32 +2019,64 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
 }
 
 #[test]
-fn cmd_serve_rejects_unsupported_chat_dialect_before_loading_weights_or_tokenizer() -> TestResult {
+fn cmd_serve_rejects_unregistered_arch_and_bad_glm5_budget_message_before_loading_weights()
+-> TestResult {
     use fwe_formats::gguf_writer::{GgufKv, write_gguf};
 
-    // Write a header-only `glm5-next` GGUF with zero tensors and zero tokenizer metadata; if
-    // `cmd_serve` attempted to load tokenizer merges or map tensors before checking chat-dialect
-    // support, it would fail with a missing-metadata/tensor error instead of the dialect error.
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("header_only_glm5.gguf");
+    // 1. An unregistered GGUF architecture fails before attempting to map tensors or
+    //    parse tokenizer arrays.
+    let unknown_path = dir.path().join("header_only_unknown.gguf");
     {
-        let mut f = std::fs::File::create(&path)?;
+        let mut f = std::fs::File::create(&unknown_path)?;
+        write_gguf(
+            &mut f,
+            &[GgufKv::Str("general.architecture", "unknown-test-arch")],
+            &[],
+        )?;
+    }
+    let unknown_str = unknown_path
+        .to_str()
+        .ok_or("non-UTF-8 tempdir path")?
+        .to_owned();
+    let err = match super::cmd_serve(&[unknown_str, "--max-seq-len".to_owned(), "32".to_owned()]) {
+        Ok(()) => return Err("cmd_serve unexpectedly accepted unknown-test-arch".into()),
+        Err(err) => err.to_string(),
+    };
+    assert!(
+        err.contains("unsupported GGUF architecture `unknown-test-arch`"),
+        "expected fast architecture rejection, got: {err}"
+    );
+
+    // 2. `glm5-next` resolves to `Glm5Next` and validates `--reasoning-budget-message`
+    //    against the dialect's think tags before reading weights or tokenizer metadata.
+    let glm_path = dir.path().join("header_only_glm5.gguf");
+    {
+        let mut f = std::fs::File::create(&glm_path)?;
         write_gguf(
             &mut f,
             &[GgufKv::Str("general.architecture", "glm5-next")],
             &[],
         )?;
     }
-    let path_str = path.to_str().ok_or("non-UTF-8 tempdir path")?.to_owned();
-    let err = match super::cmd_serve(&[path_str, "--max-seq-len".to_owned(), "32".to_owned()]) {
-        Ok(()) => {
-            return Err("cmd_serve unexpectedly accepted glm5-next without chat dialect".into());
-        }
+    let glm_str = glm_path
+        .to_str()
+        .ok_or("non-UTF-8 tempdir path")?
+        .to_owned();
+    let think_open = concat!("<", "think", ">");
+    let budget_err = match super::cmd_serve(&[
+        glm_str,
+        "--max-seq-len".to_owned(),
+        "32".to_owned(),
+        "--reasoning-budget-message".to_owned(),
+        format!("stop {think_open}"),
+    ]) {
+        Ok(()) => return Err("cmd_serve unexpectedly accepted think tag in budget message".into()),
         Err(err) => err.to_string(),
     };
     assert!(
-        err.contains("unsupported chat dialect for model architecture `glm5-next`"),
-        "expected fast chat-dialect rejection, got: {err}"
+        budget_err.contains("--reasoning-budget-message"),
+        "expected dialect validation before tokenizer load, got: {budget_err}"
     );
     Ok(())
 }
@@ -6062,6 +6094,7 @@ fn repeated_new_typed_fields_are_rejected() -> TestResult {
         r#""reasoning_budget_message":"a","reasoning_budget_message":"b""#,
         r#""tool_choice":"auto","tool_choice":"none""#,
         r#""parallel_tool_calls":true,"parallel_tool_calls":false"#,
+        r#""clear_thinking":true,"clear_thinking":false"#,
     ] {
         let body =
             format!(r#"{{"messages":[{{"role":"user","content":"a"}}],{kwargs},{repeated}}}"#);
@@ -6680,5 +6713,295 @@ fn slot_speculation_gates_constraints_and_stays_lossless_on_lazy_tool_grammars()
         saw_content_fire,
         "at least one post-reasoning content trigger must fire and emit OK"
     );
+    Ok(())
+}
+
+/// Starts a loopback server configured with the `Glm5Next` (`glm5-next`) chat dialect
+/// and the `glm4` GGUF fixture tokenizer (`fwe_glm5_fixture::glm4_tokenizer_gguf`).
+fn start_glm5_server(
+    script: Vec<&'static str>,
+    capacity: usize,
+) -> Result<(SocketAddr, Arc<super::fake::FakeLog>, BpeTokenizer), Box<dyn std::error::Error>> {
+    let bytes = fwe_glm5_fixture::glm4_tokenizer_gguf()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("glm4_tok.gguf");
+    std::fs::write(&path, bytes)?;
+    let mut gguf = fwe_formats::gguf::GgufFile::open(&path)?;
+    let tok = BpeTokenizer::from_gguf(&mut gguf)?;
+    let (engine, log) = FakeEngine::with_tokenizer(script, Duration::ZERO, capacity, tok.clone())?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let cfg = test_config(engine.capacity());
+    let (shared, jobs) = start_http(
+        listener,
+        cfg,
+        Arc::new(tok.clone()),
+        Arc::new(crate::chat::Glm5Next),
+    )?;
+    let worker_state = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let mut engine = engine;
+        run_slot_worker(&mut engine, &worker_state, &jobs);
+    });
+    Ok((addr, log, tok))
+}
+
+#[test]
+fn glm5_http_apply_template_echoed_tool_reuse_and_signals_invariants() -> TestResult {
+    // Scripted output: reasoning followed by a compact `GLM-5.3-Flash` tool call with an
+    // integer argument and a multi-line string argument.
+    let script = vec![
+        "Checking weather",
+        concat!("</", "think", ">"),
+        concat!("<", "tool_call", ">"),
+        "get_weather",
+        concat!("<", "arg_key", ">"),
+        "city",
+        concat!("</", "arg_key", ">"),
+        concat!("<", "arg_value", ">"),
+        "Paris\nFrance",
+        concat!("</", "arg_value", ">"),
+        concat!("<", "arg_key", ">"),
+        "days",
+        concat!("</", "arg_key", ">"),
+        concat!("<", "arg_value", ">"),
+        "3",
+        concat!("</", "arg_value", ">"),
+        concat!("</", "tool_call", ">"),
+    ];
+    let (addr, log, _tok) = start_glm5_server(script, 1)?;
+
+    // 1. `/apply-template` renders the exact `GLM-5.3-Flash` Jinja prompt, and repeated
+    //    `tool_call_id` takes the last occurrence while repeated typed `clear_thinking`
+    //    inside `chat_template_kwargs` or `ContentPart` `type`/`text` is rejected with 400.
+    let dup_kwarg = r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"clear_thinking":true,"clear_thinking":false}}"#;
+    assert_eq!(
+        split_response(&exchange(
+            addr,
+            &post_text("/apply-template", dup_kwarg, Some(API_KEY))
+        )?)?
+        .0,
+        400
+    );
+    let dup_part_type =
+        r#"{"messages":[{"role":"user","content":[{"type":"text","type":"text","text":"a"}]}]}"#;
+    assert_eq!(
+        split_response(&exchange(
+            addr,
+            &post_text("/apply-template", dup_part_type, Some(API_KEY))
+        )?)?
+        .0,
+        400
+    );
+    let dup_tc_fn = r#"{"messages":[{"role":"assistant","tool_calls":[{"name":"a","name":"b","arguments":{}}]}]}"#;
+    assert_eq!(
+        split_response(&exchange(
+            addr,
+            &post_text("/apply-template", dup_tc_fn, Some(API_KEY))
+        )?)?
+        .0,
+        400
+    );
+
+    // Repeated untyped `tool_call_id` uses last-occurrence-wins (`"id_b"`), so tool
+    // observations reorder to match `id_a` then `id_b`.
+    let dup_untyped = r#"{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":null,"tool_calls":[{"id":"id_a","function":{"name":"fa","arguments":{}}},{"id":"id_b","function":{"name":"fb","arguments":{}}}]},{"role":"tool","tool_call_id":"wrong","tool_call_id":"id_b","content":"second"},{"role":"tool","tool_call_id":"id_a","content":"first"}]}"#;
+    let tpl_raw = exchange(
+        addr,
+        &post_text("/apply-template", dup_untyped, Some(API_KEY)),
+    )?;
+    let (status, tpl_body) = split_response(&tpl_raw)?;
+    assert_eq!(status, 200, "{tpl_body}");
+    let prompt_str = serde_json::from_str::<Value>(tpl_body)?["prompt"]
+        .as_str()
+        .ok_or("prompt str")?
+        .to_owned();
+    let pos_first = prompt_str.find("first").ok_or("first missing")?;
+    let pos_second = prompt_str.find("second").ok_or("second missing")?;
+    assert!(
+        pos_first < pos_second,
+        "last-occurrence tool_call_id=`id_b` must sort after `id_a`: {prompt_str}"
+    );
+
+    // 2. Turn 1: `POST /v1/chat/completions` with tools -> parses reasoning + typed tool
+    //    call (preserving `\n` inside `city`), and publishes a verified resident chain.
+    let tools_order_a: Value = serde_json::from_str(
+        r#"[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"anyOf":[{"type":"integer"},{"type":"null"}]}},"required":["city"]}}}]"#,
+    )?;
+    let turn1_body = r#"{"tools":[{"type":"function","function":{"name":"get_weather","description":"Weather lookup","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"anyOf":[{"type":"integer"},{"type":"null"}]}},"required":["city"]}}}],"messages":[{"role":"user","content":"Weather in Paris?"}],"max_tokens":64}"#;
+    let raw1 = exchange(
+        addr,
+        &post_text("/v1/chat/completions", turn1_body, Some(API_KEY)),
+    )?;
+    let (s1, b1) = split_response(&raw1)?;
+    assert_eq!(s1, 200, "{b1}");
+    let resp1: Value = serde_json::from_str(b1)?;
+    let msg1 = &resp1["choices"][0]["message"];
+    assert_eq!(msg1["reasoning_content"], json!("Checking weather"));
+    assert!(msg1["content"].is_null());
+    assert_eq!(
+        msg1["tool_calls"][0]["function"]["name"],
+        json!("get_weather")
+    );
+    let parsed_args: Value = serde_json::from_str(
+        msg1["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .ok_or("arguments str")?,
+    )?;
+    assert_eq!(parsed_args["city"], json!("Paris\nFrance"));
+    assert_eq!(parsed_args["days"], json!(3));
+
+    wait_idle(addr)?;
+    let sig1 = signals_now(addr)?;
+    let cached1 = sig1["slots"][0]["cached_tokens"]
+        .as_u64()
+        .ok_or("cached_tokens")?;
+    assert!(
+        cached1 > log.prompts()[0].len() as u64,
+        "resident chain must include prompt and committed tool-call tokens"
+    );
+    let hashes1 = sig1["slots"][0]["prefix"]["hashes"]
+        .as_array()
+        .ok_or("hashes array")?
+        .clone();
+    assert_eq!(hashes1.len(), 2);
+
+    // 3. Turn 2: echoing `msg1` + a `tool` observation with the SAME `tools` key order
+    //    reuses 100% of `cached1`!
+    let tc_id = msg1["tool_calls"][0]["id"].as_str().ok_or("tool_call id")?;
+    let msg1_raw = serde_json::to_string(msg1)?;
+    let turn2_body = format!(
+        r#"{{"tools":[{{"type":"function","function":{{"name":"get_weather","description":"Weather lookup","parameters":{{"type":"object","properties":{{"city":{{"type":"string"}},"days":{{"anyOf":[{{"type":"integer"}},{{"type":"null"}}]}}}},"required":["city"]}}}}}}],"messages":[{{"role":"user","content":"Weather in Paris?"}},{msg1_raw},{{"role":"tool","tool_call_id":"{tc_id}","content":"18 C"}}],"max_tokens":64}}"#
+    );
+    let raw2 = exchange(
+        addr,
+        &post_text("/v1/chat/completions", &turn2_body, Some(API_KEY)),
+    )?;
+    let (s2, b2) = split_response(&raw2)?;
+    assert_eq!(s2, 200, "{b2}");
+    assert_eq!(
+        log.reused().get(1).copied(),
+        Some(cached1 as usize),
+        "echoed GLM tool-call turn must reuse every committed token of turn 1"
+    );
+
+    wait_idle(addr)?;
+    let sig2 = signals_now(addr)?;
+    assert_eq!(
+        sig2["slots"][0]["prefix"]["hashes"]
+            .as_array()
+            .map(Vec::len),
+        Some(4),
+        "turn 2 must also publish a verified resident chain across the tool observation"
+    );
+
+    // 4. `clear_thinking: true` is tail-dependent, so its completion publishes NO chain.
+    let clear_req = json!({
+        "tools": tools_order_a,
+        "messages": [{"role": "user", "content": "One-off chat"}],
+        "clear_thinking": true,
+        "max_tokens": 64
+    });
+    let (s3, _) = split_response(&exchange(
+        addr,
+        &post("/v1/chat/completions", &clear_req, Some(API_KEY)),
+    )?)?;
+    assert_eq!(s3, 200);
+    wait_idle(addr)?;
+    let sig3 = signals_now(addr)?;
+    assert!(
+        sig3["slots"][0]["prefix"].is_null(),
+        "clear_thinking=true must not publish a prefix chain"
+    );
+    assert_eq!(sig3["slots"][0]["cached_tokens"], json!(0));
+
+    // 5. Key-order sensitivity in `tools`: two requests with reordered `tools` keys render
+    //    differently on `glm5-next` and therefore produce distinct chain hashes.
+    let order_1 = r#"{"tools":[{"type":"function","function":{"name":"f","description":"d"}}],"messages":[{"role":"user","content":"hi"}],"max_tokens":64}"#;
+    let order_2 = r#"{"tools":[{"type":"function","function":{"description":"d","name":"f"}}],"messages":[{"role":"user","content":"hi"}],"max_tokens":64}"#;
+    assert_eq!(
+        split_response(&exchange(
+            addr,
+            &post_text("/v1/chat/completions", order_1, Some(API_KEY))
+        )?)?
+        .0,
+        200
+    );
+    wait_idle(addr)?;
+    let h_order_1 = signals_now(addr)?["slots"][0]["prefix"]["hashes"][0].clone();
+    assert_eq!(
+        split_response(&exchange(
+            addr,
+            &post_text("/v1/chat/completions", order_2, Some(API_KEY))
+        )?)?
+        .0,
+        200
+    );
+    wait_idle(addr)?;
+    let h_order_2 = signals_now(addr)?["slots"][0]["prefix"]["hashes"][0].clone();
+    assert!(h_order_1.is_string() && h_order_2.is_string());
+    assert_ne!(
+        h_order_1, h_order_2,
+        "reordered `tools` keys render differently on glm5-next and must not share a seed hash"
+    );
+
+    // 6. Object-typed `tool_calls[].arguments` key order changes rendering on `glm5-next`
+    //    and therefore changes the message chain hash (`hashes[1]`), whereas wrapper key
+    //    order (`role` vs `content`) does not change rendering and shares `hashes[0]`.
+    let args_ab = r#"{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","function":{"name":"f","arguments":{"a":1,"b":2}}}]},{"role":"user","content":"next"}],"max_tokens":64}"#;
+    let args_ba = r#"{"messages":[{"content":"q","role":"user"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","function":{"name":"f","arguments":{"b":2,"a":1}}}]},{"role":"user","content":"next"}],"max_tokens":64}"#;
+    assert_eq!(
+        split_response(&exchange(
+            addr,
+            &post_text("/v1/chat/completions", args_ab, Some(API_KEY))
+        )?)?
+        .0,
+        200
+    );
+    wait_idle(addr)?;
+    let hashes_ab = signals_now(addr)?["slots"][0]["prefix"]["hashes"]
+        .as_array()
+        .ok_or("hashes_ab")?
+        .clone();
+    assert_eq!(
+        split_response(&exchange(
+            addr,
+            &post_text("/v1/chat/completions", args_ba, Some(API_KEY))
+        )?)?
+        .0,
+        200
+    );
+    wait_idle(addr)?;
+    let hashes_ba = signals_now(addr)?["slots"][0]["prefix"]["hashes"]
+        .as_array()
+        .ok_or("hashes_ba")?
+        .clone();
+    assert_eq!(
+        hashes_ab[0], hashes_ba[0],
+        "wrapper key order on a message must hash identically"
+    );
+    assert_ne!(
+        hashes_ab[1], hashes_ba[1],
+        "reordered object-typed tool_calls arguments render differently and must hash differently"
+    );
+
+    // 7. `add_generation_prompt: false` never publishes a resident chain, even at
+    //    `max_tokens: 1` where zero generated tokens are fed back.
+    let no_gen = r#"{"messages":[{"role":"user","content":"plain continuation"}],"add_generation_prompt":false,"max_tokens":1}"#;
+    assert_eq!(
+        split_response(&exchange(
+            addr,
+            &post_text("/v1/chat/completions", no_gen, Some(API_KEY))
+        )?)?
+        .0,
+        200
+    );
+    wait_idle(addr)?;
+    let sig_no_gen = signals_now(addr)?;
+    assert!(
+        sig_no_gen["slots"][0]["prefix"].is_null(),
+        "add_generation_prompt=false must never publish a resident chain"
+    );
+    assert_eq!(sig_no_gen["slots"][0]["cached_tokens"], json!(0));
     Ok(())
 }

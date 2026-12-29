@@ -1,0 +1,242 @@
+[
+  {
+    "name": "single_user_default_effort",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello, world!\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hello, world!<|assistant|><think>"
+  },
+  {
+    "name": "effort_low_top_level",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Brief answer.\"}],\"reasoning_effort\":\"low\"}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>Brief answer.<|assistant|><think>"
+  },
+  {
+    "name": "effort_high_top_level",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Detailed answer.\"}],\"reasoning_effort\":\"high\"}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: High<|user|>Detailed answer.<|assistant|><think>"
+  },
+  {
+    "name": "effort_max_explicit",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Deep analysis.\"}],\"reasoning_effort\":\"max\"}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Deep analysis.<|assistant|><think>"
+  },
+  {
+    "name": "effort_unknown_falls_back_to_max",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Fallback.\"}],\"reasoning_effort\":\"xhigh\"}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Fallback.<|assistant|><think>"
+  },
+  {
+    "name": "effort_case_sensitive_falls_back_to_max",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Case check.\"}],\"reasoning_effort\":\"Low\"}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Case check.<|assistant|><think>"
+  },
+  {
+    "name": "effort_kwargs_overrides_top_level",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Precedence.\"}],\"reasoning_effort\":\"high\",\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"}}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>Precedence.<|assistant|><think>"
+  },
+  {
+    "name": "effort_null_kwarg_uses_top_level",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Null kwarg.\"}],\"reasoning_effort\":\"low\",\"chat_template_kwargs\":{\"reasoning_effort\":null}}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>Null kwarg.<|assistant|><think>"
+  },
+  {
+    "name": "no_generation_prompt",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Continuation\"}],\"add_generation_prompt\":false}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Continuation"
+  },
+  {
+    "name": "explicit_generation_prompt_true",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"With opener\"}],\"add_generation_prompt\":true}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>With opener<|assistant|><think>"
+  },
+  {
+    "name": "enable_thinking_false_still_opens_think",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Still thinks\"}],\"enable_thinking\":false,\"chat_template_kwargs\":{\"enable_thinking\":false}}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Still thinks<|assistant|><think>"
+  },
+  {
+    "name": "system_only_no_gen_prompt",
+    "request_json": "{\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful.\"}],\"add_generation_prompt\":false}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>You are helpful."
+  },
+  {
+    "name": "leading_two_system_messages",
+    "request_json": "{\"messages\":[{\"role\":\"system\",\"content\":\"Rule one.\"},{\"role\":\"system\",\"content\":\"Rule two.\"},{\"role\":\"user\",\"content\":\"Go.\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>Rule one.<|system|>Rule two.<|user|>Go.<|assistant|><think>"
+  },
+  {
+    "name": "interleaved_mid_conversation_system",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"First\"},{\"role\":\"assistant\",\"content\":\"Ack\",\"reasoning_content\":\"ok\"},{\"role\":\"system\",\"content\":\"Mode switch\"},{\"role\":\"user\",\"content\":\"Second\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>First<|assistant|><think>ok</think>Ack<|system|>Mode switch<|user|>Second<|assistant|><think>"
+  },
+  {
+    "name": "user_null_and_empty_content",
+    "request_json": "{\"messages\":[{\"role\":\"system\",\"content\":null},{\"role\":\"user\",\"content\":\"\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|><|user|><|assistant|><think>"
+  },
+  {
+    "name": "user_whitespace_preserved_verbatim",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"  indented line\\nsecond line  \\n\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>  indented line\nsecond line  \n<|assistant|><think>"
+  },
+  {
+    "name": "assistant_reasoning_preserved_untrimmed",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Q1\"},{\"role\":\"assistant\",\"reasoning_content\":\"\\n  step 1\\nstep 2  \\n\",\"content\":\"  Answer 1  \"},{\"role\":\"user\",\"content\":\"Q2\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Q1<|assistant|><think>\n  step 1\nstep 2  \n</think>Answer 1<|user|>Q2<|assistant|><think>"
+  },
+  {
+    "name": "assistant_no_reasoning_emits_empty_think",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Q1\"},{\"role\":\"assistant\",\"content\":\"Direct\"},{\"role\":\"user\",\"content\":\"Q2\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Q1<|assistant|><think></think>Direct<|user|>Q2<|assistant|><think>"
+  },
+  {
+    "name": "assistant_empty_string_reasoning_overrides_inline_think",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Q1\"},{\"role\":\"assistant\",\"reasoning_content\":\"\",\"content\":\"<think>ignored</think>kept\"},{\"role\":\"user\",\"content\":\"Q2\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Q1<|assistant|><think></think><think>ignored</think>kept<|user|>Q2<|assistant|><think>"
+  },
+  {
+    "name": "assistant_inline_think_extracted_when_reasoning_absent",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Q1\"},{\"role\":\"assistant\",\"content\":\"<think>inline thought</think>\\n\\n  final text  \"},{\"role\":\"user\",\"content\":\"Q2\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Q1<|assistant|><think>inline thought</think>final text<|user|>Q2<|assistant|><think>"
+  },
+  {
+    "name": "assistant_nested_inline_think_matches_jinja_split",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Q1\"},{\"role\":\"assistant\",\"content\":\"pre<think>outer<think>inner</think>mid</think>  post  \"},{\"role\":\"user\",\"content\":\"Q2\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Q1<|assistant|><think>inner</think>post<|user|>Q2<|assistant|><think>"
+  },
+  {
+    "name": "assistant_whitespace_only_content_omitted",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Q1\"},{\"role\":\"assistant\",\"reasoning_content\":\"quiet\",\"content\":\"   \\t\\n\\u000b\\u000c\\u001c\\u3000  \"},{\"role\":\"user\",\"content\":\"Q2\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Q1<|assistant|><think>quiet</think><|user|>Q2<|assistant|><think>"
+  },
+  {
+    "name": "clear_thinking_true_clears_before_last_user_keeps_after",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Q1\"},{\"role\":\"assistant\",\"reasoning_content\":\"old_r\",\"content\":\"A1\"},{\"role\":\"user\",\"content\":\"Q2\"},{\"role\":\"assistant\",\"reasoning_content\":\"new_r\",\"content\":\"A2\"}],\"clear_thinking\":true,\"add_generation_prompt\":false}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Q1<|assistant|><think></think>A1<|user|>Q2<|assistant|><think>new_r</think>A2"
+  },
+  {
+    "name": "clear_thinking_kwargs_overrides_top_level",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Q1\"},{\"role\":\"assistant\",\"reasoning_content\":\"r1\",\"content\":\"A1\"},{\"role\":\"user\",\"content\":\"Q2\"}],\"clear_thinking\":false,\"chat_template_kwargs\":{\"clear_thinking\":true}}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Q1<|assistant|><think></think>A1<|user|>Q2<|assistant|><think>"
+  },
+  {
+    "name": "clear_thinking_with_no_user_messages_keeps_all",
+    "request_json": "{\"messages\":[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"assistant\",\"reasoning_content\":\"kept_r\",\"content\":\"A1\"}],\"clear_thinking\":true,\"add_generation_prompt\":false}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>sys<|assistant|><think>kept_r</think>A1"
+  },
+  {
+    "name": "content_parts_text_and_bare_strings",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Part A \"},\"bare B\",{\"type\":\"text\",\"text\":\" Part C\"}]}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Part A bare B Part C<|assistant|><think>"
+  },
+  {
+    "name": "content_parts_image_and_image_url",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\"},{\"type\":\"text\",\"text\":\"Compare with \"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.invalid/a.png\"}}]}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|><|begin_of_image|><|image|><|end_of_image|>Compare with <|begin_of_image|><|image|><|end_of_image|><|assistant|><think>"
+  },
+  {
+    "name": "content_parts_video_and_audio_variants",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"v\"}},{\"type\":\"audio\"},{\"type\":\"audio_url\"},{\"type\":\"input_audio\"},{\"type\":\"text\",\"text\":\"Describe.\"}]}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|><|begin_of_video|><|video|><|end_of_video|><|begin_of_video|><|video|><|end_of_video|><|begin_of_audio|><|end_of_audio|><|begin_of_audio|><|end_of_audio|><|begin_of_audio|><|end_of_audio|>Describe.<|assistant|><think>"
+  },
+  {
+    "name": "content_parts_unknown_item_and_missing_or_null_text",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\"},{\"type\":\"text\",\"text\":null},{\"type\":\"custom_ignored\",\"data\":1},{\"type\":\"text\",\"text\":\"tail\"}]}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Nonetail<|assistant|><think>"
+  },
+  {
+    "name": "empty_tools_array_omits_tools_system_block",
+    "request_json": "{\"tools\":[],\"messages\":[{\"role\":\"user\",\"content\":\"No tools block.\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>No tools block.<|assistant|><think>"
+  },
+  {
+    "name": "single_tool_preserves_insertion_key_order_and_strips_strict",
+    "request_json": "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_span\",\"description\":\"Reads UTF-8 café 🌍 lines\",\"strict\":true,\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"default\":0},\"ratio\":{\"type\":\"number\",\"default\":1.0}},\"required\":[\"path\"],\"additionalProperties\":false}}}],\"messages\":[{\"role\":\"user\",\"content\":\"Read Cargo.toml\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"read_span\", \"description\": \"Reads UTF-8 café 🌍 lines\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"offset\": {\"type\": \"integer\", \"default\": 0}, \"ratio\": {\"type\": \"number\", \"default\": 1.0}}, \"required\": [\"path\"], \"additionalProperties\": false}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Read Cargo.toml<|assistant|><think>"
+  },
+  {
+    "name": "bare_tool_without_function_wrapper",
+    "request_json": "{\"tools\":[{\"zelda_first\":true,\"name\":\"bare_tool\",\"alpha_second\":[1,2,3],\"defer_loading\":false,\"strict\":false}],\"messages\":[{\"role\":\"user\",\"content\":\"Call bare_tool\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"zelda_first\": true, \"name\": \"bare_tool\", \"alpha_second\": [1, 2, 3]}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Call bare_tool<|assistant|><think>"
+  },
+  {
+    "name": "multiple_tools_with_one_deferred",
+    "request_json": "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"active_a\",\"description\":\"First\",\"defer_loading\":false}},{\"type\":\"function\",\"function\":{\"name\":\"hidden_b\",\"description\":\"Deferred\",\"defer_loading\":true}},{\"type\":\"function\",\"function\":{\"name\":\"active_c\",\"description\":\"Third\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"List active\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"active_a\", \"description\": \"First\"}\n{\"name\": \"active_c\", \"description\": \"Third\"}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>List active<|assistant|><think>"
+  },
+  {
+    "name": "all_tools_deferred_emits_empty_tools_tags",
+    "request_json": "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"deferred_only\",\"defer_loading\":true,\"strict\":true,\"parameters\":{\"type\":\"object\"}}}],\"messages\":[{\"role\":\"user\",\"content\":\"Search tools\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Search tools<|assistant|><think>"
+  },
+  {
+    "name": "tools_with_python_float_formatting_edges",
+    "request_json": "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"num_fmt\",\"parameters\":{\"type\":\"object\",\"properties\":{\"zero\":{\"default\":0.0},\"neg_zero\":{\"default\":-0.0},\"big_fixed\":{\"default\":1000000000000000.0},\"sci_pos\":{\"default\":1e16},\"small_fixed\":{\"default\":0.0001},\"sci_neg\":{\"default\":1e-5},\"tiny\":{\"default\":1e-100}}}}}],\"messages\":[{\"role\":\"user\",\"content\":\"Check floats\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"num_fmt\", \"parameters\": {\"type\": \"object\", \"properties\": {\"zero\": {\"default\": 0.0}, \"neg_zero\": {\"default\": -0.0}, \"big_fixed\": {\"default\": 1000000000000000.0}, \"sci_pos\": {\"default\": 1e+16}, \"small_fixed\": {\"default\": 0.0001}, \"sci_neg\": {\"default\": 1e-05}, \"tiny\": {\"default\": 1e-100}}}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Check floats<|assistant|><think>"
+  },
+  {
+    "name": "assistant_tool_call_string_vs_typed_arguments_order_preserved",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Run\"},{\"role\":\"assistant\",\"reasoning_content\":\"Calling tool\",\"content\":\"Running now:\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":{\"query\":\"rust async\\nline2\",\"limit\":10,\"exact\":true,\"tags\":[\"a\",\"b\"],\"meta\":{\"z\":1,\"a\":\"雪\"},\"nothing\":null}}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"found 2\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Run<|assistant|><think>Calling tool</think>Running now:<tool_call>search<arg_key>query</arg_key><arg_value>rust async\nline2</arg_value><arg_key>limit</arg_key><arg_value>10</arg_value><arg_key>exact</arg_key><arg_value>true</arg_value><arg_key>tags</arg_key><arg_value>[\"a\", \"b\"]</arg_value><arg_key>meta</arg_key><arg_value>{\"z\": 1, \"a\": \"雪\"}</arg_value><arg_key>nothing</arg_key><arg_value>null</arg_value></tool_call><|observation|><tool_response>found 2</tool_response><|assistant|><think>"
+  },
+  {
+    "name": "assistant_tool_call_json_string_arguments_order_preserved",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Run\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"second_key\\\": 42, \\\"first_key\\\": \\\"raw\\\\nvalue\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"edited\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Run<|assistant|><think></think><tool_call>edit<arg_key>second_key</arg_key><arg_value>42</arg_value><arg_key>first_key</arg_key><arg_value>raw\nvalue</arg_value></tool_call><|observation|><tool_response>edited</tool_response><|assistant|><think>"
+  },
+  {
+    "name": "assistant_parallel_tool_calls_and_zero_arg_call",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Check both\"},{\"role\":\"assistant\",\"reasoning_content\":\"Two calls\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"{}\"}},{\"id\":\"c2\",\"name\":\" bare_fn_no_wrapper \",\"arguments\":{}}]}],\"add_generation_prompt\":false}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Check both<|assistant|><think>Two calls</think><tool_call>ping</tool_call><tool_call> bare_fn_no_wrapper </tool_call>"
+  },
+  {
+    "name": "assistant_empty_tool_calls_array",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"reasoning_content\":\"none\",\"content\":\"Hello\",\"tool_calls\":[]},{\"role\":\"user\",\"content\":\"Thanks\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hi<|assistant|><think>none</think>Hello<|user|>Thanks<|assistant|><think>"
+  },
+  {
+    "name": "tool_run_reordered_to_match_assistant_tool_calls",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Fetch three\"},{\"role\":\"assistant\",\"reasoning_content\":\"parallel\",\"content\":null,\"tool_calls\":[{\"id\":\"id_alpha\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":{\"k\":\"a\"}}},{\"id\":\"id_beta\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":{\"k\":\"b\"}}},{\"id\":\"id_gamma\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":{\"k\":\"c\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"id_gamma\",\"content\":\"res_gamma\"},{\"role\":\"tool\",\"id\":\"id_alpha\",\"content\":\"res_alpha\"},{\"role\":\"tool\",\"tool_call_id\":\"id_beta\",\"content\":\"res_beta\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Fetch three<|assistant|><think>parallel</think><tool_call>f<arg_key>k</arg_key><arg_value>a</arg_value></tool_call><tool_call>f<arg_key>k</arg_key><arg_value>b</arg_value></tool_call><tool_call>f<arg_key>k</arg_key><arg_value>c</arg_value></tool_call><|observation|><tool_response>res_alpha</tool_response><tool_response>res_beta</tool_response><tool_response>res_gamma</tool_response><|assistant|><think>"
+  },
+  {
+    "name": "tool_run_subset_reordered_when_fewer_results_than_calls",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Partial\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c_2\",\"function\":{\"name\":\"f2\",\"arguments\":{}}},{\"id\":\"c_1\",\"function\":{\"name\":\"f1\",\"arguments\":{}}},{\"id\":\"c_3\",\"function\":{\"name\":\"f3\",\"arguments\":{}}}]},{\"role\":\"tool\",\"tool_call_id\":\"c_3\",\"content\":\"out_3\"},{\"role\":\"tool\",\"tool_call_id\":\"c_2\",\"content\":\"out_2\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Partial<|assistant|><think></think><tool_call>f2</tool_call><tool_call>f1</tool_call><tool_call>f3</tool_call><|observation|><tool_response>out_2</tool_response><tool_response>out_3</tool_response><|assistant|><think>"
+  },
+  {
+    "name": "tool_run_unsorted_when_missing_id",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Missing id\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"f1\",\"arguments\":{}}},{\"id\":\"c2\",\"function\":{\"name\":\"f2\",\"arguments\":{}}}]},{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"second_stays_first\"},{\"role\":\"tool\",\"content\":\"missing_id_second\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Missing id<|assistant|><think></think><tool_call>f1</tool_call><tool_call>f2</tool_call><|observation|><tool_response>second_stays_first</tool_response><tool_response>missing_id_second</tool_response><|assistant|><think>"
+  },
+  {
+    "name": "tool_run_unsorted_when_duplicate_result_id",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Dup result\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"f1\",\"arguments\":{}}},{\"id\":\"c2\",\"function\":{\"name\":\"f2\",\"arguments\":{}}}]},{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"first_c2\"},{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"dup_c2\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Dup result<|assistant|><think></think><tool_call>f1</tool_call><tool_call>f2</tool_call><|observation|><tool_response>first_c2</tool_response><tool_response>dup_c2</tool_response><|assistant|><think>"
+  },
+  {
+    "name": "tool_run_unsorted_when_unknown_result_id",
+    "request_json": "{\"messages\":[{\"role\":\"user\",\"content\":\"Unknown id\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"f1\",\"arguments\":{}}}]},{\"role\":\"tool\",\"tool_call_id\":\"c_other\",\"content\":\"stranger\"},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"known\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Unknown id<|assistant|><think></think><tool_call>f1</tool_call><|observation|><tool_response>stranger</tool_response><tool_response>known</tool_response><|assistant|><think>"
+  },
+  {
+    "name": "tool_run_unsorted_when_not_preceded_by_assistant",
+    "request_json": "{\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"orphan_1\"},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"orphan_2\"},{\"role\":\"user\",\"content\":\"After orphan tools\"}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|observation|><tool_response>orphan_1</tool_response><tool_response>orphan_2</tool_response><|user|>After orphan tools<|assistant|><think>"
+  },
+  {
+    "name": "tool_list_of_outputs_reordered_across_and_within_messages",
+    "request_json": "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"dyn_tool\",\"description\":\"Loaded dynamically\",\"defer_loading\":true,\"strict\":true}}],\"messages\":[{\"role\":\"user\",\"content\":\"Multi output\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"t1\",\"function\":{\"name\":\"a\",\"arguments\":{}}},{\"id\":\"t2\",\"function\":{\"name\":\"b\",\"arguments\":{}}},{\"id\":\"t3\",\"function\":{\"name\":\"c\",\"arguments\":{}}}]},{\"role\":\"tool\",\"content\":[{\"id\":\"t3\",\"output\":[{\"type\":\"text\",\"text\":\"out3 \"},{\"type\":\"image\"}]},{\"tool_call_id\":\"t1\",\"output\":[{\"type\":\"tool_reference\",\"name\":\"dyn_tool\"}]}]},{\"role\":\"tool\",\"content\":[{\"id\":\"t2\",\"output\":null}]}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Multi output<|assistant|><think></think><tool_call>a</tool_call><tool_call>b</tool_call><tool_call>c</tool_call><|observation|><tool_response><tools>\n{\"name\": \"dyn_tool\", \"description\": \"Loaded dynamically\"}\n</tools></tool_response><tool_response></tool_response><tool_response>out3 <|begin_of_image|><|image|><|end_of_image|></tool_response><|assistant|><think>"
+  },
+  {
+    "name": "tool_reference_top_level_content_loads_matching_tools_in_ref_order",
+    "request_json": "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"t_one\",\"defer_loading\":true,\"description\":\"one\"}},{\"type\":\"function\",\"function\":{\"name\":\"t_two\",\"defer_loading\":true,\"strict\":false,\"description\":\"two\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"Find tools\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"s1\",\"function\":{\"name\":\"tool_search\",\"arguments\":{\"q\":\"t\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"s1\",\"content\":[{\"type\":\"tool_reference\",\"name\":\"t_two\"},{\"type\":\"tool_reference\",\"name\":\"missing_ignored\"},{\"type\":\"tool_reference\",\"name\":\"t_one\"}]}]}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Find tools<|assistant|><think></think><tool_call>tool_search<arg_key>q</arg_key><arg_value>t</arg_value></tool_call><|observation|><tool_response><tools>\n{\"name\": \"t_two\", \"description\": \"two\"}\n{\"name\": \"t_one\", \"description\": \"one\"}\n</tools></tool_response><|assistant|><think>"
+  },
+  {
+    "name": "multi_turn_clear_thinking_after_tool_observation",
+    "request_json": "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"calc\",\"parameters\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}}}}}],\"messages\":[{\"role\":\"system\",\"content\":\"Use calc.\"},{\"role\":\"user\",\"content\":\"2+2\"},{\"role\":\"assistant\",\"reasoning_content\":\"old turn thought\",\"content\":null,\"tool_calls\":[{\"id\":\"k1\",\"function\":{\"name\":\"calc\",\"arguments\":{\"expr\":\"2+2\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"k1\",\"content\":\"4\"},{\"role\":\"assistant\",\"reasoning_content\":\"old final thought\",\"content\":\"It is 4.\"},{\"role\":\"user\",\"content\":\"And 4*5?\"},{\"role\":\"assistant\",\"reasoning_content\":\"current turn thought\",\"content\":null,\"tool_calls\":[{\"id\":\"k2\",\"function\":{\"name\":\"calc\",\"arguments\":{\"expr\":\"4*5\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"k2\",\"content\":\"20\"}],\"clear_thinking\":true,\"reasoning_effort\":\"high\"}",
+    "expected": "[gMASK]<sop><|system|>Reasoning Effort: High<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"calc\", \"parameters\": {\"type\": \"object\", \"properties\": {\"expr\": {\"type\": \"string\"}}}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|system|>Use calc.<|user|>2+2<|assistant|><think></think><tool_call>calc<arg_key>expr</arg_key><arg_value>2+2</arg_value></tool_call><|observation|><tool_response>4</tool_response><|assistant|><think></think>It is 4.<|user|>And 4*5?<|assistant|><think>current turn thought</think><tool_call>calc<arg_key>expr</arg_key><arg_value>4*5</arg_value></tool_call><|observation|><tool_response>20</tool_response><|assistant|><think>"
+  }
+]

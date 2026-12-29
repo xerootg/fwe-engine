@@ -65,21 +65,72 @@ fn chain_hash_hex(h: u64) -> String {
 }
 
 /// The chain's seed record (`§Seed record`): everything but the messages that changes
-/// how a request renders. `tools` is the request's tool-definition array verbatim; the
-/// generation-prompt switch renders the assistant opener after the last message.
+/// how a request renders. On `glm5-next`, whose Jinja template iterates `tools` keys in
+/// insertion order, JSON objects inside `tools` are encoded as `[key, value]` pair arrays
+/// so key reorderings produce distinct seeds while canonical number validation still runs.
 fn seed_record(
     template: &str,
     request: &ChatCompletionRequest,
     rendered: &RenderedChatPrompt,
 ) -> Value {
+    let tools = match (template, &request.tools) {
+        (_, None) => Value::Null,
+        ("glm5-next", Some(tools)) => Value::Array(
+            tools
+                .iter()
+                .map(crate::chat::ChatJson::to_ordered_key_tree)
+                .collect(),
+        ),
+        (_, Some(_)) => request.tools_as_values().map_or(Value::Null, Value::Array),
+    };
     json!({
         "add_generation_prompt": rendered.render_flags.add_generation_prompt,
         "enable_thinking": rendered.render_flags.enable_thinking,
         "preserve_thinking": rendered.render_flags.preserve_thinking,
         "reasoning_effort": rendered.render_flags.reasoning_effort.map(ReasoningEffort::as_str),
         "template": template,
-        "tools": request.tools,
+        "tools": tools,
     })
+}
+
+/// Preserves insertion key order on object-typed `tool_calls[].arguments` when hashing a
+/// `glm5-next` message element (string-typed OpenAI `arguments` already carry their exact
+/// character order). Leaves `chatml` message elements untouched.
+fn message_for_chain(template: &str, typed: &ChatMessage, raw: &Value) -> Value {
+    if template != "glm5-next" {
+        return raw.clone();
+    }
+    let Some(ref typed_calls) = typed.tool_calls else {
+        return raw.clone();
+    };
+    let has_object_args = typed_calls.iter().any(|tc| {
+        let args = tc
+            .function
+            .as_ref()
+            .and_then(|f| f.arguments.as_ref())
+            .or(tc.arguments.as_ref());
+        matches!(args, Some(crate::chat::ChatJson::Object(_)))
+    });
+    if !has_object_args {
+        return raw.clone();
+    }
+    let mut cloned = raw.clone();
+    if let Some(raw_calls) = cloned.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        for (tc, raw_tc) in typed_calls.iter().zip(raw_calls.iter_mut()) {
+            if let Some(ref func) = tc.function {
+                if let Some(args @ crate::chat::ChatJson::Object(_)) = func.arguments.as_ref()
+                    && let Some(raw_fn) = raw_tc.get_mut("function").and_then(Value::as_object_mut)
+                {
+                    raw_fn.insert("arguments".to_owned(), args.to_ordered_key_tree());
+                }
+            } else if let Some(args @ crate::chat::ChatJson::Object(_)) = tc.arguments.as_ref()
+                && let Some(raw_obj) = raw_tc.as_object_mut()
+            {
+                raw_obj.insert("arguments".to_owned(), args.to_ordered_key_tree());
+            }
+        }
+    }
+    cloned
 }
 
 /// A message-boundary identity: `hashes[i]` identifies chain elements `0..=i`
@@ -113,6 +164,9 @@ pub(super) struct ChainRequest {
     request: ChatCompletionRequest,
     segments: Vec<PromptSegment>,
     chain: PrefixChain,
+    /// Whether the request rendered with `add_generation_prompt: true`; requests without
+    /// the generation prompt never publish a resident chain (`§Seed record`).
+    add_generation_prompt: bool,
     /// Segments wholly within the request's messages: `segments[..boundary_segments]`.
     boundary_segments: usize,
     /// The prompt tokens of `segments[..boundary_segments]`.
@@ -170,9 +224,17 @@ impl ChainRequest {
         let mut tokens = Vec::with_capacity(groups.len());
         for group in groups {
             let element = if rendered.chain_element_of[group.start] == 0 {
-                Value::Array(raw_messages[group.clone()].to_vec())
+                Value::Array(
+                    group
+                        .clone()
+                        .map(|i| {
+                            message_for_chain(template, &request.messages[i], &raw_messages[i])
+                        })
+                        .collect(),
+                )
             } else {
-                raw_messages[group.start].clone()
+                let i = group.start;
+                message_for_chain(template, &request.messages[i], &raw_messages[i])
             };
             h = chain_step(salt, h, &element).ok()?;
             hashes.push(h);
@@ -184,6 +246,7 @@ impl ChainRequest {
             request,
             segments: rendered.segments.clone(),
             chain: PrefixChain { hashes, tokens },
+            add_generation_prompt: rendered.render_flags.add_generation_prompt,
             boundary_segments,
             boundary_prompt,
         })
@@ -209,7 +272,7 @@ impl ChainRequest {
         turn: &Value,
         committed: &[u32],
     ) -> Option<ResidentPrefix> {
-        if committed.is_empty() {
+        if committed.is_empty() || !self.add_generation_prompt {
             return None;
         }
         let message: ChatMessage = serde_json::from_value(turn.clone()).ok()?;

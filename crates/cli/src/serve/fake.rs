@@ -270,8 +270,18 @@ impl FakeEngine {
         step: Duration,
         capacity: usize,
     ) -> Result<(Self, Arc<FakeLog>), Box<dyn std::error::Error>> {
+        Self::with_tokenizer(script, step, capacity, test_tokenizer()?)
+    }
+
+    /// Replays `script` using `tokenizer` so non-ChatML dialects exercise `FakeEngine`'s
+    /// committed-token prefix tracking against their own vocabulary.
+    pub(super) fn with_tokenizer(
+        script: Vec<&'static str>,
+        step: Duration,
+        capacity: usize,
+        tokenizer: BpeTokenizer,
+    ) -> Result<(Self, Arc<FakeLog>), Box<dyn std::error::Error>> {
         let log = Arc::new(FakeLog::default());
-        let tokenizer = test_tokenizer()?;
         Ok((
             Self {
                 script,
