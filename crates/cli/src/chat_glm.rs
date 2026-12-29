@@ -23,16 +23,23 @@
 //!   `boolean`), or arrays of strings and content-part objects (whose `type`, and `text`
 //!   when `type == "text"`, must be `string` or `null`); object-valued `output`, other
 //!   `output` array element types, non-string `type`/`text`, and array- or object-valued
-//!   `tool_call_id`/`id` fields return `400` rather than formatting Python `repr` or
-//!   depending on unhashed object key order.
+//!   `tool_call_id` (or `id` when `tool_call_id` is absent or falsy) return `400` rather
+//!   than formatting Python `repr` or depending on unhashed object key order.
+//! - Rendered prompts are capped at [`MAX_RENDERED_PROMPT_BYTES`] (`32 MiB`) so repeated
+//!   `tool_reference` expansions cannot amplify a bounded HTTP body into unbounded memory.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::chat::{
     ChatCompletionRequest, ChatJson, ChatMessage, ContentPart, IncomingToolCall, MessageContent,
     PromptSegment, ReasoningEffort, RenderFlags, RenderedChatPrompt, extract_tool_schemas_ordered,
-    push_literal, template_trim,
+    template_trim,
 };
+
+/// Upper bound on total rendered prompt bytes for a single chat request (`32 MiB`, twice
+/// the HTTP `16 MiB` request-body limit), preventing `tool_reference` expansion from
+/// amplifying a small request into unbounded memory.
+const MAX_RENDERED_PROMPT_BYTES: usize = 32 * 1024 * 1024;
 
 const HEADER_PREFIX: &str = concat!("[", "gMASK", "]<", "sop", "><|", "system", "|>");
 const ROLE_SYSTEM: &str = concat!("<|", "system", "|>");
@@ -79,35 +86,103 @@ You are provided with function signatures within <tools></tools> XML tags:\n\
 const TOOLS_EPILOGUE_PREFIX: &str = "</tools>\n\n\
 For each function call, output the function name and arguments within the following XML format:\n";
 
-/// Starts a fresh `parse_special: true` segment for a role opener (`<|system|>`,
-/// `<|user|>`, `<|assistant|>`, `<|observation|>`) so a message's opener never merges
-/// into the preceding message's closing segment across a `message_end_segments` boundary.
-fn push_role_opener(segs: &mut Vec<PromptSegment>, role_tag: &str) {
-    if role_tag.is_empty() {
-        return;
-    }
-    segs.push(PromptSegment {
-        text: role_tag.to_owned(),
-        parse_special: true,
-    });
+/// Accumulates [`PromptSegment`]s while enforcing [`MAX_RENDERED_PROMPT_BYTES`] across the
+/// entire prompt render.
+struct PromptBuilder {
+    segs: Vec<PromptSegment>,
+    total_bytes: usize,
 }
 
-/// Appends an added template delimiter (`<think>`, `</think>`, `<tool_call>`, media
-/// placeholders, etc.) with `parse_special: true` inside the current message block.
-fn push_added_tag(segs: &mut Vec<PromptSegment>, tag: &str) {
-    if tag.is_empty() {
-        return;
+impl PromptBuilder {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            segs: Vec::with_capacity(cap),
+            total_bytes: 0,
+        }
     }
-    if let Some(last) = segs.last_mut()
-        && last.parse_special
-    {
-        last.text.push_str(tag);
-        return;
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.segs.len()
     }
-    segs.push(PromptSegment {
-        text: tag.to_owned(),
-        parse_special: true,
-    });
+
+    /// Verifies that adding `extra` more bytes would stay within [`MAX_RENDERED_PROMPT_BYTES`]
+    /// without mutating `self.total_bytes` (used to guard intermediate `String` buffers
+    /// before growing them).
+    #[inline]
+    fn check_extra(&self, extra: usize) -> Result<(), String> {
+        if self
+            .total_bytes
+            .checked_add(extra)
+            .is_none_or(|n| n > MAX_RENDERED_PROMPT_BYTES)
+        {
+            return Err(format!(
+                "rendered prompt exceeds {MAX_RENDERED_PROMPT_BYTES}-byte limit"
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn charge(&mut self, bytes: usize) -> Result<(), String> {
+        self.check_extra(bytes)?;
+        self.total_bytes += bytes;
+        Ok(())
+    }
+
+    /// Starts a fresh `parse_special: true` segment for a role opener (`<|system|>`,
+    /// `<|user|>`, `<|assistant|>`, `<|observation|>`) so a message's opener never merges
+    /// into the preceding message's closing segment across a `message_end_segments` boundary.
+    fn push_role_opener(&mut self, role_tag: &str) -> Result<(), String> {
+        if role_tag.is_empty() {
+            return Ok(());
+        }
+        self.charge(role_tag.len())?;
+        self.segs.push(PromptSegment {
+            text: role_tag.to_owned(),
+            parse_special: true,
+        });
+        Ok(())
+    }
+
+    /// Appends an added template delimiter (`<think>`, `</think>`, `<tool_call>`, media
+    /// placeholders, etc.) with `parse_special: true` inside the current message block.
+    fn push_added_tag(&mut self, tag: &str) -> Result<(), String> {
+        if tag.is_empty() {
+            return Ok(());
+        }
+        self.charge(tag.len())?;
+        if let Some(last) = self.segs.last_mut()
+            && last.parse_special
+        {
+            last.text.push_str(tag);
+            return Ok(());
+        }
+        self.segs.push(PromptSegment {
+            text: tag.to_owned(),
+            parse_special: true,
+        });
+        Ok(())
+    }
+
+    /// Appends untrusted payload text with `parse_special: false`.
+    fn push_literal(&mut self, text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.charge(text.len())?;
+        if let Some(last) = self.segs.last_mut()
+            && !last.parse_special
+        {
+            last.text.push_str(text);
+            return Ok(());
+        }
+        self.segs.push(PromptSegment {
+            text: text.to_owned(),
+            parse_special: false,
+        });
+        Ok(())
+    }
 }
 
 /// Resolves `reasoning_effort` per `chat_template.jinja` line 2:
@@ -176,24 +251,27 @@ fn format_tool_to_json(members: &[(String, ChatJson)]) -> String {
 /// Appends `visible_text(content)` (`chat_template.jinja` lines 57-75) for a message's
 /// `content`, keeping plain text in `parse_special: false` segments and media markers in
 /// `parse_special: true` segments.
-fn append_visible_message_content(segs: &mut Vec<PromptSegment>, content: Option<&MessageContent>) {
+fn append_visible_message_content(
+    out: &mut PromptBuilder,
+    content: Option<&MessageContent>,
+) -> Result<(), String> {
     match content {
         None => {}
-        Some(MessageContent::Text(s)) => push_literal(segs, s),
+        Some(MessageContent::Text(s)) => out.push_literal(s)?,
         Some(MessageContent::Parts(parts)) => {
             for part in parts {
                 match part {
-                    ContentPart::Text(s) => push_literal(segs, s),
+                    ContentPart::Text(s) => out.push_literal(s)?,
                     ContentPart::Object { kind, text, .. } => match kind.as_deref() {
                         Some("text") => match text {
                             None => {}
-                            Some(None) => push_literal(segs, "None"),
-                            Some(Some(s)) => push_literal(segs, s),
+                            Some(None) => out.push_literal("None")?,
+                            Some(Some(s)) => out.push_literal(s)?,
                         },
-                        Some("image" | "image_url") => push_added_tag(segs, IMAGE_PLACEHOLDER),
-                        Some("video" | "video_url") => push_added_tag(segs, VIDEO_PLACEHOLDER),
+                        Some("image" | "image_url") => out.push_added_tag(IMAGE_PLACEHOLDER)?,
+                        Some("video" | "video_url") => out.push_added_tag(VIDEO_PLACEHOLDER)?,
                         Some("audio" | "audio_url" | "input_audio") => {
-                            push_added_tag(segs, AUDIO_PLACEHOLDER);
+                            out.push_added_tag(AUDIO_PLACEHOLDER)?;
                         }
                         _ => {}
                     },
@@ -201,6 +279,7 @@ fn append_visible_message_content(segs: &mut Vec<PromptSegment>, content: Option
             }
         }
     }
+    Ok(())
 }
 
 /// Appends `visible_text(value)` for `tr.output` inside a multi-output `tool` message.
@@ -209,27 +288,24 @@ fn append_visible_message_content(segs: &mut Vec<PromptSegment>, content: Option
 /// while also allowing scalar `bool` / `number` / `string` / `null` outputs; rejects
 /// object-valued outputs and non-string `text` fields so rendering never emits Python
 /// `repr` or depends on unhashed object key order.
-fn append_visible_json(
-    segs: &mut Vec<PromptSegment>,
-    value: Option<&ChatJson>,
-) -> Result<(), String> {
+fn append_visible_json(out: &mut PromptBuilder, value: Option<&ChatJson>) -> Result<(), String> {
     let Some(value) = value else {
         return Ok(());
     };
     match value {
         ChatJson::Null => {}
-        ChatJson::String(s) => push_literal(segs, s),
-        ChatJson::Bool(true) => push_literal(segs, "True"),
-        ChatJson::Bool(false) => push_literal(segs, "False"),
+        ChatJson::String(s) => out.push_literal(s)?,
+        ChatJson::Bool(true) => out.push_literal("True")?,
+        ChatJson::Bool(false) => out.push_literal("False")?,
         ChatJson::Number(_) => {
             let mut tmp = String::new();
             value.write_python_json(&mut tmp);
-            push_literal(segs, &tmp);
+            out.push_literal(&tmp)?;
         }
         ChatJson::Array(items) => {
             for item in items {
                 match item {
-                    ChatJson::String(s) => push_literal(segs, s),
+                    ChatJson::String(s) => out.push_literal(s)?,
                     ChatJson::Object(members) => {
                         let kind = match members.iter().find(|(k, _)| k == "type").map(|(_, v)| v) {
                             None | Some(ChatJson::Null) => None,
@@ -245,8 +321,8 @@ fn append_visible_json(
                             Some("text") => {
                                 match members.iter().find(|(k, _)| k == "text").map(|(_, v)| v) {
                                     None => {}
-                                    Some(ChatJson::Null) => push_literal(segs, "None"),
-                                    Some(ChatJson::String(s)) => push_literal(segs, s),
+                                    Some(ChatJson::Null) => out.push_literal("None")?,
+                                    Some(ChatJson::String(s)) => out.push_literal(s)?,
                                     Some(_) => {
                                         return Err(
                                             "tool output text part `text` must be a string or null"
@@ -255,10 +331,10 @@ fn append_visible_json(
                                     }
                                 }
                             }
-                            Some("image" | "image_url") => push_added_tag(segs, IMAGE_PLACEHOLDER),
-                            Some("video" | "video_url") => push_added_tag(segs, VIDEO_PLACEHOLDER),
+                            Some("image" | "image_url") => out.push_added_tag(IMAGE_PLACEHOLDER)?,
+                            Some("video" | "video_url") => out.push_added_tag(VIDEO_PLACEHOLDER)?,
                             Some("audio" | "audio_url" | "input_audio") => {
-                                push_added_tag(segs, AUDIO_PLACEHOLDER);
+                                out.push_added_tag(AUDIO_PLACEHOLDER)?;
                             }
                             _ => {}
                         }
@@ -402,85 +478,115 @@ fn is_tool_reference_json_array(val: &ChatJson) -> Option<&[ChatJson]> {
     is_ref.then_some(items)
 }
 
-/// Compares two optional [`ChatJson`] values using Python / Jinja2 `==` semantics:
-/// `None` (`Undefined`) equals only `None`, `bool` participates in numeric equality
-/// (`False == 0 == 0.0`, `True == 1 == 1.0`), and JSON objects compare key-order-insensitively
-/// (matching both Python `dict == dict` and RFC 8785 JCS message hashing).
-fn python_opt_json_eq(a: Option<&ChatJson>, b: Option<&ChatJson>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(va), Some(vb)) => python_json_eq(va, vb),
-        _ => false,
-    }
+/// Canonical equivalence key for Python / Jinja2 `==` over [`ChatJson`] values:
+/// - `Undefined` (`None`) equals only `Undefined`;
+/// - `bool` and numeric values share one domain (`False == 0 == 0.0 == -0.0`,
+///   `True == 1 == 1.0`, exact `i128` comparison against integral `f64` inside `±2^127`,
+///   and exact IEEE-754 bits for non-integral or larger `f64`);
+/// - JSON objects sort their unique `(key, canonical_value)` entries by key so comparison
+///   is key-order-insensitive (matching both Python `dict == dict` and RFC 8785 JCS).
+///
+/// Indexing tool names by [`ToolNameKey`] lets [`PreparedTools`] resolve every
+/// `tool_reference` in amortized `O(1)` time regardless of whether tool names are strings,
+/// absent, numbers, arrays, or nested objects.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ToolNameKey<'a> {
+    Undefined,
+    Null,
+    Int(i128),
+    FloatBits(u64),
+    Str(&'a str),
+    Array(Vec<ToolNameKey<'a>>),
+    Object(Vec<(&'a str, ToolNameKey<'a>)>),
 }
 
-fn python_json_eq(a: &ChatJson, b: &ChatJson) -> bool {
-    match (a, b) {
-        (ChatJson::Null, ChatJson::Null) => true,
-        (ChatJson::String(sa), ChatJson::String(sb)) => sa == sb,
-        (ChatJson::Bool(_) | ChatJson::Number(_), ChatJson::Bool(_) | ChatJson::Number(_)) => {
-            python_number_eq(a, b)
+impl<'a> ToolNameKey<'a> {
+    fn from_opt(value: Option<&'a ChatJson>) -> Self {
+        match value {
+            None => Self::Undefined,
+            Some(v) => Self::from_json(v),
         }
-        (ChatJson::Array(ia), ChatJson::Array(ib)) => {
-            ia.len() == ib.len() && ia.iter().zip(ib).all(|(x, y)| python_json_eq(x, y))
-        }
-        (ChatJson::Object(ma), ChatJson::Object(mb)) => {
-            if ma.len() != mb.len() {
-                return false;
-            }
-            let mut sa: Vec<(&str, &ChatJson)> = ma.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            let mut sb: Vec<(&str, &ChatJson)> = mb.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            sa.sort_unstable_by_key(|&(k, _)| k);
-            sb.sort_unstable_by_key(|&(k, _)| k);
-            sa.iter()
-                .zip(&sb)
-                .all(|((ka, va), (kb, vb))| ka == kb && python_json_eq(va, vb))
-        }
-        _ => false,
     }
-}
 
-fn python_number_eq(a: &ChatJson, b: &ChatJson) -> bool {
-    #[derive(Clone, Copy)]
-    enum PyNum {
-        I128(i128),
-        F64(f64),
-    }
-    let to_num = |v: &ChatJson| -> Option<PyNum> {
-        match v {
-            ChatJson::Bool(false) => Some(PyNum::I128(0)),
-            ChatJson::Bool(true) => Some(PyNum::I128(1)),
+    fn from_json(value: &'a ChatJson) -> Self {
+        match value {
+            ChatJson::Null => Self::Null,
+            ChatJson::Bool(false) => Self::Int(0),
+            ChatJson::Bool(true) => Self::Int(1),
             ChatJson::Number(n) => {
                 if let Some(u) = n.as_u64() {
-                    Some(PyNum::I128(i128::from(u)))
+                    Self::Int(i128::from(u))
                 } else if let Some(i) = n.as_i64() {
-                    Some(PyNum::I128(i128::from(i)))
+                    Self::Int(i128::from(i))
+                } else if let Some(f) = n.as_f64() {
+                    // Two powers of two bracket `i128` without precision loss (`2^127` is
+                    // exact in `f64`), and `-0.0 as i128 == 0`.
+                    if f.is_finite()
+                        && f.fract() == 0.0
+                        && (-170_141_183_460_469_231_731_687_303_715_884_105_728.0
+                            ..170_141_183_460_469_231_731_687_303_715_884_105_728.0)
+                            .contains(&f)
+                    {
+                        Self::Int(f as i128)
+                    } else {
+                        Self::FloatBits(f.to_bits())
+                    }
                 } else {
-                    n.as_f64().map(PyNum::F64)
+                    Self::Null
                 }
             }
-            _ => None,
+            ChatJson::String(s) => Self::Str(s.as_str()),
+            ChatJson::Array(items) => Self::Array(items.iter().map(Self::from_json).collect()),
+            ChatJson::Object(members) => {
+                let mut pairs: Vec<(&'a str, ToolNameKey<'a>)> = members
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), Self::from_json(v)))
+                    .collect();
+                pairs.sort_unstable_by_key(|&(k, _)| k);
+                Self::Object(pairs)
+            }
         }
-    };
-    let int_eq_float = |i: i128, f: f64| -> bool {
-        if !f.is_finite() || f.fract() != 0.0 {
-            return false;
+    }
+}
+
+/// Pre-unwrapped, name-indexed `tools` table for one prompt render, caching each tool's
+/// `tool_to_json` string on first use.
+struct PreparedTools<'a> {
+    unwrapped: Vec<&'a [(String, ChatJson)]>,
+    formatted: Vec<Option<String>>,
+    by_name: HashMap<ToolNameKey<'a>, Vec<usize>>,
+}
+
+impl<'a> PreparedTools<'a> {
+    fn new(tools: &'a [ChatJson]) -> Result<Self, String> {
+        let mut unwrapped = Vec::with_capacity(tools.len());
+        let mut by_name: HashMap<ToolNameKey<'a>, Vec<usize>> = HashMap::with_capacity(tools.len());
+        for (idx, tool) in tools.iter().enumerate() {
+            let members = unwrap_tool_object(tool)?;
+            let name = members.iter().find(|(k, _)| k == "name").map(|(_, v)| v);
+            by_name
+                .entry(ToolNameKey::from_opt(name))
+                .or_default()
+                .push(idx);
+            unwrapped.push(members);
         }
-        // Two powers of two bracket `i128` without precision loss (`2^127` is exact in `f64`).
-        if !(-170_141_183_460_469_231_731_687_303_715_884_105_728.0
-            ..170_141_183_460_469_231_731_687_303_715_884_105_728.0)
-            .contains(&f)
-        {
-            return false;
-        }
-        (f as i128) == i
-    };
-    match (to_num(a), to_num(b)) {
-        (Some(PyNum::I128(ia)), Some(PyNum::I128(ib))) => ia == ib,
-        (Some(PyNum::F64(fa)), Some(PyNum::F64(fb))) => fa == fb,
-        (Some(PyNum::I128(i)), Some(PyNum::F64(f)))
-        | (Some(PyNum::F64(f)), Some(PyNum::I128(i))) => int_eq_float(i, f),
-        _ => false,
+        Ok(Self {
+            formatted: vec![None; tools.len()],
+            unwrapped,
+            by_name,
+        })
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.unwrapped.is_empty()
+    }
+
+    fn formatted_line(&mut self, idx: usize) -> &str {
+        let members = self.unwrapped[idx];
+        self.formatted[idx]
+            .get_or_insert_with(|| format_tool_to_json(members))
+            .as_str()
     }
 }
 
@@ -492,36 +598,44 @@ fn python_number_eq(a: &ChatJson, b: &ChatJson) -> bool {
 /// was absent (`Undefined` in Jinja2, which matches tools whose unwrapped definition also
 /// omits `"name"`).
 fn append_tool_references<'a>(
-    segs: &mut Vec<PromptSegment>,
-    tools: &[ChatJson],
+    out: &mut PromptBuilder,
+    tools: &mut PreparedTools<'a>,
     ref_names: impl Iterator<Item = Option<&'a ChatJson>>,
 ) -> Result<(), String> {
     if tools.is_empty() {
         return Err("tool_reference in tool message requires non-empty `tools`".to_owned());
     }
-    push_added_tag(segs, TOOL_RESPONSE_OPEN);
+    out.push_added_tag(TOOL_RESPONSE_OPEN)?;
     let mut body = String::from("<tools>\n");
     for ref_name in ref_names {
-        for tool in tools {
-            let unwrapped = unwrap_tool_object(tool)?;
-            let tool_name = unwrapped.iter().find(|(k, _)| k == "name").map(|(_, v)| v);
-            if python_opt_json_eq(tool_name, ref_name) {
-                body.push_str(&format_tool_to_json(unwrapped));
+        let key = ToolNameKey::from_opt(ref_name);
+        if let Some(matched_indices) = tools.by_name.get(&key).cloned() {
+            for idx in matched_indices {
+                let line = tools.formatted_line(idx);
+                let next_len = body
+                    .len()
+                    .checked_add(line.len())
+                    .and_then(|n| n.checked_add(1 + "</tools>".len() + TOOL_RESPONSE_CLOSE.len()))
+                    .ok_or_else(|| {
+                        format!("rendered prompt exceeds {MAX_RENDERED_PROMPT_BYTES}-byte limit")
+                    })?;
+                out.check_extra(next_len)?;
+                body.push_str(line);
                 body.push('\n');
             }
         }
     }
     body.push_str("</tools>");
-    push_literal(segs, &body);
-    push_added_tag(segs, TOOL_RESPONSE_CLOSE);
+    out.push_literal(&body)?;
+    out.push_added_tag(TOOL_RESPONSE_CLOSE)?;
     Ok(())
 }
 
 /// Renders one entry `entry` inside an `is_list_of_outputs` tool message.
-fn render_tool_output_entry(
-    segs: &mut Vec<PromptSegment>,
-    tools: &[ChatJson],
-    entry: &ContentPart,
+fn render_tool_output_entry<'a>(
+    out: &mut PromptBuilder,
+    tools: &mut PreparedTools<'a>,
+    entry: &'a ContentPart,
 ) -> Result<(), String> {
     let output = match entry {
         ContentPart::Object { extra, .. } => {
@@ -536,25 +650,25 @@ fn render_tool_output_entry(
             item.as_object()
                 .and_then(|m| m.iter().find(|(k, _)| k == "name").map(|(_, v)| v))
         });
-        return append_tool_references(segs, tools, names);
+        return append_tool_references(out, tools, names);
     }
-    push_added_tag(segs, TOOL_RESPONSE_OPEN);
-    append_visible_json(segs, output)?;
-    push_added_tag(segs, TOOL_RESPONSE_CLOSE);
+    out.push_added_tag(TOOL_RESPONSE_OPEN)?;
+    append_visible_json(out, output)?;
+    out.push_added_tag(TOOL_RESPONSE_CLOSE)?;
     Ok(())
 }
 
 /// Renders `render_tool_response(m)` (`chat_template.jinja` lines 78-91).
-fn render_whole_tool_message(
-    segs: &mut Vec<PromptSegment>,
-    tools: &[ChatJson],
-    msg: &ChatMessage,
+fn render_whole_tool_message<'a>(
+    out: &mut PromptBuilder,
+    tools: &mut PreparedTools<'a>,
+    msg: &'a ChatMessage,
 ) -> Result<(), String> {
     match msg.content.as_ref() {
         Some(MessageContent::Text(s)) => {
-            push_added_tag(segs, TOOL_RESPONSE_OPEN);
-            push_literal(segs, s);
-            push_added_tag(segs, TOOL_RESPONSE_CLOSE);
+            out.push_added_tag(TOOL_RESPONSE_OPEN)?;
+            out.push_literal(s)?;
+            out.push_added_tag(TOOL_RESPONSE_CLOSE)?;
         }
         Some(MessageContent::Parts(parts)) if is_tool_reference_parts(parts) => {
             let names = parts.iter().map(|part| match part {
@@ -563,17 +677,17 @@ fn render_whole_tool_message(
                 }
                 ContentPart::Text(_) => None,
             });
-            append_tool_references(segs, tools, names)?;
+            append_tool_references(out, tools, names)?;
         }
         Some(MessageContent::Parts(parts)) if is_list_of_outputs(msg) => {
             for entry in parts {
-                render_tool_output_entry(segs, tools, entry)?;
+                render_tool_output_entry(out, tools, entry)?;
             }
         }
         other => {
-            push_added_tag(segs, TOOL_RESPONSE_OPEN);
-            append_visible_message_content(segs, other);
-            push_added_tag(segs, TOOL_RESPONSE_CLOSE);
+            out.push_added_tag(TOOL_RESPONSE_OPEN)?;
+            append_visible_message_content(out, other)?;
+            out.push_added_tag(TOOL_RESPONSE_CLOSE)?;
         }
     }
     Ok(())
@@ -605,7 +719,7 @@ fn parse_ordered_tool_arguments(
 
 /// Renders one assistant tool call (`<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`).
 fn render_assistant_tool_call(
-    segs: &mut Vec<PromptSegment>,
+    out: &mut PromptBuilder,
     tc: &IncomingToolCall,
 ) -> Result<(), String> {
     let (fn_name, raw_args) = if let Some(ref f) = tc.function {
@@ -619,24 +733,24 @@ fn render_assistant_tool_call(
         return Err("assistant tool_call function name cannot be empty".to_owned());
     }
     let args = parse_ordered_tool_arguments(fn_name, raw_args)?;
-    push_added_tag(segs, TOOL_CALL_OPEN);
-    push_literal(segs, fn_name);
+    out.push_added_tag(TOOL_CALL_OPEN)?;
+    out.push_literal(fn_name)?;
     for (k, v) in args {
-        push_added_tag(segs, ARG_KEY_OPEN);
-        push_literal(segs, &k);
-        push_added_tag(segs, ARG_KEY_CLOSE);
-        push_added_tag(segs, ARG_VALUE_OPEN);
+        out.push_added_tag(ARG_KEY_OPEN)?;
+        out.push_literal(&k)?;
+        out.push_added_tag(ARG_KEY_CLOSE)?;
+        out.push_added_tag(ARG_VALUE_OPEN)?;
         match v {
-            ChatJson::String(s) => push_literal(segs, &s),
+            ChatJson::String(s) => out.push_literal(&s)?,
             other => {
                 let mut formatted = String::new();
                 other.write_python_json(&mut formatted);
-                push_literal(segs, &formatted);
+                out.push_literal(&formatted)?;
             }
         }
-        push_added_tag(segs, ARG_VALUE_CLOSE);
+        out.push_added_tag(ARG_VALUE_CLOSE)?;
     }
-    push_added_tag(segs, TOOL_CALL_CLOSE);
+    out.push_added_tag(TOOL_CALL_CLOSE)?;
     Ok(())
 }
 
@@ -654,50 +768,56 @@ pub(crate) fn render_glm5_chat_prompt(
     let add_generation_prompt = req.add_generation_prompt.unwrap_or(true);
     let tools_slice = req.tools.as_deref().unwrap_or(&[]);
     let has_tools = !tools_slice.is_empty();
+    let mut prepared_tools = PreparedTools::new(tools_slice)?;
     let tool_schemas = extract_tool_schemas_ordered(tools_slice);
 
-    let mut segs: Vec<PromptSegment> = Vec::with_capacity(req.messages.len() * 4 + 8);
+    let mut out = PromptBuilder::with_capacity(req.messages.len() * 4 + 8);
 
     // 1. `[gMASK]<sop><|system|>Reasoning Effort: {Low|High|Max}` (`chat_template.jinja` lines 1-3).
-    push_role_opener(&mut segs, HEADER_PREFIX);
-    push_literal(
-        &mut segs,
-        &format!("Reasoning Effort: {effort_capitalized}"),
-    );
+    out.push_role_opener(HEADER_PREFIX)?;
+    out.push_literal(&format!("Reasoning Effort: {effort_capitalized}"))?;
 
     // 2. Optional `<|system|>\n# Tools...` block when `tools` is non-empty (`lines 5-53`).
     if has_tools {
-        push_role_opener(&mut segs, ROLE_SYSTEM);
+        out.push_role_opener(ROLE_SYSTEM)?;
         let mut tools_block = String::from(TOOLS_PREAMBLE);
-        for tool in tools_slice {
-            let unwrapped = unwrap_tool_object(tool)?;
-            let deferred = unwrapped
+        for idx in 0..prepared_tools.unwrapped.len() {
+            let deferred = prepared_tools.unwrapped[idx]
                 .iter()
                 .find(|(k, _)| k == "defer_loading")
                 .is_some_and(|(_, v)| v.is_python_truthy());
             if !deferred {
-                tools_block.push_str(&format_tool_to_json(unwrapped));
+                let line = prepared_tools.formatted_line(idx);
+                let next_len = tools_block
+                    .len()
+                    .checked_add(line.len())
+                    .and_then(|n| n.checked_add(1 + TOOLS_EPILOGUE_PREFIX.len()))
+                    .ok_or_else(|| {
+                        format!("rendered prompt exceeds {MAX_RENDERED_PROMPT_BYTES}-byte limit")
+                    })?;
+                out.check_extra(next_len)?;
+                tools_block.push_str(line);
                 tools_block.push('\n');
             }
         }
         tools_block.push_str(TOOLS_EPILOGUE_PREFIX);
-        push_literal(&mut segs, &tools_block);
-        push_added_tag(&mut segs, TOOL_CALL_OPEN);
-        push_literal(&mut segs, "{function-name}");
-        push_added_tag(&mut segs, ARG_KEY_OPEN);
-        push_literal(&mut segs, "{arg-key-1}");
-        push_added_tag(&mut segs, ARG_KEY_CLOSE);
-        push_added_tag(&mut segs, ARG_VALUE_OPEN);
-        push_literal(&mut segs, "{arg-value-1}");
-        push_added_tag(&mut segs, ARG_VALUE_CLOSE);
-        push_added_tag(&mut segs, ARG_KEY_OPEN);
-        push_literal(&mut segs, "{arg-key-2}");
-        push_added_tag(&mut segs, ARG_KEY_CLOSE);
-        push_added_tag(&mut segs, ARG_VALUE_OPEN);
-        push_literal(&mut segs, "{arg-value-2}");
-        push_added_tag(&mut segs, ARG_VALUE_CLOSE);
-        push_literal(&mut segs, "...");
-        push_added_tag(&mut segs, TOOL_CALL_CLOSE);
+        out.push_literal(&tools_block)?;
+        out.push_added_tag(TOOL_CALL_OPEN)?;
+        out.push_literal("{function-name}")?;
+        out.push_added_tag(ARG_KEY_OPEN)?;
+        out.push_literal("{arg-key-1}")?;
+        out.push_added_tag(ARG_KEY_CLOSE)?;
+        out.push_added_tag(ARG_VALUE_OPEN)?;
+        out.push_literal("{arg-value-1}")?;
+        out.push_added_tag(ARG_VALUE_CLOSE)?;
+        out.push_added_tag(ARG_KEY_OPEN)?;
+        out.push_literal("{arg-key-2}")?;
+        out.push_added_tag(ARG_KEY_CLOSE)?;
+        out.push_added_tag(ARG_VALUE_OPEN)?;
+        out.push_literal("{arg-value-2}")?;
+        out.push_added_tag(ARG_VALUE_CLOSE)?;
+        out.push_literal("...")?;
+        out.push_added_tag(TOOL_CALL_CLOSE)?;
     }
 
     // Leading `system` messages form prefix-chain element 0 (`§Chain elements` of
@@ -725,11 +845,11 @@ pub(crate) fn render_glm5_chat_prompt(
         let msg = &req.messages[idx];
         match msg.role.as_str() {
             "system" => {
-                push_role_opener(&mut segs, ROLE_SYSTEM);
-                append_visible_message_content(&mut segs, msg.content.as_ref());
-                message_ends[idx] = segs.len();
+                out.push_role_opener(ROLE_SYSTEM)?;
+                append_visible_message_content(&mut out, msg.content.as_ref())?;
+                message_ends[idx] = out.len();
                 if idx + 1 == num_sys {
-                    let sys_end = segs.len();
+                    let sys_end = out.len();
                     for slot in &mut message_ends[..num_sys] {
                         *slot = sys_end;
                     }
@@ -737,23 +857,23 @@ pub(crate) fn render_glm5_chat_prompt(
                 idx += 1;
             }
             "user" => {
-                push_role_opener(&mut segs, ROLE_USER);
-                append_visible_message_content(&mut segs, msg.content.as_ref());
-                message_ends[idx] = segs.len();
+                out.push_role_opener(ROLE_USER)?;
+                append_visible_message_content(&mut out, msg.content.as_ref())?;
+                message_ends[idx] = out.len();
                 idx += 1;
             }
             "assistant" => {
-                push_role_opener(&mut segs, ROLE_ASSISTANT);
+                out.push_role_opener(ROLE_ASSISTANT)?;
                 let pieces = collect_assistant_pieces(msg.content.as_ref());
                 let keep_reasoning = !clear_thinking || (idx as isize) > last_user_index;
                 match msg.reasoning_content.as_deref() {
                     Some(rc) => {
-                        push_added_tag(&mut segs, THINK_OPEN);
+                        out.push_added_tag(THINK_OPEN)?;
                         if keep_reasoning {
-                            push_literal(&mut segs, rc);
+                            out.push_literal(rc)?;
                         }
-                        push_added_tag(&mut segs, THINK_CLOSE);
-                        append_trimmed_assistant_pieces(&mut segs, &pieces);
+                        out.push_added_tag(THINK_CLOSE)?;
+                        append_trimmed_assistant_pieces(&mut out, &pieces)?;
                     }
                     None => {
                         // Reconstruct the exact Jinja `visible_text(m.content)` inline
@@ -769,32 +889,32 @@ pub(crate) fn render_glm5_chat_prompt(
                             let tail_start = joined
                                 .rfind(THINK_CLOSE)
                                 .map_or(joined.len(), |last_pos| last_pos + THINK_CLOSE.len());
-                            push_added_tag(&mut segs, THINK_OPEN);
+                            out.push_added_tag(THINK_OPEN)?;
                             if keep_reasoning {
                                 push_assistant_range_with_media(
-                                    &mut segs,
+                                    &mut out,
                                     &pieces,
                                     rc_start..first_close,
-                                );
+                                )?;
                             }
-                            push_added_tag(&mut segs, THINK_CLOSE);
+                            out.push_added_tag(THINK_CLOSE)?;
                             let trimmed_tail = trim_byte_range(&joined, tail_start..joined.len());
                             if !trimmed_tail.is_empty() {
-                                push_assistant_range_with_media(&mut segs, &pieces, trimmed_tail);
+                                push_assistant_range_with_media(&mut out, &pieces, trimmed_tail)?;
                             }
                         } else {
-                            push_added_tag(&mut segs, THINK_OPEN);
-                            push_added_tag(&mut segs, THINK_CLOSE);
-                            append_trimmed_assistant_pieces(&mut segs, &pieces);
+                            out.push_added_tag(THINK_OPEN)?;
+                            out.push_added_tag(THINK_CLOSE)?;
+                            append_trimmed_assistant_pieces(&mut out, &pieces)?;
                         }
                     }
                 }
                 if let Some(ref tool_calls) = msg.tool_calls {
                     for tc in tool_calls {
-                        render_assistant_tool_call(&mut segs, tc)?;
+                        render_assistant_tool_call(&mut out, tc)?;
                     }
                 }
-                message_ends[idx] = segs.len();
+                message_ends[idx] = out.len();
                 idx += 1;
             }
             "tool" => {
@@ -807,14 +927,14 @@ pub(crate) fn render_glm5_chat_prompt(
                 {
                     block_end += 1;
                 }
-                push_role_opener(&mut segs, ROLE_OBSERVATION);
+                out.push_role_opener(ROLE_OBSERVATION)?;
                 // Anchor every tool message in the run right after `<|observation|>` so its
                 // cumulative token bound remains a lower bound even if a later request
                 // appends another tool result that reorders earlier in the run.
-                let obs_boundary = segs.len();
+                let obs_boundary = out.len();
                 render_tool_run(
-                    &mut segs,
-                    tools_slice,
+                    &mut out,
+                    &mut prepared_tools,
                     &req.messages,
                     block_start,
                     block_end,
@@ -834,12 +954,12 @@ pub(crate) fn render_glm5_chat_prompt(
     // `GLM-5.3-Flash`'s template always appends `<|assistant|><think>` when
     // `add_generation_prompt` is true; `enable_thinking` is not read by the template.
     if add_generation_prompt {
-        push_role_opener(&mut segs, ROLE_ASSISTANT);
-        push_added_tag(&mut segs, THINK_OPEN);
+        out.push_role_opener(ROLE_ASSISTANT)?;
+        out.push_added_tag(THINK_OPEN)?;
     }
 
     Ok(RenderedChatPrompt {
-        segments: segs,
+        segments: out.segs,
         message_end_segments: message_ends,
         chain_element_of,
         render_flags: RenderFlags {
@@ -880,34 +1000,38 @@ fn trim_byte_range(joined: &str, range: std::ops::Range<usize>) -> std::ops::Ran
 
 /// Emits `pieces` trimmed with Python `str.strip()` (`template_trim`), keeping media
 /// placeholders in `parse_special: true` segments and untrusted text in `parse_special: false`.
-fn append_trimmed_assistant_pieces(segs: &mut Vec<PromptSegment>, pieces: &[AssistantPiece]) {
+fn append_trimmed_assistant_pieces(
+    out: &mut PromptBuilder,
+    pieces: &[AssistantPiece],
+) -> Result<(), String> {
     if pieces.is_empty() {
-        return;
+        return Ok(());
     }
     if let [AssistantPiece::Literal(text)] = pieces {
         let trimmed = template_trim(text);
         if !trimmed.is_empty() {
-            push_literal(segs, trimmed);
+            out.push_literal(trimmed)?;
         }
-        return;
+        return Ok(());
     }
     let joined = join_assistant_pieces(pieces);
     let trimmed = trim_byte_range(&joined, 0..joined.len());
     if !trimmed.is_empty() {
-        push_assistant_range_with_media(segs, pieces, trimmed);
+        push_assistant_range_with_media(out, pieces, trimmed)?;
     }
+    Ok(())
 }
 
 /// Emits `range` of `join_assistant_pieces(pieces)`, preserving `parse_special: true`
 /// strictly for whole spans originating from [`AssistantPiece::Media`] and
 /// `parse_special: false` for spans originating from [`AssistantPiece::Literal`].
 fn push_assistant_range_with_media(
-    segs: &mut Vec<PromptSegment>,
+    out: &mut PromptBuilder,
     pieces: &[AssistantPiece],
     range: std::ops::Range<usize>,
-) {
+) -> Result<(), String> {
     if range.is_empty() {
-        return;
+        return Ok(());
     }
     let mut cursor = 0usize;
     for piece in pieces {
@@ -921,22 +1045,23 @@ fn push_assistant_range_with_media(
         if seg_lo < seg_hi {
             let sub = &text[seg_lo - cursor..seg_hi - cursor];
             if is_media && sub == text {
-                push_added_tag(segs, sub);
+                out.push_added_tag(sub)?;
             } else {
-                push_literal(segs, sub);
+                out.push_literal(sub)?;
             }
         }
         cursor = next;
     }
+    Ok(())
 }
 
 /// Renders a contiguous run of `tool` messages `messages[block_start..=block_end]`,
 /// reordering results to match `messages[block_start - 1].tool_calls` when every ID is
 /// non-empty, unique, and matched (`chat_template.jinja` lines 172-249).
-fn render_tool_run(
-    segs: &mut Vec<PromptSegment>,
-    tools: &[ChatJson],
-    messages: &[ChatMessage],
+fn render_tool_run<'a>(
+    out: &mut PromptBuilder,
+    tools: &mut PreparedTools<'a>,
+    messages: &'a [ChatMessage],
     block_start: usize,
     block_end: usize,
 ) -> Result<(), String> {
@@ -1029,15 +1154,15 @@ fn render_tool_run(
                     if let Some(MessageContent::Parts(ref parts)) = msg.content
                         && let Some(entry) = parts.get(eidx)
                     {
-                        render_tool_output_entry(segs, tools, entry)?;
+                        render_tool_output_entry(out, tools, entry)?;
                     }
                 }
-                None => render_whole_tool_message(segs, tools, msg)?,
+                None => render_whole_tool_message(out, tools, msg)?,
             }
         }
     } else {
         for msg in &messages[block_start..=block_end] {
-            render_whole_tool_message(segs, tools, msg)?;
+            render_whole_tool_message(out, tools, msg)?;
         }
     }
     Ok(())
@@ -1695,29 +1820,40 @@ mod tests {
         assert_eq!(glm_calls[1].function.arguments, "{}");
 
         // 5. Order-insensitive and Python-numeric `tool_reference` name matching:
-        //    reordering object keys inside a `tool_reference.name` matches the same tool
-        //    and emits identical prompt bytes (preserving JCS chain-hash soundness), and
-        //    `1 == 1.0 == true` matches Python's `==`.
+        //    - reordering flat AND nested object/array-of-object keys inside a
+        //      `tool_reference.name` matches the same tool and emits identical prompt bytes;
+        //    - `1 == 1.0 == true` matches Python's `==`, while `(1<<53) + 1`
+        //      (`9007199254740993`) does not falsely match `9007199254740992.0`;
+        //    - `"name": null` does not falsely match a nameless tool (`Undefined != None`).
         let ref_req_ab: ChatCompletionRequest = serde_json::from_str(
-            r#"{"tools":[{"function":{"name":{"a":1,"b":2},"description":"obj","defer_loading":true}},{"function":{"name":1,"description":"num","defer_loading":true}}],"messages":[{"role":"tool","content":[{"type":"tool_reference","name":{"a":1,"b":2}},{"type":"tool_reference","name":1.0},{"type":"tool_reference","name":true}]}]}"#,
+            r#"{"tools":[{"function":{"name":{"a":1,"b":{"y":2,"x":[{"q":1,"p":0}]}},"description":"obj","defer_loading":true}},{"function":{"name":1,"description":"num","defer_loading":true}},{"function":{"name":9007199254740992.0,"description":"two53","defer_loading":true}},{"function":{"description":"nameless","defer_loading":true}}],"messages":[{"role":"tool","content":[{"type":"tool_reference","name":{"a":1,"b":{"y":2,"x":[{"q":1,"p":0}]}}},{"type":"tool_reference","name":1.0},{"type":"tool_reference","name":true},{"type":"tool_reference","name":9007199254740993},{"type":"tool_reference","name":9007199254740992},{"type":"tool_reference","name":null}]}]}"#,
         )?;
         let ref_req_ba: ChatCompletionRequest = serde_json::from_str(
-            r#"{"tools":[{"function":{"name":{"a":1,"b":2},"description":"obj","defer_loading":true}},{"function":{"name":1,"description":"num","defer_loading":true}}],"messages":[{"role":"tool","content":[{"type":"tool_reference","name":{"b":2,"a":1}},{"type":"tool_reference","name":1.0},{"type":"tool_reference","name":true}]}]}"#,
+            r#"{"tools":[{"function":{"name":{"a":1,"b":{"y":2,"x":[{"q":1,"p":0}]}},"description":"obj","defer_loading":true}},{"function":{"name":1,"description":"num","defer_loading":true}},{"function":{"name":9007199254740992.0,"description":"two53","defer_loading":true}},{"function":{"description":"nameless","defer_loading":true}}],"messages":[{"role":"tool","content":[{"type":"tool_reference","name":{"b":{"x":[{"p":0,"q":1}],"y":2},"a":1}},{"type":"tool_reference","name":1.0},{"type":"tool_reference","name":true},{"type":"tool_reference","name":9007199254740993},{"type":"tool_reference","name":9007199254740992},{"type":"tool_reference","name":null}]}]}"#,
         )?;
         let rendered_ref_ab = render_glm5_chat_prompt(&ref_req_ab)?.joined_text();
         let rendered_ref_ba = render_glm5_chat_prompt(&ref_req_ba)?.joined_text();
         assert_eq!(rendered_ref_ab, rendered_ref_ba);
         assert!(
             rendered_ref_ab.contains(
-                "<tool_response><tools>\n{\"name\": {\"a\": 1, \"b\": 2}, \"description\": \"obj\"}\n{\"name\": 1, \"description\": \"num\"}\n{\"name\": 1, \"description\": \"num\"}\n</tools></tool_response>"
+                "<tool_response><tools>\n{\"name\": {\"a\": 1, \"b\": {\"y\": 2, \"x\": [{\"q\": 1, \"p\": 0}]}}, \"description\": \"obj\"}\n{\"name\": 1, \"description\": \"num\"}\n{\"name\": 1, \"description\": \"num\"}\n{\"name\": 9007199254740992.0, \"description\": \"two53\"}\n</tools></tool_response>"
             ),
             "unexpected tool_reference render: {rendered_ref_ab}"
         );
+        assert!(
+            !rendered_ref_ab.contains("nameless"),
+            "`name: null` must not match a tool that omits `name`"
+        );
 
-        // 6. On a 2 MiB HTTP-sized thread stack, 5,000-deep nested `tools` JSON fails cleanly
-        //    without overflowing the stack, a message with 5,000 extra keys parses linearly,
-        //    and reordering 60,000 reversed tool results runs in linear time (~0.2 s in debug
-        //    vs ~19 s for a quadratic scan).
+        // 6. On a 2 MiB HTTP-sized thread stack:
+        //    - 5,000-deep nested `tools` JSON fails cleanly without overflowing the stack;
+        //    - a message with 5,000 extra keys parses linearly;
+        //    - reordering 60,000 reversed tool results runs in linear time;
+        //    - 20,000 tools (string- and object-named) x 20,000 `tool_reference` items
+        //      resolves in linear time via `PreparedTools`;
+        //    - `tool_reference` amplification exceeding `MAX_RENDERED_PROMPT_BYTES` (both
+        //      within a single `tool` message and split across many `tool` messages) fails
+        //      fast with a clean request error instead of unbounded allocation.
         let handle = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| -> Result<(), String> {
@@ -1778,6 +1914,98 @@ mod tests {
                     .find("<tool_response>r-59999</tool_response>")
                     .ok_or("r-59999")?;
                 assert!(p_first < p_last);
+
+                // 20,000 tools (10,000 string-named + 10,000 object-named) x 20,000
+                // non-matching `tool_reference` items must finish well under 4 s in debug
+                // (a quadratic scan takes ~30 s in debug).
+                let n_ref_probe = 20_000usize;
+                let mut many_refs_json = String::from(r#"{"tools":["#);
+                for i in 0..n_ref_probe {
+                    if i > 0 {
+                        many_refs_json.push(',');
+                    }
+                    if i % 2 == 0 {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut many_refs_json,
+                            format_args!(r#"{{"name":"t{i}","defer_loading":true}}"#),
+                        );
+                    } else {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut many_refs_json,
+                            format_args!(r#"{{"name":{{"id":{i}}},"defer_loading":true}}"#),
+                        );
+                    }
+                }
+                many_refs_json.push_str(r#"],"messages":[{"role":"tool","content":["#);
+                for i in 0..n_ref_probe {
+                    if i > 0 {
+                        many_refs_json.push(',');
+                    }
+                    if i % 2 == 0 {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut many_refs_json,
+                            format_args!(r#"{{"type":"tool_reference","name":"miss{i}"}}"#),
+                        );
+                    } else {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut many_refs_json,
+                            format_args!(
+                                r#"{{"type":"tool_reference","name":{{"id":{}}}}}"#,
+                                i + n_ref_probe
+                            ),
+                        );
+                    }
+                }
+                many_refs_json.push_str("]}]}");
+                let many_refs_req: ChatCompletionRequest =
+                    serde_json::from_str(&many_refs_json).map_err(|e| e.to_string())?;
+                let ref_started = std::time::Instant::now();
+                let many_refs_out = render_glm5_chat_prompt(&many_refs_req)?.joined_text();
+                let ref_elapsed = ref_started.elapsed();
+                assert!(
+                    ref_elapsed < std::time::Duration::from_secs(4),
+                    "20k x 20k tool_reference lookup took {ref_elapsed:?}"
+                );
+                assert!(many_refs_out.contains("<tool_response><tools>\n</tools></tool_response>"));
+
+                // Amplification guard (100 KB tool x 400 references > 32 MiB) fails fast
+                // both in a single `tool` message and split across 400 `tool` messages.
+                let big_desc = "x".repeat(100_000);
+                let mut single_amp = format!(
+                    r#"{{"tools":[{{"name":"big","description":"{big_desc}","defer_loading":true}}],"messages":[{{"role":"tool","content":["#
+                );
+                for i in 0..400 {
+                    if i > 0 {
+                        single_amp.push(',');
+                    }
+                    single_amp.push_str(r#"{"type":"tool_reference","name":"big"}"#);
+                }
+                single_amp.push_str("]}]}");
+                let single_amp_req: ChatCompletionRequest =
+                    serde_json::from_str(&single_amp).map_err(|e| e.to_string())?;
+                let err_single = render_glm5_chat_prompt(&single_amp_req)
+                    .err()
+                    .ok_or("single-message tool_reference amplification must fail")?;
+                assert!(err_single.contains("exceeds"), "{err_single}");
+
+                let mut split_amp = format!(
+                    r#"{{"tools":[{{"name":"big","description":"{big_desc}","defer_loading":true}}],"messages":["#
+                );
+                for i in 0..400 {
+                    if i > 0 {
+                        split_amp.push(',');
+                    }
+                    split_amp.push_str(
+                        r#"{"role":"tool","content":[{"type":"tool_reference","name":"big"}]}"#,
+                    );
+                }
+                split_amp.push_str("]}");
+                let split_amp_req: ChatCompletionRequest =
+                    serde_json::from_str(&split_amp).map_err(|e| e.to_string())?;
+                let err_split = render_glm5_chat_prompt(&split_amp_req)
+                    .err()
+                    .ok_or("multi-message tool_reference amplification must fail")?;
+                assert!(err_split.contains("exceeds"), "{err_split}");
                 Ok(())
             })?;
         handle
