@@ -38,6 +38,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -1104,16 +1105,6 @@ def verify_preflight(
             f"backend reports `order_id: null` (expected `{gold['order_id']}`); pass `--allow-untracked-order` only for dry runs on untracked hardware",
             EXIT_IDENTITY_MISMATCH,
         )
-    if (
-        expect_order_id is not None
-        and gold.get("order_id_present")
-        and gold["order_id"] != expect_order_id
-    ):
-        raise GateError(
-            "OrderMismatch",
-            f"gold table `order_id` `{gold['order_id']}` differs from `--expect-order-id` `{expect_order_id}`",
-            EXIT_IDENTITY_MISMATCH,
-        )
     if expect_order_id is not None and backend_order != expect_order_id:
         raise GateError(
             "OrderMismatch",
@@ -1354,10 +1345,10 @@ def main(argv: list[str] | None = None) -> int:
                 "`--concurrency` must be >= 1",
                 EXIT_RUNTIME_ERROR,
             )
-        if args.timeout <= 0:
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
             raise GateError(
                 "InvalidArguments",
-                "`--timeout` must be > 0",
+                "`--timeout` must be a finite number > 0",
                 EXIT_RUNTIME_ERROR,
             )
         if args.expect_order_id is not None and not is_valid_order_id(args.expect_order_id):
@@ -1384,6 +1375,17 @@ def main(argv: list[str] | None = None) -> int:
                 expected_order = args.expect_order_id or gold["order_id"]
         else:
             expected_order = args.expect_order_id or gold["order_id"]
+
+        if (
+            args.expect_order_id is not None
+            and gold.get("order_id_present")
+            and gold["order_id"] != args.expect_order_id
+        ):
+            raise GateError(
+                "OrderMismatch",
+                f"gold table `order_id` `{gold['order_id']}` differs from `--expect-order-id` `{args.expect_order_id}`",
+                EXIT_IDENTITY_MISMATCH,
+            )
 
         api_key = resolve_api_key(args)
         secondary_key = resolve_secondary_api_key(args)

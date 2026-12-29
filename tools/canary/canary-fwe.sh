@@ -82,9 +82,93 @@ Health & gate options:
 EOF
 }
 
+init_and_purge_out_dir() {
+  local dir="$1"
+  mkdir -p "${dir}" 2>/dev/null || {
+    echo "canary-fwe.sh: failed to create output directory: ${dir}" >&2
+    exit 4
+  }
+  rm -f \
+    "${dir}/result.json" \
+    "${dir}/result-pass2.json" \
+    "${dir}/result.txt" \
+    "${dir}/watchdog_killed.txt" \
+    "${dir}/lowmem.txt" \
+    "${dir}/server.log" \
+    "${dir}/server-pass2.log" \
+    "${dir}/run.txt" \
+    "${dir}/pull.txt" 2>/dev/null || {
+    echo "canary-fwe.sh: failed to purge stale artifacts in output directory: ${dir}" >&2
+    exit 4
+  }
+  if ! ( : > "${dir}/result.txt" ) 2>/dev/null; then
+    echo "canary-fwe.sh: output directory is not writable: ${dir}" >&2
+    exit 4
+  fi
+}
+
+write_shell_fail_json() {
+  local target_dir="$1"
+  local reason="$2"
+  local msg="$3"
+  python3 - "${target_dir}/result.json" "${reason}" "${msg}" "${EXPECT_ORDER_ID-}" <<'PY'
+import datetime as dt, json, pathlib, sys
+out_path, reason, msg, exp_order = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] or None
+doc = {
+    "result": "Fail",
+    "reason": reason,
+    "orderId": None,
+    "expectedOrderId": exp_order,
+    "weights": None,
+    "digestsChecked": 0,
+    "at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "report": f"{reason}: {msg}",
+    "prompts": [],
+    "errors": [msg],
+}
+pathlib.Path(out_path).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+PY
+}
+
+PRESCAN_OUT_DIR=""
+_argv=("$@")
+_i=0
+while (( _i < ${#_argv[@]} )); do
+  _tok="${_argv[_i]}"
+  if [[ "${_tok}" == "--" ]]; then
+    break
+  elif [[ "${_tok}" == "-h" || "${_tok}" == "--help" ]]; then
+    usage
+    exit 0
+  elif [[ "${_tok}" == "--out" ]]; then
+    if (( _i + 1 < ${#_argv[@]} )) && [[ -n "${_argv[_i + 1]}" && "${_argv[_i + 1]}" != "--" ]]; then
+      PRESCAN_OUT_DIR="${_argv[_i + 1]}"
+    fi
+    _i=$((_i + 2))
+    continue
+  elif [[ "${_tok}" == --out=* ]]; then
+    _val="${_tok#--out=}"
+    if [[ -n "${_val}" ]]; then
+      PRESCAN_OUT_DIR="${_val}"
+    fi
+  fi
+  _i=$((_i + 1))
+done
+unset _argv _i _tok _val
+
 die_arg() {
-  echo "canary-fwe.sh: $1" >&2
-  exit 4
+  local msg="$1"
+  local code="${2:-4}"
+  local reason="${3:-InvalidArguments}"
+  echo "canary-fwe.sh: ${msg}" >&2
+  local eff_out="${OUT_DIR:-${PRESCAN_OUT_DIR}}"
+  if [[ -n "${eff_out}" ]]; then
+    init_and_purge_out_dir "${eff_out}"
+    echo "${msg}" >> "${eff_out}/result.txt" || true
+    echo "CANARY-FAILED (exit ${code})" >> "${eff_out}/result.txt" || true
+    write_shell_fail_json "${eff_out}" "${reason}" "${msg}" || true
+  fi
+  exit "${code}"
 }
 
 require_val() {
@@ -99,16 +183,16 @@ require_val() {
 require_uint() {
   local flag="$1"
   local val="$2"
-  if [[ ! "${val}" =~ ^[0-9]+$ ]]; then
-    die_arg "${flag} must be a non-negative integer, got: ${val}"
+  if [[ ! "${val}" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+    die_arg "${flag} must be a base-10 integer in 0..999999999 (no leading zeros), got: ${val}"
   fi
 }
 
 require_pos_int() {
   local flag="$1"
   local val="$2"
-  if [[ ! "${val}" =~ ^[1-9][0-9]*$ ]]; then
-    die_arg "${flag} must be a positive integer, got: ${val}"
+  if [[ ! "${val}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    die_arg "${flag} must be a base-10 integer in 1..999999999 (no leading zeros), got: ${val}"
   fi
 }
 
@@ -187,6 +271,13 @@ while [[ $# -gt 0 ]]; do
       require_val "$1" "$#" "${2-}"
       OUT_DIR="$2"
       shift 2
+      ;;
+    --out=*)
+      OUT_DIR="${1#--out=}"
+      if [[ -z "${OUT_DIR}" ]]; then
+        die_arg "--out requires a non-empty value"
+      fi
+      shift
       ;;
     --port)
       require_val "$1" "$#" "${2-}"
@@ -283,7 +374,12 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --secondary-api-key)
-      require_val "$1" "$#" "${2-}"
+      if [[ "$#" -lt 2 ]]; then
+        die_arg "--secondary-api-key requires a value"
+      fi
+      if [[ -z "${2-}" ]]; then
+        die_arg "--secondary-api-key must not be empty" 3 "AuthCheckFailed"
+      fi
       SECONDARY_API_KEY="$2"
       shift 2
       ;;
@@ -344,9 +440,8 @@ while [[ $# -gt 0 ]]; do
       break
       ;;
     *)
-      echo "canary-fwe.sh: unknown flag: $1" >&2
       usage >&2
-      exit 4
+      die_arg "unknown flag: $1"
       ;;
   esac
 done
@@ -420,45 +515,8 @@ fi
 
 if [[ -z "${OUT_DIR}" ]]; then
   OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fwe-canary.XXXXXX")" || exit 4
-else
-  mkdir -p "${OUT_DIR}" || exit 4
 fi
-
-# Purge stale output files from any prior run in a reused `--out` directory so a failed or
-# interrupted run can never leave behind an earlier Pass verdict or stale watchdog marker.
-rm -f \
-  "${OUT_DIR}/result.json" \
-  "${OUT_DIR}/result-pass2.json" \
-  "${OUT_DIR}/result.txt" \
-  "${OUT_DIR}/watchdog_killed.txt" \
-  "${OUT_DIR}/lowmem.txt" \
-  "${OUT_DIR}/server.log" \
-  "${OUT_DIR}/server-pass2.log" \
-  "${OUT_DIR}/run.txt" \
-  "${OUT_DIR}/pull.txt"
-: > "${OUT_DIR}/result.txt"
-
-write_shell_fail_json() {
-  local reason="$1"
-  local msg="$2"
-  python3 - "${OUT_DIR}/result.json" "${reason}" "${msg}" "${EXPECT_ORDER_ID}" <<'PY'
-import datetime as dt, json, pathlib, sys
-out_path, reason, msg, exp_order = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] or None
-doc = {
-    "result": "Fail",
-    "reason": reason,
-    "orderId": None,
-    "expectedOrderId": exp_order,
-    "weights": None,
-    "digestsChecked": 0,
-    "at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "report": f"{reason}: {msg}",
-    "prompts": [],
-    "errors": [msg],
-}
-pathlib.Path(out_path).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-PY
-}
+init_and_purge_out_dir "${OUT_DIR}"
 
 fail_early() {
   local reason="$1"
@@ -466,7 +524,7 @@ fail_early() {
   local code="${3:-4}"
   echo "${msg}" >> "${OUT_DIR}/result.txt"
   echo "CANARY-FAILED (exit ${code})" >> "${OUT_DIR}/result.txt"
-  write_shell_fail_json "${reason}" "${msg}" || true
+  write_shell_fail_json "${OUT_DIR}" "${reason}" "${msg}" || true
   cat "${OUT_DIR}/result.txt"
   exit "${code}"
 }
@@ -570,7 +628,7 @@ cleanup() {
     SNAPSHOT_CREATED=0
   fi
   if [[ "${ABORT_EXIT}" -ne 0 ]]; then
-    write_shell_fail_json "AbortedBySignal" "canary interrupted by SIG${ABORT_SIG}" || true
+    write_shell_fail_json "${OUT_DIR}" "AbortedBySignal" "canary interrupted by SIG${ABORT_SIG}" || true
   fi
 }
 
@@ -588,7 +646,7 @@ if [[ -n "${SNAP_SRC}" ]]; then
   if [[ ! -f "${SNAP_SRC}" ]]; then
     fail_early "SnapshotSeedFailed" "snapshot seed source does not exist: ${SNAP_SRC}" 4
   fi
-  if [[ -e "${SNAP_DST}" || -e "${SNAP_DST}.tmp" ]]; then
+  if [[ -e "${SNAP_DST}" || -L "${SNAP_DST}" || -e "${SNAP_DST}.tmp" || -L "${SNAP_DST}.tmp" ]]; then
     fail_early "SnapshotSeedFailed" "refusing to overwrite existing snapshot destination: ${SNAP_DST}" 4
   fi
   if ! cp "${SNAP_SRC}" "${SNAP_DST}"; then
@@ -644,11 +702,12 @@ launch_server_pass() {
     ) > "${OUT_DIR}/${log_name}" 2>&1 &
     SERVER_PID=$!
 
-    if [[ "${MIN_FREE_MIB}" -gt 0 && -r /proc/meminfo ]]; then
+    local meminfo_path="${FWE_CANARY_MEMINFO:-/proc/meminfo}"
+    if [[ "${MIN_FREE_MIB}" -gt 0 && -r "${meminfo_path}" ]]; then
       (
         low=999999999
         while kill -0 "${SERVER_PID}" 2>/dev/null; do
-          avail="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
+          avail="$(awk '/MemAvailable/{print int($2/1024)}' "${meminfo_path}")"
           if [[ -n "${avail}" && "${avail}" -lt "${low}" ]]; then
             low="${avail}"
             echo "${low}" > "${OUT_DIR}/lowmem.txt"
@@ -678,7 +737,7 @@ launch_server_pass() {
     fi
     "${DOCKER_ARR[@]}" rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
-    DOCKER_ENV_FILE="$(umask 077 && mktemp "${OUT_DIR}/.docker-env.XXXXXX")" || \
+    DOCKER_ENV_FILE="$(umask 077 && mktemp "${TMPDIR:-/tmp}/fwe-canary-env.XXXXXX")" || \
       fail_early "RuntimeError" "failed to create temporary docker env-file" 4
     for kv in "${ENVS[@]}"; do
       printf '%s\n' "${kv}" >> "${DOCKER_ENV_FILE}"
@@ -719,8 +778,6 @@ launch_server_pass() {
     if ! "${DOCKER_ARR[@]}" "${docker_run_args[@]}" "${IMAGE}" \
         serve "${MODEL_PATH}" --host 0.0.0.0 --port "${CONTAINER_PORT}" \
         "${auth_serve_args[@]}" "${pass_serve_args[@]}" > "${OUT_DIR}/run.txt" 2>&1; then
-      rm -f "${DOCKER_ENV_FILE}"
-      DOCKER_ENV_FILE=""
       cat "${OUT_DIR}/run.txt" >&2 || true
       fail_early "ContainerStartFailed" "CONTAINER DID NOT START" 4
     fi
@@ -734,11 +791,12 @@ launch_server_pass() {
       fail_early "ContainerExitedBeforeHealthy" "CONTAINER EXITED AT STARTUP" 4
     fi
 
-    if [[ "${MIN_FREE_MIB}" -gt 0 && -r /proc/meminfo ]]; then
+    local meminfo_path="${FWE_CANARY_MEMINFO:-/proc/meminfo}"
+    if [[ "${MIN_FREE_MIB}" -gt 0 && -r "${meminfo_path}" ]]; then
       (
         low=999999999
         while "${DOCKER_ARR[@]}" inspect -f "{{.State.Running}}" "${CONTAINER_NAME}" 2>/dev/null | grep -q true; do
-          avail="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
+          avail="$(awk '/MemAvailable/{print int($2/1024)}' "${meminfo_path}")"
           if [[ -n "${avail}" && "${avail}" -lt "${low}" ]]; then
             low="${avail}"
             echo "${low}" > "${OUT_DIR}/lowmem.txt"
@@ -757,6 +815,7 @@ launch_server_pass() {
   fi
 
   local ready=0
+  local exited_early=""
   local deadline=$((SECONDS + HEALTH_TIMEOUT))
   local attempts=0
   while (( SECONDS < deadline )); do
@@ -765,12 +824,12 @@ launch_server_pass() {
       break
     fi
     if [[ -n "${SERVER_PID}" ]] && ! kill -0 "${SERVER_PID}" 2>/dev/null; then
-      echo "SERVER PROCESS EXITED BEFORE HEALTHY" >> "${OUT_DIR}/result.txt"
+      exited_early="SERVER PROCESS EXITED BEFORE HEALTHY"
       break
     fi
     if [[ "${CONTAINER_STARTED}" -eq 1 ]] && \
        ! "${DOCKER_ARR[@]}" inspect -f "{{.State.Running}}" "${CONTAINER_NAME}" 2>/dev/null | grep -q true; then
-      echo "CONTAINER EXITED BEFORE HEALTHY" >> "${OUT_DIR}/result.txt"
+      exited_early="CONTAINER EXITED BEFORE HEALTHY"
       break
     fi
     if probe_health_ok "${TARGET_URL}"; then
@@ -785,6 +844,9 @@ launch_server_pass() {
 
   if [[ -f "${OUT_DIR}/watchdog_killed.txt" ]]; then
     fail_early "WatchdogKilled" "WATCHDOG TERMINATED CANARY ($(tail -n 1 "${OUT_DIR}/lowmem.txt" 2>/dev/null || true))" 4
+  fi
+  if [[ -n "${exited_early}" ]]; then
+    fail_early "ServerExitedBeforeHealthy" "${exited_early} (${attempts} probe(s))" 4
   fi
   if [[ "${ready}" -ne 1 ]]; then
     fail_early "HealthTimeout" "NOT HEALTHY after ${HEALTH_TIMEOUT} s (${attempts} probes)" 4
@@ -831,10 +893,11 @@ GATE_RC=0
 run_gate_once "${OUT_DIR}/result.json" || GATE_RC=$?
 
 if [[ -f "${OUT_DIR}/watchdog_killed.txt" ]]; then
-  write_shell_fail_json "WatchdogKilled" "WATCHDOG TERMINATED CANARY ($(tail -n 1 "${OUT_DIR}/lowmem.txt" 2>/dev/null || true))" || true
+  write_shell_fail_json "${OUT_DIR}" "WatchdogKilled" "WATCHDOG TERMINATED CANARY ($(tail -n 1 "${OUT_DIR}/lowmem.txt" 2>/dev/null || true))" || true
   GATE_RC=4
 elif [[ "${GATE_RC}" -ne 0 && ! -f "${OUT_DIR}/result.json" ]]; then
-  write_shell_fail_json "GateCrashed" "gate.py exited with status ${GATE_RC} without writing result.json" || true
+  write_shell_fail_json "${OUT_DIR}" "GateCrashed" "gate.py exited with status ${GATE_RC} without writing result.json" || true
+  GATE_RC=4
 fi
 
 if [[ "${GATE_RC}" -eq 0 && -n "${SECOND_PASS_ARGS}" ]]; then
@@ -847,10 +910,10 @@ if [[ "${GATE_RC}" -eq 0 && -n "${SECOND_PASS_ARGS}" ]]; then
   run_gate_once "${OUT_DIR}/result-pass2.json" || GATE_RC=$?
 
   if [[ -f "${OUT_DIR}/watchdog_killed.txt" ]]; then
-    write_shell_fail_json "WatchdogKilled" "WATCHDOG TERMINATED CANARY PASS 2 ($(tail -n 1 "${OUT_DIR}/lowmem.txt" 2>/dev/null || true))" || true
+    write_shell_fail_json "${OUT_DIR}" "WatchdogKilled" "WATCHDOG TERMINATED CANARY PASS 2 ($(tail -n 1 "${OUT_DIR}/lowmem.txt" 2>/dev/null || true))" || true
     GATE_RC=4
   elif [[ ! -f "${OUT_DIR}/result-pass2.json" ]]; then
-    write_shell_fail_json "GateCrashed" "gate.py pass 2 exited with status ${GATE_RC} without writing result-pass2.json" || true
+    write_shell_fail_json "${OUT_DIR}" "GateCrashed" "gate.py pass 2 exited with status ${GATE_RC} without writing result-pass2.json" || true
     GATE_RC=4
   else
     python3 - "${OUT_DIR}/result.json" "${OUT_DIR}/result-pass2.json" <<'PY'

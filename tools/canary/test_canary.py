@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,8 @@ class MockFweState:
         api_keys: set[str] | None = None,
         accept_any_nonempty_bearer: bool = False,
         unprotected_routes: set[str] | None = None,
+        allow_missing_auth_routes: set[str] | None = None,
+        request_delay_s: float = 0.03,
         health_body: dict[str, Any] | None = None,
         health_status: int = 200,
         order_id: str | None = "cuda-mmvq-fourwarp-fastmath@028082ef8",
@@ -71,6 +74,10 @@ class MockFweState:
         )
         self.accept_any_nonempty_bearer = accept_any_nonempty_bearer
         self.unprotected_routes = set() if unprotected_routes is None else unprotected_routes
+        self.allow_missing_auth_routes = (
+            set() if allow_missing_auth_routes is None else allow_missing_auth_routes
+        )
+        self.request_delay_s = request_delay_s
         self.health_body = {"status": "ok"} if health_body is None else health_body
         self.health_status = health_status
         self.order_id = order_id
@@ -115,6 +122,8 @@ def start_mock_server(state: MockFweState) -> tuple[http.server.ThreadingHTTPSer
             if not state.api_keys and not state.accept_any_nonempty_bearer:
                 return True
             auth = self.headers.get("Authorization", "")
+            if not auth and route in state.allow_missing_auth_routes:
+                return True
             if not auth.startswith("Bearer "):
                 return False
             token = auth[len("Bearer ") :]
@@ -210,7 +219,7 @@ def start_mock_server(state: MockFweState) -> tuple[http.server.ThreadingHTTPSer
                 concurrent_now = state.in_flight
 
             try:
-                threading.Event().wait(0.03)
+                threading.Event().wait(state.request_delay_s)
                 with state.lock:
                     concurrent_now = max(concurrent_now, state.in_flight)
 
@@ -389,6 +398,33 @@ class CanaryHarnessTests(unittest.TestCase):
                 finally:
                     subprocess.run(
                         [docker_bin, "rmi", "-f", tag],
+                        capture_output=True,
+                        check=False,
+                    )
+
+                # Confirm other files under `tools/` remain excluded from the Docker build context.
+                df_excluded = Path(tmp) / "Dockerfile.excluded"
+                df_excluded.write_text(
+                    "FROM scratch\n"
+                    "COPY tools/canary/test_canary.py /excluded.py\n",
+                    encoding="utf-8",
+                )
+                tag_ex = f"fwe-canary-ctxexcluded:{os.getpid()}"
+                proc_ex = subprocess.run(
+                    [docker_bin, "build", "-q", "-f", str(df_excluded), "-t", tag_ex, str(REPO_ROOT)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                try:
+                    self.assertNotEqual(
+                        proc_ex.returncode,
+                        0,
+                        "non-allowlisted files under tools/ must remain excluded by .dockerignore",
+                    )
+                finally:
+                    subprocess.run(
+                        [docker_bin, "rmi", "-f", tag_ex],
                         capture_output=True,
                         check=False,
                     )
@@ -620,8 +656,32 @@ class CanaryHarnessTests(unittest.TestCase):
                 self.assertEqual(verdict["orderId"], "ieee-lane32@v1")
                 self.assertEqual(verdict["digestsChecked"], 0)
 
-                # 2. `--expect-order-id` disagreeing with gold table AND `--expect-order-id` disagreeing
-                #    in `--capture-out` mode -> both exit 2 with zero prompts!
+                # 2. `--expect-order-id` disagreeing with gold table (even when `--expect-order-id`
+                #    matches the backend!), `--expect-order-id` disagreeing with backend, and
+                #    `--expect-order-id` disagreeing in `--capture-out` mode -> all exit 2 with zero prompts!
+                exp_vs_gold_out = tmp_dir / "exp-vs-gold.json"
+                self.assertEqual(
+                    gate.main(
+                        [
+                            "--url",
+                            url,
+                            "--golds",
+                            str(gpath),
+                            "--expect-order-id",
+                            "ieee-lane32@v1",
+                            "--api-key",
+                            "primary-secret-key",
+                            "--out",
+                            str(exp_vs_gold_out),
+                        ]
+                    ),
+                    gate.EXIT_IDENTITY_MISMATCH,
+                )
+                exp_vs_gold_doc = json.loads(exp_vs_gold_out.read_text(encoding="utf-8"))
+                self.assertEqual(exp_vs_gold_doc["reason"], "OrderMismatch")
+                self.assertIsNone(exp_vs_gold_doc["orderId"])
+                self.assertIn("gold table `order_id`", exp_vs_gold_doc["report"])
+
                 matching_gold = dict(golds, order_id="ieee-lane32@v1")
                 mg_path = tmp_dir / "matching-gold.json"
                 mg_path.write_text(json.dumps(matching_gold), encoding="utf-8")
@@ -678,12 +738,16 @@ class CanaryHarnessTests(unittest.TestCase):
                 )
                 self.assertEqual(state.completion_calls, 0)
 
-                # 4. ConfigMap `order_id` disagreeing with `golds.json` `order_id` -> exit 2 (`OrderMismatch`).
+                # 4. ConfigMap `order_id` conflicts refused at load time (`orderId: null`, exit 2):
+                #    4a. `golds.json` matches backend (`ieee-lane32@v1`), but ConfigMap `order_id` differs!
                 cm_conflict = tmp_dir / "cm-conflict"
                 cm_conflict.mkdir()
-                (cm_conflict / "order_id").write_text("ieee-lane32@v1\n", encoding="utf-8")
+                (cm_conflict / "order_id").write_text(
+                    "cuda-mmvq-fourwarp-fastmath@028082ef8\n", encoding="utf-8"
+                )
                 (cm_conflict / "model_sha256").write_text("a" * 64 + "\n", encoding="utf-8")
-                (cm_conflict / "golds.json").write_text(json.dumps(golds), encoding="utf-8")
+                (cm_conflict / "golds.json").write_text(json.dumps(matching_gold), encoding="utf-8")
+                cm_out = tmp_dir / "cm-conflict-out.json"
                 self.assertEqual(
                     gate.main(
                         [
@@ -693,9 +757,78 @@ class CanaryHarnessTests(unittest.TestCase):
                             str(cm_conflict),
                             "--api-key",
                             "primary-secret-key",
+                            "--out",
+                            str(cm_out),
                         ]
                     ),
                     gate.EXIT_IDENTITY_MISMATCH,
+                )
+                cm_doc = json.loads(cm_out.read_text(encoding="utf-8"))
+                self.assertEqual(cm_doc["reason"], "OrderMismatch")
+                self.assertIsNone(cm_doc["orderId"])
+
+                #    4b. `golds.json` has `order_id: null` (even with `--allow-untracked-order`),
+                #        while ConfigMap `order_id` is non-null -> exit 2 `OrderMismatch`!
+                cm_null_conflict = tmp_dir / "cm-null-conflict"
+                cm_null_conflict.mkdir()
+                (cm_null_conflict / "order_id").write_text("ieee-lane32@v1\n", encoding="utf-8")
+                (cm_null_conflict / "model_sha256").write_text("a" * 64 + "\n", encoding="utf-8")
+                (cm_null_conflict / "golds.json").write_text(
+                    json.dumps(dict(matching_gold, order_id=None)), encoding="utf-8"
+                )
+                cm_null_out = tmp_dir / "cm-null-out.json"
+                self.assertEqual(
+                    gate.main(
+                        [
+                            "--url",
+                            url,
+                            "--golds",
+                            str(cm_null_conflict),
+                            "--allow-untracked-order",
+                            "--api-key",
+                            "primary-secret-key",
+                            "--out",
+                            str(cm_null_out),
+                        ]
+                    ),
+                    gate.EXIT_IDENTITY_MISMATCH,
+                )
+                self.assertIn(
+                    "order_id: null",
+                    json.loads(cm_null_out.read_text(encoding="utf-8"))["report"],
+                )
+
+                #    4c. ConfigMap directory carrying conflicting `order_id` and `orderId` keys
+                #        (where `order_id` matches `golds.json` and backend) -> exit 2 `OrderMismatch`!
+                cm_pair_conflict = tmp_dir / "cm-pair-conflict"
+                cm_pair_conflict.mkdir()
+                (cm_pair_conflict / "order_id").write_text("ieee-lane32@v1\n", encoding="utf-8")
+                (cm_pair_conflict / "orderId").write_text(
+                    "ggml-cpu-neon@028082ef8\n", encoding="utf-8"
+                )
+                (cm_pair_conflict / "model_sha256").write_text("a" * 64 + "\n", encoding="utf-8")
+                (cm_pair_conflict / "golds.json").write_text(
+                    json.dumps(matching_gold), encoding="utf-8"
+                )
+                cm_pair_out = tmp_dir / "cm-pair-out.json"
+                self.assertEqual(
+                    gate.main(
+                        [
+                            "--url",
+                            url,
+                            "--golds",
+                            str(cm_pair_conflict),
+                            "--api-key",
+                            "primary-secret-key",
+                            "--out",
+                            str(cm_pair_out),
+                        ]
+                    ),
+                    gate.EXIT_IDENTITY_MISMATCH,
+                )
+                self.assertIn(
+                    "conflicting `order_id`",
+                    json.loads(cm_pair_out.read_text(encoding="utf-8"))["report"],
                 )
                 self.assertEqual(state.completion_calls, 0)
         finally:
@@ -782,6 +915,29 @@ class CanaryHarnessTests(unittest.TestCase):
                     0,
                 )
 
+                # Direct `gate.main` WITHOUT `--allow-untracked-order` refuses `order_id: null`
+                # at gold-load time (`orderId: null`, before querying backend).
+                null_load_verdict = tmp_dir / "null-load-verdict.json"
+                self.assertEqual(
+                    gate.main(
+                        [
+                            "--url",
+                            url,
+                            "--golds",
+                            str(cap_path),
+                            "--api-key",
+                            "primary-secret-key",
+                            "--out",
+                            str(null_load_verdict),
+                        ]
+                    ),
+                    gate.EXIT_IDENTITY_MISMATCH,
+                )
+                null_load_doc = json.loads(null_load_verdict.read_text(encoding="utf-8"))
+                self.assertEqual(null_load_doc["reason"], "OrderMismatch")
+                self.assertIsNone(null_load_doc["orderId"])
+                self.assertIn("gold table has `order_id: null`", null_load_doc["report"])
+
                 # Shell WITHOUT `--allow-untracked-order` must refuse `null` golds with exit 2.
                 env = os.environ.copy()
                 env["FWE_API_KEY"] = "primary-secret-key"
@@ -833,17 +989,23 @@ class CanaryHarnessTests(unittest.TestCase):
             gpath = tmp_dir / "golds.json"
             gpath.write_text(json.dumps(valid_gold), encoding="utf-8")
 
-            # 1a. Unauthenticated `/props` left open (while `/fwe/v1/signals` requires auth) -> exit 3.
-            s1 = MockFweState(unprotected_routes={"/props"})
-            h1, u1 = start_mock_server(s1)
-            try:
-                self.assertEqual(
-                    gate.main(["--url", u1, "--golds", str(gpath), "--api-key", "primary-secret-key"]),
-                    gate.EXIT_AUTH_FAILED,
-                )
-            finally:
-                h1.shutdown()
-                h1.server_close()
+            # 1a. Unauthenticated GET accepted (missing `Authorization` header returns 200, while
+            #     an invalid `Bearer` token still returns 401!) -> caught specifically by the
+            #     unauthenticated 401 probe on `/props` AND on `/fwe/v1/signals`!
+            for open_route in ("/props", "/fwe/v1/signals"):
+                s1 = MockFweState(allow_missing_auth_routes={open_route})
+                h1, u1 = start_mock_server(s1)
+                try:
+                    self.assertEqual(
+                        gate.main(
+                            ["--url", u1, "--golds", str(gpath), "--api-key", "primary-secret-key"]
+                        ),
+                        gate.EXIT_AUTH_FAILED,
+                        f"missing-header acceptance on {open_route} must fail with exit 3",
+                    )
+                finally:
+                    h1.shutdown()
+                    h1.server_close()
 
             # 1b. Server rejects missing header (401) but accepts ANY non-empty Bearer token -> exit 3!
             s2 = MockFweState(accept_any_nonempty_bearer=True)
@@ -904,23 +1066,94 @@ class CanaryHarnessTests(unittest.TestCase):
                 h3.shutdown()
                 h3.server_close()
 
-            # 2. `/health` non-ok body, `draining: true` preflight, `draining: true` post-churn,
-            #    HTTP 500 during churn, and HTTP 500 during concurrent leg -> all exit 4!
-            for err_state in [
-                MockFweState(health_body={"status": "loading"}),
-                MockFweState(draining=True),
+            # 2. `/health` non-ok body and `draining: true` preflight (with `--skip-churn` and
+            #    `--skip-concurrent` so preflight `ServerDraining` must refuse with zero prompts!).
+            raw_hi_sha, _ = digest_pair(
+                f"RAW[{hashlib.sha256(b'hi').hexdigest()[:16]}:4]"
+            )
+            matching_hi_gold = tmp_dir / "matching-hi-gold.json"
+            matching_hi_gold.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "order_id": "cuda-mmvq-fourwarp-fastmath@028082ef8",
+                        "prompts": [
+                            {
+                                "id": "p1",
+                                "endpoint": "/v1/completions",
+                                "prompt": "hi",
+                                "max_tokens": 4,
+                                "sha256": raw_hi_sha,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for err_state, expected_reason in [
+                (MockFweState(health_body={"status": "loading"}), "HealthCheckFailed"),
+                (MockFweState(draining=True), "ServerDraining"),
             ]:
                 he, ue = start_mock_server(err_state)
                 try:
+                    pre_verdict = tmp_dir / f"pre-{expected_reason}.json"
                     self.assertEqual(
                         gate.main(
-                            ["--url", ue, "--golds", str(gpath), "--api-key", "primary-secret-key"]
+                            [
+                                "--url",
+                                ue,
+                                "--golds",
+                                str(matching_hi_gold),
+                                "--skip-concurrent",
+                                "--skip-churn",
+                                "--api-key",
+                                "primary-secret-key",
+                                "--out",
+                                str(pre_verdict),
+                            ]
                         ),
                         gate.EXIT_RUNTIME_ERROR,
+                    )
+                    self.assertEqual(err_state.completion_calls, 0)
+                    self.assertEqual(
+                        json.loads(pre_verdict.read_text(encoding="utf-8"))["reason"],
+                        expected_reason,
                     )
                 finally:
                     he.shutdown()
                     he.server_close()
+
+            # 2b. Verify `run_concurrent_batch` barrier synchronizes staggered worker launches:
+            #     delay starting the second thread by 70 ms while the server holds requests for
+            #     20 ms; only `barrier.wait()` keeps worker 0 waiting so both overlap (`peak == 2`).
+            st_bar = MockFweState(api_keys=set(), request_delay_s=0.02)
+            hb, ub = start_mock_server(st_bar)
+            try:
+                bar_gold = gate.load_gold_table(
+                    matching_hi_gold, require_digests=True, allow_untracked_order=False
+                )
+                specs_two = [bar_gold["prompts"][0], bar_gold["prompts"][0]]
+                orig_start = threading.Thread.start
+                started_count = 0
+
+                def staggered_start(th_self: threading.Thread) -> None:
+                    nonlocal started_count
+                    started_count += 1
+                    if started_count == 2:
+                        time.sleep(0.07)
+                    orig_start(th_self)
+
+                with unittest.mock.patch.object(threading.Thread, "start", staggered_start):
+                    recs = gate.run_concurrent_batch(ub, None, specs_two, timeout=5.0)
+                self.assertEqual(len(recs), 2)
+                self.assertEqual(
+                    st_bar.peak_in_flight,
+                    2,
+                    "concurrent workers must synchronize at the barrier before sending HTTP requests",
+                )
+            finally:
+                hb.shutdown()
+                hb.server_close()
 
             for runtime_fail_kwargs in [
                 {"drain_after_churn": True},
@@ -963,60 +1196,131 @@ class CanaryHarnessTests(unittest.TestCase):
                     hr.shutdown()
                     hr.server_close()
 
-            # 3. Schema & crash-safety guards:
-            #    - non-empty prompts with duplicate JSON key -> exit 4;
-            #    - prompt missing `sha256` in check mode -> exit 4;
-            #    - gold table missing `order_id` in check mode -> exit 4;
-            #    - non-UTF-8 gold file -> exit 4 + verdict written;
-            #    - 5000-digit integer JSON -> exit 4 + verdict written;
-            #    - missing CLI argument -> exit 4 + verdict written.
-            dup_with_valid_prompts = (
-                '{"schema_version":1,"order_id":"ieee-lane32@v1","order_id":"ieee-lane32@v1",'
-                '"prompts":[{"id":"p1","endpoint":"/v1/completions","prompt":"hi","max_tokens":4,"sha256":"'
-                + ("a" * 64)
-                + '"}]}'
-            )
-            dup_path = tmp_dir / "dup-valid.json"
-            dup_path.write_text(dup_with_valid_prompts, encoding="utf-8")
-            self.assertEqual(
-                gate.main(["--url", "http://127.0.0.1:9", "--golds", str(dup_path), "--no-auth"]),
-                gate.EXIT_RUNTIME_ERROR,
-            )
+            # 3. Schema & crash-safety guards run against a LIVE server (with matching `order_id`
+            #    and matching `sha256`!) so disabling any schema check would otherwise PASS (rc 0)
+            #    or reach the backend instead of failing with `InvalidGoldTable`!
+            s_schema = MockFweState(api_keys=set(), order_id="ieee-lane32@v1")
+            hs, us = start_mock_server(s_schema)
+            try:
+                dup_with_valid_prompts = (
+                    '{"schema_version":1,"order_id":"ieee-lane32@v1","order_id":"ieee-lane32@v1",'
+                    '"prompts":[{"id":"p1","endpoint":"/v1/completions","prompt":"hi","max_tokens":4,"sha256":"'
+                    + raw_hi_sha
+                    + '"}]}'
+                )
+                dup_path = tmp_dir / "dup-valid.json"
+                dup_path.write_text(dup_with_valid_prompts, encoding="utf-8")
+                verdict_dup = tmp_dir / "verdict-dup.json"
+                self.assertEqual(
+                    gate.main(
+                        [
+                            "--url",
+                            us,
+                            "--golds",
+                            str(dup_path),
+                            "--no-auth",
+                            "--out",
+                            str(verdict_dup),
+                        ]
+                    ),
+                    gate.EXIT_RUNTIME_ERROR,
+                )
+                dup_doc = json.loads(verdict_dup.read_text(encoding="utf-8"))
+                self.assertEqual(dup_doc["reason"], "InvalidGoldTable")
+                self.assertIn("duplicate JSON key", dup_doc["report"])
 
-            no_sha_path = tmp_dir / "no-sha.json"
-            no_sha_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "order_id": "ieee-lane32@v1",
-                        "prompts": [{"id": "p1", "prompt": "hi", "max_tokens": 4}],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            self.assertEqual(
-                gate.main(["--url", "http://127.0.0.1:9", "--golds", str(no_sha_path), "--no-auth"]),
-                gate.EXIT_RUNTIME_ERROR,
-            )
+                no_sha_path = tmp_dir / "no-sha.json"
+                no_sha_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "order_id": "ieee-lane32@v1",
+                            "prompts": [{"id": "p1", "prompt": "hi", "max_tokens": 4}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                verdict_nosha = tmp_dir / "verdict-nosha.json"
+                self.assertEqual(
+                    gate.main(
+                        [
+                            "--url",
+                            us,
+                            "--golds",
+                            str(no_sha_path),
+                            "--no-auth",
+                            "--out",
+                            str(verdict_nosha),
+                        ]
+                    ),
+                    gate.EXIT_RUNTIME_ERROR,
+                )
+                nosha_doc = json.loads(verdict_nosha.read_text(encoding="utf-8"))
+                self.assertEqual(nosha_doc["reason"], "InvalidGoldTable")
+                self.assertIn("missing required 64-hex `sha256`", nosha_doc["report"])
 
-            no_order_path = tmp_dir / "no-order.json"
-            no_order_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "prompts": [
-                            {"id": "p1", "prompt": "hi", "max_tokens": 4, "sha256": "a" * 64}
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            self.assertEqual(
-                gate.main(
-                    ["--url", "http://127.0.0.1:9", "--golds", str(no_order_path), "--no-auth"]
-                ),
-                gate.EXIT_RUNTIME_ERROR,
-            )
+                no_order_path = tmp_dir / "no-order.json"
+                no_order_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "prompts": [
+                                {
+                                    "id": "p1",
+                                    "prompt": "hi",
+                                    "max_tokens": 4,
+                                    "sha256": raw_hi_sha,
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                verdict_noord = tmp_dir / "verdict-noord.json"
+                self.assertEqual(
+                    gate.main(
+                        [
+                            "--url",
+                            us,
+                            "--golds",
+                            str(no_order_path),
+                            "--no-auth",
+                            "--out",
+                            str(verdict_noord),
+                        ]
+                    ),
+                    gate.EXIT_RUNTIME_ERROR,
+                )
+                noord_doc = json.loads(verdict_noord.read_text(encoding="utf-8"))
+                self.assertEqual(noord_doc["reason"], "InvalidGoldTable")
+                self.assertIn("must declare `order_id`", noord_doc["report"])
+                self.assertEqual(s_schema.completion_calls, 0)
+
+                for bad_timeout in ("nan", "inf", "0", "-5"):
+                    v_to = tmp_dir / f"verdict-to-{bad_timeout}.json"
+                    self.assertEqual(
+                        gate.main(
+                            [
+                                "--url",
+                                us,
+                                "--golds",
+                                str(matching_hi_gold),
+                                "--no-auth",
+                                "--timeout",
+                                bad_timeout,
+                                "--out",
+                                str(v_to),
+                            ]
+                        ),
+                        gate.EXIT_RUNTIME_ERROR,
+                    )
+                    self.assertEqual(
+                        json.loads(v_to.read_text(encoding="utf-8"))["reason"],
+                        "InvalidArguments",
+                    )
+            finally:
+                hs.shutdown()
+                hs.server_close()
 
             bad_utf8_path = tmp_dir / "bad-utf8.json"
             bad_utf8_path.write_bytes(b"\xff\xfe\xfd")
@@ -1200,6 +1504,16 @@ class H(http.server.BaseHTTPRequestHandler):
         if not self._ok():
             return self._json(401, {"error": "unauth"})
         _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        started_marker = os.environ.get("MOCK_POST_STARTED_FILE")
+        if started_marker:
+            open(started_marker, "w").write("started\\n")
+        drop_meminfo = os.environ.get("MOCK_DROP_MEMINFO_FILE")
+        if drop_meminfo:
+            open(drop_meminfo, "w").write("MemAvailable: 1048576 kB\\n")
+            time.sleep(1.5)
+        post_sleep = float(os.environ.get("MOCK_POST_SLEEP_SEC", "0"))
+        if post_sleep > 0:
+            time.sleep(post_sleep)
         return self._json(200, {"choices": [{"index": 0, "text": answer}], "usage": {"prompt_tokens": 5, "completion_tokens": 4}, "timings": {"prompt_n": 5, "predicted_n": 4}})
 
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
@@ -1236,14 +1550,35 @@ srv.serve_forever()
             env = os.environ.copy()
             env["FWE_API_KEY"] = "bin-secret"
 
-            # 1. Numeric / missing-value CLI hardening: command-injection expression rejected (exit 4).
+            # 1. Numeric / missing-value CLI hardening: command-injection, leading-zero octal,
+            #    64-bit integer overflow, and invalid flags rejected (exit 4), AND any reused
+            #    `--out` directory (whether `--out` precedes or follows the bad flag!) has its
+            #    stale `result.json: Pass`, `watchdog_killed.txt`, and `lowmem.txt` purged and
+            #    replaced with a `Fail` verdict!
             pwn_file = tmp_dir / "must_not_exist"
+            cli_reused = tmp_dir / "cli-reused-out"
+            cli_reused.mkdir()
             for bad_cli in [
-                ["--golds", str(gpath), "--url"],
-                ["--golds", str(gpath), "--url", "http://127.0.0.1:9", "--min-free-mib", f"PORT[$(touch {pwn_file})]"],
-                ["--golds", str(gpath), "--url", "http://127.0.0.1:9", "--min-free-mib", "3G"],
-                ["--golds", str(gpath), "--url", "http://127.0.0.1:9", "--port", "70000"],
+                ["--out", str(cli_reused), "--golds", str(gpath), "--url"],
+                ["--port", "abc", "--out", str(cli_reused), "--golds", str(gpath), "--url", "http://127.0.0.1:9", "--health-timeout", "1"],
+                [f"--out={cli_reused}", "--unknown-flag"],
+                ["--out", str(cli_reused)],
+                ["--out", str(cli_reused), "--golds", str(gpath)],
+                ["--out", str(cli_reused), "--golds", str(gpath), "--url", "http://127.0.0.1:9", "--health-timeout", "1", "--concurrency", "0"],
+                ["--out", str(cli_reused), "--golds", str(gpath), "--url", "http://127.0.0.1:9", "--health-timeout", "1", "--min-free-mib", f"PORT[$(touch {pwn_file})]"],
+                ["--out", str(cli_reused), "--golds", str(gpath), "--url", "http://127.0.0.1:9", "--health-timeout", "1", "--min-free-mib", "3G"],
+                ["--out", str(cli_reused), "--golds", str(gpath), "--url", "http://127.0.0.1:9", "--health-timeout", "1", "--min-free-mib", "08"],
+                ["--out", str(cli_reused), "--golds", str(gpath), "--url", "http://127.0.0.1:9", "--health-timeout", "1", "--min-free-mib", "03072"],
+                ["--out", str(cli_reused), "--golds", str(gpath), "--url", "http://127.0.0.1:9", "--health-timeout", "1", "--min-free-mib", "9223372036854775808"],
+                ["--out", str(cli_reused), "--golds", str(gpath), "--url", "http://127.0.0.1:9", "--health-timeout", "1", "--port", "08080"],
+                ["--out", str(cli_reused), "--golds", str(gpath), "--url", "http://127.0.0.1:9", "--health-timeout", "1", "--port", "18446744073709551617"],
+                ["--out", str(cli_reused), "--golds", str(gpath), "--url", "http://127.0.0.1:9", "--health-timeout", "1", "--port", "70000"],
             ]:
+                (cli_reused / "result.json").write_text(
+                    '{"result":"Pass","digestsChecked":99}\n', encoding="utf-8"
+                )
+                (cli_reused / "watchdog_killed.txt").write_text("1\n", encoding="utf-8")
+                (cli_reused / "lowmem.txt").write_text("512\n", encoding="utf-8")
                 p_bad = subprocess.run(
                     [str(CANARY_SH), *bad_cli],
                     env=env,
@@ -1252,7 +1587,63 @@ srv.serve_forever()
                     check=False,
                 )
                 self.assertEqual(p_bad.returncode, 4, f"{bad_cli}: {p_bad.stdout}{p_bad.stderr}")
+                cli_doc = json.loads((cli_reused / "result.json").read_text(encoding="utf-8"))
+                self.assertEqual(cli_doc["result"], "Fail", f"stale Pass survived for {bad_cli}")
+                self.assertEqual(cli_doc["reason"], "InvalidArguments")
+                self.assertFalse((cli_reused / "watchdog_killed.txt").exists())
+                self.assertFalse((cli_reused / "lowmem.txt").exists())
             self.assertFalse(pwn_file.exists(), "arithmetic injection must never execute")
+
+            # Empty `--secondary-api-key ""` exits 3 (`AuthCheckFailed`) in shell too, purging stale Pass!
+            (cli_reused / "result.json").write_text('{"result":"Pass","digestsChecked":99}\n', encoding="utf-8")
+            p_empty_sec = subprocess.run(
+                [
+                    str(CANARY_SH),
+                    "--out",
+                    str(cli_reused),
+                    "--golds",
+                    str(gpath),
+                    "--url",
+                    "http://127.0.0.1:9",
+                    "--secondary-api-key",
+                    "",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_empty_sec.returncode, 3)
+            self.assertEqual(
+                json.loads((cli_reused / "result.json").read_text(encoding="utf-8"))["reason"],
+                "AuthCheckFailed",
+            )
+
+            # Invalid / unwritable `--out` (e.g. a regular file or read-only directory) exits 4, never 1!
+            out_as_file = tmp_dir / "not-a-dir"
+            out_as_file.write_text("file\n", encoding="utf-8")
+            p_bad_out = subprocess.run(
+                [str(CANARY_SH), "--out", str(out_as_file), "--golds", str(gpath), "--url", "http://127.0.0.1:9"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_bad_out.returncode, 4)
+            if os.geteuid() != 0:
+                ro_dir = tmp_dir / "ro-out"
+                ro_dir.mkdir(mode=0o555)
+                try:
+                    p_ro = subprocess.run(
+                        [str(CANARY_SH), "--out", str(ro_dir), "--golds", str(gpath), "--url", "http://127.0.0.1:9"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(p_ro.returncode, 4)
+                finally:
+                    ro_dir.chmod(0o755)
 
             # 2. Reused `--out` purges stale `result.json: Pass` and writes `Fail` on early port-in-use or health failure!
             reused_out = tmp_dir / "reused-out"
@@ -1327,6 +1718,8 @@ srv.serve_forever()
                     str(CANARY_SH),
                     "--url",
                     "http://127.0.0.1:9",
+                    "--health-timeout",
+                    "1",
                     "--golds",
                     str(gpath),
                     "--snapshot-seed",
@@ -1343,11 +1736,43 @@ srv.serve_forever()
             self.assertEqual(precious_dst.read_bytes(), b"PRECIOUS_LIVE")
             self.assertEqual(precious_tmp.read_bytes(), b"PRECIOUS_TMP")
 
-            # 5. Happy two-pass `--second-pass-args` bank-size invariance run + fresh snapshot cleanup,
-            #    followed by a bank-size drift run that fails Pass 2 with exit 1!
+            # Dangling symlink at snapshot destination must also be refused and left intact!
+            dangling_dst = tmp_dir / "dangling.snap"
+            dangling_dst.symlink_to(tmp_dir / "nonexistent-target.snap")
+            p_dangling = subprocess.run(
+                [
+                    str(CANARY_SH),
+                    "--url",
+                    "http://127.0.0.1:9",
+                    "--health-timeout",
+                    "1",
+                    "--golds",
+                    str(gpath),
+                    "--snapshot-seed",
+                    f"{seed_src}:{dangling_dst}",
+                    "--out",
+                    str(tmp_dir / "out-dangling"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_dangling.returncode, 4)
+            self.assertTrue(
+                dangling_dst.is_symlink(),
+                "pre-existing dangling symlink at snapshot destination must not be deleted",
+            )
+
+            # 5. Happy two-pass `--second-pass-args` bank-size invariance run + fresh snapshot cleanup
+            #    (with pre-seeded stale `watchdog_killed.txt` & `result.json` to prove startup purge!),
+            #    followed by a bank-size drift run that fails Pass 2 with exit 1 AND `Fail` verdict!
             fresh_dst = tmp_dir / "canary-copy.snap"
             lock_file = tmp_dir / "canary.lock"
             out_ok = tmp_dir / "out-ok"
+            out_ok.mkdir()
+            (out_ok / "watchdog_killed.txt").write_text("stale\n", encoding="utf-8")
+            (out_ok / "result.json").write_text('{"result":"Fail","reason":"Stale"}\n', encoding="utf-8")
             t0 = time.monotonic()
             proc_ok = subprocess.run(
                 [
@@ -1440,6 +1865,110 @@ srv.serve_forever()
                 check=False,
             )
             self.assertEqual(p_bank_drift.returncode, gate.EXIT_DIGEST_MISMATCH)
+            drift_verdict = json.loads(
+                (tmp_dir / "out-bank-drift" / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(drift_verdict["result"], "Fail")
+            self.assertEqual(drift_verdict["reason"], "DigestMismatch")
+            self.assertIn("second-pass invariance failed", drift_verdict["report"])
+
+            # 5b. `GateCrashed` handling (pass 1 and pass 2) AND post-gate watchdog override
+            #     (even when `gate.py` wrote `"Pass"` and exited 0 just as the watchdog tripped,
+            #     `canary-fwe.sh` must override `result.json` to `Fail`/`WatchdogKilled` AND exit 4!):
+            crash_dir = tmp_dir / "crash-harness"
+            crash_dir.mkdir()
+            crash_sh = crash_dir / "canary-fwe.sh"
+            shutil.copy2(CANARY_SH, crash_sh)
+            crash_gate = crash_dir / "gate.py"
+            crash_gate.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys, time\n"
+                "argv = sys.argv[1:]\n"
+                "out_p = pathlib.Path(argv[argv.index('--out') + 1])\n"
+                "mode = os.environ.get('CRASH_MODE', 'pass1')\n"
+                "if mode == 'watchdog_after_pass':\n"
+                "    out_p.write_text(json.dumps({'result':'Pass','orderId':'ieee-lane32@v1','digestsChecked':1,'prompts':[]}))\n"
+                "    pathlib.Path(os.environ['FWE_CANARY_MEMINFO']).write_text('MemAvailable: 1048576 kB\\n')\n"
+                "    wd_flag = out_p.parent / 'watchdog_killed.txt'\n"
+                "    for _ in range(150):\n"
+                "        if wd_flag.exists():\n"
+                "            break\n"
+                "        time.sleep(0.02)\n"
+                "    sys.exit(0)\n"
+                "if mode == 'pass2' and out_p.name == 'result.json':\n"
+                "    out_p.write_text(json.dumps({'result':'Pass','orderId':'ieee-lane32@v1','digestsChecked':1,'prompts':[]}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            crash_gate.chmod(crash_gate.stat().st_mode | stat.S_IXUSR)
+
+            fake_meminfo = tmp_dir / "fake-meminfo"
+            fake_meminfo.write_text("MemAvailable: 8388608 kB\n", encoding="utf-8")
+            out_mid_wd = tmp_dir / "out-mid-wd"
+            p_mid_wd = subprocess.run(
+                [
+                    str(crash_sh),
+                    "--fwe-bin",
+                    str(mock_bin),
+                    "--model",
+                    str(tmp_dir / "dummy.gguf"),
+                    "--port",
+                    str(pick_free_port()),
+                    "--golds",
+                    str(gpath),
+                    "--min-free-mib",
+                    "4096",
+                    "--watchdog-interval",
+                    "1",
+                    "--out",
+                    str(out_mid_wd),
+                ],
+                env=dict(
+                    env,
+                    CRASH_MODE="watchdog_after_pass",
+                    FWE_CANARY_MEMINFO=str(fake_meminfo),
+                ),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_mid_wd.returncode, 4, p_mid_wd.stdout + p_mid_wd.stderr)
+            mid_wd_doc = json.loads((out_mid_wd / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(mid_wd_doc["result"], "Fail")
+            self.assertEqual(mid_wd_doc["reason"], "WatchdogKilled")
+
+            for crash_mode, extra_pass_flags in [
+                ("pass1", []),
+                ("pass2", ["--second-pass-args", "--expert-bank-mib 16384"]),
+            ]:
+                out_crash = tmp_dir / f"out-crash-{crash_mode}"
+                p_crash = subprocess.run(
+                    [
+                        str(crash_sh),
+                        "--fwe-bin",
+                        str(mock_bin),
+                        "--model",
+                        str(tmp_dir / "dummy.gguf"),
+                        "--port",
+                        str(pick_free_port()),
+                        "--golds",
+                        str(gpath),
+                        "--min-free-mib",
+                        "0",
+                        *extra_pass_flags,
+                        "--out",
+                        str(out_crash),
+                    ],
+                    env=dict(env, CRASH_MODE=crash_mode),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p_crash.returncode, 4, f"{crash_mode}: {p_crash.stdout}{p_crash.stderr}")
+                crash_doc = json.loads((out_crash / "result.json").read_text(encoding="utf-8"))
+                self.assertEqual(crash_doc["result"], "Fail")
+                self.assertEqual(crash_doc["reason"], "GateCrashed")
 
             # 6. Watchdog floor kills a SIGTERM-ignoring hung server via SIGKILL (`WatchdogKilled`,
             #    exit 4) in <10s without stalling 30s in health or SIGTERM teardown, leaving no orphan.
@@ -1520,17 +2049,75 @@ srv.serve_forever()
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
             )
-            for _ in range(50):
-                if sig_pid_file.exists():
-                    break
-                time.sleep(0.05)
-            child.send_signal(signal.SIGTERM)
-            child.communicate(timeout=10.0)
+            try:
+                for _ in range(50):
+                    if sig_pid_file.exists():
+                        break
+                    time.sleep(0.05)
+                child.send_signal(signal.SIGTERM)
+                child.communicate(timeout=10.0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate()
             self.assertEqual(child.returncode, 143)
             self.assertLess(time.monotonic() - t_sig, 8.0)
             self.assertEqual(
                 json.loads((sig_out / "result.json").read_text(encoding="utf-8"))["reason"],
+                "AbortedBySignal",
+            )
+
+            # 7b. `SIGINT` sent while `gate.py` is actively blocked in an inference POST kills
+            #     `gate.py` and the server immediately (exit 130, <5s, `AbortedBySignal`)!
+            #     Reset `SIGINT` to `SIG_DFL` in `preexec_fn` so non-interactive `&` test wrappers
+            #     (which set `SIGINT=SIG_IGN` per POSIX) do not block bash from trapping `INT`.
+            sigint_out = tmp_dir / "out-sigint-gate"
+            post_started = tmp_dir / "gate-post-started"
+            t_int = time.monotonic()
+            child_int = subprocess.Popen(
+                [
+                    str(CANARY_SH),
+                    "--fwe-bin",
+                    str(mock_bin),
+                    "--model",
+                    str(tmp_dir / "dummy.gguf"),
+                    "--port",
+                    str(pick_free_port()),
+                    "--golds",
+                    str(gpath),
+                    "--min-free-mib",
+                    "0",
+                    "--out",
+                    str(sigint_out),
+                ],
+                env=dict(
+                    env,
+                    MOCK_POST_STARTED_FILE=str(post_started),
+                    MOCK_POST_SLEEP_SEC="30",
+                ),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+            )
+            try:
+                for _ in range(100):
+                    if post_started.exists():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(post_started.exists(), "gate.py must have started POST before SIGINT")
+                child_int.send_signal(signal.SIGINT)
+                child_int.communicate(timeout=8.0)
+            finally:
+                if child_int.poll() is None:
+                    child_int.kill()
+                child_int.communicate()
+            self.assertEqual(child_int.returncode, 130)
+            self.assertLess(time.monotonic() - t_int, 6.0)
+            self.assertEqual(
+                json.loads((sigint_out / "result.json").read_text(encoding="utf-8"))["reason"],
                 "AbortedBySignal",
             )
 
@@ -1584,8 +2171,12 @@ if cmd == "run":
     clean_env = {{"PATH": os.environ.get("PATH", "/usr/bin:/bin")}}
     ef_idx = argv.index("--env-file")
     ef_path = pathlib.Path(argv[ef_idx + 1])
+    (state_dir / "last_env_file").write_text(str(ef_path))
     mode = ef_path.stat().st_mode & 0o777
     assert mode == 0o600, f"env-file mode {{oct(mode)}} != 0o600"
+    if os.environ.get("MOCK_DOCKER_FAIL_RUN") == "1":
+        sys.stderr.write("injected docker run failure\\n")
+        sys.exit(1)
     for line in ef_path.read_text().splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
@@ -1634,9 +2225,44 @@ sys.exit(1)
             )
             self.assertEqual(p_img.returncode, 0, p_img.stdout + p_img.stderr)
             self.assertIn("CANARY-DONE", p_img.stdout)
-            # Temporary `.docker-env.*` file must not remain on disk!
-            leftover_env = list(out_img.glob(".docker-env.*"))
-            self.assertEqual(leftover_env, [])
+            recorded_ef = Path((docker_state_dir / "last_env_file").read_text(encoding="utf-8"))
+            self.assertFalse(recorded_ef.exists(), "env-file must be deleted after docker run")
+
+            # Also verify `0600` env-file is removed immediately when `docker run` fails!
+            out_img_fail = tmp_dir / "out-img-fail"
+            p_img_fail = subprocess.run(
+                [
+                    str(CANARY_SH),
+                    "--image",
+                    "example/fwe:test",
+                    "--docker-cmd",
+                    str(mock_docker),
+                    "--model",
+                    "/models/m.gguf",
+                    "--port",
+                    str(pick_free_port()),
+                    "--golds",
+                    str(gpath),
+                    "--min-free-mib",
+                    "0",
+                    "--out",
+                    str(out_img_fail),
+                ],
+                env=dict(img_env, MOCK_DOCKER_FAIL_RUN="1"),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_img_fail.returncode, 4)
+            self.assertEqual(
+                json.loads((out_img_fail / "result.json").read_text(encoding="utf-8"))["reason"],
+                "ContainerStartFailed",
+            )
+            failed_ef = Path((docker_state_dir / "last_env_file").read_text(encoding="utf-8"))
+            self.assertFalse(
+                failed_ef.exists(),
+                "env-file must be deleted even when `docker run` fails",
+            )
 
 
 if __name__ == "__main__":
