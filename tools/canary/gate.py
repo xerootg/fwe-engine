@@ -6,10 +6,10 @@ Contract:
     never by hostname or box identity.
   - Before sending any inference prompt, `gate.py` verifies:
       1. `GET /health` answers `200 {"status": "ok"}` without credentials;
-      2. When auth is required (default unless `--no-auth`), unauthenticated and wrong-key
+      2. When auth is required (default unless `--no-auth`), unauthenticated and invalid-key
          requests to `/props` and `/fwe/v1/signals` are rejected with HTTP `401`, and an
          optional secondary client-class key (`--secondary-api-key` / `--secondary-api-key-env`)
-         is accepted with HTTP `200`;
+         is non-empty and accepted with HTTP `200`;
       3. `GET /props` and `GET /fwe/v1/signals` agree on `order_id` and `weights`, and the
          server is not `draining`;
       4. The backend's `order_id` equals the gold table's `order_id` (and `--expect-order-id`
@@ -25,11 +25,11 @@ Contract:
          and confirming `/fwe/v1/signals` remains non-draining.
 
 Exit codes:
-  0  Pass (`result = "Pass"`)
+  0  Pass (`result = "Pass"` in check mode, or `"Captured"` in `--capture-out` mode)
   1  Prompt output digest or token-count mismatch (`reason = "DigestMismatch"`)
   2  Arithmetic `order_id`, `weights`, or `model_sha256` mismatch (`digestsChecked = 0`)
   3  Authentication enforcement check failed (`reason = "AuthCheckFailed"`)
-  4  Invalid arguments/gold schema, `/health` failure, or HTTP/server error
+  4  Invalid arguments/gold schema, `/health` failure, or HTTP/server/runtime error
 """
 
 from __future__ import annotations
@@ -41,13 +41,14 @@ import json
 import os
 import random
 import re
+import secrets
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 EXIT_PASS = 0
 EXIT_DIGEST_MISMATCH = 1
@@ -59,16 +60,73 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 HEX10_RE = re.compile(r"^[0-9a-f]{10}$")
 
-# Fixed 54-word vocabulary for deterministic depth prompts so multi-kilotoken prompts fit
-# cleanly inside a Kubernetes ConfigMap without embedding megabytes of raw prompt text.
-SYNTHETIC_LOG_WORDS: tuple[str, ...] = tuple(
-    (
-        "kubernetes pod node volume longhorn garage traefik ingress service deployment "
-        "replica secret configmap helm chart argocd sync health probe container image "
-        "registry runner pipeline postgres backup barman wal archive snapshot etcd raft "
-        "leader follower kubelet cgroup memory cpu throttle oom eviction taint toleration "
-        "affinity scheduler controller operator webhook certificate issuer acme dns"
-    ).split()
+# Neutral 64-word computing vocabulary for deterministic multi-kilotoken depth prompts so
+# gold ConfigMaps stay compact without embedding large raw texts.
+SYNTHETIC_LOG_WORDS: tuple[str, ...] = (
+    "algorithm",
+    "array",
+    "atomic",
+    "balance",
+    "bandwidth",
+    "barrier",
+    "binary",
+    "block",
+    "buffer",
+    "cache",
+    "channel",
+    "checksum",
+    "circuit",
+    "clock",
+    "column",
+    "compile",
+    "compute",
+    "context",
+    "counter",
+    "cursor",
+    "cycle",
+    "decimal",
+    "decode",
+    "digest",
+    "dispatch",
+    "encode",
+    "entropy",
+    "epoch",
+    "filter",
+    "frame",
+    "graph",
+    "header",
+    "index",
+    "integer",
+    "kernel",
+    "latency",
+    "layer",
+    "linear",
+    "lookup",
+    "matrix",
+    "memory",
+    "metric",
+    "module",
+    "network",
+    "offset",
+    "packet",
+    "parallel",
+    "parser",
+    "pointer",
+    "prefix",
+    "queue",
+    "record",
+    "register",
+    "router",
+    "sample",
+    "scalar",
+    "schema",
+    "segment",
+    "sequence",
+    "signal",
+    "stream",
+    "tensor",
+    "thread",
+    "vector",
 )
 
 SUPPORTED_ENDPOINTS = frozenset(
@@ -84,6 +142,13 @@ class GateError(Exception):
         self.reason = reason
         self.message = message
         self.exit_code = exit_code
+
+
+class GateArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that raises `GateError` (exit 4) instead of exiting with code 2."""
+
+    def error(self, message: str) -> NoReturn:
+        raise GateError("InvalidArguments", message, EXIT_RUNTIME_ERROR)
 
 
 def utc_rfc3339_now() -> str:
@@ -115,6 +180,17 @@ def normalize_hex(value: Any, pattern: re.Pattern[str], field: str) -> str:
     return lowered
 
 
+def read_utf8_text(path: Path, label: str) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise GateError(
+            "InvalidGoldTable",
+            f"failed to read {label} `{path}`: {exc}",
+            EXIT_RUNTIME_ERROR,
+        ) from exc
+
+
 def load_strict_json(text: str, source: str) -> Any:
     def no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         obj: dict[str, Any] = {}
@@ -132,7 +208,7 @@ def load_strict_json(text: str, source: str) -> Any:
         return json.loads(text, object_pairs_hook=no_duplicate_keys)
     except GateError:
         raise
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise GateError(
             "InvalidGoldTable",
             f"{source}: malformed JSON: {exc}",
@@ -143,7 +219,7 @@ def load_strict_json(text: str, source: str) -> Any:
 def build_synthetic_log_text(target_tokens: int, seed: int) -> str:
     rnd = random.Random(seed)
     n_words = max(1, int(target_tokens / 1.29))
-    return "Summarize this log:\n" + " ".join(
+    return "Summarize this record:\n" + " ".join(
         rnd.choice(SYNTHETIC_LOG_WORDS) for _ in range(n_words)
     )
 
@@ -335,6 +411,28 @@ def parse_prompt_spec(raw: Any, idx: int, require_digests: bool) -> dict[str, An
     }
 
 
+def read_configmap_pair_key(
+    directory: Path, primary_name: str, alias_name: str
+) -> str | None:
+    p_file = directory / primary_name
+    a_file = directory / alias_name
+    p_val = read_utf8_text(p_file, primary_name).strip() if p_file.is_file() else None
+    a_val = read_utf8_text(a_file, alias_name).strip() if a_file.is_file() else None
+    if p_val is not None and a_val is not None and p_val != a_val:
+        if primary_name == "order_id":
+            raise GateError(
+                "OrderMismatch",
+                f"gold ConfigMap `{directory}` carries conflicting `{primary_name}` (`{p_val}`) and `{alias_name}` (`{a_val}`)",
+                EXIT_IDENTITY_MISMATCH,
+            )
+        raise GateError(
+            "InvalidGoldTable",
+            f"gold ConfigMap `{directory}` carries conflicting `{primary_name}` and `{alias_name}`",
+            EXIT_RUNTIME_ERROR,
+        )
+    return p_val if p_val is not None else a_val
+
+
 def load_gold_table(
     path: Path, *, require_digests: bool, allow_untracked_order: bool
 ) -> dict[str, Any]:
@@ -351,35 +449,24 @@ def load_gold_table(
                 f"gold ConfigMap directory `{path}` must contain `golds.json`",
                 EXIT_RUNTIME_ERROR,
             )
-        order_file = (
-            (path / "order_id")
-            if (path / "order_id").is_file()
-            else ((path / "orderId") if (path / "orderId").is_file() else None)
-        )
-        sha_file = (
-            (path / "model_sha256")
-            if (path / "model_sha256").is_file()
-            else ((path / "modelSha256") if (path / "modelSha256").is_file() else None)
-        )
-        if order_file is None or sha_file is None:
+        cm_order = read_configmap_pair_key(path, "order_id", "orderId")
+        cm_sha_raw = read_configmap_pair_key(path, "model_sha256", "modelSha256")
+        if cm_order is None or cm_sha_raw is None:
             raise GateError(
                 "InvalidGoldTable",
                 f"gold ConfigMap directory `{path}` must contain `order_id` and `model_sha256`",
                 EXIT_RUNTIME_ERROR,
             )
-        cm_order = order_file.read_text(encoding="utf-8").strip()
         if not is_valid_order_id(cm_order):
             raise GateError(
                 "InvalidGoldTable",
                 f"gold ConfigMap `order_id` `{cm_order}` is not a valid 1..=128 printable ASCII order id",
                 EXIT_RUNTIME_ERROR,
             )
-        cm_sha256 = normalize_hex(
-            sha_file.read_text(encoding="utf-8"), HEX64_RE, "ConfigMap.model_sha256"
-        )
+        cm_sha256 = normalize_hex(cm_sha_raw, HEX64_RE, "ConfigMap.model_sha256")
         if (path / "weights").is_file():
             cm_weights = normalize_hex(
-                (path / "weights").read_text(encoding="utf-8"),
+                read_utf8_text(path / "weights", "weights"),
                 HEX32_RE,
                 "ConfigMap.weights",
             )
@@ -392,7 +479,7 @@ def load_gold_table(
             EXIT_RUNTIME_ERROR,
         )
 
-    doc = load_strict_json(json_path.read_text(encoding="utf-8"), str(json_path))
+    doc = load_strict_json(read_utf8_text(json_path, "gold table"), str(json_path))
     if not isinstance(doc, dict):
         raise GateError(
             "InvalidGoldTable",
@@ -415,8 +502,14 @@ def load_gold_table(
             EXIT_RUNTIME_ERROR,
         )
 
-    raw_order = doc.get("order_id", cm_order)
+    raw_order = doc["order_id"] if "order_id" in doc else cm_order
     if raw_order is None:
+        if cm_order is not None:
+            raise GateError(
+                "OrderMismatch",
+                f"ConfigMap `order_id` `{cm_order}` disagrees with `golds.json` `order_id: null`",
+                EXIT_IDENTITY_MISMATCH,
+            )
         if require_digests and not allow_untracked_order:
             raise GateError(
                 "OrderMismatch",
@@ -435,9 +528,9 @@ def load_gold_table(
 
     if cm_order is not None and order_id != cm_order:
         raise GateError(
-            "InvalidGoldTable",
+            "OrderMismatch",
             f"ConfigMap `order_id` `{cm_order}` disagrees with `golds.json` `order_id` `{order_id}`",
-            EXIT_RUNTIME_ERROR,
+            EXIT_IDENTITY_MISMATCH,
         )
 
     model_sha256: str | None = cm_sha256
@@ -445,9 +538,9 @@ def load_gold_table(
         doc_sha = normalize_hex(doc["model_sha256"], HEX64_RE, "model_sha256")
         if cm_sha256 is not None and doc_sha != cm_sha256:
             raise GateError(
-                "InvalidGoldTable",
+                "ModelSha256Mismatch",
                 f"ConfigMap `model_sha256` `{cm_sha256}` disagrees with `golds.json` `model_sha256` `{doc_sha}`",
-                EXIT_RUNTIME_ERROR,
+                EXIT_IDENTITY_MISMATCH,
             )
         model_sha256 = doc_sha
 
@@ -456,9 +549,9 @@ def load_gold_table(
         doc_weights = normalize_hex(doc["weights"], HEX32_RE, "weights")
         if cm_weights is not None and doc_weights != cm_weights:
             raise GateError(
-                "InvalidGoldTable",
+                "WeightsMismatch",
                 f"ConfigMap `weights` `{cm_weights}` disagrees with `golds.json` `weights` `{doc_weights}`",
-                EXIT_RUNTIME_ERROR,
+                EXIT_IDENTITY_MISMATCH,
             )
         weights = doc_weights
 
@@ -547,7 +640,7 @@ def http_json(
 
     try:
         parsed = json.loads(raw) if raw else None
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):
         parsed = raw
     return status, parsed
 
@@ -696,7 +789,24 @@ def extract_canonical_output(
                 f"prompt `{prompt_id}`: non-string message content",
                 EXIT_RUNTIME_ERROR,
             )
-        canonical = f"<think>{reasoning}</think>{content}" if reasoning else content
+        parts: list[str] = []
+        if reasoning:
+            parts.append(f"<think>{reasoning}</think>")
+        if content:
+            parts.append(content)
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                parts.append(
+                    json.dumps(
+                        {"name": fn.get("name"), "arguments": fn.get("arguments")},
+                        separators=(",", ":"),
+                    )
+                )
+        canonical = "".join(parts)
         usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
         pred_fallback = as_nonneg_int(timings.get("predicted_n"), "timings.predicted_n", 0)
         generated_tokens = as_nonneg_int(
@@ -713,7 +823,7 @@ def extract_canonical_output(
                 f"prompt `{prompt_id}`: malformed `/v1/messages` content blocks: {resp}",
                 EXIT_RUNTIME_ERROR,
             )
-        parts: list[str] = []
+        parts = []
         for blk in blocks:
             if not isinstance(blk, dict):
                 continue
@@ -833,11 +943,39 @@ def resolve_api_key(args: argparse.Namespace) -> str | None:
     return key
 
 
+def resolve_secondary_api_key(args: argparse.Namespace) -> str | None:
+    if args.secondary_api_key is None and not args.secondary_api_key_env:
+        return None
+    if args.no_auth:
+        raise GateError(
+            "InvalidArguments",
+            "cannot combine `--secondary-api-key` or `--secondary-api-key-env` with `--no-auth`",
+            EXIT_RUNTIME_ERROR,
+        )
+    if args.secondary_api_key is not None:
+        if not args.secondary_api_key:
+            raise GateError(
+                "AuthCheckFailed",
+                "`--secondary-api-key` must not be empty",
+                EXIT_AUTH_FAILED,
+            )
+        return args.secondary_api_key
+    val = os.environ.get(args.secondary_api_key_env, "")
+    if not val:
+        raise GateError(
+            "AuthCheckFailed",
+            f"secondary API key environment variable `{args.secondary_api_key_env}` is unset or empty",
+            EXIT_AUTH_FAILED,
+        )
+    return val
+
+
 def verify_preflight(
     base_url: str,
     api_key: str | None,
     secondary_key: str | None,
     gold: dict[str, Any],
+    observed: dict[str, Any],
     *,
     expect_order_id: str | None,
     expect_weights: str | None,
@@ -845,7 +983,7 @@ def verify_preflight(
     allow_untracked_order: bool,
     timeout: float,
 ) -> dict[str, Any]:
-    # 1. `/health` must answer 200 without authentication.
+    # 1. `/health` must answer 200 `{"status": "ok"}` without authentication.
     h_status, h_body = http_json("GET", f"{base_url}/health", api_key=None, timeout=timeout)
     if h_status != 200 or not isinstance(h_body, dict) or h_body.get("status") != "ok":
         raise GateError(
@@ -854,11 +992,15 @@ def verify_preflight(
             EXIT_RUNTIME_ERROR,
         )
 
-    # 2. Auth & client-class enforcement gate (dropped auth flags were a past incident).
+    # 2. Authentication and client-class key enforcement.
     if api_key is not None:
-        bad_probe_key = f"fwe-canary-invalid-{hashlib.sha256(api_key.encode('utf-8')).hexdigest()[:16]}"
+        bad_probe_key = f"fwe-canary-invalid-{secrets.token_hex(16)}"
+        if bad_probe_key == api_key:
+            bad_probe_key += "-x"
         for route in ("/props", "/fwe/v1/signals"):
-            unauth_status, _ = http_json("GET", f"{base_url}{route}", api_key=None, timeout=timeout)
+            unauth_status, _ = http_json(
+                "GET", f"{base_url}{route}", api_key=None, timeout=timeout
+            )
             if unauth_status != 401:
                 raise GateError(
                     "AuthCheckFailed",
@@ -887,15 +1029,28 @@ def verify_preflight(
 
     # 3. Authenticated `/props` and `/fwe/v1/signals`.
     p_status, props = http_json("GET", f"{base_url}/props", api_key=api_key, timeout=timeout)
+    if p_status in (401, 403):
+        raise GateError(
+            "AuthCheckFailed",
+            f"primary API key rejected on GET /props with HTTP {p_status}",
+            EXIT_AUTH_FAILED,
+        )
     if p_status != 200 or not isinstance(props, dict):
         raise GateError(
             "ServerError",
             f"GET /props returned HTTP {p_status}: {props}",
             EXIT_RUNTIME_ERROR,
         )
+
     s_status, signals = http_json(
         "GET", f"{base_url}/fwe/v1/signals", api_key=api_key, timeout=timeout
     )
+    if s_status in (401, 403):
+        raise GateError(
+            "AuthCheckFailed",
+            f"primary API key rejected on GET /fwe/v1/signals with HTTP {s_status}",
+            EXIT_AUTH_FAILED,
+        )
     if s_status != 200 or not isinstance(signals, dict):
         raise GateError(
             "ServerError",
@@ -909,26 +1064,37 @@ def verify_preflight(
             EXIT_RUNTIME_ERROR,
         )
 
-    sig_model = signals.get("model") if isinstance(signals.get("model"), dict) else {}
-    props_order = props.get("order_id")
-    sig_order = sig_model.get("order_id")
-    if "order_id" in props and props_order != sig_order:
+    sig_model = signals.get("model") if isinstance(signals.get("model"), dict) else None
+    props_has_order = "order_id" in props
+    sig_has_order = sig_model is not None and "order_id" in sig_model
+    props_order = props.get("order_id") if props_has_order else None
+    sig_order = sig_model.get("order_id") if sig_model is not None else None
+
+    backend_order = props_order if props_has_order else sig_order
+    observed["order_id"] = backend_order
+
+    props_weights = props.get("weights")
+    sig_weights = sig_model.get("weights") if sig_model is not None else None
+    backend_weights = (
+        props_weights
+        if isinstance(props_weights, str)
+        else (sig_weights if isinstance(sig_weights, str) else None)
+    )
+    observed["weights"] = backend_weights
+
+    if props_has_order and sig_has_order and props_order != sig_order:
         raise GateError(
             "OrderMismatch",
             f"`/props` order_id `{props_order}` disagrees with `/fwe/v1/signals` model.order_id `{sig_order}`",
             EXIT_IDENTITY_MISMATCH,
         )
-    backend_order = props_order if "order_id" in props else sig_order
 
-    props_weights = props.get("weights")
-    sig_weights = sig_model.get("weights")
     if props_weights is not None and sig_weights is not None and props_weights != sig_weights:
         raise GateError(
             "WeightsMismatch",
             f"`/props` weights `{props_weights}` disagrees with `/fwe/v1/signals` model.weights `{sig_weights}`",
             EXIT_IDENTITY_MISMATCH,
         )
-    backend_weights = sig_weights if isinstance(sig_weights, str) else props_weights
 
     # 4. Strict arithmetic-order gate: a gold whose order_id differs from the backend's is
     #    refused immediately, never compared.
@@ -938,7 +1104,11 @@ def verify_preflight(
             f"backend reports `order_id: null` (expected `{gold['order_id']}`); pass `--allow-untracked-order` only for dry runs on untracked hardware",
             EXIT_IDENTITY_MISMATCH,
         )
-    if expect_order_id is not None and gold.get("order_id_present") and gold["order_id"] != expect_order_id:
+    if (
+        expect_order_id is not None
+        and gold.get("order_id_present")
+        and gold["order_id"] != expect_order_id
+    ):
         raise GateError(
             "OrderMismatch",
             f"gold table `order_id` `{gold['order_id']}` differs from `--expect-order-id` `{expect_order_id}`",
@@ -950,7 +1120,9 @@ def verify_preflight(
             f"backend `order_id` `{backend_order}` differs from `--expect-order-id` `{expect_order_id}`",
             EXIT_IDENTITY_MISMATCH,
         )
-    if (not gold.get("is_capture") or gold.get("order_id_present")) and backend_order != gold["order_id"]:
+    if (
+        not gold.get("is_capture") or gold.get("order_id_present")
+    ) and backend_order != gold["order_id"]:
         raise GateError(
             "OrderMismatch",
             f"backend `order_id` `{backend_order}` differs from gold table `order_id` `{gold['order_id']}`",
@@ -985,7 +1157,9 @@ def verify_preflight(
         "order_id": backend_order,
         "weights": backend_weights,
         "total_slots": total_slots,
-        "model_alias": props.get("model_alias") or sig_model.get("id") or "",
+        "model_alias": props.get("model_alias")
+        or (sig_model.get("id") if sig_model is not None else "")
+        or "",
     }
 
 
@@ -1026,7 +1200,9 @@ def run_concurrent_batch(
         first = errors[0]
         if isinstance(first, GateError):
             raise first
-        raise GateError("ServerError", f"concurrent worker failed: {first}", EXIT_RUNTIME_ERROR)
+        raise GateError(
+            "ServerError", f"concurrent worker failed: {first}", EXIT_RUNTIME_ERROR
+        )
     return [r for r in results if r is not None]
 
 
@@ -1060,24 +1236,41 @@ def run_churn_turns(
 
 def write_report(report: dict[str, Any], out_path: Path | None) -> None:
     rendered = json.dumps(report, indent=2)
+    print(json.dumps(report, separators=(",", ":")), flush=True)
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(rendered + "\n", encoding="utf-8")
-    print(json.dumps(report, separators=(",", ":")), flush=True)
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(
+def prescan_out_arg(argv: list[str]) -> Path | None:
+    for i, token in enumerate(argv):
+        if token == "--out" and i + 1 < len(argv) and argv[i + 1]:
+            return Path(argv[i + 1])
+        if token.startswith("--out=") and len(token) > len("--out="):
+            return Path(token[len("--out=") :])
+    return None
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    p = GateArgumentParser(
         description="Verify `fwe serve` arithmetic-order identity, auth, and deterministic prompt digests."
     )
-    p.add_argument("--url", required=True, help="Base HTTP URL of `fwe serve` (e.g. http://127.0.0.1:18100)")
+    p.add_argument(
+        "--url",
+        required=True,
+        help="Base HTTP URL of `fwe serve` (e.g. http://127.0.0.1:18100)",
+    )
     p.add_argument(
         "--golds",
         required=True,
         type=Path,
         help="Path to `golds.json` or a mounted gold `ConfigMap` directory",
     )
-    p.add_argument("--out", type=Path, help="Optional file path to write the structured JSON verdict")
+    p.add_argument(
+        "--out",
+        type=Path,
+        help="Optional file path to write the structured JSON verdict",
+    )
     p.add_argument(
         "--capture-out",
         type=Path,
@@ -1142,19 +1335,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    base_url = args.url.rstrip("/")
-    observed_order: str | None = None
-    expected_order: str | None = args.expect_order_id
-    observed_weights: str | None = None
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    out_path: Path | None = prescan_out_arg(raw_argv)
+    observed: dict[str, Any] = {"order_id": None, "weights": None}
+    expected_order: str | None = None
     prompt_records: list[dict[str, Any]] = []
     digests_checked = 0
 
     try:
+        args = parse_args(raw_argv)
+        out_path = args.out
+        base_url = args.url.rstrip("/")
+        expected_order = args.expect_order_id
+
         if args.concurrency < 1:
             raise GateError(
                 "InvalidArguments",
                 "`--concurrency` must be >= 1",
+                EXIT_RUNTIME_ERROR,
+            )
+        if args.timeout <= 0:
+            raise GateError(
+                "InvalidArguments",
+                "`--timeout` must be > 0",
                 EXIT_RUNTIME_ERROR,
             )
         if args.expect_order_id is not None and not is_valid_order_id(args.expect_order_id):
@@ -1183,25 +1386,20 @@ def main(argv: list[str] | None = None) -> int:
             expected_order = args.expect_order_id or gold["order_id"]
 
         api_key = resolve_api_key(args)
-        secondary_key = args.secondary_api_key or (
-            os.environ.get(args.secondary_api_key_env, "") or None
-            if args.secondary_api_key_env
-            else None
-        )
+        secondary_key = resolve_secondary_api_key(args)
 
         identity = verify_preflight(
             base_url,
             api_key,
             secondary_key,
             gold,
+            observed,
             expect_order_id=args.expect_order_id,
             expect_weights=expect_weights,
             model_file=args.model_file,
             allow_untracked_order=args.allow_untracked_order,
             timeout=args.timeout,
         )
-        observed_order = identity["order_id"]
-        observed_weights = identity["weights"]
 
         if is_capture:
             captured_prompts: list[dict[str, Any]] = []
@@ -1233,34 +1431,45 @@ def main(argv: list[str] | None = None) -> int:
 
             captured_doc: dict[str, Any] = {
                 "schema_version": 1,
-                "order_id": observed_order,
+                "order_id": observed["order_id"],
             }
             if gold.get("model_sha256") is not None:
                 captured_doc["model_sha256"] = gold["model_sha256"]
             elif args.model_file is not None:
                 captured_doc["model_sha256"] = sha256_file(args.model_file)
-            if observed_weights is not None:
-                captured_doc["weights"] = observed_weights
+            if observed["weights"] is not None:
+                captured_doc["weights"] = observed["weights"]
             captured_doc["prompts"] = captured_prompts
 
             assert args.capture_out is not None
-            args.capture_out.parent.mkdir(parents=True, exist_ok=True)
-            args.capture_out.write_text(
-                json.dumps(captured_doc, indent=2) + "\n", encoding="utf-8"
-            )
+            try:
+                args.capture_out.parent.mkdir(parents=True, exist_ok=True)
+                args.capture_out.write_text(
+                    json.dumps(captured_doc, indent=2) + "\n", encoding="utf-8"
+                )
+            except OSError as exc:
+                raise GateError(
+                    "RuntimeError",
+                    f"failed to write `--capture-out` `{args.capture_out}`: {exc}",
+                    EXIT_RUNTIME_ERROR,
+                ) from exc
+
+            # Emit `"result": "Captured"` rather than `"Pass"` so an operator deserializing
+            # `ServingCanaryStatus` (`Pass` | `Fail`) never treats a capture run as a passing
+            # canary check.
             report = {
-                "result": "Pass",
+                "result": "Captured",
                 "reason": "CapturedGolds",
-                "orderId": observed_order,
-                "expectedOrderId": observed_order,
-                "weights": observed_weights,
+                "orderId": observed["order_id"],
+                "expectedOrderId": observed["order_id"],
+                "weights": observed["weights"],
                 "digestsChecked": digests_checked,
                 "at": utc_rfc3339_now(),
-                "report": f"captured {digests_checked} prompt gold(s) for order_id={observed_order}",
+                "report": f"captured {digests_checked} prompt gold(s) for order_id={observed['order_id']}",
                 "prompts": prompt_records,
                 "errors": [],
             }
-            write_report(report, args.out)
+            write_report(report, out_path)
             return EXIT_PASS
 
         all_mismatches: list[str] = []
@@ -1339,48 +1548,69 @@ def main(argv: list[str] | None = None) -> int:
             report = {
                 "result": "Fail",
                 "reason": "DigestMismatch",
-                "orderId": observed_order,
+                "orderId": observed["order_id"],
                 "expectedOrderId": expected_order,
-                "weights": observed_weights,
+                "weights": observed["weights"],
                 "digestsChecked": digests_checked,
                 "at": utc_rfc3339_now(),
                 "report": f"digest mismatch ({len(all_mismatches)} failure(s)): {all_mismatches[0]}",
                 "prompts": prompt_records,
                 "errors": all_mismatches,
             }
-            write_report(report, args.out)
+            write_report(report, out_path)
             return EXIT_DIGEST_MISMATCH
 
         report = {
             "result": "Pass",
             "reason": "AllDigestsMatched",
-            "orderId": observed_order,
+            "orderId": observed["order_id"],
             "expectedOrderId": expected_order,
-            "weights": observed_weights,
+            "weights": observed["weights"],
             "digestsChecked": digests_checked,
             "at": utc_rfc3339_now(),
-            "report": f"PASS: {digests_checked} digest check(s) matched for order_id={observed_order}",
+            "report": f"PASS: {digests_checked} digest check(s) matched for order_id={observed['order_id']}",
             "prompts": prompt_records,
             "errors": [],
         }
-        write_report(report, args.out)
+        write_report(report, out_path)
         return EXIT_PASS
 
     except GateError as err:
         report = {
             "result": "Fail",
             "reason": err.reason,
-            "orderId": observed_order,
+            "orderId": observed["order_id"],
             "expectedOrderId": expected_order,
-            "weights": observed_weights,
+            "weights": observed["weights"],
             "digestsChecked": digests_checked,
             "at": utc_rfc3339_now(),
             "report": f"{err.reason}: {err.message}",
             "prompts": prompt_records,
             "errors": [err.message],
         }
-        write_report(report, args.out)
+        try:
+            write_report(report, out_path)
+        except OSError:
+            return EXIT_RUNTIME_ERROR
         return err.exit_code
+    except Exception as exc:  # noqa: BLE001
+        report = {
+            "result": "Fail",
+            "reason": "RuntimeError",
+            "orderId": observed["order_id"],
+            "expectedOrderId": expected_order,
+            "weights": observed["weights"],
+            "digestsChecked": digests_checked,
+            "at": utc_rfc3339_now(),
+            "report": f"RuntimeError: {exc}",
+            "prompts": prompt_records,
+            "errors": [str(exc)],
+        }
+        try:
+            write_report(report, out_path)
+        except OSError:
+            pass
+        return EXIT_RUNTIME_ERROR
 
 
 if __name__ == "__main__":

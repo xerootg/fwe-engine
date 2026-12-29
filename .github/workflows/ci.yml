@@ -37,7 +37,7 @@ jobs:
       - name: Workspace tests
         run: cargo test --workspace
       - name: Canary harness and gold-gate tests
-        run: python3 tools/canary/test_canary.py
+        run: python3 -W error tools/canary/test_canary.py
 
   nvrtc:
     name: verify-nvrtc (${{ matrix.arch }}, CUDA 13.0.1)
