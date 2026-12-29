@@ -43,6 +43,8 @@ pub(super) struct StreamDelta {
 pub(super) struct GenerationOutcome {
     pub(super) generated_tokens: usize,
     pub(super) hit_stop_or_eos: bool,
+    /// The request `stop` / `stop_sequences` string that terminated generation, if any.
+    pub(super) matched_stop: Option<String>,
     pub(super) tool_calls: Vec<ToolCallOut>,
     pub(super) timings: TimingsOut,
 }
@@ -1305,9 +1307,11 @@ impl Generation {
 
     fn outcome(self) -> GenerationOutcome {
         let timings = self.timings();
+        let matched_stop = self.splitter.matched_stop().map(ToOwned::to_owned);
         GenerationOutcome {
             generated_tokens: self.generated_tokens,
             hit_stop_or_eos: self.hit_stop_or_eos,
+            matched_stop,
             tool_calls: self.tool_calls,
             timings,
         }

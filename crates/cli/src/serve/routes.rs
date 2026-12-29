@@ -122,28 +122,34 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         return;
     }
 
-    let is_api_route = matches!(
-        route,
-        "/v1/models"
-            | "/models"
-            | "/props"
-            | "/slots"
-            | "/metrics"
-            | "/tokenize"
-            | "/detokenize"
-            | "/apply-template"
-            | "/fwe/v1/signals"
-            | "/v1/chat/completions"
-            | "/v1/completions"
-    );
+    let is_anthropic_route = matches!(route, "/v1/messages" | "/v1/messages/count_tokens");
+    let is_api_route = is_anthropic_route
+        || matches!(
+            route,
+            "/v1/models"
+                | "/models"
+                | "/props"
+                | "/slots"
+                | "/metrics"
+                | "/tokenize"
+                | "/detokenize"
+                | "/apply-template"
+                | "/fwe/v1/signals"
+                | "/v1/chat/completions"
+                | "/v1/completions"
+        );
 
     if is_api_route && !is_authorized(&req, state.cfg.api_key.as_deref()) {
-        let _ = write_json_response(
-            &mut stream,
-            401,
-            "Unauthorized",
-            &json!({"error": {"message": "invalid or missing API key", "type": "authentication_error"}}),
-        );
+        let body = if is_anthropic_route {
+            super::anthropic::anthropic_error_body(
+                401,
+                "authentication_error",
+                "invalid or missing API key",
+            )
+        } else {
+            json!({"error": {"message": "invalid or missing API key", "type": "authentication_error"}})
+        };
+        let _ = write_json_response(&mut stream, 401, "Unauthorized", &body);
         return;
     }
 
@@ -207,6 +213,12 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(state, &req, &mut stream);
+        }
+        ("POST", "/v1/messages") => {
+            super::anthropic::handle_anthropic_messages(state, &req, &mut stream);
+        }
+        ("POST", "/v1/messages/count_tokens") => {
+            super::anthropic::handle_anthropic_count_tokens(state, &req, &mut stream);
         }
         ("POST", "/v1/completions") => {
             handle_legacy_completions(state, &req, &mut stream);
@@ -296,7 +308,7 @@ pub(super) fn assistant_message(
     Value::Object(msg)
 }
 
-struct CompletionJobSpec {
+pub(super) struct CompletionJobSpec {
     prompt_tokens: Vec<u32>,
     /// The chat request's prefix-chain context; `None` for raw completions and requests
     /// that cannot carry a chain.
@@ -314,6 +326,12 @@ struct CompletionJobSpec {
     logit_bias: Vec<LogitBias>,
     /// The resolved reasoning budget; `None` samples without one.
     reasoning_budget: Option<ReasoningBudgetPlan>,
+}
+
+impl CompletionJobSpec {
+    pub(super) fn set_prompt_tokens(&mut self, prompt_tokens: Vec<u32>) {
+        self.prompt_tokens = prompt_tokens;
+    }
 }
 
 /// Resolves the request's JSON-schema constraint from a top-level `json_schema` and the
@@ -601,7 +619,7 @@ fn declared_function_tools(tools: &[Value]) -> Vec<String> {
 /// must exist. The epoch itself is checked by the slot worker at admission, the one place
 /// that knows the conversation's state. Errors carry the HTTP status, reason phrase and
 /// response body.
-fn slot_pin(
+pub(super) fn slot_pin(
     state: &SharedState,
     pin: Option<&SlotPinRequest>,
 ) -> Result<Option<SlotPin>, (u16, &'static str, Value)> {
@@ -962,41 +980,27 @@ fn handle_apply_template(state: &SharedState, req: &HttpRequest, stream: &mut Tc
     );
 }
 
-fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut TcpStream) {
-    let parsed: ChatCompletionRequest = match serde_json::from_slice(req.body()) {
-        Ok(r) => r,
-        Err(err) => {
-            write_invalid_request(stream, format!("invalid JSON request: {err}"));
-            return;
-        }
-    };
-    let pin = match slot_pin(state, parsed.fwe_slot.as_ref()) {
-        Ok(pin) => pin,
-        Err((status, reason, body)) => {
-            let _ = write_json_response(stream, status, reason, &body);
-            return;
-        }
-    };
-
-    let rendered = match state.dialect.render(&parsed) {
-        Ok(r) => r,
-        Err(msg) => {
-            let _ = write_json_response(
-                stream,
-                400,
-                "Bad Request",
-                &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
-            );
-            return;
-        }
-    };
-
-    let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed);
+/// Validates sampling, logit bias, JSON-schema / GBNF grammar constraints, `tool_choice`
+/// grammar generation, and the reasoning-budget plan for a rendered chat request.
+///
+/// Shared between `POST /v1/chat/completions` and `POST /v1/messages` so both endpoints
+/// enforce identical sampling bounds, tool-call grammars, and reasoning-budget rules.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_chat_job_spec(
+    state: &SharedState,
+    parsed: &ChatCompletionRequest,
+    rendered: &crate::chat::RenderedChatPrompt,
+    prompt_tokens: Vec<u32>,
+    chain: Option<ChainRequest>,
+    pin: Option<SlotPin>,
+    default_max_tokens: usize,
+    req_seq: u64,
+) -> Result<CompletionJobSpec, String> {
     let max_tokens = parsed
         .max_completion_tokens
         .or(parsed.max_tokens)
-        .unwrap_or(state.cfg.default_max_tokens);
-    let sampling = match validate_common_params(
+        .unwrap_or(default_max_tokens);
+    let sampling = validate_common_params(
         RawSamplingFields {
             max_tokens,
             temperature: parsed.temperature,
@@ -1012,111 +1016,34 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         &state.cfg.default_sampling,
         state.cfg.slot.max_seq_len,
         req_seq,
-    ) {
-        Ok(s) => s,
-        Err(msg) => {
-            let _ = write_json_response(
-                stream,
-                400,
-                "Bad Request",
-                &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
-            );
-            return;
-        }
-    };
-    let logit_bias = match parse_logit_bias(state, parsed.logit_bias.as_ref()) {
-        Ok(bias) => bias,
-        Err(msg) => {
-            write_invalid_request(stream, msg);
-            return;
-        }
-    };
-
-    let (prompt_tokens, message_tokens) = rendered.encode_with_message_boundaries(&state.tokenizer);
-    // The chain hashes each message object exactly as the client sent it (explicit nulls
-    // and unmodelled keys included), so the body is read once more as plain JSON; the
-    // typed parse above already proved it well-formed.
-    let raw_messages: Vec<Value> = serde_json::from_slice::<Value>(req.body())
-        .ok()
-        .and_then(|body| match body {
-            Value::Object(mut map) => match map.remove("messages") {
-                Some(Value::Array(messages)) => Some(messages),
-                _ => None,
-            },
-            _ => None,
-        })
-        .unwrap_or_default();
-    let chain = ChainRequest::new(
-        state.dialect.id(),
-        parsed.clone(),
-        &raw_messages,
-        &rendered,
-        &prompt_tokens,
-        &message_tokens,
-        state.cfg.signals_salt.as_ref(),
-    );
+    )
+    .map_err(ToOwned::to_owned)?;
+    let logit_bias = parse_logit_bias(state, parsed.logit_bias.as_ref())?;
     let stops = parsed
         .stop
+        .clone()
         .map(crate::chat::StopParam::into_vec)
         .unwrap_or_default();
-    let mut splitter = state.dialect.splitter(&rendered, stops, req_seq);
-    let response_model = parsed
-        .model
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&state.cfg.model_alias);
-    let completion_id = format!("chatcmpl-fwe-{req_seq}");
-    let include_usage = parsed
-        .stream_options
-        .as_ref()
-        .is_some_and(|s| s.include_usage);
-    let schema =
-        match resolve_json_schema(parsed.json_schema.as_ref(), parsed.response_format.as_ref()) {
-            Ok(schema) => schema,
-            Err(msg) => {
-                write_invalid_request(stream, msg);
-                return;
-            }
-        };
+    let mut splitter = state.dialect.splitter(rendered, stops, req_seq);
+
+    let schema = resolve_json_schema(parsed.json_schema.as_ref(), parsed.response_format.as_ref())?;
     if schema.is_some()
         && parsed
             .grammar
             .as_deref()
             .is_some_and(|g| !g.trim().is_empty())
     {
-        write_invalid_request(
-            stream,
-            "cannot specify both grammar and json_schema / response_format",
-        );
-        return;
+        return Err("cannot specify both grammar and json_schema / response_format".to_owned());
     }
-    let schema_grammar = match compile_schema_grammar(state, &schema) {
-        Ok(grammar) => grammar,
-        Err(msg) => {
-            write_invalid_request(stream, msg);
-            return;
-        }
-    };
-    let grammar = match request_grammar(state, parsed.grammar.as_deref()) {
-        Ok(grammar) => grammar,
-        Err(msg) => {
-            write_invalid_request(stream, msg);
-            return;
-        }
-    };
+    let schema_grammar = compile_schema_grammar(state, &schema)?;
+    let grammar = request_grammar(state, parsed.grammar.as_deref())?;
     let mut grammar = schema_grammar.or(grammar);
 
     // `tool_choice` decides whether the completion is constrained to tool calls: `none`
     // turns tool-call parsing off, `auto` builds a lazy grammar triggered by the
     // tool-call open tag (unless a response schema wins), and `required` / a named
     // function build an eager grammar over the declared tools.
-    let tool_choice = match parse_tool_choice(parsed.tool_choice.as_ref()) {
-        Ok(choice) => choice,
-        Err(msg) => {
-            write_invalid_request(stream, msg);
-            return;
-        }
-    };
+    let tool_choice = parse_tool_choice(parsed.tool_choice.as_ref())?;
     let tools_values: Vec<Value> = parsed
         .tools
         .as_deref()
@@ -1138,29 +1065,21 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         ToolChoice::Auto => {
             if !function_tools.is_empty() && schema.is_none() {
                 if grammar.is_some() {
-                    write_invalid_request(
-                        stream,
-                        "cannot specify both grammar and tools unless tool_choice is \"none\"",
+                    return Err(
+                        "cannot specify both grammar and tools unless tool_choice is \"none\""
+                            .to_owned(),
                     );
-                    return;
                 }
-                match compile_tool_grammar(
+                let compiled = compile_tool_grammar(
                     state,
                     tools,
                     &function_tools,
                     &tool_grammar,
                     parallel_tool_calls,
                     None,
-                ) {
-                    Ok(compiled) => {
-                        grammar = Some(compiled);
-                        grammar_trigger = Some(vec![open_tag.as_bytes().to_vec()]);
-                    }
-                    Err(msg) => {
-                        write_invalid_request(stream, msg);
-                        return;
-                    }
-                }
+                )?;
+                grammar = Some(compiled);
+                grammar_trigger = Some(vec![open_tag.as_bytes().to_vec()]);
             }
             None
         }
@@ -1169,47 +1088,37 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
     };
     if let Some((allowed, named)) = eager {
         if allowed.is_empty() {
-            write_invalid_request(
-                stream,
+            return Err(
                 "tool_choice \"required\" (or a named function) requires at least one \
-                 function tool in `tools`",
+                 function tool in `tools`"
+                    .to_owned(),
             );
-            return;
         }
         if let Some(name) = named
             && !function_tools.iter().any(|tool| tool == &name)
         {
-            write_invalid_request(
-                stream,
-                format!("tool_choice names `{name}`, which is not in `tools`"),
-            );
-            return;
+            return Err(format!(
+                "tool_choice names `{name}`, which is not in `tools`"
+            ));
         }
         if grammar.is_some() || schema.is_some() {
-            write_invalid_request(
-                stream,
+            return Err(
                 "cannot combine tool_choice \"required\" (or a named function) with a \
-                 grammar or a response schema",
+                 grammar or a response schema"
+                    .to_owned(),
             );
-            return;
         }
         let think_close = rendered
             .started_in_think
             .then(|| tool_grammar.think_close_tag());
-        match compile_tool_grammar(
+        grammar = Some(compile_tool_grammar(
             state,
             tools,
             &allowed,
             &tool_grammar,
             parallel_tool_calls,
             think_close,
-        ) {
-            Ok(compiled) => grammar = Some(compiled),
-            Err(msg) => {
-                write_invalid_request(stream, msg);
-                return;
-            }
-        }
+        )?);
     }
 
     // The reasoning budget: the request's token cap (or the server default) around the
@@ -1220,19 +1129,17 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         parsed.reasoning_budget_tokens,
     ) {
         (Some(one), Some(other)) if one != other => {
-            write_invalid_request(
-                stream,
+            return Err(
                 "thinking_budget_tokens and reasoning_budget_tokens must agree when both \
-                 are set",
+                 are set"
+                    .to_owned(),
             );
-            return;
         }
         (Some(one), _) => Some(one),
         (None, other) => other,
     };
     if requested_budget.is_some_and(|budget| budget < -1) {
-        write_invalid_request(stream, "reasoning_budget_tokens must be >= -1");
-        return;
+        return Err("reasoning_budget_tokens must be >= -1".to_owned());
     }
     let reasoning_budget = requested_budget.unwrap_or(state.cfg.default_sampling.reasoning_budget);
     let budget_message = parsed
@@ -1243,11 +1150,9 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
     let think_open = state.dialect.think_open_tag();
     let think_close = tool_grammar.think_close_tag();
     if budget_message.contains(think_open) || budget_message.contains(think_close) {
-        write_invalid_request(
-            stream,
-            "reasoning_budget_message must not contain the reasoning delimiter tags",
+        return Err(
+            "reasoning_budget_message must not contain the reasoning delimiter tags".to_owned(),
         );
-        return;
     }
     let reasoning_budget_plan = (reasoning_budget >= 0 || grammar_trigger.is_some()).then(|| {
         // Tokenize the message text literally (`parse_special = false`) so client text
@@ -1271,21 +1176,100 @@ fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut 
         }
     });
 
+    Ok(CompletionJobSpec {
+        prompt_tokens,
+        chain,
+        pin,
+        max_tokens,
+        sampling,
+        splitter,
+        grammar,
+        grammar_trigger,
+        logit_bias,
+        reasoning_budget: reasoning_budget_plan,
+    })
+}
+
+fn handle_chat_completions(state: &SharedState, req: &HttpRequest, stream: &mut TcpStream) {
+    let parsed: ChatCompletionRequest = match serde_json::from_slice(req.body()) {
+        Ok(r) => r,
+        Err(err) => {
+            write_invalid_request(stream, format!("invalid JSON request: {err}"));
+            return;
+        }
+    };
+    let pin = match slot_pin(state, parsed.fwe_slot.as_ref()) {
+        Ok(pin) => pin,
+        Err((status, reason, body)) => {
+            let _ = write_json_response(stream, status, reason, &body);
+            return;
+        }
+    };
+
+    let rendered = match state.dialect.render(&parsed) {
+        Ok(r) => r,
+        Err(msg) => {
+            write_invalid_request(stream, msg);
+            return;
+        }
+    };
+
+    let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed);
+    let mut spec = match prepare_chat_job_spec(
+        state,
+        &parsed,
+        &rendered,
+        Vec::new(),
+        None,
+        pin,
+        state.cfg.default_max_tokens,
+        req_seq,
+    ) {
+        Ok(spec) => spec,
+        Err(msg) => {
+            write_invalid_request(stream, msg);
+            return;
+        }
+    };
+    let (prompt_tokens, message_tokens) = rendered.encode_with_message_boundaries(&state.tokenizer);
+    // The chain hashes each message object exactly as the client sent it (explicit nulls
+    // and unmodelled keys included), so the body is read once more as plain JSON only
+    // after request, grammar, and sampling validation succeeded.
+    let raw_messages: Vec<Value> = serde_json::from_slice::<Value>(req.body())
+        .ok()
+        .and_then(|body| match body {
+            Value::Object(mut map) => match map.remove("messages") {
+                Some(Value::Array(messages)) => Some(messages),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_default();
+    spec.chain = ChainRequest::new(
+        state.dialect.id(),
+        parsed.clone(),
+        &raw_messages,
+        &rendered,
+        &prompt_tokens,
+        &message_tokens,
+        state.cfg.signals_salt.as_ref(),
+    );
+    spec.prompt_tokens = prompt_tokens;
+    let response_model = parsed
+        .model
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&state.cfg.model_alias);
+    let completion_id = format!("chatcmpl-fwe-{req_seq}");
+    let include_usage = parsed
+        .stream_options
+        .as_ref()
+        .is_some_and(|s| s.include_usage);
+
     execute_completion_http(
         state,
         stream,
-        CompletionJobSpec {
-            prompt_tokens,
-            chain,
-            pin,
-            max_tokens,
-            sampling,
-            splitter,
-            grammar,
-            grammar_trigger,
-            logit_bias,
-            reasoning_budget: reasoning_budget_plan,
-        },
+        spec,
         CompletionMode::Chat {
             completion_id: &completion_id,
             created: unix_now(),
@@ -1847,7 +1831,7 @@ pub(super) fn try_send_inference_job(
     }
 }
 
-fn enqueue_inference_job(
+pub(super) fn enqueue_inference_job(
     state: &SharedState,
     spec: CompletionJobSpec,
 ) -> Result<EnqueuedJob, (u16, &'static str, &'static str)> {

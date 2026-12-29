@@ -766,7 +766,17 @@ fn render_assistant_tool_call(
 pub(crate) fn render_glm5_chat_prompt(
     req: &ChatCompletionRequest,
 ) -> Result<RenderedChatPrompt, String> {
-    if req.messages.is_empty() {
+    render_glm5_chat_prompt_with_options(req, false)
+}
+
+/// Renders a `GLM-5.3-Flash` prompt, optionally allowing `messages` to be empty (used by
+/// the Anthropic `/v1/messages` compatibility layer, where `messages: []` renders the
+/// system header and generation prompt).
+pub(crate) fn render_glm5_chat_prompt_with_options(
+    req: &ChatCompletionRequest,
+    allow_empty_messages: bool,
+) -> Result<RenderedChatPrompt, String> {
+    if !allow_empty_messages && req.messages.is_empty() {
         return Err("`messages` cannot be empty".to_owned());
     }
 

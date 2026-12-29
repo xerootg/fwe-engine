@@ -557,7 +557,7 @@ pub(super) fn write_empty_cors(
         "HTTP/1.1 {status} {reason}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta\r\n\
          Content-Length: 0\r\n\
          Connection: close\r\n\r\n"
     );
@@ -622,15 +622,24 @@ pub(super) fn write_bytes_response_with_headers(
     stream.flush()
 }
 
+pub(super) fn write_serializable_json_response<T: serde::Serialize>(
+    stream: &mut impl Write,
+    status: u16,
+    reason: &str,
+    body: &T,
+) -> io::Result<()> {
+    let payload =
+        serde_json::to_vec(body).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    write_bytes_response(stream, status, reason, "application/json", &payload, false)
+}
+
 pub(super) fn write_json_response(
     stream: &mut impl Write,
     status: u16,
     reason: &str,
     body: &Value,
 ) -> io::Result<()> {
-    let payload =
-        serde_json::to_vec(body).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    write_bytes_response(stream, status, reason, "application/json", &payload, false)
+    write_serializable_json_response(stream, status, reason, body)
 }
 
 pub(super) fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
@@ -674,6 +683,21 @@ pub(super) fn write_sse_json(stream: &mut TcpStream, payload: &Value) -> io::Res
     let line = serde_json::to_string(payload)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     stream.write_all(b"data: ")?;
+    stream.write_all(line.as_bytes())?;
+    stream.write_all(b"\n\n")?;
+    stream.flush()
+}
+
+pub(super) fn write_anthropic_sse_event(
+    stream: &mut TcpStream,
+    event: &str,
+    payload: &Value,
+) -> io::Result<()> {
+    let line = serde_json::to_string(payload)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    stream.write_all(b"event: ")?;
+    stream.write_all(event.as_bytes())?;
+    stream.write_all(b"\ndata: ")?;
     stream.write_all(line.as_bytes())?;
     stream.write_all(b"\n\n")?;
     stream.flush()
