@@ -182,7 +182,7 @@ impl Drop for ConnGuard<'_> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key-env VAR] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--metrics]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key-env VAR] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -193,6 +193,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut kv_precision: Option<KvPrecision> = None;
     let mut gpu_vram_mib: u64 = 0;
     let mut fpga_dev: Option<String> = None;
+    let mut fpga_bdf: Option<String> = None;
     let mut fpga_share: Option<f64> = None;
     let mut fpga_cpu: Option<usize> = None;
     let mut fpga_max_k: Option<usize> = None;
@@ -207,6 +208,12 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut default_max_tokens: usize = 4096;
     let mut parallel: usize = 1;
     let mut endpoint_metrics = false;
+    let mut expert_store: Option<String> = None;
+    let mut nvme_p2p: Option<String> = None;
+    let mut nvme_p2p_model: Option<String> = None;
+    let mut expert_bank_mib: Option<std::num::NonZeroU64> = None;
+    let mut expert_bank_records: Option<std::num::NonZeroU32> = None;
+    let mut expert_bank_lru = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -257,6 +264,10 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             "--fpga-dev" => {
                 i += 1;
                 fpga_dev = Some(args.get(i).ok_or("--fpga-dev requires a value")?.clone());
+            }
+            "--fpga-bdf" => {
+                i += 1;
+                fpga_bdf = Some(args.get(i).ok_or("--fpga-bdf requires a value")?.clone());
             }
             "--fpga-share" => {
                 i += 1;
@@ -334,6 +345,47 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             "--metrics" => {
                 endpoint_metrics = true;
             }
+            "--expert-store" => {
+                i += 1;
+                expert_store = Some(
+                    args.get(i)
+                        .ok_or("--expert-store requires a value")?
+                        .clone(),
+                );
+            }
+            "--nvme-p2p" => {
+                i += 1;
+                nvme_p2p = Some(args.get(i).ok_or("--nvme-p2p requires a value")?.clone());
+            }
+            "--nvme-p2p-model" => {
+                i += 1;
+                nvme_p2p_model = Some(
+                    args.get(i)
+                        .ok_or("--nvme-p2p-model requires a value")?
+                        .clone(),
+                );
+            }
+            "--expert-bank-mib" => {
+                i += 1;
+                expert_bank_mib = Some(
+                    args.get(i)
+                        .ok_or("--expert-bank-mib requires a value")?
+                        .parse()
+                        .map_err(|_| "`--expert-bank-mib` takes a number of at least 1")?,
+                );
+            }
+            "--expert-bank-records" => {
+                i += 1;
+                expert_bank_records = Some(
+                    args.get(i)
+                        .ok_or("--expert-bank-records requires a value")?
+                        .parse()
+                        .map_err(|_| "`--expert-bank-records` takes a number of at least 1")?,
+                );
+            }
+            "--expert-bank-lru" => {
+                expert_bank_lru = true;
+            }
             other => return Err(format!("unknown flag `{other}` for `fwe serve`").into()),
         }
         i += 1;
@@ -369,8 +421,45 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             );
         }
     }
+    if fpga_bdf.is_some() && fpga_dev.is_none() {
+        return Err("`--fpga-bdf` requires `--fpga-dev`".into());
+    }
     let fpga_cfg =
-        FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k, fpga_prefill)?;
+        FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k, fpga_prefill)?
+            .map(|cfg| cfg.with_pci_bdf(fpga_bdf));
+    if nvme_p2p_model.is_some() && nvme_p2p.is_none() {
+        return Err("`--nvme-p2p-model` requires `--nvme-p2p <bdf>`".into());
+    }
+    if expert_store.is_some() && nvme_p2p.is_some() {
+        return Err(
+            "specify either `--expert-store <path>` or `--nvme-p2p <bdf>`, not both".into(),
+        );
+    }
+    if expert_store.is_none()
+        && nvme_p2p.is_none()
+        && (expert_bank_mib.is_some() || expert_bank_records.is_some() || expert_bank_lru)
+    {
+        return Err(
+            "`--expert-bank-mib` and `--expert-bank-records` size, and `--expert-bank-lru` chooses, the bank of `--expert-store`"
+                .into(),
+        );
+    }
+    let expert_store_options = match (&expert_store, &nvme_p2p) {
+        (Some(path), None) => Some(crate::glm5_expert_store::ExpertStoreOptions::new(
+            PathBuf::from(path),
+            expert_bank_mib,
+            expert_bank_records,
+            expert_bank_lru,
+        )?),
+        (None, Some(bdf)) => Some(crate::glm5_expert_store::ExpertStoreOptions::new_nvme_p2p(
+            bdf.clone(),
+            nvme_p2p_model,
+            expert_bank_mib,
+            expert_bank_records,
+            expert_bank_lru,
+        )?),
+        _ => None,
+    };
     let api_key = match api_key_env {
         Some(var_name) => {
             let val = std::env::var(&var_name).map_err(|_| {
@@ -446,7 +535,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             use_speculative,
             accel_qsa: !no_cuda_qsa,
             mmap_release_after_use: false,
-            expert_store: None,
+            expert_store: expert_store_options.as_ref(),
         },
     )?;
     let order_id = serve_order_id(compute_placement);

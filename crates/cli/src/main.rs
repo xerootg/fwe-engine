@@ -17,6 +17,7 @@ mod hc_bench;
 mod json_schema;
 mod probe_node;
 mod q8k_bench;
+mod qwen3next_model;
 mod qwen4_fpga;
 mod qwen4_model;
 mod serve;
@@ -37,7 +38,7 @@ use fwe_backend_cuda::{CudaBackend, CudaDeviceProfile};
 use fwe_backend_fpga::{FpgaBackend, FpgaBoardProfile};
 use fwe_core::attention::{AttentionColumn, KvPrecision, gqa_decode_step};
 use fwe_core::backend::{RowSliceBackend, RowSliceJob};
-use fwe_core::config::{AttentionSpec, LinearAttentionSpec, ModelConfig};
+use fwe_core::config::{AttentionSpec, LinearAttentionSpec, ModelConfig, Qwen3NextConfig};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping, GdnLayerState};
 use fwe_core::ggml_quant::{QuantType, dot_row_k_columns};
 use fwe_core::glm5::{Glm5Config, HC_STREAMS};
@@ -95,8 +96,10 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "pack" => cmd_pack(&args[1..]),
         "pack-model" => cmd_pack_model(&args[1..]),
         "pack-experts" => expert_store_cmd::cmd_pack_experts(&args[1..]),
+        "pack-fpga-experts" => expert_store_cmd::cmd_pack_fpga_experts(&args[1..]),
         "inspect-store" => expert_store_cmd::cmd_inspect_store(&args[1..]),
         "verify-store" => expert_store_cmd::cmd_verify_store(&args[1..]),
+        "verify-fpga-store" => expert_store_cmd::cmd_verify_fpga_store(&args[1..]),
         "bench-bank" => bank_bench::cmd_bench_bank(&args[1..]),
         "bench-store" => store_bench::cmd_bench_store(&args[1..]),
         "bench-cpu" => cmd_bench_cpu(&args[1..]),
@@ -151,9 +154,15 @@ fn print_usage() {
         "  tokenize <path.gguf> (--prompt <text> | --file <path>) [--no-parse-special] [--ids]"
     );
     println!("  pack-experts <in.gguf> <out.k3xs>  Pack every routed expert into a K3XS v1 store");
-    println!("  inspect-store <store.k3xs>         Validate and print a K3XS v1 store's index");
     println!(
-        "  verify-store <store.k3xs> <in.gguf> [--per-layer N]  Check a store against its GGUF"
+        "  pack-fpga-experts <in.gguf> <out.fbxs>  Pack IQ4_XS routed experts into an FBXS 4-row FPGA burst store"
+    );
+    println!("  inspect-store <store.k3xs|fbxs>    Validate and print an expert store's index");
+    println!(
+        "  verify-store <store.k3xs> <in.gguf> [--per-layer N]  Check a K3XS store against its GGUF"
+    );
+    println!(
+        "  verify-fpga-store <store.fbxs> <in.gguf> [--per-layer N]  Check an FBXS burst store against its GGUF"
     );
     println!(
         "  bench-bank <trace> --bank-mib N --policy P --group L:B ...  Replay a routing trace through an expert bank"
@@ -236,7 +245,44 @@ fn cmd_inspect_spec() -> Result<(), Box<dyn std::error::Error>> {
     println!();
     let glm5 = Glm5Config::glm5_3_flash()?;
     print_glm5_config("GLM-5.3-Flash (glm5_next)", &glm5);
+    println!();
+    let q3n = Qwen3NextConfig::qwen3_next_80b_a3b()?;
+    print_qwen3next_config("Qwen3-Next-80B-A3B (qwen3next)", &q3n);
     Ok(())
+}
+
+pub(crate) fn print_qwen3next_config(title: &str, cfg: &Qwen3NextConfig) {
+    let t = cfg.trunk();
+    println!("=== {title} ===");
+    println!(
+        "layers: {} ({} GDN linear, {} GQA full), hidden={}, vocab={}, max_ctx={}, eos={}",
+        t.num_layers(),
+        t.linear_attention_layer_count(),
+        t.full_attention_layer_count(),
+        t.hidden_size(),
+        t.vocab_size(),
+        t.max_position_embeddings(),
+        t.eos_token_id(),
+    );
+    println!(
+        "GDN: k_heads={}x{}d, v_heads={}x{}d, conv_k={}; GQA: q_heads={} kv_heads={} head_dim={} rotary={}",
+        t.linear_attention().num_key_heads(),
+        t.linear_attention().key_head_dim(),
+        t.linear_attention().num_value_heads(),
+        t.linear_attention().value_head_dim(),
+        t.linear_attention().conv_kernel_dim(),
+        t.attention().num_attention_heads(),
+        t.attention().num_key_value_heads(),
+        t.attention().head_dim(),
+        t.rope().rotary_dim(),
+    );
+    println!(
+        "MoE: {} experts (top-{} active, ffn={}), gated shared_ffn={}",
+        cfg.num_experts(),
+        cfg.num_experts_per_tok(),
+        cfg.moe_intermediate_size(),
+        cfg.shared_expert_intermediate_size(),
+    );
 }
 
 pub(crate) fn print_glm5_config(title: &str, cfg: &Glm5Config) {
@@ -1042,7 +1088,7 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
 /// text. `print_usage` prints it as the tail of the `generate` line (whose positional part
 /// also advertises model bundles), and `generate_usage` prints it in the errors that refuse
 /// the subcommand's arguments (where the checkpoint has not been opened yet).
-const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [--expert-store store.k3xs (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]";
+const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]";
 
 /// How `fwe generate` is called, for the errors that refuse its arguments.
 fn generate_usage() -> String {
@@ -1062,6 +1108,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut kv_precision: Option<KvPrecision> = None;
     let mut gpu_vram_mib: u64 = 0;
     let mut fpga_dev: Option<String> = None;
+    let mut fpga_bdf: Option<String> = None;
     let mut fpga_share: Option<f64> = None;
     let mut fpga_cpu: Option<usize> = None;
     let mut fpga_max_k: Option<usize> = None;
@@ -1077,6 +1124,8 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut profile = false;
     let mut mmap_release_after_use = false;
     let mut expert_store: Option<String> = None;
+    let mut nvme_p2p: Option<String> = None;
+    let mut nvme_p2p_model: Option<String> = None;
     let mut expert_bank_mib: Option<NonZeroU64> = None;
     let mut expert_bank_records: Option<NonZeroU32> = None;
     let mut expert_bank_lru = false;
@@ -1134,6 +1183,10 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             "--fpga-dev" => {
                 i += 1;
                 fpga_dev = Some(args.get(i).ok_or("--fpga-dev requires a value")?.clone());
+            }
+            "--fpga-bdf" => {
+                i += 1;
+                fpga_bdf = Some(args.get(i).ok_or("--fpga-bdf requires a value")?.clone());
             }
             "--fpga-share" => {
                 i += 1;
@@ -1205,6 +1258,18 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                         .clone(),
                 );
             }
+            "--nvme-p2p" => {
+                i += 1;
+                nvme_p2p = Some(args.get(i).ok_or("--nvme-p2p requires a value")?.clone());
+            }
+            "--nvme-p2p-model" => {
+                i += 1;
+                nvme_p2p_model = Some(
+                    args.get(i)
+                        .ok_or("--nvme-p2p-model requires a value")?
+                        .clone(),
+                );
+            }
             "--expert-bank-mib" => {
                 i += 1;
                 expert_bank_mib = Some(
@@ -1265,9 +1330,22 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             );
         }
     }
+    if fpga_bdf.is_some() && fpga_dev.is_none() {
+        return Err("`--fpga-bdf` requires `--fpga-dev`".into());
+    }
     let fpga_cfg =
-        FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k, fpga_prefill)?;
+        FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k, fpga_prefill)?
+            .map(|cfg| cfg.with_pci_bdf(fpga_bdf));
+    if nvme_p2p_model.is_some() && nvme_p2p.is_none() {
+        return Err("`--nvme-p2p-model` requires `--nvme-p2p <bdf>`".into());
+    }
+    if expert_store.is_some() && nvme_p2p.is_some() {
+        return Err(
+            "specify either `--expert-store <path>` or `--nvme-p2p <bdf>`, not both".into(),
+        );
+    }
     if expert_store.is_none()
+        && nvme_p2p.is_none()
         && (expert_bank_mib.is_some() || expert_bank_records.is_some() || expert_bank_lru)
     {
         return Err(
@@ -1277,8 +1355,8 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     }
     // The size of the bank is never implied: an expert store comes with it or is refused here,
     // before any loader runs.
-    let expert_store_options = match &expert_store {
-        Some(path) => Some(
+    let expert_store_options = match (&expert_store, &nvme_p2p) {
+        (Some(path), None) => Some(
             crate::glm5_expert_store::ExpertStoreOptions::new(
                 PathBuf::from(path),
                 expert_bank_mib,
@@ -1287,7 +1365,17 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             )
             .map_err(|why| format!("{why}\n{}", generate_usage()))?,
         ),
-        None => None,
+        (None, Some(bdf)) => Some(
+            crate::glm5_expert_store::ExpertStoreOptions::new_nvme_p2p(
+                bdf.clone(),
+                nvme_p2p_model,
+                expert_bank_mib,
+                expert_bank_records,
+                expert_bank_lru,
+            )
+            .map_err(|why| format!("{why}\n{}", generate_usage()))?,
+        ),
+        _ => None,
     };
     if prompt.is_some() && prompt_ids_raw.is_some() {
         return Err("specify either `--prompt <text>` or `--prompt-ids <id,...>`, not both".into());
