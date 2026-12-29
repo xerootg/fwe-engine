@@ -19,9 +19,12 @@
 //! - Assistant `tool_calls[].function.arguments` (and flat `tool_calls[].arguments`) may
 //!   be passed either as a JSON object or as an OpenAI JSON-encoded object string (or
 //!   `null`/empty/omitted for zero-argument calls).
-//! - Structured `tool` output entries (`tr.output`) reject object-valued payloads and
-//!   non-string/non-null `text` parts rather than formatting Python `dict`/`list` `repr`,
-//!   keeping `docs/spec/scheduler-signals.md` JCS message hashing sound.
+//! - Multi-output `tool` entries (`tr.output`) accept `null`, scalars (`string`, `number`,
+//!   `boolean`), or arrays of strings and content-part objects (whose `type`, and `text`
+//!   when `type == "text"`, must be `string` or `null`); object-valued `output`, other
+//!   `output` array element types, non-string `type`/`text`, and array- or object-valued
+//!   `tool_call_id`/`id` fields return `400` rather than formatting Python `repr` or
+//!   depending on unhashed object key order.
 
 use std::collections::{HashMap, HashSet};
 
@@ -399,6 +402,88 @@ fn is_tool_reference_json_array(val: &ChatJson) -> Option<&[ChatJson]> {
     is_ref.then_some(items)
 }
 
+/// Compares two optional [`ChatJson`] values using Python / Jinja2 `==` semantics:
+/// `None` (`Undefined`) equals only `None`, `bool` participates in numeric equality
+/// (`False == 0 == 0.0`, `True == 1 == 1.0`), and JSON objects compare key-order-insensitively
+/// (matching both Python `dict == dict` and RFC 8785 JCS message hashing).
+fn python_opt_json_eq(a: Option<&ChatJson>, b: Option<&ChatJson>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(va), Some(vb)) => python_json_eq(va, vb),
+        _ => false,
+    }
+}
+
+fn python_json_eq(a: &ChatJson, b: &ChatJson) -> bool {
+    match (a, b) {
+        (ChatJson::Null, ChatJson::Null) => true,
+        (ChatJson::String(sa), ChatJson::String(sb)) => sa == sb,
+        (ChatJson::Bool(_) | ChatJson::Number(_), ChatJson::Bool(_) | ChatJson::Number(_)) => {
+            python_number_eq(a, b)
+        }
+        (ChatJson::Array(ia), ChatJson::Array(ib)) => {
+            ia.len() == ib.len() && ia.iter().zip(ib).all(|(x, y)| python_json_eq(x, y))
+        }
+        (ChatJson::Object(ma), ChatJson::Object(mb)) => {
+            if ma.len() != mb.len() {
+                return false;
+            }
+            let mut sa: Vec<(&str, &ChatJson)> = ma.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let mut sb: Vec<(&str, &ChatJson)> = mb.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            sa.sort_unstable_by_key(|&(k, _)| k);
+            sb.sort_unstable_by_key(|&(k, _)| k);
+            sa.iter()
+                .zip(&sb)
+                .all(|((ka, va), (kb, vb))| ka == kb && python_json_eq(va, vb))
+        }
+        _ => false,
+    }
+}
+
+fn python_number_eq(a: &ChatJson, b: &ChatJson) -> bool {
+    #[derive(Clone, Copy)]
+    enum PyNum {
+        I128(i128),
+        F64(f64),
+    }
+    let to_num = |v: &ChatJson| -> Option<PyNum> {
+        match v {
+            ChatJson::Bool(false) => Some(PyNum::I128(0)),
+            ChatJson::Bool(true) => Some(PyNum::I128(1)),
+            ChatJson::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    Some(PyNum::I128(i128::from(u)))
+                } else if let Some(i) = n.as_i64() {
+                    Some(PyNum::I128(i128::from(i)))
+                } else {
+                    n.as_f64().map(PyNum::F64)
+                }
+            }
+            _ => None,
+        }
+    };
+    let int_eq_float = |i: i128, f: f64| -> bool {
+        if !f.is_finite() || f.fract() != 0.0 {
+            return false;
+        }
+        // Two powers of two bracket `i128` without precision loss (`2^127` is exact in `f64`).
+        if !(-170_141_183_460_469_231_731_687_303_715_884_105_728.0
+            ..170_141_183_460_469_231_731_687_303_715_884_105_728.0)
+            .contains(&f)
+        {
+            return false;
+        }
+        (f as i128) == i
+    };
+    match (to_num(a), to_num(b)) {
+        (Some(PyNum::I128(ia)), Some(PyNum::I128(ib))) => ia == ib,
+        (Some(PyNum::F64(fa)), Some(PyNum::F64(fb))) => fa == fb,
+        (Some(PyNum::I128(i)), Some(PyNum::F64(f)))
+        | (Some(PyNum::F64(f)), Some(PyNum::I128(i))) => int_eq_float(i, f),
+        _ => false,
+    }
+}
+
 /// Appends `tool_references_to_response(refs)` (`chat_template.jinja` lines 20-34).
 ///
 /// In `chat_template.jinja`, `tool_references_to_response` is defined inside `{%- if tools -%}`,
@@ -420,7 +505,7 @@ fn append_tool_references<'a>(
         for tool in tools {
             let unwrapped = unwrap_tool_object(tool)?;
             let tool_name = unwrapped.iter().find(|(k, _)| k == "name").map(|(_, v)| v);
-            if tool_name == ref_name {
+            if python_opt_json_eq(tool_name, ref_name) {
                 body.push_str(&format_tool_to_json(unwrapped));
                 body.push('\n');
             }
@@ -1276,6 +1361,7 @@ mod tests {
              {ARG_KEY_OPEN}create{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}false{ARG_VALUE_CLOSE}\
              {ARG_KEY_OPEN}tags{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}[\"a\", \"b\"]{ARG_VALUE_CLOSE}\
              {ARG_KEY_OPEN}meta{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}{{\"ok\": true, \"alpha\": 1}}{ARG_VALUE_CLOSE}\
+             {ARG_KEY_OPEN}untyped_extra{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}{{\"zeta\": [true, {{\"second\": 2, \"first\": 1}}], \"beta\": 0}}{ARG_VALUE_CLOSE}\
              {TOOL_CALL_CLOSE}\
              {TOOL_CALL_OPEN}read_diff{TOOL_CALL_CLOSE}"
         );
@@ -1315,7 +1401,15 @@ mod tests {
             .collect();
         assert_eq!(
             top_keys,
-            vec!["path", "content", "line", "create", "tags", "meta"],
+            vec![
+                "path",
+                "content",
+                "line",
+                "create",
+                "tags",
+                "meta",
+                "untyped_extra"
+            ],
             "GLM splitter must preserve non-alphabetical emitted argument order"
         );
         let meta_keys: Vec<&str> = parsed_ordered
@@ -1327,6 +1421,27 @@ mod tests {
             .map(|(k, _)| k.as_str())
             .collect();
         assert_eq!(meta_keys, vec!["ok", "alpha"]);
+        let untyped_extra_obj = parsed_ordered
+            .as_object()
+            .and_then(|m| m.iter().find(|(k, _)| k == "untyped_extra"))
+            .and_then(|(_, v)| v.as_object())
+            .ok_or("untyped_extra object")?;
+        let untyped_keys: Vec<&str> = untyped_extra_obj.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            untyped_keys,
+            vec!["zeta", "beta"],
+            "untyped nested JSON object coercion must also preserve emitted key order"
+        );
+        let untyped_inner_keys: Vec<&str> = untyped_extra_obj[0]
+            .1
+            .as_array()
+            .and_then(|arr| arr.get(1))
+            .and_then(ChatJson::as_object)
+            .ok_or("untyped inner object")?
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(untyped_inner_keys, vec!["second", "first"]);
         let args0: Value = serde_json::from_str(&calls[0].function.arguments)?;
         assert_eq!(args0["path"], json!("src/lib.rs"));
         assert_eq!(args0["content"], json!(inner_body));
@@ -1579,9 +1694,30 @@ mod tests {
         assert_eq!(glm_calls[1].function.name, "noop");
         assert_eq!(glm_calls[1].function.arguments, "{}");
 
-        // 5. On a 2 MiB HTTP-sized thread stack, 5,000-deep nested `tools` JSON fails cleanly
+        // 5. Order-insensitive and Python-numeric `tool_reference` name matching:
+        //    reordering object keys inside a `tool_reference.name` matches the same tool
+        //    and emits identical prompt bytes (preserving JCS chain-hash soundness), and
+        //    `1 == 1.0 == true` matches Python's `==`.
+        let ref_req_ab: ChatCompletionRequest = serde_json::from_str(
+            r#"{"tools":[{"function":{"name":{"a":1,"b":2},"description":"obj","defer_loading":true}},{"function":{"name":1,"description":"num","defer_loading":true}}],"messages":[{"role":"tool","content":[{"type":"tool_reference","name":{"a":1,"b":2}},{"type":"tool_reference","name":1.0},{"type":"tool_reference","name":true}]}]}"#,
+        )?;
+        let ref_req_ba: ChatCompletionRequest = serde_json::from_str(
+            r#"{"tools":[{"function":{"name":{"a":1,"b":2},"description":"obj","defer_loading":true}},{"function":{"name":1,"description":"num","defer_loading":true}}],"messages":[{"role":"tool","content":[{"type":"tool_reference","name":{"b":2,"a":1}},{"type":"tool_reference","name":1.0},{"type":"tool_reference","name":true}]}]}"#,
+        )?;
+        let rendered_ref_ab = render_glm5_chat_prompt(&ref_req_ab)?.joined_text();
+        let rendered_ref_ba = render_glm5_chat_prompt(&ref_req_ba)?.joined_text();
+        assert_eq!(rendered_ref_ab, rendered_ref_ba);
+        assert!(
+            rendered_ref_ab.contains(
+                "<tool_response><tools>\n{\"name\": {\"a\": 1, \"b\": 2}, \"description\": \"obj\"}\n{\"name\": 1, \"description\": \"num\"}\n{\"name\": 1, \"description\": \"num\"}\n</tools></tool_response>"
+            ),
+            "unexpected tool_reference render: {rendered_ref_ab}"
+        );
+
+        // 6. On a 2 MiB HTTP-sized thread stack, 5,000-deep nested `tools` JSON fails cleanly
         //    without overflowing the stack, a message with 5,000 extra keys parses linearly,
-        //    and reordering 20,000 reversed tool results runs in linear time.
+        //    and reordering 60,000 reversed tool results runs in linear time (~0.2 s in debug
+        //    vs ~19 s for a quadratic scan).
         let handle = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| -> Result<(), String> {
@@ -1603,7 +1739,7 @@ mod tests {
                 assert_eq!(parsed.messages[0].extra.len(), 5_000);
                 let _ = render_glm5_chat_prompt(&parsed)?;
 
-                let n_tools = 20_000usize;
+                let n_tools = 60_000usize;
                 let mut many_tcs = String::from(
                     r#"{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":null,"tool_calls":["#,
                 );
@@ -1634,13 +1770,13 @@ mod tests {
                 let reordered = render_glm5_chat_prompt(&reorder_req)?.joined_text();
                 let elapsed = started.elapsed();
                 assert!(
-                    elapsed < std::time::Duration::from_secs(3),
-                    "20k tool-result reorder took {elapsed:?}"
+                    elapsed < std::time::Duration::from_secs(5),
+                    "60k tool-result reorder took {elapsed:?}"
                 );
                 let p_first = reordered.find("<tool_response>r-0</tool_response>").ok_or("r-0")?;
                 let p_last = reordered
-                    .find("<tool_response>r-19999</tool_response>")
-                    .ok_or("r-19999")?;
+                    .find("<tool_response>r-59999</tool_response>")
+                    .ok_or("r-59999")?;
                 assert!(p_first < p_last);
                 Ok(())
             })?;
