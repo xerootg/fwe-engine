@@ -228,8 +228,8 @@ fn unwrap_tool_object(tool: &ChatJson) -> Result<&[(String, ChatJson)], String> 
 /// Formats `tool` according to `macro tool_to_json(tool)` (`chat_template.jinja` lines 6-19):
 /// iterates keys in insertion order, omitting `defer_loading` and `strict`, and serializes
 /// each value with Python `tojson(ensure_ascii=False)`.
-fn format_tool_to_json(members: &[(String, ChatJson)]) -> String {
-    let mut out = String::from("{");
+fn write_tool_to_json(members: &[(String, ChatJson)], out: &mut String) {
+    out.push('{');
     let mut first = true;
     for (k, v) in members {
         if k == "defer_loading" || k == "strict" {
@@ -242,9 +242,14 @@ fn format_tool_to_json(members: &[(String, ChatJson)]) -> String {
         out.push('"');
         out.push_str(k);
         out.push_str("\": ");
-        v.write_python_json(&mut out);
+        v.write_python_json(out);
     }
     out.push('}');
+}
+
+fn format_tool_to_json(members: &[(String, ChatJson)]) -> String {
+    let mut out = String::new();
+    write_tool_to_json(members, &mut out);
     out
 }
 
@@ -495,6 +500,7 @@ enum ToolNameKey<'a> {
     Null,
     Int(i128),
     FloatBits(u64),
+    RawNumber(String),
     Str(&'a str),
     Array(Vec<ToolNameKey<'a>>),
     Object(Vec<(&'a str, ToolNameKey<'a>)>),
@@ -532,7 +538,7 @@ impl<'a> ToolNameKey<'a> {
                         Self::FloatBits(f.to_bits())
                     }
                 } else {
-                    Self::Null
+                    Self::RawNumber(n.to_string())
                 }
             }
             ChatJson::String(s) => Self::Str(s.as_str()),
@@ -549,11 +555,11 @@ impl<'a> ToolNameKey<'a> {
     }
 }
 
-/// Pre-unwrapped, name-indexed `tools` table for one prompt render, caching each tool's
-/// `tool_to_json` string on first use.
+/// Pre-unwrapped, name-indexed `tools` table for one prompt render, caching formatted
+/// `tool_to_json` lines lazily when referenced by `tool_reference`.
 struct PreparedTools<'a> {
     unwrapped: Vec<&'a [(String, ChatJson)]>,
-    formatted: Vec<Option<String>>,
+    formatted: HashMap<usize, String>,
     by_name: HashMap<ToolNameKey<'a>, Vec<usize>>,
 }
 
@@ -571,7 +577,7 @@ impl<'a> PreparedTools<'a> {
             unwrapped.push(members);
         }
         Ok(Self {
-            formatted: vec![None; tools.len()],
+            formatted: HashMap::new(),
             unwrapped,
             by_name,
         })
@@ -584,8 +590,9 @@ impl<'a> PreparedTools<'a> {
 
     fn formatted_line(&mut self, idx: usize) -> &str {
         let members = self.unwrapped[idx];
-        self.formatted[idx]
-            .get_or_insert_with(|| format_tool_to_json(members))
+        self.formatted
+            .entry(idx)
+            .or_insert_with(|| format_tool_to_json(members))
             .as_str()
     }
 }
@@ -781,23 +788,21 @@ pub(crate) fn render_glm5_chat_prompt(
     if has_tools {
         out.push_role_opener(ROLE_SYSTEM)?;
         let mut tools_block = String::from(TOOLS_PREAMBLE);
-        for idx in 0..prepared_tools.unwrapped.len() {
-            let deferred = prepared_tools.unwrapped[idx]
+        for &members in &prepared_tools.unwrapped {
+            let deferred = members
                 .iter()
                 .find(|(k, _)| k == "defer_loading")
                 .is_some_and(|(_, v)| v.is_python_truthy());
             if !deferred {
-                let line = prepared_tools.formatted_line(idx);
+                write_tool_to_json(members, &mut tools_block);
+                tools_block.push('\n');
                 let next_len = tools_block
                     .len()
-                    .checked_add(line.len())
-                    .and_then(|n| n.checked_add(1 + TOOLS_EPILOGUE_PREFIX.len()))
+                    .checked_add(TOOLS_EPILOGUE_PREFIX.len())
                     .ok_or_else(|| {
                         format!("rendered prompt exceeds {MAX_RENDERED_PROMPT_BYTES}-byte limit")
                     })?;
                 out.check_extra(next_len)?;
-                tools_block.push_str(line);
-                tools_block.push('\n');
             }
         }
         tools_block.push_str(TOOLS_EPILOGUE_PREFIX);
@@ -1843,6 +1848,45 @@ mod tests {
         assert!(
             !rendered_ref_ab.contains("nameless"),
             "`name: null` must not match a tool that omits `name`"
+        );
+
+        //    - multiple tools sharing a name emit all matching definitions in `tools`
+        //      order (`first` then `second`);
+        //    - non-integral floats (`1.5`) do not match integers (`1`), and floats at or
+        //      above `2^127` (`1e300` vs `2e300`) compare without `i128` saturation;
+        //    - `append_tool_references` enforces the byte cap per matched reference before
+        //      growing `body`, stopping iteration after a handful of items rather than
+        //      draining the entire reference list into memory first.
+        let dup_and_float_req: ChatCompletionRequest = serde_json::from_str(
+            r#"{"tools":[{"function":{"name":"dup","description":"first","defer_loading":true}},{"function":{"name":"other","description":"mid","defer_loading":true}},{"function":{"name":"dup","description":"second","defer_loading":true}},{"function":{"name":1,"description":"int_one","defer_loading":true}},{"function":{"name":1e300,"description":"huge_float","defer_loading":true}}],"messages":[{"role":"tool","content":[{"type":"tool_reference","name":"dup"}]},{"role":"tool","content":[{"type":"tool_reference","name":1.5},{"type":"tool_reference","name":2e300}]},{"role":"tool","content":[{"type":"tool_reference","name":1e300}]}]}"#,
+        )?;
+        let dup_and_float_out = render_glm5_chat_prompt(&dup_and_float_req)?.joined_text();
+        assert!(
+            dup_and_float_out.contains(
+                "<tool_response><tools>\n{\"name\": \"dup\", \"description\": \"first\"}\n{\"name\": \"dup\", \"description\": \"second\"}\n</tools></tool_response><tool_response><tools>\n</tools></tool_response><tool_response><tools>\n{\"name\": 1e+300, \"description\": \"huge_float\"}\n</tools></tool_response>"
+            ),
+            "unexpected duplicate/float tool_reference render: {dup_and_float_out}"
+        );
+
+        let one_kb_tool = ChatJson::parse(&format!(
+            r#"{{"name":"k","description":"{}","defer_loading":true}}"#,
+            "x".repeat(1024)
+        ))?;
+        let tools_arr = [one_kb_tool];
+        let mut prep = PreparedTools::new(&tools_arr)?;
+        let mut near_cap = PromptBuilder {
+            segs: Vec::new(),
+            total_bytes: MAX_RENDERED_PROMPT_BYTES - 4096,
+        };
+        let target_name = ChatJson::String("k".to_owned());
+        let pulled = std::cell::Cell::new(0usize);
+        let iter = std::iter::repeat_n(Some(&target_name), 10_000)
+            .inspect(|_| pulled.set(pulled.get() + 1));
+        assert!(append_tool_references(&mut near_cap, &mut prep, iter).is_err());
+        assert!(
+            pulled.get() <= 5,
+            "per-reference budget check must stop before draining all 10,000 references, pulled={}",
+            pulled.get()
         );
 
         // 6. On a 2 MiB HTTP-sized thread stack:
