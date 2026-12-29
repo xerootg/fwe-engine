@@ -107,12 +107,14 @@ prompt a slot's KV cache already holds, without a tokenizer on the router side.
 
 ### Chain elements
 
-When a request starts with `system` or `developer` messages, the chat template merges
-those leading messages into one rendered block, and they form **element 0**. Every
-later message is its own element, in request order. A request with messages `[system,
-system, user, assistant, user]` has four elements: the system group, then one element
-per remaining message. A request that starts with a `user` message has no system
-group; its first element is that message.
+When a request starts with `system` or `developer` messages (`system` only on
+`glm5-next`, which accepts `system`, `user`, `assistant`, and `tool` and rejects
+`developer` and other roles with 400), the chat template merges those leading messages
+into one rendered block, and they form **element 0**. Every later message is its own
+element, in request order. A request with messages `[system, system, user, assistant,
+user]` has four elements: the system group, then one element per remaining message. A
+request that starts with a `user` message has no system group; its first element is
+that message.
 
 The chain covers every message of the request. A request whose thinking controls make
 rendering depend on the request's tail (`preserve_thinking: false`) has no chain at

@@ -11,8 +11,19 @@
 //! sequence of `tokenizer.encode(&rendered.joined_text(), true)` while untrusted message,
 //! tool-schema, and argument payloads stay in `parse_special: false` segments and cannot
 //! inject special control tokens.
+//!
+//! Intentional HTTP-layer divergences from raw Jinja evaluation:
+//! - Only `system`, `user`, `assistant`, and `tool` message roles are accepted; any other
+//!   role (including `developer`, which `chat_template.jinja` has no branch for and would
+//!   silently drop) returns a request error (`400`) instead of vanishing from the prompt.
+//! - Assistant `tool_calls[].function.arguments` (and flat `tool_calls[].arguments`) may
+//!   be passed either as a JSON object or as an OpenAI JSON-encoded object string (or
+//!   `null`/empty/omitted for zero-argument calls).
+//! - Structured `tool` output entries (`tr.output`) reject object-valued payloads and
+//!   non-string/non-null `text` parts rather than formatting Python `dict`/`list` `repr`,
+//!   keeping `docs/spec/scheduler-signals.md` JCS message hashing sound.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::chat::{
     ChatCompletionRequest, ChatJson, ChatMessage, ContentPart, IncomingToolCall, MessageContent,
@@ -189,11 +200,18 @@ fn append_visible_message_content(segs: &mut Vec<PromptSegment>, content: Option
     }
 }
 
-/// Appends `visible_text(value)` for an arbitrary [`ChatJson`] value (such as `tr.output`
-/// inside a multi-output `tool` message).
-fn append_visible_json(segs: &mut Vec<PromptSegment>, value: Option<&ChatJson>) {
+/// Appends `visible_text(value)` for `tr.output` inside a multi-output `tool` message.
+///
+/// Mirrors [`MessageContent`] / [`ContentPart`] validation on structured content parts
+/// while also allowing scalar `bool` / `number` / `string` / `null` outputs; rejects
+/// object-valued outputs and non-string `text` fields so rendering never emits Python
+/// `repr` or depends on unhashed object key order.
+fn append_visible_json(
+    segs: &mut Vec<PromptSegment>,
+    value: Option<&ChatJson>,
+) -> Result<(), String> {
     let Some(value) = value else {
-        return;
+        return Ok(());
     };
     match value {
         ChatJson::Null => {}
@@ -210,17 +228,28 @@ fn append_visible_json(segs: &mut Vec<PromptSegment>, value: Option<&ChatJson>) 
                 match item {
                     ChatJson::String(s) => push_literal(segs, s),
                     ChatJson::Object(members) => {
-                        let kind = members
-                            .iter()
-                            .find(|(k, _)| k == "type")
-                            .and_then(|(_, v)| v.as_str());
+                        let kind = match members.iter().find(|(k, _)| k == "type").map(|(_, v)| v) {
+                            None | Some(ChatJson::Null) => None,
+                            Some(ChatJson::String(s)) => Some(s.as_str()),
+                            Some(_) => {
+                                return Err(
+                                    "tool output content-part `type` must be a string or null"
+                                        .to_owned(),
+                                );
+                            }
+                        };
                         match kind {
                             Some("text") => {
                                 match members.iter().find(|(k, _)| k == "text").map(|(_, v)| v) {
                                     None => {}
                                     Some(ChatJson::Null) => push_literal(segs, "None"),
                                     Some(ChatJson::String(s)) => push_literal(segs, s),
-                                    Some(other) => append_visible_json(segs, Some(other)),
+                                    Some(_) => {
+                                        return Err(
+                                            "tool output text part `text` must be a string or null"
+                                                .to_owned(),
+                                        );
+                                    }
                                 }
                             }
                             Some("image" | "image_url") => push_added_tag(segs, IMAGE_PLACEHOLDER),
@@ -231,16 +260,23 @@ fn append_visible_json(segs: &mut Vec<PromptSegment>, value: Option<&ChatJson>) 
                             _ => {}
                         }
                     }
-                    _ => {}
+                    _ => {
+                        return Err(
+                            "each element of a tool `output` array must be a string or content-part object"
+                                .to_owned(),
+                        );
+                    }
                 }
             }
         }
         ChatJson::Object(_) => {
-            let mut tmp = String::new();
-            value.write_python_json(&mut tmp);
-            push_literal(segs, &tmp);
+            return Err(
+                "tool `output` must be a string, scalar, null, or content-part array, not an object"
+                    .to_owned(),
+            );
         }
     }
+    Ok(())
 }
 
 /// Evaluates `visible_text(m.content)` into a single structure suitable for assistant-turn
@@ -295,34 +331,36 @@ fn collect_assistant_pieces(content: Option<&MessageContent>) -> Vec<AssistantPi
 }
 
 /// Extracts `id_of(obj)` (`chat_template.jinja` lines 92-98): truthy `tool_call_id` wins,
-/// falling back to truthy `id`, or `""` when neither is truthy.
-fn id_from_extra(extra: &[(String, ChatJson)]) -> String {
-    let as_jinja_str = |val: &ChatJson| -> Option<String> {
-        if !val.is_python_truthy() {
-            return None;
-        }
+/// falling back to truthy `id`, or `""` when neither is truthy. Rejects array- or
+/// object-valued IDs so ID matching never falls through to Python `list`/`dict` `repr`.
+fn id_from_extra(extra: &[(String, ChatJson)]) -> Result<String, String> {
+    let as_jinja_str = |val: &ChatJson| -> Result<Option<String>, String> {
         match val {
-            ChatJson::String(s) => Some(s.clone()),
-            ChatJson::Bool(true) => Some("True".to_owned()),
+            ChatJson::Array(_) | ChatJson::Object(_) => Err(
+                "`tool_call_id` and `id` in tool calls/results must be scalar or null".to_owned(),
+            ),
+            _ if !val.is_python_truthy() => Ok(None),
+            ChatJson::String(s) => Ok(Some(s.clone())),
+            ChatJson::Bool(true) => Ok(Some("True".to_owned())),
             ChatJson::Number(_) => {
                 let mut s = String::new();
                 val.write_python_json(&mut s);
-                Some(s)
+                Ok(Some(s))
             }
-            _ => None,
+            ChatJson::Null | ChatJson::Bool(false) => Ok(None),
         }
     };
     if let Some((_, v)) = extra.iter().find(|(k, _)| k == "tool_call_id")
-        && let Some(s) = as_jinja_str(v)
+        && let Some(s) = as_jinja_str(v)?
     {
-        return s;
+        return Ok(s);
     }
     if let Some((_, v)) = extra.iter().find(|(k, _)| k == "id")
-        && let Some(s) = as_jinja_str(v)
+        && let Some(s) = as_jinja_str(v)?
     {
-        return s;
+        return Ok(s);
     }
-    String::new()
+    Ok(String::new())
 }
 
 /// Returns whether `m` satisfies `is_list_of_outputs(m)` (`chat_template.jinja` lines 99-101):
@@ -364,11 +402,14 @@ fn is_tool_reference_json_array(val: &ChatJson) -> Option<&[ChatJson]> {
 /// Appends `tool_references_to_response(refs)` (`chat_template.jinja` lines 20-34).
 ///
 /// In `chat_template.jinja`, `tool_references_to_response` is defined inside `{%- if tools -%}`,
-/// so referencing it when `tools` is absent or empty is an error.
+/// so referencing it when `tools` is absent or empty is an error. `ref_names` yields
+/// `Some(value)` when the reference entry defined key `"name"` and `None` when `"name"`
+/// was absent (`Undefined` in Jinja2, which matches tools whose unwrapped definition also
+/// omits `"name"`).
 fn append_tool_references<'a>(
     segs: &mut Vec<PromptSegment>,
     tools: &[ChatJson],
-    ref_names: impl Iterator<Item = Option<&'a str>>,
+    ref_names: impl Iterator<Item = Option<&'a ChatJson>>,
 ) -> Result<(), String> {
     if tools.is_empty() {
         return Err("tool_reference in tool message requires non-empty `tools`".to_owned());
@@ -376,16 +417,10 @@ fn append_tool_references<'a>(
     push_added_tag(segs, TOOL_RESPONSE_OPEN);
     let mut body = String::from("<tools>\n");
     for ref_name in ref_names {
-        let Some(target) = ref_name else {
-            continue;
-        };
         for tool in tools {
             let unwrapped = unwrap_tool_object(tool)?;
-            let tool_name = unwrapped
-                .iter()
-                .find(|(k, _)| k == "name")
-                .and_then(|(_, v)| v.as_str());
-            if tool_name == Some(target) {
+            let tool_name = unwrapped.iter().find(|(k, _)| k == "name").map(|(_, v)| v);
+            if tool_name == ref_name {
                 body.push_str(&format_tool_to_json(unwrapped));
                 body.push('\n');
             }
@@ -413,16 +448,13 @@ fn render_tool_output_entry(
         && let Some(ref_items) = is_tool_reference_json_array(out_val)
     {
         let names = ref_items.iter().map(|item| {
-            item.as_object().and_then(|m| {
-                m.iter()
-                    .find(|(k, _)| k == "name")
-                    .and_then(|(_, v)| v.as_str())
-            })
+            item.as_object()
+                .and_then(|m| m.iter().find(|(k, _)| k == "name").map(|(_, v)| v))
         });
         return append_tool_references(segs, tools, names);
     }
     push_added_tag(segs, TOOL_RESPONSE_OPEN);
-    append_visible_json(segs, output);
+    append_visible_json(segs, output)?;
     push_added_tag(segs, TOOL_RESPONSE_CLOSE);
     Ok(())
 }
@@ -441,10 +473,9 @@ fn render_whole_tool_message(
         }
         Some(MessageContent::Parts(parts)) if is_tool_reference_parts(parts) => {
             let names = parts.iter().map(|part| match part {
-                ContentPart::Object { extra, .. } => extra
-                    .iter()
-                    .find(|(k, _)| k == "name")
-                    .and_then(|(_, v)| v.as_str()),
+                ContentPart::Object { extra, .. } => {
+                    extra.iter().find(|(k, _)| k == "name").map(|(_, v)| v)
+                }
                 ContentPart::Text(_) => None,
             });
             append_tool_references(segs, tools, names)?;
@@ -837,7 +868,7 @@ fn render_tool_run(
             if let Some(MessageContent::Parts(ref parts)) = msg.content {
                 for (entry_idx, entry) in parts.iter().enumerate() {
                     let id = match entry {
-                        ContentPart::Object { extra, .. } => id_from_extra(extra),
+                        ContentPart::Object { extra, .. } => id_from_extra(extra)?,
                         ContentPart::Text(_) => String::new(),
                     };
                     res_items.push(ResultItem {
@@ -849,7 +880,7 @@ fn render_tool_run(
             }
         } else {
             res_items.push(ResultItem {
-                id: id_from_extra(&msg.extra),
+                id: id_from_extra(&msg.extra)?,
                 msg_idx: k,
                 entry_idx: None,
             });
@@ -865,27 +896,39 @@ fn render_tool_run(
         None
     };
 
-    let ordered_indices: Option<Vec<usize>> = prev_tool_calls.and_then(|tcs| {
-        let tc_ids: Vec<String> = tcs.iter().map(|tc| id_from_extra(&tc.extra)).collect();
+    let tc_ids: Option<Vec<String>> = match prev_tool_calls {
+        Some(tcs) => Some(
+            tcs.iter()
+                .map(|tc| id_from_extra(&tc.extra))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        None => None,
+    };
+
+    let ordered_indices: Option<Vec<usize>> = tc_ids.as_deref().and_then(|tc_ids| {
         if res_items.iter().any(|r| r.id.is_empty()) || tc_ids.iter().any(String::is_empty) {
             return None;
         }
-        let unique_res: HashSet<&str> = res_items.iter().map(|r| r.id.as_str()).collect();
-        if unique_res.len() != res_items.len() {
-            return None;
+        let mut res_by_id: HashMap<&str, usize> = HashMap::with_capacity(res_items.len());
+        for (idx, item) in res_items.iter().enumerate() {
+            if res_by_id.insert(item.id.as_str(), idx).is_some() {
+                return None;
+            }
         }
-        let unique_tcs: HashSet<&str> = tc_ids.iter().map(String::as_str).collect();
-        if unique_tcs.len() != tc_ids.len() {
-            return None;
+        let mut unique_tcs: HashSet<&str> = HashSet::with_capacity(tc_ids.len());
+        for tc_id in tc_ids {
+            if !unique_tcs.insert(tc_id.as_str()) {
+                return None;
+            }
         }
         if !res_items.iter().all(|r| unique_tcs.contains(r.id.as_str())) {
             return None;
         }
         // Every result ID is unique and appears in the unique `tc_ids` list: emit matching
-        // results in the order their IDs appear in `tc_ids`.
+        // results in the order their IDs appear in `tc_ids` in O(n + m) time.
         let mut indices = Vec::with_capacity(res_items.len());
-        for tc_id in &tc_ids {
-            if let Some(pos) = res_items.iter().position(|r| &r.id == tc_id) {
+        for tc_id in tc_ids {
+            if let Some(&pos) = res_by_id.get(tc_id.as_str()) {
                 indices.push(pos);
             }
         }
@@ -1104,6 +1147,73 @@ mod tests {
     }
 
     #[test]
+    fn openai_string_and_omitted_tool_arguments_match_object_form() -> TestResult {
+        // Raw `chat_template.jinja` calls `.items()` on `tc.arguments` and therefore only
+        // accepts Python dicts; OpenAI chat requests encode `arguments` as a JSON string
+        // (or omit / pass `null` / `""` on zero-argument calls). Verify the extension
+        // produces the exact render of the corresponding insertion-ordered JSON object.
+        let as_string: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "messages": [
+                    {"role": "user", "content": "Run"},
+                    {
+                        "role": "assistant",
+                        "reasoning_content": "Calling tools.",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {
+                                    "name": "edit",
+                                    "arguments": "{\"zeta\": 1, \"alpha\": \"two\\nlines\", \"nested\": {\"second\": true, \"first\": [1, 2]}}"
+                                }
+                            },
+                            {"id": "c2", "type": "function", "function": {"name": "noop_empty", "arguments": "   "}},
+                            {"id": "c3", "type": "function", "function": {"name": "noop_null", "arguments": null}},
+                            {"id": "c4", "type": "function", "function": {"name": "noop_omitted"}}
+                        ]
+                    }
+                ]
+            }"#,
+        )?;
+        let as_object: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "messages": [
+                    {"role": "user", "content": "Run"},
+                    {
+                        "role": "assistant",
+                        "reasoning_content": "Calling tools.",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {
+                                    "name": "edit",
+                                    "arguments": {"zeta": 1, "alpha": "two\nlines", "nested": {"second": true, "first": [1, 2]}}
+                                }
+                            },
+                            {"id": "c2", "type": "function", "function": {"name": "noop_empty", "arguments": {}}},
+                            {"id": "c3", "type": "function", "function": {"name": "noop_null", "arguments": {}}},
+                            {"id": "c4", "type": "function", "function": {"name": "noop_omitted", "arguments": {}}}
+                        ]
+                    }
+                ]
+            }"#,
+        )?;
+        let rendered_str = render_glm5_chat_prompt(&as_string)?;
+        let rendered_obj = render_glm5_chat_prompt(&as_object)?;
+        assert_eq!(rendered_str.joined_text(), rendered_obj.joined_text());
+        assert!(
+            rendered_str.joined_text().contains(
+                "<tool_call>edit<arg_key>zeta</arg_key><arg_value>1</arg_value><arg_key>alpha</arg_key><arg_value>two\nlines</arg_value><arg_key>nested</arg_key><arg_value>{\"second\": true, \"first\": [1, 2]}</arg_value></tool_call><tool_call>noop_empty</tool_call><tool_call>noop_null</tool_call><tool_call>noop_omitted</tool_call>"
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_glm_requests_cleanly() {
         for bad in [
             r#"{"messages":[]}"#,
@@ -1116,6 +1226,13 @@ mod tests {
             r#"{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":"not-json"}}]}]}"#,
             r#"{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":"[1,2]"}}]}]}"#,
             r#"{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":42}}]}]}"#,
+            r#"{"messages":[{"role":"tool","content":[{"tool_call_id":"a","output":{"k":1}}]}]}"#,
+            r#"{"messages":[{"role":"tool","content":[{"tool_call_id":"a","output":[["x"]]}]}]}"#,
+            r#"{"messages":[{"role":"tool","content":[{"tool_call_id":"a","output":[{"type":"text","text":{"d":1}}]}]}]}"#,
+            r#"{"messages":[{"role":"tool","content":[{"tool_call_id":"a","output":[{"type":"text","text":7}]}]}]}"#,
+            r#"{"messages":[{"role":"tool","content":[{"tool_call_id":"a","output":[{"type":9,"text":"x"}]}]}]}"#,
+            r#"{"messages":[{"role":"tool","tool_call_id":["x"],"content":"r"}]}"#,
+            r#"{"messages":[{"role":"assistant","content":"","tool_calls":[{"id":{"k":1},"function":{"name":"f","arguments":{}}}]},{"role":"tool","tool_call_id":"a","content":"r"}]}"#,
         ] {
             let parsed: Result<ChatCompletionRequest, _> = serde_json::from_str(bad);
             if let Ok(req) = parsed {
@@ -1158,7 +1275,7 @@ mod tests {
              {ARG_KEY_OPEN}line{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}17{ARG_VALUE_CLOSE}\
              {ARG_KEY_OPEN}create{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}false{ARG_VALUE_CLOSE}\
              {ARG_KEY_OPEN}tags{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}[\"a\", \"b\"]{ARG_VALUE_CLOSE}\
-             {ARG_KEY_OPEN}meta{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}{{\"ok\": true}}{ARG_VALUE_CLOSE}\
+             {ARG_KEY_OPEN}meta{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}{{\"ok\": true, \"alpha\": 1}}{ARG_VALUE_CLOSE}\
              {TOOL_CALL_CLOSE}\
              {TOOL_CALL_OPEN}read_diff{TOOL_CALL_CLOSE}"
         );
@@ -1189,13 +1306,34 @@ mod tests {
         assert_eq!(content, "");
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].function.name, "edit_file");
+        let parsed_ordered = ChatJson::parse(&calls[0].function.arguments)?;
+        let top_keys: Vec<&str> = parsed_ordered
+            .as_object()
+            .ok_or("arguments object")?
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(
+            top_keys,
+            vec!["path", "content", "line", "create", "tags", "meta"],
+            "GLM splitter must preserve non-alphabetical emitted argument order"
+        );
+        let meta_keys: Vec<&str> = parsed_ordered
+            .as_object()
+            .and_then(|m| m.iter().find(|(k, _)| k == "meta"))
+            .and_then(|(_, v)| v.as_object())
+            .ok_or("meta object")?
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(meta_keys, vec!["ok", "alpha"]);
         let args0: Value = serde_json::from_str(&calls[0].function.arguments)?;
         assert_eq!(args0["path"], json!("src/lib.rs"));
         assert_eq!(args0["content"], json!(inner_body));
         assert_eq!(args0["line"], json!(17));
         assert_eq!(args0["create"], json!(false));
         assert_eq!(args0["tags"], json!(["a", "b"]));
-        assert_eq!(args0["meta"], json!({"ok": true}));
+        assert_eq!(args0["meta"], json!({"ok": true, "alpha": 1}));
 
         assert_eq!(calls[1].function.name, "read_diff");
         assert_eq!(calls[1].function.arguments, "{}");
@@ -1388,12 +1526,15 @@ mod tests {
             "tool message boundary must sit before reordered `<tool_response>` bodies"
         );
 
-        // 4. `ChatMl` (`TaggedFunction`) splitter also skips `</tool_call>` inside
-        //    `<parameter=...>...</parameter>` and handles malformed unclosed parameter tags.
+        // 4. `ChatMl` (`TaggedFunction`) closes on the first `</tool_call>` when a
+        //    malformed parameter omits `</parameter>` (without swallowing trailing prose
+        //    or a following tool call), and `Glm5Next` (`BareNameKeyValue`) likewise
+        //    recovers trailing prose and later tool calls at EOF if an `<arg_value>` was
+        //    left unclosed before `</tool_call>`.
         let mut chatml_schemas = ToolParamSchemas::new();
         let mut p = BTreeMap::new();
-        p.insert("code".to_owned(), "string".to_owned());
-        chatml_schemas.insert("write".to_owned(), p);
+        p.insert("n".to_owned(), "integer".to_owned());
+        chatml_schemas.insert("g".to_owned(), p.clone());
         let mut chatml_sp = StreamContentSplitter::new(
             false,
             true,
@@ -1403,20 +1544,44 @@ mod tests {
             ToolCallGrammar::CHATML,
         );
         let chatml_stream = format!(
-            "{TOOL_CALL_OPEN}\n<function=write>\n<parameter=code>\nhas {TOOL_CALL_CLOSE} inside\n</parameter>\n</function>\n{TOOL_CALL_CLOSE}"
+            "{TOOL_CALL_OPEN}\n<function=f>\n<parameter=s>\nv\n</function>\n{TOOL_CALL_CLOSE}\nDone. {TOOL_CALL_OPEN}\n<function=g>\n<parameter=n>\n1\n</parameter>\n</function>\n{TOOL_CALL_CLOSE}"
         );
-        let _ = chatml_sp.push_text(&chatml_stream);
-        let (rem, chatml_calls) = chatml_sp.finish();
-        assert_eq!(rem.content, "");
-        assert_eq!(chatml_calls.len(), 1);
-        let chatml_args: Value = serde_json::from_str(&chatml_calls[0].function.arguments)?;
+        let d_chatml = chatml_sp.push_text(&chatml_stream);
+        let (rem_chatml, chatml_calls) = chatml_sp.finish();
         assert_eq!(
-            chatml_args["code"],
-            json!(format!("has {TOOL_CALL_CLOSE} inside"))
+            format!("{}{}", d_chatml.content, rem_chatml.content),
+            "\nDone. "
         );
+        assert_eq!(chatml_calls.len(), 2);
+        assert_eq!(chatml_calls[0].function.name, "f");
+        assert_eq!(chatml_calls[0].function.arguments, "{}");
+        assert_eq!(chatml_calls[1].function.name, "g");
+        assert_eq!(chatml_calls[1].function.arguments, "{\"n\":1}");
+
+        let glm_schemas = ToolParamSchemas::new();
+        let mut glm_sp = StreamContentSplitter::new(
+            false,
+            true,
+            Vec::new(),
+            glm_schemas,
+            2,
+            ToolCallGrammar::GLM5,
+        );
+        let glm_malformed = format!(
+            "{TOOL_CALL_OPEN}f{ARG_KEY_OPEN}ok{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}yes{ARG_VALUE_CLOSE}{ARG_KEY_OPEN}broken{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}unclosed{TOOL_CALL_CLOSE}Done. {TOOL_CALL_OPEN}noop{TOOL_CALL_CLOSE}"
+        );
+        let d_glm = glm_sp.push_text(&glm_malformed);
+        let (rem_glm, glm_calls) = glm_sp.finish();
+        assert_eq!(format!("{}{}", d_glm.content, rem_glm.content), "Done. ");
+        assert_eq!(glm_calls.len(), 2);
+        assert_eq!(glm_calls[0].function.name, "f");
+        assert_eq!(glm_calls[0].function.arguments, "{\"ok\":\"yes\"}");
+        assert_eq!(glm_calls[1].function.name, "noop");
+        assert_eq!(glm_calls[1].function.arguments, "{}");
 
         // 5. On a 2 MiB HTTP-sized thread stack, 5,000-deep nested `tools` JSON fails cleanly
-        //    without overflowing the stack, and a message with 5,000 extra keys parses linearly.
+        //    without overflowing the stack, a message with 5,000 extra keys parses linearly,
+        //    and reordering 20,000 reversed tool results runs in linear time.
         let handle = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| -> Result<(), String> {
@@ -1437,6 +1602,46 @@ mod tests {
                     serde_json::from_str(&big_msg).map_err(|e| e.to_string())?;
                 assert_eq!(parsed.messages[0].extra.len(), 5_000);
                 let _ = render_glm5_chat_prompt(&parsed)?;
+
+                let n_tools = 20_000usize;
+                let mut many_tcs = String::from(
+                    r#"{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":null,"tool_calls":["#,
+                );
+                for i in 0..n_tools {
+                    if i > 0 {
+                        many_tcs.push(',');
+                    }
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut many_tcs,
+                        format_args!(r#"{{"id":"c{i}","function":{{"name":"f","arguments":{{}}}}}}"#),
+                    );
+                }
+                many_tcs.push_str(r#"]},{"role":"tool","content":["#);
+                for j in 0..n_tools {
+                    if j > 0 {
+                        many_tcs.push(',');
+                    }
+                    let i = n_tools - 1 - j;
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut many_tcs,
+                        format_args!(r#"{{"tool_call_id":"c{i}","output":"r-{i}"}}"#),
+                    );
+                }
+                many_tcs.push_str("]}]}");
+                let reorder_req: ChatCompletionRequest =
+                    serde_json::from_str(&many_tcs).map_err(|e| e.to_string())?;
+                let started = std::time::Instant::now();
+                let reordered = render_glm5_chat_prompt(&reorder_req)?.joined_text();
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed < std::time::Duration::from_secs(3),
+                    "20k tool-result reorder took {elapsed:?}"
+                );
+                let p_first = reordered.find("<tool_response>r-0</tool_response>").ok_or("r-0")?;
+                let p_last = reordered
+                    .find("<tool_response>r-19999</tool_response>")
+                    .ok_or("r-19999")?;
+                assert!(p_first < p_last);
                 Ok(())
             })?;
         handle

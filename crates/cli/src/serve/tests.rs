@@ -6748,60 +6748,56 @@ fn start_glm5_server(
 
 #[test]
 fn glm5_http_apply_template_echoed_tool_reuse_and_signals_invariants() -> TestResult {
-    // Scripted output: reasoning followed by a compact `GLM-5.3-Flash` tool call with an
-    // integer argument and a multi-line string argument.
+    // Scripted output: reasoning followed by a compact `GLM-5.3-Flash` tool call whose
+    // argument keys are intentionally emitted in non-alphabetical order (`days` before
+    // `city`), proving the response preserves emitted key order and an echoed follow-up
+    // reuses 100% of the resident prefix cache.
     let script = vec![
         "Checking weather",
         concat!("</", "think", ">"),
         concat!("<", "tool_call", ">"),
         "get_weather",
         concat!("<", "arg_key", ">"),
-        "city",
-        concat!("</", "arg_key", ">"),
-        concat!("<", "arg_value", ">"),
-        "Paris\nFrance",
-        concat!("</", "arg_value", ">"),
-        concat!("<", "arg_key", ">"),
         "days",
         concat!("</", "arg_key", ">"),
         concat!("<", "arg_value", ">"),
         "3",
+        concat!("</", "arg_value", ">"),
+        concat!("<", "arg_key", ">"),
+        "city",
+        concat!("</", "arg_key", ">"),
+        concat!("<", "arg_value", ">"),
+        "Paris\nFrance",
         concat!("</", "arg_value", ">"),
         concat!("</", "tool_call", ">"),
     ];
     let (addr, log, _tok) = start_glm5_server(script, 1)?;
 
     // 1. `/apply-template` renders the exact `GLM-5.3-Flash` Jinja prompt, and repeated
-    //    `tool_call_id` takes the last occurrence while repeated typed `clear_thinking`
-    //    inside `chat_template_kwargs` or `ContentPart` `type`/`text` is rejected with 400.
-    let dup_kwarg = r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"clear_thinking":true,"clear_thinking":false}}"#;
-    assert_eq!(
-        split_response(&exchange(
-            addr,
-            &post_text("/apply-template", dup_kwarg, Some(API_KEY))
-        )?)?
-        .0,
-        400
-    );
-    let dup_part_type =
-        r#"{"messages":[{"role":"user","content":[{"type":"text","type":"text","text":"a"}]}]}"#;
-    assert_eq!(
-        split_response(&exchange(
-            addr,
-            &post_text("/apply-template", dup_part_type, Some(API_KEY))
-        )?)?
-        .0,
-        400
-    );
-    let dup_tc_fn = r#"{"messages":[{"role":"assistant","tool_calls":[{"name":"a","name":"b","arguments":{}}]}]}"#;
-    assert_eq!(
-        split_response(&exchange(
-            addr,
-            &post_text("/apply-template", dup_tc_fn, Some(API_KEY))
-        )?)?
-        .0,
-        400
-    );
+    //    `tool_call_id` takes the last occurrence while every repeated typed field on
+    //    `chat_template_kwargs`, `ChatMessage`, `ContentPart`, or `IncomingToolCall` is
+    //    rejected with 400.
+    for dup_typed in [
+        r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"clear_thinking":true,"clear_thinking":false}}"#,
+        r#"{"messages":[{"role":"user","content":[{"type":"text","type":"text","text":"a"}]}]}"#,
+        r#"{"messages":[{"role":"user","content":[{"type":"text","text":"a","text":"b"}]}]}"#,
+        r#"{"messages":[{"role":"assistant","reasoning_content":"a","reasoning_content":"b","content":"x"}]}"#,
+        r#"{"messages":[{"role":"assistant","tool_calls":[],"tool_calls":[]}]}"#,
+        r#"{"messages":[{"role":"assistant","tool_calls":[{"name":"a","name":"b","arguments":{}}]}]}"#,
+        r#"{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"a"},"function":{"name":"b"}}]}]}"#,
+        r#"{"messages":[{"role":"assistant","tool_calls":[{"name":"a","arguments":{},"arguments":{}}]}]}"#,
+        r#"{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"a","arguments":{},"arguments":{}}}]}]}"#,
+    ] {
+        assert_eq!(
+            split_response(&exchange(
+                addr,
+                &post_text("/apply-template", dup_typed, Some(API_KEY))
+            )?)?
+            .0,
+            400,
+            "expected 400 for duplicate typed field in `{dup_typed}`"
+        );
+    }
 
     // Repeated untyped `tool_call_id` uses last-occurrence-wins (`"id_b"`), so tool
     // observations reorder to match `id_a` then `id_b`.
@@ -6843,11 +6839,14 @@ fn glm5_http_apply_template_echoed_tool_reuse_and_signals_invariants() -> TestRe
         msg1["tool_calls"][0]["function"]["name"],
         json!("get_weather")
     );
-    let parsed_args: Value = serde_json::from_str(
-        msg1["tool_calls"][0]["function"]["arguments"]
-            .as_str()
-            .ok_or("arguments str")?,
-    )?;
+    let raw_args_str = msg1["tool_calls"][0]["function"]["arguments"]
+        .as_str()
+        .ok_or("arguments str")?;
+    assert_eq!(
+        raw_args_str, "{\"days\":3,\"city\":\"Paris\\nFrance\"}",
+        "GLM tool-call response must preserve non-alphabetical emitted argument order"
+    );
+    let parsed_args: Value = serde_json::from_str(raw_args_str)?;
     assert_eq!(parsed_args["city"], json!("Paris\nFrance"));
     assert_eq!(parsed_args["days"], json!(3));
 

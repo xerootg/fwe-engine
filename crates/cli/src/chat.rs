@@ -125,9 +125,11 @@ impl ChatJson {
     }
 
     /// Appends Python `json.dumps(x, ensure_ascii=False)` (`tojson(ensure_ascii=False)` in
-    /// HuggingFace `transformers`'s Jinja2 environment): `", "` after commas, `": "` after
-    /// colons, insertion-ordered object keys, raw UTF-8 above U+001F, and CPython's
-    /// shortest round-trip float representation (`Py_DTSF_ADD_DOT_0`).
+    /// HuggingFace `transformers`'s Jinja2 environment) for the [`serde_json::Number`]
+    /// domain: `", "` after commas, `": "` after colons, insertion-ordered object keys,
+    /// raw UTF-8 above U+001F, exact decimal `i64`/`u64` integers, and CPython's shortest
+    /// round-trip float representation (`Py_DTSF_ADD_DOT_0`) for `f64` values (note that
+    /// `serde_json` parses `-0` and integers outside `i64::MIN..=u64::MAX` as `f64`).
     pub(crate) fn write_python_json(&self, out: &mut String) {
         match self {
             Self::Null => out.push_str("null"),
@@ -164,6 +166,41 @@ impl ChatJson {
                     write_python_json_string(k, out);
                     out.push_str(": ");
                     v.write_python_json(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    /// Appends compact RFC 8259 JSON preserving object key insertion order at every
+    /// nesting level (used when serializing `ToolCallOut.function.arguments` on dialects
+    /// whose prompt template renders tool-call arguments in emitted key order).
+    pub(crate) fn write_compact_json(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Number(n) => out.push_str(&n.to_string()),
+            Self::String(s) => write_python_json_string(s, out),
+            Self::Array(items) => {
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    item.write_compact_json(out);
+                }
+                out.push(']');
+            }
+            Self::Object(entries) => {
+                out.push('{');
+                for (idx, (k, v)) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_python_json_string(k, out);
+                    out.push(':');
+                    v.write_compact_json(out);
                 }
                 out.push('}');
             }
@@ -1588,79 +1625,68 @@ impl ToolCallGrammar {
     }
 
     /// Finds the relative byte offset in `after_open` (`&tool_buf[open_tag.len()..]`) of
-    /// the outer `close_tag`, skipping over parameter value bodies so a string parameter
-    /// that mentions `close_tag` literally does not truncate the tool call before its own
-    /// parameter close tag arrives.
+    /// the outer `close_tag`.
+    ///
+    /// - `TaggedFunction` (`ChatMl`) closes on the first `close_tag`, preserving existing
+    ///   recovery when a malformed parameter block omits `</parameter>`.
+    /// - `BareNameKeyValue` (`Glm5Next`) skips closed `<arg_value>...</arg_value>` spans
+    ///   so literal `</tool_call>` text inside a string argument does not truncate the
+    ///   call; if an `<arg_value>` remains unclosed at end of stream (`flush_all`), it
+    ///   falls back to the first `close_tag` after `<arg_value>` so trailing prose and
+    ///   subsequent tool calls still recover.
     fn find_call_close(&self, after_open: &str, flush_all: bool) -> Option<usize> {
         let tool_close = self.close_tag;
-        let mut pos = 0usize;
         match self.body {
-            ToolCallBodyFormat::TaggedFunction {
-                parameter_open_prefix,
-                parameter_open_suffix,
-                parameter_close,
-                ..
-            } => loop {
-                let rest = &after_open[pos..];
-                let close_rel = rest.find(tool_close);
-                let param_rel = rest.find(parameter_open_prefix);
-                match (close_rel, param_rel) {
-                    (Some(c), None) => return Some(pos + c),
-                    (Some(c), Some(p)) if c < p => return Some(pos + c),
-                    (_, Some(p)) => {
-                        let name_start = pos + p + parameter_open_prefix.len();
-                        let Some(gt_rel) = after_open[name_start..].find(parameter_open_suffix)
-                        else {
-                            return after_open[name_start..]
-                                .find(tool_close)
-                                .map(|c| name_start + c);
-                        };
-                        let val_start = name_start + gt_rel + parameter_open_suffix.len();
-                        let val_end_rel = after_open[val_start..].find(parameter_close)?;
-                        pos = val_start + val_end_rel + parameter_close.len();
-                    }
-                    (None, None) => return None,
-                }
-            },
+            ToolCallBodyFormat::TaggedFunction { .. } => after_open.find(tool_close),
             ToolCallBodyFormat::BareNameKeyValue {
                 arg_key_open,
                 arg_key_close,
                 arg_value_open,
                 arg_value_close,
-            } => loop {
-                let rest = &after_open[pos..];
-                let close_rel = rest.find(tool_close);
-                let key_rel = rest.find(arg_key_open);
-                match (close_rel, key_rel) {
-                    (Some(c), None) => return Some(pos + c),
-                    (Some(c), Some(k)) if c < k => return Some(pos + c),
-                    (_, Some(k)) => {
-                        let key_start = pos + k + arg_key_open.len();
-                        let Some(key_end_rel) = after_open[key_start..].find(arg_key_close) else {
-                            return after_open[key_start..]
-                                .find(tool_close)
-                                .map(|c| key_start + c);
-                        };
-                        let after_key = key_start + key_end_rel + arg_key_close.len();
-                        let trimmed = after_open[after_key..].trim_start();
-                        let ws_len = after_open[after_key..].len() - trimmed.len();
-                        let val_cand = after_key + ws_len;
-                        if let Some(after_v_open) =
-                            after_open[val_cand..].strip_prefix(arg_value_open)
-                        {
-                            let val_start = val_cand + arg_value_open.len();
-                            let val_end_rel = after_v_open.find(arg_value_close)?;
-                            pos = val_start + val_end_rel + arg_value_close.len();
-                        } else if !flush_all && arg_value_open.starts_with(&after_open[val_cand..])
-                        {
-                            return None;
-                        } else {
-                            pos = after_key;
+            } => {
+                let mut pos = 0usize;
+                loop {
+                    let rest = &after_open[pos..];
+                    let close_rel = rest.find(tool_close);
+                    let key_rel = rest.find(arg_key_open);
+                    match (close_rel, key_rel) {
+                        (Some(c), None) => return Some(pos + c),
+                        (Some(c), Some(k)) if c < k => return Some(pos + c),
+                        (_, Some(k)) => {
+                            let key_start = pos + k + arg_key_open.len();
+                            let Some(key_end_rel) = after_open[key_start..].find(arg_key_close)
+                            else {
+                                return after_open[key_start..]
+                                    .find(tool_close)
+                                    .map(|c| key_start + c);
+                            };
+                            let after_key = key_start + key_end_rel + arg_key_close.len();
+                            let trimmed = after_open[after_key..].trim_start();
+                            let ws_len = after_open[after_key..].len() - trimmed.len();
+                            let val_cand = after_key + ws_len;
+                            if let Some(after_v_open) =
+                                after_open[val_cand..].strip_prefix(arg_value_open)
+                            {
+                                let val_start = val_cand + arg_value_open.len();
+                                if let Some(val_end_rel) = after_v_open.find(arg_value_close) {
+                                    pos = val_start + val_end_rel + arg_value_close.len();
+                                } else if flush_all {
+                                    return after_v_open.find(tool_close).map(|c| val_start + c);
+                                } else {
+                                    return None;
+                                }
+                            } else if !flush_all
+                                && arg_value_open.starts_with(&after_open[val_cand..])
+                            {
+                                return None;
+                            } else {
+                                pos = after_key;
+                            }
                         }
+                        (None, None) => return None,
                     }
-                    (None, None) => return None,
                 }
-            },
+            }
         }
     }
 }
@@ -2170,9 +2196,8 @@ fn parse_single_tool_call_block(
     let inner = block
         .strip_prefix(grammar.open_tag())?
         .strip_suffix(grammar.close_tag())?;
-    let mut args = Map::new();
 
-    let fn_name = match *grammar.body() {
+    let (fn_name, arguments) = match *grammar.body() {
         ToolCallBodyFormat::TaggedFunction {
             function_open_prefix,
             function_open_suffix,
@@ -2193,6 +2218,7 @@ fn parse_single_tool_call_block(
                 .find(function_close)
                 .map_or(body_start, |end| &body_start[..end]);
 
+            let mut args = Map::new();
             let schema_for_fn = tool_schemas.get(fn_name);
             let mut p_rest = fn_body;
             while let Some(p_open) = p_rest.find(parameter_open_prefix) {
@@ -2207,9 +2233,11 @@ fn parse_single_tool_call_block(
                 };
                 let val_raw = &p_rest[..p_close];
                 p_rest = &p_rest[p_close + parameter_close.len()..];
-                insert_coerced_param(&mut args, schema_for_fn, param_name, val_raw, true);
+                insert_coerced_param(&mut args, schema_for_fn, param_name, val_raw);
             }
-            fn_name
+            let arguments =
+                serde_json::to_string(&Value::Object(args)).unwrap_or_else(|_| "{}".into());
+            (fn_name, arguments)
         }
         ToolCallBodyFormat::BareNameKeyValue {
             arg_key_open,
@@ -2224,6 +2252,11 @@ fn parse_single_tool_call_block(
             if fn_name.is_empty() || fn_name.chars().any(char::is_whitespace) {
                 return None;
             }
+            // Keep emitted key order (both top-level and inside nested JSON object values)
+            // so a client echoing `ToolCallOut` back re-renders the exact committed token
+            // sequence on `glm5-next`.
+            let mut ordered_args: Vec<(String, ChatJson)> = Vec::new();
+            let mut arg_index: HashMap<String, usize> = HashMap::new();
             let schema_for_fn = tool_schemas.get(fn_name);
             while let Some(k_open) = p_rest.find(arg_key_open) {
                 p_rest = &p_rest[k_open + arg_key_open.len()..];
@@ -2240,13 +2273,20 @@ fn parse_single_tool_call_block(
                 };
                 let val_raw = &after_v_open[..v_close];
                 p_rest = &after_v_open[v_close + arg_value_close.len()..];
-                insert_coerced_param(&mut args, schema_for_fn, param_name, val_raw, false);
+                insert_coerced_ordered_param(
+                    &mut ordered_args,
+                    &mut arg_index,
+                    schema_for_fn,
+                    param_name,
+                    val_raw,
+                );
             }
-            fn_name
+            let mut arguments = String::new();
+            ChatJson::Object(ordered_args).write_compact_json(&mut arguments);
+            (fn_name, arguments)
         }
     };
 
-    let arguments = serde_json::to_string(&Value::Object(args)).unwrap_or_else(|_| "{}".into());
     *seq = seq.saturating_add(1);
     Some(ToolCallOut {
         id: format!("call_{call_id_seed:x}_{seq}"),
@@ -2263,18 +2303,15 @@ fn insert_coerced_param(
     schema_for_fn: Option<&BTreeMap<String, String>>,
     param_name: &str,
     mut val_raw: &str,
-    strip_outer_newlines: bool,
 ) {
     if param_name.is_empty() {
         return;
     }
-    if strip_outer_newlines {
-        if let Some(stripped) = val_raw.strip_prefix('\n') {
-            val_raw = stripped;
-        }
-        if let Some(stripped) = val_raw.strip_suffix('\n') {
-            val_raw = stripped;
-        }
+    if let Some(stripped) = val_raw.strip_prefix('\n') {
+        val_raw = stripped;
+    }
+    if let Some(stripped) = val_raw.strip_suffix('\n') {
+        val_raw = stripped;
     }
     let declared_ty = schema_for_fn
         .and_then(|m| m.get(param_name))
@@ -2283,6 +2320,45 @@ fn insert_coerced_param(
         param_name.to_owned(),
         coerce_param_value(val_raw, declared_ty),
     );
+}
+
+fn insert_coerced_ordered_param(
+    args: &mut Vec<(String, ChatJson)>,
+    index: &mut HashMap<String, usize>,
+    schema_for_fn: Option<&BTreeMap<String, String>>,
+    param_name: &str,
+    val_raw: &str,
+) {
+    if param_name.is_empty() {
+        return;
+    }
+    let declared_ty = schema_for_fn
+        .and_then(|m| m.get(param_name))
+        .map(String::as_str);
+    let coerced = coerce_ordered_param_value(val_raw, declared_ty);
+    insert_ordered_member(args, index, param_name.to_owned(), coerced);
+}
+
+fn coerce_ordered_param_value(raw: &str, declared_type: Option<&str>) -> ChatJson {
+    match declared_type {
+        Some("string") => ChatJson::String(raw.to_owned()),
+        Some("integer" | "number" | "boolean" | "object" | "array") => {
+            ChatJson::parse(raw.trim()).unwrap_or_else(|_| ChatJson::String(raw.to_owned()))
+        }
+        _ => {
+            let t = raw.trim();
+            if t.starts_with('{')
+                || t.starts_with('[')
+                || t == "true"
+                || t == "false"
+                || t == "null"
+            {
+                ChatJson::parse(t).unwrap_or_else(|_| ChatJson::String(raw.to_owned()))
+            } else {
+                ChatJson::String(raw.to_owned())
+            }
+        }
+    }
 }
 
 fn coerce_param_value(raw: &str, declared_type: Option<&str>) -> Value {
