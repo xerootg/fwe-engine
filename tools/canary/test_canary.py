@@ -1560,6 +1560,8 @@ srv.serve_forever()
             cli_reused.mkdir()
             for bad_cli in [
                 ["--out", str(cli_reused), "--golds", str(gpath), "--url"],
+                ["--unknown-flag", "--out", str(cli_reused)],
+                ["--unknown-flag", f"--out={cli_reused}"],
                 ["--port", "abc", "--out", str(cli_reused), "--golds", str(gpath), "--url", "http://127.0.0.1:9", "--health-timeout", "1"],
                 [f"--out={cli_reused}", "--unknown-flag"],
                 ["--out", str(cli_reused)],
@@ -1585,6 +1587,7 @@ srv.serve_forever()
                     capture_output=True,
                     text=True,
                     check=False,
+                    timeout=15.0,
                 )
                 self.assertEqual(p_bad.returncode, 4, f"{bad_cli}: {p_bad.stdout}{p_bad.stderr}")
                 cli_doc = json.loads((cli_reused / "result.json").read_text(encoding="utf-8"))
@@ -1623,11 +1626,22 @@ srv.serve_forever()
             out_as_file = tmp_dir / "not-a-dir"
             out_as_file.write_text("file\n", encoding="utf-8")
             p_bad_out = subprocess.run(
-                [str(CANARY_SH), "--out", str(out_as_file), "--golds", str(gpath), "--url", "http://127.0.0.1:9"],
+                [
+                    str(CANARY_SH),
+                    "--out",
+                    str(out_as_file),
+                    "--golds",
+                    str(gpath),
+                    "--url",
+                    "http://127.0.0.1:9",
+                    "--health-timeout",
+                    "1",
+                ],
                 env=env,
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=15.0,
             )
             self.assertEqual(p_bad_out.returncode, 4)
             if os.geteuid() != 0:
@@ -1635,11 +1649,22 @@ srv.serve_forever()
                 ro_dir.mkdir(mode=0o555)
                 try:
                     p_ro = subprocess.run(
-                        [str(CANARY_SH), "--out", str(ro_dir), "--golds", str(gpath), "--url", "http://127.0.0.1:9"],
+                        [
+                            str(CANARY_SH),
+                            "--out",
+                            str(ro_dir),
+                            "--golds",
+                            str(gpath),
+                            "--url",
+                            "http://127.0.0.1:9",
+                            "--health-timeout",
+                            "1",
+                        ],
                         env=env,
                         capture_output=True,
                         text=True,
                         check=False,
+                        timeout=15.0,
                     )
                     self.assertEqual(p_ro.returncode, 4)
                 finally:
@@ -1704,6 +1729,41 @@ srv.serve_forever()
             self.assertEqual(
                 json.loads((reused_out / "result.json").read_text(encoding="utf-8"))["reason"],
                 "HealthTimeout",
+            )
+
+            # 3b. Local server process exiting immediately before `/health` answers reports
+            #     `ServerExitedBeforeHealthy` (exit 4) rather than waiting for `--health-timeout`.
+            exit_immediately_bin = tmp_dir / "mock-fwe-exit"
+            exit_immediately_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            exit_immediately_bin.chmod(exit_immediately_bin.stat().st_mode | stat.S_IXUSR)
+            p_early_exit = subprocess.run(
+                [
+                    str(CANARY_SH),
+                    "--fwe-bin",
+                    str(exit_immediately_bin),
+                    "--model",
+                    str(tmp_dir / "dummy.gguf"),
+                    "--port",
+                    str(pick_free_port()),
+                    "--golds",
+                    str(gpath),
+                    "--health-timeout",
+                    "10",
+                    "--min-free-mib",
+                    "0",
+                    "--out",
+                    str(reused_out),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15.0,
+            )
+            self.assertEqual(p_early_exit.returncode, 4)
+            self.assertEqual(
+                json.loads((reused_out / "result.json").read_text(encoding="utf-8"))["reason"],
+                "ServerExitedBeforeHealthy",
             )
 
             # 4. `--snapshot-seed` refuses to overwrite or delete an existing destination or `.tmp`!
@@ -1943,6 +2003,10 @@ srv.serve_forever()
                 ("pass2", ["--second-pass-args", "--expert-bank-mib 16384"]),
             ]:
                 out_crash = tmp_dir / f"out-crash-{crash_mode}"
+                out_crash.mkdir()
+                (out_crash / "result.json").write_text(
+                    '{"result":"Pass","digestsChecked":99}\n', encoding="utf-8"
+                )
                 p_crash = subprocess.run(
                     [
                         str(crash_sh),
@@ -1964,6 +2028,7 @@ srv.serve_forever()
                     capture_output=True,
                     text=True,
                     check=False,
+                    timeout=30.0,
                 )
                 self.assertEqual(p_crash.returncode, 4, f"{crash_mode}: {p_crash.stdout}{p_crash.stderr}")
                 crash_doc = json.loads((out_crash / "result.json").read_text(encoding="utf-8"))
@@ -2022,6 +2087,10 @@ srv.serve_forever()
                 with self.assertRaises(ProcessLookupError):
                     os.kill(killed_pid, 0)
 
+            def _new_session_default_sigint() -> None:
+                os.setsid()
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+
             # 7. `SIGTERM` sent to `canary-fwe.sh` during health wait aborts immediately (exit 143)
             #    instead of continuing to poll until `--health-timeout 30`!
             sig_out = tmp_dir / "out-sigterm"
@@ -2049,7 +2118,7 @@ srv.serve_forever()
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+                preexec_fn=_new_session_default_sigint,
             )
             try:
                 for _ in range(50):
@@ -2060,7 +2129,10 @@ srv.serve_forever()
                 child.communicate(timeout=10.0)
             finally:
                 if child.poll() is None:
-                    child.kill()
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except OSError:
+                        child.kill()
                 child.communicate()
             self.assertEqual(child.returncode, 143)
             self.assertLess(time.monotonic() - t_sig, 8.0)
@@ -2100,7 +2172,7 @@ srv.serve_forever()
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+                preexec_fn=_new_session_default_sigint,
             )
             try:
                 for _ in range(100):
@@ -2112,7 +2184,10 @@ srv.serve_forever()
                 child_int.communicate(timeout=8.0)
             finally:
                 if child_int.poll() is None:
-                    child_int.kill()
+                    try:
+                        os.killpg(child_int.pid, signal.SIGKILL)
+                    except OSError:
+                        child_int.kill()
                 child_int.communicate()
             self.assertEqual(child_int.returncode, 130)
             self.assertLess(time.monotonic() - t_int, 6.0)
@@ -2197,8 +2272,11 @@ sys.exit(1)
             )
             mock_docker.chmod(mock_docker.stat().st_mode | stat.S_IXUSR)
 
+            custom_tmpdir = tmp_dir / "private-tmp"
+            custom_tmpdir.mkdir()
             img_env = os.environ.copy()
             img_env["FWE_API_KEY"] = "sudo-safe-secret"
+            img_env["TMPDIR"] = str(custom_tmpdir)
             out_img = tmp_dir / "out-img"
             p_img = subprocess.run(
                 [
@@ -2222,10 +2300,16 @@ sys.exit(1)
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=30.0,
             )
             self.assertEqual(p_img.returncode, 0, p_img.stdout + p_img.stderr)
             self.assertIn("CANARY-DONE", p_img.stdout)
             recorded_ef = Path((docker_state_dir / "last_env_file").read_text(encoding="utf-8"))
+            self.assertEqual(
+                recorded_ef.parent,
+                custom_tmpdir,
+                "temporary docker env-file must live under $TMPDIR rather than inside --out",
+            )
             self.assertFalse(recorded_ef.exists(), "env-file must be deleted after docker run")
 
             # Also verify `0600` env-file is removed immediately when `docker run` fails!
