@@ -1693,10 +1693,6 @@ pub(super) fn handle_anthropic_messages(
                 );
                 return;
             }
-            StreamEvent::Unavailable(msg) => {
-                write_anthropic_error(stream, 503, "Service Unavailable", "overloaded_error", msg);
-                return;
-            }
             StreamEvent::Finished(res) => {
                 final_outcome = Some(res);
                 break;

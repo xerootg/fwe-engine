@@ -1642,15 +1642,6 @@ fn execute_completion_http(
                 );
                 return;
             }
-            StreamEvent::Unavailable(msg) => {
-                let _ = write_json_response(
-                    stream,
-                    503,
-                    "Service Unavailable",
-                    &json!({"error": {"code": 503, "message": msg, "type": "unavailable_error"}}),
-                );
-                return;
-            }
             StreamEvent::Finished(res) => {
                 final_outcome = Some(res);
                 break;

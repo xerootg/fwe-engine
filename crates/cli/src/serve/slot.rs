@@ -693,6 +693,14 @@ impl SlotEngine for ModelSlot {
             ));
         }
         self.engine.swap_conversations(src, dst)?;
+        if let Err(err) = self
+            .engine
+            .bind_conversation(src)
+            .and_then(|()| self.engine.reset())
+        {
+            let _ = self.engine.swap_conversations(src, dst);
+            return Err(err);
+        }
         let src_n_ctx = self.conversations[src].n_ctx;
         let dst_n_ctx = self.conversations[dst].n_ctx;
         let src_epoch = self.conversations[src].last_admitted;
@@ -701,8 +709,6 @@ impl SlotEngine for ModelSlot {
         self.conversations[dst].n_ctx = dst_n_ctx;
         self.conversations[src].last_admitted = src_epoch;
 
-        self.engine.bind_conversation(src)?;
-        self.engine.reset()?;
         let vacated = &mut self.conversations[src];
         vacated.committed_tokens.clear();
         vacated.last_h_col = 0;

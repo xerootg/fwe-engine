@@ -48,8 +48,8 @@ mod tests;
 use http::{AuthPolicy, write_json_response};
 use routes::handle_connection;
 use sched::{
-    ClassPriority, ClientClasses, PinRefusal, SlotChoice, TaskFit, larger_free_slot, outgrows_slot,
-    reserve_defers, select_whole_prefix,
+    ClassPriority, ClientClasses, PinChoice, PinRefusal, evaluate_pin, larger_free_slot,
+    outgrows_slot, reserve_defers, select_unpinned_whole_prefix,
 };
 use signals::{ChainRequest, PublishedSlot, RateTracker, SlotState};
 use slot::{
@@ -225,8 +225,6 @@ enum StreamEvent {
     /// The request's pin was refused at admission (`§Slot pinning`): the worker admitted
     /// nothing. Always sent before any delta, so the HTTP side can still answer 409.
     Refused(SlotConflict),
-    /// No unreserved or fitting slot can serve the request; answered with 503 before any delta.
-    Unavailable(String),
     Finished(Result<GenerationOutcome, String>),
 }
 
@@ -342,7 +340,8 @@ fn read_bounded_utf8_file(path: &Path, flag: &str) -> Result<String, String> {
 }
 
 /// Splits a comma-separated key list (`--api-key` or `--api-key-env`), trimming whitespace
-/// around each entry and rejecting lists that yield zero non-empty keys.
+/// around each entry and rejecting lists that yield zero non-empty keys. Prefer `--api-key-file`
+/// or `--api-key-env` in multi-user environments so secrets do not appear in process arguments.
 fn parse_comma_keys(raw: &str, source: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for piece in raw.split(',') {
@@ -1260,7 +1259,7 @@ fn admit_pinned_job(
 ) {
     let InferenceJob {
         request,
-        requested_max_tokens,
+        requested_max_tokens: _,
         priority,
         chain,
         pin,
@@ -1272,24 +1271,17 @@ fn admit_pinned_job(
     if cancel.load(Ordering::Acquire) {
         return;
     }
+    let Some(pin) = pin else {
+        return;
+    };
     let choice = {
         let infos = engine.slot_infos();
-        select_whole_prefix(
-            &infos,
-            &TaskFit {
-                pin,
-                prompt_tokens: &request.prompt_tokens,
-                n_predict: requested_max_tokens,
-            },
-            shared.cfg.ctx_slot_headroom,
-            shared.cfg.auth.classes(),
-            priority,
-        )
+        evaluate_pin(&infos, pin, request.prompt_tokens.len())
     };
     match choice {
-        SlotChoice::Run(plan) => {
+        PinChoice::Run(id_slot) => {
             let prompt_len = request.prompt_tokens.len();
-            match engine.admit_at(plan.id_slot, request, priority, arrival_seq) {
+            match engine.admit_at(id_slot, request, priority, arrival_seq) {
                 Ok(Admission { seq, epoch }) => {
                     publish_admission(shared, seq, epoch, prompt_len);
                     active.push(ActiveJob {
@@ -1310,16 +1302,13 @@ fn admit_pinned_job(
                 }
             }
         }
-        SlotChoice::Refused(PinRefusal::Conflict(conflict)) => {
+        PinChoice::Refused(PinRefusal::Conflict(conflict)) => {
             let _ = event_tx.send(StreamEvent::Refused(conflict));
         }
-        SlotChoice::Refused(PinRefusal::NoSuchSlot(id)) => {
+        PinChoice::Refused(PinRefusal::NoSuchSlot(id)) => {
             let _ = event_tx.send(StreamEvent::Finished(Err(format!(
                 "fwe_slot.id {id} does not exist"
             ))));
-        }
-        SlotChoice::Wait => {
-            let _ = event_tx.send(StreamEvent::Unavailable("no slot available".to_owned()));
         }
     }
 }
@@ -1401,23 +1390,28 @@ fn move_outgrown_conversations(
                 )
             }
         };
-        if let Some(dst_seq) = dst_opt
-            && let Ok(Admission { seq, epoch }) = engine.move_conversation(cur_seq, dst_seq)
-        {
-            job.seq = Some(seq);
-            publish_slot_state(
-                shared,
-                cur_seq,
-                SlotState::Idle(None),
-                engine.resident_len(cur_seq),
-            );
-            publish_slot_admission_state(
-                shared,
-                seq,
-                epoch,
-                busy_state(job.published),
-                engine.resident_len(seq),
-            );
+        if let Some(dst_seq) = dst_opt {
+            match engine.move_conversation(cur_seq, dst_seq) {
+                Ok(Admission { seq, epoch }) => {
+                    job.seq = Some(seq);
+                    publish_slot_state(
+                        shared,
+                        cur_seq,
+                        SlotState::Idle(None),
+                        engine.resident_len(cur_seq),
+                    );
+                    publish_slot_admission_state(
+                        shared,
+                        seq,
+                        epoch,
+                        busy_state(job.published),
+                        engine.resident_len(seq),
+                    );
+                }
+                Err(err) => {
+                    eprintln!("conversation move {cur_seq} -> {dst_seq} failed: {err}");
+                }
+            }
         }
     }
 }
@@ -1474,9 +1468,9 @@ fn run_slot_worker(
                 job.priority,
                 shared.cfg.auth.classes(),
             ) {
-                let _ = job.event_tx.send(StreamEvent::Unavailable(
+                let _ = job.event_tx.send(StreamEvent::Finished(Err(
                     "no slot available for client class".to_owned(),
-                ));
+                )));
                 continue;
             }
             let pos = waiting.partition_point(|w| {
@@ -1500,7 +1494,7 @@ fn run_slot_worker(
                 waiting.remove(idx);
                 continue;
             }
-            let choice = {
+            let target_opt = {
                 let infos = engine.slot_infos();
                 let n_free = infos.iter().filter(|s| !s.is_busy()).count();
                 if n_free == 0 {
@@ -1517,39 +1511,22 @@ fn run_slot_worker(
                     // entry also has `priority < classes.top()`.
                     break;
                 }
-                select_whole_prefix(
+                select_unpinned_whole_prefix(
                     &infos,
-                    &TaskFit {
-                        pin: None,
-                        prompt_tokens: &waiting[idx].job.request.prompt_tokens,
-                        n_predict: waiting[idx].job.requested_max_tokens,
-                    },
+                    &waiting[idx].job.request.prompt_tokens,
+                    waiting[idx].job.requested_max_tokens,
                     shared.cfg.ctx_slot_headroom,
                     shared.cfg.auth.classes(),
                     waiting[idx].job.priority,
                 )
             };
-            match choice {
-                SlotChoice::Run(plan) => {
+            match target_opt {
+                Some(id_slot) => {
                     let w = waiting.remove(idx);
-                    admit_planned_job(
-                        engine,
-                        shared,
-                        plan.id_slot,
-                        w.job,
-                        w.arrival_seq,
-                        &mut active,
-                    );
+                    admit_planned_job(engine, shared, id_slot, w.job, w.arrival_seq, &mut active);
                 }
-                SlotChoice::Wait => {
+                None => {
                     idx += 1;
-                }
-                SlotChoice::Refused(_) => {
-                    let w = waiting.remove(idx);
-                    let _ = w
-                        .job
-                        .event_tx
-                        .send(StreamEvent::Unavailable("no slot available".to_owned()));
                 }
             }
         }
@@ -1559,7 +1536,7 @@ fn run_slot_worker(
                 let _ = w
                     .job
                     .event_tx
-                    .send(StreamEvent::Unavailable("no slot available".to_owned()));
+                    .send(StreamEvent::Finished(Err("no slot available".to_owned())));
             }
             if open {
                 continue;

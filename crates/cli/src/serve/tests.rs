@@ -1485,7 +1485,6 @@ fn finished_requests_record_rates() -> TestResult {
             match events.recv_timeout(Duration::from_secs(10))? {
                 StreamEvent::Delta(_) => {}
                 StreamEvent::Refused(_) => {}
-                StreamEvent::Unavailable(msg) => return Err(msg.into()),
                 StreamEvent::Finished(outcome) => {
                     outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                     break;
@@ -1532,7 +1531,6 @@ fn overlapping_prefills_count_their_wall_time_once() -> TestResult {
             match events.recv_timeout(Duration::from_secs(10))? {
                 StreamEvent::Delta(_) => {}
                 StreamEvent::Refused(_) => {}
-                StreamEvent::Unavailable(msg) => return Err(msg.into()),
                 StreamEvent::Finished(outcome) => {
                     outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                     break;
@@ -1569,7 +1567,6 @@ fn metrics_requests_processing_drops_to_zero_after_a_completion() -> TestResult 
         match events.recv_timeout(Duration::from_secs(10))? {
             StreamEvent::Delta(_) => {}
             StreamEvent::Refused(_) => {}
-            StreamEvent::Unavailable(msg) => return Err(msg.into()),
             StreamEvent::Finished(outcome) => {
                 outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                 break;
@@ -1606,7 +1603,6 @@ fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult
         match events.recv_timeout(Duration::from_secs(10))? {
             StreamEvent::Delta(_) => {}
             StreamEvent::Refused(_) => {}
-            StreamEvent::Unavailable(msg) => return Err(msg.into()),
             StreamEvent::Finished(outcome) => {
                 outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                 break;
@@ -1625,7 +1621,6 @@ fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult
         match events.recv_timeout(Duration::from_secs(10))? {
             StreamEvent::Delta(_) => {}
             StreamEvent::Refused(_) => {}
-            StreamEvent::Unavailable(msg) => return Err(msg.into()),
             StreamEvent::Finished(outcome) => {
                 outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                 break;
@@ -1734,7 +1729,6 @@ fn worker_metrics_average_busy_slots_above_one_while_two_overlap() -> TestResult
             match events.recv_timeout(Duration::from_secs(10))? {
                 StreamEvent::Delta(_) => {}
                 StreamEvent::Refused(_) => {}
-                StreamEvent::Unavailable(msg) => return Err(msg.into()),
                 StreamEvent::Finished(outcome) => {
                     outcome.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
                     break;
@@ -1792,7 +1786,6 @@ fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
         match reader.recv_timeout(Duration::from_secs(10))? {
             StreamEvent::Delta(_) => deltas += 1,
             StreamEvent::Refused(_) => {}
-            StreamEvent::Unavailable(msg) => return Err(msg.into()),
             StreamEvent::Finished(outcome) => break outcome?,
         }
     };
@@ -9021,6 +9014,34 @@ fn slot_layout_auth_files_and_reserve_config_helpers_validate_strictly() -> Test
         6,
         "cli-k1, class-vip, file-key-one, file-key-two, custom-k1, class-bg"
     );
+    let bearer_hdr = |token: &str| {
+        super::http::HttpRequest::from_test_headers(vec![(
+            "authorization".to_owned(),
+            format!("Bearer {token}"),
+        )])
+    };
+    assert_eq!(
+        merged.authenticate(&bearer_hdr("ignored-default-env-key")),
+        Err(()),
+        "FWE_API_KEY must be ignored when explicit --api-key / --api-key-file / --api-key-env flags are set"
+    );
+    assert_eq!(merged.authenticate(&bearer_hdr("cli-k1")), Ok(0));
+    assert_eq!(merged.authenticate(&bearer_hdr("class-vip")), Ok(10));
+    assert_eq!(merged.authenticate(&bearer_hdr("class-bg")), Ok(1));
+    assert_eq!(merged.authenticate(&bearer_hdr("file-key-one")), Ok(0));
+    assert_eq!(merged.authenticate(&bearer_hdr("custom-k1")), Ok(0));
+
+    // `--api-key-file` alone (without `--api-key` or `--api-key-env`) also suppresses `FWE_API_KEY`.
+    let file_only =
+        super::resolve_auth_policy(&[], std::slice::from_ref(&key_file), None, None, |k| {
+            (k == "FWE_API_KEY").then(|| "ignored-when-file-set".to_owned())
+        })?;
+    assert_eq!(
+        file_only.authenticate(&bearer_hdr("ignored-when-file-set")),
+        Err(())
+    );
+    assert_eq!(file_only.authenticate(&bearer_hdr("file-key-two")), Ok(0));
+
     assert!(
         super::resolve_auth_policy(&[], &[], Some("MISSING_KEY_ENV"), None, |_| None).is_err(),
         "explicit --api-key-env pointing at an unset variable must fail"
@@ -9302,6 +9323,11 @@ fn multi_key_auth_client_classes_slot_reserve_and_priority_wait_order() -> TestR
         exchange_split(addr, &get("/props", Some("unknown-key")))?.0,
         401
     );
+    assert_eq!(exchange_split(addr, &get("/props", Some("vip-ke")))?.0, 401);
+    assert_eq!(
+        exchange_split(addr, &get("/props", Some("vip-key-extra")))?.0,
+        401
+    );
     // An invalid `Authorization: Bearer` header is never bypassed by `X-Api-Key`.
     let bad_bearer_with_x_api = "GET /slots HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\nX-Api-Key: vip-key\r\nConnection: close\r\n\r\n";
     assert_eq!(exchange_split(addr, bad_bearer_with_x_api)?.0, 401);
@@ -9525,8 +9551,9 @@ fn multi_key_auth_client_classes_slot_reserve_and_priority_wait_order() -> TestR
 
     // Part 4: `slot_reserve >= parallel` returns 503 immediately (`unavailable_error` on
     // OpenAI, `overloaded_error` on Anthropic) for unpinned lower-class requests without
-    // leaving `queue_depth > 0`, while top-class and pinned requests still succeed.
-    let (full_res_engine, _) = FakeEngine::new(vec!["r"], Duration::ZERO, 1)?;
+    // leaving `queue_depth > 0` — both while idle and immediately while a top-class request
+    // is actively occupying the reserved slot — while top-class and pinned requests succeed.
+    let (full_res_engine, _) = FakeEngine::new(vec!["r"; 8], Duration::from_millis(35), 1)?;
     let mut full_res_cfg = test_config(1);
     full_res_cfg.auth = auth;
     full_res_cfg.slot_reserve = 1;
@@ -9571,17 +9598,55 @@ fn multi_key_auth_client_classes_slot_reserve_and_priority_wait_order() -> TestR
         .0,
         200
     );
-    // Unpinned top-class request succeeds on the reserved slot.
-    assert_eq!(
-        exchange_split(
+
+    // While a top-class request actively occupies the single reserved slot, unpinned
+    // lower-class requests still receive an immediate 503 before the busy slot finishes.
+    let busy_vip = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
             full_res_addr,
             &post(
                 "/v1/chat/completions",
-                &chat_body(false, 1),
-                Some("vip-key")
+                &chat_body(false, 8),
+                Some("vip-key"),
             ),
-        )?
-        .0,
+        )
+        .map_err(|e| e.to_string())
+    });
+    loop {
+        if signals_now_with_key(full_res_addr, "vip-key")?["slots"][0]["state"] != json!("idle") {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("busy vip request never entered slot 0".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (st_busy_oai, body_busy_oai) = exchange_split(
+        full_res_addr,
+        &post(
+            "/v1/chat/completions",
+            &chat_body(false, 1),
+            Some("batch-key"),
+        ),
+    )?;
+    assert_eq!(st_busy_oai, 503, "{body_busy_oai}");
+    let v_busy_oai: Value = serde_json::from_str(&body_busy_oai)?;
+    assert_eq!(v_busy_oai["error"]["type"], json!("unavailable_error"));
+
+    let (st_busy_anth, body_busy_anth) = exchange_split(
+        full_res_addr,
+        &post_anthropic("/v1/messages", &anth_body, Some("low-key")),
+    )?;
+    assert_eq!(st_busy_anth, 503, "{body_busy_anth}");
+    let v_busy_anth: Value = serde_json::from_str(&body_busy_anth)?;
+    assert_eq!(v_busy_anth["error"]["type"], json!("overloaded_error"));
+    assert_ne!(
+        signals_now_with_key(full_res_addr, "vip-key")?["slots"][0]["state"],
+        json!("idle"),
+        "503 responses must return immediately while the top-class request is still running"
+    );
+    assert_eq!(
+        split_response(&busy_vip.join().map_err(|_| "busy_vip panicked")??)?.0,
         200
     );
     Ok(())
@@ -9790,12 +9855,74 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
     assert_eq!(v_blk["choices"][0]["finish_reason"], json!("length"));
     assert!(blocked_log.moves().is_empty());
 
+    // Part 1b: An active conversation that reached its outgrow boundary moves into the free
+    // larger slot BEFORE an arriving pinned request targeting that larger slot is evaluated.
+    let (race_engine, race_log) =
+        FakeEngine::with_slot_contexts(vec!["g"; 8], Duration::from_millis(80), &[20, 64])?;
+    let mut race_cfg = test_config(2);
+    race_cfg.slot.max_seq_len = 64;
+    race_cfg.slots_n_ctx = vec![20, 64].into_boxed_slice();
+    race_cfg.ctx_per_slot_configured = true;
+    race_cfg.ctx_slot_headroom = 0;
+    race_cfg.default_max_tokens = 4;
+    let (race_addr, _) = start_with_config(race_engine, race_cfg)?;
+    let race_inst = signals_now(race_addr)?["instance"].clone();
+
+    // 19-token prompt without `max_tokens` (`n_ctx_need = max(19 + 0, 20) == 20 <= 20`) lands
+    // in slot 0 (`20`). Its very first decode step commits 19 prompt tokens (`19 + 1 >= 20`,
+    // `outgrows_slot == true`) and sleeps 80 ms before the next worker round.
+    let grow_req = json!({"prompt": "nineteen-byte-input"});
+    let h_grow = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
+            race_addr,
+            &post("/v1/completions", &grow_req, Some(API_KEY)),
+        )
+        .map_err(|e| e.to_string())
+    });
+    let race_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, sb) = exchange_split(race_addr, &get("/slots", Some(API_KEY)))?;
+        let sv: Value = serde_json::from_str(&sb)?;
+        if sv[0]["is_processing"] == json!(true) && sv[0]["n_prompt_tokens"] == json!(19) {
+            break;
+        }
+        if Instant::now() > race_deadline {
+            return Err("outgrowing request never committed 19 tokens in slot 0".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // While the worker is sleeping inside step 1 (`slot 1` still at `epoch == 0`), send a
+    // pinned request to `(slot 1, epoch 0)`: when the worker wakes, it migrates `slot 0 -> 1`
+    // (`epoch 0 -> 2`) first and refuses the stale pin with `409 slot_epoch`.
+    let steal_pin = json!({
+        "prompt": "try to take slot 1",
+        "max_tokens": 1,
+        "fwe_slot": {"instance": race_inst, "id": 1, "epoch": 0},
+    });
+    let (st_steal, body_steal) = exchange_split(
+        race_addr,
+        &post("/v1/completions", &steal_pin, Some(API_KEY)),
+    )?;
+    assert_eq!(st_steal, 409, "{body_steal}");
+    let v_steal: Value = serde_json::from_str(&body_steal)?;
+    assert_eq!(v_steal["error"]["code"], json!("slot_epoch"));
+    assert_eq!(v_steal["error"]["slot"]["epoch"], json!(2));
+
+    let grow_raw = h_grow.join().map_err(|_| "h_grow panicked")??;
+    let (st_grow, body_grow) = split_response(&grow_raw)?;
+    assert_eq!(st_grow, 200, "{body_grow}");
+    let v_grow: Value = serde_json::from_str(body_grow)?;
+    assert_eq!(v_grow["usage"]["completion_tokens"], json!(4));
+    assert_eq!(race_log.moves(), vec![(0, 1)]);
+
     // Part 2: Real synthetic Qwen4 `ModelSlot` — moving an active conversation from a
-    // 24-token slot into a 64-token slot mid-decode (with a third conversation present so
-    // `Engine::swap_conversations` exercises non-bound sequence swapping) produces output
-    // and committed tokens identical to running in a 64-token slot from token 0, across
-    // both plain greedy decoding and speculative (`use_mtp: true, spec_ngram: 2`) decoding;
-    // and an unmoved 24-token slot stops cleanly at `prompt_len + generated_tokens == 24`.
+    // 24-token slot into a 64-token slot mid-decode while a long bystander conversation in
+    // slot 2 is actively bound (`engine.bound == 2`, exercising the non-bound third-slot
+    // branch of `Engine::swap_conversations`) preserves the vacated source slot's epoch,
+    // assigns the destination slot a fresh admission epoch, and produces moved and bystander
+    // outputs and committed tokens identical to solo 64-token runs across both plain greedy
+    // decoding and speculative (`use_mtp: true, spec_ngram: 2`) decoding; and an unmoved
+    // 24-token slot stops cleanly at `prompt_len + generated_tokens == 24`.
     let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(true)?;
     let prompt: Vec<u32> = vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
     let bystander_prompt: Vec<u32> = vec![21, 22, 23, 24];
@@ -9820,8 +9947,8 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             expert_store: None,
         };
 
-        // Reference solo run in a single `[64]` slot (`stop_token_ids = &[]` so EOS never
-        // terminates early before `max_tokens = 26`).
+        // Reference solo runs in a single `[64]` slot (`stop_token_ids = &[]` so EOS never
+        // terminates early before `max_tokens`).
         let loaded_ref = load_engine(&shard, load_opts)?;
         let vocab = loaded_ref.engine.vocab_size();
         let mut ref_slot = ModelSlot::with_slot_contexts(
@@ -9844,8 +9971,31 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             .ok_or("missing ref committed")?
             .to_vec();
 
-        // Heterogeneous `[24, 64, 32]` slot run: slot 0 starts `[10 prompt + 26 gen = 36 > 24]`,
-        // slot 2 steps alongside it so `engine.bound` becomes `2` right before `0 -> 1` swaps!
+        let loaded_bystander_ref = load_engine(&shard, load_opts)?;
+        let mut bystander_ref_slot = ModelSlot::with_slot_contexts(
+            loaded_bystander_ref.engine,
+            settings,
+            Arc::new(loaded_bystander_ref.tokenizer),
+            vocab,
+            Vec::new(),
+            &[64],
+        )?;
+        bystander_ref_slot.admit_at(0, greedy_request(&bystander_prompt, 24), 0, 1)?;
+        let mut ref_bystander_text = String::new();
+        while bystander_ref_slot
+            .step(0, &cancel, &mut |d| ref_bystander_text.push_str(&d.content))?
+            != StepStatus::Finished
+        {}
+        let ref_bystander_outcome = bystander_ref_slot.retire(0)?;
+        assert_eq!(ref_bystander_outcome.generated_tokens, 24);
+        let ref_bystander_committed = bystander_ref_slot
+            .committed_tokens(0)
+            .ok_or("missing bystander ref committed")?
+            .to_vec();
+
+        // Heterogeneous `[24, 64, 64]` slot run: slot 0 starts `[10 prompt + 26 gen = 36 > 24]`,
+        // while slot 2 generates 24 tokens (`4 + 24 = 28 <= 64`) so slot 2 is still actively
+        // generating and bound (`engine.bound == 2`) when `0 -> 1` swaps!
         let loaded_het = load_engine(&shard, load_opts)?;
         let mut het_slot = ModelSlot::with_slot_contexts(
             loaded_het.engine,
@@ -9853,43 +10003,79 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             Arc::new(loaded_het.tokenizer),
             vocab,
             Vec::new(),
-            &[24, 64, 32],
+            &[24, 64, 64],
         )?;
-        // Seed slot 1 (`64`) with a short finished conversation first to verify `move_conversation`
-        // cleanly replaces a non-empty destination slot and resets vacated slot 0!
-        het_slot.admit_at(1, greedy_request(&[31, 32, 33], 2), 0, 1)?;
+        // Seed slot 1 (`64`) with a short finished conversation (`epoch == 1`) first to verify
+        // `move_conversation` bumps destination epoch past all prior admissions and preserves
+        // vacated slot 0's own epoch (`2 != 1`)!
+        let seed_adm = het_slot.admit_at(1, greedy_request(&[31, 32, 33], 2), 0, 1)?;
+        assert_eq!(seed_adm.epoch, 1);
         while het_slot.step(1, &cancel, &mut |_| {})? != StepStatus::Finished {}
         het_slot.retire(1)?;
         assert_ne!(het_slot.resident_len(1), 0);
 
-        het_slot.admit_at(0, greedy_request(&prompt, 26), 5, 2)?;
-        het_slot.admit_at(2, greedy_request(&bystander_prompt, 6), 0, 3)?;
+        let src_adm = het_slot.admit_at(0, greedy_request(&prompt, 26), 5, 2)?;
+        let bystander_adm = het_slot.admit_at(2, greedy_request(&bystander_prompt, 24), 0, 3)?;
+        assert_eq!(src_adm.epoch, 2);
+        assert_eq!(bystander_adm.epoch, 3);
+
         let mut cur_seq = 0usize;
         let mut moved_once = false;
         let mut het_text = String::new();
+        let mut bystander_text = String::new();
+        let mut main_done = false;
         let mut bystander_done = false;
-        loop {
-            if !moved_once && super::sched::outgrows_slot(&het_slot.slot_infos()[cur_seq]) {
-                // Step slot 2 right before moving `0 -> 1` so `engine.bound == 2` (`!= 0, != 1`).
-                if !bystander_done
-                    && het_slot.step(2, &cancel, &mut |_| {})? == StepStatus::Finished
-                {
-                    het_slot.retire(2)?;
-                    bystander_done = true;
-                }
+        while !main_done || !bystander_done {
+            if !main_done
+                && !moved_once
+                && super::sched::outgrows_slot(&het_slot.slot_infos()[cur_seq])
+            {
+                assert!(
+                    !bystander_done,
+                    "bystander in slot 2 must still be active when slot 0 outgrows (mtp={use_mtp})"
+                );
+                // Step slot 2 right before moving `0 -> 1` so `engine.bound == 2` (`!= 0, != 1`),
+                // and confirm slot 2 stays active across the swap.
+                let b_status =
+                    het_slot.step(2, &cancel, &mut |d| bystander_text.push_str(&d.content))?;
+                assert_eq!(
+                    b_status,
+                    StepStatus::Running,
+                    "bystander must still be running right before swap_conversations(0, 1)"
+                );
+                let infos_before = het_slot.slot_infos();
+                assert_eq!(infos_before[0].epoch, src_adm.epoch);
+                assert_eq!(infos_before[1].epoch, seed_adm.epoch);
+
                 let adm = het_slot.move_conversation(0, 1)?;
                 assert_eq!(adm.seq, 1);
+                assert_eq!(
+                    adm.epoch, 4,
+                    "destination slot must receive a fresh admission epoch (> 3)"
+                );
+                let infos_after = het_slot.slot_infos();
+                assert_eq!(
+                    infos_after[0].epoch, src_adm.epoch,
+                    "vacated source slot must keep its pre-move epoch (2), not inherit dst's old epoch (1)"
+                );
+                assert_eq!(
+                    infos_after[1].epoch, adm.epoch,
+                    "destination slot_infos().epoch must match the new move admission epoch"
+                );
                 assert_eq!(het_slot.resident_len(0), 0);
                 cur_seq = 1;
                 moved_once = true;
             }
-            if het_slot.step(cur_seq, &cancel, &mut |d| het_text.push_str(&d.content))?
-                == StepStatus::Finished
+            if !main_done
+                && het_slot.step(cur_seq, &cancel, &mut |d| het_text.push_str(&d.content))?
+                    == StepStatus::Finished
             {
-                break;
+                main_done = true;
             }
-            if !bystander_done && het_slot.step(2, &cancel, &mut |_| {})? == StepStatus::Finished {
-                het_slot.retire(2)?;
+            if !bystander_done
+                && het_slot.step(2, &cancel, &mut |d| bystander_text.push_str(&d.content))?
+                    == StepStatus::Finished
+            {
                 bystander_done = true;
             }
         }
@@ -9898,12 +10084,23 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             "conversation must outgrow 24-token slot 0 and move to 64-token slot 1 (mtp={use_mtp})"
         );
         let het_outcome = het_slot.retire(cur_seq)?;
+        let bystander_outcome = het_slot.retire(2)?;
         assert_eq!(het_outcome.generated_tokens, 26);
+        assert_eq!(bystander_outcome.generated_tokens, 24);
         assert_eq!(het_text, ref_text, "moved stream differed (mtp={use_mtp})");
+        assert_eq!(
+            bystander_text, ref_bystander_text,
+            "bound bystander stream differed across swap_conversations(0, 1) (mtp={use_mtp})"
+        );
         assert_eq!(
             het_slot.committed_tokens(1),
             Some(ref_committed.as_slice()),
             "moved committed tokens differed (mtp={use_mtp})"
+        );
+        assert_eq!(
+            het_slot.committed_tokens(2),
+            Some(ref_bystander_committed.as_slice()),
+            "bound bystander committed tokens differed (mtp={use_mtp})"
         );
 
         // Unmoved `[24]` single slot stops cleanly at `10 + 14 == 24` (`hit_stop_or_eos == false`).

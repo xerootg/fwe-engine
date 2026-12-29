@@ -84,7 +84,7 @@ endpoint is open. The response is `application/json`.
 | `instance` | string | 16 lower-case hex characters drawn when the server process starts. A different value means a different process: nothing a router learned from an earlier instance applies. |
 | `queue_depth` | integer | Requests the HTTP layer has accepted that the worker has not yet admitted. A request counts from the moment its job exists, before it is sent to the worker, and stops counting when the worker admits it (or evaluates its pin) or the send is refused. An unpinned request that the worker defers — while every fitting conversation is busy, or while the remaining free slots are reserved for a higher client class — is held by the worker and keeps counting until it is admitted. |
 | `slots[].id` | integer | Conversation index, stable while the server runs. |
-| `slots[].epoch` | integer | The server-wide admission number of the request this slot last admitted, 0 if it has admitted none since the server started. It changes on every admission to the slot and never otherwise; an idle slot's resident cache is fixed for as long as its epoch is. |
+| `slots[].epoch` | integer | The server-wide admission number of the request this slot last admitted (or of the active conversation that moved into it upon outgrowing a smaller slot; see [Outgrow moves](#outgrow-moves)), 0 if none has entered since the server started. It never changes while the slot remains idle, so an idle slot's resident cache is fixed for as long as its epoch is. |
 | `slots[].state` | string | One value per slot: `idle` (no request), `prefill` (reading a prompt), `decode` (generating, including its final steps). |
 | `slots[].n_ctx` | integer | The slot's context window in tokens. |
 | `slots[].cached_tokens` | integer | The prompt tokens a request reuses from this slot when the slot's whole chain is a prefix of the request's chain (`§Matching`). It is 0 whenever `prefix` is null. |
@@ -385,8 +385,68 @@ answer: a 409 body with `type: "slot_conflict"` and a `code`. The `slot_epoch`,
 `epoch`, and busy state as the server sees them (plus `n_ctx` on `slot_ctx`); a
 `slot_instance` body carries no `slot` object, since no slot is named.
 
-An unpinned request is admitted as before: to the free slot holding the longest
-whole resident prefix of its prompt, then to the slot admitted longest ago.
+A valid pinned request is never held by `--slot-reserve` (`FWE_SLOT_RESERVE`): when
+its named slot is idle at the pinned `epoch` and fits the prompt, it runs at once,
+and otherwise it is refused with 409. Behind a router this cannot bypass class
+reservation on behalf of an untrusted caller because the router rejects client-sent
+`fwe_slot` fields (`400`, `code: "fwe_slot_reserved"`) and generates pins itself.
+
+### Unpinned placement, reservation, and outgrow moves
+
+An unpinned request needs `n_ctx_need = prompt_len + limit` tokens of context, where
+`limit` is the request's explicit token cap (`max_tokens` / `max_completion_tokens`)
+when positive, or `--ctx-per-slot-headroom` (default `4096`) when omitted. A slot
+fits `n_ctx_need` when `slot.n_ctx >= n_ctx_need` or when `slot.n_ctx` equals the
+server's largest slot context.
+
+When `--slot-reserve R` (`FWE_SLOT_RESERVE`) and `--client-classes`
+(`FWE_CLIENT_CLASSES`) are configured, the last `R` free slots are reserved for the
+top client class:
+
+- If `R >= parallel`, no unreserved slot exists for a client below the top class,
+  and an unpinned request from that class is refused immediately with **503 Service
+  Unavailable** (`type: "unavailable_error"` on OpenAI routes,
+  `type: "overloaded_error"` on `/v1/messages`) without entering the wait queue.
+- Otherwise, while `free_slots <= R`, unpinned requests below the top class wait in
+  the worker's deferred queue ordered by `(ClassPriority descending, arrival FIFO)`.
+  When all slots are busy without class reservation, `GET /slots?fail_on_no_slot=1`
+  also answers **503 Service Unavailable** (`type: "unavailable_error"`).
+
+When an unpinned request is eligible to take a slot:
+
+1. Among idle slots that fit `n_ctx_need` and whose entire resident sequence is a
+   prefix of the prompt (`full_resident_prefix`), the slot with the longest whole
+   resident prefix wins — breaking ties by avoiding slots holding a top-class
+   resident conversation (`keeps_for_top`), then smallest fitting `n_ctx`, then
+   lowest slot `id`. Undersized idle slots are left untouched so their published
+   `epoch` and resident cache stay fixed.
+2. When no fitting idle slot holds a whole prefix, the server picks among fitting
+   idle slots in order: slots not kept for the top client class first, smallest
+   fitting `n_ctx` first, empty slots before occupied ones, and least recently
+   admitted (`t_last_used`) first. If every fitting slot is busy while smaller
+   non-fitting slots are idle, the large request stays in the deferred queue and
+   later smaller requests that fit the idle slots bypass it without head-of-line
+   blocking.
+
+#### Outgrow moves
+
+Under `--ctx-per-slot`, an actively generating conversation can start in a smaller
+slot (for example when `max_tokens` was omitted and actual output exceeds
+`--ctx-per-slot-headroom`) and reach that slot's boundary
+(`resident_tokens + 1 >= slot.n_ctx`). Before admitting waiting or pinned work, the
+worker checks whether a larger idle slot is available (respecting `--slot-reserve`
+and preferring non-top-class, smallest larger `n_ctx`, least recently admitted):
+
+- When a larger unreserved slot `dst` is free, the engine swaps the active sequence
+  into `dst` in O(1), assigns `dst` a fresh server-wide admission `epoch` in
+  `decode` state, and resets the vacated smaller slot `src` to `idle` empty
+  (`cached_tokens: 0`, `prefix: null`) at `src`'s existing `epoch`. Because `src`
+  was busy (`decode`) prior to vacating and `dst`'s `epoch` increments upon
+  receiving the migrated conversation, no idle slot's resident cache ever changes
+  without an `epoch` change.
+- When no larger unreserved slot is free, the conversation stays in its slot and
+  terminates cleanly at `slot.n_ctx` with `finish_reason: "length"` (`stop_reason:
+  "max_tokens"` on `/v1/messages`).
 
 `fwe_slot` is not part of the chain: the chain covers only `messages` plus the seed
 record (`§Chain definition`), so pinning a request never changes what it reuses or

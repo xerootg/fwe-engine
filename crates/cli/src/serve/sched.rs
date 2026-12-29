@@ -290,27 +290,28 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// A request the scheduler places.
+/// A request the scheduler places in `select` / `select_whole_prefix` unit tests.
+#[cfg(test)]
 pub(super) struct TaskFit<'a> {
     /// The slot and epoch the request is pinned to (`fwe_slot`), if any.
     pub(super) pin: Option<SlotPin>,
     pub(super) prompt_tokens: &'a [u32],
-    /// Token limit of the request. The caller resolves the server's default before calling (the
-    /// fork's `params.n_predict` arrives resolved the same way); `None` means no limit was set
-    /// anywhere, and [`n_ctx_need`] falls back to the headroom.
+    /// Explicit token limit sent by the client (`None` when omitted, so [`n_ctx_need`] falls
+    /// back to `headroom`).
     pub(super) n_predict: Option<usize>,
 }
 
-/// Where a placed request runs.
+/// Where a placed request runs in `select` / `select_whole_prefix` unit tests.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SlotPlan {
     pub(super) id_slot: usize,
     /// A free slot too small for the request that holds its prefix (`select` reference tests).
-    #[cfg(test)]
     pub(super) id_slot_src: Option<usize>,
 }
 
-/// What [`select`] decided for one request.
+/// What [`select`] or [`select_whole_prefix`] decided for one request.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SlotChoice {
     /// Run in the planned slot.
@@ -319,6 +320,14 @@ pub(super) enum SlotChoice {
     Refused(PinRefusal),
     /// No slot is available; wait.
     Wait,
+}
+
+/// Outcome of evaluating a pinned request (`§Slot pinning`): either admitted to its named slot
+/// or refused immediately, never queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PinChoice {
+    Run(usize),
+    Refused(PinRefusal),
 }
 
 /// Why a pinned request is refused (`docs/spec/scheduler-signals.md`, `§Slot pinning`).
@@ -331,12 +340,13 @@ pub(super) enum PinRefusal {
     Conflict(SlotConflict),
 }
 
-fn check_pin(slots: &[SlotInfo<'_>], pin: SlotPin, prompt_len: usize) -> SlotChoice {
+/// Evaluates a pinned request against `slots` (`docs/spec/scheduler-signals.md`, `§Slot pinning`).
+pub(super) fn evaluate_pin(slots: &[SlotInfo<'_>], pin: SlotPin, prompt_len: usize) -> PinChoice {
     let Some(slot) = slots.iter().find(|s| s.id == pin.seq) else {
-        return SlotChoice::Refused(PinRefusal::NoSuchSlot(pin.seq));
+        return PinChoice::Refused(PinRefusal::NoSuchSlot(pin.seq));
     };
     if slot.epoch != pin.epoch {
-        return SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+        return PinChoice::Refused(PinRefusal::Conflict(SlotConflict {
             seq: pin.seq,
             sent_epoch: pin.epoch,
             epoch: slot.epoch,
@@ -345,7 +355,7 @@ fn check_pin(slots: &[SlotInfo<'_>], pin: SlotPin, prompt_len: usize) -> SlotCho
         }));
     }
     if slot.is_busy() {
-        return SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+        return PinChoice::Refused(PinRefusal::Conflict(SlotConflict {
             seq: pin.seq,
             sent_epoch: pin.epoch,
             epoch: slot.epoch,
@@ -354,7 +364,7 @@ fn check_pin(slots: &[SlotInfo<'_>], pin: SlotPin, prompt_len: usize) -> SlotCho
         }));
     }
     if slot.n_ctx > 0 && prompt_len >= slot.n_ctx {
-        return SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+        return PinChoice::Refused(PinRefusal::Conflict(SlotConflict {
             seq: pin.seq,
             sent_epoch: pin.epoch,
             epoch: slot.epoch,
@@ -362,49 +372,52 @@ fn check_pin(slots: &[SlotInfo<'_>], pin: SlotPin, prompt_len: usize) -> SlotCho
             too_small: Some((prompt_len, slot.n_ctx)),
         }));
     }
-    SlotChoice::Run(SlotPlan {
-        id_slot: slot.id,
-        #[cfg(test)]
-        id_slot_src: None,
-    })
+    PinChoice::Run(slot.id)
 }
 
-/// Ordering tuple for [`select_whole_prefix`]: `(prefix_len, not_reserved_for_top, smaller_n_ctx, lower_slot_id)`.
+#[cfg(test)]
+fn check_pin(slots: &[SlotInfo<'_>], pin: SlotPin, prompt_len: usize) -> SlotChoice {
+    match evaluate_pin(slots, pin, prompt_len) {
+        PinChoice::Run(id_slot) => SlotChoice::Run(SlotPlan {
+            id_slot,
+            id_slot_src: None,
+        }),
+        PinChoice::Refused(refusal) => SlotChoice::Refused(refusal),
+    }
+}
+
+/// Ordering tuple for [`select_unpinned_whole_prefix`]: `(prefix_len, not_reserved_for_top, smaller_n_ctx, lower_slot_id)`.
 type WholePrefixRank = (usize, bool, Reverse<usize>, Reverse<usize>);
 
-/// Decides which slot runs `task` under `full_resident_prefix` reuse (`docs/spec/scheduler-signals.md`),
-/// without mutating slot state.
+/// Selects which idle slot runs an unpinned request under `full_resident_prefix` reuse
+/// (`docs/spec/scheduler-signals.md`), returning `None` when every fitting slot is busy.
 ///
-/// A pinned request runs in its slot when that slot is idle at the pinned epoch and holds room
-/// for the prompt, and is refused otherwise; it never waits and an id is never wrapped. For an
-/// unpinned request, only fitting idle slots whose entire resident sequence prefixes
-/// `task.prompt_tokens` qualify as prefix matches (avoiding evictions of longer non-prefix caches
-/// that the engine cannot roll back mid-sequence): longest whole prefix wins, breaking ties in
-/// favor of non-reserved-class slots, smaller fitting `n_ctx`, and lower slot id. An undersized
-/// idle slot's resident cache is left untouched so its idle epoch invariant holds; [`free_slots`]
-/// picks the smallest fitting idle slot instead.
-pub(super) fn select_whole_prefix(
+/// Only fitting idle slots whose entire resident sequence prefixes `prompt_tokens` qualify as
+/// prefix matches (avoiding evictions of longer non-prefix caches that the engine cannot roll
+/// back mid-sequence): longest whole prefix wins, breaking ties in favor of non-reserved-class
+/// slots, smaller fitting `n_ctx`, and lower slot id. An undersized idle slot's resident cache
+/// is left untouched so its idle epoch invariant holds; [`free_slots`] picks the smallest
+/// fitting idle slot instead. `n_predict` carries the client's explicit token limit (`None`
+/// when omitted, falling back to `headroom`).
+pub(super) fn select_unpinned_whole_prefix(
     slots: &[SlotInfo<'_>],
-    task: &TaskFit<'_>,
+    prompt_tokens: &[u32],
+    n_predict: Option<usize>,
     headroom: usize,
     classes: &ClientClasses,
     task_priority: ClassPriority,
-) -> SlotChoice {
-    if let Some(p) = task.pin {
-        return check_pin(slots, p, task.prompt_tokens.len());
-    }
-
-    let n_need = n_ctx_need(task.prompt_tokens.len(), task.n_predict, headroom)
-        .max(task.prompt_tokens.len().saturating_add(1));
+) -> Option<usize> {
+    let n_need = n_ctx_need(prompt_tokens.len(), n_predict, headroom)
+        .max(prompt_tokens.len().saturating_add(1));
 
     let mut best: Option<(usize, WholePrefixRank)> = None;
 
-    if !task.prompt_tokens.is_empty() {
+    if !prompt_tokens.is_empty() {
         for (i, slot) in slots.iter().enumerate() {
             if !slot.is_busy()
                 && !slot.prompt_tokens.is_empty()
                 && slot_fits(slots, slot, n_need)
-                && task.prompt_tokens.starts_with(slot.prompt_tokens)
+                && prompt_tokens.starts_with(slot.prompt_tokens)
             {
                 let rank = (
                     slot.prompt_tokens.len(),
@@ -420,17 +433,36 @@ pub(super) fn select_whole_prefix(
     }
 
     if let Some((i, _)) = best {
-        return SlotChoice::Run(SlotPlan {
-            id_slot: slots[i].id,
-            #[cfg(test)]
-            id_slot_src: None,
-        });
+        return Some(slots[i].id);
     }
 
-    match free_slots(slots, 1, None, n_need, classes, task_priority).first() {
-        Some(&id) => SlotChoice::Run(SlotPlan {
-            id_slot: id,
-            #[cfg(test)]
+    free_slots(slots, 1, None, n_need, classes, task_priority)
+        .first()
+        .copied()
+}
+
+/// Combined pinned + unpinned `full_resident_prefix` selector for [`TaskFit`] unit tests.
+#[cfg(test)]
+pub(super) fn select_whole_prefix(
+    slots: &[SlotInfo<'_>],
+    task: &TaskFit<'_>,
+    headroom: usize,
+    classes: &ClientClasses,
+    task_priority: ClassPriority,
+) -> SlotChoice {
+    if let Some(p) = task.pin {
+        return check_pin(slots, p, task.prompt_tokens.len());
+    }
+    match select_unpinned_whole_prefix(
+        slots,
+        task.prompt_tokens,
+        task.n_predict,
+        headroom,
+        classes,
+        task_priority,
+    ) {
+        Some(id_slot) => SlotChoice::Run(SlotPlan {
+            id_slot,
             id_slot_src: None,
         }),
         None => SlotChoice::Wait,

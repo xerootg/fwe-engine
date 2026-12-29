@@ -27,6 +27,16 @@ pub(super) struct HttpRequest {
 }
 
 impl HttpRequest {
+    #[cfg(test)]
+    pub(super) fn from_test_headers(headers: Vec<(String, String)>) -> Self {
+        Self {
+            method: "GET".to_owned(),
+            path: "/props".to_owned(),
+            headers,
+            body: Vec::new(),
+        }
+    }
+
     pub(super) fn method(&self) -> &str {
         &self.method
     }
@@ -855,6 +865,19 @@ mod tests {
         assert_eq!(policy.authenticate(&bearer_req("class-top-key")), Ok(10));
         assert_eq!(policy.authenticate(&x_api_req("class-neg-key")), Ok(-3));
         assert_eq!(policy.authenticate(&bearer_req("wrong")), Err(()));
+        // Strict prefixes and extra-suffix extensions of configured keys must be rejected.
+        assert_eq!(policy.authenticate(&bearer_req("shared-ke")), Err(()));
+        assert_eq!(
+            policy.authenticate(&bearer_req("shared-key-extra")),
+            Err(())
+        );
+        assert_eq!(policy.authenticate(&bearer_req("class-top-ke")), Err(()));
+        assert_eq!(policy.authenticate(&bearer_req("class-top-key!")), Err(()));
+        assert_eq!(policy.authenticate(&x_api_req("class-neg-ke")), Err(()));
+        assert_eq!(
+            policy.authenticate(&x_api_req("class-neg-key-extra")),
+            Err(())
+        );
 
         // An invalid `Authorization: Bearer` header must not fall back to `X-Api-Key`.
         let conflicting = HttpRequest {
