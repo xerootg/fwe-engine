@@ -15,9 +15,13 @@ use fwe_runtime::speculate::draft_ngram_from_history;
 use serde::Serialize;
 
 use super::metrics::MetricsState;
+use super::sched::{ClassPriority, SlotInfo, SlotRun};
+#[cfg(test)]
+use super::sched::{ClientClasses, PinRefusal, SlotChoice, TaskFit, select_whole_prefix};
 use crate::chat::{StreamContentSplitter, ToolCallOut};
 use crate::engine::EngineHandle;
 use crate::flush_utf8_to_string;
+use serde_json::{Value, json};
 
 /// Request timings. Times are wall clock from the request's first step: with several
 /// conversations interleaved they include the other conversations' steps, so the rates are the
@@ -112,33 +116,130 @@ pub(super) struct SlotConflict {
     /// The conversation's epoch now.
     pub(super) epoch: u64,
     pub(super) busy: bool,
+    /// Set (`(prompt_tokens, slot_n_ctx)`) when the slot is idle at `sent_epoch` and the
+    /// prompt cannot fit inside that slot's context window.
+    pub(super) too_small: Option<(usize, usize)>,
+}
+
+impl SlotConflict {
+    /// Formats `(message, code, slot_object)` for `409 slot_conflict` responses on both
+    /// OpenAI and Anthropic routes (`docs/spec/scheduler-signals.md`, `§Slot pinning`).
+    pub(super) fn describe(&self) -> (String, &'static str, Value) {
+        if self.epoch != self.sent_epoch {
+            (
+                format!(
+                    "fwe_slot: slot {} is at epoch {}, not {}",
+                    self.seq, self.epoch, self.sent_epoch
+                ),
+                "slot_epoch",
+                json!({"id": self.seq, "epoch": self.epoch, "busy": self.busy}),
+            )
+        } else if self.busy {
+            (
+                format!("fwe_slot: slot {} is serving a request", self.seq),
+                "slot_busy",
+                json!({"id": self.seq, "epoch": self.epoch, "busy": true}),
+            )
+        } else if let Some((prompt_tokens, slot_n_ctx)) = self.too_small {
+            (
+                format!(
+                    "fwe_slot: prompt token count {prompt_tokens} exceeds slot {} context window {slot_n_ctx}",
+                    self.seq
+                ),
+                "slot_ctx",
+                json!({"id": self.seq, "epoch": self.epoch, "busy": false, "n_ctx": slot_n_ctx}),
+            )
+        } else {
+            (
+                format!("fwe_slot: slot {} is serving a request", self.seq),
+                "slot_busy",
+                json!({"id": self.seq, "epoch": self.epoch, "busy": true}),
+            )
+        }
+    }
 }
 
 /// Why [`SlotEngine::admit`] took no conversation.
 #[derive(Debug)]
 pub(super) enum AdmitError {
-    /// Every conversation serves a request.
+    /// Every fitting conversation serves a request.
     NoFreeConversation,
-    /// The request's pin named a conversation that moved on or is busy; nothing was
-    /// admitted.
+    /// The request's pin named a conversation that moved on, is busy, or is too small for
+    /// the prompt; nothing was admitted.
+    #[cfg(test)]
     Conflict(SlotConflict),
+    /// The prompt exceeds the context window of the target conversation.
+    PromptTooLarge {
+        prompt_tokens: usize,
+        slot_n_ctx: usize,
+    },
 }
 
 impl std::fmt::Display for AdmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoFreeConversation => write!(f, "every conversation is busy"),
-            Self::Conflict(_) => write!(f, "the pinned conversation moved on or is busy"),
+            #[cfg(test)]
+            Self::Conflict(_) => {
+                write!(
+                    f,
+                    "the pinned conversation moved on, is busy, or is too small"
+                )
+            }
+            Self::PromptTooLarge {
+                prompt_tokens,
+                slot_n_ctx,
+            } => write!(
+                f,
+                "prompt token count {prompt_tokens} outside valid range 1..{slot_n_ctx}"
+            ),
         }
     }
 }
 
 impl std::error::Error for AdmitError {}
 
+/// Default headroom used when [`SlotEngine::admit`] places a direct unpinned request outside
+/// [`super::run_slot_worker`].
+#[cfg(test)]
+const DIRECT_ADMIT_HEADROOM: usize = 4096;
+
+/// Places and admits one request through [`select_whole_prefix`] + [`SlotEngine::admit_at`],
+/// keeping direct unit-test admissions on the same scheduling rules as the server worker.
+#[cfg(test)]
+pub(super) fn admit_with_scheduler<E: SlotEngine + ?Sized>(
+    engine: &mut E,
+    request: GenerationRequest,
+    pin: Option<SlotPin>,
+) -> Result<Admission, AdmitError> {
+    let classes = ClientClasses::default();
+    let choice = {
+        let infos = engine.slot_infos();
+        select_whole_prefix(
+            &infos,
+            &TaskFit {
+                pin,
+                prompt_tokens: &request.prompt_tokens,
+                n_predict: Some(request.max_tokens),
+            },
+            DIRECT_ADMIT_HEADROOM,
+            &classes,
+            0,
+        )
+    };
+    match choice {
+        SlotChoice::Run(plan) => engine.admit_at(plan.id_slot, request, 0, 0),
+        SlotChoice::Refused(PinRefusal::Conflict(conflict)) => Err(AdmitError::Conflict(conflict)),
+        SlotChoice::Refused(PinRefusal::NoSuchSlot(_)) | SlotChoice::Wait => {
+            Err(AdmitError::NoFreeConversation)
+        }
+    }
+}
+
 /// An engine that holds up to [`Self::capacity`] conversations and advances them one step at a
 /// time, so the worker can interleave them.
 ///
-/// The lifecycle of a request is `admit`, then `step` until it returns
+/// The lifecycle of a request is `admit_at` (or `admit`), then `step` until it returns
 /// [`StepStatus::Finished`] or an error, then `retire`. A step is one prefill chunk or one decode
 /// pass. `on_delta` receives text already split by the request's
 /// [`StreamContentSplitter`]. `cancel` is set by the HTTP side or the worker once the client is
@@ -148,14 +249,37 @@ pub(super) trait SlotEngine {
     /// How many conversations can be admitted at once.
     fn capacity(&self) -> usize;
 
-    /// Takes `request` into a free conversation. Fails when every conversation is
-    /// admitted, or when a pin names a conversation that moved on or is busy
-    /// (`§Slot pinning`).
+    /// Read-only scheduler snapshot of every conversation (`0..capacity()`).
+    fn slot_infos(&self) -> Vec<SlotInfo<'_>>;
+
+    /// Admits `request` into conversation `seq` (`0..capacity()`), which the caller verified
+    /// idle and able to fit `request.prompt_tokens`.
+    fn admit_at(
+        &mut self,
+        seq: SeqId,
+        request: GenerationRequest,
+        priority: ClassPriority,
+        task_seq: u64,
+    ) -> Result<Admission, AdmitError>;
+
+    /// Moves the generating conversation in `src` into idle larger conversation `dst`,
+    /// assigning `dst` a fresh admission epoch and resetting `src` to idle empty.
+    fn move_conversation(&mut self, src: SeqId, dst: SeqId) -> Result<Admission, String>;
+
+    /// Current resident token count of conversation `seq` (`0` when empty or out of range).
+    fn resident_len(&self, seq: SeqId) -> usize;
+
+    /// Takes `request` into a free conversation via [`select_whole_prefix`]. Fails when every
+    /// fitting conversation is admitted, or when a pin names a conversation that moved on, is
+    /// busy, or is too small (`§Slot pinning`).
+    #[cfg(test)]
     fn admit(
         &mut self,
         request: GenerationRequest,
         pin: Option<SlotPin>,
-    ) -> Result<Admission, AdmitError>;
+    ) -> Result<Admission, AdmitError> {
+        admit_with_scheduler(self, request, pin)
+    }
 
     /// Advances conversation `seq` by one step.
     fn step(
@@ -230,6 +354,8 @@ pub(super) struct ModelSlot {
 /// One conversation: resident state that outlives a request (the prefix cache) plus the
 /// request in flight.
 struct Conversation {
+    /// Context limit of this slot (`<= settings.max_seq_len`).
+    n_ctx: usize,
     sampler: TokenSampler,
     /// Exact sequence of tokens resident in this conversation's state
     /// (`len == trunk_position()` while it is valid).
@@ -243,6 +369,12 @@ struct Conversation {
     drafts: [u32; MAX_DECODE_COLUMNS],
     verify_buf: [u32; MAX_DECODE_COLUMNS],
     last_admitted: u64,
+    /// Client class of the active request (`0` when idle).
+    task_priority: ClassPriority,
+    /// Client class of the resident conversation held in `committed_tokens`.
+    last_priority: ClassPriority,
+    /// Arrival order of the active request (`0` when idle).
+    task_seq: u64,
     generation: Option<Box<Generation>>,
     /// Trunk forwards this conversation has run (prefill chunks, decode singles and
     /// verification batches) — the fwe counterpart of the fork's ubatch count.
@@ -308,16 +440,49 @@ enum Phase {
 }
 
 impl ModelSlot {
-    /// Builds an engine of `capacity` conversations (`>= 1`). Conversation 0 uses the state the
-    /// engine was loaded with; the others are allocated here.
+    /// Builds an engine of `capacity` uniform-context conversations (`>= 1`).
+    #[cfg(test)]
     pub(super) fn new(
-        mut engine: Box<dyn EngineHandle>,
+        engine: Box<dyn EngineHandle>,
         settings: SlotSettings,
         tokenizer: Arc<BpeTokenizer>,
         vocab_size: usize,
         stop_token_ids: Vec<u32>,
         capacity: usize,
     ) -> Result<Self, String> {
+        Self::with_slot_contexts(
+            engine,
+            settings,
+            tokenizer,
+            vocab_size,
+            stop_token_ids,
+            &vec![settings.max_seq_len; capacity],
+        )
+    }
+
+    /// Builds an engine whose conversations each enforce their own `slots_n_ctx[i]` ceiling
+    /// (`16 <= slots_n_ctx[i] <= settings.max_seq_len`). Conversation 0 uses the state the
+    /// engine was loaded with; the others are allocated here.
+    pub(super) fn with_slot_contexts(
+        mut engine: Box<dyn EngineHandle>,
+        settings: SlotSettings,
+        tokenizer: Arc<BpeTokenizer>,
+        vocab_size: usize,
+        stop_token_ids: Vec<u32>,
+        slots_n_ctx: &[usize],
+    ) -> Result<Self, String> {
+        let capacity = slots_n_ctx.len();
+        if capacity == 0 {
+            return Err("an engine needs at least one conversation".to_owned());
+        }
+        for (idx, &slot_n_ctx) in slots_n_ctx.iter().enumerate() {
+            if slot_n_ctx < 16 || slot_n_ctx > settings.max_seq_len {
+                return Err(format!(
+                    "slot {idx} context {slot_n_ctx} must be in 16..={}",
+                    settings.max_seq_len
+                ));
+            }
+        }
         engine.set_conversation_capacity(capacity)?;
         // The grammar's vocabulary view: every token's raw byte piece, with the stop
         // tokens as the end-of-generation set, so a completed grammar can only be closed
@@ -333,16 +498,20 @@ impl ModelSlot {
                 .map_err(|err| format!("grammar vocabulary: {err}"))?,
         );
         let mut conversations = Vec::with_capacity(capacity);
-        for _ in 0..capacity {
+        for &slot_n_ctx in slots_n_ctx {
             conversations.push(Conversation {
+                n_ctx: slot_n_ctx,
                 sampler: TokenSampler::new(vocab_size),
-                committed_tokens: Vec::with_capacity(settings.max_seq_len.min(4096)),
+                committed_tokens: Vec::with_capacity(slot_n_ctx.min(4096)),
                 last_logits: vec![0.0_f32; vocab_size],
                 last_h_col: 0,
                 last_h_pos: 0,
                 drafts: [0u32; MAX_DECODE_COLUMNS],
                 verify_buf: [0u32; MAX_DECODE_COLUMNS],
                 last_admitted: 0,
+                task_priority: 0,
+                last_priority: 0,
+                task_seq: 0,
                 generation: None,
                 ubatches: 0,
                 #[cfg(test)]
@@ -381,61 +550,76 @@ impl SlotEngine for ModelSlot {
         self.conversations.len()
     }
 
-    fn admit(
-        &mut self,
-        request: GenerationRequest,
-        pin: Option<SlotPin>,
-    ) -> Result<Admission, AdmitError> {
-        let seq = match pin {
-            Some(p) => {
-                // The pinned conversation only: idle at the pinned epoch, or refused. A
-                // conversation out of range is refused like any other miss; the HTTP layer
-                // already rejected it, this is defence in depth.
-                let conv = self
-                    .conversations
-                    .get(p.seq)
-                    .ok_or(AdmitError::NoFreeConversation)?;
-                if conv.last_admitted != p.epoch || conv.generation.is_some() {
-                    return Err(AdmitError::Conflict(SlotConflict {
-                        seq: p.seq,
-                        sent_epoch: p.epoch,
-                        epoch: conv.last_admitted,
-                        busy: conv.generation.is_some(),
-                    }));
-                }
-                p.seq
-            }
-            None => {
-                // Prefer the free conversation holding the longest prefix of this prompt, then
-                // the one admitted longest ago.
-                let prompt = &request.prompt_tokens;
-                self.conversations
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.generation.is_none())
-                    .max_by_key(|(i, c)| {
-                        let n = c.committed_tokens.len();
-                        let reuse = if n > 0
-                            && prompt.len() >= n
-                            && prompt[..n] == c.committed_tokens[..]
-                        {
-                            n
-                        } else {
-                            0
+    fn slot_infos(&self) -> Vec<SlotInfo<'_>> {
+        self.conversations
+            .iter()
+            .enumerate()
+            .map(|(id, conv)| {
+                let (run, task_tokens) = match conv.generation.as_ref() {
+                    None => (SlotRun::Idle, 0),
+                    Some(g) => {
+                        let run = match g.phase {
+                            Phase::Admitted => SlotRun::PromptQueued,
+                            Phase::Prefill => SlotRun::PromptRunning,
+                            Phase::Decode { .. } | Phase::Finished | Phase::Failed => {
+                                SlotRun::Generating
+                            }
                         };
-                        (
-                            reuse,
-                            std::cmp::Reverse(c.last_admitted),
-                            std::cmp::Reverse(*i),
-                        )
-                    })
-                    .map(|(i, _)| i)
-                    .ok_or(AdmitError::NoFreeConversation)?
-            }
-        };
+                        (run, g.prompt_tokens.len())
+                    }
+                };
+                SlotInfo {
+                    id,
+                    run,
+                    piece_pending: false,
+                    t_last_used: conv.last_admitted,
+                    prompt_tokens: &conv.committed_tokens,
+                    task_tokens,
+                    task_priority: if run == SlotRun::Idle {
+                        0
+                    } else {
+                        conv.task_priority
+                    },
+                    task_seq: if run == SlotRun::Idle {
+                        0
+                    } else {
+                        conv.task_seq
+                    },
+                    prompt_turn: 0,
+                    last_priority: conv.last_priority,
+                    epoch: conv.last_admitted,
+                    n_ctx: conv.n_ctx,
+                }
+            })
+            .collect()
+    }
+
+    fn admit_at(
+        &mut self,
+        seq: SeqId,
+        request: GenerationRequest,
+        priority: ClassPriority,
+        task_seq: u64,
+    ) -> Result<Admission, AdmitError> {
+        let conv = self
+            .conversations
+            .get(seq)
+            .ok_or(AdmitError::NoFreeConversation)?;
+        if conv.generation.is_some() {
+            return Err(AdmitError::NoFreeConversation);
+        }
+        if request.prompt_tokens.is_empty() || request.prompt_tokens.len() >= conv.n_ctx {
+            return Err(AdmitError::PromptTooLarge {
+                prompt_tokens: request.prompt_tokens.len(),
+                slot_n_ctx: conv.n_ctx,
+            });
+        }
         self.admissions += 1;
         let conv = &mut self.conversations[seq];
         conv.last_admitted = self.admissions;
+        conv.task_priority = priority;
+        conv.last_priority = priority;
+        conv.task_seq = task_seq;
         let grammar = request
             .grammar
             .map(|grammar| match &request.grammar_trigger {
@@ -491,6 +675,62 @@ impl SlotEngine for ModelSlot {
         })
     }
 
+    fn move_conversation(&mut self, src: SeqId, dst: SeqId) -> Result<Admission, String> {
+        let len = self.conversations.len();
+        if src >= len || dst >= len || src == dst {
+            return Err(format!("invalid conversation move {src} -> {dst}"));
+        }
+        if self.conversations[src].generation.is_none() {
+            return Err(format!("source conversation {src} has no request to move"));
+        }
+        if self.conversations[dst].generation.is_some() {
+            return Err(format!("destination conversation {dst} is busy"));
+        }
+        if self.conversations[dst].n_ctx <= self.conversations[src].n_ctx {
+            return Err(format!(
+                "destination conversation {dst} ({}) is not larger than {src} ({})",
+                self.conversations[dst].n_ctx, self.conversations[src].n_ctx
+            ));
+        }
+        self.engine.swap_conversations(src, dst)?;
+        if let Err(err) = self
+            .engine
+            .bind_conversation(src)
+            .and_then(|()| self.engine.reset())
+        {
+            let _ = self.engine.swap_conversations(src, dst);
+            return Err(err);
+        }
+        let src_n_ctx = self.conversations[src].n_ctx;
+        let dst_n_ctx = self.conversations[dst].n_ctx;
+        let src_epoch = self.conversations[src].last_admitted;
+        self.conversations.swap(src, dst);
+        self.conversations[src].n_ctx = src_n_ctx;
+        self.conversations[dst].n_ctx = dst_n_ctx;
+        self.conversations[src].last_admitted = src_epoch;
+
+        let vacated = &mut self.conversations[src];
+        vacated.committed_tokens.clear();
+        vacated.last_h_col = 0;
+        vacated.last_h_pos = 0;
+        vacated.task_priority = 0;
+        vacated.last_priority = 0;
+        vacated.task_seq = 0;
+
+        self.admissions += 1;
+        self.conversations[dst].last_admitted = self.admissions;
+        Ok(Admission {
+            seq: dst,
+            epoch: self.admissions,
+        })
+    }
+
+    fn resident_len(&self, seq: SeqId) -> usize {
+        self.conversations
+            .get(seq)
+            .map_or(0, |c| c.committed_tokens.len())
+    }
+
     fn step(
         &mut self,
         seq: SeqId,
@@ -526,6 +766,7 @@ impl SlotEngine for ModelSlot {
             // request cleanly resets runner and accelerator state.
             let conv = &mut self.conversations[seq];
             conv.committed_tokens.clear();
+            conv.last_priority = 0;
             if let Some(generation) = conv.generation.as_mut() {
                 generation.phase = Phase::Failed;
             }
@@ -538,6 +779,8 @@ impl SlotEngine for ModelSlot {
             .conversations
             .get_mut(seq)
             .ok_or_else(|| format!("no conversation {seq}"))?;
+        conv.task_priority = 0;
+        conv.task_seq = 0;
         let generation = conv
             .generation
             .take()
@@ -561,6 +804,7 @@ impl SlotEngine for ModelSlot {
         }
         if generation.phase != Phase::Finished {
             conv.committed_tokens.clear();
+            conv.last_priority = 0;
             return Err("request did not finish".to_owned());
         }
         Ok(generation.outcome())
@@ -725,9 +969,15 @@ impl StepContext<'_> {
         conv: &mut Conversation,
         on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepStatus, String> {
-        let max_seq_len = self.settings.max_seq_len;
+        let max_seq_len = conv.n_ctx;
         let use_mtp = self.settings.use_mtp;
         let generation = conv.generation.as_mut().ok_or("no request")?;
+        if generation.prompt_tokens.len() >= max_seq_len {
+            return Err(format!(
+                "prompt token count {} exceeds slot context {max_seq_len}",
+                generation.prompt_tokens.len()
+            ));
+        }
         let cache_n = generation.cache_n;
         let idx = generation.prefilled_n;
         let suffix_len = generation.prompt_tokens.len() - cache_n;
@@ -853,7 +1103,8 @@ impl StepContext<'_> {
         next_tok: u32,
         on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<Option<u32>, String> {
-        let max_seq_len = self.settings.max_seq_len;
+        let max_seq_len = conv.n_ctx;
+        let commit_cap = max_seq_len.saturating_sub(1);
         let use_mtp = self.settings.use_mtp;
         let generation = conv.generation.as_mut().ok_or("no request")?;
         if self.cancel.load(Ordering::Acquire) {
@@ -861,7 +1112,7 @@ impl StepContext<'_> {
             return Ok(None);
         }
         let trunk_pos = engine.trunk_position();
-        if trunk_pos >= max_seq_len {
+        if trunk_pos >= commit_cap {
             return Ok(None);
         }
         if use_mtp && engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len {
@@ -902,7 +1153,8 @@ impl StepContext<'_> {
         on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<Option<u32>, String> {
         let cfg = self.settings;
-        let max_seq_len = cfg.max_seq_len;
+        let max_seq_len = conv.n_ctx;
+        let commit_cap = max_seq_len.saturating_sub(1);
         let use_mtp = cfg.use_mtp;
         let spec_ngram = cfg.spec_ngram;
         let generation = conv.generation.as_mut().ok_or("no request")?;
@@ -911,7 +1163,7 @@ impl StepContext<'_> {
             return Ok(None);
         }
         let trunk_pos = engine.trunk_position();
-        if trunk_pos >= max_seq_len {
+        if trunk_pos >= commit_cap {
             return Ok(None);
         }
         let rem = generation
@@ -921,7 +1173,7 @@ impl StepContext<'_> {
             return Ok(None);
         }
         let mtp_pos = engine.mtp_position().unwrap_or(0);
-        let trunk_room = max_seq_len.saturating_sub(trunk_pos);
+        let commit_room = commit_cap - trunk_pos;
         let budget_horizon = generation
             .reasoning_budget
             .as_ref()
@@ -932,7 +1184,7 @@ impl StepContext<'_> {
             return Err("decode_speculative requires an unconstrained horizon >= 2".to_owned());
         }
         let draft_budget_cap = budget_horizon - 1;
-        let can_speculate = rem >= 2 && trunk_room >= 2;
+        let can_speculate = rem >= 2 && commit_room >= 2;
 
         let mut m = 0usize;
         if can_speculate && spec_ngram > 0 {
@@ -940,7 +1192,7 @@ impl StepContext<'_> {
                 .spec_draft_max
                 .unwrap_or(MAX_DECODE_COLUMNS - 1)
                 .min(rem - 1)
-                .min(trunk_room - 1)
+                .min(commit_room - 1)
                 .min(draft_budget_cap)
                 .min(MAX_DECODE_COLUMNS - 1);
             m = draft_ngram_from_history(
@@ -958,7 +1210,7 @@ impl StepContext<'_> {
                 .spec_draft_max
                 .unwrap_or(1)
                 .min(rem - 1)
-                .min(trunk_room - 1)
+                .min(commit_room - 1)
                 .min(draft_budget_cap)
                 .min(MAX_DECODE_COLUMNS - 1);
             let mtp_logits =
@@ -1271,6 +1523,7 @@ impl StepContext<'_> {
 
         if generation.cache_dirty {
             conv.committed_tokens.clear();
+            conv.last_priority = 0;
         }
         generation.phase = Phase::Finished;
         Ok(StepStatus::Finished)

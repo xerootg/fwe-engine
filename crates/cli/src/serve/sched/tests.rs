@@ -287,7 +287,8 @@ fn the_outgrown_move_waits_for_a_slot_taken_by_id() -> TestResult {
             seq: 1,
             sent_epoch: 0,
             epoch: 0,
-            busy: true
+            busy: true,
+            too_small: None,
         }))
     );
     Ok(())
@@ -677,6 +678,7 @@ fn a_pinned_slot_runs_only_at_its_epoch() -> TestResult {
                 sent_epoch: 3,
                 epoch: 4,
                 busy: false,
+                too_small: None,
             })),
         ),
         (
@@ -686,6 +688,7 @@ fn a_pinned_slot_runs_only_at_its_epoch() -> TestResult {
                 sent_epoch: 7,
                 epoch: 7,
                 busy: true,
+                too_small: None,
             })),
         ),
         (
@@ -695,6 +698,7 @@ fn a_pinned_slot_runs_only_at_its_epoch() -> TestResult {
                 sent_epoch: 6,
                 epoch: 7,
                 busy: true,
+                too_small: None,
             })),
         ),
         (pin(3, 0), SlotChoice::Refused(PinRefusal::NoSuchSlot(3))),
@@ -821,7 +825,8 @@ fn a_slot_with_a_pending_piece_is_not_free() -> TestResult {
             seq: 0,
             sent_epoch: 0,
             epoch: 0,
-            busy: true
+            busy: true,
+            too_small: None,
         }))
     );
     Ok(())
@@ -857,6 +862,211 @@ fn client_class_table() -> TestResult {
         "the top class itself is never held"
     );
     assert!(reserve_defers(false, 1, 1, -6, &negative));
+
+    // A later line for the same key replaces its class, so `top()` reflects the active maximum
+    // rather than an overwritten higher entry, and `Debug` never leaks key strings.
+    let overwritten = classes("secret-alpha 10 high\nsecret-beta 3 mid\nsecret-alpha 1 low\n")?;
+    assert_eq!(overwritten.len(), 2);
+    assert_eq!(
+        overwritten.keys(),
+        &["secret-alpha".to_owned(), "secret-beta".to_owned()]
+    );
+    assert_eq!(overwritten.priority(Some("secret-alpha")), 1);
+    assert_eq!(overwritten.top(), 3);
+    let dbg = format!("{overwritten:?}");
+    assert!(!dbg.contains("secret-alpha"), "{dbg}");
+    assert!(!dbg.contains("secret-beta"), "{dbg}");
+    Ok(())
+}
+
+#[test]
+fn select_whole_prefix_requires_full_resident_match_and_checks_pinned_ctx() -> TestResult {
+    let cls = classes("key-top 1 top\nkey-low 0 low\n")?;
+    let empty: Vec<u32> = Vec::new();
+    let short_whole = tokens(40, 1);
+    let mut longer_diverged = tokens(80, 1);
+    longer_diverged.push(9999);
+    let probe = tokens(120, 1);
+
+    let slots = [
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &longer_diverged,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 256,
+            prompt_tokens: &short_whole,
+            ..SlotInfo::default()
+        },
+    ];
+    assert_eq!(
+        select_whole_prefix(
+            &slots,
+            &TaskFit {
+                pin: None,
+                prompt_tokens: &probe,
+                n_predict: Some(16),
+            },
+            HEADROOM,
+            &no_classes(),
+            0,
+        ),
+        SlotChoice::Run(SlotPlan {
+            id_slot: 1,
+            id_slot_src: None,
+        }),
+        "whole resident prefix must beat a longer partial overlap"
+    );
+
+    // When the whole-prefix slot is too small for `n_need`, the request lands in the larger
+    // fitting slot and leaves the undersized idle slot untouched; a pinned request fits at
+    // `n_ctx - 1` prompt tokens and is refused with `too_small` at `n_ctx`.
+    let sized_slots = [
+        SlotInfo {
+            id: 0,
+            n_ctx: 128,
+            prompt_tokens: &short_whole,
+            epoch: 2,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 512,
+            prompt_tokens: &empty,
+            epoch: 0,
+            ..SlotInfo::default()
+        },
+    ];
+    assert_eq!(
+        select_whole_prefix(
+            &sized_slots,
+            &TaskFit {
+                pin: None,
+                prompt_tokens: &probe,
+                n_predict: Some(64),
+            },
+            HEADROOM,
+            &cls,
+            0,
+        ),
+        SlotChoice::Run(SlotPlan {
+            id_slot: 1,
+            id_slot_src: None,
+        })
+    );
+    let exact_fit_for_small = tokens(127, 1);
+    assert_eq!(
+        select_whole_prefix(
+            &sized_slots,
+            &TaskFit {
+                pin: Some(SlotPin { seq: 0, epoch: 2 }),
+                prompt_tokens: &exact_fit_for_small,
+                n_predict: Some(8),
+            },
+            HEADROOM,
+            &cls,
+            0,
+        ),
+        SlotChoice::Run(SlotPlan {
+            id_slot: 0,
+            id_slot_src: None,
+        })
+    );
+    let too_long_for_small = tokens(128, 1);
+    assert_eq!(
+        select_whole_prefix(
+            &sized_slots,
+            &TaskFit {
+                pin: Some(SlotPin { seq: 0, epoch: 2 }),
+                prompt_tokens: &too_long_for_small,
+                n_predict: Some(8),
+            },
+            HEADROOM,
+            &cls,
+            0,
+        ),
+        SlotChoice::Refused(PinRefusal::Conflict(SlotConflict {
+            seq: 0,
+            sent_epoch: 2,
+            epoch: 2,
+            busy: false,
+            too_small: Some((128, 128)),
+        }))
+    );
+
+    // Equal whole-prefix lengths break ties by avoiding top-class resident slots first,
+    // then preferring the smallest fitting `n_ctx`, then the lowest slot id.
+    let tie_slots = [
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &short_whole,
+            last_priority: 1,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 512,
+            prompt_tokens: &short_whole,
+            last_priority: 0,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 2,
+            n_ctx: 256,
+            prompt_tokens: &short_whole,
+            last_priority: 0,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 3,
+            n_ctx: 256,
+            prompt_tokens: &short_whole,
+            last_priority: 0,
+            ..SlotInfo::default()
+        },
+    ];
+    assert_eq!(
+        select_whole_prefix(
+            &tie_slots,
+            &TaskFit {
+                pin: None,
+                prompt_tokens: &probe,
+                n_predict: Some(16),
+            },
+            HEADROOM,
+            &cls,
+            0,
+        ),
+        SlotChoice::Run(SlotPlan {
+            id_slot: 2,
+            id_slot_src: None,
+        }),
+        "non-top-class 256-ctx slot 2 beats top-class slot 0, 512-ctx slot 1, and higher-id slot 3"
+    );
+    // With zero headroom and no explicit token limit, the `+ 1` floor (`prompt_len + 1`)
+    // prevents an unpinned 128-token prompt from landing in a 128-token slot with zero room
+    // to decode.
+    assert_eq!(
+        select_whole_prefix(
+            &sized_slots,
+            &TaskFit {
+                pin: None,
+                prompt_tokens: &too_long_for_small,
+                n_predict: None,
+            },
+            0,
+            &cls,
+            0,
+        ),
+        SlotChoice::Run(SlotPlan {
+            id_slot: 1,
+            id_slot_src: None,
+        })
+    );
     Ok(())
 }
 

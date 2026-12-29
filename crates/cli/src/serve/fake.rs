@@ -22,10 +22,10 @@ use fwe_runtime::reasoning_budget::ReasoningBudgetState;
 use fwe_runtime::sampling::SamplingParams;
 
 use super::metrics::MetricsState;
-
+use super::sched::{ClassPriority, SlotInfo, SlotRun};
 use super::slot::{
-    Admission, AdmitError, GenerationOutcome, GenerationRequest, RequestPhase, SeqId, SlotConflict,
-    SlotEngine, SlotPin, StepStatus, StreamDelta, TimingsOut,
+    Admission, AdmitError, GenerationOutcome, GenerationRequest, RequestPhase, SeqId, SlotEngine,
+    StepStatus, StreamDelta, TimingsOut,
 };
 use crate::chat::ToolCallOut;
 
@@ -62,6 +62,10 @@ pub(super) struct FakeLog {
     samplings: Mutex<Vec<SamplingParams>>,
     /// The conversation each admission took, in admission order.
     slots: Mutex<Vec<SeqId>>,
+    /// Client priority recorded on each admission, in admission order.
+    priorities: Mutex<Vec<ClassPriority>>,
+    /// Outgrow slot moves `(src, dst)`, in move order.
+    moves: Mutex<Vec<(SeqId, SeqId)>>,
     residents: Mutex<Vec<Vec<u32>>>,
     emitted: AtomicUsize,
     stopped_by_client: AtomicBool,
@@ -170,6 +174,22 @@ impl FakeLog {
             .clone()
     }
 
+    /// Client priority recorded on each admission, in admission order.
+    pub(super) fn priorities(&self) -> Vec<ClassPriority> {
+        self.priorities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Outgrow slot moves `(src, dst)`, in move order.
+    pub(super) fn moves(&self) -> Vec<(SeqId, SeqId)> {
+        self.moves
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// The resident sequence each finishing request left behind, in finish order.
     pub(super) fn residents(&self) -> Vec<Vec<u32>> {
         self.residents
@@ -227,12 +247,29 @@ pub(super) struct FakeEngine {
     steps_since_drain: u64,
 }
 
-/// One conversation: its resident tokens and the request in flight, if any.
-#[derive(Default)]
+/// One conversation: its context limit, resident tokens, and the request in flight, if any.
 struct FakeConversation {
+    n_ctx: usize,
     committed: Vec<u32>,
     last_admitted: u64,
+    task_priority: ClassPriority,
+    last_priority: ClassPriority,
+    task_seq: u64,
     request: Option<FakeRequest>,
+}
+
+impl FakeConversation {
+    fn new(n_ctx: usize) -> Self {
+        Self {
+            n_ctx,
+            committed: Vec::new(),
+            last_admitted: 0,
+            task_priority: 0,
+            last_priority: 0,
+            task_seq: 0,
+            request: None,
+        }
+    }
 }
 
 /// One admitted request: where it is in the script and how it is going.
@@ -283,12 +320,40 @@ impl FakeEngine {
         Self::with_tokenizer(script, step, capacity, test_tokenizer()?)
     }
 
+    /// Replays `script` across slots with individual context limits `slots_n_ctx`.
+    pub(super) fn with_slot_contexts(
+        script: Vec<&'static str>,
+        step: Duration,
+        slots_n_ctx: &[usize],
+    ) -> Result<(Self, Arc<FakeLog>), Box<dyn std::error::Error>> {
+        Self::with_tokenizer_and_slot_contexts(
+            script,
+            step,
+            slots_n_ctx.to_vec(),
+            test_tokenizer()?,
+        )
+    }
+
     /// Replays `script` using `tokenizer` so non-ChatML dialects exercise `FakeEngine`'s
     /// committed-token prefix tracking against their own vocabulary.
     pub(super) fn with_tokenizer(
         script: Vec<&'static str>,
         step: Duration,
         capacity: usize,
+        tokenizer: BpeTokenizer,
+    ) -> Result<(Self, Arc<FakeLog>), Box<dyn std::error::Error>> {
+        Self::with_tokenizer_and_slot_contexts(
+            script,
+            step,
+            vec![usize::MAX / 2; capacity],
+            tokenizer,
+        )
+    }
+
+    fn with_tokenizer_and_slot_contexts(
+        script: Vec<&'static str>,
+        step: Duration,
+        slots_n_ctx: Vec<usize>,
         tokenizer: BpeTokenizer,
     ) -> Result<(Self, Arc<FakeLog>), Box<dyn std::error::Error>> {
         let log = Arc::new(FakeLog::default());
@@ -298,7 +363,7 @@ impl FakeEngine {
                 step,
                 tokenizer,
                 log: Arc::clone(&log),
-                conversations: (0..capacity).map(|_| FakeConversation::default()).collect(),
+                conversations: slots_n_ctx.into_iter().map(FakeConversation::new).collect(),
                 admissions: 0,
                 timings_per_second: 0.0,
                 prefill_steps: 0,
@@ -330,57 +395,79 @@ impl SlotEngine for FakeEngine {
         self.conversations.len()
     }
 
-    fn admit(
-        &mut self,
-        request: GenerationRequest,
-        pin: Option<SlotPin>,
-    ) -> Result<Admission, AdmitError> {
-        let prompt = &request.prompt_tokens;
-        let (seq, reuse) = match pin {
-            Some(p) => {
-                // The pinned conversation only: idle at the pinned epoch, or refused — the
-                // real engine's pin rule.
-                let conv = self
-                    .conversations
-                    .get(p.seq)
-                    .ok_or(AdmitError::NoFreeConversation)?;
-                if conv.last_admitted != p.epoch || conv.request.is_some() {
-                    return Err(AdmitError::Conflict(SlotConflict {
-                        seq: p.seq,
-                        sent_epoch: p.epoch,
-                        epoch: conv.last_admitted,
-                        busy: conv.request.is_some(),
-                    }));
-                }
-                let reuse = if !conv.committed.is_empty() && prompt.starts_with(&conv.committed) {
-                    conv.committed.len()
-                } else {
-                    0
-                };
-                (p.seq, reuse)
-            }
-            None => {
-                // The free conversation holding the longest whole resident prefix of the
-                // prompt, then the one admitted longest ago — the real engine's choice.
-                self.conversations
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, conv)| conv.request.is_none())
-                    .map(|(i, conv)| {
-                        let reuse =
-                            if !conv.committed.is_empty() && prompt.starts_with(&conv.committed) {
-                                conv.committed.len()
+    fn slot_infos(&self) -> Vec<SlotInfo<'_>> {
+        self.conversations
+            .iter()
+            .enumerate()
+            .map(|(id, conv)| {
+                let (run, task_tokens) = match conv.request.as_ref() {
+                    None => (SlotRun::Idle, 0),
+                    Some(req) => {
+                        let run = if req.prefill_steps_left > 0 {
+                            if req.prefill_steps_left == req.prefill_steps_total {
+                                SlotRun::PromptQueued
                             } else {
-                                0
-                            };
-                        (i, reuse, conv.last_admitted)
-                    })
-                    .max_by_key(|&(i, reuse, last)| {
-                        (reuse, std::cmp::Reverse(last), std::cmp::Reverse(i))
-                    })
-                    .map(|(i, reuse, _)| (i, reuse))
-                    .ok_or(AdmitError::NoFreeConversation)?
-            }
+                                SlotRun::PromptRunning
+                            }
+                        } else if req.next_piece == 0 && !req.finished {
+                            SlotRun::PromptQueued
+                        } else {
+                            SlotRun::Generating
+                        };
+                        (run, req.request.prompt_tokens.len())
+                    }
+                };
+                SlotInfo {
+                    id,
+                    run,
+                    piece_pending: false,
+                    t_last_used: conv.last_admitted,
+                    prompt_tokens: &conv.committed,
+                    task_tokens,
+                    task_priority: if run == SlotRun::Idle {
+                        0
+                    } else {
+                        conv.task_priority
+                    },
+                    task_seq: if run == SlotRun::Idle {
+                        0
+                    } else {
+                        conv.task_seq
+                    },
+                    prompt_turn: 0,
+                    last_priority: conv.last_priority,
+                    epoch: conv.last_admitted,
+                    n_ctx: conv.n_ctx,
+                }
+            })
+            .collect()
+    }
+
+    fn admit_at(
+        &mut self,
+        seq: SeqId,
+        request: GenerationRequest,
+        priority: ClassPriority,
+        task_seq: u64,
+    ) -> Result<Admission, AdmitError> {
+        let conv = self
+            .conversations
+            .get(seq)
+            .ok_or(AdmitError::NoFreeConversation)?;
+        if conv.request.is_some() {
+            return Err(AdmitError::NoFreeConversation);
+        }
+        if request.prompt_tokens.is_empty() || request.prompt_tokens.len() >= conv.n_ctx {
+            return Err(AdmitError::PromptTooLarge {
+                prompt_tokens: request.prompt_tokens.len(),
+                slot_n_ctx: conv.n_ctx,
+            });
+        }
+        let prompt = &request.prompt_tokens;
+        let reuse = if !conv.committed.is_empty() && prompt.starts_with(&conv.committed) {
+            conv.committed.len()
+        } else {
+            0
         };
         self.log
             .prompts
@@ -452,11 +539,19 @@ impl SlotEngine for FakeEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(seq);
+        self.log
+            .priorities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(priority);
         let now = self.log.admitted.fetch_add(1, Ordering::AcqRel) + 1;
         self.log.peak_admitted.fetch_max(now, Ordering::AcqRel);
         self.admissions += 1;
         let conv = &mut self.conversations[seq];
         conv.last_admitted = self.admissions;
+        conv.task_priority = priority;
+        conv.last_priority = priority;
+        conv.task_seq = task_seq;
         // Prefill: keep the reused prefix (or reset), then commit the rest of the prompt.
         conv.committed.truncate(reuse);
         conv.committed
@@ -478,6 +573,52 @@ impl SlotEngine for FakeEngine {
             seq,
             epoch: self.admissions,
         })
+    }
+
+    fn move_conversation(&mut self, src: SeqId, dst: SeqId) -> Result<Admission, String> {
+        let len = self.conversations.len();
+        if src >= len || dst >= len || src == dst {
+            return Err(format!("invalid conversation move {src} -> {dst}"));
+        }
+        if self.conversations[src].request.is_none() {
+            return Err(format!("source conversation {src} has no request"));
+        }
+        if self.conversations[dst].request.is_some() {
+            return Err(format!("destination conversation {dst} is busy"));
+        }
+        if self.conversations[dst].n_ctx <= self.conversations[src].n_ctx {
+            return Err(format!(
+                "destination conversation {dst} ({}) is not larger than {src} ({})",
+                self.conversations[dst].n_ctx, self.conversations[src].n_ctx
+            ));
+        }
+        let src_n_ctx = self.conversations[src].n_ctx;
+        let dst_n_ctx = self.conversations[dst].n_ctx;
+        let src_epoch = self.conversations[src].last_admitted;
+        self.conversations.swap(src, dst);
+        self.conversations[src].n_ctx = src_n_ctx;
+        self.conversations[dst].n_ctx = dst_n_ctx;
+        self.conversations[src].last_admitted = src_epoch;
+        self.conversations[src].committed.clear();
+        self.conversations[src].task_priority = 0;
+        self.conversations[src].last_priority = 0;
+        self.conversations[src].task_seq = 0;
+
+        self.admissions += 1;
+        self.conversations[dst].last_admitted = self.admissions;
+        self.log
+            .moves
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((src, dst));
+        Ok(Admission {
+            seq: dst,
+            epoch: self.admissions,
+        })
+    }
+
+    fn resident_len(&self, seq: SeqId) -> usize {
+        self.conversations.get(seq).map_or(0, |c| c.committed.len())
     }
 
     fn step(
@@ -517,6 +658,33 @@ impl SlotEngine for FakeEngine {
             std::thread::sleep(self.prefill_delay);
             self.pending.request_prompt_flush(Instant::now());
             return Ok(StepStatus::Running);
+        }
+        if req.next_piece > 0
+            && conv.committed.len().saturating_add(req.unfed.len().max(1)) >= conv.n_ctx
+        {
+            req.hit_stop = false;
+            let (tail, calls) = req.request.splitter.finish();
+            if !tail.reasoning.is_empty() || !tail.content.is_empty() {
+                on_delta(StreamDelta {
+                    reasoning: tail.reasoning,
+                    content: tail.content,
+                    timings: req.timings(),
+                });
+            }
+            req.hit_stop |= tail.hit_stop;
+            req.tool_calls = calls;
+            req.finished = true;
+            self.log
+                .residents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(conv.committed.clone());
+            if self.log.drop_cache_on_finish.load(Ordering::Acquire) {
+                conv.committed.clear();
+                conv.last_priority = 0;
+            }
+            self.pending.request_prompt_flush(Instant::now());
+            return Ok(StepStatus::Finished);
         }
         let piece = self
             .script
@@ -588,6 +756,7 @@ impl SlotEngine for FakeEngine {
             .push(conv.committed.clone());
         if self.log.drop_cache_on_finish.load(Ordering::Acquire) {
             conv.committed.clear();
+            conv.last_priority = 0;
         }
         // The finishing step ran the forward that sampled the last token, so it
         // closes the window like any step with output.
@@ -600,10 +769,13 @@ impl SlotEngine for FakeEngine {
             .conversations
             .get_mut(seq)
             .ok_or("no such conversation")?;
+        conv.task_priority = 0;
+        conv.task_seq = 0;
         let mut req = conv.request.take().ok_or("no request")?;
         self.log.admitted.fetch_sub(1, Ordering::AcqRel);
         if !req.finished {
             conv.committed.clear();
+            conv.last_priority = 0;
             return Err("request did not finish".to_owned());
         }
         let timings = req.timings();
