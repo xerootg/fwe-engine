@@ -5399,6 +5399,33 @@ fn props_report_the_sampling_defaults() -> TestResult {
     assert_eq!(d["repeat_last_n"], json!(128));
     close("frequency_penalty", 0.2)?;
     close("presence_penalty", 0.1)?;
+    assert_eq!(parsed["order_id"], json!("ggml-cpu-neon@028082ef8"));
+    assert_eq!(parsed["weights"], json!("0123456789abcdef0123456789abcdef"));
+
+    // When compute spans backends or runs on an untracked CPU path (`order_id: None`),
+    // `/props` reports `"order_id": null` matching `/fwe/v1/signals`.
+    let (null_engine, _null_log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 1)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let null_addr = listener.local_addr()?;
+    let mut null_cfg = test_config(1);
+    null_cfg.order_id = None;
+    let (null_shared, null_jobs) = start_http(
+        listener,
+        null_cfg,
+        Arc::new(tokenizer()?),
+        Arc::new(crate::chat::ChatMl),
+    )?;
+    std::thread::spawn(move || {
+        let mut engine = null_engine;
+        run_slot_worker(&mut engine, &null_shared, &null_jobs);
+    });
+    let (_, null_body) = exchange_split(null_addr, &get("/props", Some(API_KEY)))?;
+    let null_parsed: Value = serde_json::from_str(&null_body)?;
+    assert!(null_parsed["order_id"].is_null(), "{null_parsed}");
+    assert_eq!(
+        null_parsed["weights"],
+        json!("0123456789abcdef0123456789abcdef")
+    );
     Ok(())
 }
 

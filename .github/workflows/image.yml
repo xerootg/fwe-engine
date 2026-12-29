@@ -53,6 +53,10 @@ jobs:
       # The final image, not the build stage, must compile every kernel unit; no GPU is attached.
       - name: verify-nvrtc in the final image
         run: docker run --rm fwe-engine:ci verify-nvrtc --arch 86,90,121
+      - name: verify canary harness in the final image
+        run: |
+          docker run --rm --entrypoint /usr/local/bin/canary-fwe.sh fwe-engine:ci --help >/dev/null
+          docker run --rm --entrypoint /usr/local/bin/fwe-canary-gate fwe-engine:ci --help >/dev/null
       - name: Log in to the registry
         if: env.PUBLISH == 'true'
         uses: docker/login-action@v3
