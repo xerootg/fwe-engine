@@ -12491,6 +12491,21 @@ fn fake_engine_checkpoint_ring_mirrors_the_slot_rules() -> TestResult {
         "dirty-cache finish keeps valid prefill checkpoints on FakeEngine just as on ModelSlot"
     );
 
+    // Same dirty-cache checkpoint preservation when `FakeEngine::step_decode_batch` finishes
+    // early on the slot's `n_ctx` boundary (`16`-token prompt + `1` unfed piece hits `n_ctx = 17`).
+    let (mut cap_dirty_engine, cap_dirty_log) =
+        FakeEngine::with_slot_contexts(vec!["a", "b", "c"], Duration::ZERO, &[17])?;
+    cap_dirty_engine.set_prefill(2, Duration::ZERO);
+    cap_dirty_engine.set_checkpoints(4, 0);
+    cap_dirty_log.drop_cache_on_finish(true);
+    run_fake_turn(&mut cap_dirty_engine, &turn1, 4)?;
+    run_fake_turn(&mut cap_dirty_engine, &turn2, 4)?;
+    assert_eq!(
+        cap_dirty_log.reused(),
+        vec![0, 8],
+        "n_ctx-boundary dirty-cache finish on FakeEngine also preserves prefill checkpoints"
+    );
+
     let (mut strict_engine, strict_log) = FakeEngine::new(vec!["a"], Duration::ZERO, 1)?;
     run_fake_turn(&mut strict_engine, &turn1, 1)?;
     run_fake_turn(&mut strict_engine, &turn1, 1)?;
@@ -12578,8 +12593,10 @@ fn slot_checkpoint_ring_enforces_prompt_end_capture_cleanup_strict_identical_pro
         "unfinished retirement must clear checkpoints"
     );
 
-    // 4. `move_conversation` clears the vacated source slot's checkpoint ring while carrying the
-    //    active conversation's checkpoints to the larger destination slot.
+    // 4. `move_conversation` clears the vacated source slot's checkpoint ring even when the
+    //    destination slot previously held a retired conversation with its own checkpoints
+    //    (catching `conversations.swap` leaving `dst`'s old ring inside `src`), while carrying
+    //    the active conversation's checkpoints to `dst`.
     let crate::engine::LoadedEngine {
         tokenizer: move_tok,
         engine: move_eng,
@@ -12607,19 +12624,31 @@ fn slot_checkpoint_ring_enforces_prompt_end_capture_cleanup_strict_identical_pro
         Vec::new(),
         &[32, 64],
     )?;
-    move_slot.admit_at(0, greedy_request(&short_prefix, 8), 0, 1)?;
+    move_slot.admit_at(1, greedy_request(&short_prefix[..10], 2), 0, 1)?;
+    loop {
+        if move_slot.step(1, &cancel, &mut |_| {})? == StepStatus::Finished {
+            break;
+        }
+    }
+    let _ = move_slot.retire(1)?;
+    assert_eq!(
+        move_slot.slot_infos()[1].checkpoint_lengths,
+        &[10],
+        "destination slot 1 holds a retired conversation's checkpoint before the move"
+    );
+    move_slot.admit_at(0, greedy_request(&short_prefix, 8), 0, 2)?;
     move_slot.step_prefill(0, &cancel, &mut |_| {})?;
     assert_eq!(move_slot.slot_infos()[0].checkpoint_lengths, &[20]);
     let moved = move_slot.move_conversation(0, 1)?;
     assert_eq!(moved.seq, 1);
     assert!(
         move_slot.slot_infos()[0].checkpoint_lengths.is_empty(),
-        "vacated source slot must clear its checkpoint ring"
+        "vacated source slot must clear destination's swapped-in checkpoint ring"
     );
     assert_eq!(
         move_slot.slot_infos()[1].checkpoint_lengths,
         &[20],
-        "migrated destination slot keeps the conversation's checkpoint ring"
+        "migrated destination slot keeps the active conversation's checkpoint ring"
     );
 
     // 5. With `--ctx-checkpoints 0`, re-sending a prompt identical to `committed_tokens`
@@ -12641,17 +12670,34 @@ fn slot_checkpoint_ring_enforces_prompt_end_capture_cleanup_strict_identical_pro
         "an identical prompt equal to committed_tokens must re-prefill from zero when checkpoints are off"
     );
 
-    // 6. If a checkpoint restore fails (e.g. engine state was reset behind the ring, making the
-    //    entry stale), `ModelSlot` falls back cleanly to a cold prefill (`cache_n == 0`) matching
-    //    a fresh cold slot rather than failing the request.
+    // 6. If a checkpoint restore fails (e.g. engine state was reset and dirtied at a non-zero
+    //    position behind the ring, making the entry stale), `ModelSlot` resets the engine, clears
+    //    both `committed_tokens` and `checkpoints`, and falls back cleanly to a cold prefill
+    //    (`cache_n == 0`) matching a fresh cold slot.
     let mut fallback_slot = qwen4_slot(&shard, settings, &[], 1)?;
     let _ = run_collect(&mut fallback_slot, &short_prefix, 2)?;
     assert_eq!(fallback_slot.slot_infos()[0].checkpoint_lengths, &[20]);
-    fallback_slot.reset_bound_engine_for_test(0)?;
+    fallback_slot.reset_and_dirty_bound_engine_for_test(0, &[171, 172, 173, 174, 175])?;
     let (out_fb, text_fb) = run_collect(&mut fallback_slot, &short_branch, 3)?;
     assert_eq!(
         out_fb.timings.cache_n, 0,
         "stale checkpoint restore must fall back to cold prefill instead of failing the request"
+    );
+    assert_eq!(
+        fallback_slot.slot_infos()[0].checkpoint_lengths,
+        &[short_branch.len()],
+        "cold fallback must clear stale checkpoints before capturing the new prompt's boundary"
+    );
+    let fb_committed = fallback_slot
+        .committed_tokens(0)
+        .ok_or("missing fallback committed tokens")?;
+    assert!(
+        fb_committed.starts_with(&short_branch),
+        "cold fallback must clear old committed_tokens before prefilling the new prompt"
+    );
+    assert!(
+        fallback_slot.reusable_prefix(0).is_some(),
+        "cold fallback must reset the bound engine so trunk_position equals committed_tokens.len()"
     );
     let mut cold_ref = qwen4_slot(&shard, no_ckpt_settings, &[], 1)?;
     let (_, cold_ref_text) = run_collect(&mut cold_ref, &short_branch, 3)?;

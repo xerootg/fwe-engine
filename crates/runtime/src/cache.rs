@@ -797,7 +797,6 @@ impl HybridLayerCache {
         self.trunk_epochs.record_rewind(snap.trunk_position);
         self.generation = self.generation.wrapping_add(1);
         self.pass_seq = self.pass_seq.wrapping_add(1);
-        self.poisoned = false;
         Ok(())
     }
 

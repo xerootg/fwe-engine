@@ -621,12 +621,21 @@ impl ModelSlot {
         &self.decode_batch_widths
     }
 
-    /// Resets conversation `seq`'s bound engine state directly in tests (leaving its ring intact)
-    /// to exercise cold-prefill fallback when a checkpoint restore encounters stale epochs.
+    /// Resets conversation `seq`'s bound engine state and prefills `junk` directly in tests
+    /// (leaving the conversation's ring intact at a non-zero dirty trunk position) to exercise
+    /// full cold-prefill reset and cleanup when a checkpoint restore encounters stale epochs.
     #[cfg(test)]
-    pub(super) fn reset_bound_engine_for_test(&mut self, seq: SeqId) -> Result<(), String> {
+    pub(super) fn reset_and_dirty_bound_engine_for_test(
+        &mut self,
+        seq: SeqId,
+        junk: &[u32],
+    ) -> Result<(), String> {
         self.engine.bind_conversation(seq)?;
-        self.engine.reset()
+        self.engine.reset()?;
+        if !junk.is_empty() {
+            let _ = self.engine.forward_prefill_chunk(junk, false)?;
+        }
+        Ok(())
     }
 }
 

@@ -4562,6 +4562,49 @@ mod checkpoint_tests {
         let _ = runner.forward_columns(&mut weights, &[16, 17])?;
         runner.restore_checkpoint(&mut weights, &post_snap_ckpt)?;
         assert_eq!(runner.trunk_position(), 5);
+
+        // NextN (`nextn = 1`) MTP rewind via `rollback_mtp_to` also invalidates a checkpoint
+        // captured over discarded draft rows when MTP re-advances at unchanged trunk position.
+        let cfg_mtp = tiny_test_config(8, 2, 1)?;
+        let mut w_mtp = SyntheticGlm5Weights::new(cfg_mtp.clone())?;
+        let mut r_mtp = Glm5Runner::new_boxed(cfg_mtp.clone(), 64, KvPrecision::F16)?;
+        let _ = r_mtp.forward_columns(&mut w_mtp, &[3, 4, 5])?;
+        let d_idx = cfg_mtp.indexer().head_dim();
+        let latent = cfg_mtp.mla().latent();
+        for _ in 0..2 {
+            let cache = r_mtp.seq.cache_mut();
+            cache
+                .mtp_mla
+                .as_mut()
+                .ok_or("missing mtp_mla")?
+                .push_latent(&vec![0.1_f32; latent])?;
+            let idx = cache.mtp_indexer.as_mut().ok_or("missing mtp_indexer")?;
+            let cur = idx.open_len();
+            let mut open = idx.open_raw().to_vec();
+            open.extend_from_slice(&vec![0_u16; 2 * d_idx]);
+            let _ = cur;
+            idx.restore_raw(&cfg_mtp.indexer(), &open, &[])?;
+            cache.mtp_epochs.record_advance(idx.tokens());
+        }
+        let ckpt_mtp2 = r_mtp.capture_checkpoint(&w_mtp, None)?;
+        r_mtp.seq.cache_mut().rollback_mtp_to(1)?;
+        {
+            let cache = r_mtp.seq.cache_mut();
+            cache
+                .mtp_mla
+                .as_mut()
+                .ok_or("missing mtp_mla")?
+                .push_latent(&vec![0.2_f32; latent])?;
+            let idx = cache.mtp_indexer.as_mut().ok_or("missing mtp_indexer")?;
+            let mut open = idx.open_raw().to_vec();
+            open.extend_from_slice(&vec![1_u16; 2 * d_idx]);
+            idx.restore_raw(&cfg_mtp.indexer(), &open, &[])?;
+            cache.mtp_epochs.record_advance(idx.tokens());
+        }
+        assert_eq!(
+            r_mtp.restore_checkpoint(&mut w_mtp, &ckpt_mtp2),
+            Err(Glm5RunnerError::CheckpointStale)
+        );
         Ok(())
     }
 }
