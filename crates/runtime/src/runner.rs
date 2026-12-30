@@ -265,6 +265,42 @@ pub trait ModelRunner {
         weights: &mut Self::Weights,
         snapshot: &<Self::Cache as LayerCache>::Snapshot,
     ) -> Result<(), Self::Error>;
+
+    /// Compact sequence checkpoint captured at one exact trunk position, paired with this
+    /// runner's cache identity so a foreign checkpoint is rejected on restore. Full-attention
+    /// KV and draft-KV stay in the slot's cache and are rewound on restore; only the
+    /// non-rewindable recurrent/convolution state is copied.
+    type Checkpoint: Send + Sync + core::fmt::Debug + 'static;
+
+    /// Whether this runner can capture sequence checkpoints: `false` when the weights or the
+    /// runner hold single-conversation state on an accelerator (device state cannot be rewound
+    /// around a checkpoint), `true` when the sequence state is host-resident.
+    fn supports_checkpoints(&self, weights: &Self::Weights) -> bool;
+
+    /// Captures a checkpoint at the bound conversation's current trunk position `N >= 1`.
+    ///
+    /// `last_trunk_col` names a saved trunk column that should be carried in the checkpoint
+    /// as `N - 1`'s hidden state (so the next MTP sync or draft continues seamlessly after a
+    /// restore); a column that does not name absolute position `N - 1` is ignored.
+    fn capture_checkpoint(
+        &self,
+        weights: &Self::Weights,
+        last_trunk_col: Option<usize>,
+    ) -> Result<Self::Checkpoint, Self::Error>;
+
+    /// Restores a checkpoint captured by this runner's cache: rewinds the in-place KV and
+    /// draft cursors to the checkpoint's positions and restores the copied sequence state.
+    fn restore_checkpoint(
+        &mut self,
+        weights: &mut Self::Weights,
+        checkpoint: &Self::Checkpoint,
+    ) -> Result<(), Self::Error>;
+
+    /// The trunk position `N` the checkpoint captured.
+    fn checkpoint_position(checkpoint: &Self::Checkpoint) -> usize;
+
+    /// Heap bytes the checkpoint's copied state occupies.
+    fn checkpoint_allocated_bytes(checkpoint: &Self::Checkpoint) -> usize;
 }
 
 /// Optional Multi-Token Prediction (MTP) draft-head contract for a [`ModelRunner`].

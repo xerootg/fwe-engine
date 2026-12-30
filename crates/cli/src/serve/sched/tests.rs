@@ -2612,3 +2612,104 @@ fn a_step_with_nothing_generating_restarts_the_regime() -> TestResult {
     assert_eq!(accounts_of(&accounts), (10_000, 0, 10_000, 0));
     Ok(())
 }
+
+/// A slot whose sequence checkpoints prefix the request beats an empty slot, an equal-length
+/// whole-resident match beats a checkpoint match, and a prompt equal to the newest checkpoint
+/// reuses an earlier checkpoint instead of the whole prompt.
+#[test]
+fn unpinned_placement_prefers_checkpoints_over_empty_and_whole_prefix_over_checkpoints()
+-> TestResult {
+    let resident = tokens(60, 1);
+    let mut diverged = resident.clone();
+    diverged.extend_from_slice(&[500, 501, 502]);
+    let probe = tokens(80, 1);
+
+    // Slot 0 holds no resident prefix but a 40-token checkpoint; slot 1 is empty. The
+    // checkpoint match wins over the empty slot.
+    let checkpointed = tokens(40, 1);
+    let slots = [
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &diverged,
+            latest_checkpoint_tokens: &checkpointed,
+            checkpoint_lengths: &[20, 40],
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 256,
+            ..SlotInfo::default()
+        },
+    ];
+    assert_eq!(
+        select_unpinned_whole_prefix(&slots, &probe, Some(16), HEADROOM, &no_classes(), 0),
+        Some(0),
+        "a matching checkpoint beats an empty slot"
+    );
+
+    // Slot 1 holds a whole resident prefix of the same 40 tokens: it beats the checkpoint
+    // match (restoring a checkpoint would roll the resident cache back needlessly).
+    let slots = [
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &diverged,
+            latest_checkpoint_tokens: &checkpointed,
+            checkpoint_lengths: &[40],
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 256,
+            prompt_tokens: &checkpointed,
+            ..SlotInfo::default()
+        },
+    ];
+    assert_eq!(
+        select_unpinned_whole_prefix(&slots, &probe, Some(16), HEADROOM, &no_classes(), 0),
+        Some(1),
+        "an equal-token whole-resident match beats a checkpoint match"
+    );
+
+    // The largest checkpointed prefix that still leaves a prompt token to evaluate wins: a
+    // prompt equal to the newest 40-token checkpoint reuses the 20-token one.
+    let equal_prompt = checkpointed.clone();
+    let slots = [SlotInfo {
+        id: 0,
+        n_ctx: 256,
+        prompt_tokens: &diverged,
+        latest_checkpoint_tokens: &checkpointed,
+        checkpoint_lengths: &[20, 40],
+        ..SlotInfo::default()
+    }];
+    let got =
+        select_unpinned_whole_prefix(&slots, &equal_prompt, Some(16), HEADROOM, &no_classes(), 0);
+    assert_eq!(
+        got,
+        Some(0),
+        "the checkpointed slot is still the only match"
+    );
+    let longer_probe = tokens(41, 1);
+    assert_eq!(
+        select_unpinned_whole_prefix(&slots, &longer_probe, Some(16), HEADROOM, &no_classes(), 0),
+        Some(0)
+    );
+    // A prompt sharing nothing with the checkpoints falls through to the free-slot path and
+    // takes the smaller empty slot, leaving the checkpointed one alone.
+    let foreign = tokens(24, 9000);
+    let with_empty = [
+        slots[0],
+        SlotInfo {
+            id: 1,
+            n_ctx: 128,
+            ..SlotInfo::default()
+        },
+    ];
+    assert_eq!(
+        select_unpinned_whole_prefix(&with_empty, &foreign, Some(16), HEADROOM, &no_classes(), 0),
+        Some(1),
+        "no checkpoint or resident match falls through to the smallest fitting free slot"
+    );
+    Ok(())
+}

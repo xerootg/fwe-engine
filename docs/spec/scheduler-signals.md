@@ -417,13 +417,20 @@ idle (`idle_slots == 0`).
 
 When an unpinned request is eligible to take a slot:
 
-1. Among idle slots that fit `n_ctx_need` and whose entire resident sequence is a
-   prefix of the prompt (`full_resident_prefix`), the slot with the longest whole
-   resident prefix wins — breaking ties by avoiding slots holding a top-class
-   resident conversation (`keeps_for_top`), then smallest fitting `n_ctx`, then
-   lowest slot `id`. Undersized idle slots are left untouched so their published
-   `epoch` and resident cache stay fixed.
-2. When no fitting idle slot holds a whole prefix, the server picks among fitting
+1. Among idle slots that fit `n_ctx_need`, a slot matches the request when its
+   entire resident sequence is a prefix of the prompt (`full_resident_prefix`)
+   or when one of its sequence checkpoints (`--ctx-checkpoints`, captured at the
+   conversation's prefill chunk boundaries) is a strict prefix of the prompt —
+   strict in the same sense for both: at least one prompt token must remain to
+   evaluate, so a prefix covering the whole prompt never matches. The slot with
+   the longest reusable prefix wins — breaking equal-length ties in favor of a
+   whole-resident match over a checkpoint match (restoring a checkpoint rolls the
+   resident cache back, so a live whole prefix of the same length is preferred),
+   then by avoiding slots holding a top-class resident conversation
+   (`keeps_for_top`), then largest fitting `n_ctx`, then lowest slot `id`.
+   Undersized idle slots are left untouched so their published `epoch` and
+   resident cache stay fixed.
+2. When no fitting idle slot matches, the server picks among fitting
    idle slots in order: slots not kept for the top client class first, smallest
    fitting `n_ctx` first, empty slots before occupied ones, and least recently
    admitted (`t_last_used`) first. If every fitting slot is busy while smaller

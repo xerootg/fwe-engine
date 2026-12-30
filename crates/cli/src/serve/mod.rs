@@ -33,6 +33,7 @@ use crate::gguf_model::FpgaSplitConfig;
 use metrics::MetricsState;
 
 mod anthropic;
+mod checkpoint;
 #[cfg(test)]
 mod fake;
 mod http;
@@ -62,6 +63,11 @@ const MAX_CONCURRENT_CONNS: usize = 64;
 const MAX_QUEUED_JOBS: usize = 16;
 const MAX_AUTH_FILE_BYTES: usize = 1024 * 1024;
 const DEFAULT_CTX_SLOT_HEADROOM: usize = 4096;
+/// Sequence checkpoints kept per conversation by default (`--ctx-checkpoints` / `FWE_CTX_CHECKPOINTS`).
+pub(super) const DEFAULT_CTX_CHECKPOINTS: usize = 32;
+/// Default minimum token spacing between a conversation's checkpoints
+/// (`--checkpoint-min-step` / `FWE_CHECKPOINT_MIN_STEP`).
+pub(super) const DEFAULT_CHECKPOINT_MIN_STEP: usize = 8192;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -524,6 +530,32 @@ fn resolve_slot_layout(
     }
 }
 
+/// Resolves a non-negative integer flag from its CLI value or its `FWE_*` environment
+/// fallback, so a malformed or negative value is rejected before the model is opened.
+fn resolve_non_negative_count(
+    flag: &str,
+    env_name: &str,
+    arg: Option<usize>,
+    default: usize,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<usize, String> {
+    if let Some(value) = arg {
+        return Ok(value);
+    }
+    match env_lookup(env_name) {
+        None => Ok(default),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(default);
+            }
+            trimmed.parse::<usize>().map_err(|_| {
+                format!("invalid {env_name} `{trimmed}` (expected integer >= 0 for `{flag}`)")
+            })
+        }
+    }
+}
+
 /// Resolves `--slot-reserve` or `FWE_SLOT_RESERVE` (default `0`).
 fn resolve_slot_reserve(
     slot_reserve_arg: Option<usize>,
@@ -604,7 +636,7 @@ fn resolve_sched_policy(flags: SchedCliFlags) -> Result<SchedPolicy, String> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -629,6 +661,8 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut no_cuda_qsa = false;
     let mut spec_ngram: usize = 0;
     let mut spec_draft_max: Option<usize> = None;
+    let mut ctx_checkpoints: Option<usize> = None;
+    let mut checkpoint_min_step: Option<usize> = None;
     let mut raw_api_keys: Vec<String> = Vec::new();
     let mut api_key_files: Vec<PathBuf> = Vec::new();
     let mut api_key_env: Option<String> = None;
@@ -813,6 +847,22 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                         .parse()?,
                 );
             }
+            "--ctx-checkpoints" => {
+                i += 1;
+                ctx_checkpoints = Some(
+                    args.get(i)
+                        .ok_or("--ctx-checkpoints requires a value")?
+                        .parse()?,
+                );
+            }
+            "--checkpoint-min-step" => {
+                i += 1;
+                checkpoint_min_step = Some(
+                    args.get(i)
+                        .ok_or("--checkpoint-min-step requires a value")?
+                        .parse()?,
+                );
+            }
             "--parallel" => {
                 i += 1;
                 parallel = args.get(i).ok_or("--parallel requires a value")?.parse()?;
@@ -983,6 +1033,20 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         ctx_per_slot_arg.as_deref(),
     )?;
     let slot_reserve = resolve_slot_reserve(slot_reserve_arg, |k| std::env::var(k).ok())?;
+    let ctx_checkpoints = resolve_non_negative_count(
+        "--ctx-checkpoints",
+        "FWE_CTX_CHECKPOINTS",
+        ctx_checkpoints,
+        DEFAULT_CTX_CHECKPOINTS,
+        |k| std::env::var(k).ok(),
+    )?;
+    let checkpoint_min_step = resolve_non_negative_count(
+        "--checkpoint-min-step",
+        "FWE_CHECKPOINT_MIN_STEP",
+        checkpoint_min_step,
+        DEFAULT_CHECKPOINT_MIN_STEP,
+        |k| std::env::var(k).ok(),
+    )?;
     let sched = resolve_sched_policy(sched_flags)?;
     if default_max_tokens == 0 {
         return Err("--default-max-tokens must be >= 1".into());
@@ -1172,6 +1236,8 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             use_mtp,
             spec_ngram,
             spec_draft_max,
+            ctx_checkpoints,
+            checkpoint_min_step,
         },
         parallel,
         slots_n_ctx,

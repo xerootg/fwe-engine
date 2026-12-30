@@ -15,12 +15,13 @@ use fwe_runtime::sampling::{LogitBias, SamplingParams, TokenSampler};
 use fwe_runtime::speculate::draft_ngram_from_history;
 use serde::Serialize;
 
+use super::checkpoint::SeqCheckpointRing;
 use super::metrics::MetricsState;
 use super::sched::{ClassPriority, PromptChunk, SlotInfo, SlotRun};
 #[cfg(test)]
 use super::sched::{ClientClasses, PinRefusal, SlotChoice, TaskFit, select_whole_prefix};
 use crate::chat::{StreamContentSplitter, ToolCallOut};
-use crate::engine::EngineHandle;
+use crate::engine::{EngineCheckpoint, EngineHandle};
 use crate::flush_utf8_to_string;
 use serde_json::{Value, json};
 
@@ -372,6 +373,10 @@ pub(super) struct SlotSettings {
     pub(super) use_mtp: bool,
     pub(super) spec_ngram: usize,
     pub(super) spec_draft_max: Option<usize>,
+    /// Per-conversation sequence-checkpoint ring capacity (`0` disables checkpoints).
+    pub(super) ctx_checkpoints: usize,
+    /// Minimum token spacing between a conversation's checkpoints (`0` = no minimum).
+    pub(super) checkpoint_min_step: usize,
 }
 
 /// The model-backed engine: one [`EngineHandle`] shared by `N` conversations, each with its
@@ -431,6 +436,9 @@ struct Conversation {
     prompt_turn: u64,
     /// Last decode-round turn index served for the active request (`0` before its first decode step).
     decode_turn: u64,
+    /// Sequence checkpoints captured at prefill chunk boundaries of this conversation's
+    /// engine state, for partial prompt-prefix reuse on a later turn.
+    checkpoints: SeqCheckpointRing<EngineCheckpoint>,
     generation: Option<Box<Generation>>,
     /// Trunk forwards this conversation has run (prefill chunks, decode singles and
     /// verification batches) — the fwe counterpart of the fork's ubatch count.
@@ -570,6 +578,7 @@ impl ModelSlot {
                 task_seq: 0,
                 prompt_turn: 0,
                 decode_turn: 0,
+                checkpoints: SeqCheckpointRing::new(settings.ctx_checkpoints),
                 generation: None,
                 ubatches: 0,
                 #[cfg(test)]
@@ -646,6 +655,8 @@ impl SlotEngine for ModelSlot {
                     piece_pending: false,
                     t_last_used: conv.last_admitted,
                     prompt_tokens: &conv.committed_tokens,
+                    latest_checkpoint_tokens: conv.checkpoints.newest_tokens(),
+                    checkpoint_lengths: conv.checkpoints.lengths(),
                     task_tokens,
                     task_priority: if run == SlotRun::Idle {
                         0
@@ -794,6 +805,9 @@ impl SlotEngine for ModelSlot {
 
         let vacated = &mut self.conversations[src];
         vacated.committed_tokens.clear();
+        // The engine state that lived here was reset for a fresh conversation; its
+        // checkpoints describe the state that moved to `dst`.
+        vacated.checkpoints.clear();
         vacated.last_h_col = 0;
         vacated.last_h_pos = 0;
         vacated.task_priority = 0;
@@ -947,6 +961,7 @@ impl SlotEngine for ModelSlot {
         }
         if generation.phase != Phase::Finished {
             conv.committed_tokens.clear();
+            conv.checkpoints.clear();
             conv.last_priority = 0;
             return Err("request did not finish".to_owned());
         }
@@ -998,6 +1013,7 @@ impl ModelSlot {
     fn mark_conversation_failed(&mut self, seq: SeqId) {
         if let Some(conv) = self.conversations.get_mut(seq) {
             conv.committed_tokens.clear();
+            conv.checkpoints.clear();
             conv.last_priority = 0;
             if let Some(generation) = conv.generation.as_mut() {
                 generation.phase = Phase::Failed;
@@ -1384,9 +1400,14 @@ struct StepContext<'a> {
 }
 
 impl StepContext<'_> {
-    /// Reuses the conversation's resident state when its tokens are a prefix of the prompt
-    /// (strictly checking trunk position, MTP position, and retained hidden column validity),
-    /// and resets it otherwise.
+    /// Reuses the conversation's resident state when its tokens are a strict prefix of the
+    /// prompt (strictly checking trunk position, MTP position, and retained hidden column
+    /// validity), falls back to the conversation's newest checkpointed prefix otherwise, and
+    /// resets when neither matches.
+    ///
+    /// The whole-resident reuse needs at least one prompt token left to evaluate (the fork's
+    /// `[TAG_PROMPT_LOGITS]` rule), so a prompt equal to the resident tokens goes through the
+    /// checkpoint lookup or a reset instead of reusing every token.
     fn reuse_prefix(
         &self,
         engine: &mut dyn EngineHandle,
@@ -1396,12 +1417,40 @@ impl StepContext<'_> {
         let generation = conv.generation.as_mut().ok_or("no request")?;
         generation.t_prefill = Some(Instant::now());
         let prompt = &generation.prompt_tokens;
-        let n = conv.committed_tokens.len();
-        generation.cache_n = if reusable && prompt.starts_with(&conv.committed_tokens) {
+        let checkpoints_enabled =
+            self.settings.ctx_checkpoints > 0 && engine.supports_checkpoints();
+        generation.cache_n = if reusable
+            && conv.committed_tokens.len() < prompt.len()
+            && prompt.starts_with(&conv.committed_tokens)
+        {
+            let n = conv.committed_tokens.len();
+            conv.checkpoints.truncate_to(n);
+            // Capture the exact end of the reused resident turn before the new turn's tokens
+            // are appended, so a later divergent turn can restore here.
+            if checkpoints_enabled && conv.checkpoints.last_token_count() != Some(n) {
+                let payload = engine.capture_checkpoint(Some(conv.last_h_col))?;
+                conv.checkpoints.insert(
+                    n,
+                    &conv.committed_tokens,
+                    conv.last_admitted,
+                    self.settings.checkpoint_min_step,
+                    payload,
+                );
+            }
+            n
+        } else if let Some(entry) = conv.checkpoints.best_for_prompt(prompt) {
+            let n = entry.token_count();
+            engine.restore_checkpoint(entry.payload())?;
+            conv.committed_tokens.clear();
+            conv.committed_tokens.extend_from_slice(entry.tokens());
+            conv.last_h_col = 0;
+            conv.last_h_pos = u32::try_from(n - 1).map_err(|_| "position overflow".to_owned())?;
+            conv.checkpoints.truncate_to(n);
             n
         } else {
             engine.reset()?;
             conv.committed_tokens.clear();
+            conv.checkpoints.clear();
             0
         };
         generation.phase = Phase::Prefill;
@@ -1467,6 +1516,28 @@ impl StepContext<'_> {
             conv.last_h_pos = u32::try_from(chunk_start_pos + last_col)
                 .map_err(|_| "prefill position overflow".to_owned())?;
             generation.prefilled_n += chunk_len;
+            // Checkpoints ride the existing chunk boundaries (no extra ubatches): every
+            // intermediate boundary that is far enough past the newest one, and always the
+            // prompt's end right before decode begins.
+            if self.settings.ctx_checkpoints > 0 && engine.supports_checkpoints() {
+                let n = conv.committed_tokens.len();
+                let capture = if is_last_chunk {
+                    true
+                } else {
+                    conv.checkpoints
+                        .should_capture_intermediate(n, self.settings.checkpoint_min_step)
+                };
+                if capture {
+                    let payload = engine.capture_checkpoint(Some(conv.last_h_col))?;
+                    conv.checkpoints.insert(
+                        n,
+                        &conv.committed_tokens,
+                        conv.last_admitted,
+                        self.settings.checkpoint_min_step,
+                        payload,
+                    );
+                }
+            }
             if !is_last_chunk {
                 return Ok(StepStatus::Running);
             }

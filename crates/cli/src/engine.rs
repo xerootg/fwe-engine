@@ -62,6 +62,8 @@ pub(crate) trait LoadedModel<W: ?Sized> {
     fn eos_token_id(&self) -> u32;
     fn has_mtp(&self) -> bool;
     fn weights_mut(&mut self) -> &mut W;
+    /// Read-only weight access for capability queries that inspect but never advance state.
+    fn weights(&self) -> &W;
 
     fn enable_call_trace(&mut self, capacity: usize) -> Result<(), String>;
     fn call_trace(&self) -> Option<&CallTrace>;
@@ -321,6 +323,33 @@ where
     }
 }
 
+/// Opaque sequence checkpoint of one conversation, captured by [`EngineHandle::capture_checkpoint`]
+/// at an exact token count.
+///
+/// The loaded architecture's own checkpoint rides inside as a type-erased `Arc`; a restore
+/// downcasts it to the engine's checkpoint type and rejects one captured by a different
+/// architecture.
+#[derive(Clone, Debug)]
+pub(crate) struct EngineCheckpoint {
+    token_count: usize,
+    #[cfg(test)]
+    allocated_bytes: usize,
+    inner: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl EngineCheckpoint {
+    /// Exact token count `N >= 1` the checkpoint captured.
+    pub(crate) fn token_count(&self) -> usize {
+        self.token_count
+    }
+
+    /// Heap bytes the checkpoint's copied state occupies.
+    #[cfg(test)]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+}
+
 /// Object-safe runtime handle used by `fwe generate` and `fwe serve`.
 pub(crate) trait EngineHandle {
     fn arch_label(&self) -> &'static str;
@@ -435,6 +464,19 @@ pub(crate) trait EngineHandle {
         use_mtp: bool,
         max_seq_len: usize,
     ) -> Result<(usize, u32), String>;
+
+    /// Whether this engine can capture sequence checkpoints (host-resident sequence state,
+    /// no accelerator-resident conversation).
+    fn supports_checkpoints(&self) -> bool;
+
+    /// Captures a sequence checkpoint of the bound conversation at its current trunk
+    /// position, refusing while an uncommitted draft verification is armed.
+    fn capture_checkpoint(&self, last_trunk_col: Option<usize>)
+    -> Result<EngineCheckpoint, String>;
+
+    /// Restores a sequence checkpoint into the bound conversation, rewinding the in-place
+    /// KV and draft cursors and the copied sequence state to the checkpoint's positions.
+    fn restore_checkpoint(&mut self, checkpoint: &EngineCheckpoint) -> Result<(), String>;
 }
 
 impl<R, M, D> EngineHandle for Engine<R, M, D>
@@ -976,6 +1018,50 @@ where
             Ok((accepted - 1, new_pos))
         }
     }
+
+    fn supports_checkpoints(&self) -> bool {
+        self.runner.supports_checkpoints(self.model.weights())
+    }
+
+    fn capture_checkpoint(
+        &self,
+        last_trunk_col: Option<usize>,
+    ) -> Result<EngineCheckpoint, String> {
+        if self.pending_verify.is_some() {
+            return Err(
+                "checkpoint capture requires a committed state (an uncommitted draft \
+                 verification is armed)"
+                    .to_owned(),
+            );
+        }
+        let checkpoint = self
+            .runner
+            .capture_checkpoint(self.model.weights(), last_trunk_col)
+            .map_err(|err| err.to_string())?;
+        Ok(EngineCheckpoint {
+            token_count: R::checkpoint_position(&checkpoint),
+            #[cfg(test)]
+            allocated_bytes: R::checkpoint_allocated_bytes(&checkpoint),
+            inner: std::sync::Arc::new(checkpoint),
+        })
+    }
+
+    fn restore_checkpoint(&mut self, checkpoint: &EngineCheckpoint) -> Result<(), String> {
+        let restored = checkpoint
+            .inner
+            .downcast_ref::<R::Checkpoint>()
+            .ok_or_else(|| {
+                "checkpoint does not belong to this engine's loaded architecture".to_owned()
+            })?;
+        if R::checkpoint_position(restored) != checkpoint.token_count() {
+            return Err("checkpoint token count does not match inner payload".to_owned());
+        }
+        self.runner
+            .restore_checkpoint(self.model.weights_mut(), restored)
+            .map_err(|err| err.to_string())?;
+        self.pending_verify = None;
+        Ok(())
+    }
 }
 
 impl LoadedModel<dyn Qwen35Weights> for GgufCpuModel {
@@ -996,6 +1082,10 @@ impl LoadedModel<dyn Qwen35Weights> for GgufCpuModel {
     }
 
     fn weights_mut(&mut self) -> &mut (dyn Qwen35Weights + 'static) {
+        self
+    }
+
+    fn weights(&self) -> &(dyn Qwen35Weights + 'static) {
         self
     }
 
@@ -1184,6 +1274,10 @@ impl LoadedModel<dyn Qwen4WeightProvider> for Qwen4GgufModel {
     }
 
     fn weights_mut(&mut self) -> &mut (dyn Qwen4WeightProvider + 'static) {
+        self
+    }
+
+    fn weights(&self) -> &(dyn Qwen4WeightProvider + 'static) {
         self
     }
 
@@ -1636,6 +1730,10 @@ impl LoadedModel<dyn Glm5WeightProvider> for Glm5GgufModel {
         self
     }
 
+    fn weights(&self) -> &(dyn Glm5WeightProvider + 'static) {
+        self
+    }
+
     fn enable_call_trace(&mut self, _capacity: usize) -> Result<(), String> {
         Err(format!(
             "`--call-trace` is not supported for `{}` models",
@@ -2065,7 +2163,7 @@ pub(crate) mod tests {
     use fwe_formats::gguf_writer::{GgufKv, write_gguf};
     use fwe_formats::model_bundle::pack_qwen35_model_bundle;
     use fwe_runtime::cache::{HybridLayerCache, TrunkSnapshot};
-    use fwe_runtime::model::ModelError;
+    use fwe_runtime::model::{ModelError, Qwen35Checkpoint};
 
     use super::*;
 
@@ -2092,6 +2190,10 @@ pub(crate) mod tests {
 
         fn weights_mut(&mut self) -> &mut (dyn Qwen35Weights + 'static) {
             &mut self.0
+        }
+
+        fn weights(&self) -> &(dyn Qwen35Weights + 'static) {
+            &self.0
         }
 
         fn enable_call_trace(&mut self, _capacity: usize) -> Result<(), String> {
@@ -2254,6 +2356,36 @@ pub(crate) mod tests {
             snapshot: &TrunkSnapshot,
         ) -> Result<(), Self::Error> {
             self.0.restore_trunk(weights, snapshot)
+        }
+
+        type Checkpoint = Qwen35Checkpoint;
+
+        fn supports_checkpoints(&self, weights: &Self::Weights) -> bool {
+            self.0.supports_checkpoints(weights)
+        }
+
+        fn capture_checkpoint(
+            &self,
+            weights: &Self::Weights,
+            last_trunk_col: Option<usize>,
+        ) -> Result<Self::Checkpoint, Self::Error> {
+            self.0.capture_checkpoint(weights, last_trunk_col)
+        }
+
+        fn restore_checkpoint(
+            &mut self,
+            weights: &mut Self::Weights,
+            checkpoint: &Self::Checkpoint,
+        ) -> Result<(), Self::Error> {
+            self.0.restore_checkpoint(weights, checkpoint)
+        }
+
+        fn checkpoint_position(checkpoint: &Self::Checkpoint) -> usize {
+            Qwen35Runner::checkpoint_position(checkpoint)
+        }
+
+        fn checkpoint_allocated_bytes(checkpoint: &Self::Checkpoint) -> usize {
+            Qwen35Runner::checkpoint_allocated_bytes(checkpoint)
         }
     }
 
