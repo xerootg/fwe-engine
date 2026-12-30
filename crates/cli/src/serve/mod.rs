@@ -1424,8 +1424,22 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     )?;
     let order_id = serve_order_id(compute_placement);
     let arch_label = engine.arch_label();
-    let cache_key_order = order_id.clone().unwrap_or_else(|| "untracked".to_owned());
-    let model_weights_key = model_weights.clone();
+    let fpga_fingerprint = fpga_cfg
+        .as_ref()
+        .map(FpgaSplitConfig::placement_fingerprint);
+    let cache_key = disk_cache_compatibility_key(&DiskCacheKeyInputs {
+        arch_label,
+        model_weights: &model_weights,
+        order_id: order_id.as_deref(),
+        placement: compute_placement,
+        cpu_arch: std::env::consts::ARCH,
+        cpu_kernel: fwe_backend_cpu::active_cpu_kernel_label(),
+        gpu_vram_bytes,
+        accel_qsa: !no_cuda_qsa,
+        fpga_fingerprint: fpga_fingerprint.as_deref(),
+        resolved_kv,
+        use_mtp,
+    });
     let load_secs = t_load.elapsed().as_secs_f64();
 
     if use_mtp && !engine.has_mtp() {
@@ -1512,24 +1526,64 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         stop_token_ids,
         &slot_contexts_for_engine,
     )?;
-    if let Some(disk_settings) = disk_settings {
-        // The cache key follows everything a parked state cannot restore across: the
-        // architecture, the exact weights, the arithmetic order, the KV precision, and
-        // whether MTP draft weights are in play.
-        let cache_key = format!(
-            "{}|weights={model_weights_key}|order={cache_key_order}|kv={resolved_kv:?}|mtp={use_mtp}",
-            arch_label,
-        );
-        if let Some(disk) = PromptCacheDisk::open(DiskCacheConfig {
+    if let Some(disk_settings) = disk_settings
+        && let Some(disk) = PromptCacheDisk::open(DiskCacheConfig {
             settings: disk_settings,
             key: cache_key,
-        })? {
-            slot.set_disk_prompt_cache(disk);
-        }
+        })?
+    {
+        slot.set_disk_prompt_cache(disk);
     }
     run_slot_worker(&mut slot, &shared, &jobs);
-    slot.flush_prompt_cache_to_disk();
     Ok(())
+}
+
+/// Inputs determining whether two `fwe serve` instances produce bit-compatible sequence
+/// state on disk.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DiskCacheKeyInputs<'a> {
+    pub(super) arch_label: &'a str,
+    pub(super) model_weights: &'a str,
+    pub(super) order_id: Option<&'a str>,
+    pub(super) placement: ComputePlacement,
+    pub(super) cpu_arch: &'a str,
+    pub(super) cpu_kernel: &'a str,
+    pub(super) gpu_vram_bytes: u64,
+    pub(super) accel_qsa: bool,
+    pub(super) fpga_fingerprint: Option<&'a str>,
+    pub(super) resolved_kv: KvPrecision,
+    pub(super) use_mtp: bool,
+}
+
+/// Builds the on-disk prompt-cache compatibility key binding every persisted `FWED` file to
+/// the exact model architecture, weights digest, arithmetic order (the canonical
+/// [`ReferenceOrder`] when single-backend tracked, or a full placement and CPU-kernel
+/// fingerprint when untracked so cross-placement restores are refused), KV precision, and
+/// MTP draft-weight activation.
+pub(super) fn disk_cache_compatibility_key(inputs: &DiskCacheKeyInputs<'_>) -> String {
+    let DiskCacheKeyInputs {
+        arch_label,
+        model_weights,
+        order_id,
+        placement,
+        cpu_arch,
+        cpu_kernel,
+        gpu_vram_bytes,
+        accel_qsa,
+        fpga_fingerprint,
+        resolved_kv,
+        use_mtp,
+    } = *inputs;
+    let order_field = match order_id {
+        Some(id) => id.to_owned(),
+        None => format!(
+            "untracked(cpu={cpu_arch}/{cpu_kernel},placement={placement:?},gpu_vram={gpu_vram_bytes},accel_qsa={accel_qsa},fpga={})",
+            fpga_fingerprint.unwrap_or("none"),
+        ),
+    };
+    format!(
+        "{arch_label}|weights={model_weights}|order={order_field}|kv={resolved_kv:?}|mtp={use_mtp}"
+    )
 }
 
 /// Every token's raw byte piece, indexed by token id up to `vocab_size`: the grammar's

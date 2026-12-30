@@ -92,7 +92,14 @@ fn spill_round_trips_through_claim() -> Result<(), Box<dyn std::error::Error>> {
     disk.drain();
     assert_eq!(disk.len(), 1);
     assert_eq!(disk.seq_next(), 2);
-    assert_eq!(disk_files(dir.path(), ".bin")?.len(), 1);
+    let bin_files = disk_files(dir.path(), ".bin")?;
+    assert_eq!(bin_files.len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&bin_files[0])?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "published entry file must have 0600 mode");
+    }
     assert!(disk_files(dir.path(), ".tmp")?.is_empty());
 
     let mut claimed = disk.claim(1).ok_or("claim")?;
@@ -123,16 +130,26 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
     good.drain();
     drop(good);
 
-    // A legacy-format file ("LPCD", version 4).
-    let legacy = dir.path().join("pc-00000000000000ff.bin");
+    // A foreign-format file ("LPCD", version 4).
+    let foreign = dir.path().join("pc-00000000000000ff.bin");
     std::fs::write(
-        &legacy,
+        &foreign,
         0x4443504c_u32
             .to_le_bytes()
             .into_iter()
             .chain(4_u32.to_le_bytes())
             .collect::<Vec<u8>>(),
     )?;
+    // A valid-header file at sequence `u64::MAX` (`pc-ffffffffffffffff.bin`), which
+    // cannot advance `seq_next` without overflowing `u64` and must be rejected cleanly.
+    let max_seq_path = {
+        let mut writer =
+            EntryFileWriter::create(dir.path(), u64::MAX, "model-key", &[11, 12], 8, &[])?;
+        writer.write_blob(&[0_u8; 8])?;
+        writer.finish_body()?;
+        writer.publish()?;
+        entry_name(dir.path(), u64::MAX, ".bin")
+    };
     // A file written with another cache key (by hand, so no other cache may open here).
     let other = {
         let mut writer = EntryFileWriter::create(dir.path(), 2, "another-model", &[5, 6], 8, &[])?;
@@ -160,7 +177,16 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
 
     let disk = PromptCacheDisk::open(config(dir.path(), "model-key"))?.ok_or("locked")?;
     assert_eq!(disk.len(), 1, "only the valid entry indexes");
-    assert!(!legacy.exists(), "the legacy file is deleted");
+    assert_eq!(
+        disk.seq_next(),
+        2,
+        "overflowed u64::MAX file did not wrap seq_next"
+    );
+    assert!(!foreign.exists(), "the foreign-format file is deleted");
+    assert!(
+        !max_seq_path.exists(),
+        "the u64::MAX sequence file is deleted"
+    );
     assert!(!other.exists(), "the other-key file is deleted");
     assert!(!truncated.exists(), "the truncated file is deleted");
     assert!(
@@ -436,13 +462,6 @@ fn the_background_writer_indexes_queued_spills_in_sequence_order()
     assert_eq!(disk.len(), 3);
     assert_eq!(disk.seq_next(), 4);
     assert_eq!(disk_files(dir.path(), ".bin")?.len(), 3);
-    // A reserved sequence keeps the age order: the newest entry takes the highest seq.
-    let first = disk.reserve_seq(2);
-    disk.write_reserved(payload(&[9], 32, &[]), first + 1);
-    disk.write_reserved(payload(&[8], 32, &[]), first);
-    disk.drain();
-    assert_eq!(disk.len(), 5);
-    assert_eq!(disk.seq_next(), first + 2);
     Ok(())
 }
 
@@ -454,18 +473,27 @@ fn find_better_applies_the_slot_selection_rule() -> Result<(), Box<dyn std::erro
     disk.spill(payload(&[50, 51], 32, &[]));
     disk.drain();
     // An unrelated prompt matches nothing.
-    assert_eq!(disk.find_better(&[90, 91, 92], 4096, 0, -1.0), None);
+    assert_eq!(disk.find_better(&[90, 91, 92], 4096, 4, 0, -1.0), None);
     // A prompt equal to the entry reuses nothing (one token must remain).
-    assert_eq!(disk.find_better(&[10, 11, 12], 4096, 0, -1.0), None);
+    assert_eq!(disk.find_better(&[10, 11, 12], 4096, 4, 0, -1.0), None);
     // A continuing prompt matches, and a running best it does not beat hides it.
-    assert_eq!(disk.find_better(&[10, 11, 12, 99], 4096, 0, -1.0), Some(1));
     assert_eq!(
-        disk.find_better(&[10, 11, 12, 99], 4096, 3, 1.0),
+        disk.find_better(&[10, 11, 12, 99], 4096, 4, 0, -1.0),
+        Some(1)
+    );
+    assert_eq!(
+        disk.find_better(&[10, 11, 12, 99], 4096, 4, 3, 1.0),
         None,
         "the slot's whole-prefix state beats the tied entry"
     );
+    // Tied `f_keep == 1.0` with strictly MORE reusable tokens (`3 > 2`) DOES upgrade!
+    assert_eq!(
+        disk.find_better(&[10, 11, 12, 99], 4096, 4, 2, 1.0),
+        Some(1),
+        "equal f_keep (1.0 >= 1.0) with larger reusable count (3 > 2) upgrades"
+    );
     // An entry the slot could never hold is skipped.
-    assert_eq!(disk.find_better(&[10, 11, 12, 99], 2, 0, -1.0), None);
+    assert_eq!(disk.find_better(&[10, 11, 12, 99], 2, 4, 0, -1.0), None);
     Ok(())
 }
 
@@ -681,19 +709,23 @@ fn find_better_claim_better_floor_errors_and_queue_erasure_cover_edges()
     let p24: Vec<u32> = hundred[..24].iter().copied().chain([999]).collect();
     let p25: Vec<u32> = hundred[..25].iter().copied().chain([999]).collect();
     let p60: Vec<u32> = hundred[..60].iter().copied().chain([999]).collect();
-    assert_eq!(disk.find_better(&p24, 4096, 0, -1.0), None, "0.24 < 0.25");
     assert_eq!(
-        disk.find_better(&p25, 100, 0, -1.0),
+        disk.find_better(&p24, 4096, 8, 0, -1.0),
+        None,
+        "0.24 < 0.25"
+    );
+    assert_eq!(
+        disk.find_better(&p25, 100, 8, 0, -1.0),
         Some(1),
         "exact slot_n_ctx fits"
     );
     assert_eq!(
-        disk.find_better(&p25, 99, 0, -1.0),
+        disk.find_better(&p25, 99, 8, 0, -1.0),
         None,
         "one below entry len skipped"
     );
     assert_eq!(
-        disk.find_better(&p60, 4096, 4, 1.0),
+        disk.find_better(&p60, 4096, 8, 4, 1.0),
         None,
         "f_keep 0.60 loses to whole-prefix f_keep 1.0 even with 60 > 4 reusable tokens"
     );
@@ -706,7 +738,7 @@ fn find_better_claim_better_floor_errors_and_queue_erasure_cover_edges()
     tie_disk.spill(payload(&[1, 2, 3, 9, 10], 32, &[]));
     tie_disk.drain();
     assert_eq!(
-        tie_disk.find_better(&[1, 2, 3, 4], 4096, 0, -1.0),
+        tie_disk.find_better(&[1, 2, 3, 4], 4096, 8, 0, -1.0),
         Some(1),
         "ties on reusable and f_keep keep the older entry"
     );
@@ -717,7 +749,7 @@ fn find_better_claim_better_floor_errors_and_queue_erasure_cover_edges()
     seq3_bytes[0] ^= 0xFF;
     std::fs::write(&seq3_path, seq3_bytes)?;
     let fallback = tie_disk
-        .claim_better(&[1, 2, 3, 9, 10, 11], 4096, 0, -1.0)
+        .claim_better(&[1, 2, 3, 9, 10, 11], 4096, 8, 0, -1.0)
         .ok_or("claim_better must skip corrupt seq 3 and claim seq 1")?;
     assert_eq!(fallback.tokens(), &[1, 2, 3, 70]);
     assert!(
@@ -797,5 +829,373 @@ fn find_better_claim_better_floor_errors_and_queue_erasure_cover_edges()
     assert_eq!(q_disk.len(), 1);
     assert!(q_disk.has_prompt(&[9, 9]));
     assert!(!q_disk.has_prompt(&[1, 2]));
+    Ok(())
+}
+
+#[test]
+fn header_digest_duplicate_checkpoints_end_magic_and_publish_erasure_are_enforced()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Flipping a bit inside the header's token array (keeping file size, magic, version,
+    //    key, counts, and checkpoint table intact) MUST fail header blake3 verification on
+    //    both `claim()` and `PromptCacheDisk::open()`.
+    let dir = tempfile::tempdir()?;
+    let key = "model-key";
+    let disk = PromptCacheDisk::open(config(dir.path(), key))?.ok_or("locked")?;
+    disk.spill(payload(&[10, 20, 30, 40], 32, &[]));
+    disk.drain();
+    let seq1_path = entry_name(dir.path(), 1, ".bin");
+    let token_byte_offset = 4 + 4 + 4 + key.len() + 8 + 8 + 4 + 2 * 4; // inside token `30`
+    let mut tampered_tokens = std::fs::read(&seq1_path)?;
+    tampered_tokens[token_byte_offset] ^= 0x01;
+    std::fs::write(&seq1_path, &tampered_tokens)?;
+    assert!(
+        disk.claim(1).is_none(),
+        "token bit-flip must fail header blake3 check on claim"
+    );
+    assert!(!seq1_path.exists(), "forged-token file unlinked on claim");
+    drop(disk);
+
+    std::fs::write(&seq1_path, &tampered_tokens)?;
+    let reopened = PromptCacheDisk::open(config(dir.path(), key))?.ok_or("locked")?;
+    assert_eq!(
+        reopened.len(),
+        0,
+        "token bit-flip must fail header blake3 check on startup index"
+    );
+    assert!(!seq1_path.exists(), "forged-token file deleted on index");
+    drop(reopened);
+
+    // 2. A crafted `FWED` v1 file with duplicate checkpoint `token_count` (`[2, 2]`), valid
+    //    exact file size, and valid header + blob blake3 digests MUST be rejected by
+    //    `read_header`'s strictly ascending checkpoint rule.
+    let dup_path = entry_name(dir.path(), 2, ".bin");
+    {
+        let mut raw_header = Vec::new();
+        raw_header.extend_from_slice(&MAGIC);
+        raw_header.extend_from_slice(&VERSION.to_le_bytes());
+        raw_header.extend_from_slice(&(u32::try_from(key.len())?).to_le_bytes());
+        raw_header.extend_from_slice(key.as_bytes());
+        raw_header.extend_from_slice(&4_u64.to_le_bytes()); // n_tokens = 4
+        raw_header.extend_from_slice(&16_u64.to_le_bytes()); // state_size = 16
+        raw_header.extend_from_slice(&2_u32.to_le_bytes()); // n_ckpts = 2
+        for dup_count in [2_u64, 2_u64] {
+            raw_header.extend_from_slice(&dup_count.to_le_bytes());
+            raw_header.extend_from_slice(&4_u64.to_le_bytes());
+        }
+        for tok in [1_u32, 2, 3, 4] {
+            raw_header.extend_from_slice(&tok.to_le_bytes());
+        }
+        let hdr_digest = blake3::hash(&raw_header);
+        let state_blob = [0xAA_u8; 16];
+        let ckpt_blob = [0xCC_u8; 4];
+        let mut file_bytes = raw_header;
+        file_bytes.extend_from_slice(hdr_digest.as_bytes());
+        file_bytes.extend_from_slice(&state_blob);
+        file_bytes.extend_from_slice(blake3::hash(&state_blob).as_bytes());
+        for _ in 0..2 {
+            file_bytes.extend_from_slice(&ckpt_blob);
+            file_bytes.extend_from_slice(blake3::hash(&ckpt_blob).as_bytes());
+        }
+        file_bytes.extend_from_slice(&END_MAGIC);
+        std::fs::write(&dup_path, file_bytes)?;
+    }
+    let reopened = PromptCacheDisk::open(config(dir.path(), key))?.ok_or("locked")?;
+    assert_eq!(
+        reopened.len(),
+        0,
+        "duplicate checkpoint token_count in crafted file must be rejected"
+    );
+    assert!(!dup_path.exists());
+
+    // 3. Corrupting the trailing `PEND` magic makes `ClaimedEntry::finish()` fail.
+    reopened.spill(payload(&[1, 2, 3], 32, &[]));
+    reopened.drain();
+    let pend_path = entry_name(dir.path(), 1, ".bin");
+    let mut pend_bytes = std::fs::read(&pend_path)?;
+    let last_idx = pend_bytes.len() - 1;
+    pend_bytes[last_idx] ^= 0xFF;
+    std::fs::write(&pend_path, pend_bytes)?;
+    let mut claimed = reopened.claim(1).ok_or("claim valid header")?;
+    let _ = claimed.read_state(&mut collect)?;
+    let pend_err = claimed
+        .finish()
+        .err()
+        .ok_or("corrupt PEND must fail ClaimedEntry::finish")?;
+    assert!(
+        pend_err.contains("trailing magic mismatch"),
+        "expected trailing magic mismatch, got: {pend_err}"
+    );
+    drop(claimed);
+
+    // 4. Publishing a longer entry erases its superseded shorter prefix on both `spill`
+    //    and `StreamLease::finish`, and `claim()` unlinks a vanished/unopenable file path.
+    reopened.spill(payload(&[1, 2], 32, &[]));
+    reopened.drain();
+    let short_spill_seq = reopened.seq_next() - 1;
+    assert!(entry_name(dir.path(), short_spill_seq, ".bin").is_file());
+    reopened.spill(payload(&[1, 2, 3, 4], 32, &[]));
+    reopened.drain();
+    assert_eq!(
+        reopened.len(),
+        1,
+        "longer spill erased shorter indexed prefix"
+    );
+    assert!(!entry_name(dir.path(), short_spill_seq, ".bin").exists());
+
+    let mut s1 = reopened.begin_stream(&[50, 51], 16, &[])?.ok_or("s1")?;
+    s1.blob_sink().write_all(&[0x11_u8; 16])?;
+    s1.end_blob()?;
+    s1.finish()?;
+    let short_stream_seq = reopened.seq_next() - 1;
+    let mut s2 = reopened
+        .begin_stream(&[50, 51, 52, 53], 16, &[])?
+        .ok_or("s2")?;
+    s2.blob_sink().write_all(&[0x22_u8; 16])?;
+    s2.end_blob()?;
+    s2.finish()?;
+    assert_eq!(
+        reopened.len(),
+        2,
+        "longer streamed entry erased shorter streamed prefix"
+    );
+    assert!(!entry_name(dir.path(), short_stream_seq, ".bin").exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Make the surviving entry unreadable (0000) when running unprivileged so
+        // `File::open` fails inside `claim()` and verify `claim()` still unlinks it.
+        let latest_seq = reopened.seq_next() - 1;
+        let latest_path = entry_name(dir.path(), latest_seq, ".bin");
+        std::fs::set_permissions(&latest_path, std::fs::Permissions::from_mode(0o000))?;
+        if std::fs::File::open(&latest_path).is_err() {
+            assert!(reopened.claim(latest_seq).is_none());
+            assert!(
+                !latest_path.exists(),
+                "unopenable entry file unlinked when removed from index"
+            );
+        } else {
+            std::fs::set_permissions(&latest_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn checkpoint_cap_strict_prefix_floor_boundaries_and_writer_queue_bounds_hold()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // 1. Checkpoint strict-prefix (`k < prompt.len()`) and `max_checkpoints` cap:
+    //    - Entry `[1, 2, 3, 4, 90, 91]` with checkpoint `[4]` MUST NOT match prompt
+    //      `[1, 2, 3, 4]` (zero tokens left to evaluate).
+    //    - Entry `[1, 2, 3, 4, 5, 6, 7, 8]` with checkpoints `[3, 6]`: diverging prompt
+    //      `[1, 2, 3, 99]` matches checkpoint `3` when `max_checkpoints >= 2`, but NOT when
+    //      `max_checkpoints == 1` (only newest checkpoint `6` survives on restore) or `0`
+    //      (checkpoints disabled, where whole-entry continuation still matches).
+    let ckpt_dir = tempfile::tempdir()?;
+    let ckpt_disk = PromptCacheDisk::open(config(ckpt_dir.path(), "model-key"))?.ok_or("locked")?;
+    ckpt_disk.spill(payload(&[1, 2, 3, 4, 90, 91], 32, &[4]));
+    ckpt_disk.drain();
+    assert_eq!(
+        ckpt_disk.find_better(&[1, 2, 3, 4], 4096, 4, 0, -1.0),
+        None,
+        "checkpoint equal to prompt length leaves zero tokens to evaluate and must be skipped"
+    );
+    assert_eq!(
+        ckpt_disk.find_better(&[1, 2, 3, 4, 99], 4096, 4, 0, -1.0),
+        Some(1)
+    );
+
+    let cap_dir = tempfile::tempdir()?;
+    let cap_disk = PromptCacheDisk::open(config(cap_dir.path(), "model-key"))?.ok_or("locked")?;
+    cap_disk.spill(payload(&[1, 2, 3, 4, 5, 6, 7, 8], 32, &[3, 6]));
+    cap_disk.drain();
+    assert_eq!(
+        cap_disk.find_better(&[1, 2, 3, 99], 4096, 2, 0, -1.0),
+        Some(1),
+        "max_checkpoints = 2 keeps older checkpoint 3"
+    );
+    assert_eq!(
+        cap_disk.find_better(&[1, 2, 3, 99], 4096, 1, 0, -1.0),
+        None,
+        "max_checkpoints = 1 keeps only newest checkpoint 6, skipping older checkpoint 3"
+    );
+    assert_eq!(
+        cap_disk.find_better(&[1, 2, 3, 4, 5, 6, 99], 4096, 0, 0, -1.0),
+        None,
+        "max_checkpoints = 0 ignores checkpoint-only matches"
+    );
+    assert_eq!(
+        cap_disk.find_better(&[1, 2, 3, 4, 5, 6, 7, 8, 99], 4096, 0, 0, -1.0),
+        Some(1),
+        "max_checkpoints = 0 still matches whole-entry continuations"
+    );
+
+    // 2. Exact free-space eviction (`freed < need`) and re-check (`<`) boundaries:
+    //    `capacity = 10_000`, `min_free_pct = 20.0` -> `floor = 2_000`.
+    //    With two entries of size `s` indexed, a third entry of size `s` seeing
+    //    `available = 2_000` needs `need = s`, so evicting ONE entry (`freed == s == need`)
+    //    MUST stop without evicting entry 2, and a re-check seeing `available = 2_000 + s`
+    //    (`== size_new + floor`) MUST pass.
+    let floor_dir = tempfile::tempdir()?;
+    let s = expected_file_size("model-key", &[1], 64, &[]).ok_or("s")?;
+    let mut floor_disk = PromptCacheDisk::open(DiskCacheConfig {
+        settings: floor_settings(floor_dir.path(), 20.0),
+        key: "model-key".to_owned(),
+    })?
+    .ok_or("locked")?;
+    floor_disk.set_space_probe_for_test(space_probe(Arc::new(Mutex::new(VecDeque::new()))))?;
+    floor_disk.spill(payload(&[1], 64, &[]));
+    floor_disk.spill(payload(&[2], 64, &[]));
+    floor_disk.drain();
+    assert_eq!(floor_disk.len(), 2);
+
+    floor_disk.set_space_probe_for_test(space_probe(Arc::new(Mutex::new(
+        vec![
+            FsSpace {
+                capacity_bytes: 10_000,
+                available_bytes: 2_000,
+            },
+            FsSpace {
+                capacity_bytes: 10_000,
+                available_bytes: 2_000 + s,
+            },
+        ]
+        .into(),
+    ))))?;
+    floor_disk.spill(payload(&[3], 64, &[]));
+    floor_disk.drain();
+    assert_eq!(
+        floor_disk.len(),
+        2,
+        "evicting seq 1 satisfied freed == need without evicting seq 2, and exact re-check passed"
+    );
+    assert!(!entry_name(floor_dir.path(), 1, ".bin").exists());
+    assert!(entry_name(floor_dir.path(), 2, ".bin").is_file());
+    assert!(entry_name(floor_dir.path(), 3, ".bin").is_file());
+
+    // 3. In-flight `erase_prefixes` cancellation, exact `queue_max = 1` backpressure, and
+    //    `begin_stream` draining an in-flight background write first.
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let pause_calls = Arc::new(Mutex::new(0usize));
+    let q_dir = tempfile::tempdir()?;
+    let q_disk = Arc::new(
+        PromptCacheDisk::open_with_space_for_test(
+            DiskCacheConfig {
+                settings: settings(q_dir.path(), 0, 1),
+                key: "model-key".to_owned(),
+            },
+            {
+                let pause_calls = Arc::clone(&pause_calls);
+                let release_rx = Arc::clone(&release_rx);
+                Arc::new(move |_| {
+                    let nth = {
+                        let mut n = pause_calls.lock().unwrap_or_else(|p| p.into_inner());
+                        *n += 1;
+                        *n
+                    };
+                    if nth <= 3 {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .recv_timeout(Duration::from_secs(5));
+                    }
+                    Ok(FsSpace {
+                        capacity_bytes: 1 << 30,
+                        available_bytes: 1 << 30,
+                    })
+                })
+            },
+        )?
+        .ok_or("locked")?,
+    );
+
+    // (a) In-flight write `[1, 2]` superseded by `erase_prefixes(&[1, 2, 3])` while paused:
+    q_disk.spill(payload(&[1, 2], 32, &[]));
+    entered_rx.recv_timeout(Duration::from_secs(5))?;
+    q_disk.erase_prefixes(&[1, 2, 3]);
+    release_tx.send(())?;
+    q_disk.drain();
+    assert_eq!(
+        q_disk.len(),
+        0,
+        "in-flight background write superseded by erase_prefixes must be unlinked and dropped"
+    );
+    assert!(disk_files(q_dir.path(), ".bin")?.is_empty());
+
+    // (b) `queue_max = 1`: while `[10]` is paused in-flight (`nth == 2`), `[20]` fills the
+    //     1-slot queue immediately, and `[30]` blocks until `[10]` is released.
+    q_disk.spill(payload(&[10], 32, &[]));
+    entered_rx.recv_timeout(Duration::from_secs(5))?;
+    q_disk.spill(payload(&[20], 32, &[]));
+    let third_returned = Arc::new(AtomicBool::new(false));
+    let third_thread = std::thread::spawn({
+        let q_disk = Arc::clone(&q_disk);
+        let third_returned = Arc::clone(&third_returned);
+        move || {
+            q_disk.spill(payload(&[30], 32, &[]));
+            third_returned.store(true, Ordering::Release);
+        }
+    });
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(
+        !third_returned.load(Ordering::Acquire),
+        "third spill must block while queue_max == 1 is full"
+    );
+    // Release `[10]` (`nth == 2`) and `[20]` (`nth == 3`); `[30]` (`nth == 4`) runs unpaused.
+    release_tx.send(())?;
+    entered_rx.recv_timeout(Duration::from_secs(5))?;
+    release_tx.send(())?;
+    third_thread
+        .join()
+        .map_err(|_| "third spill thread panicked")?;
+    q_disk.drain();
+    assert_eq!(q_disk.len(), 3);
+
+    // (c) `begin_stream` drains an in-flight background write before checking `entries`:
+    let (s_enter_tx, s_enter_rx) = mpsc::channel::<()>();
+    let (s_rel_tx, s_rel_rx) = mpsc::channel::<()>();
+    let s_rel_rx = Arc::new(Mutex::new(s_rel_rx));
+    let s_first = Arc::new(AtomicBool::new(true));
+    let s_dir = tempfile::tempdir()?;
+    let s_disk = PromptCacheDisk::open_with_space_for_test(
+        DiskCacheConfig {
+            settings: settings(s_dir.path(), 0, 1),
+            key: "model-key".to_owned(),
+        },
+        Arc::new(move |_| {
+            if s_first.swap(false, Ordering::AcqRel) {
+                let _ = s_enter_tx.send(());
+                let _ = s_rel_rx
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .recv_timeout(Duration::from_secs(5));
+            }
+            Ok(FsSpace {
+                capacity_bytes: 1 << 30,
+                available_bytes: 1 << 30,
+            })
+        }),
+    )?
+    .ok_or("locked")?;
+    s_disk.spill(payload(&[7, 8, 9], 32, &[]));
+    s_enter_rx.recv_timeout(Duration::from_secs(5))?;
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = s_rel_tx.send(());
+    });
+    let stream_lease = s_disk.begin_stream(&[7, 8], 32, &[])?;
+    releaser.join().map_err(|_| "releaser panicked")?;
+    assert!(
+        stream_lease.is_none(),
+        "begin_stream must drain the in-flight [7, 8, 9] write first and skip prefix [7, 8]"
+    );
+    assert_eq!(s_disk.len(), 1);
     Ok(())
 }

@@ -594,17 +594,21 @@ and `LLAMA_PROMPT_CACHE_DISK*` environment fallbacks) adds a persistent disk tie
 behind the RAM cache:
 
 - Entries evicted from a bounded RAM cache spill into one `pc-<16hex>.bin` file per
-  conversation under an exclusively locked cache directory (`<dir>/.lock`); entries
-  that exceed `--cache-ram` (or all entries when `--cache-ram 0`) park straight to
-  disk, streaming states at or above `--cache-disk-stream-mib` (default `1024`)
-  directly from the live slot without holding a full-state copy in RAM.
-- Startup indexing removes unfinished `.tmp` files and any `pc-*.bin` whose header or
-  model-compatibility key (architecture, weights digest, arithmetic order, KV
+  conversation (`0600` files inside a `0700` directory) under an exclusively locked
+  cache directory (`<dir>/.lock`); entries that exceed `--cache-ram` (or all entries
+  when `--cache-ram 0`) park straight to disk, streaming states at or above
+  `--cache-disk-stream-mib` (default `1024`) directly from the live slot without
+  holding a full-state copy in RAM.
+- Startup indexing removes unfinished `.tmp` files and any `pc-*.bin` whose header,
+  sequence number, or model-compatibility key (architecture, weights digest,
+  canonical `ReferenceOrder` or full placement/SIMD fingerprint when untracked, KV
   precision, and MTP configuration) fails verification, then trims oldest-first to
-  the byte cap. Writes enforce both `--cache-disk-mib` (`0` = uncapped) and the
-  filesystem free-space floor (`--cache-disk-min-free-pct`, default `20`). On worker
-  exit, resident RAM entries flush to disk with sequence numbers preserving their
-  oldest-to-newest age order across restarts.
+  the byte cap. Writes enforce both `--cache-disk-mib` (default `0`, uncapped) and
+  the filesystem free-space floor (`--cache-disk-min-free-pct`, default `20`), with a
+  bounded background writer queue (`--cache-disk-queue`, default `8`, `0` =
+  synchronous); negative or malformed environment values fail startup before model
+  load. Entries written to disk persist across server restarts (conversations still
+  resident in slots or in the RAM tier remain in-memory only).
 
 Both tiers are invisible to this document: `schema_version` stays `5` and every slot
 keeps reporting `reuse: "full_resident_prefix"` about its own resident state only —
@@ -631,5 +635,6 @@ scheduler rules, not signal changes:
   turn restores them).
 
 A parked RAM or disk entry whose bytes fail validation on restore (corruption, digest
-mismatch, geometry change) deletes any bad disk file, resets the slot, retries the
-lookup once if another cached entry matches, and otherwise completes via cold prefill.
+mismatch, geometry change) deletes any bad disk file, resets the slot, keeps trying
+any remaining matching RAM or disk candidates, and otherwise completes via cold
+prefill.

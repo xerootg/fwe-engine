@@ -40,6 +40,19 @@ pub const REFERENCE_ORDER: ReferenceOrder = ReferenceOrder::GgmlCpuNeon;
 /// Default worker thread count targeting DDR5 bandwidth saturation on workstation P-cores.
 pub const DEFAULT_CPU_THREADS: usize = 8;
 
+/// Returns a short compile- and runtime-resolved label identifying the active host CPU
+/// reduction kernel (`"neon"`, `"avx2-fma"`, or `"scalar"`) for cache compatibility keys.
+#[must_use]
+pub fn active_cpu_kernel_label() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "neon"
+    } else if has_avx2_fma() {
+        "avx2-fma"
+    } else {
+        "scalar"
+    }
+}
+
 /// Quantized 3D MoE expert projection (`[in_dim, out_dim, num_experts]`) slice view.
 #[derive(Debug, Clone, Copy)]
 pub enum MoeExpertMatrix<'a> {

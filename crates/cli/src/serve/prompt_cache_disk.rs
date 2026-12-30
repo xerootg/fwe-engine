@@ -84,14 +84,21 @@ struct DiskEntryMeta {
 }
 
 impl DiskEntryMeta {
-    /// The longest strict-prefix match of `prompt` against this entry: the whole entry when
-    /// the prompt continues it (at least one prompt token left to evaluate), otherwise the
-    /// entry's largest checkpointed prefix — the same rule a RAM entry applies.
-    fn reusable_for_prompt(&self, prompt: &[u32]) -> usize {
+    /// The longest strict-prefix match of `prompt` against this entry when the restoring
+    /// slot retains at most `max_checkpoints` newest checkpoints: the whole entry when
+    /// `prompt` continues it (leaving at least one prompt token to evaluate), otherwise the
+    /// largest matching checkpoint among the `max_checkpoints` newest serialized checkpoints.
+    fn reusable_for_prompt(&self, prompt: &[u32], max_checkpoints: usize) -> usize {
         if self.tokens.len() < prompt.len() && prompt.starts_with(&self.tokens) {
             self.tokens.len()
+        } else if max_checkpoints == 0 {
+            0
         } else {
-            self.checkpoint_lengths
+            let keep_from = self
+                .checkpoint_lengths
+                .len()
+                .saturating_sub(max_checkpoints);
+            self.checkpoint_lengths[keep_from..]
                 .iter()
                 .rev()
                 .find(|&&k| k < prompt.len() && prompt.starts_with(&self.tokens[..k]))
@@ -174,7 +181,6 @@ impl DiskShared {
     /// oldest entries until the new entry fits the cap, then — once — until the free-space
     /// floor holds. Returns `false` when there is still no room.
     fn make_room(&self, size_new: u64) -> bool {
-        let mut core = lock_core(self);
         if self.limit_bytes > 0 {
             if size_new > self.limit_bytes {
                 eprintln!(
@@ -182,6 +188,7 @@ impl DiskShared {
                 );
                 return false;
             }
+            let mut core = lock_core(self);
             while !core.entries.is_empty()
                 && core.total_bytes.saturating_add(size_new) > self.limit_bytes
             {
@@ -202,10 +209,13 @@ impl DiskShared {
         // Free what the index sizes say is needed, once: some file systems show freed
         // space late.
         let need = size_new as f64 + floor - space.available_bytes as f64;
-        let mut freed = 0.0_f64;
-        while !core.entries.is_empty() && freed < need {
-            freed += core.entries.front().map_or(0.0, |e| e.size_bytes as f64);
-            evict_oldest(&mut core);
+        {
+            let mut core = lock_core(self);
+            let mut freed = 0.0_f64;
+            while !core.entries.is_empty() && freed < need {
+                freed += core.entries.front().map_or(0.0, |e| e.size_bytes as f64);
+                evict_oldest(&mut core);
+            }
         }
         let Ok(space) = (self.space)(&self.dir) else {
             eprintln!(
@@ -224,20 +234,20 @@ impl DiskShared {
         true
     }
 
-    /// Reserves `n` sequence numbers and returns the first.
-    fn reserve_seq(&self, n: usize) -> u64 {
+    /// Allocates the next sequence number (`None` if the 64-bit sequence counter is
+    /// exhausted, refusing reuse rather than wrapping or colliding filenames).
+    fn next_seq(&self) -> Option<u64> {
         let mut core = lock_core(self);
-        let first = core.seq_next;
-        core.seq_next = core
-            .seq_next
-            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        first
+        let next = core.seq_next.checked_add(1)?;
+        let seq = core.seq_next;
+        core.seq_next = next;
+        Some(seq)
     }
 
-    /// Writes one serialized entry file and indexes it (erasing the strict prefixes the
-    /// new entry supersedes). `seq_req` is a sequence reserved ahead of time; `None`
-    /// reserves the next one. A failed write only logs, the entry is dropped.
-    fn write_file(&self, payload: &DiskSpillPayload, seq_req: Option<u64>) -> bool {
+    /// Writes one serialized entry file and returns its index metadata without inserting it
+    /// yet (so the background writer can check whether `erase_prefixes` superseded the
+    /// entry while it was writing). A failed write only logs and returns `None`.
+    fn stage_and_publish(&self, payload: &DiskSpillPayload) -> Option<DiskEntryMeta> {
         {
             let core = lock_core(self);
             if core
@@ -245,7 +255,7 @@ impl DiskShared {
                 .iter()
                 .any(|entry| entry.tokens.starts_with(&payload.tokens))
             {
-                return false;
+                return None;
             }
         }
         let checkpoints: Vec<(usize, u64)> = payload
@@ -258,14 +268,14 @@ impl DiskShared {
             expected_file_size(&self.key, &payload.tokens, state_size, &checkpoints)
         else {
             eprintln!("prompt cache disk: entry exceeds the file-format bounds, dropped");
-            return false;
+            return None;
         };
         if !self.make_room(expected) {
-            return false;
+            return None;
         }
-        let seq = match seq_req {
-            Some(seq) => seq,
-            None => self.reserve_seq(1),
+        let Some(seq) = self.next_seq() else {
+            eprintln!("prompt cache disk: sequence space exhausted, entry dropped");
+            return None;
         };
         let mut writer = match EntryFileWriter::create(
             &self.dir,
@@ -278,7 +288,7 @@ impl DiskShared {
             Ok(writer) => writer,
             Err(err) => {
                 eprintln!("prompt cache disk: write failed: {err}, entry dropped");
-                return false;
+                return None;
             }
         };
         let written = (|| -> Result<(), String> {
@@ -290,14 +300,21 @@ impl DiskShared {
         })();
         if let Err(err) = written {
             eprintln!("prompt cache disk: write failed: {err}, entry dropped");
-            return false;
+            return None;
         }
-        let meta = match writer.publish() {
-            Ok(meta) => meta,
+        match writer.publish() {
+            Ok(meta) => Some(meta),
             Err(err) => {
                 eprintln!("prompt cache disk: write failed: {err}, entry dropped");
-                return false;
+                None
             }
+        }
+    }
+
+    /// Writes one serialized entry file and indexes it synchronously.
+    fn write_file(&self, payload: &DiskSpillPayload) -> bool {
+        let Some(meta) = self.stage_and_publish(payload) else {
+            return false;
         };
         self.insert_entry(meta);
         true
@@ -310,6 +327,20 @@ impl DiskShared {
         let pos = core.entries.partition_point(|entry| entry.seq < meta.seq);
         core.total_bytes = core.total_bytes.saturating_add(meta.size_bytes);
         core.entries.insert(pos, meta);
+    }
+
+    /// Removes and unlinks entry `seq` if it is still in the index (used when an in-flight
+    /// background write was canceled by [`PromptCacheDisk::erase_prefixes`]).
+    fn remove_seq(&self, seq: u64) {
+        let mut core = lock_core(self);
+        let Some(pos) = core.entries.iter().position(|entry| entry.seq == seq) else {
+            return;
+        };
+        if let Some(meta) = core.entries.remove(pos) {
+            core.total_bytes = core.total_bytes.saturating_sub(meta.size_bytes);
+            drop(core);
+            let _ = fs::remove_file(meta.path);
+        }
     }
 
     /// Validates and indexes every entry file on startup: leftover staged files are
@@ -368,7 +399,16 @@ impl DiskShared {
         found.sort_by_key(|meta| meta.seq);
         let mut core = lock_core(self);
         for meta in found {
-            core.seq_next = core.seq_next.max(meta.seq + 1);
+            let Some(next_seq) = meta.seq.checked_add(1) else {
+                eprintln!(
+                    "prompt cache disk: deleting {} (sequence overflow)",
+                    meta.path.display()
+                );
+                let _ = fs::remove_file(&meta.path);
+                n_bad += 1;
+                continue;
+            };
+            core.seq_next = core.seq_next.max(next_seq);
             core.total_bytes = core.total_bytes.saturating_add(meta.size_bytes);
             core.entries.push_back(meta);
         }
@@ -415,6 +455,41 @@ fn entry_name(dir: &Path, seq: u64, ext: &str) -> PathBuf {
     dir.join(format!("pc-{seq:016x}{ext}"))
 }
 
+/// Shared `FWED` v1 byte-layout sum for a validated checkpoint table: header fields,
+/// header digest, state blob + digest, each checkpoint blob + digest, and `PEND`.
+fn fwed_layout_size(
+    key_len: usize,
+    n_tokens: u64,
+    state_size: u64,
+    checkpoint_sizes: impl IntoIterator<Item = u64>,
+    n_ckpts: usize,
+) -> Option<u64> {
+    if key_len > MAX_KEY_BYTES
+        || n_tokens == 0
+        || n_tokens > MAX_TOKENS
+        || n_ckpts > MAX_CHECKPOINTS
+        || state_size == 0
+    {
+        return None;
+    }
+    let header_body = (4_u64 + 4 + 4)
+        .checked_add(u64::try_from(key_len).ok()?)?
+        .checked_add(8 + 8 + 4)?
+        .checked_add(u64::try_from(n_ckpts).ok()?.checked_mul(16)?)?
+        .checked_add(n_tokens.checked_mul(4)?)?;
+    let mut size = header_body
+        .checked_add(DIGEST_LEN)?
+        .checked_add(state_size)?
+        .checked_add(DIGEST_LEN)?;
+    for ckpt_size in checkpoint_sizes {
+        if ckpt_size == 0 {
+            return None;
+        }
+        size = size.checked_add(ckpt_size)?.checked_add(DIGEST_LEN)?;
+    }
+    size.checked_add(4)
+}
+
 /// The file size a header with these fields asks for: the header bytes (through the header
 /// hash) plus each blob and its digest plus the trailing magic, in checked arithmetic.
 /// `None` when the fields exceed the format's bounds.
@@ -424,14 +499,6 @@ fn expected_file_size(
     state_size: u64,
     checkpoints: &[(usize, u64)],
 ) -> Option<u64> {
-    if key.len() > MAX_KEY_BYTES
-        || tokens.is_empty()
-        || u64::try_from(tokens.len()).ok()? > MAX_TOKENS
-        || checkpoints.len() > MAX_CHECKPOINTS
-        || state_size == 0
-    {
-        return None;
-    }
     let mut prev_count = 0usize;
     for &(count, size) in checkpoints {
         if count == 0 || count > tokens.len() || count <= prev_count || size == 0 {
@@ -439,18 +506,13 @@ fn expected_file_size(
         }
         prev_count = count;
     }
-    let mut size = (4_u64 + 4 + 4)
-        .checked_add(key.len() as u64)?
-        .checked_add(8 + 8 + 4)?
-        .checked_add(u64::try_from(checkpoints.len()).ok()?.checked_mul(16)?)?
-        .checked_add(u64::try_from(tokens.len()).ok()?.checked_mul(4)?)?
-        .checked_add(DIGEST_LEN)?
-        .checked_add(state_size)?
-        .checked_add(DIGEST_LEN)?;
-    for &(_, ckpt_size) in checkpoints {
-        size = size.checked_add(ckpt_size)?.checked_add(DIGEST_LEN)?;
-    }
-    size.checked_add(4)
+    fwed_layout_size(
+        key.len(),
+        u64::try_from(tokens.len()).ok()?,
+        state_size,
+        checkpoints.iter().map(|&(_, size)| size),
+        checkpoints.len(),
+    )
 }
 
 /// A verified file header: everything the index and the restore need, derived from the file
@@ -532,28 +594,18 @@ fn read_header(file: &mut File, key: &str, file_len: u64) -> Result<VerifiedHead
         checkpoint_lengths.push(usize::try_from(token_count).map_err(|_| ())?);
         checkpoint_sizes.push(ckpt_size);
     }
-    let tokens_byte_len = n_tokens.checked_mul(4).ok_or(())?;
-    let header_body_len = (4_u64 + 4 + 4)
-        .checked_add(key_len as u64)
-        .and_then(|len| len.checked_add(8 + 8 + 4))
-        .and_then(|len| len.checked_add((n_ckpts as u64).checked_mul(16)?))
-        .and_then(|len| len.checked_add(tokens_byte_len))
-        .ok_or(())?;
-    let mut expected_size = header_body_len
-        .checked_add(DIGEST_LEN)
-        .and_then(|len| len.checked_add(state_size))
-        .and_then(|len| len.checked_add(DIGEST_LEN))
-        .ok_or(())?;
-    for &size in &checkpoint_sizes {
-        expected_size = expected_size
-            .checked_add(size)
-            .and_then(|len| len.checked_add(DIGEST_LEN))
-            .ok_or(())?;
-    }
-    let expected_size = expected_size.checked_add(4).ok_or(())?;
+    let expected_size = fwed_layout_size(
+        key_len,
+        n_tokens,
+        state_size,
+        checkpoint_sizes.iter().copied(),
+        n_ckpts,
+    )
+    .ok_or(())?;
     if expected_size != file_len {
         return Err(());
     }
+    let tokens_byte_len = n_tokens.checked_mul(4).ok_or(())?;
     let mut token_bytes = vec![0_u8; tokens_byte_len as usize];
     read_hashed(&mut token_bytes)?;
     let tokens: Vec<u32> = token_bytes
@@ -613,7 +665,15 @@ impl EntryFileWriter {
         let expected_size = expected_file_size(key, tokens, state_size, checkpoints)
             .ok_or_else(|| "entry exceeds the file-format bounds".to_owned())?;
         let tmp_path = entry_name(dir, seq, ".tmp");
-        let file = File::create(&tmp_path)
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let file = open_opts
+            .open(&tmp_path)
             .map_err(|err| format!("cannot stage `{}`: {err}", tmp_path.display()))?;
         let expected_blobs: VecDeque<u64> = std::iter::once(state_size)
             .chain(checkpoints.iter().map(|&(_, size)| size))
@@ -734,6 +794,7 @@ impl EntryFileWriter {
         let path = entry_name(&self.entry.dir, self.entry.seq, ".bin");
         fs::rename(&self.tmp_path, &path)
             .map_err(|err| format!("cannot publish `{}`: {err}", path.display()))?;
+        sync_parent_dir(&self.entry.dir);
         let size = fs::metadata(&path)
             .map(|meta| meta.len())
             .map_err(|err| format!("cannot size `{}`: {err}", path.display()))?;
@@ -766,6 +827,16 @@ impl Drop for EntryFileWriter {
             let _ = fs::remove_file(&self.tmp_path);
         }
     }
+}
+
+/// Best-effort parent-directory sync so an atomic rename is durable across crashes.
+fn sync_parent_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(handle) = File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// Writes the hashed header (magic, version, key, counts, checkpoint table, tokens) and the
@@ -961,7 +1032,8 @@ impl Drop for ClaimedEntry {
 #[derive(Debug, Default)]
 struct WriteQueue {
     pending: VecDeque<DiskSpillPayload>,
-    writing: bool,
+    in_flight: Option<Box<[u32]>>,
+    cancel_in_flight: bool,
     stop: bool,
 }
 
@@ -994,6 +1066,18 @@ impl PromptCacheDisk {
     /// every file it cannot fully validate. The writer thread starts only when entries may
     /// queue (`queue_max > 0`).
     pub(super) fn open(config: DiskCacheConfig) -> Result<Option<Self>, String> {
+        Self::open_with_space(config, Arc::new(fs_space))
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_with_space_for_test(
+        config: DiskCacheConfig,
+        space: SpaceProbe,
+    ) -> Result<Option<Self>, String> {
+        Self::open_with_space(config, space)
+    }
+
+    fn open_with_space(config: DiskCacheConfig, space: SpaceProbe) -> Result<Option<Self>, String> {
         let DiskCacheConfig {
             settings:
                 DiskCacheSettings {
@@ -1025,7 +1109,7 @@ impl PromptCacheDisk {
             key,
             limit_bytes,
             min_free_pct,
-            space: Arc::new(fs_space),
+            space,
             core: Mutex::new(DiskCore::default()),
         });
         let n_entries = shared.index_dir()?;
@@ -1076,7 +1160,7 @@ impl PromptCacheDisk {
             .any(|entry| entry.tokens.starts_with(tokens))
     }
 
-    /// Drops queued and indexed disk entries the conversation `tokens` extends.
+    /// Drops queued, in-flight, and indexed disk entries the conversation `tokens` extends.
     pub(super) fn erase_prefixes(&self, tokens: &[u32]) {
         {
             let mut queue = lock_queue(&self.queue);
@@ -1084,6 +1168,13 @@ impl PromptCacheDisk {
             queue
                 .pending
                 .retain(|payload| !tokens.starts_with(&payload.tokens));
+            if queue
+                .in_flight
+                .as_deref()
+                .is_some_and(|in_flight| tokens.starts_with(in_flight))
+            {
+                queue.cancel_in_flight = true;
+            }
             if queue.pending.len() != before {
                 drop(queue);
                 self.queue.cv.notify_all();
@@ -1094,12 +1185,15 @@ impl PromptCacheDisk {
 
     /// The best disk entry for `prompt` that beats the running best `(best_reusable,
     /// best_f_keep)` left by the slot and the RAM tier, under the same selection rule the
-    /// RAM cache applies: the entry fits the slot's context, at least a quarter of it is
-    /// kept, and it wins strictly on both keep fraction and reusable token count.
+    /// RAM cache applies: the entry fits the slot's context, only the `max_checkpoints`
+    /// newest serialized checkpoints are usable on restore, at least a quarter of the entry
+    /// is kept, and it wins strictly on reusable token count while tying or beating keep
+    /// fraction.
     pub(super) fn find_better(
         &self,
         prompt: &[u32],
         slot_n_ctx: usize,
+        max_checkpoints: usize,
         best_reusable: usize,
         best_f_keep: f32,
     ) -> Option<u64> {
@@ -1111,7 +1205,7 @@ impl PromptCacheDisk {
             if entry.tokens.len() > slot_n_ctx {
                 continue;
             }
-            let reusable = entry.reusable_for_prompt(prompt);
+            let reusable = entry.reusable_for_prompt(prompt, max_checkpoints);
             if reusable == 0 {
                 continue;
             }
@@ -1136,10 +1230,17 @@ impl PromptCacheDisk {
         &self,
         prompt: &[u32],
         slot_n_ctx: usize,
+        max_checkpoints: usize,
         best_reusable: usize,
         best_f_keep: f32,
     ) -> Option<ClaimedEntry> {
-        while let Some(seq) = self.find_better(prompt, slot_n_ctx, best_reusable, best_f_keep) {
+        while let Some(seq) = self.find_better(
+            prompt,
+            slot_n_ctx,
+            max_checkpoints,
+            best_reusable,
+            best_f_keep,
+        ) {
             if let Some(claimed) = self.claim(seq) {
                 return Some(claimed);
             }
@@ -1164,6 +1265,7 @@ impl PromptCacheDisk {
                     "prompt cache disk: cannot open `{}`: {err}",
                     meta.path.display()
                 );
+                let _ = fs::remove_file(&meta.path);
                 return None;
             }
         };
@@ -1215,7 +1317,10 @@ impl PromptCacheDisk {
         if !self.shared.make_room(expected) {
             return Ok(None);
         }
-        let seq = self.shared.reserve_seq(1);
+        let Some(seq) = self.shared.next_seq() else {
+            eprintln!("prompt cache disk: sequence space exhausted, entry dropped");
+            return Ok(None);
+        };
         let writer = EntryFileWriter::create(
             &self.shared.dir,
             seq,
@@ -1236,7 +1341,7 @@ impl PromptCacheDisk {
     pub(super) fn spill(&self, payload: DiskSpillPayload) {
         if self.queue_max == 0 {
             self.drain();
-            self.shared.write_file(&payload, None);
+            self.shared.write_file(&payload);
             return;
         }
         let mut queue = lock_queue(&self.queue);
@@ -1247,27 +1352,18 @@ impl PromptCacheDisk {
                 .wait(queue)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+        if queue.stop {
+            return;
+        }
         queue.pending.push_back(payload);
         drop(queue);
         self.queue.cv.notify_all();
     }
 
-    /// Writes `payload` with a sequence reserved by [`Self::reserve_seq`] (the
-    /// `flush_to_disk` path); a failed write only logs, the entry is dropped.
-    pub(super) fn write_reserved(&self, payload: DiskSpillPayload, seq: u64) {
-        self.shared.write_file(&payload, Some(seq));
-    }
-
-    /// Reserves `n` sequence numbers and returns the first (the `flush_to_disk` path
-    /// numbers its writes with these).
-    pub(super) fn reserve_seq(&self, n: usize) -> u64 {
-        self.shared.reserve_seq(n)
-    }
-
-    /// Waits until every queued write is written and indexed.
+    /// Waits until every queued and in-flight write is finished and indexed.
     pub(super) fn drain(&self) {
         let mut queue = lock_queue(&self.queue);
-        while !(queue.pending.is_empty() && !queue.writing) {
+        while !(queue.pending.is_empty() && queue.in_flight.is_none()) {
             queue = self
                 .queue
                 .cv
@@ -1351,9 +1447,66 @@ impl StreamLease {
     }
 }
 
+/// Ensures [`PromptCacheDisk::drain`] and [`PromptCacheDisk::spill`] never block forever
+/// even if the background writer thread exits abnormally.
+struct WriterThreadGuard<'a> {
+    queue: &'a QueueShared,
+}
+
+impl Drop for WriterThreadGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = lock_queue(self.queue);
+        guard.in_flight = None;
+        guard.cancel_in_flight = false;
+        guard.stop = true;
+        guard.pending.clear();
+        drop(guard);
+        self.queue.cv.notify_all();
+    }
+}
+
+/// Clears `in_flight` on scope exit, returning whether [`PromptCacheDisk::erase_prefixes`]
+/// superseded the item while it was writing.
+struct InFlightWriteGuard<'a> {
+    queue: &'a QueueShared,
+    cleared: bool,
+}
+
+impl<'a> InFlightWriteGuard<'a> {
+    fn new(queue: &'a QueueShared) -> Self {
+        Self {
+            queue,
+            cleared: false,
+        }
+    }
+
+    fn finish(mut self) -> bool {
+        self.cleared = true;
+        let mut guard = lock_queue(self.queue);
+        let canceled = std::mem::replace(&mut guard.cancel_in_flight, false);
+        guard.in_flight = None;
+        drop(guard);
+        self.queue.cv.notify_all();
+        canceled
+    }
+}
+
+impl Drop for InFlightWriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.cleared {
+            let mut guard = lock_queue(self.queue);
+            guard.in_flight = None;
+            guard.cancel_in_flight = false;
+            drop(guard);
+            self.queue.cv.notify_all();
+        }
+    }
+}
+
 /// Drains the spill queue one entry at a time, freeing each entry's buffers before taking
 /// the next, until the cache is dropped.
 fn writer_loop(shared: Arc<DiskShared>, queue: Arc<QueueShared>) {
+    let _thread_guard = WriterThreadGuard { queue: &queue };
     loop {
         let payload = {
             let mut guard = lock_queue(&queue);
@@ -1365,7 +1518,8 @@ fn writer_loop(shared: Arc<DiskShared>, queue: Arc<QueueShared>) {
             }
             match guard.pending.pop_front() {
                 Some(payload) => {
-                    guard.writing = true;
+                    guard.in_flight = Some(payload.tokens.clone());
+                    guard.cancel_in_flight = false;
                     drop(guard);
                     queue.cv.notify_all();
                     payload
@@ -1373,11 +1527,16 @@ fn writer_loop(shared: Arc<DiskShared>, queue: Arc<QueueShared>) {
                 None => return,
             }
         };
-        shared.write_file(&payload, None);
-        let mut guard = lock_queue(&queue);
-        guard.writing = false;
-        drop(guard);
-        queue.cv.notify_all();
+        let in_flight = InFlightWriteGuard::new(&queue);
+        let inserted_seq = shared.stage_and_publish(&payload).map(|meta| {
+            let seq = meta.seq;
+            shared.insert_entry(meta);
+            seq
+        });
+        let canceled = in_flight.finish();
+        if canceled && let Some(seq) = inserted_seq {
+            shared.remove_seq(seq);
+        }
     }
 }
 

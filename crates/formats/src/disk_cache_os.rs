@@ -19,18 +19,26 @@ pub struct DirLock {
 }
 
 impl DirLock {
-    /// Takes the exclusive lock on `dir`, creating the directory (and its lock file)
-    /// when missing. Returns `Ok(None)` when another process (or another open file in
-    /// this process) already holds the lock, and `Err` for any other I/O error.
+    /// Takes the exclusive lock on `dir`, creating the directory (`0700` on Unix) and its
+    /// lock file (`0600` on Unix) when missing. Returns `Ok(None)` when another process
+    /// (or another open file in this process) already holds the lock, and `Err` for any
+    /// other I/O error.
     pub fn try_acquire(dir: &Path) -> io::Result<Option<Self>> {
-        std::fs::create_dir_all(dir)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir)?;
         let path = dir.join(".lock");
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o644);
+            options.mode(0o600);
         }
         let file = options.open(&path)?;
         #[cfg(unix)]
@@ -67,6 +75,25 @@ pub struct FsSpace {
     pub available_bytes: u64,
 }
 
+#[cfg(unix)]
+trait WidenStatvfsField {
+    fn widen_u64(self) -> u64;
+}
+
+#[cfg(unix)]
+impl WidenStatvfsField for u32 {
+    fn widen_u64(self) -> u64 {
+        u64::from(self)
+    }
+}
+
+#[cfg(unix)]
+impl WidenStatvfsField for u64 {
+    fn widen_u64(self) -> u64 {
+        self
+    }
+}
+
 /// Queries the filesystem holding `dir` (`statvfs`): total capacity and the space
 /// available to unprivileged users.
 pub fn fs_space(dir: &Path) -> io::Result<FsSpace> {
@@ -84,14 +111,15 @@ pub fn fs_space(dir: &Path) -> io::Result<FsSpace> {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        let block_bytes = if st.f_frsize > 0 {
-            st.f_frsize
+        let frsize = st.f_frsize.widen_u64();
+        let block_bytes = if frsize > 0 {
+            frsize
         } else {
-            st.f_bsize
+            st.f_bsize.widen_u64()
         };
         Ok(FsSpace {
-            capacity_bytes: st.f_blocks.saturating_mul(block_bytes),
-            available_bytes: st.f_bavail.saturating_mul(block_bytes),
+            capacity_bytes: st.f_blocks.widen_u64().saturating_mul(block_bytes),
+            available_bytes: st.f_bavail.widen_u64().saturating_mul(block_bytes),
         })
     }
     #[cfg(not(unix))]
@@ -132,19 +160,29 @@ mod tests {
     #[test]
     fn dir_lock_contends_within_one_process_and_releases_on_drop()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let lock = DirLock::try_acquire(dir.path())?.ok_or("first acquire holds the lock")?;
-        assert!(dir.path().join(".lock").is_file(), "the lock file exists");
+        let root = tempfile::tempdir()?;
+        let cache_dir = root.path().join("private-cache");
+        let lock = DirLock::try_acquire(&cache_dir)?.ok_or("first acquire holds the lock")?;
+        let lock_path = cache_dir.join(".lock");
+        assert!(lock_path.is_file(), "the lock file exists");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&cache_dir)?.permissions().mode() & 0o777;
+            let lock_mode = std::fs::metadata(&lock_path)?.permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "cache directory created with 0700 mode");
+            assert_eq!(lock_mode, 0o600, "lock file created with 0600 mode");
+        }
         // POSIX `flock` operates per open file description, so a second `open()` of the
         // same lock file contends even inside this process.
-        let second = DirLock::try_acquire(dir.path())?;
+        let second = DirLock::try_acquire(&cache_dir)?;
         assert!(
             second.is_none(),
             "a held lock refuses a second acquire in the same process"
         );
         drop(lock);
         let third =
-            DirLock::try_acquire(dir.path())?.ok_or("dropping the lock frees the directory")?;
+            DirLock::try_acquire(&cache_dir)?.ok_or("dropping the lock frees the directory")?;
         drop(third);
         Ok(())
     }

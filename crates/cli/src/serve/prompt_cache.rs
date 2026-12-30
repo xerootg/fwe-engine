@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 
 use super::checkpoint::{CheckpointPayload, SeqCheckpointRing};
+use super::prompt_cache_disk::{ClaimedEntry, PromptCacheDisk};
 
 /// The `--cache-ram` limit: disabled, bounded to a byte count, or unbounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +112,8 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
         }
     }
 
-    /// Parked entry count.
+    /// Parked entry count (test view).
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -120,15 +122,6 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
     #[cfg(test)]
     pub(super) const fn total_bytes(&self) -> usize {
         self.total_bytes
-    }
-
-    /// Takes every parked entry newest-first, handing each to `sink` (the shutdown flush
-    /// writes them to the disk tier).
-    pub(super) fn drain_all(&mut self, sink: &mut dyn FnMut(PromptCacheEntry<C>)) {
-        while let Some(entry) = self.entries.pop_back() {
-            self.total_bytes = self.total_bytes.saturating_sub(entry.entry_bytes);
-            sink(entry);
-        }
     }
 
     /// Corrupts one parked entry's serialized state (test hook for the cold-fallback path).
@@ -310,6 +303,59 @@ pub(super) fn slot_prefix_score(
     } else {
         (0, 0.0_f32)
     }
+}
+
+/// A cached entry selected across the RAM and disk prompt-cache tiers.
+pub(super) enum TwoTierChoice<C>
+where
+    C: Clone + CheckpointPayload,
+{
+    Ram(PromptCacheEntry<C>),
+    Disk(ClaimedEntry),
+}
+
+impl<C: Clone + CheckpointPayload> TwoTierChoice<C> {
+    pub(super) fn tokens(&self) -> &[u32] {
+        match self {
+            Self::Ram(entry) => entry.tokens(),
+            Self::Disk(entry) => entry.tokens(),
+        }
+    }
+}
+
+/// Selects and removes/claims the best cached entry across `ram` and `disk` that beats
+/// `(slot_reusable, slot_f_keep)`. The RAM tier scans oldest-first; the disk tier competes
+/// against the RAM winner under the same rule (`max_checkpoints` bounding which serialized
+/// checkpoints are usable on restore) and is claimed before touching RAM so a superior disk
+/// entry leaves the RAM candidate cached.
+pub(super) fn claim_best_two_tier<C>(
+    ram: &mut PromptCache<C>,
+    disk: Option<&PromptCacheDisk>,
+    prompt: &[u32],
+    slot_n_ctx: usize,
+    max_checkpoints: usize,
+    slot_reusable: usize,
+    slot_f_keep: f32,
+) -> Option<TwoTierChoice<C>>
+where
+    C: Clone + CheckpointPayload,
+{
+    let (ram_idx, best_reusable, best_f_keep) =
+        ram.find_better_and_best(prompt, slot_n_ctx, slot_reusable, slot_f_keep);
+    if let Some(claimed) = disk.and_then(|tier| {
+        tier.claim_better(
+            prompt,
+            slot_n_ctx,
+            max_checkpoints,
+            best_reusable,
+            best_f_keep,
+        )
+    }) {
+        return Some(TwoTierChoice::Disk(claimed));
+    }
+    ram_idx
+        .and_then(|idx| ram.take(idx))
+        .map(TwoTierChoice::Ram)
 }
 
 #[cfg(test)]

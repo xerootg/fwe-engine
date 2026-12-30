@@ -17,7 +17,10 @@ use serde::Serialize;
 
 use super::checkpoint::{SeqCheckpointEntry, SeqCheckpointRing};
 use super::metrics::MetricsState;
-use super::prompt_cache::{PromptCache, PromptCacheEntry, PromptCacheLimit, slot_prefix_score};
+use super::prompt_cache::{
+    PromptCache, PromptCacheEntry, PromptCacheLimit, TwoTierChoice, claim_best_two_tier,
+    slot_prefix_score,
+};
 use super::prompt_cache_disk::{
     ClaimedEntry, DiskCheckpointBlob, DiskSpillPayload, PromptCacheDisk, StreamLease,
 };
@@ -1052,7 +1055,7 @@ fn restore_parked_entry(
     prompt: &[u32],
     checkpoints_enabled: bool,
     ctx: &StepContext<'_>,
-) -> Result<usize, String> {
+) -> Result<CacheRestoreOutcome, String> {
     let (entry_tokens, state_bytes, mut ring) = entry.into_parts();
     let restored = (|| -> Result<RestoredConversation, String> {
         let restored_n = engine.read_state(&mut std::io::Cursor::new(&state_bytes))?;
@@ -1076,25 +1079,25 @@ fn restore_parked_entry(
             engine.reset()?;
             conv.committed_tokens.clear();
             conv.checkpoints.clear();
-            return Ok(0);
+            return Ok(CacheRestoreOutcome::BadEntry);
         }
     };
     apply_restored_conversation(engine, conv, restored, prompt, checkpoints_enabled, ctx)
+        .map(CacheRestoreOutcome::Applied)
 }
 
-/// Result of attempting to stream a claimed disk entry into a slot: either `Applied` with
-/// the reused prefix count, or `BadEntry` after resetting the slot cleanly so the caller can
-/// retry another cached candidate. Hard engine failures (such as a failed `engine.reset()`)
-/// return `Err`.
-enum DiskRestoreOutcome {
+/// Result of attempting to restore a cached RAM or disk entry into a slot: either `Applied`
+/// with the reused prefix count, or `BadEntry` after resetting the slot cleanly so the caller
+/// can advance to the next matching candidate. Hard engine failures (such as a failed
+/// `engine.reset()`) return `Err`.
+enum CacheRestoreOutcome {
     Applied(usize),
     BadEntry,
 }
 
 /// Restores a claimed disk entry's state and checkpoints into the slot, streaming the state
 /// from the open file into the engine with no full-state copy in RAM. The claimed file is
-/// already unlinked, so any blob failure resets the slot and yields `BadEntry`; the caller
-/// retries the lookup once.
+/// already unlinked, so any blob failure resets the slot and yields `BadEntry`.
 fn restore_claimed_disk_entry(
     engine: &mut dyn EngineHandle,
     conv: &mut Conversation,
@@ -1102,8 +1105,13 @@ fn restore_claimed_disk_entry(
     prompt: &[u32],
     checkpoints_enabled: bool,
     ctx: &StepContext<'_>,
-) -> Result<DiskRestoreOutcome, String> {
+) -> Result<CacheRestoreOutcome, String> {
     let entry_tokens: Box<[u32]> = claimed.tokens().to_vec().into_boxed_slice();
+    let ring_cap = if checkpoints_enabled {
+        ctx.settings.ctx_checkpoints
+    } else {
+        0
+    };
     let restored = (|| -> Result<RestoredConversation, String> {
         let restored_n =
             claimed.read_state(&mut |reader: &mut dyn std::io::Read| engine.read_state(reader))?;
@@ -1113,7 +1121,7 @@ fn restore_claimed_disk_entry(
                 entry_tokens.len()
             ));
         }
-        let mut ring = SeqCheckpointRing::new(ctx.settings.ctx_checkpoints);
+        let mut ring = SeqCheckpointRing::new(ring_cap);
         let checkpoint_lengths: Vec<usize> = claimed.checkpoint_lengths().to_vec();
         for (idx, &k) in checkpoint_lengths.iter().enumerate() {
             let payload = claimed.read_checkpoint(idx, &mut |reader: &mut dyn std::io::Read| {
@@ -1138,53 +1146,60 @@ fn restore_claimed_disk_entry(
             engine.reset()?;
             conv.committed_tokens.clear();
             conv.checkpoints.clear();
-            return Ok(DiskRestoreOutcome::BadEntry);
+            return Ok(CacheRestoreOutcome::BadEntry);
         }
     };
     apply_restored_conversation(engine, conv, restored, prompt, checkpoints_enabled, ctx)
-        .map(DiskRestoreOutcome::Applied)
+        .map(CacheRestoreOutcome::Applied)
 }
 
-/// Restores a claimed disk entry, and when its blob is corrupt (the bad file is already
-/// unlinked and the slot reset) looks one more time for another RAM or disk entry that
-/// matches, falling back to a cold prefill otherwise.
-fn restore_disk_entry_with_retry(
+/// Restores `first_choice` (from RAM or disk) and, whenever a candidate's bytes fail
+/// validation (`BadEntry`, with the bad entry already removed and the slot reset), keeps
+/// trying the next best matching RAM or disk candidate until one restores or none remain
+/// (never claiming and discarding a healthy entry unused).
+fn restore_two_tier_with_fallback(
     engine: &mut dyn EngineHandle,
     conv: &mut Conversation,
-    claimed: ClaimedEntry,
+    first_choice: TwoTierChoice<EngineCheckpoint>,
     prompt: &[u32],
     ctx: &StepContext<'_>,
     prompt_cache: &mut PromptCache<EngineCheckpoint>,
     disk: Option<&PromptCacheDisk>,
 ) -> Result<usize, String> {
     let checkpoints_enabled = ctx.settings.ctx_checkpoints > 0 && engine.supports_checkpoints();
-    let mut claimed = Some(claimed);
-    for _ in 0..2 {
-        let Some(mut current) = claimed.take() else {
-            break;
+    let max_checkpoints = if checkpoints_enabled {
+        ctx.settings.ctx_checkpoints
+    } else {
+        0
+    };
+    let mut current = Some(first_choice);
+    while let Some(choice) = current.take() {
+        let outcome = match choice {
+            TwoTierChoice::Ram(entry) => {
+                restore_parked_entry(engine, conv, entry, prompt, checkpoints_enabled, ctx)?
+            }
+            TwoTierChoice::Disk(mut claimed) => restore_claimed_disk_entry(
+                engine,
+                conv,
+                &mut claimed,
+                prompt,
+                checkpoints_enabled,
+                ctx,
+            )?,
         };
-        match restore_claimed_disk_entry(
-            engine,
-            conv,
-            &mut current,
-            prompt,
-            checkpoints_enabled,
-            ctx,
-        )? {
-            DiskRestoreOutcome::Applied(cache_n) => return Ok(cache_n),
-            DiskRestoreOutcome::BadEntry => {}
-        }
-        // The slot is reset; any entry that now beats an empty slot wins the retry, with
-        // the disk tier still competing against the RAM candidate before taking from RAM.
-        let (ram_idx, best_reusable, best_f_keep) =
-            prompt_cache.find_better_and_best(prompt, conv.n_ctx, 0, -1.0);
-        claimed =
-            disk.and_then(|tier| tier.claim_better(prompt, conv.n_ctx, best_reusable, best_f_keep));
-        if claimed.is_none()
-            && let Some(idx) = ram_idx
-            && let Some(entry) = prompt_cache.take(idx)
-        {
-            return restore_parked_entry(engine, conv, entry, prompt, checkpoints_enabled, ctx);
+        match outcome {
+            CacheRestoreOutcome::Applied(cache_n) => return Ok(cache_n),
+            CacheRestoreOutcome::BadEntry => {
+                current = claim_best_two_tier(
+                    prompt_cache,
+                    disk,
+                    prompt,
+                    conv.n_ctx,
+                    max_checkpoints,
+                    0,
+                    -1.0,
+                );
+            }
         }
     }
     Ok(0)
@@ -1265,6 +1280,25 @@ fn apply_restored_conversation(
     }
 }
 
+/// Validates that every checkpoint in `ring` captures a prefix of `tokens`, returning the
+/// `(token_count, payload)` list in ring order.
+fn validated_checkpoint_payloads<'a, T: Clone>(
+    tokens: &[u32],
+    ring: &'a SeqCheckpointRing<T>,
+) -> Result<Vec<(usize, &'a T)>, String> {
+    ring.iter_entries()
+        .map(|(token_count, ckpt_tokens, payload)| {
+            if token_count > tokens.len() || !tokens.starts_with(ckpt_tokens) {
+                return Err(format!(
+                    "checkpoint at {token_count} is not a prefix of the {}-token state",
+                    tokens.len()
+                ));
+            }
+            Ok((token_count, payload))
+        })
+        .collect()
+}
+
 /// Serializes a parked conversation into the disk tier's byte payload: its state stream
 /// (already in memory) plus each checkpoint's compact stream through the engine.
 fn serialize_disk_payload(
@@ -1273,14 +1307,9 @@ fn serialize_disk_payload(
     state_bytes: Box<[u8]>,
     ring: &SeqCheckpointRing<EngineCheckpoint>,
 ) -> Result<DiskSpillPayload, String> {
-    let mut checkpoints = Vec::with_capacity(ring.lengths().len());
-    for (token_count, ckpt_tokens, payload) in ring.iter_entries() {
-        if token_count > tokens.len() || !tokens.starts_with(ckpt_tokens) {
-            return Err(format!(
-                "checkpoint at {token_count} is not a prefix of the {}-token state",
-                tokens.len()
-            ));
-        }
+    let entries = validated_checkpoint_payloads(tokens, ring)?;
+    let mut checkpoints = Vec::with_capacity(entries.len());
+    for (token_count, payload) in entries {
         let mut bytes = Vec::new();
         engine.write_checkpoint(payload, &mut bytes)?;
         checkpoints.push(DiskCheckpointBlob {
@@ -1380,27 +1409,23 @@ fn park_to_disk(
     tier: &PromptCacheDisk,
     drain_before_alloc: bool,
 ) -> bool {
-    let checkpoints: Vec<(usize, u64)> = match ring
-        .iter_entries()
-        .map(|(token_count, ckpt_tokens, payload)| {
-            if token_count > tokens.len() || !tokens.starts_with(ckpt_tokens) {
-                return Err(format!(
-                    "checkpoint at {token_count} is not a prefix of the {}-token state",
-                    tokens.len()
-                ));
+    let checkpoints: Vec<(usize, u64)> =
+        match validated_checkpoint_payloads(tokens, ring).and_then(|entries| {
+            entries
+                .into_iter()
+                .map(|(token_count, payload)| {
+                    engine
+                        .checkpoint_serialized_bytes(payload)
+                        .map(|size| (token_count, size as u64))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        }) {
+            Ok(checkpoints) => checkpoints,
+            Err(err) => {
+                eprintln!("parking conversation state skipped: {err}");
+                return false;
             }
-            engine
-                .checkpoint_serialized_bytes(payload)
-                .map(|size| (token_count, size as u64))
-        })
-        .collect::<Result<Vec<_>, String>>()
-    {
-        Ok(checkpoints) => checkpoints,
-        Err(err) => {
-            eprintln!("parking conversation state skipped: {err}");
-            return false;
-        }
-    };
+        };
     if state_size as u64 >= tier.stream_min_bytes() {
         let lease = match tier.begin_stream(tokens, state_size as u64, &checkpoints) {
             Ok(Some(lease)) => lease,
@@ -1538,40 +1563,6 @@ impl ModelSlot {
             self.disk_cache.as_ref(),
         );
         Ok(())
-    }
-
-    /// Writes every resident RAM prompt-cache entry to the disk tier, newest-first with
-    /// sequence numbers that keep the oldest-to-newest age order on the next `index()`
-    /// (the shutdown flush, which drains the RAM cache). Entries already on disk, or whose
-    /// checkpoints fail to serialize, are skipped.
-    pub(super) fn flush_prompt_cache_to_disk(&mut self) {
-        let Some(tier) = self.disk_cache.as_ref() else {
-            return;
-        };
-        if !self.prompt_cache.is_enabled() {
-            return;
-        }
-        tier.drain();
-        let n = self.prompt_cache.len();
-        if n == 0 {
-            return;
-        }
-        let first_seq = tier.reserve_seq(n);
-        let engine = &mut *self.engine;
-        let mut offset = 0usize;
-        self.prompt_cache.drain_all(&mut |entry| {
-            let seq = first_seq + (n - 1 - offset) as u64;
-            offset += 1;
-            let (tokens, state_bytes, ring) = entry.into_parts();
-            let payload = match serialize_disk_payload(&*engine, &tokens, state_bytes, &ring) {
-                Ok(payload) => payload,
-                Err(err) => {
-                    eprintln!("flushing prompt cache entry skipped: {err}");
-                    return;
-                }
-            };
-            tier.write_reserved(payload, seq);
-        });
     }
 
     /// Invalidates a conversation's prefix cache and marks its active request failed so the next
@@ -2014,24 +2005,21 @@ impl StepContext<'_> {
             prompt,
         );
 
-        // The RAM tier scans first; the disk tier competes against the RAM winner under the
-        // same rule. A disk winner is claimed first so its file cannot be touched while the
-        // outgoing conversation parks, and it then wins over the RAM entry — which stays
-        // cached instead of being taken and dropped.
-        let (ram_idx, best_reusable, best_f_keep) =
-            prompt_cache.find_better_and_best(prompt, conv.n_ctx, slot_reusable, slot_f_keep);
-        let claimed =
-            disk.and_then(|tier| tier.claim_better(prompt, conv.n_ctx, best_reusable, best_f_keep));
-        let taken = if claimed.is_none() {
-            ram_idx.and_then(|idx| prompt_cache.take(idx))
+        let max_checkpoints = if checkpoints_enabled {
+            self.settings.ctx_checkpoints
         } else {
-            None
+            0
         };
-        let winner_tokens: Option<&[u32]> = match (&taken, &claimed) {
-            (Some(entry), _) => Some(entry.tokens()),
-            (None, Some(disk_entry)) => Some(disk_entry.tokens()),
-            (None, None) => None,
-        };
+        let choice = claim_best_two_tier(
+            prompt_cache,
+            disk,
+            prompt,
+            conv.n_ctx,
+            max_checkpoints,
+            slot_reusable,
+            slot_f_keep,
+        );
+        let winner_tokens: Option<&[u32]> = choice.as_ref().map(TwoTierChoice::tokens);
 
         if (prompt_cache.is_enabled() || disk.is_some())
             && engine.supports_checkpoints()
@@ -2074,10 +2062,8 @@ impl StepContext<'_> {
             }
         }
 
-        let cache_n = if let Some(claimed) = claimed {
-            restore_disk_entry_with_retry(engine, conv, claimed, prompt, self, prompt_cache, disk)?
-        } else if let Some(entry) = taken {
-            restore_parked_entry(engine, conv, entry, prompt, checkpoints_enabled, self)?
+        let cache_n = if let Some(choice) = choice {
+            restore_two_tier_with_fallback(engine, conv, choice, prompt, self, prompt_cache, disk)?
         } else if reusable
             && conv.committed_tokens.len() < prompt.len()
             && prompt.starts_with(&conv.committed_tokens)
@@ -2732,5 +2718,19 @@ impl ModelSlot {
     #[cfg(test)]
     pub(super) fn disk_seq_next_for_test(&self) -> u64 {
         self.disk_cache.as_ref().map_or(0, |tier| tier.seq_next())
+    }
+
+    /// Exact serialized state byte count for resident conversation `seq` (test view).
+    #[cfg(test)]
+    pub(super) fn resident_state_bytes_for_test(&mut self, seq: SeqId) -> Result<u64, String> {
+        self.engine.bind_conversation(seq)?;
+        let last_h_col = self
+            .conversations
+            .get(seq)
+            .ok_or_else(|| format!("no conversation {seq}"))?
+            .last_h_col;
+        self.engine
+            .state_serialized_bytes(Some(last_h_col))
+            .map(|n| n as u64)
     }
 }

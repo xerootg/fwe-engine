@@ -342,3 +342,92 @@ fn can_fit_and_slot_prefix_score_enforce_exact_boundaries() {
         (0, 0.0)
     );
 }
+
+#[test]
+fn claim_best_two_tier_competes_disk_against_the_ram_winner()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::serve::prompt_cache_disk::{
+        DiskCacheConfig, DiskCacheSettings, DiskSpillPayload, PromptCacheDisk,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let disk = PromptCacheDisk::open(DiskCacheConfig {
+        settings: DiskCacheSettings {
+            dir: dir.path().to_path_buf(),
+            limit_bytes: 0,
+            min_free_pct: 0.0,
+            queue_max: 0,
+            stream_min_bytes: 0,
+        },
+        key: "two-tier-key".to_owned(),
+    })?
+    .ok_or("locked")?;
+
+    // 1. RAM holds a 6-token match (`f_keep = 1.0`), Disk holds a 4-token match (`f_keep = 1.0`),
+    //    slot score is `(0, -1.0)`: Disk must compete against RAM's `(6, 1.0)` winner (NOT the
+    //    slot's `(0, -1.0)`), so RAM wins and Disk's 4-token entry stays untouched on disk.
+    let mut ram = cache(PromptCacheLimit::Unlimited);
+    assert!(park(&mut ram, entry(&[1, 2, 3, 4, 5, 6], 4)));
+    disk.spill(DiskSpillPayload {
+        tokens: Box::from([1_u32, 2, 3, 4]),
+        state_bytes: Box::from([0xAA_u8; 16]),
+        checkpoints: Box::from([]),
+    });
+    disk.drain();
+
+    let choice = claim_best_two_tier(
+        &mut ram,
+        Some(&disk),
+        &[1, 2, 3, 4, 5, 6, 7],
+        4096,
+        4,
+        0,
+        -1.0,
+    )
+    .ok_or("expected RAM winner")?;
+    assert!(
+        matches!(choice, TwoTierChoice::Ram(_)),
+        "stronger RAM entry must beat weaker disk entry"
+    );
+    assert_eq!(choice.tokens(), &[1, 2, 3, 4, 5, 6]);
+    assert_eq!(ram.len(), 0, "winning RAM entry taken");
+    assert_eq!(
+        disk.len(),
+        1,
+        "losing disk entry must stay cached untouched"
+    );
+
+    // 2. Conversely, when Disk holds an 8-token match and RAM holds a 5-token match, Disk
+    //    wins and leaves RAM's 5-token entry cached.
+    assert!(park(&mut ram, entry(&[1, 2, 3, 4, 5], 4)));
+    disk.spill(DiskSpillPayload {
+        tokens: Box::from([1_u32, 2, 3, 4, 5, 6, 7, 8]),
+        state_bytes: Box::from([0xBB_u8; 16]),
+        checkpoints: Box::from([]),
+    });
+    disk.drain();
+    assert_eq!(
+        disk.len(),
+        1,
+        "longer disk entry erased its shorter 4-token prefix on publish"
+    );
+
+    let disk_choice = claim_best_two_tier(
+        &mut ram,
+        Some(&disk),
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+        4096,
+        4,
+        0,
+        -1.0,
+    )
+    .ok_or("expected disk winner")?;
+    assert!(
+        matches!(disk_choice, TwoTierChoice::Disk(_)),
+        "stronger disk entry must beat weaker RAM entry"
+    );
+    assert_eq!(disk_choice.tokens(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(ram.len(), 1, "RAM runner-up stays cached when disk wins");
+    assert_eq!(disk.len(), 0, "winning disk entry claimed");
+    Ok(())
+}

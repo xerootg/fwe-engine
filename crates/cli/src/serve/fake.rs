@@ -25,7 +25,10 @@ use fwe_runtime::sampling::SamplingParams;
 
 use super::checkpoint::{SeqCheckpointEntry, SeqCheckpointRing};
 use super::metrics::MetricsState;
-use super::prompt_cache::{PromptCache, PromptCacheEntry, PromptCacheLimit, slot_prefix_score};
+use super::prompt_cache::{
+    PromptCache, PromptCacheEntry, PromptCacheLimit, TwoTierChoice, claim_best_two_tier,
+    slot_prefix_score,
+};
 use super::prompt_cache_disk::{
     ClaimedEntry, DiskCheckpointBlob, DiskSpillPayload, PromptCacheDisk, StreamLease,
 };
@@ -488,25 +491,25 @@ fn decode_fake_state(bytes: &[u8]) -> Option<Vec<u32>> {
 }
 
 /// Restores a parked fake conversation, reusing the whole entry when the prompt continues it
-/// and the entry's best checkpoint otherwise; a malformed stream restores cold.
+/// and the entry's best checkpoint otherwise; a malformed stream yields `None`.
 fn restore_parked_fake(
     conv: &mut FakeConversation,
     entry: PromptCacheEntry<usize>,
     prompt: &[u32],
     min_step: usize,
-) -> usize {
+) -> Option<usize> {
     let (entry_tokens, state_bytes, ring) = entry.into_parts();
     let Some(decoded) = decode_fake_state(&state_bytes) else {
         conv.committed.clear();
         conv.checkpoints.clear();
-        return 0;
+        return None;
     };
     if decoded.len() != entry_tokens.len() {
         conv.committed.clear();
         conv.checkpoints.clear();
-        return 0;
+        return None;
     }
-    apply_restored_fake(conv, decoded, ring, prompt, min_step)
+    Some(apply_restored_fake(conv, decoded, ring, prompt, min_step))
 }
 
 /// Restores a claimed disk entry of a fake conversation: the state blob is the fake's
@@ -516,7 +519,7 @@ fn restore_claimed_fake(
     claimed: &mut ClaimedEntry,
     prompt: &[u32],
     min_step: usize,
-) -> usize {
+) -> Option<usize> {
     let entry_tokens: Vec<u32> = claimed.tokens().to_vec();
     let mut ring = SeqCheckpointRing::new(conv.checkpoints.max_checkpoints());
     let decoded = (|| -> Option<Vec<u32>> {
@@ -536,9 +539,44 @@ fn restore_claimed_fake(
     let Some(decoded) = decoded else {
         conv.committed.clear();
         conv.checkpoints.clear();
-        return 0;
+        return None;
     };
-    apply_restored_fake(conv, decoded, ring, prompt, min_step)
+    Some(apply_restored_fake(conv, decoded, ring, prompt, min_step))
+}
+
+/// Restores `first_choice` and retries across any remaining RAM or disk entries on blob
+/// failure, matching `restore_two_tier_with_fallback` in `slot.rs`.
+fn restore_fake_two_tier_with_fallback(
+    conv: &mut FakeConversation,
+    first_choice: TwoTierChoice<usize>,
+    prompt: &[u32],
+    min_step: usize,
+    prompt_cache: &mut PromptCache<usize>,
+    disk: Option<&PromptCacheDisk>,
+) -> usize {
+    let max_checkpoints = conv.checkpoints.max_checkpoints();
+    let mut current = Some(first_choice);
+    while let Some(choice) = current.take() {
+        let outcome = match choice {
+            TwoTierChoice::Ram(entry) => restore_parked_fake(conv, entry, prompt, min_step),
+            TwoTierChoice::Disk(mut claimed) => {
+                restore_claimed_fake(conv, &mut claimed, prompt, min_step)
+            }
+        };
+        if let Some(cache_n) = outcome {
+            return cache_n;
+        }
+        current = claim_best_two_tier(
+            prompt_cache,
+            disk,
+            prompt,
+            conv.n_ctx,
+            max_checkpoints,
+            0,
+            -1.0,
+        );
+    }
+    0
 }
 
 fn collect_blob(reader: &mut dyn std::io::Read) -> Result<Vec<u8>, String> {
@@ -799,23 +837,17 @@ impl SlotEngine for FakeEngine {
                     .map(SeqCheckpointEntry::token_count),
                 prompt,
             );
-            // The RAM tier scans first; the disk tier competes against the RAM winner under
-            // the same rule. A disk winner is claimed before the parking so its file cannot
-            // be touched while the outgoing conversation parks.
-            let (ram_idx, best_reusable, best_f_keep) =
-                prompt_cache.find_better_and_best(prompt, conv.n_ctx, slot_reusable, slot_f_keep);
-            let claimed = disk
-                .and_then(|tier| tier.claim_better(prompt, conv.n_ctx, best_reusable, best_f_keep));
-            let taken = if claimed.is_none() {
-                ram_idx.and_then(|idx| prompt_cache.take(idx))
-            } else {
-                None
-            };
-            let winner_tokens: Option<&[u32]> = match (&taken, &claimed) {
-                (Some(entry), _) => Some(entry.tokens()),
-                (None, Some(disk_entry)) => Some(disk_entry.tokens()),
-                (None, None) => None,
-            };
+            let max_checkpoints = conv.checkpoints.max_checkpoints();
+            let choice = claim_best_two_tier(
+                prompt_cache,
+                disk,
+                prompt,
+                conv.n_ctx,
+                max_checkpoints,
+                slot_reusable,
+                slot_f_keep,
+            );
+            let winner_tokens: Option<&[u32]> = choice.as_ref().map(TwoTierChoice::tokens);
             if (prompt_cache.is_enabled() || disk.is_some())
                 && reusable
                 && (slot_f_keep < 0.5 || winner_tokens.is_some())
@@ -831,10 +863,15 @@ impl SlotEngine for FakeEngine {
                 }
                 park_fake_into_caches(conv, prompt_cache, disk);
             }
-            if let Some(mut disk_entry) = claimed {
-                restore_claimed_fake(conv, &mut disk_entry, prompt, min_step)
-            } else if let Some(entry) = taken {
-                restore_parked_fake(conv, entry, prompt, min_step)
+            if let Some(choice) = choice {
+                restore_fake_two_tier_with_fallback(
+                    conv,
+                    choice,
+                    prompt,
+                    min_step,
+                    prompt_cache,
+                    disk,
+                )
             } else if reusable
                 && conv.committed.len() < prompt.len()
                 && prompt.starts_with(&conv.committed)
