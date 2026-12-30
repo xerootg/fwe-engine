@@ -332,7 +332,6 @@ where
 #[derive(Clone, Debug)]
 pub(crate) struct EngineCheckpoint {
     token_count: usize,
-    #[cfg(test)]
     allocated_bytes: usize,
     inner: std::sync::Arc<dyn std::any::Any + Send + Sync>,
 }
@@ -344,7 +343,6 @@ impl EngineCheckpoint {
     }
 
     /// Heap bytes the checkpoint's copied state occupies.
-    #[cfg(test)]
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.allocated_bytes
     }
@@ -477,6 +475,43 @@ pub(crate) trait EngineHandle {
     /// Restores a sequence checkpoint into the bound conversation, rewinding the in-place
     /// KV and draft cursors and the copied sequence state to the checkpoint's positions.
     fn restore_checkpoint(&mut self, checkpoint: &EngineCheckpoint) -> Result<(), String>;
+
+    /// Exact byte count [`Self::write_state`] emits for the bound conversation's full
+    /// sequence state (refusing an empty conversation).
+    fn state_serialized_bytes(&self, last_trunk_col: Option<usize>) -> Result<usize, String>;
+
+    /// Streams the bound conversation's full sequence state to `dst`, returning the byte count.
+    fn write_state(
+        &self,
+        last_trunk_col: Option<usize>,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, String>;
+
+    /// Restores a full sequence state from `src` into the bound conversation, returning the
+    /// restored token count. A failure leaves the bound conversation reset and healthy.
+    fn read_state(&mut self, src: &mut dyn std::io::Read) -> Result<usize, String>;
+
+    /// Rebinds a checkpoint captured by this engine shape onto the currently bound cache:
+    /// validates its geometry and positions, and returns a checkpoint carrying this cache's
+    /// identity and current write-epoch stamps.
+    fn rebind_checkpoint(&self, checkpoint: &EngineCheckpoint) -> Result<EngineCheckpoint, String>;
+
+    /// Exact byte count [`Self::write_checkpoint`] emits for `checkpoint`.
+    #[cfg(test)]
+    fn checkpoint_serialized_bytes(&self, checkpoint: &EngineCheckpoint) -> Result<usize, String>;
+
+    /// Streams `checkpoint`'s copied state to `dst`, returning the byte count.
+    #[cfg(test)]
+    fn write_checkpoint(
+        &self,
+        checkpoint: &EngineCheckpoint,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, String>;
+
+    /// Reads a checkpoint from `src`, validating it against this engine's configuration and
+    /// binding it to the currently bound cache.
+    #[cfg(test)]
+    fn read_checkpoint(&self, src: &mut dyn std::io::Read) -> Result<EngineCheckpoint, String>;
 }
 
 impl<R, M, D> EngineHandle for Engine<R, M, D>
@@ -1040,7 +1075,6 @@ where
             .map_err(|err| err.to_string())?;
         Ok(EngineCheckpoint {
             token_count: R::checkpoint_position(&checkpoint),
-            #[cfg(test)]
             allocated_bytes: R::checkpoint_allocated_bytes(&checkpoint),
             inner: std::sync::Arc::new(checkpoint),
         })
@@ -1061,6 +1095,92 @@ where
             .map_err(|err| err.to_string())?;
         self.pending_verify = None;
         Ok(())
+    }
+
+    fn state_serialized_bytes(&self, last_trunk_col: Option<usize>) -> Result<usize, String> {
+        self.runner
+            .state_serialized_bytes(self.model.weights(), last_trunk_col)
+            .map_err(|err| err.to_string())
+    }
+
+    fn write_state(
+        &self,
+        last_trunk_col: Option<usize>,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, String> {
+        self.runner
+            .write_state(self.model.weights(), last_trunk_col, dst)
+            .map_err(|err| err.to_string())
+    }
+
+    fn read_state(&mut self, src: &mut dyn std::io::Read) -> Result<usize, String> {
+        self.runner
+            .read_state(self.model.weights_mut(), src)
+            .map_err(|err| err.to_string())
+    }
+
+    fn rebind_checkpoint(&self, checkpoint: &EngineCheckpoint) -> Result<EngineCheckpoint, String> {
+        let restored = checkpoint
+            .inner
+            .downcast_ref::<R::Checkpoint>()
+            .ok_or_else(|| {
+                "checkpoint does not belong to this engine's loaded architecture".to_owned()
+            })?;
+        if R::checkpoint_position(restored) != checkpoint.token_count() {
+            return Err("checkpoint token count does not match inner payload".to_owned());
+        }
+        let rebound = self
+            .runner
+            .rebind_checkpoint(self.model.weights(), restored)
+            .map_err(|err| err.to_string())?;
+        Ok(EngineCheckpoint {
+            token_count: R::checkpoint_position(&rebound),
+            allocated_bytes: R::checkpoint_allocated_bytes(&rebound),
+            inner: std::sync::Arc::new(rebound),
+        })
+    }
+
+    #[cfg(test)]
+    fn checkpoint_serialized_bytes(&self, checkpoint: &EngineCheckpoint) -> Result<usize, String> {
+        let restored = checkpoint
+            .inner
+            .downcast_ref::<R::Checkpoint>()
+            .ok_or_else(|| {
+                "checkpoint does not belong to this engine's loaded architecture".to_owned()
+            })?;
+        self.runner
+            .checkpoint_serialized_bytes(self.model.weights(), restored)
+            .map_err(|err| err.to_string())
+    }
+
+    #[cfg(test)]
+    fn write_checkpoint(
+        &self,
+        checkpoint: &EngineCheckpoint,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, String> {
+        let restored = checkpoint
+            .inner
+            .downcast_ref::<R::Checkpoint>()
+            .ok_or_else(|| {
+                "checkpoint does not belong to this engine's loaded architecture".to_owned()
+            })?;
+        self.runner
+            .write_checkpoint(self.model.weights(), restored, dst)
+            .map_err(|err| err.to_string())
+    }
+
+    #[cfg(test)]
+    fn read_checkpoint(&self, src: &mut dyn std::io::Read) -> Result<EngineCheckpoint, String> {
+        let restored = self
+            .runner
+            .read_checkpoint(self.model.weights(), src)
+            .map_err(|err| err.to_string())?;
+        Ok(EngineCheckpoint {
+            token_count: R::checkpoint_position(&restored),
+            allocated_bytes: R::checkpoint_allocated_bytes(&restored),
+            inner: std::sync::Arc::new(restored),
+        })
     }
 }
 
@@ -2386,6 +2506,67 @@ pub(crate) mod tests {
 
         fn checkpoint_allocated_bytes(checkpoint: &Self::Checkpoint) -> usize {
             Qwen35Runner::checkpoint_allocated_bytes(checkpoint)
+        }
+
+        fn state_serialized_bytes(
+            &self,
+            weights: &Self::Weights,
+            last_trunk_col: Option<usize>,
+        ) -> Result<usize, Self::Error> {
+            self.0.state_serialized_bytes(weights, last_trunk_col)
+        }
+
+        fn write_state(
+            &self,
+            weights: &Self::Weights,
+            last_trunk_col: Option<usize>,
+            dst: &mut dyn std::io::Write,
+        ) -> Result<usize, Self::Error> {
+            self.0.write_state(weights, last_trunk_col, dst)
+        }
+
+        fn read_state(
+            &mut self,
+            weights: &mut Self::Weights,
+            src: &mut dyn std::io::Read,
+        ) -> Result<usize, Self::Error> {
+            self.0.read_state(weights, src)
+        }
+
+        fn rebind_checkpoint(
+            &self,
+            weights: &Self::Weights,
+            checkpoint: &Self::Checkpoint,
+        ) -> Result<Self::Checkpoint, Self::Error> {
+            self.0.rebind_checkpoint(weights, checkpoint)
+        }
+
+        #[cfg(test)]
+        fn checkpoint_serialized_bytes(
+            &self,
+            weights: &Self::Weights,
+            checkpoint: &Self::Checkpoint,
+        ) -> Result<usize, Self::Error> {
+            self.0.checkpoint_serialized_bytes(weights, checkpoint)
+        }
+
+        #[cfg(test)]
+        fn write_checkpoint(
+            &self,
+            weights: &Self::Weights,
+            checkpoint: &Self::Checkpoint,
+            dst: &mut dyn std::io::Write,
+        ) -> Result<usize, Self::Error> {
+            self.0.write_checkpoint(weights, checkpoint, dst)
+        }
+
+        #[cfg(test)]
+        fn read_checkpoint(
+            &self,
+            weights: &Self::Weights,
+            src: &mut dyn std::io::Read,
+        ) -> Result<Self::Checkpoint, Self::Error> {
+            self.0.read_checkpoint(weights, src)
         }
     }
 

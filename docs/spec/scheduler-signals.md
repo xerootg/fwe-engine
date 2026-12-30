@@ -577,3 +577,35 @@ response keeps its own definitions and is not derived from them.
 was dropped, or the worker thread panicked — at the moment it exits, and also when a
 send to the worker finds it gone. A server in that state accepts no new work — a completion request returns `503 Service Unavailable` — and
 the signals endpoint keeps reporting until the process exits.
+
+## RAM prompt cache (`--cache-ram`)
+
+`fwe serve --cache-ram <MiB>` (short form `-cram`, environment fallback
+`FWE_CACHE_RAM`, default `8192`) parks whole conversations in RAM when a slot must
+serve different work: the conversation's serialized engine state and its sequence
+checkpoints move out of the slot into a byte-bounded, oldest-first cache, and a later
+request whose prompt continues a parked conversation (or matches one of its
+checkpoints) restores that state instead of paying a cold prefill. `0` disables the
+cache and `-1` removes the byte bound.
+
+The cache is invisible to this document: `schema_version` stays `5` and every slot
+keeps reporting `reuse: "full_resident_prefix"` about its own resident state only —
+parked entries are never advertised. The invariants it adds are scheduler rules, not
+signal changes:
+
+- **Idle slots never mutate while idle.** Outgoing state is parked only on a slot
+  whose request was just admitted (its `epoch` already bumped) or on the destination
+  of an outgrow move, right before that move overwrites it (the destination's `epoch`
+  bumps on the move, as before).
+- **Parking happens on admission** when the prompt does not continue the resident
+  conversation or when a parked entry replaces it. Taking the winning entry before
+  parking frees its bytes first, so a one-entry cache can swap two conversations
+  without evicting the one being saved.
+- **Both pinned and unpinned admissions consult the cache**: a request pinned to a
+  slot whose resident state does not help still restores a parked conversation into
+  that slot, including across slot boundaries (the parked checkpoints rebind onto the
+  destination slot's cache identity before a divergent turn restores them).
+
+A parked entry whose bytes fail validation on restore (corruption, geometry change)
+restores nothing: the slot resets and the request completes via cold prefill, exactly
+as a checkpoint restore failure does today.

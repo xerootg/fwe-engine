@@ -17,6 +17,7 @@ use serde::Serialize;
 
 use super::checkpoint::SeqCheckpointRing;
 use super::metrics::MetricsState;
+use super::prompt_cache::{PromptCache, PromptCacheEntry, PromptCacheLimit};
 use super::sched::{ClassPriority, PromptChunk, SlotInfo, SlotRun};
 #[cfg(test)]
 use super::sched::{ClientClasses, PinRefusal, SlotChoice, TaskFit, select_whole_prefix};
@@ -377,6 +378,8 @@ pub(super) struct SlotSettings {
     pub(super) ctx_checkpoints: usize,
     /// Minimum token spacing between a conversation's checkpoints (`0` = no minimum).
     pub(super) checkpoint_min_step: usize,
+    /// Byte budget of the RAM prompt cache parking conversations between slots.
+    pub(super) cache_ram: PromptCacheLimit,
 }
 
 /// The model-backed engine: one [`EngineHandle`] shared by `N` conversations, each with its
@@ -403,6 +406,8 @@ pub(super) struct ModelSlot {
     decode_turns: u64,
     /// Metrics accumulated since the worker last drained them.
     pending: MetricsState,
+    /// RAM prompt cache parking conversations displaced from slots.
+    prompt_cache: PromptCache<EngineCheckpoint>,
     /// Widths (`ColumnPlan::len()`) of batched trunk decode forwards executed by this slot.
     #[cfg(test)]
     decode_batch_widths: Vec<usize>,
@@ -596,6 +601,7 @@ impl ModelSlot {
             prompt_turns: 0,
             decode_turns: 0,
             pending: MetricsState::default(),
+            prompt_cache: PromptCache::new(settings.cache_ram),
             #[cfg(test)]
             decode_batch_widths: Vec::new(),
         })
@@ -803,6 +809,7 @@ impl SlotEngine for ModelSlot {
                 self.conversations[dst].n_ctx, self.conversations[src].n_ctx
             ));
         }
+        self.park_conversation(dst)?;
         self.engine.swap_conversations(src, dst)?;
         if let Err(err) = self
             .engine
@@ -881,7 +888,11 @@ impl SlotEngine for ModelSlot {
                 cancel,
             };
             if phase == Phase::Admitted {
-                ctx.reuse_prefix(&mut *self.engine, &mut self.conversations[seq])?;
+                ctx.reuse_prefix(
+                    &mut *self.engine,
+                    &mut self.conversations[seq],
+                    &mut self.prompt_cache,
+                )?;
             }
             ctx.prefill_chunk(&mut *self.engine, &mut self.conversations[seq], on_delta)
         });
@@ -1009,6 +1020,97 @@ impl SlotEngine for ModelSlot {
     }
 }
 
+/// Restores a parked conversation's state and checkpoints into the slot, reusing the whole
+/// entry when the prompt continues it (and the restored hidden column is present under MTP),
+/// and the entry's best matching checkpoint otherwise. Any failure resets the slot for a
+/// cold prefill.
+fn restore_parked_entry(
+    engine: &mut dyn EngineHandle,
+    conv: &mut Conversation,
+    entry: PromptCacheEntry<EngineCheckpoint>,
+    prompt: &[u32],
+    checkpoints_enabled: bool,
+    ctx: &StepContext<'_>,
+) -> Result<usize, String> {
+    let (entry_tokens, state_bytes, mut ring) = entry.into_parts();
+    let restored = (|| -> Result<usize, String> {
+        let restored_n = engine.read_state(&mut std::io::Cursor::new(&state_bytes))?;
+        if restored_n != entry_tokens.len() {
+            return Err(format!(
+                "parked state holds {restored_n} tokens, the entry recorded {}",
+                entry_tokens.len()
+            ));
+        }
+        ring.try_map_payloads(|payload| engine.rebind_checkpoint(payload))?;
+        Ok(restored_n)
+    })();
+    let restored_n = match restored {
+        Ok(n) => n,
+        Err(err) => {
+            eprintln!("parked conversation restore failed, falling back to cold prefill: {err}");
+            engine.reset()?;
+            conv.committed_tokens.clear();
+            conv.checkpoints.clear();
+            return Ok(0);
+        }
+    };
+    conv.committed_tokens.clear();
+    conv.committed_tokens.extend_from_slice(&entry_tokens);
+    conv.checkpoints = ring;
+    conv.last_h_col = 0;
+    conv.last_h_pos = u32::try_from(restored_n - 1).map_err(|_| "position overflow".to_owned())?;
+    let n = conv.committed_tokens.len();
+    if n < prompt.len()
+        && prompt.starts_with(&conv.committed_tokens)
+        && (!ctx.settings.use_mtp || engine.has_last_hidden(0))
+    {
+        if checkpoints_enabled && conv.checkpoints.last_token_count() != Some(n) {
+            match engine.capture_checkpoint(Some(conv.last_h_col)) {
+                Ok(payload) => conv.checkpoints.insert(
+                    n,
+                    &conv.committed_tokens,
+                    conv.last_admitted,
+                    ctx.settings.checkpoint_min_step,
+                    payload,
+                ),
+                Err(err) => {
+                    eprintln!("sequence checkpoint capture at {n} skipped: {err}");
+                }
+            }
+        }
+        return Ok(n);
+    }
+    if let Some(ckpt) = conv.checkpoints.best_for_prompt(prompt) {
+        let cache_n = ckpt.token_count();
+        match engine.restore_checkpoint(ckpt.payload()) {
+            Ok(()) => {
+                let ckpt_tokens = ckpt.tokens().to_vec();
+                conv.committed_tokens.clear();
+                conv.committed_tokens.extend_from_slice(&ckpt_tokens);
+                conv.last_h_col = 0;
+                conv.last_h_pos =
+                    u32::try_from(cache_n - 1).map_err(|_| "position overflow".to_owned())?;
+                conv.checkpoints.truncate_to(cache_n);
+                Ok(cache_n)
+            }
+            Err(err) => {
+                eprintln!(
+                    "parked checkpoint restore at {cache_n} failed, falling back to cold prefill: {err}"
+                );
+                engine.reset()?;
+                conv.committed_tokens.clear();
+                conv.checkpoints.clear();
+                Ok(0)
+            }
+        }
+    } else {
+        engine.reset()?;
+        conv.committed_tokens.clear();
+        conv.checkpoints.clear();
+        Ok(0)
+    }
+}
+
 /// Whether the engine state bound for `conv` still matches its committed tokens, so a prompt
 /// that starts with them can continue the state instead of resetting it: the one condition
 /// [`StepContext::reuse_prefix`] and [`SlotEngine::reusable_prefix`] share.
@@ -1025,6 +1127,66 @@ fn resident_state_is_reusable(
 }
 
 impl ModelSlot {
+    /// Parks conversation `seq`'s healthy resident conversation into the RAM prompt cache,
+    /// capturing its turn-end checkpoint first so the parked entry restores exactly. A
+    /// serialization failure only skips the parking: the caller's next step proceeds.
+    fn park_conversation(&mut self, seq: SeqId) -> Result<(), String> {
+        if !self.prompt_cache.is_enabled() {
+            return Ok(());
+        }
+        self.engine.bind_conversation(seq)?;
+        let reusable = {
+            let conv = &self.conversations[seq];
+            resident_state_is_reusable(&*self.engine, conv, self.settings.use_mtp)
+        };
+        if !reusable || !self.engine.supports_checkpoints() {
+            return Ok(());
+        }
+        let (n, last_h_col) = {
+            let conv = &self.conversations[seq];
+            (conv.committed_tokens.len(), conv.last_h_col)
+        };
+        let checkpoints_enabled = self.settings.ctx_checkpoints > 0;
+        if checkpoints_enabled && self.conversations[seq].checkpoints.last_token_count() != Some(n)
+        {
+            match self.engine.capture_checkpoint(Some(last_h_col)) {
+                Ok(payload) => {
+                    let conv = &mut self.conversations[seq];
+                    conv.checkpoints.insert(
+                        n,
+                        &conv.committed_tokens,
+                        conv.last_admitted,
+                        self.settings.checkpoint_min_step,
+                        payload,
+                    );
+                }
+                Err(err) => {
+                    eprintln!("sequence checkpoint capture at {n} skipped: {err}");
+                }
+            }
+        }
+        let size = match self.engine.state_serialized_bytes(Some(last_h_col)) {
+            Ok(size) => size,
+            Err(err) => {
+                eprintln!("parking conversation state skipped: {err}");
+                return Ok(());
+            }
+        };
+        let mut buf = Vec::with_capacity(size);
+        if let Err(err) = self.engine.write_state(Some(last_h_col), &mut buf) {
+            eprintln!("parking conversation state skipped: {err}");
+            return Ok(());
+        }
+        let conv = &mut self.conversations[seq];
+        let entry = PromptCacheEntry::new(
+            &conv.committed_tokens,
+            buf.into_boxed_slice(),
+            conv.checkpoints.clone(),
+        );
+        self.prompt_cache.save(entry);
+        Ok(())
+    }
+
     /// Invalidates a conversation's prefix cache and marks its active request failed so the next
     /// request cleanly resets runner and accelerator state.
     fn mark_conversation_failed(&mut self, seq: SeqId) {
@@ -1419,24 +1581,109 @@ struct StepContext<'a> {
 impl StepContext<'_> {
     /// Reuses the conversation's resident state when its tokens are a strict prefix of the
     /// prompt (strictly checking trunk position, MTP position, and retained hidden column
-    /// validity), falls back to the conversation's newest checkpointed prefix otherwise, and
-    /// resets when neither matches.
+    /// validity), upgrades to a better parked conversation from the RAM prompt cache when one
+    /// beats what the slot holds, falls back to the conversation's newest checkpointed prefix
+    /// otherwise, and resets when neither matches.
     ///
     /// The whole-resident reuse needs at least one prompt token left to evaluate (the fork's
     /// `[TAG_PROMPT_LOGITS]` rule), so a prompt equal to the resident tokens goes through the
-    /// checkpoint lookup or a reset instead of reusing every token.
+    /// parked-entry and checkpoint lookups or a reset instead of reusing every token.
+    ///
+    /// The displaced resident conversation is parked (with a turn-end checkpoint) when the
+    /// prompt does not continue it or a parked entry replaces it; taking the winning entry
+    /// before parking frees its bytes first, so a one-entry cache can swap two conversations.
     fn reuse_prefix(
         &self,
         engine: &mut dyn EngineHandle,
         conv: &mut Conversation,
+        prompt_cache: &mut PromptCache<EngineCheckpoint>,
     ) -> Result<(), String> {
         let reusable = resident_state_is_reusable(engine, conv, self.settings.use_mtp);
-        let generation = conv.generation.as_mut().ok_or("no request")?;
-        generation.t_prefill = Some(Instant::now());
-        let prompt = &generation.prompt_tokens;
+        if let Some(generation) = conv.generation.as_mut() {
+            generation.t_prefill = Some(Instant::now());
+        }
+        let prompt: Vec<u32> = conv
+            .generation
+            .as_ref()
+            .ok_or("no request")?
+            .prompt_tokens
+            .clone();
+        let prompt = &prompt;
         let checkpoints_enabled =
             self.settings.ctx_checkpoints > 0 && engine.supports_checkpoints();
-        generation.cache_n = if reusable
+
+        // What the resident state offers this prompt: its whole committed prefix, its best
+        // matching checkpoint, or nothing (an empty or dirty slot offers less than nothing:
+        // `-1.0` keeps the parked-entry tie-breaks deterministic).
+        let (slot_reusable, slot_f_keep) = if !reusable {
+            (0, -1.0_f32)
+        } else if conv.committed_tokens.len() < prompt.len()
+            && prompt.starts_with(&conv.committed_tokens)
+        {
+            (conv.committed_tokens.len(), 1.0_f32)
+        } else if let Some(ckpt) = conv.checkpoints.best_for_prompt(prompt) {
+            let reusable_ckpt = ckpt.token_count();
+            (
+                reusable_ckpt,
+                reusable_ckpt as f32 / conv.committed_tokens.len() as f32,
+            )
+        } else {
+            (0, 0.0_f32)
+        };
+
+        let taken = prompt_cache
+            .find_better(prompt, conv.n_ctx, slot_reusable, slot_f_keep)
+            .and_then(|idx| prompt_cache.take(idx));
+
+        if prompt_cache.is_enabled()
+            && engine.supports_checkpoints()
+            && reusable
+            && (slot_f_keep < 0.5 || taken.is_some())
+            && !taken
+                .as_ref()
+                .is_some_and(|entry| entry.tokens().starts_with(&conv.committed_tokens))
+        {
+            let n = conv.committed_tokens.len();
+            if checkpoints_enabled && conv.checkpoints.last_token_count() != Some(n) {
+                match engine.capture_checkpoint(Some(conv.last_h_col)) {
+                    Ok(payload) => conv.checkpoints.insert(
+                        n,
+                        &conv.committed_tokens,
+                        conv.last_admitted,
+                        self.settings.checkpoint_min_step,
+                        payload,
+                    ),
+                    Err(err) => {
+                        eprintln!("sequence checkpoint capture at {n} skipped: {err}");
+                    }
+                }
+            }
+            match engine.state_serialized_bytes(Some(conv.last_h_col)) {
+                Ok(size) => {
+                    let mut buf = Vec::with_capacity(size);
+                    match engine.write_state(Some(conv.last_h_col), &mut buf) {
+                        Ok(_) => {
+                            let entry = PromptCacheEntry::new(
+                                &conv.committed_tokens,
+                                buf.into_boxed_slice(),
+                                conv.checkpoints.clone(),
+                            );
+                            prompt_cache.save(entry);
+                        }
+                        Err(err) => {
+                            eprintln!("parking conversation state skipped: {err}");
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("parking conversation state skipped: {err}");
+                }
+            }
+        }
+
+        let cache_n = if let Some(entry) = taken {
+            restore_parked_entry(engine, conv, entry, prompt, checkpoints_enabled, self)?
+        } else if reusable
             && conv.committed_tokens.len() < prompt.len()
             && prompt.starts_with(&conv.committed_tokens)
         {
@@ -1488,6 +1735,8 @@ impl StepContext<'_> {
             conv.checkpoints.clear();
             0
         };
+        let generation = conv.generation.as_mut().ok_or("no request")?;
+        generation.cache_n = cache_n;
         generation.phase = Phase::Prefill;
         Ok(())
     }
@@ -2036,5 +2285,14 @@ impl Generation {
             tool_calls: self.tool_calls,
             timings,
         }
+    }
+}
+
+#[cfg(test)]
+impl ModelSlot {
+    /// Corrupts one parked entry's serialized state, exercising the cold fallback a damaged
+    /// RAM cache must take (`tests.rs` drives the full request through the slot).
+    pub(super) fn corrupt_parked_state_for_test(&mut self, idx: usize) {
+        self.prompt_cache.corrupt_state_bytes(idx);
     }
 }

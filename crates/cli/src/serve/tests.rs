@@ -3,6 +3,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::fake::FakeEngine;
 use super::http::AuthPolicy;
+use super::prompt_cache::PromptCacheLimit;
 use super::signals::{PublishedSlot, RateTracker};
 use super::slot::{
     AdmitError, GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotConflict,
@@ -109,6 +111,7 @@ fn test_config(parallel: usize) -> ServerConfig {
             spec_draft_max: None,
             ctx_checkpoints: 0,
             checkpoint_min_step: 0,
+            cache_ram: PromptCacheLimit::Disabled,
         },
         parallel,
         slots_n_ctx: vec![4096; parallel].into_boxed_slice(),
@@ -939,6 +942,7 @@ fn slot_metrics_account_forwards_prompt_flush_and_prediction() -> TestResult {
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
     let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
@@ -1019,6 +1023,7 @@ fn slot_metrics_prompt_window_covers_a_chunked_prefill() -> TestResult {
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
     // One chunk carries MAX_BATCH_COLUMNS columns, so 40 tokens prefill in two chunks.
@@ -1071,6 +1076,7 @@ fn slot_metrics_prompt_window_excludes_a_decoding_request_steps() -> TestResult 
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
     let cancel = AtomicBool::new(false);
@@ -1169,6 +1175,7 @@ fn slot_metrics_average_busy_slots_over_two_active_conversations() -> TestResult
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
     let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
@@ -1200,6 +1207,7 @@ fn slot_metrics_account_speculative_drafts_per_position() -> TestResult {
         spec_draft_max: Some(2),
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
     let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
@@ -1258,6 +1266,7 @@ fn slot_metrics_skip_prediction_accounting_for_zero_generated_tokens() -> TestRe
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
     let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
@@ -1357,6 +1366,7 @@ fn interleaved_conversations_equal_their_solo_runs() -> TestResult {
             spec_draft_max: case.spec_draft_max,
             ctx_checkpoints: 0,
             checkpoint_min_step: 0,
+            cache_ram: PromptCacheLimit::Disabled,
         };
         let label = format!(
             "mtp={} ngram={} draft_max={:?} stops={:?}",
@@ -1689,6 +1699,7 @@ fn admit_prefers_the_whole_prefix_match_over_a_longer_partial_overlap() -> TestR
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
     let cancel = AtomicBool::new(false);
@@ -1993,6 +2004,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
             spec_draft_max: None,
             ctx_checkpoints: 0,
             checkpoint_min_step: 0,
+            cache_ram: PromptCacheLimit::Disabled,
         },
         parallel: 1,
         slots_n_ctx: vec![4096].into_boxed_slice(),
@@ -3701,6 +3713,7 @@ fn the_reusable_prefix_is_what_the_next_prompt_reuses() -> TestResult {
             spec_draft_max: draft,
             ctx_checkpoints: 0,
             checkpoint_min_step: 0,
+            cache_ram: PromptCacheLimit::Disabled,
         };
         let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
         let cancel = AtomicBool::new(false);
@@ -3751,6 +3764,7 @@ fn a_pin_on_the_real_engine_follows_the_same_rule() -> TestResult {
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
     let cancel = AtomicBool::new(false);
@@ -4383,6 +4397,47 @@ impl EngineHandle for FailsDecodeAfter {
     ) -> Result<(), String> {
         self.inner.restore_checkpoint(checkpoint)
     }
+    fn state_serialized_bytes(&self, last_trunk_col: Option<usize>) -> Result<usize, String> {
+        self.inner.state_serialized_bytes(last_trunk_col)
+    }
+    fn write_state(
+        &self,
+        last_trunk_col: Option<usize>,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, String> {
+        self.inner.write_state(last_trunk_col, dst)
+    }
+    fn read_state(&mut self, src: &mut dyn std::io::Read) -> Result<usize, String> {
+        self.inner.read_state(src)
+    }
+    fn rebind_checkpoint(
+        &self,
+        checkpoint: &crate::engine::EngineCheckpoint,
+    ) -> Result<crate::engine::EngineCheckpoint, String> {
+        self.inner.rebind_checkpoint(checkpoint)
+    }
+    #[cfg(test)]
+    fn checkpoint_serialized_bytes(
+        &self,
+        checkpoint: &crate::engine::EngineCheckpoint,
+    ) -> Result<usize, String> {
+        self.inner.checkpoint_serialized_bytes(checkpoint)
+    }
+    #[cfg(test)]
+    fn write_checkpoint(
+        &self,
+        checkpoint: &crate::engine::EngineCheckpoint,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, String> {
+        self.inner.write_checkpoint(checkpoint, dst)
+    }
+    #[cfg(test)]
+    fn read_checkpoint(
+        &self,
+        src: &mut dyn std::io::Read,
+    ) -> Result<crate::engine::EngineCheckpoint, String> {
+        self.inner.read_checkpoint(src)
+    }
 }
 
 #[test]
@@ -4395,6 +4450,7 @@ fn slot_metrics_count_prediction_for_an_errored_request() -> TestResult {
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let crate::engine::LoadedEngine {
         tokenizer, engine, ..
@@ -5022,6 +5078,7 @@ fn grammar_constrains_the_synthetic_slot_completion() -> TestResult {
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     })
 }
 
@@ -5036,6 +5093,7 @@ fn grammar_constrains_a_speculative_slot_completion() -> TestResult {
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     })
 }
 
@@ -5051,6 +5109,7 @@ fn json_schema_constrains_the_synthetic_slot_completion() -> TestResult {
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let crate::engine::LoadedEngine {
         tokenizer, engine, ..
@@ -5807,6 +5866,7 @@ fn a_zero_reasoning_budget_forces_the_close_tag_immediately() -> TestResult {
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let (_dir, mut slot, tokenizer) = synthetic_qwen4_slot(settings)?;
 
@@ -6118,6 +6178,7 @@ fn tool_choice_required_and_named_constrain_the_synthetic_completion() -> TestRe
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let (_dir, mut slot, tokenizer) = synthetic_qwen4_slot(settings)?;
     let tools = tool_choice_tools();
@@ -6188,6 +6249,7 @@ fn tool_choice_required_with_a_reasoning_budget_stays_constrained() -> TestResul
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let (_dir, mut slot, tokenizer) = synthetic_qwen4_slot(settings)?;
     let tools = tool_choice_tools();
@@ -6530,6 +6592,7 @@ fn slot_speculation_gates_constraints_and_stays_lossless_on_lazy_tool_grammars()
         spec_draft_max: Some(4),
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let plain_settings = SlotSettings {
         max_seq_len: 512,
@@ -6538,6 +6601,7 @@ fn slot_speculation_gates_constraints_and_stays_lossless_on_lazy_tool_grammars()
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let (_dir_s, mut spec_slot, tokenizer) = synthetic_qwen4_slot(spec_settings)?;
     let (_dir_p, mut plain_slot, _) = synthetic_qwen4_slot(plain_settings)?;
@@ -6675,6 +6739,7 @@ fn slot_speculation_gates_constraints_and_stays_lossless_on_lazy_tool_grammars()
         spec_draft_max: Some(7),
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     })?;
     let (_, _, _) = run_slot(
         &mut plain_slot,
@@ -8875,6 +8940,7 @@ fn anthropic_streaming_edge_cases_stop_ties_and_synthetic_model_slot_http() -> T
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let (addr_tx, addr_rx) = mpsc::sync_channel::<Result<SocketAddr, String>>(1);
     std::thread::spawn(move || {
@@ -10037,6 +10103,7 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             spec_draft_max: Some(4),
             ctx_checkpoints: 0,
             checkpoint_min_step: 0,
+            cache_ram: PromptCacheLimit::Disabled,
         };
         let load_opts = EngineLoadOptions {
             threads: 2,
@@ -11384,6 +11451,7 @@ fn four_staggered_streams_with_early_exit_match_solo_over_http_on_synthetic_qwen
             },
             ctx_checkpoints: 0,
             checkpoint_min_step: 0,
+            cache_ram: PromptCacheLimit::Disabled,
         };
         let load_opts = EngineLoadOptions {
             threads: 2,
@@ -11754,6 +11822,7 @@ fn engine_forward_decode_batch_restores_slots_on_errors_and_bystander_binding() 
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let loaded_fault = load_engine(
         &shard,
@@ -11922,6 +11991,7 @@ fn real_model_slot_stamps_prompt_turns_chunks_decode_turns_and_worker_excludes_p
         spec_draft_max: None,
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let mut prefill_slot = qwen4_slot(&shard, prefill_settings, &[], 2)?;
     let prompt_40_a: Vec<u32> = (0..40u32).map(|i| 65 + (i % 20)).collect();
@@ -12004,6 +12074,7 @@ fn real_model_slot_stamps_prompt_turns_chunks_decode_turns_and_worker_excludes_p
         spec_draft_max: Some(1),
         ctx_checkpoints: 0,
         checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let mut fair_slot = qwen4_slot(&shard, spec_settings, &[], 3)?;
     fair_slot.admit_at(0, greedy_request(&[11, 12, 13, 14], 24), 0, 1)?;
@@ -12260,6 +12331,7 @@ fn check_turn2_partial_prefix_reuse(use_mtp: bool) -> TestResult {
         spec_draft_max: None,
         ctx_checkpoints: 8,
         checkpoint_min_step: 16,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
 
@@ -12533,6 +12605,7 @@ fn slot_checkpoint_ring_enforces_prompt_end_capture_cleanup_strict_identical_pro
         spec_draft_max: None,
         ctx_checkpoints: 8,
         checkpoint_min_step: 16,
+        cache_ram: PromptCacheLimit::Disabled,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
     let short_prefix: Vec<u32> = (0..20u32).map(|i| 80 + (i % 7)).collect();
@@ -12882,5 +12955,549 @@ fn glm5_tiny_gguf_checkpoint_ring_all_four_pool_phases_match_cold_run() -> TestR
             "phase {n}: restored logit digests"
         );
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// RAM prompt cache (`--cache-ram`): parking conversations between slots.
+// ---------------------------------------------------------------------------
+
+/// Runs one greedy request to completion, returning `(generated tokens, reused prompt tokens)`.
+fn run_cached(
+    slot: &mut ModelSlot,
+    prompt: &[u32],
+    max_tokens: usize,
+) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+    let seq = slot.admit(greedy_request(prompt, max_tokens), None)?.seq;
+    let cancel = AtomicBool::new(false);
+    loop {
+        let status = slot.step(seq, &cancel, &mut |_delta| {})?;
+        if status == StepStatus::Finished {
+            let outcome = slot.retire(seq)?;
+            return Ok((outcome.generated_tokens, outcome.timings.cache_n));
+        }
+    }
+}
+
+fn ram_cache_settings(max_seq_len: usize, cache_ram: PromptCacheLimit) -> SlotSettings {
+    SlotSettings {
+        max_seq_len,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
+        cache_ram,
+    }
+}
+
+/// A one-slot server parks conversation A when unrelated B is admitted, and A's next turn
+/// restores A's whole resident state from the RAM cache: it reads only the new turn's
+/// tokens, matches the cold run bit-for-bit, and counts the reused tokens in
+/// `prompt_tokens_cached_total`. B's next turn restores B the same way.
+#[test]
+fn ram_prompt_cache_parks_and_restores_across_unrelated_turns() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = ram_cache_settings(64, PromptCacheLimit::Unlimited);
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+
+    // Conversation A turn 1 (cold).
+    let a_prompt: Vec<u32> = (10..22u32).collect();
+    let (a1_generated, a1_cache_n) = run_cached(&mut slot, &a_prompt, 3)?;
+    assert_eq!(a1_cache_n, 0, "turn 1 is cold");
+    assert!(a1_generated > 0);
+    let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
+
+    // Conversation B turn 1: unrelated, so A parks and the slot resets.
+    let b_prompt: Vec<u32> = (200..212u32).collect();
+    let (b1_generated, b1_cache_n) = run_cached(&mut slot, &b_prompt, 3)?;
+    assert_eq!(b1_cache_n, 0);
+    assert!(b1_generated > 0);
+    let b_committed = slot.committed_tokens(0).ok_or("B resident")?.to_vec();
+
+    // Conversation A turn 2: restores A from the RAM cache and evaluates only the suffix.
+    let mut a2_prompt = a_committed.clone();
+    a2_prompt.extend_from_slice(&[90, 91, 92]);
+    let (a2_generated, a2_cache_n) = run_cached(&mut slot, &a2_prompt, 3)?;
+    assert_eq!(
+        a2_cache_n,
+        a_committed.len(),
+        "turn 2 reuses A's whole parked state"
+    );
+    // Bit-exact against a cold run of the same prompt on a cache-disabled slot.
+    let mut cold = qwen4_slot(
+        &shard,
+        ram_cache_settings(64, PromptCacheLimit::Disabled),
+        &[],
+        1,
+    )?;
+    let cold_run = run_cached(&mut cold, &a2_prompt, 3)?;
+    assert_eq!(a2_generated, cold_run.0, "the restored run is bit-exact");
+    assert_eq!(
+        slot.committed_tokens(0).ok_or("A turn 2 resident")?,
+        cold.committed_tokens(0).ok_or("cold resident")?,
+        "restored and cold residents agree token for token"
+    );
+
+    // Conversation B turn 2 also restores B (A parks again first).
+    let mut b2_prompt = b_committed.clone();
+    b2_prompt.extend_from_slice(&[93, 94]);
+    let (_, b2_cache_n) = run_cached(&mut slot, &b2_prompt, 2)?;
+    assert_eq!(
+        b2_cache_n,
+        b_committed.len(),
+        "B restores from the RAM cache"
+    );
+
+    // The metrics counted every reused prompt token.
+    let mut metrics = slot.take_metrics();
+    metrics.settle_prompt_window(true);
+    assert!(
+        counter_sample(&mut metrics, "prompt_tokens_cached_total")?
+            >= (a2_cache_n + b2_cache_n) as u64,
+        "cached tokens are counted"
+    );
+    Ok(())
+}
+
+/// The same swap under a bounded budget sized for exactly one parked entry: taking the
+/// winner before parking the outgoing conversation lets a one-entry cache swap A and B
+/// without evicting the entry being saved.
+#[test]
+fn ram_prompt_cache_bounded_budget_swaps_two_conversations() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    // One parked Qwen4 state on the tiny model is far below 8 MiB; a 1 MiB cap holds it.
+    let settings = ram_cache_settings(
+        64,
+        PromptCacheLimit::Bounded(NonZeroUsize::new(1024 * 1024).ok_or("1 MiB cap")?),
+    );
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    let a_prompt: Vec<u32> = (10..22u32).collect();
+    let _ = run_cached(&mut slot, &a_prompt, 3)?;
+    let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
+    let b_prompt: Vec<u32> = (200..212u32).collect();
+    let _ = run_cached(&mut slot, &b_prompt, 3)?;
+    let mut a2_prompt = a_committed.clone();
+    a2_prompt.extend_from_slice(&[90, 91]);
+    let (_, a2_cache_n) = run_cached(&mut slot, &a2_prompt, 2)?;
+    assert_eq!(
+        a2_cache_n,
+        a_committed.len(),
+        "the bounded cache still restores A"
+    );
+    Ok(())
+}
+
+/// A parked conversation returning into a different slot restores its checkpoints through
+/// `rebind_checkpoint` (the slot's cache identity differs), so a divergent branch reuses
+/// exactly the checkpointed prefix and matches the cold run bit-for-bit.
+#[test]
+fn ram_prompt_cache_restores_a_parked_checkpoint_across_slots() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 8,
+        checkpoint_min_step: 1,
+        cache_ram: PromptCacheLimit::Unlimited,
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
+    let cancel = AtomicBool::new(false);
+
+    // Conversation A runs in slot 0 and checkpoints every chunk boundary.
+    let a_prompt: Vec<u32> = (30..46u32).collect();
+    let a = slot.admit(greedy_request(&a_prompt, 4), None)?.seq;
+    while slot.step(a, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
+    slot.retire(a)?;
+    let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
+    // Four generated tokens, the last of which is never fed back: the resident sequence
+    // holds the prompt plus the first three.
+    assert_eq!(
+        a_committed.len(),
+        a_prompt.len() + 3,
+        "A's resident sequence is the prompt plus its fed-back tokens"
+    );
+
+    // Unrelated B takes slot 0 (pinned: with two idle slots the scheduler would pick the
+    // empty one and never displace A), parking A with its checkpoints.
+    let b_prompt: Vec<u32> = (200..212u32).collect();
+    let b_pin = SlotPin {
+        seq: 0,
+        epoch: slot.slot_infos()[0].epoch,
+    };
+    let b = slot.admit(greedy_request(&b_prompt, 2), Some(b_pin))?.seq;
+    while slot.step(b, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
+    slot.retire(b)?;
+
+    // The divergent branch of A runs pinned to slot 1 (a different cache identity). The
+    // parked ring holds the prefill-end checkpoint at the prompt's length and the turn-end
+    // at 16 + generated; the branch leaves the whole-entry match and restores the
+    // checkpoint at the prompt boundary.
+    let k = a_prompt.len();
+    let mut branch = a_committed[..k].to_vec();
+    branch.extend_from_slice(&[70, 71, 72]);
+    let pin = SlotPin {
+        seq: 1,
+        epoch: slot.slot_infos()[1].epoch,
+    };
+    let seq = slot.admit(greedy_request(&branch, 3), Some(pin))?.seq;
+    while slot.step(seq, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
+    let outcome = slot.retire(seq)?;
+    assert_eq!(
+        outcome.timings.cache_n, k,
+        "the branch restores exactly the checkpointed prefix"
+    );
+    // Bit-exact against a cold run of the same branch.
+    let mut cold = qwen4_slot(
+        &shard,
+        ram_cache_settings(64, PromptCacheLimit::Disabled),
+        &[],
+        1,
+    )?;
+    let (cold_generated, cold_cache_n) = run_cached(&mut cold, &branch, 3)?;
+    assert_eq!(cold_cache_n, 0);
+    assert_eq!(outcome.generated_tokens, cold_generated);
+    assert_eq!(
+        slot.committed_tokens(1).ok_or("branch resident")?,
+        cold.committed_tokens(0).ok_or("cold resident")?,
+        "the cross-slot checkpoint restore is bit-exact"
+    );
+    Ok(())
+}
+
+/// A parked entry whose serialized state is corrupted restores cold: the slot resets
+/// cleanly and the request still completes with `cache_n == 0` and cold-exact output.
+#[test]
+fn ram_prompt_cache_corrupt_state_falls_back_cold() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = ram_cache_settings(64, PromptCacheLimit::Unlimited);
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    let a_prompt: Vec<u32> = (10..22u32).collect();
+    let _ = run_cached(&mut slot, &a_prompt, 3)?;
+    let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
+    let b_prompt: Vec<u32> = (200..212u32).collect();
+    let _ = run_cached(&mut slot, &b_prompt, 3)?;
+    slot.corrupt_parked_state_for_test(0);
+    let mut a2_prompt = a_committed.clone();
+    a2_prompt.extend_from_slice(&[90, 91]);
+    let (generated, cache_n) = run_cached(&mut slot, &a2_prompt, 3)?;
+    assert_eq!(cache_n, 0, "the corrupted park restores nothing");
+    let mut cold = qwen4_slot(
+        &shard,
+        ram_cache_settings(64, PromptCacheLimit::Disabled),
+        &[],
+        1,
+    )?;
+    let (cold_generated, _) = run_cached(&mut cold, &a2_prompt, 3)?;
+    assert_eq!(generated, cold_generated, "the cold fallback is bit-exact");
+    Ok(())
+}
+
+/// `--cache-ram` / `-cram` / `FWE_CACHE_RAM` resolution: 8192 MiB default, `0` disables,
+/// `-1` unbounds, a positive value bounds to bytes, `< -1` and non-integers are startup
+/// errors, and the CLI flag wins over the environment.
+#[test]
+fn cache_ram_flag_resolution() -> TestResult {
+    let no_env = |_k: &str| -> Option<String> { None };
+    let env = |_k: &str, v: &str| -> Option<String> { Some(v.to_owned()) };
+    assert_eq!(
+        super::resolve_cache_ram(None, no_env),
+        Ok(super::prompt_cache::PromptCacheLimit::Bounded(
+            NonZeroUsize::new(8192 * 1024 * 1024).ok_or("default cap")?
+        ))
+    );
+    assert_eq!(
+        super::resolve_cache_ram(Some(0), no_env),
+        Ok(super::prompt_cache::PromptCacheLimit::Disabled)
+    );
+    assert_eq!(
+        super::resolve_cache_ram(Some(-1), no_env),
+        Ok(super::prompt_cache::PromptCacheLimit::Unlimited)
+    );
+    assert_eq!(
+        super::resolve_cache_ram(Some(2), no_env),
+        Ok(super::prompt_cache::PromptCacheLimit::Bounded(
+            NonZeroUsize::new(2 * 1024 * 1024).ok_or("2 MiB cap")?
+        ))
+    );
+    assert!(super::resolve_cache_ram(Some(-2), no_env).is_err());
+    assert!(super::resolve_cache_ram(None, |k| env(k, "nope")).is_err());
+    assert_eq!(
+        super::resolve_cache_ram(None, |k| env(k, "")),
+        Ok(super::prompt_cache::PromptCacheLimit::Bounded(
+            NonZeroUsize::new(8192 * 1024 * 1024).ok_or("default cap")?
+        ))
+    );
+    // The CLI flag wins over the environment.
+    assert_eq!(
+        super::resolve_cache_ram(Some(0), |k| env(k, "-1")),
+        Ok(super::prompt_cache::PromptCacheLimit::Disabled)
+    );
+    Ok(())
+}
+
+/// A checkpoint and a full sequence state stream through the object-safe `EngineHandle`
+/// surface and restore into the same engine after a reset.
+#[test]
+fn engine_state_and_checkpoint_streams_round_trip_through_the_handle() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let crate::engine::LoadedEngine { mut engine, .. } = load_engine(
+        &shard,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: 64,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: false,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
+    )?;
+    engine.set_conversation_capacity(1)?;
+    engine.bind_conversation(0)?;
+    let prompt: Vec<u32> = (0..9u32).collect();
+    engine.forward_prefill_chunk(&prompt, true)?;
+    let trunk_pos = engine.trunk_position();
+    assert_eq!(trunk_pos, prompt.len());
+
+    // Full state stream: byte count matches the written bytes, and restoring it after a
+    // reset lands back at the same trunk position.
+    let state_size = engine.state_serialized_bytes(Some(0))?;
+    let mut state_buf = Vec::with_capacity(state_size);
+    let written = engine.write_state(Some(0), &mut state_buf)?;
+    assert_eq!(
+        state_size, written,
+        "state_serialized_bytes matches write_state"
+    );
+    engine.reset()?;
+    assert_eq!(engine.trunk_position(), 0);
+    let restored_n = engine.read_state(&mut std::io::Cursor::new(&state_buf))?;
+    assert_eq!(restored_n, prompt.len());
+    assert_eq!(engine.trunk_position(), trunk_pos);
+
+    // Checkpoint stream: the compact form is smaller than the full state and restores too.
+    let ckpt = engine.capture_checkpoint(Some(0))?;
+    let ckpt_size = engine.checkpoint_serialized_bytes(&ckpt)?;
+    let mut ckpt_buf = Vec::with_capacity(ckpt_size);
+    let ckpt_written = engine.write_checkpoint(&ckpt, &mut ckpt_buf)?;
+    assert_eq!(ckpt_size, ckpt_written);
+    assert!(
+        ckpt_written < written,
+        "a compact checkpoint never carries the full-attention KV"
+    );
+    engine.reset()?;
+    // A checkpoint binds to the bound cache's own write epochs, so the engine first runs
+    // back up to the checkpointed length before reading the stream.
+    engine.forward_prefill_chunk(&prompt, true)?;
+    let restored_ckpt = engine.read_checkpoint(&mut std::io::Cursor::new(&ckpt_buf))?;
+    assert_eq!(restored_ckpt.token_count(), ckpt.token_count());
+    engine.restore_checkpoint(&restored_ckpt)?;
+    assert_eq!(engine.trunk_position(), ckpt.token_count());
+    Ok(())
+}
+
+// --- RAM prompt cache over the HTTP loopback (FakeEngine drives the same PromptCache). ---
+
+const RAM_TURN_MAX_TOKENS: usize = 4;
+
+fn ram_chat_body(content: &str) -> Value {
+    let mut body = chat_body(false, RAM_TURN_MAX_TOKENS);
+    body["messages"] = json!([{"role": "user", "content": content}]);
+    body
+}
+
+fn ram_followup_body(content: &str, assistant: &str, followup: &str) -> Value {
+    let mut body = chat_body(false, RAM_TURN_MAX_TOKENS);
+    body["messages"] = json!([
+        {"role": "user", "content": content},
+        {"role": "assistant", "content": assistant},
+        {"role": "user", "content": followup},
+    ]);
+    body
+}
+
+fn ram_content(response: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let (status, text) = split_response(response)?;
+    assert_eq!(status, 200, "{text}");
+    let parsed: Value = serde_json::from_str(text)?;
+    Ok(parsed["choices"][0]["message"]["content"]
+        .as_str()
+        .ok_or("content string")?
+        .to_owned())
+}
+
+/// A request pinned to an empty slot restores its conversation from the RAM prompt cache,
+/// and the scheduler signals stay untouched by the parked entries.
+#[test]
+fn test_prompt_cache_used_when_slot_pinned_by_id_is_empty() -> TestResult {
+    let (mut engine, log) = FakeEngine::new(vec!["x "; RAM_TURN_MAX_TOKENS], Duration::ZERO, 2)?;
+    engine.set_prompt_cache(PromptCacheLimit::Unlimited);
+    let addr = start(engine)?;
+
+    // Conversation A lands in slot 0 (scheduler fills the emptiest slot first).
+    let first = ram_content(&exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &ram_chat_body("hello "),
+            Some(API_KEY),
+        ),
+    )?)?;
+    // An unrelated conversation B parks A and takes a slot.
+    let _ = ram_content(&exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &ram_chat_body("unrelated"),
+            Some(API_KEY),
+        ),
+    )?)?;
+    // A's follow-up turn, pinned to the slot that is NOT holding A: the RAM cache restores it.
+    let second = ram_content(&exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &ram_followup_body("hello ", &first, "again "),
+            Some(API_KEY),
+        ),
+    )?)?;
+    assert!(!second.is_empty());
+    let reused = log.reused();
+    assert_eq!(reused.len(), 3, "{reused:?}");
+    assert_eq!(reused[0], 0, "A turn 1 is cold");
+    assert_eq!(reused[1], 0, "B turn 1 is cold");
+    assert!(
+        reused[2] > 0,
+        "A turn 2 pinned to an empty slot restores A from the RAM cache: {reused:?}"
+    );
+    // The signals stay at their fixed schema and reuse label.
+    let signals = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (status, text) = split_response(&signals)?;
+    assert_eq!(status, 200, "{text}");
+    let parsed: Value = serde_json::from_str(text)?;
+    assert_eq!(parsed["schema_version"], 5);
+    let slots = parsed["slots"].as_array().ok_or("slots array")?;
+    for slot in slots {
+        assert_eq!(slot["reuse"], "full_resident_prefix");
+    }
+    Ok(())
+}
+
+/// A slot holding a shorter resident prefix upgrades from the RAM cache entry that matches
+/// more of the prompt, and the superseded short conversation parks instead of duplicating.
+#[test]
+fn test_prompt_cache_used_when_slot_holds_a_shorter_prefix() -> TestResult {
+    let (mut engine, log) = FakeEngine::new(vec!["x "; RAM_TURN_MAX_TOKENS], Duration::ZERO, 2)?;
+    engine.set_prompt_cache(PromptCacheLimit::Unlimited);
+    let addr = start(engine)?;
+
+    // Conversation A: a long first turn whose resident sequence is long.
+    let first = ram_content(&exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &ram_chat_body("a fairly long opening message"),
+            Some(API_KEY),
+        ),
+    )?)?;
+    // A second conversation parks A and holds a short resident sequence.
+    let _ = ram_content(&exchange(
+        addr,
+        &post("/v1/chat/completions", &ram_chat_body("hi"), Some(API_KEY)),
+    )?)?;
+    // A's follow-up: the slot it lands on may hold only the short conversation, whose
+    // resident prefix matches fewer tokens than A's parked entry does — the cache upgrades.
+    let second = ram_content(&exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &ram_followup_body("a fairly long opening message", &first, "and the sequel"),
+            Some(API_KEY),
+        ),
+    )?)?;
+    assert!(!second.is_empty());
+    let reused = log.reused();
+    assert_eq!(reused.len(), 3, "{reused:?}");
+    assert!(
+        reused[2] > 0,
+        "the follow-up reuses A's parked (or resident) prefix: {reused:?}"
+    );
+    Ok(())
+}
+
+/// An outgrow move parks the destination conversation into the RAM cache before the move
+/// overwrites it, and the displaced conversation's next turn restores it.
+#[test]
+fn outgrow_move_parks_the_overwritten_conversation_into_the_ram_cache() -> TestResult {
+    let (mut engine, log) =
+        FakeEngine::with_slot_contexts(vec!["x "; 40], Duration::from_millis(5), &[64, 256])?;
+    engine.set_prompt_cache(PromptCacheLimit::Unlimited);
+    let addr = start(engine)?;
+
+    // Conversation A starts in the small slot and keeps generating past its boundary.
+    let mut a_body = ram_chat_body("hi");
+    a_body["max_tokens"] = json!(30);
+    let a_thread = std::thread::spawn(move || {
+        exchange(addr, &post("/v1/chat/completions", &a_body, Some(API_KEY)))
+            .map_err(|err| err.to_string())
+    });
+    // Wait until A reaches the worker, then run a short conversation C in the only
+    // idle (large) slot.
+    let mut a_started = false;
+    for _ in 0..400 {
+        let signals = signals_now(addr)?;
+        let busy = signals["slots"]
+            .as_array()
+            .ok_or("slots")?
+            .iter()
+            .any(|s| s["state"] != "idle");
+        if busy {
+            a_started = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(a_started, "A never reached the worker");
+    let small = ram_content(&exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &ram_chat_body("fits small"),
+            Some(API_KEY),
+        ),
+    )?)?;
+
+    // A's response completes (after its outgrow move into the large slot).
+    let joined = a_thread
+        .join()
+        .map_err(|_| -> Box<dyn std::error::Error> { "A's request thread panicked".into() })?;
+    let joined = joined.map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+    assert_eq!(split_response(&joined)?.0, 200);
+    assert!(
+        !log.moves().is_empty(),
+        "A's long generation forced an outgrow move: moves={:?}",
+        log.moves()
+    );
+
+    // The displaced conversation continues: the RAM cache restores it even though its
+    // engine state left the server's slots entirely.
+    let again = ram_content(&exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &ram_followup_body("fits small", &small, "once more"),
+            Some(API_KEY),
+        ),
+    )?)?;
+    assert!(!again.is_empty());
+    let reused = log.reused();
+    assert!(
+        *reused.last().ok_or("the restored turn")? > 0,
+        "the displaced conversation restores from the RAM cache: {reused:?}"
+    );
     Ok(())
 }

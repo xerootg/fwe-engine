@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::TcpListener;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -39,6 +40,7 @@ mod fake;
 mod http;
 mod jcs;
 mod metrics;
+mod prompt_cache;
 mod routes;
 mod sched;
 mod signals;
@@ -65,6 +67,8 @@ const MAX_AUTH_FILE_BYTES: usize = 1024 * 1024;
 const DEFAULT_CTX_SLOT_HEADROOM: usize = 4096;
 /// Sequence checkpoints kept per conversation by default (`--ctx-checkpoints` / `FWE_CTX_CHECKPOINTS`).
 pub(super) const DEFAULT_CTX_CHECKPOINTS: usize = 32;
+/// Default RAM prompt cache budget in MiB (`--cache-ram` / `FWE_CACHE_RAM`).
+pub(super) const DEFAULT_CACHE_RAM_MIB: i64 = 8192;
 /// Default minimum token spacing between a conversation's checkpoints
 /// (`--checkpoint-min-step` / `FWE_CHECKPOINT_MIN_STEP`).
 pub(super) const DEFAULT_CHECKPOINT_MIN_STEP: usize = 8192;
@@ -556,6 +560,51 @@ fn resolve_non_negative_count(
     }
 }
 
+/// Resolves the RAM prompt cache budget (`--cache-ram` / `FWE_CACHE_RAM`, in MiB; the CLI
+/// flag wins over the environment). `0` disables the cache, `-1` makes it unbounded, a
+/// positive value bounds it to that many MiB; anything else is a startup error before the
+/// model is opened.
+fn resolve_cache_ram(
+    arg: Option<i64>,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<prompt_cache::PromptCacheLimit, String> {
+    let mib = match arg {
+        Some(value) => value,
+        None => match env_lookup("FWE_CACHE_RAM") {
+            None => DEFAULT_CACHE_RAM_MIB,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    DEFAULT_CACHE_RAM_MIB
+                } else {
+                    trimmed.parse::<i64>().map_err(|_| {
+                        format!(
+                            "invalid FWE_CACHE_RAM `{trimmed}` (expected integer for `--cache-ram`)"
+                        )
+                    })?
+                }
+            }
+        },
+    };
+    match mib {
+        0 => Ok(prompt_cache::PromptCacheLimit::Disabled),
+        -1 => Ok(prompt_cache::PromptCacheLimit::Unlimited),
+        n if n > 0 => {
+            let bytes = usize::try_from(n)
+                .ok()
+                .and_then(|mib| mib.checked_mul(1024 * 1024))
+                .ok_or_else(|| format!("--cache-ram {n} MiB overflows the byte budget"))?;
+            Ok(prompt_cache::PromptCacheLimit::Bounded(
+                NonZeroUsize::new(bytes)
+                    .ok_or_else(|| format!("--cache-ram {n} MiB rounds to zero bytes"))?,
+            ))
+        }
+        n => Err(format!(
+            "--cache-ram must be 0 (disabled), -1 (unbounded), or a positive MiB value, got {n}"
+        )),
+    }
+}
+
 /// Resolves `--slot-reserve` or `FWE_SLOT_RESERVE` (default `0`).
 fn resolve_slot_reserve(
     slot_reserve_arg: Option<usize>,
@@ -636,7 +685,7 @@ fn resolve_sched_policy(flags: SchedCliFlags) -> Result<SchedPolicy, String> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [(-cram | --cache-ram) MIB] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -663,6 +712,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut spec_draft_max: Option<usize> = None;
     let mut ctx_checkpoints: Option<usize> = None;
     let mut checkpoint_min_step: Option<usize> = None;
+    let mut cache_ram_mib: Option<i64> = None;
     let mut raw_api_keys: Vec<String> = Vec::new();
     let mut api_key_files: Vec<PathBuf> = Vec::new();
     let mut api_key_env: Option<String> = None;
@@ -863,6 +913,10 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                         .parse()?,
                 );
             }
+            "-cram" | "--cache-ram" => {
+                i += 1;
+                cache_ram_mib = Some(args.get(i).ok_or("--cache-ram requires a value")?.parse()?);
+            }
             "--parallel" => {
                 i += 1;
                 parallel = args.get(i).ok_or("--parallel requires a value")?.parse()?;
@@ -1047,6 +1101,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         DEFAULT_CHECKPOINT_MIN_STEP,
         |k| std::env::var(k).ok(),
     )?;
+    let cache_ram = resolve_cache_ram(cache_ram_mib, |k| std::env::var(k).ok())?;
     let sched = resolve_sched_policy(sched_flags)?;
     if default_max_tokens == 0 {
         return Err("--default-max-tokens must be >= 1".into());
@@ -1238,6 +1293,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             spec_draft_max,
             ctx_checkpoints,
             checkpoint_min_step,
+            cache_ram,
         },
         parallel,
         slots_n_ctx,
