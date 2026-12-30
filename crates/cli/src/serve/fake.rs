@@ -22,6 +22,7 @@ use fwe_runtime::grammar::Grammar;
 use fwe_runtime::reasoning_budget::ReasoningBudgetState;
 use fwe_runtime::sampling::SamplingParams;
 
+use super::checkpoint::SeqCheckpointRing;
 use super::metrics::MetricsState;
 use super::sched::{ClassPriority, PromptChunk, SlotInfo, SlotRun};
 use super::slot::{
@@ -266,6 +267,8 @@ pub(super) struct FakeEngine {
     /// Optional delay inside `take_metrics` so tests can widen the window between event
     /// delivery and metric draining and catch flush-before-drain regressions deterministically.
     take_metrics_delay: Duration,
+    /// Minimum token spacing between a conversation's sequence checkpoints.
+    checkpoint_min_step: usize,
     /// Metrics accumulated since the worker last drained, prompt window included.
     pending: MetricsState,
 }
@@ -274,6 +277,7 @@ pub(super) struct FakeEngine {
 struct FakeConversation {
     n_ctx: usize,
     committed: Vec<u32>,
+    checkpoints: SeqCheckpointRing<()>,
     last_admitted: u64,
     task_priority: ClassPriority,
     last_priority: ClassPriority,
@@ -288,6 +292,7 @@ impl FakeConversation {
         Self {
             n_ctx,
             committed: Vec::new(),
+            checkpoints: SeqCheckpointRing::new(0),
             last_admitted: 0,
             task_priority: 0,
             last_priority: 0,
@@ -398,6 +403,7 @@ impl FakeEngine {
                 prefill_steps: 0,
                 prefill_delay: Duration::ZERO,
                 take_metrics_delay: Duration::ZERO,
+                checkpoint_min_step: 0,
                 pending: MetricsState::default(),
             },
             log,
@@ -422,6 +428,16 @@ impl FakeEngine {
     /// that round metrics merge into `shared.metrics` before events flush to client channels.
     pub(super) fn set_take_metrics_delay(&mut self, delay: Duration) {
         self.take_metrics_delay = delay;
+    }
+
+    /// Gives every conversation a sequence-checkpoint ring of `max_checkpoints` entries with
+    /// `min_step` spacing, following the same capture, lookup, truncate, and move rules as
+    /// the model-backed slot (`0` keeps checkpoints disabled, the default).
+    pub(super) fn set_checkpoints(&mut self, max_checkpoints: usize, min_step: usize) {
+        self.checkpoint_min_step = min_step;
+        for conv in &mut self.conversations {
+            conv.checkpoints = SeqCheckpointRing::new(max_checkpoints);
+        }
     }
 }
 
@@ -456,6 +472,8 @@ impl SlotEngine for FakeEngine {
                     piece_pending: false,
                     t_last_used: conv.last_admitted,
                     prompt_tokens: &conv.committed,
+                    latest_checkpoint_tokens: conv.checkpoints.newest_tokens(),
+                    checkpoint_lengths: conv.checkpoints.lengths(),
                     task_tokens,
                     task_priority: if run == SlotRun::Idle {
                         0
@@ -505,11 +523,42 @@ impl SlotEngine for FakeEngine {
                 slot_n_ctx: conv.n_ctx,
             });
         }
-        let prompt = &request.prompt_tokens;
-        let reuse = if !conv.committed.is_empty() && prompt.starts_with(&conv.committed) {
-            conv.committed.len()
-        } else {
-            0
+        // The reuse decision runs on the conversation itself (matching `ModelSlot::reuse_prefix`
+        // in both modes: whole-resident reuse always leaves at least one prompt token to evaluate,
+        // otherwise restores the newest checkpointed prefix, otherwise resets).
+        let reuse = {
+            let conv = &mut self.conversations[seq];
+            let prompt = &request.prompt_tokens;
+            if !conv.committed.is_empty()
+                && conv.committed.len() < prompt.len()
+                && prompt.starts_with(&conv.committed)
+            {
+                let n = conv.committed.len();
+                conv.checkpoints.truncate_to(n);
+                if conv.checkpoints.max_checkpoints() > 0
+                    && conv.checkpoints.last_token_count() != Some(n)
+                {
+                    conv.checkpoints.insert(
+                        n,
+                        &conv.committed,
+                        conv.last_admitted,
+                        self.checkpoint_min_step,
+                        (),
+                    );
+                }
+                n
+            } else if let Some(entry) = conv.checkpoints.best_for_prompt(prompt) {
+                let n = entry.token_count();
+                let restored = entry.tokens().to_vec();
+                conv.committed.clear();
+                conv.committed.extend_from_slice(&restored);
+                conv.checkpoints.truncate_to(n);
+                n
+            } else {
+                conv.committed.clear();
+                conv.checkpoints.clear();
+                0
+            }
         };
         self.log
             .prompts
@@ -602,6 +651,15 @@ impl SlotEngine for FakeEngine {
         if self.prefill_steps == 0 {
             conv.committed
                 .extend_from_slice(&request.prompt_tokens[reuse..]);
+            if conv.checkpoints.max_checkpoints() > 0 {
+                conv.checkpoints.insert(
+                    request.prompt_tokens.len(),
+                    &request.prompt_tokens,
+                    conv.last_admitted,
+                    self.checkpoint_min_step,
+                    (),
+                );
+            }
         }
         conv.request = Some(FakeRequest {
             request,
@@ -647,6 +705,7 @@ impl SlotEngine for FakeEngine {
         self.conversations[dst].n_ctx = dst_n_ctx;
         self.conversations[src].last_admitted = src_epoch;
         self.conversations[src].committed.clear();
+        self.conversations[src].checkpoints.clear();
         self.conversations[src].task_priority = 0;
         self.conversations[src].last_priority = 0;
         self.conversations[src].task_seq = 0;
@@ -721,7 +780,38 @@ impl SlotEngine for FakeEngine {
         if idx == 0 && req.reused > 0 {
             self.pending.record_prompt_cached(req.reused as u64);
         }
-        req.prefill_steps_left -= 1;
+        // Checkpoints ride the fake prefill's step boundaries the way the slot's ride its
+        // prefill chunks: every intermediate boundary far enough past the newest, and always
+        // the prompt's end.
+        if conv.checkpoints.max_checkpoints() > 0 {
+            let min_step = self.checkpoint_min_step;
+            if req.prefill_steps_left > 1
+                && conv
+                    .checkpoints
+                    .should_capture_intermediate(conv.committed.len(), min_step)
+            {
+                let committed = conv.committed.clone();
+                conv.checkpoints.insert(
+                    committed.len(),
+                    &committed,
+                    conv.last_admitted,
+                    min_step,
+                    (),
+                );
+            }
+            req.prefill_steps_left -= 1;
+            if req.prefill_steps_left == 0 {
+                conv.checkpoints.insert(
+                    req.request.prompt_tokens.len(),
+                    &req.request.prompt_tokens,
+                    conv.last_admitted,
+                    min_step,
+                    (),
+                );
+            }
+        } else {
+            req.prefill_steps_left -= 1;
+        }
         let chunk = if req.prefill_steps_left == 0 {
             PromptChunk::Last
         } else {
@@ -897,6 +987,7 @@ impl SlotEngine for FakeEngine {
         self.log.admitted.fetch_sub(1, Ordering::AcqRel);
         if !req.finished {
             conv.committed.clear();
+            conv.checkpoints.clear();
             conv.last_priority = 0;
             return Err("request did not finish".to_owned());
         }

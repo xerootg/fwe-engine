@@ -34,7 +34,7 @@ use fwe_core::qwen4::{
 use fwe_core::rope::{MropePosition, RopeError, RopeTable};
 use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
-use crate::cache::{CacheError, LayerCache, LayerKvBuffer};
+use crate::cache::{CacheError, LayerCache, LayerKvBuffer, PrefixEpochRuns};
 use crate::runner::{DraftHead, ModelRunner};
 use crate::seq_state::{SeqFamily, SeqState};
 use crate::stage_digest::{StageDigest, StageId, fork_fnv1a64_f32};
@@ -64,6 +64,10 @@ pub struct Qwen4Cache {
     ple_state: Option<Box<PleState>>,
     mtp_kv: Option<LayerKvBuffer>,
     mtp_indexer: Option<Box<QsaIndexerCache>>,
+    /// Write epochs of the trunk sequence, stamping sequence checkpoints.
+    trunk_epochs: PrefixEpochRuns,
+    /// Write epochs of the MTP draft KV/indexer cursor.
+    mtp_epochs: PrefixEpochRuns,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +195,8 @@ impl Qwen4Cache {
             ple_state,
             mtp_kv,
             mtp_indexer,
+            trunk_epochs: PrefixEpochRuns::new(),
+            mtp_epochs: PrefixEpochRuns::new(),
         }))
     }
 
@@ -207,6 +213,148 @@ impl Qwen4Cache {
     #[must_use]
     pub const fn is_poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    #[must_use]
+    const fn cache_id(&self) -> u64 {
+        self.cache_id
+    }
+
+    /// The `(reset_epoch, write_epoch)` stamp of trunk position `pos`.
+    fn trunk_stamp_at(&self, pos: usize) -> Option<(u64, u64)> {
+        self.trunk_epochs.stamp_at(pos)
+    }
+
+    /// The `(reset_epoch, write_epoch)` stamp of MTP draft position `pos`.
+    fn mtp_stamp_at(&self, pos: usize) -> Option<(u64, u64)> {
+        self.mtp_epochs.stamp_at(pos)
+    }
+
+    /// Commits a trunk advance to `new_seq_len`, stamping the checkpoint write epochs.
+    fn commit_trunk_advance(&mut self, new_seq_len: usize) {
+        self.seq_len = new_seq_len;
+        self.trunk_epochs.record_advance(new_seq_len);
+    }
+
+    /// Records an MTP draft KV/indexer append (the new cursor length is read from the
+    /// indexer cache, which advances in lockstep with the draft KV).
+    fn record_mtp_advance(&mut self) {
+        if let Some(len) = self.mtp_indexer.as_deref().map(QsaIndexerCache::seq_len) {
+            self.mtp_epochs.record_advance(len);
+        }
+    }
+
+    /// Validates and restores a sequence checkpoint: rewinds every full-attention KV and
+    /// indexer cursor (and the optional MTP draft pair) to `n` in place, and restores every
+    /// linear-attention layer and the PLE state from the checkpoint's copies.
+    fn restore_checkpoint_state(
+        &mut self,
+        n: usize,
+        linear_states: &[GdnSavedState],
+        ple_state: Option<&PleState>,
+        mtp_seq_len: Option<usize>,
+        trunk_stamp: (u64, u64),
+        mtp_stamp: Option<(u64, u64)>,
+    ) -> Result<(), Qwen4RunnerError> {
+        if self.poisoned {
+            return Err(Qwen4RunnerError::CachePoisoned);
+        }
+        if !self.trunk_epochs.matches_stamp(n, trunk_stamp) {
+            return Err(Qwen4RunnerError::CheckpointStale);
+        }
+        match (mtp_seq_len, self.mtp_kv.as_ref(), self.mtp_indexer.as_ref()) {
+            (Some(m), Some(_), Some(_)) => {
+                let Some(stamp) = mtp_stamp else {
+                    return Err(Qwen4RunnerError::CheckpointStale);
+                };
+                if !self.mtp_epochs.matches_stamp(m, stamp) {
+                    return Err(Qwen4RunnerError::CheckpointStale);
+                }
+            }
+            (None, None, None) => {}
+            _ => return Err(Qwen4RunnerError::SnapshotCacheMismatch),
+        }
+        if n > self.seq_len {
+            return Err(Qwen4RunnerError::InvalidRollback {
+                target: n,
+                current: self.seq_len,
+            });
+        }
+        // Pre-validate every cursor and restored layer geometry before mutating any state.
+        let mut lin_idx = 0usize;
+        for slot in &self.layers {
+            match slot {
+                Qwen4LayerSlot::Linear(gdn) => {
+                    let Some(saved) = linear_states.get(lin_idx) else {
+                        return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+                    };
+                    if saved.conv_window.len() != gdn.conv_window().len()
+                        || saved.recurrent_state.len() != gdn.recurrent_state().len()
+                    {
+                        return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+                    }
+                    lin_idx += 1;
+                }
+                Qwen4LayerSlot::Full { kv, indexer } => {
+                    if n > kv.seq_len() || n > indexer.seq_len() {
+                        return Err(Qwen4RunnerError::InvalidRollback {
+                            target: n,
+                            current: kv.seq_len().min(indexer.seq_len()),
+                        });
+                    }
+                }
+            }
+        }
+        if lin_idx != linear_states.len() {
+            return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+        }
+        if self.ple_state.is_some() != ple_state.is_some() {
+            return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+        }
+        if let (Some(target_mtp), Some(kv), Some(idx)) =
+            (mtp_seq_len, self.mtp_kv.as_ref(), self.mtp_indexer.as_ref())
+            && (target_mtp > kv.seq_len() || target_mtp > idx.seq_len())
+        {
+            return Err(Qwen4RunnerError::InvalidRollback {
+                target: target_mtp,
+                current: kv.seq_len().min(idx.seq_len()),
+            });
+        }
+
+        // Poison during mutation; clear only after every layer commits cleanly.
+        self.poisoned = true;
+        let mut lin_idx = 0usize;
+        for slot in &mut self.layers {
+            match slot {
+                Qwen4LayerSlot::Linear(gdn) => {
+                    let saved = &linear_states[lin_idx];
+                    gdn.restore_state(&saved.conv_window, &saved.recurrent_state)?;
+                    lin_idx += 1;
+                }
+                Qwen4LayerSlot::Full { kv, indexer } => {
+                    kv.rollback_to(n)?;
+                    indexer.truncate_to(n)?;
+                }
+            }
+        }
+        if let (Some(dst), Some(src)) = (self.ple_state.as_mut(), ple_state) {
+            dst.copy_from(src)?;
+        }
+        if let (Some(target_mtp), Some(kv), Some(idx)) =
+            (mtp_seq_len, self.mtp_kv.as_mut(), self.mtp_indexer.as_mut())
+        {
+            let prev_mtp = idx.seq_len();
+            kv.rollback_to(target_mtp)?;
+            idx.truncate_to(target_mtp)?;
+            if target_mtp < prev_mtp {
+                self.mtp_epochs.record_rewind(target_mtp);
+            }
+        }
+        self.seq_len = n;
+        self.trunk_epochs.record_rewind(n);
+        self.generation = self.generation.wrapping_add(1);
+        self.poisoned = false;
+        Ok(())
     }
 
     fn rollback_mtp_to_filtered(
@@ -236,6 +384,7 @@ impl Qwen4Cache {
         idx.truncate_to(new_seq_len)?;
         if new_seq_len < prev_len {
             self.generation = self.generation.wrapping_add(1);
+            self.mtp_epochs.record_rewind(new_seq_len);
         }
         Ok(())
     }
@@ -445,12 +594,17 @@ impl Qwen4Cache {
             self.mtp_kv.as_mut(),
             self.mtp_indexer.as_mut(),
         ) {
+            let prev_mtp = idx.seq_len();
             if !accel_mtp_qsa {
                 kv.rollback_to(target_mtp)?;
             }
             idx.truncate_to(target_mtp)?;
+            if target_mtp < prev_mtp {
+                self.mtp_epochs.record_rewind(target_mtp);
+            }
         }
         self.seq_len = snapshot.seq_len;
+        self.trunk_epochs.record_rewind(snapshot.seq_len);
         self.generation = self.generation.wrapping_add(1);
         self.poisoned = false;
         Ok(())
@@ -465,6 +619,8 @@ impl LayerCache for Qwen4Cache {
         self.generation = self.generation.wrapping_add(1);
         self.seq_len = 0;
         self.poisoned = false;
+        self.trunk_epochs.reset();
+        self.mtp_epochs.reset();
         for slot in &mut self.layers {
             match slot {
                 Qwen4LayerSlot::Linear(gdn) => gdn.reset(),
@@ -1700,7 +1856,7 @@ impl Qwen4Runner {
         };
         let res = self.forward_columns_inner(weights, token_ids, start_pos, logit_mode, None);
         if res.is_ok() {
-            self.seq.cache_mut().seq_len = end_pos;
+            self.seq.cache_mut().commit_trunk_advance(end_pos);
             self.seq.cache_mut().poisoned = false;
             self.seq.trunk_mut().set_valid(start_pos, k);
         } else {
@@ -1808,12 +1964,14 @@ impl Qwen4Runner {
             return Err(err);
         }
 
-        self.seq.cache_mut().seq_len = start_positions[0] + 1;
+        self.seq
+            .cache_mut()
+            .commit_trunk_advance(start_positions[0] + 1);
         self.seq.cache_mut().poisoned = false;
         self.seq.trunk_mut().set_valid(start_positions[0], 1);
         for (idx, other) in other_seqs.iter_mut().enumerate() {
             let start_pos = start_positions[idx + 1];
-            other.cache_mut().seq_len = start_pos + 1;
+            other.cache_mut().commit_trunk_advance(start_pos + 1);
             other.cache_mut().poisoned = false;
             other.trunk_mut().set_valid(start_pos, 1);
         }
@@ -2475,7 +2633,7 @@ impl Qwen4Runner {
             Some(snap_col0),
         );
         if res.is_ok() {
-            self.seq.cache_mut().seq_len = end_pos;
+            self.seq.cache_mut().commit_trunk_advance(end_pos);
             self.seq.cache_mut().poisoned = false;
             self.seq.trunk_mut().set_valid(start_pos, k);
             self.projected_logit_cols = k;
@@ -3923,6 +4081,8 @@ impl Qwen4Runner {
         }
         if res.is_err() {
             self.rollback_mtp_best_effort(weights, mtp_pos);
+        } else {
+            self.seq.cache_mut().record_mtp_advance();
         }
         res
     }
@@ -4234,6 +4394,7 @@ impl Qwen4Runner {
             self.seq.draft_mut().clear();
         }
         res?;
+        self.seq.cache_mut().record_mtp_advance();
         let vocab = self.config.vocab_size();
         if self.stage_digests_enabled {
             self.stage_digests.push((
@@ -4288,6 +4449,25 @@ impl Qwen4Runner {
         )?;
         Ok(())
     }
+}
+
+/// [`ModelRunner::Checkpoint`] of a `Qwen4Runner` conversation at one exact sequence length.
+///
+/// Full-attention KV, QSA indexer, and the MTP draft KV/indexer stay in the slot's
+/// [`Qwen4Cache`] and are rewound to the checkpoint's positions on restore; only the linear
+/// GDN layers' non-rewindable `(conv_window, recurrent_state)` pairs and the PLE state are
+/// copied, together with the cache identity, write-epoch stamps, and the optional trunk
+/// hidden column of position `N - 1`.
+#[derive(Debug)]
+pub struct Qwen4Checkpoint {
+    cache_id: u64,
+    seq_len: usize,
+    trunk_stamp: (u64, u64),
+    mtp_seq_len: Option<usize>,
+    mtp_stamp: Option<(u64, u64)>,
+    linear_states: Vec<GdnSavedState>,
+    ple_state: Option<Box<PleState>>,
+    last_trunk_hidden: Option<Box<[f32]>>,
 }
 
 impl ModelRunner for Qwen4Runner {
@@ -4407,6 +4587,137 @@ impl ModelRunner for Qwen4Runner {
     ) -> Result<(), Self::Error> {
         self.restore_trunk_with_weights_inner(weights, snapshot)
     }
+
+    type Checkpoint = Qwen4Checkpoint;
+
+    fn supports_checkpoints(&self, weights: &Self::Weights) -> bool {
+        if weights.has_accel_state() || self.has_accel_state() {
+            return false;
+        }
+        !(0..self.config.num_layers()).any(|layer| {
+            weights.qsa_on_accel(layer, false) || (layer == 0 && weights.qsa_on_accel(0, true))
+        })
+    }
+
+    fn capture_checkpoint(
+        &self,
+        weights: &Self::Weights,
+        last_trunk_col: Option<usize>,
+    ) -> Result<Self::Checkpoint, Self::Error> {
+        let cache = self.seq.cache();
+        if cache.is_poisoned() {
+            return Err(Qwen4RunnerError::CachePoisoned);
+        }
+        if !self.supports_checkpoints(weights) {
+            return Err(Qwen4RunnerError::CheckpointUnsupported);
+        }
+        let n = cache.seq_len();
+        if n == 0 {
+            return Err(Qwen4RunnerError::CheckpointEmpty);
+        }
+        let trunk_stamp = cache
+            .trunk_stamp_at(n)
+            .ok_or(Qwen4RunnerError::SnapshotCacheMismatch)?;
+        let mtp_seq_len = cache.mtp_seq_len();
+        let mtp_stamp = match mtp_seq_len {
+            Some(m) => {
+                if m > n {
+                    return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+                }
+                Some(
+                    cache
+                        .mtp_stamp_at(m)
+                        .ok_or(Qwen4RunnerError::SnapshotCacheMismatch)?,
+                )
+            }
+            None => None,
+        };
+        let mut linear_states = Vec::with_capacity(self.config.linear_attention_layer_count());
+        for slot in &cache.layers {
+            if let Qwen4LayerSlot::Linear(gdn) = slot {
+                linear_states.push(GdnSavedState {
+                    conv_window: gdn.conv_window().to_vec().into_boxed_slice(),
+                    recurrent_state: gdn.recurrent_state().to_vec().into_boxed_slice(),
+                });
+            }
+        }
+        let ple_state = cache.ple_state.as_deref().map(|p| Box::new(p.clone()));
+        let mut last_trunk_hidden = None;
+        if let Some(col) = last_trunk_col
+            && self.seq.trunk().start_pos().checked_add(col) == Some(n - 1)
+            && let Some(hidden) = self.seq.trunk().col(col)
+        {
+            last_trunk_hidden = Some(hidden.to_vec().into_boxed_slice());
+        }
+        Ok(Qwen4Checkpoint {
+            cache_id: cache.cache_id(),
+            seq_len: n,
+            trunk_stamp,
+            mtp_seq_len,
+            mtp_stamp,
+            linear_states,
+            ple_state,
+            last_trunk_hidden,
+        })
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        weights: &mut Self::Weights,
+        checkpoint: &Self::Checkpoint,
+    ) -> Result<(), Self::Error> {
+        self.stage_digests.clear();
+        if !self.supports_checkpoints(weights) {
+            return Err(Qwen4RunnerError::CheckpointUnsupported);
+        }
+        if self.seq.cache().cache_id != checkpoint.cache_id {
+            return Err(Qwen4RunnerError::SnapshotCacheMismatch);
+        }
+        let hc_dim = self.dims.hc_dim;
+        if let Some(saved) = &checkpoint.last_trunk_hidden
+            && saved.len() != hc_dim
+        {
+            return Err(Qwen4RunnerError::Cache(CacheError::InvalidSnapshot));
+        }
+        self.seq.cache_mut().restore_checkpoint_state(
+            checkpoint.seq_len,
+            &checkpoint.linear_states,
+            checkpoint.ple_state.as_deref(),
+            checkpoint.mtp_seq_len,
+            checkpoint.trunk_stamp,
+            checkpoint.mtp_stamp,
+        )?;
+        self.projected_logit_cols = 0;
+        self.accel_gdn_snap_seq = None;
+        self.seq.draft_mut().clear();
+        if let Some(saved) = &checkpoint.last_trunk_hidden {
+            self.seq.trunk_mut().buffer_mut()[..hc_dim].copy_from_slice(saved);
+            self.seq.trunk_mut().set_valid(checkpoint.seq_len - 1, 1);
+        } else {
+            self.seq.trunk_mut().clear();
+        }
+        Ok(())
+    }
+
+    fn checkpoint_position(checkpoint: &Self::Checkpoint) -> usize {
+        checkpoint.seq_len
+    }
+
+    fn checkpoint_allocated_bytes(checkpoint: &Self::Checkpoint) -> usize {
+        let mut bytes = checkpoint
+            .last_trunk_hidden
+            .as_ref()
+            .map_or(0, |h| core::mem::size_of_val(&**h));
+        for saved in &checkpoint.linear_states {
+            bytes = bytes
+                .saturating_add(core::mem::size_of_val(&*saved.conv_window))
+                .saturating_add(core::mem::size_of_val(&*saved.recurrent_state));
+        }
+        if let Some(ple) = &checkpoint.ple_state {
+            bytes = bytes.saturating_add(ple.allocated_bytes());
+        }
+        bytes
+    }
 }
 
 impl DraftHead for Qwen4Runner {
@@ -4511,6 +4822,14 @@ pub enum Qwen4RunnerError {
     CachePoisoned,
     SnapshotCacheMismatch,
     StaleSnapshot,
+    /// A sequence checkpoint's position no longer carries the write epoch it was captured
+    /// with (the cache was reset, or the position was overwritten and rewound since).
+    CheckpointStale,
+    /// A sequence checkpoint cannot be captured: the runner or the weights hold
+    /// single-conversation state on an accelerator.
+    CheckpointUnsupported,
+    /// A sequence checkpoint needs a captured sequence length of at least one token.
+    CheckpointEmpty,
     InvalidRollback {
         target: usize,
         current: usize,
@@ -4607,6 +4926,22 @@ impl fmt::Display for Qwen4RunnerError {
                     "snapshot was invalidated by a subsequent reset() or rollback"
                 )
             }
+            Self::CheckpointStale => {
+                write!(
+                    f,
+                    "sequence checkpoint no longer matches the cache's write epochs"
+                )
+            }
+            Self::CheckpointUnsupported => write!(
+                f,
+                "sequence checkpoints are unavailable while accelerator-resident state holds one conversation"
+            ),
+            Self::CheckpointEmpty => {
+                write!(
+                    f,
+                    "a sequence checkpoint needs a sequence length of at least 1"
+                )
+            }
             Self::InvalidRollback { target, current } => {
                 write!(f, "cannot roll back Qwen4Cache from {current} to {target}")
             }
@@ -4632,7 +4967,7 @@ mod tests {
     use fwe_core::qwen4::{HyperConnectionSpec, MoeSpec, PleSpec, QsaIndexerSpec};
 
     /// Deterministic synthetic Qwen4 weight provider for exactness, rollback, and sparse tests.
-    struct SyntheticQwen4Weights {
+    pub(super) struct SyntheticQwen4Weights {
         cfg: Qwen4Config,
         unit_hc_norm: Vec<f32>,
         unit_q_norm: Vec<f32>,
@@ -4646,10 +4981,12 @@ mod tests {
         fail_on_lm_head: bool,
         reverse_qsa_columns: bool,
         lm_head_calls: usize,
+        pub(super) accel_state: bool,
+        pub(super) accel_qsa: bool,
     }
 
     impl SyntheticQwen4Weights {
-        fn new(cfg: Qwen4Config) -> Self {
+        pub(super) fn new(cfg: Qwen4Config) -> Self {
             let hc_dim = cfg.hc_dim();
             let lin = cfg.linear_attention();
             let conv_dim = 2 * lin.num_key_heads() * lin.key_head_dim()
@@ -4673,6 +5010,8 @@ mod tests {
                 fail_on_lm_head: false,
                 reverse_qsa_columns: false,
                 lm_head_calls: 0,
+                accel_state: false,
+                accel_qsa: false,
             }
         }
 
@@ -4691,11 +5030,11 @@ mod tests {
 
     impl Qwen4WeightProvider for SyntheticQwen4Weights {
         fn has_accel_state(&self) -> bool {
-            false
+            self.accel_state
         }
 
         fn qsa_on_accel(&self, _layer: usize, _is_mtp: bool) -> bool {
-            false
+            self.accel_qsa
         }
 
         fn try_host_qsa_indexer_scores(
@@ -5272,7 +5611,7 @@ mod tests {
         }
     }
 
-    fn tiny_qwen4_config() -> Result<Qwen4Config, Qwen4Error> {
+    pub(super) fn tiny_qwen4_config() -> Result<Qwen4Config, Qwen4Error> {
         let ple = PleSpec::new(
             1,
             4,
@@ -7721,6 +8060,264 @@ mod tests {
         assert!(others[0].cache().is_poisoned());
         assert!(others[1].cache().is_poisoned());
         assert!(!others[2].cache().is_poisoned());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::tests::{SyntheticQwen4Weights, tiny_qwen4_config};
+    use super::*;
+    use crate::stage_digest::fork_fnv1a64_f32;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// One greedy prefill + decode pass over chunked prompt pieces, mirroring the serving
+    /// engine's MTP KV sync points (inter-chunk transition and intra-chunk columns).
+    fn run_prompt_and_decode(
+        runner: &mut Qwen4Runner,
+        weights: &mut SyntheticQwen4Weights,
+        chunks: &[&[u32]],
+        use_mtp: bool,
+        decode_count: usize,
+    ) -> Result<(Vec<u32>, Vec<u64>), Qwen4RunnerError> {
+        let mut logits: Vec<f32> = Vec::new();
+        let base = runner.trunk_position();
+        let mut fed = 0usize;
+        let mut last_col = 0usize;
+        for (ci, chunk) in chunks.iter().enumerate() {
+            let is_last = ci + 1 == chunks.len();
+            let abs_start = base + fed;
+            // The first chunk continues a resident state at `base`: its transition sync reads
+            // the restored single hidden column; later chunks read the previous chunk's last.
+            if abs_start > 0 && use_mtp {
+                let h_col = if ci == 0 { 0 } else { chunks[ci - 1].len() - 1 };
+                runner.sync_mtp_kv_from_trunk_col(
+                    weights,
+                    chunk[0],
+                    h_col,
+                    u32::try_from(abs_start - 1)
+                        .map_err(|_| Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?,
+                )?;
+            }
+            let out = runner
+                .forward_prefill_chunk(weights, chunk, is_last)?
+                .map(<[f32]>::to_vec);
+            if use_mtp {
+                for j in 0..chunk.len() - 1 {
+                    runner.sync_mtp_kv_from_trunk_col(
+                        weights,
+                        chunk[j + 1],
+                        j,
+                        u32::try_from(abs_start + j)
+                            .map_err(|_| Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?,
+                    )?;
+                }
+            }
+            if let Some(l) = out {
+                logits = l;
+            }
+            last_col = chunk.len() - 1;
+            fed += chunk.len();
+        }
+        let mut ids = Vec::with_capacity(decode_count);
+        let mut digests = Vec::with_capacity(decode_count);
+        let mut cur = argmax_token(&logits)?;
+        for _ in 0..decode_count {
+            digests.push(fork_fnv1a64_f32(&logits));
+            ids.push(cur);
+            if use_mtp {
+                let pos = runner
+                    .trunk_position()
+                    .checked_sub(1)
+                    .and_then(|p| u32::try_from(p).ok())
+                    .ok_or(Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
+                runner.sync_mtp_kv_from_trunk_col(weights, cur, last_col, pos)?;
+            }
+            logits = runner.forward_columns(weights, &[cur])?.to_vec();
+            last_col = 0;
+            cur = argmax_token(&logits)?;
+        }
+        Ok((ids, digests))
+    }
+
+    /// Deterministic greedy token selector (first-maximum tie-break).
+    fn argmax_token(logits: &[f32]) -> Result<u32, Qwen4RunnerError> {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (idx, &val) in logits.iter().enumerate() {
+            if !val.is_finite() {
+                return Err(Qwen4RunnerError::Math(MathError::NonFiniteValue));
+            }
+            if val > best_val {
+                best_val = val;
+                best_idx = idx;
+            }
+        }
+        u32::try_from(best_idx).map_err(|_| Qwen4RunnerError::Cache(CacheError::CapacityOverflow))
+    }
+
+    fn check_qwen4_checkpoint_restore_matches_cold_run(use_mtp: bool) -> TestResult {
+        let cfg = tiny_qwen4_config()?;
+        let prompt: Vec<u32> = [7u32, 3, 11, 19, 5, 2].to_vec();
+        let suffix: Vec<u32> = [13u32, 8, 21].to_vec();
+        let junk: Vec<u32> = [1u32, 9, 17].to_vec();
+
+        let mut weights = SyntheticQwen4Weights::new(cfg.clone());
+        let mut cold = Qwen4Runner::new_boxed(cfg.clone(), 48, KvPrecision::F32)?;
+        let (want_ids, want_digests) =
+            run_prompt_and_decode(&mut cold, &mut weights, &[&prompt, &suffix], use_mtp, 6)?;
+
+        let mut weights2 = SyntheticQwen4Weights::new(cfg.clone());
+        let mut ckpt_runner = Qwen4Runner::new_boxed(cfg.clone(), 48, KvPrecision::F32)?;
+        let _ = ckpt_runner.forward_prefill_chunk(&mut weights2, &prompt, true)?;
+        if use_mtp {
+            for j in 0..prompt.len() - 1 {
+                ckpt_runner.sync_mtp_kv_from_trunk_col(
+                    &mut weights2,
+                    prompt[j + 1],
+                    j,
+                    j as u32,
+                )?;
+            }
+        }
+        let n = ckpt_runner.trunk_position();
+        assert_eq!(n, prompt.len());
+        assert!(ckpt_runner.supports_checkpoints(&weights2));
+        let checkpoint = ckpt_runner.capture_checkpoint(&weights2, Some(prompt.len() - 1))?;
+        assert_eq!(Qwen4Runner::checkpoint_position(&checkpoint), n);
+        assert!(Qwen4Runner::checkpoint_allocated_bytes(&checkpoint) > 0);
+
+        let _ = ckpt_runner.forward_columns(&mut weights2, &junk)?;
+        let mut snap = ckpt_runner.allocate_trunk_snapshot()?;
+        let verify = [junk[0], junk[1]];
+        ckpt_runner.forward_verify_batch(&mut weights2, &verify, &mut snap)?;
+        ckpt_runner.restore_trunk(&mut weights2, &snap)?;
+
+        ckpt_runner.restore_checkpoint(&mut weights2, &checkpoint)?;
+        assert_eq!(ckpt_runner.trunk_position(), n);
+        assert!(
+            ckpt_runner.trunk_hidden_col(0).is_some(),
+            "the restored hidden column continues the checkpoint's last position"
+        );
+        if use_mtp {
+            assert_eq!(ckpt_runner.mtp_position(), Some(n - 1));
+        }
+        let (got_ids, got_digests) =
+            run_prompt_and_decode(&mut ckpt_runner, &mut weights2, &[&suffix], use_mtp, 6)?;
+        assert_eq!(got_ids, want_ids, "use_mtp={use_mtp}: restored tokens");
+        assert_eq!(
+            got_digests, want_digests,
+            "use_mtp={use_mtp}: restored logit digests"
+        );
+
+        // `forward_mtp_draft_from_trunk_col` advances `mtp_kv` and `mtp_indexer`: capturing a
+        // checkpoint after a draft step must find `mtp_stamp_at(m)` and restore cleanly.
+        if use_mtp {
+            let draft_pos = u32::try_from(ckpt_runner.trunk_position() - 1)?;
+            let _ = ckpt_runner.forward_mtp_draft_from_trunk_col(
+                &mut weights2,
+                got_ids[5],
+                0,
+                draft_pos,
+            )?;
+            let post_draft_ckpt = ckpt_runner.capture_checkpoint(&weights2, Some(0))?;
+            let expected_mtp = ckpt_runner.mtp_position();
+            let _ = ckpt_runner.forward_columns(&mut weights2, &[junk[0]])?;
+            ckpt_runner.restore_checkpoint(&mut weights2, &post_draft_ckpt)?;
+            assert_eq!(ckpt_runner.mtp_position(), expected_mtp);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_checkpoint_restore_without_mtp_matches_cold_run() -> TestResult {
+        check_qwen4_checkpoint_restore_matches_cold_run(false)
+    }
+
+    #[test]
+    fn qwen4_checkpoint_restore_with_mtp_matches_cold_run() -> TestResult {
+        check_qwen4_checkpoint_restore_matches_cold_run(true)
+    }
+
+    #[test]
+    fn qwen4_checkpoint_rejects_empty_and_accelerated_state() -> TestResult {
+        let cfg = tiny_qwen4_config()?;
+        let mut weights = SyntheticQwen4Weights::new(cfg.clone());
+        let mut runner = Qwen4Runner::new_boxed(cfg, 48, KvPrecision::F32)?;
+        assert!(matches!(
+            runner.capture_checkpoint(&weights, None),
+            Err(Qwen4RunnerError::CheckpointEmpty)
+        ));
+        let _ = runner.forward_columns(&mut weights, &[3])?;
+        let checkpoint = runner.capture_checkpoint(&weights, Some(0))?;
+        assert!(
+            checkpoint.last_trunk_hidden.is_some(),
+            "hc_dim column at N - 1"
+        );
+        let _ = runner.forward_columns(&mut weights, &[4, 5])?;
+        runner.restore_checkpoint(&mut weights, &checkpoint)?;
+        assert_eq!(runner.trunk_position(), 1);
+
+        // Accelerated state (either `has_accel_state` or `qsa_on_accel`) refuses both capture
+        // and restore.
+        weights.accel_state = true;
+        assert!(!runner.supports_checkpoints(&weights));
+        assert!(matches!(
+            runner.capture_checkpoint(&weights, None),
+            Err(Qwen4RunnerError::CheckpointUnsupported)
+        ));
+        assert!(matches!(
+            runner.restore_checkpoint(&mut weights, &checkpoint),
+            Err(Qwen4RunnerError::CheckpointUnsupported)
+        ));
+        weights.accel_state = false;
+        weights.accel_qsa = true;
+        assert!(!runner.supports_checkpoints(&weights));
+        assert!(matches!(
+            runner.capture_checkpoint(&weights, None),
+            Err(Qwen4RunnerError::CheckpointUnsupported)
+        ));
+        weights.accel_qsa = false;
+
+        // Restoring an earlier checkpoint and rewriting above it marks any higher checkpoint stale.
+        let _ = runner.forward_columns(&mut weights, &[6, 7, 8])?; // seq_len = 4
+        let ckpt4 = runner.capture_checkpoint(&weights, None)?;
+        let _ = runner.forward_columns(&mut weights, &[9, 10])?; // seq_len = 6
+        let ckpt6 = runner.capture_checkpoint(&weights, None)?;
+        runner.restore_checkpoint(&mut weights, &ckpt4)?; // rewind 6 -> 4
+        let _ = runner.forward_columns(&mut weights, &[11, 12])?; // rewrite 4 -> 6
+        assert!(matches!(
+            runner.restore_checkpoint(&mut weights, &ckpt6),
+            Err(Qwen4RunnerError::CheckpointStale)
+        ));
+
+        // Rewinding below a checkpoint via `restore_trunk` and rewriting also marks it stale.
+        let mut snap = runner.allocate_trunk_snapshot()?;
+        runner.forward_verify_batch(&mut weights, &[13, 14, 15], &mut snap)?; // snap = 7, seq = 9
+        let ckpt9 = runner.capture_checkpoint(&weights, None)?;
+        runner.restore_trunk(&mut weights, &snap)?; // rewind 9 -> 7
+        let _ = runner.forward_columns(&mut weights, &[16, 17])?; // rewrite 7 -> 9
+        assert!(matches!(
+            runner.restore_checkpoint(&mut weights, &ckpt9),
+            Err(Qwen4RunnerError::CheckpointStale)
+        ));
+
+        // Rewinding MTP via `rollback_mtp_to` without moving trunk and re-advancing MTP marks a
+        // checkpoint captured over those discarded MTP rows stale.
+        runner.reset(&mut weights)?;
+        let _ = runner.forward_prefill_chunk(&mut weights, &[1, 2, 3, 4], true)?;
+        for j in 0..3usize {
+            runner.sync_mtp_kv_from_trunk_col(&mut weights, (j + 2) as u32, j, j as u32)?;
+        }
+        let ckpt_mtp3 = runner.capture_checkpoint(&weights, Some(3))?;
+        runner.rollback_mtp_to(&mut weights, 1)?;
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 11, 1, 1)?;
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 12, 2, 2)?;
+        assert!(matches!(
+            runner.restore_checkpoint(&mut weights, &ckpt_mtp3),
+            Err(Qwen4RunnerError::CheckpointStale)
+        ));
         Ok(())
     }
 }

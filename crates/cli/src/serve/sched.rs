@@ -151,6 +151,11 @@ pub(super) fn reserve_defers(
         && n_free <= reserve
 }
 
+/// Whether a slot holds cached sequence state: resident tokens or any sequence checkpoint.
+fn holds_cached_tokens(slot: &SlotInfo<'_>) -> bool {
+    !slot.prompt_tokens.is_empty() || !slot.checkpoint_lengths.is_empty()
+}
+
 /// Whether a slot holding a conversation of a class at least `classes.top()` stays free for the
 /// top class when a task of `task_priority` below it is being placed. The slot must hold tokens
 /// of that conversation; an empty slot serves anyone.
@@ -162,7 +167,7 @@ fn keeps_for_top(
     classes.enabled()
         && task_priority < classes.top()
         && slot.last_priority >= classes.top()
-        && !slot.prompt_tokens.is_empty()
+        && holds_cached_tokens(slot)
 }
 
 /// How a slot is occupied.
@@ -191,6 +196,10 @@ pub(super) struct SlotInfo<'a> {
     pub(super) t_last_used: u64,
     /// Tokens resident from the conversation this slot holds.
     pub(super) prompt_tokens: &'a [u32],
+    /// Tokens of the slot's newest sequence checkpoint.
+    pub(super) latest_checkpoint_tokens: &'a [u32],
+    /// Strictly ascending token counts of the slot's sequence checkpoints.
+    pub(super) checkpoint_lengths: &'a [usize],
     /// Prompt tokens of the request in flight (0 when idle).
     pub(super) task_tokens: usize,
     /// Class of the request in flight. Meaningful only while the slot has a task: an idle
@@ -243,6 +252,8 @@ impl SlotInfo<'_> {
             piece_pending: false,
             t_last_used: self.t_last_used,
             prompt_tokens: &[],
+            latest_checkpoint_tokens: &[],
+            checkpoint_lengths: &[],
             task_tokens: 0,
             task_priority: 0,
             task_seq: 0,
@@ -265,6 +276,8 @@ impl SlotInfo<'_> {
                 piece_pending: self.piece_pending,
                 t_last_used: self.t_last_used,
                 prompt_tokens: &[],
+                latest_checkpoint_tokens: &[],
+                checkpoint_lengths: &[],
                 task_tokens: self.task_tokens,
                 task_priority: self.task_priority,
                 task_seq: self.task_seq,
@@ -315,13 +328,13 @@ pub(super) fn free_slots(
         (
             keeps_for_top(classes, task_priority, a),
             a.n_ctx,
-            !a.prompt_tokens.is_empty(),
+            holds_cached_tokens(a),
             a.t_last_used,
         )
             .cmp(&(
                 keeps_for_top(classes, task_priority, b),
                 b.n_ctx,
-                !b.prompt_tokens.is_empty(),
+                holds_cached_tokens(b),
                 b.t_last_used,
             ))
     });
@@ -430,19 +443,24 @@ fn check_pin(slots: &[SlotInfo<'_>], pin: SlotPin, prompt_len: usize) -> SlotCho
     }
 }
 
-/// Ordering tuple for [`select_unpinned_whole_prefix`]: `(prefix_len, not_reserved_for_top, smaller_n_ctx, lower_slot_id)`.
-type WholePrefixRank = (usize, bool, Reverse<usize>, Reverse<usize>);
+/// Ordering tuple for [`select_unpinned_whole_prefix`]:
+/// `(reusable_tokens, whole_resident, not_reserved_for_top, smaller_n_ctx, lower_slot_id)`.
+type WholePrefixRank = (usize, bool, bool, Reverse<usize>, Reverse<usize>);
 
 /// Selects which idle slot runs an unpinned request under `full_resident_prefix` reuse
 /// (`docs/spec/scheduler-signals.md`), returning `None` when every fitting slot is busy.
 ///
-/// Only fitting idle slots whose entire resident sequence prefixes `prompt_tokens` qualify as
-/// prefix matches (avoiding evictions of longer non-prefix caches that the engine cannot roll
-/// back mid-sequence): longest whole prefix wins, breaking ties in favor of non-reserved-class
-/// slots, smaller fitting `n_ctx`, and lower slot id. An undersized idle slot's resident cache
-/// is left untouched so its idle epoch invariant holds; [`free_slots`] picks the smallest
-/// fitting idle slot instead. `n_predict` carries the client's explicit token limit (`None`
-/// when omitted, falling back to `headroom`).
+/// A fitting idle slot matches when its entire resident sequence prefixes `prompt_tokens`
+/// (whole-resident reuse, avoiding evictions of longer non-prefix caches that the engine
+/// cannot roll back mid-sequence) or when one of its sequence checkpoints prefixes the prompt
+/// (checkpoint reuse: the engine restores the checkpointed prefix and prefills only the rest,
+/// so at least one prompt token must remain to evaluate). The longest reusable prefix wins,
+/// breaking equal-token ties in favor of a whole-resident match (so a longer cache in another
+/// slot is not rolled back unnecessarily), then non-reserved-class slots, smaller fitting
+/// `n_ctx`, and lower slot id. An undersized idle slot's resident cache is left untouched so
+/// its idle epoch invariant holds; [`free_slots`] picks the smallest fitting idle slot
+/// instead. `n_predict` carries the client's explicit token limit (`None` when omitted,
+/// falling back to `headroom`).
 pub(super) fn select_unpinned_whole_prefix(
     slots: &[SlotInfo<'_>],
     prompt_tokens: &[u32],
@@ -457,21 +475,49 @@ pub(super) fn select_unpinned_whole_prefix(
     let mut best: Option<(usize, WholePrefixRank)> = None;
 
     if !prompt_tokens.is_empty() {
+        // A whole-resident match must leave at least one prompt token to evaluate.
+        let max_reuse = prompt_tokens.len().saturating_sub(1);
         for (i, slot) in slots.iter().enumerate() {
-            if !slot.is_busy()
-                && !slot.prompt_tokens.is_empty()
-                && slot_fits(slots, slot, n_need)
-                && prompt_tokens.starts_with(slot.prompt_tokens)
-            {
-                let rank = (
-                    slot.prompt_tokens.len(),
-                    !keeps_for_top(classes, task_priority, slot),
-                    Reverse(slot.n_ctx),
-                    Reverse(slot.id),
-                );
-                if best.is_none_or(|(_, cur)| rank > cur) {
-                    best = Some((i, rank));
-                }
+            if slot.is_busy() || !slot_fits(slots, slot, n_need) {
+                continue;
+            }
+            let whole_resident = !slot.prompt_tokens.is_empty()
+                && slot.prompt_tokens.len() <= max_reuse
+                && prompt_tokens.starts_with(slot.prompt_tokens);
+            let checkpoint_n = if whole_resident {
+                0
+            } else {
+                let ckpt_lcp = slot
+                    .latest_checkpoint_tokens
+                    .iter()
+                    .zip(prompt_tokens)
+                    .take_while(|(x, y)| x == y)
+                    .count()
+                    .min(max_reuse);
+                slot.checkpoint_lengths
+                    .iter()
+                    .rev()
+                    .find(|&&n| n > 0 && n <= ckpt_lcp)
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let reusable_tokens = if whole_resident {
+                slot.prompt_tokens.len()
+            } else {
+                checkpoint_n
+            };
+            if reusable_tokens == 0 {
+                continue;
+            }
+            let rank = (
+                reusable_tokens,
+                whole_resident,
+                !keeps_for_top(classes, task_priority, slot),
+                Reverse(slot.n_ctx),
+                Reverse(slot.id),
+            );
+            if best.is_none_or(|(_, cur)| rank > cur) {
+                best = Some((i, rank));
             }
         }
     }

@@ -271,6 +271,104 @@ pub trait LayerCache {
     fn allocated_bytes(&self) -> usize;
 }
 
+/// One linear-attention layer's saved `(conv_window, recurrent_state)` pair inside a sequence
+/// checkpoint.
+#[derive(Debug)]
+pub(crate) struct SavedGdnLayer {
+    pub(crate) conv_window: Box<[f32]>,
+    pub(crate) recurrent_state: Box<[f32]>,
+}
+
+/// Run-length write epochs of one rewindable token sequence.
+///
+/// Tracks which write epoch last touched each position range, so a checkpoint taken at
+/// position `N` stays valid while later speculative rollbacks rewrite only positions
+/// `>= N`: an uninterrupted run of any length takes one `(end_pos, write_epoch)` tuple, a
+/// rewind drops or clamps the runs covering the discarded tail and starts a fresh epoch
+/// for the rewrites, and a full `reset()` invalidates every stamp ever taken.
+#[derive(Debug, Clone)]
+pub(crate) struct PrefixEpochRuns {
+    /// `(end_pos, write_epoch)` runs with strictly increasing `end_pos`; a run covers the
+    /// positions after the previous run's end through its own end.
+    runs: Vec<(usize, u64)>,
+    /// Write epoch stamped onto the next advance.
+    cur_epoch: u64,
+    /// The epoch after `cur_epoch`.
+    next_epoch: u64,
+    /// Bumped by every `reset()` so stamps taken before it never match again.
+    reset_epoch: u64,
+}
+
+impl PrefixEpochRuns {
+    pub(crate) const fn new() -> Self {
+        Self {
+            runs: Vec::new(),
+            cur_epoch: 0,
+            next_epoch: 1,
+            reset_epoch: 0,
+        }
+    }
+
+    /// Clears every run and invalidates all stamps taken before this call.
+    pub(crate) fn reset(&mut self) {
+        self.runs.clear();
+        self.reset_epoch = self.reset_epoch.wrapping_add(1);
+        self.cur_epoch = self.next_epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1);
+    }
+
+    /// Records a pure advance of the sequence end to `new_len`.
+    pub(crate) fn record_advance(&mut self, new_len: usize) {
+        if self.runs.last().is_some_and(|&(end, _)| end >= new_len) {
+            return;
+        }
+        match self.runs.last_mut() {
+            Some(last) if last.1 == self.cur_epoch => last.0 = new_len,
+            _ => self.runs.push((new_len, self.cur_epoch)),
+        }
+    }
+
+    /// Records a rewind of the sequence end to `target_len`.
+    pub(crate) fn record_rewind(&mut self, target_len: usize) {
+        let current_end = self.runs.last().map_or(0, |&(end, _)| end);
+        if target_len >= current_end {
+            return;
+        }
+        // The run covering the rewind point keeps the positions before it (clamped to
+        // `target_len`) unless it starts at or past the rewind point, in which case every
+        // position it covered is discarded. `target_len < current_end` above guarantees a
+        // covering run exists.
+        let straddler = self.runs.partition_point(|&(end, _)| end <= target_len);
+        let start = straddler.checked_sub(1).map_or(0, |i| self.runs[i].0);
+        let keep = if start < target_len && target_len > 0 {
+            self.runs[straddler].0 = target_len;
+            straddler + 1
+        } else {
+            straddler
+        };
+        self.runs.truncate(keep);
+        self.cur_epoch = self.next_epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1);
+    }
+
+    /// The `(reset_epoch, write_epoch)` stamp of position `pos`, or `None` when no run
+    /// covers it. Position zero is always stamped (an empty sequence needs no run).
+    pub(crate) fn stamp_at(&self, pos: usize) -> Option<(u64, u64)> {
+        if pos == 0 {
+            return Some((self.reset_epoch, 0));
+        }
+        let idx = self.runs.partition_point(|&(end, _)| end < pos);
+        self.runs
+            .get(idx)
+            .map(|&(_, epoch)| (self.reset_epoch, epoch))
+    }
+
+    /// Whether position `pos` still carries `stamp`.
+    pub(crate) fn matches_stamp(&self, pos: usize, stamp: (u64, u64)) -> bool {
+        self.stamp_at(pos) == Some(stamp)
+    }
+}
+
 /// Heap-allocated trunk state snapshot for zero-allocation MTP speculative rollback.
 ///
 /// Captures owning cache provenance, generation/pass binding, `trunk_position`, optional MTP KV
@@ -376,6 +474,10 @@ pub struct HybridLayerCache {
     poisoned: bool,
     layers: Vec<LayerStateSlot>,
     mtp_kv: Option<LayerKvBuffer>,
+    /// Write epochs of the trunk sequence, stamping sequence checkpoints.
+    trunk_epochs: PrefixEpochRuns,
+    /// Write epochs of the MTP draft KV cursor.
+    mtp_epochs: PrefixEpochRuns,
 }
 
 impl HybridLayerCache {
@@ -435,6 +537,8 @@ impl HybridLayerCache {
             poisoned: false,
             layers,
             mtp_kv,
+            trunk_epochs: PrefixEpochRuns::new(),
+            mtp_epochs: PrefixEpochRuns::new(),
         }))
     }
 
@@ -474,6 +578,128 @@ impl HybridLayerCache {
     #[must_use]
     pub(crate) const fn pass_seq(&self) -> u64 {
         self.pass_seq
+    }
+
+    #[must_use]
+    pub(crate) const fn cache_id(&self) -> u64 {
+        self.cache_id
+    }
+
+    /// The `(reset_epoch, write_epoch)` stamp of trunk position `pos`.
+    pub(crate) fn trunk_stamp_at(&self, pos: usize) -> Option<(u64, u64)> {
+        self.trunk_epochs.stamp_at(pos)
+    }
+
+    /// The `(reset_epoch, write_epoch)` stamp of MTP draft position `pos`.
+    pub(crate) fn mtp_stamp_at(&self, pos: usize) -> Option<(u64, u64)> {
+        self.mtp_epochs.stamp_at(pos)
+    }
+
+    /// Records an MTP draft KV append (the cursor's new length is read from the buffer).
+    pub(crate) fn record_mtp_advance(&mut self) {
+        if let Some(len) = self.mtp_kv.as_ref().map(LayerKvBuffer::seq_len) {
+            self.mtp_epochs.record_advance(len);
+        }
+    }
+
+    /// Validates and restores a sequence checkpoint: rewinds every full-attention KV cursor
+    /// and the optional MTP draft cursor to the checkpoint's positions in place, and restores
+    /// every linear-attention layer's `(conv_window, recurrent_state)` from `gdn_layers`.
+    ///
+    /// The checkpoint's `(position, stamp)` pairs must still match this cache's write epochs,
+    /// the cache must be healthy, and every rewound cursor must currently sit at or past the
+    /// checkpoint's position.
+    pub(crate) fn restore_checkpoint_state(
+        &mut self,
+        n: usize,
+        gdn_layers: &[SavedGdnLayer],
+        mtp_seq_len: Option<usize>,
+        trunk_stamp: (u64, u64),
+        mtp_stamp: Option<(u64, u64)>,
+    ) -> Result<(), CacheError> {
+        self.check_healthy()?;
+        if !self.trunk_epochs.matches_stamp(n, trunk_stamp) {
+            return Err(CacheError::CheckpointStale);
+        }
+        match (mtp_seq_len, self.mtp_kv.as_ref()) {
+            (Some(m), Some(mtp)) => {
+                let Some(stamp) = mtp_stamp else {
+                    return Err(CacheError::CheckpointStale);
+                };
+                if !self.mtp_epochs.matches_stamp(m, stamp) {
+                    return Err(CacheError::CheckpointStale);
+                }
+                if m > mtp.seq_len() {
+                    return Err(CacheError::InvalidRollback {
+                        target: m,
+                        current: mtp.seq_len(),
+                    });
+                }
+            }
+            (None, None) => {}
+            _ => return Err(CacheError::InvalidSnapshot),
+        }
+        if n > self.trunk_position {
+            return Err(CacheError::InvalidRollback {
+                target: n,
+                current: self.trunk_position,
+            });
+        }
+        // Pre-validate every cursor and restored layer geometry before mutating any state.
+        let mut gdn_idx = 0usize;
+        for slot in &self.layers {
+            match slot {
+                LayerStateSlot::FullAttention(kv) => {
+                    if n > kv.seq_len() {
+                        return Err(CacheError::InvalidRollback {
+                            target: n,
+                            current: kv.seq_len(),
+                        });
+                    }
+                }
+                LayerStateSlot::LinearAttention(gdn) => {
+                    let Some(saved) = gdn_layers.get(gdn_idx) else {
+                        return Err(CacheError::InvalidSnapshot);
+                    };
+                    if saved.conv_window.len() != gdn.conv_window().len()
+                        || saved.recurrent_state.len() != gdn.recurrent_state().len()
+                    {
+                        return Err(CacheError::InvalidSnapshot);
+                    }
+                    gdn_idx += 1;
+                }
+            }
+        }
+        if gdn_idx != gdn_layers.len() {
+            return Err(CacheError::InvalidSnapshot);
+        }
+        self.poisoned = true;
+        let mut gdn_idx = 0usize;
+        for slot in &mut self.layers {
+            match slot {
+                LayerStateSlot::FullAttention(kv) => {
+                    kv.rollback_to(n)?;
+                }
+                LayerStateSlot::LinearAttention(gdn) => {
+                    let saved = &gdn_layers[gdn_idx];
+                    gdn.restore_state(&saved.conv_window, &saved.recurrent_state)
+                        .map_err(CacheError::Gdn)?;
+                    gdn_idx += 1;
+                }
+            }
+        }
+        if let (Some(m), Some(mtp)) = (mtp_seq_len, self.mtp_kv.as_mut()) {
+            mtp.rollback_to(m)?;
+        }
+        self.trunk_position = n;
+        self.trunk_epochs.record_rewind(n);
+        if let Some(m) = mtp_seq_len {
+            self.mtp_epochs.record_rewind(m);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.pass_seq = self.pass_seq.wrapping_add(1);
+        self.poisoned = false;
+        Ok(())
     }
 
     /// Returns `true` if `snap` was allocated for this exact cache and matches GDN/MTP geometry.
@@ -561,9 +787,14 @@ impl HybridLayerCache {
             }
         }
         if let (Some(target_mtp), Some(mtp)) = (snap.mtp_seq_len, self.mtp_kv.as_mut()) {
+            let prev_mtp = mtp.seq_len();
             mtp.rollback_to(target_mtp)?;
+            if target_mtp < prev_mtp {
+                self.mtp_epochs.record_rewind(target_mtp);
+            }
         }
         self.trunk_position = snap.trunk_position;
+        self.trunk_epochs.record_rewind(snap.trunk_position);
         self.generation = self.generation.wrapping_add(1);
         self.pass_seq = self.pass_seq.wrapping_add(1);
         Ok(())
@@ -592,6 +823,7 @@ impl HybridLayerCache {
             });
         }
         self.trunk_position = next;
+        self.trunk_epochs.record_advance(next);
         self.pass_seq = self.pass_seq.wrapping_add(1);
         Ok(())
     }
@@ -614,6 +846,8 @@ impl LayerCache for HybridLayerCache {
         self.generation = self.generation.wrapping_add(1);
         self.pass_seq = self.pass_seq.wrapping_add(1);
         self.poisoned = false;
+        self.trunk_epochs.reset();
+        self.mtp_epochs.reset();
         for slot in &mut self.layers {
             match slot {
                 LayerStateSlot::FullAttention(kv) => kv.reset(),
@@ -632,6 +866,7 @@ impl LayerCache for HybridLayerCache {
         mtp.rollback_to(new_seq_len)?;
         if new_seq_len < prev_len {
             self.generation = self.generation.wrapping_add(1);
+            self.mtp_epochs.record_rewind(new_seq_len);
         }
         Ok(())
     }
@@ -722,6 +957,9 @@ pub enum CacheError {
     MtpNotConfigured,
     Poisoned,
     InvalidSnapshot,
+    /// A sequence checkpoint's position no longer carries the write epoch it was captured
+    /// with (the cache was reset, or the position was overwritten and rewound since).
+    CheckpointStale,
     NonFiniteValue,
     ExceedsModelContext {
         requested: usize,
@@ -761,6 +999,12 @@ impl fmt::Display for CacheError {
                 write!(
                     f,
                     "trunk snapshot is uninitialized or does not match cache geometry"
+                )
+            }
+            Self::CheckpointStale => {
+                write!(
+                    f,
+                    "sequence checkpoint no longer matches the cache's write epochs"
                 )
             }
             Self::NonFiniteValue => write!(f, "non-finite value rejected before KV append"),
@@ -805,6 +1049,176 @@ mod tests {
         assert_eq!(cache.mtp_seq_len(), Some(0));
         assert!(!cache.is_poisoned());
         cache.reset();
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_epoch_runs_track_rewrites_per_range() -> Result<(), Box<dyn std::error::Error>> {
+        let mut epochs = PrefixEpochRuns::new();
+        assert_eq!(epochs.stamp_at(0), Some((0, 0)));
+        assert_eq!(epochs.stamp_at(1), None);
+
+        // An uninterrupted advance of any length takes one tuple.
+        epochs.record_advance(3);
+        epochs.record_advance(10);
+        assert_eq!(epochs.stamp_at(1), Some((0, 0)));
+        assert_eq!(epochs.stamp_at(10), Some((0, 0)));
+        assert_eq!(epochs.stamp_at(11), None);
+
+        // A rewind clamps the covering run and starts a fresh write epoch.
+        epochs.record_rewind(4);
+        assert_eq!(epochs.stamp_at(4), Some((0, 0)));
+        assert_eq!(epochs.stamp_at(5), None);
+        epochs.record_advance(6);
+        epochs.record_advance(9);
+        assert_eq!(epochs.stamp_at(6), Some((0, 1)));
+        assert_eq!(epochs.stamp_at(9), Some((0, 1)));
+        assert_eq!(epochs.stamp_at(4), Some((0, 0)));
+
+        // A second rewind above a kept run leaves its stamp valid and invalidates the tail.
+        epochs.record_rewind(5);
+        assert_eq!(epochs.stamp_at(5), Some((0, 1)));
+        assert_eq!(epochs.stamp_at(6), None);
+        epochs.record_advance(8);
+        assert_eq!(epochs.stamp_at(8), Some((0, 2)));
+
+        // A rewind to zero drops every run; position zero keeps its stamp.
+        epochs.record_rewind(0);
+        assert_eq!(epochs.stamp_at(0), Some((0, 0)));
+        assert_eq!(epochs.stamp_at(1), None);
+
+        // A full reset invalidates every stamp ever taken.
+        let before = epochs.stamp_at(5);
+        epochs.record_advance(5);
+        epochs.reset();
+        assert_eq!(epochs.stamp_at(5), None, "reset clears every run");
+        assert_eq!(epochs.stamp_at(0), Some((1, 0)));
+        epochs.record_advance(5);
+        let after = epochs.stamp_at(5).ok_or("stamp after reset")?;
+        assert_ne!(
+            Some(after),
+            before,
+            "the new write epoch differs from the reset one"
+        );
+        assert_eq!(after.0, 1, "reset_epoch bumped once");
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_epoch_runs_drop_runs_past_the_rewind_point() {
+        let mut epochs = PrefixEpochRuns::new();
+        epochs.record_advance(5);
+        epochs.record_rewind(3);
+        epochs.record_advance(8); // new epoch covers 4..=8
+        epochs.record_rewind(2);
+        // The run covering the rewind point starts at 3 (>= 2): it drops whole, leaving
+        // only the first run clamped to 2.
+        assert_eq!(epochs.stamp_at(2), Some((0, 0)));
+        assert_eq!(epochs.stamp_at(3), None);
+        epochs.record_advance(4);
+        assert_eq!(epochs.stamp_at(4), Some((0, 2)));
+    }
+
+    #[test]
+    fn hybrid_cache_checkpoints_survive_speculative_rollback_above_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use fwe_core::config::{LinearAttentionSpec, MtpSpec, RopeSpec};
+
+        let attn = AttentionSpec::new(2, 1, 32, true)?;
+        let lin = LinearAttentionSpec::new(2, 16, 4, 16, 4)?;
+        let rope = RopeSpec::new(10_000.0, 8, 32, false, [2, 1, 1])?;
+        let cfg = ModelConfig::new(
+            128,
+            128,
+            256,
+            128,
+            1e-6,
+            false,
+            0,
+            vec![LayerKind::FullAttention],
+            attn,
+            lin,
+            rope,
+            MtpSpec::new(0, false),
+        )?;
+        let l0 = cfg.layer_index(0)?;
+        let mut cache = HybridLayerCache::new_boxed(&cfg, 16, KvPrecision::F32)?;
+
+        let capture = |cache: &mut HybridLayerCache,
+                       n: usize|
+         -> Result<(u64, (u64, u64)), Box<dyn std::error::Error>> {
+            while cache.trunk_position() < n {
+                if let Some(LayerStateSlot::FullAttention(kv)) = cache.layer_mut(l0) {
+                    kv.append_token(&[0.5_f32; 32], &[0.75_f32; 32])?;
+                }
+                cache.advance_trunk_position(1)?;
+            }
+            let stamp = cache.trunk_stamp_at(n).ok_or("missing trunk stamp")?;
+            Ok((cache.cache_id(), stamp))
+        };
+
+        // Checkpoints at N1 < N2 < N3.
+        let (id1, stamp1) = capture(&mut cache, 2)?;
+        let (_, stamp2) = capture(&mut cache, 4)?;
+        let (_, stamp3) = capture(&mut cache, 6)?;
+
+        // A speculative rollback above N2 leaves N1 and N2 valid and invalidates N3.
+        cache.restore_checkpoint_state(4, &[], None, stamp2, None)?;
+        assert!(cache.trunk_epochs.matches_stamp(2, stamp1));
+        assert!(cache.trunk_epochs.matches_stamp(4, stamp2));
+        assert!(!cache.trunk_epochs.matches_stamp(6, stamp3));
+        assert_eq!(
+            cache.layer(l0).map(|s| match s {
+                LayerStateSlot::FullAttention(kv) => kv.seq_len(),
+                _ => 0,
+            }),
+            Some(4)
+        );
+
+        // Restoring N2's checkpoint and advancing keeps N1 valid and keeps N3 invalid.
+        cache.restore_checkpoint_state(2, &[], None, stamp1, None)?;
+        cache.advance_trunk_position(1)?;
+        assert!(cache.trunk_epochs.matches_stamp(2, stamp1));
+        assert!(!cache.trunk_epochs.matches_stamp(6, stamp3));
+
+        // A poisoned cache refuses a checkpoint restore.
+        cache.mark_poisoned();
+        assert_eq!(
+            cache.restore_checkpoint_state(1, &[], None, stamp1, None),
+            Err(CacheError::Poisoned)
+        );
+        cache.reset();
+        assert!(
+            !cache.trunk_epochs.matches_stamp(2, stamp1),
+            "a full reset invalidates every prior stamp"
+        );
+
+        // A foreign cache with a divergent write history rejects the checkpoint's stamp (its
+        // identity differs too; the runner checks that before the cache sees the restore).
+        let mut other = HybridLayerCache::new_boxed(&cfg, 16, KvPrecision::F32)?;
+        capture(&mut other, 2)?;
+        other.restore_checkpoint_state(
+            1,
+            &[],
+            None,
+            other.trunk_stamp_at(1).ok_or("missing other stamp")?,
+            None,
+        )?;
+        if let Some(LayerStateSlot::FullAttention(kv)) = other.layer_mut(l0) {
+            kv.append_token(&[-0.5_f32; 32], &[-0.75_f32; 32])?;
+        }
+        other.advance_trunk_position(1)?;
+        let diverged = other.trunk_stamp_at(2).ok_or("missing diverged stamp")?;
+        assert_ne!(other.cache_id(), id1);
+        assert_ne!(diverged, stamp1);
+        assert_eq!(
+            other.restore_checkpoint_state(2, &[], None, stamp1, None),
+            Err(CacheError::CheckpointStale)
+        );
+        assert_eq!(
+            other.restore_checkpoint_state(2, &[], None, diverged, None),
+            Ok(())
+        );
         Ok(())
     }
 

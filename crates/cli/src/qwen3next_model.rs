@@ -2866,6 +2866,10 @@ impl LoadedModel<dyn Qwen35Weights> for Qwen3NextGgufModel {
         self
     }
 
+    fn weights(&self) -> &(dyn Qwen35Weights + 'static) {
+        self
+    }
+
     fn enable_call_trace(&mut self, _capacity: usize) -> Result<(), String> {
         Err("`--call-trace` is not supported for `qwen3next` models".to_owned())
     }

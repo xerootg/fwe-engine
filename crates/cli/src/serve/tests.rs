@@ -18,8 +18,8 @@ use super::fake::FakeEngine;
 use super::http::AuthPolicy;
 use super::signals::{PublishedSlot, RateTracker};
 use super::slot::{
-    AdmitError, GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotConflict, SlotEngine,
-    SlotPin, SlotSettings, StepStatus,
+    AdmitError, GenerationOutcome, GenerationRequest, ModelSlot, RequestPhase, SeqId, SlotConflict,
+    SlotEngine, SlotPin, SlotSettings, StepStatus,
 };
 use super::{
     InferenceJob, MAX_QUEUED_JOBS, QueueTicket, ServerConfig, SharedState, StreamEvent,
@@ -107,6 +107,8 @@ fn test_config(parallel: usize) -> ServerConfig {
             use_mtp: false,
             spec_ngram: 0,
             spec_draft_max: None,
+            ctx_checkpoints: 0,
+            checkpoint_min_step: 0,
         },
         parallel,
         slots_n_ctx: vec![4096; parallel].into_boxed_slice(),
@@ -935,6 +937,8 @@ fn slot_metrics_account_forwards_prompt_flush_and_prediction() -> TestResult {
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
     let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
@@ -1013,6 +1017,8 @@ fn slot_metrics_prompt_window_covers_a_chunked_prefill() -> TestResult {
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
     // One chunk carries MAX_BATCH_COLUMNS columns, so 40 tokens prefill in two chunks.
@@ -1063,6 +1069,8 @@ fn slot_metrics_prompt_window_excludes_a_decoding_request_steps() -> TestResult 
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
     let cancel = AtomicBool::new(false);
@@ -1159,6 +1167,8 @@ fn slot_metrics_average_busy_slots_over_two_active_conversations() -> TestResult
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
     let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
@@ -1188,6 +1198,8 @@ fn slot_metrics_account_speculative_drafts_per_position() -> TestResult {
         // Two draft positions: an off-by-one in the per-position accounting can no
         // longer hide inside a one-element series.
         spec_draft_max: Some(2),
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
     let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
@@ -1244,6 +1256,8 @@ fn slot_metrics_skip_prediction_accounting_for_zero_generated_tokens() -> TestRe
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
     let prompt: Vec<u32> = (0..6u32).map(|i| 97 + i).collect();
@@ -1341,6 +1355,8 @@ fn interleaved_conversations_equal_their_solo_runs() -> TestResult {
             use_mtp: case.use_mtp,
             spec_ngram: case.spec_ngram,
             spec_draft_max: case.spec_draft_max,
+            ctx_checkpoints: 0,
+            checkpoint_min_step: 0,
         };
         let label = format!(
             "mtp={} ngram={} draft_max={:?} stops={:?}",
@@ -1671,6 +1687,8 @@ fn admit_prefers_the_whole_prefix_match_over_a_longer_partial_overlap() -> TestR
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
     let cancel = AtomicBool::new(false);
@@ -1973,6 +1991,8 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
             use_mtp: false,
             spec_ngram: 0,
             spec_draft_max: None,
+            ctx_checkpoints: 0,
+            checkpoint_min_step: 0,
         },
         parallel: 1,
         slots_n_ctx: vec![4096].into_boxed_slice(),
@@ -3679,6 +3699,8 @@ fn the_reusable_prefix_is_what_the_next_prompt_reuses() -> TestResult {
             use_mtp,
             spec_ngram,
             spec_draft_max: draft,
+            ctx_checkpoints: 0,
+            checkpoint_min_step: 0,
         };
         let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
         let cancel = AtomicBool::new(false);
@@ -3727,6 +3749,8 @@ fn a_pin_on_the_real_engine_follows_the_same_rule() -> TestResult {
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
     let cancel = AtomicBool::new(false);
@@ -4344,6 +4368,21 @@ impl EngineHandle for FailsDecodeAfter {
         self.inner
             .commit_verify_outcome(verify_tokens, accepted, pos_t0, use_mtp, max_seq_len)
     }
+    fn supports_checkpoints(&self) -> bool {
+        self.inner.supports_checkpoints()
+    }
+    fn capture_checkpoint(
+        &self,
+        last_trunk_col: Option<usize>,
+    ) -> Result<crate::engine::EngineCheckpoint, String> {
+        self.inner.capture_checkpoint(last_trunk_col)
+    }
+    fn restore_checkpoint(
+        &mut self,
+        checkpoint: &crate::engine::EngineCheckpoint,
+    ) -> Result<(), String> {
+        self.inner.restore_checkpoint(checkpoint)
+    }
 }
 
 #[test]
@@ -4354,6 +4393,8 @@ fn slot_metrics_count_prediction_for_an_errored_request() -> TestResult {
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let crate::engine::LoadedEngine {
         tokenizer, engine, ..
@@ -4979,6 +5020,8 @@ fn grammar_constrains_the_synthetic_slot_completion() -> TestResult {
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     })
 }
 
@@ -4991,6 +5034,8 @@ fn grammar_constrains_a_speculative_slot_completion() -> TestResult {
         use_mtp: false,
         spec_ngram: 2,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     })
 }
 
@@ -5004,6 +5049,8 @@ fn json_schema_constrains_the_synthetic_slot_completion() -> TestResult {
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let crate::engine::LoadedEngine {
         tokenizer, engine, ..
@@ -5758,6 +5805,8 @@ fn a_zero_reasoning_budget_forces_the_close_tag_immediately() -> TestResult {
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let (_dir, mut slot, tokenizer) = synthetic_qwen4_slot(settings)?;
 
@@ -6067,6 +6116,8 @@ fn tool_choice_required_and_named_constrain_the_synthetic_completion() -> TestRe
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let (_dir, mut slot, tokenizer) = synthetic_qwen4_slot(settings)?;
     let tools = tool_choice_tools();
@@ -6135,6 +6186,8 @@ fn tool_choice_required_with_a_reasoning_budget_stays_constrained() -> TestResul
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let (_dir, mut slot, tokenizer) = synthetic_qwen4_slot(settings)?;
     let tools = tool_choice_tools();
@@ -6475,12 +6528,16 @@ fn slot_speculation_gates_constraints_and_stays_lossless_on_lazy_tool_grammars()
         use_mtp: true,
         spec_ngram: 2,
         spec_draft_max: Some(4),
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let plain_settings = SlotSettings {
         max_seq_len: 512,
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let (_dir_s, mut spec_slot, tokenizer) = synthetic_qwen4_slot(spec_settings)?;
     let (_dir_p, mut plain_slot, _) = synthetic_qwen4_slot(plain_settings)?;
@@ -6616,6 +6673,8 @@ fn slot_speculation_gates_constraints_and_stays_lossless_on_lazy_tool_grammars()
         use_mtp: false,
         spec_ngram: 2,
         spec_draft_max: Some(7),
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     })?;
     let (_, _, _) = run_slot(
         &mut plain_slot,
@@ -8814,6 +8873,8 @@ fn anthropic_streaming_edge_cases_stop_ties_and_synthetic_model_slot_http() -> T
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let (addr_tx, addr_rx) = mpsc::sync_channel::<Result<SocketAddr, String>>(1);
     std::thread::spawn(move || {
@@ -9974,6 +10035,8 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             use_mtp,
             spec_ngram,
             spec_draft_max: Some(4),
+            ctx_checkpoints: 0,
+            checkpoint_min_step: 0,
         };
         let load_opts = EngineLoadOptions {
             threads: 2,
@@ -10388,6 +10451,8 @@ fn plan_round_enforces_backpressure_liveness_hold_share_regimes_and_round_robin(
             piece_pending: false,
             t_last_used: id as u64 + 1,
             prompt_tokens: &[],
+            latest_checkpoint_tokens: &[],
+            checkpoint_lengths: &[],
             task_tokens,
             task_priority: prio,
             task_seq: id as u64 + 1,
@@ -11317,6 +11382,8 @@ fn four_staggered_streams_with_early_exit_match_solo_over_http_on_synthetic_qwen
             } else {
                 None
             },
+            ctx_checkpoints: 0,
+            checkpoint_min_step: 0,
         };
         let load_opts = EngineLoadOptions {
             threads: 2,
@@ -11685,6 +11752,8 @@ fn engine_forward_decode_batch_restores_slots_on_errors_and_bystander_binding() 
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let loaded_fault = load_engine(
         &shard,
@@ -11851,6 +11920,8 @@ fn real_model_slot_stamps_prompt_turns_chunks_decode_turns_and_worker_excludes_p
         use_mtp: false,
         spec_ngram: 0,
         spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let mut prefill_slot = qwen4_slot(&shard, prefill_settings, &[], 2)?;
     let prompt_40_a: Vec<u32> = (0..40u32).map(|i| 65 + (i % 20)).collect();
@@ -11931,6 +12002,8 @@ fn real_model_slot_stamps_prompt_turns_chunks_decode_turns_and_worker_excludes_p
         use_mtp: true,
         spec_ngram: 2,
         spec_draft_max: Some(1),
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
     };
     let mut fair_slot = qwen4_slot(&shard, spec_settings, &[], 3)?;
     fair_slot.admit_at(0, greedy_request(&[11, 12, 13, 14], 24), 0, 1)?;
@@ -12074,5 +12147,740 @@ fn real_model_slot_stamps_prompt_turns_chunks_decode_turns_and_worker_excludes_p
         "prefill round with round_decoding=0 must not dilute concurrency-2 decode into bucket 1: {rates_json}"
     );
     assert_eq!(rates_json["decode_tok_s"][1], json!(2.0));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Sequence checkpoints: `--ctx-checkpoints` / `--checkpoint-min-step` validation, the
+// conversation ring, and turn-2 partial-prefix reuse on the slot engine.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn cmd_serve_validates_checkpoint_flags_and_env_before_the_model_loads() -> TestResult {
+    // Defaults and the disable/spacing semantics of the two flags.
+    let lookup = |name: &str| std::env::var(name).ok();
+    assert_eq!(super::DEFAULT_CTX_CHECKPOINTS, 32);
+    assert_eq!(super::DEFAULT_CHECKPOINT_MIN_STEP, 8192);
+    assert_eq!(
+        super::resolve_non_negative_count(
+            "--ctx-checkpoints",
+            "FWE_CTX_CHECKPOINTS",
+            None,
+            super::DEFAULT_CTX_CHECKPOINTS,
+            lookup,
+        )?,
+        32
+    );
+    assert_eq!(
+        super::resolve_non_negative_count(
+            "--ctx-checkpoints",
+            "FWE_CTX_CHECKPOINTS",
+            Some(0),
+            super::DEFAULT_CTX_CHECKPOINTS,
+            lookup,
+        )?,
+        0,
+        "0 disables checkpoints"
+    );
+    assert_eq!(
+        super::resolve_non_negative_count(
+            "--checkpoint-min-step",
+            "FWE_CHECKPOINT_MIN_STEP",
+            None,
+            super::DEFAULT_CHECKPOINT_MIN_STEP,
+            |_| Some(" 4096 ".to_owned()),
+        )?,
+        4096
+    );
+    assert!(
+        super::resolve_non_negative_count(
+            "--ctx-checkpoints",
+            "FWE_CTX_CHECKPOINTS",
+            None,
+            super::DEFAULT_CTX_CHECKPOINTS,
+            |_| Some("-3".to_owned()),
+        )
+        .is_err(),
+        "a negative environment value is rejected"
+    );
+
+    // A malformed flag value fails during argument parsing, before the model file is opened
+    // (the model path does not exist, so any attempt to open it would say so instead).
+    let missing = "/nonexistent/fwe-checkpoint-flag-test.gguf".to_owned();
+    for flag in ["--ctx-checkpoints", "--checkpoint-min-step"] {
+        let err = super::cmd_serve(&[missing.clone(), flag.to_owned(), "-1".to_owned()])
+            .err()
+            .ok_or("cmd_serve unexpectedly accepted a negative count")?;
+        assert!(
+            err.to_string().contains("invalid digit"),
+            "{flag} must reject a negative value before the model opens, got: {err}"
+        );
+        let err = super::cmd_serve(&[missing.clone(), flag.to_owned(), "soon".to_owned()])
+            .err()
+            .ok_or("cmd_serve unexpectedly accepted a malformed count")?;
+        assert!(
+            err.to_string().contains("invalid digit"),
+            "{flag} must reject a malformed value, got: {err}"
+        );
+    }
+    Ok(())
+}
+
+/// Runs one greedy request on `slot`, returning its outcome and the streamed text.
+fn run_collect(
+    slot: &mut ModelSlot,
+    prompt: &[u32],
+    max_tokens: usize,
+) -> Result<(GenerationOutcome, String), Box<dyn std::error::Error>> {
+    let seq = slot.admit(greedy_request(prompt, max_tokens), None)?.seq;
+    let cancel = AtomicBool::new(false);
+    let mut text = String::new();
+    loop {
+        let status = slot.step(seq, &cancel, &mut |delta| {
+            text.push_str(&delta.reasoning);
+            text.push_str(&delta.content);
+        })?;
+        if status == StepStatus::Finished {
+            return Ok((slot.retire(seq)?, text));
+        }
+    }
+}
+
+/// Turn 2's prompt shares only a prefix with turn 1's resident conversation: the slot restores
+/// the checkpointed prefix (the intermediate prefill boundary inside the shared prefix), prefills
+/// only the divergent rest, reports the split in its timings and metrics, streams exactly what a
+/// cold `--ctx-checkpoints 0` server streams, and — after a mid-decode client cancellation —
+/// still reuses the same checkpointed prefix on the retry.
+fn check_turn2_partial_prefix_reuse(use_mtp: bool) -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 8,
+        checkpoint_min_step: 16,
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+
+    // Turn 1: a shared 48-token prefix (two prefill chunks) plus a divergent tail.
+    let prefix: Vec<u32> = (0..48u32).map(|i| 97 + i % 6).collect();
+    let mut turn1 = prefix.clone();
+    turn1.extend_from_slice(&[201, 202]);
+    let (outcome1, _text1) = run_collect(&mut slot, &turn1, 4)?;
+    assert_eq!(outcome1.timings.cache_n, 0, "turn 1 starts cold");
+    assert!(outcome1.generated_tokens > 0);
+
+    // Turn 2: same prefix, different tail — the whole-resident state cannot serve it, but the
+    // 32-token intermediate checkpoint of turn 1's prefill can.
+    let mut turn2 = prefix.clone();
+    turn2.extend_from_slice(&[203, 204]);
+    let mut metrics_turn1 = slot.take_metrics();
+    metrics_turn1.settle_prompt_window(true);
+    assert_eq!(
+        counter_sample(&mut metrics_turn1, "prompt_tokens_total")?,
+        turn1.len() as u64,
+        "turn 1 processed its whole prompt"
+    );
+    let (outcome2, text2) = run_collect(&mut slot, &turn2, 4)?;
+    assert_eq!(
+        outcome2.timings.cache_n, 32,
+        "the intermediate checkpoint at the shared prefix boundary is restored"
+    );
+    assert_eq!(
+        outcome2.timings.prompt_n,
+        turn2.len() - 32,
+        "only the divergent tail is prefilled"
+    );
+    let mut metrics_after = slot.take_metrics();
+    metrics_after.settle_prompt_window(true);
+    assert_eq!(
+        counter_sample(&mut metrics_after, "prompt_tokens_cached_total")?,
+        32,
+        "the reused checkpointed prefix lands in the cached counter"
+    );
+    assert_eq!(
+        counter_sample(&mut metrics_after, "prompt_tokens_total")?,
+        (turn2.len() - 32) as u64,
+        "the processed counter only sees the divergent tail"
+    );
+    assert!(outcome2.generated_tokens > 0);
+
+    // The same turn-2 prompt on a cold `--ctx-checkpoints 0` slot streams the same text.
+    let cold_settings = SlotSettings {
+        ctx_checkpoints: 0,
+        ..settings
+    };
+    let mut cold_slot = qwen4_slot(&shard, cold_settings, &[], 1)?;
+    let (cold_outcome, cold_text) = run_collect(&mut cold_slot, &turn2, 4)?;
+    assert_eq!(cold_outcome.timings.cache_n, 0);
+    assert_eq!(
+        text2, cold_text,
+        "the checkpointed turn streams the cold completion"
+    );
+    assert_eq!(
+        outcome2.generated_tokens, cold_outcome.generated_tokens,
+        "the checkpointed turn generates the cold token count"
+    );
+
+    // A client cancellation mid-decode finishes the request cleanly and keeps the ring: the
+    // retry restores the same 32-token checkpoint.
+    let seq = slot.admit(greedy_request(&turn2, 4), None)?.seq;
+    let cancel = AtomicBool::new(false);
+    loop {
+        if slot.request_phase(seq) == Some(RequestPhase::Decode) {
+            break;
+        }
+        slot.step(seq, &cancel, &mut |_delta| {})?;
+    }
+    cancel.store(true, Ordering::Release);
+    loop {
+        if slot.step(seq, &cancel, &mut |_delta| {})? == StepStatus::Finished {
+            break;
+        }
+    }
+    let cancelled = slot.retire(seq)?;
+    assert!(
+        cancelled.generated_tokens <= 4,
+        "the cancelled request retires with its partial output"
+    );
+    let (retry, _) = run_collect(&mut slot, &turn2, 4)?;
+    assert_eq!(
+        retry.timings.cache_n, 32,
+        "the retry after a clean cancellation restores the checkpointed prefix"
+    );
+
+    // Whole-resident continuation after speculative decode captures a checkpoint at the exact
+    // end of `retry`'s resident sequence (where `forward_mtp_from_trunk` advanced `mtp_kv`), and
+    // a subsequent edited turn restores that post-decode checkpoint and matches a cold slot.
+    let resident_end = slot
+        .committed_tokens(0)
+        .ok_or("missing slot 0 committed tokens")?
+        .to_vec();
+    let mut turn3_continue = resident_end.clone();
+    turn3_continue.extend_from_slice(&[210, 211]);
+    let (outcome3, _) = run_collect(&mut slot, &turn3_continue, 3)?;
+    assert_eq!(
+        outcome3.timings.cache_n,
+        resident_end.len(),
+        "turn 3 reuses the whole resident turn and captures its boundary checkpoint"
+    );
+
+    let mut turn4_branch = resident_end.clone();
+    turn4_branch.extend_from_slice(&[212, 213]);
+    let (outcome4, text4) = run_collect(&mut slot, &turn4_branch, 4)?;
+    assert_eq!(
+        outcome4.timings.cache_n,
+        resident_end.len(),
+        "turn 4 restores the post-decode turn-2 boundary checkpoint"
+    );
+    let mut cold_branch_slot = qwen4_slot(&shard, cold_settings, &[], 1)?;
+    let (cold4_outcome, cold4_text) = run_collect(&mut cold_branch_slot, &turn4_branch, 4)?;
+    assert_eq!(text4, cold4_text);
+    assert_eq!(outcome4.generated_tokens, cold4_outcome.generated_tokens);
+    Ok(())
+}
+
+/// The fake engine's checkpoint ring follows the slot's rules directly and behind the HTTP
+/// worker: `/fwe/v1/signals` stays at `schema_version: 5` with `reuse: "full_resident_prefix"`,
+/// while an unpinned edited turn routes to the slot holding the matching checkpoint and reuses
+/// its checkpointed prefix instead of falling onto an empty sibling slot.
+#[test]
+fn fake_engine_checkpoint_ring_mirrors_the_slot_rules() -> TestResult {
+    let (mut engine, log) = FakeEngine::new(vec!["a", "b", "c"], Duration::ZERO, 1)?;
+    engine.set_prefill(2, Duration::ZERO);
+    engine.set_checkpoints(4, 0);
+
+    // 16 prompt tokens over two prefill steps: checkpoints at the 8-token step boundary and
+    // at the prompt end.
+    let prompt_a: Vec<u32> = (0..14u32).map(|i| 65 + i).collect();
+    let mut turn1 = prompt_a.clone();
+    turn1.extend_from_slice(&[90, 91]);
+    run_fake_turn(&mut engine, &turn1, 2)?;
+    assert_eq!(log.reused(), vec![0], "turn 1 starts cold");
+
+    // Turn 2 edits the tail: the 8-token intermediate checkpoint is restored, never the
+    // prompt-end one (one prompt token must remain to evaluate).
+    let mut turn2 = prompt_a.clone();
+    turn2.extend_from_slice(&[92, 93]);
+    run_fake_turn(&mut engine, &turn2, 2)?;
+    assert_eq!(
+        log.reused(),
+        vec![0, 8],
+        "the edited turn restores the checkpointed step boundary"
+    );
+
+    // HTTP worker across 2 slots with checkpoints enabled:
+    let (mut http_engine, http_log) = FakeEngine::new(vec!["ok"], Duration::ZERO, 2)?;
+    http_engine.set_prefill(2, Duration::ZERO);
+    http_engine.set_checkpoints(8, 0);
+    let (addr, _shared) = start_shared_metrics(http_engine, true)?;
+
+    let sys = "You are a precise assistant answering in one word.";
+    let r1 = exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &json!({
+                "messages": [
+                    {"role": "system", "content": sys},
+                    {"role": "user", "content": "Explain orbital resonance in Jupiter moons Alpha"}
+                ],
+                "max_tokens": 1
+            }),
+            Some(API_KEY),
+        ),
+    )?;
+    let (s1, _) = split_response(&r1)?;
+    assert_eq!(s1, 200);
+
+    // `/fwe/v1/signals` stays on `schema_version: 5` and `reuse: "full_resident_prefix"`.
+    let sig_raw = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    let (sig_status, sig_body) = split_response(&sig_raw)?;
+    assert_eq!(sig_status, 200);
+    let sig_json: Value = serde_json::from_str(sig_body)?;
+    assert_eq!(sig_json["schema_version"], json!(5));
+    assert_eq!(sig_json["slots"][0]["reuse"], json!("full_resident_prefix"));
+    assert_eq!(sig_json["slots"][1]["reuse"], json!("full_resident_prefix"));
+    assert!(sig_json["slots"][0]["cached_tokens"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(sig_json["slots"][1]["cached_tokens"], json!(0));
+
+    // Unpinned edited Turn 2 diverges in the tail of the user turn: `select_unpinned_whole_prefix`
+    // picks slot 0 via its intermediate prefill checkpoint instead of empty slot 1.
+    let r2 = exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &json!({
+                "messages": [
+                    {"role": "system", "content": sys},
+                    {"role": "user", "content": "Explain orbital resonance in Saturn rings Bravo"}
+                ],
+                "max_tokens": 1
+            }),
+            Some(API_KEY),
+        ),
+    )?;
+    let (s2, _) = split_response(&r2)?;
+    assert_eq!(s2, 200);
+    assert_eq!(
+        http_log.slots(),
+        vec![0, 0],
+        "unpinned edited turn must land on checkpointed slot 0 rather than empty slot 1"
+    );
+    let reused = http_log.reused();
+    assert_eq!(reused.len(), 2);
+    assert_eq!(reused[0], 0);
+    assert!(
+        reused[1] > 0,
+        "edited turn must reuse slot 0's intermediate checkpoint, got {reused:?}"
+    );
+
+    // Dirty-cache finish (`drop_cache_on_finish`) drops whole-resident tokens while keeping
+    // prefill checkpoints intact (matching `ModelSlot`'s `cache_dirty`), and with checkpoints
+    // disabled an identical repeated prompt re-prefills from zero (`reused == 0`).
+    let (mut dirty_engine, dirty_log) = FakeEngine::new(vec!["a", "b"], Duration::ZERO, 1)?;
+    dirty_engine.set_prefill(2, Duration::ZERO);
+    dirty_engine.set_checkpoints(4, 0);
+    dirty_log.drop_cache_on_finish(true);
+    run_fake_turn(&mut dirty_engine, &turn1, 2)?;
+    run_fake_turn(&mut dirty_engine, &turn2, 2)?;
+    assert_eq!(
+        dirty_log.reused(),
+        vec![0, 8],
+        "dirty-cache finish keeps valid prefill checkpoints on FakeEngine just as on ModelSlot"
+    );
+
+    // Same dirty-cache checkpoint preservation when `FakeEngine::step_decode_batch` finishes
+    // early on the slot's `n_ctx` boundary (`16`-token prompt + `1` unfed piece hits `n_ctx = 17`).
+    let (mut cap_dirty_engine, cap_dirty_log) =
+        FakeEngine::with_slot_contexts(vec!["a", "b", "c"], Duration::ZERO, &[17])?;
+    cap_dirty_engine.set_prefill(2, Duration::ZERO);
+    cap_dirty_engine.set_checkpoints(4, 0);
+    cap_dirty_log.drop_cache_on_finish(true);
+    run_fake_turn(&mut cap_dirty_engine, &turn1, 4)?;
+    run_fake_turn(&mut cap_dirty_engine, &turn2, 4)?;
+    assert_eq!(
+        cap_dirty_log.reused(),
+        vec![0, 8],
+        "n_ctx-boundary dirty-cache finish on FakeEngine also preserves prefill checkpoints"
+    );
+
+    let (mut strict_engine, strict_log) = FakeEngine::new(vec!["a"], Duration::ZERO, 1)?;
+    run_fake_turn(&mut strict_engine, &turn1, 1)?;
+    run_fake_turn(&mut strict_engine, &turn1, 1)?;
+    assert_eq!(
+        strict_log.reused(),
+        vec![0, 0],
+        "an identical prompt equal to committed tokens reuses 0 even when checkpoints are disabled"
+    );
+    Ok(())
+}
+
+#[test]
+fn slot_checkpoint_ring_enforces_prompt_end_capture_cleanup_strict_identical_prompt_and_cold_fallback()
+-> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let cancel = AtomicBool::new(false);
+
+    // 1. Prompt-end capture (`is_last_chunk`) on a single-chunk (< 32-token) prompt: no
+    //    intermediate chunk boundary runs, yet Turn 2 diverging right after the 20-token prompt
+    //    restores the 20-token prompt-end checkpoint.
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 8,
+        checkpoint_min_step: 16,
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    let short_prefix: Vec<u32> = (0..20u32).map(|i| 80 + (i % 7)).collect();
+    let (out_short1, _) = run_collect(&mut slot, &short_prefix, 4)?;
+    assert_eq!(out_short1.timings.cache_n, 0);
+    assert_eq!(slot.slot_infos()[0].checkpoint_lengths, &[20]);
+    let mut short_branch = short_prefix.clone();
+    short_branch.extend_from_slice(&[205, 206]);
+    let (out_short2, _) = run_collect(&mut slot, &short_branch, 3)?;
+    assert_eq!(
+        out_short2.timings.cache_n, 20,
+        "single-chunk prompt-end checkpoint must be captured and restored"
+    );
+
+    // 2. Restoring an intermediate checkpoint truncates higher ring entries (`truncate_to(n)`),
+    //    and a non-matching prompt resets and clears the ring (`checkpoints.clear()`).
+    let long_prefix: Vec<u32> = (0..48u32).map(|i| 97 + (i % 6)).collect();
+    let mut t1 = long_prefix.clone();
+    t1.extend_from_slice(&[201, 202]); // 50 tokens -> checkpoints [32, 50]
+    let _ = run_collect(&mut slot, &t1, 3)?;
+    assert_eq!(slot.slot_infos()[0].checkpoint_lengths, &[32, 50]);
+
+    let mut t2 = long_prefix[..32].to_vec();
+    t2.extend_from_slice(&[203, 204]); // 34 tokens -> restores 32, truncates 50, captures 34
+    let (out_t2, _) = run_collect(&mut slot, &t2, 2)?;
+    assert_eq!(out_t2.timings.cache_n, 32);
+    assert_eq!(
+        slot.slot_infos()[0].checkpoint_lengths,
+        &[32, 34],
+        "restoring 32 must truncate stale 50-token checkpoint from the ring"
+    );
+
+    // Sending a prompt that starts with `t1` (`50` tokens + `209`) now only reuses `32` (never
+    // the truncated `50`).
+    let mut t1_extended = t1.clone();
+    t1_extended.push(209);
+    let (out_t1_ext, _) = run_collect(&mut slot, &t1_extended, 2)?;
+    assert_eq!(out_t1_ext.timings.cache_n, 32);
+
+    // Unrelated prompt resets and clears old checkpoints completely.
+    let unrelated = vec![180u32, 181, 182];
+    let (out_unrel, _) = run_collect(&mut slot, &unrelated, 2)?;
+    assert_eq!(out_unrel.timings.cache_n, 0);
+    assert_eq!(
+        slot.slot_infos()[0].checkpoint_lengths,
+        &[3],
+        "reset path must clear previous conversation checkpoints"
+    );
+
+    // 3. Unfinished `retire` drops checkpoints captured during partial prefill.
+    let seq = slot.admit(greedy_request(&t1, 3), None)?.seq;
+    let (st, _) = slot.step_prefill(seq, &cancel, &mut |_| {})?;
+    assert_eq!(st, StepStatus::Running);
+    assert_eq!(slot.slot_infos()[0].checkpoint_lengths, &[32]);
+    assert!(slot.retire(seq).is_err());
+    assert!(
+        slot.slot_infos()[0].checkpoint_lengths.is_empty(),
+        "unfinished retirement must clear checkpoints"
+    );
+
+    // 4. `move_conversation` clears the vacated source slot's checkpoint ring even when the
+    //    destination slot previously held a retired conversation with its own checkpoints
+    //    (catching `conversations.swap` leaving `dst`'s old ring inside `src`), while carrying
+    //    the active conversation's checkpoints to `dst`.
+    let crate::engine::LoadedEngine {
+        tokenizer: move_tok,
+        engine: move_eng,
+        ..
+    } = load_engine(
+        &shard,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: 64,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: false,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
+    )?;
+    let move_vocab = move_eng.vocab_size();
+    let mut move_slot = ModelSlot::with_slot_contexts(
+        move_eng,
+        settings,
+        Arc::new(move_tok),
+        move_vocab,
+        Vec::new(),
+        &[32, 64],
+    )?;
+    move_slot.admit_at(1, greedy_request(&short_prefix[..10], 2), 0, 1)?;
+    loop {
+        if move_slot.step(1, &cancel, &mut |_| {})? == StepStatus::Finished {
+            break;
+        }
+    }
+    let _ = move_slot.retire(1)?;
+    assert_eq!(
+        move_slot.slot_infos()[1].checkpoint_lengths,
+        &[10],
+        "destination slot 1 holds a retired conversation's checkpoint before the move"
+    );
+    move_slot.admit_at(0, greedy_request(&short_prefix, 8), 0, 2)?;
+    move_slot.step_prefill(0, &cancel, &mut |_| {})?;
+    assert_eq!(move_slot.slot_infos()[0].checkpoint_lengths, &[20]);
+    let moved = move_slot.move_conversation(0, 1)?;
+    assert_eq!(moved.seq, 1);
+    assert!(
+        move_slot.slot_infos()[0].checkpoint_lengths.is_empty(),
+        "vacated source slot must clear destination's swapped-in checkpoint ring"
+    );
+    assert_eq!(
+        move_slot.slot_infos()[1].checkpoint_lengths,
+        &[20],
+        "migrated destination slot keeps the active conversation's checkpoint ring"
+    );
+
+    // 5. With `--ctx-checkpoints 0`, re-sending a prompt identical to `committed_tokens`
+    //    re-prefills from zero (`cache_n == 0`) because whole-resident reuse requires at least one
+    //    remaining prompt token (`committed_tokens.len() < prompt.len()`).
+    let no_ckpt_settings = SlotSettings {
+        ctx_checkpoints: 0,
+        ..settings
+    };
+    let mut no_ckpt_slot = qwen4_slot(&shard, no_ckpt_settings, &[], 1)?;
+    let _ = run_collect(&mut no_ckpt_slot, &short_prefix, 3)?;
+    let resident_exact = no_ckpt_slot
+        .committed_tokens(0)
+        .ok_or("missing committed tokens")?
+        .to_vec();
+    let (out_identical, _) = run_collect(&mut no_ckpt_slot, &resident_exact, 2)?;
+    assert_eq!(
+        out_identical.timings.cache_n, 0,
+        "an identical prompt equal to committed_tokens must re-prefill from zero when checkpoints are off"
+    );
+
+    // 6. If a checkpoint restore fails (e.g. engine state was reset and dirtied at a non-zero
+    //    position behind the ring, making the entry stale), `ModelSlot` resets the engine, clears
+    //    both `committed_tokens` and `checkpoints`, and falls back cleanly to a cold prefill
+    //    (`cache_n == 0`) matching a fresh cold slot.
+    let mut fallback_slot = qwen4_slot(&shard, settings, &[], 1)?;
+    let _ = run_collect(&mut fallback_slot, &short_prefix, 2)?;
+    assert_eq!(fallback_slot.slot_infos()[0].checkpoint_lengths, &[20]);
+    fallback_slot.reset_and_dirty_bound_engine_for_test(0, &[171, 172, 173, 174, 175])?;
+    let (out_fb, text_fb) = run_collect(&mut fallback_slot, &short_branch, 3)?;
+    assert_eq!(
+        out_fb.timings.cache_n, 0,
+        "stale checkpoint restore must fall back to cold prefill instead of failing the request"
+    );
+    assert_eq!(
+        fallback_slot.slot_infos()[0].checkpoint_lengths,
+        &[short_branch.len()],
+        "cold fallback must clear stale checkpoints before capturing the new prompt's boundary"
+    );
+    let fb_committed = fallback_slot
+        .committed_tokens(0)
+        .ok_or("missing fallback committed tokens")?;
+    assert!(
+        fb_committed.starts_with(&short_branch),
+        "cold fallback must clear old committed_tokens before prefilling the new prompt"
+    );
+    assert!(
+        fallback_slot.reusable_prefix(0).is_some(),
+        "cold fallback must reset the bound engine so trunk_position equals committed_tokens.len()"
+    );
+    let mut cold_ref = qwen4_slot(&shard, no_ckpt_settings, &[], 1)?;
+    let (_, cold_ref_text) = run_collect(&mut cold_ref, &short_branch, 3)?;
+    assert_eq!(text_fb, cold_ref_text);
+    Ok(())
+}
+
+/// Admits and runs one fake-engine request to completion.
+fn run_fake_turn(
+    engine: &mut FakeEngine,
+    prompt: &[u32],
+    max_tokens: usize,
+) -> Result<GenerationOutcome, Box<dyn std::error::Error>> {
+    let seq = engine.admit(greedy_request(prompt, max_tokens), None)?.seq;
+    let cancel = AtomicBool::new(false);
+    loop {
+        if engine.step(seq, &cancel, &mut |_delta| {})? == StepStatus::Finished {
+            return Ok(engine.retire(seq)?);
+        }
+    }
+}
+
+#[test]
+fn turn2_partial_prefix_reuse_without_mtp_matches_cold_stream() -> TestResult {
+    check_turn2_partial_prefix_reuse(false)
+}
+
+#[test]
+fn turn2_partial_prefix_reuse_with_mtp_matches_cold_stream() -> TestResult {
+    check_turn2_partial_prefix_reuse(true)
+}
+
+/// A multi-entry [`SeqCheckpointRing`](super::checkpoint::SeqCheckpointRing) over the tiny
+/// GLM-5.3-Flash GGUF, exercised at every k-pool phase (`N mod 4` in `{0, 1, 2, 3}`): four
+/// checkpoints captured into one ring, the engine advanced past all of them with divergent
+/// tokens, then each restored and generating 64 greedy tokens whose ids and per-step logit
+/// digests equal the uninterrupted cold run — with a deliberate `N - 1` credit mismatch
+/// diverging.
+#[test]
+fn glm5_tiny_gguf_checkpoint_ring_all_four_pool_phases_match_cold_run() -> TestResult {
+    use fwe_core::digest::fork_fnv1a64_f32;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("tiny_glm5.gguf");
+    std::fs::write(&path, fwe_glm5_fixture::tiny_glm5_gguf()?)?;
+    let crate::engine::LoadedEngine { engine, .. } = load_engine(
+        &path,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: 256,
+            kv_precision: None,
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: false,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
+    )?;
+    let mut engine = engine;
+    assert!(
+        engine.supports_checkpoints(),
+        "the host-resident GLM runner captures sequence checkpoints"
+    );
+
+    let root: serde_json::Value = serde_json::from_str(fwe_glm5_fixture::GOLDEN_JSON)?;
+    let full: Vec<u32> = root["prompts"][2]["prompt"]
+        .as_array()
+        .ok_or("missing prompts[2].prompt")?
+        .iter()
+        .map(|v| {
+            let raw = v.as_u64().ok_or("expected integer")?;
+            u32::try_from(raw)
+                .map_err(|_| -> Box<dyn std::error::Error> { "token id out of range".into() })
+        })
+        .collect::<Result<Vec<u32>, Box<dyn std::error::Error>>>()?;
+    assert!(full.len() >= 37, "the prompt spans every phase boundary");
+
+    let greedy = |logits: &[f32]| -> Result<u32, Box<dyn std::error::Error>> {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(format!("non-finite logit at {i}").into());
+            }
+            if v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+        Ok(u32::try_from(best_idx)?)
+    };
+    type GreedyPick<'a> = &'a dyn Fn(&[f32]) -> Result<u32, Box<dyn std::error::Error>>;
+
+    /// Greedy-generates 64 tokens from the engine, fed `first` after its current state.
+    fn generate_64(
+        engine: &mut (dyn EngineHandle + '_),
+        first: u32,
+        greedy: GreedyPick<'_>,
+    ) -> Result<(Vec<u32>, Vec<u64>), Box<dyn std::error::Error>> {
+        let mut logits = engine.forward_single_token(first)?.to_vec();
+        let mut ids = Vec::with_capacity(64);
+        let mut digests = Vec::with_capacity(64);
+        for step in 0..64 {
+            digests.push(fork_fnv1a64_f32(&logits));
+            let tok = greedy(&logits)?;
+            ids.push(tok);
+            if step + 1 < 64 {
+                logits = engine.forward_single_token(tok)?.to_vec();
+            }
+        }
+        Ok((ids, digests))
+    }
+
+    let phases = [32usize, 33, 34, 35];
+    let mut want: Vec<(Vec<u32>, Vec<u64>)> = Vec::with_capacity(phases.len());
+    for &n in &phases {
+        // Uninterrupted cold run from the boundary.
+        engine.reset()?;
+        engine.forward_prefill_chunk(&full[..n], false)?;
+        let cold = generate_64(&mut *engine, full[n], &greedy)?;
+        want.push(cold);
+    }
+
+    // Capture the four checkpoints along one continuous prefill (as a conversation's ring
+    // does), so no reset ever separates a capture from its later restore.
+    let mut ring = super::checkpoint::SeqCheckpointRing::<crate::engine::EngineCheckpoint>::new(8);
+    engine.reset()?;
+    engine.forward_prefill_chunk(&full[..32], false)?;
+    let checkpoint = engine.capture_checkpoint(Some(31))?;
+    assert_eq!(checkpoint.token_count(), 32);
+    assert!(checkpoint.allocated_bytes() > 0);
+    ring.insert(32, &full[..32], 1, 0, checkpoint);
+    for &n in &phases[1..] {
+        engine.forward_single_token(full[n - 1])?;
+        let checkpoint = engine.capture_checkpoint(Some(0))?;
+        assert_eq!(checkpoint.token_count(), n);
+        ring.insert(n, &full[..n], 1, 0, checkpoint);
+    }
+    assert_eq!(ring.lengths(), &phases.to_vec());
+
+    // Advance past every checkpoint with divergent tokens (no reset: a reset would end the
+    // epoch era the ring's stamps were captured in, exactly like a conversation switching
+    // tasks would).
+    for &junk in &[1u32, 2, 3, 4, 5, 6, 7, 8] {
+        engine.forward_single_token(junk)?;
+    }
+    assert!(engine.trunk_position() >= 35 + 8);
+
+    // Restore each phase from the ring, highest boundary first: each restored run rewrites
+    // only the positions above its own boundary, so the lower checkpoints stay valid.
+    for &n in phases.iter().rev() {
+        let idx = phases.iter().position(|&p| p == n).ok_or("phase index")?;
+        let probe = &full[..n + 1];
+        let entry = ring
+            .best_for_prompt(probe)
+            .ok_or_else(|| format!("no ring entry for phase {n}"))?;
+        assert_eq!(
+            entry.token_count(),
+            n,
+            "the newest strict prefix at phase {n}"
+        );
+
+        // A deliberate `N - 1` credit mismatch diverges: re-feeding token N - 1 onto the
+        // N-token restored state changes the next logit digest away from the cold run.
+        engine.restore_checkpoint(entry.payload())?;
+        assert_eq!(engine.trunk_position(), n);
+        let logits = engine.forward_single_token(full[n - 1])?;
+        assert_ne!(
+            fork_fnv1a64_f32(logits),
+            want[idx].1[0],
+            "phase {n}: re-feeding token N - 1 onto N restored tokens must diverge"
+        );
+
+        // The clean restore reproduces the uninterrupted cold run bit-for-bit.
+        engine.restore_checkpoint(entry.payload())?;
+        assert_eq!(engine.trunk_position(), n);
+        let (got_ids, got_digests) = generate_64(&mut *engine, full[n], &greedy)?;
+        assert_eq!(got_ids, want[idx].0, "phase {n}: restored token ids");
+        assert_eq!(
+            got_digests, want[idx].1,
+            "phase {n}: restored logit digests"
+        );
+    }
     Ok(())
 }
