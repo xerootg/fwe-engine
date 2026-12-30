@@ -195,7 +195,7 @@ fn print_usage() {
     );
     println!("  generate <path.gguf|bundle-dir> {GENERATE_ARGS}");
     println!(
-        "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [(-cram | --cache-ram) MIB] [--parallel N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
+        "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--parallel N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
     );
     println!(
         "  --fpga-share: Qwen3.8, share of each dense FFN matrix's rows (default 0.08); Qwen4, share of each routed expert's gate and up rows (default 0.06)"

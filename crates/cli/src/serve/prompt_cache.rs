@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 
 use super::checkpoint::{CheckpointPayload, SeqCheckpointRing};
+use super::prompt_cache_disk::{ClaimedEntry, PromptCacheDisk};
 
 /// The `--cache-ram` limit: disabled, bounded to a byte count, or unbounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +164,7 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
 
     /// Removes every parked entry whose tokens the new conversation's tokens extend (the
     /// new entry supersedes them).
-    fn erase_prefixes(&mut self, tokens: &[u32]) {
+    pub(super) fn erase_prefixes(&mut self, tokens: &[u32]) {
         let before = self.entries.len();
         self.entries
             .retain(|entry| !tokens.starts_with(&entry.tokens));
@@ -180,18 +181,20 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
             .fold(0usize, usize::saturating_add);
     }
 
-    /// The best parked entry for `prompt` versus what the slot already holds: scans
-    /// oldest-to-newest, skips entries larger than the slot's context, requires a strict
-    /// prefix match with at least a quarter of the entry kept (`f_keep`, so large parked
-    /// prompts are not trashed for a few tokens), and picks the entry only when it beats
-    /// both the slot's current `f_keep` and its reusable token count.
-    pub(super) fn find_better(
+    /// The best parked entry for `prompt` versus what the slot already holds, plus the
+    /// running best `(reusable, f_keep)` the scan leaves behind, so the disk tier can
+    /// compete against the RAM winner: scans oldest-to-newest, skips entries larger than
+    /// the slot's context, requires a strict prefix match with at least a quarter of the
+    /// entry kept (`f_keep`, so large parked prompts are not trashed for a few tokens),
+    /// and picks an entry only when it beats both the slot's current `f_keep` and its
+    /// reusable token count.
+    pub(super) fn find_better_and_best(
         &self,
         prompt: &[u32],
         slot_n_ctx: usize,
         slot_reusable: usize,
         slot_f_keep: f32,
-    ) -> Option<usize> {
+    ) -> (Option<usize>, usize, f32) {
         let mut best_reusable = slot_reusable;
         let mut best_f_keep = slot_f_keep;
         let mut best_idx = None;
@@ -213,7 +216,7 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
                 best_idx = Some(idx);
             }
         }
-        best_idx
+        (best_idx, best_reusable, best_f_keep)
     }
 
     /// Removes and returns the entry at `idx` (the caller owns its bytes now), or `None`
@@ -227,8 +230,13 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
     /// Parks `entry`: refuses when disabled, empty, already covered by a parked entry, or —
     /// under a bound — too large for the cap on its own (existing entries are never evicted
     /// to make room for an entry that could not fit afterwards anyway). Otherwise replaces
-    /// the entries the new one supersedes, evicts oldest-first until it fits, and appends it.
-    pub(super) fn save(&mut self, entry: PromptCacheEntry<C>) -> bool {
+    /// the entries the new one supersedes, evicts oldest-first until it fits — handing every
+    /// evicted entry to `spill` (the disk tier) instead of dropping it — and appends it.
+    pub(super) fn save(
+        &mut self,
+        entry: PromptCacheEntry<C>,
+        spill: &mut dyn FnMut(PromptCacheEntry<C>),
+    ) -> bool {
         if !self.limit.is_enabled() || entry.tokens.is_empty() || self.has_prompt(&entry.tokens) {
             return false;
         }
@@ -242,7 +250,9 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
             while !self.entries.is_empty()
                 && self.total_bytes.saturating_add(entry.entry_bytes) > cap
             {
-                self.take(0);
+                if let Some(evicted) = self.take(0) {
+                    spill(evicted);
+                }
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(entry.entry_bytes);
@@ -269,6 +279,83 @@ impl<C: Clone + CheckpointPayload> PromptCacheEntry<C> {
             entry_bytes,
         }
     }
+}
+
+/// Scores what a slot's resident state offers `prompt`: its whole committed prefix when
+/// `prompt` continues it (leaving at least one token to evaluate), its best matching
+/// checkpoint otherwise, or `(0, -1.0)` when the slot has no reusable state so any valid
+/// parked entry wins tie-breaks deterministically.
+pub(super) fn slot_prefix_score(
+    reusable: bool,
+    resident_tokens: &[u32],
+    best_checkpoint_tokens: Option<usize>,
+    prompt: &[u32],
+) -> (usize, f32) {
+    if !reusable || resident_tokens.is_empty() {
+        (0, -1.0_f32)
+    } else if resident_tokens.len() < prompt.len() && prompt.starts_with(resident_tokens) {
+        (resident_tokens.len(), 1.0_f32)
+    } else if let Some(reusable_ckpt) = best_checkpoint_tokens {
+        (
+            reusable_ckpt,
+            reusable_ckpt as f32 / resident_tokens.len() as f32,
+        )
+    } else {
+        (0, 0.0_f32)
+    }
+}
+
+/// A cached entry selected across the RAM and disk prompt-cache tiers.
+pub(super) enum TwoTierChoice<C>
+where
+    C: Clone + CheckpointPayload,
+{
+    Ram(PromptCacheEntry<C>),
+    Disk(ClaimedEntry),
+}
+
+impl<C: Clone + CheckpointPayload> TwoTierChoice<C> {
+    pub(super) fn tokens(&self) -> &[u32] {
+        match self {
+            Self::Ram(entry) => entry.tokens(),
+            Self::Disk(entry) => entry.tokens(),
+        }
+    }
+}
+
+/// Selects and removes/claims the best cached entry across `ram` and `disk` that beats
+/// `(slot_reusable, slot_f_keep)`. The RAM tier scans oldest-first; the disk tier competes
+/// against the RAM winner under the same rule (`max_checkpoints` bounding which serialized
+/// checkpoints are usable on restore) and is claimed before touching RAM so a superior disk
+/// entry leaves the RAM candidate cached.
+pub(super) fn claim_best_two_tier<C>(
+    ram: &mut PromptCache<C>,
+    disk: Option<&PromptCacheDisk>,
+    prompt: &[u32],
+    slot_n_ctx: usize,
+    max_checkpoints: usize,
+    slot_reusable: usize,
+    slot_f_keep: f32,
+) -> Option<TwoTierChoice<C>>
+where
+    C: Clone + CheckpointPayload,
+{
+    let (ram_idx, best_reusable, best_f_keep) =
+        ram.find_better_and_best(prompt, slot_n_ctx, slot_reusable, slot_f_keep);
+    if let Some(claimed) = disk.and_then(|tier| {
+        tier.claim_better(
+            prompt,
+            slot_n_ctx,
+            max_checkpoints,
+            best_reusable,
+            best_f_keep,
+        )
+    }) {
+        return Some(TwoTierChoice::Disk(claimed));
+    }
+    ram_idx
+        .and_then(|idx| ram.take(idx))
+        .map(TwoTierChoice::Ram)
 }
 
 #[cfg(test)]

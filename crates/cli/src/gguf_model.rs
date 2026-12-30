@@ -213,6 +213,17 @@ impl FpgaSplitConfig {
         self.row_share.unwrap_or(default)
     }
 
+    /// Deterministic arithmetic-placement fingerprint of the FPGA split settings
+    /// (`row_share`, `max_k`, and `prefill_tiles`) for on-disk prompt-cache keys.
+    #[must_use]
+    pub fn placement_fingerprint(&self) -> String {
+        let share = match self.row_share {
+            Some(s) => format!("{:016x}", s.to_bits()),
+            None => "default".to_owned(),
+        };
+        format!("{share}:{}:{}", self.max_k, self.prefill_tiles)
+    }
+
     /// Opens the configured device (Kintex UltraScale+ profile) with an async worker sized for
     /// slices of up to `max_rows` rows, its worker pinned to the configured CPU.
     pub(crate) fn open(&self, max_rows: usize) -> Result<FpgaBackend, FpgaError> {
@@ -2061,6 +2072,11 @@ impl GgufCpuModel {
     #[must_use]
     pub(crate) const fn call_trace(&self) -> Option<&CallTrace> {
         self.call_trace.as_ref()
+    }
+
+    #[must_use]
+    pub fn cuda_target(&self) -> Option<&fwe_backend_cuda::nvrtc::CudaTarget> {
+        self.cuda.as_ref().map(CudaBackend::target)
     }
 
     #[must_use]

@@ -13,6 +13,7 @@
 //! request ended on its stop token — and reuses them only whole, logging how many prompt
 //! tokens each request reused.
 
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,9 +23,15 @@ use fwe_runtime::grammar::Grammar;
 use fwe_runtime::reasoning_budget::ReasoningBudgetState;
 use fwe_runtime::sampling::SamplingParams;
 
-use super::checkpoint::SeqCheckpointRing;
+use super::checkpoint::{SeqCheckpointEntry, SeqCheckpointRing};
 use super::metrics::MetricsState;
-use super::prompt_cache::{PromptCache, PromptCacheEntry, PromptCacheLimit};
+use super::prompt_cache::{
+    PromptCache, PromptCacheEntry, PromptCacheLimit, TwoTierChoice, claim_best_two_tier,
+    slot_prefix_score,
+};
+use super::prompt_cache_disk::{
+    ClaimedEntry, DiskCheckpointBlob, DiskSpillPayload, PromptCacheDisk, StreamLease,
+};
 use super::sched::{ClassPriority, PromptChunk, SlotInfo, SlotRun};
 use super::slot::{
     Admission, AdmitError, DecodeTask, GenerationOutcome, GenerationRequest, RequestPhase, SeqId,
@@ -272,6 +279,8 @@ pub(super) struct FakeEngine {
     checkpoint_min_step: usize,
     /// RAM prompt cache parking conversations displaced from slots.
     prompt_cache: PromptCache<usize>,
+    /// The prompt cache's disk tier (`None` until a test installs it).
+    disk_cache: Option<PromptCacheDisk>,
     /// Metrics accumulated since the worker last drained, prompt window included.
     pending: MetricsState,
 }
@@ -408,6 +417,7 @@ impl FakeEngine {
                 take_metrics_delay: Duration::ZERO,
                 checkpoint_min_step: 0,
                 prompt_cache: PromptCache::new(PromptCacheLimit::Disabled),
+                disk_cache: None,
                 pending: MetricsState::default(),
             },
             log,
@@ -449,6 +459,12 @@ impl FakeEngine {
     pub(super) fn set_prompt_cache(&mut self, limit: PromptCacheLimit) {
         self.prompt_cache = PromptCache::new(limit);
     }
+
+    /// Installs the prompt cache's disk tier, mirroring `--cache-disk` on the model-backed
+    /// slot.
+    pub(super) fn set_disk_prompt_cache(&mut self, disk: PromptCacheDisk) {
+        self.disk_cache = Some(disk);
+    }
 }
 
 /// Encodes a fake conversation's resident tokens as little-endian `u32`s — the byte stream
@@ -475,26 +491,114 @@ fn decode_fake_state(bytes: &[u8]) -> Option<Vec<u32>> {
 }
 
 /// Restores a parked fake conversation, reusing the whole entry when the prompt continues it
-/// and the entry's best checkpoint otherwise; a malformed stream restores cold.
+/// and the entry's best checkpoint otherwise; a malformed stream yields `None`.
 fn restore_parked_fake(
     conv: &mut FakeConversation,
     entry: PromptCacheEntry<usize>,
     prompt: &[u32],
     min_step: usize,
-) -> usize {
+) -> Option<usize> {
     let (entry_tokens, state_bytes, ring) = entry.into_parts();
     let Some(decoded) = decode_fake_state(&state_bytes) else {
         conv.committed.clear();
         conv.checkpoints.clear();
-        return 0;
+        return None;
     };
     if decoded.len() != entry_tokens.len() {
         conv.committed.clear();
         conv.checkpoints.clear();
-        return 0;
+        return None;
     }
+    Some(apply_restored_fake(conv, decoded, ring, prompt, min_step))
+}
+
+/// Restores a claimed disk entry of a fake conversation: the state blob is the fake's
+/// little-endian token stream, each checkpoint blob is a one-byte marker.
+fn restore_claimed_fake(
+    conv: &mut FakeConversation,
+    claimed: &mut ClaimedEntry,
+    prompt: &[u32],
+    min_step: usize,
+) -> Option<usize> {
+    let entry_tokens: Vec<u32> = claimed.tokens().to_vec();
+    let mut ring = SeqCheckpointRing::new(conv.checkpoints.max_checkpoints());
+    let decoded = (|| -> Option<Vec<u32>> {
+        let state_bytes = claimed.read_state(&mut collect_blob).ok()?;
+        let decoded = decode_fake_state(&state_bytes)?;
+        if decoded.len() != entry_tokens.len() {
+            return None;
+        }
+        let lengths: Vec<usize> = claimed.checkpoint_lengths().to_vec();
+        for (idx, &k) in lengths.iter().enumerate() {
+            claimed.read_checkpoint(idx, &mut collect_blob).ok()?;
+            ring.insert(k, &entry_tokens[..k], 0, 0, 0);
+        }
+        claimed.finish().ok()?;
+        Some(decoded)
+    })();
+    let Some(decoded) = decoded else {
+        conv.committed.clear();
+        conv.checkpoints.clear();
+        return None;
+    };
+    Some(apply_restored_fake(conv, decoded, ring, prompt, min_step))
+}
+
+/// Restores `first_choice` and retries across any remaining RAM or disk entries on blob
+/// failure, matching `restore_two_tier_with_fallback` in `slot.rs`.
+fn restore_fake_two_tier_with_fallback(
+    conv: &mut FakeConversation,
+    first_choice: TwoTierChoice<usize>,
+    prompt: &[u32],
+    min_step: usize,
+    prompt_cache: &mut PromptCache<usize>,
+    disk: Option<&PromptCacheDisk>,
+) -> usize {
+    let max_checkpoints = conv.checkpoints.max_checkpoints();
+    let mut current = Some(first_choice);
+    while let Some(choice) = current.take() {
+        let outcome = match choice {
+            TwoTierChoice::Ram(entry) => restore_parked_fake(conv, entry, prompt, min_step),
+            TwoTierChoice::Disk(mut claimed) => {
+                restore_claimed_fake(conv, &mut claimed, prompt, min_step)
+            }
+        };
+        if let Some(cache_n) = outcome {
+            return cache_n;
+        }
+        current = claim_best_two_tier(
+            prompt_cache,
+            disk,
+            prompt,
+            conv.n_ctx,
+            max_checkpoints,
+            0,
+            -1.0,
+        );
+    }
+    0
+}
+
+fn collect_blob(reader: &mut dyn std::io::Read) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    reader
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("blob read failed: {err}"))?;
+    Ok(buf)
+}
+
+/// Applies a restored fake conversation (its committed tokens and checkpoint ring) to a
+/// conversation, reusing the whole entry when the prompt continues it and the ring's best
+/// checkpoint otherwise.
+fn apply_restored_fake(
+    conv: &mut FakeConversation,
+    entry_tokens: Vec<u32>,
+    ring: SeqCheckpointRing<usize>,
+    prompt: &[u32],
+    min_step: usize,
+) -> usize {
     conv.committed.clear();
-    conv.committed.extend_from_slice(&decoded);
+    conv.committed.extend_from_slice(&entry_tokens);
     conv.checkpoints = ring;
     let n = conv.committed.len();
     if n < prompt.len() && prompt.starts_with(&conv.committed) {
@@ -518,6 +622,115 @@ fn restore_parked_fake(
         conv.checkpoints.clear();
         0
     }
+}
+
+/// Serializes a fake conversation into the disk tier's byte payload: the little-endian
+/// token stream plus a one-byte marker per checkpoint.
+fn fake_disk_payload(
+    tokens: &[u32],
+    state: Vec<u8>,
+    ring: &SeqCheckpointRing<usize>,
+) -> DiskSpillPayload {
+    DiskSpillPayload {
+        tokens: tokens.to_vec().into_boxed_slice(),
+        state_bytes: state.into_boxed_slice(),
+        checkpoints: ring
+            .iter_entries()
+            .map(|(token_count, _, _)| DiskCheckpointBlob {
+                token_count,
+                bytes: vec![0_u8].into_boxed_slice(),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    }
+}
+
+/// Parks a fake conversation into the two-tier cache, mirroring the slot's rule: the RAM
+/// cache when it fits there (RAM evictions spill to disk), else the disk tier — streamed
+/// through a lease when the state is large, queued for the writer otherwise.
+fn park_fake_into_caches(
+    conv: &FakeConversation,
+    prompt_cache: &mut PromptCache<usize>,
+    disk: Option<&PromptCacheDisk>,
+) {
+    let state = encode_fake_state(&conv.committed);
+    let entry_bytes = state
+        .len()
+        .saturating_add(conv.checkpoints.allocated_bytes())
+        .saturating_add(conv.committed.len().saturating_mul(4));
+    if prompt_cache.is_enabled() && prompt_cache.can_fit(entry_bytes) {
+        if prompt_cache.has_prompt(&conv.committed) {
+            return;
+        }
+        let entry = PromptCacheEntry::new(
+            &conv.committed,
+            state.into_boxed_slice(),
+            conv.checkpoints.clone(),
+        );
+        let tokens: Vec<u32> = conv.committed.clone();
+        let saved = prompt_cache.save(entry, &mut |evicted| {
+            if let Some(tier) = disk {
+                let (tokens, state_bytes, ring) = evicted.into_parts();
+                tier.spill(fake_disk_payload(&tokens, state_bytes.into(), &ring));
+            }
+        });
+        if saved && let Some(tier) = disk {
+            tier.erase_prefixes(&tokens);
+        }
+    } else if let Some(tier) = disk {
+        if prompt_cache.has_prompt(&conv.committed) || tier.has_prompt(&conv.committed) {
+            return;
+        }
+        let ring = conv.checkpoints.clone();
+        let tokens: Vec<u32> = conv.committed.clone();
+        let parked = if state.len() as u64 >= tier.stream_min_bytes() {
+            let checkpoints: Vec<(usize, u64)> = ring
+                .iter_entries()
+                .map(|(token_count, _, _)| (token_count, 1_u64))
+                .collect();
+            let lease = match tier.begin_stream(&tokens, state.len() as u64, &checkpoints) {
+                Ok(Some(lease)) => lease,
+                Ok(None) | Err(_) => return,
+            };
+            match stream_fake_into_lease(lease, &state, &ring) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("parking conversation state skipped: {err}");
+                    false
+                }
+            }
+        } else {
+            if !prompt_cache.is_enabled() {
+                tier.drain();
+            }
+            tier.spill(fake_disk_payload(&tokens, state, &ring));
+            true
+        };
+        if parked {
+            prompt_cache.erase_prefixes(&tokens);
+        }
+    }
+}
+
+/// Streams a fake conversation's state and one-byte checkpoint markers through a lease.
+fn stream_fake_into_lease(
+    mut lease: StreamLease,
+    state: &[u8],
+    ring: &SeqCheckpointRing<usize>,
+) -> Result<(), String> {
+    {
+        let mut sink = lease.blob_sink();
+        sink.write_all(state).map_err(|err| err.to_string())?;
+    }
+    lease.end_blob()?;
+    for _ in ring.iter_entries() {
+        {
+            let mut sink = lease.blob_sink();
+            sink.write_all(&[0_u8]).map_err(|err| err.to_string())?;
+        }
+        lease.end_blob()?;
+    }
+    lease.finish()
 }
 
 impl SlotEngine for FakeEngine {
@@ -604,38 +817,41 @@ impl SlotEngine for FakeEngine {
         }
         // The reuse decision runs on the conversation itself, matching `ModelSlot::reuse_prefix`
         // end to end: the resident state parks when a different prompt displaces it or a parked
-        // entry replaces it, a better parked entry upgrades the slot (taken before parking, so a
-        // one-entry cache can swap two conversations), and whole-resident reuse always leaves at
-        // least one prompt token to evaluate.
+        // entry replaces it, a better parked entry from the RAM cache or its disk tier upgrades
+        // the slot (taken or claimed before parking, so a one-entry cache can swap two
+        // conversations), and whole-resident reuse always leaves at least one prompt token to
+        // evaluate.
         let reuse = {
             let prompt = request.prompt_tokens.clone();
             let prompt = &prompt;
             let min_step = self.checkpoint_min_step;
             let prompt_cache = &mut self.prompt_cache;
+            let disk = self.disk_cache.as_ref();
             let conv = &mut self.conversations[seq];
             let reusable = !conv.committed.is_empty();
-            let (slot_reusable, slot_f_keep) = if !reusable {
-                (0, -1.0_f32)
-            } else if conv.committed.len() < prompt.len() && prompt.starts_with(&conv.committed) {
-                (conv.committed.len(), 1.0_f32)
-            } else if let Some(ckpt) = conv.checkpoints.best_for_prompt(prompt) {
-                let reusable_ckpt = ckpt.token_count();
-                (
-                    reusable_ckpt,
-                    reusable_ckpt as f32 / conv.committed.len() as f32,
-                )
-            } else {
-                (0, 0.0_f32)
-            };
-            let taken = prompt_cache
-                .find_better(prompt, conv.n_ctx, slot_reusable, slot_f_keep)
-                .and_then(|idx| prompt_cache.take(idx));
-            if prompt_cache.is_enabled()
+            let (slot_reusable, slot_f_keep) = slot_prefix_score(
+                reusable,
+                &conv.committed,
+                conv.checkpoints
+                    .best_for_prompt(prompt)
+                    .map(SeqCheckpointEntry::token_count),
+                prompt,
+            );
+            let max_checkpoints = conv.checkpoints.max_checkpoints();
+            let choice = claim_best_two_tier(
+                prompt_cache,
+                disk,
+                prompt,
+                conv.n_ctx,
+                max_checkpoints,
+                slot_reusable,
+                slot_f_keep,
+            );
+            let winner_tokens: Option<&[u32]> = choice.as_ref().map(TwoTierChoice::tokens);
+            if (prompt_cache.is_enabled() || disk.is_some())
                 && reusable
-                && (slot_f_keep < 0.5 || taken.is_some())
-                && !taken
-                    .as_ref()
-                    .is_some_and(|entry| entry.tokens().starts_with(&conv.committed))
+                && (slot_f_keep < 0.5 || winner_tokens.is_some())
+                && !winner_tokens.is_some_and(|tokens| tokens.starts_with(&conv.committed))
             {
                 let n = conv.committed.len();
                 if conv.checkpoints.max_checkpoints() > 0
@@ -645,16 +861,17 @@ impl SlotEngine for FakeEngine {
                     conv.checkpoints
                         .insert(n, &committed, conv.last_admitted, min_step, 0);
                 }
-                let state = encode_fake_state(&conv.committed);
-                let entry = PromptCacheEntry::new(
-                    &conv.committed,
-                    state.into_boxed_slice(),
-                    conv.checkpoints.clone(),
-                );
-                prompt_cache.save(entry);
+                park_fake_into_caches(conv, prompt_cache, disk);
             }
-            if let Some(entry) = taken {
-                restore_parked_fake(conv, entry, prompt, min_step)
+            if let Some(choice) = choice {
+                restore_fake_two_tier_with_fallback(
+                    conv,
+                    choice,
+                    prompt,
+                    min_step,
+                    prompt_cache,
+                    disk,
+                )
             } else if reusable
                 && conv.committed.len() < prompt.len()
                 && prompt.starts_with(&conv.committed)
@@ -819,7 +1036,7 @@ impl SlotEngine for FakeEngine {
                 self.conversations[dst].n_ctx, self.conversations[src].n_ctx
             ));
         }
-        if self.prompt_cache.is_enabled() {
+        if self.prompt_cache.is_enabled() || self.disk_cache.is_some() {
             let dst_conv = &mut self.conversations[dst];
             if !dst_conv.committed.is_empty() {
                 let n = dst_conv.committed.len();
@@ -835,13 +1052,7 @@ impl SlotEngine for FakeEngine {
                         0,
                     );
                 }
-                let state = encode_fake_state(&dst_conv.committed);
-                let entry = PromptCacheEntry::new(
-                    &dst_conv.committed,
-                    state.into_boxed_slice(),
-                    dst_conv.checkpoints.clone(),
-                );
-                self.prompt_cache.save(entry);
+                park_fake_into_caches(dst_conv, &mut self.prompt_cache, self.disk_cache.as_ref());
             }
         }
         let src_n_ctx = self.conversations[src].n_ctx;

@@ -2886,6 +2886,24 @@ impl LoadedModel<dyn Qwen35Weights> for Qwen3NextGgufModel {
         self.reset_profile();
     }
 
+    fn realized_placement_fingerprint(&self) -> String {
+        let fpga = match &self.routed {
+            RoutedExperts::Banked(b) => b.fpga.as_ref().map_or_else(
+                || "none".to_owned(),
+                |f| {
+                    format!(
+                        "{}:{}:{}",
+                        f.engine.ddr4_used_bytes(),
+                        f.total_ddr4_experts,
+                        f.nvme_p2p.is_some(),
+                    )
+                },
+            ),
+            RoutedExperts::InRam(_) => "none".to_owned(),
+        };
+        format!("avx2={},fpga={fpga}", self.backend.avx2_enabled())
+    }
+
     fn format_load_summary(
         &self,
         load_secs: f64,
