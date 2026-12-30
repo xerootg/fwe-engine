@@ -608,12 +608,7 @@ impl Glm5TrunkSnapshot {
     }
 }
 
-/// One DSA layer's compact indexer state inside a [`Glm5Checkpoint`], sized to the exact
-/// checkpoint boundary: the open pool's key/gate rows (`tail_count` of them) and the closed
-/// pools' keys.
-/// One DSA layer's full streamed state at an exact boundary: the MLA latent rows, the open
-/// pool's key/gate rows, the closed pools' keys, and the open-pool tail count.
-/// One DSA indexer's streamed open-pool rows, pooled keys, and open-pool tail count.
+/// One DSA indexer's streamed open-pool key/gate rows, closed-pool keys, and open-pool tail count.
 #[derive(Debug)]
 struct DsaIndexerTail {
     open_rows: Box<[u16]>,
@@ -621,6 +616,8 @@ struct DsaIndexerTail {
     tail_count: usize,
 }
 
+/// One DSA layer's full streamed state at an exact token boundary: MLA latent rows, open-pool
+/// key/gate rows, and closed-pool keys.
 #[derive(Debug)]
 struct Glm5DsaFullState {
     latent_rows: Box<[u16]>,
@@ -628,6 +625,8 @@ struct Glm5DsaFullState {
     pooled_keys: Box<[u16]>,
 }
 
+/// One DSA layer's compact indexer state inside a [`Glm5Checkpoint`], sized to the exact
+/// checkpoint boundary (`open_rows` holds `tail_count` rows and `pooled_keys` holds `N / pool`).
 #[derive(Debug, Clone)]
 pub(crate) struct DsaCheckpointIndexer {
     open_rows: Box<[u16]>,
@@ -655,15 +654,9 @@ struct Glm5CheckpointState<'a> {
     hc_mean: Option<&'a [f32]>,
 }
 
-/// [`ModelRunner::Checkpoint`] of a `Glm5Runner` conversation at one exact sequence length.
-///
-/// DSA layers' MLA latent rows stay in the slot's [`Glm5Cache`] and are rewound to the
-/// checkpoint's boundary on restore; the KDA layers' recurrent state and conv windows and the
-/// DSA layers' compact indexer state are copied, together with the cache identity, write-epoch
-/// stamps, tie counters, and the optional `(post-norm hidden, hc_mean)` pair of position
-/// `N - 1`.
-/// The copied arrays of a [`Glm5Checkpoint`], shared behind an `Arc` so rebinding a
-/// checkpoint onto a fresh cache clones the payload instead of copying it.
+/// Immutable copied state arrays of a [`Glm5Checkpoint`], shared behind an [`Arc`](std::sync::Arc)
+/// so rebinding a checkpoint onto another slot's cache clones the `Arc` rather than copying the
+/// KDA or DSA indexer arrays.
 #[derive(Debug)]
 struct Glm5CheckpointData {
     seq_len: usize,
@@ -3556,7 +3549,6 @@ impl Glm5Runner {
             }
             None => w.byte(0)?,
         }
-        let d_idx = self.config.indexer().head_dim();
         for slot in &cache.layers {
             match slot {
                 Glm5LayerSlot::Kda(kda) => {
@@ -3577,7 +3569,6 @@ impl Glm5Runner {
                     state_io::write_len_u32(w, indexer.pooled_raw().len())?;
                     w.u16_slice(indexer.pooled_raw())?;
                     state_io::write_len_u32(w, indexer.open_len())?;
-                    let _ = d_idx;
                 }
             }
         }
@@ -3586,6 +3577,7 @@ impl Glm5Runner {
             &cache.mtp_indexer,
             &cache.mtp_indexer_history,
         ) {
+            let d_idx = self.config.indexer().head_dim();
             let m = mtp_mla.seq_len();
             state_io::write_len_u32(w, mtp_mla.active_rows().len())?;
             w.u16_slice(mtp_mla.active_rows())?;
@@ -5620,6 +5612,64 @@ mod state_stream_tests {
         let mut writer = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
         let mut w = SyntheticGlm5Weights::new(cfg.clone())?;
         let _ = writer.forward_columns(&mut w, prompt)?;
+
+        // Seed non-zero tie counters and non-empty NextN MTP MLA + indexer + indexer-history
+        // rows (`0..n - 1`) so full-state and checkpoint round-trips exercise `router_ties`,
+        // `indexer_cut_ties`, and `mtp_indexer_history` restoration and rewind end to end.
+        let seed_mtp_to = |runner: &mut Glm5Runner, m: usize| -> TestResult {
+            let idx_spec = cfg.indexer();
+            let d = idx_spec.head_dim();
+            let pool = idx_spec.pool();
+            let latent = cfg.mla().latent();
+            let cache = runner.seq.cache_mut();
+            let cur_m = cache.mtp_mla.as_ref().ok_or("mtp_mla")?.seq_len();
+            for t in cur_m..m {
+                let lat = vec![0.05 * (t as f32 + 1.0); latent];
+                cache.mtp_mla.as_mut().ok_or("mtp_mla")?.push_latent(&lat)?;
+            }
+            let hist = cache
+                .mtp_indexer_history
+                .as_mut()
+                .ok_or("mtp_indexer_history")?;
+            for t in 0..m {
+                for j in 0..(2 * d) {
+                    let v = 0.03 * (((t * 5 + j + 1) % 31 + 1) as f32);
+                    hist[t * 2 * d + j] = fwe_core::quant::f32_to_f16(v);
+                }
+            }
+            let closed_pools = m / pool;
+            let tail_start = closed_pools * pool;
+            let open_rows = hist[tail_start * 2 * d..m * 2 * d].to_vec();
+            let pooled_keys: Vec<u16> = (0..closed_pools * d)
+                .map(|i| fwe_core::quant::f32_to_f16(0.04 * ((i % 23 + 1) as f32)))
+                .collect();
+            cache
+                .mtp_indexer
+                .as_mut()
+                .ok_or("mtp_indexer")?
+                .restore_raw(&idx_spec, &open_rows, &pooled_keys)?;
+            if m > cur_m {
+                cache.mtp_epochs.record_advance(m);
+            }
+            Ok(())
+        };
+        seed_mtp_to(&mut writer, n - 1)?;
+        writer.seq.cache_mut().router_ties = 13 + n as u64;
+        writer.seq.cache_mut().indexer_cut_ties = 29 + n as u64;
+        let expected_mtp_hist = writer
+            .cache()
+            .mtp_indexer_history
+            .as_ref()
+            .ok_or("writer mtp_indexer_history")?[..(n - 1) * 2 * cfg.indexer().head_dim()]
+            .to_vec();
+        let expected_mtp_open = writer
+            .cache()
+            .mtp_indexer
+            .as_ref()
+            .ok_or("writer mtp_indexer")?
+            .open_raw()
+            .to_vec();
+
         let ties = (writer.router_ties(), writer.indexer_cut_ties());
         let checkpoint_at_n = writer.capture_checkpoint(&w, Some(n - 1))?;
         assert!(
@@ -5639,7 +5689,8 @@ mod state_stream_tests {
         let (cold_tokens, cold_digests) = greedy_run(&mut cold, &mut wc, &cold_logits, 64, vocab)?;
 
         // 1. Full serialized state into a brand-new runner: byte-identical re-serialization,
-        //    64-token greedy parity, and deliberate `N - 1` credit-mismatch divergence.
+        //    MTP history & tie-counter fidelity, 64-token greedy parity, and deliberate
+        //    `N - 1` credit-mismatch divergence.
         let mut reader = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
         let mut r = SyntheticGlm5Weights::new(cfg.clone())?;
         assert_eq!(reader.read_state(&mut r, &mut Cursor::new(&stream))?, n);
@@ -5652,6 +5703,15 @@ mod state_stream_tests {
             (reader.router_ties(), reader.indexer_cut_ties()),
             ties,
             "the tie counters ride the stream"
+        );
+        assert_eq!(
+            &reader
+                .cache()
+                .mtp_indexer_history
+                .as_ref()
+                .ok_or("reader mtp_indexer_history")?[..expected_mtp_hist.len()],
+            expected_mtp_hist.as_slice(),
+            "MTP indexer history must be restored at n={n}"
         );
         let mut rewritten = Vec::new();
         reader.write_state(&r, Some(0), &mut rewritten)?;
@@ -5690,10 +5750,13 @@ mod state_stream_tests {
             "re-feeding token N - 1 onto restored N-token state must diverge at n={n}"
         );
 
-        // 2. Divergent longer state (`n + 3`) + serialized compact checkpoint at `n` (`FWEC`),
-        //    both streamed into a brand-new runner: restores back to `n` and generates the
-        //    same 64 tokens bit-for-bit.
+        // 2. Divergent longer state (`n + 3`, with MTP also advanced across a pool boundary to
+        //    `n + 2`) + serialized compact checkpoint at `n` (`FWEC`), both streamed into a
+        //    brand-new runner: restores back to `n` (rebuilding MTP open pool from restored
+        //    `mtp_indexer_history`) and generates the same 64 tokens bit-for-bit.
         let _ = writer.forward_columns(&mut w, &[37, 38, 39])?;
+        seed_mtp_to(&mut writer, n + 2)?;
+        writer.seq.cache_mut().router_ties = 999;
         assert_eq!(writer.trunk_position(), n + 3);
         let mut divergent_state_stream = Vec::new();
         writer.write_state(&w, Some(2), &mut divergent_state_stream)?;
@@ -5713,10 +5776,26 @@ mod state_stream_tests {
             ckpt_reader.read_state(&mut wr, &mut Cursor::new(&divergent_state_stream))?,
             n + 3
         );
+        assert_eq!(ckpt_reader.router_ties(), 999);
         let restored_ckpt = ckpt_reader.read_checkpoint(&wr, &mut Cursor::new(&ckpt_stream))?;
         assert_eq!(Glm5Runner::checkpoint_position(&restored_ckpt), n);
         ckpt_reader.restore_checkpoint(&mut wr, &restored_ckpt)?;
         assert_eq!(ckpt_reader.trunk_position(), n);
+        assert_eq!(
+            (ckpt_reader.router_ties(), ckpt_reader.indexer_cut_ties()),
+            ties
+        );
+        assert_eq!(ckpt_reader.cache().mtp_seq_len(), Some(n - 1));
+        assert_eq!(
+            ckpt_reader
+                .cache()
+                .mtp_indexer
+                .as_ref()
+                .ok_or("ckpt_reader mtp_indexer")?
+                .open_raw(),
+            expected_mtp_open.as_slice(),
+            "MTP rewind on restored state must rebuild the exact open pool from mtp_indexer_history"
+        );
         assert!(ckpt_reader.trunk_hidden_col(0).is_some());
         let ckpt_logits = ckpt_reader
             .forward_columns(&mut wr, &[next_prompt_tok])?
@@ -5850,6 +5929,7 @@ mod state_stream_tests {
             assert_eq!(reader.cache().seq_len(), 2);
         }
         let ckpt = writer.capture_checkpoint(&w, Some(prompt.len() - 1))?;
+        assert!(ckpt.data.saved_hidden.is_some());
         let mut ckpt_stream = Vec::new();
         writer.write_checkpoint(&w, &ckpt, &mut ckpt_stream)?;
         assert_eq!(&ckpt_stream[..4], &state_io::CHECKPOINT_MAGIC);
@@ -5863,6 +5943,70 @@ mod state_stream_tests {
                 .read_checkpoint(&r, &mut Cursor::new(&stream))
                 .is_err()
         );
+        // Resealed magic-only swaps (`FWEC` on a valid `FWES` body into `read_state`, and
+        // `FWES` on a valid `FWEC` body into `read_checkpoint`) pin `validate_config_stream`'s
+        // expected-magic check directly.
+        let mut state_with_ckpt_magic = stream.clone();
+        state_with_ckpt_magic[..4].copy_from_slice(&state_io::CHECKPOINT_MAGIC);
+        let state_with_ckpt_magic = seal(state_with_ckpt_magic);
+        assert!(matches!(
+            reader.read_state(&mut r, &mut Cursor::new(&state_with_ckpt_magic)),
+            Err(Glm5RunnerError::StateFormat(msg)) if msg.contains("magic")
+        ));
+        let mut writer_ready = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut wr_ready = SyntheticGlm5Weights::new(cfg.clone())?;
+        let _ = writer_ready.forward_columns(&mut wr_ready, &prompt)?;
+        let mut ckpt_with_state_magic = ckpt_stream.clone();
+        ckpt_with_state_magic[..4].copy_from_slice(&state_io::STATE_MAGIC);
+        let ckpt_with_state_magic = seal(ckpt_with_state_magic);
+        assert!(matches!(
+            writer_ready.read_checkpoint(&wr_ready, &mut Cursor::new(&ckpt_with_state_magic)),
+            Err(Glm5RunnerError::StateFormat(msg)) if msg.contains("magic")
+        ));
+
+        // `read_checkpoint` must enforce `finish_trailer()` (checksum and trailing bytes)
+        // and the `hc_mean` length prefix when `saved_hidden` is present.
+        let mut bad_ckpt_crc = ckpt_stream.clone();
+        if let Some(last) = bad_ckpt_crc.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(
+            writer_ready
+                .read_checkpoint(&wr_ready, &mut Cursor::new(&bad_ckpt_crc))
+                .is_err()
+        );
+        let mut trailing_ckpt = ckpt_stream.clone();
+        trailing_ckpt.push(0);
+        assert!(
+            writer_ready
+                .read_checkpoint(&wr_ready, &mut Cursor::new(&trailing_ckpt))
+                .is_err()
+        );
+        // Locate `saved_hidden` in `ckpt_stream`: after `n: u64`, `mtp_flag: u8` (`1` + `m: u64`
+        // here `m == 0`), `router_ties: u64`, `indexer_cut_ties: u64`, `saved_hidden_flag == 1`,
+        // `hidden_len: u32`, `hidden_len * 4` float bytes, then `hc_mean_len: u32`.
+        let ckpt_n_off = find_u64(&ckpt_stream, prompt.len() as u64).ok_or("ckpt n offset")?;
+        assert_eq!(ckpt_stream[ckpt_n_off + 8], 1, "mtp flag");
+        let saved_flag_off = ckpt_n_off + 8 + 1 + 8 + 8 + 8;
+        assert_eq!(ckpt_stream[saved_flag_off], 1, "saved_hidden flag");
+        let hidden = cfg.hidden();
+        let hc_mean_len_off = saved_flag_off + 1 + 4 + hidden * 4;
+        assert_eq!(
+            u32::from_le_bytes(
+                ckpt_stream[hc_mean_len_off..hc_mean_len_off + 4]
+                    .try_into()
+                    .map_err(|_| "slice")?
+            ) as usize,
+            hidden
+        );
+        let mut bad_hc_len = ckpt_stream.clone();
+        bad_hc_len[hc_mean_len_off..hc_mean_len_off + 4]
+            .copy_from_slice(&((hidden as u32) ^ 1).to_le_bytes());
+        let bad_hc_len = seal(bad_hc_len);
+        assert!(matches!(
+            writer_ready.read_checkpoint(&wr_ready, &mut Cursor::new(&bad_hc_len)),
+            Err(Glm5RunnerError::StateFormat(msg)) if msg.contains("hc_mean width")
+        ));
 
         // Non-zero unwritten KDA conv tap (`n = 1`, where 2 leading taps of the 3-tap window
         // must be 0.0) with a resealed trailer is rejected.

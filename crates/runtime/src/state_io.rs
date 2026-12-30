@@ -107,24 +107,26 @@ impl HashingWriter<'_> {
         self.bytes(&v.to_le_bytes())
     }
 
-    pub(crate) fn f32(&mut self, v: f32) -> std::io::Result<()> {
-        self.bytes(&v.to_le_bytes())
-    }
-
-    pub(crate) fn u16(&mut self, v: u16) -> std::io::Result<()> {
-        self.bytes(&v.to_le_bytes())
-    }
-
     pub(crate) fn f32_slice(&mut self, values: &[f32]) -> std::io::Result<()> {
-        for &v in values {
-            self.f32(v)?;
+        let mut buf = [0_u8; 256 * 4];
+        for chunk in values.chunks(256) {
+            let used = chunk.len() * 4;
+            for (dst, &v) in buf[..used].as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+                *dst = v.to_le_bytes();
+            }
+            self.bytes(&buf[..used])?;
         }
         Ok(())
     }
 
     pub(crate) fn u16_slice(&mut self, values: &[u16]) -> std::io::Result<()> {
-        for &v in values {
-            self.u16(v)?;
+        let mut buf = [0_u8; 512 * 2];
+        for chunk in values.chunks(512) {
+            let used = chunk.len() * 2;
+            for (dst, &v) in buf[..used].as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+                *dst = v.to_le_bytes();
+            }
+            self.bytes(&buf[..used])?;
         }
         Ok(())
     }
@@ -202,15 +204,17 @@ impl HashingReader<'_> {
     pub(crate) fn f32_slice_finite(&mut self, dst: &mut [f32]) -> std::io::Result<()> {
         let mut scratch = vec![0_u8; dst.len() * 4];
         self.take(&mut scratch)?;
-        for (chunk, out) in scratch.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
-            let v = f32::from_le_bytes(*chunk);
-            if !v.is_finite() {
+        let chunks = scratch.as_chunks::<4>().0;
+        for chunk in chunks {
+            if !f32::from_le_bytes(*chunk).is_finite() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "non-finite f32 in state stream",
                 ));
             }
-            *out = v;
+        }
+        for (chunk, out) in chunks.iter().zip(dst.iter_mut()) {
+            *out = f32::from_le_bytes(*chunk);
         }
         Ok(())
     }
@@ -452,5 +456,44 @@ pub(crate) mod test_support {
     pub(crate) fn find_u64(haystack: &[u8], needle: u64) -> Option<usize> {
         let bytes = needle.to_le_bytes();
         haystack.windows(8).position(|w| w == bytes)
+    }
+
+    #[test]
+    fn chunked_slice_io_round_trips_and_f32_slice_finite_is_atomic_on_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let floats: Vec<f32> = (0..600).map(|i| (i as f32) * 0.25 - 50.0).collect();
+        let halves: Vec<u16> = (0..1100).map(|i| (i as u16).wrapping_mul(17)).collect();
+        let mut buf = Vec::new();
+        {
+            let mut w = super::HashingWriter::new(&mut buf);
+            w.f32_slice(&floats)?;
+            w.u16_slice(&halves)?;
+            w.finish_trailer()?;
+        }
+        let mut got_f = vec![0.0_f32; floats.len()];
+        let mut got_h = vec![0_u16; halves.len()];
+        {
+            let mut cur = std::io::Cursor::new(&buf);
+            let mut r = super::HashingReader::new(&mut cur);
+            r.f32_slice_finite(&mut got_f)?;
+            r.u16_slice(&mut got_h)?;
+            r.finish_trailer()?;
+        }
+        assert_eq!(got_f, floats);
+        assert_eq!(got_h, halves);
+
+        // Non-finite element late in the slice rejects without mutating any element of `dst`.
+        let mut bad_bytes = Vec::new();
+        {
+            let mut w = super::HashingWriter::new(&mut bad_bytes);
+            w.f32_slice(&[1.0, 2.0, f32::NAN, 4.0])?;
+            w.finish_trailer()?;
+        }
+        let mut dst = [77.0_f32; 4];
+        let mut cur = std::io::Cursor::new(&bad_bytes);
+        let mut r = super::HashingReader::new(&mut cur);
+        assert!(r.f32_slice_finite(&mut dst).is_err());
+        assert_eq!(dst, [77.0_f32; 4]);
+        Ok(())
     }
 }

@@ -2561,7 +2561,6 @@ pub(crate) mod tests {
             self.0.rebind_checkpoint(weights, checkpoint)
         }
 
-        #[cfg(test)]
         fn checkpoint_serialized_bytes(
             &self,
             weights: &Self::Weights,
@@ -2570,7 +2569,6 @@ pub(crate) mod tests {
             self.0.checkpoint_serialized_bytes(weights, checkpoint)
         }
 
-        #[cfg(test)]
         fn write_checkpoint(
             &self,
             weights: &Self::Weights,
@@ -2580,7 +2578,6 @@ pub(crate) mod tests {
             self.0.write_checkpoint(weights, checkpoint, dst)
         }
 
-        #[cfg(test)]
         fn read_checkpoint(
             &self,
             weights: &Self::Weights,

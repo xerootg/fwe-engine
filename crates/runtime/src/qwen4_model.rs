@@ -4468,15 +4468,9 @@ impl Qwen4Runner {
     }
 }
 
-/// [`ModelRunner::Checkpoint`] of a `Qwen4Runner` conversation at one exact sequence length.
-///
-/// Full-attention KV, QSA indexer, and the MTP draft KV/indexer stay in the slot's
-/// [`Qwen4Cache`] and are rewound to the checkpoint's positions on restore; only the linear
-/// GDN layers' non-rewindable `(conv_window, recurrent_state)` pairs and the PLE state are
-/// copied, together with the cache identity, write-epoch stamps, and the optional trunk
-/// hidden column of position `N - 1`.
-/// The copied arrays of a [`Qwen4Checkpoint`], shared behind an `Arc` so rebinding a
-/// checkpoint onto a fresh cache clones the payload instead of copying it.
+/// Immutable copied state arrays of a [`Qwen4Checkpoint`], shared behind an [`Arc`](std::sync::Arc)
+/// so rebinding a checkpoint onto another slot's cache clones the `Arc` rather than copying the
+/// recurrent or PLE buffers.
 #[derive(Debug)]
 struct Qwen4CheckpointData {
     seq_len: usize,
@@ -9370,6 +9364,88 @@ mod state_stream_tests {
     }
 
     #[test]
+    fn qwen4_state_round_trip_handles_uneven_max_seq_len_and_grows_across_context_caps()
+    -> TestResult {
+        // `compress_ratio == 4`, `max_seq_len == 18` (`18 % 4 == 2`): advancing trunk to 18
+        // and MTP to 17 places BOTH the trunk QSA indexer (`18.div_ceil(4) == 5`) and the MTP
+        // QSA indexer (`17.div_ceil(4) == 5`) inside the trailing partial block beyond
+        // `18 / 4 == 4`. Serializing from the 18-token runner and restoring into both an
+        // 18-token runner and a larger 32-token runner (that then completes block 4 at token
+        // 20 and generates 8 tokens) must match an uninterrupted 32-token run bit-for-bit.
+        let cfg = tiny_qwen4_config()?;
+        let vocab = cfg.vocab_size();
+        let prompt18: Vec<u32> = (0..18u32).map(|i| (i * 7 % 60) + 1).collect();
+        let tail: [u32; 4] = [19, 23, 29, 31];
+
+        let mut small_writer = Qwen4Runner::new_boxed(cfg.clone(), 18, KvPrecision::F32)?;
+        let mut ws = SyntheticQwen4Weights::new(cfg.clone());
+        let _ = small_writer.forward_columns(&mut ws, &prompt18)?;
+        for j in 0..17usize {
+            small_writer.sync_mtp_kv_from_trunk_col(&mut ws, prompt18[j + 1], j, j as u32)?;
+        }
+        let expected_bytes = small_writer.state_serialized_bytes(&ws, Some(17))?;
+        let mut stream = Vec::with_capacity(expected_bytes);
+        let written = small_writer.write_state(&ws, Some(17), &mut stream)?;
+        assert_eq!(written, expected_bytes);
+
+        let mut same_cap_reader = Qwen4Runner::new_boxed(cfg.clone(), 18, KvPrecision::F32)?;
+        let mut wr_same = SyntheticQwen4Weights::new(cfg.clone());
+        assert_eq!(
+            same_cap_reader.read_state(&mut wr_same, &mut Cursor::new(&stream))?,
+            18
+        );
+        let mut rewritten = Vec::new();
+        same_cap_reader.write_state(&wr_same, Some(0), &mut rewritten)?;
+        assert_eq!(rewritten, stream);
+
+        let mut grown_reader = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let mut wr_grown = SyntheticQwen4Weights::new(cfg.clone());
+        assert_eq!(
+            grown_reader.read_state(&mut wr_grown, &mut Cursor::new(&stream))?,
+            18
+        );
+        grown_reader.sync_mtp_kv_from_trunk_col(&mut wr_grown, tail[0], 0, 17)?;
+        let grown_logits = grown_reader.forward_columns(&mut wr_grown, &tail)?.to_vec();
+        for j in 0..tail.len() - 1 {
+            grown_reader.sync_mtp_kv_from_trunk_col(
+                &mut wr_grown,
+                tail[j + 1],
+                j,
+                (18 + j) as u32,
+            )?;
+        }
+
+        let mut full_prompt = prompt18.clone();
+        full_prompt.extend_from_slice(&tail);
+        let mut cold = Qwen4Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let mut wc = SyntheticQwen4Weights::new(cfg.clone());
+        let cold_logits = cold.forward_columns(&mut wc, &full_prompt)?.to_vec();
+        for j in 0..full_prompt.len() - 1 {
+            cold.sync_mtp_kv_from_trunk_col(&mut wc, full_prompt[j + 1], j, j as u32)?;
+        }
+        assert_eq!(grown_logits, cold_logits);
+        let grown_draft = grown_reader.forward_mtp_draft_from_trunk_col(
+            &mut wr_grown,
+            tail[tail.len() - 1],
+            tail.len() - 1,
+            21,
+        )?;
+        let cold_draft = cold.forward_mtp_draft_from_trunk_col(
+            &mut wc,
+            tail[tail.len() - 1],
+            full_prompt.len() - 1,
+            21,
+        )?;
+        assert_eq!(grown_draft, cold_draft);
+        let (grown_tokens, grown_digests) =
+            greedy_run(&mut grown_reader, &mut wr_grown, &grown_logits, 8, vocab)?;
+        let (cold_tokens, cold_digests) = greedy_run(&mut cold, &mut wc, &cold_logits, 8, vocab)?;
+        assert_eq!(grown_tokens, cold_tokens);
+        assert_eq!(grown_digests, cold_digests);
+        Ok(())
+    }
+
+    #[test]
     fn qwen4_state_guards_reject_corruption_and_reset_cleanly() -> TestResult {
         let cfg = tiny_qwen4_config()?;
         let mut writer = Qwen4Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
@@ -9492,14 +9568,45 @@ mod state_stream_tests {
 
         let mut reader = Qwen4Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
         let mut r = SyntheticQwen4Weights::new(cfg.clone());
+        // Advance and reset `reader` before replaying `prompt` so `reader`'s write-epoch
+        // stamps (`epoch >= 2`) differ numerically from `writer`'s (`epoch == 1`).
+        let _ = reader.forward_columns(&mut r, &[1, 2])?;
+        reader.reset(&mut r)?;
         let _ = reader.forward_columns(&mut r, &prompt)?;
+
+        // `read_checkpoint` must enforce `finish_trailer()` (checksum and trailing bytes).
+        let mut bad_crc = stream.clone();
+        if let Some(last) = bad_crc.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(
+            reader
+                .read_checkpoint(&r, &mut Cursor::new(&bad_crc))
+                .is_err()
+        );
+        let mut trailing = stream.clone();
+        trailing.push(0);
+        assert!(
+            reader
+                .read_checkpoint(&r, &mut Cursor::new(&trailing))
+                .is_err()
+        );
+
         let restored = reader.read_checkpoint(&r, &mut Cursor::new(&stream))?;
         assert_eq!(Qwen4Runner::checkpoint_position(&restored), prompt.len());
+        let _ = reader.forward_columns(&mut r, &[11, 13])?;
         reader.restore_checkpoint(&mut r, &restored)?;
         assert_eq!(reader.cache().seq_len(), prompt.len());
 
+        // Foreign `cache_id` is rejected; `rebind_checkpoint` updates BOTH `cache_id` and
+        // `trunk_stamp` to `reader`'s own epoch so `restore_checkpoint` succeeds.
+        assert!(reader.restore_checkpoint(&mut r, &checkpoint).is_err());
         let rebound = reader.rebind_checkpoint(&r, &checkpoint)?;
         assert_eq!(Qwen4Runner::checkpoint_position(&rebound), prompt.len());
+        let _ = reader.forward_columns(&mut r, &[17, 19])?;
+        reader.restore_checkpoint(&mut r, &rebound)?;
+        assert_eq!(reader.cache().seq_len(), prompt.len());
+
         let mut short = Qwen4Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
         let mut ws = SyntheticQwen4Weights::new(cfg.clone());
         let _ = short.forward_columns(&mut ws, &[3])?;

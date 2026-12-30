@@ -1706,8 +1706,8 @@ impl Qwen35Runner {
 /// identity, write-epoch stamps, and the optional trunk hidden column of position `N - 1`.
 ///
 /// The copied arrays live behind an [`Arc`](std::sync::Arc) so rebinding a checkpoint onto a
-/// fresh cache clones the payload instead of copying it; the cache identity and write-epoch
-/// stamps stay outside the `Arc` because every rebinding gives them fresh values.
+/// fresh cache clones the `Arc` rather than copying the arrays; the cache identity and
+/// write-epoch stamps stay outside the `Arc` because every rebinding gives them fresh values.
 #[derive(Clone, Debug)]
 pub struct Qwen35Checkpoint {
     data: std::sync::Arc<Qwen35CheckpointData>,
@@ -5211,6 +5211,25 @@ mod state_stream_tests {
                     .is_err(),
                 "state stream rejected by read_checkpoint"
             );
+            // Even when ONLY the 4-byte opening magic is swapped and the trailer is resealed,
+            // `validate_config_stream` rejects both cross-kind streams before payload reads.
+            let mut state_as_ckpt = stream.clone();
+            state_as_ckpt[..4].copy_from_slice(&state_io::CHECKPOINT_MAGIC);
+            let state_as_ckpt = sealed_stream(state_as_ckpt);
+            assert!(
+                reader
+                    .read_state(&mut r, &mut Cursor::new(&state_as_ckpt))
+                    .is_err()
+            );
+            assert_eq!(reader.trunk_position(), 1);
+            let mut ckpt_as_state = ckpt_stream.clone();
+            ckpt_as_state[..4].copy_from_slice(&state_io::STATE_MAGIC);
+            let ckpt_as_state = sealed_stream(ckpt_as_state);
+            assert!(
+                reader
+                    .read_checkpoint(&r, &mut Cursor::new(&ckpt_as_state))
+                    .is_err()
+            );
         }
 
         // A single flipped payload byte fails the trailer checksum.
@@ -5247,7 +5266,8 @@ mod state_stream_tests {
         );
         assert_eq!(reader.trunk_position(), 0);
 
-        // Zero or oversized sequence lengths are rejected before any mutation.
+        // Zero or oversized sequence lengths, MTP-presence mismatches, and `m > n` are
+        // rejected before any mutation.
         let seq_len_offset = find_u64(&stream, prompt.len() as u64).ok_or("seq_len offset")?;
         for bad_len in [0_u64, 65_u64] {
             let mut bad = stream.clone();
@@ -5261,6 +5281,58 @@ mod state_stream_tests {
                 reader.trunk_position(),
                 2,
                 "bad seq_len {bad_len} leaves the bound conversation untouched"
+            );
+        }
+        // Splicing `mtp_flag = 1, m = 1` into a non-MTP stream (keeping the header's `mtp = 0`)
+        // must be rejected by the pre-mutation MTP-presence check without resetting state.
+        {
+            let mtp_flag_off = seq_len_offset + 8;
+            let mut bad_mtp_presence = Vec::with_capacity(stream.len() + 8);
+            bad_mtp_presence.extend_from_slice(&stream[..mtp_flag_off]);
+            bad_mtp_presence.push(1);
+            bad_mtp_presence.extend_from_slice(&1_u64.to_le_bytes());
+            bad_mtp_presence.extend_from_slice(&stream[mtp_flag_off + 1..]);
+            let bad_mtp_presence = sealed_stream(bad_mtp_presence);
+            let mut reader = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+            let mut r = SyntheticWeights::new(&cfg);
+            let _ = reader.forward_columns(&mut r, &[9, 10])?;
+            assert!(
+                reader
+                    .read_state(&mut r, &mut Cursor::new(&bad_mtp_presence))
+                    .is_err()
+            );
+            assert_eq!(
+                reader.trunk_position(),
+                2,
+                "MTP-presence mismatch must fail before mutating the bound conversation"
+            );
+        }
+        // On an MTP-configured runner, `m > n` in the state header fails before mutation.
+        {
+            let cfg_mtp = hybrid_config(1)?;
+            let mut w_mtp = Qwen35Runner::new_boxed(cfg_mtp.clone(), 64, KvPrecision::F32)?;
+            let mut wm = SyntheticWeights::new(&cfg_mtp);
+            let _ = w_mtp.forward_columns(&mut wm, &prompt)?;
+            w_mtp.sync_mtp_kv_from_trunk_col(&mut wm, prompt[1], 0, 0)?;
+            let mut mtp_stream = Vec::new();
+            w_mtp.write_state(&wm, None, &mut mtp_stream)?;
+            let mtp_n_off = find_u64(&mtp_stream, prompt.len() as u64).ok_or("mtp n offset")?;
+            assert_eq!(mtp_stream[mtp_n_off + 8], 1);
+            let over_m = (prompt.len() as u64) + 1;
+            mtp_stream[mtp_n_off + 9..mtp_n_off + 17].copy_from_slice(&over_m.to_le_bytes());
+            let mtp_stream = sealed_stream(mtp_stream);
+            let mut reader_mtp = Qwen35Runner::new_boxed(cfg_mtp.clone(), 64, KvPrecision::F32)?;
+            let mut rm = SyntheticWeights::new(&cfg_mtp);
+            let _ = reader_mtp.forward_columns(&mut rm, &[9, 10])?;
+            assert!(
+                reader_mtp
+                    .read_state(&mut rm, &mut Cursor::new(&mtp_stream))
+                    .is_err()
+            );
+            assert_eq!(
+                reader_mtp.trunk_position(),
+                2,
+                "m > n must fail before mutating the bound conversation"
             );
         }
 
@@ -5312,24 +5384,80 @@ mod state_stream_tests {
         // to at least the checkpointed position.
         let mut reader = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
         let mut r = SyntheticWeights::new(&cfg);
+        // Advance and reset `reader` first so its write-epoch counter differs from `writer`'s.
+        let _ = reader.forward_columns(&mut r, &[1, 2])?;
+        reader.reset(&mut r)?;
         let _ = reader.forward_columns(&mut r, &prompt)?;
+
+        // Trailer checksum corruption and trailing bytes on `FWEC` checkpoint streams fail.
+        let mut bad_ckpt_crc = stream.clone();
+        if let Some(last) = bad_ckpt_crc.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(
+            reader
+                .read_checkpoint(&r, &mut Cursor::new(&bad_ckpt_crc))
+                .is_err()
+        );
+        let mut trailing_ckpt = stream.clone();
+        trailing_ckpt.push(0);
+        assert!(
+            reader
+                .read_checkpoint(&r, &mut Cursor::new(&trailing_ckpt))
+                .is_err()
+        );
+
         let restored = reader.read_checkpoint(&r, &mut Cursor::new(&stream))?;
         assert_eq!(
             Qwen35Runner::checkpoint_position(&restored),
             prompt.len(),
             "the checkpoint rebinds onto the fresh cache"
         );
+        let _ = reader.forward_columns(&mut r, &[13, 17])?;
         reader.restore_checkpoint(&mut r, &restored)?;
         assert_eq!(reader.trunk_position(), prompt.len());
 
-        // Rebinding in memory works across the two runners too, and rejects a position the
-        // target has not reached.
+        // An un-rebound checkpoint from `writer` is rejected (foreign `cache_id`); rebinding
+        // in memory stamps `reader`'s `cache_id` and write epochs so `restore_checkpoint`
+        // succeeds, while rejecting a position the target has not reached.
+        assert!(reader.restore_checkpoint(&mut r, &checkpoint).is_err());
         let rebound = reader.rebind_checkpoint(&r, &checkpoint)?;
         assert_eq!(Qwen35Runner::checkpoint_position(&rebound), prompt.len());
+        let _ = reader.forward_columns(&mut r, &[19, 23])?;
+        reader.restore_checkpoint(&mut r, &rebound)?;
+        assert_eq!(reader.trunk_position(), prompt.len());
+
         let mut short = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
         let mut ws = SyntheticWeights::new(&cfg);
         let _ = short.forward_columns(&mut ws, &[3])?;
         assert!(short.rebind_checkpoint(&ws, &checkpoint).is_err());
+
+        // After `read_state` on an MTP-configured runner (`m > 0`), `commit_restored_state`
+        // records both trunk and MTP write epochs so `rebind_checkpoint` and
+        // `restore_checkpoint` succeed on the restored runner.
+        let cfg_mtp = hybrid_config(1)?;
+        let mut w_mtp = Qwen35Runner::new_boxed(cfg_mtp.clone(), 64, KvPrecision::F32)?;
+        let mut wm = SyntheticWeights::new(&cfg_mtp);
+        let _ = w_mtp.forward_columns(&mut wm, &prompt)?;
+        for j in 0..prompt.len() - 1 {
+            w_mtp.sync_mtp_kv_from_trunk_col(&mut wm, prompt[j + 1], j, j as u32)?;
+        }
+        let ckpt_mtp = w_mtp.capture_checkpoint(&wm, Some(prompt.len() - 1))?;
+        let _ = w_mtp.forward_columns(&mut wm, &[21])?;
+        w_mtp.sync_mtp_kv_from_trunk_col(&mut wm, 21, 0, (prompt.len() - 1) as u32)?;
+        let mut full_mtp_stream = Vec::new();
+        w_mtp.write_state(&wm, Some(0), &mut full_mtp_stream)?;
+
+        let mut r_mtp = Qwen35Runner::new_boxed(cfg_mtp.clone(), 64, KvPrecision::F32)?;
+        let mut rm = SyntheticWeights::new(&cfg_mtp);
+        assert_eq!(
+            r_mtp.read_state(&mut rm, &mut Cursor::new(&full_mtp_stream))?,
+            prompt.len() + 1
+        );
+        let rebound_mtp = r_mtp.rebind_checkpoint(&rm, &ckpt_mtp)?;
+        r_mtp.restore_checkpoint(&mut rm, &rebound_mtp)?;
+        assert_eq!(r_mtp.trunk_position(), prompt.len());
+        assert_eq!(r_mtp.seq.cache().mtp_seq_len(), Some(prompt.len() - 1));
         Ok(())
     }
 }

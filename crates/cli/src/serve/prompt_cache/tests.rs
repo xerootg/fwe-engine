@@ -163,19 +163,52 @@ fn find_better_loses_to_a_stronger_slot_state() {
     assert!(c.save(entry(&[1, 2, 3, 4], 1)));
     // The slot already reuses 4 tokens whole: the parked 4-token entry is no upgrade.
     assert_eq!(c.find_better(&[1, 2, 3, 4, 9], 4096, 4, 1.0), None);
-    // A longer parked entry is (it supersedes the shorter one in the cache).
+
+    // A 10-token parked entry with a 6-token checkpoint offers MORE reusable tokens (`6 > 4`)
+    // and passes the quarter-kept floor (`0.6 >= 0.25`), yet its `f_keep` (`0.6`) is below the
+    // slot's whole-prefix `f_keep` (`1.0`), so `find_better` must NOT displace the slot.
+    let mut partial_cache = cache(PromptCacheLimit::Unlimited);
+    let ten: [u32; 10] = [1, 2, 3, 4, 5, 6, 90, 91, 92, 93];
+    let mut ring = SeqCheckpointRing::new(4);
+    ring.insert(6, &ten[..6], 1, 0, 0);
+    assert!(partial_cache.save(PromptCacheEntry::new(
+        &ten,
+        vec![0; 4].into_boxed_slice(),
+        ring,
+    )));
+    assert_eq!(
+        partial_cache.find_better(&[1, 2, 3, 4, 5, 6, 9], 4096, 4, 1.0),
+        None,
+        "an entry with lower f_keep (0.6 < 1.0) must not beat the slot even with more reusable tokens"
+    );
+
+    // A longer whole-prefix parked entry (`f_keep == 1.0 >= 1.0` and `6 > 4`) does upgrade.
     assert!(c.save(entry(&[1, 2, 3, 4, 5, 6], 1)));
     assert_eq!(c.find_better(&[1, 2, 3, 4, 5, 6, 9], 4096, 4, 1.0), Some(0));
 }
 
 #[test]
-fn find_better_scans_oldest_first_and_prefers_newer_on_ties() {
+fn find_better_scans_oldest_first_and_keeps_older_entry_on_ties() {
     let mut c = cache(PromptCacheLimit::Unlimited);
     assert!(c.save(entry(&[7, 8, 9], 1)));
     assert!(c.save(entry(&[1, 2, 3], 1)));
-    // Both entries match the prompt equally (3 tokens each); the scan starts at the slot's
-    // (0, -1.0) and keeps the last strictly-better entry, which is the newer one.
+    // Non-matching older entry at index 0 is skipped so matching entry at index 1 wins.
     assert_eq!(c.find_better(&[1, 2, 3, 9], 4096, 0, -1.0), Some(1));
+
+    // When two diverging entries tie on both `reusable` (`3`) and `f_keep` (`0.75`), strict
+    // `reusable > best_reusable` keeps the first (older) entry at index 0.
+    let mut tie_cache = cache(PromptCacheLimit::Unlimited);
+    for tail in [70_u32, 80_u32] {
+        let mut ring = SeqCheckpointRing::new(4);
+        ring.insert(3, &[1, 2, 3], 1, 0, 0);
+        assert!(tie_cache.save(PromptCacheEntry::new(
+            &[1, 2, 3, tail],
+            vec![0; 4].into_boxed_slice(),
+            ring,
+        )));
+    }
+    assert_eq!(tie_cache.len(), 2);
+    assert_eq!(tie_cache.find_better(&[1, 2, 3, 9], 4096, 0, -1.0), Some(0));
 }
 
 #[test]

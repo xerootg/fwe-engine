@@ -1172,6 +1172,12 @@ impl ModelSlot {
                 return Ok(());
             }
         };
+        let entry_bytes = size
+            .saturating_add(self.conversations[seq].checkpoints.allocated_bytes())
+            .saturating_add(n.saturating_mul(4));
+        if !self.prompt_cache.can_fit(entry_bytes) {
+            return Ok(());
+        }
         let mut buf = Vec::with_capacity(size);
         if let Err(err) = self.engine.write_state(Some(last_h_col), &mut buf) {
             eprintln!("parking conversation state skipped: {err}");
@@ -1660,18 +1666,23 @@ impl StepContext<'_> {
             }
             match engine.state_serialized_bytes(Some(conv.last_h_col)) {
                 Ok(size) => {
-                    let mut buf = Vec::with_capacity(size);
-                    match engine.write_state(Some(conv.last_h_col), &mut buf) {
-                        Ok(_) => {
-                            let entry = PromptCacheEntry::new(
-                                &conv.committed_tokens,
-                                buf.into_boxed_slice(),
-                                conv.checkpoints.clone(),
-                            );
-                            prompt_cache.save(entry);
-                        }
-                        Err(err) => {
-                            eprintln!("parking conversation state skipped: {err}");
+                    let entry_bytes = size
+                        .saturating_add(conv.checkpoints.allocated_bytes())
+                        .saturating_add(n.saturating_mul(4));
+                    if prompt_cache.can_fit(entry_bytes) {
+                        let mut buf = Vec::with_capacity(size);
+                        match engine.write_state(Some(conv.last_h_col), &mut buf) {
+                            Ok(_) => {
+                                let entry = PromptCacheEntry::new(
+                                    &conv.committed_tokens,
+                                    buf.into_boxed_slice(),
+                                    conv.checkpoints.clone(),
+                                );
+                                prompt_cache.save(entry);
+                            }
+                            Err(err) => {
+                                eprintln!("parking conversation state skipped: {err}");
+                            }
                         }
                     }
                 }
@@ -2294,5 +2305,20 @@ impl ModelSlot {
     /// RAM cache must take (`tests.rs` drives the full request through the slot).
     pub(super) fn corrupt_parked_state_for_test(&mut self, idx: usize) {
         self.prompt_cache.corrupt_state_bytes(idx);
+    }
+
+    /// Number of conversations currently parked in the RAM prompt cache.
+    pub(super) fn parked_entry_count_for_test(&self) -> usize {
+        self.prompt_cache.len()
+    }
+
+    /// Accounted heap bytes of parked entry `idx`.
+    pub(super) fn parked_entry_bytes_for_test(&self, idx: usize) -> Option<usize> {
+        self.prompt_cache.entry_bytes(idx)
+    }
+
+    /// Replaces parked entry `idx`'s serialized state bytes in tests.
+    pub(super) fn replace_parked_state_for_test(&mut self, idx: usize, state_bytes: Box<[u8]>) {
+        self.prompt_cache.replace_state_bytes(idx, state_bytes);
     }
 }

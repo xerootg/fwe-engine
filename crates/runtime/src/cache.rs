@@ -1562,4 +1562,61 @@ mod tests {
         assert_eq!(cache_f32.mtp_seq_len(), Some(0));
         Ok(())
     }
+
+    #[test]
+    fn layer_kv_buffer_read_active_rejects_non_finite_f16_and_q8_0_scales()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec32 = AttentionSpec::new(2, 1, 32, false)?;
+        let k_tok = [0.25_f32; 32];
+        let v_tok = [-0.5_f32; 32];
+
+        // 1. F16 KV: non-finite half in keys OR in values must return `NonFiniteValue`.
+        let mut f16_buf = LayerKvBuffer::new(spec32, 4, KvPrecision::F16)?;
+        f16_buf.append_token(&k_tok, &v_tok)?;
+        let mut f16_stream = Vec::new();
+        {
+            let mut w = HashingWriter::new(&mut f16_stream);
+            f16_buf.write_active(&mut w)?;
+        }
+        assert_eq!(f16_stream.len(), f16_buf.active_bytes());
+        // Keys occupy bytes `0..64`, values occupy bytes `64..128`.
+        for (offset, bad_half) in [(6usize, 0x7c00_u16), (64 + 10, 0xfe00_u16)] {
+            let mut patched = f16_stream.clone();
+            patched[offset..offset + 2].copy_from_slice(&bad_half.to_le_bytes());
+            let mut cur = std::io::Cursor::new(&patched);
+            let mut r = HashingReader::new(&mut cur);
+            let mut dst = LayerKvBuffer::new(spec32, 4, KvPrecision::F16)?;
+            assert_eq!(
+                dst.read_active(&mut r, 1),
+                Err(CacheError::NonFiniteValue),
+                "F16 non-finite half at byte {offset} must fail"
+            );
+            assert_eq!(dst.seq_len(), 0);
+        }
+
+        // 2. Q8_0 KV: 34-byte block (`[scale_f16_le: 2, quants: 32]`), keys at `0..34`,
+        //    values at `34..68`. Non-finite f16 scale in EITHER keys OR values must fail.
+        let mut q8_buf = LayerKvBuffer::new(spec32, 4, KvPrecision::Q8_0)?;
+        q8_buf.append_token(&k_tok, &v_tok)?;
+        let mut q8_stream = Vec::new();
+        {
+            let mut w = HashingWriter::new(&mut q8_stream);
+            q8_buf.write_active(&mut w)?;
+        }
+        assert_eq!(q8_stream.len(), q8_buf.active_bytes());
+        for (scale_offset, bad_scale) in [(0usize, 0x7c00_u16), (Q8_0_BLOCK_BYTES, 0x7e00_u16)] {
+            let mut patched = q8_stream.clone();
+            patched[scale_offset..scale_offset + 2].copy_from_slice(&bad_scale.to_le_bytes());
+            let mut cur = std::io::Cursor::new(&patched);
+            let mut r = HashingReader::new(&mut cur);
+            let mut dst = LayerKvBuffer::new(spec32, 4, KvPrecision::Q8_0)?;
+            assert_eq!(
+                dst.read_active(&mut r, 1),
+                Err(CacheError::NonFiniteValue),
+                "Q8_0 non-finite block scale at byte {scale_offset} must fail"
+            );
+            assert_eq!(dst.seq_len(), 0);
+        }
+        Ok(())
+    }
 }

@@ -914,8 +914,15 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                 );
             }
             "-cram" | "--cache-ram" => {
+                let flag = args[i].as_str();
                 i += 1;
-                cache_ram_mib = Some(args.get(i).ok_or("--cache-ram requires a value")?.parse()?);
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| format!("{flag} requires a value"))?;
+                cache_ram_mib = Some(
+                    raw.parse()
+                        .map_err(|err| format!("invalid {flag} `{raw}`: {err}"))?,
+                );
             }
             "--parallel" => {
                 i += 1;

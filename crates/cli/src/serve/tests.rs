@@ -10163,26 +10163,35 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             .ok_or("missing bystander ref committed")?
             .to_vec();
 
-        // Heterogeneous `[24, 64, 64]` slot run: slot 0 starts `[10 prompt + 26 gen = 36 > 24]`,
-        // while slot 2 generates 24 tokens (`4 + 24 = 28 <= 64`) so slot 2 is still actively
-        // generating and bound (`engine.bound == 2`) when `0 -> 1` swaps!
+        // Heterogeneous `[24, 64, 64]` slot run with `cache_ram: Unlimited`: slot 0 starts
+        // `[10 prompt + 26 gen = 36 > 24]`, while slot 2 generates 24 tokens (`4 + 24 = 28 <= 64`)
+        // so slot 2 is still actively generating and bound (`engine.bound == 2`) when `0 -> 1`
+        // swaps, and slot 1's pre-existing conversation parks into the RAM prompt cache!
+        let het_settings = SlotSettings {
+            cache_ram: PromptCacheLimit::Unlimited,
+            ..settings
+        };
         let loaded_het = load_engine(&shard, load_opts)?;
         let mut het_slot = ModelSlot::with_slot_contexts(
             loaded_het.engine,
-            settings,
+            het_settings,
             Arc::new(loaded_het.tokenizer),
             vocab,
             Vec::new(),
             &[24, 64, 64],
         )?;
         // Seed slot 1 (`64`) with a short finished conversation (`epoch == 1`) first to verify
-        // `move_conversation` bumps destination epoch past all prior admissions and preserves
-        // vacated slot 0's own epoch (`2 != 1`)!
+        // `move_conversation` parks the displaced destination into the RAM prompt cache, bumps
+        // destination epoch past all prior admissions, and preserves vacated slot 0's epoch!
         let seed_adm = het_slot.admit_at(1, greedy_request(&[31, 32, 33], 2), 0, 1)?;
         assert_eq!(seed_adm.epoch, 1);
         while het_slot.step(1, &cancel, &mut |_| {})? != StepStatus::Finished {}
         het_slot.retire(1)?;
-        assert_ne!(het_slot.resident_len(1), 0);
+        let seed_committed = het_slot
+            .committed_tokens(1)
+            .ok_or("missing seed committed")?
+            .to_vec();
+        assert!(!seed_committed.is_empty());
 
         let src_adm = het_slot.admit_at(0, greedy_request(&prompt, 26), 5, 2)?;
         let bystander_adm = het_slot.admit_at(2, greedy_request(&bystander_prompt, 24), 0, 3)?;
@@ -10271,6 +10280,23 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             het_slot.committed_tokens(2),
             Some(ref_bystander_committed.as_slice()),
             "bound bystander committed tokens differed (mtp={use_mtp})"
+        );
+        // `ModelSlot::move_conversation(0, 1)` parked slot 1's displaced `seed` conversation
+        // into the RAM prompt cache: continuing `seed` on empty slot 0 restores all of it.
+        assert_eq!(
+            het_slot.parked_entry_count_for_test(),
+            1,
+            "displaced destination conversation must be parked (mtp={use_mtp})"
+        );
+        let mut seed_followup = seed_committed.clone();
+        seed_followup.extend_from_slice(&[34, 35]);
+        het_slot.admit_at(0, greedy_request(&seed_followup, 2), 0, 5)?;
+        while het_slot.step(0, &cancel, &mut |_| {})? != StepStatus::Finished {}
+        let seed_outcome = het_slot.retire(0)?;
+        assert_eq!(
+            seed_outcome.timings.cache_n,
+            seed_committed.len(),
+            "displaced destination conversation must restore from RAM cache (mtp={use_mtp})"
         );
 
         // Unmoved `[24]` single slot stops cleanly at `10 + 14 == 24` (`hit_stop_or_eos == false`).
@@ -13073,115 +13099,145 @@ fn ram_prompt_cache_parks_and_restores_across_unrelated_turns() -> TestResult {
     Ok(())
 }
 
-/// The same swap under a bounded budget sized for exactly one parked entry: taking the
-/// winner before parking the outgoing conversation lets a one-entry cache swap A and B
-/// without evicting the entry being saved.
+/// The same swap under a bounded budget sized for **strictly one** parked entry (`one_entry
+/// <= cap < 2 * one_entry`): taking the winner before parking the outgoing conversation lets a
+/// one-entry cache swap A and B back and forth without evicting the winner.
 #[test]
 fn ram_prompt_cache_bounded_budget_swaps_two_conversations() -> TestResult {
     let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
-    // One parked Qwen4 state on the tiny model is far below 8 MiB; a 1 MiB cap holds it.
+    let a_prompt: Vec<u32> = (10..22u32).collect();
+    let b_prompt: Vec<u32> = (200..212u32).collect();
+
+    // Measure the exact parked byte footprint of a single 14-token entry so `cap` holds one
+    // entry (`cap >= single_bytes`) and strictly cannot hold two (`cap < 2 * single_bytes`).
+    let single_bytes = {
+        let mut probe = qwen4_slot(
+            &shard,
+            ram_cache_settings(64, PromptCacheLimit::Unlimited),
+            &[],
+            1,
+        )?;
+        let _ = run_cached(&mut probe, &a_prompt, 3)?;
+        let _ = run_cached(&mut probe, &b_prompt, 3)?;
+        probe
+            .parked_entry_bytes_for_test(0)
+            .ok_or("probe parked entry")?
+    };
+    let cap = single_bytes + 16;
+    assert!(
+        cap < single_bytes * 2,
+        "cap {cap} must fit strictly one parked entry ({single_bytes} bytes each)"
+    );
+
     let settings = ram_cache_settings(
         64,
-        PromptCacheLimit::Bounded(NonZeroUsize::new(1024 * 1024).ok_or("1 MiB cap")?),
+        PromptCacheLimit::Bounded(NonZeroUsize::new(cap).ok_or("1-entry cap")?),
     );
     let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
-    let a_prompt: Vec<u32> = (10..22u32).collect();
     let _ = run_cached(&mut slot, &a_prompt, 3)?;
     let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
-    let b_prompt: Vec<u32> = (200..212u32).collect();
     let _ = run_cached(&mut slot, &b_prompt, 3)?;
+    let b_committed = slot.committed_tokens(0).ok_or("B resident")?.to_vec();
+    assert_eq!(slot.parked_entry_count_for_test(), 1);
+
+    // Turn 2 of A takes A first (freeing `single_bytes`), then parks B inside the same cap.
     let mut a2_prompt = a_committed.clone();
     a2_prompt.extend_from_slice(&[90, 91]);
     let (_, a2_cache_n) = run_cached(&mut slot, &a2_prompt, 2)?;
     assert_eq!(
         a2_cache_n,
         a_committed.len(),
-        "the bounded cache still restores A"
+        "the 1-entry bounded cache restores A"
+    );
+    assert_eq!(slot.parked_entry_count_for_test(), 1);
+
+    // Turn 2 of B now restores B (proving B parked into the budget A vacated).
+    let mut b2_prompt = b_committed.clone();
+    b2_prompt.extend_from_slice(&[92, 93]);
+    let (_, b2_cache_n) = run_cached(&mut slot, &b2_prompt, 2)?;
+    assert_eq!(
+        b2_cache_n,
+        b_committed.len(),
+        "B parked in the freed 1-entry budget and restores on its next turn"
     );
     Ok(())
 }
 
 /// A parked conversation returning into a different slot restores its checkpoints through
 /// `rebind_checkpoint` (the slot's cache identity differs), so a divergent branch reuses
-/// exactly the checkpointed prefix and matches the cold run bit-for-bit.
+/// exactly the checkpointed prefix and matches the cold run bit-for-bit (both plain and MTP).
 #[test]
 fn ram_prompt_cache_restores_a_parked_checkpoint_across_slots() -> TestResult {
     let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
-    let settings = SlotSettings {
-        max_seq_len: 64,
-        use_mtp: false,
-        spec_ngram: 0,
-        spec_draft_max: None,
-        ctx_checkpoints: 8,
-        checkpoint_min_step: 1,
-        cache_ram: PromptCacheLimit::Unlimited,
-    };
-    let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
-    let cancel = AtomicBool::new(false);
+    for use_mtp in [false, true] {
+        let settings = SlotSettings {
+            max_seq_len: 64,
+            use_mtp,
+            spec_ngram: if use_mtp { 2 } else { 0 },
+            spec_draft_max: use_mtp.then_some(2),
+            ctx_checkpoints: 8,
+            checkpoint_min_step: 1,
+            cache_ram: PromptCacheLimit::Unlimited,
+        };
+        let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
+        let cancel = AtomicBool::new(false);
 
-    // Conversation A runs in slot 0 and checkpoints every chunk boundary.
-    let a_prompt: Vec<u32> = (30..46u32).collect();
-    let a = slot.admit(greedy_request(&a_prompt, 4), None)?.seq;
-    while slot.step(a, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
-    slot.retire(a)?;
-    let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
-    // Four generated tokens, the last of which is never fed back: the resident sequence
-    // holds the prompt plus the first three.
-    assert_eq!(
-        a_committed.len(),
-        a_prompt.len() + 3,
-        "A's resident sequence is the prompt plus its fed-back tokens"
-    );
+        // Conversation A runs in slot 0 and checkpoints every chunk boundary.
+        let a_prompt: Vec<u32> = (30..46u32).collect();
+        let a = slot.admit(greedy_request(&a_prompt, 4), None)?.seq;
+        while slot.step(a, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
+        slot.retire(a)?;
+        let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
+        assert!(a_committed.len() > a_prompt.len());
 
-    // Unrelated B takes slot 0 (pinned: with two idle slots the scheduler would pick the
-    // empty one and never displace A), parking A with its checkpoints.
-    let b_prompt: Vec<u32> = (200..212u32).collect();
-    let b_pin = SlotPin {
-        seq: 0,
-        epoch: slot.slot_infos()[0].epoch,
-    };
-    let b = slot.admit(greedy_request(&b_prompt, 2), Some(b_pin))?.seq;
-    while slot.step(b, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
-    slot.retire(b)?;
+        // Unrelated B takes slot 0 (pinned), parking A with its checkpoints.
+        let b_prompt: Vec<u32> = (200..212u32).collect();
+        let b_pin = SlotPin {
+            seq: 0,
+            epoch: slot.slot_infos()[0].epoch,
+        };
+        let b = slot.admit(greedy_request(&b_prompt, 2), Some(b_pin))?.seq;
+        while slot.step(b, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
+        slot.retire(b)?;
 
-    // The divergent branch of A runs pinned to slot 1 (a different cache identity). The
-    // parked ring holds the prefill-end checkpoint at the prompt's length and the turn-end
-    // at 16 + generated; the branch leaves the whole-entry match and restores the
-    // checkpoint at the prompt boundary.
-    let k = a_prompt.len();
-    let mut branch = a_committed[..k].to_vec();
-    branch.extend_from_slice(&[70, 71, 72]);
-    let pin = SlotPin {
-        seq: 1,
-        epoch: slot.slot_infos()[1].epoch,
-    };
-    let seq = slot.admit(greedy_request(&branch, 3), Some(pin))?.seq;
-    while slot.step(seq, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
-    let outcome = slot.retire(seq)?;
-    assert_eq!(
-        outcome.timings.cache_n, k,
-        "the branch restores exactly the checkpointed prefix"
-    );
-    // Bit-exact against a cold run of the same branch.
-    let mut cold = qwen4_slot(
-        &shard,
-        ram_cache_settings(64, PromptCacheLimit::Disabled),
-        &[],
-        1,
-    )?;
-    let (cold_generated, cold_cache_n) = run_cached(&mut cold, &branch, 3)?;
-    assert_eq!(cold_cache_n, 0);
-    assert_eq!(outcome.generated_tokens, cold_generated);
-    assert_eq!(
-        slot.committed_tokens(1).ok_or("branch resident")?,
-        cold.committed_tokens(0).ok_or("cold resident")?,
-        "the cross-slot checkpoint restore is bit-exact"
-    );
+        // Divergent branch of A runs pinned to slot 1 (a different cache identity).
+        let k = a_prompt.len();
+        let mut branch = a_committed[..k].to_vec();
+        branch.extend_from_slice(&[70, 71, 72]);
+        let pin = SlotPin {
+            seq: 1,
+            epoch: slot.slot_infos()[1].epoch,
+        };
+        let seq = slot.admit(greedy_request(&branch, 3), Some(pin))?.seq;
+        while slot.step(seq, &cancel, &mut |_delta| {})? != StepStatus::Finished {}
+        let outcome = slot.retire(seq)?;
+        assert_eq!(
+            outcome.timings.cache_n, k,
+            "use_mtp={use_mtp}: the branch restores exactly the checkpointed prefix"
+        );
+        let cold_settings = SlotSettings {
+            cache_ram: PromptCacheLimit::Disabled,
+            ctx_checkpoints: 0,
+            checkpoint_min_step: 0,
+            ..settings
+        };
+        let mut cold = qwen4_slot(&shard, cold_settings, &[], 1)?;
+        let (cold_generated, cold_cache_n) = run_cached(&mut cold, &branch, 3)?;
+        assert_eq!(cold_cache_n, 0);
+        assert_eq!(outcome.generated_tokens, cold_generated);
+        assert_eq!(
+            slot.committed_tokens(1).ok_or("branch resident")?,
+            cold.committed_tokens(0).ok_or("cold resident")?,
+            "use_mtp={use_mtp}: the cross-slot checkpoint restore is bit-exact"
+        );
+    }
     Ok(())
 }
 
-/// A parked entry whose serialized state is corrupted restores cold: the slot resets
-/// cleanly and the request still completes with `cache_n == 0` and cold-exact output.
+/// A parked entry whose serialized state is corrupted restores cold (resetting the slot's
+/// prior resident state so output tokens match cold bit-for-bit and the slot remains healthy),
+/// and under `use_mtp: true` a valid parked state lacking `last_trunk_hidden` skips whole-entry
+/// reuse rather than failing `sync_mtp_kv`.
 #[test]
 fn ram_prompt_cache_corrupt_state_falls_back_cold() -> TestResult {
     let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
@@ -13204,7 +13260,85 @@ fn ram_prompt_cache_corrupt_state_falls_back_cold() -> TestResult {
         1,
     )?;
     let (cold_generated, _) = run_cached(&mut cold, &a2_prompt, 3)?;
-    assert_eq!(generated, cold_generated, "the cold fallback is bit-exact");
+    assert_eq!(generated, cold_generated);
+    assert_eq!(
+        slot.committed_tokens(0).ok_or("fallback resident")?,
+        cold.committed_tokens(0).ok_or("cold resident")?,
+        "cold fallback must reset the displaced conversation's engine state before prefill"
+    );
+    assert!(
+        slot.reusable_prefix(0).is_some(),
+        "slot must remain healthy and reusable after cold fallback"
+    );
+
+    // Under `use_mtp: true`, a parked state stream serialized with `last_trunk_col = None`
+    // (`has_last_hidden(0) == false`) cannot feed `sync_mtp_kv` at `n - 1`: `restore_parked_entry`
+    // must gate whole-entry reuse on `(!use_mtp || has_last_hidden(0))` and fall back cleanly.
+    let mtp_settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: true,
+        spec_ngram: 0,
+        spec_draft_max: Some(2),
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Unlimited,
+    };
+    let mut mtp_slot = qwen4_slot(&shard, mtp_settings, &[], 1)?;
+    let _ = run_cached(&mut mtp_slot, &a_prompt, 3)?;
+    let mtp_a_committed = mtp_slot
+        .committed_tokens(0)
+        .ok_or("MTP A resident")?
+        .to_vec();
+    let _ = run_cached(&mut mtp_slot, &b_prompt, 3)?;
+
+    // Build a valid MTP state stream for `mtp_a_committed` WITHOUT `last_trunk_hidden`.
+    let mut bare_engine = load_engine(
+        &shard,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: 64,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: true,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
+    )?
+    .engine;
+    bare_engine.set_conversation_capacity(1)?;
+    bare_engine.bind_conversation(0)?;
+    bare_engine.forward_prefill_chunk(&mtp_a_committed, false)?;
+    for j in 0..mtp_a_committed.len() - 1 {
+        bare_engine.sync_mtp_kv(mtp_a_committed[j + 1], j, j as u32)?;
+    }
+    let mut no_hidden_stream = Vec::new();
+    bare_engine.write_state(None, &mut no_hidden_stream)?;
+    mtp_slot.replace_parked_state_for_test(0, no_hidden_stream.into_boxed_slice());
+
+    let mut mtp_a2 = mtp_a_committed;
+    mtp_a2.extend_from_slice(&[90, 91]);
+    let (_, mtp_cache_n) = run_cached(&mut mtp_slot, &mtp_a2, 3)?;
+    assert_eq!(
+        mtp_cache_n, 0,
+        "MTP whole-entry restore without saved hidden column must fall back cold"
+    );
+    let mut mtp_cold = qwen4_slot(
+        &shard,
+        SlotSettings {
+            cache_ram: PromptCacheLimit::Disabled,
+            ..mtp_settings
+        },
+        &[],
+        1,
+    )?;
+    let _ = run_cached(&mut mtp_cold, &mtp_a2, 3)?;
+    assert_eq!(
+        mtp_slot.committed_tokens(0),
+        mtp_cold.committed_tokens(0),
+        "MTP cold fallback without hidden column must match cold bit-for-bit"
+    );
     Ok(())
 }
 
@@ -13264,7 +13398,7 @@ fn engine_state_and_checkpoint_streams_round_trip_through_the_handle() -> TestRe
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
             fpga_cfg: None,
-            use_speculative: false,
+            use_speculative: true,
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
@@ -13312,6 +13446,15 @@ fn engine_state_and_checkpoint_streams_round_trip_through_the_handle() -> TestRe
     assert_eq!(restored_ckpt.token_count(), ckpt.token_count());
     engine.restore_checkpoint(&restored_ckpt)?;
     assert_eq!(engine.trunk_position(), ckpt.token_count());
+
+    // While an uncommitted speculative verification batch is armed, `capture_checkpoint`,
+    // `state_serialized_bytes`, and `write_state` must all refuse rather than serializing
+    // speculative scratch state.
+    let _ = engine.run_verify_batch(&[1, 2], None)?;
+    assert!(engine.capture_checkpoint(None).is_err());
+    assert!(engine.state_serialized_bytes(None).is_err());
+    assert!(engine.write_state(None, &mut Vec::new()).is_err());
+    engine.reset()?;
     Ok(())
 }
 
@@ -13350,14 +13493,17 @@ fn ram_content(response: &str) -> Result<String, Box<dyn std::error::Error>> {
 /// bystander idle slots keep their published epoch and chain (`§RAM prompt cache`).
 #[test]
 fn test_prompt_cache_used_when_slot_pinned_by_id_is_empty() -> TestResult {
-    let (mut engine, log) = FakeEngine::new(vec!["x "; RAM_TURN_MAX_TOKENS], Duration::ZERO, 2)?;
+    let (mut engine, log) = FakeEngine::new(vec!["x "; RAM_TURN_MAX_TOKENS], Duration::ZERO, 3)?;
+    engine.set_checkpoints(8, 1);
     engine.set_prompt_cache(PromptCacheLimit::Unlimited);
     let addr = start(engine)?;
 
     let s0 = signals_now(addr)?;
     let instance = s0["instance"].as_str().ok_or("instance")?.to_owned();
 
-    // 1. Run Conversation A pinned to slot 0 (`epoch: 0`).
+    // 1. Run Conversation A Turn 1, then Turn 2 on slot 0 (capturing Turn 1's checkpoint
+    //    inside A's ring before Turn 2 extends it, so a later diverging branch has
+    //    `0.25 <= f_keep < 1.0`).
     let mut a1_body = ram_chat_body("Paris weather report across several districts.");
     a1_body["fwe_slot"] = json!({"instance": instance, "id": 0, "epoch": 0});
     let first = ram_content(&exchange(
@@ -13366,63 +13512,102 @@ fn test_prompt_cache_used_when_slot_pinned_by_id_is_empty() -> TestResult {
     )?)?;
     wait_idle(addr)?;
     let s1 = signals_now(addr)?;
-    let a_resident_len = s1["slots"][0]["cached_tokens"]
+    let a1_resident_len = s1["slots"][0]["cached_tokens"]
         .as_u64()
-        .ok_or("A cached_tokens")? as usize;
-    assert!(a_resident_len > 0);
-    let slot0_epoch1 = s1["slots"][0]["epoch"].as_u64().ok_or("slot 0 epoch")?;
+        .ok_or("A1 cached_tokens")? as usize;
+    assert!(a1_resident_len > 0);
+    let slot0_epoch1 = s1["slots"][0]["epoch"].as_u64().ok_or("slot 0 epoch 1")?;
 
-    // 2. Run unrelated Conversation B ALSO pinned to slot 0, evicting A out of slot 0 into
-    //    the RAM prompt cache while leaving slot 1 completely empty (`epoch == 0`).
+    let mut a2_on_0 = ram_followup_body(
+        "Paris weather report across several districts.",
+        &first,
+        "Extended multi-day forecast across the basin.",
+    );
+    a2_on_0["fwe_slot"] = json!({"instance": instance, "id": 0, "epoch": slot0_epoch1});
+    let second_on_0 = ram_content(&exchange(
+        addr,
+        &post("/v1/chat/completions", &a2_on_0, Some(API_KEY)),
+    )?)?;
+    wait_idle(addr)?;
+    let s1b = signals_now(addr)?;
+    let a2_resident_len = s1b["slots"][0]["cached_tokens"]
+        .as_u64()
+        .ok_or("A2 cached_tokens")? as usize;
+    assert!(a2_resident_len > a1_resident_len);
+    let slot0_epoch2 = s1b["slots"][0]["epoch"].as_u64().ok_or("slot 0 epoch 2")?;
+
+    // 2. Run unrelated Conversation B ALSO pinned to slot 0, evicting A (with its Turn-1
+    //    checkpoint!) out of slot 0 into the RAM prompt cache while slots 1 and 2 stay empty.
     let mut b_body = ram_chat_body("Completely unrelated astronomy lecture.");
-    b_body["fwe_slot"] = json!({"instance": instance, "id": 0, "epoch": slot0_epoch1});
+    b_body["fwe_slot"] = json!({"instance": instance, "id": 0, "epoch": slot0_epoch2});
     let _ = ram_content(&exchange(
         addr,
         &post("/v1/chat/completions", &b_body, Some(API_KEY)),
     )?)?;
     wait_idle(addr)?;
     let s2 = signals_now(addr)?;
-    let slot0_epoch2 = s2["slots"][0]["epoch"].as_u64().ok_or("slot 0 epoch 2")?;
+    let slot0_epoch3 = s2["slots"][0]["epoch"].as_u64().ok_or("slot 0 epoch 3")?;
     let slot0_prefix_before = s2["slots"][0]["prefix"].clone();
-    assert_eq!(
-        s2["slots"][1]["epoch"],
-        json!(0),
-        "slot 1 never ran a request"
-    );
-    assert_eq!(s2["slots"][1]["cached_tokens"], json!(0), "slot 1 is empty");
-    assert!(s2["slots"][1]["prefix"].is_null());
+    assert_eq!(s2["slots"][1]["epoch"], json!(0));
+    assert_eq!(s2["slots"][2]["epoch"], json!(0));
 
-    // 3. Send A's follow-up explicitly pinned to EMPTY slot 1 (`id: 1, epoch: 0`): slot 1
-    //    must restore A from the RAM prompt cache and reuse all `a_resident_len` tokens.
-    let mut a2_body = ram_followup_body(
-        "Paris weather report across several districts.",
-        &first,
-        "And tomorrow?",
-    );
-    a2_body["fwe_slot"] = json!({"instance": instance, "id": 1, "epoch": 0});
-    let second = ram_content(&exchange(
+    // 3. First send Turn 3 (continuing Turn 2 whole) pinned to empty slot 1 (`id: 1, epoch: 0`),
+    //    proving an empty pinned slot restores a whole parked entry from the RAM prompt cache:
+    let mut a3_body = chat_body(false, RAM_TURN_MAX_TOKENS);
+    a3_body["messages"] = json!([
+        {"role": "user", "content": "Paris weather report across several districts."},
+        {"role": "assistant", "content": first},
+        {"role": "user", "content": "Extended multi-day forecast across the basin."},
+        {"role": "assistant", "content": second_on_0},
+        {"role": "user", "content": "And tomorrow?"},
+    ]);
+    a3_body["fwe_slot"] = json!({"instance": instance, "id": 1, "epoch": 0});
+    let third = ram_content(&exchange(
         addr,
-        &post("/v1/chat/completions", &a2_body, Some(API_KEY)),
+        &post("/v1/chat/completions", &a3_body, Some(API_KEY)),
     )?)?;
-    assert!(!second.is_empty());
+    assert!(!third.is_empty());
     wait_idle(addr)?;
 
-    assert_eq!(
-        log.slots(),
-        vec![0, 0, 1],
-        "A1 and B ran on slot 0, A2 on slot 1"
+    // 4. Displace slot 1 back into the RAM cache with unrelated C pinned to slot 1, then send
+    //    a diverging Turn-2 branch (`0.25 <= f_keep < 1.0`) pinned to EMPTY slot 2 (`epoch: 0`),
+    //    proving `FakeEngine`'s empty-slot `slot_f_keep == -1.0` accepts partial checkpoints!
+    let slot1_ep = signals_now(addr)?["slots"][1]["epoch"]
+        .as_u64()
+        .ok_or("slot 1 ep")?;
+    let mut c_body = ram_chat_body("Unrelated geology seminar.");
+    c_body["fwe_slot"] = json!({"instance": instance, "id": 1, "epoch": slot1_ep});
+    let _ = ram_content(&exchange(
+        addr,
+        &post("/v1/chat/completions", &c_body, Some(API_KEY)),
+    )?)?;
+    wait_idle(addr)?;
+
+    let mut branch_body = ram_followup_body(
+        "Paris weather report across several districts.",
+        &first,
+        "Different question branching right after turn one.",
     );
+    branch_body["fwe_slot"] = json!({"instance": instance, "id": 2, "epoch": 0});
+    let branch_ans = ram_content(&exchange(
+        addr,
+        &post("/v1/chat/completions", &branch_body, Some(API_KEY)),
+    )?)?;
+    assert!(!branch_ans.is_empty());
+    wait_idle(addr)?;
+
+    assert_eq!(log.slots(), vec![0, 0, 0, 1, 1, 2]);
     let reused = log.reused();
     assert_eq!(
         reused,
-        vec![0, 0, a_resident_len],
-        "empty pinned slot 1 restored A's full resident prefix from RAM cache"
+        vec![0, a1_resident_len, 0, a2_resident_len, 0, a1_resident_len],
+        "empty pinned slot 1 restored whole entry and empty pinned slot 2 restored partial checkpoint"
     );
 
     // Bystander slot 0 kept its exact epoch and chain, and signals schema stays 5.
     let s3 = signals_now(addr)?;
     assert_eq!(s3["schema_version"], json!(5));
-    assert_eq!(s3["slots"][0]["epoch"], json!(slot0_epoch2));
+    assert_eq!(s3["slots"][0]["epoch"], json!(slot0_epoch3));
     assert_eq!(s3["slots"][0]["prefix"], slot0_prefix_before);
     for slot in s3["slots"].as_array().ok_or("slots array")? {
         assert_eq!(slot["reuse"], json!("full_resident_prefix"));

@@ -100,6 +100,17 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
         self.limit.is_enabled()
     }
 
+    /// Whether an entry of `entry_bytes` can fit inside the configured `--cache-ram` cap
+    /// (`false` when disabled or when `Bounded(cap)` is smaller than `entry_bytes` on its own,
+    /// avoiding allocating and serializing an oversized state buffer only to discard it).
+    pub(super) const fn can_fit(&self, entry_bytes: usize) -> bool {
+        match self.limit {
+            PromptCacheLimit::Disabled => false,
+            PromptCacheLimit::Unlimited => true,
+            PromptCacheLimit::Bounded(cap) => entry_bytes <= cap.get(),
+        }
+    }
+
     /// Parked entry count (test view).
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
@@ -118,6 +129,27 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
         let entry = &mut self.entries[idx];
         if let Some(first) = entry.state_bytes.first_mut() {
             *first = first.wrapping_add(1);
+        }
+    }
+
+    /// Accounted heap bytes of parked entry `idx` (test view).
+    #[cfg(test)]
+    pub(super) fn entry_bytes(&self, idx: usize) -> Option<usize> {
+        self.entries.get(idx).map(|entry| entry.entry_bytes)
+    }
+
+    /// Replaces one parked entry's serialized state bytes in tests (e.g. with a valid stream
+    /// omitted `last_trunk_hidden` to exercise MTP restore guards).
+    #[cfg(test)]
+    pub(super) fn replace_state_bytes(&mut self, idx: usize, state_bytes: Box<[u8]>) {
+        if let Some(entry) = self.entries.get_mut(idx) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.entry_bytes);
+            entry.entry_bytes = state_bytes
+                .len()
+                .saturating_add(entry.checkpoints.allocated_bytes())
+                .saturating_add(entry.tokens.len() * 4);
+            entry.state_bytes = state_bytes;
+            self.total_bytes = self.total_bytes.saturating_add(entry.entry_bytes);
         }
     }
 
